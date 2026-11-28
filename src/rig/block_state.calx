@@ -1,0 +1,218 @@
+/// The `block_state` probe (rig/PROTOCOL.md): global block state IDs to states and back, the
+/// block registry's state layout, the command syntax for block states as `command.dispatcher`
+/// reads it, `BlockStateParser.parseForBlock`, and the NBT form `NbtUtils` reads and writes, by
+/// `world.states`.
+module rig.block_state
+
+import chat.language.{Language}
+import command.dispatcher.{BlockNames, parse_for_block}
+import command.reader.{Reader}
+import json.tree.{Json, Member, as_i32, as_string, take}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import rig.frame.{Outcome}
+import rig.nbt.{syntax}
+import world.blocks.{STATE_COUNT}
+import world.states.{StateCodec}
+
+/// Runs a case, by its `op`: `by_id` and `blocks` from an ID, `from`, `count` of them, 0 to
+/// 4,096; `parse` of the text `input`, its NBT read if `nbt`; and `from_nbt` of the compound
+/// `snbt`. The language a parse's error is said in loads into `lang` on the first.
+pub fn run_block_state(input: own List<Member>, blocks: BlockNames, lang: mut Language?) -> Outcome {
+    var fields = input
+    let op = as_string(take(mut fields, "op") ?? Json.Null) else return Outcome.Failed(String("`op` must be a string"))
+    if op == "by_id" or op == "blocks" {
+        let from = as_i32(take(mut fields, "from") ?? Json.Null) else return Outcome.Failed(String("`from` must be an int"))
+        let count = as_i32(take(mut fields, "count") ?? Json.Null) else return Outcome.Failed(String("`count` must be an int"))
+        if count < 0 or count > 4096 {
+            return Outcome.Failed(String("`count` must be 0 to 4096"))
+        }
+        if op == "by_id" {
+            return by_id(blocks, i64(from), i64(count))
+        }
+        return blocks_from(blocks.states, i64(from), i64(count))
+    }
+    if op == "parse" {
+        let text = as_string(take(mut fields, "input") ?? Json.Null) else return Outcome.Failed(String("`input` must be a string"))
+        let flag = take(mut fields, "nbt") ?? Json.Null
+        let nbt = match flag {
+            Json.Bool(b) => b,
+            _ => return Outcome.Failed(String("`nbt` must be a boolean")),
+        }
+        return parse(blocks, text, nbt, mut lang)
+    }
+    if op == "from_nbt" {
+        let snbt = as_string(take(mut fields, "snbt") ?? Json.Null) else return Outcome.Failed(String("`snbt` must be a string"))
+        return match parse_compound(snbt) {
+            ok(tag) => Outcome.Done { output: described(blocks.states, read_nbt(blocks.states, tag)), blobs: [] },
+            err(e) => Outcome.Failed("bad SNBT in the case, at {e.cursor}"),
+        }
+    }
+    return Outcome.Failed("unknown `op`: `{op}`")
+}
+
+// Each ID's state from `from` as the command syntax writes it, or null where there's none; the
+// IDs that are their block's default state; and those whose state, written and read again as
+// text or as NBT, doesn't come back to the same ID.
+fn by_id(blocks: BlockNames, from: i64, count: i64) -> Outcome {
+    var listed = List<Json>()
+    var defaults = List<Json>()
+    var mismatches = List<Json>()
+    for i in from..from + count {
+        if i < 0 or i >= i64(STATE_COUNT) {
+            listed.push(Json.Null)
+            continue
+        }
+        let state = u32.wrap(i)
+        let text = serialize(blocks.states, state)
+        if state == blocks.states.default_state(blocks.states.block_of(state)) {
+            defaults.push(Json.Number("{i}"))
+        }
+        var r = Reader.new(text.copy())
+        let parsed: i64 = match parse_for_block(mut r, blocks, false) {
+            ok(b) => i64(b.state),
+            err(_) => -1,
+        }
+        let read = read_nbt(blocks.states, blocks.states.encode_full(state))
+        if parsed != i or i64(read) != i {
+            mismatches.push(Json.Number("{i}"))
+        }
+        listed.push(Json.Str(text))
+    }
+    let output: List<Member> = [
+        Member { key: "states", value: Json.Array(listed) },
+        Member { key: "defaults", value: Json.Array(defaults) },
+        Member { key: "round_trip_mismatches", value: Json.Array(mismatches) },
+    ]
+    return Outcome.Done { output: output, blobs: [] }
+}
+
+// Each block from the registry ID `from`, or null where there's none: its name, its first state,
+// how many it has, its default and its properties in name order, each with its values in the
+// order the game keeps them.
+fn blocks_from(states: StateCodec, from: i64, count: i64) -> Outcome {
+    var listed = List<Json>()
+    for i in from..from + count {
+        if i < 0 or i >= i64(states.blocks.len()) {
+            listed.push(Json.Null)
+            continue
+        }
+        let block = u32.wrap(i)
+        var properties = List<Json>()
+        for p in states.props(block) {
+            var values = List<Json>()
+            for v in 0..p.count {
+                values.push(Json.Str(states.value_name(p, v)))
+            }
+            let property: List<Member> = [
+                Member { key: "name", value: Json.Str(states.prop_name(p)) },
+                Member { key: "values", value: Json.Array(values) },
+            ]
+            properties.push(Json.Object(property))
+        }
+        let entry: List<Member> = [
+            Member { key: "name", value: Json.Str(states.blocks.name(block)) },
+            Member { key: "first_state", value: Json.Number("{states.first_state(block)}") },
+            Member { key: "state_count", value: Json.Number("{states.state_count(block)}") },
+            Member { key: "default_state", value: Json.Number("{states.default_state(block)}") },
+            Member { key: "properties", value: Json.Array(properties) },
+        ]
+        listed.push(Json.Object(entry))
+    }
+    return Outcome.Done { output: [Member { key: "blocks", value: Json.Array(listed) }], blobs: [] }
+}
+
+// `text` read as `/setblock` reads a block, its NBT too if `nbt`: the state, the properties the
+// text named, by name, with the values they were read as, the NBT as SNBT or null, and where the
+// reading stopped; or its error, as vanilla's language says it.
+fn parse(blocks: BlockNames, text: String, nbt: bool, lang: mut Language?) -> Outcome {
+    var r = Reader.new(text)
+    match parse_for_block(mut r, blocks, nbt) {
+        ok(b) => {
+            var output = described(blocks.states, b.state)
+            var given = List<Member>()
+            for p in blocks.states.props(blocks.states.block_of(b.state)) {
+                for g in b.given {
+                    if g.id == p.id {
+                        given.push(Member { key: blocks.states.prop_name(p), value: Json.Str(blocks.states.value_name(p, p.get(b.state))) })
+                    }
+                }
+            }
+            output.push(Member { key: "given", value: Json.Object(given) })
+            let entity = match b.nbt {
+                some(tag) => Json.Str(tag.to_snbt()),
+                none => Json.Null,
+            }
+            output.push(Member { key: "nbt", value: entity })
+            output.push(Member { key: "cursor", value: Json.Number("{r.at}") })
+            return Outcome.Done { output: output, blobs: [] }
+        },
+        err(e) => return syntax(e, mut lang),
+    }
+}
+
+// The state's ID, the state as the command syntax writes it, and its NBT form as SNBT.
+fn described(states: StateCodec, state: u32) -> List<Member> {
+    return [
+        Member { key: "id", value: Json.Number("{state}") },
+        Member { key: "state", value: Json.Str(serialize(states, state)) },
+        Member { key: "written", value: Json.Str(states.encode_full(state).to_snbt()) },
+    ]
+}
+
+// The state as `BlockStateParser.serialize` writes it: its block's name, then, where it has any,
+// its properties in name order in brackets, as `name=value` split by `,`s.
+fn serialize(states: StateCodec, state: u32) -> String {
+    let block = states.block_of(state)
+    var out = states.blocks.name(block)
+    let props = states.props(block)
+    if props.is_empty() {
+        return out
+    }
+    out.push_str("[")
+    for k in 0..props.len() {
+        if k > 0 {
+            out.push_str(",")
+        }
+        out.push_str("{states.prop_name(props[k])}={states.value_name(props[k], props[k].get(state))}")
+    }
+    out.push_str("]")
+    return out
+}
+
+// The state `tag` holds, as `NbtUtils.readBlockState` reads it: the block its `id` names, else
+// air, at its default state, with each of its block's properties that its `properties` gives as
+// a string of one of the property's values.
+fn read_nbt(states: StateCodec, tag: Tag) -> u32 {
+    match tag {
+        Tag.Compound(tags) => {
+            if not tags.contains("id") {
+                return 0
+            }
+            let block = match tags["id"] {
+                Tag.Str(name) => match states.blocks.parse(name.copy()) {
+                    ok(found) => found,
+                    err(_) => return 0,
+                },
+                _ => return 0,
+            }
+            var state = states.default_state(block)
+            if tags.contains("properties") {
+                if let Tag.Compound(values) = tags["properties"] {
+                    for p in states.props(block) {
+                        let name = states.prop_name(p)
+                        if values.contains(name) {
+                            if let Tag.Str(text) = values[name] {
+                                if let index = states.value_of(p, text.copy()) {
+                                    state = p.set(state, index)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return state
+        },
+        _ => return 0,
+    }
+}
