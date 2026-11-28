@@ -81,6 +81,7 @@ public final class Levels {
      * draws line up again from there, whatever each drew before (D316, D318).
      */
     public static void ticking(ServerLevel level) {
+        Trace.ticketsOf(level);
         if (reseedAt < 0) {
             return;
         }

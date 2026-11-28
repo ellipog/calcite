@@ -41,8 +41,9 @@ import java.security.ProtectionDomain;
  * {@code Entity}'s constructor, once it's given the entity its ID and before it calls
  * {@code defineSynchedData}, hands the entity to {@link Entities#made}, which seeds its random from
  * the seed and its ID (CAL-148). With {@code trace=PATH},
- * {@code ServerLevel.tickNonPassenger} hands each entity it's ticked to {@link Trace#ticked} as it
- * returns, which writes a living one's state, and {@code ServerPlayer.doTick} hands the player to
+ * {@code ServerLevel.tickNonPassenger} hands each entity it's ticked to {@link Trace#ticked} as its
+ * {@code tick()} returns, and {@code tickPassenger} each rider as its {@code rideTick()} returns,
+ * before what rides it ticks (CAL-419), which writes a living one's state, and {@code ServerPlayer.doTick} hands the player to
  * {@link Trace#played} as it returns (CAL-159); with {@code controls} too, a mob's line has its
  * controls (CAL-180). {@code Brain.Provider.makeBrain} hands the entity it's making a brain for
  * to {@link Entities#braining} as it starts and calls
@@ -157,8 +158,9 @@ public final class Agent {
     // ServerLevel's constructor hands the level to Levels.made once Level's constructor, which
     // makes its random, returns, and before the rest of it: the End's dragon fight draws its boss
     // bar's UUID from the level's random as it's made, as Calcite's does from the seeded one
-    // (D623). Its tick hands it to Levels.ticking as it starts, and tickNonPassenger hands it and
-    // the entity to Trace.ticked as it returns.
+    // (D623). Its tick hands it to Levels.ticking as it starts, tickNonPassenger hands it and
+    // the entity to Trace.ticked as the entity's tick() returns, and tickPassenger it and the
+    // rider as the rider's rideTick() returns (CAL-419).
     private static byte[] level(ClassFile cf, byte[] bytes) {
         MethodTypeDesc withLevel = MethodTypeDesc.of(ConstantDescs.CD_void, ClassDesc.ofInternalName(LEVEL));
         ClassDesc levels = ClassDesc.of("calcite.rig.vanilla.agent.Levels");
@@ -186,18 +188,28 @@ public final class Agent {
         };
         MethodTypeDesc withTwo = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object, ConstantDescs.CD_Object);
         CodeTransform ticked = (b, e) -> {
-            if (e instanceof ReturnInstruction) {
+            b.with(e);
+            if (e instanceof InvokeInstruction i && i.name().equalsString("tick") && i.typeSymbol().parameterCount() == 0) {
                 b.aload(0);
                 b.aload(1);
                 b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Trace"), "ticked", withTwo);
             }
+        };
+        CodeTransform rode = (b, e) -> {
             b.with(e);
+            if (e instanceof InvokeInstruction i && i.name().equalsString("rideTick") && i.typeSymbol().parameterCount() == 0) {
+                b.aload(0);
+                b.aload(2);
+                b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Trace"), "ticked", withTwo);
+            }
         };
         ClassTransform both = (cb, ce) -> {
             if (ce instanceof MethodModel m && m.methodName().equalsString("<init>")) {
                 cb.transformMethod(m, MethodTransform.transformingCode(made));
             } else if (ce instanceof MethodModel m && m.methodName().equalsString("tickNonPassenger")) {
                 cb.transformMethod(m, MethodTransform.transformingCode(ticked));
+            } else if (ce instanceof MethodModel m && m.methodName().equalsString("tickPassenger")) {
+                cb.transformMethod(m, MethodTransform.transformingCode(rode));
             } else if (ce instanceof MethodModel m && m.methodName().equalsString("tick")
                     && m.methodType().equalsString("(Ljava/util/function/BooleanSupplier;)V")) {
                 cb.transformMethod(m, MethodTransform.transformingCode(ticking));

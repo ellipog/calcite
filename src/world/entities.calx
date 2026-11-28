@@ -37,7 +37,7 @@ import world.attributes.{Attributes, Wearing, slot_names}
 import world.body.{Body, BodyFacts, EntitySound, push_between}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource}
-import world.brain.{ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, Told, Near, OTHER, PLAYER}
+import world.brain.{Behavior, Deed, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
 import world.clip.{clip_collider, clip_including_border, widest_border}
 import world.collision.{Aabb, CollisionBlocks}
 import world.rails.{detector_box}
@@ -527,6 +527,12 @@ pub struct Entities {
     /// With the controls, each mob's path as it was last traced, by ID: its number and its next
     /// node's index, `path_traced` (CAL-403).
     pub traced_paths: Map<i32, String> = Map<i32, String>()
+    /// With the controls, each mob's memories as they were last traced, by ID, `memories_traced`
+    /// (CAL-438).
+    pub traced_memories: Map<i32, String> = Map<i32, String>()
+    /// With the controls, each mob's running brain behaviors as they were last traced, by ID,
+    /// `brain_traced` (CAL-438).
+    pub traced_brains: Map<i32, String> = Map<i32, String>()
     /// The level's game time this tick, which a mob's panic reads its last hurt by (D416); and
     /// whether it's on hard, which a zombie hurt in its own tick draws for reinforcements on
     /// (D424).
@@ -5896,6 +5902,12 @@ impl Entities {
                 }
             }
         }
+        // A rider's trace line, now it's in its seat, as vanilla's `rideTick` ends with
+        // `positionRider` before the agent's hook writes it (CAL-419).
+        if self.tracing and rode != none and self.at.contains(id) {
+            let at = self.at[id]
+            self.trace_line(at, true)
+        }
         let riders = self.passengers_of(id)
         var k = riders.len()
         while k > 0 {
@@ -8476,6 +8488,14 @@ impl Entities {
     fn tick_mob<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, mob: own Mob, ticks: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var a = mob
         let id = a.living.body.id
+        // The RNG tape's draws in a mob's tick are put down as its, `entities:ID`.
+        if let lent = self.level_random.take() {
+            var r = lent
+            if r.taping() {
+                r.site = "entities:{id}"
+            }
+            self.level_random = some(r)
+        }
         let nearest = nearest_to(a, players)
         if a.check_despawn(self.peaceful, nearest) {
             a.living.body.removed = true
@@ -9656,18 +9676,26 @@ impl Entities {
     // The line `--entity-trace` writes for the mob or armor stand at `i` as its tick is done
     // (CAL-159), as the rig agent's trace writes vanilla's as `tickNonPassenger` returns: the game
     // time, its ID, its place and motion, its turns, its body's and its head's, what it's told to
-    // walk and its speed, and whether it's on the ground.
+    // walk and its speed, and whether it's on the ground. A rider's is written once it's in its
+    // seat, `trace_rider` (CAL-419).
     fn trace_mob(mut self, i: usize) {
-        // A passenger's ride isn't traced, as vanilla's trace runs from `tickNonPassenger` (D708).
         if let ticked = self.ticking {
             let (_, rode) = ticked
             if rode != none {
                 return
             }
         }
+        self.trace_line(i, false)
+    }
+
+    // The trace's line for the mob or armor stand at `i`, as `trace_mob` has it; a rider's
+    // without its path, its navigation being its vehicle's (CAL-419).
+    fn trace_line(mut self, i: usize, riding: bool) {
         let taken = self.all[i].take() else return
         let line = traced(self.game_time, taken, self.trace_controls)
-        let path = if self.trace_controls { path_traced(taken) } else { none }
+        let path = if self.trace_controls and not riding { path_traced(taken) } else { none }
+        let remembered = if self.trace_controls { memories_traced(taken) } else { none }
+        let behaving = if self.trace_controls { brain_traced(taken) } else { none }
         self.all[i] = some(taken)
         self.trace.push_str(line)
         if let p = path {
@@ -9680,6 +9708,30 @@ impl Entities {
                 self.traced_paths.insert(id, key)
                 let time = self.game_time
                 self.trace.push_str("P {time} {id} {text}\n")
+            }
+        }
+        if let r = remembered {
+            let (id, text) = r
+            var same = false
+            if let was = self.traced_memories.find(id) {
+                same = was == text
+            }
+            if not same {
+                self.traced_memories.insert(id, text.copy())
+                let time = self.game_time
+                self.trace.push_str("M {time} {id}{text}\n")
+            }
+        }
+        if let r = behaving {
+            let (id, text) = r
+            var same = false
+            if let was = self.traced_brains.find(id) {
+                same = was == text
+            }
+            if not same {
+                self.traced_brains.insert(id, text.copy())
+                let time = self.game_time
+                self.trace.push_str("G {time} {id} brain {text}\n")
             }
         }
     }
@@ -12060,6 +12112,105 @@ fn path_traced(e: Entity) -> (i32, String, String)? {
 /// What a trace line of a living entity that isn't a mob, or of a player, goes on with where it
 /// has a mob's controls, 0 and false for each (CAL-180), and 0 for its random.
 pub const NO_CONTROLS: str = " 0.0 0.0 0.0 0.0 false 0.0 0.0 0.0 false 0"
+
+// A mob's interaction, look and walk targets as `memories.txt` has them, as the rig agent
+// writes vanilla's (CAL-438): its ID, and ` with` the interaction target's ID, ` look` and ` to`
+// each an entity as `eID` or a place as its block, or ` -` where it has none of them; none for
+// what isn't a mob. The lines of the trace marked `M` hold them.
+fn memories_traced(e: Entity) -> (i32, String)? {
+    let Entity.Mob(a) = e else return none
+    var text = String()
+    if let b = a.brain {
+        if let with = b.entity(MEMORY_INTERACTION_TARGET) {
+            text.push_str(" with {with}")
+        }
+        if let look = b.tracker(MEMORY_LOOK_TARGET) {
+            text.push_str(" look {tracker_traced(look)}")
+        }
+        if let walk = b.walk(MEMORY_WALK_TARGET) {
+            text.push_str(" to {tracker_traced(walk.target)}")
+        }
+        if b.has(MEMORY_NEAREST_LIVING_ENTITIES) {
+            text.push_str(" near {ids_traced(b.entities(MEMORY_NEAREST_LIVING_ENTITIES))}")
+        }
+    }
+    if text.is_empty() {
+        text = String(" -")
+    }
+    return some((a.living.body.id, text))
+}
+
+// A mob's running brain behaviors as Calcite's `goals.txt` has them (CAL-438): each by its
+// kind's name, in the order its brain goes over them, a gate as `RunOne: [NAME,...]` with those
+// of it that run, or `GateBehavior: [...]` where it keeps their order, as vanilla's
+// `debugString` names them; `-` where none run. The lines of the trace marked `G` hold them.
+fn brain_traced(e: Entity) -> (i32, String)? {
+    let Entity.Mob(a) = e else return none
+    var text = String()
+    if let b = a.brain {
+        for r in b.runs {
+            if not r.deed.running {
+                continue
+            }
+            if not text.is_empty() {
+                text.push_str(",")
+            }
+            text.push_str(deed_traced(r.deed))
+        }
+    }
+    if text.is_empty() {
+        text = String("-")
+    }
+    return some((a.living.body.id, text))
+}
+
+// A running behavior as `goals.txt` has it: a gate with those of it that run, in brackets.
+fn deed_traced(d: Deed) -> String {
+    if let g = d.gate {
+        var inner = String()
+        for w in g.entries {
+            if w.deed.running {
+                if not inner.is_empty() {
+                    inner.push_str(",")
+                }
+                inner.push_str(kind_traced(w.deed.kind))
+            }
+        }
+        let name = if g.ordered { "GateBehavior" } else { "RunOne" }
+        return "{name}: [{inner}]"
+    }
+    return kind_traced(d.kind)
+}
+
+// A behavior's kind by its name, without what it's made with.
+fn kind_traced(k: Behavior) -> String {
+    let whole = "{k}"
+    let cut = whole.find("(") ?? whole.len()
+    return "{whole[..cut]}"
+}
+
+// IDs as `memories.txt` has them, `,` between, or `none`.
+fn ids_traced(ids: List<i32>) -> String {
+    if ids.is_empty() {
+        return String("none")
+    }
+    var out = String()
+    for id in ids {
+        if not out.is_empty() {
+            out.push_str(",")
+        }
+        out.push_str("{id}")
+    }
+    return out
+}
+
+// A tracker as `memories.txt` has it: an entity as `eID`, a place as its block.
+fn tracker_traced(t: Tracker) -> String {
+    return match t {
+        Tracker.Entity(f) => "e{f.id}",
+        Tracker.Block(s) => "{s.x},{s.y},{s.z}",
+    }
+}
 
 // A mob's controls as its trace line goes on with them, as the rig agent's `controls` writes
 // vanilla's (CAL-180): its move control's wanted place and speed and whether it has one,
