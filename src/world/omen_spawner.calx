@@ -1,0 +1,151 @@
+/// An ominous item spawner, vanilla's `OminousItemSpawner` (CAL-459): 0.25 by 0.25, passing
+/// through blocks, `noPhysics`, its values `Entity`'s and its item, `DATA_ITEM`. An ominous trial
+/// spawner makes one above a player or a mob of its own, holding an item to drop on them; it waits
+/// `after` ticks, `spawnItemAfterTicks`, 60 to 120, warns those near 36 ticks before, then drops
+/// or shoots its item, which its level does, and is gone, `kill`. Nothing hurts it,
+/// `hurtServer`. Its level sends it as `ClientboundAddEntityPacket` does, seen 8 chunks off and
+/// run every 3 ticks, `EntityType.OMINOUS_ITEM_SPAWNER`'s.
+module world.omen_spawner
+
+import nbt.tag.{Tag}
+import server.log.{Entry}
+import world.body.{Body, bool_or, int_or}
+import world.entity_data.{AIR_SUPPLY, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, omen_data}
+
+/// The ID of its item among its values, `DATA_ITEM`.
+pub const OMEN_ITEM: usize = 8
+
+/// What an ominous item spawner does this tick that its level does: warn those near,
+/// `TRIAL_SPAWNER_ABOUT_TO_SPAWN_ITEM`, and drop its item, then be gone.
+pub struct OmenTick {
+    pub warn: bool = false
+    pub drop: bool = false
+}
+
+/// What an ominous item spawner does to its level this tick, which its level does: its ID, UUID
+/// and place, whether it warns those near, and the item it drops where it does, `spawnItem`.
+pub struct OmenDue {
+    pub id: i32
+    pub uuid: (i64, i64)
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub warn: bool
+    pub drop: Tag?
+    pub gone: bool
+}
+
+/// An ominous item spawner.
+pub struct OminousItemSpawner {
+    pub body: Body
+    pub data: EntityData
+    /// Its ticks to wait before it drops its item, `spawnItemAfterTicks`.
+    pub after: i64 = 0
+    /// Its item, `getItem`, none where it's empty.
+    pub item: Tag? = none
+}
+
+impl OminousItemSpawner {
+    /// An ominous item spawner as `EntityType.create` makes it, `OminousItemSpawner(type, level)`:
+    /// `Entity`'s fields, passing through blocks, waiting none, holding nothing.
+    pub fn new(id: i32, seed: i64) -> OminousItemSpawner {
+        var body = Body.made(id, seed, 0.0, 0.0, 0.0, 0.25f32, 0.25f32, 0.25f32 * 0.85f32, 0.0)
+        body.no_physics = true
+        return OminousItemSpawner { body: body, data: omen_data() }
+    }
+
+    /// One made to drop `item`, sent as `sent`, after `after` ticks, `OminousItemSpawner.create`,
+    /// put at x, y, z, `snapTo`.
+    pub fn made(id: i32, seed: i64, item: Tag, sent: List<u8>, after: i64, x: f64, y: f64, z: f64) -> OminousItemSpawner {
+        var o = OminousItemSpawner.new(id, seed)
+        o.after = after
+        o.set_item(some(item.copy()), sent)
+        o.body.x = x
+        o.body.y = y
+        o.body.z = z
+        o.body.xo = x
+        o.body.yo = y
+        o.body.zo = z
+        o.body.needs_sync = true
+        return o
+    }
+
+    /// One read from `tag` as `Entity.load` reads it in; `none` where it doesn't load, logged in
+    /// `lines`. Its item's sent form is set by its level, which has the codecs.
+    pub fn loaded(id: i32, seed: i64, tag: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> OminousItemSpawner? {
+        var o = OminousItemSpawner.new(id, seed)
+        if not o.load_onto(tag, mut lines) {
+            return none
+        }
+        return some(o)
+    }
+
+    /// `Entity.load` onto it as it is: what every entity reads, its values from it, its item,
+    /// `item`, none where it's missing, and its wait, `spawn_item_after_ticks`, 0 where it's
+    /// missing.
+    pub fn load_onto(mut self, tag: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> bool {
+        if not self.body.load_from(tag, mut lines) {
+            return false
+        }
+        self.body.no_physics = true
+        self.data.set(AIR_SUPPLY, Value.Number(self.body.air))
+        if self.body.extras.contains("CustomName") {
+            self.data.set(CUSTOM_NAME, Value.Name(self.body.extras["CustomName"].copy()))
+        }
+        self.data.set(CUSTOM_NAME_VISIBLE, Value.Bool(bool_or(tag, "CustomNameVisible")))
+        self.data.set(SILENT, Value.Bool(bool_or(tag, "Silent")))
+        self.data.set(NO_GRAVITY, Value.Bool(self.body.no_gravity))
+        self.data.set_flag(SHARED_FLAGS, GLOWING_FLAG, bool_or(tag, "Glowing"))
+        self.data.set(TICKS_FROZEN, Value.Number(int_or(tag, "TicksFrozen", 0)))
+        self.item = if tag.contains("item") { some(tag["item"].copy()) } else { none }
+        self.after = if tag.contains("spawn_item_after_ticks") {
+            match tag["spawn_item_after_ticks"] {
+                Tag.Long(n) => n,
+                Tag.Int(n) => i64(n),
+                _ => 0,
+            }
+        } else {
+            0
+        }
+        return true
+    }
+
+    /// Its item made `item`, `setItem`, sent as `sent`.
+    pub fn set_item(mut self, item: Tag?, sent: List<u8>) {
+        self.item = item.copy()
+        self.data.set(OMEN_ITEM, Value.Stack(sent.copy()))
+    }
+
+    /// Its tick, `OminousItemSpawner.tick`, at the level's bottom `min_y`: gone below the world;
+    /// else its warning 36 ticks before it's done waiting, and its drop once it is, after which
+    /// it's gone.
+    pub fn tick(mut self, min_y: i32) -> OmenTick {
+        var out = OmenTick()
+        self.body.tick_count += 1
+        if self.body.y < f64(min_y - 64) {
+            self.body.removed = true
+            return out
+        }
+        let count = i64(self.body.tick_count)
+        if count == self.after - 36 {
+            out.warn = true
+        }
+        if count >= self.after {
+            out.drop = true
+            self.body.removed = true
+        }
+        return out
+    }
+
+    /// What it's saved as, `saveWithoutId` with its type: what every entity saves, then its item
+    /// where it has one, `item`, and its wait, `spawn_item_after_ticks`.
+    pub fn saved(self) -> Tag {
+        var t = JavaHashMap<String, Tag>()
+        self.body.save_into(mut t, "minecraft:ominous_item_spawner")
+        if let i = self.item {
+            t.insert(String("item"), i.copy())
+        }
+        t.insert(String("spawn_item_after_ticks"), Tag.Long(self.after))
+        return Tag.Compound(t)
+    }
+}

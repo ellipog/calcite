@@ -12,6 +12,7 @@ import registry.builtin.{builtin_entries, builtin_names}
 import registry.components.{ItemCodecs}
 import resources.identifier.{Identifier}
 import world.states.{StateCodec}
+import world.uuids.{uuid_tag}
 
 /// The containers that keep a loot table and its seed in place of their items until opened:
 /// `RandomizableContainer`.
@@ -249,6 +250,191 @@ fn vault_config(data: JavaHashMap<String, Tag>, default: bool) -> JavaHashMap<St
         t.insert("override_loot_table_to_display", Tag.Str(table))
     }
     return t
+}
+
+// `TrialSpawnerConfig.DIRECT_CODEC` of a config given in full, `tag`, written back (CAL-458):
+// each field left out at its builder's default, `optionalFieldOf`, the spawn range from 1 to 128
+// and the ticks between spawns no fewer than 0, the mob counts floats no less than 0; its spawns,
+// each `{data, weight}` with its data's entity, custom spawn rules and equipment; its loot tables
+// to eject, left out where they're the consumables' and the key's, one each; and the loot table
+// of what an ominous one drops. None where a field doesn't read.
+fn trial_config(tag: Tag) -> Tag? {
+    let Tag.Compound(m) = tag else return none
+    var out = JavaHashMap<String, Tag>()
+    for (key, least, most, default) in [("spawn_range", 1, 128, 4), ("ticks_between_spawn", 0, i32.MAX, 40)] {
+        if m.contains(key) {
+            let v = m[key].number_int() else return none
+            if v < least or v > most {
+                return none
+            }
+            if v != default {
+                out.insert(String(key), Tag.Int(v))
+            }
+        }
+    }
+    for (key, default) in [("total_mobs", 6.0f32), ("simultaneous_mobs", 2.0f32), ("total_mobs_added_per_player", 2.0f32), ("simultaneous_mobs_added_per_player", 1.0f32)] {
+        if m.contains(key) {
+            let v = m[key].number_float() else return none
+            if not (v >= 0.0f32) {
+                return none
+            }
+            if v != default {
+                out.insert(String(key), Tag.Float(v))
+            }
+        }
+    }
+    if m.contains("spawn_potentials") {
+        let Tag.List(entries) = m["spawn_potentials"] else return none
+        var spawns = List<Tag>()
+        for e in entries {
+            let Tag.Compound(w) = e else return none
+            if not w.contains("data") or not w.contains("weight") {
+                return none
+            }
+            let weight = w["weight"].number_int() else return none
+            if weight < 0 {
+                return none
+            }
+            let Tag.Compound(s) = w["data"] else return none
+            if not s.contains("entity") {
+                return none
+            }
+            let Tag.Compound(_) = s["entity"] else return none
+            var spawn = JavaHashMap<String, Tag>()
+            for k in ["entity", "custom_spawn_rules", "equipment"] {
+                if s.contains(k) {
+                    spawn.insert(String(k), s[k].copy())
+                }
+            }
+            var entry = JavaHashMap<String, Tag>()
+            entry.insert("data", Tag.Compound(spawn))
+            entry.insert("weight", Tag.Int(weight))
+            spawns.push(Tag.Compound(entry))
+        }
+        if not spawns.is_empty() {
+            out.insert("spawn_potentials", Tag.List(spawns))
+        }
+    }
+    if m.contains("loot_tables_to_eject") {
+        let Tag.List(entries) = m["loot_tables_to_eject"] else return none
+        var tables = List<Tag>()
+        var names = List<(String, i32)>()
+        for e in entries {
+            let Tag.Compound(w) = e else return none
+            if not w.contains("data") or not w.contains("weight") {
+                return none
+            }
+            let Tag.Str(table) = w["data"] else return none
+            let weight = w["weight"].number_int() else return none
+            if weight < 0 {
+                return none
+            }
+            names.push((table.copy(), weight))
+            var entry = JavaHashMap<String, Tag>()
+            entry.insert("data", Tag.Str(table.copy()))
+            entry.insert("weight", Tag.Int(weight))
+            tables.push(Tag.Compound(entry))
+        }
+        let default: List<(String, i32)> = [(String("minecraft:spawners/trial_chamber/consumables"), 1), (String("minecraft:spawners/trial_chamber/key"), 1)]
+        if names != default {
+            out.insert("loot_tables_to_eject", Tag.List(tables))
+        }
+    }
+    if m.contains("items_to_drop_when_ominous") {
+        let Tag.Str(table) = m["items_to_drop_when_ominous"] else return none
+        if table != "minecraft:spawners/trial_chamber/items_to_drop_when_ominous" {
+            out.insert("items_to_drop_when_ominous", Tag.Str(table.copy()))
+        }
+    }
+    return some(Tag.Compound(out))
+}
+
+// `VaultSharedData.CODEC` of `tag`, written back (CAL-458): its display item, a stack read
+// leniently, its connected players, `UUIDUtil.CODEC_LINKED_SET`, and the range their particles
+// show at, each field left out where it doesn't read or is its default.
+fn vault_shared(tag: Tag, items: Shared<ItemCodecs>?) -> JavaHashMap<String, Tag> ! String {
+    var out = JavaHashMap<String, Tag>()
+    let Tag.Compound(m) = tag else return out
+    if m.contains("display_item") {
+        if let stack = try lenient_stack(m["display_item"], items) {
+            out.insert("display_item", stack)
+        }
+    }
+    if let players = linked_uuids(m, "connected_players") {
+        out.insert("connected_players", players)
+    }
+    if m.contains("connected_particles_range") {
+        if let Tag.Double(r) = m["connected_particles_range"] {
+            if r != 4.5 {
+                out.insert("connected_particles_range", Tag.Double(r))
+            }
+        }
+    }
+    return out
+}
+
+// `VaultServerData.CODEC` of `tag`, written back (CAL-458): its rewarded players, when its state
+// updates again, its items to eject, `ItemStack.CODEC.listOf()`, all or none, and how many
+// ejections it needs, each field left out where it doesn't read or is its default.
+fn vault_server(tag: Tag, items: Shared<ItemCodecs>?) -> JavaHashMap<String, Tag> ! String {
+    var out = JavaHashMap<String, Tag>()
+    let Tag.Compound(m) = tag else return out
+    if let players = linked_uuids(m, "rewarded_players") {
+        out.insert("rewarded_players", players)
+    }
+    let resumes = codec_long_or(m, "state_updating_resumes_at", 0)
+    if resumes != 0 {
+        out.insert("state_updating_resumes_at", Tag.Long(resumes))
+    }
+    if m.contains("items_to_eject") {
+        if let Tag.List(list) = m["items_to_eject"] {
+            var stacks = List<Tag>()
+            var all = true
+            for s in list {
+                if let stack = try item_stack(s, items) {
+                    stacks.push(stack)
+                } else {
+                    all = false
+                }
+            }
+            if all and not stacks.is_empty() {
+                out.insert("items_to_eject", Tag.List(stacks))
+            }
+        }
+    }
+    let needed = codec_int_or(m, "total_ejections_needed", 0)
+    if needed != 0 {
+        out.insert("total_ejections_needed", Tag.Int(needed))
+    }
+    return out
+}
+
+// The UUIDs saved as `key`, `UUIDUtil.CODEC_LINKED_SET`, each once in the order given, or none
+// where they don't read or are none.
+fn linked_uuids(m: JavaHashMap<String, Tag>, key: str) -> Tag? {
+    if not m.contains(key) {
+        return none
+    }
+    let Tag.List(items) = m[key] else return none
+    var seen = List<(i64, i64)>()
+    for item in items {
+        let Tag.IntArray(v) = item else return none
+        if v.len() != 4 {
+            return none
+        }
+        let u = ((i64(v[0]) << 32) | (i64(v[1]) & 4294967295), (i64(v[2]) << 32) | (i64(v[3]) & 4294967295))
+        if not seen.contains(u) {
+            seen.push(u)
+        }
+    }
+    if seen.is_empty() {
+        return none
+    }
+    var out = List<Tag>()
+    for u in seen {
+        out.push(uuid_tag(u))
+    }
+    return some(Tag.List(out))
 }
 
 // `SignText.EMPTY`: four empty lines, black, not glowing.
@@ -680,7 +866,7 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
     }
     if kind == "minecraft:vault" {
         // The config read back through its codec, or the default; the shared and server data
-        // only when there's none, as a template's vaults have.
+        // read back through theirs, each field left out at its default (CAL-458).
         if data.contains("config") {
             match data["config"] {
                 Tag.Compound(c) => {
@@ -695,16 +881,11 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
                 _ => fail "a vault loaded with a config that isn't a compound",
             }
         }
-        for key in ["shared_data", "server_data"] {
-            if data.contains(key) {
-                let empty = match data[key] {
-                    Tag.Compound(m) => m.is_empty(),
-                    _ => false,
-                }
-                if not empty {
-                    fail "a vault loaded with its {key}"
-                }
-            }
+        if data.contains("shared_data") {
+            t.insert("shared_data", Tag.Compound(try vault_shared(data["shared_data"], items)))
+        }
+        if data.contains("server_data") {
+            t.insert("server_data", Tag.Compound(try vault_server(data["server_data"], items)))
         }
         return t
     }
@@ -734,13 +915,46 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
         }
         try keep(mut t, data, "spawn_data")
         try keep(mut t, data, "ejecting_loot_table")
-        try keep(mut t, data, "normal_config")
-        try keep(mut t, data, "ominous_config")
+        // `FullConfig.MAP_CODEC`: each config a registry's by its ID, or given in full and written
+        // back, `trial_config`, left out where it's the default; where one doesn't read, the
+        // whole is the default, `orElse(FullConfig.DEFAULT)` (CAL-458).
+        var whole = true
+        for key in ["normal_config", "ominous_config"] {
+            if not data.contains(key) {
+                continue
+            }
+            match data[key] {
+                Tag.Compound(_) => {
+                    match trial_config(data[key]) {
+                        some(c) => {
+                            let empty = match c {
+                                Tag.Compound(m) => m.is_empty(),
+                                _ => false,
+                            }
+                            if not empty {
+                                t.insert(String(key), c)
+                            }
+                        },
+                        none => whole = false,
+                    }
+                },
+                Tag.Str(_) => try keep(mut t, data, key),
+                _ => whole = false,
+            }
+        }
         let cooldown = codec_int_or(data, "target_cooldown_length", 36000)
+        let range = codec_int_or(data, "required_player_range", 14)
+        if cooldown < 0 or range < 1 or range > 128 {
+            whole = false
+        }
+        if not whole {
+            _ = t.remove("normal_config")
+            _ = t.remove("ominous_config")
+            return t
+        }
         if cooldown != 36000 {
             t.insert("target_cooldown_length", Tag.Int(cooldown))
         }
-        let range = codec_int_or(data, "required_player_range", 14)
         if range != 14 {
             t.insert("required_player_range", Tag.Int(range))
         }

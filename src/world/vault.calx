@@ -1,0 +1,274 @@
+/// Vanilla's vaults (CAL-458): a vault's config, `VaultConfig`, and its server and shared data,
+/// `VaultServerData` and `VaultSharedData`, as its block entity saves them, and the sums its states
+/// make of them. What a vault does with them, which reads the level, its players and its loot, is
+/// the server's, `vault_tick`.
+module world.vault
+
+import nbt.tag.{Tag}
+import world.uuids.{uuid_tag}
+
+/// The states of `VaultState`, by their serialized names.
+pub const VAULT_INACTIVE: str = "inactive"
+pub const VAULT_ACTIVE: str = "active"
+pub const VAULT_UNLOCKING: str = "unlocking"
+pub const VAULT_EJECTING: str = "ejecting"
+
+/// `VaultConfig`, as `VaultConfig.CODEC` reads it, each field leniently: its default where it
+/// doesn't read, but its key, which is none, `ItemStack.EMPTY`, where it isn't given.
+pub struct VaultConfig {
+    pub loot_table: String = "minecraft:chests/trial_chambers/reward"
+    pub activation_range: f64 = 4.0
+    pub deactivation_range: f64 = 4.5
+    /// `keyItem`, as `ItemStack.CODEC` writes it, none for `ItemStack.EMPTY`.
+    pub key: Tag? = none
+    pub display_table: String? = none
+}
+
+impl VaultConfig {
+    /// The config a vault saved as `config`, or `VaultConfig.DEFAULT`, a trial key its key, where
+    /// it saved none.
+    pub fn of(saved: JavaHashMap<String, Tag>) -> VaultConfig {
+        var c = VaultConfig()
+        if not saved.contains("config") {
+            var key = JavaHashMap<String, Tag>()
+            key.insert(String("id"), Tag.Str("minecraft:trial_key"))
+            key.insert(String("count"), Tag.Int(1))
+            c.key = some(Tag.Compound(key))
+            return c
+        }
+        let Tag.Compound(m) = saved["config"] else return c
+        if m.contains("loot_table") {
+            if let Tag.Str(t) = m["loot_table"] {
+                c.loot_table = t.copy()
+            }
+        }
+        c.activation_range = double_or(m, "activation_range", c.activation_range)
+        c.deactivation_range = double_or(m, "deactivation_range", c.deactivation_range)
+        if m.contains("key_item") {
+            if let Tag.Compound(k) = m["key_item"] {
+                c.key = some(Tag.Compound(k.copy()))
+            }
+        }
+        if m.contains("override_loot_table_to_display") {
+            if let Tag.Str(t) = m["override_loot_table_to_display"] {
+                c.display_table = some(t.copy())
+            }
+        }
+        return c
+    }
+
+    /// `canEjectReward` in the state `state`: it has a key and isn't inactive.
+    pub fn can_eject(self, state: String) -> bool {
+        return self.key != none and state != VAULT_INACTIVE
+    }
+
+    /// The loot table its display items come from, `overrideLootTableToDisplay` or its own.
+    pub fn display_loot(self) -> String {
+        if let t = self.display_table {
+            return t.copy()
+        }
+        return self.loot_table.copy()
+    }
+}
+
+/// `VaultServerData`, as `server_data` saves it, and whether it changed, `isDirty`.
+pub struct VaultServer {
+    pub rewarded: List<(i64, i64)> = List<(i64, i64)>()
+    pub resumes_at: i64 = 0
+    /// `itemsToEject`, each stack as `ItemStack.CODEC` writes it, the next the last.
+    pub to_eject: List<Tag> = List<Tag>()
+    pub ejections_needed: i32 = 0
+    pub dirty: bool = false
+}
+
+impl VaultServer {
+    pub fn of(saved: JavaHashMap<String, Tag>) -> VaultServer {
+        var s = VaultServer()
+        let Tag.Compound(m) = part(saved, "server_data") else return s
+        s.rewarded = uuids(m, "rewarded_players")
+        s.resumes_at = long_or(m, "state_updating_resumes_at", 0)
+        if m.contains("items_to_eject") {
+            if let Tag.List(items) = m["items_to_eject"] {
+                for i in items {
+                    s.to_eject.push(i.copy())
+                }
+            }
+        }
+        s.ejections_needed = int_or(m, "total_ejections_needed", 0)
+        return s
+    }
+
+    /// What `VaultServerData.CODEC` saves of it, each field left out at its default.
+    pub fn saved(self) -> Tag {
+        var m = JavaHashMap<String, Tag>()
+        if let players = uuid_list(self.rewarded) {
+            m.insert(String("rewarded_players"), players)
+        }
+        if self.resumes_at != 0 {
+            m.insert(String("state_updating_resumes_at"), Tag.Long(self.resumes_at))
+        }
+        if not self.to_eject.is_empty() {
+            m.insert(String("items_to_eject"), Tag.List(self.to_eject.copy()))
+        }
+        if self.ejections_needed != 0 {
+            m.insert(String("total_ejections_needed"), Tag.Int(self.ejections_needed))
+        }
+        return Tag.Compound(m)
+    }
+
+    /// `pauseStateUpdatingUntil`.
+    pub fn pause_until(mut self, at: i64) {
+        self.resumes_at = at
+        self.dirty = true
+    }
+
+    /// `getNextItemToEject`: its last stack, or none.
+    pub fn next_to_eject(self) -> Tag? {
+        if self.to_eject.is_empty() {
+            return none
+        }
+        return some(self.to_eject[self.to_eject.len() - 1].copy())
+    }
+
+    /// `popNextItemToEject`.
+    pub fn pop_to_eject(mut self) -> Tag? {
+        if self.to_eject.is_empty() {
+            return none
+        }
+        self.dirty = true
+        return self.to_eject.pop()
+    }
+
+    /// `ejectionProgress`: how far through its ejections it is, 1 where it has only one.
+    pub fn ejection_progress(self) -> f32 {
+        if self.ejections_needed == 1 {
+            return 1.0f32
+        }
+        let left = f32.nearest(f64(i32.wrap(self.to_eject.len())))
+        let needed = f32.nearest(f64(self.ejections_needed))
+        return 1.0f32 - (left - 1.0f32) / (needed - 1.0f32)
+    }
+}
+
+/// `VaultSharedData`, as `shared_data` saves it, and whether it changed, `isDirty`.
+pub struct VaultShared {
+    /// `displayItem`, none for `ItemStack.EMPTY`.
+    pub display: Tag? = none
+    pub connected: List<(i64, i64)> = List<(i64, i64)>()
+    pub particles_range: f64 = 4.5
+    pub dirty: bool = false
+}
+
+impl VaultShared {
+    pub fn of(saved: JavaHashMap<String, Tag>) -> VaultShared {
+        var s = VaultShared()
+        let Tag.Compound(m) = part(saved, "shared_data") else return s
+        if m.contains("display_item") {
+            if let Tag.Compound(d) = m["display_item"] {
+                s.display = some(Tag.Compound(d.copy()))
+            }
+        }
+        s.connected = uuids(m, "connected_players")
+        s.particles_range = double_or(m, "connected_particles_range", 4.5)
+        return s
+    }
+
+    /// What `VaultSharedData.CODEC` saves of it, each field left out at its default.
+    pub fn saved(self) -> Tag {
+        var m = JavaHashMap<String, Tag>()
+        if let d = self.display {
+            m.insert(String("display_item"), d.copy())
+        }
+        if let players = uuid_list(self.connected) {
+            m.insert(String("connected_players"), players)
+        }
+        if self.particles_range != 4.5 {
+            m.insert(String("connected_particles_range"), Tag.Double(self.particles_range))
+        }
+        return Tag.Compound(m)
+    }
+
+    /// `setDisplayItem`: changed, and dirty, where it isn't the same stack, `ItemStack.matches`.
+    pub fn set_display(mut self, stack: Tag?) {
+        if self.display == stack {
+            return
+        }
+        self.display = stack.copy()
+        self.dirty = true
+    }
+
+    /// The connected players set to `now`, and dirty, where they aren't the same players.
+    pub fn set_connected(mut self, now: List<(i64, i64)>) {
+        var same = now.len() == self.connected.len()
+        for u in now {
+            same = same and self.connected.contains(u)
+        }
+        if same {
+            return
+        }
+        self.connected = now.copy()
+        self.dirty = true
+    }
+}
+
+// The compound `key` of `saved`, or an empty one.
+fn part(saved: JavaHashMap<String, Tag>, key: str) -> Tag {
+    if saved.contains(key) {
+        if let Tag.Compound(m) = saved[key] {
+            return Tag.Compound(m.copy())
+        }
+    }
+    return Tag.Compound(JavaHashMap<String, Tag>())
+}
+
+// The UUIDs saved as `key`, `UUIDUtil.CODEC_LINKED_SET`: a list of them, each four ints, in order.
+fn uuids(m: JavaHashMap<String, Tag>, key: str) -> List<(i64, i64)> {
+    var out = List<(i64, i64)>()
+    if not m.contains(key) {
+        return out
+    }
+    let Tag.List(items) = m[key] else return out
+    for item in items {
+        let Tag.IntArray(v) = item else return List<(i64, i64)>()
+        if v.len() != 4 {
+            return List<(i64, i64)>()
+        }
+        let u = ((i64(v[0]) << 32) | (i64(v[1]) & 4294967295), (i64(v[2]) << 32) | (i64(v[3]) & 4294967295))
+        if not out.contains(u) {
+            out.push(u)
+        }
+    }
+    return out
+}
+
+fn uuid_list(us: List<(i64, i64)>) -> Tag? {
+    if us.is_empty() {
+        return none
+    }
+    var items = List<Tag>()
+    for u in us {
+        items.push(uuid_tag(u))
+    }
+    return some(Tag.List(items))
+}
+
+fn int_or(m: JavaHashMap<String, Tag>, key: str, default: i32) -> i32 {
+    if not m.contains(key) {
+        return default
+    }
+    return m[key].number_int() ?? default
+}
+
+fn long_or(m: JavaHashMap<String, Tag>, key: str, default: i64) -> i64 {
+    if not m.contains(key) {
+        return default
+    }
+    return m[key].number_long() ?? default
+}
+
+fn double_or(m: JavaHashMap<String, Tag>, key: str, default: f64) -> f64 {
+    if not m.contains(key) {
+        return default
+    }
+    return m[key].number_double() ?? default
+}

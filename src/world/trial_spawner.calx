@@ -1,0 +1,397 @@
+/// Vanilla's trial spawners (CAL-458): a config, `TrialSpawnerConfig`, as its codec wrote it; the
+/// state a trial spawner keeps, `TrialSpawnerStateData`, as it's saved, `Packed`; and the sums its
+/// states make of them. What a trial spawner does with them, which reads the level, its players
+/// and its entities, is the server's, `trial_spawner_tick`.
+module world.trial_spawner
+
+import nbt.tag.{Tag}
+import world.uuids.{uuid_tag}
+
+/// The states of `TrialSpawnerState`, by their serialized names.
+pub const INACTIVE: str = "inactive"
+pub const WAITING_FOR_PLAYERS: str = "waiting_for_players"
+pub const ACTIVE: str = "active"
+pub const WAITING_FOR_REWARD_EJECTION: str = "waiting_for_reward_ejection"
+pub const EJECTING_REWARD: str = "ejecting_reward"
+pub const COOLDOWN: str = "cooldown"
+
+/// `TrialSpawnerConfig`, each field its builder's default where it isn't given.
+pub struct TrialConfig {
+    pub spawn_range: i32 = 4
+    pub total_mobs: f32 = 6.0f32
+    pub simultaneous_mobs: f32 = 2.0f32
+    pub total_added: f32 = 2.0f32
+    pub simultaneous_added: f32 = 1.0f32
+    pub ticks_between_spawn: i32 = 40
+    /// `spawnPotentialsDefinition`: each spawn's data, `SpawnData`, and its weight.
+    pub potentials: List<(JavaHashMap<String, Tag>, i32)> = List<(JavaHashMap<String, Tag>, i32)>()
+    /// `lootTablesToEject`: each loot table and its weight.
+    pub loot: List<(String, i32)> = List<(String, i32)>()
+    pub ominous_items: String = "minecraft:spawners/trial_chamber/items_to_drop_when_ominous"
+}
+
+impl TrialConfig {
+    /// The config `t` is, as `TrialSpawnerConfig.DIRECT_CODEC` wrote it, or the default,
+    /// `TrialSpawnerConfig.DEFAULT`, where it's none.
+    pub fn of(t: Tag?) -> TrialConfig {
+        var c = TrialConfig()
+        c.loot = [(String("minecraft:spawners/trial_chamber/consumables"), 1), (String("minecraft:spawners/trial_chamber/key"), 1)]
+        let given = t else return c
+        let Tag.Compound(m) = given else return c
+        c.spawn_range = int_or(m, "spawn_range", c.spawn_range)
+        c.total_mobs = float_or(m, "total_mobs", c.total_mobs)
+        c.simultaneous_mobs = float_or(m, "simultaneous_mobs", c.simultaneous_mobs)
+        c.total_added = float_or(m, "total_mobs_added_per_player", c.total_added)
+        c.simultaneous_added = float_or(m, "simultaneous_mobs_added_per_player", c.simultaneous_added)
+        c.ticks_between_spawn = int_or(m, "ticks_between_spawn", c.ticks_between_spawn)
+        if m.contains("spawn_potentials") {
+            for (data, weight) in weighted(m["spawn_potentials"]) {
+                if let Tag.Compound(spawn) = data {
+                    c.potentials.push((spawn.copy(), weight))
+                }
+            }
+        }
+        if m.contains("loot_tables_to_eject") {
+            c.loot.clear()
+            for (data, weight) in weighted(m["loot_tables_to_eject"]) {
+                if let Tag.Str(table) = data {
+                    c.loot.push((table.copy(), weight))
+                }
+            }
+        }
+        if m.contains("items_to_drop_when_ominous") {
+            if let Tag.Str(table) = m["items_to_drop_when_ominous"] {
+                c.ominous_items = table.copy()
+            }
+        }
+        return c
+    }
+
+    /// `calculateTargetTotalMobs`: its total and as many more as it adds for each player after
+    /// the first, `additional`, rounded down.
+    pub fn target_total(self, additional: i32) -> i32 {
+        return i32.saturate(f64(self.total_mobs + self.total_added * f32.nearest(f64(additional))).floor())
+    }
+
+    /// `calculateTargetSimultaneousMobs`, as `target_total`.
+    pub fn target_simultaneous(self, additional: i32) -> i32 {
+        return i32.saturate(f64(self.simultaneous_mobs + self.simultaneous_added * f32.nearest(f64(additional))).floor())
+    }
+
+    /// The whole weight of its spawns, which `WeightedList.getRandom` draws under; 0 where it has
+    /// none.
+    pub fn potentials_weight(self) -> i32 {
+        var total = 0
+        for (_, w) in self.potentials {
+            total += w
+        }
+        return total
+    }
+
+    /// The spawn `selection`, a draw under `potentials_weight`, falls in.
+    pub fn potential_at(self, selection: i32) -> JavaHashMap<String, Tag> {
+        var left = selection
+        for (data, w) in self.potentials {
+            left -= w
+            if left < 0 {
+                return data.copy()
+            }
+        }
+        return JavaHashMap<String, Tag>()
+    }
+
+    /// The whole weight of its loot tables to eject.
+    pub fn loot_weight(self) -> i32 {
+        var total = 0
+        for (_, w) in self.loot {
+            total += w
+        }
+        return total
+    }
+
+    /// The loot table `selection`, a draw under `loot_weight`, falls in.
+    pub fn loot_at(self, selection: i32) -> String {
+        var left = selection
+        for (table, w) in self.loot {
+            left -= w
+            if left < 0 {
+                return table.copy()
+            }
+        }
+        return String()
+    }
+}
+
+/// `TrialSpawnerStateData` as `Packed` saves it, read leniently, each field its default where it
+/// doesn't read, `lenientOptionalFieldOf`; and its `FullConfig`'s cooldown and range.
+pub struct TrialData {
+    /// `detectedPlayers`, in the order their `HashSet` keeps them (CAL-461).
+    pub players: List<(i64, i64)> = List<(i64, i64)>()
+    /// `currentMobs`, in the order their `HashSet` keeps them.
+    pub mobs: List<(i64, i64)> = List<(i64, i64)>()
+    pub cooldown_ends_at: i64 = 0
+    pub next_mob_spawns_at: i64 = 0
+    pub total_mobs_spawned: i32 = 0
+    /// `nextSpawnData`, its `SpawnData` as `SpawnData.CODEC` writes it.
+    pub spawn_data: JavaHashMap<String, Tag>? = none
+    pub ejecting: String? = none
+    /// `targetCooldownLength` and `requiredPlayerRange`.
+    pub cooldown_length: i32 = 36000
+    pub player_range: i32 = 14
+    /// `isOminous` as its tick goes, which isn't saved: its block's as the tick begins, and true
+    /// once a player's omen makes it ominous.
+    pub ominous: bool = false
+}
+
+impl TrialData {
+    /// What the trial spawner that saved `m` keeps.
+    pub fn of(m: JavaHashMap<String, Tag>) -> TrialData {
+        var d = TrialData()
+        d.players = in_set_order(uuids(m, "registered_players"))
+        d.mobs = in_set_order(uuids(m, "current_mobs"))
+        d.cooldown_ends_at = long_or(m, "cooldown_ends_at", 0)
+        d.next_mob_spawns_at = long_or(m, "next_mob_spawns_at", 0)
+        let total = int_or(m, "total_mobs_spawned", 0)
+        d.total_mobs_spawned = if total < 0 { 0 } else { total }
+        if m.contains("spawn_data") {
+            if let Tag.Compound(s) = m["spawn_data"] {
+                d.spawn_data = some(s.copy())
+            }
+        }
+        if m.contains("ejecting_loot_table") {
+            if let Tag.Str(t) = m["ejecting_loot_table"] {
+                d.ejecting = some(t.copy())
+            }
+        }
+        let cooldown = int_or(m, "target_cooldown_length", 36000)
+        d.cooldown_length = if cooldown < 0 { 36000 } else { cooldown }
+        let range = int_or(m, "required_player_range", 14)
+        d.player_range = if range < 1 or range > 128 { 14 } else { range }
+        return d
+    }
+
+    /// Each of what it keeps that `Packed.MAP_CODEC` saves, and the value it saves it as, or none
+    /// where it's at its default, which isn't saved.
+    pub fn saved(self) -> List<(str, Tag?)> {
+        var out = List<(str, Tag?)>()
+        out.push(("registered_players", uuid_list(self.players)))
+        out.push(("current_mobs", uuid_list(self.mobs)))
+        out.push(("cooldown_ends_at", if self.cooldown_ends_at == 0 { none } else { some(Tag.Long(self.cooldown_ends_at)) }))
+        out.push(("next_mob_spawns_at", if self.next_mob_spawns_at == 0 { none } else { some(Tag.Long(self.next_mob_spawns_at)) }))
+        out.push(("total_mobs_spawned", if self.total_mobs_spawned == 0 { none } else { some(Tag.Int(self.total_mobs_spawned)) }))
+        var spawn: Tag? = none
+        if let s = self.spawn_data {
+            spawn = some(Tag.Compound(s.copy()))
+        }
+        out.push(("spawn_data", spawn))
+        var table: Tag? = none
+        if let t = self.ejecting {
+            table = some(Tag.Str(t.copy()))
+        }
+        out.push(("ejecting_loot_table", table))
+        return out
+    }
+
+    /// `resetStatistics`: no players found, none spawned, and no times set.
+    pub fn reset_statistics(mut self) {
+        self.players.clear()
+        self.total_mobs_spawned = 0
+        self.next_mob_spawns_at = 0
+        self.cooldown_ends_at = 0
+    }
+
+    /// `reset`: no mobs of its own and no spawn chosen, and its statistics reset.
+    pub fn reset(mut self) {
+        self.mobs.clear()
+        self.spawn_data = none
+        self.reset_statistics()
+    }
+
+    /// `countAdditionalPlayers`: the players it found after the first.
+    pub fn additional_players(self) -> i32 {
+        let n = i32.wrap(self.players.len()) - 1
+        return if n < 0 { 0 } else { n }
+    }
+
+    /// `detectedPlayers.addAll`: each of `found` it hadn't, whether there was one.
+    pub fn add_players(mut self, found: List<(i64, i64)>) -> bool {
+        var added = false
+        for u in found {
+            if not self.players.contains(u) {
+                set_add(mut self.players, u)
+                added = true
+            }
+        }
+        return added
+    }
+
+    /// `currentMobs.add`.
+    pub fn add_mob(mut self, u: (i64, i64)) {
+        if not self.mobs.contains(u) {
+            set_add(mut self.mobs, u)
+        }
+    }
+
+    /// `isReadyToOpenShutter` at `now`: 40 ticks past the cooldown's start, as floats compare it.
+    pub fn ready_to_open(self, now: i64) -> bool {
+        let started = self.cooldown_ends_at - i64(self.cooldown_length)
+        return f32.nearest(now) >= f32.nearest(started) + 40.0f32
+    }
+
+    /// `isReadyToEjectItems` at `now`: a multiple of 30 ticks past the cooldown's start, as a
+    /// float's remainder.
+    pub fn ready_to_eject(self, now: i64) -> bool {
+        let started = self.cooldown_ends_at - i64(self.cooldown_length)
+        let since = f32.nearest(now - started)
+        return since % 30.0f32 == 0.0f32
+    }
+}
+
+/// Whether the spawn data `s` names its entity's type, `getEntityToSpawn().getString("id")`.
+pub fn names_entity(s: JavaHashMap<String, Tag>) -> bool {
+    let Tag.Compound(e) = entity_of(s) else return false
+    if not e.contains("id") {
+        return false
+    }
+    return match e["id"] {
+        Tag.Str(_) => true,
+        _ => false,
+    }
+}
+
+/// The spawn data `s`'s entity, a compound, empty where it hasn't one.
+pub fn entity_of(s: JavaHashMap<String, Tag>) -> Tag {
+    if s.contains("entity") {
+        if let Tag.Compound(e) = s["entity"] {
+            return Tag.Compound(e.copy())
+        }
+    }
+    return Tag.Compound(JavaHashMap<String, Tag>())
+}
+
+/// `SpawnData`'s new one, `new SpawnData()`: an empty entity, as `SpawnData.CODEC` writes it.
+pub fn empty_spawn() -> JavaHashMap<String, Tag> {
+    var s = JavaHashMap<String, Tag>()
+    s.insert(String("entity"), Tag.Compound(JavaHashMap<String, Tag>()))
+    return s
+}
+
+// `{data, weight}` entries of a weighted list as its codec wrote it.
+fn weighted(t: Tag) -> List<(Tag, i32)> {
+    var out = List<(Tag, i32)>()
+    let Tag.List(entries) = t else return out
+    for e in entries {
+        let Tag.Compound(m) = e else continue
+        if not m.contains("data") {
+            continue
+        }
+        out.push((m["data"].copy(), int_or(m, "weight", 0)))
+    }
+    return out
+}
+
+// The UUIDs saved as `key`, `UUIDUtil.CODEC_SET`: a list of them, each four ints.
+fn uuids(m: JavaHashMap<String, Tag>, key: str) -> List<(i64, i64)> {
+    var out = List<(i64, i64)>()
+    if not m.contains(key) {
+        return out
+    }
+    let Tag.List(items) = m[key] else return out
+    for item in items {
+        let Tag.IntArray(v) = item else return List<(i64, i64)>()
+        if v.len() != 4 {
+            return List<(i64, i64)>()
+        }
+        let u = ((i64(v[0]) << 32) | (i64(v[1]) & 4294967295), (i64(v[2]) << 32) | (i64(v[3]) & 4294967295))
+        if not out.contains(u) {
+            out.push(u)
+        }
+    }
+    return out
+}
+
+// UUIDs as `UUIDUtil.CODEC_SET` saves them, none where there are none.
+/// The bucket a `HashSet<UUID>` of `n` buckets keeps `u` in: `HashMap.hash` of `UUID.hashCode`.
+fn set_bucket(u: (i64, i64), n: i32) -> i32 {
+    let (most, least) = u
+    let hilo = most ^ least
+    let h = i32.wrap(hilo >> 32) ^ i32.wrap(hilo)
+    return (h ^ (h >>> 16)) & (n - 1)
+}
+
+/// The buckets of a `HashSet` holding `size`: 16, doubled while `size` is past three quarters of
+/// them. One that grew and then lost some keeps its buckets, which a reload, as vanilla's
+/// `new HashSet` of a list makes it, doesn't.
+fn set_buckets(size: usize) -> i32 {
+    var n: i32 = 16
+    while i64.wrap(size) > i64(n) * 3 / 4 {
+        n = n * 2
+    }
+    return n
+}
+
+/// `HashSet.add` of `u`, which it hasn't: after the others in its bucket, its buckets in order,
+/// and all of them again where it grows.
+fn set_add(us: mut List<(i64, i64)>, u: (i64, i64)) {
+    us.push(u)
+    let n = set_buckets(us.len())
+    if n != set_buckets(us.len() - 1) {
+        us = in_set_order(us.copy())
+        return
+    }
+    let b = set_bucket(u, n)
+    var at = us.len() - 1
+    while at > 0 and set_bucket(us[at - 1], n) > b {
+        us[at] = us[at - 1]
+        at -= 1
+    }
+    us[at] = u
+}
+
+/// `us` in the order of a `HashSet` they were added to in turn: by bucket, and in each in the
+/// order they came, as `HashMap.resize` keeps them.
+fn in_set_order(us: List<(i64, i64)>) -> List<(i64, i64)> {
+    let n = set_buckets(us.len())
+    var out = List<(i64, i64)>()
+    for u in us {
+        let b = set_bucket(u, n)
+        var at = out.len()
+        while at > 0 and set_bucket(out[at - 1], n) > b {
+            at -= 1
+        }
+        out.insert(at, u)
+    }
+    return out
+}
+
+fn uuid_list(us: List<(i64, i64)>) -> Tag? {
+    if us.is_empty() {
+        return none
+    }
+    var items = List<Tag>()
+    for u in us {
+        items.push(uuid_tag(u))
+    }
+    return some(Tag.List(items))
+}
+
+fn int_or(m: JavaHashMap<String, Tag>, key: str, default: i32) -> i32 {
+    if not m.contains(key) {
+        return default
+    }
+    return m[key].number_int() ?? default
+}
+
+fn long_or(m: JavaHashMap<String, Tag>, key: str, default: i64) -> i64 {
+    if not m.contains(key) {
+        return default
+    }
+    return m[key].number_long() ?? default
+}
+
+fn float_or(m: JavaHashMap<String, Tag>, key: str, default: f32) -> f32 {
+    if not m.contains(key) {
+        return default
+    }
+    return m[key].number_float() ?? default
+}
