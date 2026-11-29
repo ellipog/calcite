@@ -156,6 +156,8 @@ const POIS: u8 = 25
 const JSON_FILE: u8 = 26
 // What the generator found saved of a chunk the first time it looked (CAL-114).
 const LOOK: u8 = 27
+// What the server read of a chunk's saved structure starts on its own thread (CAL-451).
+const STARTS: u8 = 28
 // What it sends and logs, which a replay compares with what it sends and logs:
 const SENT: u8 = 32
 const LOGGED: u8 = 33
@@ -189,6 +191,7 @@ fn kind_name(tag: u8) -> String {
         ENTITY_FOLDERS => String("opened its entities folders"),
         POIS => String("read a POI chunk"),
         LOOK => String("took what the generator found saved of a chunk"),
+        STARTS => String("read a chunk's saved structure starts"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -534,6 +537,60 @@ impl Link {
         var w = Writer.new()
         write_entries(mut w, lines)
         self.put(SAVED, w)
+    }
+
+    /// Records what the server read on its own thread of the structure starts saved in the chunk
+    /// at `pos` of dimension `dim`, as `StructureCheck.tryLoadFromStorage` reads them (CAL-451):
+    /// its `structures` compound, none where it isn't saved. The server records these once it's
+    /// done with what it was handed, after what else it asked for as it did it.
+    pub fn starts_read(mut self, dim: usize, pos: ChunkPos, structures: Tag?) {
+        if not self.recording() {
+            return
+        }
+        var w = Writer.new()
+        w.varint(i32.wrap(dim))
+        w.varint(pos.x)
+        w.varint(pos.z)
+        if let t = structures {
+            w.u8(1)
+            var bytes = List<u8>()
+            t.write_unnamed(mut bytes)
+            w.raw(bytes)
+        } else {
+            w.u8(0)
+        }
+        self.put(STARTS, w)
+    }
+
+    /// Replaying, the reads of saved structure starts the recording made as it handled what it
+    /// was handed last, in order, `starts_read`'s: each with its dimension and chunk. They're
+    /// recorded after what else it asked for then, so they're taken from ahead of those, which
+    /// stay to be asked for.
+    pub fn starts_answers(mut self) -> List<(usize, ChunkPos, Tag?)> {
+        var out = List<(usize, ChunkPos, Tag?)>()
+        if not self.replaying() or self.stopped != none {
+            return out
+        }
+        var passed = List<Record>()
+        while let record = self.inputs.pop_first() {
+            if record.tag == STARTS {
+                var r = Reader.new(record.body)
+                match read_starts(mut r) {
+                    ok(got) => out.push(got),
+                    err(e) => self.damaged(e),
+                }
+                continue
+            }
+            let answer = asked(record.tag)
+            passed.push(record)
+            if not answer {
+                break
+            }
+        }
+        while let record = passed.pop() {
+            self.inputs.push_first(record)
+        }
+        return out
     }
 
     /// Replaying, stops the replay where the server was handed something it didn't ask for, as
@@ -1103,6 +1160,35 @@ fn read_file(r: mut Reader, lines: mut List<Entry>) -> FileRead ! DecodeError {
         ok(_) => fail DecodeError { message: String("a file's read isn't a compound") },
         err(_) => fail DecodeError { message: String("a file's read isn't NBT") },
     }
+}
+
+// A read of a chunk's saved structure starts, as `starts_read` records it: its dimension, its
+// chunk and its `structures` compound, none where it saved none.
+fn read_starts(r: mut Reader) -> (usize, ChunkPos, Tag?) ! DecodeError {
+    let dim = usize.wrap(try r.varint())
+    let x = try r.varint()
+    let z = try r.varint()
+    let pos = ChunkPos { x: x, z: z }
+    let kind = try r.u8()
+    if kind == 0 {
+        return (dim, pos, none)
+    }
+    if kind != 1 {
+        fail DecodeError { message: "no such read of saved starts as {kind}" }
+    }
+    let bytes = r.rest()
+    var at: usize = 0
+    var accounter = Accounter.unlimited()
+    return match read_unnamed(bytes, mut at, mut accounter) {
+        ok(t) => (dim, pos, some(t)),
+        err(_) => fail DecodeError { message: String("a read of saved starts isn't NBT") },
+    }
+}
+
+// Whether a record of the kind `tag` is something the server asked for as it handled what it
+// was handed, rather than what its loop hands it.
+fn asked(tag: u8) -> bool {
+    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS
 }
 
 // A JSON file's read, as `json_file` records it, its lines added to `lines`: its path and its

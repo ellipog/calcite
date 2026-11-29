@@ -539,6 +539,9 @@ enum Ask {
     ParkStarts(ChunkPos, Tag)
     Saved(ChunkPos, List<u8>?)
     Close
+    /// What's saved of a chunk's structure starts, for the server's thread, which waits for it
+    /// (CAL-451).
+    Starts(ChunkPos, Sender<Tag?>)
 }
 
 // What a chunk worker is handed: a chunk the IO thread read, with what it logged, or a chunk to
@@ -683,6 +686,10 @@ impl Task for IoThread {
                     s.gen.send(GenIn.Presence(chunk_key(region.x, region.z), presence))
                 },
                 Ask.Peek(pos) => s.peek(pos),
+                Ask.Starts(pos, to) => {
+                    var reply = to
+                    reply.send(s.saved_structures(pos))
+                },
             }
         }
     }
@@ -712,6 +719,29 @@ impl IoState {
         }
         write_out(mut self.storage, mut self.writes, mut self.gen)
         self.pending.clear()
+    }
+
+    // The `structures` compound saved in the chunk at `pos`, read here for the server's thread
+    // (CAL-451), once what's held to write is, if it's among it: none where it isn't saved or
+    // can't be read, or where it's being encoded, as a chunk the server let go of is, whose
+    // referenced starts the server kept as it let go of it.
+    fn saved_structures(mut self, pos: ChunkPos) -> Tag? {
+        let key = chunk_key(pos.x, pos.z)
+        if self.encoding.contains(key) {
+            return none
+        }
+        if self.pending.contains(key) {
+            self.write_out()
+        }
+        var logged = List<Entry>()
+        let Tag.Compound(root) = match self.storage.read(pos, mut logged) {
+            ok(some(t)) => t,
+            _ => return none,
+        } else return none
+        if not root.contains("structures") {
+            return none
+        }
+        return some(root["structures"].copy())
     }
 
     // Reads the chunk at `pos` for a worker to make, once what's held to write is, if the chunk is
@@ -2319,6 +2349,18 @@ impl ChunkJobs {
         self.start()
         self.to_asks.send(Ask.Region(region))
         self.regions_away += 1
+    }
+
+    /// The `structures` compound saved in the chunk at `pos`, read on the server's thread as
+    /// `StructureCheck.tryLoadFromStorage` reads it, waiting for the IO thread as vanilla's
+    /// `read(...).join()` waits (CAL-451): none where it isn't saved, can't be read, or is being
+    /// saved, as a chunk the server let go of this run is, whose starts it kept.
+    pub fn saved_structures(mut self, pos: ChunkPos) -> Tag? {
+        self.start()
+        var reply = Receiver<Tag?>()
+        self.to_asks.send(Ask.Starts(pos, reply.sender()))
+        let got = reply.wait() else return none
+        return got
     }
 
     /// Asks for the chunk at `pos`, starting another worker if each started has a chunk.
