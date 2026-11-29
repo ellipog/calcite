@@ -1,9 +1,11 @@
 package calcite.rig.vanilla.agent;
 
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.WeakHashMap;
 import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
@@ -41,6 +43,8 @@ public final class Entities {
     private static final ThreadLocal<Entity> BRAINING = new ThreadLocal<>();
     private static final ThreadLocal<int[]> LISTS = ThreadLocal.withInitial(() -> new int[1]);
     private static final Map<Entity, Random> SHUFFLES = new WeakHashMap<>();
+    // The IDs of the mobs whose own randoms go on the tape, `mobtape=ID` (CAL-422).
+    private static final Set<Integer> TAPED = new HashSet<>();
 
     private Entities() {
     }
@@ -48,6 +52,9 @@ public final class Entities {
     public static void made(Entity entity) {
         RandomSource random = entity.getRandom();
         random.setSeed(RandomSupport.mixStafford13(Tape.seed() ^ entity.getId()));
+        if (TAPED.contains(entity.getId())) {
+            Tape.watch(random, "entity:" + entity.getId(), () -> entity.level().getGameTime());
+        }
         entity.setUUID(Mth.createInsecureUUID(random));
     }
 
@@ -57,6 +64,11 @@ public final class Entities {
             long at = (crystal.getBlockX() & 4294967295L) | ((crystal.getBlockZ() & 4294967295L) << 32);
             crystal.setUUID(Mth.createInsecureUUID(new LegacyRandomSource(RandomSupport.mixStafford13(Tape.seed() ^ at))));
         }
+    }
+
+    /** Puts the own random of the entity made with the ID `id` on the tape, from its UUID on (CAL-422). */
+    static void tapeMob(int id) {
+        TAPED.add(id);
     }
 
     // A brain's being made for the entity `body`, its lists counted from 0.

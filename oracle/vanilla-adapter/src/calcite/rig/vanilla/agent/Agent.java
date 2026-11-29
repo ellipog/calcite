@@ -26,7 +26,7 @@ import java.security.ProtectionDomain;
  * makes to a tape.
  *
  * <p>Started as
- * {@code -javaagent:agent.jar=seed=N[,tape=PATH][,reseed=T][,reseed:LEVEL=T]...[,ticks=S][,trace=PATH[,controls]]}.
+ * {@code -javaagent:agent.jar=seed=N[,tape=PATH][,reseed=T][,reseed:LEVEL=T]...[,ticks=S][,trace=PATH[,controls]][,mobtape=ID]...}.
  * Each {@code ServerLevel}'s constructor, once {@code Level}'s returns, calls {@link Levels#made},
  * which seeds the level's random with {@code mixStafford13(N ^ name.hashCode())}, with the name
  * the dimension's, such as {@code minecraft:overworld}, and sets the entity counter back to 0 as
@@ -115,6 +115,7 @@ public final class Agent {
                 case "ticks" -> Levels.ticksAfter(Integer.parseInt(value));
                 case "trace" -> trace = Path.of(value);
                 case "controls" -> controls = true;
+                case "mobtape" -> Entities.tapeMob(Integer.parseInt(value));
                 default -> throw new IllegalArgumentException("agent: unknown argument " + key);
             }
         }
