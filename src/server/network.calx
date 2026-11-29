@@ -108,7 +108,7 @@ import world.uuids.{uuid_of, uuid_tag}
 import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKING, VaultConfig, VaultServer, VaultShared}
 import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, names_entity}
 import world.currents.{fluids_at, push as current_push}
-import world.damage.{Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_SHIELD, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FIRE, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, resists}
+import world.damage.{damage_tag_names, Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_SHIELD, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FIRE, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
 import world.knot.{LeashKnot}
 import world.hanging.{FRAME, GLOW_FRAME, Hanging, PAINTING, data_2d, step as hanging_step}
@@ -2709,6 +2709,17 @@ pub fn key_ready(key: own RsaKey) -> Receiver<RsaKey> {
     var to = keys.sender()
     to.send(key)
     return keys
+}
+
+/// The blow that killed, as an advancement's `killing_blow` tests it, `DamageSourcePredicate`:
+/// the damage's type by its tags, what caused it and what dealt it, and whether they're one,
+/// `isDirect`. Not `known` where the kill came where Calcite doesn't keep its damage.
+struct Blow {
+    known: bool = false
+    tags: u32 = 0u32
+    cause: LootEntity? = none
+    direct: LootEntity? = none
+    is_direct: bool = false
 }
 
 /// What a sweep reaches, in its sections' order (CAL-291): a mob or an armor stand by its ID,
@@ -11191,18 +11202,17 @@ impl Network {
 
     // `CriteriaTriggers.ENTITY_KILLED_PLAYER.trigger` for the player, killed by `killer`, who has
     // the credit (CAL-164): each criterion listening whose `entity` holds of the killer where the
-    // player is and whose player's condition holds, awarded. A `killing_blow` is said to be
-    // missing, and doesn't hold.
-    fn entity_killed_player(mut self, con: mut Connection, killer: LootEntity) {
+    // player is and whose player's condition holds, awarded. Its `killing_blow` tests `blow`,
+    // `blow_holds`.
+    fn entity_killed_player(mut self, con: mut Connection, killer: LootEntity, blow: Blow) {
         let listening = con.player.advancements.listening(String("minecraft:entity_killed_player"))
         if listening.is_empty() {
             return
         }
-        let d = con.player.dim
         var matched = List<Listener>()
         for (key, conditions) in listening {
-            if field_of(conditions, "killing_blow") != Tag.End {
-                self.levels[d].unimplemented(String("A kill's killing blow, as an advancement tests it"))
+            let killing = field_of(conditions, "killing_blow")
+            if killing != Tag.End and not self.blow_holds(con, killing, blow) {
                 continue
             }
             let entity = field_of(conditions, "entity")
@@ -27008,7 +27018,12 @@ impl Network {
                     some(u) => some(Uuid.new(u.0, u.1).to_string()),
                     none => none,
                 }
-                self.player_killed(d, who, victim, name)
+                var tags = 0u32
+                if let lf = self.living_facts {
+                    tags = lf.damage.tags_of(death.damage)
+                }
+                let blow = Blow { known: true, tags: tags, cause: death.attacker.copy(), direct: death.direct_attacker.copy(), is_direct: death.direct }
+                self.player_killed(d, who, victim, name, blow)
             }
         }
         if let who = death.by_player {
@@ -27676,8 +27691,8 @@ impl Network {
     // `CriteriaTriggers.PLAYER_KILLED_ENTITY.trigger` for the player of the UUID `who` in the
     // level `d`, who killed `victim` (CAL-164): each criterion listening whose `entity` holds of
     // the victim, tested in `EntityPredicate.createContext` of it where the player is, and whose
-    // player's condition holds, awarded. A `killing_blow` is said to be missing, and doesn't hold.
-    fn player_killed(mut self, d: usize, who: (i64, i64), victim: LootEntity, victim_name: String?) {
+    // player's condition holds, awarded. Its `killing_blow` tests `blow`, `blow_holds`.
+    fn player_killed(mut self, d: usize, who: (i64, i64), victim: LootEntity, victim_name: String?, blow: Blow) {
         let (most, least) = who
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
@@ -27689,7 +27704,7 @@ impl Network {
                 found = con.player.dim == d and p.id.most == most and p.id.least == least
             }
             if found {
-                self.killed_by_player(mut con, victim.copy(), victim_name.copy())
+                self.killed_by_player(mut con, victim.copy(), victim_name.copy(), blow.copy())
             }
             self.connections[slot] = some(con)
             if found {
@@ -27704,7 +27719,7 @@ impl Network {
     // scores of `teamkill.` the color of the victim's team, and the victim's of `killedByTeam.`
     // the color of theirs, the victim by their name on the scoreboard, `victim_name`, a mob's its
     // UUID; then the kill trigger.
-    fn killed_by_player(mut self, con: mut Connection, victim: LootEntity, victim_name: String?) {
+    fn killed_by_player(mut self, con: mut Connection, victim: LootEntity, victim_name: String?, blow: Blow) {
         self.score_criteria(mut con, String("totalKillCount"), 1, none)
         let by_player = victim.kind == "minecraft:player"
         con.player.stats.award_custom(if by_player { "player_kills" } else { "mob_kills" }, 1)
@@ -27725,22 +27740,77 @@ impl Network {
                 }
             }
         }
-        self.killed_trigger(mut con, "minecraft:player_killed_entity", victim)
+        self.killed_trigger(mut con, "minecraft:player_killed_entity", victim, blow)
+    }
+
+    // `DamageSourcePredicate.matches` of `predicate` for the blow `blow`, as an advancement's
+    // `killing_blow` tests it: each of its `tags`, the damage's type in it or not as `expected`
+    // says; its `direct_entity` of what dealt it and its `source_entity` of what caused it, each an
+    // `EntityPredicate`, none holding where there's none; and its `is_direct`. A blow Calcite
+    // doesn't keep, or a tag it doesn't know, is said to be missing, and doesn't hold.
+    fn blow_holds(mut self, con: Connection, predicate: Tag, blow: Blow) -> bool {
+        let d = con.player.dim
+        if not blow.known {
+            self.levels[d].unimplemented(String("A kill's killing blow, as an advancement tests it, where it isn't a mob's death"))
+            return false
+        }
+        if let Tag.List(tags) = field_of(predicate, "tags") {
+            let names = damage_tag_names()
+            for t in tags {
+                let Tag.Str(id) = field_of(t, "id") else return false
+                let expected = match field_of(t, "expected") {
+                    Tag.Byte(b) => b != 0i8,
+                    _ => false,
+                }
+                var bit: u32? = none
+                for i in 0..names.len() {
+                    if id == "#minecraft:{names[i]}" {
+                        bit = some(1u32 << u32.wrap(i))
+                    }
+                }
+                let b = bit else {
+                    self.levels[d].unimplemented("The damage type tag {id}, as a killing blow tests it")
+                    return false
+                }
+                if (blow.tags & b != 0u32) != expected {
+                    return false
+                }
+            }
+        }
+        for (key, entity) in [("direct_entity", blow.direct.copy()), ("source_entity", blow.cause.copy())] {
+            let wanted = field_of(predicate, key)
+            if wanted == Tag.End {
+                continue
+            }
+            let e = entity else return false
+            var c = JavaHashMap<String, Tag>()
+            c.insert(String("type"), Tag.Str(String("minecraft:entity_properties")))
+            c.insert(String("entity"), Tag.Str(String("this")))
+            c.insert(String("predicate"), wanted)
+            if not self.entity_condition(con, Tag.Compound(c), e) {
+                return false
+            }
+        }
+        if let Tag.Byte(b) = field_of(predicate, "is_direct") {
+            if (b != 0i8) != blow.is_direct {
+                return false
+            }
+        }
+        return true
     }
 
     // `KilledTrigger.trigger` of `trigger` for the player of `con`, who killed `victim` (CAL-164):
     // each criterion listening whose `entity` holds of the victim and whose player's condition
-    // holds, awarded. A `killing_blow` is said to be missing, and doesn't hold.
-    fn killed_trigger(mut self, con: mut Connection, trigger: str, victim: LootEntity) {
+    // holds, awarded. Its `killing_blow` tests `blow`, `blow_holds`.
+    fn killed_trigger(mut self, con: mut Connection, trigger: str, victim: LootEntity, blow: Blow) {
         let listening = con.player.advancements.listening(String(trigger))
         if listening.is_empty() {
             return
         }
-        let d = con.player.dim
         var matched = List<Listener>()
         for (key, conditions) in listening {
-            if field_of(conditions, "killing_blow") != Tag.End {
-                self.levels[d].unimplemented(String("A kill's killing blow, as an advancement tests it"))
+            let killing = field_of(conditions, "killing_blow")
+            if killing != Tag.End and not self.blow_holds(con, killing, blow) {
                 continue
             }
             let entity = field_of(conditions, "entity")
@@ -46852,7 +46922,9 @@ impl Network {
     // drawn then, so that it drops none (CAL-275).
     fn mob_dies(mut self, con: mut Connection, d: usize, items: ItemCodecs, mob: mut Mob, tags: u32, by: EventSource) {
         if mob.living.hurt_by_player_memory > 0 {
-            self.killed_by_player(mut con, mob.loot_entity(), some(Uuid.new(mob.living.body.uuid.0, mob.living.body.uuid.1).to_string()))
+            let me = self.looted(con)
+            let blow = Blow { known: true, tags: tags, cause: me.copy(), direct: me, is_direct: true }
+            self.killed_by_player(mut con, mob.loot_entity(), some(Uuid.new(mob.living.body.uuid.0, mob.living.body.uuid.1).to_string()), blow)
         }
         con.player.stats.award(String("minecraft:killed"), mob.loot_entity().kind, 1)
         mob.killing_blow()
@@ -46867,7 +46939,8 @@ impl Network {
                 if player_is(con, mob.living.hurt_by_mob, -1) {
                     // The player who dealt the blow, out of their slot, `tryAwardItSpreadsAdvancement`.
                     self.catalyst_cursors(d, cat, at, would, none, -1, none)
-                    self.killed_trigger(mut con, "minecraft:kill_mob_near_sculk_catalyst", mob.loot_entity())
+                    let me = self.looted(con)
+                    self.killed_trigger(mut con, "minecraft:kill_mob_near_sculk_catalyst", mob.loot_entity(), Blow { known: true, tags: tags, cause: me.copy(), direct: me, is_direct: true })
                 } else {
                     self.catalyst_cursors(d, cat, at, would, mob.living.hurt_by_mob, -1, some(mob.loot_entity()))
                 }
@@ -62633,7 +62706,7 @@ impl Network {
             var con = self.connections[slot].take() else continue
             let found = player_is(con, who, who_id)
             if found {
-                self.killed_trigger(mut con, "minecraft:kill_mob_near_sculk_catalyst", killed.copy())
+                self.killed_trigger(mut con, "minecraft:kill_mob_near_sculk_catalyst", killed.copy(), Blow {})
             }
             self.connections[slot] = some(con)
             if found {
@@ -69446,6 +69519,20 @@ impl Network {
         }
     }
 
+    // The blow that killed the player of `con` in the level `d`, as `die` has its source
+    // (CAL-464): their combat's last hurt, its type's tags, what caused it and what dealt it as
+    // they are, and whether they're one; not known where there's none.
+    fn player_blow(mut self, d: usize, con: Connection, types: DamageTypes) -> Blow {
+        let n = con.player.combat.entries.len()
+        if n == 0 {
+            return Blow {}
+        }
+        let e = con.player.combat.entries[n - 1].copy()
+        let cause = if e.cause >= 0 { self.entity_looted(d, e.cause, con) } else { none }
+        let direct = if e.direct >= 0 { self.entity_looted(d, e.direct, con) } else { none }
+        return Blow { known: true, tags: types.tags_of(e.kind), cause: cause, direct: direct, is_direct: e.cause == e.direct }
+    }
+
     // `ServerPlayer.die` of the player, the damage types `types` (D427): their `ENTITY_DIE` first
     // (CAL-275); their death's message,
     // `getDeathMessage`, sent them with `ClientboundPlayerCombatKillPacket` and told everyone,
@@ -69462,6 +69549,9 @@ impl Network {
     // and stats come with those.
     fn player_dies(mut self, con: mut Connection, types: DamageTypes) {
         let d = con.player.dim
+        // The blow that killed them, their combat's last hurt, kept before it's forgotten
+        // (CAL-464).
+        let blow = self.player_blow(d, con, types)
         let no_block: u32? = none
         let died = (String("minecraft:entity_die"), (con.player.x, con.player.y, con.player.z), no_block, EventSource { id: con.player.entity_id })
         if let f = self.block_facts(d) {
@@ -69535,7 +69625,7 @@ impl Network {
             },
         }
         if let by = credited {
-            self.kill_credited(mut con, by)
+            self.kill_credited(mut con, by, blow)
         }
         self.send_level_events_with(d, mut con)
         self.send_seen_and_self(mut con, encode_play(ClientboundEntityEvent { entity_id: me, event: 3i8 }))
@@ -69579,11 +69669,11 @@ impl Network {
     // (CAL-164), after their `ENTITY_KILLED_BY` of its type: their `ENTITY_KILLED_PLAYER` of it,
     // and, where it's another player, that player's `PLAYER_KILLED_ENTITY` of them. Nothing where
     // it's gone.
-    fn kill_credited(mut self, con: mut Connection, by: i32) {
+    fn kill_credited(mut self, con: mut Connection, by: i32, blow: Blow) {
         let d = con.player.dim
         let killer = self.entity_looted(d, by, con) else return
         con.player.stats.award(String("minecraft:killed_by"), killer.kind.copy(), 1)
-        self.entity_killed_player(mut con, killer)
+        self.entity_killed_player(mut con, killer, blow)
         if by == con.player.entity_id {
             return
         }
@@ -69597,7 +69687,7 @@ impl Network {
         // The scores their kill sends every player, sent them too once it's done, as they're
         // out of the connections meanwhile (CAL-164).
         self.held_scores = some(List<List<u8>>())
-        self.killed_by_player(mut other, me, victim_name)
+        self.killed_by_player(mut other, me, victim_name, blow)
         let held = self.held_scores.take() ?? List<List<u8>>()
         self.connections[slot] = some(other)
         for packet in held {
