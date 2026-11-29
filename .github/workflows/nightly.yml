@@ -1,27 +1,41 @@
-# Nightly builds of the Calcite server (CAL-230). Each night, and when run by hand, the newest
-# commit on main whose rig run passed is built in release for Windows and Linux on x86-64 and
-# published as the prerelease `nightly`, made again on that commit each time. The assets keep
-# their names, so their addresses always give the newest build; the site's download page links
-# them and reads `nightly.json` beside them. A night when that commit is already the nightly
-# builds nothing, unless the run is by hand with `force`. Calx is built from its main branch, as
-# rig.yml builds it, pinned for the run so both builds use the same commit; the notes name both
-# commits. No Mojang code goes in an archive: the server reads vanilla's data from the game, or
-# downloads it from Mojang, the first time it starts.
+# Nightly builds of the Calcite server (CAL-230, CAL-475). Once a day the newest commit on main
+# whose rig run passed is built in release for Windows and Linux on x86-64 and published as the
+# prerelease `nightly`, made again on that commit each time. The assets keep their names, so their
+# addresses always give the newest build; the site's download page links them and reads
+# `nightly.json` beside them. A day when that commit is already the nightly builds nothing, unless
+# the run is by hand with `force`. It's built with the Calx commit that rig run tested it with,
+# installed from Calx's release of that commit, or built from source where there's none, and with
+# the clang rig builds with, the runner image's; the notes name both commits. No Mojang code goes
+# in an archive: the server reads vanilla's data from the game, or downloads it from Mojang, the
+# first time it starts.
 name: nightly
 
 on:
+  # GitHub started each of the 20 scheduled runs from 2026-11-10 to 11-29 between 7 and 10.5
+  # hours after its 03:17 UTC, so the day's build starts when a rig run on main passes: the first
+  # after 03:00 UTC builds, and the others that day find a nightly made since then (CAL-475).
+  workflow_run:
+    workflows: [rig]
+    types: [completed]
+    branches: [main]
+  # For a day when no rig run passes after 03:00 UTC.
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       force:
-        description: Publish even if the newest green commit is already the nightly
+        description: Publish even if the newest green commit is already the release's
         type: boolean
         default: false
+      tag:
+        description: The prerelease to publish, nightly or nightly-something to try a change here
+        type: string
+        default: nightly
 
 permissions:
   contents: write
-  actions: read
+  # To read rig's job logs, and delete the nightly's older object caches, which are artifacts.
+  actions: write
 
 concurrency:
   group: nightly
@@ -29,49 +43,110 @@ concurrency:
 
 jobs:
   pick:
+    # Only by hand until CAL-475's run on nightly-test is right.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.pick.outputs.build }}
+      tag: ${{ steps.pick.outputs.tag }}
       sha: ${{ steps.pick.outputs.sha }}
       committed: ${{ steps.pick.outputs.committed }}
       calx: ${{ steps.pick.outputs.calx }}
+      calx_release: ${{ steps.pick.outputs.calx_release }}
+      calx_version: ${{ steps.pick.outputs.calx_version }}
     steps:
       - name: Pick the commit
         id: pick
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
           FORCE: ${{ inputs.force }}
+          TAG: ${{ inputs.tag || 'nightly' }}
         run: |
           set -euo pipefail
-          sha=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch main --event push --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
-          if [ -z "$sha" ]; then
-            echo "::notice::No commit on main has a passing rig run, so there's nothing to build."
+          skip() {
+            echo "::notice::$1"
             echo "build=false" >> "$GITHUB_OUTPUT"
             exit 0
+          }
+          # The release is deleted and made again, so only a nightly's.
+          case "$TAG" in
+            nightly | nightly-*) ;;
+            *) echo "::error::The tag is $TAG, not nightly or nightly-something."; exit 1 ;;
+          esac
+          if [ "$EVENT" != "workflow_dispatch" ]; then
+            start=$(date -u -d "$(date -u +%F) 03:00" +%s)
+            if [ "$(date -u +%s)" -lt "$start" ]; then start=$((start - 86400)); fi
+            made=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .published_at 2>/dev/null) || made=""
+            if [ -n "$made" ] && [ "$(date -u -d "$made" +%s)" -ge "$start" ]; then
+              skip "The $TAG was made at $made, since 03:00 UTC."
+            fi
           fi
+          latest=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch main --event push --status success --limit 1 --json databaseId,headSha --jq '.[0] // empty | "\(.databaseId) \(.headSha)"')
+          if [ -z "$latest" ]; then
+            skip "No commit on main has a passing rig run, so there's nothing to build."
+          fi
+          run=${latest%% *}
+          sha=${latest##* }
           # The release's tag is made on the commit built, which GitHub refused this workflow's
           # token for 865b8b4, whose workflows weren't main's, as it guards workflow files, so a
           # commit from before main's workflows last changed waits for a newer one to pass.
           workflows() { gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'; }
           if [ "$(workflows "$sha")" != "$(workflows "$GITHUB_SHA")" ]; then
-            echo "::notice::${sha:0:7}, the newest commit with a passing rig run, has other workflows than main, so it waits for a newer one to pass."
-            echo "build=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            skip "${sha:0:7}, the newest commit with a passing rig run, has other workflows than main, so it waits for a newer one to pass."
           fi
-          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/nightly" --jq .object.sha 2>/dev/null || true)
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha 2>/dev/null) || current=""
           if [ "$sha" = "$current" ] && [ "$FORCE" != "true" ]; then
-            echo "::notice::The nightly is already ${sha:0:7}, the newest commit with a passing rig run."
-            echo "build=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            skip "The $TAG is already ${sha:0:7}, the newest commit with a passing rig run."
+          fi
+          # Each of rig's jobs checks Calx's main out itself, and its "Calx's commit" step names its
+          # compiler's cache by the commit, calx-build-<system>-<commit>, which the job's log shows.
+          # A run whose jobs didn't all have the same commit tested no one Calx, so it waits for a
+          # newer one.
+          calx=$(
+            for job in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[].id'); do
+              used=$(curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs" | grep -a -o -E 'calx-build-(windows|linux)-[0-9a-f]{40}' | grep -o -E '[0-9a-f]{40}$' | sort -u) || used=""
+              echo "${used:-unknown}"
+            done | sort -u
+          )
+          if ! [[ "$calx" =~ ^[0-9a-f]{40}$ ]]; then
+            skip "The jobs of rig run $run, on ${sha:0:7}, didn't all name the same Calx commit (${calx//$'\n'/, }), so it waits for a newer one."
+          fi
+          # Calx's CI releases each commit on its main that passes, as vVERSION, with a SHA-256 file
+          # for each archive.
+          release=$(gh api "repos/ellipog/calx/releases?per_page=100" --jq "map(select(.target_commitish == \"$calx\" and (.tag_name | startswith(\"v\")) and (.draft | not)))[0].tag_name // \"\"")
+          version=""
+          if [ -n "$release" ] && [ "$(gh api "repos/ellipog/calx/commits/$release" --jq .sha)" = "$calx" ]; then
+            version=${release#v}
+            assets=$(gh api "repos/ellipog/calx/releases/tags/$release" --jq '.assets[].name')
+            for a in "calx-$version-windows-x64.zip" "calx-$version-linux-x64.tar.gz"; do
+              if ! grep -qxF "$a" <<< "$assets" || ! grep -qxF "$a.sha256" <<< "$assets"; then
+                release=""
+              fi
+            done
+          else
+            release=""
+          fi
+          if [ -z "$release" ]; then
+            version=""
+            # It comes 25 to 60 minutes after the commit, so a run that a rig run started waits
+            # for a later one while Calx's CI is still at it.
+            pending=$(gh run list -R ellipog/calx --workflow ci.yml --commit "$calx" --json status --jq 'map(select(.status != "completed")) | length') || pending=0
+            if [ "$EVENT" = "workflow_run" ] && [ "$pending" != "0" ]; then
+              skip "Calx's CI hasn't released ${calx:0:7} yet, so a later run builds ${sha:0:7}."
+            fi
+            echo "::notice::Calx ${calx:0:7} has no release, so it's built from source."
           fi
           committed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha" --jq .commit.committer.date)
-          calx=$(gh api repos/ellipog/calx/commits/main --jq .sha)
-          echo "Building ${sha:0:7}, committed $committed, with Calx ${calx:0:7}."
+          echo "Building ${sha:0:7}, committed $committed, as tested by rig run $run, with Calx ${calx:0:7} (${release:-from source}), for $TAG."
           {
             echo "build=true"
+            echo "tag=$TAG"
             echo "sha=$sha"
             echo "committed=$committed"
             echo "calx=$calx"
+            echo "calx_release=$release"
+            echo "calx_version=$version"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -85,37 +160,52 @@ jobs:
           - os: windows-latest
             platform: windows
             asset: calcite-windows-x64.zip
+            calx: zip
           - os: ubuntu-latest
             platform: linux
             asset: calcite-linux-x64.tar.gz
+            calx: tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
       CXX: clang++
       CALX_CACHE: ${{ github.workspace }}/calx-cache
+      # Enough that the cache keeps every object a build used; the ones it didn't use go after it.
+      CALX_CACHE_MB: "2048"
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.pick.outputs.sha }}
           path: calcite
-      # Calx's objects from rig.yml's latest run on this system, where there are some, so only the
-      # modules that changed since are compiled again.
-      - uses: actions/cache/restore@v4
-        with:
-          path: calx-cache/obj
-          key: calx-objects-${{ matrix.platform }}-nightly
-          restore-keys: calx-objects-${{ matrix.platform }}-
       # The archive's readme, from the commit this workflow runs from, which may be newer than the
       # one built.
       - uses: actions/checkout@v4
         with:
           path: workflow
           sparse-checkout: .github/nightly
-      - uses: actions/checkout@v4
+      # The objects and ThinLTO's machine code from the last nightly build on this system, so only
+      # the modules that changed since are compiled again. They're an artifact, not in the Actions
+      # cache: rig's caches fill that past its 10 GB, and GitHub drops the least recently used
+      # until it's under, which kept about 20 minutes of rig's entries on 2026-11-29. rig's own
+      # objects are built without ThinLTO, so none of them would match.
+      - name: Find the last build's objects
+        id: objects
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: nightly-objects-${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=20" --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "main")][0].workflow_run.id // ""')
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "${run:+From run $run}${run:-None yet}"
+      - uses: actions/download-artifact@v4
+        if: steps.objects.outputs.run != ''
         with:
-          repository: ellipog/calx
-          ref: ${{ needs.pick.outputs.calx }}
-          path: calx
+          name: nightly-objects-${{ matrix.platform }}
+          path: calx-cache
+          run-id: ${{ steps.objects.outputs.run }}
+          github-token: ${{ github.token }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
@@ -124,7 +214,7 @@ jobs:
       # with all three goes on the path, and Ninja comes from PyPI, as on Windows: apt's mirrors
       # failed to resolve for three tries on 2026-11-11, and one hung for half an hour on
       # 2026-11-10. Only an image without them falls back to apt, each try cut off at five
-      # minutes, three tries.
+      # minutes, three tries. rig.yml finds clang the same way, so both build with the same one.
       - name: Install clang, lld and Ninja
         if: runner.os == 'Linux'
         timeout-minutes: 20
@@ -149,14 +239,44 @@ jobs:
             sleep 15
           done
           exit 1
-      - name: Install Ninja
-        if: runner.os == 'Windows'
-        run: python -m pip install ninja
       # Puts the MSVC libraries the linker needs on the environment.
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
-      # The compiler rig.yml built and kept for the same calx commit, where there's one.
-      - uses: actions/cache@v4
+      # The archive has the compiler, runtime and std, and no toolchain, which is a download of its
+      # own, so calx builds with the clang on the path, as rig's does.
+      - name: Install calx ${{ needs.pick.outputs.calx_version }}
+        if: needs.pick.outputs.calx_release != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.pick.outputs.calx_release }}
+          ARCHIVE: calx-${{ needs.pick.outputs.calx_version }}-${{ matrix.platform }}-x64.${{ matrix.calx }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/calx-release"
+          mkdir -p "$dir"
+          cd "$dir"
+          gh release download "$RELEASE" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
+          sha256sum -c "$ARCHIVE.sha256"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z x "$ARCHIVE" > /dev/null
+          else
+            tar -xzf "$ARCHIVE"
+          fi
+          echo "$dir/calx/bin" >> "$GITHUB_PATH"
+      # Where Calx has no release of the commit: the compiler rig.yml built and kept for it, or else
+      # one built here.
+      - uses: actions/checkout@v4
+        if: needs.pick.outputs.calx_release == ''
+        with:
+          repository: ellipog/calx
+          ref: ${{ needs.pick.outputs.calx }}
+          path: calx
+      - name: Install Ninja
+        if: needs.pick.outputs.calx_release == '' && runner.os == 'Windows'
+        run: python -m pip install ninja
+      - uses: actions/cache/restore@v4
+        if: needs.pick.outputs.calx_release == ''
         id: calx-build
         with:
           path: calx/build/compiler/${{ matrix.platform }}
@@ -165,14 +285,16 @@ jobs:
       # STL1000, while the image's LLVM is 20 (2026-11-18); calx's compiler builds and runs with
       # the check let through. On Linux the variable is empty.
       - name: Build calx
-        if: steps.calx-build.outputs.cache-hit != 'true'
+        if: needs.pick.outputs.calx_release == '' && steps.calx-build.outputs.cache-hit != 'true'
         env:
           CXXFLAGS: ${{ runner.os == 'Windows' && '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' || '' }}
         run: |
           cmake -S calx/compiler -B calx/build/compiler/${{ matrix.platform }} -G Ninja -DCMAKE_CXX_COMPILER=clang++
           ninja -C calx/build/compiler/${{ matrix.platform }}
-      # The platform comes from the matrix, not the environment: msvc-dev-cmd sets `Platform`,
-      # which on Windows, where names ignore case, would be the same variable.
+      - name: Put calx on the path
+        if: needs.pick.outputs.calx_release == ''
+        shell: bash
+        run: echo "$GITHUB_WORKSPACE/calx/build/compiler/${{ matrix.platform }}" >> "$GITHUB_PATH"
       - name: Build Calcite
         shell: bash
         working-directory: calcite
@@ -180,20 +302,61 @@ jobs:
           set -euo pipefail
           exe=""
           if [ "$RUNNER_OS" = "Windows" ]; then exe=".exe"; fi
+          echo "$(command -v calx): $(calx --version)"
+          echo "$(command -v clang): $(clang --version | sed -n 1p)"
           mkdir -p "$GITHUB_WORKSPACE/out/calcite"
-          "$GITHUB_WORKSPACE/calx/build/compiler/${{ matrix.platform }}/calx$exe" build --release src/calcite.calx -o "$GITHUB_WORKSPACE/out/calcite/calcite$exe"
+          touch "$RUNNER_TEMP/build-start"
+          sleep 1
+          calx build --release --timings src/calcite.calx -o "$GITHUB_WORKSPACE/out/calcite/calcite$exe"
+      # calx touches each object it finds in the cache, so one older than the build wasn't used.
+      # lld keeps its ThinLTO cache to 512 MB itself.
+      - name: Keep the objects this build used
+        shell: bash
+        run: |
+          set -euo pipefail
+          obj="$GITHUB_WORKSPACE/calx-cache/obj"
+          if [ -d "$obj" ]; then
+            find "$obj" -type f ! -newer "$RUNNER_TEMP/build-start" -delete
+          fi
+          du -sh "$GITHUB_WORKSPACE/calx-cache"/*
+      # A failure to keep them only makes the next build slower.
+      - uses: actions/upload-artifact@v4
+        id: objects-saved
+        continue-on-error: true
+        with:
+          name: nightly-objects-${{ matrix.platform }}
+          path: |
+            calx-cache/obj
+            calx-cache/lto
+          retention-days: 30
+          overwrite: true
+      - name: Delete the older objects
+        if: steps.objects-saved.outputs.artifact-id != ''
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: nightly-objects-${{ matrix.platform }}
+          KEEP: ${{ steps.objects-saved.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=100" --jq ".artifacts[] | select(.id != $KEEP) | .id"); do
+            echo "Deleting artifact $id"
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+          done
       - name: Pack it
         shell: bash
         env:
           ASSET: ${{ matrix.asset }}
           SHA: ${{ needs.pick.outputs.sha }}
           CALX: ${{ needs.pick.outputs.calx }}
+          CALX_VERSION: ${{ needs.pick.outputs.calx_version }}
           COMMITTED: ${{ needs.pick.outputs.committed }}
         run: |
           set -euo pipefail
           out="$GITHUB_WORKSPACE/out"
           cp calcite/LICENSE calcite/NOTICE "$out/calcite/"
-          sed -e "s/DATE/${COMMITTED%%T*}/" -e "s/COMMIT/$SHA/" -e "s/CALX/$CALX/" workflow/.github/nightly/README.txt > "$out/calcite/README.txt"
+          sed -e "s/DATE/${COMMITTED%%T*}/" -e "s/COMMIT/$SHA/" -e "s/CALXVERSION/${CALX_VERSION:-built from source}/" -e "s/CALX/$CALX/" workflow/.github/nightly/README.txt > "$out/calcite/README.txt"
           mkdir -p dist
           if [ "$RUNNER_OS" = "Windows" ]; then
             (cd "$out" && 7z a -tzip "$GITHUB_WORKSPACE/dist/$ASSET" calcite > /dev/null)
@@ -222,8 +385,11 @@ jobs:
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.pick.outputs.tag }}
           SHA: ${{ needs.pick.outputs.sha }}
           CALX: ${{ needs.pick.outputs.calx }}
+          CALX_RELEASE: ${{ needs.pick.outputs.calx_release }}
+          CALX_VERSION: ${{ needs.pick.outputs.calx_version }}
           COMMITTED: ${{ needs.pick.outputs.committed }}
         run: |
           set -euo pipefail
@@ -236,13 +402,21 @@ jobs:
           for f in $files; do
             assets=$(jq --arg name "$f" --argjson size "$(stat -c %s "$f")" --arg sha256 "$(sha256sum "$f" | cut -d' ' -f1)" '. + [{name: $name, size: $size, sha256: $sha256}]' <<< "$assets")
           done
-          jq -n --arg commit "$SHA" --arg committed "$COMMITTED" --arg calx "$CALX" --arg built "$built" --arg glibc "$glibc" --argjson assets "$assets" \
-            '{commit: $commit, committed: $committed, calx: $calx, built: $built, glibc: $glibc, assets: $assets}' > nightly.json
+          # calx_release is Calx's release the compiler came from, or null where it was built from
+          # source.
+          jq -n --arg commit "$SHA" --arg committed "$COMMITTED" --arg calx "$CALX" --arg release "$CALX_RELEASE" --arg built "$built" --arg glibc "$glibc" --argjson assets "$assets" \
+            '{commit: $commit, committed: $committed, calx: $calx, calx_release: (if $release == "" then null else $release end), built: $built, glibc: $glibc, assets: $assets}' > nightly.json
           cat nightly.json
           short=${SHA:0:7}
           title="Calcite nightly ${COMMITTED%%T*} ($short)"
+          calx_link="[\`${CALX:0:7}\`](https://github.com/ellipog/calx/commit/$CALX)"
+          if [ -n "$CALX_RELEASE" ]; then
+            calx_text="Calx [$CALX_VERSION](https://github.com/ellipog/calx/releases/tag/$CALX_RELEASE), from $calx_link"
+          else
+            calx_text="Calx at $calx_link, built from source as Calx has no release of it"
+          fi
           cat > notes.md <<EOF
-          A development build of Calcite from [\`$short\`](https://github.com/$GITHUB_REPOSITORY/commit/$SHA), committed ${COMMITTED%%T*}: the newest commit on main whose tests passed, built with Calx at [\`${CALX:0:7}\`](https://github.com/ellipog/calx/commit/$CALX). It's tested no further than that, so back up a world before you open it with this build.
+          A development build of Calcite from [\`$short\`](https://github.com/$GITHUB_REPOSITORY/commit/$SHA), committed ${COMMITTED%%T*}: the newest commit on main whose tests passed, built with the Calx they passed with, $calx_text. It's tested no further than that, so back up a world before you open it with this build.
 
           - **Windows** (x86-64): \`calcite-windows-x64.zip\`
           - **Linux** (x86-64, glibc $glibc or later): \`calcite-linux-x64.tar.gz\`
@@ -251,11 +425,11 @@ jobs:
 
           Calcite is source-available under the Business Source License 1.1, in \`LICENSE\` in each archive. You may run it for free on your own servers, commercial ones included; offering it to others as a hosting service needs a [host license](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/hosting.md), which is free for now. Calcite contains no Mojang code or assets: the first time it starts, it reads vanilla's data from Minecraft's client jar, from the game or from Mojang.
           EOF
-          # The last nightly and its tag go, then the release is made again on the commit built,
+          # The last release and its tag go, then the release is made again on the commit built,
           # which makes its tag, so its assets' addresses stay the same. Making it new, rather
           # than moving the tag, doesn't ask GitHub to change a tag from one commit's workflows to
           # another's.
-          gh release delete nightly -R "$GITHUB_REPOSITORY" --cleanup-tag --yes > /dev/null 2>&1 || true
-          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" > /dev/null 2>&1 || true
-          gh release create nightly -R "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --title "$title" --notes-file notes.md $files SHA256SUMS nightly.json
-          echo "::notice::Published $title"
+          gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes > /dev/null 2>&1 || true
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" > /dev/null 2>&1 || true
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --title "$title" --notes-file notes.md $files SHA256SUMS nightly.json
+          echo "::notice::Published $title as $TAG"

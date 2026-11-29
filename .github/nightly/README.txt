@@ -2,7 +2,7 @@ Calcite nightly, DATE
 
 A Minecraft: Java Edition 26.3 server written from scratch in Calx (https://calcitemc.com).
 Built from https://github.com/ellipog/calcite/commit/COMMIT
-with Calx at https://github.com/ellipog/calx/commit/CALX
+with Calx CALXVERSION, https://github.com/ellipog/calx/commit/CALX
 
 This is a development build: the newest commit on main whose tests passed, and tested no further.
 Back up a world before you open it with this build.
