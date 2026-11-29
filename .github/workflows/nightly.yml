@@ -43,8 +43,7 @@ concurrency:
 
 jobs:
   pick:
-    # Only by hand until CAL-475's run on nightly-test is right.
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.pick.outputs.build }}
@@ -187,7 +186,9 @@ jobs:
       # the modules that changed since are compiled again. They're an artifact, not in the Actions
       # cache: rig's caches fill that past its 10 GB, and GitHub drops the least recently used
       # until it's under, which kept about 20 minutes of rig's entries on 2026-11-29. rig's own
-      # objects are built without ThinLTO, so none of them would match.
+      # objects are built without ThinLTO, so none of them would match. On Windows, calx writes a few
+      # modules' C in another order each time, so those and what imports from them are compiled
+      # again however little changed (CLX-495).
       - name: Find the last build's objects
         id: objects
         shell: bash
@@ -305,81 +306,12 @@ jobs:
           echo "$(command -v calx): $(calx --version)"
           echo "$(command -v clang): $(clang --version | sed -n 1p)"
           mkdir -p "$GITHUB_WORKSPACE/out/calcite"
+          # The runners' processors differ, and the same build took 1.4 times as long on an EPYC 7763
+          # as on a 9V45 (CAL-475).
+          if [ "$RUNNER_OS" = "Linux" ]; then lscpu | grep "^Model name"; else pwsh -NoProfile -Command "(Get-CimInstance Win32_Processor).Name"; fi
           touch "$RUNNER_TEMP/build-start"
           sleep 1
-          # For CAL-475, a while: how busy the processors are as it builds, how many clangs run, and
-          # how many threads lld has, every 2 seconds.
-          done_file="$RUNNER_TEMP/build-done"
-          trap 'touch "$done_file"' EXIT
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            cat > "$RUNNER_TEMP/sample.ps1" <<'EOF'
-          param($done, $out)
-          while (-not (Test-Path $done)) {
-            $cpu = [math]::Round((Get-Counter '\Processor(_Total)\% Processor Time').CounterSamples[0].CookedValue)
-            $clangs = @(Get-Process clang -ErrorAction SilentlyContinue).Count
-            $lld = (@(Get-Process lld-link -ErrorAction SilentlyContinue) | ForEach-Object { $_.Threads.Count }) -join '+'
-            "$(Get-Date -Format HH:mm:ss) cpu=$cpu% clangs=$clangs lld_threads=$lld" | Add-Content $out
-            Start-Sleep 1
-          }
-          EOF
-            pwsh -NoProfile -File "$RUNNER_TEMP/sample.ps1" "$done_file" "$RUNNER_TEMP/samples.txt" > /dev/null 2>&1 &
-          else
-            (
-              read -r _ u n s i w q sq st _ < /proc/stat
-              while [ ! -f "$done_file" ]; do
-                sleep 2
-                read -r _ u2 n2 s2 i2 w2 q2 sq2 st2 _ < /proc/stat
-                busy=$(( (u2 + n2 + s2 + q2 + sq2 + st2) - (u + n + s + q + sq + st) ))
-                idle=$(( (i2 + w2) - (i + w) ))
-                u=$u2 n=$n2 s=$s2 i=$i2 w=$w2 q=$q2 sq=$sq2 st=$st2
-                echo "$(date +%T) cpu=$(( 100 * busy / (busy + idle + 1) ))% clangs=$(pgrep -c clang || true) lld_threads=$(ps -o nlwp= -C ld.lld | tr -d ' ' | paste -sd+)"
-              done
-            ) > "$RUNNER_TEMP/samples.txt" 2>&1 &
-          fi
-          time calx build --release --timings src/calcite.calx -o "$GITHUB_WORKSPACE/out/calcite/calcite$exe"
-          touch "$done_file"
-          wait
-          cat "$RUNNER_TEMP/samples.txt"
-      # For CAL-475, a while: whether the C is the same each time, as Windows' builds found few of
-      # the last build's objects when Linux's found them all.
-      - name: Emit the C twice
-        shell: bash
-        working-directory: calcite
-        run: |
-          set -euo pipefail
-          for k in 1 2; do calx emit-c --release src/calcite.calx -o "$RUNNER_TEMP/c$k"; done
-          echo "files: $(find "$RUNNER_TEMP/c1" -type f | wc -l)"
-          echo "differing between the two: $(diff -rq "$RUNNER_TEMP/c1" "$RUNNER_TEMP/c2" | wc -l)"
-          shown=0
-          for f in $(cd "$RUNNER_TEMP/c1" && find . -type f | sort); do
-            if ! cmp -s "$RUNNER_TEMP/c1/$f" "$RUNNER_TEMP/c2/$f"; then
-              echo "--- $f: $(diff "$RUNNER_TEMP/c1/$f" "$RUNNER_TEMP/c2/$f" | grep -c '^[<>]' || true) lines differ"
-              if [ "$shown" -lt 3 ]; then diff "$RUNNER_TEMP/c1/$f" "$RUNNER_TEMP/c2/$f" | head -24 | cut -c1-300 || true; fi
-              shown=$((shown + 1))
-            fi
-          done
-          echo "::group::Each file's SHA-256"
-          (cd "$RUNNER_TEMP/c1" && find . -type f | sort | xargs sha256sum)
-          echo "::endgroup::"
-      # For CAL-475, a while: the processor, and one clang on one file, the same on both systems.
-      - name: Measure the runner
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            pwsh -NoProfile -Command 'Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors'
-          else
-            lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core|Socket)'
-          fi
-          echo "nproc: $(nproc)"
-          sqlite="$(dirname "$(dirname "$(command -v calx)")")/runtime/sqlite/sqlite3.c"
-          if [ -f "$sqlite" ]; then
-            for flags in "-O2" "-O3 -flto=thin -march=x86-64-v3"; do
-              start=$(date +%s.%N)
-              clang $flags -c "$sqlite" -o "$RUNNER_TEMP/sqlite3.o"
-              echo "clang $flags sqlite3.c: $(awk "BEGIN { print $(date +%s.%N) - $start }") s"
-            done
-          fi
+          calx build --release --timings src/calcite.calx -o "$GITHUB_WORKSPACE/out/calcite/calcite$exe"
       # calx touches each object it finds in the cache, so one older than the build wasn't used.
       # lld keeps its ThinLTO cache to 512 MB itself.
       - name: Keep the objects this build used
