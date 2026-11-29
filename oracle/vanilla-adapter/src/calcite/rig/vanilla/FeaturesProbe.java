@@ -140,11 +140,11 @@ final class FeaturesProbe implements Probe {
 
     @Override
     public int version() {
-        return 9;
+        return 10;
     }
 
-    /** The types of entity a `structured` op writes whole, as Calcite makes them (CAL-87, CAL-270, CAL-200, CAL-201), not a drowned, whose attribute bonuses `Zombie.handleAttributes` draws from its own random. */
-    private static final Set<String> WHOLE = Set.of("minecraft:witch", "minecraft:villager", "minecraft:zombie_villager", "minecraft:cow", "minecraft:pig", "minecraft:sheep", "minecraft:chicken", "minecraft:horse", "minecraft:donkey", "minecraft:chest_minecart", "minecraft:item_frame", "minecraft:elder_guardian", "minecraft:evoker", "minecraft:vindicator", "minecraft:shulker", "minecraft:iron_golem", "minecraft:cat");
+    /** The types of entity a `structured` op writes whole, as Calcite makes them (CAL-87, CAL-270, CAL-200, CAL-201, CAL-318), not a drowned, whose attribute bonuses `Zombie.handleAttributes` draws from its own random. */
+    private static final Set<String> WHOLE = Set.of("minecraft:witch", "minecraft:villager", "minecraft:zombie_villager", "minecraft:cow", "minecraft:pig", "minecraft:sheep", "minecraft:chicken", "minecraft:horse", "minecraft:donkey", "minecraft:chest_minecart", "minecraft:item_frame", "minecraft:elder_guardian", "minecraft:evoker", "minecraft:vindicator", "minecraft:shulker", "minecraft:iron_golem", "minecraft:cat", "minecraft:piglin", "minecraft:piglin_brute", "minecraft:hoglin", "minecraft:allay");
 
     /** A saved list of attributes in order of their IDs, as the attribute map keeps no order two runs share. */
     private static net.minecraft.nbt.ListTag sortedAttributes(net.minecraft.nbt.ListTag list) {
@@ -172,6 +172,7 @@ final class FeaturesProbe implements Probe {
         long seed;
         StructureManager structures;
         EnvironmentAttributeSystem attributes;
+        ResourceKey<net.minecraft.world.level.Level> key;
 
         // Never run: the level is made with `Unsafe.allocateInstance`.
         private Level() {
@@ -181,6 +182,12 @@ final class FeaturesProbe implements Probe {
         @Override
         public DimensionType dimensionType() {
             return type;
+        }
+
+        // The level's key, which a piglin brute's home remembers it by (CAL-318).
+        @Override
+        public ResourceKey<net.minecraft.world.level.Level> dimension() {
+            return key;
         }
 
         @Override
@@ -513,6 +520,9 @@ final class FeaturesProbe implements Probe {
             fake.source.state = state;
             fake.source.generator = generator;
             fake.type = dimensionType(access, id);
+            fake.key = id.getPath().equals("nether")
+                    ? net.minecraft.world.level.Level.NETHER
+                    : id.getPath().equals("end") ? net.minecraft.world.level.Level.END : net.minecraft.world.level.Level.OVERWORLD;
             fake.registries = access;
             fake.seed = seed;
             // A server, made without its constructor, whose only part features ask for is its
@@ -549,10 +559,7 @@ final class FeaturesProbe implements Probe {
                     if (structureState == null) {
                         structureState = generator.createState(access.lookupOrThrow(Registries.STRUCTURE_SET), state, seed);
                     }
-                    ResourceKey<net.minecraft.world.level.Level> dimension = id.getPath().equals("nether")
-                            ? net.minecraft.world.level.Level.NETHER
-                            : id.getPath().equals("end") ? net.minecraft.world.level.Level.END : net.minecraft.world.level.Level.OVERWORLD;
-                    starts = StructuresProbe.startsAround(access, generator, structureState, templates, dimension, heights, containers, new ChunkPos(cx, cz), 9);
+                    starts = StructuresProbe.startsAround(access, generator, structureState, templates, fake.key, heights, containers, new ChunkPos(cx, cz), 9);
                     StructureManager startsManager = StructuresProbe.manager(starts);
                     for (int dz = -1; dz <= 1; dz++) {
                         for (int dx = -1; dx <= 1; dx++) {
