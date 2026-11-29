@@ -120,7 +120,7 @@ import world.random_sequences.{RandomSequences, SequenceRandom}
 import world.containers.{Opening, Part, chest_parts, items_at, shulker_event, start_open, stop_open}
 import world.container_loot.{removed_loot, unpack_loot}
 import world.copper.{first as copper_first, previous as copper_previous, waxed, weathers}
-import world.block_updates.{after_removal, command_block_automatic, dripleaf_entered, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
+import world.block_updates.{after_removal, blank, command_block_automatic, dripleaf_entered, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
 import world.pistons.{moving_pieces, tick_moving, trigger_event}
 import world.speleothem.{DripShapes}
 import world.bone_meal.{Meal, grow_crop, grow_water_plant}
@@ -875,6 +875,9 @@ pub struct Level {
     // Each held chunk's inhabited time, where it isn't 0: as it was saved, and a tick more each
     // tick mobs may spawn in it, `incrementInhabitedTime` (CAL-145).
     inhabited: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
+    // The test blocks triggered, by place, `TestBlockEntity.triggered`, which isn't saved
+    // (CAL-376).
+    test_triggered: Set<i64> = Set<i64>()
     lines: List<Entry> = List<Entry>()
     /// The templates the server holds by ID, `StructureTemplateManager`'s `structureRepository`
     /// where a structure block saved one, `getOrCreate`, which every level has (CAL-415).
@@ -2810,6 +2813,8 @@ impl Level {
         self.columns.own_block_entities(k)
         // Read from its tag, its vibration's particle's sent again (CAL-275).
         self.columns.reloaded.remove(BlockPos { x: x, y: y, z: z }.pack())
+        // A new test block's not triggered (CAL-376).
+        self.test_triggered.remove(BlockPos { x: x, y: y, z: z }.pack())
         self.columns.block_entities[k].insert(BlockPos { x: x, y: y, z: z }, tag)
         self.block_entity_came(BlockPos { x: x, y: y, z: z }.pack())
         self.touched(k)
@@ -5485,6 +5490,8 @@ impl Level {
         _ = self.beacons.remove(pos.pack())
         _ = self.conduits.remove(pos.pack())
         _ = self.brewing.remove(pos.pack())
+        // A test block's triggering goes with it (CAL-376).
+        self.test_triggered.remove(pos.pack())
         _ = self.gateway_cooldowns.remove(pos.pack())
         _ = self.ticker_ids.remove(pos.pack())
         _ = self.ticker_kinds.remove(pos.pack())
@@ -6309,6 +6316,16 @@ impl Level {
             return some(kept)
         }
         let void = f.block_named(String("minecraft:structure_void"))
+        return some(try self.save_box(f, id, (bx, by, bz), size, tag_on(m, "ignoreEntities"), author, void))
+    }
+
+    /// `StructureBlockEntity.saveStructure` of the box from `low` of `size` as the template `id`
+    /// (CAL-415, CAL-376): each block in it but those of `skipped`, with its block entity's data,
+    /// then by `author`, and kept; its entities too unless `ignore_entities`.
+    pub fn save_box(mut self, f: Facts, id: String, low: (i32, i32, i32), size: (i32, i32, i32), ignore_entities: bool, author: String, skipped: u32?) -> Shared<Template> ! Thrown {
+        let (bx, by, bz) = low
+        let (sx, sy, sz) = size
+        let void = skipped
         var blocks = List<(i32, i32, i32, u32, JavaHashMap<String, Tag>?)>()
         for py in by..by + sy {
             for pz in bz..bz + sz {
@@ -6332,10 +6349,10 @@ impl Level {
         let kept = Shared(template_from(f, size, blocks, List<EntityInfo>(), author.copy()))
         self.keep_template(id, kept.copy())
         // Its entities, `fillEntityList`, which the network has, given it before it's shared.
-        if not tag_on(m, "ignoreEntities") {
+        if not ignore_entities {
             self.entity_fills.push((id.copy(), (bx, by, bz), size))
         }
-        return some(kept)
+        return kept
     }
 
     // The template `t` held by `id` in this level, for the network to give the others (CAL-415).
@@ -6522,6 +6539,64 @@ impl Level {
             _ = self.templates.remove(id)
             self.templates_changed.push((id.copy(), none))
         }
+    }
+
+    /// The mode of the test block at x, y, z, its state's `mode` as `findTestBlocks` reads it
+    /// (CAL-376), or none where there's no test block there.
+    pub fn test_block_mode(self, x: i32, y: i32, z: i32) -> String? {
+        let block = self.test_block_id() else return none
+        let shared = self.shared_env() else return none
+        let Env { facts: f, .. } = shared.value
+        let state = match self.state(f, x, y, z) {
+            ok(s) => s,
+            err(_) => f.ids.air_state,
+        }
+        if f.block(state) != block {
+            return none
+        }
+        return some(f.get_name(state, "mode") ?? String("start"))
+    }
+
+    /// Whether the test block at x, y, z has been triggered since it was last reset,
+    /// `TestBlockEntity.hasTriggered` (CAL-376).
+    pub fn test_block_has_triggered(self, x: i32, y: i32, z: i32) -> bool {
+        return self.test_triggered.contains(BlockPos { x: x, y: y, z: z }.pack())
+    }
+
+    /// The message of the test block at x, y, z, `getMessage` (CAL-376).
+    pub fn test_block_message(self, x: i32, y: i32, z: i32) -> String {
+        let saved = self.block_entity_tag(x, y, z) else return String()
+        let Tag.Compound(m) = saved else return String()
+        return tag_text(m, "message")
+    }
+
+    /// `TestBlockEntity.reset` of the test block at x, y, z, of `mode` (CAL-376): not triggered;
+    /// a start's unpowered, the blocks around told.
+    pub fn reset_test_block(mut self, x: i32, y: i32, z: i32, mode: String) {
+        self.test_triggered.remove(BlockPos { x: x, y: y, z: z }.pack())
+        if mode == "start" {
+            self.set_block_entity_value(x, y, z, "powered", Tag.Byte(0i8))
+            if let block = self.test_block_id() {
+                self.update_neighbours(x, y, z, block)
+            }
+        }
+    }
+
+    // `TestBlockEntity.log` of the test block at x, y, z, of `mode` (CAL-376): its message, where
+    // it isn't blank, in the server's log with its mode and place.
+    fn log_test_block(mut self, x: i32, y: i32, z: i32, mode: String) {
+        let message = self.test_block_message(x, y, z)
+        if blank(message) {
+            return
+        }
+        self.lines.push(Entry.info("Test {mode} (at BlockPos\{x={x}, y={y}, z={z}\}): {message}"))
+    }
+
+    // The test block's block, by its ID (CAL-376).
+    fn test_block_id(self) -> u32? {
+        let shared = self.shared_env() else return none
+        let Env { facts: f, .. } = shared.value
+        return f.block_named(String("minecraft:test_block"))
     }
 
     /// The entities the placements since the last ask added, saved, in order, and whether each is
@@ -9668,6 +9743,20 @@ impl BlockLevel for Level {
             _ = try self.structure_block_save(f, x, y, z)
         } else if mode == "LOAD" {
             _ = self.structure_block_load(f, x, y, z, false)
+        }
+    }
+
+    fn test_block_triggered(mut self, x: i32, y: i32, z: i32, mode: String) {
+        if mode == "start" {
+            self.set_block_entity_value(x, y, z, "powered", Tag.Byte(1i8))
+            if let block = self.test_block_id() {
+                self.update_neighbours(x, y, z, block)
+            }
+        } else {
+            self.test_triggered.insert(BlockPos { x: x, y: y, z: z }.pack())
+        }
+        if mode == "start" or mode == "log" {
+            self.log_test_block(x, y, z, mode)
         }
     }
 
