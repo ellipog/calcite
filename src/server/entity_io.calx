@@ -25,10 +25,11 @@ import worldgen.references.{chunk_key}
 // The most chunks the thread holds to write together.
 const WRITE_BATCH: usize = 64
 
-// What the thread's asked: a chunk to read, a chunk's NBT to write, or none to clear it, and to
-// close the files.
+// What the thread's asked: a chunk to read, a chunk's NBT to write, or none to clear it, every
+// saved chunk with a record in it (CAL-450), and to close the files.
 enum Ask {
     Read(ChunkPos)
+    Recorded(Sender<List<(ChunkPos, Tag)>>)
     Write(ChunkPos, Tag?)
     Close
 }
@@ -81,6 +82,13 @@ impl Task for EntityIoThread {
                     done.send(EntityDone.Read(pos, lines, read))
                     self.waker.wake()
                 },
+                Ask.Recorded(to) => {
+                    if not writes.is_empty() {
+                        write_out(mut storage, mut writes, mut pending, mut done, self.waker)
+                    }
+                    var reply = to
+                    reply.send(recorded(mut storage))
+                },
                 Ask.Write(pos, tag) => {
                     if not closed {
                         let bytes: List<u8>? = match tag {
@@ -112,6 +120,48 @@ impl Task for EntityIoThread {
             }
         }
     }
+}
+
+// Every chunk saved in the folder's region files that has a record in a section, `Records`, as a
+// `poi` folder saves them, with its NBT, region by region; what can't be read is passed over.
+fn recorded(storage: mut RegionStorage) -> List<(ChunkPos, Tag)> {
+    var out = List<(ChunkPos, Tag)>()
+    var ignored = List<Entry>()
+    for region in storage.regions() {
+        let bits = storage.presence(region, mut ignored)
+        for i in 0..1024 {
+            if bits[usize.wrap(i >> 6)] & (1u64 << u64.wrap(i & 63)) == 0 {
+                continue
+            }
+            let pos = ChunkPos { x: (region.x << 5) + (i & 31), z: (region.z << 5) + (i >> 5) }
+            match storage.read(pos, mut ignored) {
+                ok(some(t)) => {
+                    if has_records(t) {
+                        out.push((pos, t))
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    return out
+}
+
+// Whether a `poi` chunk's NBT `t` has a section with a record in it.
+fn has_records(t: Tag) -> bool {
+    let Tag.Compound(root) = t else return false
+    let sections = root.find("Sections") else return false
+    let Tag.Compound(each) = sections else return false
+    for (_, s) in each {
+        let Tag.Compound(section) = s else continue
+        let records = section.find("Records") else continue
+        if let Tag.List(list) = records {
+            if not list.is_empty() {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 // Writes the chunks held, each that fails logging vanilla's `Failed to store entity chunk` line.
@@ -181,6 +231,16 @@ impl EntityJobs {
     pub fn write(mut self, pos: ChunkPos, tag: own Tag?) {
         self.start()
         self.to_asks.send(Ask.Write(pos, tag))
+    }
+
+    /// Every chunk saved in the folder with a point of interest in it, and its NBT, read on the
+    /// thread once what it holds to write is written, which this waits for (CAL-450).
+    pub fn recorded(mut self) -> List<(ChunkPos, Tag)> {
+        self.start()
+        var reply = Receiver<List<(ChunkPos, Tag)>>()
+        self.to_asks.send(Ask.Recorded(reply.sender()))
+        let got = reply.wait() else return List<(ChunkPos, Tag)>()
+        return got
     }
 
     /// Has the thread, if it's started, write what it holds and close the files, as the server

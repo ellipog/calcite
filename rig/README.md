@@ -555,6 +555,8 @@ The `explorer-maps` configuration is `locate`'s world and bot, which has `loot r
 
 The `explorer-claimed` configuration is `locate`'s world with the mineshaft that starts at chunk 8, 9, the one nearest, saved with a reference, as a map made in an earlier run leaves it, and that chunk not read since. Its bot is given a treasure map to the nearest mineshaft that skips what's claimed, which passes it over for the one at -15, 2, and then one that doesn't, which finds it ([CAL-451](https://acta.aaenz.no/aaen-studios/calcite#CAL-451)). Against vanilla it matches but for the light updates of chunks at the edge of the view as the searches make their neighbours.
 
+The `locate-saved` configuration is `locate`'s world with a lodestone saved at 2000, 64, 8 in its Overworld's `poi` folder, as a chunk let go of in an earlier run leaves it, and that chunk not read since. Its bot runs `locate poi` of a lodestone from the spawn, which vanilla's search, 256 out, doesn't reach and Calcite's finds in the folder, as [`locate-poi-anywhere`](differences/locate-poi-anywhere.md) says; then of the village's, which each finds near; then of a lodestone again ([CAL-450](https://acta.aaenz.no/aaen-studios/calcite#CAL-450)).
+
 
 The `drown` configuration, at a view of 2, loads [`drown.txt`](fixtures/drown.txt)'s world: a temperate cow without AI sealed in a stone tank of water four deep, its air nearly gone, without natural spawning. It drowns as both servers watch, hurt in its own tick every 20 ticks once its air's run out, with its entity event 67, damage event and hurt sound, till the fifth hurt kills it, its death sound, its loot from its table's random sequence dropped in the water and its entity event 3, and it's gone 20 ticks later ([D424](../docs/decisions.md)).
 

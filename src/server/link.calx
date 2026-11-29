@@ -158,6 +158,8 @@ const JSON_FILE: u8 = 26
 const LOOK: u8 = 27
 // What the server read of a chunk's saved structure starts on its own thread (CAL-451).
 const STARTS: u8 = 28
+// What the server read on its own thread of the chunks saved with points of interest (CAL-450).
+const SAVED_POIS: u8 = 29
 // What it sends and logs, which a replay compares with what it sends and logs:
 const SENT: u8 = 32
 const LOGGED: u8 = 33
@@ -192,6 +194,7 @@ fn kind_name(tag: u8) -> String {
         POIS => String("read a POI chunk"),
         LOOK => String("took what the generator found saved of a chunk"),
         STARTS => String("read a chunk's saved structure starts"),
+        SAVED_POIS => String("read the saved chunks with points of interest"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -562,14 +565,39 @@ impl Link {
         self.put(STARTS, w)
     }
 
+    /// Records what the server read on its own thread of the chunks of dimension `dim` saved with
+    /// a point of interest in them, for a `locate poi` that looks past those it knows (CAL-450):
+    /// each with its NBT. The server records these as it does `starts_read`'s.
+    pub fn saved_pois_read(mut self, dim: usize, chunks: List<(ChunkPos, Tag)>) {
+        if not self.recording() {
+            return
+        }
+        var w = Writer.new()
+        w.varint(i32.wrap(dim))
+        var each = List<Tag>()
+        for (pos, t) in chunks {
+            var m = JavaHashMap<String, Tag>()
+            m.insert("X", Tag.Int(pos.x))
+            m.insert("Z", Tag.Int(pos.z))
+            m.insert("Data", t.copy())
+            each.push(Tag.Compound(m))
+        }
+        var bytes = List<u8>()
+        Tag.List(each).write_unnamed(mut bytes)
+        w.raw(bytes)
+        self.put(SAVED_POIS, w)
+    }
+
     /// Replaying, the reads of saved structure starts the recording made as it handled what it
-    /// was handed last, in order, `starts_read`'s: each with its dimension and chunk. They're
-    /// recorded after what else it asked for then, so they're taken from ahead of those, which
-    /// stay to be asked for.
-    pub fn starts_answers(mut self) -> List<(usize, ChunkPos, Tag?)> {
+    /// was handed last, in order, `starts_read`'s, each with its dimension and chunk; and its
+    /// reads of the chunks saved with points of interest, `saved_pois_read`'s, each with its
+    /// dimension. They're recorded after what else it asked for then, so they're taken from
+    /// ahead of those, which stay to be asked for.
+    pub fn starts_answers(mut self) -> (List<(usize, ChunkPos, Tag?)>, List<(usize, List<(ChunkPos, Tag)>)>) {
         var out = List<(usize, ChunkPos, Tag?)>()
+        var pois = List<(usize, List<(ChunkPos, Tag)>)>()
         if not self.replaying() or self.stopped != none {
-            return out
+            return (out, pois)
         }
         var passed = List<Record>()
         while let record = self.inputs.pop_first() {
@@ -577,6 +605,14 @@ impl Link {
                 var r = Reader.new(record.body)
                 match read_starts(mut r) {
                     ok(got) => out.push(got),
+                    err(e) => self.damaged(e),
+                }
+                continue
+            }
+            if record.tag == SAVED_POIS {
+                var r = Reader.new(record.body)
+                match read_saved_pois(mut r) {
+                    ok(got) => pois.push(got),
                     err(e) => self.damaged(e),
                 }
                 continue
@@ -590,7 +626,7 @@ impl Link {
         while let record = passed.pop() {
             self.inputs.push_first(record)
         }
-        return out
+        return (out, pois)
     }
 
     /// Replaying, stops the replay where the server was handed something it didn't ask for, as
@@ -1185,10 +1221,33 @@ fn read_starts(r: mut Reader) -> (usize, ChunkPos, Tag?) ! DecodeError {
     }
 }
 
+// A read of the chunks saved with points of interest, as `saved_pois_read` records it: its
+// dimension, then each chunk and its NBT.
+fn read_saved_pois(r: mut Reader) -> (usize, List<(ChunkPos, Tag)>) ! DecodeError {
+    let dim = usize.wrap(try r.varint())
+    let bytes = r.rest()
+    var at: usize = 0
+    var accounter = Accounter.unlimited()
+    let all = match read_unnamed(bytes, mut at, mut accounter) {
+        ok(t) => t,
+        err(_) => fail DecodeError { message: String("a read of saved points of interest isn't NBT") },
+    }
+    let Tag.List(each) = all else fail DecodeError { message: String("a read of saved points of interest isn't a list") }
+    var out = List<(ChunkPos, Tag)>()
+    for e in each {
+        let Tag.Compound(m) = e else fail DecodeError { message: String("a saved chunk with points of interest isn't a compound") }
+        let x = m.find("X") else fail DecodeError { message: String("a saved chunk with points of interest has no X") }
+        let z = m.find("Z") else fail DecodeError { message: String("a saved chunk with points of interest has no Z") }
+        let data = m.find("Data") else fail DecodeError { message: String("a saved chunk with points of interest has no data") }
+        out.push((ChunkPos { x: x.number_int() ?? 0, z: z.number_int() ?? 0 }, data.copy()))
+    }
+    return (dim, out)
+}
+
 // Whether a record of the kind `tag` is something the server asked for as it handled what it
 // was handed, rather than what its loop hands it.
 fn asked(tag: u8) -> bool {
-    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS
+    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS
 }
 
 // A JSON file's read, as `json_file` records it, its lines added to `lines`: its path and its
