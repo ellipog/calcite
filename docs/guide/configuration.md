@@ -58,7 +58,7 @@ Calcite reads vanilla's lists as it starts, as vanilla writes them, and writes a
 | `banned-players.json` | Banned players, with the reason and when the ban ends, if it does |
 | `banned-ips.json` | Banned addresses |
 
-Players are told what vanilla tells them: that they're banned, why and until when, that they aren't on the whitelist, or that the server is full. The lists are read once, so restart the server after changing one, until the commands that change them come in Phase 6.
+Players are told what vanilla tells them: that they're banned, why and until when, that they aren't on the whitelist, or that the server is full. `ban`, `pardon`, `whitelist`, `op` and `deop` change the lists and save them, as vanilla's do. A list changed by hand is read again when the server starts, or for the whitelist on `whitelist reload`.
 
 ## Tries to log in
 

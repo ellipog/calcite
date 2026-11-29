@@ -6,21 +6,43 @@ module rig.command_parse
 
 import command.dispatcher.{Argument, BlockNames, BlockTag, ResourceNames, Tree, Value, entity_type_names, entity_types, finish, parse}
 import command.item_test.{HOLDS}
-import nbt.tag.{Tag}
 import json.tree.{Json, Member, as_i32, as_string, take}
 import registry.components.{ItemCodecs}
 import registry.loot_tables.{LootCodecs}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
 import rig.frame.{Outcome}
+import pack.data.{Data}
 import server.commands.{registry_resource_names}
+import server.play.{block_states}
+import worldgen.facts.{Facts}
+import worldgen.features.{FeatureCheck}
+import worldgen.predicates.{Readers}
 import world.states.{StateCodec}
 
+/// What `place feature` reads a feature given whole with, of vanilla's data `zip` and the block,
+/// fluid and biome registries of `r` (CAL-373); none where they aren't there.
+pub fn feature_check(zip: own Data, r: Registries) -> Shared<FeatureCheck>? {
+    let b = r.find_builtin(String("block")) else return none
+    let f = r.find_builtin(String("fluid")) else return none
+    let biomes = r.find(String("worldgen/biome")) else return none
+    let table = match block_states(r) {
+        ok(t) => t,
+        err(_) => return none,
+    }
+    let facts = match Facts.new(r.builtin[b], r.builtin[f], table) {
+        ok(x) => x,
+        err(_) => return none,
+    }
+    let rd = Readers { blocks: r.builtin[b].copy(), fluids: r.builtin[f].copy(), biomes: r.synced[biomes].copy() }
+    return some(Shared(FeatureCheck { zip: zip, facts: facts, rd: rd }))
+}
+
 /// The tree a case reads against: vanilla's commands, the names their resource arguments look up
-/// of `r`, and the codecs their items, loot and blocks read with, made once. It reads as the
-/// validation context vanilla's probe reads with: every tag there, and the reloadable registries
-/// not looked up.
-pub fn command_tree(r: Shared<Registries>) -> Tree {
+/// of `r`, and the codecs their items, loot, blocks and features read with, made once. It reads
+/// as the validation context vanilla's probe reads with: every tag there, and the reloadable
+/// registries not looked up.
+pub fn command_tree(r: Shared<Registries>, features: own Shared<FeatureCheck>?) -> Tree {
     var t = Tree.vanilla()
     var clocks = List<Identifier>()
     if let at = r.value.find(String("world_clock")) {
@@ -37,6 +59,7 @@ pub fn command_tree(r: Shared<Registries>) -> Tree {
     items.every_tag = true
     t.items = some(Shared(items))
     t.loot = some(Shared(LootCodecs.new(r.copy())))
+    t.features = features
     t.validating = true
     if let b = r.value.find_builtin(String("block")) {
         let states = StateCodec.new(r.value.builtin[b])
@@ -110,21 +133,14 @@ pub fn run_command_parse(input: own List<Member>, t: Tree) -> Outcome {
 }
 
 // What of the argument `a` Calcite doesn't read as vanilla's parse does, but as the command runs:
-// a feature given whole, which the generator reads (CAL-373), and a data component predicate's
-// value in an item predicate, which `world.loot` tests (CAL-355).
+// a data component predicate's value in an item predicate that wasn't checked as its codec reads
+// it, which `world.loot` tests (CAL-471).
 fn unread(a: Argument) -> String? {
-    if let Value.Loot(tag) = a.value {
-        if a.name == "feature" {
-            if let Tag.Compound(_) = tag {
-                return some(String("Reading a feature given whole as place reads its arguments (CAL-373)"))
-            }
-        }
-    }
     if let Value.ItemTest(test) = a.value {
         for terms in test.all {
             for term in terms {
-                if term.kind == HOLDS {
-                    return some(String("Reading a data component predicate's value in an item predicate (CAL-355)"))
+                if term.kind == HOLDS and term.unchecked {
+                    return some(String("Reading a data component predicate's value with its codec's errors in an item predicate (CAL-471)"))
                 }
             }
         }

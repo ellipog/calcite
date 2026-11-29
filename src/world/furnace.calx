@@ -14,6 +14,8 @@ import world.block_level.{BlockLevel, update_output_signal}
 import world.container_loot.{items_of}
 import world.crafting.{crafting_remainder}
 import world.drops.{DropLevel, spill_stack}
+import world.event_source.{EventSource}
+import world.game_events.{post}
 import world.level_writer.{UPDATE_LIMIT}
 import world.loot.{Loot, LootParams, context_float, context_int}
 import world.menu.{count_of, same_components, with_count}
@@ -188,6 +190,142 @@ pub fn furnace_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
             try update_output_signal(f, mut level, f.block(shown), x, y, z)
         }
     }
+}
+
+/// `CampfireBlockEntity.cookTick` of the campfire `state` at x, y, z, `lit`, or else its
+/// `cooldownTick` (CAL-465). Lit, each of its 4 slots holding food cooks a tick more, and done,
+/// `cookingTime`, the food's `campfire_cooking` recipe's result, or the food itself where none
+/// takes it, is spilled from the block's corner, `Containers.dropItemStack`, the slot emptied, the
+/// block sent again, `sendBlockUpdated`, and `BLOCK_CHANGE` made by nothing posted. Not lit, each
+/// slot's cooking goes back 2 ticks, no lower than 0 nor higher than its time. Where any slot held
+/// food, or went back, `setChanged`: its chunk to save and the comparators by it told.
+pub fn campfire_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, lit: bool) ! Thrown {
+    let saved = level.block_entity_tag(x, y, z) else return
+    let Tag.Compound(tags) = saved else return
+    var slots = campfire_slots(tags)
+    var times = four_ints(tags, "CookingTimes")
+    let totals = four_ints(tags, "CookingTotalTimes")
+    var changed = false
+    var emptied = false
+    if lit {
+        for i in 0..4usize {
+            let stack = slots[i].copy() else continue
+            changed = true
+            times[i] += 1
+            if times[i] < totals[i] {
+                continue
+            }
+            let shared = level.world_loot() else {
+                level.unimplemented(String("A campfire's cooking where the world has no recipes"))
+                return
+            }
+            var result = stack.copy()
+            if let r = cooking_for(shared.value, String("minecraft:campfire_cooking"), some(stack.copy())) {
+                let recipe = shared.value.cooking[r].copy()
+                // `assemble`, the result's template made a stack, its count 1 where it gives none.
+                if let made = with_count(recipe.result.copy(), count_of(some(recipe.result.copy()))) {
+                    result = made
+                }
+            }
+            spill_stack(mut level, x, y, z, some(result))
+            slots[i] = none
+            emptied = true
+            level.keep_block_entity_value(x, y, z, "Items", items_of(slots.copy()))
+            level.send_block_updated(x, y, z)
+            try post(f, mut level, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(state))
+        }
+    } else {
+        for i in 0..4usize {
+            if times[i] > 0 {
+                changed = true
+                let back = times[i] - 2
+                times[i] = if back < 0 { 0 } else { back.min(totals[i]) }
+            }
+        }
+    }
+    if not changed {
+        return
+    }
+    level.keep_block_entity_value(x, y, z, "CookingTimes", Tag.IntArray(times))
+    if emptied {
+        level.keep_block_entity_value(x, y, z, "Items", items_of(slots))
+    }
+    // `BlockEntity.setChanged(level, pos, state)`.
+    level.touch_block_entity(x, y, z)
+    try update_output_signal(f, mut level, f.block(state), x, y, z)
+}
+
+/// `CampfireBlockEntity.placeFood` of `held` on the campfire `state` at x, y, z (CAL-465): 1 where
+/// it's placed, in the first empty slot, by its `campfire_cooking` recipe, its time that recipe's
+/// and its cooking from 0, one of it, then `markUpdated`, its chunk to save, the comparators by it
+/// told and the block sent again; 0 where it's food a campfire cooks but no slot's empty; -1 where
+/// no campfire recipe takes it, `CAMPFIRE_INPUT`, or the world has no recipes.
+pub fn campfire_place<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, held: Tag?) -> i32 ! Thrown {
+    let shared = level.world_loot() else return -1
+    let r = cooking_for(shared.value, String("minecraft:campfire_cooking"), held.copy()) else return -1
+    let saved = level.block_entity_tag(x, y, z) else return 0
+    let Tag.Compound(tags) = saved else return 0
+    var slots = campfire_slots(tags)
+    var times = four_ints(tags, "CookingTimes")
+    var totals = four_ints(tags, "CookingTotalTimes")
+    for i in 0..4usize {
+        if slots[i] != none {
+            continue
+        }
+        totals[i] = shared.value.cooking[r].time
+        times[i] = 0
+        slots[i] = with_count(held.copy() ?? Tag.End, 1)
+        level.keep_block_entity_value(x, y, z, "Items", items_of(slots))
+        level.keep_block_entity_value(x, y, z, "CookingTimes", Tag.IntArray(times))
+        level.keep_block_entity_value(x, y, z, "CookingTotalTimes", Tag.IntArray(totals))
+        level.touch_block_entity(x, y, z)
+        try update_output_signal(f, mut level, f.block(state), x, y, z)
+        level.send_block_updated(x, y, z)
+        return 1
+    }
+    return 0
+}
+
+// A campfire's 4 slots from what it saved, `Items`, none for each empty one.
+fn campfire_slots(tags: JavaHashMap<String, Tag>) -> List<Tag?> {
+    var slots: List<Tag?> = [none, none, none, none]
+    if not tags.contains("Items") {
+        return slots
+    }
+    let Tag.List(items) = tags["Items"] else return slots
+    for item in items {
+        let Tag.Compound(m) = item else continue
+        if not m.contains("Slot") {
+            continue
+        }
+        let at = match m["Slot"] {
+            Tag.Byte(b) => i32(b) & 255,
+            _ => continue,
+        }
+        if at >= 4 {
+            continue
+        }
+        var stack = m.copy()
+        _ = stack.remove("Slot")
+        if count_of(some(Tag.Compound(stack.copy()))) > 0 {
+            slots[usize.wrap(at)] = some(Tag.Compound(stack))
+        }
+    }
+    return slots
+}
+
+// The 4 ints of the int array `key` a campfire saved, 0 for each it hasn't, as `getIntArray`'s
+// `System.arraycopy` of no more than its length reads them.
+fn four_ints(tags: JavaHashMap<String, Tag>, key: str) -> List<i32> {
+    var out: List<i32> = [0, 0, 0, 0]
+    if not tags.contains(key) {
+        return out
+    }
+    let Tag.IntArray(values) = tags[key] else return out
+    for i in 0..values.len().min(4usize) {
+        out[i] = values[i]
+    }
+    return out
 }
 
 /// A furnace's menu's data, `dataAccess`, from what it saved as, `saved` (CAL-336): its fuel's

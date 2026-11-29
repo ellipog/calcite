@@ -95,6 +95,13 @@ pub struct BeaconState {
     pub levels: i32 = 0
 }
 
+/// What a conduit's block entity keeps unsaved (CAL-465): whether it's on, `isActive`, and the
+/// game time after which its short ambient sound next plays, `nextAmbientSoundActivation`.
+pub struct ConduitState {
+    pub active: bool = false
+    pub next_ambient: i64 = 0
+}
+
 /// A bee a hive lets out, `releaseOccupant` (CAL-177): where it comes out; its tag as it was in
 /// the hive, without what it loses, `IGNORED_BEE_TAGS`; the hive; how long it was in; the flower
 /// the hive passed it, where it did; and whether it delivered honey, so drops its nectar. Let out
@@ -135,6 +142,13 @@ pub struct BeaconPulse {
     pub primary: String
     pub secondary: String
     pub lit: bool = false
+    /// A conduit's pulse rather than a beacon's, its frame's count of places, or -1 (CAL-465).
+    pub conduit: i32 = -1
+    /// Potent sulfur's pulse rather than a beacon's, `world.potent_sulfur`'s kind of it, or -1;
+    /// the height of its gas's source, `top`; and, for a launch, its `levels` the blocks its
+    /// force reaches (CAL-465).
+    pub sulfur: i32 = -1
+    pub top: i32 = 0
 }
 
 /// A shulker box's `AnimationStatus`, by its ordinal (CAL-144).
@@ -329,6 +343,8 @@ pub interface BlockLevel {
     fn will_tick_this_tick(mut self, block: u32, x: i32, y: i32, z: i32) -> bool
     /// `getGameTime` (CAL-116).
     fn time_now(self) -> i64
+    /// `getSeed`, the world's seed (CAL-465).
+    fn level_seed(self) -> i64
     /// `RedstoneTorchBlock.isToggledTooFrequently`: the level's torches' recent toggles, with
     /// one at `x`, `y`, `z` now if `add`, and whether that place has 8 of them (CAL-116).
     fn torch_toggled(mut self, x: i32, y: i32, z: i32, add: bool) -> bool
@@ -506,6 +522,11 @@ pub interface BlockLevel {
     fn beacon(self, x: i32, y: i32, z: i32) -> BeaconState
     /// What the beacon at `x`, `y`, `z` keeps unsaved set to `b` (D520).
     fn set_beacon(mut self, x: i32, y: i32, z: i32, b: BeaconState)
+    /// What the conduit at `x`, `y`, `z` keeps unsaved (CAL-465), a fresh one's where it's kept
+    /// none yet.
+    fn conduit(self, x: i32, y: i32, z: i32) -> ConduitState
+    /// What the conduit at `x`, `y`, `z` keeps unsaved set to `c` (CAL-465).
+    fn set_conduit(mut self, x: i32, y: i32, z: i32, c: ConduitState)
     /// What the end gateway at `x`, `y`, `z` keeps unsaved, its cooldown in ticks,
     /// `teleportCooldown`, 0 as it's made or loaded (D592).
     fn gateway_cooldown(self, x: i32, y: i32, z: i32) -> i32
@@ -607,6 +628,10 @@ pub interface BlockLevel {
     /// `playSound(null, x, y, z, sound, source, volume, pitch)` from the sound source `source`, by
     /// `world.body`'s numbers (CAL-378).
     fn play_sound_in(mut self, x: f64, y: f64, z: f64, sound: own String, source: i32, volume: f32, pitch: f32)
+    /// `GameEvent.BLOCK_DESTROY` at the middle of x, y, z, made by `by`, the block `state` broken
+    /// there, `Context.of(breaker, state)`, as `destroyBlock` posts it once the block's set
+    /// (CAL-466).
+    fn block_destroyed(mut self, f: Facts, x: i32, y: i32, z: i32, by: EventSource, state: u32) ! Thrown
 }
 
 /// `Block.updateOrDestroy`: the block at `x`, `y`, `z`, `old`, made `new` as its shape changed,
@@ -632,9 +657,9 @@ pub fn remove_block<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32,
 
 /// `Level.destroyBlock`: the block at `x`, `y`, `z` broken, with what its players see, unless
 /// it's fire, and left as the fluid it held, with what it drops if `drop`, which comes with
-/// items, the entity of the ID `breaker` what broke it, where something did (CAL-159). Whether it
-/// was broken.
-pub fn destroy_block<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, drop: bool, breaker: i32?, limit: i32) -> bool ! Thrown {
+/// items, `breaker` what broke it, where something did (CAL-159); broken, `BLOCK_DESTROY` made by
+/// it (CAL-466). Whether it was broken.
+pub fn destroy_block<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, drop: bool, breaker: EventSource?, limit: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = e
     let state = try level.state(f, x, y, z)
     if f.is_air(state) {
@@ -649,9 +674,43 @@ pub fn destroy_block<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: 
     }
     if drop {
         let be = if f.has_block_entity(state) { level.block_entity_tag(x, y, z) } else { none }
-        level.drop_resources(f, state, x, y, z, be, breaker, none)
+        let by: i32? = if let b = breaker { some(b.id) } else { none }
+        level.drop_resources(f, state, x, y, z, be, by, none)
     }
-    return level.set_block_limited(x, y, z, legacy_block(f, state), 3, limit)
+    let destroyed = level.set_block_limited(x, y, z, legacy_block(f, state), 3, limit)
+    if destroyed {
+        try level.block_destroyed(f, x, y, z, breaker ?? EventSource {}, state)
+    }
+    return destroyed
+}
+
+/// `DragonEggBlock.teleport` of the dragon egg `state` at `x`, `y`, `z`, hit or used (CAL-465): up
+/// to 1000 tries, each a place up to 15 off across and 7 up or down, drawn from the level's
+/// random, x's, y's and z's each a draw less another; the first that's air over what isn't, in
+/// the world border and the build height, gets it, with level event 2015 at where it was, the
+/// difference packed, `BlockUtil.packDifferenceInPosition`, set with flags 2, and where it was
+/// emptied, `removeBlock`.
+pub fn dragon_egg_teleport<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+    for _ in 0..1000 {
+        let ax = level.next_int_below(16)
+        let bx = level.next_int_below(16)
+        let ay = level.next_int_below(8)
+        let by = level.next_int_below(8)
+        let az = level.next_int_below(16)
+        let bz = level.next_int_below(16)
+        let (tx, ty, tz) = (x + ax - bx, y + ay - by, z + az - bz)
+        if not f.is_air(try level.state(f, tx, ty, tz)) or f.is_air(try level.state(f, tx, ty - 1, tz)) {
+            continue
+        }
+        if not level.in_border(tx, tz) or not level.in_height(ty) {
+            continue
+        }
+        let packed = ((tx - x + 16) & 255) << 16 | ((ty - y + 8) & 255) << 8 | ((tz - z + 16) & 255)
+        level.level_event(2015, x, y, z, packed)
+        _ = level.set_block_limited(tx, ty, tz, state, 2, UPDATE_LIMIT)
+        _ = try remove_block(f, mut level, x, y, z)
+        return
+    }
 }
 
 /// `Level.updateNeighbourForOutputSignal`: a comparator beside `x`, `y`, `z`, or behind a redstone

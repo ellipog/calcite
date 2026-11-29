@@ -24,9 +24,10 @@ import math.mth.{table_atan2}
 import random.source.{RandomSource}
 import registry.components.{ItemCodecs}
 import world.block_entity_ticks.{play_song, playing_song, song_changed, stop_song, update_signal_strength}
-import world.block_level.{BlockLevel, remove_block, update_output_signal}
+import world.block_level.{BlockLevel, destroy_block, dragon_egg_teleport, remove_block, update_output_signal}
 import world.containers.{Opening, opening}
 import world.drops.{DropLevel}
+import world.furnace.{campfire_place}
 import world.digging.{interact_ore}
 import world.block_updates.{comparator_refresh, play_note}
 import world.level_writer.{UPDATE_LIMIT}
@@ -39,7 +40,7 @@ import worldgen.access.{BlockAccess}
 import worldgen.facts.{DOWN, EAST, Facts, NORTH, SOUTH, UP, WATER_FLUID, WEST, direction_name, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.signals.{wire_connections}
-import worldgen.survive.{direction_property, facing_of}
+import worldgen.survive.{Env, direction_property, facing_of}
 
 /// What a block's use came to, as `ServerPlayerGameMode.useItemOn` reads its
 /// `InteractionResult`: `Pass` and `Fail` go on to the item's use; `Empty`,
@@ -102,6 +103,11 @@ pub enum Handed {
     /// interaction's loot, each stack popped, `popResource`; then the shears' sound for everyone,
     /// where the player is (CAL-333).
     Honeycomb(i32, i32, i32)
+    /// The pumpkin at x, y, z carved toward the way, `PumpkinBlock.useItemOn` with shears
+    /// (CAL-465): `carve/pumpkin` rolled as a block interaction's loot, each stack an item 0.65
+    /// out that way, 0.1 up, thrown out by the level's random; then its carving heard, a carved
+    /// pumpkin set facing that way, flags 11, and `SHEAR` made by the player.
+    Carved(i32, i32, i32, i32)
     /// The berries of the sweet berry bush or cave vines at x, y, z picked by the player,
     /// `SweetBerryBushBlock.useWithoutItem` and `CaveVines.use` (CAL-310): its harvest table
     /// rolled as a block interaction's loot, each stack popped, `popResource`; its sound for
@@ -188,7 +194,7 @@ fn short_name(f: Facts, block: u32) -> String {
 /// has it, what it does to the player put in `handed` (CAL-142). Redstone ore lights; cauldrons,
 /// composters, flower pots, candles, candle cakes, cakes, lecterns, chiseled bookshelves and
 /// decorated pots do what vanilla's do; what other uses do is put in `missing`.
-pub fn use_item_on<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, p: PlaceFacts, items: ItemCodecs, level: mut L, state: u32, x: i32, y: i32, z: i32, u: User, handed: mut List<Handed>, missing: mut List<String>) -> Used ! Thrown {
+pub fn use_item_on<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, p: PlaceFacts, items: ItemCodecs, level: mut L, state: u32, x: i32, y: i32, z: i32, u: User, handed: mut List<Handed>, missing: mut List<String>) -> Used ! Thrown {
     let block = f.block(state)
     let kind = p.use_item_class(block)
     let name = short_name(f, block)
@@ -272,16 +278,31 @@ pub fn use_item_on<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, p: Plac
         try post_used(f, mut level, "block_change", x, y, z, u, none)
         return Used.Done
     } else if kind == "CampfireBlock" {
-        let foods: List<str> = ["minecraft:beef", "minecraft:chicken", "minecraft:cod", "minecraft:kelp", "minecraft:mutton", "minecraft:porkchop", "minecraft:potato", "minecraft:rabbit", "minecraft:salmon"]
-        for food in foods {
-            if holds(u, food) {
-                used = Used.Done
-            }
+        // `CampfireBlock.useItemOn` (CAL-465): food it cooks placed on it, `placeFood`, with
+        // `BLOCK_CHANGE` made by the player, one of it used, `INTERACT_WITH_CAMPFIRE` counted, their
+        // arm swung by the server; food with no slot for it takes the click, `CONSUME`. Lit, what
+        // douses it puts it out: level event 1009, `douse`'s `BLOCK_CHANGE` by the player, unlit
+        // with flags 3, and what's held worn by 1.
+        let placed = try campfire_place(f, mut level, state, x, y, z, u.held.copy())
+        if placed == 1 {
+            try post_used(f, mut level, "block_change", x, y, z, u, some(state))
+            handed.push(Handed.Spent)
+            handed.push(custom_stat("interact_with_campfire"))
+            handed.push(Handed.Swing)
+            return Used.Done
+        }
+        if placed == 0 {
+            handed.push(Handed.Quiet)
+            return Used.Done
         }
         if tagged(items, u, "minecraft:douses_campfires") and f.get_bool(state, "lit") {
-            used = Used.Done
+            level.level_event(1009, x, y, z, 0)
+            try post_used(f, mut level, "block_change", x, y, z, u, none)
+            _ = level.set_block_limited(x, y, z, try f.with_bool(state, "lit", false), 3, UPDATE_LIMIT)
+            handed.push(Handed.Worn(1))
+            return Used.Done
         }
-        done = String("Cooking on and dousing campfires")
+        return Used.Empty
     } else if kind == "CandleBlock" {
         if u.held == none and u.may_build and f.get_bool(state, "lit") {
             try extinguish(f, mut level, state, x, y, z, u.source)
@@ -457,10 +478,16 @@ pub fn use_item_on<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, p: Plac
         }
         return Used.Empty
     } else if kind == "PumpkinBlock" {
-        if holds(u, "minecraft:shears") {
-            used = Used.Done
+        if not holds(u, "minecraft:shears") {
+            return Used.Empty
         }
-        done = String("Carving pumpkins")
+        // Toward the face used, or from the top or bottom the way opposite the player's, `Carved`;
+        // the shears worn by 1 and their `ITEM_USED` (CAL-465).
+        let toward = if u.face == UP or u.face == DOWN { opposite(from_y_rot(f64(u.y_rot))) } else { u.face }
+        handed.push(Handed.Carved(x, y, z, toward))
+        handed.push(Handed.Worn(1))
+        handed.push(used_stat(u.item))
+        return Used.Done
     } else if kind == "RespawnAnchorBlock" {
         // `RespawnAnchorBlock.useItemOn` (CAL-182): glowstone, where it has fewer than 4
         // charges, charges it, `charge`, its state one more set with flags 3, `BLOCK_CHANGE`, and
@@ -700,10 +727,7 @@ pub fn use_without_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(
             try post_used(f, mut level, "block_destroy", x, y, z, u, none)
         }
         if kind == "CandleCakeBlock" {
-            _ = level.next_double()
-            _ = level.next_double()
-            _ = level.next_double()
-            missing.push(String("The candle a candle cake drops as it's eaten"))
+            level.drop_resources(f, state, x, y, z, none, none, none)
         }
         return Used.Done
     } else if kind == "CaveVinesBlock" or kind == "CaveVinesPlantBlock" {
@@ -791,7 +815,9 @@ pub fn use_without_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(
         try post_used(f, mut level, if open { "block_open" } else { "block_close" }, x, y, z, u, none)
         return Used.Done
     } else if kind == "DragonEggBlock" {
-        done = String("Dragon eggs teleporting")
+        // `DragonEggBlock.useWithoutItem` (CAL-465).
+        try dragon_egg_teleport(f, mut level, state, x, y, z)
+        return Used.Done
     } else if kind == "FenceGateBlock" {
         // Shut if it's open; else opened away from the player, turned to face the way they do
         // where it faced them; set with flags 10.
@@ -1675,6 +1701,38 @@ fn extinguish<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x
     _ = level.set_block_limited(x, y, z, try f.with_bool(state, "lit", false), 11, UPDATE_LIMIT)
     level.play_sound(x, y, z, "block.candle.extinguish", 1.0f32, 1.0f32)
     try post(f, mut level, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, source, none)
+}
+
+/// The places a thrown potion that douses fire puts out about the block x, y, z it hit on its
+/// face `face`, `AbstractThrownPotion.onHitBlock`: the block beyond that face, the block hit, then
+/// those beside the first, `Direction.Plane.HORIZONTAL`'s way, north, east, south and west.
+pub fn douse_places(x: i32, y: i32, z: i32, face: i32) -> List<(i32, i32, i32)> {
+    let (ex, ey, ez) = (x + step_x(face), y + step_y(face), z + step_z(face))
+    return [(ex, ey, ez), (x, y, z), (ex, ey, ez - 1), (ex + 1, ey, ez), (ex, ey, ez + 1), (ex - 1, ey, ez)]
+}
+
+/// `AbstractThrownPotion.douseFire` at x, y, z, by the thrown potion `thrown`, owned by `owner`:
+/// fire broken without its drops, `destroyBlock`, with its `BLOCK_DESTROY` made by the potion; a lit
+/// candle or candle cake put out, `extinguish`, made by nothing; a lit campfire put out, level event
+/// 1009, `douse`'s `BLOCK_CHANGE` made by the owner, then set unlit with flags 3.
+pub fn douse_fire<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, thrown: EventSource, owner: EventSource) ! Thrown {
+    let Env { facts: f, .. } = e
+    let state = try level.state(f, x, y, z)
+    let (cx, cy, cz) = (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)
+    if f.in_set(state, f.tag_or_empty(String("minecraft:fire"))) {
+        _ = try destroy_block(e, mut level, x, y, z, false, some(thrown), UPDATE_LIMIT)
+        return
+    }
+    let candle = f.in_set(state, f.tag_or_empty(String("minecraft:candles"))) or f.in_set(state, f.tag_or_empty(String("minecraft:candle_cakes")))
+    if candle and f.get_bool(state, "lit") {
+        try extinguish(f, mut level, state, x, y, z, EventSource {})
+        return
+    }
+    if f.in_set(state, f.tag_or_empty(String("minecraft:campfires"))) and f.get_bool(state, "lit") {
+        level.level_event(1009, x, y, z, 0)
+        try post(f, mut level, String("minecraft:block_change"), cx, cy, cz, owner, none)
+        _ = level.set_block_limited(x, y, z, try f.with_bool(state, "lit", false), 3, UPDATE_LIMIT)
+    }
 }
 
 /// `onExplosionHit` of the block `state` at x, y, z by an explosion that triggers blocks,

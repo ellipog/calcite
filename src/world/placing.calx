@@ -14,7 +14,7 @@ import world.block_facts.{block_item_kind_names, block_items, class_names, items
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{DOWN, EAST, FULL, Facts, NORTH, SOUTH, UP, WATER_FLUID, WEST, clockwise, direction_name, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
-import worldgen.shapes.{concrete_of, heart_updated, leaf_distance, note_instrument, touches_liquid, update_shape}
+import worldgen.shapes.{concrete_of, heart_updated, leaf_distance, mossy_updated, note_instrument, potent_sulfur, speleothem_toward, touches_liquid, update_shape}
 import worldgen.signals.{has_neighbour_signal, repeater_locked, wire_connections}
 import worldgen.state_providers.{with_properties_of}
 import worldgen.survive.{Env, can_survive, direction_property, facing_of, scaffolding_distance}
@@ -313,6 +313,44 @@ pub fn ordered_by_nearest(y_rot: f32, x_rot: f32) -> List<i32> {
         return arranged(az, ax, ay)
     }
     return arranged(az, ay, ax)
+}
+
+// `RotationSegment.convertToDirection`: the horizontal direction of a segment that's one, south
+// for 0, west 4, north 8, east 12, else up, which is none of them (CAL-465).
+fn segment_direction(segment: i32) -> i32 {
+    return match segment {
+        0 => SOUTH,
+        4 => WEST,
+        8 => NORTH,
+        12 => EAST,
+        _ => UP,
+    }
+}
+
+// `WallHangingSignBlock.canPlace` of `state` at x, y, z (CAL-465): it hangs from the block on its
+// right or its left, `canAttachTo`: a wall hanging sign along it, or a full face toward it.
+fn hangs_from_side<L: BlockAccess>(f: Facts, level: L, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    let faces = try facing_of(f, state)
+    let right = clockwise(faces)
+    let left = opposite(right)
+    for (side, toward) in [(right, left), (left, right)] {
+        let there = try level.state(f, x + step_x(side), y, z + step_z(side))
+        if f.in_set(there, f.tag("minecraft:wall_hanging_signs")) {
+            if (try facing_of(f, there)) >> 1 == faces >> 1 {
+                return true
+            }
+        } else if f.sturdy(there, toward, FULL) {
+            return true
+        }
+    }
+    return false
+}
+
+// `SpeleothemBlock.isValidSpeleothemPlacement` of `block` at x, y, z with its tip `tip`
+// (CAL-465): what's behind it has a sturdy face toward it, or is one of it pointing the same way.
+fn speleothem_held<L: BlockAccess>(f: Facts, level: L, block: u32, x: i32, y: i32, z: i32, tip: i32) -> bool ! Thrown {
+    let behind = try level.state(f, x, y - step_y(tip), z)
+    return f.sturdy(behind, tip, FULL) or (speleothem_toward(f, behind, tip) and f.is(behind, block))
 }
 
 // `makeDirectionArray`: three directions, then their opposites the other way round.
@@ -971,6 +1009,115 @@ pub fn state_for<L: BlockAccess + RandomSource>(e: Env, p: PlaceFacts, level: mu
             level.schedule_block(block, c.x, c.y, c.z, delay, 0)
         }
         return some(s)
+    }
+    if kind == "CeilingHangingSignBlock" {
+        // `CeilingHangingSignBlock.getStateForPlacement` (CAL-465): attached by its middle where
+        // what's above hasn't a full bottom or they sneak, but not under a hanging sign along the
+        // way they face, which turns it to face them, else to their turn.
+        let above = try level.state(f, c.x, c.y + 1, c.z)
+        let toward = c.horizontal_direction()
+        var middle = not f.collision_face_full(above, DOWN) or c.sneaking
+        if f.in_set(above, f.tag("minecraft:all_hanging_signs")) and not c.sneaking {
+            if f.get_name(above, "facing") != none {
+                if (try facing_of(f, above)) >> 1 == toward >> 1 {
+                    middle = false
+                }
+            } else if let r = f.get_int(above, "rotation") {
+                if r % 4 == 0 and segment_direction(r) >> 1 == toward >> 1 {
+                    middle = false
+                }
+            }
+        }
+        let segment = if not middle { direction_segment(opposite(toward)) } else { rotation_segment(c.y_rot + 180.0f32) }
+        return some(try logged(f, level, try f.with_int(try f.with_bool(s, "attached", middle), "rotation", segment), c))
+    }
+    if kind == "WallHangingSignBlock" {
+        // `WallHangingSignBlock.getStateForPlacement` (CAL-465): facing from the first way they
+        // look across the face clicked where it survives and hangs from a side, `canPlace`.
+        for d in c.looking_directions() {
+            if flat(d) and d >> 1 != c.face >> 1 {
+                let on_wall = try facing(f, s, "facing", opposite(d))
+                if try can_survive(e, level, on_wall, c.x, c.y, c.z) and try hangs_from_side(f, level, on_wall, c.x, c.y, c.z) {
+                    return some(try logged(f, level, on_wall, c))
+                }
+            }
+        }
+        return none
+    }
+    if kind == "BambooStalkBlock" {
+        // `BambooStalkBlock.getStateForPlacement` (CAL-465): nothing in a fluid or off
+        // `#supports_bamboo`; on a shoot, young; on bamboo, old where it is; else under bamboo
+        // its age, or a shoot.
+        if f.fluid(try level.state(f, c.x, c.y, c.z)) != 0 {
+            return none
+        }
+        let below = try level.state(f, c.x, c.y - 1, c.z)
+        if not f.in_set(below, f.tag("minecraft:supports_bamboo")) {
+            return none
+        }
+        let sapling = try f.named_block("bamboo_sapling")
+        if f.is(below, sapling) {
+            return some(try f.with_int(s, "age", 0))
+        }
+        if f.is(below, block) {
+            return some(try f.with_int(s, "age", if (f.get_int(below, "age") ?? 0) > 0 { 1 } else { 0 }))
+        }
+        let above = try level.state(f, c.x, c.y + 1, c.z)
+        if f.is(above, block) {
+            return some(try f.with_int(s, "age", f.get_int(above, "age") ?? 0))
+        }
+        return some(f.default_state(sapling))
+    }
+    if kind == "SpeleothemBlock" {
+        // `SpeleothemBlock.getStateForPlacement` (CAL-465): its tip away from the way they look
+        // up or down, or the other way, where it's held from behind, `calculateTipDirection`;
+        // its thickness from what's in front, merging with a tip it meets unless they sneak.
+        let looking = if c.x_rot < 0.0f32 { UP } else { DOWN }
+        var tip = opposite(looking)
+        if not try speleothem_held(f, level, block, c.x, c.y, c.z, tip) {
+            tip = opposite(tip)
+            if not try speleothem_held(f, level, block, c.x, c.y, c.z, tip) {
+                return none
+            }
+        }
+        let merge = not c.sneaking
+        let base = opposite(tip)
+        let front = try level.state(f, c.x, c.y + step_y(tip), c.z)
+        let thickness = if speleothem_toward(f, front, base) and f.is(front, block) {
+            if not merge and (f.get_name(front, "thickness") ?? String()) != "tip_merge" { "tip" } else { "tip_merge" }
+        } else if not speleothem_toward(f, front, tip) {
+            "tip"
+        } else {
+            let ahead = f.get_name(front, "thickness") ?? String()
+            if ahead != "tip" and ahead != "tip_merge" {
+                let behind = try level.state(f, c.x, c.y + step_y(base), c.z)
+                if not speleothem_toward(f, behind, tip) { "base" } else { "middle" }
+            } else {
+                "frustum"
+            }
+        }
+        let pointed = try f.with_name(try f.with_name(s, "vertical_direction", String(if tip == UP { "up" } else { "down" })), "thickness", String(thickness))
+        return some(try logged(f, level, pointed, c))
+    }
+    if kind == "PotentSulfurBlock" {
+        // `PotentSulfurBlock.getStateForPlacement` (CAL-465), `validBlockState`.
+        return some(try potent_sulfur(e, mut level, s, c.x, c.y, c.z))
+    }
+    if kind == "ChorusPlantBlock" {
+        // `ChorusPlantBlock.getStateWithConnections` (CAL-465): joined to the plants and flowers
+        // about it, and down to `#supports_chorus_plant` too.
+        let flower = try f.named_block("chorus_flower")
+        var joined = s
+        for d in 0..6 {
+            let next = try level.state(f, c.x + step_x(d), c.y + step_y(d), c.z + step_z(d))
+            let joins = f.is(next, block) or f.is(next, flower) or (d == DOWN and f.in_set(next, f.tag("minecraft:supports_chorus_plant")))
+            joined = try f.with_bool(joined, direction_property(d), joins)
+        }
+        return some(joined)
+    }
+    if kind == "MossyCarpetBlock" {
+        // `MossyCarpetBlock.getStateForPlacement` (CAL-465), `getUpdatedState` making its sides.
+        return some(try mossy_updated(f, level, block, s, c.x, c.y, c.z, true))
     }
     missing.push("Placing {f.codec.blocks.name(block)}, a {kind}")
     return none

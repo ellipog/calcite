@@ -9,13 +9,14 @@ This guide is for whoever runs a Calcite server. It's written as Calcite is now,
 
 ## What works today
 
-Calcite has passed the gates of Phases 0 to 5 of its [plan](../PLAN.md). A Minecraft: Java Edition 26.3 client can:
+Calcite has passed the gates of Phases 0 to 5 of its [plan](../PLAN.md), and Phase 6, simulation, is closing. A Minecraft: Java Edition 26.3 client can:
 
 - find it in the server list and join, in online mode with Mojang's accounts or in offline mode, directly or through a Velocity proxy;
 - chat, with signed chat checked as vanilla checks it;
-- explore worlds generated as vanilla generates them, in the Overworld, the Nether and the End, with data packs such as Terralith, while the server saves and loads them in vanilla's format.
+- explore worlds generated as vanilla generates them, in the Overworld, the Nether and the End, with data packs such as Terralith, while the server saves and loads them in vanilla's format;
+- play survival as in vanilla: breaking, placing and using blocks and items, inventories, crafting, smelting, brewing, enchanting and trading; mobs with their AI, breeding and spawning; redstone, fluids and block ticks; combat, effects, loot and advancements; raids, the Ender Dragon and the Wither.
 
-Phase 6, simulation, is under way, so blocks don't tick or update yet, players can't break or place them, there are no mobs and no inventories, and the commands are `stop`, `gamemode` with its short forms, `pregen`, and `calcite flyspeed` and `calcite dimension` for testing.
+The rig compares each of these with vanilla's own server, packet for packet; the [differences](../../rig/differences/README.md) Calcite keeps on purpose are listed. Vanilla's commands work, `ban`, `whitelist` and `op` among them, with data packs' functions, predicates, item modifiers and recipes, `/reload` and `/datapack`. A feature Calcite doesn't have yet is logged in the console as it's reached, as "… isn't in Calcite yet". Plugins come in Phase 7.
 
 ## Pages
 

@@ -1,0 +1,144 @@
+/// Potent sulfur ([CAL-465]), as vanilla's `PotentSulfurBlockEntity` server tickers run it, by its
+/// `potent_sulfur_state`: wet, its gas; dormant, its countdown to erupting, then its gas;
+/// erupting, what's above it launched, then its countdown to going dormant again; continuous,
+/// what's above it launched; dry, nothing. Its gas and its launch reach entities, so it pulses,
+/// `beacon_pulse`, for the network to do those.
+///
+/// [CAL-465]: https://acta.aaenz.no/aaen-studios/calcite#CAL-465
+module world.potent_sulfur
+
+import nbt.tag.{Tag}
+import random.source.{RandomSource}
+import random.xoroshiro.{XoroshiroRandom}
+import world.block_level.{BeaconPulse, BlockLevel}
+import world.event_source.{EventSource}
+import world.game_events.{post}
+import world.level_writer.{UPDATE_ALL, UPDATE_LIMIT}
+import worldgen.access.{BlockAccess}
+import worldgen.facts.{Facts, WATER_FLUID}
+import worldgen.interval.{Thrown}
+
+/// A potent sulfur pulse's kinds, `BeaconPulse.sulfur`: its gas, `SERVER_NAUSEA_EFFECT_TICKER`,
+/// and its launch, `LAUNCH_ENTITY_TICKER` (CAL-465).
+pub const SULFUR_GAS: i32 = 0
+pub const SULFUR_LAUNCH: i32 = 1
+
+/// `GEYSER_SALT`, what the world's seed is mixed with for a geyser's countdown.
+const GEYSER_SALT: i64 = -904011478
+
+/// The server tickers of the potent sulfur `state` at x, y, z, by its state (CAL-465): wet, its
+/// gas; dormant, its countdown, then its gas, both of the state it ticked as; erupting, its
+/// launch, then its countdown; continuous, its launch.
+pub fn sulfur_tick<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+    let mode = f.get_name(state, "potent_sulfur_state") ?? String()
+    if mode == "wet" {
+        try sulfur_gas(f, mut level, x, y, z)
+    } else if mode == "dormant" {
+        try sulfur_countdown(f, mut level, state, x, y, z)
+        try sulfur_gas(f, mut level, x, y, z)
+    } else if mode == "erupting" {
+        try sulfur_launch(f, mut level, x, y, z)
+        try sulfur_countdown(f, mut level, state, x, y, z)
+    } else if mode == "continuous" {
+        try sulfur_launch(f, mut level, x, y, z)
+    }
+}
+
+// `SERVER_NAUSEA_EFFECT_TICKER`: every 10 ticks of the game, where its gas comes out, its source,
+// a pulse for the network to give nausea with.
+fn sulfur_gas<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y: i32, z: i32) ! Thrown {
+    if level.time_now() % 10 != 0 {
+        return
+    }
+    let top = try gas_source(f, level, x, y, z) else return
+    level.beacon_pulse(BeaconPulse { x: x, y: y, z: z, levels: 0, primary: String(), secondary: String(), sulfur: SULFUR_GAS, top: top })
+}
+
+// `SERVER_WAITING_COUNTDOWN_TICKER` of the geyser `state` at x, y, z: every 20 ticks of the game,
+// where its gas comes out, its countdown, `countdown`, begun where it's none: dormant, 10 for
+// each block of its water past the first and 15 to 30 more, else its water's blocks less one and
+// 1 or 2 more, a draw skipped first, both drawn from `geyserPositional`; then a tick less, and at
+// none, the geyser set erupting from dormant or dormant from erupting, `setBlockAndUpdate`, and
+// going dormant, `BLOCK_DEACTIVATE`. Its countdown's kept without `setChanged`.
+fn sulfur_countdown<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+    if level.time_now() % 20 != 0 {
+        return
+    }
+    let top = try gas_source(f, level, x, y, z) else return
+    var countdown = match level.block_entity_tag(x, y, z) {
+        some(Tag.Compound(m)) => if m.contains("countdown") { m["countdown"].number_int() ?? -1 } else { -1 },
+        _ => -1,
+    }
+    let dormant = (f.get_name(state, "potent_sulfur_state") ?? String()) == "dormant"
+    if countdown <= 0 {
+        let water = top - y - 1
+        var seeded = XoroshiroRandom.new(level.level_seed() ^ GEYSER_SALT)
+        var r = seeded.fork_positional().at(x, y, z)
+        if dormant {
+            countdown = 10 * (water - 1) + r.next_int_between(15, 30)
+        } else {
+            _ = r.next_int()
+            countdown = water - 1 + r.next_int_between(1, 2)
+        }
+    }
+    if countdown > 0 {
+        countdown = countdown - 1
+    }
+    level.keep_block_entity_value(x, y, z, "countdown", Tag.Int(countdown))
+    if countdown == 0 {
+        let to = if dormant { "erupting" } else { "dormant" }
+        _ = level.set_block_limited(x, y, z, try f.with_name(state, "potent_sulfur_state", to), UPDATE_ALL, UPDATE_LIMIT)
+        if not dormant {
+            try post(f, mut level, String("minecraft:block_deactivate"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(state))
+        }
+    }
+}
+
+// `LAUNCH_ENTITY_TICKER`: where its gas comes out, a pulse for the network to launch what's in
+// the blocks above it that the geyser's force reaches, `getUnobstructedBlockCount`, up to 6 for
+// each block of its water, with the source's height, from which the network takes its water.
+fn sulfur_launch<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y: i32, z: i32) ! Thrown {
+    let top = try gas_source(f, level, x, y, z) else return
+    let water = top - y - 1
+    let most = 6 * water
+    var reach = most
+    for i in 0..most {
+        if not try geyser_passable(f, level, x, y + 1 + i, z) {
+            reach = i
+            break
+        }
+    }
+    level.beacon_pulse(BeaconPulse { x: x, y: y, z: z, levels: reach, primary: String(), secondary: String(), sulfur: SULFUR_LAUNCH, top: top })
+}
+
+/// `findNoxiousGasSourceBlock` of the potent sulfur at x, y, z (CAL-465): going up from the
+/// block above it to 5 above it, the first block that isn't a water source, or is one in a block
+/// that isn't water and stops the geyser, where that's air or doesn't stop it; none where the
+/// first stops it or there's water all the way up. Its height.
+pub fn gas_source<L: BlockAccess>(f: Facts, level: L, x: i32, y: i32, z: i32) -> i32? ! Thrown {
+    var at = y + 1
+    while at <= y + 5 {
+        let state = try level.state(f, x, at, z)
+        let watered = f.fluid(state) == WATER_FLUID
+        if not watered or (f.block(state) != f.ids.water and not geyser_state_passable(f, state)) {
+            if f.is_air(state) or geyser_state_passable(f, state) {
+                return some(at)
+            }
+            return none
+        }
+        at = at + 1
+    }
+    return none
+}
+
+/// `isGeyserPassableBlock` of the block at x, y, z (CAL-465): air or water, or anything without
+/// a collision shape. Its position's collision context only shapes scaffolding there, which as
+/// vanilla asks it, from no higher than the block below, has none.
+pub fn geyser_passable<L: BlockAccess>(f: Facts, level: L, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    return geyser_state_passable(f, try level.state(f, x, y, z))
+}
+
+/// `isGeyserPassableBlock` of `state` (CAL-465), as `geyser_passable`.
+pub fn geyser_state_passable(f: Facts, state: u32) -> bool {
+    return f.is_air(state) or f.block(state) == f.ids.water or f.collision_empty(state)
+}
