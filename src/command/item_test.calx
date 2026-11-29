@@ -35,8 +35,6 @@ pub struct ItemTerm {
     pub name: String = String()
     pub value: Tag
     pub negated: bool = false
-    /// A `HOLDS` value Calcite didn't check as its codec reads it, `predicate_read`.
-    pub unchecked: bool = false
 }
 
 /// What an `item_predicate` argument read: each of `all` must hold, each where any of its terms
@@ -307,8 +305,9 @@ fn component_test(r: Reader, name: String, value: Tag, items: ItemCodecs, errors
 
 // `createPredicateTest` of `value`: `count`'s bounds; a predicate's value, kept as written for
 // `world.loot` to test, where its codec reads it, else `arguments.item.predicate.malformed`
-// where reading got to, `predicate_read`; or, for a component that isn't a predicate type, that
-// the stack has it, whatever the value, `Unit.CODEC`.
+// where reading got to, with the codec's first error, `ItemCodecs.predicate_error` (CAL-471);
+// or, for a component that isn't a predicate type, that the stack has it, whatever the value,
+// `Unit.CODEC`.
 fn predicate_test(r: Reader, name: String, value: Tag, items: ItemCodecs, errors: mut Longest) -> ItemTerm? {
     if name == "minecraft:count" {
         return count_test(r, name, value, "arguments.item.predicate.malformed", mut errors)
@@ -316,86 +315,12 @@ fn predicate_test(r: Reader, name: String, value: Tag, items: ItemCodecs, errors
     if items.builtin_id("data_component_predicate_type", name.copy()) == none {
         return some(ItemTerm { kind: HAS, name: name.copy(), value: Tag.End })
     }
-    match predicate_read(name, value, items) {
-        Read.Fine => return some(ItemTerm { kind: HOLDS, name: name.copy(), value: value.copy() }),
-        Read.Unchecked => return some(ItemTerm { kind: HOLDS, name: name.copy(), value: value.copy(), unchecked: true }),
-        Read.Malformed(why) => {
+    match items.predicate_error(name.copy(), value) {
+        none => return some(ItemTerm { kind: HOLDS, name: name.copy(), value: value.copy() }),
+        some(why) => {
             errors.store(r.at, error_at(r, r.at, "arguments.item.predicate.malformed", [Component.literal(name), Component.literal(why)]))
             return none
         },
-    }
-}
-
-// How a predicate's value reads as its type's codec reads it with `NbtOps`.
-enum Read {
-    Fine
-    Malformed(String)
-    // Not looked at, where Calcite hasn't the codec's error to give.
-    Unchecked
-}
-
-// The value `value` of the predicate type `name` as its codec reads it (CAL-471): `damage`'s,
-// `DamagePredicate.CODEC`, a compound, else `Not a map`, its `durability` and `damage` bounds
-// where they're there; `enchantments`' and `stored_enchantments`', a list of compounds, each
-// `enchantments` an enchantment or a list of them where it's there, and `levels` bounds; and
-// `custom_data`'s, `TagParser.LENIENT_CODEC`, a compound. Keys a record hasn't are let be. What
-// else fails, or with more than one error, which DFU joins, is unchecked.
-fn predicate_read(name: String, value: Tag, items: ItemCodecs) -> Read {
-    if name == "minecraft:damage" {
-        let Tag.Compound(m) = value else return Read.Malformed("Not a map: {value.to_snbt()}")
-        var why: String? = none
-        for k in ["durability", "damage"] {
-            if not m.contains(k) {
-                continue
-            }
-            if let w = bounds_error(m[k]) {
-                if why != none {
-                    return Read.Unchecked
-                }
-                why = some(w)
-            }
-        }
-        if let w = why {
-            return Read.Malformed(w)
-        }
-        return Read.Fine
-    }
-    if name == "minecraft:enchantments" or name == "minecraft:stored_enchantments" {
-        let Tag.List(each) = value else return Read.Unchecked
-        for e in each {
-            let Tag.Compound(m) = e else return Read.Unchecked
-            if m.contains("enchantments") and not known_enchantments(m["enchantments"], items) {
-                return Read.Unchecked
-            }
-            if m.contains("levels") and bounds_error(m["levels"]) != none {
-                return Read.Unchecked
-            }
-        }
-        return Read.Fine
-    }
-    if name == "minecraft:custom_data" {
-        if let Tag.Compound(_) = value {
-            return Read.Fine
-        }
-    }
-    return Read.Unchecked
-}
-
-// Whether `set`, as `RegistryCodecs.holderSet` reads it, is enchantments of the world's: one's
-// ID or a list of them.
-fn known_enchantments(set: Tag, items: ItemCodecs) -> bool {
-    match set {
-        Tag.Str(id) => return not id.starts_with("#") and items.enchantment_definition(id.copy()) != none,
-        Tag.List(ids) => {
-            for each in ids {
-                let Tag.Str(id) = each else return false
-                if items.enchantment_definition(id.copy()) == none {
-                    return false
-                }
-            }
-            return true
-        },
-        _ => return false,
     }
 }
 
@@ -425,7 +350,7 @@ fn bounds_error(value: Tag) -> String? {
                 }
             }
             if why == none and m.contains("min") and m.contains("max") and bounds.len() == 2 and bounds[0] > bounds[1] {
-                why = some("Swapped min/max in range ({bounds[0]}, {bounds[1]})")
+                why = some("Swapped bounds in range: Optional[{bounds[0]}] is higher than Optional[{bounds[1]}]")
             }
         },
         other => if other.number_int() == none {
