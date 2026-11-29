@@ -77,6 +77,7 @@ public final class Agent {
     private static final String CHUNKS = "net/minecraft/server/level/ChunkMap";
     private static final String RAID = "net/minecraft/world/entity/raid/Raid";
     private static final String LIVING = "net/minecraft/world/entity/LivingEntity";
+    private static final String REGION = "net/minecraft/server/level/WorldGenRegion";
 
     private Agent() {
     }
@@ -131,7 +132,7 @@ public final class Agent {
         public byte[] transform(ClassLoader loader, String name, Class<?> redefined, ProtectionDomain domain, byte[] bytes) {
             if (!LEVEL.equals(name) && !LEGACY.equals(name) && !ENTITY.equals(name) && !PLAYER.equals(name)
                     && !PROVIDER.equals(name) && !SHUFFLING.equals(name) && !INSIDE.equals(name) && !LONG_JUMP.equals(name) && !PILLARS.equals(name)
-                    && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name)) {
+                    && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name) && !REGION.equals(name)) {
                 return null;
             }
             try {
@@ -144,6 +145,7 @@ public final class Agent {
                         : LONG_JUMP.equals(name) ? inside(cf, bytes, "net.minecraft.world.entity.Mob", "LongJumpToRandomPos")
                         : PILLARS.equals(name) ? pillars(cf, bytes) : CHUNKS.equals(name) ? chunks(cf, bytes)
                         : RAID.equals(name) ? raid(cf, bytes) : LIVING.equals(name) ? living(cf, bytes)
+                        : REGION.equals(name) ? region(cf, bytes)
                         : legacy(cf, bytes);
             } catch (Throwable t) {
                 // A transformer's exception is swallowed by the JVM, and the class loads unchanged,
@@ -423,6 +425,32 @@ public final class Agent {
                 m -> m.methodName().equalsString("<init>"), swap));
         if (hooked[0] != 2) {
             throw new IllegalStateException("Raid's constructors call RandomSource.create " + hooked[0] + " times, not twice");
+        }
+        return out;
+    }
+
+    // WorldGenRegion.addFreshEntity hands the entity to Entities.generated as it starts, before its
+    // chunk saves it, so a crystal a spike adds has its UUID drawn by where it is (CAL-260).
+    private static byte[] region(ClassFile cf, byte[] bytes) {
+        MethodTypeDesc withOne = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object);
+        int[] hooked = {0};
+        CodeTransform hand = new CodeTransform() {
+            @Override
+            public void atStart(CodeBuilder b) {
+                b.aload(1);
+                b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Entities"), "generated", withOne);
+                hooked[0]++;
+            }
+
+            @Override
+            public void accept(CodeBuilder b, CodeElement e) {
+                b.with(e);
+            }
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethodBodies(
+                m -> m.methodName().equalsString("addFreshEntity") && m.methodType().stringValue().equals("(Lnet/minecraft/world/entity/Entity;)Z"), hand));
+        if (hooked[0] != 1) {
+            throw new IllegalStateException("WorldGenRegion has " + hooked[0] + " addFreshEntity methods, not 1");
         }
         return out;
     }

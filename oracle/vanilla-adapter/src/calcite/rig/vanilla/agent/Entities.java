@@ -8,6 +8,8 @@ import java.util.WeakHashMap;
 import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
+import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.levelgen.RandomSupport;
 
 /**
@@ -28,6 +30,12 @@ import net.minecraft.world.level.levelgen.RandomSupport;
  * {@code Collections}' own random, seeded from the clock, draws from a {@code java.util.Random} of
  * the mob's own, made as it first shuffles, seeded with {@code mixStafford13(mixStafford13(seed ^
  * id) + 1001)}, as Calcite seeds its (CAL-160).
+ *
+ * <p>And an end crystal a chunk's generation adds, as {@code EndSpikeFeature.placeSpike} adds a
+ * spike's, {@code WorldGenRegion.addFreshEntity}, has its UUID drawn again, from
+ * {@code mixStafford13(seed ^ ChunkPos.pack(x, z))} of the block it stands in, where its ID
+ * comes from the global count in the order the worker threads generate, as Calcite draws a
+ * generated crystal's (CAL-260).
  */
 public final class Entities {
     private static final ThreadLocal<Entity> BRAINING = new ThreadLocal<>();
@@ -41,6 +49,14 @@ public final class Entities {
         RandomSource random = entity.getRandom();
         random.setSeed(RandomSupport.mixStafford13(Tape.seed() ^ entity.getId()));
         entity.setUUID(Mth.createInsecureUUID(random));
+    }
+
+    /** The entity {@code entity} a chunk's generation adds, its UUID drawn by its block where it's an end crystal (CAL-260). */
+    public static void generated(Object entity) {
+        if (entity instanceof EndCrystal crystal) {
+            long at = (crystal.getBlockX() & 4294967295L) | ((crystal.getBlockZ() & 4294967295L) << 32);
+            crystal.setUUID(Mth.createInsecureUUID(new LegacyRandomSource(RandomSupport.mixStafford13(Tape.seed() ^ at))));
+        }
     }
 
     // A brain's being made for the entity `body`, its lists counted from 0.
