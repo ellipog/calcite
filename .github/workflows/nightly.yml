@@ -307,7 +307,58 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/out/calcite"
           touch "$RUNNER_TEMP/build-start"
           sleep 1
-          calx build --release --timings src/calcite.calx -o "$GITHUB_WORKSPACE/out/calcite/calcite$exe"
+          # For CAL-475, a while: how busy the processors are as it builds, how many clangs run, and
+          # how many threads lld has, every 2 seconds.
+          done_file="$RUNNER_TEMP/build-done"
+          trap 'touch "$done_file"' EXIT
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cat > "$RUNNER_TEMP/sample.ps1" <<'EOF'
+          param($done, $out)
+          while (-not (Test-Path $done)) {
+            $cpu = [math]::Round((Get-Counter '\Processor(_Total)\% Processor Time').CounterSamples[0].CookedValue)
+            $clangs = @(Get-Process clang -ErrorAction SilentlyContinue).Count
+            $lld = (@(Get-Process lld-link -ErrorAction SilentlyContinue) | ForEach-Object { $_.Threads.Count }) -join '+'
+            "$(Get-Date -Format HH:mm:ss) cpu=$cpu% clangs=$clangs lld_threads=$lld" | Add-Content $out
+            Start-Sleep 1
+          }
+          EOF
+            pwsh -NoProfile -File "$RUNNER_TEMP/sample.ps1" "$done_file" "$RUNNER_TEMP/samples.txt" > /dev/null 2>&1 &
+          else
+            (
+              read -r _ u n s i w q sq st _ < /proc/stat
+              while [ ! -f "$done_file" ]; do
+                sleep 2
+                read -r _ u2 n2 s2 i2 w2 q2 sq2 st2 _ < /proc/stat
+                busy=$(( (u2 + n2 + s2 + q2 + sq2 + st2) - (u + n + s + q + sq + st) ))
+                idle=$(( (i2 + w2) - (i + w) ))
+                u=$u2 n=$n2 s=$s2 i=$i2 w=$w2 q=$q2 sq=$sq2 st=$st2
+                echo "$(date +%T) cpu=$(( 100 * busy / (busy + idle + 1) ))% clangs=$(pgrep -c clang || true) lld_threads=$(ps -o nlwp= -C ld.lld | tr -d ' ' | paste -sd+)"
+              done
+            ) > "$RUNNER_TEMP/samples.txt" 2>&1 &
+          fi
+          time calx build --release --timings src/calcite.calx -o "$GITHUB_WORKSPACE/out/calcite/calcite$exe"
+          touch "$done_file"
+          wait
+          cat "$RUNNER_TEMP/samples.txt"
+      # For CAL-475, a while: the processor, and one clang on one file, the same on both systems.
+      - name: Measure the runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            pwsh -NoProfile -Command 'Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors'
+          else
+            lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core|Socket)'
+          fi
+          echo "nproc: $(nproc)"
+          sqlite="$(dirname "$(dirname "$(command -v calx)")")/runtime/sqlite/sqlite3.c"
+          if [ -f "$sqlite" ]; then
+            for flags in "-O2" "-O3 -flto=thin -march=x86-64-v3"; do
+              start=$(date +%s.%N)
+              clang $flags -c "$sqlite" -o "$RUNNER_TEMP/sqlite3.o"
+              echo "clang $flags sqlite3.c: $(awk "BEGIN { print $(date +%s.%N) - $start }") s"
+            done
+          fi
       # calx touches each object it finds in the cache, so one older than the build wasn't used.
       # lld keeps its ThinLTO cache to 512 MB itself.
       - name: Keep the objects this build used
@@ -411,9 +462,9 @@ jobs:
           title="Calcite nightly ${COMMITTED%%T*} ($short)"
           calx_link="[\`${CALX:0:7}\`](https://github.com/ellipog/calx/commit/$CALX)"
           if [ -n "$CALX_RELEASE" ]; then
-            calx_text="Calx [$CALX_VERSION](https://github.com/ellipog/calx/releases/tag/$CALX_RELEASE), from $calx_link"
+            calx_text="[$CALX_VERSION](https://github.com/ellipog/calx/releases/tag/$CALX_RELEASE) ($calx_link)"
           else
-            calx_text="Calx at $calx_link, built from source as Calx has no release of it"
+            calx_text="$calx_link, built from source as Calx has no release of it"
           fi
           cat > notes.md <<EOF
           A development build of Calcite from [\`$short\`](https://github.com/$GITHUB_REPOSITORY/commit/$SHA), committed ${COMMITTED%%T*}: the newest commit on main whose tests passed, built with the Calx they passed with, $calx_text. It's tested no further than that, so back up a world before you open it with this build.
