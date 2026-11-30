@@ -8,9 +8,10 @@ module oracle.unicode.categories
 //
 // Java's `\p{...}`, `\b`, `\X` and `\b{g}`, and its Unicode classes, ask a code point's general
 // category, script, block, and binary properties such as `Character.isAlphabetic` and
-// `Character.isEmoji`, and its grapheme cluster break type. Categories.java prints them for every
-// code point, as runs, with the names `UnicodeScript.forName` and `UnicodeBlock.forName` take, and
-// this turns them into a module of sorted run tables. The data is Unicode's, under the Unicode
+// `Character.isEmoji`, and its grapheme cluster break type, and `CANON_EQ` asks its canonical
+// combining class, decomposition and compositions. Categories.java prints them for every code
+// point, as runs, with the names `UnicodeScript.forName` and `UnicodeBlock.forName` take, and this
+// turns them into a module of sorted tables. The data is Unicode's, under the Unicode
 // License V3, whose notice the module keeps.
 
 import std.cli.{cli}
@@ -48,6 +49,11 @@ struct Dump {
     block_keys: List<(String, u32)>
     sets: List<CodeSet>
     graphemes: Runs
+    classes: Runs
+    // Each code point NFD changes, and what it gives.
+    decompositions: List<(u32, List<u32>)>
+    // The pairs NFC composes, and what into.
+    compositions: List<(u32, u32, u32)>
 }
 
 fn hex(s: String, line: String) -> u32 {
@@ -65,7 +71,7 @@ fn add_run(runs: mut Runs, first: String, value: String, line: String) {
 
 fn dump(home: String) -> Dump {
     let file = under("oracle/unicode/Categories.java")
-    let args: List<String> = ["--add-opens", "java.base/java.lang=ALL-UNNAMED", "--add-opens", "java.base/jdk.internal.util.regex=ALL-UNNAMED", file.copy()]
+    let args: List<String> = ["--add-opens", "java.base/java.lang=ALL-UNNAMED", "--add-opens", "java.base/jdk.internal.util.regex=ALL-UNNAMED", "--add-opens", "java.base/sun.text=ALL-UNNAMED", file.copy()]
     let r = match Command.new(java(home)).args(args).output() {
         ok(o) => o,
         err(e) => die("starting java on {file}: {e}"),
@@ -83,6 +89,9 @@ fn dump(home: String) -> Dump {
         block_keys: [],
         sets: [],
         graphemes: Runs.new(),
+        classes: Runs.new(),
+        decompositions: [],
+        compositions: [],
     }
     for line in r.text().lines() {
         let (kind, rest) = line.split_once(" ") ?? die("Categories.java printed {line}")
@@ -103,6 +112,19 @@ fn dump(home: String) -> Dump {
             add_run(mut d.blocks, parts[0], parts[1], line)
         } else if kind == "gb" {
             add_run(mut d.graphemes, parts[0], parts[1], line)
+        } else if kind == "ccc" {
+            add_run(mut d.classes, parts[0], parts[1], line)
+        } else if kind == "nfd" {
+            var to: List<u32> = []
+            for p in parts[1..] {
+                to.push(hex(p, line))
+            }
+            d.decompositions.push((hex(parts[0], line), to))
+        } else if kind == "comp" {
+            if parts.len() != 3 {
+                die("Categories.java printed {line}")
+            }
+            d.compositions.push((hex(parts[0], line), hex(parts[1], line), hex(parts[2], line)))
         } else if kind == "scname" {
             if num(parts[0], line) != i64.wrap(d.script_names.len()) {
                 die("Categories.java printed {line}")
@@ -132,7 +154,7 @@ fn dump(home: String) -> Dump {
             die("Categories.java printed {line}")
         }
     }
-    if d.categories.firsts.is_empty() or d.scripts.firsts.is_empty() or d.blocks.firsts.is_empty() or d.graphemes.firsts.is_empty() or d.sets.len() != 21 {
+    if d.categories.firsts.is_empty() or d.scripts.firsts.is_empty() or d.blocks.firsts.is_empty() or d.graphemes.firsts.is_empty() or d.classes.firsts.is_empty() or d.decompositions.is_empty() or d.compositions.is_empty() or d.sets.len() != 21 {
         die("Categories.java printed too little")
     }
     return d
@@ -290,9 +312,9 @@ fn name_lookup(doc: List<String>, fn_name: String, name: String, count: usize) -
 fn module_text(d: Dump) -> String {
     var out: List<String> = [
         "/// What Java's regular expressions know of each code point, as JDK 25 gives it, which has",
-        "/// Unicode 16.0's: its general category, script, block, binary properties and grapheme",
-        "/// cluster break type. Written by oracle/unicode/categories.calx from what JDK 25 gives: don't",
-        "/// edit it.",
+        "/// Unicode 16.0's: its general category, script, block, binary properties, grapheme cluster",
+        "/// break type, and canonical combining class, decomposition and compositions. Written by",
+        "/// oracle/unicode/categories.calx from what JDK 25 gives: don't edit it.",
         "///",
         "/// The data is the Unicode Character Database's, under this notice:",
         "///",
@@ -391,6 +413,8 @@ fn module_text(d: Dump) -> String {
     add(mut out, run_lookup("script_run", "SCRIPT", d.scripts))
     add(mut out, run_lookup("block_run", "BLOCK", d.blocks))
     add(mut out, run_lookup("grapheme_run", "GRAPHEME", d.graphemes))
+    add(mut out, run_lookup("class_run", "CLASS", d.classes))
+    add(mut out, normalization_lookups(d.decompositions.len(), d.compositions.len()))
 
     let (script_keys, script_of) = keys(d.script_aliases, numbered(d.script_names))
     var block_pairs: List<(String, u32)> = []
@@ -430,6 +454,9 @@ fn module_text(d: Dump) -> String {
     add(mut out, run_tables("BLOCK", "u16", d.blocks, "65535"))
     add(mut out, ["", "// The tables of `grapheme_run`, the grapheme cluster break types."])
     add(mut out, run_tables("GRAPHEME", "u8", d.graphemes, "255"))
+    add(mut out, ["", "// The tables of `class_run`, the canonical combining classes."])
+    add(mut out, run_tables("CLASS", "u8", d.classes, "255"))
+    add(mut out, normalization_tables(d.decompositions, d.compositions))
     add(mut out, ["", "// The names `script_named` takes, and the scripts they name."])
     add(mut out, table("SCRIPT_KEY", "str", quoted(script_keys), 8))
     add(mut out, table("SCRIPT_OF", "u8", script_of, 16))
@@ -446,6 +473,108 @@ fn module_text(d: Dump) -> String {
         die("too many blocks")
     }
     return "{out.join("\n")}\n"
+}
+
+/// The functions over the normalization tables, `decompositions` and `compositions` long.
+fn normalization_lookups(decompositions: usize, compositions: usize) -> List<String> {
+    return [
+        "/// The canonical combining class `sun.text.Normalizer.getCombiningClass` gives the code point.",
+        #"pub fn combining_class(c: u32) -> u32 {"#,
+        #"    if c > 0x10FFFF {"#,
+        "        return 0",
+        #"    }"#,
+        "    return class_run(c)",
+        #"}"#,
+        "",
+        "/// Adds what `java.text.Normalizer`'s NFD gives for the code point to `out`, if it changes it,",
+        "/// and says whether it does. Hangul syllables aren't here: NFD takes them apart by rule.",
+        #"pub fn decompose_into(c: u32, out: mut List<u32>) -> bool {"#,
+        "    var lo: usize = 0",
+        "    var hi: usize = {decompositions}",
+        #"    while lo < hi {"#,
+        "        let mid = lo + (hi - lo) / 2",
+        #"        if DECOMP_CP[mid] < c {"#,
+        "            lo = mid + 1",
+        #"        } else {"#,
+        "            hi = mid",
+        #"        }"#,
+        #"    }"#,
+        "    if lo == {decompositions} or DECOMP_CP[lo] != c \{",
+        "        return false",
+        #"    }"#,
+        "    for k in usize(DECOMP_AT[lo])..usize(DECOMP_AT[lo + 1]) \{",
+        "        out.push(DECOMP_TO[k])",
+        #"    }"#,
+        "    return true",
+        #"}"#,
+        "",
+        "/// The primary composite NFC composes `a` and `b` into, or `NONE`. Hangul syllables aren't here:",
+        "/// NFC puts them together by rule.",
+        #"pub fn compose_pair(a: u32, b: u32) -> u32 {"#,
+        "    let key = (u64(a) << 21) | u64(b)",
+        "    var lo: usize = 0",
+        "    var hi: usize = {compositions}",
+        #"    while lo < hi {"#,
+        "        let mid = lo + (hi - lo) / 2",
+        #"        if COMP_KEY[mid] < key {"#,
+        "            lo = mid + 1",
+        #"        } else {"#,
+        "            hi = mid",
+        #"        }"#,
+        #"    }"#,
+        "    if lo == {compositions} or COMP_KEY[lo] != key \{",
+        "        return NONE",
+        #"    }"#,
+        "    return COMP_TO[lo]",
+        #"}"#,
+        "",
+    ]
+}
+
+/// The tables `decompose_into` and `compose_pair` read.
+fn normalization_tables(decompositions: List<(u32, List<u32>)>, compositions: List<(u32, u32, u32)>) -> List<String> {
+    var cps: List<u32> = []
+    var at: List<String> = []
+    var to: List<u32> = []
+    for (c, d) in decompositions {
+        if not cps.is_empty() and cps[cps.len() - 1] >= c {
+            die("Categories.java's decompositions aren't in order")
+        }
+        cps.push(c)
+        at.push("{to.len()}")
+        for x in d {
+            to.push(x)
+        }
+    }
+    at.push("{to.len()}")
+    if to.len() > 65535 {
+        die("too many decomposed code points for u16 offsets")
+    }
+    var keyed: List<(u64, u32)> = []
+    for (a, b, x) in compositions {
+        if a > 0x10FFFF or b > 0x10FFFF {
+            die("Categories.java printed a pair past Unicode")
+        }
+        keyed.push(((u64(a) << 21) | u64(b), x))
+    }
+    keyed.sort()
+    var pair_keys: List<String> = []
+    var values: List<u32> = []
+    for (k, x) in keyed {
+        if not pair_keys.is_empty() and pair_keys[pair_keys.len() - 1] == "0x{k:X}" {
+            die("Categories.java printed a pair twice")
+        }
+        pair_keys.push("0x{k:X}")
+        values.push(x)
+    }
+    var out: List<String> = ["", "// The {cps.len()} code points NFD changes, where what each gives starts in DECOMP_TO, and that."]
+    add(mut out, table("DECOMP_CP", "u32", hexes(cps), 8))
+    add(mut out, table("DECOMP_AT", "u16", at, 16))
+    add(mut out, table("DECOMP_TO", "u32", hexes(to), 8))
+    add(mut out, ["", "// The {pair_keys.len()} pairs NFC composes, as the first code point shifted 21 bits over the second, and what into."])
+    add(mut out, table("COMP_KEY", "u64", pair_keys, 6))
+    add(mut out, table("COMP_TO", "u32", hexes(values), 8))
+    return out
 }
 
 fn numbered(names: List<String>) -> List<(String, u32)> {

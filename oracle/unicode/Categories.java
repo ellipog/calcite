@@ -23,11 +23,74 @@ import java.util.function.IntUnaryOperator;
 //     blkkey <key> <index>       the names UnicodeBlock.forName takes, upper case
 //     set <name> <first> <last>  runs of code points a Character predicate takes
 //     gb <first> <type>          runs of jdk.internal.util.regex.Grapheme.getType
+//     ccc <first> <class>        runs of sun.text.Normalizer.getCombiningClass, which Pattern asks
+//     nfd <cp> <cp...>           java.text.Normalizer's NFD of each code point it changes, Hangul
+//                                syllables aside
+//     comp <first> <second> <cp> the pairs NFC composes into one code point: for each primary
+//                                composite, the split of its NFD that NFC puts back together
 //
-// Run with --add-opens java.base/java.lang=ALL-UNNAMED and --add-opens
-// java.base/jdk.internal.util.regex=ALL-UNNAMED: the names forName takes and the grapheme types
-// are private, so they're read by reflection; the rest is the JDK's public API.
+// Run with --add-opens java.base/java.lang=ALL-UNNAMED, --add-opens
+// java.base/jdk.internal.util.regex=ALL-UNNAMED and --add-opens java.base/sun.text=ALL-UNNAMED:
+// the names forName takes, the grapheme types and the combining classes are private, so they're
+// read by reflection; the rest is the JDK's public API.
 public class Categories {
+    static int[] cps(String s) {
+        return s.codePoints().toArray();
+    }
+
+    static String str(int[] cps, int from, int to) {
+        return new String(cps, from, to - from);
+    }
+
+    static String hexes(int[] cps) {
+        StringBuilder sb = new StringBuilder();
+        for (int c : cps) {
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(String.format(Locale.ROOT, "%X", c));
+        }
+        return sb.toString();
+    }
+
+    static void normalization() throws Exception {
+        Method ccc = Class.forName("sun.text.Normalizer").getDeclaredMethod("getCombiningClass", int.class);
+        ccc.setAccessible(true);
+        runs("ccc", cp -> {
+            try {
+                return (Integer) ccc.invoke(null, cp);
+            } catch (ReflectiveOperationException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        for (int cp = 0; cp <= Character.MAX_CODE_POINT; cp++) {
+            if (cp >= 0xAC00 && cp <= 0xD7A3) continue;
+            String s = new String(Character.toChars(cp));
+            String d = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD);
+            if (!d.equals(s)) {
+                line(String.format(Locale.ROOT, "nfd %X %s", cp, hexes(cps(d))));
+            }
+        }
+        for (int cp = 0; cp <= Character.MAX_CODE_POINT; cp++) {
+            if (cp >= 0xAC00 && cp <= 0xD7A3) continue;
+            String s = new String(Character.toChars(cp));
+            String d = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD);
+            if (d.equals(s) || !java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFC).equals(s)) continue;
+            int[] parts = cps(d);
+            boolean found = false;
+            for (int k = parts.length - 1; k >= 1 && !found; k--) {
+                int[] a = cps(java.text.Normalizer.normalize(str(parts, 0, k), java.text.Normalizer.Form.NFC));
+                int[] b = cps(java.text.Normalizer.normalize(str(parts, k, parts.length), java.text.Normalizer.Form.NFC));
+                if (a.length != 1 || b.length != 1) continue;
+                String pair = new String(Character.toChars(a[0])) + new String(Character.toChars(b[0]));
+                if (java.text.Normalizer.normalize(pair, java.text.Normalizer.Form.NFC).equals(s)) {
+                    line(String.format(Locale.ROOT, "comp %X %X %X", a[0], b[0], cp));
+                    found = true;
+                }
+            }
+            if (!found) {
+                throw new IllegalStateException(String.format("no pair composes U+%X", cp));
+            }
+        }
+    }
     static BufferedWriter out;
 
     static void line(String s) throws Exception {
@@ -150,6 +213,7 @@ public class Categories {
         set("incb_linker", hidden(incb, "isLinker"));
         set("incb_consonant", hidden(incb, "isConsonant"));
         set("incb_extend", hidden(incb, "isExtend"));
+        normalization();
         out.flush();
     }
 }

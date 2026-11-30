@@ -7,14 +7,14 @@
 /// Written from black-box tests of JDK 25: thousands of random patterns and inputs, each
 /// compiled and matched by Java and by this, and from JDK 25's source for Unicode properties
 /// (`\p` and `\P`, `CharPredicates`), grapheme clusters (`\X` and `\b{g}`, `Grapheme`) and the
-/// classes `UNICODE_CHARACTER_CLASS` gives `\d`, `\s`, `\w`, `\b`, `\B` and the POSIX names, the
-/// Unicode data coming from the JDK by `java.categories`. What it doesn't do fails to compile with
-/// `unsupported` set, rather than matching differently: `CANON_EQ`, given as a flag, or turned on
-/// with `(?c)` before a class or a property, whose matches Java normalizes.
+/// classes `UNICODE_CHARACTER_CLASS` gives `\d`, `\s`, `\w`, `\b`, `\B` and the POSIX names, and
+/// canonical equivalence (`CANON_EQ`, `normalize`, `NFCCharProperty`), the Unicode data coming
+/// from the JDK by `java.categories` and `java.normalizer`.
 module java.regex
 
-import java.categories.{CONTROL, SPACE_SEPARATOR, TITLECASE_LETTER, UNASSIGNED, block, block_named, category, grapheme_type, is_alphabetic, is_digit as is_java_digit, is_emoji, is_emoji_component, is_emoji_modifier, is_emoji_modifier_base, is_emoji_presentation, is_extended_pictographic, is_identifier_ignorable, is_ideographic, is_incb_consonant, is_incb_extend, is_incb_linker, is_java_identifier_part, is_java_identifier_start, is_letter_or_digit, is_lower_case, is_mirrored, is_non_spacing_mark, is_unicode_identifier_part, is_unicode_identifier_start, is_upper_case, is_whitespace, script, script_named}
+import java.categories.{CONTROL, NON_SPACING_MARK, SPACE_SEPARATOR, TITLECASE_LETTER, UNASSIGNED, block, block_named, category, combining_class, grapheme_type, is_alphabetic, is_digit as is_java_digit, is_emoji, is_emoji_component, is_emoji_modifier, is_emoji_modifier_base, is_emoji_presentation, is_extended_pictographic, is_identifier_ignorable, is_ideographic, is_incb_consonant, is_incb_extend, is_incb_linker, is_java_identifier_part, is_java_identifier_start, is_letter_or_digit, is_lower_case, is_mirrored, is_non_spacing_mark, is_unicode_identifier_part, is_unicode_identifier_start, is_upper_case, is_whitespace, script, script_named}
 import java.character.{code_point_of}
+import java.normalizer.{nfc, nfd}
 
 /// `Pattern.UNIX_LINES`: only `\n` ends a line, for `.`, `^` and `$`.
 pub const UNIX_LINES: u32 = 1
@@ -31,7 +31,9 @@ pub const LITERAL: u32 = 16
 pub const DOTALL: u32 = 32
 /// `Pattern.UNICODE_CASE`: case insensitivity covers every letter, not only ASCII.
 pub const UNICODE_CASE: u32 = 64
-/// `Pattern.CANON_EQ`, which isn't supported.
+/// `Pattern.CANON_EQ`: the pattern is read with each grapheme cluster outside a class as a group of
+/// the forms canonically equivalent to it, and each class as its NFC, and a class or a property,
+/// as `(?c)` has it too, matches a grapheme cluster whose NFC is one code point it takes.
 pub const CANON_EQ: u32 = 128
 /// `Pattern.UNICODE_CHARACTER_CLASS`: `\d`, `\s`, `\w`, `\b`, `\B` and the POSIX names such as
 /// `\p{Alpha}` take Unicode's classes, not ASCII's. It implies `UNICODE_CASE`.
@@ -77,19 +79,15 @@ const LBRACE: u32 = 0x7B
 const PIPE: u32 = 0x7C
 const RBRACE: u32 = 0x7D
 
-/// Why a pattern didn't compile: Java's `PatternSyntaxException`, or something this doesn't
-/// support.
+/// Why a pattern didn't compile: Java's `PatternSyntaxException`.
 pub struct PatternError {
     /// Java's description, such as `Unclosed group`.
     pub description: String
     /// Where Java says it went wrong, counting code points of the pattern with each `\Q...\E`
     /// quote written out as escapes, or -1.
     pub index: i32
-    /// The pattern as it was given.
+    /// The pattern as it was given, or as Java normalized it for `CANON_EQ`.
     pub pattern: String
-    /// Whether the pattern uses something this doesn't support, which Java might take. The
-    /// description then says what.
-    pub unsupported: bool
 }
 
 impl PatternError {
@@ -145,6 +143,9 @@ enum Node {
     Grapheme
     // `\b{g}`, a grapheme cluster boundary.
     GraphemeBound
+    // A class or property with `CANON_EQ`: one code point the predicate takes, or a grapheme
+    // cluster, or the start of one, whose NFC is one it takes.
+    Nfc { pred: u32 }
     // `\R`.
     LineEnding
     // The text the group last matched. `fold` as for `Slice`.
@@ -323,9 +324,21 @@ impl Pattern {
         if (f & UNICODE_CHARACTER_CLASS) != 0 {
             f = f | UNICODE_CASE
         }
+        // With `CANON_EQ`, Java reads the pattern normalized, and its errors show that.
+        var shown = text.copy()
+        if (f & CANON_EQ) != 0 and (f & LITERAL) == 0 {
+            var units = List<u16>()
+            for c in text.chars() {
+                units.push(u16(c))
+            }
+            let normal = canonical(units) else {
+                fail PatternError { description: String("Pattern too complex"), index: -1, pattern: text.copy() }
+            }
+            shown = string_of(code_points(normal, 0, normal.len()))
+        }
         var cps = List<u32>()
         var supplementary = false
-        for r in text.runes() {
+        for r in shown.runes() {
             cps.push(u32(r))
             supplementary = supplementary or u32(r) >= 0x10000
         }
@@ -355,7 +368,7 @@ impl Pattern {
             root: NONE,
             pred: NONE,
             mark: 0,
-            text: text.copy(),
+            text: shown,
         }
         try p.compile()
         return p.pat
@@ -600,6 +613,31 @@ impl Pattern {
                         return false
                     }
                     i = s.next_boundary(i, s.len)
+                },
+                Nfc { pred } => {
+                    if i >= s.len {
+                        return false
+                    }
+                    let ch0 = s.cp_at(i)
+                    let w = width(ch0)
+                    var j = s.next_boundary(i, s.len)
+                    if i + w == j {
+                        if not self.is(pred, ch0) {
+                            return false
+                        }
+                        i = j
+                    } else {
+                        // The cluster, then less of it a code point at a time, while its NFC is
+                        // one code point the predicate takes.
+                        while i + w < j {
+                            let nfc_cps = nfc(code_points(s.text, usize.wrap(i), usize.wrap(j)))
+                            if nfc_cps.len() == 1 and self.is(pred, nfc_cps[0]) and self.m(nx, j, mut s) {
+                                return true
+                            }
+                            j -= width(s.cp_before(j))
+                        }
+                        return false
+                    }
                 },
                 GraphemeBound => {
                     // Java's `GraphemeBound` takes the input's ends, and otherwise any position
@@ -1094,8 +1132,9 @@ impl Pattern {
                     t.min += 1
                     t.max += 2
                 },
-                // Java's `XGrapheme` counts one at least and leaves the most as it was.
-                Grapheme => {
+                // Java's `XGrapheme` and `NFCCharProperty` count one at least and leave the most as
+                // it was.
+                Grapheme | Nfc { .. } => {
                     t.min += 1
                     t.det = false
                 },
@@ -1297,59 +1336,7 @@ impl State {
     // The next extended grapheme cluster boundary after `off`, before `limit`, as JDK 25's
     // `Grapheme.nextBoundary` finds it, `off` taken as one.
     fn next_boundary(self, off: i32, limit: i32) -> i32 {
-        var ch0 = self.cp_at(off)
-        var ret = off + width(ch0)
-        var t0 = grapheme_type(ch0)
-        var ri_count: i32 = if t0 == GB_RI { 1 } else { 0 }
-        let gb11 = t0 == GB_PICTOGRAPHIC
-        while ret < limit {
-            let ch1 = self.cp_at(ret)
-            let t1 = grapheme_type(ch1)
-            // GB9c, which goes on from the same consonant.
-            if is_incb_consonant(ch0) {
-                let advance = self.indic_conjunct(ret, limit)
-                if advance >= 0 {
-                    ret += advance
-                    continue
-                }
-            }
-            if gb11 and t0 == GB_ZWJ and t1 == GB_PICTOGRAPHIC {
-                // GB11
-            } else if ri_count % 2 == 1 and t0 == GB_RI and t1 == GB_RI {
-                // GB12 and GB13
-            } else if breaks(t0, t1) {
-                break
-            }
-            if t1 == GB_RI {
-                ri_count += 1
-            }
-            ch0 = ch1
-            t0 = t1
-            ret += width(ch1)
-        }
-        return ret
-    }
-
-    // How far a GB9c sequence goes from `index`, a linker and a consonant after extends and
-    // linkers, or -1 if there's none, as `Grapheme.checkIndicConjunctBreak`.
-    fn indic_conjunct(self, index: i32, limit: i32) -> i32 {
-        var linker = false
-        var advance: i32 = 0
-        while index + advance < limit {
-            let ch1 = self.cp_at(index + advance)
-            advance += width(ch1)
-            if is_incb_linker(ch1) {
-                linker = true
-            } else if is_incb_consonant(ch1) {
-                if linker {
-                    return advance
-                }
-                break
-            } else if not is_incb_extend(ch1) {
-                break
-            }
-        }
-        return -1
+        return boundary_after(self.text, off, limit)
     }
 
     // The units in `n` code points from `index`, forward if `n` isn't negative, back if it is.
@@ -1404,9 +1391,6 @@ struct Parser {
 
 impl Parser {
     fn compile(mut self) ! PatternError {
-        if self.has(CANON_EQ) and not self.has(LITERAL) {
-            fail self.unsupported("CANON_EQ")
-        }
         if self.has(LITERAL) {
             let buf = self.temp.copy()
             let s = self.slice(buf)
@@ -1462,12 +1446,9 @@ impl Parser {
     }
 
     fn error(self, description: own String) -> PatternError {
-        return PatternError { description: description, index: self.cursor - 1, pattern: self.text.copy(), unsupported: false }
+        return PatternError { description: description, index: self.cursor - 1, pattern: self.text.copy() }
     }
 
-    fn unsupported(self, what: String) -> PatternError {
-        return PatternError { description: "Unsupported: {what}", index: self.cursor - 1, pattern: self.text.copy(), unsupported: true }
-    }
 
     fn add(mut self, node: Node) -> u32 {
         let id = u32.wrap(self.pat.nodes.len())
@@ -1665,12 +1646,12 @@ impl Parser {
                 continue
             } else if c == LBRACKET {
                 let p = try self.clazz(true)
-                node = try self.property_node(p)
+                node = self.property_node(p)
             } else if c == BACKSLASH {
                 let e = self.next_raw()
                 if e == 0x70 or e == 0x50 {
                     let p = try self.property(e == 0x50)
-                    node = try self.property_node(p)
+                    node = self.property_node(p)
                 } else {
                     self.unread()
                     node = try self.atom()
@@ -1744,7 +1725,7 @@ impl Parser {
                         break
                     }
                     let p = try self.property(e == 0x50)
-                    return try self.property_node(p)
+                    return self.property_node(p)
                 }
                 self.unread()
                 prev = self.cursor
@@ -2501,11 +2482,11 @@ impl Parser {
         }
     }
 
-    // A class's or a property's node, which `CANON_EQ` would have Java match on the normalized
-    // grapheme cluster instead, as its `NFCCharProperty` does.
-    fn property_node(mut self, p: u32) -> u32 ! PatternError {
+    // A class's or a property's node, which with `CANON_EQ` matches a grapheme cluster's NFC, as
+    // Java's `NFCCharProperty` does.
+    fn property_node(mut self, p: u32) -> u32 {
         if self.has(CANON_EQ) {
-            fail self.unsupported("CANON_EQ")
+            return self.add(Node.Nfc { pred: p })
         }
         return self.char_node(p)
     }
@@ -3190,4 +3171,329 @@ fn one_case(c: u32, up: bool) -> u32 {
         n += 1
     }
     return if n == 1 { out } else { c }
+}
+
+// The code point at `i` of UTF-16 `text`, as Java's `Character.codePointAt`: a surrogate pair's,
+// or the unit's, or 0 outside the text.
+fn cp_in(text: List<u16>, i: i32) -> u32 {
+    let n = i32.wrap(text.len())
+    if i < 0 or i >= n {
+        return 0
+    }
+    let c = u32(text[usize.wrap(i)])
+    if is_high(c) and i + 1 < n {
+        let d = u32(text[usize.wrap(i + 1)])
+        if is_low(d) {
+            return pair(c, d)
+        }
+    }
+    return c
+}
+
+// The next extended grapheme cluster boundary after `off`, before `limit`, as JDK 25's
+// `Grapheme.nextBoundary` finds it in `text`, `off` taken as one.
+fn boundary_after(text: List<u16>, off: i32, limit: i32) -> i32 {
+    var ch0 = cp_in(text, off)
+    var ret = off + width(ch0)
+    var t0 = grapheme_type(ch0)
+    var ri_count: i32 = if t0 == GB_RI { 1 } else { 0 }
+    let gb11 = t0 == GB_PICTOGRAPHIC
+    while ret < limit {
+        let ch1 = cp_in(text, ret)
+        let t1 = grapheme_type(ch1)
+        // GB9c, which goes on from the same consonant.
+        if is_incb_consonant(ch0) {
+            let advance = conjunct_in(text, ret, limit)
+            if advance >= 0 {
+                ret += advance
+                continue
+            }
+        }
+        if gb11 and t0 == GB_ZWJ and t1 == GB_PICTOGRAPHIC {
+            // GB11
+        } else if ri_count % 2 == 1 and t0 == GB_RI and t1 == GB_RI {
+            // GB12 and GB13
+        } else if breaks(t0, t1) {
+            break
+        }
+        if t1 == GB_RI {
+            ri_count += 1
+        }
+        ch0 = ch1
+        t0 = t1
+        ret += width(ch1)
+    }
+    return ret
+}
+
+// How far a GB9c sequence goes from `index`, a linker and a consonant after extends and
+// linkers, or -1 if there's none, as `Grapheme.checkIndicConjunctBreak`.
+fn conjunct_in(text: List<u16>, index: i32, limit: i32) -> i32 {
+    var linker = false
+    var advance: i32 = 0
+    while index + advance < limit {
+        let ch1 = cp_in(text, index + advance)
+        advance += width(ch1)
+        if is_incb_linker(ch1) {
+            linker = true
+        } else if is_incb_consonant(ch1) {
+            if linker {
+                return advance
+            }
+            break
+        } else if not is_incb_extend(ch1) {
+            break
+        }
+    }
+    return -1
+}
+
+// The code points of UTF-16 `text` from `from` up to `to`, each surrogate pair as one and a lone
+// surrogate as itself, as a Java `String` of them gives them.
+fn code_points(text: List<u16>, from: usize, to: usize) -> List<u32> {
+    var out: List<u32> = []
+    var i = from
+    while i < to {
+        let c = u32(text[i])
+        if is_high(c) and i + 1 < to and is_low(u32(text[i + 1])) {
+            out.push(pair(c, u32(text[i + 1])))
+            i += 2
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    return out
+}
+
+// The code points as UTF-16 units onto `out`.
+fn push_units(out: mut List<u16>, cps: List<u32>) {
+    for c in cps {
+        if c >= 0x10000 {
+            out.push(u16.wrap(0xD800 + ((c - 0x10000) >> 10)))
+            out.push(u16.wrap(0xDC00 + ((c - 0x10000) & 0x3FF)))
+        } else {
+            out.push(u16.wrap(c))
+        }
+    }
+}
+
+// The code points as text, a lone surrogate as U+FFFD, which a pattern from a `String` never has.
+fn string_of(cps: List<u32>) -> String {
+    var s = String()
+    for c in cps {
+        s.push(rune.try_from(c) ?? '\u{FFFD}')
+    }
+    return s
+}
+
+// The pattern as Java's `Pattern.normalize` rewrites it for `CANON_EQ`: each class as its NFC, and
+// elsewhere each grapheme cluster as a group of the forms canonically equivalent to it, or `none`
+// where Java runs out of memory listing a cluster's orders of more than 12 marks.
+fn canonical(pattern: List<u16>) -> List<u16>? {
+    let plen = pattern.len()
+    var out: List<u16> = []
+    var last: u32 = 0
+    var last_start: usize = 0
+    var depth: i32 = 0
+    var i: usize = 0
+    while i < plen {
+        let c = u32(pattern[i])
+        if depth == 0 and c == BACKSLASH and i + 1 < plen and u32(pattern[i + 1]) == BACKSLASH {
+            i += 2
+            last = 0
+            continue
+        }
+        if c == LBRACKET and last != BACKSLASH {
+            if depth == 0 {
+                if last_start < i {
+                    if not canonical_slice(pattern, last_start, i, mut out) {
+                        return none
+                    }
+                }
+                last_start = i
+            }
+            depth += 1
+        } else if c == RBRACKET and last != BACKSLASH {
+            depth -= 1
+            if depth == 0 {
+                push_units(mut out, nfc(code_points(pattern, last_start, i + 1)))
+                last_start = i + 1
+            }
+        }
+        last = c
+        i += 1
+    }
+    if last_start < plen {
+        if not canonical_slice(pattern, last_start, plen, mut out) {
+            return none
+        }
+    }
+    return some(out)
+}
+
+// Java's `Pattern.normalizeSlice`: the part of the pattern from `from` up to `to`, outside classes,
+// onto `out`. False where Java runs out of memory.
+fn canonical_slice(src: List<u16>, from: usize, to: usize, out: mut List<u16>) -> bool {
+    var off = from
+    while off < to and src[off] < 128 {
+        off += 1
+    }
+    if off == to {
+        for k in from..to {
+            out.push(src[k])
+        }
+        return true
+    }
+    // The ASCII before the first that isn't stays, but for the last, which may be a base.
+    if off == from {
+        off = from
+    } else {
+        off -= 1
+        for k in from..off {
+            out.push(src[k])
+        }
+    }
+    while off < to {
+        let ch0 = cp_in(src, i32.wrap(off))
+        if is_meta(ch0) {
+            out.push(u16.wrap(ch0))
+            off += 1
+            continue
+        }
+        let j = usize.wrap(boundary_after(src, i32.wrap(off), i32.wrap(to)))
+        let seq = code_points(src, off, j)
+        let d = nfd(seq)
+        off = j
+        if d.len() > 1 and category(d[1]) == NON_SPACING_MARK {
+            var alternatives: List<List<u32>> = [seq.copy()]
+            if not equivalents(d, mut alternatives) {
+                return false
+            }
+            push_units(mut out, [LPAREN, QUESTION, COLON])
+            for k in 0usize..alternatives.len() {
+                if k > 0 {
+                    out.push(u16.wrap(PIPE))
+                }
+                push_units(mut out, alternatives[k])
+            }
+            out.push(u16.wrap(RPAREN))
+            continue
+        }
+        let c = nfc(seq)
+        if seq != c and d != c {
+            push_units(mut out, [LPAREN, QUESTION, COLON])
+            push_units(mut out, seq)
+            out.push(u16.wrap(PIPE))
+            push_units(mut out, d)
+            out.push(u16.wrap(PIPE))
+            push_units(mut out, c)
+            out.push(u16.wrap(RPAREN))
+        } else if seq != d {
+            push_units(mut out, [LPAREN, QUESTION, COLON])
+            push_units(mut out, seq)
+            out.push(u16.wrap(PIPE))
+            push_units(mut out, d)
+            out.push(u16.wrap(RPAREN))
+        } else {
+            push_units(mut out, seq)
+        }
+    }
+    return true
+}
+
+// Whether `normalizeSlice` writes the code point alone: `.$|()[]{}^?*+\`.
+fn is_meta(c: u32) -> bool {
+    return c == DOT or c == DOLLAR or c == PIPE or c == LPAREN or c == RPAREN or c == LBRACKET or c == RBRACKET or c == LBRACE or c == RBRACE or c == CARET or c == QUESTION or c == STAR or c == PLUS or c == BACKSLASH
+}
+
+// Java's `Pattern.produceEquivalentAlternation`: the forms canonically equivalent to a base and
+// its marks, `src`, added to `out` where they aren't already, in Java's order. False where Java
+// runs out of memory.
+fn equivalents(src: List<u32>, out: mut List<List<u32>>) -> bool {
+    if src.len() == 1 {
+        add_new(mut out, src.copy())
+        return true
+    }
+    let perms = permutations(src[1..]) else return false
+    for perm in perms {
+        var next: List<u32> = [src[0]]
+        next.extend(perm)
+        add_new(mut out, next.copy())
+        if let composed = compose_one_step(next) {
+            if not equivalents(composed, mut out) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn add_new(out: mut List<List<u32>>, x: own List<u32>) {
+    for y in out {
+        if y == x {
+            return
+        }
+    }
+    out.push(x)
+}
+
+// Java's `Pattern.producePermutations`: the orders of the marks that keep those of one combining
+// class in theirs, or `none` for more than 12, where Java runs out of memory.
+fn permutations(input: List<u32>) -> List<List<u32>>? {
+    let n = input.len()
+    if n == 1 {
+        return some([input.copy()])
+    }
+    if n == 2 {
+        if combining_class(input[0]) == combining_class(input[1]) {
+            return some([input.copy()])
+        }
+        return some([input.copy(), [input[1], input[0]]])
+    }
+    if n > 12 {
+        return none
+    }
+    var classes: List<u32> = []
+    for c in input {
+        classes.push(combining_class(c))
+    }
+    var out: List<List<u32>> = []
+    for x in 0usize..n {
+        var seen = false
+        for y in 0usize..x {
+            if classes[y] == classes[x] {
+                seen = true
+            }
+        }
+        if seen {
+            continue
+        }
+        var others: List<u32> = []
+        for k in 0usize..n {
+            if k != x {
+                others.push(input[k])
+            }
+        }
+        let rest = permutations(others) else return none
+        for r in rest {
+            var p: List<u32> = [input[x]]
+            p.extend(r)
+            out.push(p)
+        }
+    }
+    return some(out)
+}
+
+// Java's `Pattern.composeOneStep`: the first two code points as their NFC, then the rest, or
+// `none` if NFC leaves them as they are.
+fn compose_one_step(input: List<u32>) -> List<u32>? {
+    let first = input[0..2]
+    let c = nfc(first.copy())
+    if c == first {
+        return none
+    }
+    var out = c
+    out.extend(input[2..])
+    return some(out)
 }
