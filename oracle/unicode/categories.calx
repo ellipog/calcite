@@ -1,55 +1,152 @@
 module oracle.unicode.categories
 
-// Writes src/java/categories.calx, the Unicode categories Java's regular expressions ask about,
-// from JDK 25.
+// Writes src/java/categories.calx, what Java's regular expressions know of each code point, from
+// JDK 25.
 //
 //     calx oracle/unicode/categories.calx            # run Categories.java on JDK 25 and write it
 //     calx oracle/unicode/categories.calx --check    # fail if what's committed is out of date
 //
-// Java's `\b` and `\B` take a non-spacing mark as a word character when a letter or digit comes
-// before it, past any other non-spacing marks. Categories.java prints the code points
-// `Character.getType` puts in NON_SPACING_MARK and the UTF-16 units `Character.isLetterOrDigit`
-// takes, as runs, by calling the JDK's public API only, and this turns them into a module of
-// sorted run tables. The categories are Unicode's, under the Unicode License V3, whose notice the
-// module keeps.
+// Java's `\p{...}`, `\b`, `\X` and `\b{g}`, and its Unicode classes, ask a code point's general
+// category, script, block, and binary properties such as `Character.isAlphabetic` and
+// `Character.isEmoji`, and its grapheme cluster break type. Categories.java prints them for every
+// code point, as runs, with the names `UnicodeScript.forName` and `UnicodeBlock.forName` take, and
+// this turns them into a module of sorted run tables. The data is Unicode's, under the Unicode
+// License V3, whose notice the module keeps.
 
 import std.cli.{cli}
-import oracle.jdk.{find_java_home}
-import oracle.unicode.names.{notice_lines, put, run_java}
+import std.process.{Command}
+import oracle.jdk.{find_java_home, java}
+import oracle.unicode.names.{notice_lines, put}
 import tools.repo.{die, under}
 
-/// The runs Categories.java prints: the non-spacing marks', and the letters' and digits'.
+/// A table of runs: where each starts, and the value it has.
 struct Runs {
-    marks: List<(u32, u32)>
-    letters: List<(u32, u32)>
+    firsts: List<u32>
+    values: List<i64>
 }
 
-fn dump(home: String) -> Runs {
-    var runs = Runs { marks: [], letters: [] }
-    for line in run_java(home, under("oracle/unicode/Categories.java")).lines() {
-        let (kind, span) = line.split_once(" ") ?? die("Categories.java printed {line}")
-        let (first, last) = span.split_once(";") ?? die("Categories.java printed {line}")
-        let run = (u32.parse_radix(first, 16) ?? die("Categories.java printed {line}"), u32.parse_radix(last, 16) ?? die("Categories.java printed {line}"))
-        if kind == "mn" {
-            runs.marks.push(run)
-        } else if kind == "ld" {
-            runs.letters.push(run)
+impl Runs {
+    fn new() -> Runs {
+        return Runs { firsts: [], values: [] }
+    }
+}
+
+/// A set of code points, as where its runs start and where they stop, one past their last.
+struct CodeSet {
+    name: String
+    bounds: List<u32>
+}
+
+/// What Categories.java prints.
+struct Dump {
+    categories: Runs
+    scripts: Runs
+    script_names: List<String>
+    script_aliases: List<(String, u32)>
+    blocks: Runs
+    block_names: List<String>
+    block_keys: List<(String, u32)>
+    sets: List<CodeSet>
+    graphemes: Runs
+}
+
+fn hex(s: String, line: String) -> u32 {
+    return u32.parse_radix(s, 16) ?? die("Categories.java printed {line}")
+}
+
+fn num(s: String, line: String) -> i64 {
+    return i64.parse(s) ?? die("Categories.java printed {line}")
+}
+
+fn add_run(runs: mut Runs, first: String, value: String, line: String) {
+    runs.firsts.push(hex(first, line))
+    runs.values.push(num(value, line))
+}
+
+fn dump(home: String) -> Dump {
+    let file = under("oracle/unicode/Categories.java")
+    let args: List<String> = ["--add-opens", "java.base/java.lang=ALL-UNNAMED", "--add-opens", "java.base/jdk.internal.util.regex=ALL-UNNAMED", file.copy()]
+    let r = match Command.new(java(home)).args(args).output() {
+        ok(o) => o,
+        err(e) => die("starting java on {file}: {e}"),
+    }
+    if not r.status.success() {
+        die("{file} failed: {r.error_text()}")
+    }
+    var d = Dump {
+        categories: Runs.new(),
+        scripts: Runs.new(),
+        script_names: [],
+        script_aliases: [],
+        blocks: Runs.new(),
+        block_names: [],
+        block_keys: [],
+        sets: [],
+        graphemes: Runs.new(),
+    }
+    for line in r.text().lines() {
+        let (kind, rest) = line.split_once(" ") ?? die("Categories.java printed {line}")
+        if kind == "blkkey" {
+            let (key, index) = rest.split_once("|") ?? die("Categories.java printed {line}")
+            d.block_keys.push((key.copy(), u32.wrap(num(index, line))))
+            continue
+        }
+        let parts = rest.split(" ")
+        if parts.len() < 2 {
+            die("Categories.java printed {line}")
+        }
+        if kind == "gc" {
+            add_run(mut d.categories, parts[0], parts[1], line)
+        } else if kind == "sc" {
+            add_run(mut d.scripts, parts[0], parts[1], line)
+        } else if kind == "blk" {
+            add_run(mut d.blocks, parts[0], parts[1], line)
+        } else if kind == "gb" {
+            add_run(mut d.graphemes, parts[0], parts[1], line)
+        } else if kind == "scname" {
+            if num(parts[0], line) != i64.wrap(d.script_names.len()) {
+                die("Categories.java printed {line}")
+            }
+            d.script_names.push(parts[1].copy())
+        } else if kind == "scalias" {
+            d.script_aliases.push((parts[0].copy(), u32.wrap(num(parts[1], line))))
+        } else if kind == "blkname" {
+            if num(parts[0], line) != i64.wrap(d.block_names.len()) {
+                die("Categories.java printed {line}")
+            }
+            d.block_names.push(parts[1].copy())
+        } else if kind == "set" {
+            if parts.len() != 3 {
+                die("Categories.java printed {line}")
+            }
+            let first = hex(parts[1], line)
+            let stop = hex(parts[2], line) + 1
+            let n = d.sets.len()
+            if n == 0 or d.sets[n - 1].name != parts[0] {
+                d.sets.push(CodeSet { name: parts[0].copy(), bounds: [] })
+            }
+            let m = d.sets.len() - 1
+            d.sets[m].bounds.push(first)
+            d.sets[m].bounds.push(stop)
         } else {
             die("Categories.java printed {line}")
         }
     }
-    return runs
+    if d.categories.firsts.is_empty() or d.scripts.firsts.is_empty() or d.blocks.firsts.is_empty() or d.graphemes.firsts.is_empty() or d.sets.len() != 21 {
+        die("Categories.java printed too little")
+    }
+    return d
 }
 
-/// A constant array of the values, eight to a line.
-fn table(name: String, kind: String, values: List<u32>) -> List<String> {
+/// A constant array of the values, `per` to a line.
+fn table(name: String, kind: String, values: List<String>, per: usize) -> List<String> {
     var lines: List<String> = ["const {name}: [{kind}; {values.len()}] = ["]
     var i = 0usize
     while i < values.len() {
-        let end = (i + 8).min(values.len())
+        let end = (i + per).min(values.len())
         var parts: List<String> = []
         for v in values[i..end] {
-            parts.push("0x{v:X},")
+            parts.push("{v},")
         }
         lines.push("    {parts.join(" ")}")
         i = end
@@ -58,41 +155,44 @@ fn table(name: String, kind: String, values: List<u32>) -> List<String> {
     return lines
 }
 
-/// A binary search for the run `c` would be in, the last whose first is at most `c`, in the tables
-/// named `name`, after `guard`, which rules out code points none of the runs hold.
-fn search(name: String, guard: String, runs: List<(u32, u32)>) -> List<String> {
+fn hexes(values: List<u32>) -> List<String> {
+    var out: List<String> = []
+    for v in values {
+        out.push("0x{v:X}")
+    }
+    return out
+}
+
+fn decimals(values: List<i64>, missing: i64, as_none: String) -> List<String> {
+    var out: List<String> = []
+    for v in values {
+        out.push(if v == missing { as_none.copy() } else { "{v}" })
+    }
+    return out
+}
+
+fn quoted(values: List<String>) -> List<String> {
+    var out: List<String> = []
+    for v in values {
+        out.push("\"{v}\"")
+    }
+    return out
+}
+
+/// A binary search of `name` for the last entry at most `c`, leaving one past it in `lo`.
+fn search(name: String, count: usize) -> List<String> {
     return [
-        "    if {guard} \{",
-        "        return false",
-        #"    }"#,
         "    var lo: usize = 0",
-        "    var hi: usize = {runs.len()}",
+        "    var hi: usize = {count}",
         #"    while lo < hi {"#,
         "        let mid = lo + (hi - lo) / 2",
-        "        if {name}_FIRST[mid] <= c \{",
+        "        if {name}[mid] <= c \{",
         "            lo = mid + 1",
         #"        } else {"#,
         "            hi = mid",
         #"        }"#,
         #"    }"#,
-        "    return lo > 0 and c <= {name}_LAST[lo - 1]",
     ]
-}
-
-fn firsts(runs: List<(u32, u32)>) -> List<u32> {
-    var out: List<u32> = []
-    for (f, _) in runs {
-        out.push(f)
-    }
-    return out
-}
-
-fn lasts(runs: List<(u32, u32)>) -> List<u32> {
-    var out: List<u32> = []
-    for (_, l) in runs {
-        out.push(l)
-    }
-    return out
 }
 
 fn add(out: mut List<String>, more: List<String>) {
@@ -101,50 +201,262 @@ fn add(out: mut List<String>, more: List<String>) {
     }
 }
 
-/// The text of src/java/categories.calx.
-fn module_text(runs: Runs) -> String {
-    let marks = runs.marks.copy()
-    let letters = runs.letters.copy()
-    if marks.is_empty() or letters.is_empty() {
-        die("Categories.java printed no runs")
+/// The function giving the value of the run `c` is in, from tables `name`_FIRST and `name`_VALUE.
+fn run_lookup(fn_name: String, name: String, runs: Runs) -> List<String> {
+    if runs.firsts[0] != 0 {
+        die("Categories.java's {name} runs don't start at 0")
     }
+    var out: List<String> = ["fn {fn_name}(c: u32) -> u32 \{"]
+    add(mut out, search("{name}_FIRST", runs.firsts.len()))
+    add(mut out, [
+        "    return u32({name}_VALUE[lo - 1])",
+        #"}"#,
+        "",
+    ])
+    return out
+}
+
+/// The tables for `run_lookup`, the values as `kind`.
+fn run_tables(name: String, kind: String, runs: Runs, as_none: String) -> List<String> {
+    var out: List<String> = ["", "// The {runs.firsts.len()} runs: where each starts, and its value."]
+    add(mut out, table("{name}_FIRST", "u32", hexes(runs.firsts), 8))
+    add(mut out, table("{name}_VALUE", kind, decimals(runs.values, -1, as_none), 16))
+    return out
+}
+
+/// What each set is, as its Java method, and the name of its function.
+fn set_doc(name: String) -> (String, String) {
+    return match name {
+        "alphabetic" => (String("Character.isAlphabetic"), String("is_alphabetic")),
+        "ideographic" => (String("Character.isIdeographic"), String("is_ideographic")),
+        "lowercase" => (String("Character.isLowerCase"), String("is_lower_case")),
+        "uppercase" => (String("Character.isUpperCase"), String("is_upper_case")),
+        "digit" => (String("Character.isDigit"), String("is_digit")),
+        "java_identifier_start" => (String("Character.isJavaIdentifierStart"), String("is_java_identifier_start")),
+        "java_identifier_part" => (String("Character.isJavaIdentifierPart"), String("is_java_identifier_part")),
+        "unicode_identifier_start" => (String("Character.isUnicodeIdentifierStart"), String("is_unicode_identifier_start")),
+        "unicode_identifier_part" => (String("Character.isUnicodeIdentifierPart"), String("is_unicode_identifier_part")),
+        "identifier_ignorable" => (String("Character.isIdentifierIgnorable"), String("is_identifier_ignorable")),
+        "whitespace" => (String("Character.isWhitespace"), String("is_whitespace")),
+        "mirrored" => (String("Character.isMirrored"), String("is_mirrored")),
+        "emoji" => (String("Character.isEmoji"), String("is_emoji")),
+        "emoji_presentation" => (String("Character.isEmojiPresentation"), String("is_emoji_presentation")),
+        "emoji_modifier" => (String("Character.isEmojiModifier"), String("is_emoji_modifier")),
+        "emoji_modifier_base" => (String("Character.isEmojiModifierBase"), String("is_emoji_modifier_base")),
+        "emoji_component" => (String("Character.isEmojiComponent"), String("is_emoji_component")),
+        "extended_pictographic" => (String("Character.isExtendedPictographic"), String("is_extended_pictographic")),
+        "incb_linker" => (String("the JDK's IndicConjunctBreak.isLinker"), String("is_incb_linker")),
+        "incb_consonant" => (String("the JDK's IndicConjunctBreak.isConsonant"), String("is_incb_consonant")),
+        "incb_extend" => (String("the JDK's IndicConjunctBreak.isExtend"), String("is_incb_extend")),
+        _ => die("Categories.java printed a set {name}"),
+    }
+}
+
+/// The names `forName` takes, upper case, and what each names: `first`'s, then `then`'s that
+/// aren't among them.
+fn keys(first: List<(String, u32)>, then: List<(String, u32)>) -> (List<String>, List<String>) {
+    var names: List<String> = []
+    var values: List<String> = []
+    for (k, v) in first {
+        names.push(k.copy())
+        values.push("{v}")
+    }
+    for (k, v) in then {
+        if not names.contains(k) {
+            names.push(k.copy())
+            values.push("{v}")
+        }
+    }
+    return (names, values)
+}
+
+fn name_lookup(doc: List<String>, fn_name: String, name: String, count: usize) -> List<String> {
+    var out = doc.copy()
+    add(mut out, [
+        "pub fn {fn_name}(name: String) -> u32? \{",
+        "    for i in 0usize..{count} \{",
+        "        if {name}_KEY[i] == name \{",
+        "            return some(u32({name}_OF[i]))",
+        #"        }"#,
+        #"    }"#,
+        "    return none",
+        #"}"#,
+        "",
+    ])
+    return out
+}
+
+/// The text of src/java/categories.calx.
+fn module_text(d: Dump) -> String {
     var out: List<String> = [
-        "/// The Unicode categories Java's regular expressions ask about, as JDK 25 gives them, which",
-        "/// has Unicode 16.0's. Written by oracle/unicode/categories.calx from what the JDK's public API",
-        "/// gives: don't edit it.",
+        "/// What Java's regular expressions know of each code point, as JDK 25 gives it, which has",
+        "/// Unicode 16.0's: its general category, script, block, binary properties and grapheme",
+        "/// cluster break type. Written by oracle/unicode/categories.calx from what JDK 25 gives: don't",
+        "/// edit it.",
         "///",
-        "/// The categories are the Unicode Character Database's, under this notice:",
+        "/// The data is the Unicode Character Database's, under this notice:",
         "///",
     ]
     add(mut out, notice_lines())
     add(mut out, [
         "module java.categories",
         "",
+        "/// What the lookups give for a code point none of the runs hold.",
+        "pub const NONE: u32 = 0xFFFFFFFF",
+        "",
+        "// Java's `Character.getType` values.",
+        "pub const UNASSIGNED: u32 = 0",
+        "pub const UPPERCASE_LETTER: u32 = 1",
+        "pub const LOWERCASE_LETTER: u32 = 2",
+        "pub const TITLECASE_LETTER: u32 = 3",
+        "pub const MODIFIER_LETTER: u32 = 4",
+        "pub const OTHER_LETTER: u32 = 5",
+        "pub const NON_SPACING_MARK: u32 = 6",
+        "pub const ENCLOSING_MARK: u32 = 7",
+        "pub const COMBINING_SPACING_MARK: u32 = 8",
+        "pub const DECIMAL_DIGIT_NUMBER: u32 = 9",
+        "pub const LETTER_NUMBER: u32 = 10",
+        "pub const OTHER_NUMBER: u32 = 11",
+        "pub const SPACE_SEPARATOR: u32 = 12",
+        "pub const LINE_SEPARATOR: u32 = 13",
+        "pub const PARAGRAPH_SEPARATOR: u32 = 14",
+        "pub const CONTROL: u32 = 15",
+        "pub const FORMAT: u32 = 16",
+        "pub const PRIVATE_USE: u32 = 18",
+        "pub const SURROGATE: u32 = 19",
+        "pub const DASH_PUNCTUATION: u32 = 20",
+        "pub const START_PUNCTUATION: u32 = 21",
+        "pub const END_PUNCTUATION: u32 = 22",
+        "pub const CONNECTOR_PUNCTUATION: u32 = 23",
+        "pub const OTHER_PUNCTUATION: u32 = 24",
+        "pub const MATH_SYMBOL: u32 = 25",
+        "pub const CURRENCY_SYMBOL: u32 = 26",
+        "pub const MODIFIER_SYMBOL: u32 = 27",
+        "pub const OTHER_SYMBOL: u32 = 28",
+        "pub const INITIAL_QUOTE_PUNCTUATION: u32 = 29",
+        "pub const FINAL_QUOTE_PUNCTUATION: u32 = 30",
+        "",
+        "/// Java's `Character.getType` of a code point.",
+        #"pub fn category(c: u32) -> u32 {"#,
+        #"    if c > 0x10FFFF {"#,
+        "        return UNASSIGNED",
+        #"    }"#,
+        "    return general(c)",
+        #"}"#,
+        "",
         "/// Whether Java's `Character.getType` puts the code point in `NON_SPACING_MARK`, Unicode's Mn.",
-        "pub fn is_non_spacing_mark(c: u32) -> bool \{",
-    ])
-    add(mut out, search("MARK", "c < 0x{marks[0].0:X}", marks))
-    add(mut out, [
+        #"pub fn is_non_spacing_mark(c: u32) -> bool {"#,
+        "    return category(c) == NON_SPACING_MARK",
         #"}"#,
         "",
         "/// Whether Java's `Character.isLetterOrDigit` takes the UTF-16 unit: a letter, of any of",
         "/// Unicode's L categories, or a decimal digit, Nd. A surrogate never is.",
-        "pub fn is_letter_or_digit(c: u32) -> bool \{",
-        #"    if c < 0x80 {"#,
-        "        return (c >= 0x30 and c <= 0x39) or ((c | 0x20) >= 0x61 and (c | 0x20) <= 0x7A)",
+        #"pub fn is_letter_or_digit(c: u32) -> bool {"#,
+        #"    if c > 0xFFFF {"#,
+        "        return false",
         #"    }"#,
+        "    return ((0x23E >> category(c)) & 1) != 0",
+        #"}"#,
+        "",
+        "/// The `ordinal` of the `Character.UnicodeScript` Java's `UnicodeScript.of` gives the code point.",
+        #"pub fn script(c: u32) -> u32 {"#,
+        #"    if c > 0x10FFFF {"#,
+        "        return NONE",
+        #"    }"#,
+        "    return script_run(c)",
+        #"}"#,
+        "",
+        "/// An index for the `Character.UnicodeBlock` Java's `UnicodeBlock.of` gives the code point, or",
+        "/// `NONE` where it gives null.",
+        #"pub fn block(c: u32) -> u32 {"#,
+        #"    if c > 0x10FFFF {"#,
+        "        return NONE",
+        #"    }"#,
+        "    let b = block_run(c)",
+        "    return if b == 65535 \{ NONE \} else \{ b \}",
+        #"}"#,
+        "",
+        "/// The type the JDK's `jdk.internal.util.regex.Grapheme.getType` gives the code point, for",
+        "/// grapheme clusters: 0 other, 1 CR, 2 LF, 3 control, 4 extend, 5 ZWJ, 6 regional indicator,",
+        "/// 7 prepend, 8 spacing mark, 9 to 13 Hangul L, V, T, LV and LVT, 14 extended pictographic.",
+        #"pub fn grapheme_type(c: u32) -> u32 {"#,
+        #"    if c > 0x10FFFF {"#,
+        "        return 0",
+        #"    }"#,
+        "    return grapheme_run(c)",
+        #"}"#,
+        "",
     ])
-    add(mut out, search("LETTER", "c > 0xFFFF", letters))
-    add(mut out, [#"}"#, "", "// The {marks.len()} runs of non-spacing marks: where each starts, and where it ends."])
-    add(mut out, table("MARK_FIRST", "u32", firsts(marks)))
-    add(mut out, table("MARK_LAST", "u32", lasts(marks)))
-    add(mut out, ["", "// The {letters.len()} runs of units that are letters or digits."])
-    add(mut out, table("LETTER_FIRST", "u32", firsts(letters)))
-    add(mut out, table("LETTER_LAST", "u32", lasts(letters)))
+    add(mut out, run_lookup("general", "GC", d.categories))
+    add(mut out, run_lookup("script_run", "SCRIPT", d.scripts))
+    add(mut out, run_lookup("block_run", "BLOCK", d.blocks))
+    add(mut out, run_lookup("grapheme_run", "GRAPHEME", d.graphemes))
+
+    let (script_keys, script_of) = keys(d.script_aliases, numbered(d.script_names))
+    var block_pairs: List<(String, u32)> = []
+    for (k, v) in d.block_keys {
+        block_pairs.push((k.copy(), v))
+    }
+    let (block_keys, block_of) = keys(block_pairs, [])
+    add(mut out, name_lookup([
+        "/// The script `Character.UnicodeScript.forName` gives for a name it has upper cased, as",
+        "/// `script` numbers it: one of its aliases, or the name of its constant.",
+    ], "script_named", "SCRIPT", script_keys.len()))
+    add(mut out, name_lookup([
+        "/// The block `Character.UnicodeBlock.forName` gives for a name it has upper cased, as `block`",
+        "/// numbers it.",
+    ], "block_named", "BLOCK", block_keys.len()))
+
+    for s in d.sets {
+        let (java_name, fn_name) = set_doc(s.name)
+        let upper = s.name.to_upper_root()
+        add(mut out, [
+            "/// Whether {java_name} takes the code point.",
+            "pub fn {fn_name}(c: u32) -> bool \{",
+        ])
+        add(mut out, search("SET_{upper}", s.bounds.len()))
+        add(mut out, [
+            "    return lo % 2 == 1",
+            #"}"#,
+            "",
+        ])
+    }
+
+    add(mut out, ["// The tables of `general`, the general categories."])
+    add(mut out, run_tables("GC", "u8", d.categories, "255"))
+    add(mut out, ["", "// The tables of `script_run`, the scripts."])
+    add(mut out, run_tables("SCRIPT", "u8", d.scripts, "255"))
+    add(mut out, ["", "// The tables of `block_run`, the blocks, 65535 where there's none."])
+    add(mut out, run_tables("BLOCK", "u16", d.blocks, "65535"))
+    add(mut out, ["", "// The tables of `grapheme_run`, the grapheme cluster break types."])
+    add(mut out, run_tables("GRAPHEME", "u8", d.graphemes, "255"))
+    add(mut out, ["", "// The names `script_named` takes, and the scripts they name."])
+    add(mut out, table("SCRIPT_KEY", "str", quoted(script_keys), 8))
+    add(mut out, table("SCRIPT_OF", "u8", script_of, 16))
+    add(mut out, ["", "// The names `block_named` takes, and the blocks they name."])
+    add(mut out, table("BLOCK_KEY", "str", quoted(block_keys), 4))
+    add(mut out, table("BLOCK_OF", "u16", block_of, 16))
+    for s in d.sets {
+        let upper = s.name.to_upper_root()
+        add(mut out, ["", "// The {s.bounds.len() / 2} runs of `{set_doc(s.name).1}`: where each starts, and where it stops, one past its last."])
+        add(mut out, table("SET_{upper}", "u32", hexes(s.bounds), 8))
+    }
+    // Block 65535 would read as none.
+    if d.block_names.len() >= 65535 {
+        die("too many blocks")
+    }
     return "{out.join("\n")}\n"
 }
 
-/// Write src/java/categories.calx from JDK 25's Unicode categories.
+fn numbered(names: List<String>) -> List<(String, u32)> {
+    var out: List<(String, u32)> = []
+    for i in 0usize..names.len() {
+        out.push((names[i].copy(), u32.wrap(i)))
+    }
+    return out
+}
+
+/// Write src/java/categories.calx from JDK 25's Unicode data.
 @cli(name: "categories")
 struct Args {
     /// Fail if the committed module is out of date.
