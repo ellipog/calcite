@@ -71,11 +71,13 @@ import server.functions.{FunctionFiles}
 import server.play.{World, WorldState, level_random_seed, noise_settings_of, parse_seed, random_seed}
 import server.pregen.{Task as PregenTask, saved_id as pregen_id, saved_tasks}
 import server.properties.{ServerProperties, load, new_secret, settled}
+import server.query.{Query, QueryInfo}
+import server.rcon.{Rcon}
 import server.status.{ServerStatus, check_icon}
 import std.crypto.{RsaKey}
 import std.env.{args}
 import std.fs.{append, is_file, make_dir_all, read, write}
-import std.net.{Net, Event, NetError}
+import std.net.{Net, Event, NetError, Udp}
 import std.term.{cooked, raw}
 import std.thread.{Task}
 import std.time.{Instant, Timestamp}
@@ -1465,6 +1467,25 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
     }
     let took = unsafe { Instant.now() }.nanos_since(start)
     say(mut out, Level.Info, "Done ({seconds(took)})! For help, type \"help\"", Look.Quiet)
+    // Then the query and RCON listeners, as `initServer` starts them once it's done (CAL-508).
+    // A replay has neither.
+    var query: Query? = none
+    var rcon: Rcon? = none
+    if let n = net {
+        var threads = 0
+        if props.enable_query {
+            say(mut out, Level.Info, "Starting GS4 status listener", Look.Quiet)
+            let answers = QueryInfo { server_name: props.motd.copy(), world_name: props.level_name.copy(), max_players: props.max_players, server_port: props.server_port, host_ip: String(), version: game_version() }
+            query = Query.start(props.server_ip, props.query_port, answers, n, mut threads, mut out)
+        }
+        if props.enable_rcon {
+            say(mut out, Level.Info, "Starting remote control listener", Look.Quiet)
+            match n.waker() {
+                ok(waker) => rcon = Rcon.start(props.server_ip, props.rcon_port, props.rcon_password, waker, mut threads, mut out),
+                err(_) => say(mut out, Level.Warn, "Unable to initialise RCON on {props.server_ip}:{props.rcon_port}", Look.Plain),
+            }
+        }
+    }
     // Then everything's saved, as `initServer` ends, so what was made afresh is written from
     // the start (CAL-170).
     network.save_everything()
@@ -1491,7 +1512,7 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
         return
     }
     let bar = out.dashboard()
-    run(net!, mut network, start, typed, mut recorder, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, mut out)
+    run(net!, mut network, start, typed, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, mut out)
     // The last of the input log is written before the server ends.
     recorder = none
     if let t = recorder_thread.take() {
@@ -1505,6 +1526,48 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
             main_log(mut out, e)
         }
     }
+    // RCON's listener, then the query's, stop as the server exits, `onServerExit` (CAL-508).
+    if let r = rcon.take() {
+        r.stop()
+    }
+    if let q = query.take() {
+        q.stop(mut out)
+    }
+}
+
+// Runs RCON's commands that came, one at a time, between ticks, as vanilla's server thread runs
+// each `executeBlocking` hands it, each reply sent once its command's done (CAL-508). None runs
+// once the server is stopping.
+fn serve_rcon(rcon: mut Rcon?, network: mut Network) {
+    let taken = rcon.take() else return
+    var r = taken
+    loop {
+        if r.is_running() {
+            if network.rcon_waiting() {
+                break
+            }
+            r.reply(network.rcon_reply())
+        }
+        if network.stopping() {
+            break
+        }
+        let line = r.next_command() else break
+        network.rcon(line)
+    }
+    rcon = some(r)
+}
+
+// Answers the query's datagrams, with the players on, at `now` nanoseconds on the loop's clock,
+// and whether `u` was its socket (CAL-508).
+fn serve_query(query: mut Query?, u: Udp, network: Network, now: u64) -> bool {
+    let taken = query.take() else return false
+    var q = taken
+    let mine = q.owns(u)
+    if mine {
+        q.serve(now / 1000000, network.player_names())
+    }
+    query = some(q)
+    return mine
 }
 
 // Replays the rest of the input log at `path`, logging what the server logs, then what the replay
@@ -1539,7 +1602,7 @@ const DRAIN_NS: u64 = 3000000000
 // for the bar and the benchmark alone: nothing the server does depends on them. With
 // `--rng-tape FILE`, what the levels' randoms drew is written to the file as it ends (D312), and
 // with `--entity-trace FILE`, each mob's state as each of its ticks was done (CAL-159).
-fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, recorder: mut Sender<List<u8>>?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, out: mut Log) {
+fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, out: mut Log) {
     var console = typed
     var bar = dashboard
     let timed = match bar {
@@ -1570,10 +1633,16 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         let now = unsafe { Instant.now() }.nanos_since(start)
         network.set_clock(unsafe { Timestamp.now() })
         for e in events {
+            if let Event.Datagram(u) = e {
+                if serve_query(mut query, u, network, now) {
+                    continue
+                }
+            }
             _ = network.handle(e, now)
         }
         var ticked = false
         if not network.stopping() {
+            serve_rcon(mut rcon, mut network)
             while let input = console.next() {
                 match input {
                     ConsoleInput.Line(line) => network.command(line),

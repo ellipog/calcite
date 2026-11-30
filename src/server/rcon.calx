@@ -1,0 +1,444 @@
+/// RCON, as vanilla's `RconThread` and `RconClient` run it (CAL-508): a TCP listener on
+/// `rcon.port`, on a thread of its own, the `RCON Listener`, whose clients send packets framed as
+/// Source's RCON protocol frames them, each a little-endian length, request ID and type, then text
+/// ending in two zero bytes. A client authenticates with `rcon.password`, then sends commands,
+/// which the server thread runs between ticks, as `executeBlocking` has it run them, from a source
+/// named `Rcon` at the owners' level, `RconConsoleSource`. What that source heard comes back as the
+/// reply, in packets of at most 4096 UTF-16 units each.
+///
+/// Vanilla reads a client a blocking read at a time, of at most 1460 bytes, and takes each read as
+/// one packet: a read shorter than 10 bytes, or whose length isn't the rest of what was read, ends
+/// the connection. Here what has arrived when the connection is read stands for that read. While a
+/// client's command runs, vanilla's thread waits for it, so what the client sends meanwhile waits
+/// in the socket, and is read in one go after, as here. Vanilla has no limit on clients, and no
+/// timeout on them.
+module server.rcon
+
+import server.log.{Level, Log, Look}
+import std.net.{Conn, Event, Ip, Net, Waker}
+import std.text.utf8.{decode_lossy}
+import std.thread.{Task}
+
+/// `PktUtils.MAX_PACKET_SIZE`: the most a read of a client takes.
+pub const MAX_PACKET_SIZE: usize = 1460
+
+// What a reply's packets each hold at most, in UTF-16 units, `sendCmdResponse`.
+const MAX_REPLY: usize = 4096
+
+// `RconClient`'s packet types.
+const SERVERDATA_AUTH: i32 = 3
+const SERVERDATA_EXECCOMMAND: i32 = 2
+const SERVERDATA_RESPONSE_VALUE: i32 = 0
+const SERVERDATA_AUTH_RESPONSE: i32 = 2
+
+/// `PktUtils.intFromByteArray`: the little-endian int at `offset`, or 0 where fewer than 4 bytes
+/// of `length` are left there.
+pub fn int_le(b: List<u8>, offset: usize, length: usize) -> i32 {
+    if length < offset + 4 {
+        return 0
+    }
+    return i32.wrap(u32(b[offset + 3]) << 24 | u32(b[offset + 2]) << 16 | u32(b[offset + 1]) << 8 | u32(b[offset]))
+}
+
+/// `PktUtils.stringFromByteArray`: the text from `offset` up to the first zero byte, or up to the
+/// last byte of `length`, which is never in it, as Java's `new String` reads UTF-8. `none` where
+/// `offset` is past that last byte, where Java's `new String` throws.
+pub fn text_at(b: List<u8>, offset: usize, length: usize) -> String? {
+    let max = length - 1
+    var i = if offset > max { max } else { offset }
+    while b[i] != 0 and i < max {
+        i += 1
+    }
+    if i < offset {
+        return none
+    }
+    return some(decode_lossy(b, offset, i))
+}
+
+/// `RconClient.send`: a packet, its length, the request's ID and its type, each little-endian,
+/// then `text` and two zero bytes.
+pub fn packet(id: i32, kind: i32, text: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    put_int(mut out, i32.wrap(text.len() + 10))
+    put_int(mut out, id)
+    put_int(mut out, kind)
+    out.extend(text)
+    out.push(0)
+    out.push(0)
+    return out
+}
+
+fn put_int(out: mut List<u8>, n: i32) {
+    let u = u32.wrap(n)
+    out.push(u8.wrap(u))
+    out.push(u8.wrap(u >> 8))
+    out.push(u8.wrap(u >> 16))
+    out.push(u8.wrap(u >> 24))
+}
+
+/// `RconClient.sendCmdResponse`: `text` in packets of at most 4096 UTF-16 units each, as Java's
+/// `substring` cuts it, one empty packet for no text. A character past U+FFFF cut in two is a `?`
+/// at the end of one packet and at the start of the next, as Java's `getBytes` writes each half.
+pub fn reply_packets(id: i32, text: String) -> List<u8> {
+    var out = List<u8>()
+    var part = String()
+    var units: usize = 0
+    var parts = 0
+    for r in text.runes() {
+        let wide = u32(r) > 0xFFFF
+        let n: usize = if wide { 2 } else { 1 }
+        if units + n <= MAX_REPLY {
+            part.push(r)
+            units += n
+            continue
+        }
+        if wide and units == MAX_REPLY - 1 {
+            part.push('?')
+            out.extend(packet(id, SERVERDATA_RESPONSE_VALUE, part.to_bytes()))
+            parts += 1
+            part = String("?")
+            units = 1
+            continue
+        }
+        out.extend(packet(id, SERVERDATA_RESPONSE_VALUE, part.to_bytes()))
+        parts += 1
+        part = String()
+        part.push(r)
+        units = n
+    }
+    if units > 0 or parts == 0 {
+        out.extend(packet(id, SERVERDATA_RESPONSE_VALUE, part.to_bytes()))
+    }
+    return out
+}
+
+/// What a client's read comes to, `RconClient.run`'s turn of its loop.
+pub enum Step {
+    /// The connection ends: the read wasn't one packet.
+    End
+    /// The connection ends with `Exception whilst parsing RCON input` logged: its text began
+    /// past its end, where Java's `new String` throws.
+    Broken
+    /// These bytes go back.
+    Send(List<u8>)
+    /// The command runs, and its reply goes back with this request ID.
+    Run(i32, String)
+}
+
+/// A client's state: the buffer each read goes into, which keeps what the last left past this
+/// one's end, as vanilla's `buf` does, and whether it has authenticated.
+pub struct Session {
+    buf: List<u8>
+    pub authed: bool
+}
+
+impl Session {
+    pub fn new() -> Session {
+        return Session { buf: [0u8; MAX_PACKET_SIZE], authed: false }
+    }
+
+    /// One read of the client, of at most 1460 bytes, against the password, as `RconClient.run`
+    /// takes it: what it comes to.
+    pub fn take(mut self, read: List<u8>, password: String) -> Step {
+        let n = read.len()
+        for i in 0..n {
+            self.buf[i] = read[i]
+        }
+        if n < 10 {
+            return Step.End
+        }
+        if int_le(self.buf, 0, n) != i32.wrap(n) - 4 {
+            return Step.End
+        }
+        let id = int_le(self.buf, 4, n)
+        // The type is read against the whole buffer, so a read of 10 or 11 bytes takes the rest of
+        // it from what was there before.
+        let kind = int_le(self.buf, 8, MAX_PACKET_SIZE)
+        if kind == SERVERDATA_EXECCOMMAND {
+            if not self.authed {
+                return Step.Send(auth_failure())
+            }
+            let command = text_at(self.buf, 12, n) else return Step.Broken
+            return Step.Run(id, command)
+        }
+        if kind == SERVERDATA_AUTH {
+            let given = text_at(self.buf, 12, n) else return Step.Broken
+            if not given.is_empty() and given == password {
+                self.authed = true
+                return Step.Send(packet(id, SERVERDATA_AUTH_RESPONSE, []))
+            }
+            self.authed = false
+            return Step.Send(auth_failure())
+        }
+        return Step.Send(reply_packets(id, "Unknown request {kind:x}"))
+    }
+}
+
+// `sendAuthFailure`: an auth response with the ID -1.
+fn auth_failure() -> List<u8> {
+    return packet(-1, SERVERDATA_AUTH_RESPONSE, [])
+}
+
+/// The address as Java's `InetAddress.getHostAddress` writes it: `127.0.0.1`, or
+/// `0:0:0:0:0:0:0:1`, with `%` and its scope where it has one.
+pub fn java_host(ip: Ip) -> String {
+    match ip {
+        Ip.V4(b) => return "{b[0]}.{b[1]}.{b[2]}.{b[3]}",
+        Ip.V6(b, scope) => {
+            var out = String()
+            for i in 0usize..8 {
+                if i > 0 {
+                    out.push(':')
+                }
+                let group = (u32(b[2 * i]) << 8) | u32(b[2 * i + 1])
+                out.push_str("{group:x}")
+            }
+            if scope != 0 {
+                out.push_str("%{scope}")
+            }
+            return out
+        },
+    }
+}
+
+/// A command a client sent, which the server thread runs: the client, by its connection's
+/// number, and the command.
+pub struct RconCommand {
+    pub client: u32
+    pub command: String
+}
+
+/// What the server thread hands RCON's: a command's reply, to the client by its connection's
+/// number, or that it's to stop.
+pub enum ToRcon {
+    Reply(u32, String)
+    Stop
+}
+
+// A client, `RconClient`: its connection, its state, the name its thread has, `RCON Client` and
+// its address, and that name with the thread's number, and the request ID of the command it waits
+// for, if it does.
+struct Client {
+    conn: Conn
+    session: Session
+    name: String
+    thread: String
+    waiting: i32?
+}
+
+// The `RCON Listener` thread: it accepts clients and reads them, hands their commands to the
+// server thread and wakes it, and sends back what comes of them.
+struct Listener {
+    net: Net
+    password: String
+    commands: Sender<RconCommand>
+    server: Waker
+    replies: Receiver<ToRcon>
+    out: Log
+    // Its own thread's name, and the number the next `GenericThread` gets.
+    thread: String
+    next: i32
+}
+
+impl Task for Listener {
+    fn run(own self) {
+        let net = self.net
+        let password = self.password
+        var commands = self.commands
+        let server = self.server
+        var replies = self.replies
+        var out = self.out
+        let thread = self.thread
+        var next = self.next
+        var clients = List<Client>()
+        var events = List<Event>()
+        loop {
+            net.poll(-1, mut events)
+            for e in events {
+                match e {
+                    Event.Accepted(c) => {
+                        let host = match net.peer(c) {
+                            some(a) => java_host(a.ip),
+                            none => String("0.0.0.0"),
+                        }
+                        let name = "RCON Client /{host}"
+                        out.write(thread, Level.Info, "Thread {name} started", Look.Quiet)
+                        clients.push(Client { conn: c, session: Session.new(), name: name.copy(), thread: "{name} #{next}", waiting: none })
+                        next += 1
+                    },
+                    Event.Received(c) => {
+                        if let i = clients.position(|k| k.conn == c) {
+                            if clients[i].waiting == none {
+                                if not serve(net, mut clients[i], password, mut commands, server, mut out) {
+                                    _ = clients.remove(i)
+                                }
+                            }
+                        }
+                    },
+                    Event.Closed(c) => {
+                        if let i = clients.position(|k| k.conn == c) {
+                            let gone = clients.remove(i)
+                            out.write(gone.thread, Level.Info, "Thread {gone.name} shutting down", Look.Quiet)
+                        }
+                    },
+                    Event.Woken => {
+                        while let m = replies.next() {
+                            match m {
+                                ToRcon.Reply(client, text) => {
+                                    if let i = clients.position(|k| k.conn.id() == client) {
+                                        if let id = clients[i].waiting {
+                                            net.write(clients[i].conn, reply_packets(id, text))
+                                            clients[i].waiting = none
+                                            // What came while it waited is read now, as vanilla's
+                                            // next read takes it.
+                                            if not serve(net, mut clients[i], password, mut commands, server, mut out) {
+                                                _ = clients.remove(i)
+                                            }
+                                        }
+                                    }
+                                },
+                                ToRcon.Stop => {
+                                    // `RconThread.stop`: the listener first, then each client.
+                                    out.write("Server thread", Level.Info, "Thread RCON Listener stopped", Look.Quiet)
+                                    for k in clients {
+                                        net.close(k.conn)
+                                        out.write(k.thread, Level.Info, "Thread {k.name} shutting down", Look.Quiet)
+                                        out.write("Server thread", Level.Info, "Thread {k.name} stopped", Look.Quiet)
+                                    }
+                                    _ = net.drain(1000)
+                                    return
+                                },
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+}
+
+// Reads what has arrived from the client, as one of vanilla's reads, and does what it comes to.
+// False once the connection's ended, which is logged, as vanilla's `run` ends.
+fn serve(net: Net, client: mut Client, password: String, commands: mut Sender<RconCommand>, server: Waker, out: mut Log) -> bool {
+    var got = List<u8>()
+    _ = net.read(client.conn, mut got)
+    if got.is_empty() {
+        return true
+    }
+    // A read takes at most 1460 bytes, and what came past them in the same read is lost with the
+    // `BufferedInputStream` vanilla makes for each.
+    if got.len() > MAX_PACKET_SIZE {
+        got.truncate(MAX_PACKET_SIZE)
+    }
+    match client.session.take(got, password) {
+        Step.Send(bytes) => {
+            net.write(client.conn, bytes)
+            return true
+        },
+        Step.Run(id, command) => {
+            client.waiting = some(id)
+            commands.send(RconCommand { client: client.conn.id(), command: command })
+            server.wake()
+            return true
+        },
+        Step.Broken => {
+            out.write(client.thread, Level.Error, "Exception whilst parsing RCON input", Look.Plain)
+        },
+        Step.End => {},
+    }
+    net.close(client.conn)
+    out.write(client.thread, Level.Info, "Thread {client.name} shutting down", Look.Quiet)
+    return false
+}
+
+/// RCON as the server thread sees it: where its commands come from, where their replies go, and
+/// the client whose command runs, whose reply waits for it to finish.
+pub struct Rcon {
+    thread: Thread
+    to: Sender<ToRcon>
+    waker: Waker
+    commands: Receiver<RconCommand>
+    running: u32?
+}
+
+impl Rcon {
+    /// `RconThread.create`, on the server thread, with the server's `server-ip`, `rcon.port` and
+    /// `rcon.password`, the server's `Net`'s waker, and `threads` the `GenericThread`s started so
+    /// far: RCON listening, with what vanilla logs, or none where the port's out of range, the
+    /// password's empty or it can't listen, with vanilla's warning.
+    pub fn start(server_ip: String, port: i32, password: String, server: Waker, threads: mut i32, out: mut Log) -> Rcon? {
+        let ip = if server_ip.is_empty() { String("0.0.0.0") } else { server_ip.copy() }
+        let p = u16.try_from(port) ?? 0
+        if p == 0 {
+            out.write("Server thread", Level.Warn, "Invalid rcon port {port} found in server.properties, rcon disabled!", Look.Plain)
+            return none
+        }
+        if password.is_empty() {
+            out.write("Server thread", Level.Warn, "No rcon password set in server.properties, rcon disabled!", Look.Plain)
+            return none
+        }
+        let net = match Net.new() {
+            ok(n) => n,
+            err(_) => {
+                out.write("Server thread", Level.Warn, "Unable to initialise RCON on {ip}:{port}", Look.Plain)
+                return none
+            },
+        }
+        match net.listen(ip.copy(), p) {
+            ok(_) => {},
+            err(_) => {
+                out.write("Server thread", Level.Warn, "Unable to initialise RCON on {ip}:{port}", Look.Plain)
+                return none
+            },
+        }
+        let waker = match net.waker() {
+            ok(w) => w,
+            err(_) => {
+                out.write("Server thread", Level.Warn, "Unable to initialise RCON on {ip}:{port}", Look.Plain)
+                return none
+            },
+        }
+        threads += 1
+        let commands = Receiver<RconCommand>()
+        let replies = Receiver<ToRcon>()
+        let to = replies.sender()
+        let listener = Listener { net: net, password: password.copy(), commands: commands.sender(), server: server, replies: replies, out: out.share(), thread: "RCON Listener #{threads}", next: threads + 1 }
+        let thread = unsafe { Thread.spawn(listener) }
+        out.write("Server thread", Level.Info, "Thread RCON Listener started", Look.Quiet)
+        out.write("Server thread", Level.Info, "RCON running on {ip}:{port}", Look.Words("RCON is listening on {ip}:{port}"))
+        return some(Rcon { thread: thread, to: to, waker: waker, commands: commands, running: none })
+    }
+
+    /// The next command a client sent, which the server thread runs now, if one's come and none
+    /// is running.
+    pub fn next_command(mut self) -> String? {
+        if self.running != none {
+            return none
+        }
+        let c = self.commands.next() else return none
+        self.running = some(c.client)
+        return some(c.command)
+    }
+
+    /// Whether a command is running, whose reply is due.
+    pub fn is_running(self) -> bool {
+        return self.running != none
+    }
+
+    /// Sends the running command's reply to its client.
+    pub fn reply(mut self, text: own String) {
+        let client = self.running.take() else return
+        self.to.send(ToRcon.Reply(client, text))
+        self.waker.wake()
+    }
+
+    /// `RconThread.stop`: the listener stops, and its clients' connections are closed, with what
+    /// vanilla logs, as the server exits.
+    pub fn stop(own self) {
+        var to = self.to
+        to.send(ToRcon.Stop)
+        self.waker.wake()
+        self.thread.join()
+    }
+}

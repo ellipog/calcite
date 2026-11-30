@@ -1,0 +1,454 @@
+/// Checks RCON and the GameSpy4 query (CAL-508): RCON's packets as `RconClient` reads and writes
+/// them, its framing's edges, its replies cut at 4096 UTF-16 units, and the query's challenge,
+/// basic and full status bytes as `QueryThreadGs4` writes them; then both over sockets on
+/// 127.0.0.1, RCON's listener on its own thread handing its commands to this one, as the server
+/// thread runs them.
+module test.rcon
+
+import server.log.{Log}
+import server.query.{Answers, Query, QueryInfo}
+import server.rcon.{Rcon, Session, Step, int_le, packet, reply_packets, text_at}
+import std.net.{Address, Event, Ip, Net}
+import std.random.{Random}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn hex(bytes: List<u8>) -> String {
+    var out = String()
+    for b in bytes {
+        out.push_str("{b:02x}")
+    }
+    return out
+}
+
+// A request as a client sends it.
+fn request(id: i32, kind: i32, text: str) -> List<u8> {
+    return packet(id, kind, text.to_bytes())
+}
+
+// The packets in `bytes`, each `id kind text`.
+fn packets(bytes: List<u8>) -> List<String> {
+    var out = List<String>()
+    var at: usize = 0
+    while at < bytes.len() {
+        let length = usize.wrap(i64(int_le(bytes, at, bytes.len())))
+        let id = int_le(bytes, at + 4, bytes.len())
+        let kind = int_le(bytes, at + 8, bytes.len())
+        let text = String.from_utf8(bytes[at + 12..at + length + 2])!
+        assert(bytes[at + length + 2] == 0 and bytes[at + length + 3] == 0, "a packet doesn't end in two zeros")
+        out.push("{id} {kind} {text}")
+        at += length + 4
+    }
+    return out
+}
+
+fn step(s: Step) -> String {
+    return match s {
+        Step.End => String("end"),
+        Step.Broken => String("broken"),
+        Step.Send(bytes) => "send {packets(bytes)}",
+        Step.Run(id, command) => "run {id} {command}",
+    }
+}
+
+fn sessions() {
+    check(hex(request(7, 3, "pw")), "0c000000070000000300000070770000", "an auth request")
+    check("{int_le([1, 2, 3], 0, 3)} {int_le([0xFF, 0xFF, 0xFF, 0xFF], 0, 4)}", "0 -1", "short and negative ints")
+    check("{text_at([97, 98, 0, 99], 0, 4)} {text_at([97, 98, 99], 0, 3)} {text_at([97], 5, 1)}", "some(ab) some(ab) none", "texts")
+    check("{text_at([0u8; 12], 12, 11)}", "none", "a text past its end")
+    // Bad UTF-8 reads as Java's `new String` reads it.
+    check("{text_at([0xC3, 0x28, 0], 0, 3)}", "some(\u{FFFD}()", "bad UTF-8")
+
+    var s = Session.new()
+    // Not authenticated, a command is refused.
+    check(step(s.take(request(1, 2, "list"), "secret")), "send [-1 2 ]", "a command before auth")
+    check(step(s.take(request(2, 3, "nope"), "secret")), "send [-1 2 ]", "a wrong password")
+    check(step(s.take(request(3, 3, ""), "")), "send [-1 2 ]", "an empty password never matches")
+    check(step(s.take(request(4, 3, "secret"), "secret")), "send [4 2 ]", "the right password")
+    assert(s.authed, "the right password didn't authenticate")
+    check(step(s.take(request(5, 2, "/list"), "secret")), "run 5 /list", "a command")
+    check(step(s.take(request(5, 2, ""), "secret")), "run 5 ", "an empty command")
+    check(step(s.take(request(6, 5, "x"), "secret")), "send [6 0 Unknown request 5]", "an unknown type")
+    check(step(s.take(request(6, -2, "x"), "secret")), "send [6 0 Unknown request fffffffe]", "a negative type")
+    // A wrong password after the right one takes it back.
+    check(step(s.take(request(7, 3, "nope"), "secret")), "send [-1 2 ]", "a wrong password again")
+    check(step(s.take(request(8, 2, "list"), "secret")), "send [-1 2 ]", "a command after a wrong password")
+    // A read that isn't one packet ends the connection: too short, or its length not the rest.
+    check(step(s.take([9, 0, 0, 0, 1, 0, 0, 0, 2], "secret")), "end", "a short read")
+    var two = request(1, 3, "secret")
+    two.extend(request(2, 2, "list"))
+    check(step(s.take(two, "secret")), "end", "two packets in one read")
+    var long = request(1, 3, "secret")
+    long.push(0)
+    check(step(s.take(long, "secret")), "end", "a length one short")
+
+    // A packet of 10 bytes takes the end of its type from what the last read left, and its text
+    // begins past its end, where Java throws.
+    var t = Session.new()
+    check(step(t.take(request(1, 0x70000, "abcdefgh"), "x")), "send [1 0 Unknown request 70000]", "a type of 0x70000")
+    check(step(t.take([6, 0, 0, 0, 1, 0, 0, 0, 3, 0], "x")), "send [1 0 Unknown request 70003]", "a 10-byte read's type from before")
+    check(step(t.take([6, 0, 0, 0, 1, 0, 0, 0, 3, 0], "x")), "send [1 0 Unknown request 70003]", "the same again")
+    check(step(t.take(request(1, 3, "abcdefgh"), "x")), "send [-1 2 ]", "a wrong password")
+    check(step(t.take([6, 0, 0, 0, 1, 0, 0, 0, 3, 0], "x")), "broken", "a 10-byte auth")
+    var u = Session.new()
+    check(step(u.take([7, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0], "x")), "broken", "an 11-byte auth")
+    check(step(u.take([9, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0], "")), "send [-1 2 ]", "a 13-byte auth, an empty password")
+    // The text stops at its first zero, or before the packet's last byte.
+    var v = Session.new()
+    check(step(v.take(request(1, 3, "pw"), "pw")), "send [1 2 ]", "auth")
+    check(step(v.take([12, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 104, 105, 33, 33], "pw")), "run 2 hi!", "a text up to the last byte")
+}
+
+fn replies() {
+    check("{packets(reply_packets(3, String()))}", "[3 0 ]", "an empty reply")
+    check("{packets(reply_packets(3, String("hi")))}", "[3 0 hi]", "a short reply")
+    let exact = "a".repeat(4096)
+    check("{packets(reply_packets(3, exact)).len()}", "1", "a reply of 4096")
+    let over = "a".repeat(4097)
+    let parts = packets(reply_packets(3, over))
+    check("{parts.len()} {parts[1]}", "2 3 0 a", "a reply of 4097")
+    // Each part is 4096 UTF-16 units: three bytes each in UTF-8, so 12288 bytes.
+    let wide = "\u{20AC}".repeat(5000)
+    let bytes = reply_packets(9, wide)
+    check("{int_le(bytes, 0, bytes.len())} {bytes.len()}", "12298 {12298 + 4 + (904 * 3 + 10) + 4}", "a reply of euros")
+    // A character past U+FFFF cut at a part's end is a `?` either side.
+    var text = "a".repeat(4095)
+    text.push_str("\u{1F600}b")
+    let cut = packets(reply_packets(1, text))
+    let cut_end = cut[0].ends_with("a?")
+    check("{cut.len()} {cut_end} {cut[1]}", "2 true 1 0 ?b", "a character cut in two")
+    var whole = "a".repeat(4094)
+    whole.push_str("\u{1F600}b")
+    let kept = packets(reply_packets(1, whole))
+    let kept_end = kept[0].ends_with("\u{1F600}")
+    check("{kept.len()} {kept_end} {kept[1]}", "2 true 1 0 b", "a character whole at a part's end")
+}
+
+fn info() -> QueryInfo {
+    return QueryInfo { server_name: String("A Minecraft Server"), world_name: String("world"), max_players: 20, server_port: 25565, host_ip: String("192.168.1.2"), version: String("26.3") }
+}
+
+// A query datagram: the magic, the type, the session ID 1, 2, 3, 4, then `rest`.
+fn query(kind: u8, rest: List<u8>) -> List<u8> {
+    var out: List<u8> = [0xFE, 0xFD, kind, 1, 2, 3, 4]
+    out.extend(rest)
+    return out
+}
+
+// The challenge a handshake's answer gives, and checks the rest of it.
+fn token(answer: List<u8>) -> i32 {
+    check(hex(answer[0..5]), "0901020304", "the handshake's answer's start")
+    assert(answer[answer.len() - 1] == 0, "the handshake's answer doesn't end in a zero")
+    let digits = String.from_utf8(answer[5..answer.len() - 1])!
+    return i32.parse(digits)!
+}
+
+fn be(n: i32) -> List<u8> {
+    let u = u32.wrap(n)
+    return [u8.wrap(u >> 24), u8.wrap(u >> 16), u8.wrap(u >> 8), u8.wrap(u)]
+}
+
+fn basic_want() -> String {
+    var want: List<u8> = [0, 1, 2, 3, 4]
+    want.extend("A Minecraft Server\u{0}SMP\u{0}world\u{0}2\u{0}20\u{0}".to_bytes())
+    want.extend([0xDD, 0x63])
+    want.extend("192.168.1.2\u{0}".to_bytes())
+    return hex(want)
+}
+
+fn full_want(players: List<String>) -> String {
+    var want: List<u8> = [0, 1, 2, 3, 4]
+    want.extend("splitnum\u{0}".to_bytes())
+    want.extend([0x80, 0])
+    want.extend("hostname\u{0}A Minecraft Server\u{0}gametype\u{0}SMP\u{0}game_id\u{0}MINECRAFT\u{0}version\u{0}26.3\u{0}plugins\u{0}\u{0}map\u{0}world\u{0}numplayers\u{0}{players.len()}\u{0}maxplayers\u{0}20\u{0}hostport\u{0}25565\u{0}hostip\u{0}192.168.1.2\u{0}".to_bytes())
+    want.extend([0, 1])
+    want.extend("player_\u{0}".to_bytes())
+    want.push(0)
+    for p in players {
+        want.extend(p.to_bytes())
+        want.push(0)
+    }
+    want.push(0)
+    return hex(want)
+}
+
+fn answers() {
+    var a = Answers.new(info(), Random.new(5))
+    let players: List<String> = [String("Steve"), String("Alex")]
+    let from = String("127.0.0.1:5000")
+    // Not a query, or no challenge yet.
+    assert(a.answer([0xFE, 0xFD], from, 0, players) == none, "a short datagram was answered")
+    assert(a.answer([0xFE, 0xFC, 9, 1, 2, 3, 4], from, 0, players) == none, "a wrong magic was answered")
+    assert(a.answer(query(0, be(0)), from, 0, players) == none, "a status before a challenge was answered")
+    let challenge = token(a.answer(query(9, []), from, 0, players)!)
+    assert(challenge >= 0 and challenge < 16777216, "the challenge is out of range")
+    // A wrong challenge, another address, or another type, has no answer.
+    assert(a.answer(query(0, be(challenge + 1)), from, 0, players) == none, "a wrong challenge was answered")
+    assert(a.answer(query(0, be(challenge)), String("127.0.0.1:5001"), 0, players) == none, "another address was answered")
+    assert(a.answer(query(5, be(challenge)), from, 0, players) == none, "another type was answered")
+    // The basic status: any length but 15.
+    check(hex(a.answer(query(0, be(challenge)), from, 0, players)!), basic_want(), "the basic status")
+    var padded = be(challenge)
+    padded.extend([0, 0, 0])
+    check(hex(a.answer(query(0, padded), from, 0, players)!), basic_want(), "a basic status of 14 bytes")
+    // The full status: exactly 15, padded with 4 bytes.
+    var full = be(challenge)
+    full.extend([0, 0, 0, 0])
+    check(hex(a.answer(query(0, full.copy()), from, 1000, players)!), full_want(players), "the full status")
+    // The answer's session ID is the handshake's, whatever the request's says.
+    var other: List<u8> = [0xFE, 0xFD, 0, 9, 9, 9, 9]
+    other.extend(full.copy())
+    check(hex(a.answer(other, from, 1000, players)!), full_want(players), "the handshake's session ID")
+    // Kept for 5 seconds: a player who joins meanwhile isn't listed till then.
+    let more: List<String> = [String("Steve"), String("Alex"), String("Notch")]
+    check(hex(a.answer(query(0, full.copy()), from, 5999, more)!), full_want(players), "the full status kept")
+    check(hex(a.answer(query(0, full.copy()), from, 6000, more)!), full_want(more), "the full status rebuilt")
+    // The kept one takes the asker's session ID.
+    var b_hand: List<u8> = [0xFE, 0xFD, 9, 5, 6, 7, 8]
+    let b_from = String("127.0.0.1:6000")
+    let b_challenge = token_for(a.answer(b_hand.copy(), b_from, 6000, more)!, "0905060708")
+    b_hand = [0xFE, 0xFD, 0, 5, 6, 7, 8]
+    b_hand.extend(be(b_challenge))
+    b_hand.extend([0, 0, 0, 0])
+    let kept = a.answer(b_hand, b_from, 6001, more)!
+    check(hex(kept[0..5]), "0005060708", "the kept full status's session ID")
+    // A new handshake gives a new challenge, and the old one's gone.
+    let again = token(a.answer(query(9, []), from, 7000, players)!)
+    if again != challenge {
+        assert(a.answer(query(0, be(challenge)), from, 7000, players) == none, "the old challenge still works")
+    }
+    check("{a.challenge_count()}", "2", "the challenges kept")
+    // A datagram shorter than the last reads the last's bytes past its end: a handshake of
+    // 3 bytes takes its session ID from them.
+    var c = Answers.new(info(), Random.new(6))
+    _ = c.answer(query(1, []), from, 0, players)
+    let short = c.answer([0xFE, 0xFD, 9], from, 0, players)!
+    check(hex(short[0..5]), "0901020304", "a short handshake's session ID")
+}
+
+fn token_for(answer: List<u8>, start: str) -> i32 {
+    check(hex(answer[0..5]), String(start), "the handshake's answer's start")
+    return i32.parse(String.from_utf8(answer[5..answer.len() - 1])!)!
+}
+
+// Polls `net` until `done` says so, or panics after 5 seconds of nothing.
+fn wait_for(net: Net, events: mut List<Event>) {
+    net.poll(5000, mut events)
+    assert(not events.is_empty(), "nothing came for 5 seconds")
+}
+
+// RCON over a socket: the listener on its own thread hands a command to this one, the server
+// thread, waking its `Net`, and sends back the reply this one gives it.
+fn rcon_socket() {
+    let net = Net.new()!
+    var out = Log.console()
+    var threads = 0
+    var port: i32 = 47575
+    var rcon: Rcon? = none
+    loop {
+        port += 1
+        assert(port < 47700, "no port to listen on")
+        if let started = Rcon.start(String("127.0.0.1"), port, String("secret"), net.waker()!, mut threads, mut out) {
+            rcon = some(started)
+            break
+        }
+    }
+    var r = rcon!
+    check("{threads}", "1", "the threads started")
+    let c = net.connect("127.0.0.1", u16.wrap(port))!
+    var got = List<u8>()
+    var events = List<Event>()
+    var sent = false
+    var replied = 0
+    var closed = false
+    var wanted: usize = 0
+    // Auth wrong then right, a command, a long one, an unknown type.
+    let script: List<List<u8>> = [request(1, 3, "wrong"), request(2, 3, "secret"), request(3, 2, "/say hi"), request(4, 2, "long"), request(5, 9, "")]
+    let want: List<String> = ["[-1 2 ]", "[2 2 ]", "[3 0 ran say hi]", "", "[5 0 Unknown request 9]"]
+    var at: usize = 0
+    while at < script.len() {
+        wait_for(net, mut events)
+        for e in events {
+            match e {
+                Event.Connected(k) => {
+                    if k == c {
+                        net.write(c, script[0].copy())
+                        sent = true
+                    }
+                },
+                Event.Received(k) => {
+                    if k == c {
+                        _ = net.read(c, mut got)
+                    }
+                },
+                Event.Closed(k) => closed = closed or k == c,
+                _ => {},
+            }
+        }
+        // The server thread's turn: the command that came runs, and its reply goes back.
+        while let command = r.next_command() {
+            replied += 1
+            if command == "long" {
+                r.reply("x".repeat(5000))
+            } else {
+                r.reply("ran {command[1..]}")
+            }
+        }
+        // Each answer whole, the next request goes.
+        let whole = complete(got)
+        // The long reply's two parts may come apart.
+        let parts = if whole > 0 { packets(got[0..whole]).len() } else { 0 }
+        if whole > 0 and (at != 3 or parts >= 2) {
+            let p = packets(got[0..whole])
+            got = got[whole..]
+            if at == 3 {
+                wanted += p.len()
+                check("{p.len()} {p[0].len()} {p[1].len()}", "2 4100 908", "the long reply's parts")
+            } else {
+                check("{p}", want[at], "answer {at}")
+            }
+            at += 1
+            if at < script.len() {
+                net.write(c, script[at].copy())
+            }
+        }
+        assert(not closed, "the connection closed")
+    }
+    assert(sent and replied == 2 and wanted == 2, "the commands weren't each run once")
+    // A packet whose length isn't what came ends the connection.
+    net.write(c, [20, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0])
+    while not closed {
+        wait_for(net, mut events)
+        for e in events {
+            if let Event.Closed(k) = e {
+                closed = closed or k == c
+            }
+        }
+    }
+    // Another client waits on its command as the listener stops: its connection's closed.
+    let d = net.connect("127.0.0.1", u16.wrap(port))!
+    var stage = 0
+    while stage < 2 {
+        wait_for(net, mut events)
+        for e in events {
+            if let Event.Connected(k) = e {
+                if k == d {
+                    net.write(d, request(1, 3, "secret"))
+                }
+            }
+            if let Event.Received(k) = e {
+                if k == d {
+                    var b = List<u8>()
+                    _ = net.read(d, mut b)
+                    if stage == 0 {
+                        net.write(d, request(2, 2, "list"))
+                    }
+                    stage += 1
+                }
+            }
+        }
+        if r.next_command() != none {
+            stage = 2
+        }
+    }
+    r.stop()
+    var gone = false
+    while not gone {
+        wait_for(net, mut events)
+        for e in events {
+            if let Event.Closed(k) = e {
+                gone = gone or k == d
+            }
+        }
+    }
+    println("ok rcon socket")
+}
+
+// How many bytes of `got` are whole packets.
+fn complete(got: List<u8>) -> usize {
+    var at: usize = 0
+    while at + 4 <= got.len() {
+        let length = usize.wrap(i64(int_le(got, at, got.len())))
+        if at + 4 + length > got.len() {
+            break
+        }
+        at += 4 + length
+    }
+    return at
+}
+
+// The query over UDP: a handshake, then the basic and full status.
+fn query_socket() {
+    let net = Net.new()!
+    var out = Log.console()
+    var threads = 1
+    var port: i32 = 47800
+    var found: Query? = none
+    loop {
+        port += 1
+        assert(port < 47900, "no port to bind")
+        if let started = Query.start(String("127.0.0.1"), port, info(), net, mut threads, mut out) {
+            found = some(started)
+            break
+        }
+    }
+    var q = found!
+    check("{threads}", "2", "the threads started")
+    let client = net.bind_udp("127.0.0.1", 0)!
+    let to = Address { ip: Ip.V4([127, 0, 0, 1]), port: u16.wrap(port) }
+    let players: List<String> = [String("Steve")]
+    client.send_to(query(9, []), to)!
+    var back = List<List<u8>>()
+    var events = List<Event>()
+    var asked: usize = 1
+    var now: u64 = 0
+    while back.len() < 3 {
+        wait_for(net, mut events)
+        for e in events {
+            if let Event.Datagram(u) = e {
+                if q.owns(u) {
+                    now += 1
+                    q.serve(now, players)
+                } else {
+                    while let d = u.receive_from() {
+                        back.push(d.bytes)
+                    }
+                }
+            }
+        }
+        if back.len() == asked and asked < 3 {
+            let challenge = token(back[0])
+            if asked == 1 {
+                client.send_to(query(0, be(challenge)), to)!
+            } else {
+                var full = be(challenge)
+                full.extend([0, 0, 0, 0])
+                client.send_to(query(0, full), to)!
+            }
+            asked += 1
+        }
+    }
+    var basic: List<u8> = [0, 1, 2, 3, 4]
+    basic.extend("A Minecraft Server\u{0}SMP\u{0}world\u{0}1\u{0}20\u{0}".to_bytes())
+    basic.extend([0xDD, 0x63])
+    basic.extend("127.0.0.1\u{0}".to_bytes())
+    check(hex(back[1]), hex(basic), "the basic status over UDP")
+    let tail = hex("hostip\u{0}127.0.0.1\u{0}\u{0}\u{1}player_\u{0}\u{0}Steve\u{0}\u{0}".to_bytes())
+    let whole = hex(back[2].copy())
+    assert(whole.starts_with("000102030473706c69746e756d008000") and whole.ends_with(tail), "the full status over UDP: {whole}")
+    q.stop(mut out)
+    println("ok query socket")
+}
+
+fn main() {
+    sessions()
+    replies()
+    answers()
+    rcon_socket()
+    query_socket()
+    println("ok")
+}

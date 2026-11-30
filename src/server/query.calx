@@ -1,0 +1,258 @@
+/// The GameSpy4 query, as vanilla's `QueryThreadGs4` answers it (CAL-508): a UDP socket on
+/// `query.port`, where a client asks for a challenge, a handshake of type 9 with a session ID, then
+/// sends it back with a request of type 0 for the basic status, or, padded to 15 bytes, for the
+/// full one, with the server's settings and the players' names. Each answer starts with the type
+/// and the session ID the client's handshake gave.
+///
+/// Vanilla answers on a thread of its own; Calcite answers on the server thread, between ticks,
+/// as the datagrams come, since the answers read the players on. A challenge lasts until the
+/// client asks for another: vanilla's check every 30 seconds keeps those made before then, which
+/// it means to drop, as it compares the wall clock's time each was made at with `Util.getMillis`,
+/// which counts from the machine's start, and is always the smaller.
+module server.query
+
+import server.log.{Level, Log, Look}
+import std.net.{Ip, Net, Udp, interfaces}
+import std.random.{Random}
+import std.text.utf8.{decode_lossy}
+
+/// The most of a datagram that's read, `buffer`'s size.
+pub const MAX_PACKET_SIZE: usize = 1460
+
+// How long the full status is kept and sent again, in milliseconds, `RESPONSE_CACHE_TIME`.
+const RESPONSE_CACHE_MS: u64 = 5000
+
+/// What the answers say that doesn't change while the server runs, as vanilla's constructor
+/// reads it: the `motd`, the world's folder's name, `max-players`, `server-port`, the address
+/// the server's said to be at, and the game's version.
+pub struct QueryInfo {
+    pub server_name: String
+    pub world_name: String
+    pub max_players: i32
+    pub server_port: i32
+    pub host_ip: String
+    pub version: String
+}
+
+// A client's challenge, `RequestChallenge`: the number it's to send back, the session ID its
+// handshake gave, and the answer to the handshake.
+struct Challenge {
+    challenge: i32
+    ident: List<u8>
+    answer: List<u8>
+}
+
+/// The query's state: the buffer each datagram is read into, which keeps what a longer one left
+/// past a shorter one's end, as vanilla's does, each address's challenge, and the full status last
+/// built and when.
+pub struct Answers {
+    info: QueryInfo
+    buffer: List<u8>
+    challenges: Map<String, Challenge>
+    rules: List<u8>
+    rules_at: u64?
+    random: Random
+}
+
+impl Answers {
+    pub fn new(info: own QueryInfo, random: own Random) -> Answers {
+        return Answers { info: info, buffer: [0u8; MAX_PACKET_SIZE], challenges: Map<String, Challenge>(), rules: List<u8>(), rules_at: none, random: random }
+    }
+
+    /// The answer to the datagram `data` from the address `from`, at `now` milliseconds on a
+    /// clock that only goes forward, with the players on in the player list's order, as
+    /// `processPacket` answers it: none where it isn't a query, or its challenge is wrong.
+    pub fn answer(mut self, data: List<u8>, from: String, now: u64, players: List<String>) -> List<u8>? {
+        let len = if data.len() > MAX_PACKET_SIZE { MAX_PACKET_SIZE } else { data.len() }
+        for i in 0..len {
+            self.buffer[i] = data[i]
+        }
+        if len < 3 or self.buffer[0] != 0xFE or self.buffer[1] != 0xFD {
+            return none
+        }
+        let kind = self.buffer[2]
+        if kind == 9 {
+            // The session ID is read from the buffer whatever the datagram's length.
+            let ident = self.buffer[3..7]
+            let challenge = i32.wrap(self.random.below(16777216))
+            var answer: List<u8> = [9]
+            answer.extend("{decode_lossy(ident, 0, 4)}{challenge}".to_bytes())
+            answer.push(0)
+            self.challenges.insert(from.copy(), Challenge { challenge: challenge, ident: ident, answer: answer.copy() })
+            return some(answer)
+        }
+        if kind != 0 {
+            return none
+        }
+        let (challenge, ident) = self.challenge_of(from) else return none
+        if challenge != int_be(self.buffer, 7, len) {
+            return none
+        }
+        if len == 15 {
+            return some(self.full(ident, now, players))
+        }
+        var out: List<u8> = [0]
+        out.extend(ident)
+        string(mut out, self.info.server_name)
+        string(mut out, "SMP")
+        string(mut out, self.info.world_name)
+        string(mut out, "{players.len()}")
+        string(mut out, "{self.info.max_players}")
+        let port = u16.wrap(self.info.server_port)
+        out.push(u8.wrap(port))
+        out.push(u8.wrap(u32(port) >> 8))
+        string(mut out, self.info.host_ip)
+        return some(out)
+    }
+
+    // The challenge `from` was given, and its handshake's session ID.
+    fn challenge_of(self, from: String) -> (i32, List<u8>)? {
+        let c = self.challenges.find(from) else return none
+        return some((c.challenge, c.ident.copy()))
+    }
+
+    // `buildRuleResponse`: the full status, built again where the last is 5 seconds old, else the
+    // last with this client's session ID.
+    fn full(mut self, ident: List<u8>, now: u64, players: List<String>) -> List<u8> {
+        if let at = self.rules_at {
+            if now < at + RESPONSE_CACHE_MS {
+                var data = self.rules.copy()
+                for i in 0usize..4 {
+                    data[1 + i] = ident[i]
+                }
+                return data
+            }
+        }
+        self.rules_at = some(now)
+        var out: List<u8> = [0]
+        out.extend(ident)
+        string(mut out, "splitnum")
+        out.push(128)
+        out.push(0)
+        let pairs = [
+            ("hostname", self.info.server_name.copy()), ("gametype", String("SMP")), ("game_id", String("MINECRAFT")),
+            ("version", self.info.version.copy()), ("plugins", String()), ("map", self.info.world_name.copy()),
+            ("numplayers", "{players.len()}"), ("maxplayers", "{self.info.max_players}"),
+            ("hostport", "{self.info.server_port}"), ("hostip", self.info.host_ip.copy()),
+        ]
+        for (key, value) in pairs {
+            string(mut out, String(key))
+            string(mut out, value)
+        }
+        out.push(0)
+        out.push(1)
+        string(mut out, "player_")
+        out.push(0)
+        for name in players {
+            string(mut out, name)
+        }
+        out.push(0)
+        self.rules = out.copy()
+        return out
+    }
+
+    /// How many addresses have a challenge.
+    pub fn challenge_count(self) -> usize {
+        return self.challenges.len()
+    }
+}
+
+// `NetworkDataOutputStream.writeString`: the text in UTF-8, then a zero byte.
+fn string(out: mut List<u8>, text: String) {
+    out.extend(text.to_bytes())
+    out.push(0)
+}
+
+/// `PktUtils.intFromNetworkByteArray`: the big-endian int at `offset`, or 0 where fewer than 4
+/// bytes of `length` are left there.
+pub fn int_be(b: List<u8>, offset: usize, length: usize) -> i32 {
+    if length < offset + 4 {
+        return 0
+    }
+    return i32.wrap(u32(b[offset]) << 24 | u32(b[offset + 1]) << 16 | u32(b[offset + 2]) << 8 | u32(b[offset + 3]))
+}
+
+/// The machine's address, as `InetAddress.getLocalHost().getHostAddress()` gives it where the
+/// server has no `server-ip`: the first IPv4 address of an interface that's up and isn't the
+/// loopback, or else `127.0.0.1`. Java asks the name service for the machine's name, which
+/// Calcite can't, so a machine whose name the service gives another address says another.
+pub fn local_host() -> String {
+    let list = match interfaces() {
+        ok(l) => l,
+        err(_) => return String("127.0.0.1"),
+    }
+    for i in list {
+        if not i.up or i.loopback {
+            continue
+        }
+        for a in i.addresses {
+            if let Ip.V4(b) = a {
+                return "{b[0]}.{b[1]}.{b[2]}.{b[3]}"
+            }
+        }
+    }
+    return String("127.0.0.1")
+}
+
+/// The query listener as the server thread runs it: its socket and its answers.
+pub struct Query {
+    udp: Udp
+    answers: Answers
+}
+
+impl Query {
+    /// `QueryThreadGs4.create`, on the server thread, with the server's `server-ip`, `query.port`,
+    /// what the answers say, the server's `Net`, and `threads` the `GenericThread`s started so
+    /// far: the socket bound, with what vanilla logs, or none where the port's out of range or
+    /// the socket can't be bound, with vanilla's warning. `info`'s `host_ip` is `server-ip`, or
+    /// the machine's address where it's empty or `0.0.0.0`.
+    pub fn start(server_ip: String, port: i32, info: own QueryInfo, net: Net, threads: mut i32, out: mut Log) -> Query? {
+        let p = u16.try_from(port) ?? 0
+        if p == 0 {
+            out.write("Server thread", Level.Warn, "Invalid query port {port} found in server.properties (queries disabled)", Look.Plain)
+            return none
+        }
+        var answers_info = info
+        var ip = server_ip.copy()
+        if not ip.is_empty() and ip != "0.0.0.0" {
+            answers_info.host_ip = ip.copy()
+        } else {
+            ip = String("0.0.0.0")
+            answers_info.host_ip = local_host()
+        }
+        let udp = match net.bind_udp(ip.copy(), p) {
+            ok(u) => u,
+            err(_) => {
+                out.write("Server thread", Level.Warn, "Unable to initialise query system on {ip}:{port}", Look.Plain)
+                return none
+            },
+        }
+        threads += 1
+        out.write("Server thread", Level.Info, "Thread Query Listener started", Look.Quiet)
+        out.write("Query Listener #{threads}", Level.Info, "Query running on {ip}:{port}", Look.Words("Answering queries on {ip}:{port}"))
+        return some(Query { udp: udp, answers: Answers.new(answers_info, Random.system()) })
+    }
+
+    /// Whether `u` is the query's socket.
+    pub fn owns(self, u: Udp) -> bool {
+        return u == self.udp
+    }
+
+    /// Answers each datagram that came, at `now` milliseconds, with the players on.
+    pub fn serve(mut self, now: u64, players: List<String>) {
+        while let d = self.udp.receive_from() {
+            if let answer = self.answers.answer(d.bytes, d.from.to_string(), now, players) {
+                match self.udp.send_to(answer, d.from) {
+                    ok => {},
+                    err(_) => {},
+                }
+            }
+        }
+    }
+
+    /// The listener stops, as the server exits, with what vanilla logs.
+    pub fn stop(own self, out: mut Log) {
+        self.udp.close()
+        out.write("Server thread", Level.Info, "Thread Query Listener stopped", Look.Quiet)
+    }
+}

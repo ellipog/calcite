@@ -2112,9 +2112,11 @@ impl Outgoing {
 // the trace `debug function` writes (CAL-363), which hears all of it, `alwaysAccepts`, so is never
 // kept quiet, and tells no operator; or a command block, by its level and place, which keeps the
 // last it heard where it tracks its output (CAL-410), or a command block minecart, by its level and
-// ID, which does so too (CAL-388).
+// ID, which does so too (CAL-388); or RCON, `RconConsoleSource`, which keeps what it hears for its
+// command's reply (CAL-508).
 enum Output {
     Console
+    Rcon
     Player(usize)
     Trace
     Block(usize, i32, i32, i32)
@@ -2484,6 +2486,9 @@ pub struct Network {
     // vanilla's loop stop running (D432).
     console_lines: List<String> = List<String>()
     stop_due: bool = false
+    // What RCON's source heard since its command began, `RconConsoleSource`'s buffer: each
+    // message's text after the last, with nothing between them (CAL-508).
+    rcon_heard: String = String()
     // Where players new to the world spawn, the world's `level.dat`'s, and how far around it,
     // `respawn_radius`; the world's player files, which a replay hasn't; and what collisions see
     // of each block state, made for the first search.
@@ -3470,6 +3475,7 @@ impl Network {
             Input.Sweep(now) => self.sweep(now),
             Input.Clock(t) => self.set_clock(t),
             Input.Command(line) => self.command(line),
+            Input.Rcon(line) => self.rcon(line),
             Input.Halt => self.halt(),
             Input.Region(d, region, lines, presence) => {
                 if d >= self.levels.len() or not self.levels[d].read_region(region, lines, presence) {
@@ -3574,6 +3580,59 @@ impl Network {
             let source = self.console_source()
             self.run_command(source, input, [])
         }
+    }
+
+    /// A command that came over RCON, as `DedicatedServer.runCommand` runs it (CAL-508): at once,
+    /// between ticks, as `executeBlocking` has the server thread run it, from RCON's source,
+    /// without a leading `/`, what the source heard before it forgotten, `prepareForCommand`. A
+    /// stop it runs stops the server before another tick, as `halt(false)` ends vanilla's loop.
+    /// `rcon_reply` is what it heard, once `rcon_waiting` says it's done.
+    pub fn rcon(mut self, line: String) {
+        self.link.rcon(line)
+        self.rcon_heard.clear()
+        let input = if line.starts_with("/") { line[1..] } else { line.copy() }
+        let source = self.rcon_source()
+        self.run_command(source, input, [])
+        self.stop_if_due()
+        self.record_starts()
+        self.dispatch_all()
+        self.flush()
+    }
+
+    /// Whether RCON's command still has something to say: a search or a profile it waits for,
+    /// which Calcite does off the tick where vanilla's command does it before it returns, so the
+    /// reply waits for them (CAL-508).
+    pub fn rcon_waiting(self) -> bool {
+        for a in self.locating {
+            if let Output.Rcon = a.source.output {
+                return true
+            }
+        }
+        for f in self.fetches {
+            if let Output.Rcon = f.source.output {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// What RCON's source has heard since its command began, `getCommandResponse` (CAL-508).
+    pub fn rcon_reply(self) -> String {
+        return self.rcon_heard.copy()
+    }
+
+    // `RconConsoleSource.sendSystemMessage`: the message's text after what it heard before.
+    fn rcon_hears(mut self, message: own Component) {
+        let text = message.get_string(self.lang)
+        self.rcon_heard.push_str(text)
+    }
+
+    // `RconConsoleSource.createCommandSourceStack`: RCON as a command's source, at the corner of
+    // the world's spawn block in the Overworld, looking ahead, at the owners' level, named `Rcon`.
+    fn rcon_source(self) -> Source {
+        let dim = self.world.dimension_of(overworld()) ?? 0
+        let at = self.respawn.pos
+        return Source { output: Output.Rcon, entity: none, x: f64(at.x), y: f64(at.y), z: f64(at.z), x_rot: 0.0f32, y_rot: 0.0f32, dim: dim, level: OWNERS }
     }
 
     // Stops the server once the tick a stop came in is done, as vanilla's loop stops once
@@ -51460,9 +51519,9 @@ impl Network {
         return none
     }
 
-    // The players' names, in the order they joined, `getPlayerNames`, the one in `asking`, out
-    // of its slot while it's answered, among them.
-    fn player_names(self) -> List<String> {
+    /// The players' names, in the order they joined, `getPlayerNames`, the one in `asking`, out
+    /// of its slot while it's answered, among them, which a full query lists too (CAL-508).
+    pub fn player_names(self) -> List<String> {
         var order = List<(u64, String)>()
         for slot in self.by_joining() {
             if let c = self.connections[slot] {
@@ -52937,6 +52996,10 @@ impl Network {
             }
             return Component.literal("@")
         }
+        // RCON's, `RCON_COMPONENT` (CAL-508).
+        if let Output.Rcon = source.output {
+            return Component.literal("Rcon")
+        }
         return Component.literal("Server")
     }
 
@@ -52972,6 +53035,7 @@ impl Network {
         }
         match source.output {
             Output.Console => self.tell_server(message, true),
+            Output.Rcon => self.rcon_hears(message),
             Output.Player(slot) => self.tell_slot(slot, message),
             Output.Trace => self.trace_message(message),
             Output.Block(d, x, y, z) => self.block_output(d, x, y, z, message),
@@ -64557,6 +64621,7 @@ impl Network {
     fn source_key(self, source: Source) -> String {
         match source.output {
             Output.Console => return String("console"),
+            Output.Rcon => return String("rcon"),
             Output.Trace => return String("trace"),
             Output.Block(d, x, y, z) => return "block {d} {x} {y} {z}",
             Output.Cart(d, id) => return "cart {d} {id}",
@@ -64876,6 +64941,7 @@ impl Network {
         let feedback = self.world.game_rules.flag("send_command_feedback")
         match source.output {
             Output.Console => self.tell_server(message.copy(), true),
+            Output.Rcon => self.rcon_hears(message.copy()),
             Output.Player(slot) => {
                 if feedback {
                     self.tell_slot(slot, message.copy())
@@ -64915,6 +64981,11 @@ impl Network {
                     return
                 }
                 console = true
+            },
+            Output.Rcon => {
+                if not self.world.settings.broadcast_rcon_to_ops {
+                    return
+                }
             },
             Output.Trace => return,
             Output.Block(_, _, _, _) => {
@@ -64983,6 +65054,12 @@ impl Network {
                     self.tell_server(c, false)
                 }
             },
+            Output.Rcon => {
+                self.rcon_hears(f.message.copy())
+                if let c = where_ {
+                    self.rcon_hears(c)
+                }
+            },
             Output.Player(slot) => {
                 var con = self.connections[slot].take() else return
                 self.failure(mut con, f.message.copy())
@@ -65020,6 +65097,7 @@ impl Network {
         }
         match source.output {
             Output.Console => self.tell_server(message, true),
+            Output.Rcon => self.rcon_hears(message),
             Output.Trace => self.trace_message(message),
             Output.Block(_, _, _, _) => self.held_output(source.output, red(message)),
             Output.Cart(_, _) => self.held_output(source.output, red(message)),

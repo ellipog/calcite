@@ -73,6 +73,13 @@ fn core() -> KnownPack {
 }
 
 fn new_server(link: own Link, services: own Services, rate_limit: i32, login_throttle: i32, force_view: i32) -> Network {
+    var world = World.defaults()
+    world.settings.force_view_distance = force_view
+    return new_server_in(link, services, rate_limit, login_throttle, world)
+}
+
+// As `new_server`, in `world`.
+fn new_server_in(link: own Link, services: own Services, rate_limit: i32, login_throttle: i32, world: own World) -> Network {
     let packs: List<KnownPack?> = [some(core())]
     let configuration = Configuration.new("calcite", [], [Identifier { namespace: "minecraft", path: "vanilla" }], Registries { synced: [], builtin: [] }, packs)
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: rate_limit, login_throttle: login_throttle }
@@ -83,8 +90,6 @@ fn new_server(link: own Link, services: own Services, rate_limit: i32, login_thr
     // Not vanilla's text, which stays out of the repository, but in the same form.
     lang.add("chat.type.text", "%s says %s")
     lang.add("chat.disabled.missingProfileKey", "no key")
-    var world = World.defaults()
-    world.settings.force_view_distance = force_view
     var network = Network.new(link, status, settings, lang, services, key_ready(RsaKey.generate(1024)), configuration, world)
     // Players new to the world join at the spawn itself, as the rig's servers have them.
     network.set_spawn(flat_spawn(), 0, none)
@@ -1870,7 +1875,79 @@ fn main() {
     pregenerating()
     pausing()
     debug_samples()
+    rcon_commands()
     println("ok")
+}
+
+// Steve, an op, and Alex, who isn't, on `rig`, with what they were sent and the log so far taken.
+fn op_and_other(rig: mut Rig) -> (usize, usize) {
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access.copy())
+    let steve = rig.join("Steve")
+    rig.clients[steve].drain()
+    let alex = rig.join("Alex")
+    rig.tick(50)
+    rig.clients[steve].drain()
+    rig.clients[alex].drain()
+    _ = rig.logs()
+    return (steve, alex)
+}
+
+// RCON's commands (CAL-508), as `DedicatedServer.runCommand` runs them: at once, between ticks,
+// from a source named `Rcon` at the owners' level, its reply all it heard, each message's text
+// after the last with nothing between, failures too, and none of it logged as the console's is.
+// Where `broadcast-rcon-to-ops` says, as it does to start with, the ops are told what it did,
+// `[Rcon: ...]`, and the log has that, `log_admin_commands`; where it doesn't, neither. A stop
+// stops the server before another tick. A replay runs them again.
+fn rcon_commands() {
+    var rig = new_rig()
+    let (steve, alex) = op_and_other(mut rig)
+    rig.server.rcon(String("hello"))
+    check(rig.server.rcon_reply(), "command.unknown.commandhellocommand.context.here")
+    check(rig.logs(), "")
+    // A query: three lines, one after another, which no op is told.
+    rig.server.rcon(String("/tick query"))
+    check(rig.server.rcon_reply(), "commands.tick.status.runningcommands.tick.query.rate.runningcommands.tick.query.percentiles")
+    check(rig.logs(), "")
+    rig.settle()
+    check(rig.clients[steve].names(), "")
+    // A change, which the op is told, and the log has.
+    rig.server.rcon(String("tick rate 20"))
+    check(rig.server.rcon_reply(), "commands.tick.rate.success")
+    check(rig.logs(), "System chat: chat.type.admin|")
+    rig.settle()
+    let told = rig.clients[steve].names()
+    assert(told.contains("system_chat"), "the op wasn't told what RCON did: {told}")
+    let other = rig.clients[alex].names()
+    assert(not other.contains("system_chat"), "a player who isn't an op was told what RCON did: {other}")
+    // Each command's reply is its own.
+    rig.server.rcon(String("hello"))
+    check(rig.server.rcon_reply(), "command.unknown.commandhellocommand.context.here")
+    assert(not rig.server.rcon_waiting(), "a command waits")
+    var ops = Access.empty(false)
+    ops.op(GameProfile.offline("Steve").id, 4)
+    rig.replays_access(ops)
+    // A stop stops the server at once, with no tick.
+    rig.server.rcon(String("stop"))
+    check(rig.server.rcon_reply(), "commands.stop.stopping")
+    assert(rig.server.stopping(), "RCON's stop didn't stop the server")
+
+    // With `broadcast-rcon-to-ops=false`, no op is told, and the log hasn't it.
+    let net = Net.new()!
+    var world = World.defaults()
+    world.settings.broadcast_rcon_to_ops = false
+    let server = new_server_in(Link.live(net), Services.offline(), 0, 0, world)
+    let port = server.listen("127.0.0.1", 0)!
+    var quiet = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0 }
+    let (op, _) = op_and_other(mut quiet)
+    quiet.server.rcon(String("tick rate 20"))
+    check(quiet.server.rcon_reply(), "commands.tick.rate.success")
+    check(quiet.logs(), "")
+    quiet.settle()
+    let heard = quiet.clients[op].names()
+    assert(not heard.contains("system_chat"), "the op was told what RCON did: {heard}")
+    println("ok rcon")
 }
 
 // The server's tick time chart (CAL-465): an op who asks for `dedicated_server_tick_time`, the
