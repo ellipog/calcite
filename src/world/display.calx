@@ -1,0 +1,565 @@
+/// Markers, interactions and displays (CAL-484), vanilla's `Marker`, `Interaction` and
+/// `Display`'s `BlockDisplay`, `ItemDisplay` and `TextDisplay`, one kind of entity here as they
+/// share all the server does with them: each has no physics, `noPhysics`, takes no hurt,
+/// `hurtServer`, is passed over by pistons, `PushReaction.IGNORE_ENTITY`, and ignored by block
+/// triggers, `isIgnoringBlockTriggers`, and its own `tick` does nothing on the server but count
+/// its ticks, `tickNonPassenger`; what rides something gone gets off it as its level has it.
+///
+/// A marker, 0 by 0, holds only what every entity saves, its `data` among it; it has no values
+/// but `Entity`'s, can't be ridden, `couldAcceptPassenger`, and is never sent, its type's
+/// tracking range 0. An interaction's box is its own width and height, `width` and `height`,
+/// 1 by 1 at first, `EntityDimensions.scalable`; whether a client is told it responds,
+/// `response`; and the player that last attacked it and the one that last used it, each with the
+/// game time, `attack` and `interaction`, `PlayerAction`. A display, 0 by 0, holds its
+/// transformation, its interpolation and teleport durations, billboard, brightness, view range,
+/// shadow, width and height and glow colour among its values, as `Display.readAdditionalSaveData`
+/// reads them and `addAdditionalSaveData` saves them; a block display its state, an item display
+/// its item and context, and a text display its text and how it's drawn. What needs the level's
+/// codecs, a block display's state, an item display's item and a text display's text resolved,
+/// its level reads from what's kept here and sets.
+module world.display
+
+import math.joml.{Quatf}
+import nbt.tag.{Tag}
+import server.log.{Entry}
+import world.body.{Body, bool_or, int_or}
+import world.uuids.{uuid_of, uuid_tag}
+import world.entity_data.{AIR_SUPPLY, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, DISPLAY_BACKGROUND, DISPLAY_BILLBOARD, DISPLAY_BLOCK_STATE, DISPLAY_BRIGHTNESS, DISPLAY_GLOW_COLOR, DISPLAY_HEIGHT, DISPLAY_INTERPOLATION_DELAY, DISPLAY_INTERPOLATION_DURATION, DISPLAY_ITEM, DISPLAY_ITEM_CONTEXT, DISPLAY_LEFT_ROTATION, DISPLAY_LINE_WIDTH, DISPLAY_RIGHT_ROTATION, DISPLAY_SCALE, DISPLAY_SHADOW_RADIUS, DISPLAY_SHADOW_STRENGTH, DISPLAY_STYLE_FLAGS, DISPLAY_TELEPORT_DURATION, DISPLAY_TEXT, DISPLAY_TEXT_OPACITY, DISPLAY_TRANSLATION, DISPLAY_VIEW_RANGE, DISPLAY_WIDTH, EntityData, GLOWING_FLAG, INTERACTION_HEIGHT, INTERACTION_RESPONSE, INTERACTION_WIDTH, NO_GRAVITY, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, block_display_data, interaction_data, item_display_data, marker_data, text_display_data}
+
+/// Its kinds.
+pub const MARKER: i32 = 0
+pub const INTERACTION: i32 = 1
+pub const BLOCK_DISPLAY: i32 = 2
+pub const ITEM_DISPLAY: i32 = 3
+pub const TEXT_DISPLAY: i32 = 4
+
+/// The ranges, in chunks, and update intervals of an interaction's and a display's trackers,
+/// their types' `clientTrackingRange` and `updateInterval`: an interaction's the builder's 3, a
+/// display's 1. A marker's range is 0, so it has none.
+pub const PROP_TRACKING_RANGE: i32 = 10
+pub const INTERACTION_UPDATE_INTERVAL: i32 = 3
+pub const DISPLAY_UPDATE_INTERVAL: i32 = 1
+
+/// A text display's style flags, `FLAG_*`.
+pub const TEXT_SHADOW: i32 = 1
+pub const TEXT_SEE_THROUGH: i32 = 2
+pub const TEXT_DEFAULT_BACKGROUND: i32 = 4
+pub const TEXT_ALIGN_LEFT: i32 = 8
+pub const TEXT_ALIGN_RIGHT: i32 = 16
+
+/// The kind of the entity type `type_id`, none for another type.
+pub fn prop_kind(type_id: String) -> i32? {
+    if type_id == "minecraft:marker" {
+        return some(MARKER)
+    }
+    if type_id == "minecraft:interaction" {
+        return some(INTERACTION)
+    }
+    if type_id == "minecraft:block_display" {
+        return some(BLOCK_DISPLAY)
+    }
+    if type_id == "minecraft:item_display" {
+        return some(ITEM_DISPLAY)
+    }
+    if type_id == "minecraft:text_display" {
+        return some(TEXT_DISPLAY)
+    }
+    return none
+}
+
+/// The entity type of the kind `kind`.
+pub fn prop_type(kind: i32) -> str {
+    if kind == MARKER {
+        return "minecraft:marker"
+    }
+    if kind == INTERACTION {
+        return "minecraft:interaction"
+    }
+    if kind == BLOCK_DISPLAY {
+        return "minecraft:block_display"
+    }
+    if kind == ITEM_DISPLAY {
+        return "minecraft:item_display"
+    }
+    return "minecraft:text_display"
+}
+
+/// A player's attack on an interaction or use of it, `Interaction.PlayerAction`: their UUID and
+/// the game time.
+pub struct PlayerAction {
+    pub player: (i64, i64)
+    pub timestamp: i64
+}
+
+/// A marker, an interaction or a display.
+pub struct Prop {
+    pub body: Body
+    pub data: EntityData
+    pub kind: i32
+    /// An interaction's last attack and use, `attack` and `interaction`.
+    pub attack: PlayerAction? = none
+    pub interaction: PlayerAction? = none
+    /// A block display's state as `BlockState.CODEC` saves it, air's where it has none.
+    pub block: Tag? = none
+    /// An item display's item, none where it's empty.
+    pub item: Tag? = none
+    /// A text display's text as `ComponentSerialization.CODEC` saves it.
+    pub text: Tag
+    /// What was read as a block display's `block_state`, an item display's `item` and a text
+    /// display's `text`, for its level to read with its codecs; none where it wasn't there.
+    pub block_given: Tag? = none
+    pub item_given: Tag? = none
+    pub text_given: Tag? = none
+    /// Whether its transformation was given as a matrix, `Transformation(Matrix4fc)`, which
+    /// Calcite can't take apart yet, `MatrixUtil.svdDecompose`, so it's left as it was.
+    pub matrix_given: bool = false
+}
+
+impl Prop {
+    /// One of the kind `kind` as `EntityType.create` makes it: `Entity`'s fields, its random
+    /// first, then its UUID, at the world's origin; an interaction's box 1 by 1, its eyes still
+    /// its type's, none, as its constructor leaves `dimensions` until its size changes; with the
+    /// values its class defines, a block display's state air's, `air`.
+    pub fn new(kind: i32, id: i32, seed: i64, air: u32) -> Prop {
+        let side = if kind == INTERACTION { 1.0f32 } else { 0.0f32 }
+        var body = Body.made(id, seed, 0.0, 0.0, 0.0, side, side, 0.0f32, 0.0)
+        body.no_physics = true
+        let data = if kind == INTERACTION {
+            interaction_data()
+        } else if kind == BLOCK_DISPLAY {
+            block_display_data(air)
+        } else if kind == ITEM_DISPLAY {
+            item_display_data()
+        } else if kind == TEXT_DISPLAY {
+            text_display_data()
+        } else {
+            marker_data()
+        }
+        return Prop { body: body, data: data, kind: kind, text: Tag.Str(String("")) }
+    }
+
+    /// One read from `tag` as `Entity.load` reads it in; none where it doesn't load, logged in
+    /// `lines`.
+    pub fn loaded(kind: i32, id: i32, seed: i64, air: u32, tag: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> Prop? {
+        var p = Prop.new(kind, id, seed, air)
+        if not p.load_onto(tag, mut lines) {
+            return none
+        }
+        return some(p)
+    }
+
+    /// Whether it's a display.
+    pub fn display(self) -> bool {
+        return self.kind == BLOCK_DISPLAY or self.kind == ITEM_DISPLAY or self.kind == TEXT_DISPLAY
+    }
+
+    /// `Entity.load` onto it as it is: what every entity reads and its values from it, then its
+    /// own, `readAdditionalSaveData`. What its level reads with its codecs is kept as it was
+    /// given, `block_given`, `item_given` and `text_given`.
+    pub fn load_onto(mut self, tag: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> bool {
+        if not self.body.load_from(tag, mut lines) {
+            return false
+        }
+        self.body.no_physics = true
+        self.data.set(AIR_SUPPLY, Value.Number(self.body.air))
+        if self.body.extras.contains("CustomName") {
+            self.data.set(CUSTOM_NAME, Value.Name(self.body.extras["CustomName"].copy()))
+        }
+        self.data.set(CUSTOM_NAME_VISIBLE, Value.Bool(bool_or(tag, "CustomNameVisible")))
+        self.data.set(SILENT, Value.Bool(bool_or(tag, "Silent")))
+        self.data.set(NO_GRAVITY, Value.Bool(self.body.no_gravity))
+        self.data.set_flag(SHARED_FLAGS, GLOWING_FLAG, bool_or(tag, "Glowing"))
+        self.data.set(TICKS_FROZEN, Value.Number(int_or(tag, "TicksFrozen", 0)))
+        if self.kind == INTERACTION {
+            self.load_interaction(tag)
+        } else if self.display() {
+            self.load_display(tag)
+        }
+        return true
+    }
+
+    // `Interaction.readAdditionalSaveData`: its width and height, 1 where they're missing, its
+    // last attack and use where they read, and whether it responds; its box made again.
+    fn load_interaction(mut self, tag: JavaHashMap<String, Tag>) {
+        self.set_size(float_or(tag, "width", 1.0f32), float_or(tag, "height", 1.0f32))
+        self.attack = action_of(tag, "attack")
+        self.interaction = action_of(tag, "interaction")
+        self.data.set(INTERACTION_RESPONSE, Value.Bool(bool_or(tag, "response")))
+    }
+
+    /// An interaction's width and height set, `setWidth` and `setHeight`, its box with them,
+    /// `makeBoundingBox`; where either changed, `refreshDimensions`, its eyes then 0.85 of its
+    /// height, `EntityDimensions.scalable`. It has no physics, so it's never moved for its size.
+    pub fn set_size(mut self, width: f32, height: f32) {
+        let changed = self.data.float(INTERACTION_WIDTH).to_bits() != width.to_bits() or self.data.float(INTERACTION_HEIGHT).to_bits() != height.to_bits()
+        self.data.set(INTERACTION_WIDTH, Value.Float(width))
+        self.data.set(INTERACTION_HEIGHT, Value.Float(height))
+        self.body.width = width
+        self.body.height = height
+        if changed {
+            self.body.eyes = height * 0.85f32
+        }
+    }
+
+    /// Whether an interaction responds, `getResponse`.
+    pub fn response(self) -> bool {
+        return self.data.flag(INTERACTION_RESPONSE)
+    }
+
+    // `Display.readAdditionalSaveData`: its transformation, `Transformation.EXTENDED_CODEC`, none
+    // where it doesn't read; its interpolation's duration and its delay, which is always sent
+    // anew, `set(..., true)`; its teleport duration, within 0 to 59; its billboard, fixed where it
+    // doesn't read; its view range, shadow, width, height and glow colour, each its default where
+    // it's missing; its brightness, none where it doesn't read. Then its kind's own.
+    fn load_display(mut self, tag: JavaHashMap<String, Tag>) {
+        self.matrix_given = false
+        var t = Transformation.identity()
+        if tag.contains("transformation") {
+            match transformation_of(tag["transformation"]) {
+                Read.Got(read) => t = read,
+                Read.Matrix => self.matrix_given = true,
+                Read.Not => {},
+            }
+        }
+        if not self.matrix_given {
+            self.set_transformation(t)
+        }
+        self.data.set(DISPLAY_INTERPOLATION_DURATION, Value.Number(int_or(tag, "interpolation_duration", 0)))
+        self.data.force(DISPLAY_INTERPOLATION_DELAY, Value.Number(int_or(tag, "start_interpolation", 0)))
+        let teleport = int_or(tag, "teleport_duration", 0)
+        self.data.set(DISPLAY_TELEPORT_DURATION, Value.Number(if teleport < 0 { 0 } else if teleport > 59 { 59 } else { teleport }))
+        let billboard = if tag.contains("billboard") { named(tag["billboard"], ["fixed", "vertical", "horizontal", "center"]) ?? 0 } else { 0 }
+        self.data.set(DISPLAY_BILLBOARD, Value.Byte(i8.wrap(billboard)))
+        self.data.set(DISPLAY_VIEW_RANGE, Value.Float(float_or(tag, "view_range", 1.0f32)))
+        self.data.set(DISPLAY_SHADOW_RADIUS, Value.Float(float_or(tag, "shadow_radius", 0.0f32)))
+        self.data.set(DISPLAY_SHADOW_STRENGTH, Value.Float(float_or(tag, "shadow_strength", 1.0f32)))
+        self.data.set(DISPLAY_WIDTH, Value.Float(float_or(tag, "width", 0.0f32)))
+        self.data.set(DISPLAY_HEIGHT, Value.Float(float_or(tag, "height", 0.0f32)))
+        self.data.set(DISPLAY_GLOW_COLOR, Value.Number(int_or(tag, "glow_color_override", -1)))
+        self.data.set(DISPLAY_BRIGHTNESS, Value.Number(brightness_of(tag)))
+        if self.kind == BLOCK_DISPLAY {
+            self.block_given = if tag.contains("block_state") { some(tag["block_state"].copy()) } else { none }
+        } else if self.kind == ITEM_DISPLAY {
+            self.item_given = if tag.contains("item") { some(tag["item"].copy()) } else { none }
+            let context = if tag.contains("item_display") { named(tag["item_display"], ["none", "thirdperson_lefthand", "thirdperson_righthand", "firstperson_lefthand", "firstperson_righthand", "head", "gui", "ground", "fixed", "on_shelf"]) ?? 0 } else { 0 }
+            self.data.set(DISPLAY_ITEM_CONTEXT, Value.Byte(i8.wrap(context)))
+        } else {
+            self.load_text_style(tag)
+        }
+    }
+
+    // `TextDisplay.readAdditionalSaveData` but its text: its line width, 200, its opacity, -1,
+    // its background, 0x40000000, each where it's missing; its flags, shadow, see through and
+    // default background where each is true, and its alignment's where that reads, center none.
+    fn load_text_style(mut self, tag: JavaHashMap<String, Tag>) {
+        self.data.set(DISPLAY_LINE_WIDTH, Value.Number(int_or(tag, "line_width", 200)))
+        let opacity: i8 = if tag.contains("text_opacity") { tag["text_opacity"].byte_value() ?? -1i8 } else { -1i8 }
+        self.data.set(DISPLAY_TEXT_OPACITY, Value.Byte(opacity))
+        self.data.set(DISPLAY_BACKGROUND, Value.Number(int_or(tag, "background", 1073741824)))
+        var flags = 0
+        if bool_or(tag, "shadow") {
+            flags = flags | TEXT_SHADOW
+        }
+        if bool_or(tag, "see_through") {
+            flags = flags | TEXT_SEE_THROUGH
+        }
+        if bool_or(tag, "default_background") {
+            flags = flags | TEXT_DEFAULT_BACKGROUND
+        }
+        if tag.contains("alignment") {
+            match named(tag["alignment"], ["center", "left", "right"]) {
+                some(1) => flags = flags | TEXT_ALIGN_LEFT,
+                some(2) => flags = flags | TEXT_ALIGN_RIGHT,
+                _ => {},
+            }
+        }
+        self.data.set(DISPLAY_STYLE_FLAGS, Value.Byte(i8.wrap(flags)))
+        self.text_given = if tag.contains("text") { some(tag["text"].copy()) } else { none }
+    }
+
+    /// `setTransformation`: its translation, left rotation, scale and right rotation.
+    pub fn set_transformation(mut self, t: Transformation) {
+        self.data.set(DISPLAY_TRANSLATION, Value.Vector(t.tx, t.ty, t.tz))
+        self.data.set(DISPLAY_LEFT_ROTATION, Value.Quaternion(t.left.x, t.left.y, t.left.z, t.left.w))
+        self.data.set(DISPLAY_SCALE, Value.Vector(t.sx, t.sy, t.sz))
+        self.data.set(DISPLAY_RIGHT_ROTATION, Value.Quaternion(t.right.x, t.right.y, t.right.z, t.right.w))
+    }
+
+    /// A block display's state, `setBlockState`: its ID, `state`, and as it's saved, `saved`.
+    pub fn set_block(mut self, state: u32, saved: Tag) {
+        self.block = some(saved.copy())
+        self.data.set(DISPLAY_BLOCK_STATE, Value.Number(i32.wrap(state)))
+    }
+
+    /// An item display's item, `setItemStack`, sent as `sent`.
+    pub fn set_item(mut self, item: Tag?, sent: List<u8>) {
+        self.item = item.copy()
+        self.data.set(DISPLAY_ITEM, Value.Stack(sent.copy()))
+    }
+
+    /// A text display's text, `setText`, as `ComponentSerialization.CODEC` saves it.
+    pub fn set_text(mut self, text: Tag) {
+        self.text = text.copy()
+        self.data.set(DISPLAY_TEXT, Value.Component(text.copy()))
+    }
+
+    /// Its tick, as `ServerLevel.tickNonPassenger` runs it: a tick more, `tickCount`, and its
+    /// own `tick`, which does nothing on the server.
+    pub fn tick(mut self) {
+        self.body.xo = self.body.x
+        self.body.yo = self.body.y
+        self.body.zo = self.body.z
+        self.body.tick_count += 1
+    }
+
+    /// `Interaction.skipAttackInteraction` by the player of the UUID `player` at the game time
+    /// `now`: the attack kept; whether the rest of the attack is skipped, where it doesn't
+    /// respond.
+    pub fn attacked(mut self, player: (i64, i64), now: i64) -> bool {
+        self.attack = some(PlayerAction { player: player, timestamp: now })
+        return not self.response()
+    }
+
+    /// `Interaction.interact` by the player of the UUID `player` at the game time `now`: the use
+    /// kept, `CONSUME`.
+    pub fn used(mut self, player: (i64, i64), now: i64) {
+        self.interaction = some(PlayerAction { player: player, timestamp: now })
+    }
+
+    /// What it's saved as, `saveWithoutId` with its type: what every entity saves, then its own,
+    /// `addAdditionalSaveData`.
+    pub fn saved(self) -> Tag {
+        var t = JavaHashMap<String, Tag>()
+        self.body.save_into(mut t, prop_type(self.kind))
+        if self.kind == INTERACTION {
+            t.insert(String("width"), Tag.Float(self.data.float(INTERACTION_WIDTH)))
+            t.insert(String("height"), Tag.Float(self.data.float(INTERACTION_HEIGHT)))
+            if let a = self.attack {
+                t.insert(String("attack"), action_tag(a))
+            }
+            if let u = self.interaction {
+                t.insert(String("interaction"), action_tag(u))
+            }
+            t.insert(String("response"), flag(self.response()))
+        } else if self.display() {
+            self.save_display(mut t)
+        }
+        return Tag.Compound(t)
+    }
+
+    // `Display.addAdditionalSaveData` and its kind's: its transformation, as
+    // `Transformation.CODEC` writes it; its billboard; its durations; its view range, shadow,
+    // width, height and glow colour; its brightness where it has one. A block display's state,
+    // an item display's item where it has one and its context, and a text display's text, line
+    // width, background, opacity, flags and alignment.
+    fn save_display(self, t: mut JavaHashMap<String, Tag>) {
+        var tr = JavaHashMap<String, Tag>()
+        tr.insert(String("translation"), vector_tag(self.data.vector(DISPLAY_TRANSLATION) ?? (0.0f32, 0.0f32, 0.0f32)))
+        tr.insert(String("left_rotation"), quaternion_tag(self.data.quaternion(DISPLAY_LEFT_ROTATION) ?? (0.0f32, 0.0f32, 0.0f32, 1.0f32)))
+        tr.insert(String("scale"), vector_tag(self.data.vector(DISPLAY_SCALE) ?? (1.0f32, 1.0f32, 1.0f32)))
+        tr.insert(String("right_rotation"), quaternion_tag(self.data.quaternion(DISPLAY_RIGHT_ROTATION) ?? (0.0f32, 0.0f32, 0.0f32, 1.0f32)))
+        t.insert(String("transformation"), Tag.Compound(tr))
+        let billboards = ["fixed", "vertical", "horizontal", "center"]
+        let b = i32(self.data.byte(DISPLAY_BILLBOARD))
+        t.insert(String("billboard"), Tag.Str(String(if b >= 0 and b < 4 { billboards[usize.wrap(b)] } else { "fixed" })))
+        t.insert(String("interpolation_duration"), Tag.Int(self.data.number(DISPLAY_INTERPOLATION_DURATION)))
+        t.insert(String("teleport_duration"), Tag.Int(self.data.number(DISPLAY_TELEPORT_DURATION)))
+        t.insert(String("view_range"), Tag.Float(self.data.float(DISPLAY_VIEW_RANGE)))
+        t.insert(String("shadow_radius"), Tag.Float(self.data.float(DISPLAY_SHADOW_RADIUS)))
+        t.insert(String("shadow_strength"), Tag.Float(self.data.float(DISPLAY_SHADOW_STRENGTH)))
+        t.insert(String("width"), Tag.Float(self.data.float(DISPLAY_WIDTH)))
+        t.insert(String("height"), Tag.Float(self.data.float(DISPLAY_HEIGHT)))
+        t.insert(String("glow_color_override"), Tag.Int(self.data.number(DISPLAY_GLOW_COLOR)))
+        let packed = self.data.number(DISPLAY_BRIGHTNESS)
+        if packed != -1 {
+            var br = JavaHashMap<String, Tag>()
+            br.insert(String("block"), Tag.Int((packed >> 4) & 15))
+            br.insert(String("sky"), Tag.Int((packed >> 20) & 15))
+            t.insert(String("brightness"), Tag.Compound(br))
+        }
+        if self.kind == BLOCK_DISPLAY {
+            t.insert(String("block_state"), self.block.copy() ?? air_state())
+        } else if self.kind == ITEM_DISPLAY {
+            if let i = self.item {
+                t.insert(String("item"), i.copy())
+            }
+            let contexts = ["none", "thirdperson_lefthand", "thirdperson_righthand", "firstperson_lefthand", "firstperson_righthand", "head", "gui", "ground", "fixed", "on_shelf"]
+            let c = i32(self.data.byte(DISPLAY_ITEM_CONTEXT))
+            t.insert(String("item_display"), Tag.Str(String(if c >= 0 and c < 10 { contexts[usize.wrap(c)] } else { "none" })))
+        } else {
+            t.insert(String("text"), self.text.copy())
+            t.insert(String("line_width"), Tag.Int(self.data.number(DISPLAY_LINE_WIDTH)))
+            t.insert(String("background"), Tag.Int(self.data.number(DISPLAY_BACKGROUND)))
+            t.insert(String("text_opacity"), Tag.Byte(self.data.byte(DISPLAY_TEXT_OPACITY)))
+            let flags = i32(self.data.byte(DISPLAY_STYLE_FLAGS))
+            t.insert(String("shadow"), flag(flags & TEXT_SHADOW != 0))
+            t.insert(String("see_through"), flag(flags & TEXT_SEE_THROUGH != 0))
+            t.insert(String("default_background"), flag(flags & TEXT_DEFAULT_BACKGROUND != 0))
+            let align = if flags & TEXT_ALIGN_LEFT != 0 { "left" } else if flags & TEXT_ALIGN_RIGHT != 0 { "right" } else { "center" }
+            t.insert(String("alignment"), Tag.Str(String(align)))
+        }
+    }
+}
+
+/// A display's transformation as `Transformation` holds it taken apart: its translation, left
+/// rotation, scale and right rotation.
+pub struct Transformation {
+    pub tx: f32
+    pub ty: f32
+    pub tz: f32
+    pub left: Quatf
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+    pub right: Quatf
+}
+
+impl Transformation {
+    /// `Transformation.IDENTITY`: no translation or rotation, a scale of 1.
+    pub fn identity() -> Transformation {
+        return Transformation { tx: 0.0f32, ty: 0.0f32, tz: 0.0f32, left: Quatf.identity(), sx: 1.0f32, sy: 1.0f32, sz: 1.0f32, right: Quatf.identity() }
+    }
+}
+
+// What `Transformation.EXTENDED_CODEC` reads: taken apart, a matrix, which Calcite can't take
+// apart yet, or nothing.
+enum Read {
+    Got(Transformation)
+    Matrix
+    Not
+}
+
+// `Transformation.EXTENDED_CODEC` of `t`: `Transformation.CODEC`'s four fields where each reads,
+// else 16 floats or more, `ExtraCodecs.MATRIX4F`, else nothing.
+fn transformation_of(t: Tag) -> Read {
+    if let Tag.Compound(m) = t {
+        if m.contains("translation") and m.contains("left_rotation") and m.contains("scale") and m.contains("right_rotation") {
+            let tr = vector_of(m["translation"]) else return Read.Not
+            let left = quaternion_of(m["left_rotation"]) else return Read.Not
+            let sc = vector_of(m["scale"]) else return Read.Not
+            let right = quaternion_of(m["right_rotation"]) else return Read.Not
+            let (tx, ty, tz) = tr
+            let (sx, sy, sz) = sc
+            return Read.Got(Transformation { tx: tx, ty: ty, tz: tz, left: left, sx: sx, sy: sy, sz: sz, right: right })
+        }
+        return Read.Not
+    }
+    if let fs = t.floats() {
+        if fs.len() >= 16 {
+            return Read.Matrix
+        }
+    }
+    return Read.Not
+}
+
+// `ExtraCodecs.VECTOR3F`: three floats, the first three of more, `Util.fixedSize`'s partial
+// value; none for fewer.
+fn vector_of(t: Tag) -> (f32, f32, f32)? {
+    let fs = t.floats() else return none
+    if fs.len() < 3 {
+        return none
+    }
+    return some((fs[0], fs[1], fs[2]))
+}
+
+// `ExtraCodecs.QUATERNIONF`: four floats, the first four of more, made a unit long,
+// `QUATERNIONF_COMPONENTS`; else an angle and an axis, `AXISANGLE4F`; none else.
+fn quaternion_of(t: Tag) -> Quatf? {
+    if let Tag.Compound(m) = t {
+        if not m.contains("angle") or not m.contains("axis") {
+            return none
+        }
+        let angle = m["angle"].number_float() else return none
+        let (x, y, z) = vector_of(m["axis"]) else return none
+        return some(Quatf.of_axis_angle(angle, x, y, z))
+    }
+    let fs = t.floats() else return none
+    if fs.len() < 4 {
+        return none
+    }
+    return some(Quatf.normalized_parts(fs[0], fs[1], fs[2], fs[3]))
+}
+
+// `Brightness.CODEC` of `brightness`, packed, `LightCoordsUtil.pack`: its block and sky light,
+// each 0 to 15; -1 where it's missing or doesn't read, `NO_BRIGHTNESS_OVERRIDE`.
+fn brightness_of(tag: JavaHashMap<String, Tag>) -> i32 {
+    if not tag.contains("brightness") {
+        return -1
+    }
+    let Tag.Compound(m) = tag["brightness"] else return -1
+    if not m.contains("block") or not m.contains("sky") {
+        return -1
+    }
+    let block = m["block"].number_int() else return -1
+    let sky = m["sky"].number_int() else return -1
+    if block < 0 or block > 15 or sky < 0 or sky > 15 {
+        return -1
+    }
+    return (block << 4) | (sky << 20)
+}
+
+// The place in `names` of the name `t` is, `StringRepresentable.fromEnum`'s codec; none for
+// another name or what isn't one.
+fn named(t: Tag, names: List<str>) -> i32? {
+    let Tag.Str(s) = t else return none
+    for k in 0..names.len() {
+        if s == names[k] {
+            return some(i32.wrap(k))
+        }
+    }
+    return none
+}
+
+// The number saved as `key`, as `getFloatOr` reads it, `NumericTag.floatValue`.
+fn float_or(tag: JavaHashMap<String, Tag>, key: str, fallback: f32) -> f32 {
+    if not tag.contains(key) {
+        return fallback
+    }
+    return match tag[key] {
+        Tag.Float(v) => v,
+        Tag.Double(v) => f32.nearest(v),
+        other => other.number_float() ?? fallback,
+    }
+}
+
+// `Interaction.PlayerAction.CODEC` of `key`: its player's UUID and its time, none where either
+// doesn't read.
+fn action_of(tag: JavaHashMap<String, Tag>, key: str) -> PlayerAction? {
+    if not tag.contains(key) {
+        return none
+    }
+    let Tag.Compound(m) = tag[key] else return none
+    let player = uuid_of(m, "player") else return none
+    if not m.contains("timestamp") {
+        return none
+    }
+    let at = m["timestamp"].number_long() else return none
+    return some(PlayerAction { player: player, timestamp: at })
+}
+
+fn action_tag(a: PlayerAction) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("player"), uuid_tag(a.player))
+    m.insert(String("timestamp"), Tag.Long(a.timestamp))
+    return Tag.Compound(m)
+}
+
+fn vector_tag(v: (f32, f32, f32)) -> Tag {
+    let (x, y, z) = v
+    return Tag.List([Tag.Float(x), Tag.Float(y), Tag.Float(z)])
+}
+
+fn quaternion_tag(q: (f32, f32, f32, f32)) -> Tag {
+    let (x, y, z, w) = q
+    return Tag.List([Tag.Float(x), Tag.Float(y), Tag.Float(z), Tag.Float(w)])
+}
+
+/// Air's default state as `BlockState.CODEC` saves it, a default state by its block's name.
+pub fn air_state() -> Tag {
+    return Tag.Str(String("minecraft:air"))
+}
+
+// A boolean as `putBoolean` saves it.
+fn flag(b: bool) -> Tag {
+    return Tag.Byte(if b { 1i8 } else { 0i8 })
+}

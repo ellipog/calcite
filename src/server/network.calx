@@ -117,6 +117,7 @@ import world.hanging.{FRAME, GLOW_FRAME, Hanging, PAINTING, data_2d, step as han
 import world.fangs.{EvokerFangs}
 import world.lightning.{BoltDue, LightningBolt}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
+import world.display.{BLOCK_DISPLAY, DISPLAY_UPDATE_INTERVAL, INTERACTION, INTERACTION_UPDATE_INTERVAL, ITEM_DISPLAY, MARKER, PROP_TRACKING_RANGE, Prop as PropEntity, TEXT_DISPLAY, air_state, prop_kind, prop_type}
 import world.dispenser.{shot_of}
 import world.leash.{Held, LeashStep, lead_stack, leash_area}
 import world.arrow.{ALLOWED, Arrow, ArrowHit, BlockStruck, CREATIVE_ONLY, trident_item}
@@ -1291,6 +1292,7 @@ fn read_body(e: ReadEntity) -> Body? {
         ReadEntity.Hanging(h) => some(h.body.copy()),
         ReadEntity.Bolt(b) => some(b.body.copy()),
         ReadEntity.Omen(b) => some(b.body.copy()),
+        ReadEntity.Prop(b) => some(b.body.copy()),
         ReadEntity.Kept(_) => none,
     }
 }
@@ -1393,6 +1395,11 @@ fn read_with_body(e: own ReadEntity, b: own Body) -> ReadEntity {
             t.body = b
             ReadEntity.Omen(t)
         },
+        ReadEntity.Prop(bolt) => {
+            var t = bolt
+            t.body = b
+            ReadEntity.Prop(t)
+        },
         ReadEntity.Kept(k) => ReadEntity.Kept(k),
     }
 }
@@ -1454,6 +1461,7 @@ fn read_id(e: ReadEntity) -> i32? {
         ReadEntity.Hanging(h) => some(h.body.id),
         ReadEntity.Bolt(b) => some(b.body.id),
         ReadEntity.Omen(b) => some(b.body.id),
+        ReadEntity.Prop(b) => some(b.body.id),
         ReadEntity.Kept(_) => none,
     }
 }
@@ -1480,6 +1488,8 @@ enum ReadEntity {
     Omen(OminousItemSpawner)
     /// An item frame, a glow item frame or a painting (CAL-354).
     Hanging(Hanging)
+    /// A marker, an interaction or a display (CAL-484).
+    Prop(PropEntity)
     Kept(Tag)
 }
 
@@ -6434,6 +6444,11 @@ impl Network {
         if es.list.is_omen(id) {
             self.put_entities(d, es)
             self.track_omen(d, id)
+            return
+        }
+        if es.list.prop_kind(id) != none {
+            self.put_entities(d, es)
+            self.track_prop(d, id)
             return
         }
         if es.list.is_knot(id) {
@@ -30178,6 +30193,9 @@ impl Network {
             } else if let omen = es.list.lend_omen(id) {
                 self.omen_seen(mut tr, omen, mut con)
                 es.list.give_back_omen(omen)
+            } else if let prop = es.list.lend_prop(id) {
+                self.prop_seen(mut tr, prop, mut con)
+                es.list.give_back_prop(prop)
             }
             es.trackers.insert(id, tr)
         }
@@ -30249,6 +30267,9 @@ impl Network {
             } else if let omen = es.list.lend_omen(id) {
                 self.omen_seen(mut tr, omen, mut con)
                 es.list.give_back_omen(omen)
+            } else if let prop = es.list.lend_prop(id) {
+                self.prop_seen(mut tr, prop, mut con)
+                es.list.give_back_prop(prop)
             }
             es.trackers.insert(id, tr)
         }
@@ -31796,6 +31817,18 @@ impl Network {
             omen.set_item(item, sent)
             return some(ReadEntity.Omen(omen))
         }
+        if let kind = prop_kind(type_id.copy()) {
+            // A marker, an interaction or a display, made as `EntityType.create` makes it and
+            // read as `Entity.load` reads it in, what needs the level's codecs read with them
+            // (CAL-484).
+            self.entity_ids += 1
+            let id = self.entity_ids
+            let seed = self.entity_seed(id)
+            let air = self.air_state_id()
+            var prop = PropEntity.loaded(kind, id, seed, air, tag, mut lines) else return none
+            self.prop_read(d, mut prop)
+            return some(ReadEntity.Prop(prop))
+        }
         if type_id == "minecraft:evoker_fangs" or type_id == "minecraft:leash_knot" or type_id == "minecraft:lightning_bolt" {
             // Fangs, a leash's knot or a lightning bolt, each made as `EntityType.create` makes
             // it and read as `Entity.load` reads it in (CAL-165).
@@ -32194,6 +32227,15 @@ impl Network {
             let sent = self.stack_sent(item.copy())
             t.set_item(item, sent)
             es.list.give_back_omen(t)
+        } else if let lent = es.list.lend_prop(id) {
+            // A marker, an interaction or a display, what needs the level's codecs read with
+            // them (CAL-484).
+            var t = lent
+            let uuid = t.body.uuid
+            _ = t.load_onto(m, mut lines)
+            t.body.uuid = uuid
+            self.prop_read(d, mut t)
+            es.list.give_back_prop(t)
         } else {
             let kind = match es.list.picking(id) {
                 some(p) => p.kind.copy(),
@@ -32333,6 +32375,7 @@ impl Network {
             ReadEntity.Hanging(h) => self.add_hanging(d, h.copy()),
             ReadEntity.Bolt(b) => self.add_bolt(d, b.copy()),
             ReadEntity.Omen(b) => self.add_omen(d, b.copy()),
+            ReadEntity.Prop(b) => self.add_prop(d, b.copy()),
             ReadEntity.Kept(_) => {},
         }
     }
@@ -33961,6 +34004,169 @@ impl Network {
         after.trackers.insert(id, tr)
         after.list.give_back_omen(p)
         self.put_entities(d, after)
+    }
+
+    // `addFreshEntity` of the marker, interaction or display `p` in the level `d` (CAL-484), as
+    // `add_omen` adds an ominous item spawner: an interaction's or a display's tracker,
+    // `of_prop`, run every 3 ticks or every tick and seen 10 chunks off; a marker none, as its
+    // type's tracking range is 0, `ChunkMap.addEntity`, so it's never sent.
+    fn add_prop(mut self, d: usize, p: own PropEntity) {
+        self.entries += 1
+        var prop = p
+        prop.body.entered = self.entries
+        let id = prop.body.id
+        if prop.kind == MARKER {
+            var es = self.take_entities(d)
+            es.list.add_prop(prop)
+            self.put_entities(d, es)
+            return
+        }
+        let interval = if prop.kind == INTERACTION { INTERACTION_UPDATE_INTERVAL } else { DISPLAY_UPDATE_INTERVAL }
+        var tr = Tracker.of_prop(prop.body, prop.data.pack_non_default(), interval, PROP_TRACKING_RANGE)
+        for slot in self.level_slots(d) {
+            var con = self.connections[slot].take() else continue
+            self.prop_seen(mut tr, prop, mut con)
+            self.connections[slot] = some(con)
+        }
+        var es = self.take_entities(d)
+        es.tracked.insert(id, false)
+        es.trackers.insert(id, tr)
+        es.list.add_prop(prop)
+        self.put_entities(d, es)
+    }
+
+    // `updatePlayer` of an interaction's or a display's tracker for the player `con` (CAL-484).
+    fn prop_seen(mut self, tr: mut Tracker, p: PropEntity, con: mut Connection) {
+        if self.comes_to_see(mut tr, p.body, mut con) {
+            self.pair_prop(mut con, tr, p)
+        }
+    }
+
+    // `addPairing` of an interaction or a display (CAL-484): its `add_entity` from its tracker,
+    // `Entity.getAddEntityPacket`'s data 0, then its values as they were last sent where any
+    // aren't their defaults.
+    fn pair_prop(mut self, con: mut Connection, tr: Tracker, p: PropEntity) {
+        let kind = self.entity_type(prop_type(p.kind))
+        let body = tr.add_entity_body(p.body, kind)
+        self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
+        self.send(mut con, ClientboundAddEntity { entity_id: p.body.id, body: body }, State.Play)
+        if let values = tr.values {
+            self.send(mut con, ClientboundSetEntityData { entity_id: p.body.id, items: values.copy() }, State.Play)
+        }
+        self.send_riding(mut con, p.body)
+        self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
+    }
+
+    // An interaction's or a display's tracker (CAL-484), as an ominous item spawner's runs.
+    fn track_prop(mut self, d: usize, id: i32) {
+        var es = self.take_entities(d)
+        let lent = es.list.lend_prop(id)
+        let kept = es.trackers.remove(id)
+        self.put_entities(d, es)
+        var p = lent else {
+            self.keep_tracker(d, id, kept)
+            return
+        }
+        var tr = kept else {
+            var back = self.take_entities(d)
+            back.list.give_back_prop(p)
+            self.put_entities(d, back)
+            return
+        }
+        let now = section_of(p.body)
+        let (sx, sy, sz) = now
+        let (ox, oy, oz) = tr.section
+        let moved = sx != ox or sy != oy or sz != oz
+        if moved {
+            tr.section = now
+            for slot in self.level_slots(d) {
+                var con = self.connections[slot].take() else continue
+                self.prop_seen(mut tr, p, mut con)
+                self.connections[slot] = some(con)
+            }
+        }
+        if moved or p.body.needs_sync or p.body.sync_velocity or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
+            var out = List<Sent>()
+            let dirty = p.data.is_dirty()
+            tr.send_thrown_changes(mut p.body, dirty, mut out)
+            for sent in out {
+                match sent {
+                    Sent.Dirty => {
+                        if let packed = p.data.pack_dirty() {
+                            tr.values = p.data.pack_non_default()
+                            self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                        }
+                    },
+                    _ => {
+                        let packet = self.sent_packet(id, sent)
+                        self.send_to_seen(tr.seen_by, packet)
+                    },
+                }
+            }
+        }
+        var after = self.take_entities(d)
+        after.trackers.insert(id, tr)
+        after.list.give_back_prop(p)
+        self.put_entities(d, after)
+    }
+
+    // What the level `d` reads of the marker, interaction or display `p` with its codecs as it's
+    // loaded (CAL-484): a block display's state, `BlockState.CODEC`, air's where it's missing or
+    // doesn't read; an item display's item, `ItemStack.CODEC`, none where it's empty or doesn't
+    // read; a text display's text, `ComponentSerialization.CODEC`, resolved as
+    // `ComponentUtils.resolve` does for it, `createCommandSourceStackForNameResolution` with the
+    // gamemasters' permission, where it's there, left as it was where it doesn't read or
+    // resolving it fails, logged. A transformation given as a matrix is said to be missing.
+    fn prop_read(mut self, d: usize, p: mut PropEntity) {
+        if p.matrix_given {
+            self.levels[d].unimplemented(String("A display's transformation given as a matrix"))
+            p.matrix_given = false
+        }
+        if p.kind == BLOCK_DISPLAY {
+            let air = self.air_state_id()
+            var state = air
+            var saved = air_state()
+            if let given = p.block_given.copy() {
+                if let codecs = self.items {
+                    if let found = codecs.state_of(given.copy()) {
+                        state = found
+                        saved = codecs.state_tag(found) ?? given.copy()
+                    }
+                }
+            }
+            p.set_block(state, saved)
+        } else if p.kind == ITEM_DISPLAY {
+            let item = self.omen_item(p.item_given.copy())
+            let sent = self.stack_sent(item.copy())
+            p.set_item(item, sent)
+        } else if p.kind == TEXT_DISPLAY {
+            if let given = p.text_given.copy() {
+                match Component.from_nbt(given.copy()) {
+                    ok(text) => {
+                        if resolves_text(given.copy()) {
+                            let source = Source { output: Output.Console, entity: none, other: some((d, p.body.id)), x: p.body.x, y: p.body.y, z: p.body.z, x_rot: p.body.x_rot, y_rot: p.body.y_rot, dim: d, level: GAMEMASTERS, silent: true }
+                            match self.resolve_text(source, text.copy(), none, 0) {
+                                ok(c) => p.set_text(c.to_nbt()),
+                                err(_) => self.logs.push(Entry.warn("Failed to parse display entity text Optional[{text.to_json()}]")),
+                            }
+                        } else {
+                            p.set_text(text.to_nbt())
+                        }
+                    },
+                    err(_) => {},
+                }
+            }
+        }
+        p.block_given = none
+        p.item_given = none
+        p.text_given = none
+    }
+
+    // The ID of air's default state, which a block display shows at first (CAL-484), 0 where
+    // the codecs aren't ready.
+    fn air_state_id(self) -> u32 {
+        let codecs = self.items else return 0u32
+        return codecs.state_of(air_state()) ?? 0u32
     }
 
     // An ominous item spawner's item as its level's codecs read `saved`, none where it's empty
@@ -35760,6 +35966,35 @@ impl Network {
             return false
         }
         return self.bind_player_mobs(mut con, d, c.clicked_x, c.clicked_y, c.clicked_z)
+    }
+
+    // `handleInteract` of the player of `con` on the interaction `id` of the level `d`, whose
+    // entities are `es` (CAL-484): where its block's inside the border, its box is in their reach
+    // and 3 more, and they aren't a spectator, `interactOn`, `Interaction.interact`: the use kept,
+    // their UUID and the game time, `CONSUME`, which meets their
+    // `player_interacted_with_entity` with what their hand held and swings nothing.
+    fn use_interaction(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32) {
+        var all = es
+        let b = all.list.bounds_of(id) ?? Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
+        let ((x, _, z), _, _, _) = all.list.placed(id) ?? ((0.0, 0.0, 0.0), 0.0f32, 0.0f32, String())
+        let pose = con.player.entity_data.number(POSE_ID)
+        let near = entity_in_reach(con.player.attributes, pose, con.player.x, con.player.y, con.player.z, b, 3.0)
+        if not self.world.dims[d].border.within(f64(i32.saturate(x.floor())), f64(i32.saturate(z.floor()))) or not near or con.player.mode == GameType.Spectator {
+            self.put_entities(d, all)
+            return
+        }
+        let held = held_in(con, hand)
+        let who = player_id(con)
+        let now = self.levels[d].game_time
+        if let lent = all.list.lend_prop(id) {
+            var p = lent
+            p.used((who.most, who.least), now)
+            all.list.give_back_prop(p)
+        }
+        self.put_entities(d, all)
+        if let seen = self.entity_looted(d, id, con) {
+            self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
+        }
     }
 
     // `LeashFenceKnotEntity.interact` of the knot `knot` of the level `d`, in `es`, by the player
@@ -38763,6 +38998,15 @@ impl Network {
             ReadEntity.Omen(_) => {
                 self.levels[d].unimplemented(String("An entity taken to another dimension that can't be read again there"))
                 return (false, none)
+            },
+            ReadEntity.Prop(p) => {
+                // A marker, an interaction or a display (CAL-484).
+                var it = p
+                _ = portal_set(mut it.body, exit, way)
+                if portal {
+                    it.body.portal_process = some(way.portal)
+                }
+                self.add_prop(to, it)
             },
             ReadEntity.Kept(_) => {
                 self.levels[d].unimplemented(String("An entity taken to another dimension that can't be read again there"))
@@ -46275,6 +46519,14 @@ impl Network {
             // `Player.attack` on primed TNT, which nothing hurts, `hurtServer` (CAL-182).
             return self.attack_unhurt(mut con, d, es, id, false)
         }
+        if let kind = es.list.prop_kind(id) {
+            if kind == INTERACTION {
+                return self.attack_interaction(mut con, d, es, id)
+            }
+            // `Player.attack` on a marker or a display, which a client never picks,
+            // `isPickable`, and nothing hurts, `hurtServer` (CAL-484).
+            return self.attack_unhurt(mut con, d, es, id, false)
+        }
         if es.list.is_boat(id) or es.list.is_cart(id) {
             // `Player.attack` on a boat or a minecart, `VehicleEntity.hurtServer`, made once their
             // connection's back among the others, `attack_boat` and `attack_cart` (CAL-315).
@@ -46685,6 +46937,41 @@ impl Network {
         let target = self.connections[t].take() else return
         self.bursts.push(player_burst(target, b))
         self.connections[t] = some(target)
+    }
+
+    // `Player.attack` by the player of `con` on the interaction `id` of the level `d`, whose
+    // entities are `es` (CAL-484): in reach as `attack_unhurt` has it, `cannotAttack` asks it,
+    // `Interaction.skipAttackInteraction`: the attack kept, their UUID and the game time, and
+    // their `player_hurt_entity` met as a generic hurt of 1, dealt and taken. Where it doesn't
+    // respond that's all; else the rest of the attack, which hurts nothing, `attack_unhurt`.
+    fn attack_interaction(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32) -> bool {
+        var all = es
+        let b = all.list.bounds_of(id) ?? Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
+        let (tx, tz) = ((b.min_x + b.max_x) * 0.5, (b.min_z + b.max_z) * 0.5)
+        if not self.attackable(con, d, b, tx, tz) or not self.charged(con) {
+            self.put_entities(d, all)
+            return true
+        }
+        let who = player_id(con)
+        let now = self.levels[d].game_time
+        var skip = true
+        if let lent = all.list.lend_prop(id) {
+            var p = lent
+            skip = p.attacked((who.most, who.least), now)
+            all.list.give_back_prop(p)
+        }
+        let victim = all.list.loot_entity_of(id)
+        self.put_entities(d, all)
+        var tags = 0u32
+        if let lf = self.living_facts {
+            tags = lf.damage.tags_of(lf.damage.id_of(String("minecraft:generic")))
+        }
+        self.player_hurt_entity(mut con, victim, 1.0f32, 1.0f32, false, Hit { attacker: none, direct: none, is_direct: true, tags: tags })
+        if skip {
+            return true
+        }
+        let again = self.take_entities(d)
+        return self.attack_unhurt(mut con, d, again, id, false)
     }
 
     // `Player.attack` by the player of `con` on the entity `id` of the level `d`, whose entities
@@ -49772,6 +50059,10 @@ impl Network {
             }
             if es.list.is_cart(p.entity_id) {
                 self.ride_cart(mut con, d, es, p.entity_id, hand, secondary)
+                return true
+            }
+            if es.list.prop_kind(p.entity_id) == some(INTERACTION) {
+                self.use_interaction(mut con, d, es, p.entity_id, hand)
                 return true
             }
             self.put_entities(d, es)
@@ -62852,15 +63143,7 @@ impl Network {
         for e in lines {
             self.logs.push(e.copy())
         }
-        var made = remade else fail Failure.alone(Component.translatable("commands.summon.failed", []))
-        var marker_uuid: (i64, i64)? = none
-        var marker_name: Component? = none
-        if name == "minecraft:marker" and riders.is_empty() {
-            let (m, u, c) = try self.summoned_marker(made, x, y, z)
-            made = m
-            marker_uuid = some(u)
-            marker_name = c
-        }
+        let made = remade else fail Failure.alone(Component.translatable("commands.summon.failed", []))
         let root_id = read_id(made) ?? 0
         var uuid = (0i64, 0i64)
         var shown = Component.empty()
@@ -62889,10 +63172,8 @@ impl Network {
             ReadEntity.Hanging(h) => uuid = h.body.uuid,
             ReadEntity.Bolt(b) => uuid = b.body.uuid,
             ReadEntity.Omen(b) => uuid = b.body.uuid,
-            ReadEntity.Kept(_) => {
-                let marker = marker_uuid else fail Failure.alone(Component.literal("Calcite can't summon {name} yet"))
-                uuid = marker
-            },
+            ReadEntity.Prop(b) => uuid = b.body.uuid,
+            ReadEntity.Kept(_) => fail Failure.alone(Component.literal("Calcite can't summon {name} yet")),
         }
         if let ReadEntity.Item(_) = made {} else {
             var custom: Component? = none
@@ -62913,7 +63194,8 @@ impl Network {
                 ReadEntity.Hanging(h) => custom = custom_name_in(h.body),
                 ReadEntity.Bolt(b) => custom = custom_name_in(b.body),
                 ReadEntity.Omen(b) => custom = custom_name_in(b.body),
-                ReadEntity.Kept(_) => custom = marker_name.copy(),
+                ReadEntity.Prop(b) => custom = custom_name_in(b.body),
+                ReadEntity.Kept(_) => {},
                 _ => {},
             }
             if let ReadEntity.Falling(p) = made {
@@ -63032,38 +63314,18 @@ impl Network {
                 snap_body(mut it.body, x, y, z)
                 self.add_omen(d, it)
             },
-            // A marker is kept to save again, as it was made (CAL-474).
+            ReadEntity.Prop(b) => {
+                var it = b
+                snap_body(mut it.body, x, y, z)
+                self.add_prop(d, it)
+            },
+            // Kept to save again, as Calcite doesn't run it.
             ReadEntity.Kept(k) => self.add_read(d, ReadEntity.Kept(k)),
         }
         if not quiet {
             self.success(source, Component.translatable("commands.summon.success", [shown]), true)
         }
         return root_id
-    }
-
-    // `summon` of a marker (CAL-474), which Calcite keeps as it was saved but doesn't run, as it
-    // does nothing of its own: `EntityType.create` makes it with the ID `got` took, its random
-    // first, then its UUID; `Entity.load` reads the NBT given into it; it's put at x, y, z,
-    // `snapTo`; and it's kept as `saveWithoutId` saves it, with nothing of its own,
-    // `Marker.addAdditionalSaveData`, its `data` only where it was given. It's never sent,
-    // `getAddEntityPacket`, nor ticks. Its UUID and custom name, for the message.
-    fn summoned_marker(mut self, got: own ReadEntity, x: f64, y: f64, z: f64) -> (ReadEntity, (i64, i64), Component?) ! Failure {
-        let ReadEntity.Kept(k) = got else return (got, (0i64, 0i64), none)
-        let Tag.Compound(given) = k else fail Failure.alone(Component.translatable("commands.summon.failed", []))
-        let id = self.entity_ids
-        var body = Body.made(id, self.entity_seed(id), 0.0, 0.0, 0.0, 0.0f32, 0.0f32, 0.0f32, 0.0)
-        var lines = List<Entry>()
-        let loaded = body.load_from(given, mut lines)
-        for e in lines {
-            self.logs.push(e.copy())
-        }
-        if not loaded {
-            fail Failure.alone(Component.translatable("commands.summon.failed", []))
-        }
-        snap_body(mut body, x, y, z)
-        var t = JavaHashMap<String, Tag>()
-        body.save_into(mut t, "minecraft:marker")
-        return (ReadEntity.Kept(Tag.Compound(t)), body.uuid, custom_name_in(body))
     }
 
     // Whether an entity of the UUID `uuid` is loaded in the level `d`, `isLoaded`: one of its
