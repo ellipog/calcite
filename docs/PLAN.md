@@ -282,6 +282,10 @@ Command parsing is a pure probe, so it can run in parallel with any phase after 
 - [ ] **G6.1** Each suite's parity is where you want it on the scoreboard
 - [ ] **G6.2** You can play an ordinary survival session on Calcite without noticing a difference
 - [ ] **G6.3** Nothing in [parity/](parity/README.md) is left: Calcite has every feature vanilla 26.3 has ([D1152](decisions.md))
+- [ ] **G6.4** A second gap audit, run once G6.3 holds by fresh agents on slices none of them had before and without the old rows, finds nothing left unfixed; another round runs where one finds a lot ([CAL-520](https://acta.aaenz.no/aaen-studios/calcite#CAL-520), [D1161](decisions.md))
+- [ ] **G6.5** Every area in [parity/](parity/README.md), and those the audit called done, has its vanilla behaviour run by some rig session, and what those sessions show is fixed ([CAL-521](https://acta.aaenz.no/aaen-studios/calcite#CAL-521), [D1161](decisions.md))
+
+Performance work (CAL-101, CAL-152, CAL-169, CAL-479) waits for G6.3 to G6.5.
 
 ## Phase 7: Plugin host (native Calx first, then WASM)
 

@@ -1,6 +1,6 @@
 # Parity with vanilla 26.3
 
-What Calcite lacks against vanilla 26.3, area by area, checked against vanilla's source and Calcite's code on 2026-11-30 ([D1152](../decisions.md)). Phase 6 is done when nothing here is left (G6.3). A row goes once the change that does it lands.
+What Calcite lacks against vanilla 26.3, area by area, checked against vanilla's source and Calcite's code on 2026-11-30 ([D1152](../decisions.md)). Phase 6 is done when nothing here is left (G6.3), a second audit finds nothing more (G6.4, [CAL-520](https://acta.aaenz.no/aaen-studios/calcite#CAL-520)), and some rig session runs each area's behaviour (G6.5, [CAL-521](https://acta.aaenz.no/aaen-studios/calcite#CAL-521)) ([D1161](../decisions.md)). A row goes once the change that does it lands.
 
 | Area | File | Cards |
 |---|---|---|
