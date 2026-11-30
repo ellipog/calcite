@@ -21,10 +21,10 @@
 /// What spawns is held to each category's caps, `SpawnState`, counted from the level's mobs as
 /// the tick begins and those it spawns: the level's, its most a chunk over the chunks the natural
 /// spawn counter counts, for it to spawn at all this tick; and the local one, its most a chunk
-/// near some player near the chunk, for it to spawn in the chunk. The spawn potential,
-/// `PotentialCalculator`, isn't kept: no mob Calcite makes has a spawn cost in any biome, so it
-/// would hold only the costs of mobs Calcite keeps as they were read, which it leaves out, and
-/// the check that reads it passes.
+/// near some player near the chunk, for it to spawn in the chunk. A mob with a spawn cost where it
+/// spawns, the biome's `spawn_costs`, spawns only where the spawn potential, `PotentialCalculator`,
+/// the charges of such mobs already there and those spawned, rises by no more than its budget
+/// (CAL-482).
 ///
 /// What spawns at a place, `mobsAt`, is a Nether fortress's enemies for a monster on its nether
 /// bricks within one's box; else what a structure there spawns of the category, where one of its
@@ -43,7 +43,7 @@ import world.entity_facts.{AMBIENT, AXOLOTLS, COMPUTATION_LAND, CREATURE, FAR, F
 import world.difficulty.{LocalDifficulty}
 import world.block_flags.{COLLISION_TOP_FULL}
 import math.mth.{wrap_degrees}
-import world.mob.{cube_kind, water_kind, STRIDER, TROPICAL_FISH, DROWNED, OCELOT, ENDERMAN, HUSK, MOOSHROOM, Making, Mob, Occasion, SpawnGroup, despawn_distance}
+import world.mob.{cube_kind, water_kind, STRIDER, GUARDIAN, ELDER_GUARDIAN, AXOLOTL, NAUTILUS, ZOMBIE_NAUTILUS, RAVAGER, TROPICAL_FISH, DROWNED, OCELOT, ENDERMAN, HUSK, MOOSHROOM, Making, Mob, Occasion, SpawnGroup, despawn_distance}
 import world.modes.{Difficulty}
 import world.paths.{PathStates}
 import world.spawners.{SpawnerPlayer}
@@ -67,9 +67,19 @@ impl Spawner {
 }
 
 /// The mobs that spawn at a place, `MobSpawnSettings`: each category's, in `MobCategory` order,
-/// or none where the settings don't name the category.
+/// or none where the settings don't name the category; and the spawn costs of some types,
+/// `spawn_costs` (CAL-482).
 pub struct MobSettings {
     pub lists: List<List<Spawner>?>
+    pub costs: List<SpawnCost> = List<SpawnCost>()
+}
+
+/// What a mob of the type `type_id` costs to spawn, `MobSpawnCost`: the most the spawn potential
+/// may rise by its spawn, `energy_budget`, and its charge.
+pub struct SpawnCost {
+    pub type_id: i32
+    pub budget: f64
+    pub charge: f64
 }
 
 impl MobSettings {
@@ -82,6 +92,16 @@ impl MobSettings {
         return MobSettings { lists: lists }
     }
 
+    /// The type's spawn cost, `getMobSpawnCost`: none where it hasn't one.
+    pub fn cost(self, type_id: i32) -> SpawnCost? {
+        for c in self.costs {
+            if c.type_id == type_id {
+                return some(c)
+            }
+        }
+        return none
+    }
+
     /// The category's mobs, `getMobsToSpawn`: none where it isn't named.
     pub fn mobs(self, category: i32) -> List<Spawner> {
         if let l = self.lists[usize.wrap(category)] {
@@ -90,13 +110,23 @@ impl MobSettings {
         return List<Spawner>()
     }
 
-    /// The `overlay` modifier: each category `top` names is its, the others these settings'.
+    /// The `overlay` modifier, `MobSpawnSettingsModifier.Overlay`: each category `top` names is
+    /// its, the others these settings'; and both's spawn costs, `top`'s over these settings'.
     pub fn overlay(self, top: MobSettings) -> MobSettings {
         var lists = List<List<Spawner>?>()
         for i in 0..self.lists.len() {
             lists.push(if top.lists[i] != none { top.lists[i].copy() } else { self.lists[i].copy() })
         }
-        return MobSettings { lists: lists }
+        var costs = List<SpawnCost>()
+        for c in self.costs {
+            if top.cost(c.type_id) == none {
+                costs.push(c)
+            }
+        }
+        for c in top.costs {
+            costs.push(c)
+        }
+        return MobSettings { lists: lists, costs: costs }
     }
 
     /// These settings with the attribute map entry `entry` applied, as a map's entry is: its
@@ -105,7 +135,7 @@ impl MobSettings {
     /// isn't one is left out.
     pub fn applied(self, entry: Tag, entity_types: List<Identifier>) -> MobSettings {
         if entry == Tag.End {
-            return MobSettings { lists: self.lists.copy() }
+            return MobSettings { lists: self.lists.copy(), costs: self.costs.copy() }
         }
         match field(entry, "modifier") {
             Tag.Str(op) => {
@@ -121,7 +151,8 @@ impl MobSettings {
 }
 
 // Mob spawn settings as the codec writes them in NBT: `spawns_by_category`, by each category's
-// serialized name, each a list of `{type, count, weight}`.
+// serialized name, each a list of `{type, count, weight}`; and `spawn_costs`, by each type's ID,
+// each `{energy_budget, charge}`, one of a type that isn't left out.
 fn settings_of(tag: Tag, entity_types: List<Identifier>) -> MobSettings {
     var out = MobSettings.empty()
     let by = field(tag, "spawns_by_category")
@@ -129,6 +160,25 @@ fn settings_of(tag: Tag, entity_types: List<Identifier>) -> MobSettings {
     for c in 0..names.len() {
         let Tag.List(items) = field_named(by, names[c]) else continue
         out.lists[c] = some(spawners_of(items, entity_types))
+    }
+    if let Tag.Compound(costs) = field(tag, "spawn_costs") {
+        for (name, cost) in costs {
+            let id = match Identifier.parse(name.copy()) {
+                ok(i) => i,
+                err(_) => continue,
+            }
+            var type_id: i32? = none
+            for i in 0..entity_types.len() {
+                if entity_types[i] == id {
+                    type_id = some(i32.wrap(i))
+                    break
+                }
+            }
+            let t = type_id else continue
+            let Tag.Double(budget) = field(cost, "energy_budget") else continue
+            let Tag.Double(charge) = field(cost, "charge") else continue
+            out.costs.push(SpawnCost { type_id: t, budget: budget, charge: charge })
+        }
     }
     return out
 }
@@ -236,9 +286,29 @@ pub enum Rule {
     /// `AbstractNautilus.checkNautilusSpawnRules`: from 25 to 5 below the sea, water below and
     /// above (CAL-316).
     Nautilus
-    /// One Calcite doesn't check yet: it holds nowhere.
-    /// `Silverfish.checkSilverfishSpawnRules`: any light, and for a spawner any place (CAL-458).
+    /// `Silverfish.checkSilverfishSpawnRules`: an endermite's (CAL-458, CAL-482).
     Silverfish
+    /// `Guardian.checkGuardianSpawnRules`: a draw of 20 or no sky seen from below the water, not
+    /// peaceful, in water unless for a spawner, and water below.
+    Guardian
+    /// `Axolotl.checkAxolotlSpawnRules`: on `#axolotls_spawnable_on`.
+    Axolotl
+    /// `Frog.checkFrogSpawnRules`: on `#frogs_spawnable_on`, bright enough.
+    Frog
+    /// `Endermite.checkEndermiteSpawnRules`: a light-ignoring monster's, then for a spawner any
+    /// place, else no player within 5 but a creative one or a spectator.
+    Endermite
+    /// `Piglin.checkPiglinSpawnRules`: not on a nether wart block.
+    Piglin
+    /// `PatrollingMonster.checkPatrollingMonsterSpawnRules`: the blocks' light no more than 8, then a
+    /// light-ignoring monster's.
+    Patrolling
+    /// `SkeletonHorse.checkSkeletonHorseSpawnRules`: an animal's, and for a spawner bright enough
+    /// unless it's a trial spawner.
+    SkeletonHorse
+    /// `SulfurCube.checkSulfurCubeSpawnRules`: anywhere.
+    SulfurCube
+    /// One Calcite doesn't check yet: it holds nowhere.
     Unknown
 }
 
@@ -334,6 +404,30 @@ pub fn rule_of(name: String) -> Rule {
     if name == "WaterAnimal.checkSurfaceWaterAnimalSpawnRules" or name == "AgeableWaterCreature.checkSurfaceAgeableWaterCreatureSpawnRules" {
         return Rule.SurfaceWater
     }
+    if name == "Guardian.checkGuardianSpawnRules" {
+        return Rule.Guardian
+    }
+    if name == "Axolotl.checkAxolotlSpawnRules" {
+        return Rule.Axolotl
+    }
+    if name == "Frog.checkFrogSpawnRules" {
+        return Rule.Frog
+    }
+    if name == "Endermite.checkEndermiteSpawnRules" {
+        return Rule.Endermite
+    }
+    if name == "Piglin.checkPiglinSpawnRules" {
+        return Rule.Piglin
+    }
+    if name == "PatrollingMonster.checkPatrollingMonsterSpawnRules" {
+        return Rule.Patrolling
+    }
+    if name == "SkeletonHorse.checkSkeletonHorseSpawnRules" {
+        return Rule.SkeletonHorse
+    }
+    if name == "SulfurCube.checkSulfurCubeSpawnRules" {
+        return Rule.SulfurCube
+    }
     return Rule.Unknown
 }
 
@@ -394,6 +488,11 @@ pub struct SpawnState {
     // player's counts, none until one's counted near them.
     near: Map<i64, List<usize>> = Map<i64, List<usize>>()
     local: List<List<i32>?>
+    // The spawn potential, `PotentialCalculator` (CAL-482): each charge at its block, in the order
+    // they came; and the place, type and charge `can_spawn` last checked.
+    charges: List<(i32, i32, i32, f64)> = List<(i32, i32, i32, f64)>()
+    checked: (i32, i32, i32, i32)? = none
+    checked_charge: f64 = 0.0
 }
 
 impl SpawnState {
@@ -410,18 +509,70 @@ impl SpawnState {
         return SpawnState { chunks: chunks, counts: counts, players: players, local: local }
     }
 
-    /// `createState`'s count of a mob of `category` at x, z that needn't stay, in a loaded chunk:
-    /// one more of its category, and of it near each player near its chunk; none of `MISC`.
-    pub fn count<L: SpawnLevel>(mut self, level: mut L, category: i32, x: f64, z: f64) {
+    /// `createState`'s count of a mob of `category` and the type `type_id` at x, y, z that needn't
+    /// stay, in a loaded chunk: none of `MISC`; else its spawn cost's charge at its block, where
+    /// the spawn settings there, `mobs`' by its biome, give it one; and one more of its category,
+    /// and of it near each player near its chunk.
+    pub fn count<L: SpawnLevel>(mut self, level: mut L, mobs: Mobs, category: i32, type_id: i32, x: f64, y: f64, z: f64) {
         if category == MISC {
             return
+        }
+        let (bx, by, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+        if let cost = cost_at(mobs, level.biome(bx, by, bz), type_id) {
+            self.add_charge(bx, by, bz, cost.charge)
         }
         self.add_mob(mut level, category, x, z)
     }
 
-    /// `afterSpawn`: the mob of `category` spawned at x, z counted.
-    pub fn after_spawn<L: SpawnLevel>(mut self, level: mut L, category: i32, x: f64, z: f64) {
+    /// `canSpawn`, natural spawning's extra test of a mob of the type `type_id` at the block x, y,
+    /// z, with `mobs` the level's spawn settings: where its spawn cost there has one, whether the
+    /// potential's change by its charge there is within its budget; the place, type and charge
+    /// kept for `after_spawn`.
+    pub fn can_spawn<L: SpawnLevel>(mut self, level: mut L, mobs: Mobs, type_id: i32, x: i32, y: i32, z: i32) -> bool {
+        self.checked = some((x, y, z, type_id))
+        let cost = cost_at(mobs, level.biome(x, y, z), type_id) else {
+            self.checked_charge = 0.0
+            return true
+        }
+        self.checked_charge = cost.charge
+        return self.energy_change(x, y, z, cost.charge) <= cost.budget
+    }
+
+    /// `afterSpawn`: the mob of `category` and the type `type_id` spawned at x, y, z counted, its
+    /// charge at its block the last checked where that's where and what was checked, else its
+    /// spawn cost's there.
+    pub fn after_spawn<L: SpawnLevel>(mut self, level: mut L, mobs: Mobs, category: i32, type_id: i32, x: f64, y: f64, z: f64) {
+        let (bx, by, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+        var charge = 0.0
+        if self.checked == some((bx, by, bz, type_id)) {
+            charge = self.checked_charge
+        } else if let cost = cost_at(mobs, level.biome(bx, by, bz), type_id) {
+            charge = cost.charge
+        }
+        self.add_charge(bx, by, bz, charge)
         self.add_mob(mut level, category, x, z)
+    }
+
+    // `PotentialCalculator.addCharge`: none of 0.
+    fn add_charge(mut self, x: i32, y: i32, z: i32, charge: f64) {
+        if charge != 0.0 {
+            self.charges.push((x, y, z, charge))
+        }
+    }
+
+    // `getPotentialEnergyChange`: 0 for no charge; else each charge's over its distance to the
+    // block, infinite at it, summed in their order, times `charge`.
+    fn energy_change(self, x: i32, y: i32, z: i32, charge: f64) -> f64 {
+        if charge == 0.0 {
+            return 0.0
+        }
+        var change = 0.0
+        for (cx, cy, cz, c) in self.charges {
+            let (dx, dy, dz) = (f64(cx - x), f64(cy - y), f64(cz - z))
+            let d = dx * dx + dy * dy + dz * dz
+            change += if d == 0.0 { f64.INFINITY } else { c / d.sqrt() }
+        }
+        return change * charge
     }
 
     // One more of `category`, and of it near each player near the chunk of x, z, `addMob`.
@@ -527,6 +678,8 @@ pub struct Natural {
     armadillos_on: BlockSet
     wolves_on: BlockSet
     bats_on: BlockSet
+    axolotls_on: BlockSet
+    frogs_on: BlockSet
     // The tags types are immune to, in `immune_tags`' order.
     immune_sets: List<BlockSet>
     lava: u32
@@ -581,6 +734,8 @@ impl Natural {
         let armadillos_on = facts.tag(String("minecraft:armadillo_spawnable_on"))
         let wolves_on = facts.tag(String("minecraft:wolves_spawnable_on"))
         let bats_on = facts.tag(String("minecraft:bats_spawnable_on"))
+        let axolotls_on = facts.tag(String("minecraft:axolotls_spawnable_on"))
+        let frogs_on = facts.tag(String("minecraft:frogs_spawnable_on"))
         let lava = try block_id(facts, "minecraft:lava")
         let magma_block = try block_id(facts, "minecraft:magma_block")
         let lava_cauldron = try block_id(facts, "minecraft:lava_cauldron")
@@ -621,6 +776,8 @@ impl Natural {
             armadillos_on: armadillos_on,
             wolves_on: wolves_on,
             bats_on: bats_on,
+            axolotls_on: axolotls_on,
+            frogs_on: frogs_on,
             immune_sets: immune_sets,
             lava: lava,
             magma_block: magma_block,
@@ -1303,8 +1460,11 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
             if not try valid_position_for_type(n, mobs, place, mut level, category, spawner, px, y, pz, d, mut r) {
                 continue
             }
-            // `extraTest`, `SpawnState.canSpawn`: the spawn potential, with nothing in it, lets
-            // any spawn.
+            // `extraTest`, `SpawnState.canSpawn`: the spawn potential's change within the type's
+            // budget, where it has a spawn cost there (CAL-482).
+            if not state.can_spawn(mut level, mobs, spawner.type_id, px, y, pz) {
+                continue
+            }
             var mob = maker.make(spawner.type_id, fx, f64(y), fz) else return
             let turn = r.next_float() * 360.0f32
             mob.living.snap_to(fx, f64(y), fz, turn, 0.0f32)
@@ -1328,8 +1488,9 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
             let most = mob.max_cluster
             // `isMaxGroupSizeReached`: a tropical fish's whose school's closed (CAL-201).
             let full = mob.species == TROPICAL_FISH and not mob.school
+            let (mx, my, mz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
             maker.add(mob)
-            state.after_spawn(mut level, kind, fx, fz)
+            state.after_spawn(mut level, mobs, kind, spawner.type_id, mx, my, mz)
             if cluster >= most {
                 return
             }
@@ -1361,9 +1522,15 @@ fn valid_position_for_mob<L: SpawnLevel, M: MobMaker>(n: Natural, place: SpawnPl
 fn spawn_room<L: SpawnLevel, M: MobMaker>(n: Natural, place: SpawnPlace, level: L, maker: M, mob: Mob) -> bool {
     let b = mob.living.body.bounding_box()
     // A drowned's room is only what blocks building, `Drowned.checkSpawnObstruction` (CAL-175), and
-    // a water animal's, `WaterAnimal.checkSpawnObstruction` (CAL-178).
-    if mob.species != DROWNED and not water_kind(mob.species) and n.any_fluid(level, b) {
+    // a water animal's, `WaterAnimal.checkSpawnObstruction` (CAL-178); so are a guardian's, an
+    // axolotl's, a nautilus's and a strider's, their own `checkSpawnObstruction`s (CAL-482). A
+    // ravager's is only that it's in no liquid, `Ravager.checkSpawnObstruction`.
+    let fluid_ok = mob.species == DROWNED or water_kind(mob.species) or mob.species == GUARDIAN or mob.species == ELDER_GUARDIAN or mob.species == AXOLOTL or mob.species == NAUTILUS or mob.species == ZOMBIE_NAUTILUS or mob.species == STRIDER
+    if not fluid_ok and n.any_fluid(level, b) {
         return false
+    }
+    if mob.species == RAVAGER {
+        return true
     }
     if not maker.unobstructed(b) {
         return false
@@ -1802,6 +1969,14 @@ pub fn structure_mobs(mobs: Mobs, starts: List<StartAt>, bricks: bool, category:
     return none
 }
 
+// The type's spawn cost in the biome's spawn settings, `getMobSpawnCost`.
+fn cost_at(mobs: Mobs, biome: i32, type_id: i32) -> SpawnCost? {
+    if biome < 0 or usize.wrap(biome) >= mobs.by_biome.len() {
+        return none
+    }
+    return mobs.by_biome[usize.wrap(biome)].cost(type_id)
+}
+
 // What spawns of the category in the biome, `getMobSettings().getMobs`.
 fn biome_mobs(mobs: Mobs, biome: i32, category: i32) -> List<Spawner> {
     if biome < 0 or usize.wrap(biome) >= mobs.by_biome.len() {
@@ -1927,6 +2102,17 @@ pub fn spawner_rules<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, pla
         Rule.Drowned => return some(try drowned_rules(n, mobs, place, mut level, x, y, z, mut r, true, not trial)),
         // `checkAnyLightMonsterSpawnRules`, then any place for a spawner.
         Rule.Silverfish => return some(true),
+        Rule.Endermite => return some(true),
+        // Its draw and water below, in water or not (CAL-482).
+        Rule.Guardian => return some(guardian_rules(n, place, level, x, y, z, mut r, true)),
+        Rule.Axolotl => true,
+        Rule.Frog => true,
+        Rule.Piglin => true,
+        Rule.SulfurCube => true,
+        // The blocks' light, then any block.
+        Rule.Patrolling => return some(level.light(false, x, y, z) <= 8),
+        // Bright enough, unless a trial spawner's, `ignoresLightRequirements`.
+        Rule.SkeletonHorse => return some(trial or raw_brightness(level, x, y, z, 0) > 8),
         _ => false,
     }
     if not natural {
@@ -1998,7 +2184,15 @@ fn spawn_rules<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place: Sp
         Rule.Ghast => not place.peaceful and r.next_int_below(20) == 0 and mob_rules(n, level, t, x, y, z),
         Rule.Stray => try monster_rules(n, place, level, t, x, y, z, mut r) and sees_sky_over_snow(n, level, x, y, z),
         Rule.Drowned => try drowned_rules(n, mobs, place, mut level, x, y, z, mut r, false, true),
-        Rule.Silverfish => fail Thrown { exception: "Unimplemented", message: "A silverfish's spawn rules away from a spawner" },
+        Rule.Silverfish => mob_rules(n, level, t, x, y, z) and no_player_within_5(place, x, y, z),
+        Rule.Endermite => mob_rules(n, level, t, x, y, z) and no_player_within_5(place, x, y, z),
+        Rule.Guardian => guardian_rules(n, place, level, x, y, z, mut r, false),
+        Rule.Axolotl => n.facts.in_set(level.spawn_state(x, y - 1, z), n.axolotls_on),
+        Rule.Frog => n.facts.in_set(level.spawn_state(x, y - 1, z), n.frogs_on) and raw_brightness(level, x, y, z, 0) > 8,
+        Rule.Piglin => not n.facts.is(level.spawn_state(x, y - 1, z), n.nether_wart_block),
+        Rule.Patrolling => level.light(false, x, y, z) <= 8 and mob_rules(n, level, t, x, y, z),
+        Rule.SkeletonHorse => n.facts.in_set(level.spawn_state(x, y - 1, z), n.animals_on) and raw_brightness(level, x, y, z, 0) > 8,
+        Rule.SulfurCube => true,
         Rule.Ocelot => r.next_int_below(3) != 0,
         Rule.Rabbit => {
             // `Rabbit.checkRabbitSpawnRules` (CAL-201).
@@ -2055,6 +2249,59 @@ fn spawn_rules<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place: Sp
         Rule.Nautilus => y >= place.sea_level - 25 and y <= place.sea_level - 5 and n.fluid_in(level.spawn_state(x, y - 1, z), "minecraft:water") and n.facts.is(level.spawn_state(x, y + 1, z), n.water),
         Rule.Unknown => false,
     }
+}
+
+// `Guardian.checkGuardianSpawnRules` (CAL-482): a draw of 20 first, which where it isn't 0 wants
+// no sky seen from below the water, `canSeeSkyFromBelowWater`; then not peaceful; in water,
+// unless for a spawner, `isSpawner`; and water below.
+fn guardian_rules<L: SpawnLevel, T: RandomSource>(n: Natural, place: SpawnPlace, level: L, x: i32, y: i32, z: i32, r: mut T, spawner: bool) -> bool {
+    if not (r.next_int_below(20) == 0 or not sky_below_water(n, place, level, x, y, z)) {
+        return false
+    }
+    if place.peaceful {
+        return false
+    }
+    if not spawner and not n.fluid_in(level.spawn_state(x, y, z), "minecraft:water") {
+        return false
+    }
+    return n.fluid_in(level.spawn_state(x, y - 1, z), "minecraft:water")
+}
+
+// `LevelReader.canSeeSkyFromBelowWater` (CAL-482): at the sea's level or above, the sky's light
+// full there, `canSeeSky`; below it, the sky's light full at the sea's level over it, and no block
+// between, down to just above it, that takes light away and isn't a liquid.
+fn sky_below_water<L: SpawnLevel>(n: Natural, place: SpawnPlace, level: L, x: i32, y: i32, z: i32) -> bool {
+    if y >= place.sea_level {
+        return level.light(true, x, y, z) >= 15
+    }
+    if level.light(true, x, place.sea_level, z) < 15 {
+        return false
+    }
+    var at = place.sea_level - 1
+    while at > y {
+        let state = level.spawn_state(x, at, z)
+        if n.facts.light_dampening(state) > 0 and not n.facts.is_liquid(state) {
+            return false
+        }
+        at -= 1
+    }
+    return true
+}
+
+// No player within 5 of the block's middle, `getNearestPlayer(.., 5.0, true)`, none creative or
+// spectating counted, as an endermite's and a silverfish's natural spawns want (CAL-482).
+fn no_player_within_5(place: SpawnPlace, x: i32, y: i32, z: i32) -> bool {
+    let (cx, cy, cz) = (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)
+    for p in place.players {
+        if p.spectator or p.creative {
+            continue
+        }
+        let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
+        if dx * dx + dy * dy + dz * dz < 25.0 {
+            return false
+        }
+    }
+    return true
 }
 
 // `Stray.checkStraySpawnRules`'s sky, as natural spawning has it, no spawner's (CAL-175): the block
