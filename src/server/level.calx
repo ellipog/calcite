@@ -167,6 +167,8 @@ pub const MOST_FAR_LOADS: i32 = 64
 pub const PLAYER_LOADS: usize = 256
 // The level of a full chunk, at and below which a holder's chunk is loaded.
 const FULL: i32 = 33
+// How long the sender waits for a step of light back, at most, for a chunk's light (CAL-240).
+const WAIT_FOR_LIGHT_NANOS: u64 = 1000000000
 // How long, in game ticks, a chunk that's full is held back for a nearer one still to come to be,
 // at most (CAL-188).
 const FULL_HOLD: i64 = 20
@@ -811,6 +813,15 @@ pub struct Level {
     light_eager: bool = false
     light_sent: u64 = 0
     light_covered: u64 = 0
+    // The waits for light the sender made, each its steps, by the asks each had taken, and whether
+    // it got the light, for the network to record; replaying, the recording's, to make again
+    // here, and whether one went another way (CAL-240).
+    light_waited: List<(List<u64>, bool)> = List<(List<u64>, bool)>()
+    pub light_to_wait: List<(List<u64>, bool)> = List<(List<u64>, bool)>()
+    light_wait_lost: bool = false
+    // How many asks light's been handed, or, replaying, would have been: all there were at the
+    // last wake, and those `watch_next` sent on ahead (CAL-240).
+    light_handed: u64 = 0
     // Whether what light's told waits for the main thread's next wake, `park_light` (CAL-183).
     light_parked: bool = false
     // For each chunk light's been told came and not that it went, which ask told it: a step that
@@ -1476,6 +1487,30 @@ impl Level {
     pub fn move_player(mut self, from: ChunkPos, to: ChunkPos, player: i32) {
         self.dm.remove_player(from.pack(), player)
         self.dm.add_player(to.pack(), player)
+        // One who jumped further than the next chunk, through a portal or by a teleport, wants
+        // the light of the chunks full in their view now, so a chunk lit as it's made, as an end
+        // gateway's exit is, is sent once it is, as vanilla reads its light engine as it sends
+        // (CAL-240). One walking into the next chunk comes to them as they're lit (D266).
+        if (to.x - from.x).abs() > 1 or (to.z - from.z).abs() > 1 {
+            self.want_light_about(to)
+        }
+    }
+
+    // The light of each chunk full within the view about `centre` wanted, that it's here once
+    // it's lit (CAL-240).
+    fn want_light_about(mut self, centre: ChunkPos) {
+        if not self.lighting {
+            return
+        }
+        let v = self.dm.view_distance()
+        for x in centre.x - v..centre.x + v + 1 {
+            for z in centre.z - v..centre.z + v + 1 {
+                let pos = ChunkPos { x: x, z: z }
+                if self.told_full.contains(pos.pack()) {
+                    _ = self.light_wanted(pos)
+                }
+            }
+        }
     }
 
     /// Lets go of the far chunks read for `player`, who left.
@@ -7721,6 +7756,8 @@ impl Level {
     /// The main thread wakes: what light's been told goes to its thread, if it has one, as
     /// `tryScheduleUpdate` schedules light's work (CAL-183).
     pub fn wake_light(mut self) {
+        // Every ask there's been is handed on now, as a replay counts it too (CAL-240).
+        self.light_handed = self.light_sent
         if self.light_asks.is_empty() {
             return
         }
@@ -7778,6 +7815,136 @@ impl Level {
         }
         _ = self.light_data.remove(k)
         self.send_light(LightAsk.Release(k))
+    }
+
+    // Waits for light to give the chunk at `pos` its light, which it's been asked for, as the
+    // sender comes to it ready but for that (CAL-240): what light's told goes to its thread, and
+    // each step it hands back is taken in, till one has it, or none comes back for a second,
+    // which only a thread that's stopped or stuck leaves. The wait, its steps by the asks each had
+    // taken and whether it got the light, is kept for the network to record. Replaying, the
+    // recording's next wait is taken here instead, its steps stepped here. Whether the chunk has
+    // its light now; not where light's run here as a test's is, which gives it as the level
+    // settles.
+    fn wait_for_light(mut self, pos: ChunkPos) -> bool {
+        let k = pos.pack()
+        let marked = self.light_bits.contains(k)
+        let has = self.waited_light(pos)
+        // What the steps waited for changed of its light is what it's sent with: vanilla's light
+        // engine had it before, so no player who has the chunk then is told it again.
+        if has and not marked {
+            _ = self.light_bits.remove(k)
+        }
+        return has
+    }
+
+    // `wait_for_light`'s wait.
+    fn waited_light(mut self, pos: ChunkPos) -> bool {
+        let k = pos.pack()
+        var steps = List<u64>()
+        let replaying = self.light_to == none and self.light_here != none and not self.light_eager
+        if self.light_to != none or replaying {
+            self.watch_next(k, replaying)
+        }
+        if self.light_to != none {
+            while not self.light_data.contains(k) {
+                var back = self.light_back.take() else break
+                let got = unsafe { back.wait_for(WAIT_FOR_LIGHT_NANOS) }
+                self.light_back = some(back)
+                let d = got else break
+                steps.push(d.covered)
+                self.light_done(d)
+            }
+            let has = self.light_data.contains(k)
+            self.light_waited.push((steps, has))
+            return has
+        }
+        if self.light_here == none or self.light_eager {
+            return false
+        }
+        if self.light_to_wait.is_empty() {
+            self.light_wait_lost = true
+            return false
+        }
+        let (recorded, got) = self.light_to_wait.remove(0)
+        for covered in recorded {
+            steps.push(covered)
+            if not self.replay_light(covered) {
+                self.light_wait_lost = true
+                break
+            }
+        }
+        let has = self.light_data.contains(k)
+        if has != got {
+            self.light_wait_lost = true
+        }
+        self.light_waited.push((steps, got))
+        return got and has
+    }
+
+    // Has the chunk at `k`'s ask for its light, `Watch`, go to light next, ahead of the asks it
+    // hasn't been handed yet, which go at the main thread's next wake, so light gives it the
+    // light it has with what it's been handed, as vanilla's light engine has it with the updates
+    // it's been given to run: the ask comes to be the next handed, those after it one later, and
+    // it's handed now, alone; replaying, it's put there among the asks light here has yet to
+    // take (CAL-240).
+    fn watch_next(mut self, k: i64, replaying: bool) {
+        let w = self.watching.get(k) ?? 0
+        if w <= self.light_handed {
+            return
+        }
+        // The asks kept here: from the first not handed on, or, replaying, not taken.
+        let base = if replaying { self.light_covered } else { self.light_handed }
+        let from = usize.wrap(w - base - 1)
+        let to = usize.wrap(self.light_handed - base)
+        var kept = List<LightAsk>()
+        while let a = self.light_asks.pop_first() {
+            kept.push(a)
+        }
+        if from >= kept.len() or to > from {
+            for a in kept {
+                self.light_asks.push_last(a.copy())
+            }
+            return
+        }
+        let ask = kept.remove(from)
+        kept.insert(to, ask)
+        for a in kept {
+            self.light_asks.push_last(a.copy())
+        }
+        let handed = self.light_handed
+        for (key, at) in self.came_at.copy() {
+            if at > handed and at < w {
+                self.came_at.insert(key, at + 1)
+            }
+        }
+        for (key, at) in self.watching.copy() {
+            if at > handed and at < w {
+                self.watching.insert(key, at + 1)
+            }
+        }
+        self.watching.insert(k, handed + 1)
+        self.light_handed = handed + 1
+        if replaying {
+            return
+        }
+        var to_light = self.light_to.take() else return
+        var one = Deque<LightAsk>()
+        if let a = self.light_asks.pop_first() {
+            one.push_last(a)
+        }
+        to_light.send(one)
+        self.light_to = some(to_light)
+    }
+
+    /// The waits for light the sender made since this was last asked, each its steps, by the
+    /// asks each had taken, and whether it got the light (CAL-240), for the network to record;
+    /// and, replaying, whether one went another way than the recording's.
+    pub fn take_light_waited(mut self) -> (List<(List<u64>, bool)>, bool) {
+        let out = self.light_waited.copy()
+        self.light_waited.clear()
+        let lost = self.light_wait_lost
+        self.light_wait_lost = false
+        return (out, lost)
     }
 
     // Whether the chunk at `pos`, ready to send, waits for its light, which is wanted if it isn't
@@ -10753,7 +10920,12 @@ impl Chunks for Level {
                 }
                 return Next.Skip
             }
-            return if self.light_wanted(pos) { Next.Skip } else { Next.Send }
+            if not self.light_wanted(pos) {
+                return Next.Send
+            }
+            // Ready but for its light, which vanilla reads from its light engine as it is: it
+            // goes once light's given it, waited for here (CAL-240).
+            return if self.wait_for_light(pos) { Next.Send } else { Next.Skip }
         }
         let k = pos.pack()
         if self.columns.slots.contains(k) {

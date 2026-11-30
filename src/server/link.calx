@@ -160,6 +160,8 @@ const LOOK: u8 = 27
 const STARTS: u8 = 28
 // What the server read on its own thread of the chunks saved with points of interest (CAL-450).
 const SAVED_POIS: u8 = 29
+// A step of light the server waited for as it sent a chunk ready but for its light (CAL-240).
+const LIGHT_WAITED: u8 = 30
 // What it sends and logs, which a replay compares with what it sends and logs:
 const SENT: u8 = 32
 const LOGGED: u8 = 33
@@ -195,6 +197,7 @@ fn kind_name(tag: u8) -> String {
         LOOK => String("took what the generator found saved of a chunk"),
         STARTS => String("read a chunk's saved structure starts"),
         SAVED_POIS => String("read the saved chunks with points of interest"),
+        LIGHT_WAITED => String("waited for a step of light"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -439,6 +442,61 @@ impl Link {
             w.varlong(i64.wrap(covered))
             self.put(LIGHT, w)
         }
+    }
+
+    /// Records each wait for light of dimension `dim` the server made as it sent the player with
+    /// the entity ID `who` chunks, right after: its steps, each by the asks it had taken, and
+    /// whether it got the light (CAL-240).
+    pub fn light_waited(mut self, dim: usize, who: i32, waits: List<(List<u64>, bool)>) {
+        if not self.recording() {
+            return
+        }
+        for (steps, got) in waits {
+            var w = Writer.new()
+            w.varint(i32.wrap(dim))
+            w.varint(who)
+            w.varint(if got { 1 } else { 0 })
+            w.varint(i32.wrap(steps.len()))
+            for covered in steps {
+                w.varlong(i64.wrap(covered))
+            }
+            self.put(LIGHT_WAITED, w)
+        }
+    }
+
+    /// Replaying, the waits for light of dimension `dim` the server made as it sends the player
+    /// with the entity ID `who` chunks now, as `light_waited` recorded them after (CAL-240): the
+    /// records of them next, those of the next player left.
+    pub fn waited_light(mut self, dim: usize, who: i32) -> List<(List<u64>, bool)> {
+        var out = List<(List<u64>, bool)>()
+        if not self.replaying() or self.stopped != none {
+            return out
+        }
+        while let record = self.inputs.pop_first() {
+            if record.tag != LIGHT_WAITED {
+                self.inputs.push_first(record)
+                break
+            }
+            var r = Reader.new(record.body.copy())
+            match read_waited(mut r) {
+                ok((d, by, steps, got)) => {
+                    if by != who {
+                        self.inputs.push_first(record)
+                        break
+                    }
+                    if d != dim {
+                        self.stop("the server waited for light in dimension {dim}, where as it was recorded it waited in {d}")
+                        return out
+                    }
+                    out.push((steps, got))
+                },
+                err(e) => {
+                    self.damaged(e)
+                    return out
+                },
+            }
+        }
+        return out
     }
 
     /// Records where the generator found a new world's spawn, as the server is handed it.
@@ -1164,6 +1222,20 @@ fn read_chunk_read(r: mut Reader) -> ChunkRead ! DecodeError {
     return ChunkRead.Stored(Stored { sectors: sectors, length: length, external: external })
 }
 
+// A wait for light, as `light_waited` records it: its dimension, the entity ID of the player it
+// sent chunks, whether it got the light, and its steps, by the asks each had taken.
+fn read_waited(r: mut Reader) -> (usize, i32, List<u64>, bool) ! DecodeError {
+    let dim = try read_dim(mut r)
+    let who = try r.varint()
+    let got = try r.varint() == 1
+    let n = try r.varint()
+    var steps = List<u64>()
+    for _ in 0..n {
+        steps.push(u64.wrap(try r.varlong()))
+    }
+    return (dim, who, steps, got)
+}
+
 // The dimension an input is of, by its place in the world's (CAL-69).
 fn read_dim(r: mut Reader) -> usize ! DecodeError {
     let dim = try r.varint()
@@ -1247,7 +1319,7 @@ fn read_saved_pois(r: mut Reader) -> (usize, List<(ChunkPos, Tag)>) ! DecodeErro
 // Whether a record of the kind `tag` is something the server asked for as it handled what it
 // was handed, rather than what its loop hands it.
 fn asked(tag: u8) -> bool {
-    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS
+    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED
 }
 
 // A JSON file's read, as `json_file` records it, its lines added to `lines`: its path and its
