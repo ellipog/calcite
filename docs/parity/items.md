@@ -5,7 +5,6 @@ Size: xs < 20 lines, s 20-100, m 100-300, l 300-1000, xl > 1000. Bold rows are s
 | vanilla thing (class) | what Calcite lacks | where in Calcite (file:line, or "none") | rough size |
 |---|---|---|---|
 | **Items: entities placed or spawned from items** | | | |
-| SpawnEggItem.use / useOn / spawnMob (and MobBucketItem.spawn) via `EntityType.spawn` | Spawn eggs for 15 mob types spawn nothing and report "Spawning {name} from an item": allay, axolotl, breeze, camel, camel_husk, copper_golem, creaking, ender_dragon, evoker, frog, sniffer, tadpole, villager, warden, wither. `mob_making`'s species list leaves them out even though Calcite has the mobs. The same path means the axolotl bucket and tadpole bucket let out nothing either | src/server/network.calx:8164 (list), 68891 (report) | m |
 | SpawnEggItem.spawnOffspringFromSpawnEgg (egg used on a mob of its type) | A villager's baby from a spawn egg isn't made, and an egg with its own `entity_data` used on a mob passes instead of making the baby; both reported | src/world/mob.calx:33636; src/server/network.calx:49797 | s |
 | BoatItem (poplar_boat, poplar_chest_boat) | `boat_kinds` has no poplar boat or poplar chest boat. Using either falls to `own_use` and reports "Using minecraft:poplar_boat", so no boat is placed. A dispenser holding one throws "A dispenser dispensing minecraft:poplar_boat" (it's in `own_behavior` but not `is_boat_kind`), so nothing is placed or thrown | src/world/boat.calx:51; src/server/network.calx:67286, 75461; src/world/dispenser.calx:47, 304 | s |
 | **Items: used on blocks** | | | |
