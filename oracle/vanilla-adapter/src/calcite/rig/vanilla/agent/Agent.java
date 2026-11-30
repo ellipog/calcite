@@ -78,6 +78,7 @@ public final class Agent {
     private static final String RAID = "net/minecraft/world/entity/raid/Raid";
     private static final String LIVING = "net/minecraft/world/entity/LivingEntity";
     private static final String REGION = "net/minecraft/server/level/WorldGenRegion";
+    private static final String SERVER = "net/minecraft/server/MinecraftServer";
 
     private Agent() {
     }
@@ -133,7 +134,8 @@ public final class Agent {
         public byte[] transform(ClassLoader loader, String name, Class<?> redefined, ProtectionDomain domain, byte[] bytes) {
             if (!LEVEL.equals(name) && !LEGACY.equals(name) && !ENTITY.equals(name) && !PLAYER.equals(name)
                     && !PROVIDER.equals(name) && !SHUFFLING.equals(name) && !INSIDE.equals(name) && !LONG_JUMP.equals(name) && !PILLARS.equals(name)
-                    && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name) && !REGION.equals(name)) {
+                    && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name) && !REGION.equals(name)
+                    && !SERVER.equals(name)) {
                 return null;
             }
             try {
@@ -146,7 +148,7 @@ public final class Agent {
                         : LONG_JUMP.equals(name) ? inside(cf, bytes, "net.minecraft.world.entity.Mob", "LongJumpToRandomPos")
                         : PILLARS.equals(name) ? pillars(cf, bytes) : CHUNKS.equals(name) ? chunks(cf, bytes)
                         : RAID.equals(name) ? raid(cf, bytes) : LIVING.equals(name) ? living(cf, bytes)
-                        : REGION.equals(name) ? region(cf, bytes)
+                        : REGION.equals(name) ? region(cf, bytes) : SERVER.equals(name) ? server(cf, bytes)
                         : legacy(cf, bytes);
             } catch (Throwable t) {
                 // A transformer's exception is swallowed by the JVM, and the class loads unchanged,
@@ -497,6 +499,40 @@ public final class Agent {
         if (clocks[0] != 2 || times[0] != 1) {
             throw new IllegalStateException("ChunkMap's saves call Util.getMillis " + clocks[0] + " times, not twice, and haveTime "
                     + times[0] + " times, not once");
+        }
+        return out;
+    }
+
+    // Whether the server has time left before its next tick, haveTime, is true where it decides
+    // whether to run a task the packets or the levels' chunks queued, shouldRun and
+    // pollTaskInternal, so runAllTasks, as each tick ends, runs every task queued by then however
+    // far behind the server's clock is, as it does when it isn't (CAL-313). Behind, vanilla leaves
+    // a task of this tick for when there's time, or 3 ticks on, so a command or a chunk the bot's
+    // machine was too busy to have in time landed a tick or more late; Calcite takes in all it's
+    // given before each tick. The wait for the next tick still goes by the clock.
+    private static byte[] server(ClassFile cf, byte[] bytes) {
+        ClassDesc owner = ClassDesc.ofInternalName(SERVER);
+        int[] swapped = {0};
+        ClassTransform each = (cb, ce) -> {
+            if (!(ce instanceof MethodModel m) || !(m.methodName().equalsString("shouldRun")
+                    || m.methodName().equalsString("pollTaskInternal"))) {
+                cb.with(ce);
+                return;
+            }
+            CodeTransform swap = (b, e) -> {
+                if (e instanceof InvokeInstruction i && i.owner().asSymbol().equals(owner) && i.name().equalsString("haveTime")) {
+                    b.pop();
+                    b.iconst_1();
+                    swapped[0]++;
+                    return;
+                }
+                b.with(e);
+            };
+            cb.transformMethod(m, MethodTransform.transformingCode(swap));
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), each);
+        if (swapped[0] != 2) {
+            throw new IllegalStateException("MinecraftServer's shouldRun and pollTaskInternal call haveTime " + swapped[0] + " times, not twice");
         }
         return out;
     }
