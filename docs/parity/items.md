@@ -6,7 +6,6 @@ Size: xs < 20 lines, s 20-100, m 100-300, l 300-1000, xl > 1000. Bold rows are s
 |---|---|---|---|
 | **Items: entities placed or spawned from items** | | | |
 | SpawnEggItem.spawnOffspringFromSpawnEgg (egg used on a mob of its type) | A villager's baby from a spawn egg isn't made, and an egg with its own `entity_data` used on a mob passes instead of making the baby; both reported | src/world/mob.calx:33636; src/server/network.calx:49797 | s |
-| BoatItem (poplar_boat, poplar_chest_boat) | `boat_kinds` has no poplar boat or poplar chest boat. Using either falls to `own_use` and reports "Using minecraft:poplar_boat", so no boat is placed. A dispenser holding one throws "A dispenser dispensing minecraft:poplar_boat" (it's in `own_behavior` but not `is_boat_kind`), so nothing is placed or thrown | src/world/boat.calx:51; src/server/network.calx:67286, 75461; src/world/dispenser.calx:47, 304 | s |
 | **Items: used on blocks** | | | |
 | EnderEyeItem.useOn (`Block.pushEntitiesUp`) | When the eye fills a frame, entities in the way are pushed up, but a player standing in the frame isn't; reported | src/server/network.calx:43254 | s |
 | BrushItem.calculateHitResult (useOn / onUseTick) | Vanilla uses `ProjectileUtil.getHitResultOnViewVector` with `CAN_BE_PICKED` entities and `ClipContext.Block.COLLIDER`. Calcite clips block outlines only, so a pickable entity in the way doesn't stop brushing, and blocks whose outline differs from their collider are hit differently | src/server/network.calx:42595 | s |
