@@ -180,7 +180,7 @@ import world.bone_meal.{BONE_MEAL_USE, Meal, grow_crop, grow_water_plant}
 import world.copper.{waxed_state}
 import world.game_events.{force_step, post}
 import world.transformers.{Transformers, transform_at}
-import world.loot.{Drawless}
+import world.loot.{Asks, Drawless, asks_of, effect_list}
 import world.containers.{chest_parts}
 import worldgen.generator.{GenTime, setup_data}
 import worldgen.features.{FeatureCheck}
@@ -2955,6 +2955,7 @@ impl Network {
                 }
             }
             self.levels[d].game_time = self.world.game_time
+            self.levels[d].clocks = self.clock_totals()
             self.levels[d].max_chained = max_chained
             self.levels[d].water_source_conversion = water_converts
             self.levels[d].lava_source_conversion = lava_converts
@@ -4583,6 +4584,7 @@ impl Network {
         self.tick_functions()
         if self.tick_rate.runs {
             self.world.clocks.tick(self.world.advance_time)
+            self.share_clocks()
         }
         if self.ticks % 20 == 0 {
             let time = encode_play(ClientboundSetTime { game_time: self.world.game_time, clocks: [] })
@@ -11651,6 +11653,18 @@ impl Network {
         }
         let t = self.item_facts.take() else return none
         var me = self.player_looted(con, f, t)
+        // Their effects, tags, name as a score holder and team, level and keys, as entity
+        // predicates read them (CAL-494).
+        me.effects = some(effect_list(con.player.effects.list))
+        me.tags = some(tags_of(con))
+        if let p = con.profile {
+            me.holder = some(p.name.copy())
+            me.team_known = true
+            me.team = self.world.scoreboard.team_name(p.name.copy())
+        }
+        me.xp_level = some(con.player.status.xp_level)
+        me.input = some(con.player.input_flags)
+        me.target = some(List<LootEntity>())
         // What they ride, its type and what rides it, them among them, as the vehicle predicate
         // reads them (CAL-470): a mob as it's looted, a player as `player_looted` has them.
         if let v = con.player.vehicle {
@@ -28278,7 +28292,13 @@ impl Network {
                 some(lf) => some(lf.damage.tags_of(death.damage)),
                 none => none,
             }
-            let params = LootParams { origin: some((x, y, z)), this_entity: true, this: death.this.copy(), damage_source: true, attacker: death.attacker.copy(), direct_attacker: death.direct_attacker.copy(), direct: death.direct, killed_by_player: luck != none, luck: luck ?? 0.0f32, damage_tags: damage_tags }
+            var params = LootParams { origin: some((x, y, z)), this_entity: true, this: death.this.copy(), damage_source: true, attacker: death.attacker.copy(), direct_attacker: death.direct_attacker.copy(), direct: death.direct, killed_by_player: luck != none, luck: luck ?? 0.0f32, damage_tags: damage_tags }
+            // `LAST_DAMAGE_PLAYER` as loot reads them (CAL-494).
+            if let who = death.killed_by {
+                if luck != none {
+                    params.attacking_player = self.player_looted_by_uuid(who)
+                }
+            }
             for s in self.roll_entity_loot(d, table.copy(), params, seed) {
                 if let stack = s {
                     stacks.push(stack.copy())
@@ -29178,6 +29198,28 @@ impl Network {
 
     // The luck of the player of the UUID `who` in the level `d`, `getLuck`, where they're there
     // (D424).
+    // The player of the UUID `who` as loot reads them, `looted`, where they're playing (CAL-494).
+    fn player_looted_by_uuid(mut self, who: (i64, i64)) -> LootEntity? {
+        let (most, least) = who
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            let c = self.connections[slot].take() else continue
+            var found: LootEntity? = none
+            if let p = c.profile {
+                if p.id.most == most and p.id.least == least {
+                    found = self.looted(c)
+                }
+            }
+            self.connections[slot] = some(c)
+            if found != none {
+                return found
+            }
+        }
+        return none
+    }
+
     fn luck_in(self, d: usize, who: (i64, i64)) -> f32? {
         let (most, least) = who
         for slot in 0..self.connections.len() {
@@ -42078,71 +42120,31 @@ impl Network {
         let env = self.levels[d].shared_env() else fail Failure.alone(Component.literal("Calcite can't compute in a level without its blocks"))
         let Env { facts: f, .. } = env.value
         var params = LootParams { origin: some((source.x, source.y, source.z)) }
-        self.source_as_this(source, mut params)
-        if let slot = source.entity {
-            if let name = self.score_name(slot) {
-                params.holders.push((String("this"), name))
-            }
-        } else if let (od, oid) = source.other {
-            if let found = self.picked_holder(Picked.Entity(od, oid)) {
-                params.holders.push((String("this"), found.name))
-            }
-        }
+        self.source_as_this(source, mut params, provider)
         match from {
             ComputeFrom.Default => {},
             ComputeFrom.Block(at) => {
                 let (x, y, z, bd) = try self.loaded_pos(source, at)
                 params.state = some(self.block_at(bd, f, x, y, z) ?? f.ids.air_state)
-                if let Tag.Compound(m) = self.levels[bd].saved_block_entity(x, y, z) ?? Tag.End {
+                let saved = self.levels[bd].saved_block_entity(x, y, z)
+                if let Tag.Compound(m) = saved.copy() ?? Tag.End {
                     params.block_entity = some(m)
                 }
+                params.block_entity_data = saved
             },
             ComputeFrom.Entity(who) => {
                 let picked = try self.entities_picked(source, who)
                 if picked.is_empty() {
                     fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
                 }
-                match picked[0] {
-                    Picked.Player(slot) => {
-                        if let con = self.connections[slot].take() {
-                            params.target = self.looted(con)
-                            self.connections[slot] = some(con)
-                        }
-                    },
-                    Picked.Entity(ed, id) => {
-                        let es = self.take_entities(ed)
-                        params.target = some(es.list.loot_entity_of(id))
-                        self.put_entities(ed, es)
-                    },
-                }
+                let asks = asks_of(shared.value, provider)
+                params.target = self.loot_entity_asked(picked[0], asks)
                 if let found = self.picked_holder(picked[0]) {
                     params.holders.push((String("target_entity"), found.name))
                 }
             },
         }
-        for (holder, held) in self.world.scoreboard.scores {
-            for (objective, s) in held {
-                params.scores.push((holder.copy(), objective.copy(), s.value))
-            }
-        }
-        var stores = List<String>()
-        provider_storages(shared.value, provider, mut stores)
-        for written in stores {
-            let id = match Identifier.parse(written.copy()) {
-                ok(i) => i,
-                err(_) => continue,
-            }
-            self.ready_storage(id.namespace.copy())
-            params.storages.push((written.copy(), self.world.storage.get(id)))
-        }
-        // The environment attributes it reads, where the source is (CAL-375).
-        var attributes = List<String>()
-        provider_attributes(shared.value, provider, mut attributes)
-        for name in attributes {
-            if let v = self.attribute_where(d, name, source.x, source.y, source.z) {
-                params.attributes.push(v)
-            }
-        }
+        self.give_world(d, shared.value, provider, (source.x, source.y, source.z), mut params)
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         var result = 0
@@ -49456,10 +49458,12 @@ impl Network {
         var stacks = List<Tag>()
         if drops {
             let (table, seed) = mob.death_loot()
-            let hand = held_in(con, 0)
-            let me = LootEntity { kind: String("minecraft:player"), hand: hand }
+            // The player as loot reads them whole, the damage's tags, and the player as
+            // `LAST_DAMAGE_PLAYER` where they hurt it lately (CAL-494).
+            let me = self.looted(con) ?? LootEntity { kind: String("minecraft:player"), hand: held_in(con, 0) }
             let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
-            let params = LootParams { origin: some((x, y, z)), this_entity: true, this: some(mob.loot_entity()), damage_source: true, attacker: some(me.copy()), direct_attacker: some(me), killed_by_player: killed_by_player, luck: if killed_by_player { luck } else { 0.0f32 } }
+            let last_player: LootEntity? = if killed_by_player { some(me.copy()) } else { none }
+            let params = LootParams { origin: some((x, y, z)), this_entity: true, this: some(mob.loot_entity()), damage_source: true, attacker: some(me.copy()), direct_attacker: some(me), killed_by_player: killed_by_player, attacking_player: last_player, damage_tags: some(tags), luck: if killed_by_player { luck } else { 0.0f32 } }
             for s in self.roll_entity_loot(d, table, params, seed) {
                 if let stack = s {
                     stacks.push(stack.copy())
@@ -49541,8 +49545,8 @@ impl Network {
     // The stacks the loot table `table` gives with `params` in the level `d`, drawn from a random
     // of the mob's own seed, `seed`, where it isn't 0, `withOptionalRandomSeed`'s
     // `RandomSource.create(seed)` (D429), else from its random sequence, else the level's random
-    // (D416).
-    fn roll_entity_loot(mut self, d: usize, table: String, params: LootParams, seed: i64) -> List<Tag?> {
+    // (D416). The scores, storages, attributes and clocks it reads are given it (CAL-494).
+    fn roll_entity_loot(mut self, d: usize, table: String, given_params: LootParams, seed: i64) -> List<Tag?> {
         var out = List<Tag?>()
         let shared = self.levels[d].world_loot() else {
             self.levels[d].unimplemented(String("What a dying mob drops"))
@@ -49550,6 +49554,9 @@ impl Network {
         }
         let env = self.levels[d].shared_env() else return out
         let Env { facts: f, .. } = env.value
+        var params = given_params.copy()
+        let at = params.origin ?? (0.0, 0.0, 0.0)
+        self.give_world(d, shared.value, Tag.Str(table.copy()), at, mut params)
         var missing = List<String>()
         if seed != 0 {
             var random = LegacyRandom.new(seed)
@@ -54665,7 +54672,7 @@ impl Network {
         let shared = self.levels[d].world_loot() else fail Failure.alone(Component.literal("Calcite can't test predicates in a level without its loot"))
         let env = self.levels[d].shared_env() else fail Failure.alone(Component.literal("Calcite can't test predicates in a level without its blocks"))
         let Env { facts: f, .. } = env.value
-        let params = self.command_params(s)
+        let params = self.command_params(s, p)
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         let holds = condition_holds(shared.value, f, self.levels[d], mut random, p, params, mut missing)
@@ -54677,15 +54684,13 @@ impl Network {
     }
 
     // The loot parameters a command gives, `COMMAND`'s (D570): where the source is, `ORIGIN`, and
-    // its entity, where it has one, `THIS_ENTITY`.
-    fn command_params(mut self, s: Source) -> LootParams {
+    // its entity, where it has one, `THIS_ENTITY`, a player or another (CAL-494); with what `t`,
+    // the condition or modifier, asks of them and of the world.
+    fn command_params(mut self, s: Source, t: Tag) -> LootParams {
         var params = LootParams { origin: some((s.x, s.y, s.z)) }
-        if let slot = s.entity {
-            if let c = self.connections[slot].take() {
-                params.this_entity = true
-                params.this = self.looted(c)
-                self.connections[slot] = some(c)
-            }
+        self.source_as_this(s, mut params, t)
+        if let shared = self.levels[s.dim].world_loot() {
+            self.give_world(s.dim, shared.value, t, (s.x, s.y, s.z), mut params)
         }
         return params
     }
@@ -55271,18 +55276,9 @@ impl Network {
         let shared = self.levels[d].world_loot() else return stack.copy()
         let env = self.levels[d].shared_env() else return stack.copy()
         let Env { facts: f, .. } = env.value
-        var params = self.command_params(s)
-        // A player's data, which `copy_custom_data` reads, where it's asked for (CAL-320).
-        if asks_data(md) {
-            if let slot = s.entity {
-                let had = params.this.copy()
-                if let e = had {
-                    var with = e.copy()
-                    with.data = some(self.player_data_tag(slot))
-                    params.this = some(with)
-                }
-            }
-        }
+        // The source's entity's data, which `copy_custom_data` reads, where it's asked for
+        // (CAL-320), as `command_params` reads it (CAL-494).
+        let params = self.command_params(s, md)
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         let out = modify_stack(shared.value, f, self.levels[d], mut random, params, md, stack, mut missing)
@@ -57894,7 +57890,7 @@ impl Network {
         let drops = match from {
             LootSource.Table(table) => {
                 var params = LootParams { origin: some((source.x, source.y, source.z)) }
-                self.source_as_this(source, mut params)
+                self.source_as_this(source, mut params, table)
                 self.roll_command_loot(d, table, params)
             },
             LootSource.Kill(s) => {
@@ -57925,7 +57921,7 @@ impl Network {
                 let (x, y, z, _) = try self.loaded_pos(source, at)
                 let held = try self.loot_tool(source, tool)
                 var params = LootParams { origin: some((f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)), has_tool: true, tool: held }
-                self.source_as_this(source, mut params)
+                self.source_as_this(source, mut params, table)
                 self.roll_command_loot(d, table, params)
             },
         }
@@ -58098,20 +58094,239 @@ impl Network {
     }
 
     // The source's entity as a loot table's `THIS_ENTITY`, where it has one (CAL-165): a
-    // player's or another entity's, as loot reads them.
-    fn source_as_this(mut self, source: Source, params: mut LootParams) {
-        if let slot = source.entity {
-            if let con = self.connections[slot].take() {
-                params.this = self.looted(con)
+    // player's or another entity's, as loot reads them, with what `t`, the table, condition,
+    // modifier or provider rolled, asks of it (CAL-494).
+    fn source_as_this(mut self, source: Source, params: mut LootParams, t: Tag) {
+        let who = if let slot = source.entity { some(Picked.Player(slot)) } else if let (od, oid) = source.other { some(Picked.Entity(od, oid)) } else { none }
+        let p = who else return
+        let asks = self.asks_in_level(source.dim, t)
+        params.this = self.loot_entity_asked(p, asks)
+        params.this_entity = true
+    }
+
+    // What the loot `t` asks of a roll's entities, as the level `d`'s loot names it (CAL-494).
+    fn asks_in_level(self, d: usize, t: Tag) -> Asks {
+        let shared = self.levels[d].world_loot() else return Asks()
+        return asks_of(shared.value, t)
+    }
+
+    // What loot reads of the entity `who`, with what `asks` asks of it (CAL-494): a player's,
+    // `looted`, or another's, `loot_entity_asked`, the entities about it to two more where
+    // they're asked; and each one's team, `getTeam`, by its name as a score holder.
+    fn loot_entity_asked(mut self, who: Picked, asks: Asks) -> LootEntity? {
+        match who {
+            Picked.Player(slot) => {
+                let con = self.connections[slot].take() else return none
+                var me = self.looted(con)
+                let d = con.player.dim
+                let id = con.player.entity_id
                 self.connections[slot] = some(con)
-            }
-            params.this_entity = true
-        } else if let (od, oid) = source.other {
-            let es = self.take_entities(od)
-            params.this = some(es.list.loot_entity_of(oid))
-            self.put_entities(od, es)
-            params.this_entity = true
+                if let e = me {
+                    me = some(self.player_asked(slot, e, asks))
+                }
+                if asks.related {
+                    if let e = me {
+                        me = some(self.player_related(d, id, e, asks))
+                    }
+                }
+                return match me {
+                    some(e) => some(self.with_teams(e)),
+                    none => none,
+                }
+            },
+            Picked.Entity(d, id) => {
+                if d >= self.entities.len() or self.entities[d] == none {
+                    return none
+                }
+                let players = if asks.related { self.players_looted(d, asks) } else { List<(i32, LootEntity)>() }
+                let es = self.take_entities(d)
+                let e = es.list.loot_entity_asked(id, asks, 2, players)
+                self.put_entities(d, es)
+                return some(self.with_teams(e))
+            },
         }
+    }
+
+    // What `asks` asks of the player in `slot` beyond what `looted` reads (CAL-494): their data,
+    // slots, stats, recipes and advancements, each where it's asked.
+    fn player_asked(self, slot: usize, base: own LootEntity, asks: Asks) -> LootEntity {
+        var e = base
+        let con = self.connections[slot] else return e
+        if asks.data {
+            e.data = some(self.player_data_tag(slot))
+        }
+        if not asks.slots.is_empty() {
+            var ranges = List<(String, List<Tag?>)>()
+            for name in asks.slots {
+                var stacks = List<Tag?>()
+                for id in range_slots(name.copy()) ?? List<i32>() {
+                    if player_has_slot(id) {
+                        stacks.push(self.player_slot_stack(slot, id))
+                    }
+                }
+                ranges.push((name.copy(), stacks))
+            }
+            e.slots = some(ranges)
+        }
+        if not asks.stats.is_empty() {
+            var stats = List<(String, String, i32)>()
+            for (kind, stat) in asks.stats {
+                stats.push((kind.copy(), stat.copy(), con.player.stats.value(kind.copy(), stat.copy())))
+            }
+            e.stats = some(stats)
+        }
+        if not asks.recipes.is_empty() {
+            var recipes = List<(String, bool)>()
+            for id in asks.recipes {
+                var knows = false
+                if let shared = self.world.recipes.copy() {
+                    if let i = shared.value.find(id.copy()) {
+                        knows = con.player.recipe_book.knows(i)
+                    }
+                }
+                recipes.push((id.copy(), knows))
+            }
+            e.recipes = some(recipes)
+        }
+        if not asks.advancements.is_empty() {
+            var advancements = List<(String, bool, List<(String, bool)>)>()
+            if let a = self.world.advancements {
+                for id in asks.advancements {
+                    let i = a.value.find(id.copy()) else continue
+                    var criteria = List<(String, bool)>()
+                    for name in a.value.all[i].names() {
+                        if let done = con.player.advancements.criterion_done(a.value, i, name.copy()) {
+                            criteria.push((name.copy(), done))
+                        }
+                    }
+                    advancements.push((id.copy(), con.player.advancements.done_now(a.value, i), criteria))
+                }
+            }
+            e.advancements = some(advancements)
+        }
+        return e
+    }
+
+    // What rides the player `id` of the level `d` and what they ride, as loot reads them (CAL-494).
+    fn player_related(mut self, d: usize, id: i32, base: own LootEntity, asks: Asks) -> LootEntity {
+        var e = base
+        if d >= self.entities.len() or self.entities[d] == none {
+            return e
+        }
+        let players = self.players_looted(d, asks)
+        let es = self.take_entities(d)
+        var riders = List<LootEntity>()
+        for p in es.list.passengers_of(id) {
+            riders.push(player_or_entity(es, p, asks, players))
+        }
+        e.passengers = some(riders)
+        var vehicle = List<LootEntity>()
+        if let v = es.list.vehicle_of(id) {
+            vehicle.push(player_or_entity(es, v, asks, players))
+        }
+        self.put_entities(d, es)
+        e.vehicle = some(vehicle)
+        return e
+    }
+
+    // The players of the level `d` as loot reads them about another entity, by their IDs, with
+    // what `asks` asks of them but the entities about them (CAL-494).
+    fn players_looted(mut self, d: usize, asks: Asks) -> List<(i32, LootEntity)> {
+        var out = List<(i32, LootEntity)>()
+        for slot in 0..self.connections.len() {
+            let con = self.connections[slot].take() else continue
+            let here = con.player.dim == d
+            let id = con.player.entity_id
+            let seen = if here { self.looted(con) } else { none }
+            self.connections[slot] = some(con)
+            if let e = seen {
+                out.push((id, self.player_asked(slot, e, asks)))
+            }
+        }
+        return out
+    }
+
+    // What a roll in the level `d` reads of the world about `at`, as `t`, the table, condition,
+    // modifier or provider rolled, asks it (CAL-494): the scores, where it reads any, and the
+    // names of the context's entities as score holders; the command storages it reads, as
+    // `getCommandStorage` holds them; the environment attributes there, `getValue`; and the
+    // clocks' ticks.
+    fn give_world(mut self, d: usize, loot: Loot, t: Tag, at: (f64, f64, f64), params: mut LootParams) {
+        let (x, y, z) = at
+        if asks_of(loot, t).scores {
+            params.scores_given = true
+            for (holder, held) in self.world.scoreboard.scores {
+                for (objective, s) in held {
+                    params.scores.push((holder.copy(), objective.copy(), s.value))
+                }
+            }
+        }
+        var stores = List<String>()
+        provider_storages(loot, t, mut stores)
+        for written in stores {
+            let id = match Identifier.parse(written.copy()) {
+                ok(i) => i,
+                err(_) => continue,
+            }
+            self.ready_storage(id.namespace.copy())
+            params.storages.push((written.copy(), self.world.storage.get(id)))
+        }
+        // The environment attributes it reads, where the roll is (CAL-375).
+        var attributes = List<String>()
+        provider_attributes(loot, t, mut attributes)
+        for name in attributes {
+            if let v = self.attribute_where(d, name, x, y, z) {
+                params.attributes.push(v)
+            }
+        }
+        params.clocks = self.clock_totals()
+        // And each of the context's entities' team.
+        params.this = self.teamed(params.this.copy())
+        params.attacker = self.teamed(params.attacker.copy())
+        params.direct_attacker = self.teamed(params.direct_attacker.copy())
+        params.attacking_player = self.teamed(params.attacking_player.copy())
+        params.target = self.teamed(params.target.copy())
+        params.interacting = self.teamed(params.interacting.copy())
+    }
+
+    // `with_teams` of `e` where there's one (CAL-494).
+    fn teamed(self, e: own LootEntity?) -> LootEntity? {
+        return match e {
+            some(one) => some(self.with_teams(one)),
+            none => none,
+        }
+    }
+
+    // `e` and the entities about it each with their team, `getTeam`, by their names as score
+    // holders, where they're known (CAL-494).
+    fn with_teams(self, base: own LootEntity) -> LootEntity {
+        var e = base
+        if let h = e.holder.copy() {
+            e.team_known = true
+            e.team = self.world.scoreboard.team_name(h)
+        }
+        if let riders = e.passengers.copy() {
+            var out = List<LootEntity>()
+            for r in riders {
+                out.push(self.with_teams(r.copy()))
+            }
+            e.passengers = some(out)
+        }
+        if let target = e.target.copy() {
+            var out = List<LootEntity>()
+            for r in target {
+                out.push(self.with_teams(r.copy()))
+            }
+            e.target = some(out)
+        }
+        if let vehicle = e.vehicle.copy() {
+            var out = List<LootEntity>()
+            for r in vehicle {
+                out.push(self.with_teams(r.copy()))
+            }
+            e.vehicle = some(out)
+        }
+        return e
     }
 
     // `loot kill`'s table and params, `dropKillLoot` (CAL-165): the one entity given, a living
@@ -58126,13 +58341,7 @@ impl Network {
         var params = LootParams { origin: some((source.x, source.y, source.z)), this_entity: true, damage_source: true }
         var table = String()
         match found[0] {
-            Picked.Player(slot) => {
-                table = String("minecraft:entities/player")
-                if let con = self.connections[slot].take() {
-                    params.this = self.looted(con)
-                    self.connections[slot] = some(con)
-                }
-            },
+            Picked.Player(_) => table = String("minecraft:entities/player"),
             Picked.Entity(ed, id) => {
                 let es = self.take_entities(ed)
                 if es.list.is_mob(id) {
@@ -58142,22 +58351,28 @@ impl Network {
                 } else if es.list.is_stand(id) {
                     table = String("minecraft:entities/armor_stand")
                 }
-                params.this = some(es.list.loot_entity_of(id))
                 self.put_entities(ed, es)
                 if table.is_empty() {
                     fail Failure.alone(Component.translatable("commands.drop.no_loot_table.entity", [self.picked_display_name(ed, id)]))
                 }
             },
         }
+        // What dies and what killed it, with what its table asks of them (CAL-494).
+        let asks = self.asks_in_level(source.dim, Tag.Str(table.copy()))
+        params.this = self.loot_entity_asked(found[0], asks.copy())
         if let lf = self.living_facts.take() {
             params.damage_tags = some(lf.damage.tags_of(lf.damage.id("magic")))
             self.living_facts = some(lf)
         }
         var killer = LootParams {}
-        self.source_as_this(source, mut killer)
+        self.source_as_this(source, mut killer, Tag.Str(table.copy()))
         params.attacker = killer.this.copy()
         params.direct_attacker = killer.this.copy()
         params.killed_by_player = source.entity != none
+        // `LAST_DAMAGE_PLAYER`, the source's player (CAL-494).
+        if source.entity != none {
+            params.attacking_player = killer.this.copy()
+        }
         return (table, params)
     }
 
@@ -58202,7 +58417,7 @@ impl Network {
     // `params` in the level `d`, drawn from its random sequence where it names one, else the
     // level's random, as `LootContext.Builder.create` picks (CAL-165).
     // Its exploration maps are made with the world's maps lent the level (CAL-167).
-    fn roll_command_loot(mut self, d: usize, table: Tag, params: LootParams) -> List<Tag?> {
+    fn roll_command_loot(mut self, d: usize, table: Tag, given_params: LootParams) -> List<Tag?> {
         let name: String? = match table {
             Tag.Str(n) => some(n.copy()),
             _ => none,
@@ -58232,6 +58447,10 @@ impl Network {
         if given == Tag.End {
             return out
         }
+        // The scores, storages, attributes and clocks it reads (CAL-494).
+        var params = given_params.copy()
+        let at = params.origin ?? (0.0, 0.0, 0.0)
+        self.give_world(d, shared.value, given, at, mut params)
         self.lend_maps(d)
         match sequence {
             some(s) => {
@@ -58780,6 +58999,11 @@ impl Network {
             if let now = self.player_holder(slot) {
                 return now.feedback
             }
+        }
+        // An entity's name in its team as it is now, `getDisplayName`'s `formatNameForTeam`
+        // (CAL-494).
+        if let t = self.world.scoreboard.team(h.name.copy()) {
+            return team_wrapped(h.feedback.copy(), t)
         }
         return h.feedback.copy()
     }
@@ -60242,7 +60466,14 @@ impl Network {
         let holder = Uuid.new(p.uuid.0, p.uuid.1).to_string()
         for t in s.tests {
             let passes = match t {
-                Test.Predicate(id, inverted) => self.selector_predicate(dim, id, inverted, some(es.list.loot_entity_of(p.id)), (p.x, p.y, p.z)),
+                Test.Predicate(id, inverted) => {
+                    // With what the predicate asks of it, the players about it but their vehicles
+                    // (CAL-494).
+                    let asks = self.asks_in_level(dim, Tag.Str(id.to_string()))
+                    let players = if asks.related { self.players_looted(dim, asks) } else { List<(i32, LootEntity)>() }
+                    let this = self.with_teams(es.list.loot_entity_asked(p.id, asks, 2, players))
+                    self.selector_predicate(dim, id, inverted, some(this), (p.x, p.y, p.z))
+                },
                 Test.Alive => p.alive,
                 Test.Name(n, inverted) => (self.plain_name_in(es, p) == n) != inverted,
                 Test.GameMode(_, _) => false,
@@ -63451,6 +63682,24 @@ impl Network {
         for d in 0..self.world.dims.len() {
             self.world.dims[d].environment.invalidate()
         }
+        self.share_clocks()
+    }
+
+    // The clocks' ticks given each level as loot's `time_check` reads them (CAL-494).
+    fn share_clocks(mut self) {
+        let clocks = self.clock_totals()
+        for d in 0..self.levels.len() {
+            self.levels[d].clocks = clocks.copy()
+        }
+    }
+
+    // Each of the world's clocks' ticks, `totalTicks`, by its ID (CAL-494).
+    fn clock_totals(self) -> List<(String, i64)> {
+        var out = List<(String, i64)>()
+        for c in self.world.clocks.clocks {
+            out.push((c.name.to_string(), c.total_ticks))
+        }
+        return out
     }
 
     // The name of the dimension type of the level at `d`, as `getRegisteredName` gives it
@@ -63803,8 +64052,10 @@ impl Network {
         }
         let c = self.connections[slot].take() else return false
         let (d, at) = (c.player.dim, (c.player.x, c.player.y, c.player.z))
-        let this = self.looted(c)
         self.connections[slot] = some(c)
+        // With what the predicate asks of them (CAL-494).
+        let asks = self.asks_in_level(d, Tag.Str(id.to_string()))
+        let this = self.loot_entity_asked(Picked.Player(slot), asks)
         return self.selector_predicate(d, id, inverted, this, at)
     }
 
@@ -63821,7 +64072,9 @@ impl Network {
         }
         let env = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = env.value
-        let params = LootParams { origin: some(at), this_entity: true, this: this }
+        var params = LootParams { origin: some(at), this_entity: true, this: this }
+        // The scores, storages, attributes and clocks it reads (CAL-494).
+        self.give_world(d, shared.value, Tag.Str(id.to_string()), at, mut params)
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         let holds = condition_holds(shared.value, f, self.levels[d], mut random, Tag.Str(id.to_string()), params, mut missing)
@@ -73967,31 +74220,6 @@ fn profile_tag(p: GameProfile) -> Tag {
     return Tag.Compound(m)
 }
 
-// Whether the item modifier `t` has a `copy_custom_data` in it, which reads the data of the
-// entity it's run for (CAL-320).
-fn asks_data(t: Tag) -> bool {
-    match t {
-        Tag.Str(v) => return v == "copy_custom_data" or v == "minecraft:copy_custom_data",
-        Tag.Compound(m) => {
-            for (_, v) in m {
-                if asks_data(v) {
-                    return true
-                }
-            }
-            return false
-        },
-        Tag.List(each) => {
-            for v in each {
-                if asks_data(v) {
-                    return true
-                }
-            }
-            return false
-        },
-        _ => return false,
-    }
-}
-
 fn player_loot(view: Living) -> LootEntity {
     return LootEntity { kind: String("minecraft:player"), hand: view.equipment[0].copy() }
 }
@@ -77403,4 +77631,34 @@ fn description_row(key: str, value: own Component) -> Component {
     var row = Component.translatable(key, [value.colored("blue")])
     row.extra.push(Component.literal("\n"))
     return row
+}
+
+// The entity `id` about a player as loot reads it (CAL-494): a player's as `players` has them,
+// else as `loot_entity_asked` reads it, the entities about it to one more.
+fn player_or_entity(es: LevelEntities, id: i32, asks: Asks, players: List<(i32, LootEntity)>) -> LootEntity {
+    for (p, e) in players {
+        if p == id {
+            return e.copy()
+        }
+    }
+    return es.list.loot_entity_asked(id, asks, 1, players)
+}
+
+// An entity's display name `shown`, its hover and insertion on it, as `getDisplayName` makes it in
+// the team `t` (CAL-494): `formatNameForTeam` of its name, the team's prefix, the name and its
+// suffix, in its color where it has one, with the hover and insertion on that.
+fn team_wrapped(shown: own Component, t: Team) -> Component {
+    var name = shown
+    let hover = name.style.hover_event.take()
+    let insertion = name.style.insertion.take()
+    var out = Component.empty()
+    out.extra.push(text_of(t.prefix.copy()))
+    out.extra.push(name)
+    out.extra.push(text_of(t.suffix.copy()))
+    if let c = t.color {
+        out = out.colored(String(color_name(c)))
+    }
+    out.style.hover_event = hover
+    out.style.insertion = insertion
+    return out
 }

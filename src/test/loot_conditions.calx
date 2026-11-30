@@ -1,0 +1,278 @@
+/// Checks the loot conditions, entity predicates, item predicates and NBT providers of CAL-494 as
+/// vanilla's work them out: `int_value_check`, `float_value_check`, `time_check` and
+/// `entity_scores`; `entity_properties` of `attacking_player`; `random_chance_with_enchanted_bonus`
+/// by the most among the enchantment's slots; the entity sub-predicates `effects`, `nbt`,
+/// `passenger`, `targeted_entity`, `team`, `slots`, `entity_tags`, `type_specific/raider`, a
+/// whole `vehicle` and `type_specific/player`'s `level`, `stats`, `recipes`, `advancements` and
+/// `input`; `potion_contents`' `effects`; `copy_custom_data` from a command storage; `slots` pool
+/// entries through their slot sources; and what `asks_of` finds a predicate asks of a roll. The
+/// registries are the vanilla data pack's in the server jar at oracle/jars/, so it's run from the
+/// repository's root.
+module test.loot_conditions
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import random.taped.{TapedRandom}
+import rig.registries.{load_vanilla}
+import server.level.{Level}
+import world.chunk.{BlockStates}
+import world.loot.{Loot, LootEntity, LootParams, asks_of, condition_holds, modify_stack, roll_given}
+import worldgen.facts.{Facts}
+
+// Whether the condition `text`, in SNBT as its codec writes it, holds with `params`, nothing
+// said to be missing.
+fn holds(f: Facts, level: Level, loot: Loot, params: LootParams, text: String) -> bool {
+    var random = TapedRandom.new(0)
+    var missing = List<String>()
+    let got = condition_holds(loot, f, level, mut random, parse(text.copy())!, params, mut missing)
+    for m in missing {
+        panic("{text}: missing {m}")
+    }
+    return got
+}
+
+fn expect(f: Facts, level: Level, loot: Loot, params: LootParams, text: str, want: bool) {
+    let got = holds(f, level, loot, params, String(text))
+    if got != want {
+        panic("{text}: {got}, want {want}")
+    }
+}
+
+
+fn expect_is(f: Facts, level: Level, loot: Loot, params: LootParams, text: String, want: bool) {
+    let got = holds(f, level, loot, params, text.copy())
+    if got != want {
+        panic("{text}: {got}, want {want}")
+    }
+}
+// A condition that `entity_properties` of `this` holds `predicate`, SNBT.
+fn this_is(predicate: str) -> String {
+    return "\{type:\"minecraft:entity_properties\",entity:\"this\",predicate:{predicate}\}"
+}
+
+fn with_this(e: own LootEntity) -> LootParams {
+    return LootParams { this_entity: true, this: some(e) }
+}
+
+fn stack(text: str) -> Tag? {
+    return some(parse(String(text))!)
+}
+
+fn numbers(f: Facts, level: Level, loot: Loot) {
+    let p = LootParams()
+    expect(f, level, loot, p, "\{type:\"minecraft:int_value_check\",value:5,test:\{min:3,max:6\}\}", true)
+    expect(f, level, loot, p, "\{type:\"minecraft:int_value_check\",value:5,test:\{max:4\}\}", false)
+    expect(f, level, loot, p, "\{type:\"minecraft:int_value_check\",value:\{type:\"minecraft:add\",inputs:[2,3]\},test:5\}", true)
+    expect(f, level, loot, p, "\{type:\"minecraft:float_value_check\",value:0.5f,test:\{min:0.25f\}\}", true)
+    expect(f, level, loot, p, "\{type:\"minecraft:float_value_check\",value:0.5f,test:\{max:0.25f\}\}", false)
+}
+
+fn clocks(f: Facts, level: mut Level, loot: Loot) {
+    let given = LootParams { clocks: [(String("minecraft:overworld"), 24005i64)] }
+    expect(f, level, loot, given, "\{type:\"minecraft:time_check\",clock:\"minecraft:overworld\",period:24000L,value:5\}", true)
+    expect(f, level, loot, given, "\{type:\"minecraft:time_check\",clock:\"minecraft:overworld\",period:24000L,value:\{min:6\}\}", false)
+    expect(f, level, loot, given, "\{type:\"minecraft:time_check\",clock:\"minecraft:overworld\",value:\{min:24000\}\}", true)
+    // Else the level's, as the world last shared them.
+    level.clocks = [(String("minecraft:overworld"), 7i64)]
+    expect(f, level, loot, LootParams(), "\{type:\"minecraft:time_check\",clock:\"minecraft:overworld\",value:7\}", true)
+}
+
+fn scores(f: Facts, level: Level, loot: Loot) {
+    var p = with_this(LootEntity { kind: String("minecraft:player"), holder: some(String("Steve")) })
+    p.scores = [(String("Steve"), String("kills"), 3)]
+    p.scores_given = true
+    expect(f, level, loot, p, "\{type:\"minecraft:entity_scores\",entity:\"this\",scores:\{kills:\{min:2\}\}\}", true)
+    expect(f, level, loot, p, "\{type:\"minecraft:entity_scores\",entity:\"this\",scores:\{kills:5\}\}", false)
+    expect(f, level, loot, p, "\{type:\"minecraft:entity_scores\",entity:\"this\",scores:\{deaths:\{\}\}\}", false)
+    expect(f, level, loot, p, "\{type:\"minecraft:entity_scores\",entity:\"attacker\",scores:\{kills:3\}\}", false)
+}
+
+fn targets(f: Facts, level: Level, loot: Loot, items: ItemsOf) {
+    let p = LootParams { killed_by_player: true, attacking_player: some(LootEntity { kind: String("minecraft:player") }) }
+    expect(f, level, loot, p, "\{type:\"minecraft:entity_properties\",entity:\"attacking_player\",predicate:\{\"minecraft:entity_type\":\"minecraft:player\"\}\}", true)
+    expect(f, level, loot, p, "\{type:\"minecraft:entity_properties\",entity:\"interacting_entity\"\}", false)
+    // Looting's in the main hand only: in the off hand it's 0.
+    let sword = items.sword.copy()
+    let bonus = "\{type:\"minecraft:random_chance_with_enchanted_bonus\",enchantment:\"minecraft:looting\",unenchanted_chance:0.0f,enchanted_chance:1.0f\}"
+    let in_main = LootParams { attacker: some(LootEntity { kind: String("minecraft:zombie"), worn: [sword.copy(), none] }) }
+    expect(f, level, loot, in_main, bonus, true)
+    let in_off = LootParams { attacker: some(LootEntity { kind: String("minecraft:zombie"), worn: [none, sword.copy()] }) }
+    expect(f, level, loot, in_off, bonus, false)
+}
+
+// The stacks the checks use.
+struct ItemsOf {
+    sword: Tag?
+}
+
+fn entities(f: Facts, level: Level, loot: Loot) {
+    let speedy = with_this(LootEntity { kind: String("minecraft:zombie"), effects: some([(String("minecraft:speed"), 1, 200, false, true)]) })
+    expect_is(f, level, loot, speedy, this_is("\{\"minecraft:effects\":\{\"minecraft:speed\":\{amplifier:\{min:1\}\}\}\}"), true)
+    expect_is(f, level, loot, speedy, this_is("\{\"minecraft:effects\":\{\"minecraft:speed\":\{amplifier:2\}\}\}"), false)
+    expect_is(f, level, loot, speedy, this_is("\{\"minecraft:effects\":\{\"minecraft:slowness\":\{\}\}\}"), false)
+    expect_is(f, level, loot, speedy, this_is("\{\"minecraft:effects\":\{\"minecraft:speed\":\{visible:true,ambient:false,duration:\{min:100\}\}\}\}"), true)
+
+    let saved = with_this(LootEntity { kind: String("minecraft:zombie"), data: some(parse(String("\{Health:20.0f,Tags:[\"a\",\"b\"]\}"))!) })
+    expect_is(f, level, loot, saved, this_is("\{\"minecraft:nbt\":\"\{Health:20.0f\}\"\}"), true)
+    expect_is(f, level, loot, saved, this_is("\{\"minecraft:nbt\":\"\{Tags:[\\\"b\\\"]\}\"\}"), true)
+    expect_is(f, level, loot, saved, this_is("\{\"minecraft:nbt\":\"\{Health:10.0f\}\"\}"), false)
+
+    let ridden = with_this(LootEntity { kind: String("minecraft:horse"), passengers: some([LootEntity { kind: String("minecraft:zombie") }]) })
+    expect_is(f, level, loot, ridden, this_is("\{\"minecraft:passenger\":\{\"minecraft:entity_type\":\"minecraft:zombie\"\}\}"), true)
+    expect_is(f, level, loot, ridden, this_is("\{\"minecraft:passenger\":\{\"minecraft:entity_type\":\"minecraft:skeleton\"\}\}"), false)
+
+    let hunting = with_this(LootEntity { kind: String("minecraft:zombie"), target: some([LootEntity { kind: String("minecraft:player") }]) })
+    expect_is(f, level, loot, hunting, this_is("\{\"minecraft:targeted_entity\":\{\"minecraft:entity_type\":\"minecraft:player\"\}\}"), true)
+    let idle = with_this(LootEntity { kind: String("minecraft:zombie"), target: some(List<LootEntity>()) })
+    expect_is(f, level, loot, idle, this_is("\{\"minecraft:targeted_entity\":\{\}\}"), false)
+
+    let red = with_this(LootEntity { kind: String("minecraft:zombie"), team_known: true, team: some(String("red")) })
+    expect_is(f, level, loot, red, this_is("\{\"minecraft:team\":\"red\"\}"), true)
+    expect_is(f, level, loot, red, this_is("\{\"minecraft:team\":\"blue\"\}"), false)
+
+    let helmeted = with_this(LootEntity { kind: String("minecraft:zombie"), slots: some([(String("armor.head"), [stack("\{id:\"minecraft:diamond_helmet\",count:1\}")])]) })
+    expect_is(f, level, loot, helmeted, this_is("\{\"minecraft:slots\":\{\"armor.head\":\{items:\"minecraft:diamond_helmet\"\}\}\}"), true)
+    expect_is(f, level, loot, helmeted, this_is("\{\"minecraft:slots\":\{\"armor.head\":\{items:\"minecraft:iron_helmet\"\}\}\}"), false)
+
+    let tagged = with_this(LootEntity { kind: String("minecraft:zombie"), tags: some([String("a"), String("b")]) })
+    expect_is(f, level, loot, tagged, this_is("\{\"minecraft:entity_tags\":\{any_of:[\"c\",\"a\"]\}\}"), true)
+    expect_is(f, level, loot, tagged, this_is("\{\"minecraft:entity_tags\":\{all_of:[\"a\",\"c\"]\}\}"), false)
+    expect_is(f, level, loot, tagged, this_is("\{\"minecraft:entity_tags\":\{none_of:[\"b\"]\}\}"), false)
+    expect_is(f, level, loot, tagged, this_is("\{\"minecraft:entity_tags\":\{all_of:[\"a\",\"b\"],none_of:[\"c\"]\}\}"), true)
+
+    let captain = with_this(LootEntity { kind: String("minecraft:pillager"), raider: some((false, true)) })
+    expect_is(f, level, loot, captain, this_is("\{\"minecraft:type_specific/raider\":\{is_captain:true\}\}"), true)
+    expect_is(f, level, loot, captain, this_is("\{\"minecraft:type_specific/raider\":\{\}\}"), false)
+    let cow = with_this(LootEntity { kind: String("minecraft:cow") })
+    expect_is(f, level, loot, cow, this_is("\{\"minecraft:type_specific/raider\":\{\}\}"), false)
+
+    let boating = with_this(LootEntity { kind: String("minecraft:zombie"), has_vehicle: true, vehicle: some([LootEntity { kind: String("minecraft:oak_boat"), on_ground: true }]) })
+    expect_is(f, level, loot, boating, this_is("\{\"minecraft:vehicle\":\{\"minecraft:entity_type\":\"minecraft:oak_boat\",\"minecraft:flags\":\{is_on_ground:true\}\}\}"), true)
+    expect_is(f, level, loot, boating, this_is("\{\"minecraft:vehicle\":\{\"minecraft:flags\":\{is_on_ground:false\}\}\}"), false)
+}
+
+fn players(f: Facts, level: Level, loot: Loot) {
+    let steve = LootEntity {
+        kind: String("minecraft:player"),
+        game_mode: some(String("survival")),
+        xp_level: some(10),
+        stats: some([(String("minecraft:custom"), String("minecraft:jump"), 3)]),
+        recipes: some([(String("minecraft:stick"), true), (String("minecraft:torch"), false)]),
+        advancements: some([(String("minecraft:story/root"), true, [(String("crafting_table"), true)])]),
+        input: some(1u8),
+    }
+    let p = with_this(steve)
+    expect_is(f, level, loot, p, this_is("\{\"minecraft:type_specific/player\":\{level:\{min:5\}\}\}"), true)
+    expect_is(f, level, loot, p, this_is("\{\"minecraft:type_specific/player\":\{level:11\}\}"), false)
+    expect_is(f, level, loot, p, this_is("\{\"minecraft:type_specific/player\":\{stats:[\{type:\"minecraft:custom\",stat:\"minecraft:jump\",value:\{min:3\}\}]\}\}"), true)
+    expect_is(f, level, loot, p, this_is("\{\"minecraft:type_specific/player\":\{stats:[\{type:\"minecraft:custom\",stat:\"minecraft:jump\",value:4\}]\}\}"), false)
+    expect_is(f, level, loot, p, this_is("\{\"minecraft:type_specific/player\":\{recipes:\{\"minecraft:stick\":true,\"minecraft:torch\":false\}\}\}"), true)
+    expect_is(f, level, loot, p, this_is("\{\"minecraft:type_specific/player\":\{recipes:\{\"minecraft:torch\":true\}\}\}"), false)
+    expect_is(f, level, loot, p, this_is("\{\"minecraft:type_specific/player\":\{advancements:\{\"minecraft:story/root\":true\}\}\}"), true)
+    expect_is(f, level, loot, p, this_is("\{\"minecraft:type_specific/player\":\{advancements:\{\"minecraft:story/root\":\{crafting_table:false\}\}\}\}"), false)
+    expect_is(f, level, loot, p, this_is("\{\"minecraft:type_specific/player\":\{advancements:\{\"minecraft:story/mine_stone\":true\}\}\}"), false)
+    expect_is(f, level, loot, p, this_is("\{\"minecraft:type_specific/player\":\{input:\{forward:true,jump:false\}\}\}"), true)
+    expect_is(f, level, loot, p, this_is("\{\"minecraft:type_specific/player\":\{input:\{backward:true\}\}\}"), false)
+}
+
+fn potions(f: Facts, level: Level, loot: Loot) {
+    let swift = LootParams { has_tool: true, tool: stack("\{id:\"minecraft:potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:swiftness\"\}\}\}") }
+    let wanted = "\{type:\"minecraft:match_tool\",predicate:\{predicates:\{\"minecraft:potion_contents\":\{effects:\{contains:[\{\"minecraft:speed\":\{duration:\{min:3000\}\}\}]\}\}\}\}\}"
+    expect(f, level, loot, swift, wanted, true)
+    let slow = LootParams { has_tool: true, tool: stack("\{id:\"minecraft:potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:slowness\"\}\}\}") }
+    expect(f, level, loot, slow, wanted, false)
+    let custom = LootParams { has_tool: true, tool: stack("\{id:\"minecraft:potion\",count:1,components:\{\"minecraft:potion_contents\":\{custom_effects:[\{id:\"minecraft:speed\",amplifier:0b,duration:4000\}]\}\}\}") }
+    expect(f, level, loot, custom, wanted, true)
+}
+
+fn storages(f: Facts, level: Level, loot: Loot) {
+    let params = LootParams { storages: [(String("test:s"), parse(String("\{a:1\}"))!)] }
+    let md = parse(String("\{type:\"minecraft:copy_custom_data\",source:\{type:\"minecraft:storage\",source:\"test:s\"\},ops:[\{source:\"a\",target:\"b\",op:\"replace\"\}]\}"))!
+    var random = TapedRandom.new(0)
+    var missing = List<String>()
+    let got = modify_stack(loot, f, level, mut random, params, md, stack("\{id:\"minecraft:stick\",count:1\}"), mut missing)
+    for m in missing {
+        panic("copy_custom_data from storage: missing {m}")
+    }
+    let text = match got {
+        some(t) => t.to_snbt(),
+        none => String("empty"),
+    }
+    let want = "\{components:\{\"minecraft:custom_data\":\{b:1\}\},count:1,id:\"minecraft:stick\"\}"
+    if text != want {
+        panic("copy_custom_data from storage: {text}, want {want}")
+    }
+}
+
+// A `slots` pool entry: the stacks of `this`'s main hand and armor that aren't empty, through a
+// filter and a limit.
+fn slot_entries(f: Facts, level: Level, loot: Loot) {
+    let hand: List<Tag?> = [stack("\{id:\"minecraft:stick\",count:2\}")]
+    let armor: List<Tag?> = [none, stack("\{id:\"minecraft:iron_helmet\",count:1\}"), stack("\{id:\"minecraft:diamond_boots\",count:1\}")]
+    let worn: List<(String, List<Tag?>)> = [(String("weapon.mainhand"), hand), (String("armor.*"), armor)]
+    let params = with_this(LootEntity { kind: String("minecraft:zombie"), slots: some(worn) })
+    let cases: List<(str, str)> = [
+        ("\{type:\"minecraft:slot_range\",source:\"this\",slots:\"weapon.mainhand\"\}", "\{count:2,id:\"minecraft:stick\"\}"),
+        ("\{type:\"minecraft:slot_range\",source:\"this\",slots:\"armor.*\"\}", "\{count:1,id:\"minecraft:iron_helmet\"\} \{count:1,id:\"minecraft:diamond_boots\"\}"),
+        ("\{type:\"minecraft:filtered\",slot_source:\{type:\"minecraft:slot_range\",source:\"this\",slots:\"armor.*\"\},item_filter:\{items:\"minecraft:diamond_boots\"\}\}", "\{count:1,id:\"minecraft:diamond_boots\"\}"),
+        ("\{type:\"minecraft:limit_slots\",slot_source:\{type:\"minecraft:slot_range\",source:\"this\",slots:\"armor.*\"\},limit:2\}", "\{count:1,id:\"minecraft:iron_helmet\"\}"),
+        ("\{type:\"minecraft:group\",terms:[\{type:\"minecraft:slot_range\",source:\"this\",slots:\"weapon.mainhand\"\},\{type:\"minecraft:slot_range\",source:\"container\",slots:\"container.0\"\}]\}", "\{count:2,id:\"minecraft:stick\"\}"),
+    ]
+    for (source, want) in cases {
+        let table = parse("\{pools:[\{rolls:1,entries:[\{type:\"minecraft:slots\",slot_source:{source}\}]\}]\}")!
+        var random = TapedRandom.new(0)
+        var missing = List<String>()
+        var got = List<String>()
+        for st in roll_given(loot, f, level, mut random, params, table, none, mut missing) {
+            if let t = st {
+                got.push(t.to_snbt())
+            }
+        }
+        for m in missing {
+            panic("slots {source}: missing {m}")
+        }
+        if got.join(" ") != String(want) {
+            panic("slots {source}: {got.join(" ")}, want {want}")
+        }
+    }
+}
+
+fn asks(loot: Loot) {
+    let a = asks_of(loot, parse(this_is("\{\"minecraft:slots\":\{\"armor.head\":\{\}\},\"minecraft:nbt\":\"\{\}\",\"minecraft:passenger\":\{\},\"minecraft:type_specific/player\":\{recipes:\{\"minecraft:stick\":true\},advancements:\{\"minecraft:story/root\":true\},stats:[\{type:\"minecraft:custom\",stat:\"minecraft:jump\"\}]\}\}"))!)
+    if not a.data or not a.related or a.scores {
+        panic("asks: data {a.data}, related {a.related}, scores {a.scores}")
+    }
+    if a.slots != [String("armor.head")] or a.recipes != [String("minecraft:stick")] or a.advancements != [String("minecraft:story/root")] or a.stats != [(String("minecraft:custom"), String("minecraft:jump"))] {
+        panic("asks: slots, recipes, advancements or stats")
+    }
+    let s = asks_of(loot, parse(String("\{type:\"minecraft:entity_scores\",entity:\"this\",scores:\{\}\}"))!)
+    if not s.scores {
+        panic("asks: entity_scores reads scores")
+    }
+}
+
+fn main() {
+    let loaded = load_vanilla()!
+    let r = loaded.registries.copy()
+    let blocks = r.find_builtin(String("block")) ?? panic("no blocks")
+    let fluids = r.find_builtin(String("fluid")) ?? panic("no fluids")
+    let f = match Facts.new(r.builtin[blocks].copy(), r.builtin[fluids].copy(), BlockStates.new([1], [1], 1)) {
+        ok(made) => made,
+        err(e) => panic("the block facts: {e}"),
+    }
+    let loot = Loot.new(Shared(r.copy()))
+    var level = Level.new(10, 10)
+    level.loot = some(Shared(loot.copy()))
+    let items = ItemsOf { sword: loaded.items.value.stack(parse(String("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:looting\":3\}\}\}"))!, false) }
+    numbers(f, level, loot)
+    clocks(f, mut level, loot)
+    scores(f, level, loot)
+    targets(f, level, loot, items)
+    entities(f, level, loot)
+    players(f, level, loot)
+    potions(f, level, loot)
+    storages(f, level, loot)
+    slot_entries(f, level, loot)
+    asks(loot)
+    println("ok")
+}
