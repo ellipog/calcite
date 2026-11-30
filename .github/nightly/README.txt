@@ -12,7 +12,9 @@ To run it, start the server in the folder you want its files in:
     Windows:  calcite.exe
     Linux:    ./calcite
 
-The first time, it writes server.properties and calcite.properties, and reads vanilla's data from
+The first time, it writes server.properties and eula.txt and stops, as vanilla does. Set eula=true
+in eula.txt to agree to Minecraft's EULA (https://aka.ms/MinecraftEULA), and start it again. Then
+it writes calcite.properties, and reads vanilla's data from
 Minecraft's client jar: from the game if a launcher has installed 26.3, or else by downloading the
 part of the jar that holds it from Mojang. The whitelist is on, as vanilla's is by default. The
 guide: https://calcitemc.com/docs/start

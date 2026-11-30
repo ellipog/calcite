@@ -65,6 +65,9 @@ def prepare(world):
         f"view-distance={VIEW}\nsimulation-distance={VIEW}\nlevel-type=minecraft:flat\nmotd=Calcite bot benchmark\n",
         encoding="utf-8")
     (world / "calcite.properties").write_text("console-dashboard=off\nrecord-inputs=false\n", encoding="utf-8")
+    # Elliot accepted Mojang's EULA for the rig's and the benchmarks' own scratch servers (CAL-42),
+    # which Calcite reads as vanilla does (CAL-507).
+    (world / "eula.txt").write_text("eula=true\n", encoding="utf-8")
 
 
 def usage_windows(handle):

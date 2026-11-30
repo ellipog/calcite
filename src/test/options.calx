@@ -1,0 +1,150 @@
+/// Checks server.options against what the 26.3 server jar's `Main` did with the same command
+/// lines on 2026-11-30: the options it took, abbreviated and as clusters of letters, and the
+/// exceptions it logged as it failed to start, `--port` and repeated options only as it read
+/// them. Then server.eula against the eula.txt the jar wrote, and server.crash's reports.
+module test.options
+
+import server.crash.{CrashReport, ReportKind, chunk_file, crash_file, sanitize_name}
+import server.eula.{default_text, read_eula}
+import server.options.{HELP, Options, parse, split}
+import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write}
+import std.time.{DateTime}
+
+fn check(got: String, want: String, what: str) {
+    if got != want {
+        panic("{what}: got\n{got}\nwant\n{want}")
+    }
+}
+
+fn words(text: str) -> List<String> {
+    var out = List<String>()
+    if text.is_empty() {
+        return out
+    }
+    for w in String(text).split(" ") {
+        out.push(w.copy())
+    }
+    return out
+}
+
+// What the options given were, `given` then each value, or the error.
+fn read(text: str) -> String {
+    return match parse(words(text)) {
+        ok(o) => shown(o),
+        err(e) => "error {e}",
+    }
+}
+
+fn shown(o: Options) -> String {
+    var out = String()
+    for g in o.given {
+        out.push_str("{g} ")
+    }
+    for (k, v) in o.values {
+        out.push_str("{k}={v} ")
+    }
+    for a in o.non_options {
+        out.push_str("[{a}] ")
+    }
+    return out
+}
+
+fn main() {
+    // Each long option, and the rest kept.
+    check(read("--nogui"), "nogui ", "nogui")
+    check(read("nogui"), "[nogui] ", "nogui as a word")
+    check(read("--initSettings --safeMode"), "initSettings safeMode ", "two")
+    check(read("hello --initSettings"), "initSettings [hello] ", "a word first")
+    check(read("--initSettings -- --foo"), "initSettings [--foo] ", "after --")
+    check(read("-"), "[-] ", "a dash alone")
+    // Abbreviated: `--he` is help, `--re` recreateRegionFiles, `-help` help too.
+    check(read("--he"), "help ", "abbreviated")
+    check(read("--re"), "recreateRegionFiles ", "abbreviated to one")
+    check(read("-help"), "help ", "one dash")
+    // What vanilla failed on.
+    check(read("--foo"), "error joptsimple.UnrecognizedOptionException: foo is not a recognized option", "unknown")
+    check(read("-x"), "error joptsimple.UnrecognizedOptionException: x is not a recognized option", "unknown letter")
+    check(read("--s"), "error joptsimple.UnrecognizedOptionException: s is not a recognized option", "ambiguous")
+    check(read("--port"), "error joptsimple.OptionMissingRequiredArgumentException: Option port requires an argument", "no port")
+    check(read("--world"), "error joptsimple.OptionMissingRequiredArgumentException: Option world requires an argument", "no world")
+    // Arguments, after `=` or as the next word, whatever it is.
+    check(read("--port=abc"), "port port=abc ", "after =")
+    check(read("--port 25566"), "port port=25566 ", "next word")
+    check(read("--world --demo"), "world world=--demo ", "the next word whatever it is")
+    check(read("--world= w"), "world world=w ", "empty after =")
+    check(read("--demo=yes"), "demo ", "no argument taken")
+    // Letters: `d` is demo, `i` initSettings, `w` world, which takes the rest.
+    check(read("-di"), "demo initSettings ", "a cluster")
+    check(read("-dwfoo"), "demo world world=foo ", "a cluster with an argument")
+    check(read("-dw bar"), "demo world world=bar ", "a cluster with the next word")
+    check(read("-dx"), "error joptsimple.UnrecognizedOptionException: x is not a recognized option", "a cluster with an unknown letter")
+    check(read("-ps"), "error joptsimple.UnrecognizedOptionException: p is not a recognized option", "a cluster with an ambiguous letter")
+
+    // Read as `valueOf` reads them.
+    let ports = parse(words("--port 1 --port 2"))!
+    check(match ports.port() {
+        ok(p) => "{p}",
+        err(e) => e,
+    }, String("joptsimple.MultipleArgumentsForOptionException: Found multiple arguments for option port, but you asked for only one"), "two ports")
+    let bad = parse(words("--port abc"))!
+    check(match bad.port() {
+        ok(p) => "{p}",
+        err(e) => e,
+    }, String("joptsimple.OptionArgumentConversionException: Cannot parse argument 'abc' of option port\nCaused by: joptsimple.internal.ReflectionException: java.lang.NumberFormatException: For input string: \"abc\"\nCaused by: java.lang.NumberFormatException: For input string: \"abc\""), "a port that isn't a number")
+    check("{parse(words("--port +25"))!.port()!}", "25", "a port with a sign")
+    check("{parse(words(""))!.port()!}", "-1", "no port")
+    check(parse(words(""))!.universe()!, ".", "no universe")
+    check(parse(words("--universe u"))!.universe()!, "u", "a universe")
+    check("{parse(words("nogui"))!.nogui()} {parse(words("--nog"))!.nogui()} {parse(words("x"))!.nogui()}", "true true false", "nogui")
+
+    // Calcite's own options taken out first.
+    let s = split(words("--replay r.log --safeMode -Dminecraft.api.env=staging --entity-controls --rng-ticks 3 --world w"))
+    check(shown(Options { given: s.calcite.copy(), values: [], non_options: s.vanilla.copy() }), "--replay r.log -Dminecraft.api.env=staging --entity-controls --rng-ticks 3 [--safeMode] [--world] [w] ", "split")
+
+    check(HELP.split("\n")[7].copy(),"--initSettings         Initializes 'server.properties' and 'eula.txt', then", "help")
+    check("{HELP.split("\n").len()}", "19", "help's lines")
+
+    // eula.txt, as the jar wrote it with `\n` for `\r\n`.
+    let date = String("Mon Nov 30 15:45:22 CET 2026")
+    check(default_text(date.copy()), "#By changing the setting below to TRUE you are indicating your agreement to our EULA (https://aka.ms/MinecraftEULA).\n#Mon Nov 30 15:45:22 CET 2026\neula=false\n", "eula.txt")
+    let folder = "{temp_dir()!}/calcite-eula-test"
+    match remove_dir_all(folder.copy()) { ok => {}, err(_) => {} }
+    make_dir_all(folder.copy())!
+    let path = "{folder}/eula.txt"
+    let missing = read_eula(path.copy(), date.copy())
+    check("{missing.agreed} {missing.lines.len()} {missing.lines[0].message}", "false 1 Failed to load {path}", "missing")
+    check(read_text(path.copy())! ?? String(), default_text(date.copy()), "written")
+    for (text, agreed) in [("eula=true\n", true), ("eula=TRUE", true), ("eula = true", true), ("eula=yes", false), ("other=true", false), ("#eula=true\neula=false", false)] {
+        write(path.copy(), String(text).to_bytes())!
+        let e = read_eula(path.copy(), date.copy())
+        check("{e.agreed} {e.lines.len()}", "{agreed} 0", text)
+    }
+    write(path.copy(), String("eula=\\u00zz").to_bytes())!
+    let broken = read_eula(path.copy(), date.copy())
+    check("{broken.agreed} {broken.lines.len()}", "false 1", "a broken escape")
+    check(read_text(path.copy())! ?? String(), default_text(date), "written over")
+    match remove_dir_all(folder) { ok => {}, err(_) => {} }
+
+    // Reports.
+    let t = DateTime.new(2026, 11, 30, 15, 4, 9)!
+    check(crash_file(t), "crash-2026-11-30_15.04.09-server.txt", "a crash report's name")
+    check(chunk_file(String("my.world:1"), t), "chunk-my_world_1-2026-11-30_15.04.09-server.txt", "a chunk report's name")
+    check(sanitize_name(String("a/b\\c\"d")), "a_b_c_d", "sanitized")
+    var report = CrashReport.new(String("Watching Server"), String("java.lang.Error: Watchdog (Watching Server)"), 8)
+    report.add_category(String("Performance stats"), [(String("Random tick rate"), String("3"))])
+    report.system_detail(String("Type"), String("Dedicated Server"))
+    let text = report.friendly(ReportKind.Crash, t, 34 + 3)
+    check(text.split("\n")[0].copy(), "---- Minecraft Crash Report ----", "the header")
+    check(text.split("\n")[1].copy(), "// Oops.", "the comment")
+    check(text.split("\n")[3].copy(), "Time: 2026-11-30 15:04:09", "the time")
+    check(text.split("\n")[4].copy(), "Description: Watching Server", "the description")
+    check(text.split("\n")[6].copy(), "java.lang.Error: Watchdog (Watching Server)", "the exception")
+    check(text.split("\n")[9].copy(), "A detailed walkthrough of the error, its code path and all known details is as follows:", "the walkthrough")
+    check("{text.split("\n")[10].len()}", "87", "the rule")
+    check(text.split("\n")[12].copy(), "-- Performance stats --", "a category")
+    check(text.split("\n")[14].copy(), "\tRandom tick rate: 3", "a detail")
+    check(text.split("\n")[16].copy(), "-- System Details --", "the system's")
+    check(text.split("\n")[text.split("\n").len() - 1].copy(), "\tType: Dedicated Server", "the last detail")
+    check(ReportKind.ChunkIoError.comment(13), "loss.mca", "a chunk report's comment")
+    println("ok")
+}

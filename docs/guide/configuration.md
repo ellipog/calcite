@@ -32,6 +32,8 @@ The settings Calcite reads so far:
 | `enable-code-of-conduct` | Shows the `.txt` files in `codeofconduct/` to each player in their language, to accept before they join |
 | `bug-report-link` | The link the game's pause menu offers for reporting a bug |
 | `region-file-compression`, `sync-chunk-writes` | How region files are written |
+| `entity-broadcast-range-percentage` | How far away players see entities, as a percentage of each kind's range |
+| `max-tick-time` | A tick that runs this many milliseconds late stops the server and writes a crash report to `crash-reports/`. `-1` turns it off |
 
 The rest are written back as vanilla writes them, and come into use as what they set comes to Calcite.
 

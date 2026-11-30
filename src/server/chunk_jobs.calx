@@ -41,14 +41,15 @@ module server.chunk_jobs
 
 import nbt.tag.{Tag}
 import protocol.play.{LightData, LightLayer}
+import server.crash.{Category, CrashReport, ReportKind, chunk_file}
 import server.log.{Entry}
 import std.net.{Waker}
 import std.pool.{workers}
-import std.fs.{write}
+import std.fs.{separator, write}
 import std.thread.{Task}
 import std.memory.{trim}
 import std.time.{Instant, Timestamp}
-import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest, this_version, written_whole}
+import storage.chunk.{ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, this_version, written_whole}
 import storage.region.{Compression, ReadError, Stored, encode, unpack}
 import storage.regions.{ChunkRead, RegionStorage, read_root}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
@@ -123,6 +124,17 @@ pub struct ChunkContext {
     pub sections: i32
     pub sky_light: bool
     pub compression: Compression = Compression.Deflate
+    /// Where a chunk that can't be read or saved gets a report in `debug/`, as
+    /// `storeChunkIoError` writes one, or none, as a replay or a test writes none (CAL-507).
+    pub io_report: IoReport? = none
+}
+
+/// What a chunk IO report says of where the chunk is: the world's folder's name, its
+/// dimension's ID, and the processors, which the system's details give.
+pub struct IoReport {
+    pub level: String
+    pub dimension: String
+    pub processors: u32
 }
 
 /// What a chunk read from its region file comes to.
@@ -279,7 +291,7 @@ pub fn prepare(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: Lig
     match read {
         ChunkRead.Absent => return Loaded.Generate,
         ChunkRead.Failed(e) => {
-            failed_read(pos, e, mut lines)
+            failed_read(pos, e, context.io_report, mut lines)
             return Loaded.Generate
         },
         ChunkRead.Stored(stored) => return prepare_stored(pos, stored, context, light, mut lines),
@@ -298,7 +310,7 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
     }
     on(io, io_thread(), mut lines)
     if let e = failed {
-        failed_read(pos, e, mut lines)
+        failed_read(pos, e, context.io_report, mut lines)
         return Loaded.Generate
     }
     let bytes = unpacked else return Loaded.Generate
@@ -306,23 +318,24 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
         ok(Tag.Compound(f)) => f,
         ok(_) => return Loaded.Generate,
         err(e) => {
-            failed_read(pos, e, mut lines)
+            failed_read(pos, e, context.io_report, mut lines)
             return Loaded.Generate
         },
     }
     var parsing = List<Entry>()
-    var broken = false
+    var broken: ChunkError? = none
     let tags_whole = written_whole(fields)
     let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut parsing) {
         ok(d) => d,
-        err(_) => {
-            broken = true
+        err(e) => {
+            broken = some(e)
             none
         },
     }
     on(parsing, parse_thread(), mut lines)
-    if broken {
+    if let e = broken {
         lines.push(failed_load(pos))
+        report_chunk_io(context.io_report, "Chunk load failure", "{e.exception}: {e.message}", [], pos, mut lines)
         return Loaded.Generate
     }
     var data = parsed else {
@@ -332,6 +345,7 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
     if data.pos.x != pos.x or data.pos.z != pos.z {
         lines.push(Entry.error("Chunk file at {at(pos)} is in the wrong location; relocating. (Expected {at(pos)}, got {at(data.pos)})"))
         lines.push(failed_load(pos))
+        report_chunk_io(context.io_report, "Chunk found in invalid location", "java.lang.IllegalStateException: Retrieved chunk position {at(data.pos)} does not match requested {at(pos)}", [Category { title: String("Misplaced Chunk"), details: [(String("Stored Position"), at(data.pos))] }], pos, mut lines)
     }
     let lit_only = not context.format.is_full(data.status)
     if lit_only and not context.format.has_light(data.status) {
@@ -498,10 +512,31 @@ fn nibbles(layer: List<i8>) -> List<u8> {
 }
 
 // What a read that failed logs: the IO worker's warning, then the server's error.
-fn failed_read(pos: ChunkPos, e: ReadError, lines: mut List<Entry>) {
-    _ = e
+fn failed_read(pos: ChunkPos, e: ReadError, report: IoReport?, lines: mut List<Entry>) {
     lines.push(Entry.warn("Failed to read chunk {at(pos)}").on(io_thread()))
     lines.push(failed_load(pos))
+    report_chunk_io(report, "Chunk load failure", "{e.exception}: {e.message}", [], pos, mut lines)
+}
+
+/// `storeChunkIoError` (CAL-507): a report titled `title`, of `exception`, with `extra`'s
+/// categories, then `Chunk Info`, where the chunk at `pos` is, written to
+/// `debug/chunk-<level>-<time>-server.txt` as the IO pool writes it, which says where. One that
+/// can't be written is logged instead. With no `report`, as in a replay, nothing's written.
+pub fn report_chunk_io(report: IoReport?, title: str, exception: String, extra: own List<Category>, pos: ChunkPos, lines: mut List<Entry>) {
+    let r = report else return
+    var c = CrashReport.new(String(title), exception.copy(), r.processors)
+    for e in extra {
+        c.add_category(e.title.copy(), e.details.copy())
+    }
+    c.add_category(String("Chunk Info"), [(String("Level"), r.level.copy()), (String("Dimension"), r.dimension.copy()), (String("Storage"), String("chunk")), (String("Position"), at(pos))])
+    let now = unsafe { Timestamp.now() }
+    let time = now.date_time(unsafe { now.local_offset() })
+    let name = chunk_file(r.level.copy(), time)
+    let shown = "debug{separator()}{name}"
+    match c.save("debug/{name}", String("debug"), ReportKind.ChunkIoError, time, u64.wrap(now.unix_ms) * 1000000) {
+        some(_) => lines.push(Entry.info("Saved details to {shown}").on(io_thread())),
+        none => lines.push(Entry.warn("Failed to store chunk IO exception").on(io_thread())),
+    }
 }
 
 // `reportChunkLoadFailure`'s line.
@@ -564,6 +599,7 @@ enum Work {
 // what was saved; closing waits for every one (D258). Once it's closed, it writes nothing more.
 struct IoThread {
     storage: RegionStorage
+    report: IoReport?
     asks: Receiver<Ask>
     work: Sender<Work>
     saves: Sender<Work>
@@ -575,6 +611,7 @@ struct IoThread {
 // What the IO thread keeps as it goes.
 struct IoState {
     storage: RegionStorage
+    report: IoReport?
     work: Sender<Work>
     saves: Sender<Work>
     done: Sender<Done>
@@ -600,7 +637,7 @@ struct IoState {
 impl Task for IoThread {
     fn run(own self) {
         var asks = self.asks
-        var s = IoState { storage: self.storage, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker }
+        var s = IoState { storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker }
         loop {
             var got = asks.next()
             if got == none {
@@ -717,7 +754,7 @@ impl IoState {
                 self.parking.remove(key)
             }
         }
-        write_out(mut self.storage, mut self.writes, mut self.gen)
+        write_out(mut self.storage, mut self.writes, mut self.gen, self.report)
         self.pending.clear()
     }
 
@@ -840,7 +877,7 @@ impl IoState {
 
 // Writes the chunks waiting, then tells the generator's thread which are on the disk: none if
 // the write failed, when each logs vanilla's `IOWorker` line, and they're kept to hand back.
-fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>, gen: mut Sender<GenIn>) {
+fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>, gen: mut Sender<GenIn>, report: IoReport?) {
     var logged = List<Entry>()
     var keys = List<i64>()
     let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
@@ -853,6 +890,9 @@ fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>
         err(e) => {
             for w in writes {
                 logged.push(Entry.error("Failed to store chunk {at(w.0)}: {e}"))
+                // `reportChunkSaveFailure` (CAL-507).
+                logged.push(Entry.error("Failed to save chunk {w.0.x},{w.0.z}"))
+                report_chunk_io(report, "Chunk save failure", "java.io.IOException: {e}", [], w.0, mut logged)
             }
         },
     }
@@ -2221,8 +2261,8 @@ impl ChunkJobs {
     /// The jobs for the region files in `folder`, which make chunks with `context`, generate those
     /// they find nothing to use of as `gen` says, if it's given, and wake the server's poll with
     /// `waker` as each is done, on `workers` threads, or one fewer than the processors if it's 0
-    /// or less.
-    pub fn new(folder: String, context: own ChunkContext, gen: own GenSetup?, waker: Waker, workers_wanted: i32) -> ChunkJobs {
+    /// or less. With `sync`, `sync-chunk-writes`, each write is on the disk before the next.
+    pub fn new(folder: String, context: own ChunkContext, gen: own GenSetup?, waker: Waker, workers_wanted: i32, sync: bool) -> ChunkJobs {
         let gen_inbox = Receiver<GenIn>()
         var to_gen: Sender<GenIn>? = none
         if gen != none {
@@ -2241,7 +2281,7 @@ impl ChunkJobs {
         let most = gen_workers.min(MOST_WORKERS)
         return ChunkJobs {
             context: context,
-            storage: some(RegionStorage.new(folder, false)),
+            storage: some(RegionStorage.new(folder, sync)),
             waker: waker,
             gen: gen,
             gen_inbox: gen_inbox,
@@ -2479,7 +2519,7 @@ impl ChunkJobs {
     // Starts the IO thread, if it hasn't, and the generator's, with its workers.
     fn start(mut self) {
         let storage = self.storage.take() else return
-        _ = unsafe { Thread.spawn(IoThread { storage: storage, asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker }) }
+        _ = unsafe { Thread.spawn(IoThread { storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker }) }
         // The savers start with it, so what the generator saves has them too (D258).
         while self.savers < self.most {
             _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker }) }

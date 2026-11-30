@@ -60,9 +60,9 @@ cd server
 ./calcite
 ```
 
-The first time, it:
+The first time, it writes `server.properties` with every setting vanilla has, at its default, and `eula.txt`, and stops, as vanilla does. To agree to [Minecraft's EULA](https://aka.ms/MinecraftEULA), set `eula=true` in `eula.txt`, and start it again. Then it:
 
-- writes `server.properties` with every setting vanilla has, at its default, and `calcite.properties` with Calcite's own ([Configuration](configuration.md));
+- writes `calcite.properties` with Calcite's own settings ([Configuration](configuration.md));
 - reads vanilla's data from Minecraft's client jar: from the game, if Mojang's launcher, Prism Launcher or the Modrinth App has installed 26.3, or else by downloading only the 5.6 MB of the jar that hold it from Mojang, checked against its pinned hash and kept in `cache/`;
 - writes `banned-players.json`, `banned-ips.json`, `ops.json` and `whitelist.json`, each empty;
 - makes the world in `world/`, or the folder `level-name` names, from `level-seed` and `level-type`.

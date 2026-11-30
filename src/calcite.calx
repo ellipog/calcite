@@ -71,14 +71,19 @@ import server.functions.{FunctionFiles}
 import server.play.{World, WorldState, level_random_seed, noise_settings_of, parse_seed, random_seed}
 import server.pregen.{Task as PregenTask, saved_id as pregen_id, saved_tasks}
 import server.properties.{ServerProperties, load, new_secret, settled}
+import server.eula.{EULA_LINK, read_eula}
+import server.options.{HELP, Options, parse, split}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import server.status.{ServerStatus, check_icon}
+import server.watchdog.{Watch, Watchdog}
 import std.crypto.{RsaKey}
-import std.env.{args}
-import std.fs.{append, is_file, make_dir_all, read, write}
+import std.c.{CLibrary}
+import std.env.{args, os}
+import std.fs.{absolute, append, is_file, make_dir_all, read, write}
 import std.net.{Net, Event, NetError, Udp}
 import std.term.{cooked, raw}
+import std.process.{processors}
 import std.thread.{Task}
 import std.time.{Instant, Timestamp}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Spawn, VANILLA_FEATURES, feature_ids}
@@ -86,7 +91,10 @@ import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
 import storage.saved.{SavedFiles}
 import storage.symlinks.{AllowList, read_allow_list}
-import storage.world.{WorldFolder, join}
+import storage.world.{WorldFolder, exception as fs_exception, join}
+import storage.upgrade.{UpgradeDimension, force_upgrade}
+import storage.region.{Compression}
+import server.chunk_jobs.{IoReport}
 import storage.world_gen.{WorldGenSettings, read_world_gen}
 import world.border.{BorderSettings, saved_id as border_id}
 import world.game_rule_map.{GameRuleMap, game_rules_id}
@@ -1022,10 +1030,12 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
 
 fn main() ! String {
     let started = unsafe { Timestamp.now() }
-    let arguments = args()
+    // Calcite's own options, and the rest, which are vanilla's (CAL-507).
+    let parts = split(args())
+    let arguments = parts.calcite
     let replaying = flag(arguments, "--replay")
     var out = if replaying == none { unsafe { Log.open("logs", started) } } else { Log.console() }
-    let failed: String? = match serve(arguments, replaying, mut out) {
+    let failed: String? = match serve(arguments, parts.vanilla, replaying, mut out) {
         ok => none,
         err(e) => some(e),
     }
@@ -1035,9 +1045,102 @@ fn main() ! String {
     }
 }
 
-// The server, from server.properties to its ticks, logging to `out`. It returns only if it can't
-// start, or once it's replayed an input log.
-fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
+// The process's own ID, as Java's `ProcessHandle.current().pid()` gives it, from the system's C
+// library: none where it can't be had. `std.process` doesn't give it.
+fn own_pid() -> u64? {
+    let windows = os() == "windows"
+    let name = if windows { "kernel32.dll" } else if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+    let symbol = String(if windows { "GetCurrentProcessId" } else { "getpid" })
+    let library = match unsafe { CLibrary.open(String(name)) } {
+        ok(l) => l,
+        err(_) => return none,
+    }
+    var pid: u64? = none
+    if library.has(symbol.copy()) {
+        let f = unsafe { library.symbol(symbol).to_fn<extern "C" fn() -> u32>() }
+        pid = some(u64(unsafe { f() }))
+    }
+    unsafe { library.close() }
+    return pid
+}
+
+// What a crash report says of the server that doesn't change as it runs, as `fillSystemReport`
+// and `fillServerSystemReport` set it after the system's own: those before `Player Count`, with
+// it as a place to fill, and those after. Each pack's compatible, so none is marked so; the
+// seed is the world's; `Server Id` is `--serverId`'s, where it's given; and Calcite's brand,
+// `calcite`, isn't vanilla's. The world's lifecycle and its suppressed exceptions aren't kept.
+fn report_details(packs: List<String>, features: u32, seed: i64, options: Options) -> (List<(String, String)>, List<(String, String)>) {
+    var flags = String()
+    for id in feature_ids(features) {
+        if not flags.is_empty() {
+            flags.push_str(", ")
+        }
+        flags.push_str(id.to_string())
+    }
+    let before: List<(String, String)> = [(String("Player Count"), String())]
+    var after: List<(String, String)> = [
+        (String("Active Data Packs"), packs.join(", ")),
+        (String("Enabled Feature Flags"), flags),
+        (String("World Seed"), "{seed}"),
+    ]
+    match options.value("serverId") {
+        ok(some(id)) => after.push((String("Server Id"), id)),
+        _ => {},
+    }
+    after.push((String("Is Modded"), String("Definitely; Server brand changed to 'calcite'")))
+    after.push((String("Type"), String("Dedicated Server")))
+    return (before, after)
+}
+
+// The path made absolute, as Java's `toAbsolutePath` makes it, or as it is where it can't be.
+fn absolute_path(path: String) -> String {
+    return match absolute(path.copy()) {
+        ok(p) => p,
+        err(_) => path.copy(),
+    }
+}
+
+// The server, from the command line and server.properties to its ticks, logging to `out`. It
+// returns only if it can't start, or once it's replayed an input log. `arguments` are Calcite's
+// own options, and `given` the rest, vanilla's, which are read as vanilla's `Main` reads them.
+fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: mut Log) ! String {
+    let options = match parse(given) {
+        ok(o) => o,
+        err(e) => {
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
+            return
+        },
+    }
+    if options.has("help") {
+        eprint(HELP)
+        return
+    }
+    // `--pidFile`, written first, as `writePidFile` writes it, with no line break.
+    let pid_path = match options.value("pidFile") {
+        ok(p) => p,
+        err(e) => {
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
+            return
+        },
+    }
+    if let path = pid_path {
+        let pid = own_pid() else {
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server\njava.lang.UnsupportedOperationException: the process's ID isn't known")
+            return
+        }
+        match write(path.copy(), "{pid}".to_bytes()) {
+            ok => {},
+            err(e) => {
+                out.log("ServerMain", Level.Error, "Failed to start the minecraft server\njava.io.UncheckedIOException: {fs_exception(e, path)}")
+                return
+            },
+        }
+    }
+    // `--jfrProfile`: Calcite has no Flight Recorder, so it says what vanilla does on a JVM
+    // without one, `NoOpProfiler.start`.
+    if options.has("jfrProfile") {
+        out.log("ServerMain", Level.Warn, String("Attempted to start Flight Recorder, but it's not supported on this JVM"))
+    }
     // The files a first start makes, which the card names.
     var first_files = List<String>()
     let first_start = not is_file("server.properties")
@@ -1075,6 +1178,33 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
     let pack = resource_pack(props, mut pack_warnings)
     for e in pack_warnings {
         main_log(mut out, e)
+    }
+    // Then eula.txt, as `Main` reads it once server.properties is written: with `--initSettings`
+    // the server stops there, having written both, and it doesn't start without `eula=true`
+    // (CAL-507). A replay reads neither.
+    if replaying == none {
+        let now = unsafe { Timestamp.now() }
+        let offset = unsafe { now.local_offset() }
+        let eula = read_eula(String("eula.txt"), to_string(now, offset, zone_name(unsafe { now.zone_abbreviation() }, offset)))
+        for e in eula.lines {
+            main_log(mut out, e)
+        }
+        if options.has("initSettings") {
+            out.log("ServerMain", Level.Info, "Initialized '{absolute_path(String("server.properties"))}' and '{absolute_path(String("eula.txt"))}'")
+            return
+        }
+        if not eula.agreed {
+            out.write("ServerMain", Level.Info, String("You need to agree to the EULA in order to run the server. Go to eula.txt for more info."), Look.Words("Set eula=true in eula.txt to agree to Minecraft's EULA ({EULA_LINK}), then start the server again"))
+            return
+        }
+    }
+    // `--universe`, the folder the world and usercache.json are in.
+    let universe = match options.universe() {
+        ok(u) => u,
+        err(e) => {
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
+            return
+        },
     }
     let had_config = is_file("calcite.properties")
     let config = calcite_config(mut out) else return
@@ -1147,13 +1277,21 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
     for e in fetched {
         out.entry("ServerMain", e)
     }
+    // The world's folder, `--world`, else `level-name` (CAL-507).
+    let level_id = match options.value("world") {
+        ok(w) => w ?? props.level_name.copy(),
+        err(e) => {
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
+            return
+        },
+    }
     // Then the world's folder is opened, as `validateAndCreateAccess` opens it: made if it's
     // missing, and locked. A replay reads the chunks its recording read from its log instead.
     var folder: WorldFolder? = none
     if replaying == none {
         var opened = List<Entry>()
         var failed: String? = none
-        match WorldFolder.open(String("."), props.level_name, mut opened) {
+        match WorldFolder.open(universe.copy(), level_id.copy(), mut opened) {
             ok(f) => folder = some(f),
             err(message) => failed = some(message),
         }
@@ -1210,11 +1348,11 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
     // Then the data packs, as `Main` loads them: picked as the world's `level.dat` picks them, or
     // a new world's as server.properties does, from what's in its `datapacks` folder, which is
     // made if it's missing. A replay reads the folder as it is, and makes nothing.
-    let safe = arguments.contains("--safeMode")
+    let safe = options.has("safeMode")
     if safe {
         out.log("ServerMain", Level.Warn, "Safe mode active, only vanilla datapack will be loaded")
     }
-    let world_path = if props.level_name.is_empty() { String(".") } else { join(String("."), props.level_name) }
+    let world_path = if level_id.is_empty() { universe.copy() } else { join(universe.copy(), level_id.copy()) }
     var picks = DataPacks { enabled: ["vanilla"], disabled: [] }
     var flags = VANILLA_FEATURES
     var init = true
@@ -1233,7 +1371,7 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
         allow = f.allow.copy()
     } else {
         var unlogged = List<Entry>()
-        allow = read_allow_list(join(String("."), String("allowed_symlinks.txt")), mut unlogged)
+        allow = read_allow_list(join(universe.copy(), String("allowed_symlinks.txt")), mut unlogged)
     }
     let boot = load_data(setup, mut allow, mut out) else return
     // What the world generates from: its packs' data, if it has packs of its own (CAL-92), and
@@ -1246,7 +1384,16 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
     // Then what the world generates with, as `getLevelDataAndDimensions` reads it on a worker for
     // a world that has a `level.dat`: its seed and its Overworld's generator are the world's from
     // then on, whatever server.properties says. A new world's are server.properties' (D238).
+    // A new demo world is `DEMO_OPTIONS`' and a normal one, whatever server.properties says, and
+    // gets a bonus chest, as a new world does with `--bonusChest` (CAL-507).
+    let demo = options.has("demo")
+    if demo and level_data == none {
+        seed = i64(String("North Carolina").java_hash())
+        props.level_type = String("minecraft:normal")
+        props.generate_structures = true
+    }
     var gen_settings = WorldGenSettings.new_world(seed, props.generate_structures, props.level_type)
+    gen_settings.bonus_chest = demo or options.has("bonusChest")
     if level_data != none {
         gen_settings = world_gen_of(folder, older_gen, mut link, mut out)
         seed = gen_settings.seed
@@ -1263,7 +1410,10 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
     } else {
         // Vanilla logs it on a worker, once the registries are loaded.
         out.write("Worker-Main-1", Level.Info, "No existing world data, creating new world", Look.Quiet)
-        picked = some(LevelData.new_world(props.level_name.copy(), props.gamemode, props.difficulty, props.hardcore, boot.selected.copy(), boot.features))
+        // A demo's is `DEMO_SETTINGS`: `Demo World`, and never hardcore.
+        let name = if demo { String("Demo World") } else { props.level_name.copy() }
+        picked = some(LevelData.new_world(name.copy(), props.gamemode, props.difficulty, props.hardcore and not demo, boot.selected.copy(), boot.features))
+        level_name = name
     }
     // The difficulty is server.properties', as `forceDifficulty` sets it as the server starts,
     // and a hardcore world's is hard.
@@ -1275,6 +1425,9 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
     level_data = picked
     // Its feature flags, which its game rules are saved by (CAL-170).
     let world_features = boot.features
+    // What a crash report says of the server that doesn't change as it runs, `fillSystemReport`'s
+    // (CAL-507).
+    let (before_players, after_players) = report_details(boot.selected.enabled, boot.features, seed, options)
     var language = Language.empty()
     var loaded_world: World? = none
     let configuration = load_configuration(props, seed, baked_stems(gen_settings.dimensions, world_data), pack, boot, mut language, mut loaded_world, mut out) else return
@@ -1294,6 +1447,34 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
     world.settings.player_chunk_loads = config.player_chunk_loads
     world.settings.chunk_workers = config.chunk_workers
     world.settings.stage_times = flag(arguments, "--stage-times")
+    // A chunk that can't be read or saved gets a report in `debug/`, as `storeChunkIoError`
+    // writes one; a replay writes none (CAL-507).
+    if replaying == none {
+        let cpus = unsafe { processors() }
+        for d in 0..world.dims.len() {
+            let id = world.dims[d].id.to_string()
+            if let c = world.dims[d].context.take() {
+                var context = c
+                context.io_report = some(IoReport { level: level_id.copy(), dimension: id, processors: cpus })
+                world.dims[d].context = some(context)
+            }
+        }
+    }
+    // `--forceUpgrade` and `--recreateRegionFiles`, as `Main.forceUpgrade` runs before the server
+    // starts, each dimension's chunks gone through (CAL-507).
+    if options.has("forceUpgrade") or options.has("recreateRegionFiles") {
+        if let f = folder {
+            var dims = List<UpgradeDimension>()
+            var compression = Compression.Deflate
+            for d in world.dims {
+                dims.push(UpgradeDimension { folder: f.dimension(d.id) })
+                if let c = d.context {
+                    compression = c.compression
+                }
+            }
+            force_upgrade(dims, options.has("eraseCache"), options.has("recreateRegionFiles"), compression, language, mut out)
+        }
+    }
     // The overworld's game rules, `data/minecraft/game_rules.dat`, of which the spawn search
     // reads `respawn_radius`.
     let rules = rules_of(folder, world_features, mut link, mut out)
@@ -1303,6 +1484,25 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
     // The weather, the clocks and the borders it saved, and its levels' randoms' seeds (CAL-105).
     let world_state = world_state_of(folder, world, rules, props, parse_seed(config.level_random_seed), mut link, mut out)
 
+    // `--port` and `--serverId`, read as the server's made, `MinecraftServer.spin`: a port of 0
+    // or more is the one listened on, not `server-port` (CAL-507).
+    let port_given = match options.port() {
+        ok(p) => p,
+        err(e) => {
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
+            return
+        },
+    }
+    match options.value("serverId") {
+        ok(_) => {},
+        err(e) => {
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server\n{e}")
+            return
+        },
+    }
+    if port_given >= 0 {
+        props.server_port = port_given
+    }
     say(mut out, Level.Info, "Starting minecraft server version {game_version()}", Look.Quiet)
     say(mut out, Level.Info, "Loading properties", Look.Quiet)
     let settings = LoginSettings {
@@ -1354,6 +1554,10 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
         network.set_progress(some(ProgressFiles.advancements(f)))
         network.set_stats(some(ProgressFiles.stats(f)))
     }
+    // A level not yet `initialized` gets its bonus chest where its settings say, and with
+    // `--demo` each player's game mode is a `DemoMode` (CAL-507).
+    network.set_bonus_chest(gen_settings.bonus_chest)
+    network.set_demo(demo)
     network.set_level(level_data, level_name, String("calcite"))
     network.set_world_state(world_state)
     // The idle timeout, and server.properties as it was written, which `setidletimeout` writes
@@ -1423,7 +1627,7 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
     access.op_level = i32.parse(written.get(String("op-permission-level")) ?? String("4")) ?? 4
     // usercache.json, as `Services.create` reads it, whose names no one has get offline
     // profiles where the server doesn't authenticate (CAL-361).
-    var users = UserCache.load(String("usercache.json"), mut access_warnings)
+    var users = UserCache.load(join(universe.copy(), String("usercache.json")), mut access_warnings)
     users.offline = not props.online_mode
     if replaying == none {
         Access.make_missing(String("."), mut access_warnings)
@@ -1475,7 +1679,7 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
         var threads = 0
         if props.enable_query {
             say(mut out, Level.Info, "Starting GS4 status listener", Look.Quiet)
-            let answers = QueryInfo { server_name: props.motd.copy(), world_name: props.level_name.copy(), max_players: props.max_players, server_port: props.server_port, host_ip: String(), version: game_version() }
+            let answers = QueryInfo { server_name: props.motd.copy(), world_name: level_id.copy(), max_players: props.max_players, server_port: props.server_port, host_ip: String(), version: game_version() }
             query = Query.start(props.server_ip, props.query_port, answers, n, mut threads, mut out)
         }
         if props.enable_rcon {
@@ -1511,8 +1715,16 @@ fn serve(arguments: List<String>, replaying: String?, out: mut Log) ! String {
         try replay(mut network, path, mut out)
         return
     }
+    // The watchdog, as `initServer` starts it last where `max-tick-time` is more than 0
+    // (CAL-507).
+    var watching: Sender<Watch>? = none
+    if props.max_tick_time > 0 {
+        let watch = Receiver<Watch>()
+        watching = some(watch.sender())
+        _ = unsafe { Thread.spawn(Watchdog { max_ms: props.max_tick_time, start: start, watch: watch, out: out.share(), before_players: before_players, after_players: after_players, processors: processors() }) }
+    }
     let bar = out.dashboard()
-    run(net!, mut network, start, typed, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, mut out)
+    run(net!, mut network, start, typed, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut out)
     // The last of the input log is written before the server ends.
     recorder = none
     if let t = recorder_thread.take() {
@@ -1602,7 +1814,7 @@ const DRAIN_NS: u64 = 3000000000
 // for the bar and the benchmark alone: nothing the server does depends on them. With
 // `--rng-tape FILE`, what the levels' randoms drew is written to the file as it ends (D312), and
 // with `--entity-trace FILE`, each mob's state as each of its ticks was done (CAL-159).
-fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, out: mut Log) {
+fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, out: mut Log) {
     var console = typed
     var bar = dashboard
     let timed = match bar {
@@ -1620,7 +1832,18 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
     // are due.
     var busy: u64 = 0
     var next_world: u64 = 0
+    // Where the watchdog's told the next tick's time, and when it's next told the server's
+    // details (CAL-507).
+    var watch = watchdog
+    var next_details: u64 = 0
     loop {
+        // A stopping server's watchdog ends, as vanilla's does once the server isn't running.
+        if network.stopping() {
+            if let w = watch.take() {
+                var s = w
+                s.send(Watch.Stop)
+            }
+        }
         let before = unsafe { Instant.now() }.nanos_since(start)
         let until = if network.stopping() { deadline } else { next }
         var wait = if until > before { i64.wrap((until - before + 999999) / 1000000) } else { 0 }
@@ -1669,6 +1892,18 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     }
                 }
                 next += step
+                // The watchdog's told when the next tick's due, `getNextTickTime`, and each second
+                // what its report would say of the server (CAL-507).
+                if let w = watch.take() {
+                    var s = w
+                    s.send(Watch.Next(next, f32.nearest(network.tick_nanos()) / 1000000.0f32))
+                    if now >= next_details {
+                        let (players, speed) = network.watchdog_details()
+                        s.send(Watch.Details(players, speed))
+                        next_details = now + 1000000000
+                    }
+                    watch = some(s)
+                }
                 network.tick(now)
                 network.sweep(now)
                 let done = unsafe { Instant.now() }.nanos_since(start)

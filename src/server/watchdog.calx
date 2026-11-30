@@ -1,0 +1,128 @@
+/// The server's watchdog, vanilla's `ServerWatchdog`, which `max-tick-time` turns on: a thread of
+/// its own that watches when the next tick is due, and once a tick has run `max-tick-time`
+/// milliseconds past that, says so, writes a crash report to `crash-reports/`, prints it, and
+/// ends the server with status 1.
+module server.watchdog
+
+import java.text.{format_fixed}
+import server.crash.{CrashReport, ReportKind, crash_file}
+import server.log.{Level, Log, Look}
+import std.process.{exit}
+import std.thread.{Task}
+import std.time.{Instant, Timestamp}
+
+/// The thread vanilla's watchdog runs on.
+pub const WATCHDOG_THREAD: str = "Server Watchdog"
+
+/// What the server's thread tells the watchdog.
+pub enum Watch {
+    /// When the next tick is due, in nanoseconds since the server's start, and how long a tick
+    /// is, in milliseconds, `millisecondsPerTick`.
+    Next(u64, f32)
+    /// What the crash report says of the server now: its `Player Count` and its game rule
+    /// `random_tick_speed`.
+    Details(String, String)
+    /// The server's stopping, so the watchdog ends, as vanilla's does once it isn't running.
+    Stop
+}
+
+/// The watchdog, as `initServer` starts it where `max-tick-time` is more than 0.
+pub struct Watchdog {
+    /// `max-tick-time`, in milliseconds.
+    pub max_ms: i64
+    /// When the server started, which `Watch.Next`'s times count from.
+    pub start: Instant
+    pub watch: Receiver<Watch>
+    pub out: Log
+    /// The server's details that don't change as it runs, `fillSystemReport`'s, each in its
+    /// place after `Player Count`, which `Watch.Details` gives.
+    pub before_players: List<(String, String)>
+    pub after_players: List<(String, String)>
+    pub processors: u32
+}
+
+impl Task for Watchdog {
+    fn run(own self) {
+        var watch = self.watch
+        var out = self.out
+        // At most about 292 years, past which the nanoseconds wouldn't fit.
+        let max: u64 = if self.max_ms >= 9000000000000 { 9000000000000000000 } else { u64.wrap(self.max_ms) * 1000000 }
+        var next = unsafe { Instant.now() }.nanos_since(self.start)
+        var ms_per_tick = 50.0f32
+        var players = String("0 / 0; []")
+        var tick_speed = String("3")
+        loop {
+            while let m = watch.next() {
+                match m {
+                    Watch.Next(n, ms) => {
+                        next = n
+                        ms_per_tick = ms
+                    },
+                    Watch.Details(p, t) => {
+                        players = p
+                        tick_speed = t
+                    },
+                    Watch.Stop => return,
+                }
+            }
+            let now = unsafe { Instant.now() }.nanos_since(self.start)
+            if now > next and now - next > max {
+                var report = CrashReport.new(String("Watching Server"), String("java.lang.Error: Watchdog (Watching Server)"), self.processors)
+                report.system_detail(String("Server Running"), String("true"))
+                for (k, v) in self.before_players {
+                    if k == "Player Count" {
+                        report.system_detail(k.copy(), players.copy())
+                    } else {
+                        report.system_detail(k.copy(), v.copy())
+                    }
+                }
+                for (k, v) in self.after_players {
+                    report.system_detail(k.copy(), v.copy())
+                }
+                report.add_category(String("Performance stats"), [(String("Random tick rate"), tick_speed.copy())])
+                crash(mut out, report, now - next, ms_per_tick)
+            }
+            let wait = if next + max > now { next + max - now } else { 1000000 }
+            let started = unsafe { Instant.now() }
+            match unsafe { watch.wait_for(wait) } {
+                some(m) => match m {
+                    Watch.Next(n, ms) => {
+                        next = n
+                        ms_per_tick = ms
+                    },
+                    Watch.Details(p, t) => {
+                        players = p
+                        tick_speed = t
+                    },
+                    Watch.Stop => return,
+                },
+                none => {
+                    // Woken at once with nothing: the server's gone.
+                    if unsafe { Instant.now() }.nanos_since(started) + 1000000 < wait {
+                        return
+                    }
+                },
+            }
+        }
+    }
+}
+
+// What the watchdog does once a tick's run too long: logs it, makes the report and prints it,
+// saves it, and ends the server with status 1, after what's logged is in the file.
+fn crash(out: mut Log, report: CrashReport, late: u64, ms_per_tick: f32) -> never {
+    let took = f64(f32.nearest(late) / 1000000000.0f32)
+    let should = f64(ms_per_tick / 1000.0f32)
+    out.write(String(WATCHDOG_THREAD), Level.Error, "A single server tick took {format_fixed(took, 2)} seconds (should be max {format_fixed(should, 2)})", Look.Words("A tick took {format_fixed(took, 2)} seconds, more than max-tick-time allows, so the server's stopping"))
+    out.log(String(WATCHDOG_THREAD), Level.Error, String("Considering it to be crashed, server will forcibly shutdown."))
+    let now = unsafe { Timestamp.now() }
+    let time = now.date_time(unsafe { now.local_offset() })
+    let nanos = u64.wrap(now.unix_ms) * 1000000
+    println("Crash report:\n{report.friendly(ReportKind.Crash, time, nanos)}")
+    let name = crash_file(time)
+    match report.save("crash-reports/{name}", String("crash-reports"), ReportKind.Crash, time, nanos) {
+        some(path) => out.log(String(WATCHDOG_THREAD), Level.Error, "This crash report has been saved to: {path}"),
+        none => out.log(String(WATCHDOG_THREAD), Level.Error, String("We were unable to save this crash report to disk.")),
+    }
+    out.flush()
+    exit(1)
+}

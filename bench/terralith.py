@@ -99,6 +99,9 @@ def prepare(folder, packs, threads):
     (folder / "world" / "datapacks").mkdir(parents=True)
     for pack in packs:
         shutil.copyfile(pack, folder / "world" / "datapacks" / pack.name)
+    # Elliot accepted Mojang's EULA for the rig's and the benchmarks' own scratch servers (CAL-42),
+    # which Calcite reads as vanilla does (CAL-507).
+    (folder / "eula.txt").write_text("eula=true\n", encoding="utf-8")
     (folder / "server.properties").write_text(
         f"online-mode=false\nserver-ip=127.0.0.1\nserver-port={PORT}\nlevel-seed={SEED}\n"
         "view-distance=10\nsimulation-distance=10\nmotd=Calcite worldgen benchmark\n", encoding="utf-8")
