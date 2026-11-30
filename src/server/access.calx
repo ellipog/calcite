@@ -57,6 +57,20 @@ pub struct Op {
     pub bypass: bool
 }
 
+/// A change to a list, as the lists tell their `NotificationService` of it (CAL-509): a player on
+/// the whitelist or off it, made an op or none, banned or let be, and an address banned or let
+/// be, with the entry where it's given.
+pub enum Change {
+    Allowed(Named)
+    Disallowed(Named)
+    Opped(Named, Op)
+    Deopped(Named, Op)
+    Banned(Named, Ban)
+    Unbanned(Named)
+    IpBanned(Ban)
+    IpUnbanned(String)
+}
+
 /// Who may join: the four lists and `white-list`.
 pub struct Access {
     /// `white-list` from server.properties, default `true`: whether only ops and the players on
@@ -77,6 +91,8 @@ pub struct Access {
     saves: bool
     // The warnings of lists that couldn't be written, till they're taken.
     failed: List<Entry>
+    // The lists' changes, till they're taken.
+    changes: List<Change> = List<Change>()
 }
 
 impl Access {
@@ -120,6 +136,94 @@ impl Access {
     /// From now on, a list a command changes is written back to the folder (CAL-361).
     pub fn writes_back(mut self) {
         self.saves = true
+    }
+
+    /// The lists' changes since they were last taken, in the order they came (CAL-509).
+    pub fn take_changes(mut self) -> List<Change> {
+        let out = self.changes.copy()
+        self.changes = List<Change>()
+        return out
+    }
+
+    /// `PlayerList.op` as the management server's `operators` methods call it (CAL-509): the
+    /// player made an op at `level`, else `op-permission-level`, who may join a full server where
+    /// `bypass` says, else where they could before, and ops.json written.
+    pub fn make_op_with(mut self, n: Named, level: i32?, bypass: bool?) {
+        let key = n.id.to_string()
+        let could = self.ops.contains(key) and self.ops[key].bypass
+        let op = Op { name: n.name.copy(), level: level ?? self.op_level, bypass: bypass ?? could }
+        self.ops.insert(key, op.copy())
+        self.changes.push(Change.Opped(n.copy(), op))
+        self.save_ops(true)
+    }
+
+    /// The ops, each with their UUID, in the list's order (CAL-509).
+    pub fn ops_listed(self) -> List<(Named, Op)> {
+        var out = List<(Named, Op)>()
+        for (id, o) in self.ops {
+            if let u = Uuid.parse(id.copy()) {
+                out.push((Named { id: u, name: o.name.copy() }, o.copy()))
+            }
+        }
+        return out
+    }
+
+    /// The players on the whitelist, in its order (CAL-509).
+    pub fn whitelist_listed(self) -> List<Named> {
+        var out = List<Named>()
+        for (id, name) in self.whitelist {
+            if let u = Uuid.parse(id.copy()) {
+                out.push(Named { id: u, name: name.copy() })
+            }
+        }
+        return out
+    }
+
+    /// The players' bans, each with their UUID, in the list's order (CAL-509).
+    pub fn bans_with_ids(self) -> List<(Uuid, Ban)> {
+        var out = List<(Uuid, Ban)>()
+        for (id, b) in self.bans {
+            if let u = Uuid.parse(id.copy()) {
+                out.push((u, b.copy()))
+            }
+        }
+        return out
+    }
+
+    /// `ServerOpList.clear`: each op told of as no op, then none, and ops.json written (CAL-509).
+    pub fn clear_ops(mut self) {
+        for (n, o) in self.ops_listed() {
+            self.changes.push(Change.Deopped(n.copy(), o.copy()))
+        }
+        self.ops.clear()
+        self.save_ops(false)
+    }
+
+    /// `UserWhiteList.clear` (CAL-509).
+    pub fn clear_whitelist(mut self) {
+        for n in self.whitelist_listed() {
+            self.changes.push(Change.Disallowed(n.copy()))
+        }
+        self.whitelist.clear()
+        self.save_whitelist(false)
+    }
+
+    /// `UserBanList.clear` (CAL-509).
+    pub fn clear_bans(mut self) {
+        for (u, b) in self.bans_with_ids() {
+            self.changes.push(Change.Unbanned(Named { id: u, name: b.name.copy() }))
+        }
+        self.bans.clear()
+        self.save_bans(false)
+    }
+
+    /// `IpBanList.clear` (CAL-509).
+    pub fn clear_ip_bans(mut self) {
+        for ip in self.banned_addresses() {
+            self.changes.push(Change.IpUnbanned(ip.copy()))
+        }
+        self.ip_bans.clear()
+        self.save_ip_bans(false)
     }
 
     /// The warnings of the lists that couldn't be written since they were last taken.
@@ -175,19 +279,14 @@ impl Access {
     /// `PlayerList.op`: the player made an op at `op-permission-level`, who may bypass the player
     /// limit where they could before, and ops.json written (CAL-361).
     pub fn make_op(mut self, n: Named) {
-        let key = n.id.to_string()
-        let bypass = self.ops.contains(key) and self.ops[key].bypass
-        self.ops.insert(key, Op { name: n.name.copy(), level: self.op_level, bypass: bypass })
-        self.save_ops(true)
+        self.make_op_with(n, none, none)
     }
 
     /// `PlayerList.deop`: whether the player `id` was an op, who isn't now, with ops.json
     /// written (CAL-361).
     pub fn deop(mut self, id: Uuid) -> bool {
-        match self.ops.remove(id.to_string()) {
-            some(_) => {},
-            none => return false,
-        }
+        let o = self.ops.remove(id.to_string()) else return false
+        self.changes.push(Change.Deopped(Named { id: id, name: o.name.copy() }, o))
         self.save_ops(false)
         return true
     }
@@ -199,6 +298,7 @@ impl Access {
 
     /// `UserBanList.add`: the player banned by `b`, and banned-players.json written (CAL-361).
     pub fn ban(mut self, id: Uuid, b: own Ban) {
+        self.changes.push(Change.Banned(Named { id: id, name: b.name.copy() }, b.copy()))
         self.bans.insert(id.to_string(), b)
         self.save_bans(true)
     }
@@ -206,10 +306,8 @@ impl Access {
     /// `UserBanList.remove`: whether the player `id` was banned, who isn't now, with
     /// banned-players.json written (CAL-361).
     pub fn pardon(mut self, id: Uuid) -> bool {
-        match self.bans.remove(id.to_string()) {
-            some(_) => {},
-            none => return false,
-        }
+        let b = self.bans.remove(id.to_string()) else return false
+        self.changes.push(Change.Unbanned(Named { id: id, name: b.name.copy() }))
         self.save_bans(false)
         return true
     }
@@ -222,6 +320,7 @@ impl Access {
     /// `IpBanList.add`: the address the ban names banned, and banned-ips.json written (CAL-361).
     pub fn ban_address(mut self, b: own Ban) {
         let key = b.name.copy()
+        self.changes.push(Change.IpBanned(b.copy()))
         self.ip_bans.insert(key, b)
         self.save_ip_bans(true)
     }
@@ -229,10 +328,11 @@ impl Access {
     /// `IpBanList.remove`: whether the address `ip` was banned, which it isn't now, with
     /// banned-ips.json written (CAL-361).
     pub fn pardon_address(mut self, ip: String) -> bool {
-        match self.ip_bans.remove(ip) {
+        match self.ip_bans.remove(ip.copy()) {
             some(_) => {},
             none => return false,
         }
+        self.changes.push(Change.IpUnbanned(ip.copy()))
         self.save_ip_bans(false)
         return true
     }
@@ -247,16 +347,15 @@ impl Access {
     /// (CAL-361).
     pub fn add_to_whitelist(mut self, n: Named) {
         self.whitelist.insert(n.id.to_string(), n.name.copy())
+        self.changes.push(Change.Allowed(n.copy()))
         self.save_whitelist(true)
     }
 
     /// `UserWhiteList.remove`: whether the player `id` was on the whitelist, who isn't now, with
     /// whitelist.json written (CAL-361).
     pub fn remove_from_whitelist(mut self, id: Uuid) -> bool {
-        match self.whitelist.remove(id.to_string()) {
-            some(_) => {},
-            none => return false,
-        }
+        let name = self.whitelist.remove(id.to_string()) else return false
+        self.changes.push(Change.Disallowed(Named { id: id, name: name }))
         self.save_whitelist(false)
         return true
     }

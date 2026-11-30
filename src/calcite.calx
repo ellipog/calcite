@@ -66,6 +66,7 @@ import server.console.{ConsoleInput, ConsoleReader}
 import server.dashboard.{ToConsole, can_draw, place_of}
 import server.link.{FileRead, Link}
 import server.log.{Accounts, Card, Entry, Level, Log, Look, Style}
+import server.management.{Job, Management, ToManagement, origins_of, valid_secret}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.functions.{FunctionFiles}
 import server.play.{World, WorldState, level_random_seed, noise_settings_of, parse_seed, random_seed}
@@ -81,7 +82,7 @@ import std.crypto.{RsaKey}
 import std.c.{CLibrary}
 import std.env.{args, os}
 import std.fs.{absolute, append, is_file, make_dir_all, read, write}
-import std.net.{Net, Event, NetError, Udp}
+import std.net.{Net, Event, NetError, Udp, Waker}
 import std.term.{cooked, raw}
 import std.process.{processors}
 import std.thread.{Task}
@@ -198,6 +199,96 @@ fn bind_error(e: NetError) -> String {
         NetError.Refused => String("java.net.ConnectException: Connection refused"),
         NetError.Os(code) => "java.net.SocketException: error {code}",
     }
+}
+
+// The management server's thread, the requests its clients send for the server's thread to run,
+// and what tells it, and wakes it, of what the server's thread does (CAL-509).
+struct Managing {
+    thread: Thread
+    jobs: Receiver<Job>
+    to: Sender<ToManagement>
+    waker: Waker
+}
+
+// The management server as `JsonRpc.create` starts it, as server.properties says, on a thread
+// of its own that wakes the game's `Net` with its clients' requests. None where it can't start,
+// which is logged, as vanilla's start fails: a secret that isn't 40 letters and digits, a port
+// out of range, TLS, which Calcite can't serve, or an address it can't listen on.
+fn start_management(written: Properties, game: Net, out: mut Log) -> Managing? {
+    let secret = written.get(String("management-server-secret")) ?? String()
+    if not valid_secret(secret) {
+        out.log("ServerMain", Level.Error, "Failed to start the minecraft server: java.lang.IllegalStateException: Invalid management server secret, must be 40 alphanumeric characters")
+        return none
+    }
+    let host = written.get(String("management-server-host")) ?? String("localhost")
+    let wanted = i32.parse(written.get(String("management-server-port")) ?? String("0")) ?? 0
+    let port = u16.try_from(wanted) ?? 0
+    if port == 0 and wanted != 0 {
+        out.log("ServerMain", Level.Error, "Failed to start the minecraft server: java.lang.IllegalArgumentException: Port out of range: {wanted}")
+        return none
+    }
+    // `HostAndPort.toString`, which brackets an IPv6 address.
+    let shown = if host.contains(":") { "[{host}]:{wanted}" } else { "{host}:{wanted}" }
+    out.log("ServerMain", Level.Info, "Starting json RPC server on {shown}")
+    if written.get(String("management-server-tls-enabled")) != some(String("false")) {
+        let keystore = written.get(String("management-server-tls-keystore")) ?? String()
+        if keystore.is_empty() or not is_file(keystore) {
+            // `JsonRpcSslContextProvider.printInstructions`, then the start fails.
+            out.log("ServerMain", Level.Info, String("To use TLS for the management server, please follow these steps:"))
+            out.log("ServerMain", Level.Info, String("1. Set the server property 'management-server-tls-enabled' to 'true' to enable TLS"))
+            out.log("ServerMain", Level.Info, String("2. Create a keystore file of type PKCS12 containing your server certificate and private key"))
+            out.log("ServerMain", Level.Info, String("3. Set the server property 'management-server-tls-keystore' to the path of your keystore file"))
+            out.log("ServerMain", Level.Info, String("4. Set the keystore password via the environment variable 'MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD', or system property 'management.tls.keystore.password', or server property 'management-server-tls-keystore-password'"))
+            out.log("ServerMain", Level.Info, String("5. Restart the server to apply the changes."))
+            let cause = if keystore.is_empty() { String("TLS is enabled but keystore is not configured") } else { "Supplied keystore is not a file or does not exist: '{keystore}'" }
+            out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words("The management server can't start: {cause}"))
+            return none
+        }
+        // Vanilla would serve TLS with the keystore's key. Calcite can't: Calx has no TLS
+        // server, and nothing that reads a PKCS #12 keystore.
+        out.write("ServerMain", Level.Error, String("Failed to start the minecraft server: java.lang.IllegalStateException: Failed to configure TLS for the server management protocol"), Look.Words(String("The management server can't serve TLS in Calcite yet: set management-server-tls-enabled to false")))
+        return none
+    }
+    let n = match Net.new() {
+        ok(n) => n,
+        err(e) => {
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {bind_error(e)}")
+            return none
+        },
+    }
+    // Java looks the host up with IPv4 first, so `localhost` is 127.0.0.1, where Calx's listen
+    // would take ::1 (CLX-497).
+    let address = if host.to_lower_root() == "localhost" { String("127.0.0.1") } else { host.copy() }
+    let bound = match n.listen(address, port) {
+        ok(p) => p,
+        err(e) => {
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {bind_error(e)}")
+            return none
+        },
+    }
+    out.log("ServerMain", Level.Info, "Json-RPC Management connection listening on {host}:{bound}")
+    let game_waker = match game.waker() {
+        ok(w) => w,
+        err(e) => {
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {bind_error(e)}")
+            return none
+        },
+    }
+    let waker = match n.waker() {
+        ok(w) => w,
+        err(e) => {
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {bind_error(e)}")
+            return none
+        },
+    }
+    let told = Receiver<ToManagement>()
+    let to = told.sender()
+    let jobs = Receiver<Job>()
+    let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
+    let origins = origins_of(written.get(String("management-server-allowed-origins")) ?? String())
+    let threads = usize(unsafe { processors() }) * 2
+    let thread = unsafe { Thread.spawn(Management { net: n, secret: secret, origins: origins, heartbeat: heartbeat, log: out.share(), jobs: jobs.sender(), game: game_waker, told: told, threads: threads }) }
+    return some(Managing { thread: thread, jobs: jobs, to: to, waker: waker })
 }
 
 // The server icon from server-icon.png, if it's there and a 64 by 64 PNG, as vanilla's
@@ -1277,6 +1368,16 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     for e in fetched {
         out.entry("ServerMain", e)
     }
+    // Then the management server, where it's on, as `JsonRpc.create` starts it (CAL-509). A
+    // replay has the requests its clients sent in its log instead.
+    let managed = written.get(String("management-server-enabled")) == some(String("true"))
+    var management: Managing? = none
+    if managed and replaying == none {
+        if let n = net {
+            let started = start_management(written, n, mut out) else return
+            management = some(started)
+        }
+    }
     // The world's folder, `--world`, else `level-name` (CAL-507).
     let level_id = match options.value("world") {
         ok(w) => w ?? props.level_name.copy(),
@@ -1640,6 +1741,22 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     let whitelisted = if props.white_list { some(access.listed()) } else { none }
     network.set_access(access)
+    // The management server's methods may run from here, as the server's made,
+    // `notificationManager.setServer` (CAL-509). A replay keeps what they'd change, with no
+    // clients to tell.
+    if managed {
+        let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
+        let hide = written.get(String("hide-online-players")) == some(String("true"))
+        let range = i32.parse(written.get(String("entity-broadcast-range-percentage")) ?? String("100")) ?? 100
+        var to: Sender<ToManagement>? = none
+        var waker: Waker? = none
+        if let m = management.take() {
+            to = some(m.to.copy())
+            waker = some(m.waker)
+            management = some(m)
+        }
+        network.set_management(to, waker, heartbeat, hide, range, props.gamemode)
+    }
     let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
     say(mut out, Level.Info, "Starting Minecraft server on {host}:{props.server_port}", Look.Quiet)
     // Where players reach it, in Calcite's words: from this machine, where it listens on every
@@ -1693,6 +1810,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // Then everything's saved, as `initServer` ends, so what was made afresh is written from
     // the start (CAL-170).
     network.save_everything()
+    network.server_started()
     let accounts =if config.velocity_forwarding { Accounts.Velocity } else if props.online_mode { Accounts.Online } else { Accounts.Offline }
     out.show_card(Card {
         version: game_version(),
@@ -1724,13 +1842,21 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         _ = unsafe { Thread.spawn(Watchdog { max_ms: props.max_tick_time, start: start, watch: watch, out: out.share(), before_players: before_players, after_players: after_players, processors: processors() }) }
     }
     let bar = out.dashboard()
-    run(net!, mut network, start, typed, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut out)
+    var management_thread: Thread? = none
+    var jobs: Receiver<Job>? = none
+    if let m = management.take() {
+        let Managing { thread: t, jobs: j, to: _, waker: _ } = m
+        management_thread = some(t)
+        jobs = some(j)
+    }
+    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut out)
     // The last of the input log is written before the server ends.
     recorder = none
     if let t = recorder_thread.take() {
         t.join()
     }
-    // The world's lock goes last, as `MinecraftServer.stopServer` closes its storage.
+    // The world's lock goes, as `MinecraftServer.stopServer` closes its storage; then the
+    // management server, as `onServerExit` stops it, closing each client's connection.
     if let f = folder.take() {
         var lines = List<Entry>()
         f.close(mut lines)
@@ -1738,12 +1864,17 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             main_log(mut out, e)
         }
     }
-    // RCON's listener, then the query's, stop as the server exits, `onServerExit` (CAL-508).
+    // RCON's listener, then the query's, stop as the server exits, `onServerExit` (CAL-508);
+    // then the management server, closing each client's connection (CAL-509).
     if let r = rcon.take() {
         r.stop()
     }
     if let q = query.take() {
         q.stop(mut out)
+    }
+    if let t = management_thread.take() {
+        network.close_management()
+        t.join()
     }
 }
 
@@ -1814,8 +1945,9 @@ const DRAIN_NS: u64 = 3000000000
 // for the bar and the benchmark alone: nothing the server does depends on them. With
 // `--rng-tape FILE`, what the levels' randoms drew is written to the file as it ends (D312), and
 // with `--entity-trace FILE`, each mob's state as each of its ticks was done (CAL-159).
-fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, out: mut Log) {
+fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, out: mut Log) {
     var console = typed
+    var rpc_jobs = jobs
     var bar = dashboard
     let timed = match bar {
         some(_) => true,
@@ -1872,6 +2004,16 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     ConsoleInput.Halt => network.halt(),
                 }
             }
+            // The management server's requests, each run as it comes, as vanilla's server runs
+            // the tasks `MinecraftApi.submit` gives it between ticks (CAL-509).
+            if let taken = rpc_jobs.take() {
+                var queue = taken
+                while let job = queue.next() {
+                    network.rpc_job(job)
+                }
+                rpc_jobs = some(queue)
+            }
+            network.management_turn()
             if network.stopping() {
                 deadline = now + DRAIN_NS
             } else if now >= next {

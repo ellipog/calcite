@@ -1,0 +1,2392 @@
+/// The JSON-RPC 2.0 API of vanilla's management server, `net.minecraft.server.jsonrpc` (CAL-509):
+/// requests as `Connection.handleJsonObject` reads them, with its errors; each method as
+/// `IncomingRpcMethods` registers it, its parameter read and its result written as its codec
+/// does, DFU's messages and all; the services behind them, `AllowlistService` and the rest, run
+/// against an `Admin`, which the server is; the notifications, `OutgoingRpcMethods`; and what
+/// `rpc.discover` answers, `DiscoveryService`.
+///
+/// The WebSocket and HTTP side is `server.management`'s, which runs these on the server's
+/// thread as vanilla's `MinecraftApi.submit` does.
+module server.rpc
+
+import chat.component.{Component}
+import java.number.{parse_int, parse_long}
+import java.uuid.{Uuid}
+import json.gson.{JsonWriter}
+import json.strict.{Unread, parse_lenient}
+import json.tree.{Json, Member, get}
+import protocol.ids.{PROTOCOL_VERSION, game_version}
+import server.access.{Named, is_inet_address}
+import server.log.{Entry}
+import std.bigint.{BigInt}
+import world.game_rule_map.{rule_is_number, rule_range}
+import world.modes.{Difficulty, GameType}
+
+// --- Errors ---
+
+/// A JSON-RPC error's kind, `JsonRPCErrors`.
+pub enum Code {
+    Parse
+    InvalidRequest
+    MethodNotFound
+    InvalidParams
+    Internal
+}
+
+impl Code {
+    /// Its code.
+    pub fn number(self) -> i32 {
+        return match self {
+            Code.Parse => -32700,
+            Code.InvalidRequest => -32600,
+            Code.MethodNotFound => -32601,
+            Code.InvalidParams => -32602,
+            Code.Internal => -32603,
+        }
+    }
+
+    /// Its message.
+    pub fn message(self) -> str {
+        return match self {
+            Code.Parse => "Parse error",
+            Code.InvalidRequest => "Invalid Request",
+            Code.MethodNotFound => "Method not found",
+            Code.InvalidParams => "Invalid params",
+            Code.Internal => "Internal error",
+        }
+    }
+}
+
+/// Why a method failed: its kind, and the error's `data`, if any.
+pub struct RpcError {
+    pub code: Code
+    pub data: String?
+}
+
+fn invalid_params(data: own String) -> RpcError {
+    return RpcError { code: Code.InvalidParams, data: some(data) }
+}
+
+/// The text of `value` as Gson's `JsonElement.toString` writes it.
+pub fn text(value: Json) -> String {
+    var w = JsonWriter.new()
+    w.tree(value)
+    return w.into_string()
+}
+
+fn member(key: str, value: own Json) -> Member {
+    return Member { key: String(key), value: value }
+}
+
+fn string(s: String) -> Json {
+    return Json.Str(s.copy())
+}
+
+fn int(n: i32) -> Json {
+    return Json.Number("{n}")
+}
+
+/// `JsonRPCUtils.createError`: the error's object, with its `data` where it's given and isn't
+/// blank.
+pub fn error_response(id: own Json, code: Code, data: String?) -> Json {
+    var error: List<Member> = [member("code", int(code.number())), member("message", Json.Str(String(code.message())))]
+    if let d = data {
+        if not blank(d) {
+            error.push(member("data", Json.Str(d.copy())))
+        }
+    }
+    return Json.Object([member("jsonrpc", Json.Str(String("2.0"))), member("id", id), member("error", Json.Object(error))])
+}
+
+/// `JsonRPCUtils.createSuccessResult`.
+pub fn result_response(id: own Json, result: own Json) -> Json {
+    return Json.Object([member("jsonrpc", Json.Str(String("2.0"))), member("id", id), member("result", result)])
+}
+
+/// A notification of `name`, without its `notification/` prefix, with its parameter, as
+/// `createRequest` writes one with no ID.
+pub fn notification(name: str, param: own Json?) -> String {
+    var members: List<Member> = [member("jsonrpc", Json.Str(String("2.0"))), member("method", Json.Str("minecraft:notification/{name}"))]
+    if let p = param {
+        members.push(member("params", Json.Array([p])))
+    }
+    return text(Json.Object(members))
+}
+
+// `String.isBlank`: nothing but white space, as `Character.isWhitespace` has it.
+fn blank(s: String) -> bool {
+    for c in s.chars() {
+        let u = u32(c)
+        let space = (u >= 9 and u <= 13) or (u >= 28 and u <= 32) or u == 0x1680 or (u >= 0x2000 and u <= 0x2006) or (u >= 0x2008 and u <= 0x200A) or u == 0x2028 or u == 0x2029 or u == 0x205F or u == 0x3000
+        if not space {
+            return false
+        }
+    }
+    return true
+}
+
+// --- The methods ---
+
+/// A parameter's or a result's schema, as `rpc.discover` describes it.
+pub enum Schema {
+    Bool
+    Int
+    Number
+    Str
+    /// One of the components, by its name.
+    Ref(str)
+    /// An array of one of the components.
+    Refs(str)
+    /// An array of strings.
+    Strs
+}
+
+/// A method: its name, without its namespace; what `rpc.discover` says of it; its parameter, if
+/// it takes one; and its result. Each runs on the server's thread but `rpc.discover`.
+pub struct MethodInfo {
+    pub name: str
+    pub description: str
+    pub param: (str, Schema)?
+    pub result: (str, Schema)?
+}
+
+fn m(name: str, description: str, param: (str, Schema)?, result: (str, Schema)?) -> MethodInfo {
+    return MethodInfo { name: name, description: description, param: param, result: result }
+}
+
+/// The methods a client may call, in the order `IncomingRpcMethods` registers them, which is
+/// the order `rpc.discover` lists them in. `rpc.discover` itself isn't listed.
+pub fn methods() -> List<MethodInfo> {
+    let player = Schema.Refs("player")
+    return [
+        m("allowlist", "Get the allowlist", none, some(("allowlist", player))),
+        m("allowlist/set", "Set the allowlist", some(("players", Schema.Refs("player"))), some(("allowlist", Schema.Refs("player")))),
+        m("allowlist/add", "Add players to allowlist", some(("add", Schema.Refs("player"))), some(("allowlist", Schema.Refs("player")))),
+        m("allowlist/remove", "Remove players from allowlist", some(("remove", Schema.Refs("player"))), some(("allowlist", Schema.Refs("player")))),
+        m("allowlist/clear", "Clear all players in allowlist", none, some(("allowlist", Schema.Refs("player")))),
+        m("bans", "Get the ban list", none, some(("banlist", Schema.Refs("user_ban")))),
+        m("bans/set", "Set the banlist", some(("bans", Schema.Refs("user_ban"))), some(("banlist", Schema.Refs("user_ban")))),
+        m("bans/add", "Add players to ban list", some(("add", Schema.Refs("user_ban"))), some(("banlist", Schema.Refs("user_ban")))),
+        m("bans/remove", "Remove players from ban list", some(("remove", Schema.Refs("player"))), some(("banlist", Schema.Refs("user_ban")))),
+        m("bans/clear", "Clear all players in ban list", none, some(("banlist", Schema.Refs("user_ban")))),
+        m("ip_bans", "Get the ip ban list", none, some(("banlist", Schema.Refs("ip_ban")))),
+        m("ip_bans/set", "Set the ip banlist", some(("banlist", Schema.Refs("ip_ban"))), some(("banlist", Schema.Refs("ip_ban")))),
+        m("ip_bans/add", "Add ip to ban list", some(("add", Schema.Refs("incoming_ip_ban"))), some(("banlist", Schema.Refs("ip_ban")))),
+        m("ip_bans/remove", "Remove ip from ban list", some(("ip", Schema.Strs)), some(("banlist", Schema.Refs("ip_ban")))),
+        m("ip_bans/clear", "Clear all ips in ban list", none, some(("banlist", Schema.Refs("ip_ban")))),
+        m("players", "Get all connected players", none, some(("players", Schema.Refs("player")))),
+        m("players/kick", "Kick players", some(("kick", Schema.Refs("kick_player"))), some(("kicked", Schema.Refs("player")))),
+        m("operators", "Get all oped players", none, some(("operators", Schema.Refs("operator")))),
+        m("operators/set", "Set all oped players", some(("operators", Schema.Refs("operator"))), some(("operators", Schema.Refs("operator")))),
+        m("operators/add", "Op players", some(("add", Schema.Refs("operator"))), some(("operators", Schema.Refs("operator")))),
+        m("operators/remove", "Deop players", some(("remove", Schema.Refs("player"))), some(("operators", Schema.Refs("operator")))),
+        m("operators/clear", "Deop all players", none, some(("operators", Schema.Refs("operator")))),
+        m("server/status", "Get server status", none, some(("status", Schema.Ref("server_state")))),
+        m("server/save", "Save server state", some(("flush", Schema.Bool)), some(("saving", Schema.Bool))),
+        m("server/stop", "Stop server", none, some(("stopping", Schema.Bool))),
+        m("server/system_message", "Send a system message", some(("message", Schema.Ref("system_message"))), some(("sent", Schema.Bool))),
+        m("serversettings/autosave", "Get whether automatic world saving is enabled on the server", none, some(("enabled", Schema.Bool))),
+        m("serversettings/autosave/set", "Enable or disable automatic world saving on the server", some(("enable", Schema.Bool)), some(("enabled", Schema.Bool))),
+        m("serversettings/difficulty", "Get the current difficulty level of the server", none, some(("difficulty", Schema.Ref("difficulty")))),
+        m("serversettings/difficulty/set", "Set the difficulty level of the server", some(("difficulty", Schema.Ref("difficulty"))), some(("difficulty", Schema.Ref("difficulty")))),
+        m("serversettings/enforce_allowlist", "Get whether allowlist enforcement is enabled (kicks players immediately when removed from allowlist)", none, some(("enforced", Schema.Bool))),
+        m("serversettings/enforce_allowlist/set", "Enable or disable allowlist enforcement (when enabled, players are kicked immediately upon removal from allowlist)", some(("enforce", Schema.Bool)), some(("enforced", Schema.Bool))),
+        m("serversettings/use_allowlist", "Get whether the allowlist is enabled on the server", none, some(("used", Schema.Bool))),
+        m("serversettings/use_allowlist/set", "Enable or disable the allowlist on the server (controls whether only allowlisted players can join)", some(("use", Schema.Bool)), some(("used", Schema.Bool))),
+        m("serversettings/max_players", "Get the maximum number of players allowed to connect to the server", none, some(("max", Schema.Int))),
+        m("serversettings/max_players/set", "Set the maximum number of players allowed to connect to the server", some(("max", Schema.Int)), some(("max", Schema.Int))),
+        m("serversettings/pause_when_empty_seconds", "Get the number of seconds before the game is automatically paused when no players are online", none, some(("seconds", Schema.Int))),
+        m("serversettings/pause_when_empty_seconds/set", "Set the number of seconds before the game is automatically paused when no players are online", some(("seconds", Schema.Int)), some(("seconds", Schema.Int))),
+        m("serversettings/player_idle_timeout", "Get the number of seconds before idle players are automatically kicked from the server", none, some(("seconds", Schema.Int))),
+        m("serversettings/player_idle_timeout/set", "Set the number of seconds before idle players are automatically kicked from the server", some(("seconds", Schema.Int)), some(("seconds", Schema.Int))),
+        m("serversettings/allow_flight", "Get whether flight is allowed for players in Survival mode", none, some(("allowed", Schema.Bool))),
+        m("serversettings/allow_flight/set", "Allow or disallow flight for players in Survival mode", some(("allow", Schema.Bool)), some(("allowed", Schema.Bool))),
+        m("serversettings/motd", "Get the server's message of the day displayed to players", none, some(("message", Schema.Str))),
+        m("serversettings/motd/set", "Set the server's message of the day displayed to players", some(("message", Schema.Str)), some(("message", Schema.Str))),
+        m("serversettings/spawn_protection_radius", "Get the spawn protection radius in blocks (only operators can edit within this area)", none, some(("radius", Schema.Int))),
+        m("serversettings/spawn_protection_radius/set", "Set the spawn protection radius in blocks (only operators can edit within this area)", some(("radius", Schema.Int)), some(("radius", Schema.Int))),
+        m("serversettings/force_game_mode", "Get whether players are forced to use the server's default game mode", none, some(("forced", Schema.Bool))),
+        m("serversettings/force_game_mode/set", "Enable or disable forcing players to use the server's default game mode", some(("force", Schema.Bool)), some(("forced", Schema.Bool))),
+        m("serversettings/game_mode", "Get the server's default game mode", none, some(("mode", Schema.Ref("game_type")))),
+        m("serversettings/game_mode/set", "Set the server's default game mode", some(("mode", Schema.Ref("game_type"))), some(("mode", Schema.Ref("game_type")))),
+        m("serversettings/view_distance", "Get the server's view distance in chunks", none, some(("distance", Schema.Int))),
+        m("serversettings/view_distance/set", "Set the server's view distance in chunks", some(("distance", Schema.Int)), some(("distance", Schema.Int))),
+        m("serversettings/simulation_distance", "Get the server's simulation distance in chunks", none, some(("distance", Schema.Int))),
+        m("serversettings/simulation_distance/set", "Set the server's simulation distance in chunks", some(("distance", Schema.Int)), some(("distance", Schema.Int))),
+        m("serversettings/accept_transfers", "Get whether the server accepts player transfers from other servers", none, some(("accepted", Schema.Bool))),
+        m("serversettings/accept_transfers/set", "Enable or disable accepting player transfers from other servers", some(("accept", Schema.Bool)), some(("accepted", Schema.Bool))),
+        m("serversettings/status_heartbeat_interval", "Get the interval in seconds between server status heartbeats", none, some(("seconds", Schema.Int))),
+        m("serversettings/status_heartbeat_interval/set", "Set the interval in seconds between server status heartbeats", some(("seconds", Schema.Int)), some(("seconds", Schema.Int))),
+        m("serversettings/operator_user_permission_level", "Get default operator permission level", none, some(("level", Schema.Int))),
+        m("serversettings/operator_user_permission_level/set", "Set default operator permission level", some(("level", Schema.Int)), some(("level", Schema.Int))),
+        m("serversettings/hide_online_players", "Get whether the server hides online player information from status queries", none, some(("hidden", Schema.Bool))),
+        m("serversettings/hide_online_players/set", "Enable or disable hiding online player information from status queries", some(("hide", Schema.Bool)), some(("hidden", Schema.Bool))),
+        m("serversettings/status_replies", "Get whether the server responds to connection status requests", none, some(("enabled", Schema.Bool))),
+        m("serversettings/status_replies/set", "Enable or disable the server responding to connection status requests", some(("enable", Schema.Bool)), some(("enabled", Schema.Bool))),
+        m("serversettings/entity_broadcast_range", "Get the entity broadcast range as a percentage", none, some(("percentage_points", Schema.Int))),
+        m("serversettings/entity_broadcast_range/set", "Set the entity broadcast range as a percentage", some(("percentage_points", Schema.Int)), some(("percentage_points", Schema.Int))),
+        m("gamerules", "Get the available game rule keys and their current values", none, some(("gamerules", Schema.Refs("typed_game_rule")))),
+        m("gamerules/update", "Update game rule value", some(("gamerule", Schema.Ref("untyped_game_rule"))), some(("gamerule", Schema.Ref("typed_game_rule")))),
+    ]
+}
+
+/// The notifications the server sends, in the order `OutgoingRpcMethods` registers them, with
+/// their parameters.
+pub fn notifications() -> List<MethodInfo> {
+    return [
+        m("notification/server/started", "Server started", none, none),
+        m("notification/server/stopping", "Server shutting down", none, none),
+        m("notification/server/saving", "Server save started", none, none),
+        m("notification/server/saved", "Server save completed", none, none),
+        m("notification/server/activity", "Server activity occurred. Rate limited to 1 notification per 30 seconds", none, none),
+        m("notification/world/upgrade_started", "World upgrade started", none, none),
+        m("notification/world/upgrade_progress", "World upgrade progress. Rate limited to 1 notification per second", some(("progress", Schema.Number)), none),
+        m("notification/world/upgrade_finished", "World upgrade finished", none, none),
+        m("notification/world/upgrade_failed", "World upgrade failed", some(("reason", Schema.Str)), none),
+        m("notification/players/joined", "Player joined", some(("player", Schema.Ref("player"))), none),
+        m("notification/players/left", "Player left", some(("player", Schema.Ref("player"))), none),
+        m("notification/operators/added", "Player was oped", some(("player", Schema.Ref("operator"))), none),
+        m("notification/operators/removed", "Player was deoped", some(("player", Schema.Ref("operator"))), none),
+        m("notification/allowlist/added", "Player was added to allowlist", some(("player", Schema.Ref("player"))), none),
+        m("notification/allowlist/removed", "Player was removed from allowlist", some(("player", Schema.Ref("player"))), none),
+        m("notification/ip_bans/added", "Ip was added to ip ban list", some(("player", Schema.Ref("ip_ban"))), none),
+        m("notification/ip_bans/removed", "Ip was removed from ip ban list", some(("player", Schema.Str)), none),
+        m("notification/bans/added", "Player was added to ban list", some(("player", Schema.Ref("user_ban"))), none),
+        m("notification/bans/removed", "Player was removed from ban list", some(("player", Schema.Ref("player"))), none),
+        m("notification/gamerules/updated", "Gamerule was changed", some(("gamerule", Schema.Ref("typed_game_rule"))), none),
+        m("notification/server/status", "Server status heartbeat, including before the server has spun up", some(("status", Schema.Ref("server_state"))), none),
+    ]
+}
+
+/// The method `name` names, without its namespace, where a client may call it.
+pub fn method(name: String) -> MethodInfo? {
+    for info in methods() {
+        if info.name == name {
+            return some(info)
+        }
+    }
+    return none
+}
+
+/// The registry key a method's name gives, as `Identifier.tryParse` reads it: `minecraft:` where
+/// it has no namespace. `none` where it isn't an identifier.
+pub fn method_key(name: String) -> (String, String)? {
+    if let colon = name.find(":") {
+        let path = name[colon + 1..]
+        if not valid_path(path) {
+            return none
+        }
+        if colon == 0 {
+            return some((String("minecraft"), path))
+        }
+        let namespace = name[..colon]
+        if not valid_namespace(namespace) {
+            return none
+        }
+        return some((namespace, path))
+    }
+    if not valid_path(name) {
+        return none
+    }
+    return some((String("minecraft"), name.copy()))
+}
+
+fn valid_path(path: String) -> bool {
+    for i in 0..path.len() {
+        let c = path.byte_at(i)
+        if not (c == 95 or c == 45 or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 47 or c == 46) {
+            return false
+        }
+    }
+    return true
+}
+
+fn valid_namespace(namespace: String) -> bool {
+    if namespace == ".." {
+        return false
+    }
+    for i in 0..namespace.len() {
+        let c = namespace.byte_at(i)
+        if not (c == 95 or c == 45 or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 46) {
+            return false
+        }
+    }
+    return true
+}
+
+// --- Requests ---
+
+/// A request for a method to run on the server's thread: its ID, none for a notification, which
+/// is answered with nothing; its method as given; the method's name without its namespace; and
+/// its parameters.
+pub struct Run {
+    pub id: Json?
+    pub method: String
+    pub name: String
+    pub params: Json?
+}
+
+/// Requests as the input log keeps them: a JSON array of objects, each with its `method` and
+/// `name`, and its `id` and `params` where it has them.
+pub fn runs_text(runs: List<Run>) -> String {
+    var items = List<Json>()
+    for r in runs {
+        var members: List<Member> = [member("method", string(r.method)), member("name", string(r.name))]
+        if let id = r.id {
+            members.push(member("id", id.copy()))
+        }
+        if let p = r.params {
+            members.push(member("params", p.copy()))
+        }
+        items.push(Json.Object(members))
+    }
+    return text(Json.Array(items))
+}
+
+/// The requests `runs_text` wrote.
+pub fn runs_of(given: String) -> List<Run> {
+    var out = List<Run>()
+    let value = match parse_lenient(given) {
+        ok(v) => v,
+        err(_) => return out,
+    }
+    match value {
+        Json.Array(items) => {
+            for item in items {
+                match item {
+                    Json.Object(o) => {
+                        let called = match get(o, String("method")) {
+                            some(Json.Str(s)) => s.copy(),
+                            _ => String(),
+                        }
+                        let name = match get(o, String("name")) {
+                            some(Json.Str(s)) => s.copy(),
+                            _ => String(),
+                        }
+                        out.push(Run { id: get(o, String("id")), method: called, name: name, params: get(o, String("params")) })
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    return out
+}
+
+/// What to do with one request of a message, as `Connection.handleJsonObject` decides.
+pub enum Step {
+    /// Answer with this at once, or with nothing.
+    Answer(Json?)
+    /// Answer `rpc.discover`, with the ID, unless it's a notification.
+    Discover(Json?)
+    /// Run the method on the server's thread.
+    Run(Run)
+}
+
+/// A message's requests: whether it was a batch, and whether it was cut short by something that
+/// isn't an object, where vanilla's `getAsJsonObject` throws once the requests before it have
+/// run, and the connection's closed without an answer.
+pub struct Message {
+    pub batch: bool
+    pub steps: List<Step>
+    pub cut: bool
+}
+
+impl Message {
+    /// Its requests that run on the server's thread, in order.
+    pub fn runs(self) -> List<Run> {
+        var out = List<Run>()
+        for s in self.steps {
+            match s {
+                Step.Run(r) => out.push(r.copy()),
+                _ => {},
+            }
+        }
+        return out
+    }
+
+    /// What it's answered with, once the requests that run on the server's thread have, with
+    /// `ran`, their answers in order: the answer's text, or none. A batch is answered with an
+    /// array of its answers, empty where it has none; a batch cut short isn't answered.
+    pub fn reply(self, ran: List<Json?>) -> String? {
+        if self.cut {
+            return none
+        }
+        var answers = List<Json>()
+        var next: usize = 0
+        for s in self.steps {
+            match s {
+                Step.Answer(a) => {
+                    if let j = a {
+                        answers.push(j.copy())
+                    }
+                },
+                Step.Discover(id) => {
+                    if let i = id {
+                        answers.push(result_response(i.copy(), discover()))
+                    }
+                },
+                Step.Run(_) => {
+                    if next < ran.len() {
+                        if let j = ran[next] {
+                            answers.push(j.copy())
+                        }
+                    }
+                    next += 1
+                },
+            }
+        }
+        if self.batch {
+            return some(text(Json.Array(answers)))
+        }
+        if answers.is_empty() {
+            return none
+        }
+        return some(text(answers[0]))
+    }
+}
+
+/// A message's text read, as vanilla's pipeline reads it: as Gson's `JsonParser` reads it, text
+/// that isn't JSON answered with a parse error, then as `Connection.channelRead0` reads it, a
+/// request or a batch of them. `ready` is whether the server is made,
+/// `notificationManager.server()`, without which only `rpc.discover` may run. `log` gets what
+/// vanilla logs.
+pub fn read_text(given: String, ready: bool, log: mut List<Entry>) -> Message {
+    let value = match parse_lenient(given) {
+        ok(v) => v,
+        err(e) => {
+            let why = match e {
+                Unread.Syntax(said) => said.copy(),
+                Unread.Io => String("com.google.gson.JsonIOException"),
+            }
+            return Message { batch: false, steps: [Step.Answer(some(error_response(Json.Null, Code.Parse, some("com.google.gson.JsonSyntaxException: {why}"))))], cut: false }
+        },
+    }
+    return read_message(value, ready, mut log)
+}
+
+/// A message read, as `Connection.channelRead0` reads it.
+pub fn read_message(value: Json, ready: bool, log: mut List<Entry>) -> Message {
+    match value {
+        Json.Object(members) => return Message { batch: false, steps: [step(members, ready, mut log)], cut: false },
+        Json.Array(items) => {
+            var steps = List<Step>()
+            for item in items {
+                match item {
+                    Json.Object(members) => steps.push(step(members, ready, mut log)),
+                    _ => {
+                        log.push(Entry.warn("An exceptionCaught() event was fired, and it reached at the tail of the pipeline. It usually means the last handler in the pipeline did not handle the exception.\njava.lang.IllegalStateException: Not a JSON Object: {text(item)}"))
+                        return Message { batch: true, steps: steps, cut: true }
+                    },
+                }
+            }
+            return Message { batch: true, steps: steps, cut: false }
+        },
+        _ => return Message { batch: false, steps: [Step.Answer(some(error_response(Json.Null, Code.InvalidRequest, none)))], cut: false },
+    }
+}
+
+/// A request run on the server's thread, as `handleIncomingRequest` runs it, with `api`: its
+/// answer, none for a notification.
+pub fn run_request<A: Admin>(api: mut A, r: Run, client: i32) -> Json? {
+    return match call(mut api, r.name.copy(), r.params.copy(), client) {
+        ok(v) => match r.id {
+            some(id) => some(result_response(id.copy(), v)),
+            none => none,
+        },
+        err(e) => match r.id {
+            some(id) => some(error_response(id.copy(), e.code, e.data)),
+            none => none,
+        },
+    }
+}
+
+// One request object.
+fn step(o: List<Member>, ready: bool, log: mut List<Entry>) -> Step {
+    let unknown = Step.Answer(some(error_response(Json.Null, Code.Internal, some(String("Unknown error handling request - check server logs for stack trace")))))
+    let id = get(o, String("id"))
+    // `GsonHelper.getAsString(json, "method", null)`, which throws for a value that's no
+    // primitive.
+    var called: String? = none
+    if let v = get(o, String("method")) {
+        match v {
+            Json.Str(s) => called = some(s.copy()),
+            Json.Number(t) => called = some(t.copy()),
+            Json.Bool(b) => called = some(String(if b { "true" } else { "false" })),
+            _ => {
+                log.push(Entry.error("Error while handling rpc request: com.google.gson.JsonSyntaxException: Expected method to be a string, was {gson_type(v)}"))
+                return unknown
+            },
+        }
+    }
+    let result = get(o, String("result"))
+    let params = get(o, String("params"))
+    var error: List<Member>? = none
+    if let v = get(o, String("error")) {
+        match v {
+            Json.Object(e) => error = some(e.copy()),
+            _ => {
+                log.push(Entry.error("Error while handling rpc request: com.google.gson.JsonSyntaxException: Expected error to be a JsonObject, was {gson_type(v)}"))
+                return unknown
+            },
+        }
+    }
+    if let name = called {
+        if result == none and error == none {
+            if let i = id {
+                if not valid_request_id(i) {
+                    return Step.Answer(some(error_response(Json.Null, Code.InvalidRequest, some(String("Invalid request id - only String, Number and NULL supported")))))
+                }
+            }
+            return incoming(id, name, params, ready)
+        }
+    }
+    if called == none and result != none and error == none and id != none {
+        let i = id ?? Json.Null
+        let r = result ?? Json.Null
+        if is_number(i) {
+            // The server asks clients nothing, so no answer is one it's waiting for.
+            log.push(Entry.warn("Received unknown response (id: {response_id(i)}): {text(r)}"))
+        } else {
+            log.push(Entry.warn("Received respose {text(r)} with id {text(i)} we did not request"))
+        }
+        return Step.Answer(none)
+    }
+    if called == none and result == none {
+        if let e = error {
+            let shown = match id {
+                some(i) => text(i),
+                none => String("null"),
+            }
+            log.push(Entry.error("Received error (id: {shown}): {text(Json.Object(e))}"))
+            return Step.Answer(none)
+        }
+    }
+    return Step.Answer(some(error_response(id ?? Json.Null, Code.InvalidRequest, none)))
+}
+
+// `handleIncomingRequest`'s dispatch, as far as it can go off the server's thread.
+fn incoming(id: Json?, name: String, params: Json?, ready: bool) -> Step {
+    let (namespace, path) = method_key(name) else return refused(id, Code.InvalidRequest, "Failed to parse method value: {name}")
+    if namespace != "minecraft" {
+        return refused(id, Code.MethodNotFound, "Method not found: {name}")
+    }
+    if path == "rpc.discover" {
+        if params != none and not empty_array(params) {
+            return refused(id, Code.InvalidParams, String("Expected no params, or an empty array"))
+        }
+        return Step.Discover(id.copy())
+    }
+    if method(path) == none {
+        return refused(id, Code.MethodNotFound, "Method not found: {name}")
+    }
+    if not ready {
+        return refused(id, Code.InvalidRequest, "Method cannot be dispatched pre server initialization: {name}")
+    }
+    return Step.Run(Run { id: id.copy(), method: name.copy(), name: path, params: params.copy() })
+}
+
+// A request's error, where it has an ID to answer.
+fn refused(id: Json?, code: Code, data: String) -> Step {
+    return match id {
+        some(i) => Step.Answer(some(error_response(i.copy(), code, some(data.copy())))),
+        none => Step.Answer(none),
+    }
+}
+
+fn empty_array(v: Json?) -> bool {
+    return match v {
+        some(Json.Array(items)) => items.is_empty(),
+        _ => false,
+    }
+}
+
+// What Gson's `GsonHelper.getType` says a value is.
+fn gson_type(v: Json) -> String {
+    return match v {
+        Json.Null => String("null"),
+        Json.Array(_) => String("an array"),
+        Json.Object(_) => String("an object"),
+        Json.Bool(_) => String("a boolean"),
+        Json.Number(_) => String("a number"),
+        Json.Str(_) => String("a string"),
+    }
+}
+
+fn valid_request_id(v: Json) -> bool {
+    return match v {
+        Json.Null => true,
+        Json.Number(_) => true,
+        Json.Str(_) => true,
+        _ => false,
+    }
+}
+
+fn is_number(v: Json) -> bool {
+    return match v {
+        Json.Number(_) => true,
+        _ => false,
+    }
+}
+
+// A response's ID as `getAsInt` reads it.
+fn response_id(v: Json) -> i32 {
+    return match v {
+        Json.Number(t) => int_value(t),
+        _ => 0,
+    }
+}
+
+
+// --- Reading what's given, as DFU's codecs read it ---
+
+/// `Number.intValue` of a number Gson read, `LazilyParsedNumber`: `Integer.parseInt`, else
+/// `Long.parseLong` cut to 32 bits, else `BigDecimal.intValue`, the integer part's low 32 bits.
+pub fn int_value(t: String) -> i32 {
+    match parse_int(t.copy(), 10) {
+        ok(n) => return n,
+        err(_) => {},
+    }
+    match parse_long(t.copy(), 10) {
+        ok(n) => return i32.wrap(n),
+        err(_) => {},
+    }
+    // A decimal: its digits, where its point is, and its exponent.
+    var negative = false
+    var digits = String()
+    var point: i64 = 0
+    var seen_point = false
+    var exponent: i64 = 0
+    var i: usize = 0
+    if i < t.len() and (t.byte_at(i) == 45 or t.byte_at(i) == 43) {
+        negative = t.byte_at(i) == 45
+        i += 1
+    }
+    while i < t.len() {
+        let c = t.byte_at(i)
+        if c >= 48 and c <= 57 {
+            digits.push(rune(c))
+            if seen_point {
+                point += 1
+            }
+        } else if c == 46 {
+            seen_point = true
+        } else if c == 101 or c == 69 {
+            exponent = match parse_long(t[i + 1..], 10) {
+                ok(e) => e,
+                err(_) => 0,
+            }
+            break
+        } else {
+            return 0
+        }
+        i += 1
+    }
+    // The integer part: the digits before the point once the exponent has moved it.
+    let shift = exponent - point
+    var whole = String()
+    if shift >= 0 {
+        if shift > 4000 {
+            return 0
+        }
+        whole = digits.copy()
+        for _ in 0..shift {
+            whole.push('0')
+        }
+    } else {
+        let cut = i64.wrap(digits.len()) + shift
+        if cut <= 0 {
+            return 0
+        }
+        whole = digits[..usize.wrap(cut)]
+    }
+    let n = BigInt.parse(if whole.is_empty() { String("0") } else { whole }) ?? BigInt.zero()
+    let low = n.floor_mod(BigInt.from(4294967296i64)).to_i64() ?? 0
+    let v = i32.wrap(low)
+    return if negative { 0i32.wrapping_sub(v) } else { v }
+}
+
+fn read_bool(v: Json) -> bool ! String {
+    return match v {
+        Json.Bool(b) => b,
+        _ => fail "Not a boolean: {text(v)}",
+    }
+}
+
+fn read_int(v: Json) -> i32 ! String {
+    return match v {
+        Json.Number(t) => int_value(t),
+        _ => fail "Not a number: {text(v)}",
+    }
+}
+
+fn read_string(v: Json) -> String ! String {
+    return match v {
+        Json.Str(s) => s.copy(),
+        _ => fail "Not a string: {text(v)}",
+    }
+}
+
+fn read_object(v: Json) -> List<Member> ! String {
+    return match v {
+        Json.Object(o) => o.copy(),
+        _ => fail "Not a JSON object: {text(v)}",
+    }
+}
+
+fn read_list(v: Json) -> List<Json> ! String {
+    return match v {
+        Json.Array(items) => items.copy(),
+        _ => fail "Not a json array: {text(v)}",
+    }
+}
+
+// A field as `MapLike.get` gives it: none where it's missing or `null`.
+fn field(o: List<Member>, key: str) -> Json? {
+    let v = get(o, String(key)) else return none
+    return match v {
+        Json.Null => none,
+        _ => some(v),
+    }
+}
+
+// `fieldOf`: the field, or `No key ...`.
+fn required(o: List<Member>, key: str) -> Json ! String {
+    let v = field(o, key) else fail "No key {key} in MapLike[{text(Json.Object(o.copy()))}]"
+    return v
+}
+
+// The errors of a record's fields, joined as DFU joins them.
+fn joined(errors: List<String>) -> String {
+    var out = String()
+    for e in errors {
+        if not out.is_empty() {
+            out.push_str("; ")
+        }
+        out.push_str(e)
+    }
+    return out
+}
+
+/// A player as a client names one, `PlayerDto`: by UUID, name, or both.
+pub struct PlayerDto {
+    pub id: Uuid?
+    pub name: String?
+}
+
+fn read_player(v: Json) -> PlayerDto ! String {
+    let o = try read_object(v)
+    var errors = List<String>()
+    var id: Uuid? = none
+    if let given = field(o, "id") {
+        match read_string(given) {
+            ok(s) => {
+                match parse_uuid(s) {
+                    ok(u) => id = some(u),
+                    err(e) => errors.push("Invalid UUID {s}: {e}"),
+                }
+            },
+            err(e) => errors.push(e),
+        }
+    }
+    var name: String? = none
+    if let given = field(o, "name") {
+        match read_string(given) {
+            ok(s) => name = some(s),
+            err(e) => errors.push(e),
+        }
+    }
+    if not errors.is_empty() {
+        fail joined(errors)
+    }
+    return PlayerDto { id: id, name: name }
+}
+
+fn read_players(v: Json) -> List<PlayerDto> ! String {
+    let items = try read_list(v)
+    var out = List<PlayerDto>()
+    var errors = List<String>()
+    for item in items {
+        match read_player(item) {
+            ok(p) => out.push(p),
+            err(e) => errors.push(e),
+        }
+    }
+    if not errors.is_empty() {
+        fail joined(errors)
+    }
+    return out
+}
+
+/// `UUID.fromString`, with the message of the exception it throws.
+pub fn parse_uuid(s: String) -> Uuid ! String {
+    if s.len() > 36 {
+        fail String("UUID string too large")
+    }
+    var dashes = List<usize>()
+    for i in 0..s.len() {
+        if s.byte_at(i) == 45 {
+            dashes.push(i)
+        }
+    }
+    if dashes.len() != 4 {
+        fail "Invalid UUID string: {s}"
+    }
+    let parts = [s[..dashes[0]], s[dashes[0] + 1..dashes[1]], s[dashes[1] + 1..dashes[2]], s[dashes[2] + 1..dashes[3]], s[dashes[3] + 1..]]
+    var values = List<i64>()
+    for p in parts {
+        if p.is_empty() or p.len() > 16 {
+            fail "Invalid UUID string: {s}"
+        }
+        var v: i64 = 0
+        for i in 0..p.len() {
+            let c = p.byte_at(i)
+            let d: i64 = if c >= 48 and c <= 57 { i64(c - 48) } else if c >= 97 and c <= 102 { i64(c - 87) } else if c >= 65 and c <= 70 { i64(c - 55) } else { -1 }
+            if d < 0 {
+                fail "Invalid UUID string: {s}"
+            }
+            v = (v << 4) | d
+        }
+        values.push(v)
+    }
+    let most = ((values[0] & 0xFFFFFFFF) << 32) | ((values[1] & 0xFFFF) << 16) | (values[2] & 0xFFFF)
+    let least = ((values[3] & 0xFFFF) << 48) | (values[4] & 0xFFFFFFFFFFFF)
+    return Uuid.new(most, least)
+}
+
+/// A time as Java's `Instant` holds it: seconds since 1970, and nanoseconds into the second.
+pub struct Instant {
+    pub seconds: i64
+    pub nanos: i32
+}
+
+impl Instant {
+    /// The instant of a `Date`, milliseconds since 1970, `Date.toInstant`.
+    pub fn of_millis(ms: i64) -> Instant {
+        return Instant { seconds: ms.floor_div(1000), nanos: i32.wrap(ms.floor_mod(1000)) * 1000000 }
+    }
+
+    /// `Date.from`: its milliseconds since 1970.
+    pub fn millis(self) -> i64 {
+        return self.seconds * 1000 + i64(self.nanos / 1000000)
+    }
+}
+
+// `Instant.hashCode`.
+fn instant_hash(i: Instant?) -> i32 {
+    let at = i else return 0
+    return i32.wrap(at.seconds ^ i64.wrap(u64.wrap(at.seconds) >> 32)).wrapping_add(at.nanos.wrapping_mul(51))
+}
+
+/// `DateTimeFormatter.ISO_INSTANT.format`.
+pub fn format_instant(at: Instant) -> String {
+    let days = at.seconds.floor_div(86400)
+    let secs = at.seconds.floor_mod(86400)
+    let (year, month, day) = civil_from_days(days)
+    var out = if year > 9999 { "+{year}" } else if year < 0 { "-{pad(-year, 4)}" } else { pad(year, 4) }
+    out.push_str("-{pad(month, 2)}-{pad(day, 2)}T{pad(secs / 3600, 2)}:{pad(secs / 60 % 60, 2)}:{pad(secs % 60, 2)}")
+    if at.nanos > 0 {
+        if at.nanos % 1000000 == 0 {
+            out.push_str(".{pad(i64(at.nanos / 1000000), 3)}")
+        } else if at.nanos % 1000 == 0 {
+            out.push_str(".{pad(i64(at.nanos / 1000), 6)}")
+        } else {
+            out.push_str(".{pad(i64(at.nanos), 9)}")
+        }
+    }
+    out.push('Z')
+    return out
+}
+
+fn pad(n: i64, width: usize) -> String {
+    var s = "{n}"
+    while s.len() < width {
+        s = "0{s}"
+    }
+    return s
+}
+
+// The year, month and day of the day `days` after 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = z.floor_div(146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    return (if month <= 2 { y + 1 } else { y }, month, d)
+}
+
+// Days from 1970-01-01 to the date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y.floor_div(400)
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+fn leap(year: i64) -> bool {
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+}
+
+fn month_length(year: i64, month: i64) -> i64 {
+    return match month {
+        2 => if leap(year) { 29 } else { 28 },
+        4 => 30,
+        6 => 30,
+        9 => 30,
+        11 => 30,
+        _ => 31,
+    }
+}
+
+/// `DateTimeFormatter.ISO_INSTANT.parse`, as `ExtraCodecs.INSTANT_ISO8601` reads an instant:
+/// `2030-01-02T03:04:05Z`, with up to 9 digits of a second and an offset in place of `Z`, in
+/// either case. What it can't read fails with the message of Java's
+/// `DateTimeParseException`.
+pub fn parse_instant(s: String) -> Instant ! String {
+    var at: usize = 0
+    // The year: 4 digits, or more after a sign.
+    var negative = false
+    var signed = false
+    if at < s.len() and (s.byte_at(at) == 43 or s.byte_at(at) == 45) {
+        negative = s.byte_at(at) == 45
+        signed = true
+        at += 1
+    }
+    let year_start = at
+    while at < s.len() and at - year_start < 10 and digit(s.byte_at(at)) {
+        at += 1
+    }
+    let year_digits = at - year_start
+    if year_digits < 4 or (year_digits > 4 and not signed) {
+        fail unparsed(s, 0)
+    }
+    var year = i64.parse(s[year_start..at]) ?? 0
+    if negative {
+        year = -year
+    }
+    let date_fields: List<u8> = [45, 45, 84, 58, 58]
+    var values: List<i64> = []
+    for sep in date_fields {
+        if at >= s.len() or not (s.byte_at(at) == sep or (sep == 84 and s.byte_at(at) == 116)) {
+            fail unparsed(s, at)
+        }
+        at += 1
+        if at + 2 > s.len() or not digit(s.byte_at(at)) or not digit(s.byte_at(at + 1)) {
+            fail unparsed(s, at)
+        }
+        values.push(i64(s.byte_at(at) - 48) * 10 + i64(s.byte_at(at + 1) - 48))
+        at += 2
+    }
+    var nanos: i64 = 0
+    if at < s.len() and s.byte_at(at) == 46 {
+        at += 1
+        var count = 0
+        while at < s.len() and count < 9 and digit(s.byte_at(at)) {
+            nanos = nanos * 10 + i64(s.byte_at(at) - 48)
+            at += 1
+            count += 1
+        }
+        while count < 9 {
+            nanos *= 10
+            count += 1
+        }
+    }
+    // The offset: `Z`, or `+HH:MM` with perhaps `:ss`.
+    var offset: i64 = 0
+    if at < s.len() and (s.byte_at(at) == 90 or s.byte_at(at) == 122) {
+        at += 1
+    } else if at < s.len() and (s.byte_at(at) == 43 or s.byte_at(at) == 45) {
+        let sign: i64 = if s.byte_at(at) == 45 { -1 } else { 1 }
+        let start = at
+        at += 1
+        var parts: List<i64> = []
+        var k = 0
+        while k < 3 {
+            if k > 0 {
+                if at >= s.len() or s.byte_at(at) != 58 {
+                    if k == 2 {
+                        break
+                    }
+                    fail unparsed(s, start)
+                }
+                at += 1
+            }
+            if at + 2 > s.len() or not digit(s.byte_at(at)) or not digit(s.byte_at(at + 1)) {
+                fail unparsed(s, start)
+            }
+            parts.push(i64(s.byte_at(at) - 48) * 10 + i64(s.byte_at(at + 1) - 48))
+            at += 2
+            k += 1
+        }
+        let secs = parts[0] * 3600 + parts[1] * 60 + (if parts.len() > 2 { parts[2] } else { 0 })
+        if parts[0] > 18 or parts[1] > 59 or (parts.len() > 2 and parts[2] > 59) {
+            fail unparsed(s, start)
+        }
+        offset = sign * secs
+    } else {
+        fail unparsed(s, at)
+    }
+    if at < s.len() {
+        fail "Text '{s}' could not be parsed, unparsed text found at index {at}"
+    }
+    let (month, day, minute) = (values[0], values[1], values[3])
+    var (hour, second) = (values[2], values[4])
+    var extra_days: i64 = 0
+    if hour == 24 and minute == 0 and second == 0 and nanos == 0 {
+        hour = 0
+        extra_days = 1
+    } else if hour == 23 and minute == 59 and second == 60 {
+        second = 59
+    }
+    let y = year % 10000
+    if month < 1 or month > 12 or day < 1 or day > month_length(y, month) or hour > 23 or minute > 59 or second > 59 {
+        fail unparsed(s, 0)
+    }
+    let days = days_from_civil(y, month, day) + extra_days
+    let seconds = days * 86400 + hour * 3600 + minute * 60 + second - offset + (year / 10000) * 315569520000
+    return Instant { seconds: seconds, nanos: i32.wrap(nanos) }
+}
+
+fn unparsed(s: String, at: usize) -> String {
+    return "Text '{s}' could not be parsed at index {at}"
+}
+
+fn digit(c: u8) -> bool {
+    return c >= 48 and c <= 57
+}
+
+/// A text message, `Message`: a translation key with its arguments, or literal text.
+pub struct MessageDto {
+    pub literal: String?
+    pub translatable: String?
+    pub params: List<String>?
+}
+
+impl MessageDto {
+    /// `asComponent`: the translation, with its arguments as text, else the literal text, else
+    /// none.
+    pub fn component(self) -> Component? {
+        if let key = self.translatable {
+            var args = List<Component>()
+            if let ps = self.params {
+                for p in ps {
+                    args.push(Component.literal(p))
+                }
+            }
+            return some(Component.translatable(key, args))
+        }
+        let l = self.literal else return none
+        return some(Component.literal(l))
+    }
+}
+
+fn read_message_dto(v: Json) -> MessageDto ! String {
+    let o = try read_object(v)
+    var errors = List<String>()
+    var literal: String? = none
+    if let given = field(o, "literal") {
+        match read_string(given) {
+            ok(s) => literal = some(s),
+            err(e) => errors.push(e),
+        }
+    }
+    var translatable: String? = none
+    if let given = field(o, "translatable") {
+        match read_string(given) {
+            ok(s) => translatable = some(s),
+            err(e) => errors.push(e),
+        }
+    }
+    // `lenientOptionalFieldOf`: one that doesn't read is none.
+    var params: List<String>? = none
+    if let given = field(o, "translatableParams") {
+        match read_strings(given) {
+            ok(ps) => params = some(ps),
+            err(_) => {},
+        }
+    }
+    if not errors.is_empty() {
+        fail joined(errors)
+    }
+    return MessageDto { literal: literal, translatable: translatable, params: params }
+}
+
+fn read_strings(v: Json) -> List<String> ! String {
+    let items = try read_list(v)
+    var out = List<String>()
+    var errors = List<String>()
+    for item in items {
+        match read_string(item) {
+            ok(s) => out.push(s),
+            err(e) => errors.push(e),
+        }
+    }
+    if not errors.is_empty() {
+        fail joined(errors)
+    }
+    return out
+}
+
+fn opt_string(o: List<Member>, key: str, errors: mut List<String>) -> String? {
+    let given = field(o, key) else return none
+    return match read_string(given) {
+        ok(s) => some(s),
+        err(e) => {
+            errors.push(e)
+            none
+        },
+    }
+}
+
+fn opt_instant(o: List<Member>, key: str, errors: mut List<String>) -> Instant? {
+    let given = field(o, key) else return none
+    return match read_string(given) {
+        ok(s) => match parse_instant(s) {
+            ok(i) => some(i),
+            err(e) => {
+                errors.push(e)
+                none
+            },
+        },
+        err(e) => {
+            errors.push(e)
+            none
+        },
+    }
+}
+
+fn opt_player(o: List<Member>, key: str, errors: mut List<String>) -> PlayerDto? {
+    let given = field(o, key) else return none
+    return match read_player(given) {
+        ok(p) => some(p),
+        err(e) => {
+            errors.push(e)
+            none
+        },
+    }
+}
+
+fn required_player(o: List<Member>, key: str, errors: mut List<String>) -> PlayerDto? {
+    let given = match required(o, key) {
+        ok(g) => g,
+        err(e) => {
+            errors.push(e)
+            return none
+        },
+    }
+    return match read_player(given) {
+        ok(p) => some(p),
+        err(e) => {
+            errors.push(e)
+            none
+        },
+    }
+}
+
+/// A player's ban as a client gives one, `UserBanDto`.
+pub struct UserBanDto {
+    pub player: PlayerDto
+    pub reason: String?
+    pub source: String?
+    pub expires: Instant?
+}
+
+fn read_user_bans(v: Json) -> List<UserBanDto> ! String {
+    let items = try read_list(v)
+    var out = List<UserBanDto>()
+    var failures = List<String>()
+    for item in items {
+        match read_object(item) {
+            ok(o) => {
+                var errors = List<String>()
+                let player = required_player(o, "player", mut errors)
+                let reason = opt_string(o, "reason", mut errors)
+                let source = opt_string(o, "source", mut errors)
+                let expires = opt_instant(o, "expires", mut errors)
+                if not errors.is_empty() {
+                    failures.push(joined(errors))
+                } else if let p = player {
+                    out.push(UserBanDto { player: p, reason: reason, source: source, expires: expires })
+                }
+            },
+            err(e) => failures.push(e),
+        }
+    }
+    if not failures.is_empty() {
+        fail joined(failures)
+    }
+    return out
+}
+
+/// An address's ban as a client gives one to `ip_bans/add`, `IncomingIpBanDto`: by the address,
+/// or by a player on now.
+pub struct IncomingIpBanDto {
+    pub player: PlayerDto?
+    pub ip: String?
+    pub reason: String?
+    pub source: String?
+    pub expires: Instant?
+}
+
+fn read_incoming_ip_bans(v: Json) -> List<IncomingIpBanDto> ! String {
+    let items = try read_list(v)
+    var out = List<IncomingIpBanDto>()
+    var failures = List<String>()
+    for item in items {
+        match read_object(item) {
+            ok(o) => {
+                var errors = List<String>()
+                let player = opt_player(o, "player", mut errors)
+                let ip = opt_string(o, "ip", mut errors)
+                let reason = opt_string(o, "reason", mut errors)
+                let source = opt_string(o, "source", mut errors)
+                let expires = opt_instant(o, "expires", mut errors)
+                if errors.is_empty() {
+                    out.push(IncomingIpBanDto { player: player, ip: ip, reason: reason, source: source, expires: expires })
+                } else {
+                    failures.push(joined(errors))
+                }
+            },
+            err(e) => failures.push(e),
+        }
+    }
+    if not failures.is_empty() {
+        fail joined(failures)
+    }
+    return out
+}
+
+/// An address's ban, `IpBanDto`.
+pub struct IpBanDto {
+    pub ip: String
+    pub reason: String?
+    pub source: String?
+    pub expires: Instant?
+}
+
+fn read_ip_bans(v: Json) -> List<IpBanDto> ! String {
+    let items = try read_list(v)
+    var out = List<IpBanDto>()
+    var failures = List<String>()
+    for item in items {
+        match read_object(item) {
+            ok(o) => {
+                var errors = List<String>()
+                var ip: String? = none
+                match required(o, "ip") {
+                    ok(given) => {
+                        match read_string(given) {
+                            ok(s) => ip = some(s),
+                            err(e) => errors.push(e),
+                        }
+                    },
+                    err(e) => errors.push(e),
+                }
+                let reason = opt_string(o, "reason", mut errors)
+                let source = opt_string(o, "source", mut errors)
+                let expires = opt_instant(o, "expires", mut errors)
+                if not errors.is_empty() {
+                    failures.push(joined(errors))
+                } else if let i = ip {
+                    out.push(IpBanDto { ip: i, reason: reason, source: source, expires: expires })
+                }
+            },
+            err(e) => failures.push(e),
+        }
+    }
+    if not failures.is_empty() {
+        fail joined(failures)
+    }
+    return out
+}
+
+/// An op as a client gives one, `OperatorDto`: their level, `PermissionLevel.byId`, and whether
+/// they may join a full server, each where it's given.
+pub struct OperatorDto {
+    pub player: PlayerDto
+    pub level: i32?
+    pub bypass: bool?
+}
+
+fn read_operators(v: Json) -> List<OperatorDto> ! String {
+    let items = try read_list(v)
+    var out = List<OperatorDto>()
+    var failures = List<String>()
+    for item in items {
+        match read_object(item) {
+            ok(o) => {
+                var errors = List<String>()
+                let player = required_player(o, "player", mut errors)
+                var level: i32? = none
+                if let given = field(o, "permissionLevel") {
+                    match read_int(given) {
+                        ok(n) => level = some(permission_level(n)),
+                        err(e) => errors.push(e),
+                    }
+                }
+                var bypass: bool? = none
+                if let given = field(o, "bypassesPlayerLimit") {
+                    match read_bool(given) {
+                        ok(b) => bypass = some(b),
+                        err(e) => errors.push(e),
+                    }
+                }
+                if not errors.is_empty() {
+                    failures.push(joined(errors))
+                } else if let p = player {
+                    out.push(OperatorDto { player: p, level: level, bypass: bypass })
+                }
+            },
+            err(e) => failures.push(e),
+        }
+    }
+    if not failures.is_empty() {
+        fail joined(failures)
+    }
+    return out
+}
+
+/// `PermissionLevel.byId`: kept from 0 to 4.
+pub fn permission_level(n: i32) -> i32 {
+    return n.max(0).min(4)
+}
+
+/// A player to kick, and why, `KickDto`.
+pub struct KickDto {
+    pub player: PlayerDto
+    pub message: MessageDto?
+}
+
+fn read_kicks(v: Json) -> List<KickDto> ! String {
+    let items = try read_list(v)
+    var out = List<KickDto>()
+    var failures = List<String>()
+    for item in items {
+        match read_object(item) {
+            ok(o) => {
+                var errors = List<String>()
+                let player = required_player(o, "player", mut errors)
+                var message: MessageDto? = none
+                if let given = field(o, "message") {
+                    match read_message_dto(given) {
+                        ok(dto) => message = some(dto),
+                        err(e) => errors.push(e),
+                    }
+                }
+                if not errors.is_empty() {
+                    failures.push(joined(errors))
+                } else if let p = player {
+                    out.push(KickDto { player: p, message: message })
+                }
+            },
+            err(e) => failures.push(e),
+        }
+    }
+    if not failures.is_empty() {
+        fail joined(failures)
+    }
+    return out
+}
+
+/// A system message to send, `SystemMessage`: to the players named, where they're given, or to
+/// everyone.
+pub struct SystemMessageDto {
+    pub message: MessageDto
+    pub overlay: bool
+    pub receivers: List<PlayerDto>?
+}
+
+fn read_system_message(v: Json) -> SystemMessageDto ! String {
+    let o = try read_object(v)
+    var errors = List<String>()
+    var message: MessageDto? = none
+    match required(o, "message") {
+        ok(given) => {
+            match read_message_dto(given) {
+                ok(dto) => message = some(dto),
+                err(e) => errors.push(e),
+            }
+        },
+        err(e) => errors.push(e),
+    }
+    var overlay = false
+    match required(o, "overlay") {
+        ok(given) => {
+            match read_bool(given) {
+                ok(b) => overlay = b,
+                err(e) => errors.push(e),
+            }
+        },
+        err(e) => errors.push(e),
+    }
+    // `lenientOptionalFieldOf`.
+    var receivers: List<PlayerDto>? = none
+    if let given = field(o, "receivingPlayers") {
+        match read_players(given) {
+            ok(ps) => receivers = some(ps),
+            err(_) => {},
+        }
+    }
+    if not errors.is_empty() {
+        fail joined(errors)
+    }
+    let dto = message else fail String("No key message")
+    return SystemMessageDto { message: dto, overlay: overlay, receivers: receivers }
+}
+
+/// A game rule and its value, true as 1 and false as 0, as `GameRuleUpdate` reads one: by its
+/// key, dispatched on the game rule registry, with the value its codec reads.
+pub fn read_rule_update(v: Json) -> (String, i32) ! String {
+    let o = try read_object(v)
+    let key_value = try required(o, "key")
+    let key = try read_string(key_value)
+    let id = try rule_id(key)
+    let number = rule_is_number(id.copy()) else fail "Unknown registry key in ResourceKey[minecraft:root / minecraft:game_rule]: minecraft:{id}"
+    let given = try required(o, "value")
+    if number {
+        let n = try read_int(given)
+        let (low, high) = rule_range(id.copy()) ?? (0, 2147483647)
+        if n < low or n > high {
+            fail "Value {n} outside of range [{low}:{high}]"
+        }
+        return (id, n)
+    }
+    let b = try read_bool(given)
+    return (id, if b { 1 } else { 0 })
+}
+
+// A game rule's key, as `Identifier.read` reads it, without its `minecraft:` namespace; or
+// the registry's error for any other's.
+fn rule_id(key: String) -> String ! String {
+    var namespace = String("minecraft")
+    var path = key.copy()
+    if let colon = key.find(":") {
+        path = key[colon + 1..]
+        if colon > 0 {
+            namespace = key[..colon]
+            if not valid_namespace(namespace) {
+                fail "Not a valid resource location: {key} Non [a-z0-9_.-] character in namespace of identifier: {namespace}:{path}"
+            }
+        }
+    }
+    if not valid_path(path) {
+        fail "Not a valid resource location: {key} Non [a-z0-9/._-] character in path of location: {namespace}:{path}"
+    }
+    if namespace != "minecraft" {
+        fail "Unknown registry key in ResourceKey[minecraft:root / minecraft:game_rule]: {namespace}:{path}"
+    }
+    return path
+}
+
+// --- Writing results ---
+
+/// A player as `PlayerDto` writes one: their UUID and name.
+pub fn player_json(n: Named) -> Json {
+    return Json.Object([member("id", Json.Str(n.id.to_string())), member("name", string(n.name))])
+}
+
+fn dto_json(p: PlayerDto) -> Json {
+    var members = List<Member>()
+    if let id = p.id {
+        members.push(member("id", Json.Str(id.to_string())))
+    }
+    if let name = p.name {
+        members.push(member("name", string(name)))
+    }
+    return Json.Object(members)
+}
+
+/// An op, as the server lists one.
+pub struct Operator {
+    pub named: Named
+    pub level: i32
+    pub bypass: bool
+}
+
+/// An op as `OperatorDto` writes one.
+pub fn operator_json(o: Operator) -> Json {
+    return Json.Object([member("player", player_json(o.named)), member("permissionLevel", int(o.level)), member("bypassesPlayerLimit", Json.Bool(o.bypass))])
+}
+
+/// A player's ban, as the server lists one: why, `none` for the default reason; by whom; and when
+/// it ends, in milliseconds since 1970, `none` for never.
+pub struct UserBan {
+    pub named: Named
+    pub reason: String?
+    pub source: String
+    pub expires: i64?
+}
+
+/// A player's ban as `UserBanDto` writes one.
+pub fn user_ban_json(b: UserBan) -> Json {
+    var members: List<Member> = [member("player", player_json(b.named))]
+    if let r = b.reason {
+        members.push(member("reason", string(r)))
+    }
+    members.push(member("source", string(b.source)))
+    if let e = b.expires {
+        members.push(member("expires", Json.Str(format_instant(Instant.of_millis(e)))))
+    }
+    return Json.Object(members)
+}
+
+/// An address's ban, as the server lists one.
+pub struct IpBan {
+    pub ip: String
+    pub reason: String?
+    pub source: String
+    pub expires: i64?
+}
+
+/// An address's ban as `IpBanDto` writes one.
+pub fn ip_ban_json(b: IpBan) -> Json {
+    var members: List<Member> = [member("ip", string(b.ip))]
+    if let r = b.reason {
+        members.push(member("reason", string(r)))
+    }
+    members.push(member("source", string(b.source)))
+    if let e = b.expires {
+        members.push(member("expires", Json.Str(format_instant(Instant.of_millis(e)))))
+    }
+    return Json.Object(members)
+}
+
+/// A game rule as the typed `GameRuleUpdate` writes one: its type, its value and its key.
+pub fn rule_json(name: String, value: i32) -> Json {
+    let number = rule_is_number(name.copy()) ?? false
+    let v = if number { int(value) } else { Json.Bool(value != 0) }
+    return Json.Object([member("type", Json.Str(String(if number { "integer" } else { "boolean" }))), member("value", v), member("key", Json.Str("minecraft:{name}"))])
+}
+
+/// The server's state as `ServerState` writes it: whether it has started, the players on, left
+/// out where there are none, and its version.
+pub fn status_json(started: bool, players: List<Named>, version: String, protocol: i32) -> Json {
+    var members: List<Member> = [member("started", Json.Bool(started))]
+    if not players.is_empty() {
+        var items = List<Json>()
+        for p in players {
+            items.push(player_json(p))
+        }
+        members.push(member("players", Json.Array(items)))
+    }
+    members.push(member("version", Json.Object([member("name", string(version)), member("protocol", int(protocol))])))
+    return Json.Object(members)
+}
+
+// `NameAndId.toString`.
+fn named_text(n: Named) -> String {
+    return "NameAndId[id={n.id.to_string()}, name={n.name}]"
+}
+
+// --- What the server does for the methods ---
+
+/// A setting `serversettings/...` gets and sets.
+pub enum Setting {
+    Autosave
+    Difficulty
+    EnforceAllowlist
+    UseAllowlist
+    MaxPlayers
+    PauseWhenEmpty
+    IdleTimeout
+    AllowFlight
+    Motd
+    SpawnProtection
+    ForceGameMode
+    GameMode
+    ViewDistance
+    SimulationDistance
+    AcceptTransfers
+    HeartbeatInterval
+    OperatorLevel
+    HideOnlinePlayers
+    StatusReplies
+    EntityBroadcastRange
+}
+
+/// A setting's value.
+pub enum Value {
+    Bool(bool)
+    Int(i32)
+    Text(String)
+    Level(Difficulty)
+    Mode(GameType)
+}
+
+/// What the methods need of the server, as vanilla's `MinecraftApi` services give it. Each
+/// runs on the server's thread. `client` is the connection's number, which vanilla's log lines
+/// name.
+pub interface Admin {
+    /// Logs a line for the connection, as `JsonRpcLogger` logs it: `RPC Connection #N: line`.
+    fn rpc_log(mut self, client: i32, line: String)
+    /// Whether the server has started, `isReady`: it has ticked once.
+    fn rpc_ready(self) -> bool
+    /// The players on, in the order they joined.
+    fn rpc_players(self) -> List<Named>
+    /// The player on with the UUID, `getPlayer`.
+    fn rpc_player(self, id: Uuid) -> Named?
+    /// The first player on whose name is `name` in any case, `getPlayerByName`.
+    fn rpc_player_named(self, name: String) -> Named?
+    /// The address the player on with the UUID plays from, `getIpAddress`.
+    fn rpc_player_ip(self, id: Uuid) -> String?
+    /// The players on who play from the address, `getPlayersWithAddress`.
+    fn rpc_players_from(self, ip: String) -> List<Uuid>
+    /// `getUser`: by UUID, as the cache knows it, else as Mojang's services do; else by name,
+    /// as `nameToIdCache().get` finds it.
+    fn rpc_user(mut self, id: Uuid?, name: String?) -> Named?
+    /// The player on with the UUID taken out of the player list, `PlayerList.remove`.
+    fn rpc_remove(mut self, id: Uuid)
+    /// The player with the UUID disconnected with the reason, `connection.disconnect`, whether
+    /// or not they're still in the list.
+    fn rpc_kick(mut self, id: Uuid, reason: own Component)
+    /// A system message to the player on with the UUID, `sendSystemMessage(message, overlay)`.
+    fn rpc_tell(mut self, id: Uuid, message: own Component, overlay: bool)
+    /// The allowlist, in its order.
+    fn rpc_allowlist(self) -> List<Named>
+    /// `UserWhiteList.add`.
+    fn rpc_allow(mut self, n: Named)
+    /// `UserWhiteList.remove`.
+    fn rpc_disallow(mut self, n: Named)
+    /// `UserWhiteList.clear`.
+    fn rpc_clear_allowlist(mut self)
+    /// `kickUnlistedPlayers`.
+    fn rpc_kick_unlisted(mut self)
+    /// The ops, in their list's order.
+    fn rpc_operators(self) -> List<Operator>
+    /// `PlayerList.op`: the player made an op at the level, else `op-permission-level`, who
+    /// may join a full server where it says so, else where they could.
+    fn rpc_op(mut self, n: Named, level: i32?, bypass: bool?)
+    /// `PlayerList.deop`.
+    fn rpc_deop(mut self, n: Named)
+    /// `ServerOpList.clear`.
+    fn rpc_clear_operators(mut self)
+    /// The players' bans, in their list's order.
+    fn rpc_bans(self) -> List<UserBan>
+    /// `UserBanList.add`, made now.
+    fn rpc_ban(mut self, b: UserBan)
+    /// `UserBanList.remove`.
+    fn rpc_unban(mut self, n: Named)
+    /// `UserBanList.clear`.
+    fn rpc_clear_bans(mut self)
+    /// The addresses' bans, in their list's order.
+    fn rpc_ip_bans(self) -> List<IpBan>
+    /// `IpBanList.add`, made now.
+    fn rpc_ban_ip(mut self, b: IpBan)
+    /// `IpBanList.remove`.
+    fn rpc_unban_ip(mut self, ip: String)
+    /// `IpBanList.clear`.
+    fn rpc_clear_ip_bans(mut self)
+    /// `saveEverything(true, flush, true)`: whether it saved.
+    fn rpc_save(mut self, flush: bool) -> bool
+    /// `halt(false)`, once the method's answered.
+    fn rpc_halt(mut self)
+    /// The text of a component, `getString`.
+    fn rpc_text(self, c: Component) -> String
+    /// A setting's value.
+    fn rpc_setting(self, s: Setting) -> Value
+    /// A setting set, as `DedicatedServer` sets it. The heartbeat's interval may not be, which it
+    /// says.
+    fn rpc_set(mut self, s: Setting, v: Value) -> bool
+    /// The game rules, each with its value, true as 1 and false as 0.
+    fn rpc_rules(self) -> List<(String, i32)>
+    /// `GameRules.set`: the rule `name`, without its namespace, set, as the server does.
+    fn rpc_set_rule(mut self, name: String, value: i32)
+}
+
+/// Runs the method `name`, without its namespace, with its parameters, `params`, as
+/// `IncomingRpcMethod.apply` runs it: its parameter read, its service run, and its result
+/// written. `version` and `protocol` are the game's, for `server/status`.
+pub fn call<A: Admin>(api: mut A, name: String, params: Json?, client: i32) -> Json ! RpcError {
+    let info = method(name) else fail RpcError { code: Code.MethodNotFound, data: some("Method not found: {name}") }
+    var given: Json? = none
+    if let (param_name, _) = info.param {
+        let p = params else fail invalid_params(String("Expected params as array or named"))
+        match p {
+            Json.Object(o) => {
+                let v = get(o, String(param_name)) else fail invalid_params("Params passed by-name, but expected param [{param_name}] does not exist")
+                given = some(v)
+            },
+            Json.Array(items) => {
+                if items.len() != 1 {
+                    fail invalid_params(String("Expected exactly one element in the params array"))
+                }
+                given = some(items[0].copy())
+            },
+            _ => fail invalid_params(String("Expected params as array or named")),
+        }
+    } else if params != none and not empty_array(params) {
+        fail invalid_params(String("Expected no params, or an empty array"))
+    }
+    return match run(mut api, name, given, client) {
+        ok(r) => r,
+        err(e) => fail invalid_params(e),
+    }
+}
+
+// The service behind the method, with its parameter; a parameter that doesn't read fails with
+// DFU's message.
+fn run<A: Admin>(api: mut A, name: String, p: Json?, client: i32) -> Json ! String {
+    let v = p.copy() ?? Json.Null
+    if name == "allowlist" {
+        return allowlist_json(api)
+    } else if name == "allowlist/set" {
+        let players = try read_players(v)
+        let wanted = users(mut api, players)
+        var target = JavaHashSet<NamedKey>()
+        for n in wanted {
+            target.insert(NamedKey { n: n.copy() })
+        }
+        var current = JavaHashSet<NamedKey>()
+        for n in api.rpc_allowlist() {
+            current.insert(NamedKey { n: n.copy() })
+        }
+        for k in current {
+            if not target.contains(k) {
+                api.rpc_log(client, "Remove player '{named_text(k.n)}' from allowlist")
+                api.rpc_disallow(k.n.copy())
+            }
+        }
+        for k in target {
+            if not current.contains(k) {
+                api.rpc_log(client, "Add player '{named_text(k.n)}' to allowlist")
+                api.rpc_allow(k.n.copy())
+            }
+        }
+        api.rpc_log(client, String("Kick unlisted players"))
+        api.rpc_kick_unlisted()
+        return allowlist_json(api)
+    } else if name == "allowlist/add" {
+        let players = try read_players(v)
+        for n in users(mut api, players) {
+            api.rpc_log(client, "Add player '{named_text(n)}' to allowlist")
+            api.rpc_allow(n)
+        }
+        return allowlist_json(api)
+    } else if name == "allowlist/remove" {
+        let players = try read_players(v)
+        for n in users(mut api, players) {
+            api.rpc_log(client, "Remove player '{named_text(n)}' from allowlist")
+            api.rpc_disallow(n)
+        }
+        api.rpc_log(client, String("Kick unlisted players"))
+        api.rpc_kick_unlisted()
+        return allowlist_json(api)
+    } else if name == "allowlist/clear" {
+        api.rpc_log(client, String("Clear allowlist"))
+        api.rpc_clear_allowlist()
+        return allowlist_json(api)
+    } else if name == "bans" {
+        return bans_json(api)
+    } else if name == "bans/add" {
+        let bans = try read_user_bans(v)
+        for b in bans {
+            let n = api.rpc_user(b.player.id, b.player.name.copy()) else continue
+            let ban = UserBan { named: n.copy(), reason: b.reason.copy(), source: b.source.copy() ?? String("Management server"), expires: millis_of(b.expires) }
+            add_ban(mut api, ban, client)
+        }
+        return bans_json(api)
+    } else if name == "bans/set" {
+        let bans = try read_user_bans(v)
+        var target = JavaHashSet<BanKey>()
+        for b in bans {
+            let n = api.rpc_user(b.player.id, b.player.name.copy()) else continue
+            target.insert(BanKey { n: n, reason: b.reason.copy(), source: b.source.copy() ?? String("Management server"), expires: b.expires })
+        }
+        var current = JavaHashSet<BanKey>()
+        for b in api.rpc_bans() {
+            current.insert(BanKey { n: b.named.copy(), reason: b.reason.copy(), source: b.source.copy(), expires: instant_of(b.expires) })
+        }
+        for k in current {
+            if not target.contains(k) {
+                api.rpc_log(client, "Remove player '{named_text(k.n)}' from banlist")
+                api.rpc_unban(k.n.copy())
+            }
+        }
+        for k in target {
+            if not current.contains(k) {
+                add_ban(mut api, UserBan { named: k.n.copy(), reason: k.reason.copy(), source: k.source.copy(), expires: millis_of(k.expires) }, client)
+            }
+        }
+        return bans_json(api)
+    } else if name == "bans/remove" {
+        let players = try read_players(v)
+        for n in users(mut api, players) {
+            api.rpc_log(client, "Remove player '{named_text(n)}' from banlist")
+            api.rpc_unban(n)
+        }
+        return bans_json(api)
+    } else if name == "bans/clear" {
+        api.rpc_clear_bans()
+        return bans_json(api)
+    } else if name == "ip_bans" {
+        return ip_bans_json(api)
+    } else if name == "ip_bans/add" {
+        let bans = try read_incoming_ip_bans(v)
+        for b in bans {
+            var ip: String? = none
+            if let given = b.ip {
+                if is_inet_address(given) {
+                    ip = some(given.copy())
+                }
+            }
+            if ip == none {
+                if let who = b.player {
+                    let on = if let id = who.id { api.rpc_player(id) } else if let n = who.name { api.rpc_player_named(n) } else { none }
+                    if let named = on {
+                        ip = api.rpc_player_ip(named.id)
+                    }
+                }
+            }
+            let address = ip else continue
+            let ban = IpBan { ip: address.copy(), reason: b.reason.copy(), source: b.source.copy() ?? String("Management server"), expires: millis_of(b.expires) }
+            api.rpc_log(client, "Add ip '{address}' to ban list")
+            api.rpc_ban_ip(ban)
+            for id in api.rpc_players_from(address) {
+                api.rpc_kick(id, Component.translatable("multiplayer.disconnect.ip_banned", []))
+            }
+        }
+        return ip_bans_json(api)
+    } else if name == "ip_bans/set" {
+        let bans = try read_ip_bans(v)
+        var target = JavaHashSet<IpBanKey>()
+        for b in bans {
+            if is_inet_address(b.ip) {
+                target.insert(IpBanKey { ip: b.ip.copy(), reason: b.reason.copy(), source: b.source.copy() ?? String("Management server"), expires: b.expires })
+            }
+        }
+        var current = JavaHashSet<IpBanKey>()
+        for b in api.rpc_ip_bans() {
+            current.insert(IpBanKey { ip: b.ip.copy(), reason: b.reason.copy(), source: b.source.copy(), expires: instant_of(b.expires) })
+        }
+        for k in current {
+            if not target.contains(k) {
+                api.rpc_log(client, "Remove ip '{k.ip}' from ban list")
+                api.rpc_unban_ip(k.ip.copy())
+            }
+        }
+        for k in target {
+            if not current.contains(k) {
+                api.rpc_log(client, "Add ip '{k.ip}' to ban list")
+                api.rpc_ban_ip(IpBan { ip: k.ip.copy(), reason: k.reason.copy(), source: k.source.copy(), expires: millis_of(k.expires) })
+            }
+        }
+        for k in target {
+            if not current.contains(k) {
+                for id in api.rpc_players_from(k.ip.copy()) {
+                    api.rpc_kick(id, Component.translatable("multiplayer.disconnect.ip_banned", []))
+                }
+            }
+        }
+        return ip_bans_json(api)
+    } else if name == "ip_bans/remove" {
+        let ips = try read_strings(v)
+        for ip in ips {
+            api.rpc_log(client, "Remove ip '{ip}' from ban list")
+            api.rpc_unban_ip(ip)
+        }
+        return ip_bans_json(api)
+    } else if name == "ip_bans/clear" {
+        api.rpc_log(client, String("Clear ip ban list"))
+        api.rpc_clear_ip_bans()
+        return ip_bans_json(api)
+    } else if name == "players" {
+        var items = List<Json>()
+        for n in api.rpc_players() {
+            items.push(player_json(n))
+        }
+        return Json.Array(items)
+    } else if name == "players/kick" {
+        let kicks = try read_kicks(v)
+        var kicked = List<Json>()
+        for k in kicks {
+            let on = if let id = k.player.id { api.rpc_player(id) } else if let n = k.player.name { api.rpc_player_named(n) } else { none }
+            let n = on else continue
+            var reason = Component.translatable("multiplayer.disconnect.kicked", [])
+            if let dto = k.message {
+                if let c = dto.component() {
+                    reason = c
+                }
+            }
+            // `remove`, which logs, then `connection.disconnect`.
+            api.rpc_remove(n.id)
+            api.rpc_log(client, "Remove player '{n.name}'")
+            api.rpc_kick(n.id, reason)
+            kicked.push(dto_json(k.player))
+        }
+        return Json.Array(kicked)
+    } else if name == "operators" {
+        return operators_json(api)
+    } else if name == "operators/set" {
+        let ops = try read_operators(v)
+        var target = List<OpKey>()
+        for o in ops {
+            let n = api.rpc_user(o.player.id, o.player.name.copy()) else continue
+            let key = OpKey { n: n, level: o.level, bypass: o.bypass }
+            if not target.contains(key) {
+                target.push(key)
+            }
+        }
+        var current = List<OpKey>()
+        for o in api.rpc_operators() {
+            current.push(OpKey { n: o.named.copy(), level: some(o.level), bypass: some(o.bypass) })
+        }
+        for k in current {
+            if not target.contains(k) {
+                api.rpc_log(client, "Deop '{named_text(k.n)}'")
+                api.rpc_deop(k.n.copy())
+            }
+        }
+        for k in target {
+            if not current.contains(k) {
+                api.rpc_log(client, "Op '{named_text(k.n)}'")
+                api.rpc_op(k.n.copy(), k.level, k.bypass)
+            }
+        }
+        return operators_json(api)
+    } else if name == "operators/add" {
+        let ops = try read_operators(v)
+        for o in ops {
+            let n = api.rpc_user(o.player.id, o.player.name.copy()) else continue
+            api.rpc_log(client, "Op '{named_text(n)}'")
+            api.rpc_op(n, o.level, o.bypass)
+        }
+        return operators_json(api)
+    } else if name == "operators/remove" {
+        let players = try read_players(v)
+        for n in users(mut api, players) {
+            api.rpc_log(client, "Deop '{named_text(n)}'")
+            api.rpc_deop(n)
+        }
+        return operators_json(api)
+    } else if name == "operators/clear" {
+        api.rpc_log(client, String("Clear operator list"))
+        api.rpc_clear_operators()
+        return operators_json(api)
+    } else if name == "server/status" {
+        if not api.rpc_ready() {
+            return status_json(false, [], game_version_name(), game_protocol())
+        }
+        return status_json(true, api.rpc_players(), game_version_name(), game_protocol())
+    } else if name == "server/save" {
+        let flush = try read_bool(v)
+        api.rpc_log(client, "Save everything. SuppressLogs: true, flush: {flush}, force: true")
+        return Json.Bool(api.rpc_save(flush))
+    } else if name == "server/stop" {
+        api.rpc_log(client, String("Halt server. WaitForShutdown: false"))
+        api.rpc_halt()
+        return Json.Bool(true)
+    } else if name == "server/system_message" {
+        let dto = try read_system_message(v)
+        let c = dto.message.component() else return Json.Bool(false)
+        if let receivers = dto.receivers {
+            if receivers.is_empty() {
+                return Json.Bool(false)
+            }
+            for r in receivers {
+                let on = if let id = r.id { api.rpc_player(id) } else if let n = r.name { api.rpc_player_named(n) } else { none }
+                if let n = on {
+                    api.rpc_tell(n.id, c.copy(), dto.overlay)
+                }
+            }
+        } else {
+            let shown = api.rpc_text(c)
+            api.rpc_log(client, "Broadcast system message (overlay: {dto.overlay}): '{shown}'")
+            for n in api.rpc_players() {
+                api.rpc_tell(n.id, c.copy(), dto.overlay)
+            }
+        }
+        return Json.Bool(true)
+    } else if name == "gamerules" {
+        var items = List<Json>()
+        for (rule, value) in api.rpc_rules() {
+            items.push(rule_json(rule, value))
+        }
+        return Json.Array(items)
+    } else if name == "gamerules/update" {
+        let (rule, value) = try read_rule_update(v)
+        var old = 0
+        for (r, now) in api.rpc_rules() {
+            if r == rule {
+                old = now
+            }
+        }
+        api.rpc_set_rule(rule.copy(), value)
+        let number = rule_is_number(rule.copy()) ?? false
+        api.rpc_log(client, "Game rule '{rule}' updated from '{rule_text(number, old)}' to '{rule_text(number, value)}'")
+        return rule_json(rule, value)
+    }
+    return try setting_method(mut api, name, v, client)
+}
+
+// `serversettings/...`: a setting got, or set and logged, then got.
+fn setting_method<A: Admin>(api: mut A, name: String, v: Json, client: i32) -> Json ! String {
+    let setting_names = [
+        ("autosave", Setting.Autosave), ("difficulty", Setting.Difficulty), ("enforce_allowlist", Setting.EnforceAllowlist),
+        ("use_allowlist", Setting.UseAllowlist), ("max_players", Setting.MaxPlayers), ("pause_when_empty_seconds", Setting.PauseWhenEmpty),
+        ("player_idle_timeout", Setting.IdleTimeout), ("allow_flight", Setting.AllowFlight), ("motd", Setting.Motd),
+        ("spawn_protection_radius", Setting.SpawnProtection), ("force_game_mode", Setting.ForceGameMode), ("game_mode", Setting.GameMode),
+        ("view_distance", Setting.ViewDistance), ("simulation_distance", Setting.SimulationDistance), ("accept_transfers", Setting.AcceptTransfers),
+        ("status_heartbeat_interval", Setting.HeartbeatInterval), ("operator_user_permission_level", Setting.OperatorLevel),
+        ("hide_online_players", Setting.HideOnlinePlayers), ("status_replies", Setting.StatusReplies), ("entity_broadcast_range", Setting.EntityBroadcastRange),
+    ]
+    for (short, s) in setting_names {
+        if name == "serversettings/{short}" {
+            return value_json(api.rpc_setting(s))
+        }
+        if name != "serversettings/{short}/set" {
+            continue
+        }
+        let wanted = try read_value(s, v)
+        let old = api.rpc_setting(s)
+        if s == Setting.HeartbeatInterval {
+            let n = match wanted {
+                Value.Int(i) => i,
+                _ => 0,
+            }
+            if api.rpc_set(s, wanted.copy()) {
+                let now = value_log(s, api.rpc_setting(s))
+                api.rpc_log(client, "Updated status heartbeat interval from {now} to {n}")
+            } else {
+                api.rpc_log(client, "The heartbeat interval was not updated to the new value of {n} seconds as the json rpc server is null or a pre-existing heartbeat failed to get canceled")
+            }
+            return value_json(api.rpc_setting(s))
+        }
+        api.rpc_log(client, setting_line(s, old, wanted.copy()))
+        _ = api.rpc_set(s, wanted)
+        return value_json(api.rpc_setting(s))
+    }
+    fail "Method not found: {name}"
+}
+
+// The setting's parameter, as its codec reads it.
+fn read_value(s: Setting, v: Json) -> Value ! String {
+    return match s {
+        Setting.Difficulty => {
+            let t = try read_string(v)
+            let d = Difficulty.by_name(t.copy()) else fail "Unknown element name:{t}"
+            Value.Level(d)
+        },
+        Setting.GameMode => {
+            let t = try read_string(v)
+            let g = GameType.by_name(t.copy()) else fail "Unknown element name:{t}"
+            Value.Mode(g)
+        },
+        Setting.Motd => Value.Text(try read_string(v)),
+        Setting.Autosave => Value.Bool(try read_bool(v)),
+        Setting.EnforceAllowlist => Value.Bool(try read_bool(v)),
+        Setting.UseAllowlist => Value.Bool(try read_bool(v)),
+        Setting.AllowFlight => Value.Bool(try read_bool(v)),
+        Setting.ForceGameMode => Value.Bool(try read_bool(v)),
+        Setting.AcceptTransfers => Value.Bool(try read_bool(v)),
+        Setting.HideOnlinePlayers => Value.Bool(try read_bool(v)),
+        Setting.StatusReplies => Value.Bool(try read_bool(v)),
+        Setting.OperatorLevel => Value.Int(permission_level(try read_int(v))),
+        _ => Value.Int(try read_int(v)),
+    }
+}
+
+fn value_json(v: Value) -> Json {
+    return match v {
+        Value.Bool(b) => Json.Bool(b),
+        Value.Int(n) => int(n),
+        Value.Text(t) => string(t),
+        Value.Level(d) => Json.Str(d.name()),
+        Value.Mode(g) => Json.Str(g.name()),
+    }
+}
+
+// A value as the setting's log line writes it: an enum by its constant's name.
+fn value_log(s: Setting, v: Value) -> String {
+    return match v {
+        Value.Bool(b) => String(if b { "true" } else { "false" }),
+        Value.Int(n) => if s == Setting.OperatorLevel { level_name(n) } else { "{n}" },
+        Value.Text(t) => t.copy(),
+        Value.Level(d) => d.name().to_upper_root(),
+        Value.Mode(g) => g.name().to_upper_root(),
+    }
+}
+
+// `PermissionLevel`'s constant's name.
+fn level_name(n: i32) -> String {
+    return String(match n {
+        0 => "ALL",
+        1 => "MODERATORS",
+        2 => "GAMEMASTERS",
+        3 => "ADMINS",
+        _ => "OWNERS",
+    })
+}
+
+// The line `MinecraftServerSettingsServiceImpl` logs as a setting's set.
+fn setting_line(s: Setting, old: Value, new: Value) -> String {
+    let a = value_log(s, old)
+    let b = value_log(s, new)
+    return match s {
+        Setting.Autosave => "Update autosave from {a} to {b}",
+        Setting.Difficulty => "Update difficulty from '{a}' to '{b}'",
+        Setting.EnforceAllowlist => "Update enforce allowlist from {a} to {b}",
+        Setting.UseAllowlist => "Update using allowlist from {a} to {b}",
+        Setting.MaxPlayers => "Update max players from {a} to {b}",
+        Setting.PauseWhenEmpty => "Update pause when empty from {a} seconds to {b} seconds",
+        Setting.IdleTimeout => "Update player idle timeout from {a} minutes to {b} minutes",
+        Setting.AllowFlight => "Update allow flight from {a} to {b}",
+        Setting.Motd => "Update MOTD from '{a}' to '{b}'",
+        Setting.SpawnProtection => "Update spawn protection radius from {a} to {b}",
+        Setting.ForceGameMode => "Update force game mode from {a} to {b}",
+        Setting.GameMode => "Update game mode from '{a}' to '{b}'",
+        Setting.ViewDistance => "Update view distance from {a} to {b}",
+        Setting.SimulationDistance => "Update simulation distance from {a} to {b}",
+        Setting.AcceptTransfers => "Update accepts transfers from {a} to {b}",
+        Setting.HeartbeatInterval => "Updated status heartbeat interval from {a} to {b}",
+        Setting.OperatorLevel => "Update operator user permission level from permission level: {a} to {b}",
+        Setting.HideOnlinePlayers => "Update hides online players from {a} to {b}",
+        Setting.StatusReplies => "Update replies to status from {a} to {b}",
+        Setting.EntityBroadcastRange => "Update entity broadcast range percentage from {a}% to {b}%",
+    }
+}
+
+fn rule_text(number: bool, v: i32) -> String {
+    if number {
+        return "{v}"
+    }
+    return String(if v != 0 { "true" } else { "false" })
+}
+
+// `getUser` of each player named, those found, in order.
+fn users<A: Admin>(api: mut A, players: List<PlayerDto>) -> List<Named> {
+    var out = List<Named>()
+    for p in players {
+        if let n = api.rpc_user(p.id, p.name.copy()) {
+            out.push(n)
+        }
+    }
+    return out
+}
+
+// `addUserBan`, logged, then the player, where they're on, kicked.
+fn add_ban<A: Admin>(api: mut A, ban: UserBan, client: i32) {
+    let reason = ban.reason.copy() ?? String("Banned by an operator.")
+    api.rpc_log(client, "Add player 'literal\{{ban.named.name}\}' to banlist. Reason: '{reason}'")
+    let id = ban.named.id
+    api.rpc_ban(ban)
+    if api.rpc_player(id) != none {
+        api.rpc_kick(id, Component.translatable("multiplayer.disconnect.banned", []))
+    }
+}
+
+fn millis_of(i: Instant?) -> i64? {
+    let at = i else return none
+    return some(at.millis())
+}
+
+fn instant_of(ms: i64?) -> Instant? {
+    let at = ms else return none
+    return some(Instant.of_millis(at))
+}
+
+fn allowlist_json<A: Admin>(api: A) -> Json {
+    var items = List<Json>()
+    for n in api.rpc_allowlist() {
+        items.push(player_json(n))
+    }
+    return Json.Array(items)
+}
+
+fn operators_json<A: Admin>(api: A) -> Json {
+    var items = List<Json>()
+    for o in api.rpc_operators() {
+        items.push(operator_json(o))
+    }
+    return Json.Array(items)
+}
+
+fn bans_json<A: Admin>(api: A) -> Json {
+    var items = List<Json>()
+    for b in api.rpc_bans() {
+        items.push(user_ban_json(b))
+    }
+    return Json.Array(items)
+}
+
+fn ip_bans_json<A: Admin>(api: A) -> Json {
+    var items = List<Json>()
+    for b in api.rpc_ip_bans() {
+        items.push(ip_ban_json(b))
+    }
+    return Json.Array(items)
+}
+
+fn game_version_name() -> String {
+    return game_version()
+}
+
+fn game_protocol() -> i32 {
+    return PROTOCOL_VERSION
+}
+
+// `NameAndId` in a `HashSet`: by its record's hash, `31 * id.hashCode() + name.hashCode()`.
+struct NamedKey {
+    n: Named
+}
+
+impl JavaHash for NamedKey {
+    fn java_hash(self) -> i32 {
+        return named_hash(self.n)
+    }
+}
+
+fn named_hash(n: Named) -> i32 {
+    return n.id.java_hash().wrapping_mul(31).wrapping_add(n.name.java_hash())
+}
+
+fn optional_hash(s: String?) -> i32 {
+    let v = s else return 0
+    return v.java_hash()
+}
+
+// `BanlistService.UserBan` in a `HashSet`.
+struct BanKey {
+    n: Named
+    reason: String?
+    source: String
+    expires: Instant?
+}
+
+impl JavaHash for BanKey {
+    fn java_hash(self) -> i32 {
+        var h = named_hash(self.n)
+        h = h.wrapping_mul(31).wrapping_add(optional_hash(self.reason.copy()))
+        h = h.wrapping_mul(31).wrapping_add(self.source.java_hash())
+        return h.wrapping_mul(31).wrapping_add(instant_hash(self.expires))
+    }
+}
+
+// `IpBanlistService.IpBan` in a `HashSet`.
+struct IpBanKey {
+    ip: String
+    reason: String?
+    source: String
+    expires: Instant?
+}
+
+impl JavaHash for IpBanKey {
+    fn java_hash(self) -> i32 {
+        var h = self.ip.java_hash()
+        h = h.wrapping_mul(31).wrapping_add(optional_hash(self.reason.copy()))
+        h = h.wrapping_mul(31).wrapping_add(self.source.java_hash())
+        return h.wrapping_mul(31).wrapping_add(instant_hash(self.expires))
+    }
+}
+
+// `OperatorService.Op`, whose `HashSet`'s order hangs on its level's identity hash, which no two
+// of vanilla's runs share: kept in the order given.
+struct OpKey {
+    n: Named
+    level: i32?
+    bypass: bool?
+}
+
+// --- rpc.discover ---
+
+fn schema_json(s: Schema) -> Json {
+    return match s {
+        Schema.Bool => Json.Object([member("type", Json.Str(String("boolean")))]),
+        Schema.Int => Json.Object([member("type", Json.Str(String("integer")))]),
+        Schema.Number => Json.Object([member("type", Json.Str(String("number")))]),
+        Schema.Str => Json.Object([member("type", Json.Str(String("string")))]),
+        Schema.Ref(name) => reference(name),
+        Schema.Refs(name) => Json.Object([member("type", Json.Str(String("array"))), member("items", reference(name))]),
+        Schema.Strs => Json.Object([member("type", Json.Str(String("array"))), member("items", Json.Object([member("type", Json.Str(String("string")))]))]),
+    }
+}
+
+fn reference(name: str) -> Json {
+    return Json.Object([member("$ref", Json.Str("#/components/schemas/{name}"))])
+}
+
+fn method_json(info: MethodInfo) -> Json {
+    var members: List<Member> = [member("name", Json.Str("minecraft:{info.name}")), member("description", Json.Str(String(info.description)))]
+    var params = List<Json>()
+    if let (name, s) = info.param {
+        params.push(Json.Object([member("name", Json.Str(String(name))), member("schema", schema_json(s)), member("required", Json.Bool(true))]))
+    }
+    members.push(member("params", Json.Array(params)))
+    if let (name, s) = info.result {
+        members.push(member("result", Json.Object([member("name", Json.Str(String(name))), member("schema", schema_json(s))])))
+    }
+    return Json.Object(members)
+}
+
+fn object_schema(properties: List<(str, Json)>) -> Json {
+    var members = List<Member>()
+    for (k, v) in properties {
+        members.push(member(k, v.copy()))
+    }
+    return Json.Object([member("type", Json.Str(String("object"))), member("properties", Json.Object(members))])
+}
+
+fn enum_schema(values: List<str>) -> Json {
+    var items = List<Json>()
+    for v in values {
+        items.push(Json.Str(String(v)))
+    }
+    return Json.Object([member("type", Json.Str(String("string"))), member("enum", Json.Array(items))])
+}
+
+fn bool_or_int() -> Json {
+    return Json.Object([member("type", Json.Array([Json.Str(String("boolean")), Json.Str(String("integer"))]))])
+}
+
+// The schemas `rpc.discover` gives, in the order vanilla's `HashMap`s go over them, which is
+// fixed by their names: the components, and each one's properties.
+fn components() -> Json {
+    let s = schema_json
+    let schemas: List<(str, Json)> = [
+        ("untyped_game_rule", object_schema([("value", bool_or_int()), ("key", s(Schema.Str))])),
+        ("incoming_ip_ban", object_schema([("reason", s(Schema.Str)), ("expires", s(Schema.Str)), ("ip", s(Schema.Str)), ("source", s(Schema.Str)), ("player", reference("player"))])),
+        ("system_message", object_schema([("receivingPlayers", s(Schema.Refs("player"))), ("overlay", s(Schema.Bool)), ("message", reference("message"))])),
+        ("kick_player", object_schema([("message", reference("message")), ("player", reference("player"))])),
+        ("game_type", enum_schema(["survival", "creative", "adventure", "spectator"])),
+        ("message", object_schema([("translatable", s(Schema.Str)), ("translatableParams", s(Schema.Strs)), ("literal", s(Schema.Str))])),
+        ("version", object_schema([("protocol", s(Schema.Int)), ("name", s(Schema.Str))])),
+        ("operator", object_schema([("permissionLevel", s(Schema.Int)), ("bypassesPlayerLimit", s(Schema.Bool)), ("player", reference("player"))])),
+        ("difficulty", enum_schema(["peaceful", "easy", "normal", "hard"])),
+        ("ip_ban", object_schema([("reason", s(Schema.Str)), ("expires", s(Schema.Str)), ("ip", s(Schema.Str)), ("source", s(Schema.Str))])),
+        ("typed_game_rule", object_schema([("type", enum_schema(["integer", "boolean"])), ("value", bool_or_int()), ("key", s(Schema.Str))])),
+        ("user_ban", object_schema([("reason", s(Schema.Str)), ("expires", s(Schema.Str)), ("source", s(Schema.Str)), ("player", reference("player"))])),
+        ("server_state", object_schema([("players", s(Schema.Refs("player"))), ("started", s(Schema.Bool)), ("version", reference("version"))])),
+        ("player", object_schema([("name", s(Schema.Str)), ("id", s(Schema.Str))])),
+    ]
+    var members = List<Member>()
+    for (k, v) in schemas {
+        members.push(member(k, v.copy()))
+    }
+    return Json.Object([member("schemas", Json.Object(members))])
+}
+
+/// What `rpc.discover` answers, `DiscoveryService.discover`: the OpenRPC document of every method
+/// and notification, and the schemas they name.
+pub fn discover() -> Json {
+    var listed = List<Json>()
+    for info in methods() {
+        listed.push(method_json(info))
+    }
+    for info in notifications() {
+        listed.push(method_json(info))
+    }
+    return Json.Object([
+        member("openrpc", Json.Str(String("1.3.2"))),
+        member("info", Json.Object([member("title", Json.Str(String("Minecraft Server JSON-RPC"))), member("version", Json.Str(String("3.1.0")))])),
+        member("methods", Json.Array(listed)),
+        member("components", components()),
+    ])
+}

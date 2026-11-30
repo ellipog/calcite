@@ -1,0 +1,515 @@
+/// Checks the management server's JSON-RPC (CAL-509) against what vanilla 26.3 answered over its
+/// WebSocket: `rpc.discover`'s document, requests and their errors, each list's methods with what
+/// they log, the settings, and the game rules, run against a stand-in for the server.
+module test.rpc
+
+import chat.component.{Component}
+import java.uuid.{Uuid}
+import json.tree.{Json}
+import server.access.{Named}
+import server.log.{Entry}
+import server.rpc.{Admin, Instant, IpBan, Message, Operator, Setting, UserBan, Value, discover, format_instant, int_value, notification, parse_instant, read_text, result_response, run_request, text}
+import std.bytes.{hex}
+import std.hash.{sha1}
+import world.modes.{Difficulty, GameType}
+
+fn check(got: String, want: String) {
+    if got != want {
+        panic("got  {got}\nwant {want}")
+    }
+}
+
+fn named(name: str, id: str) -> Named {
+    return Named { id: Uuid.parse(String(id)) ?? Uuid.new(0, 0), name: String(name) }
+}
+
+// The server, as far as the methods see it.
+struct Fake {
+    log: List<String>
+    ready: bool
+    known: List<Named>
+    on: List<Named>
+    allow: List<Named>
+    ops: List<Operator>
+    bans: List<UserBan>
+    ip_bans: List<IpBan>
+    settings: List<(Setting, Value)>
+    rules: List<(String, i32)>
+    done: List<String>
+}
+
+impl Admin for Fake {
+    fn rpc_log(mut self, client: i32, line: String) {
+        self.log.push("#{client} {line}")
+    }
+
+    fn rpc_ready(self) -> bool {
+        return self.ready
+    }
+
+    fn rpc_players(self) -> List<Named> {
+        return self.on.copy()
+    }
+
+    fn rpc_player(self, id: Uuid) -> Named? {
+        for n in self.on {
+            if n.id == id {
+                return some(n.copy())
+            }
+        }
+        return none
+    }
+
+    fn rpc_player_named(self, name: String) -> Named? {
+        for n in self.on {
+            if n.name.to_lower_root() == name.to_lower_root() {
+                return some(n.copy())
+            }
+        }
+        return none
+    }
+
+    fn rpc_player_ip(self, id: Uuid) -> String? {
+        return if self.rpc_player(id) != none { some(String("10.0.0.9")) } else { none }
+    }
+
+    fn rpc_players_from(self, ip: String) -> List<Uuid> {
+        var out = List<Uuid>()
+        if ip == "10.0.0.9" {
+            for n in self.on {
+                out.push(n.id)
+            }
+        }
+        return out
+    }
+
+    fn rpc_user(mut self, id: Uuid?, name: String?) -> Named? {
+        for n in self.known {
+            if let i = id {
+                if n.id == i {
+                    return some(n.copy())
+                }
+            } else if let given = name {
+                if n.name.to_lower_root() == given.to_lower_root() {
+                    return some(n.copy())
+                }
+            }
+        }
+        return none
+    }
+
+    fn rpc_remove(mut self, id: Uuid) {
+        self.done.push("remove {id.to_string()}")
+        var kept = List<Named>()
+        for n in self.on {
+            if n.id != id {
+                kept.push(n.copy())
+            }
+        }
+        self.on = kept
+    }
+
+    fn rpc_kick(mut self, id: Uuid, reason: own Component) {
+        self.done.push("kick {id.to_string()} {reason.to_json()}")
+        var kept = List<Named>()
+        for n in self.on {
+            if n.id != id {
+                kept.push(n.copy())
+            }
+        }
+        self.on = kept
+    }
+
+    fn rpc_tell(mut self, id: Uuid, message: own Component, overlay: bool) {
+        self.done.push("tell {id.to_string()} {message.to_json()} {overlay}")
+    }
+
+    fn rpc_allowlist(self) -> List<Named> {
+        return self.allow.copy()
+    }
+
+    fn rpc_allow(mut self, n: Named) {
+        self.rpc_disallow(n.copy())
+        self.allow.push(n.copy())
+    }
+
+    fn rpc_disallow(mut self, n: Named) {
+        var kept = List<Named>()
+        for a in self.allow {
+            if a.id != n.id {
+                kept.push(a.copy())
+            }
+        }
+        self.allow = kept
+    }
+
+    fn rpc_clear_allowlist(mut self) {
+        self.allow = []
+    }
+
+    fn rpc_kick_unlisted(mut self) {
+        self.done.push(String("kick unlisted"))
+    }
+
+    fn rpc_operators(self) -> List<Operator> {
+        return self.ops.copy()
+    }
+
+    fn rpc_op(mut self, n: Named, level: i32?, bypass: bool?) {
+        self.rpc_deop(n.copy())
+        self.ops.push(Operator { named: n.copy(), level: level ?? 4, bypass: bypass ?? false })
+    }
+
+    fn rpc_deop(mut self, n: Named) {
+        var kept = List<Operator>()
+        for o in self.ops {
+            if o.named.id != n.id {
+                kept.push(o.copy())
+            }
+        }
+        self.ops = kept
+    }
+
+    fn rpc_clear_operators(mut self) {
+        self.ops = []
+    }
+
+    fn rpc_bans(self) -> List<UserBan> {
+        return self.bans.copy()
+    }
+
+    fn rpc_ban(mut self, b: UserBan) {
+        self.rpc_unban(b.named.copy())
+        self.bans.push(b.copy())
+    }
+
+    fn rpc_unban(mut self, n: Named) {
+        var kept = List<UserBan>()
+        for b in self.bans {
+            if b.named.id != n.id {
+                kept.push(b.copy())
+            }
+        }
+        self.bans = kept
+    }
+
+    fn rpc_clear_bans(mut self) {
+        self.bans = []
+    }
+
+    fn rpc_ip_bans(self) -> List<IpBan> {
+        return self.ip_bans.copy()
+    }
+
+    fn rpc_ban_ip(mut self, b: IpBan) {
+        self.rpc_unban_ip(b.ip.copy())
+        self.ip_bans.push(b.copy())
+    }
+
+    fn rpc_unban_ip(mut self, ip: String) {
+        var kept = List<IpBan>()
+        for b in self.ip_bans {
+            if b.ip != ip {
+                kept.push(b.copy())
+            }
+        }
+        self.ip_bans = kept
+    }
+
+    fn rpc_clear_ip_bans(mut self) {
+        self.ip_bans = []
+    }
+
+    fn rpc_save(mut self, flush: bool) -> bool {
+        self.done.push("save {flush}")
+        return true
+    }
+
+    fn rpc_halt(mut self) {
+        self.done.push(String("halt"))
+    }
+
+    fn rpc_text(self, c: Component) -> String {
+        return c.to_json()
+    }
+
+    fn rpc_setting(self, s: Setting) -> Value {
+        for (k, v) in self.settings {
+            if k == s {
+                return v.copy()
+            }
+        }
+        return Value.Int(0)
+    }
+
+    fn rpc_set(mut self, s: Setting, v: Value) -> bool {
+        var kept = List<(Setting, Value)>()
+        for (k, old) in self.settings {
+            if k != s {
+                kept.push((k, old.copy()))
+            }
+        }
+        var stored = v.copy()
+        if s == Setting.EntityBroadcastRange {
+            if let Value.Int(n) = v {
+                stored = Value.Int(n.max(10).min(1000))
+            }
+        }
+        kept.push((s, stored))
+        self.settings = kept
+        return true
+    }
+
+    fn rpc_rules(self) -> List<(String, i32)> {
+        return self.rules.copy()
+    }
+
+    fn rpc_set_rule(mut self, name: String, value: i32) {
+        var kept = List<(String, i32)>()
+        for (r, v) in self.rules {
+            kept.push((r.copy(), if r == name { value } else { v }))
+        }
+        self.rules = kept
+    }
+}
+
+fn fake() -> Fake {
+    return Fake {
+        log: [],
+        ready: true,
+        known: [
+            named("Alice", "f0a8f4ba-99f5-412a-9189-db832c934913"),
+            named("Bob", "d664f4b4-d688-4d28-9fbd-3d58ef2844b4"),
+            named("Carol", "3211b30a-5aa0-4eca-b07d-b05543fded2d"),
+            named("Mallory", "45f1ad59-b907-4bb1-a7e5-9345e99691c7"),
+            named("Trent", "20737a76-497a-4bac-bb93-4693d6ff152a"),
+        ],
+        on: [],
+        allow: [],
+        ops: [],
+        bans: [],
+        ip_bans: [],
+        settings: [
+            (Setting.Autosave, Value.Bool(true)), (Setting.Difficulty, Value.Level(Difficulty.Easy)), (Setting.MaxPlayers, Value.Int(2)),
+            (Setting.Motd, Value.Text(String("A Minecraft Server"))), (Setting.GameMode, Value.Mode(GameType.Survival)),
+            (Setting.OperatorLevel, Value.Int(4)), (Setting.EntityBroadcastRange, Value.Int(100)), (Setting.HeartbeatInterval, Value.Int(0)),
+        ],
+        rules: [(String("keep_inventory"), 0), (String("random_tick_speed"), 3), (String("max_command_sequence_length"), 65536)],
+        done: [],
+    }
+}
+
+// A message sent, and what it's answered with, as the connection would write it, with what
+// vanilla logs of it off the server's thread.
+fn exchange(api: mut Fake, given: str) -> String {
+    var log = List<Entry>()
+    let m: Message = read_text(String(given), api.ready, mut log)
+    var ran = List<Json?>()
+    for r in m.runs() {
+        ran.push(run_request(mut api, r, 7))
+    }
+    for e in log {
+        api.log.push("{e.level} {e.message}")
+    }
+    return m.reply(ran) ?? String("-")
+}
+
+fn instant_error(given: str) -> String {
+    return match parse_instant(String(given)) {
+        ok(_) => String("parsed"),
+        err(e) => e,
+    }
+}
+
+fn take_log(api: mut Fake) -> String {
+    var out = String()
+    for l in api.log {
+        out.push_str("{l}|")
+    }
+    api.log = []
+    return out
+}
+
+fn take_done(api: mut Fake) -> String {
+    var out = String()
+    for l in api.done {
+        out.push_str("{l}|")
+    }
+    api.done = []
+    return out
+}
+
+fn main() {
+    // `rpc.discover`'s document is vanilla's to the byte: 21710 bytes, whose SHA-1 is that of the
+    // answer vanilla 26.3 gave, `{"jsonrpc":"2.0","id":1,"result":...}`.
+    let doc = text(result_response(Json.Number(String("1")), discover()))
+    check("{doc.len()}", "21710")
+    check(hex(sha1(doc.to_bytes())), "7801f7419c396f020cce9f31d8d1b7e8909f6e40")
+
+    var api = fake()
+    let status = "\{\"started\":true,\"version\":\{\"name\":\"26.3\",\"protocol\":777\}\}"
+    // Requests, and how their IDs are echoed.
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"minecraft:server/status\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{status}\}")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":\"s\",\"method\":\"server/status\",\"params\":[]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":\"s\",\"result\":{status}\}")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"server/status\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{status}\}")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"method\":\"server/status\"\}"), "-")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":2.5,\"method\":\"server/status\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":2.5,\"result\":{status}\}")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":1e2,\"method\":\"server/status\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":1e2,\"result\":{status}\}")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":-0.0,\"method\":\"server/status\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":-0.0,\"result\":{status}\}")
+    let bad_id = "\{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":\{\"code\":-32600,\"message\":\"Invalid Request\",\"data\":\"Invalid request id - only String, Number and NULL supported\"\}\}"
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"server/status\"\}"), bad_id)
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"server/status\"\}"), bad_id)
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":\{\"code\":-32601,\"message\":\"Method not found\",\"data\":\"Method not found: nope\"\}\}")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"Bad Name\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":\{\"code\":-32600,\"message\":\"Invalid Request\",\"data\":\"Failed to parse method value: Bad Name\"\}\}")
+    let no_params = "\"error\":\{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"Expected no params, or an empty array\"\}\}"
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"server/status\",\"params\":\{\}\}"), "\{\"jsonrpc\":\"2.0\",\"id\":5,{no_params}")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"server/status\",\"params\":[1]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":6,{no_params}")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":\"v\",\"method\":\"server/status\",\"params\":null\}"), "\{\"jsonrpc\":\"2.0\",\"id\":\"v\",{no_params}")
+    check(exchange(mut api, "\{\"id\":8,\"method\":\"serversettings/motd/set\",\"params\":\{\}\}"), "\{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":\{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"Params passed by-name, but expected param [message] does not exist\"\}\}")
+    check(exchange(mut api, "\{\"id\":10,\"method\":\"serversettings/motd/set\",\"params\":[\"a\",\"b\"]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":10,\"error\":\{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"Expected exactly one element in the params array\"\}\}")
+    check(exchange(mut api, "\{\"id\":12,\"method\":\"serversettings/motd/set\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":12,\"error\":\{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"Expected params as array or named\"\}\}")
+    check(exchange(mut api, "\{\"id\":13,\"method\":\"serversettings/max_players/set\",\"params\":[\"x\"]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":13,\"error\":\{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"Not a number: \\\"x\\\"\"\}\}")
+    check(exchange(mut api, "\{\"id\":15,\"method\":\"serversettings/difficulty/set\",\"params\":[\"bogus\"]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":15,\"error\":\{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"Unknown element name:bogus\"\}\}")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":17,\"result\":5\}"), "-")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":18,\"error\":\{\"code\":1\}\}"), "-")
+    check(take_log(mut api), "Warn Received unknown response (id: 17): 5|Error Received error (id: 18): \{\"code\":1\}|")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":19\}"), "\{\"jsonrpc\":\"2.0\",\"id\":19,\"error\":\{\"code\":-32600,\"message\":\"Invalid Request\"\}\}")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":5\}"), "\{\"jsonrpc\":\"2.0\",\"id\":20,\"error\":\{\"code\":-32601,\"message\":\"Method not found\",\"data\":\"Method not found: 5\"\}\}")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"server/status\",\"result\":1\}"), "\{\"jsonrpc\":\"2.0\",\"id\":21,\"error\":\{\"code\":-32600,\"message\":\"Invalid Request\"\}\}")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":\"y\",\"method\":\"server/status\",\"result\":null\}"), "\{\"jsonrpc\":\"2.0\",\"id\":\"y\",\"error\":\{\"code\":-32600,\"message\":\"Invalid Request\"\}\}")
+    let unknown = "\{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":\{\"code\":-32603,\"message\":\"Internal error\",\"data\":\"Unknown error handling request - check server logs for stack trace\"\}\}"
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"server/status\",\"error\":null\}"), unknown)
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":\"z\",\"method\":null\}"), unknown)
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":\"w\",\"method\":\"server/status\",\"id\":\"w2\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":\"w2\",\"result\":{status}\}")
+    _ = take_log(mut api)
+    let invalid = "\{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":\{\"code\":-32600,\"message\":\"Invalid Request\"\}\}"
+    check(exchange(mut api, "5"), invalid)
+    check(exchange(mut api, "\"x\""), invalid)
+    check(exchange(mut api, "null"), invalid)
+    check(exchange(mut api, ""), invalid)
+    check(exchange(mut api, "\{\"a\":1\}"), invalid)
+    // Batches: an array of the answers, empty where there are none; and one with something that
+    // isn't an object in it isn't answered, the connection closed.
+    check(exchange(mut api, "[\{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"server/status\"\},\{\"jsonrpc\":\"2.0\",\"method\":\"server/status\"\},\{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"nope\"\}]"), "[\{\"jsonrpc\":\"2.0\",\"id\":22,\"result\":{status}\},\{\"jsonrpc\":\"2.0\",\"id\":23,\"error\":\{\"code\":-32601,\"message\":\"Method not found\",\"data\":\"Method not found: nope\"\}\}]")
+    check(exchange(mut api, "[]"), "[]")
+    check(exchange(mut api, "[\{\"jsonrpc\":\"2.0\",\"method\":\"server/status\"\}]"), "[]")
+    check(exchange(mut api, "[5]"), "-")
+    // Text Gson can't read, which it reads leniently.
+    check(exchange(mut api, "\{bad json"), "\{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":\{\"code\":-32700,\"message\":\"Parse error\",\"data\":\"com.google.gson.JsonSyntaxException: com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 7 path $.bad\\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json\"\}\}")
+    check(exchange(mut api, "\{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"server/status\"\} trailing"), "\{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":\{\"code\":-32700,\"message\":\"Parse error\",\"data\":\"com.google.gson.JsonSyntaxException: com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 53 path $\\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json\"\}\}")
+    check(exchange(mut api, "\{'jsonrpc':'2.0',id:26,method:'server/status'\}"), "\{\"jsonrpc\":\"2.0\",\"id\":26,\"result\":{status}\}")
+    // Before the server's made, only `rpc.discover` runs.
+    api.ready = false
+    check(exchange(mut api, "\{\"id\":1,\"method\":\"server/status\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":\{\"code\":-32600,\"message\":\"Invalid Request\",\"data\":\"Method cannot be dispatched pre server initialization: server/status\"\}\}")
+    check("{exchange(mut api, "\{\"id\":1,\"method\":\"rpc.discover\"\}").len()}", "21710")
+    api.ready = true
+
+    _ = take_log(mut api)
+    // The allowlist, with what's logged.
+    let alice = "\{\"id\":\"f0a8f4ba-99f5-412a-9189-db832c934913\",\"name\":\"Alice\"\}"
+    let bob = "\{\"id\":\"d664f4b4-d688-4d28-9fbd-3d58ef2844b4\",\"name\":\"Bob\"\}"
+    let carol = "\{\"id\":\"3211b30a-5aa0-4eca-b07d-b05543fded2d\",\"name\":\"Carol\"\}"
+    check(exchange(mut api, "\{\"id\":1,\"method\":\"allowlist\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[]\}")
+    check(exchange(mut api, "\{\"id\":2,\"method\":\"allowlist/add\",\"params\":[[\{\"name\":\"Alice\"\},\{\"name\":\"Bob\"\},\{\}]]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[{alice},{bob}]\}")
+    check(take_log(mut api), "#7 Add player 'NameAndId[id=f0a8f4ba-99f5-412a-9189-db832c934913, name=Alice]' to allowlist|#7 Add player 'NameAndId[id=d664f4b4-d688-4d28-9fbd-3d58ef2844b4, name=Bob]' to allowlist|")
+    check(exchange(mut api, "\{\"id\":4,\"method\":\"allowlist/remove\",\"params\":[[\{\"name\":\"Bob\"\}]]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":[{alice}]\}")
+    check(take_log(mut api), "#7 Remove player 'NameAndId[id=d664f4b4-d688-4d28-9fbd-3d58ef2844b4, name=Bob]' from allowlist|#7 Kick unlisted players|")
+    check(take_done(mut api), "kick unlisted|")
+    check(exchange(mut api, "\{\"id\":5,\"method\":\"allowlist/set\",\"params\":[[\{\"name\":\"Carol\"\},\{\"name\":\"Alice\"\}]]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":[{alice},{carol}]\}")
+    check(take_log(mut api), "#7 Add player 'NameAndId[id=3211b30a-5aa0-4eca-b07d-b05543fded2d, name=Carol]' to allowlist|#7 Kick unlisted players|")
+    check(exchange(mut api, "\{\"id\":6,\"method\":\"allowlist/clear\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":[]\}")
+    check(take_log(mut api), "#7 Clear allowlist|")
+    check(exchange(mut api, "\{\"id\":2,\"method\":\"allowlist/add\",\"params\":[[\{\"id\":\"nope\"\},5]]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":\{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"Invalid UUID nope: Invalid UUID string: nope; Not a JSON object: 5\"\}\}")
+
+    // Ops: the level kept from 0 to 4, `op-permission-level` where it isn't given.
+    check(exchange(mut api, "\{\"id\":7,\"method\":\"operators/add\",\"params\":[[\{\"player\":\{\"name\":\"Alice\"\},\"permissionLevel\":3,\"bypassesPlayerLimit\":true\},\{\"player\":\{\"name\":\"Bob\"\},\"permissionLevel\":9\}]]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":[\{\"player\":{alice},\"permissionLevel\":3,\"bypassesPlayerLimit\":true\},\{\"player\":{bob},\"permissionLevel\":4,\"bypassesPlayerLimit\":false\}]\}")
+    check(take_log(mut api), "#7 Op 'NameAndId[id=f0a8f4ba-99f5-412a-9189-db832c934913, name=Alice]'|#7 Op 'NameAndId[id=d664f4b4-d688-4d28-9fbd-3d58ef2844b4, name=Bob]'|")
+    check(exchange(mut api, "\{\"id\":9,\"method\":\"operators/set\",\"params\":[[\{\"player\":\{\"name\":\"Alice\"\},\"permissionLevel\":3,\"bypassesPlayerLimit\":true\}]]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":[\{\"player\":{alice},\"permissionLevel\":3,\"bypassesPlayerLimit\":true\}]\}")
+    check(take_log(mut api), "#7 Deop 'NameAndId[id=d664f4b4-d688-4d28-9fbd-3d58ef2844b4, name=Bob]'|")
+    check(exchange(mut api, "\{\"id\":11,\"method\":\"operators/clear\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":[]\}")
+    check(take_log(mut api), "#7 Clear operator list|")
+
+    // Bans: the source `Management server` where none's given, the end as `ISO_INSTANT` writes
+    // it, in UTC to the millisecond.
+    check(exchange(mut api, "\{\"id\":12,\"method\":\"bans/add\",\"params\":[[\{\"player\":\{\"name\":\"Mallory\"\},\"reason\":\"griefing\",\"expires\":\"2030-01-02T03:04:05+02:00\"\},\{\"player\":\{\"name\":\"Trent\"\}\}]]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":[\{\"player\":\{\"id\":\"45f1ad59-b907-4bb1-a7e5-9345e99691c7\",\"name\":\"Mallory\"\},\"reason\":\"griefing\",\"source\":\"Management server\",\"expires\":\"2030-01-02T01:04:05Z\"\},\{\"player\":\{\"id\":\"20737a76-497a-4bac-bb93-4693d6ff152a\",\"name\":\"Trent\"\},\"source\":\"Management server\"\}]\}")
+    check(take_log(mut api), "#7 Add player 'literal\{Mallory\}' to banlist. Reason: 'griefing'|#7 Add player 'literal\{Trent\}' to banlist. Reason: 'Banned by an operator.'|")
+    check(exchange(mut api, "\{\"id\":14,\"method\":\"bans/add\",\"params\":[[\{\"player\":\{\"name\":\"Oscar\"\},\"expires\":\"nope\"\}]]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":14,\"error\":\{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"Text 'nope' could not be parsed at index 0\"\}\}")
+    check(exchange(mut api, "\{\"id\":15,\"method\":\"bans/set\",\"params\":[[\{\"player\":\{\"name\":\"Trent\"\},\"source\":\"me\"\}]]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":15,\"result\":[\{\"player\":\{\"id\":\"20737a76-497a-4bac-bb93-4693d6ff152a\",\"name\":\"Trent\"\},\"source\":\"me\"\}]\}")
+    check(exchange(mut api, "\{\"id\":17,\"method\":\"bans/clear\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":17,\"result\":[]\}")
+    _ = take_log(mut api)
+
+    // Address bans: an address that isn't one is passed over.
+    check(exchange(mut api, "\{\"id\":18,\"method\":\"ip_bans/add\",\"params\":[[\{\"ip\":\"10.0.0.1\",\"reason\":\"spam\"\},\{\"ip\":\"not an ip\"\},\{\"player\":\{\"name\":\"Nobody\"\}\}]]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":18,\"result\":[\{\"ip\":\"10.0.0.1\",\"reason\":\"spam\",\"source\":\"Management server\"\}]\}")
+    check(take_log(mut api), "#7 Add ip '10.0.0.1' to ban list|")
+    check(exchange(mut api, "\{\"id\":19,\"method\":\"ip_bans/set\",\"params\":[[\{\"ip\":\"10.0.0.2\",\"expires\":\"2031-05-06T07:08:09.123Z\"\},\{\"ip\":\"bogus\"\}]]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":19,\"result\":[\{\"ip\":\"10.0.0.2\",\"source\":\"Management server\",\"expires\":\"2031-05-06T07:08:09.123Z\"\}]\}")
+    check(take_log(mut api), "#7 Remove ip '10.0.0.1' from ban list|#7 Add ip '10.0.0.2' to ban list|")
+
+    _ = take_done(mut api)
+    // Players: kicked by name, and told.
+    api.on = [named("Alice", "f0a8f4ba-99f5-412a-9189-db832c934913")]
+    check(exchange(mut api, "\{\"id\":23,\"method\":\"players\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":23,\"result\":[{alice}]\}")
+    check(exchange(mut api, "\{\"id\":25,\"method\":\"server/system_message\",\"params\":[\{\"message\":\{\"literal\":\"hi\"\},\"overlay\":false\}]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":25,\"result\":true\}")
+    check(exchange(mut api, "\{\"id\":26,\"method\":\"server/system_message\",\"params\":[\{\"message\":\{\},\"overlay\":false\}]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":26,\"result\":false\}")
+    check(exchange(mut api, "\{\"id\":27,\"method\":\"server/system_message\",\"params\":[\{\"message\":\{\"literal\":\"hi\"\},\"overlay\":true,\"receivingPlayers\":[]\}]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":27,\"result\":false\}")
+    check(exchange(mut api, "\{\"id\":29,\"method\":\"server/system_message\",\"params\":[\{\"message\":\{\"literal\":\"hi\"\}\}]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":29,\"error\":\{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"No key overlay in MapLike[\{\\\"message\\\":\{\\\"literal\\\":\\\"hi\\\"\}\}]\"\}\}")
+    check(take_log(mut api), "#7 Broadcast system message (overlay: false): '\"hi\"'|")
+    check(take_done(mut api), "tell f0a8f4ba-99f5-412a-9189-db832c934913 \"hi\" false|")
+    check(exchange(mut api, "\{\"id\":24,\"method\":\"players/kick\",\"params\":[[\{\"player\":\{\"name\":\"alice\"\},\"message\":\{\"literal\":\"bye\"\}\},\{\"player\":\{\"name\":\"Zed\"\}\}]]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":24,\"result\":[\{\"name\":\"alice\"\}]\}")
+    check(take_log(mut api), "#7 Remove player 'Alice'|")
+    check(take_done(mut api), "remove f0a8f4ba-99f5-412a-9189-db832c934913|kick f0a8f4ba-99f5-412a-9189-db832c934913 \"bye\"|")
+    check(exchange(mut api, "\{\"id\":30,\"method\":\"server/save\",\"params\":[false]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":30,\"result\":true\}")
+    check(take_log(mut api), "#7 Save everything. SuppressLogs: true, flush: false, force: true|")
+    check(exchange(mut api, "\{\"id\":31,\"method\":\"server/stop\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":31,\"result\":true\}")
+    check(take_log(mut api), "#7 Halt server. WaitForShutdown: false|")
+    _ = take_done(mut api)
+
+    // Settings, as their codecs read them.
+    check(exchange(mut api, "\{\"id\":3,\"method\":\"serversettings/difficulty\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":\"easy\"\}")
+    check(exchange(mut api, "\{\"id\":4,\"method\":\"serversettings/difficulty/set\",\"params\":[\"hard\"]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":\"hard\"\}")
+    check(exchange(mut api, "\{\"id\":18,\"method\":\"serversettings/motd/set\",\"params\":[\"Hello §aWorld\"]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":18,\"result\":\"Hello §aWorld\"\}")
+    check(exchange(mut api, "\{\"id\":24,\"method\":\"serversettings/game_mode/set\",\"params\":[\"creative\"]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":24,\"result\":\"creative\"\}")
+    check(exchange(mut api, "\{\"id\":34,\"method\":\"serversettings/operator_user_permission_level/set\",\"params\":[9]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":34,\"result\":4\}")
+    check(exchange(mut api, "\{\"id\":44,\"method\":\"serversettings/operator_user_permission_level/set\",\"params\":[-1]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":44,\"result\":0\}")
+    check(exchange(mut api, "\{\"id\":40,\"method\":\"serversettings/entity_broadcast_range/set\",\"params\":[5000]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":40,\"result\":1000\}")
+    check(exchange(mut api, "\{\"id\":46,\"method\":\"serversettings/max_players/set\",\"params\":[3000000000]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":46,\"result\":-1294967296\}")
+    check(exchange(mut api, "\{\"id\":14,\"method\":\"serversettings/max_players/set\",\"params\":[2.5]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":14,\"result\":2\}")
+    check(exchange(mut api, "\{\"id\":42,\"method\":\"serversettings/game_mode/set\",\"params\":[1]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":42,\"error\":\{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"Not a string: 1\"\}\}")
+    check(exchange(mut api, "\{\"id\":48,\"method\":\"serversettings/autosave/set\",\"params\":[1]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":48,\"error\":\{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"Not a boolean: 1\"\}\}")
+    check(exchange(mut api, "\{\"id\":49,\"method\":\"serversettings/motd/set\",\"params\":[null]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":49,\"error\":\{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"Not a string: null\"\}\}")
+    check(exchange(mut api, "\{\"id\":32,\"method\":\"serversettings/status_heartbeat_interval/set\",\"params\":[2]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":32,\"result\":2\}")
+    check(take_log(mut api), "#7 Update difficulty from 'EASY' to 'HARD'|#7 Update MOTD from 'A Minecraft Server' to 'Hello §aWorld'|#7 Update game mode from 'SURVIVAL' to 'CREATIVE'|#7 Update operator user permission level from permission level: OWNERS to OWNERS|#7 Update operator user permission level from permission level: OWNERS to ALL|#7 Update entity broadcast range percentage from 100% to 5000%|#7 Update max players from 2 to -1294967296|#7 Update max players from -1294967296 to 2|#7 Updated status heartbeat interval from 2 to 2|")
+
+    // Game rules, by their keys in the registry.
+    check(exchange(mut api, "\{\"id\":60,\"method\":\"gamerules/update\",\"params\":[\{\"key\":\"keep_inventory\",\"value\":true\}]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":60,\"result\":\{\"type\":\"boolean\",\"value\":true,\"key\":\"minecraft:keep_inventory\"\}\}")
+    check(exchange(mut api, "\{\"id\":61,\"method\":\"gamerules/update\",\"params\":[\{\"key\":\"minecraft:random_tick_speed\",\"value\":5\}]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":61,\"result\":\{\"type\":\"integer\",\"value\":5,\"key\":\"minecraft:random_tick_speed\"\}\}")
+    let params_error = "\"error\":\{\"code\":-32602,\"message\":\"Invalid params\",\"data\":"
+    check(exchange(mut api, "\{\"id\":62,\"method\":\"gamerules/update\",\"params\":[\{\"key\":\"nope\",\"value\":5\}]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":62,{params_error}\"Unknown registry key in ResourceKey[minecraft:root / minecraft:game_rule]: minecraft:nope\"\}\}")
+    check(exchange(mut api, "\{\"id\":63,\"method\":\"gamerules/update\",\"params\":[\{\"key\":\"keep_inventory\",\"value\":5\}]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":63,{params_error}\"Not a boolean: 5\"\}\}")
+    check(exchange(mut api, "\{\"id\":65,\"method\":\"gamerules/update\",\"params\":[\{\"key\":\"random_tick_speed\",\"value\":-5\}]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":65,{params_error}\"Value -5 outside of range [0:2147483647]\"\}\}")
+    check(exchange(mut api, "\{\"id\":66,\"method\":\"gamerules/update\",\"params\":[\{\"key\":\"random_tick_speed\"\}]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":66,{params_error}\"No key value in MapLike[\{\\\"key\\\":\\\"random_tick_speed\\\"\}]\"\}\}")
+    check(exchange(mut api, "\{\"id\":67,\"method\":\"gamerules/update\",\"params\":[\{\"value\":5\}]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":67,{params_error}\"No key key in MapLike[\{\\\"value\\\":5\}]\"\}\}")
+    check(exchange(mut api, "\{\"id\":71,\"method\":\"gamerules/update\",\"params\":[\{\"key\":\"random_tick_speed\",\"value\":2.5\}]\}"), "\{\"jsonrpc\":\"2.0\",\"id\":71,\"result\":\{\"type\":\"integer\",\"value\":2,\"key\":\"minecraft:random_tick_speed\"\}\}")
+    check(take_log(mut api), "#7 Game rule 'keep_inventory' updated from 'false' to 'true'|#7 Game rule 'random_tick_speed' updated from '3' to '5'|#7 Game rule 'random_tick_speed' updated from '5' to '2'|")
+    check(exchange(mut api, "\{\"id\":80,\"method\":\"gamerules\"\}"), "\{\"jsonrpc\":\"2.0\",\"id\":80,\"result\":[\{\"type\":\"boolean\",\"value\":true,\"key\":\"minecraft:keep_inventory\"\},\{\"type\":\"integer\",\"value\":2,\"key\":\"minecraft:random_tick_speed\"\},\{\"type\":\"integer\",\"value\":65536,\"key\":\"minecraft:max_command_sequence_length\"\}]\}")
+
+    // Notifications.
+    check(notification("server/saving", none), "\{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:notification/server/saving\"\}")
+    check(notification("ip_bans/removed", some(Json.Str(String("10.0.0.1")))), "\{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:notification/ip_bans/removed\",\"params\":[\"10.0.0.1\"]\}")
+
+    // Numbers as `LazilyParsedNumber.intValue` reads them, and instants as `ISO_INSTANT` does.
+    check("{int_value(String("2.5"))}", "2")
+    check("{int_value(String("-2.9"))}", "-2")
+    check("{int_value(String("3000000000"))}", "-1294967296")
+    check("{int_value(String("1e2"))}", "100")
+    check("{int_value(String("1e-2"))}", "0")
+    check("{int_value(String("99999999999999999999"))}", "1661992959")
+    check(format_instant(parse_instant(String("2030-01-02T03:04:05.5Z"))!), "2030-01-02T03:04:05.500Z")
+    check(format_instant(parse_instant(String("2030-01-02t03:04:05z"))!), "2030-01-02T03:04:05Z")
+    check(format_instant(parse_instant(String("1969-12-31T23:59:59.000000001Z"))!), "1969-12-31T23:59:59.000000001Z")
+    check(format_instant(Instant.of_millis(-1)), "1969-12-31T23:59:59.999Z")
+    check(format_instant(parse_instant(String("2024-02-29T00:00:00-01:30"))!), "2024-02-29T01:30:00Z")
+    check(instant_error("2023-02-29T00:00:00Z"), "Text '2023-02-29T00:00:00Z' could not be parsed at index 0")
+    check(instant_error("2030-01-02T03:04:05"), "Text '2030-01-02T03:04:05' could not be parsed at index 19")
+    check(instant_error("2030-01-02T03:04:05Zx"), "Text '2030-01-02T03:04:05Zx' could not be parsed, unparsed text found at index 20")
+    println("ok")
+}

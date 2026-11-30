@@ -1,0 +1,299 @@
+/// Checks the management server (CAL-509) end to end over real TCP on 127.0.0.1: its thread
+/// listens, a WebSocket client connects to it, and the server's thread runs what it asks, as
+/// Calcite's loop runs it. What the client's sent is what vanilla 26.3 sent the same client when
+/// it was captured for CAL-509, byte for byte: its 401, its 101, and its answers and
+/// notifications, but for the players, whom vanilla looked up at Mojang and the test, offline,
+/// resolves offline.
+/// Its HTTP and frames are checked on their own too.
+module test.management
+
+import auth.services.{Services}
+import chat.component.{Component}
+import chat.language.{Language}
+import registry.registries.{Registries}
+import server.access.{Access}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Log}
+import server.management.{Job, Management, ToManagement, accept, frame, origins_of, read_head, valid_secret}
+import server.network.{LoginSettings, Network, StatusInfo, key_ready}
+import server.play.{World}
+import server.status.{ServerStatus}
+import server.users.{UserCache}
+import std.crypto.{RsaKey}
+import std.net.{Conn, Event, Net}
+import world.modes.{GameType}
+
+const SECRET: str = "abcdefghijABCDEFGHIJ0123456789abcdefghij"
+
+fn check(got: String, want: String) {
+    if got != want {
+        panic("got {got}, want {want}")
+    }
+}
+
+fn new_server(net: Net) -> Network {
+    let status = ServerStatus { description: Component.literal("A Minecraft Server"), max_players: 20, online: 0, sample: [], version_name: "26.3", protocol: 777, favicon: none, enforces_secure_chat: false }
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: 256, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var network = Network.new(Link.live(net), StatusInfo { enabled: true, status: status, motd: "A Minecraft Server" }, settings, Language.empty(), Services.offline(), key_ready(RsaKey.generate(1024)), configuration, World.defaults())
+    network.set_access(Access.empty(false))
+    network.set_users(UserCache.empty())
+    return network
+}
+
+// The server's side, as calcite.calx runs it, and one client's connection to the management
+// server, on the server's `Net`, which the management thread wakes.
+struct Env {
+    net: Net
+    network: Network
+    jobs: Receiver<Job>
+    port: u16
+    conn: Conn?
+    connected: bool
+    closed: bool
+    buf: List<u8>
+}
+
+impl Env {
+    // A poll, and the requests the management thread sent run, as the server's loop runs them.
+    fn turn(mut self) {
+        var events = List<Event>()
+        self.net.poll(200, mut events)
+        for e in events {
+            match e {
+                Event.Connected(_) => self.connected = true,
+                Event.Received(c) => {
+                    _ = self.net.read(c, mut self.buf)
+                },
+                Event.Closed(_) => self.closed = true,
+                _ => {},
+            }
+        }
+        while let job = self.jobs.next() {
+            self.network.rpc_job(job)
+        }
+        self.network.management_turn()
+    }
+
+    fn open(mut self) {
+        self.conn = some(self.net.connect("127.0.0.1", self.port)!)
+        self.connected = false
+        self.closed = false
+        self.buf = []
+        var turns = 0
+        while not self.connected {
+            self.turn()
+            turns += 1
+            assert(turns < 50, "never connected")
+        }
+    }
+
+    fn send(self, bytes: List<u8>) {
+        self.net.write(self.conn!, bytes)
+    }
+
+    // Everything the server sent before it closed the connection.
+    fn until_closed(mut self) -> String {
+        var turns = 0
+        while not self.closed {
+            self.turn()
+            turns += 1
+            assert(turns < 50, "never closed")
+        }
+        return (String.from_utf8(self.buf.copy()) ?? String("<not UTF-8>"))
+    }
+
+    // The HTTP head the server answered with.
+    fn head(mut self) -> String {
+        var turns = 0
+        loop {
+            let text = (String.from_utf8(self.buf.copy()) ?? String("<not UTF-8>"))
+            if let end = text.find("\r\n\r\n") {
+                let head = text[..end + 4]
+                self.buf = self.buf[end + 4..].copy()
+                return head
+            }
+            self.turn()
+            turns += 1
+            assert(turns < 50, "no head came")
+        }
+    }
+
+    // The next `n` frames the server sent, each as `op:text`.
+    fn frames(mut self, n: usize) -> List<String> {
+        var out = List<String>()
+        var turns = 0
+        while out.len() < n {
+            if let (op, payload, used) = next_frame(self.buf) {
+                self.buf = self.buf[used..].copy()
+                if op == 1 {
+                    out.push("{op}:{(String.from_utf8(payload.copy()) ?? String("<not UTF-8>"))}")
+                } else {
+                    out.push("{op}:{payload}")
+                }
+                continue
+            }
+            self.turn()
+            turns += 1
+            assert(turns < 50, "only {out.len()} of {n} frames came")
+        }
+        return out
+    }
+
+    fn ask(mut self, text: str, n: usize) -> List<String> {
+        self.send(masked(1, String(text).to_bytes()))
+        return self.frames(n)
+    }
+}
+
+// A client's frame, masked, as RFC 6455 has a client send one.
+fn masked(op: u32, payload: List<u8>) -> List<u8> {
+    let key: [u8; 4] = [7, 41, 200, 3]
+    var out: List<u8> = [u8.wrap(0x80 | op)]
+    let n = payload.len()
+    if n < 126 {
+        out.push(u8.wrap(0x80 | n))
+    } else {
+        out.push(0x80 | 126)
+        out.push(u8.wrap(n >> 8))
+        out.push(u8.wrap(n))
+    }
+    for b in key {
+        out.push(b)
+    }
+    for i in 0..n {
+        out.push(payload[i] ^ key[i % 4])
+    }
+    return out
+}
+
+// A server's frame from the start of `bytes`, unmasked: its opcode, payload and length, where
+// it's all there.
+fn next_frame(bytes: List<u8>) -> (u32, List<u8>, usize)? {
+    if bytes.len() < 2 {
+        return none
+    }
+    let op = u32(bytes[0] & 0x0F)
+    var n = usize(bytes[1] & 0x7F)
+    var at: usize = 2
+    if n == 126 {
+        if bytes.len() < 4 {
+            return none
+        }
+        n = usize(bytes[2]) << 8 | usize(bytes[3])
+        at = 4
+    } else if n == 127 {
+        if bytes.len() < 10 {
+            return none
+        }
+        n = 0
+        for i in 2usize..10 {
+            n = n << 8 | usize(bytes[i])
+        }
+        at = 10
+    }
+    if bytes.len() < at + n {
+        return none
+    }
+    return some((op, bytes[at..at + n].copy(), at + n))
+}
+
+fn upgrade(authorization: String) -> List<u8> {
+    return "GET / HTTP/1.1\r\nHost: localhost\r\n{authorization}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".to_bytes()
+}
+
+fn joined(items: List<String>) -> String {
+    var out = String()
+    for s in items {
+        out.push_str(s)
+        out.push_str("\n")
+    }
+    return out
+}
+
+// What the server's thread logged for the clients since it was last asked; the test's services,
+// which are none, say why each name's lookup found no one.
+fn logged(network: mut Network) -> String {
+    var out = String()
+    for e in network.take_logs() {
+        if not e.message.starts_with("RPC ") {
+            continue
+        }
+        out.push_str(e.message)
+        out.push_str("\n")
+    }
+    return out
+}
+
+// The pieces that need no connection: the secret, the origins, the accept key, a request's
+// head, and a frame as the server writes one.
+fn units() {
+    assert(valid_secret(String(SECRET)), "a 40-character secret")
+    assert(not valid_secret(String("abc")), "a short secret")
+    assert(not valid_secret("{SECRET[..39]}-"), "a secret with a dash")
+    check(joined(origins_of(String("http://a, http://b,,"))), "http://a\n http://b\n")
+    check(accept(String("dGhlIHNhbXBsZSBub25jZQ==")), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    let head = read_head("GET /x HTTP/1.1\r\nHost: a\r\nhost: b\r\nContent-Length: 3\r\n\r\nabc".to_bytes())!
+    check(head.method, "GET")
+    check(head.uri, "/x")
+    check(head.get("host")!, "a")
+    check(head.names(), "[Host, host, Content-Length]")
+    assert(head.content_length == some(3usize), "the length")
+    check(read_head("GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!.names(), "[Host, content-length]")
+    assert(read_head("GET / HTTP/1.1\r\nHost: a\r\n".to_bytes()) == none, "a head that's not all there")
+    check("{frame(1, "hi".to_bytes())}", "[129, 2, 104, 105]")
+    var big = List<u8>()
+    for _ in 0..300 {
+        big.push(97)
+    }
+    let long = frame(1, big)
+    check("{long[..4]}", "[129, 126, 1, 44]")
+}
+
+fn main() {
+    units()
+    let net = Net.new()!
+    let mnet = Net.new()!
+    let port = mnet.listen("127.0.0.1", 0)!
+    let told = Receiver<ToManagement>()
+    let to = told.sender()
+    let jobs = Receiver<Job>()
+    let waker = mnet.waker()!
+    let thread = unsafe { Thread.spawn(Management { net: mnet, secret: String(SECRET), origins: [], heartbeat: 0, log: Log.console(), jobs: jobs.sender(), game: net.waker()!, told: told, threads: 4 }) }
+    var env = Env { net: net, network: new_server(net), jobs: jobs, port: port, conn: none, connected: false, closed: false, buf: [] }
+    env.network.set_management(some(to), some(waker), 0, false, 100, GameType.Survival)
+
+    // A wrong key: 401, and the connection closed.
+    env.open()
+    env.send(upgrade("Authorization: Bearer nope\r\n"))
+    check(env.until_closed(), "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 52\r\nconnection: close\r\n\r\n\{\"error\":\"Unauthorized\",\"message\":\"Invalid API key\"\}")
+
+    // The key: 101, then requests.
+    env.open()
+    env.send(upgrade("Authorization: Bearer {SECRET}\r\n"))
+    check(env.head(), "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+    check(joined(env.ask("\{\"id\":1,\"method\":\"allowlist\"\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[]\}\n")
+    // The answer, then the notifications the lists sent as it ran.
+    check(joined(env.ask("\{\"id\":2,\"method\":\"allowlist/add\",\"params\":[[\{\"name\":\"Alice\"\},\{\"name\":\"Bob\"\},\{\}]]\}", 3)), "1:\{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[\{\"id\":\"40f5db53-a47a-33ee-b1f6-db0e20deded4\",\"name\":\"alice\"\},\{\"id\":\"8e289159-2034-3a16-96b9-9fa637848b3b\",\"name\":\"bob\"\}]\}\n1:\{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:notification/allowlist/added\",\"params\":[\{\"id\":\"40f5db53-a47a-33ee-b1f6-db0e20deded4\",\"name\":\"alice\"\}]\}\n1:\{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:notification/allowlist/added\",\"params\":[\{\"id\":\"8e289159-2034-3a16-96b9-9fa637848b3b\",\"name\":\"bob\"\}]\}\n")
+    check(logged(mut env.network), "RPC Connection #2: Add player 'NameAndId[id=40f5db53-a47a-33ee-b1f6-db0e20deded4, name=alice]' to allowlist\nRPC Connection #2: Add player 'NameAndId[id=8e289159-2034-3a16-96b9-9fa637848b3b, name=bob]' to allowlist\n")
+    check(joined(env.ask("\{\"id\":4,\"method\":\"allowlist/remove\",\"params\":[[\{\"name\":\"Bob\"\}]]\}", 2)), "1:\{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":[\{\"id\":\"40f5db53-a47a-33ee-b1f6-db0e20deded4\",\"name\":\"alice\"\}]\}\n1:\{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:notification/allowlist/removed\",\"params\":[\{\"id\":\"8e289159-2034-3a16-96b9-9fa637848b3b\",\"name\":\"bob\"\}]\}\n")
+    // A setting, as server.properties has it, set; the server hasn't ticked, so it hasn't started.
+    check(joined(env.ask("\{\"id\":25,\"method\":\"serversettings/view_distance\"\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":25,\"result\":10\}\n")
+    check(joined(env.ask("\{\"id\":26,\"method\":\"serversettings/view_distance/set\",\"params\":[6]\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":26,\"result\":6\}\n")
+    check(logged(mut env.network), "RPC Connection #2: Remove player 'NameAndId[id=8e289159-2034-3a16-96b9-9fa637848b3b, name=bob]' from allowlist\nRPC Connection #2: Kick unlisted players\nRPC Connection #2: Update view distance from 10 to 6\n")
+    check(joined(env.ask("\{\"id\":5,\"method\":\"minecraft:server/status\"\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":\{\"started\":false,\"version\":\{\"name\":\"26.3\",\"protocol\":777\}\}\}\n")
+    // A game rule, then its notification.
+    check(joined(env.ask("\{\"id\":60,\"method\":\"gamerules/update\",\"params\":[\{\"key\":\"keep_inventory\",\"value\":true\}]\}", 2)), "1:\{\"jsonrpc\":\"2.0\",\"id\":60,\"result\":\{\"type\":\"boolean\",\"value\":true,\"key\":\"minecraft:keep_inventory\"\}\}\n1:\{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:notification/gamerules/updated\",\"params\":[\{\"type\":\"boolean\",\"value\":true,\"key\":\"minecraft:keep_inventory\"\}]\}\n")
+    // A batch, with a method there's none of.
+    check(joined(env.ask("[\{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"serversettings/motd\"\},\{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"nope\"\}]", 1)), "1:[\{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\"A Minecraft Server\"\},\{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":\{\"code\":-32601,\"message\":\"Method not found\",\"data\":\"Method not found: nope\"\}\}]\n")
+    // A ping's pong, then a close, echoed.
+    env.send(masked(9, "hey".to_bytes()))
+    check(joined(env.frames(1)), "10:[104, 101, 121]\n")
+    env.send(masked(8, [3, 232]))
+    check(joined(env.frames(1)), "8:[3, 232]\n")
+
+    env.network.close_management()
+    thread.join()
+    println("ok")
+}

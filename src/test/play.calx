@@ -41,6 +41,9 @@ import server.chat.{MessageBody, checksum, key_payload, signed_payload}
 import server.chunks.{in_view, in_view_all, in_view_count}
 import server.configuration.{Configuration}
 import server.link.{Link}
+import server.log.{Entry}
+import server.management.{Job}
+import server.rpc.{read_text}
 import server.network.{LoginSettings, Network, StatusInfo, key_ready}
 import server.play.{World, WorldState, display_name}
 import world.clocks.{Clocks}
@@ -343,6 +346,17 @@ impl Rig {
         _ = self.server.take_logs()
         var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view)
         replay.set_access(access)
+        let report = replay.replay_all()
+        assert(report.same(), "the replay differs: {report.to_string()}")
+    }
+
+    // As `replays_access`, for a server with a management server, whose requests its log has
+    // (CAL-509).
+    fn replays_managed(mut self, access: own Access) {
+        _ = self.server.take_logs()
+        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view)
+        replay.set_access(access)
+        replay.set_management(none, none, 0, false, 100, GameType.Survival)
         let report = replay.replay_all()
         assert(report.same(), "the replay differs: {report.to_string()}")
     }
@@ -1884,7 +1898,56 @@ fn main() {
     pausing()
     debug_samples()
     rcon_commands()
+    management_jobs()
     println("ok")
+}
+
+// A management client's requests (CAL-509), as the management thread hands them to the server's
+// thread, `MinecraftApi.submit`: each run at once, between ticks, and logged as
+// `JsonRpcLogger` logs it.
+fn rpc(rig: mut Rig, text: str) {
+    var lines = List<Entry>()
+    let m = read_text(String(text), true, mut lines)
+    rig.server.rpc_job(Job { conn: 1, client: 1, runs: m.runs() })
+}
+
+// The management server's methods on a server with players (CAL-509): a player put on the
+// allowlist, the view distance set, which every player's told, `set_chunk_cache_radius`, and a
+// game rule set. Then `players/kick`, which takes the player out of the list first,
+// `PlayerList.remove`: the others see them go from the world and the tab list at once, then
+// they're disconnected; once their connection's handled, `onDisconnect`, the others are told they
+// left, and the list takes them out again, so the tab list's told again too. A replay runs the
+// requests again, from its log.
+fn management_jobs() {
+    var rig = new_rig()
+    rig.server.set_management(none, none, 0, false, 100, GameType.Survival)
+    let (steve, alex) = op_and_other(mut rig)
+    rpc(mut rig, "\{\"id\":1,\"method\":\"allowlist/add\",\"params\":[[\{\"name\":\"Alex\"\}]]\}")
+    rpc(mut rig, "\{\"id\":2,\"method\":\"serversettings/view_distance/set\",\"params\":[6]\}")
+    rpc(mut rig, "\{\"id\":3,\"method\":\"gamerules/update\",\"params\":[\{\"key\":\"keep_inventory\",\"value\":true\}]\}")
+    check(rig.logs(), "RPC Connection #1: Add player 'NameAndId[id={GameProfile.offline("Alex").id.to_string()}, name=Alex]' to allowlist|RPC Connection #1: Update view distance from 10 to 6|RPC Connection #1: Game rule 'keep_inventory' updated from 'false' to 'true'|")
+    rig.settle()
+    let told = rig.clients[steve].names()
+    assert(told.contains("set_chunk_cache_radius"), "a player wasn't told the view distance: {told}")
+    _ = rig.clients[alex].names()
+    // The kick: out of the list, logged, then disconnected.
+    rpc(mut rig, "\{\"id\":4,\"method\":\"players/kick\",\"params\":[[\{\"player\":\{\"name\":\"Alex\"\},\"message\":\{\"literal\":\"bye\"\}\}]]\}")
+    check(rig.logs(), "RPC Connection #1: Remove player 'Alex'|")
+    rig.settle()
+    let gone = rig.clients[steve].names()
+    assert(gone.contains("player_info_remove"), "the others' tab lists still have the player kicked: {gone}")
+    assert(not gone.contains("system_chat"), "the others were told the player kicked left before they were disconnected: {gone}")
+    let heard = rig.clients[alex].names()
+    assert(heard.contains("disconnect"), "the player kicked wasn't told: {heard}")
+    rig.tick(50)
+    check(rig.logs(), "Alex lost connection: bye|System chat: Alex left the game|")
+    rig.settle()
+    let after = rig.clients[steve].names()
+    assert(after.contains("system_chat") and after.contains("player_info_remove"), "the others weren't told the player kicked left: {after}")
+    var ops = Access.empty(false)
+    ops.op(GameProfile.offline("Steve").id, 4)
+    rig.replays_managed(ops)
+    println("ok management")
 }
 
 // Steve, an op, and Alex, who isn't, on `rig`, with what they were sent and the log so far taken.

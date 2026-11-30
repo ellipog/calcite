@@ -1,0 +1,1095 @@
+/// Vanilla's management server, `ManagementServer` (CAL-509): a WebSocket server on its own
+/// thread, as vanilla's runs on Netty's `Management server IO` threads, that lets in clients with
+/// the secret, and reads JSON-RPC from them, which `server.rpc` reads. Methods run on the server's
+/// thread, as vanilla's `MinecraftApi.submit` runs them: the thread sends them there as a `Job`,
+/// and the server's thread sends back what they answer, and every notification, as `ToManagement`.
+///
+/// What a client sees is Netty 4.2's: its HTTP decoder, which takes lines ended with CRLF alone,
+/// `HttpObjectAggregator` with 65536 bytes at most, vanilla's `AuthenticationHandler`, then
+/// `WebSocketServerProtocolHandler` on `/`, with its handshakes for versions 13, 8 and 7, and the
+/// hixie-75 one where a request has no version, its frame decoder, which takes frames of 65536
+/// bytes at most, and `WebSocketFrameAggregator` with 65536 bytes a message. Its errors close
+/// the connection as theirs do, with the reason Netty gives, then `1000 Bye`.
+///
+/// TLS isn't served: Calx has no TLS server, or a reader of PKCS #12 keystores, so a server with
+/// `management-server-tls-enabled` fails to start, as vanilla does when it can't make its context.
+module server.management
+
+import json.tree.{Json}
+import server.log.{Level, Log}
+import protocol.ids.{PROTOCOL_VERSION, game_version}
+import server.log.{Entry}
+import server.rpc.{Message, Run, notification, read_text, status_json}
+import std.bytes.{base64}
+import std.hash.{sha1}
+import std.net.{Address, Conn, Event, Ip, Net, Waker}
+import std.thread.{Task}
+import std.time.{Instant}
+
+/// Requests from a client for the server's thread to run: the connection they came on, the
+/// client's number, as vanilla's log gives it, and the requests, in order.
+pub struct Job {
+    pub conn: u32
+    pub client: i32
+    pub runs: List<Run>
+}
+
+/// What the server's thread tells the management thread.
+pub enum ToManagement {
+    /// What a job's requests answered, in order, for the connection it came on.
+    Done(u32, List<Json?>)
+    /// A notification's text, for every client.
+    Note(String)
+    /// The server's state, as the heartbeat sends it: `ServerState`'s text.
+    Status(Json)
+    /// The server's made, so methods may run, `notificationManager.setServer`.
+    Ready
+    /// The heartbeat's period in seconds, none at 0, as `scheduleHeartbeat` sets it.
+    Heartbeat(i32)
+    /// The server's stopping: every client's connection is closed, `ManagementServer.stop`.
+    Stop
+}
+
+/// What a client may send at once, as a message or a request: Netty's 65536.
+const MAX: usize = 65536
+
+/// The thread, `Task`: its `Net`, listening; who may connect, by the secret, and from which
+/// origins where the secret's given as a subprotocol; and its queues.
+pub struct Management {
+    pub net: Net
+    pub secret: String
+    pub origins: List<String>
+    pub heartbeat: i32
+    pub log: Log
+    pub jobs: Sender<Job>
+    pub game: Waker
+    pub told: Receiver<ToManagement>
+    /// How many threads Netty's event loop group has: twice the processors.
+    pub threads: usize
+}
+
+impl Task for Management {
+    fn run(own self) {
+        var s = Serving {
+            net: self.net,
+            secret: self.secret,
+            origins: self.origins,
+            log: self.log,
+            jobs: self.jobs,
+            game: self.game,
+            told: self.told,
+            threads: self.threads.max(1),
+            // The listener took the event loop group's first thread.
+            nexts: 1,
+            clients: [],
+            numbered: 0,
+            ready: false,
+            status: status_value(),
+            period: 0,
+            due: 0,
+            start: unsafe { Instant.now() },
+            stopping: false,
+        }
+        s.schedule(self.heartbeat)
+        s.serve()
+    }
+}
+
+// The status a heartbeat sends before the server's state is told: not started.
+fn status_value() -> Json {
+    return status_json(false, [], game_version(), PROTOCOL_VERSION)
+}
+
+// How a connection's bytes are read: HTTP until a handshake, then frames.
+enum Mode {
+    Http
+    Frames
+    // Hixie-75's frames, where a request had no version.
+    Hixie
+}
+
+// A connection.
+struct Client {
+    conn: Conn
+    number: i32
+    thread: String
+    peer: String
+    buf: List<u8>
+    mode: Mode
+    // What came after the bytes being read, in later reads, which wait for the notifications held
+    // back while those were read.
+    fresh: usize
+    // Bytes of a request too big to take that are still to come, and dropped.
+    skip: usize
+    // Whether what comes is dropped: after a request that couldn't be read, as Netty's decoder
+    // drops what follows, or once the connection's closing.
+    dropping: bool
+    // A message in pieces so far, and whether it's binary.
+    pieces: List<u8>?
+    binary: bool
+    // The message whose requests are on the server's thread.
+    pending: Message?
+    // Notifications held back until its answers are out.
+    held: List<String>
+}
+
+struct Serving {
+    net: Net
+    secret: String
+    origins: List<String>
+    log: Log
+    jobs: Sender<Job>
+    game: Waker
+    told: Receiver<ToManagement>
+    threads: usize
+    // How many times the event loop group has handed out a thread, which names the next.
+    nexts: usize
+    clients: List<Client>
+    numbered: i32
+    ready: bool
+    status: Json
+    period: i32
+    due: u64
+    start: Instant
+    stopping: bool
+}
+
+impl Serving {
+    fn now(self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.start)
+    }
+
+    // `scheduleHeartbeat`, once the server's thread has decided it may: a heartbeat every
+    // `period` seconds, the first a period from now, or none.
+    fn schedule(mut self, period: i32) {
+        self.period = period
+        if period > 0 {
+            self.nexts += 1
+            self.due = self.now() + u64.wrap(period) * 1000000000
+        }
+    }
+
+    fn serve(mut self) {
+        var events = List<Event>()
+        loop {
+            var wait: i64 = -1
+            if self.period > 0 {
+                let now = self.now()
+                wait = if self.due > now { i64.wrap((self.due - now + 999999) / 1000000) } else { 0 }
+            }
+            self.net.poll(wait, mut events)
+            for e in events {
+                match e {
+                    Event.Accepted(c) => self.accepted(c),
+                    Event.Received(c) => self.received(c),
+                    Event.Closed(c) => self.closed(c),
+                    _ => {},
+                }
+            }
+            while let m = self.told.next() {
+                self.told_of(m)
+            }
+            if self.period > 0 and self.now() >= self.due {
+                self.due += u64.wrap(self.period) * 1000000000
+                let beat = notification("server/status", some(self.status.copy()))
+                self.note(beat)
+            }
+            if self.stopping and self.clients.is_empty() {
+                return
+            }
+        }
+    }
+
+    fn find(self, c: Conn) -> usize? {
+        for i in 0..self.clients.len() {
+            if self.clients[i].conn == c {
+                return some(i)
+            }
+        }
+        return none
+    }
+
+    fn info(mut self, thread: String, message: String) {
+        self.log.log(thread, Level.Info, message)
+    }
+
+    // A connection, `Connection.channelActive`.
+    fn accepted(mut self, c: Conn) {
+        if self.stopping {
+            self.net.close(c)
+            return
+        }
+        self.numbered += 1
+        let thread = "Management server IO #{self.nexts % self.threads}"
+        self.nexts += 1
+        let peer = java_address(self.net.peer(c))
+        let number = self.numbered
+        self.info(thread.copy(), "RPC Connection #{number}: Management connection opened for {peer}")
+        self.clients.push(Client { conn: c, number: self.numbered, thread: thread, peer: peer, buf: [], mode: Mode.Http, fresh: 0, skip: 0, dropping: false, pieces: none, binary: false, pending: none, held: [] })
+    }
+
+    fn closed(mut self, c: Conn) {
+        let i = self.find(c) else return
+        let client = self.clients.remove(i)
+        self.info(client.thread.copy(), "RPC Connection #{client.number}: Management connection closed for {client.peer}")
+    }
+
+    fn received(mut self, c: Conn) {
+        let i = self.find(c) else {
+            var gone = List<u8>()
+            _ = self.net.read(c, mut gone)
+            return
+        }
+        let before = self.clients[i].buf.len()
+        _ = self.net.read(c, mut self.clients[i].buf)
+        if self.clients[i].pending != none {
+            self.clients[i].fresh += self.clients[i].buf.len() - before
+            return
+        }
+        self.pump(i)
+    }
+
+    fn told_of(mut self, m: ToManagement) {
+        match m {
+            ToManagement.Done(id, answers) => {
+                for i in 0..self.clients.len() {
+                    if self.clients[i].conn.id() == id {
+                        self.done(i, answers.copy())
+                        return
+                    }
+                }
+            },
+            ToManagement.Note(text) => self.note(text.copy()),
+            ToManagement.Status(text) => self.status = text.copy(),
+            ToManagement.Ready => self.ready = true,
+            ToManagement.Heartbeat(period) => self.schedule(period),
+            ToManagement.Stop => {
+                // `ManagementServer.stop`: the event loops shut down, which closes each channel
+                // with no close frame.
+                self.stopping = true
+                for client in self.clients {
+                    self.net.close(client.conn)
+                }
+            },
+        }
+    }
+
+    // A notification to every client that has upgraded, held back for one whose requests are
+    // being answered, as Netty runs a write from another thread after what it's reading.
+    fn note(mut self, text: String) {
+        for i in 0..self.clients.len() {
+            if self.clients[i].mode == Mode.Http or self.clients[i].dropping {
+                continue
+            }
+            if self.clients[i].pending != none {
+                self.clients[i].held.push(text.copy())
+            } else {
+                self.send_text(i, text.copy())
+            }
+        }
+    }
+
+    fn send_text(self, i: usize, text: String) {
+        let c = self.clients[i].conn
+        if self.clients[i].mode == Mode.Hixie {
+            var out: List<u8> = [0]
+            out.extend(text.to_bytes())
+            out.push(255)
+            self.net.write(c, out)
+        } else {
+            self.net.write(c, frame(1, text.to_bytes()))
+        }
+    }
+
+    // A message's requests answered by the server's thread.
+    fn done(mut self, i: usize, answers: List<Json?>) {
+        let m = self.clients[i].pending.take() else return
+        if m.cut {
+            self.bye(i)
+            return
+        }
+        if let reply = m.reply(answers) {
+            self.send_text(i, reply)
+        }
+        self.pump(i)
+    }
+
+    // Reads what the connection sent, a request or a frame at a time, until it's read all it
+    // can or waits for the server's thread.
+    fn pump(mut self, i: usize) {
+        loop {
+            if self.clients[i].dropping {
+                self.clients[i].buf = []
+                self.clients[i].fresh = 0
+                return
+            }
+            if self.clients[i].pending != none {
+                return
+            }
+            let took = match self.clients[i].mode {
+                Mode.Http => self.request(i),
+                Mode.Frames => self.read_frame(i),
+                Mode.Hixie => self.read_hixie(i),
+            }
+            if not took {
+                // All of this read is read: what Netty held back while it read runs, then the
+                // next read is.
+                let held = self.clients[i].held.copy()
+                self.clients[i].held = []
+                for text in held {
+                    self.send_text(i, text)
+                }
+                if self.clients[i].fresh == 0 {
+                    return
+                }
+                self.clients[i].fresh = 0
+            }
+        }
+    }
+
+    // How many of the connection's bytes belong to the read being read.
+    fn readable(self, i: usize) -> usize {
+        return self.clients[i].buf.len() - self.clients[i].fresh
+    }
+
+    fn consume(mut self, i: usize, n: usize) {
+        self.clients[i].buf = self.clients[i].buf[n..].copy()
+    }
+
+    fn close(mut self, i: usize) {
+        self.clients[i].dropping = true
+        self.net.close(self.clients[i].conn)
+    }
+
+    // Closes an upgraded connection as `WebSocketProtocolHandler.close` does, with `1000 Bye`.
+    fn bye(mut self, i: usize) {
+        if self.clients[i].mode == Mode.Hixie {
+            self.net.write(self.clients[i].conn, [255, 0])
+        } else {
+            self.net.write(self.clients[i].conn, close_frame(1000, String("Bye")))
+        }
+        self.close(i)
+    }
+
+    // --- HTTP ---
+
+    // One request, if a whole one has come: whether it took one.
+    fn request(mut self, i: usize) -> bool {
+        let n = self.readable(i)
+        if self.clients[i].skip > 0 {
+            let dropped = self.clients[i].skip.min(n)
+            if dropped == 0 {
+                return false
+            }
+            self.consume(i, dropped)
+            self.clients[i].skip -= dropped
+            return true
+        }
+        let bytes = self.clients[i].buf[..n].copy()
+        let head = read_head(bytes) else return false
+        // `HttpObjectAggregator`: a body of more than 65536 bytes is refused before it's read.
+        var used = head.used
+        if not head.invalid {
+            if let length = head.content_length {
+                if length > MAX {
+                    self.consume(i, used)
+                    self.clients[i].skip = length
+                    self.net.write(self.clients[i].conn, String("HTTP/1.1 413 Request Entity Too Large\r\ncontent-length: 0\r\n\r\n").to_bytes())
+                    return true
+                }
+                if n < used + length {
+                    return false
+                }
+                used += length
+            }
+        }
+        self.consume(i, used)
+        if head.invalid {
+            self.clients[i].dropping = true
+        }
+        self.handle(i, head)
+        // Netty's decoder drops what follows a request it couldn't read, but for what it answers.
+        if head.invalid and self.clients[i].mode == Mode.Http {
+            self.clients[i].buf = []
+        }
+        return true
+    }
+
+    // A request, through `AuthenticationHandler` then the handshake.
+    fn handle(mut self, i: usize, head: Head) {
+        let c = self.clients[i].conn
+        let (refusal, by_protocol) = authenticate(head, self.secret, self.origins)
+        if let why = refusal {
+            let body = "\{\"error\":\"Unauthorized\",\"message\":\"{why}\"\}"
+            self.net.write(c, "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {body.len()}\r\nconnection: close\r\n\r\n{body}".to_bytes())
+            self.close(i)
+            return
+        }
+        if head.uri != "/" {
+            return
+        }
+        let version = head.get("sec-websocket-version")
+        let protocol = if by_protocol { "sec-websocket-protocol: minecraft-v1\r\n" } else { "" }
+        if version == none {
+            // Hixie-00's handshake.
+            if head.method != "GET" {
+                self.bad_request(i, "Invalid WebSocket handshake method: {head.method}")
+                return
+            }
+            if not upgrading(head) {
+                self.bad_request(i, String("not a WebSocket handshake request: missing upgrade"))
+                return
+            }
+            if head.get("sec-websocket-key1") != none and head.get("sec-websocket-key2") != none {
+                // Hixie-76's, whose 8 bytes of key Netty reads from the request's body, which a
+                // request without a length doesn't have.
+                self.close(i)
+                return
+            }
+            let origin = head.get("origin") else {
+                self.bad_request(i, "Missing origin header, got only {head.names()}")
+                return
+            }
+            let host = head.get("host") ?? String("null")
+            self.net.write(c, "HTTP/1.1 101 Web Socket Protocol Handshake\r\nupgrade: websocket\r\nconnection: upgrade\r\nwebsocket-origin: {origin}\r\nwebsocket-location: ws://{host}{head.uri}\r\n{protocol}\r\n".to_bytes())
+            self.clients[i].mode = Mode.Hixie
+            return
+        }
+        let v = version ?? String()
+        if v != "13" and v != "8" and v != "7" {
+            self.net.write(c, String("HTTP/1.1 426 Upgrade Required\r\nsec-websocket-version: 13\r\ncontent-length: 0\r\n\r\n").to_bytes())
+            return
+        }
+        if head.method != "GET" {
+            self.bad_request(i, "Invalid WebSocket handshake method: {head.method}")
+            return
+        }
+        if not head.has_token("connection", "upgrade") {
+            self.bad_request(i, String("not a WebSocket request: a |Connection| header must include a token 'Upgrade'"))
+            return
+        }
+        if not head.has_value("upgrade", "websocket") {
+            self.bad_request(i, String("not a WebSocket request: an |Upgrade| header must containing the value 'websocket'"))
+            return
+        }
+        let key = head.get("sec-websocket-key") else {
+            self.bad_request(i, String("not a WebSocket request: missing key"))
+            return
+        }
+        self.net.write(c, "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: {accept(key)}\r\n{protocol}\r\n".to_bytes())
+        self.clients[i].mode = Mode.Frames
+    }
+
+    // `WebSocketServerProtocolHandler.exceptionCaught` for a handshake that failed: a 400 with
+    // the message, and no length, then the connection closed.
+    fn bad_request(mut self, i: usize, why: String) {
+        self.net.write(self.clients[i].conn, "HTTP/1.1 400 Bad Request\r\n\r\n{why}".to_bytes())
+        self.close(i)
+    }
+
+    // --- Frames ---
+
+    // `WebSocket08FrameDecoder`'s protocol violation: a close with the code and reason, then the
+    // connection closed as `WebSocketProtocolHandler` closes it.
+    fn violation(mut self, i: usize, code: u32, reason: String) {
+        self.net.write(self.clients[i].conn, close_frame(code, reason))
+        self.bye(i)
+    }
+
+    // One frame, if a whole one has come, as `WebSocket08FrameDecoder` reads it, then what it
+    // carries, as the handlers after it take it: whether it took one.
+    fn read_frame(mut self, i: usize) -> bool {
+        let n = self.readable(i)
+        if n < 2 {
+            return false
+        }
+        let b0 = u32(self.clients[i].buf[0])
+        let b1 = u32(self.clients[i].buf[1])
+        let fin = (b0 & 0x80) != 0
+        let rsv = (b0 >> 4) & 7
+        let op = b0 & 15
+        let masked = (b1 & 0x80) != 0
+        let short = b1 & 0x7F
+        if rsv != 0 {
+            self.violation(i, 1002, "RSV != 0 and no extension negotiated, RSV:{rsv}")
+            return true
+        }
+        if not masked {
+            self.violation(i, 1002, String("received a frame that is not masked as expected"))
+            return true
+        }
+        let in_pieces = self.clients[i].pieces != none
+        if op > 7 {
+            if not fin {
+                self.violation(i, 1002, String("fragmented control frame"))
+                return true
+            }
+            if short > 125 {
+                self.violation(i, 1002, String("control frame with payload length > 125 octets"))
+                return true
+            }
+            if op != 8 and op != 9 and op != 10 {
+                self.violation(i, 1002, "control frame using reserved opcode {op}")
+                return true
+            }
+            if op == 8 and short == 1 {
+                self.violation(i, 1002, String("received close control frame with payload len 1"))
+                return true
+            }
+        } else {
+            if op != 0 and op != 1 and op != 2 {
+                self.violation(i, 1002, "data frame using reserved opcode {op}")
+                return true
+            }
+            if not in_pieces and op == 0 {
+                self.violation(i, 1002, String("received continuation data frame outside fragmented message"))
+                return true
+            }
+            if in_pieces and op != 0 {
+                self.violation(i, 1002, String("received non-continuation data frame while inside fragmented message"))
+                return true
+            }
+        }
+        var length = u64(short)
+        var at: usize = 2
+        if short == 126 {
+            if n < 4 {
+                return false
+            }
+            length = u64(self.clients[i].buf[2]) * 256 + u64(self.clients[i].buf[3])
+            at = 4
+            if length < 126 {
+                self.violation(i, 1002, String("invalid data frame length (not using minimal length encoding)"))
+                return true
+            }
+        } else if short == 127 {
+            if n < 10 {
+                return false
+            }
+            length = 0
+            for k in 0usize..8 {
+                length = (length << 8) | u64(self.clients[i].buf[2 + k])
+            }
+            at = 10
+            if length < 65536 {
+                self.violation(i, 1002, String("invalid data frame length (not using minimal length encoding)"))
+                return true
+            }
+        }
+        if length > u64(MAX) {
+            self.violation(i, 1009, "Max frame length of {MAX} has been exceeded.")
+            return true
+        }
+        let size = usize.wrap(length)
+        if n < at + 4 + size {
+            return false
+        }
+        var payload = List<u8>()
+        for k in 0..size {
+            payload.push(self.clients[i].buf[at + 4 + k] ^ self.clients[i].buf[at + (k % 4)])
+        }
+        self.consume(i, at + 4 + size)
+        if op == 8 {
+            // A close is answered with itself, `WebSocketServerHandshaker.close`, unless its code
+            // isn't one, or its reason isn't UTF-8, which Netty closes with `Bye` for.
+            if payload.len() >= 2 {
+                let code = u32(payload[0]) * 256 + u32(payload[1])
+                let valid = (code >= 1000 and code <= 1003) or (code >= 1007 and code <= 1014) or (code >= 3000 and code <= 4999)
+                if not valid or String.from_utf8(payload[2..].copy()) == none {
+                    self.bye(i)
+                    return true
+                }
+            }
+            var out = header(true, 8, payload.len())
+            out.extend(payload)
+            self.net.write(self.clients[i].conn, out)
+            self.close(i)
+            return true
+        }
+        if op == 9 {
+            var out = header(true, 10, payload.len())
+            out.extend(payload)
+            self.net.write(self.clients[i].conn, out)
+            return true
+        }
+        if op == 10 {
+            return true
+        }
+        // A message, perhaps in pieces, `WebSocketFrameAggregator`: one of more than 65536 bytes
+        // in all is an error, which closes the connection.
+        var message = payload
+        var binary = op == 2
+        if op == 0 {
+            var so_far = self.clients[i].pieces.take() ?? List<u8>()
+            if so_far.len() + message.len() > MAX {
+                self.bye(i)
+                return true
+            }
+            so_far.extend(message)
+            message = so_far
+            binary = self.clients[i].binary
+        }
+        if not binary and not utf8_so_far(message, fin) {
+            self.violation(i, 1007, String("bytes are not UTF-8"))
+            return true
+        }
+        if not fin {
+            self.clients[i].pieces = some(message)
+            self.clients[i].binary = binary
+            return true
+        }
+        if binary {
+            return true
+        }
+        let text = String.from_utf8(message) ?? String()
+        self.message(i, text)
+        return true
+    }
+
+    // One frame of hixie-75's, `WebSocket00FrameDecoder`: text between 0x00 and 0xFF, or a
+    // length after a byte with its top bit set, 0xFF 0x00 closing.
+    fn read_hixie(mut self, i: usize) -> bool {
+        let n = self.readable(i)
+        if n < 1 {
+            return false
+        }
+        let kind = self.clients[i].buf[0]
+        if (kind & 0x80) != 0 {
+            var length: u64 = 0
+            var at: usize = 1
+            loop {
+                if at >= n {
+                    return false
+                }
+                let b = self.clients[i].buf[at]
+                length = (length << 7) | u64(b & 0x7F)
+                at += 1
+                if length > u64(MAX) {
+                    self.bye(i)
+                    return true
+                }
+                if (b & 0x80) == 0 {
+                    break
+                }
+            }
+            if kind == 255 and length == 0 {
+                self.consume(i, at)
+                self.net.write(self.clients[i].conn, [255, 0])
+                self.close(i)
+                return true
+            }
+            let size = usize.wrap(length)
+            if n < at + size {
+                return false
+            }
+            self.consume(i, at + size)
+            return true
+        }
+        var end: usize? = none
+        for k in 1..n {
+            if self.clients[i].buf[k] == 255 {
+                end = some(k)
+                break
+            }
+        }
+        let stop = end else {
+            if n - 1 > MAX {
+                self.bye(i)
+                return true
+            }
+            return false
+        }
+        if stop - 1 > MAX {
+            self.bye(i)
+            return true
+        }
+        let bytes = self.clients[i].buf[1..stop].copy()
+        self.consume(i, stop + 1)
+        match String.from_utf8(bytes) {
+            some(text) => self.message(i, text),
+            none => self.bye(i),
+        }
+        return true
+    }
+
+    // A text message: JSON-RPC, as `server.rpc` reads it, answered at once, or once the
+    // server's thread has run its requests.
+    fn message(mut self, i: usize, text: String) {
+        var lines = List<Entry>()
+        let m = read_text(text, self.ready, mut lines)
+        let thread = self.clients[i].thread.copy()
+        for e in lines {
+            self.log.entry(thread.copy(), e)
+        }
+        let runs = m.runs()
+        if runs.is_empty() {
+            if m.cut {
+                self.bye(i)
+                return
+            }
+            if let reply = m.reply([]) {
+                self.send_text(i, reply)
+            }
+            return
+        }
+        self.clients[i].pending = some(m)
+        self.jobs.send(Job { conn: self.clients[i].conn.id(), client: self.clients[i].number, runs: runs })
+        self.game.wake()
+    }
+}
+
+// Whether `bytes` is UTF-8 so far: all of it where it's the whole message, or but for a
+// sequence cut short at its end, as Netty's `Utf8Validator` checks a message frame by frame.
+fn utf8_so_far(bytes: List<u8>, whole: bool) -> bool {
+    var k: usize = 0
+    let n = bytes.len()
+    while k < n {
+        let b = u32(bytes[k])
+        if b < 0x80 {
+            k += 1
+            continue
+        }
+        let need: usize = if b >= 0xC2 and b <= 0xDF { 1 } else if b >= 0xE0 and b <= 0xEF { 2 } else if b >= 0xF0 and b <= 0xF4 { 3 } else { 9 }
+        if need == 9 {
+            return false
+        }
+        for j in 1..need + 1 {
+            if k + j >= n {
+                return not whole
+            }
+            let c = u32(bytes[k + j])
+            var low: u32 = 0x80
+            var high: u32 = 0xBF
+            if j == 1 {
+                if b == 0xE0 {
+                    low = 0xA0
+                } else if b == 0xED {
+                    high = 0x9F
+                } else if b == 0xF0 {
+                    low = 0x90
+                } else if b == 0xF4 {
+                    high = 0x8F
+                }
+            }
+            if c < low or c > high {
+                return false
+            }
+        }
+        k += need + 1
+    }
+    return true
+}
+
+// A frame's header, unmasked, as the server sends it.
+fn header(fin: bool, op: u32, length: usize) -> List<u8> {
+    var out: List<u8> = [u8.wrap((if fin { 0x80u32 } else { 0u32 }) | op)]
+    if length < 126 {
+        out.push(u8.wrap(length))
+    } else if length < 65536 {
+        out.push(126)
+        out.push(u8.wrap(length >> 8))
+        out.push(u8.wrap(length))
+    } else {
+        out.push(127)
+        for k in 0usize..8 {
+            out.push(u8.wrap(u64(length) >> (56 - 8 * u64(k))))
+        }
+    }
+    return out
+}
+
+/// A frame of the opcode with its payload, as the server sends it.
+pub fn frame(op: u32, payload: List<u8>) -> List<u8> {
+    var out = header(true, op, payload.len())
+    out.extend(payload)
+    return out
+}
+
+fn close_frame(code: u32, reason: String) -> List<u8> {
+    var payload: List<u8> = [u8.wrap(code >> 8), u8.wrap(code)]
+    payload.extend(reason.to_bytes())
+    return frame(8, payload)
+}
+
+/// `Sec-WebSocket-Accept` for a key: the base64 of the SHA-1 of the key and RFC 6455's GUID.
+pub fn accept(key: String) -> String {
+    return base64(sha1("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".to_bytes()))
+}
+
+// --- Requests, as Netty reads them ---
+
+/// A request's head, as Netty's `HttpObjectDecoder` reads it: its method, URI and headers,
+/// each value without the white space round it; how many bytes it took; its body's length, where
+/// it gives one; and whether it couldn't be read, where it has the headers before the fault.
+pub struct Head {
+    pub method: String
+    pub uri: String
+    pub headers: List<(String, String)>
+    pub used: usize
+    pub content_length: usize?
+    pub invalid: bool
+}
+
+impl Head {
+    /// The first value of the header `name`, in lower case, in any case.
+    pub fn get(self, name: str) -> String? {
+        for (k, v) in self.headers {
+            if k.to_lower_root() == name {
+                return some(v.copy())
+            }
+        }
+        return none
+    }
+
+    // Whether a header `name` has `token` among its comma-separated values, in any case,
+    // `containsValue(name, token, true)`.
+    fn has_token(self, name: str, token: str) -> bool {
+        for (k, v) in self.headers {
+            if k.to_lower_root() == name {
+                for part in v.split(",") {
+                    if part.trim().to_lower_root() == token {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    // Whether a header `name` is `value`, in any case, `contains(name, value, true)`.
+    fn has_value(self, name: str, value: str) -> bool {
+        for (k, v) in self.headers {
+            if k.to_lower_root() == name and v.to_lower_root() == value {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Its headers' names, as `HttpHeaders.names` gives them once `HttpObjectAggregator` has set
+    // the length where there was none: each once, in the order they came, as Java writes a set.
+    pub fn names(self) -> String {
+        var seen = List<String>()
+        for (k, _) in self.headers {
+            if not seen.contains(k) {
+                seen.push(k.copy())
+            }
+        }
+        if self.content_length == none {
+            seen.push(String("content-length"))
+        }
+        var out = String("[")
+        for k in 0..seen.len() {
+            if k > 0 {
+                out.push_str(", ")
+            }
+            out.push_str(seen[k])
+        }
+        out.push(']')
+        return out
+    }
+}
+
+/// The head of the request at the start of `bytes`, once it has all come: its lines each end
+/// with CRLF, as Netty's strict decoder takes them, and it ends at an empty one. A request it
+/// can't read ends where the fault is.
+pub fn read_head(bytes: List<u8>) -> Head? {
+    var at: usize = 0
+    // CRLFs before a request are skipped.
+    while at < bytes.len() and (bytes[at] == 13 or bytes[at] == 10) {
+        at += 1
+    }
+    var lines = List<String>()
+    var invalid = false
+    loop {
+        var end: usize? = none
+        for k in at..bytes.len() {
+            if bytes[k] == 10 {
+                end = some(k)
+                break
+            }
+        }
+        let lf = end else return none
+        if lf == at or bytes[lf - 1] != 13 {
+            // A line ended by LF alone.
+            invalid = true
+            at = lf + 1
+            break
+        }
+        let line = String.from_utf8(bytes[at..lf - 1].copy()) ?? String()
+        at = lf + 1
+        if line.is_empty() {
+            break
+        }
+        lines.push(line)
+    }
+    var head = Head { method: String(), uri: String(), headers: [], used: at, content_length: none, invalid: invalid }
+    if lines.is_empty() {
+        head.invalid = true
+        return some(head)
+    }
+    var parts = List<String>()
+    for p in lines[0].split(" ") {
+        if not p.is_empty() {
+            parts.push(p.copy())
+        }
+    }
+    if parts.len() != 3 or not http_version(parts[2]) {
+        head.invalid = true
+        return some(head)
+    }
+    head.method = parts[0].copy()
+    head.uri = parts[1].copy()
+    for k in 1..lines.len() {
+        let line = lines[k].copy()
+        let (name, value) = line.split_once(":") else {
+            head.invalid = true
+            return some(head)
+        }
+        if name.is_empty() or name.trim() != name {
+            head.invalid = true
+            return some(head)
+        }
+        head.headers.push((name.copy(), value.trim()))
+    }
+    if let length = head.get("content-length") {
+        match usize.parse(length.copy()) {
+            some(n) => head.content_length = some(n),
+            none => head.invalid = true,
+        }
+    }
+    return some(head)
+}
+
+fn http_version(v: String) -> bool {
+    if not v.starts_with("HTTP/") {
+        return false
+    }
+    let (major, minor) = v[5..].split_once(".") else return false
+    return not major.is_empty() and not minor.is_empty() and usize.parse(major.copy()) != none and usize.parse(minor.copy()) != none
+}
+
+// `AuthenticationHandler.performSecurityChecks`: why the request is refused, if it is, and
+// whether the secret came as a subprotocol, which the handshake's answer then names.
+fn authenticate(head: Head, secret: String, origins: List<String>) -> (String?, bool) {
+    if let auth = head.get("authorization") {
+        if auth.starts_with("Bearer ") {
+            let key = java_trim(auth["Bearer ".len()..])
+            return (if valid_key(key, secret) { none } else { some(String("Invalid API key")) }, false)
+        }
+    }
+    if let given = head.get("sec-websocket-protocol") {
+        if given.starts_with("minecraft-v1,") {
+            let key = java_trim(given["minecraft-v1,".len()..])
+            let origin = head.get("origin") ?? String()
+            if origin.is_empty() or not origins.contains(origin) {
+                return (some(String("Origin Not Allowed")), false)
+            }
+            return (if valid_key(key, secret) { none } else { some(String("Invalid API key")) }, true)
+        }
+    }
+    return (some(String("Missing API key")), false)
+}
+
+// `String.trim`: what's at most a space at either end cut off.
+fn java_trim(s: String) -> String {
+    let b = s.to_bytes()
+    var from: usize = 0
+    var to = b.len()
+    while from < to and b[from] <= 32 {
+        from += 1
+    }
+    while to > from and b[to - 1] <= 32 {
+        to -= 1
+    }
+    return String.from_utf8(b[from..to].copy()) ?? String()
+}
+
+// `isValidApiKey`: the key, compared in a time that doesn't hang on where it differs, as
+// `MessageDigest.isEqual` compares.
+fn valid_key(key: String, secret: String) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    let a = key.to_bytes()
+    let b = secret.to_bytes()
+    var diff: u32 = if a.len() == b.len() { 0 } else { 1 }
+    for k in 0..b.len() {
+        let x = if k < a.len() { a[k] } else { 0 }
+        diff = diff | u32(x ^ b[k])
+    }
+    return diff == 0
+}
+
+// Whether the request asks to upgrade to a WebSocket, as hixie-00's handshake checks.
+fn upgrading(head: Head) -> bool {
+    return head.has_token("connection", "upgrade") and head.has_value("upgrade", "websocket")
+}
+
+/// Whether `secret` is one vanilla takes, `SecurityConfig.isValid`: 40 letters and digits.
+pub fn valid_secret(secret: String) -> bool {
+    if secret.len() != 40 {
+        return false
+    }
+    for b in secret.to_bytes() {
+        let fits = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        if not fits {
+            return false
+        }
+    }
+    return true
+}
+
+/// The allowed origins, `allowedOrigins.split(",")` as a set: Java drops empty strings at the
+/// end.
+pub fn origins_of(text: String) -> List<String> {
+    var out = List<String>()
+    for part in text.split(",") {
+        out.push(part.copy())
+    }
+    while not out.is_empty() and out[out.len() - 1].is_empty() {
+        _ = out.pop()
+    }
+    if out.is_empty() {
+        out.push(String())
+    }
+    return out
+}
+
+// A connection's address as Java's `InetSocketAddress.toString` writes it: `/127.0.0.1:50412`,
+// or `/[0:0:0:0:0:0:0:1]:50412`.
+fn java_address(a: Address?) -> String {
+    let addr = a else return String("local")
+    return match addr.ip {
+        Ip.V4(b) => "/{b[0]}.{b[1]}.{b[2]}.{b[3]}:{addr.port}",
+        Ip.V6(b, scope) => {
+            var out = String("/[")
+            for g in 0usize..8 {
+                if g > 0 {
+                    out.push(':')
+                }
+                let v = (u32(b[2 * g]) << 8) | u32(b[2 * g + 1])
+                out.push_str(hex_group(v))
+            }
+            if scope != 0 {
+                out.push_str("%{scope}")
+            }
+            out.push_str("]:{addr.port}")
+            out
+        },
+    }
+}
+
+fn hex_group(v: u32) -> String {
+    let digits = "0123456789abcdef"
+    var out = String()
+    var started = false
+    for shift in [12u32, 8, 4, 0] {
+        let d = usize((v >> shift) & 15)
+        if d != 0 or started or shift == 0 {
+            out.push_str(digits[d..d + 1])
+            started = true
+        }
+    }
+    return out
+}
