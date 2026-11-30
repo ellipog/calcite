@@ -281,6 +281,7 @@ Command parsing is a pure probe, so it can run in parallel with any phase after 
 
 - [ ] **G6.1** Each suite's parity is where you want it on the scoreboard
 - [ ] **G6.2** You can play an ordinary survival session on Calcite without noticing a difference
+- [ ] **G6.3** Nothing in [parity/](parity/README.md) is left: Calcite has every feature vanilla 26.3 has ([D1152](decisions.md))
 
 ## Phase 7: Plugin host (native Calx first, then WASM)
 
