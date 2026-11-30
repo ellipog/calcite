@@ -327,6 +327,18 @@ public final class Trace {
         return p.getX() + "," + p.getY() + "," + p.getZ();
     }
 
+    /** The brain's behaviors by priority, then activity, its {@code availableBehaviorsByPriority}. */
+    @SuppressWarnings("unchecked")
+    private static java.util.Map<Integer, java.util.Map<net.minecraft.world.entity.schedule.Activity, java.util.Set<net.minecraft.world.entity.ai.behavior.BehaviorControl<?>>>> behaviorsByPriority(net.minecraft.world.entity.ai.Brain<?> brain) {
+        try {
+            var f = net.minecraft.world.entity.ai.Brain.class.getDeclaredField("availableBehaviorsByPriority");
+            f.setAccessible(true);
+            return (java.util.Map<Integer, java.util.Map<net.minecraft.world.entity.schedule.Activity, java.util.Set<net.minecraft.world.entity.ai.behavior.BehaviorControl<?>>>>) f.get(brain);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("rig trace: can't read a brain's behaviors", e);
+        }
+    }
+
     /** The mob's running goals, written to {@code goals.txt} where they aren't as last written. */
     private static void goalsOf(long time, net.minecraft.world.entity.Mob mob) {
         StringBuilder names = new StringBuilder();
@@ -340,12 +352,21 @@ public final class Trace {
         }
         String key = mob.isInLava() + " " + (names.length() == 0 ? "-" : names.toString());
         var brain = mob.getBrain();
+        // Each running behavior after its priority and activity, `5/idle`, in the order
+        // `getRunningBehaviors` goes over them (CAL-293).
         StringBuilder behaviors = new StringBuilder();
-        for (var b : brain.getRunningBehaviors()) {
-            if (behaviors.length() > 0) {
-                behaviors.append(',');
+        for (var byPriority : behaviorsByPriority(brain).entrySet()) {
+            for (var byActivity : byPriority.getValue().entrySet()) {
+                for (var b : byActivity.getValue()) {
+                    if (b.getStatus() != net.minecraft.world.entity.ai.behavior.Behavior.Status.RUNNING) {
+                        continue;
+                    }
+                    if (behaviors.length() > 0) {
+                        behaviors.append(',');
+                    }
+                    behaviors.append(byPriority.getKey()).append('/').append(byActivity.getKey().getName()).append(' ').append(b.debugString());
+                }
             }
-            behaviors.append(b.debugString());
         }
         if (behaviors.length() > 0) {
             key += " brain " + behaviors;
