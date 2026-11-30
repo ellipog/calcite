@@ -35,7 +35,7 @@ Calcite's per-method class dispatch (`onPlace`, `affectNeighborsAfterRemoval`, `
 | `SculkShriekerBlock` | `stepOn` via `tryGetPlayer`: a mob ridden or controlled by a player, and an item a player threw, are reported missing instead of shrieking | world/living.calx:3208-3216; world/body.calx:887-889 | xs |
 | `SculkBlock` (`SculkSpreader` charge replacing a block) | `pushEntitiesUp` when the block it replaces is lower than a full block | world/sculk_spread.calx:454 | xs |
 | **Spawners** | | | |
-| `SpawnerBlock` / `SpawnerBlockEntity` (`BaseSpawner.serverTick`) | Spawn data whose entity isn't one Calcite reads ("A spawner's {name}"), such as a display or a marker | server/network.calx:23554, 23742 | s |
+| `SpawnerBlock` / `SpawnerBlockEntity` (`BaseSpawner.serverTick`) | Spawn data whose entity isn't one Calcite reads ("A spawner's {name}"), such as a mannequin | server/network.calx:23554, 23742 | s |
 | `TrialSpawnerBlock` / `TrialSpawnerBlockEntity` | Species Calcite doesn't have ("A trial spawner's {name}"), and a spawn egg used on it to set its mob (`overrideEntityToSpawn`) | server/network.calx:21945, 22001, 68966 | s |
 | **Portals** | | | |
 | `EndGatewayBlock` / `TheEndGatewayBlockEntity` | `getPortalDestination` / `findOrCreateValidTeleportPos` for an entity that isn't a player going through a gateway with no exit yet (`GatewayExit.Missing`). Exit creation where the chunks it reads aren't full | server/level.calx:10791-10796, 2817 | m |

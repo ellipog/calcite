@@ -2725,6 +2725,9 @@ pub struct Network {
     // The piglins to tell of what hurt one of them, `broadcastAngerTarget` and
     // `broadcastUniversalAnger`, once its level's entities are back, `put_entities` (CAL-200).
     piglin_alerts: List<PiglinAlert> = List<PiglinAlert>()
+    // A display being read, not in its level yet, as `@s` finds it and names it while its text is
+    // resolved, `createCommandSourceStackForNameResolution` (CAL-515).
+    pending_pick: Picking? = none
     // The attack a player's packet asked for, by their connection's slot and the entity ID of what
     // they attack, made once their connection's back among the others, `attack_deferred`, so
     // the players it hurts are heard by them as by everyone (CAL-162).
@@ -23816,7 +23819,9 @@ impl Network {
         let es = self.take_entities(d)
         let about = Aabb { min_x: f64(x - spread), min_y: f64(y - spread), min_z: f64(z - spread), max_x: f64(x + 1 + spread), max_y: f64(y + 1 + spread), max_z: f64(z + 1 + spread) }
         var near = 0
-        for id in es.list.find_every(about, -1) {
+        // `getEntities(forExactClass(...))`: markers, interactions and displays among them
+        // (CAL-515), and players, whose type no spawner makes.
+        for id in es.list.find_every_and_players(about, -1) {
             if let p = es.list.picking(id) {
                 if p.kind == name {
                     near += 1
@@ -34116,12 +34121,8 @@ impl Network {
     // read; a text display's text, `ComponentSerialization.CODEC`, resolved as
     // `ComponentUtils.resolve` does for it, `createCommandSourceStackForNameResolution` with the
     // gamemasters' permission, where it's there, left as it was where it doesn't read or
-    // resolving it fails, logged. A transformation given as a matrix is said to be missing.
+    // resolving it fails, logged.
     fn prop_read(mut self, d: usize, p: mut PropEntity) {
-        if p.matrix_given {
-            self.levels[d].unimplemented(String("A display's transformation given as a matrix"))
-            p.matrix_given = false
-        }
         if p.kind == BLOCK_DISPLAY {
             let air = self.air_state_id()
             var state = air
@@ -34145,9 +34146,17 @@ impl Network {
                     ok(text) => {
                         if resolves_text(given.copy()) {
                             let source = Source { output: Output.Console, entity: none, other: some((d, p.body.id)), x: p.body.x, y: p.body.y, z: p.body.z, x_rot: p.body.x_rot, y_rot: p.body.y_rot, dim: d, level: GAMEMASTERS, silent: true }
+                            // The display itself `@s`, though it isn't in its level yet (CAL-515).
+                            self.pending_pick = some(prop_picking(p))
+                            var resolved: Component? = none
                             match self.resolve_text(source, text.copy(), none, 0) {
-                                ok(c) => p.set_text(c.to_nbt()),
-                                err(_) => self.logs.push(Entry.warn("Failed to parse display entity text Optional[{text.to_json()}]")),
+                                ok(c) => resolved = some(c),
+                                err(_) => {},
+                            }
+                            self.pending_pick = none
+                            match resolved {
+                                some(c) => p.set_text(c.to_nbt()),
+                                none => self.logs.push(Entry.warn("Failed to parse display entity text Optional[{text.to_json()}]")),
                             }
                         } else {
                             p.set_text(text.to_nbt())
@@ -55619,6 +55628,28 @@ impl Network {
             return took
         }
         let (d, id) = r.entity else return self.put_player_slot(r.owner, r.id, stack)
+        // An item display's item, its slot 0 set as it's given, `setItemStack` (CAL-515).
+        if r.id == 0 {
+            var es = self.take_entities(d)
+            let lent = es.list.lend_prop(id)
+            self.put_entities(d, es)
+            if let p = lent {
+                var shown = p
+                let took = shown.kind == ITEM_DISPLAY
+                if took {
+                    let given: Tag? = match stack {
+                        some(s) => if count_of(s.copy()) <= 0 { none } else { some(s.copy()) },
+                        none => none,
+                    }
+                    let sent = self.stack_sent(given.copy())
+                    shown.set_item(given, sent)
+                }
+                var back = self.take_entities(d)
+                back.list.give_back_prop(shown)
+                self.put_entities(d, back)
+                return took
+            }
+        }
         // A chest vehicle's loot unpacked first, with no player, `setChestVehicleItem` (CAL-386).
         self.fill_vehicle(d, id, none, 0.0f32)
         let items = self.items.take() else return false
@@ -60425,7 +60456,8 @@ impl Network {
                 let y = s.y ?? source.y
                 let z = s.z ?? source.z
                 let es = self.take_entities(d)
-                if let p = es.list.picking(id) {
+                // A display being read is found though it isn't in its level yet (CAL-515).
+                if let p = es.list.picking(id) ?? self.pending_of(id) {
                     if self.entity_selects(d, es, s, p, x, y, z) {
                         out.push(Picked.Entity(d, id))
                     }
@@ -60843,6 +60875,12 @@ impl Network {
         return Component.translatable("entity.minecraft.{path}", List<Component>())
     }
 
+    // The display being read, `pending_pick`, where it's `id` (CAL-515).
+    fn pending_of(self, id: i32) -> Picking? {
+        let p = self.pending_pick.copy() else return none
+        return if p.id == id { some(p) } else { none }
+    }
+
     // The display name of the entity `id` of the level `d`, `getDisplayName` (CAL-165): its name,
     // with its type and UUID to show on hover and its UUID to insert.
     fn picked_display_name(mut self, d: usize, id: i32) -> Component {
@@ -60850,7 +60888,7 @@ impl Network {
         var shown = Component.empty()
         if es.list.is_mob(id) {
             shown = mob_display_name(es.list.mob(id))
-        } else if let p = es.list.picking(id) {
+        } else if let p = es.list.picking(id) ?? self.pending_of(id) {
             let custom = match p.name {
                 some(saved) => match Component.from_nbt(saved.copy()) {
                     ok(c) => some(c),
@@ -77923,4 +77961,22 @@ fn team_wrapped(shown: own Component, t: Team) -> Component {
     out.style.hover_event = hover
     out.style.insertion = insertion
     return out
+}
+
+// The marker, interaction or display `p` as a selector picks it, `picking`'s, for one not in its
+// level yet (CAL-515).
+fn prop_picking(p: PropEntity) -> Picking {
+    let b = p.body.copy()
+    var tags = List<String>()
+    if b.extras.contains("Tags") {
+        if let Tag.List(items) = b.extras["Tags"] {
+            for t in items {
+                if let Tag.Str(s) = t {
+                    tags.push(s.copy())
+                }
+            }
+        }
+    }
+    let name: Tag? = if b.extras.contains("CustomName") { some(b.extras["CustomName"].copy()) } else { none }
+    return Picking { id: b.id, kind: String(prop_type(p.kind)), uuid: b.uuid, x: b.x, y: b.y, z: b.z, x_rot: b.x_rot, y_rot: b.y_rot, bounds: b.bounding_box(), eyes: b.eyes, alive: true, tags: tags, name: name }
 }
