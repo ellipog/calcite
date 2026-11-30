@@ -16,7 +16,9 @@ module rig.runner.ticking
 // 6 and 7 on the south, at the north-west corner, and on the east south of 0. The rig's bot joins
 // each server at the origin with a view of 10, as rig/runner/sessions.calx records a session, so
 // the chunks from -8 to 7 are all sent, each server finishing the part-way rings first, from
-// where it saved them (D334).
+// where it saved them (D334). It stays till game time 1000, `ticked`, so both tick the world as
+// long: left to settle, vanilla, sending slower, ticked it three times as long, and its aquifers'
+// water and lava flowed three times as far (CAL-272).
 //
 // Each chunk packet's blocks are decoded, so how a palette is written (D271) doesn't count, with
 // the blocks each `block_update` and `section_blocks_update` after it sets, as the client keeps
@@ -75,6 +77,32 @@ fn falls(name: String) -> bool {
     return false
 }
 
+/// The blocks a random tick grows, or grows the next stage of: sugar cane and cave vines up, an
+/// amethyst bud from its budding block and on to a cluster, a mushroom spreading (CAL-272).
+const GROWING: [str; 9] = ["sugar_cane", "cave_vines", "cave_vines_plant", "small_amethyst_bud", "medium_amethyst_bud", "large_amethyst_bud", "amethyst_cluster", "red_mushroom", "brown_mushroom"]
+
+/// Whether a random tick grows `name`, or one into its place.
+fn grows(name: String) -> bool {
+    for g in GROWING {
+        if name == g {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether what's there before a random tick grows a block in it, or what it grows into, is
+/// `name`: one of those blocks, the air or cave air it grew into, or the snow that fell there on
+/// the side it didn't grow on.
+fn grows_into(name: String) -> bool {
+    return grows(name.copy()) or name == "air" or name == "cave_air" or name == "snow"
+}
+
+/// Whether fire, burning, leaves `name` or takes it: air, cave air or glow lichen (CAL-272).
+fn burns_to(name: String) -> bool {
+    return name == "air" or name == "cave_air" or name == "glow_lichen"
+}
+
 /// What waits on something not in Calcite yet, or comes of the levels' draws, which part from
 /// vanilla's here, with no tape to seed them again, by vanilla's block and Calcite's. Since the
 /// blocks set after a chunk is sent count, some come of how long each server ran.
@@ -86,8 +114,17 @@ fn why_known(v: String, c: String) -> String? {
     if snow or grass {
         return some(String("precipitation's snow, laid where each server's own draws put it, and the grass under it (D340)"))
     }
-    if (bv == "grass_block" and bc == "dirt") or (bv == "dirt" and bc == "grass_block") {
+    if (bv == "grass_block" and bc == "dirt") or (bv == "dirt" and bc == "grass_block") or (grows(bv.copy()) and grows_into(bc.copy())) or (grows(bc.copy()) and grows_into(bv.copy())) {
         return some(String("random ticks, whose draws part from vanilla's while Calcite has few blocks' (CAL-106)"))
+    }
+    // Fire's ticks draw where it spreads, what it burns and when it goes out, which leaves air
+    // where it burnt cave air or glow lichen; nothing else in a full chunk changes the lichen.
+    if bv == "fire" or bc == "fire" or (bv != bc and burns_to(bv.copy()) and burns_to(bc.copy())) {
+        return some(String("fire, which spreads, burns and goes out by the levels' draws, and what it burnt (CAL-106, CAL-272)"))
+    }
+    // Lava waits four times as long to spread on three of four draws, `LavaFluid.getSpreadDelay`.
+    if (bv == "lava" and (bc == "air" or bc == "cave_air" or bc == "lava")) or (bc == "lava" and (bv == "air" or bv == "cave_air")) {
+        return some(String("lava's flow, which waits by the levels' draws as it spreads (CAL-106, CAL-272)"))
     }
     if (v == "air" and falls(bc.copy())) or (falls(bv) and not falls(bc)) {
         return some(String("falling blocks, which come down as entities"))
@@ -202,10 +239,35 @@ fn set_block(out: mut Map<(i64, i64), List<List<u64>>>, x: i64, y: i64, z: i64, 
     }
 }
 
+/// The game time of the last `set_time` the side's bot was sent, or -1 if none came.
+fn last_time(side: str, time_id: u64) -> i64 {
+    let file = path.join(path.join(path.join(sessions_dir(), CONFIG), side), "ticked.bin")
+    let b = match read(file.copy()) {
+        ok(bytes) => bytes,
+        err(e) => die("ticking: {file}: {e}"),
+    }
+    var last: i64 = -1
+    var at = 0usize
+    while at < b.len() {
+        let state = b[at]
+        let n = usize.wrap(be_u32(b, at + 1))
+        let body = at + 5
+        at += 5 + n
+        if state != PLAY {
+            continue
+        }
+        var p = body
+        if varint(b, mut p) == time_id {
+            last = i64.wrap(be_u64(b, p))
+        }
+    }
+    return last
+}
+
 /// Each chunk the side was sent, by its position: its sections' block states, by ID, with the
 /// blocks set since by `block_update` and `section_blocks_update`, in the order they came.
 fn chunks(side: str, chunk_id: u64, block_id: u64, section_id: u64) -> Map<(i64, i64), List<List<u64>>> {
-    let file = path.join(path.join(path.join(sessions_dir(), CONFIG), side), "join.bin")
+    let file = path.join(path.join(path.join(sessions_dir(), CONFIG), side), "ticked.bin")
     let b = match read(file.copy()) {
         ok(bytes) => bytes,
         err(e) => die("ticking: {file}: {e}"),
@@ -381,18 +443,25 @@ pub fn main() {
     let play = (packets.get(String("play")) ?? Json.Null).get(String("clientbound")) ?? Json.Null
     let chunk_id = packet_id(play.copy(), "minecraft:level_chunk_with_light")
     let block_id = packet_id(play.copy(), "minecraft:block_update")
-    let section_id = packet_id(play, "minecraft:section_blocks_update")
+    let section_id = packet_id(play.copy(), "minecraft:section_blocks_update")
+    let time_id = packet_id(play, "minecraft:set_time")
     if not args.reuse {
         let server = build("src/calcite.calx", "calcite")
         let bot = build("src/rig/session.calx", "session")
         var c = base([])
         c.view = 10
-        c.scenarios = [String("join")]
+        c.scenarios = [String("ticked")]
         c.world = some(String(SAVED_WORLD))
         c.spawn = some([0i32, 100, 0])
         c.entities = false
-        record(String(CONFIG), c.copy(), "vanilla", vanilla_argv(adapter(), false, false), bot.copy(), [String("join")])
-        record(String(CONFIG), c, "calcite", [server], bot, [String("join")])
+        record(String(CONFIG), c.copy(), "vanilla", vanilla_argv(adapter(), false, false), bot.copy(), [String("ticked")])
+        record(String(CONFIG), c, "calcite", [server], bot, [String("ticked")])
+    }
+    // Both must have ticked the world as long for what their ticks set to be compared.
+    let vt = last_time("vanilla", time_id)
+    let kt = last_time("calcite", time_id)
+    if vt != kt {
+        die("ticking: vanilla's bot last heard game time {vt} and Calcite's {kt}, so the worlds ticked for different times and aren't compared")
     }
     let v = chunks("vanilla", chunk_id, block_id, section_id)
     let k = chunks("calcite", chunk_id, block_id, section_id)
