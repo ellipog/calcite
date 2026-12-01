@@ -118,9 +118,10 @@ pub struct ArrowHit {
     pub player: bool
 }
 
-/// The block an arrow struck, which its level deals before it lands, `onProjectileHit` (CAL-159):
-/// where, its state, the face it met and where on it, whether the arrow's on fire, its owner's
-/// UUID, and whether it has its own `can_break`, which an owner may need to break the block.
+/// The block a projectile struck, which its level deals, `onProjectileHit` (CAL-159, CAL-491):
+/// where, its state, the face it met and where on it, whether the projectile's on fire,
+/// `isOnFire`, its owner's UUID, and its own `can_break`, which an owner may need to break the
+/// block in adventure mode, `Projectile.canBreak`.
 pub struct BlockStruck {
     pub x: i32
     pub y: i32
@@ -130,7 +131,44 @@ pub struct BlockStruck {
     pub at: (f64, f64, f64)
     pub burning: bool
     pub owner: (i64, i64)?
-    pub can_break: bool
+    pub can_break: Tag? = none
+    /// The projectile's type, as `minecraft:snowball`, which says whether it's an arrow,
+    /// `AbstractArrow`, a trident, `ThrownTrident`, and one of `#impact_projectiles` (CAL-491).
+    pub kind: String
+    /// The stack an arrow is picked up as, `getPickupItemStackOrigin`, which TNT reads in
+    /// adventure mode; none, `ItemStack.EMPTY`, for any other projectile (CAL-491).
+    pub item: Tag? = none
+    /// The projectile, as what breaks what it breaks, `destroyBlock(pos, true, projectile)`
+    /// (CAL-491).
+    pub by: EventSource = EventSource {}
+    /// How fast it went, `getDeltaMovement().length()`, which a speleothem reads (CAL-491).
+    pub speed: f64 = 0.0
+}
+
+/// Whether the block of the state `state` does anything of a projectile that hits it,
+/// `onProjectileHit`, which its level deals (CAL-159, CAL-491): amethyst, a chorus flower, a
+/// decorated pot, a target, a bell or a big dripleaf; where it's on fire, `burning`, a campfire,
+/// a candle or TNT; and where it's a trident, `trident`, a speleothem, `SpeleothemBlock`.
+pub fn block_reacts_to(f: Facts, state: u32, burning: bool, trident: bool) -> bool {
+    let block = f.block(state)
+    for cls in ["AmethystBlock", "ChorusFlowerBlock", "DecoratedPotBlock", "TargetBlock", "BellBlock", "BigDripleafBlock"] {
+        if f.is_a(block, String(cls)) {
+            return true
+        }
+    }
+    if trident and f.is_a(block, String("SpeleothemBlock")) {
+        return true
+    }
+    return burning and (f.is_a(block, String("CampfireBlock")) or f.is_a(block, String("AbstractCandleBlock")) or f.is_a(block, String("TntBlock")))
+}
+
+/// A projectile's own `can_break` of what it saved, `kept`, as `Projectile.readAdditionalSaveData`
+/// reads it, none where it has none (CAL-491).
+pub fn kept_can_break(kept: JavaHashMap<String, Tag>) -> Tag? {
+    if kept.contains("can_break") {
+        return some(kept["can_break"].copy())
+    }
+    return none
 }
 
 /// An arrow.
@@ -211,6 +249,7 @@ impl Arrow {
     pub fn fired(id: i32, seed: i64, x: f64, y: f64, z: f64, owner: (i64, i64), item: Tag, weapon: Tag) -> Arrow {
         var a = Arrow.made(id, seed, x, y, z)
         a.item = item.copy()
+        a.keep_can_break()
         a.update_color()
         a.weapon = some(weapon.copy())
         a.owner = some(owner)
@@ -223,6 +262,7 @@ impl Arrow {
     pub fn dispensed(id: i32, seed: i64, x: f64, y: f64, z: f64, item: Tag, spectral: bool) -> Arrow {
         var a = Arrow.made(id, seed, x, y, z)
         a.item = item.copy()
+        a.keep_can_break()
         a.update_color()
         if spectral {
             a.make_spectral()
@@ -242,10 +282,24 @@ impl Arrow {
         a.data = trident_data()
         a.sound = String(TRIDENT_HIT_GROUND)
         a.item = item.copy()
+        a.keep_can_break()
         a.owner = some(owner)
         a.data.set(LOYALTY, Value.Byte(i8.wrap(loyalty)))
         a.data.set(FOIL, Value.Bool(foil))
         return a
+    }
+
+    // The `can_break` of the stack it's picked up as, its own, as `AbstractArrow`'s making it takes
+    // it, `applyComponentsFromItemStack` (CAL-491).
+    fn keep_can_break(mut self) {
+        let Tag.Compound(stack) = self.item.copy() else return
+        if not stack.contains("components") {
+            return
+        }
+        let Tag.Compound(components) = stack["components"] else return
+        if components.contains("minecraft:can_break") {
+            self.kept.insert(String("can_break"), components["minecraft:can_break"].copy())
+        }
     }
 
     /// Its type's name, `minecraft:trident` for a trident, `minecraft:spectral_arrow` for a
@@ -970,22 +1024,19 @@ impl Arrow {
         return self.hit_effects or self.block_reacts(f, state)
     }
 
-    /// Whether the block of the state `state` does something of it as it strikes it, `onProjectileHit`,
-    /// which its level does: amethyst, a chorus flower, a decorated pot, a target, a bell or a big
-    /// dripleaf; and, where it's on fire, a campfire, a candle or TNT.
+    /// Whether the block of the state `state` does something of it as it strikes it,
+    /// `onProjectileHit`, which its level does, `block_reacts_to`; a speleothem only of a trident
+    /// (CAL-491).
     pub fn block_reacts(self, f: Facts, state: u32) -> bool {
-        let block = f.block(state)
-        for cls in ["AmethystBlock", "ChorusFlowerBlock", "DecoratedPotBlock", "TargetBlock", "BellBlock", "BigDripleafBlock"] {
-            if f.is_a(block, String(cls)) {
-                return true
-            }
-        }
-        return self.body.fire > 0 and (f.is_a(block, String("CampfireBlock")) or f.is_a(block, String("AbstractCandleBlock")) or f.is_a(block, String("TntBlock")))
+        return block_reacts_to(f, state, self.body.fire > 0, self.trident)
     }
 
-    /// The block of the state `state` its way met, `way`, as its level's to deal, `BlockStruck`.
+    /// The block of the state `state` its way met, `way`, as its level's to deal, `BlockStruck`:
+    /// its `can_break`, its pickup stack and its speed as it met it (CAL-491).
     pub fn struck_block(self, state: u32) -> BlockStruck {
-        return BlockStruck { x: self.way.bx, y: self.way.by, z: self.way.bz, state: state, face: self.way.face, at: (self.way.x, self.way.y, self.way.z), burning: self.body.fire > 0, owner: self.owner, can_break: self.kept.contains("can_break") }
+        let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
+        let by = EventSource { id: self.body.id, uuid: some(self.body.uuid), owner: self.owner }
+        return BlockStruck { x: self.way.bx, y: self.way.by, z: self.way.bz, state: state, face: self.way.face, at: (self.way.x, self.way.y, self.way.z), burning: self.body.fire > 0, owner: self.owner, can_break: kept_can_break(self.kept), kind: String(self.type_name()), item: some(self.item.copy()), by: by, speed: (vx * vx + vy * vy + vz * vz).sqrt() }
     }
 
     /// The end of its tick, after its steps: the air's slowing, to 0.99, where it isn't in water;

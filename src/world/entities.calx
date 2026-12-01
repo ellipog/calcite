@@ -32,7 +32,7 @@ import math.mth.{RAD_TO_DEG, floor, table_atan2, table_cos, table_sin, wrap_degr
 import nbt.tag.{Tag}
 import random.taped.{TapedRandom}
 import registry.components.{ItemCodecs}
-import world.arrow.{Arrow, OwnerView, Target}
+import world.arrow.{Arrow, BlockStruck, OwnerView, Target}
 import world.attributes.{Attributes, Wearing, slot_names}
 import world.body.{Body, BodyFacts, EntitySound, push_between}
 import world.uuids.{uuid_of}
@@ -46,7 +46,7 @@ import world.crystal.{EndCrystal}
 import world.currents.{fluids_seen}
 import world.dragon.{BODY, HEAD, NECK, PARTS, part_index, part_size}
 import world.eye_of_ender.{EYE_GONE, EyeOfEnder}
-import world.fireball.{BREEZE_WIND_CHARGE, Fireball, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, wind_kind}
+import world.fireball.{Fireball, Homing, LARGE_FIREBALL, SHULKER_BULLET, wind_kind}
 import world.falling_block.{FallingBlock}
 import world.boat.{Boat}
 import world.minecart.{CartMove, Minecart, cart_seat}
@@ -84,7 +84,7 @@ import world.loot.{Asks, LootEntity}
 import world.slots.{range_slots}
 import java.uuid.{Uuid}
 import world.placing.{stack_item}
-import world.thrown.{Hooked, RocketBurst, Stuck, ThrownHit, ThrownItem, face_normal, mark_hurt, rocket_inside_missing, struck_missing}
+import world.thrown.{Hooked, RocketBurst, Stuck, ThrownHit, ThrownItem, face_normal, mark_hurt}
 import world.block_level.{PistonPush}
 import world.pistons.{base_push, honey_carries, push_area, push_by, push_step, stuck_area}
 import worldgen.facts.{DOWN, EAST, Facts, UP, WEST, opposite, step_x, step_y, step_z}
@@ -518,6 +518,9 @@ pub struct Entities {
     // The arrow whose tick stopped at the entities its way met, its place in `all`, which the next
     // `tick_next` goes on with once its level's dealt the hits (CAL-159).
     paused_arrow: usize? = none
+    // The fishing hook whose tick stopped at the block it struck, its place in `all`, which the
+    // next `tick_next` goes on with once its level's dealt what the block does of it (CAL-491).
+    paused_hook: usize? = none
     /// The game rule `pvp`, without which a player's arrow doesn't hit players, `canHarmPlayer`
     /// (CAL-159).
     pub pvp: bool = true
@@ -5942,6 +5945,15 @@ impl Entities {
             }
             return true
         }
+        if let hooked_at = self.paused_hook.take() {
+            self.heard = 0
+            let held = self.all[hooked_at].take() else return true
+            match held {
+                Entity.Thrown(p) => self.hook_on(hooked_at, p, f, m, t, blocks, mut sounds),
+                other => self.all[hooked_at] = some(other),
+            }
+            return true
+        }
         // The tick that went on done, what rides it ticks next, `tickPassenger` (D708).
         if let done = self.ticking.take() {
             let (done_id, rode) = done
@@ -7495,10 +7507,11 @@ impl Entities {
                 if let struck = b.bullet_hit(hit) {
                     let id = b.body.id
                     let state = blocks.collision_state(b.way.bx, b.way.by, b.way.bz) ?? 0
-                    if hit == none and not b.way.border {
-                        if let missing = struck_missing(f, state, "a shulker's bullet") {
-                            b.acted.push(Acted.Missing(missing))
-                            b.acted_after.push(sounds.len())
+                    // What the block, or the block where it met the world border, does of it first,
+                    // `onHitBlock`'s `onProjectileHit`, its level's to deal (CAL-491).
+                    if hit == none {
+                        if let s = b.block_struck(f, state) {
+                            self.struck_shown(mut b.acted, mut b.acted_after, id, b.body.bounding_box(), s, sounds.len())
                         }
                     }
                     // `Projectile.onHit`'s `PROJECTILE_LAND`, then `destroy`'s `ENTITY_DAMAGE` where
@@ -7562,25 +7575,25 @@ impl Entities {
     }
 
     // What the dragon fireball `b` hit, `hit` the entity its way met and `owner` its owner as its
-    // level found them, `heard` its tick's sounds, where it's still here, `isAlive` (D618): where a
-    // block's hit that would do something of it, that said missing, `struck_missing`; then what
-    // it struck, `Shown.Fireballed`, its level's to deal, `onHit`, and it's gone, `discard`.
+    // level found them, `heard` its tick's sounds, where it's still here, `isAlive` (D618): at a
+    // block, or the world border, what the block there does of it first, `onProjectileHit`, its
+    // level's to deal (CAL-491); then what it struck, `Shown.Fireballed`, its level's to deal,
+    // `onHit`, and it's gone, `discard`.
     fn fireball_hit<B: CollisionBlocks>(mut self, b: mut Fireball, f: Facts, blocks: B, hit: ThrownHit?, owner: OwnerView?, heard: usize) {
         if b.body.removed {
             return
         }
         let state = blocks.collision_state(b.way.bx, b.way.by, b.way.bz) ?? 0
         let struck = b.hit(f, hit, state, owner) else return
+        if hit == none {
+            if let s = b.block_struck(f, state) {
+                self.struck_shown(mut b.acted, mut b.acted_after, b.body.id, b.body.bounding_box(), s, heard)
+            }
+        }
         // `Projectile.onHit`'s `PROJECTILE_LAND`, made by it (CAL-275): where it hit an entity, at
         // the hit; else at the middle of the block it hit, of its state.
         b.acted.push(land_event(EventSource { id: b.body.id, uuid: some(b.body.uuid), owner: b.owner }, hit, (b.way.bx, b.way.by, b.way.bz), state))
         b.acted_after.push(heard)
-        if hit == none and not b.way.border {
-            if let missing = struck_missing(f, state, if b.kind == WIND_CHARGE { "a wind charge" } else if b.kind == BREEZE_WIND_CHARGE { "a breeze's wind charge" } else if b.kind == SMALL_FIREBALL { "a small fireball" } else if b.kind == LARGE_FIREBALL { "a large fireball" } else { "a dragon fireball" }) {
-                b.acted.push(Acted.Missing(missing))
-                b.acted_after.push(heard)
-            }
-        }
         let id = b.body.id
         self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
         b.acted.clear()
@@ -7810,7 +7823,7 @@ impl Entities {
     // and `players`; its move there, `go`; the end of its tick, `tick_end`; then, where it hit
     // something, `hit`, the block its way met as it is by then, what it hit, `Shown.Splashed`,
     // after its tick's sounds so far, for its level to splash, `onHit`, and it's gone, `discard`.
-    // What the block does of it that Calcite doesn't do yet is said first, `struck_missing`.
+    // What the block does of it is its level's to deal first, `Shown.Struck` (CAL-491).
     fn tick_thrown<B: CollisionBlocks + Rain + Gateways + MobLight>(mut self, i: usize, thrown: own ThrownItem, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var p = thrown
         // `ThrownEnderpearl.tick`'s first (D579): the chunk it's in, and its owner, a player
@@ -7940,14 +7953,24 @@ impl Entities {
                     },
                     none => {
                         let state = blocks.collision_state(p.way.bx, p.way.by, p.way.bz) ?? 0
-                        let landed = not p.way.missed and not p.way.border
-                        if let said = p.hook_hit_block(f, state) {
-                            p.acted.push(Acted.Missing(said))
-                            p.acted_after.push(sounds.len())
+                        if let s = p.hook_hit_block(f, state) {
+                            // What the block does of it, its level's to deal first, `Shown.Struck`,
+                            // after its tick's sounds so far and its particles; it goes on once
+                            // that's dealt, as what it did to the block may change how it moves,
+                            // `hook_on` (CAL-491).
+                            let id = p.body.id
+                            self.spray_shown(mut p)
+                            self.struck_shown(mut p.acted, mut p.acted_after, id, p.body.bounding_box(), s, sounds.len())
+                            let key = section_key(p.body.x, p.body.y, p.body.z)
+                            self.all[i] = some(Entity.Thrown(p))
+                            self.move_section(id, key)
+                            self.heard = sounds.len()
+                            self.paused_hook = some(i)
+                            return
                         }
                         // `Projectile.onHit`'s `PROJECTILE_LAND` on the block, made by it, where it
                         // didn't bounce off the world border (CAL-275).
-                        if landed {
+                        if not p.way.missed and not p.way.border {
                             p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, none, (p.way.bx, p.way.by, p.way.bz), state))
                             p.acted_after.push(sounds.len())
                         }
@@ -7961,12 +7984,7 @@ impl Entities {
                 p.hook_end(f, m, t, blocks, mut sounds)
                 p.body.others.clear()
             }
-            for s in p.sprays {
-                self.shown.push(Shown.Spread(Spread { particle: s.particle.copy(), x: s.x, y: s.y, z: s.z, count: s.count, dx: s.dx, dy: s.dy, dz: s.dz, speed: s.speed }))
-                self.shown_by.push(p.body.id)
-                self.shown_after.push(s.after)
-            }
-            p.sprays.clear()
+            self.spray_shown(mut p)
         } else if not p.body.removed {
             let owner = self.owner_of(p.owner, players)
             let border = self.border ?? widest_border()
@@ -8017,6 +8035,45 @@ impl Entities {
         }
     }
 
+    // A fishing hook's particles, `p`'s, its level's to send after the sounds that came before
+    // them, and cleared (CAL-214).
+    fn spray_shown(mut self, p: mut ThrownItem) {
+        for s in p.sprays {
+            self.shown.push(Shown.Spread(Spread { particle: s.particle.copy(), x: s.x, y: s.y, z: s.z, count: s.count, dx: s.dx, dy: s.dy, dz: s.dz, speed: s.speed }))
+            self.shown_by.push(p.body.id)
+            self.shown_after.push(s.after)
+        }
+        p.sprays.clear()
+    }
+
+    // The fishing hook at `i` after its level dealt what the block it struck does of it,
+    // `onProjectileHit` (CAL-491): `Projectile.onHit`'s `PROJECTILE_LAND` on the block as it is
+    // now, made by it; then the rest of its tick, `hook_end`, among the boats about it, its
+    // particles, and what blocks did to it kept, as `tick_thrown` ends it.
+    fn hook_on<B: CollisionBlocks + Rain + Gateways + MobLight>(mut self, i: usize, hook: own ThrownItem, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
+        var p = hook
+        let state = blocks.collision_state(p.way.bx, p.way.by, p.way.bz) ?? 0
+        p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, none, (p.way.bx, p.way.by, p.way.bz), state))
+        p.acted_after.push(sounds.len())
+        p.body.others = self.boat_boxes_near(p.body)
+        p.hook_end(f, m, t, blocks, mut sounds)
+        p.body.others.clear()
+        self.spray_shown(mut p)
+        let id = p.body.id
+        self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
+        p.acted.clear()
+        p.acted_after.clear()
+        let key = section_key(p.body.x, p.body.y, p.body.z)
+        let removed = p.body.removed
+        self.all[i] = some(Entity.Thrown(p))
+        self.heard = sounds.len()
+        if removed {
+            self.remove(id)
+        } else {
+            self.move_section(id, key)
+        }
+    }
+
     // The player owning an ender pearl of the UUID `owner`, as `findOwnerIncludingDeadPlayer`
     // finds them among those wherever they are (D579); none for no owner, or one that isn't a
     // player.
@@ -8032,12 +8089,17 @@ impl Entities {
 
     // What a llama's spit `p` hit, `hitTargetOrDeflectSelf` (CAL-201): an entity its way met, hurt
     // by its level, `Shown.SpitHit`, the spit going on; else the world border or a block that
-    // isn't air, what that block does of it said missing where it'd do anything, and it's gone,
-    // `onHitBlock`.
+    // isn't air, what that block does of it its level's to deal first, `onProjectileHit`
+    // (CAL-491), and it's gone, `onHitBlock`.
     fn spit_hit<B: CollisionBlocks>(mut self, p: mut ThrownItem, f: Facts, blocks: B, hit: ThrownHit?, heard: usize) {
         let state = blocks.collision_state(p.way.bx, p.way.by, p.way.bz) ?? 0
         let landed = p.snowball_hit(f, hit, state) else return
         let id = p.body.id
+        if landed.entity == none {
+            if let s = p.struck(f, state) {
+                self.struck_shown(mut p.acted, mut p.acted_after, id, p.body.bounding_box(), s, heard)
+            }
+        }
         // `Projectile.onHit`'s `PROJECTILE_LAND`, made by it (CAL-275): where it hit an entity, at
         // the hit; else at the middle of the block it hit, of its state.
         p.acted.push(land_event(EventSource { id: id, uuid: some(p.body.uuid), owner: p.owner }, hit, (p.way.bx, p.way.by, p.way.bz), state))
@@ -8048,21 +8110,16 @@ impl Entities {
             self.shown_after.push(heard)
             return
         }
-        if not p.way.border {
-            if let missing = struck_missing(f, state, "a llama's spit") {
-                p.acted.push(Acted.Missing(missing))
-                p.acted_after.push(heard)
-            }
-        }
         p.body.removed = true
     }
 
     // What a firework rocket `p` hit, `hitTargetOrDeflectSelf` (CAL-214), where it's still here:
     // first, where its way met anything, it's to be sent again, `needsSync`; then an entity its way
     // met, and it bursts, `onHitEntity`; else the world border or a block that isn't air: what
-    // that block does of it as it's inside it said missing where it'd do anything, `entityInside`;
-    // it bursts where it has explosions; and what the block does as it's hit said missing,
-    // `onProjectileHit`, as `onHitBlock` has it.
+    // that block does to it as it's inside it, `entityInside`, `rocket_inside` (CAL-491); it
+    // bursts where it has explosions; and what the block does of it as it's hit, `onProjectileHit`,
+    // its level's to deal, as `onHitBlock` has it. Then `Projectile.onHit`'s `PROJECTILE_LAND`,
+    // after its burst, kept with what blocks did to it, which its tick keeps as it ends.
     fn rocket_hit<B: CollisionBlocks>(mut self, p: mut ThrownItem, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, hit: ThrownHit?, heard: usize) {
         if p.body.removed {
             return
@@ -8072,25 +8129,22 @@ impl Entities {
         }
         let state = blocks.collision_state(p.way.bx, p.way.by, p.way.bz) ?? 0
         let landed = p.snowball_hit(f, hit, state) else return
-        // `Projectile.onHit`'s `PROJECTILE_LAND`, made by it (CAL-275), before its burst, where
-        // vanilla's comes after it.
-        p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, hit, (p.way.bx, p.way.by, p.way.bz), state))
-        p.acted_after.push(heard)
+        let land = land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, hit, (p.way.bx, p.way.by, p.way.bz), state)
         if landed.entity != none {
             self.burst(mut p, f, m, blocks, players, heard)
+            p.acted.push(land)
+            p.acted_after.push(heard)
             return
         }
-        if let missing = rocket_inside_missing(f, state) {
-            p.acted.push(Acted.Missing(missing))
-            p.acted_after.push(heard)
-        }
-        if let missing = struck_missing(f, state, "a firework rocket") {
-            p.acted.push(Acted.Missing(missing))
-            p.acted_after.push(heard)
-        }
+        p.rocket_inside(f, state, heard)
         if p.explosions > 0 {
             self.burst(mut p, f, m, blocks, players, heard)
         }
+        if let s = p.struck(f, state) {
+            self.struck_shown(mut p.acted, mut p.acted_after, p.body.id, p.body.bounding_box(), s, heard)
+        }
+        p.acted.push(land)
+        p.acted_after.push(heard)
     }
 
     // `FireworkRocketEntity.explode` of the rocket `p` (CAL-214): what blocks did that its level's
@@ -8186,9 +8240,10 @@ impl Entities {
     }
 
     // What the thrown item `p` hit, `hit` the entity its way met, `heard` its tick's sounds, where
-    // it's still here (D527): where a block's hit that would do something of it, that said
-    // missing, `struck_missing`; then its hit, a potion's splash, `Shown.Splashed`, or an ender
-    // pearl's, `Shown.Pearled` (D579), its level's to deal, and it's gone.
+    // it's still here (D527): at a block, or the world border, what the block there does of it
+    // first, `onProjectileHit`, its level's to deal, `Shown.Struck` (CAL-491); then its hit, a
+    // potion's splash, `Shown.Splashed`, or an ender pearl's, `Shown.Pearled` (D579), its level's
+    // to deal, and it's gone.
     fn thrown_hit<B: CollisionBlocks>(mut self, p: mut ThrownItem, f: Facts, blocks: B, hit: ThrownHit?, heard: usize) {
         if p.body.removed {
             return
@@ -8231,16 +8286,17 @@ impl Entities {
             shown = some(Shown.Splashed(splash))
         }
         let what = shown else return
+        // What the block, or the block where it met the world border, does of it first,
+        // `onHitBlock`'s `onProjectileHit`, its level's to deal (CAL-491).
+        if block {
+            if let s = p.struck(f, state) {
+                self.struck_shown(mut p.acted, mut p.acted_after, p.body.id, p.body.bounding_box(), s, heard)
+            }
+        }
         // `Projectile.onHit`'s `PROJECTILE_LAND`, made by it (CAL-275): where it hit an entity, at
         // the hit; else at the middle of the block it hit, of its state.
         p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, hit, (p.way.bx, p.way.by, p.way.bz), state))
         p.acted_after.push(heard)
-        if block and not p.way.border {
-            if let missing = struck_missing(f, state, if p.snowball { "a snowball" } else if p.egg { "an egg" } else if p.xp_bottle { "a bottle o' enchanting" } else { "a thrown potion" }) {
-                p.acted.push(Acted.Missing(missing))
-                p.acted_after.push(heard)
-            }
-        }
         let id = p.body.id
         self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
         p.acted.clear()
@@ -8249,6 +8305,19 @@ impl Entities {
         self.shown_by.push(id)
         self.shown_after.push(heard)
         p.body.removed = true
+    }
+
+    // What blocks did to the projectile `id` that its level's to do, `acted` with how many of its
+    // tick's sounds came before each, `after`, kept and cleared, its box `boxed`; then what the
+    // block it struck does of it, `s`, its level's to deal, `Shown.Struck`, after `heard` of its
+    // tick's sounds, `onProjectileHit` (CAL-491).
+    fn struck_shown(mut self, acted: mut List<Acted>, after: mut List<usize>, id: i32, boxed: Aabb, s: own BlockStruck, heard: usize) {
+        self.keep_acted(id, boxed, acted, after)
+        acted.clear()
+        after.clear()
+        self.shown.push(Shown.Struck(s))
+        self.shown_by.push(id)
+        self.shown_after.push(heard)
     }
 
     // What the thrown potion `p` may hit along its way, `getEntityHitResult`'s candidates (D527),
@@ -11112,7 +11181,7 @@ impl Entities {
     /// The ID of the entity whose tick `tick_next` begins next, of those that came into the level
     /// before `before`, none where it goes on with one it stopped or there's none (D595).
     pub fn next_up(self, before: u64) -> i32? {
-        if self.paused != none or self.paused_start != none or self.paused_use != none or self.paused_arrow != none {
+        if self.paused != none or self.paused_start != none or self.paused_use != none or self.paused_arrow != none or self.paused_hook != none {
             return none
         }
         var place = self.cursor
