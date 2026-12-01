@@ -71,7 +71,7 @@ import world.hopper.{container_block}
 import world.menu.{count_of, same_components, with_count}
 import world.living.{Living, Warding}
 import world.raids.{RaidView, raid_at}
-import world.mob.{SHULKER, ILLUSIONER, MANNEQUIN, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, SLIME, MAGMA_CUBE, STRIDER, HAPPY_GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, RABBIT, POLAR_BEAR, FOX, PANDA, PARROT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, cube_kind, BEE, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name}
+import world.mob.{SHULKER, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, SLIME, MAGMA_CUBE, STRIDER, HAPPY_GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, RABBIT, POLAR_BEAR, FOX, PANDA, PARROT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, cube_kind, BEE, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name}
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
 import world.navigation.{NavLevel}
@@ -323,6 +323,16 @@ pub struct PearlTaken {
     pub told: bool
 }
 
+/// A player riding what a command took within its level, `player`, whom it takes along as a
+/// passenger, `calculatePassengerTransition` (CAL-492): where what they ride was and how it was
+/// turned, `from`, and the place and turn the command gives it, `to`, each part relative or not
+/// as the command has it, for the network to work out theirs from where they are.
+pub struct RiderTaken {
+    pub player: i32
+    pub from: (f64, f64, f64, f32, f32)
+    pub to: (f64, f64, f64, f32, f32)
+}
+
 /// What a command's teleport of an entity that isn't a player did (CAL-165): where it is, how it
 /// moves, how it's turned and whether it's on the ground as `teleportSetPosition` left it, which
 /// those that see it are told at once where `told`, `sendTeleportTransitionToPlayers`; whether
@@ -486,6 +496,10 @@ pub struct Entities {
     /// into the End, or out of it to where the world's spawn is (D587).
     pub portal_open: bool = true
     pub end_portal_open: bool = true
+    /// The players in the End who haven't seen the credits, where its end portals lead into the
+    /// Overworld, as its level sets them each tick (CAL-492): what one rides directly doesn't go
+    /// through, `Entity.canTeleport`.
+    pub credits_unseen: List<i32> = List<i32>()
     /// Whether the level has a dragon fight, `getDragonFight`, in which an end crystal sets the
     /// air it's in alight, as its level sets it each tick (D589); and of that fight, as its level
     /// sets them each tick, its dragon's UUID, `dragonUUID`, the end crystals it counts alive,
@@ -623,6 +637,9 @@ pub struct Entities {
     pub move_intents: List<(i32, (f64, f64, f64))> = List<(i32, (f64, f64, f64))>()
     pub player_ride: (i32, i32)? = none
     players_off: List<Unseat> = List<Unseat>()
+    /// The players riding what a command took within its level, in the order it took them, for
+    /// the network to take along (CAL-492).
+    pub riders_taken: List<RiderTaken> = List<RiderTaken>()
     // The sounds happy ghasts made as things got on or off them, their goggles, for the level to
     // play, `take_said` (CAL-384).
     said: List<EntitySound> = List<EntitySound>()
@@ -2664,7 +2681,9 @@ impl Entities {
     /// scoreboard has under its UUID, `scored`, it's kept in `unscored` with its ID, for the
     /// scoreboard to forget it, `entityRemoved` (CAL-164), but where a nether portal took it,
     /// `CHANGED_DIMENSION`, which doesn't destroy it, `shouldDestroy` (D578). It gets off what it
-    /// rides, and what rides it off it, gone, as `setRemoved` has them (D708).
+    /// rides, and what rides it off it, gone, as `setRemoved` has them (D708); but what rides
+    /// what a portal took gets off it as it went, there still, `teleportCrossDimension`'s
+    /// `ejectPassengers` (CAL-492).
     pub fn remove(mut self, id: i32) {
         if not self.at.contains(id) {
             return
@@ -2675,7 +2694,37 @@ impl Entities {
                 self.leave(id, false)
             }
             if carries {
-                self.eject(id, true)
+                let travelled = match self.all[i] {
+                    some(e) => body_of(e).moved_away,
+                    none => false,
+                }
+                if travelled {
+                    // Where it was as the portal took it, at its tick's start, not where the
+                    // rest of its tick moved it.
+                    let moved = self.body_at(id)
+                    if let b = moved {
+                        var back = b.copy()
+                        back.x = b.xo
+                        back.y = b.yo
+                        back.z = b.zo
+                        self.put_body(id, back)
+                    }
+                    let riders = self.passengers_of(id)
+                    var k = riders.len()
+                    while k > 0 {
+                        k -= 1
+                        self.leave_with(riders[k], false, true)
+                    }
+                    if let b = moved {
+                        var now = self.body_at(id) ?? b.copy()
+                        now.x = b.x
+                        now.y = b.y
+                        now.z = b.z
+                        self.put_body(id, now)
+                    }
+                } else {
+                    self.eject(id, true)
+                }
             }
         }
         if not self.scored.is_empty() {
@@ -3311,6 +3360,20 @@ impl Entities {
         return b.passengers.copy()
     }
 
+    // Whether a player who hasn't seen the credits, `credits_unseen`, rides the entity `id`
+    // directly, which keeps it from an end portal out of the End, `canTeleport` (CAL-492).
+    fn carries_unseen(self, id: i32) -> bool {
+        if self.credits_unseen.is_empty() {
+            return false
+        }
+        for p in self.passengers_of(id) {
+            if self.credits_unseen.contains(p) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// What the relation `relation` of `execute on` finds of the entity `id` here (CAL-165), as
     /// `createRelationOperations` finds it: `owner`, an `OwnableEntity`'s, `getOwner`; `leasher`, a
     /// leashed mob's holder; `target`, a mob's, `getTarget`; `attacker`, a living entity's,
@@ -3589,6 +3652,19 @@ impl Entities {
         if not self.could_carry(vehicle) {
             return false
         }
+        // `couldAcceptPassenger` and `type.canSerialize` (CAL-492): nothing rides an ominous item
+        // spawner, a leash knot, a lightning bolt or a player, even forced.
+        if self.players_in.contains(vehicle) {
+            return false
+        }
+        if let ve = self.all[self.at[vehicle]] {
+            match ve {
+                Entity.Omen(_) => return false,
+                Entity.Knot(_) => return false,
+                Entity.Bolt(_) => return false,
+                _ => {},
+            }
+        }
         var below = v.vehicle
         var depth = 0
         while depth < 4096 {
@@ -3604,9 +3680,13 @@ impl Entities {
         if not force and (r.boarding_cooldown > 0 or full) {
             return false
         }
-        // A wither rides nothing, `WitherBoss.canRide` (CAL-401).
-        if not force and self.is_mob(rider) and self.mob(rider).species == WITHER_BOSS {
-            return false
+        // A wither rides nothing, `WitherBoss.canRide` (CAL-401), nor a warden or an ender dragon,
+        // `Warden.canRide` and `EnderDragon.canRide` (CAL-492).
+        if not force and self.is_mob(rider) {
+            let s = self.mob(rider).species
+            if s == WITHER_BOSS or s == WARDEN or s == ENDER_DRAGON {
+                return false
+            }
         }
         if r.vehicle != none {
             self.stop_riding(rider)
@@ -5080,7 +5160,18 @@ impl Entities {
         self.put_body(id, b)
     }
 
+    /// `Entity.teleport` of the entity `id`, not a player, by `teleport` within its level,
+    /// `teleportSameDimension` (CAL-165), `x`, `y`, `z` and its turn each the change from where it
+    /// is along what `relatives` makes relative, as `performTeleport` gives them: none where it
+    /// isn't here or is gone; else off what it rides, `stopRiding`, no more to be put where it
+    /// gets off, as it's put where it goes at once after; then taken, `command_moved`. Then, as
+    /// `performTeleport` goes on, turned toward `look` from its feet or eyes, `lookAt`; not
+    /// gliding, its motion up and down none and on the ground; and a mob's way forgotten,
+    /// `getNavigation().stop()`, which only a `PathfinderMob`'s is, the others having none to stop.
+    /// The players riding it, or what rides it, are left in `riders_taken` for the caller to take
+    /// along (CAL-492).
     pub fn command_take(mut self, id: i32, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: (f64, f64, f64, bool)?) -> CommandTaken? {
+        self.riders_taken.clear()
         let b = self.body_at(id) else return none
         if b.removed {
             return none
@@ -5207,7 +5298,8 @@ impl Entities {
     // (CAL-165), to `x`, `y`, `z` turned `y_rot` and `x_rot`, along what `relatives` makes
     // relative: what rides it taken with it first, each as far from it as it was along what's
     // absolute and turned as far from its turn, `calculatePassengerTransition`, as a passenger,
-    // so not told; then set there, `teleport_set`, a living entity's head turned to its yaw,
+    // so not told, a player among them kept in `riders_taken` with where it was and where it's
+    // put, for the network to take (CAL-492); then set there, `teleport_set`, a living entity's head turned to its yaw,
     // `setYHeadRot`, and its yaw and pitch last tick its own, `setOldRot`; a villager trading
     // with no one, `AbstractVillager.teleport`'s `stopTrading`; primed TNT through a portal,
     // `PrimedTnt.teleport`'s `setUsedPortal`; and in the section it's in now, `onMove`. Those that
@@ -5220,7 +5312,13 @@ impl Entities {
             return none
         }
         for p in v.passengers {
-            let r = self.body_at(p) else continue
+            let r = self.body_at(p) else {
+                // A player riding it, whose body the network keeps, taken along by it (CAL-492).
+                if self.riding_player(p) != none {
+                    self.riders_taken.push(RiderTaken { player: p, from: (v.x, v.y, v.z, v.y_rot, v.x_rot), to: (x, y, z, y_rot, x_rot) })
+                }
+                continue
+            }
             let p_y_rot = y_rot + (if relatives & 8 != 0 { 0.0f32 } else { r.y_rot - v.y_rot })
             let p_x_rot = x_rot + (if relatives & 16 != 0 { 0.0f32 } else { r.x_rot - v.x_rot })
             let px = x + (if relatives & 1 != 0 { 0.0 } else { r.x - v.x })
@@ -6071,8 +6169,9 @@ impl Entities {
         }
         let next_id = self.tick_list[self.cursor] else return false
         let i = self.at[next_id]
+        let end_open = self.end_portal_open and not self.carries_unseen(next_id)
         let held = self.all[i].take() else return false
-        let taken = opened(held, self.portal_open, self.end_portal_open)
+        let taken = opened(held, self.portal_open, end_open)
         let (x, _, z) = place_of(taken)
         if entered_of(taken) >= before {
             self.all[i] = some(taken)
@@ -6123,8 +6222,8 @@ impl Entities {
     }
 
     // A passenger's tick, `tickPassenger` (D708): what's gone or rides something else now gets off;
-    // else, still, `rideTick`, it ticks as it does, then its vehicle positions it, as its tick's
-    // done, `ride_done`.
+    // else, still and in the level's tick list (CAL-492), `rideTick`, it ticks as it does, then its
+    // vehicle positions it, as its tick's done, `ride_done`.
     fn ride_tick<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, vehicle: i32, rider: i32, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         if not self.at.contains(rider) {
             // A player riding it, whose ride the network ticks now (CAL-179).
@@ -6147,6 +6246,12 @@ impl Entities {
         if self.landing.contains(vehicle) {
             self.leave(rider, true)
             self.seat_off(f, m, blocks)
+            return
+        }
+        // What isn't in the level's tick list, where its own chunk's entities don't tick, waits,
+        // and so what rides it, `entityTickList.contains` (CAL-492).
+        let (rx, _, rz) = self.place(rider) ?? (0.0, 0.0, 0.0)
+        if not blocks.listed(i32.saturate(rx.floor()) >> 4, i32.saturate(rz.floor()) >> 4) {
             return
         }
         // What's alive gets off what goes under water as its eyes are in water, but for a bubble
@@ -6199,17 +6304,16 @@ impl Entities {
     }
 
     // Whether the living entity at `i` gets off the mob `vehicle` it rides as its tick begins
-    // (D710), `LivingEntity.baseTick`: `vehicle` of `#dismounts_underwater`, of which Calcite makes
-    // the pig, chicken, horse, donkey, mule, spider, zombie horse and camel (CAL-207), and the rider alive with its eyes
-    // in water where it sits, `isEyeInFluid`, and no bubble column at them.
+    // (D710), `LivingEntity.baseTick`: `vehicle` of `#dismounts_underwater`, `dismounts_underwater`,
+    // and the rider alive with its eyes in water where it sits, `isEyeInFluid`, and no bubble
+    // column at them.
     fn off_underwater<B: CollisionBlocks>(self, vehicle: i32, i: usize, f: Facts, t: BodyFacts, blocks: B) -> bool {
         if not self.at.contains(vehicle) {
             return false
         }
         let ve = self.all[self.at[vehicle]] else return false
         let Entity.Mob(v) = ve else return false
-        let kind = v.species
-        if not (kind == PIG or kind == CHICKEN or kind == HORSE or kind == DONKEY or kind == MULE or kind == SPIDER or kind == ZOMBIE_HORSE or llama_kind(kind) or kind == CAMEL) {
+        if not dismounts_underwater(v.species) {
             return false
         }
         let re = self.all[i] else return false
@@ -13465,7 +13569,11 @@ fn steered_boat<B: CollisionBlocks>(f: Facts, m: MovementStates, t: BodyFacts, b
     let old_box = it.body.bounding_box()
     let (lx, ly, lz) = last_good
     let rests = it.body.vertical_below
+    // Its player's client has the say over it, so a move that isn't up or down leaves it on the
+    // ground or not as it was, `isLocalInstanceAuthoritative` (CAL-492).
+    it.body.owned = false
     it.moved_by(f, m, t, blocks, tx - lx, ty - ly, tz - lz)
+    it.body.owned = true
     let (wx, wz) = (tx - it.body.x, tz - it.body.z)
     let wrong = wx * wx + wz * wz > 0.0625
     let mover = it.body.mover()
@@ -13692,11 +13800,16 @@ fn knot_holding(h: Held, k: LeashKnot) -> Holding {
     return Holding { held: h, interacts: not k.body.removed, x: k.body.x, y: k.body.y, z: k.body.z, bounds: k.body.bounding_box(), width: k.body.width, height: k.body.height, y_rot: 0.0f32 }
 }
 
+/// Whether riders of a mob of `species` get off it with their eyes under water,
+/// `#dismounts_underwater` (CAL-492).
+pub fn dismounts_underwater(species: i32) -> bool {
+    return species == CAMEL or species == CHICKEN or species == DONKEY or species == HAPPY_GHAST or species == HORSE or llama_kind(species) or species == MULE or species == PIG or species == RAVAGER or species == SPIDER or species == STRIDER or species == ZOMBIE_HORSE
+}
+
 // Whether mobs of `species` aren't taken onto boats, `cannot_be_pushed_onto_boats` (CAL-315): of
-// the tag's others, players aren't mobs here, and tadpoles, the creaking, nautiluses and sulfur
-// cubes aren't made.
+// the tag's others, players aren't mobs here.
 fn kept_off_boats(species: i32) -> bool {
-    return species == ELDER_GUARDIAN or species == COD or species == PUFFERFISH or species == SALMON or species == TROPICAL_FISH or species == DOLPHIN or species == SQUID or species == GLOW_SQUID
+    return species == ELDER_GUARDIAN or species == COD or species == PUFFERFISH or species == SALMON or species == TROPICAL_FISH or species == DOLPHIN or species == SQUID or species == GLOW_SQUID or species == TADPOLE or species == CREAKING or nautilus_kind(species) or species == SULFUR_CUBE
 }
 
 // `AbstractBoat.positionRider`'s turn of its rider `e`, the entity `id`, by a boat turning by

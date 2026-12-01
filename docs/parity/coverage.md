@@ -262,7 +262,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `hero-discount` | A farmer's trades opened at full price, as a hero of the village and as a hero of level 5 |
 | `zombie-doors` | A zombie on hard breaking an oak door down to reach a villager, who rises a zombie villager |
 | `multiface-faces` | Vines, glow lichen (two faces), a sculk vein and a resin clump placed in survival |
-| `portal-riders` | A minecart carrying a pig and a boat carrying a chicken through the end portal, riders kept |
+| `end-portal-riders` | A minecart carrying a pig and a boat carrying a chicken through the end portal, riders kept |
 | `bastion-placed` | `place structure` of a bastion remnant over 256 forced chunks of the plain world, its blocks and piglins |
 | `trial-placed` | `place structure` of trial chambers over 256 forced chunks of the plain world, its blocks, spawners and vaults |
 | `pack-enchantments` | A data pack's sword enchantment (added damage, after-hit damage, slowness, sound) and damage type, tagged to bypass armor, with its death message |
@@ -696,7 +696,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Riders knocked off by spear charge | `spear-dismount`, `spear-unseat` |
 | Splitting slime ejects rider | `split-rider` |
 | `/tp` of a ridden entity in the same dimension | `entity-tp` (partly: mob rider, not a player) |
-| Vehicle with passengers through a nether or end portal | `portal-riders` (partly: the end portal) |
+| Vehicle with passengers through a nether or end portal | `portal-riders`, `end-portal-riders` |
 | `/tp` to another dimension of an entity with passengers | none |
 | Vehicle through end portal without riders | `portal-carts` |
 | Wardens, dragons, lightning, ominous item spawners refusing to ride | none |

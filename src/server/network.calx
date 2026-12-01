@@ -107,7 +107,7 @@ import world.clocks.{saved_id as clocks_id}
 import world.chunk.{MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
 import world.brain.{Near, PLAYER}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, scaled_eye_height, scaled_pose_box, scaled_pose_size}
-import world.entities.{BOATS, CARTS, HANGING, Related, Entities, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, Stabber, Steered, ThrownPicked, Unseat, tag_change}
+import world.entities.{BOATS, dismounts_underwater, CARTS, HANGING, Related, Entities, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, across_enough, bool_or, insecure_uuid, int_or, on_pos_of, push_between, splash_draws, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
@@ -936,7 +936,9 @@ struct Player {
 // What a nether portal's way reads of what it takes, a player or an entity (D578): the dimension
 // it's in, where it is, how big, how far it had fallen, whether it holds shift, `isDescending`,
 // whether it's a spectator, and the block it went into the portal at, `entryPosition`; and
-// whether it's an end portal's way (D587).
+// whether it's an end portal's way (D587); and whether it comes out of the portal's middle
+// however far in front of it it went in, as what's alive, a minecart and a boat do,
+// `resetForwardDirectionOfRelativePortalPosition` (CAL-492).
 struct Traveller {
     from: usize
     x: f64
@@ -950,6 +952,7 @@ struct Traveller {
     entry: (i32, i32, i32)
     end: bool
     gateway: bool = false
+    centred: bool = false
 }
 
 // Where a portal takes a player (D577): the dimension, the place and the turn it adds to theirs;
@@ -965,6 +968,24 @@ struct PortalExit {
     found: (i32, i32, i32)?
     x_rot: f32 = 0.0f32
     absolute: bool = false
+}
+
+// A `TeleportTransition` into the level `to` (CAL-492): the place, yaw and pitch it gives, each
+// along what `relatives`, `Relative`'s bits, makes relative a change from where what it takes
+// is, its motion none; and, where a portal gives it, `portal`, the end's where `end`, the portal
+// it found there, `found`, whose chunk its ticket's put at, else where what it takes comes out,
+// `PLACE_PORTAL_TICKET`, and its sound played to a player, `PLAY_PORTAL_SOUND`.
+struct Crossing {
+    to: usize
+    x: f64
+    y: f64
+    z: f64
+    y_rot: f32
+    x_rot: f32
+    relatives: i32
+    found: (i32, i32, i32)? = none
+    portal: bool = false
+    end: bool = false
 }
 
 // The chunks about where a nether portal aims that were kept as the entity `id` of the level at
@@ -1493,6 +1514,29 @@ fn stood(e: own ReadEntity) -> ReadEntity {
         },
         other => other,
     }
+}
+
+// What `linked` made of a group, with those of the IDs `off` left out (CAL-492): none of the rest
+// has them among what rides it or what rides with it.
+fn without_riders(group: own List<ReadEntity>, off: List<i32>) -> List<ReadEntity> {
+    if off.is_empty() {
+        return group
+    }
+    var out = List<ReadEntity>()
+    for e in group {
+        let b = read_body(e) else {
+            out.push(e.copy())
+            continue
+        }
+        if off.contains(b.id) {
+            continue
+        }
+        var nb = b
+        nb.passengers = nb.passengers.filter(|p| not off.contains(p))
+        nb.riding_with = nb.riding_with.filter(|p| not off.contains(p))
+        out.push(read_with_body(e.copy(), nb))
+    }
+    return out
 }
 
 // The ID of what was read, none for what's kept as it was (D708).
@@ -10893,7 +10937,7 @@ impl Network {
             }
         }
         var lines = List<Entry>()
-        let group = self.entities_with_riders(d, entity, mut lines)
+        var group = self.entities_with_riders(d, entity, mut lines)
         for e in lines {
             self.logs.push(e.copy())
         }
@@ -10901,17 +10945,29 @@ impl Network {
             return
         }
         // Where the bottom one's UUID is loaded, none is added, `loadEntityRecursive` stopping
-        // at it; a passenger's alone would be left off, which waits.
-        for k in 0..group.len() {
-            if let b = read_body(group[k]) {
-                if self.uuid_loaded(d, b.uuid) {
-                    if k > 0 {
-                        self.levels[d].unimplemented(String("A saved vehicle's passenger whose UUID is loaded already"))
-                    }
-                    return
-                }
+        // at it; a passenger's, or one already among those added before it, leaves that one off
+        // with what rides it, `addWithUUID` failing as `loadPassengersRecursive` reads it
+        // (CAL-492).
+        if let b = read_body(group[0]) {
+            if self.uuid_loaded(d, b.uuid) {
+                return
             }
         }
+        var off = List<i32>()
+        var added = List<(i64, i64)>()
+        for k in 0..group.len() {
+            let b = read_body(group[k]) else continue
+            let under_off = match b.vehicle {
+                some(v) => off.contains(v),
+                none => false,
+            }
+            if k > 0 and (under_off or added.contains(b.uuid) or self.uuid_loaded(d, b.uuid)) {
+                off.push(b.id)
+                continue
+            }
+            added.push(b.uuid)
+        }
+        group = without_riders(group.copy(), off)
         if read_id(group[0]) == none {
             for e in group {
                 self.add_read(d, e.copy())
@@ -16703,6 +16759,48 @@ impl Network {
         }
     }
 
+    // `ServerPlayer.removeVehicle` of a player off what they rode as `off` has it (CAL-179): with
+    // `ENTITY_DISMOUNT` where it was, made by them, unless they're removed (CAL-275); its effects
+    // gone for them, `ClientboundRemoveMobEffectPacket`, and what rides it now,
+    // `ClientboundSetPassengersPacket`.
+    fn player_vehicle_gone(mut self, d: usize, con: mut Connection, off: own Unseat) {
+        con.player.vehicle = none
+        if not con.player.removed {
+            self.post_by_player_at(con, "minecraft:entity_dismount", (off.x, off.y, off.z))
+        }
+        let es = self.take_entities(d)
+        let effects = es.list.effects_on(off.vehicle)
+        self.put_entities(d, es)
+        for e in effects {
+            self.send(mut con, ClientboundRemoveMobEffect { entity_id: off.vehicle, effect: e.id }, State.Play)
+        }
+        self.send(mut con, ClientboundSetPassengers { vehicle: off.vehicle, passengers: off.left_riding.copy() }, State.Play)
+    }
+
+    // `ServerPlayer.teleport`'s `removeVehicle` (CAL-492): the player in the level `d` off what
+    // they ride, if anything, as a `/tp` or `spreadplayers` takes them, with no `dismountVehicle`,
+    // so left where they were till the teleport puts them; what that was heard to do sent first.
+    fn remove_vehicle_now(mut self, d: usize, con: mut Connection) {
+        if con.player.vehicle == none or d >= self.entities.len() or self.entities[d] == none {
+            return
+        }
+        var es = self.take_entities(d)
+        es.list.unseat_player(con.player.entity_id)
+        let offs = es.list.take_players_off()
+        let said = es.list.take_said()
+        self.put_entities(d, es)
+        for s in said {
+            self.play_item_sound(d, s)
+        }
+        self.send_level_events_with(d, mut con)
+        for off in offs {
+            if off.rider == con.player.entity_id {
+                self.player_vehicle_gone(d, mut con, off.copy())
+            }
+        }
+        con.player.vehicle = none
+    }
+
     // A player off what they rode as `off` has it (CAL-179): `ServerPlayer.removeVehicle`, with
     // `ENTITY_DISMOUNT` where it was, made by them, unless they're removed (CAL-275); its
     // effects gone for them, `ClientboundRemoveMobEffectPacket`, and what rides it now,
@@ -16710,17 +16808,7 @@ impl Network {
     // `dismountVehicle`, standing, crouching or swimming, the first that fits, `setPose`, sent as
     // a teleport keeping their motion and turn, `teleportTo`.
     fn player_off(mut self, d: usize, con: mut Connection, off: own Unseat) {
-        con.player.vehicle = none
-        if not con.player.removed {
-            self.post_by_player_at(con, "minecraft:entity_dismount", (off.x, off.y, off.z))
-        }
-        var es = self.take_entities(d)
-        let effects = es.list.effects_on(off.vehicle)
-        self.put_entities(d, es)
-        for e in effects {
-            self.send(mut con, ClientboundRemoveMobEffect { entity_id: off.vehicle, effect: e.id }, State.Play)
-        }
-        self.send(mut con, ClientboundSetPassengers { vehicle: off.vehicle, passengers: off.left_riding.copy() }, State.Play)
+        self.player_vehicle_gone(d, mut con, off.copy())
         if con.player.removed {
             return
         }
@@ -16736,7 +16824,7 @@ impl Network {
         let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: walks_on_snow(con) }
         let at = (con.player.x, con.player.y, con.player.z)
         let heights: List<f32> = [1.8f32, 1.5f32, 0.6f32]
-        es = self.take_entities(d)
+        let es = self.take_entities(d)
         let (spot, pose) = es.list.off_spot(f, m, self.levels[d], from, at, 0.6f32, heights, mover)
         self.put_entities(d, es)
         self.movement = some(m)
@@ -17052,6 +17140,17 @@ impl Network {
         // within it, which Calcite doesn't have them do (D587).
         let end_target = if self.dim_is(d, "the_end") { self.respawn_level() } else { self.the_end() }
         es.list.end_portal_open = end_target != none and end_target != some(d) and (self.world.nether_portals or not self.dim_is(end_target ?? 0, "the_nether"))
+        // What carries a player who hasn't seen the credits stays in the End, `canTeleport`
+        // (CAL-492).
+        es.list.credits_unseen = List<i32>()
+        if self.dim_is(d, "the_end") and end_target != none and self.dim_is(end_target ?? 0, "overworld") {
+            for s in 0..self.connections.len() {
+                let c = self.connections[s] else continue
+                if in_world(c) and c.player.dim == d and not c.player.seen_credits {
+                    es.list.credits_unseen.push(c.player.entity_id)
+                }
+            }
+        }
         // Whether it has a dragon fight, in which end crystals set the air they're in alight
         // (D589).
         es.list.fight = self.world.dims[d].fight != none
@@ -39857,6 +39956,10 @@ impl Network {
             along_x = portal_along_x(f, went)
             let r = largest_rectangle(self.levels[from], px, py, pz, along_x, 21, 21, went)
             offset = relative_position(r, along_x, t.x, t.y, t.z, w, h)
+            if t.centred {
+                let (ox, oy, _) = offset
+                offset = (ox, oy, 0.0)
+            }
         }
         let border = self.border_of(to)
         var rect = Rect { x: 0, y: 0, z: 0, width: 0, height: 0 }
@@ -40252,7 +40355,8 @@ impl Network {
     // none, `resetEmptyTime` (D621); then a portal ticket's put 3 about the chunk of the portal
     // it found, or of where it came out of one built,
     // `PLACE_PORTAL_TICKET`. Where it has no way out, vanilla keeps it where it was, which
-    // Calcite, having taken it away, says is missing.
+    // Calcite, having taken it away, says is missing. What rode it goes with it, taken there
+    // first and boarding it again there (CAL-492).
     fn entity_travel(mut self, d: usize, id: i32, way: PortalWay) {
         var known: (usize, Set<i64>)? = none
         var rest = List<PortalKnown>()
@@ -40282,6 +40386,14 @@ impl Network {
         if not way.goes {
             return
         }
+        // What rode it, off it as it went, `ejectPassengers`, then each taken first where it
+        // leads, as far from where it comes out as it was from it, as a passenger,
+        // `calculatePassengerTransition`, so made again first (CAL-492). The portal's way keeps
+        // their motion and turns them with it, `Relative.union(DELTA, ROTATION)`, but the yaw of
+        // the end's way into the End, which is its own, `X_ROT` alone.
+        let crossing = Crossing { to: exit.to, x: exit.x, y: exit.y, z: exit.z, y_rot: exit.y_rot, x_rot: exit.x_rot, relatives: if exit.absolute { 16 | 32 | 64 | 128 | 256 } else { 8 | 16 | 32 | 64 | 128 | 256 }, found: exit.found, portal: true, end: t.end }
+        self.riders_off(d, id, way.riders.copy(), (way.x, way.y, way.z))
+        let taken = self.riders_cross(d, way.riders.copy(), crossing, (way.x, way.y, way.z, way.y_rot, way.x_rot))
         var saved = JavaHashMap<String, Tag>()
         if let Tag.Compound(m) = way.saved {
             saved = m.copy()
@@ -40296,10 +40408,12 @@ impl Network {
             self.levels[d].unimplemented(String("An entity a nether portal took that can't be read again where it leads"))
             return
         }
+        let made_id = read_id(made) ?? -1
         let (arrived, pearl_at) = self.entity_arrive(d, made, exit, way, true, t.end)
         if not arrived {
             return
         }
+        self.board_riders(to, made_id, taken)
         self.levels[to].empty_time = 0
         let (tx, tz) = match exit.found {
             some((fx, _, fz)) => (fx, fz),
@@ -40503,64 +40617,195 @@ impl Network {
     }
 
     // `teleportCrossDimension` of the entity `id` of the level at `ed`, not a player, to the level
-    // at `d` by a command (CAL-167): saved as it is, `restoreFrom`, taken away there as having
-    // changed dimension, its removal sent; read again in `d`, at x, y, z turned `y_rot` and
-    // `x_rot`, its motion kept only along the axes the command's relative on, as the
-    // `TeleportTransition`'s `calculateDelta` has it, and added,
-    // `addDuringTeleport`; the level's empty time none, `resetEmptyTime`, and an ender pearl's
-    // ticket put where it came, `ThrownEnderpearl.teleport`. One something rides is said to be
-    // missing, as its riders would go along.
+    // at `d` by a command (CAL-167), `x`, `y`, `z` and its turn each the change from where it is
+    // along what `relatives` makes relative, as `performTeleport` gives them: as `cross_entity`
+    // takes it, what rides it with it (CAL-492), no portal's.
     fn command_cross(mut self, ed: usize, id: i32, d: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32) {
+        let c = Crossing { to: d, x: x, y: y, z: z, y_rot: y_rot, x_rot: x_rot, relatives: relatives }
+        _ = self.cross_entity(ed, id, c, false)
+        self.level_lines()
+        self.levels[d].dispatch()
+    }
+
+    // `teleportCrossDimension` of the entity `id` of the level at `ed`, not a player, by `c`
+    // (CAL-492): none where it isn't there; else off what it rides first, `teleport`'s
+    // `stopRiding`, but where it's taken as a passenger, `as_passenger`; what rides it off it,
+    // `riders_off`, and each taken first, so made again first, `riders_cross`; then it, saved as
+    // it is, `restoreFrom`, taken away there as having changed dimension, its removal sent; read
+    // again where `c` leads with the next ID, put where `c` puts it, `crossing_way`, its motion as
+    // it saved it, and added there, `addDuringTeleport`; what rode it boarding it again,
+    // `board_riders`; the new level's empty time none, `resetEmptyTime` (CAL-167); and where a
+    // portal took it, a portal ticket put 3 about the chunk of the portal it found, or of where it
+    // came out, `PLACE_PORTAL_TICKET`; an ender pearl's where it came, `ThrownEnderpearl.teleport`.
+    // Its ID there.
+    fn cross_entity(mut self, ed: usize, id: i32, c: Crossing, as_passenger: bool) -> i32? {
         var es = self.take_entities(ed)
-        if not es.list.passengers_of(id).is_empty() {
+        let seen = es.list.picking(id)
+        let p = seen else {
             self.put_entities(ed, es)
-            self.levels[ed].unimplemented(String("An entity something rides teleported into another dimension by a command"))
-            return
+            return none
         }
-        es.list.leave_for_travel(id)
-        let saved = es.list.saved(id)
-        es.list.set_moved_away(id)
-        let after = self.gone_now(es, ed, id)
+        if not as_passenger {
+            es.list.leave_for_travel(id)
+        }
+        let riders = es.list.passengers_of(id)
+        self.put_entities(ed, es)
+        let from = (p.x, p.y, p.z, p.y_rot, p.x_rot)
+        self.riders_off(ed, id, riders.copy(), (p.x, p.y, p.z))
+        let taken = self.riders_cross(ed, riders, c, from)
+        var all = self.take_entities(ed)
+        let saved = all.list.saved(id)
+        all.list.set_moved_away(id)
+        let after = self.gone_now(all, ed, id)
         self.put_entities(ed, after)
         var map = JavaHashMap<String, Tag>()
         if let Tag.Compound(m) = saved {
             map = m.copy()
         }
         var lines = List<Entry>()
-        let remade = self.entity_from(d, map, mut lines)
+        let remade = self.entity_from(c.to, map, mut lines)
         for e in lines {
             self.logs.push(e.copy())
         }
         let made = remade else {
             self.levels[ed].unimplemented(String("An entity taken to another dimension that can't be read again there"))
-            return
+            return none
         }
-        // Its motion, as it saved it, kept along the relative axes, `DELTA_X` and on; turned
-        // from its new turn to the same, which leaves it as it is.
-        var (vx, vy, vz) = (0.0, 0.0, 0.0)
+        var motion = (0.0, 0.0, 0.0)
         if map.contains("Motion") {
             if let Tag.List(m) = map["Motion"] {
                 if m.len() == 3 {
-                    if let (Tag.Double(a), Tag.Double(b), Tag.Double(c)) = (m[0].copy(), m[1].copy(), m[2].copy()) {
-                        vx = if relatives & 32 != 0 { a } else { 0.0 }
-                        vy = if relatives & 64 != 0 { b } else { 0.0 }
-                        vz = if relatives & 128 != 0 { c } else { 0.0 }
+                    if let (Tag.Double(a), Tag.Double(b), Tag.Double(g)) = (m[0].copy(), m[1].copy(), m[2].copy()) {
+                        motion = (a, b, g)
                     }
                 }
             }
         }
-        let way = PortalWay { portal: PortalProcess { x: 0, y: 0, z: 0 }, x: x, y: y, z: z, width: 0.0f32, height: 0.0f32, fall: 0.0, y_rot: y_rot, x_rot: x_rot, vx: vx, vy: vy, vz: vz, goes: true, saved: Tag.End }
-        let exit = PortalExit { to: d, x: x, y: y, z: z, y_rot: y_rot, found: none, x_rot: 0.0f32, absolute: true }
-        let (arrived, pearl_at) = self.entity_arrive(ed, made, exit, way, false, false)
+        let made_id = read_id(made) ?? -1
+        let (way, exit) = crossing_way(c, from, motion)
+        let (arrived, pearl_at) = self.entity_arrive(ed, made, exit, way, false, c.end)
         if not arrived {
-            return
+            return none
         }
-        self.levels[d].empty_time = 0
+        self.board_riders(c.to, made_id, taken)
+        self.levels[c.to].empty_time = 0
+        if c.portal {
+            let (tx, tz) = match c.found {
+                some((fx, _, fz)) => (fx, fz),
+                none => (i32.saturate(exit.x.floor()), i32.saturate(exit.z.floor())),
+            }
+            self.levels[c.to].load_portal(ChunkPos { x: tx >> 4, z: tz >> 4 })
+        }
         if let (px, pz) = pearl_at {
-            self.levels[d].load_portal(ChunkPos { x: px, z: pz })
+            self.levels[c.to].load_portal(ChunkPos { x: px, z: pz })
         }
-        self.level_lines()
-        self.levels[d].dispatch()
+        return some(made_id)
+    }
+
+    // What rode the entity `vehicle` of the level `d`, `riders`, off it, `ejectPassengers`
+    // (CAL-492): last first, each off it, `stopRiding`, where it isn't already, with
+    // `ENTITY_DISMOUNT` where the vehicle was, `at`, made by what got off; then put where it gets
+    // off, `dismountVehicle`, a player as `player_off` has it.
+    fn riders_off(mut self, d: usize, vehicle: i32, riders: List<i32>, at: (f64, f64, f64)) {
+        var k = riders.len()
+        while k > 0 {
+            k -= 1
+            let r = riders[k]
+            var es = self.take_entities(d)
+            if es.list.place(r) == none {
+                es.list.unseat_player(r)
+                let offs = es.list.take_players_off()
+                self.put_entities(d, es)
+                for off in offs {
+                    let slot = self.slot_of_entity(off.rider) else continue
+                    var con = self.connections[slot].take() else continue
+                    self.player_off(d, mut con, off.copy())
+                    self.connections[slot] = some(con)
+                }
+                continue
+            }
+            let by = es.list.event_source(r)
+            if es.list.vehicle_of(r) == some(vehicle) {
+                es.list.stop_riding(r)
+            }
+            self.put_entities(d, es)
+            self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+            self.seat_now(d)
+        }
+    }
+
+    // Each of `riders` of the level `d`, in order, off what `c` takes from `from`, where it was
+    // and how it was turned, taken by it too as a passenger, `calculatePassengerTransition`
+    // (CAL-492): a player as `player_cross` takes them, what else rides as `cross_entity`. Each
+    // that came there, by its ID there, and whether it's a player.
+    fn riders_cross(mut self, d: usize, riders: List<i32>, c: Crossing, from: (f64, f64, f64, f32, f32)) -> List<(i32, bool)> {
+        var out = List<(i32, bool)>()
+        for r in riders {
+            if let slot = self.slot_of_entity(r) {
+                var con = self.connections[slot].take() else continue
+                if con.player.dim != d {
+                    self.connections[slot] = some(con)
+                    continue
+                }
+                let at = (con.player.x, con.player.y, con.player.z, con.player.y_rot, con.player.x_rot)
+                let went = self.player_cross(mut con, passenger_crossing(c, from, at))
+                self.connections[slot] = some(con)
+                if went {
+                    out.push((r, true))
+                }
+                continue
+            }
+            let es = self.take_entities(d)
+            let seen = es.list.picking(r)
+            self.put_entities(d, es)
+            let p = seen else continue
+            if let n = self.cross_entity(d, r, passenger_crossing(c, from, (p.x, p.y, p.z, p.y_rot, p.x_rot)), true) {
+                out.push((n, false))
+            }
+        }
+        return out
+    }
+
+    // `ServerPlayer.teleport` of the player of `con`, a passenger, by `c` into another level
+    // (CAL-492): none where they're removed; else there as `change_dimension_by` takes them, not
+    // made to get off what they ride, `asPassenger`; then, where a portal took them, its sound to
+    // them alone, level event 1032 at 0, 0, 0, `PLAY_PORTAL_SOUND`, and a portal ticket put 3 about
+    // the chunk of the portal it found, or of where they came out, `PLACE_PORTAL_TICKET`. Whether
+    // they came there.
+    fn player_cross(mut self, con: mut Connection, c: Crossing) -> bool {
+        if con.player.removed {
+            return false
+        }
+        self.change_dimension_by(mut con, c.to, c.x, c.y, c.z, c.y_rot, c.x_rot, c.relatives)
+        if c.portal {
+            self.send(mut con, ClientboundLevelEvent { kind: 1032, pos: BlockPos { x: 0, y: 0, z: 0 }, data: 0, global: false }, State.Play)
+            let (tx, tz) = match c.found {
+                some((fx, _, fz)) => (fx, fz),
+                none => (i32.saturate(con.player.x.floor()), i32.saturate(con.player.z.floor())),
+            }
+            self.levels[c.to].load_portal(ChunkPos { x: tx >> 4, z: tz >> 4 })
+        }
+        return true
+    }
+
+    // What came with the entity `vehicle` into the level `d`, `riders`, by their IDs there and
+    // whether each is a player, boarding it again in order, forced and with no game event nor
+    // trigger, `startRiding(newEntity, true, false)` (CAL-492), a player as `board_with` boards
+    // them.
+    fn board_riders(mut self, d: usize, vehicle: i32, riders: List<(i32, bool)>) {
+        for (r, player) in riders {
+            if player {
+                let slot = self.slot_of_entity(r) else continue
+                var con = self.connections[slot].take() else continue
+                let who = player_id(con)
+                _ = self.board_with(d, mut con, (who.most, who.least), vehicle, none, true, false)
+                self.connections[slot] = some(con)
+            } else {
+                var es = self.take_entities(d)
+                _ = es.list.start_riding(r, vehicle, true)
+                self.put_entities(d, es)
+            }
+        }
     }
 
     // `baseTick`'s hurts of the player, before their first tick's over (D426): their fire, a tick
@@ -40649,6 +40894,15 @@ impl Network {
                     }
                 } else if air < 300 and (not nautilus or breathes) {
                     con.player.entity_data.set(AIR_SUPPLY, Value.Number((air + 4).min(300)))
+                }
+                // Off a `#dismounts_underwater` mob they ride, `stopRiding` (CAL-492).
+                if let v = con.player.vehicle {
+                    let es = self.take_entities(d)
+                    let off = es.list.is_mob(v) and dismounts_underwater(es.list.mob(v).species)
+                    self.put_entities(d, es)
+                    if off {
+                        self.stop_riding_now(d, mut con)
+                    }
                 }
             } else if air < 300 {
                 con.player.entity_data.set(AIR_SUPPLY, Value.Number((air + 4).min(300)))
@@ -66078,6 +66332,9 @@ impl Network {
         // Then their camera's them again, `resetCamera` (CAL-358).
         let self_id = con.player.entity_id
         self.set_camera(mut con, none, self_id, true)
+        // Off what they ride, `ServerPlayer.teleport`'s `removeVehicle` (CAL-492).
+        let was_in = con.player.dim
+        self.remove_vehicle_now(was_in, mut con)
         // Into another level as `ServerPlayer.teleport` takes them, as a portal does (CAL-167).
         if con.player.dim != d {
             self.change_dimension_by(mut con, d, cx, cy, cz, c_y_rot, c_x_rot, relatives)
@@ -66105,7 +66362,11 @@ impl Network {
     // they're told, `ClientboundTeleportEntityPacket`, where it is, how it's moving and turned,
     // nothing relative; an item merged with those about it, what that takes away gone then; and
     // an ender pearl's portal ticket put 3 about its chunk, `PORTAL`. One that's gone isn't
-    // moved. Calcite says it can't yet teleport one into another level, or one a player rides.
+    // moved. Into another level, `command_cross` takes it with what rides it (CAL-492); within
+    // its level, a player riding it, or what rides it, is taken along first, `riders_taken`, and
+    // told of its teleport, `sendTeleportTransitionToPlayers` (CAL-492): one who steers it,
+    // `getControllingPassenger`, as the command gives it, relative where it's relative, the others
+    // where it is now; those who see it but don't ride it only where they're told at all.
     fn entity_teleport(mut self, ed: usize, id: i32, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool) ! Failure {
         let (bx, by, bz) = (mth_floor(x), mth_floor(y), mth_floor(z))
         if by < -20000000 or by >= 20000000 or bx < -30000000 or bz < -30000000 or bx >= 30000000 or bz >= 30000000 {
@@ -66113,26 +66374,15 @@ impl Network {
         }
         let es = self.take_entities(ed)
         let seen = es.list.picking(id)
-        let ridden = es.list.player_rides(id)
         self.put_entities(ed, es)
         let p = seen else return
-        if ridden {
-            self.levels[ed].unimplemented(String("An entity a player rides teleported by a command"))
-            return
-        }
         let cx = if relatives & 1 != 0 { x - p.x } else { x }
         let cy = if relatives & 2 != 0 { y - p.y } else { y }
         let cz = if relatives & 4 != 0 { z - p.z } else { z }
         let c_y_rot = wrap_degrees(if relatives & 8 != 0 { y_rot - p.y_rot } else { y_rot })
         let c_x_rot = wrap_degrees(if relatives & 16 != 0 { x_rot - p.x_rot } else { x_rot })
-        // Into another level, as `calculateAbsolute` puts the change on where it was.
         if ed != d {
-            let ax = (if relatives & 1 != 0 { p.x } else { 0.0 }) + cx
-            let ay = (if relatives & 2 != 0 { p.y } else { 0.0 }) + cy
-            let az = (if relatives & 4 != 0 { p.z } else { 0.0 }) + cz
-            let a_y_rot = (if relatives & 8 != 0 { p.y_rot } else { 0.0f32 }) + c_y_rot
-            let a_x_rot = ((if relatives & 16 != 0 { p.x_rot } else { 0.0f32 }) + c_x_rot).max(-90.0f32).min(90.0f32)
-            self.command_cross(ed, id, d, ax, ay, az, a_y_rot, a_x_rot, relatives)
+            self.command_cross(ed, id, d, cx, cy, cz, c_y_rot, c_x_rot, relatives)
             return
         }
         // What it's to face: a place, or the feet or eyes of a player as they are now, or of an
@@ -66153,8 +66403,42 @@ impl Network {
         }
         var all = self.take_entities(ed)
         if let t = all.list.command_take(id, cx, cy, cz, relatives, c_y_rot, c_x_rot, at) {
+            let taken = all.list.riders_taken.copy()
+            all.list.riders_taken.clear()
+            var riding = List<i32>()
+            for r in all.list.riders_under(id) {
+                if all.list.place(r) == none {
+                    riding.push(r)
+                }
+            }
+            if not riding.is_empty() {
+                self.put_entities(ed, all)
+                for rt in taken {
+                    self.rider_teleported(rt, relatives)
+                }
+                all = self.take_entities(ed)
+                for r in riding {
+                    let slot = self.slot_of_entity(r) else continue
+                    var con = self.connections[slot].take() else continue
+                    let pigs = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
+                    let striders = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
+                    let packet = if all.list.steered(id, r, pigs, striders) != none {
+                        ClientboundTeleportEntity { entity_id: id, x: cx, y: cy, z: cz, delta_x: 0.0, delta_y: 0.0, delta_z: 0.0, y_rot: c_y_rot, x_rot: c_x_rot, relatives: relatives, on_ground: t.on_ground }
+                    } else {
+                        ClientboundTeleportEntity { entity_id: id, x: t.x, y: t.y, z: t.z, delta_x: t.vx, delta_y: t.vy, delta_z: t.vz, y_rot: t.y_rot, x_rot: t.x_rot, relatives: 0, on_ground: t.on_ground }
+                    }
+                    self.send(mut con, packet, State.Play)
+                    self.connections[slot] = some(con)
+                }
+            }
             if t.told and all.trackers.contains(id) {
-                self.send_to_seen(all.trackers[id].seen_by, encode_play(ClientboundTeleportEntity { entity_id: id, x: t.x, y: t.y, z: t.z, delta_x: t.vx, delta_y: t.vy, delta_z: t.vz, y_rot: t.y_rot, x_rot: t.x_rot, relatives: 0, on_ground: t.on_ground }))
+                var seen_by = List<i32>()
+                for s in all.trackers[id].seen_by {
+                    if not riding.contains(s) {
+                        seen_by.push(s)
+                    }
+                }
+                self.send_to_seen(seen_by, encode_play(ClientboundTeleportEntity { entity_id: id, x: t.x, y: t.y, z: t.z, delta_x: t.vx, delta_y: t.vy, delta_z: t.vz, y_rot: t.y_rot, x_rot: t.x_rot, relatives: 0, on_ground: t.on_ground }))
             }
             if t.item {
                 if let codecs = self.items.take() {
@@ -66170,6 +66454,28 @@ impl Network {
             }
         }
         self.put_entities(ed, all)
+    }
+
+    // `ServerPlayer.teleport` of a player riding what a command took within its level, `r`, as a
+    // passenger (CAL-492): where `calculatePassengerTransition` puts them, as far from where the
+    // command put it as they were from it, and turned as far from its turn, along what
+    // `relatives` doesn't make relative, sent them as the command's own is, `teleport_by`, their
+    // position reset, `resetPosition`. One who's been removed isn't moved.
+    fn rider_teleported(mut self, r: RiderTaken, relatives: i32) {
+        let slot = self.slot_of_entity(r.player) else return
+        var con = self.connections[slot].take() else return
+        if not con.player.removed {
+            let (vx, vy, vz, v_y_rot, v_x_rot) = r.from
+            let (tx, ty, tz, t_y_rot, t_x_rot) = r.to
+            let x = tx + (if relatives & 1 != 0 { 0.0 } else { con.player.x - vx })
+            let y = ty + (if relatives & 2 != 0 { 0.0 } else { con.player.y - vy })
+            let z = tz + (if relatives & 4 != 0 { 0.0 } else { con.player.z - vz })
+            let y_rot = t_y_rot + (if relatives & 8 != 0 { 0.0f32 } else { con.player.y_rot - v_y_rot })
+            let x_rot = t_x_rot + (if relatives & 16 != 0 { 0.0f32 } else { con.player.x_rot - v_x_rot })
+            self.teleport_by(mut con, x, y, z, y_rot, x_rot, relatives)
+            reset_position(mut con)
+        }
+        self.connections[slot] = some(con)
     }
 
     // `LookAt.perform` for the player `con`, in `slot` (CAL-165): from their feet or their eyes,
@@ -78621,7 +78927,7 @@ fn rotate_delta(m: (f64, f64, f64), from: (f32, f32), to: (f32, f32)) -> (f64, f
 fn traveller_of(con: Connection) -> Traveller? {
     let p = con.player.portal else return none
     let (w, h) = scaled_pose_size(con.player.entity_data.number(POSE_ID), con.player.scale)
-    return some(Traveller { from: con.player.dim, x: con.player.x, y: con.player.y, z: con.player.z, width: w, height: h, fall: con.player.fall, descending: con.player.shift, spectator: con.player.mode == GameType.Spectator, entry: (p.x, p.y, p.z), end: p.end })
+    return some(Traveller { from: con.player.dim, x: con.player.x, y: con.player.y, z: con.player.z, width: w, height: h, fall: con.player.fall, descending: con.player.shift, spectator: con.player.mode == GameType.Spectator, entry: (p.x, p.y, p.z), end: p.end, centred: true })
 }
 
 // `teleportSetPosition` of the body `b` of what a nether portal took, `way`, to `exit`, of
@@ -78658,11 +78964,46 @@ fn portal_turned(l: mut Living, yaw: f32) {
     l.x_rot_o = l.body.x_rot
 }
 
+// `calculatePassengerTransition` of `c`, which takes a vehicle from `v`, where it is and how it's
+// turned, for what rides it at `p` (CAL-492): as far from where `c` puts the vehicle as it was
+// from it, and turned as far from its turn, along what isn't relative; the rest as `c` has it.
+fn passenger_crossing(c: Crossing, v: (f64, f64, f64, f32, f32), p: (f64, f64, f64, f32, f32)) -> Crossing {
+    let (vx, vy, vz, v_y_rot, v_x_rot) = v
+    let (px, py, pz, p_y_rot, p_x_rot) = p
+    let y_rot = c.y_rot + (if c.relatives & 8 != 0 { 0.0f32 } else { p_y_rot - v_y_rot })
+    let x_rot = c.x_rot + (if c.relatives & 16 != 0 { 0.0f32 } else { p_x_rot - v_x_rot })
+    let x = c.x + (if c.relatives & 1 != 0 { 0.0 } else { px - vx })
+    let y = c.y + (if c.relatives & 2 != 0 { 0.0 } else { py - vy })
+    let z = c.z + (if c.relatives & 4 != 0 { 0.0 } else { pz - vz })
+    return Crossing { to: c.to, x: x, y: y, z: z, y_rot: y_rot, x_rot: x_rot, relatives: c.relatives, found: c.found, portal: c.portal, end: c.end }
+}
+
+// Where `c` puts what's at `e`, as it's turned, moving `m`, `PositionMoveRotation.calculateAbsolute`
+// (CAL-492): along what's relative, where it is plus the change, else where `c` says; its pitch
+// kept within 90 of level; its motion turned with it where `ROTATE_DELTA`, and kept only along the
+// axes whose motion's relative. As a way and exit `portal_set` sets it by as they are.
+fn crossing_way(c: Crossing, e: (f64, f64, f64, f32, f32), m: (f64, f64, f64)) -> (PortalWay, PortalExit) {
+    let (ex, ey, ez, e_y_rot, e_x_rot) = e
+    let x = (if c.relatives & 1 != 0 { ex } else { 0.0 }) + c.x
+    let y = (if c.relatives & 2 != 0 { ey } else { 0.0 }) + c.y
+    let z = (if c.relatives & 4 != 0 { ez } else { 0.0 }) + c.z
+    let y_rot = (if c.relatives & 8 != 0 { e_y_rot } else { 0.0f32 }) + c.y_rot
+    let x_rot = ((if c.relatives & 16 != 0 { e_x_rot } else { 0.0f32 }) + c.x_rot).max(-90.0f32).min(90.0f32)
+    let turned = if c.relatives & 256 != 0 { rotate_delta(m, (e_y_rot, e_x_rot), (y_rot, x_rot)) } else { m }
+    let (mx, my, mz) = turned
+    let vx = if c.relatives & 32 != 0 { mx + 0.0 } else { 0.0 }
+    let vy = if c.relatives & 64 != 0 { my + 0.0 } else { 0.0 }
+    let vz = if c.relatives & 128 != 0 { mz + 0.0 } else { 0.0 }
+    let way = PortalWay { portal: PortalProcess { x: 0, y: 0, z: 0 }, x: ex, y: ey, z: ez, width: 0.0f32, height: 0.0f32, fall: 0.0, y_rot: y_rot, x_rot: x_rot, vx: vx, vy: vy, vz: vz, goes: true, saved: Tag.End }
+    let exit = PortalExit { to: c.to, x: x, y: y, z: z, y_rot: y_rot, found: c.found, x_rot: 0.0f32, absolute: true }
+    return (way, exit)
+}
+
 // What's taken through a nether portal, `way`, as the portal reads it, from the level at `d`
 // (D578): no spectator, holding no shift, `isDescending`.
 fn traveller_of_way(d: usize, way: PortalWay) -> Traveller {
     let p = way.portal
-    return Traveller { from: d, x: way.x, y: way.y, z: way.z, width: way.width, height: way.height, fall: way.fall, descending: false, spectator: false, entry: (p.x, p.y, p.z), end: p.end }
+    return Traveller { from: d, x: way.x, y: way.y, z: way.z, width: way.width, height: way.height, fall: way.fall, descending: false, spectator: false, entry: (p.x, p.y, p.z), end: p.end, centred: way.centred }
 }
 
 // Whether a beacon's pulse `p` in the level `d` reaches the player `con`, as
