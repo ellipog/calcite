@@ -1,6 +1,6 @@
 ---
 title: Running Calcite
-description: How to run a Calcite server, from building it to letting players in, pregenerating chunks, proxies, the console and recordings.
+description: How to run a Calcite server, from building it to letting players in, pregenerating chunks, proxies, the console, recordings and profiling.
 ---
 
 # Running Calcite
@@ -27,3 +27,4 @@ The rig compares each of these with vanilla's own server, packet for packet; the
 5. [The console](console.md)
 6. [Recording and replay](recording.md)
 7. [Worlds and vanilla](vanilla.md)
+8. [Profiling](profiling.md)
