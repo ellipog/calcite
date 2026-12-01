@@ -90,6 +90,7 @@ import std.fs.{absolute, append, is_file, make_dir_all, read, write}
 import std.net.{Net, Event, NetError, Udp, Waker}
 import std.term.{cooked, raw}
 import std.process.{processors}
+import std.signal.{handle, take}
 import std.thread.{Task}
 import std.time.{Instant, Timestamp}
 import storage.filefix.{fix_world}
@@ -1427,6 +1428,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                 return
             },
         }
+        // SIGTERM, SIGINT and SIGHUP, as `docker stop`, systemd and a closed terminal send them,
+        // stop the server as `stop` does, as vanilla's shutdown hook halts it, from here on: one
+        // that comes before the loop runs waits for it (CAL-571).
+        handle()
+        if let err(e) = n.wake_on_signal() {
+            out.log("ServerMain", Level.Warn, "Failed to handle stop signals: {bind_error(e)}")
+        }
         // Vanilla reads the console on a thread of its own from the start, and runs what's typed
         // once its loop runs. The dashboard reads it a key at a time instead, on a terminal it can
         // draw on, and is drawn from here on, so the log's other threads draw through it too.
@@ -2305,6 +2313,12 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             wait = 10
         }
         net.poll(wait, mut events)
+        // Every stop signal that came is taken, so one that comes while the server is stopping
+        // waits for nothing and changes nothing: the saves run to their end (CAL-571).
+        var signalled = false
+        while let _ = take() {
+            signalled = true
+        }
         let now = unsafe { Instant.now() }.nanos_since(start)
         network.set_clock(unsafe { Timestamp.now() })
         for e in events {
@@ -2323,6 +2337,10 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     ConsoleInput.Line(line) => network.command(line),
                     ConsoleInput.Halt => network.halt(),
                 }
+            }
+            // A stop signal halts the server as Ctrl+C at the dashboard does (CAL-571).
+            if signalled and not network.stopping() {
+                network.halt()
             }
             // The management server's requests, each run as it comes, as vanilla's server runs
             // the tasks `MinecraftApi.submit` gives it between ticks (CAL-509).
