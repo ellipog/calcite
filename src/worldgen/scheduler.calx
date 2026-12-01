@@ -42,10 +42,12 @@
 /// for what wants a chunk at once.
 module worldgen.scheduler
 
-import storage.chunk.{ChunkData, ChunkRest}
+import storage.chunk.{Blending, ChunkData, ChunkRest}
 import world.chunk.{BlockStates, Chunk}
 import worldgen.beardifier.{Beardifier}
-import worldgen.generator.{BLOCK_SHIFT, DecorateJob, FinishJob, GenSetup, GenTime, HEIGHT, Job, MIN_Y, Made, Parked, PlaceBack, PlaceJob, TerrainJob, Worker, rank_of, source_of, structures_tag}
+import worldgen.blending.{BlendTables, Blender, BlendingData, Border, HEIGHT_CHUNKS, OldChunk, blender_of, calculate, new_sides}
+import worldgen.generator.{BLOCK_SHIFT, DecorateJob, FinishJob, GenSetup, GenTime, HEIGHT, Job, MIN_Y, Made, Parked, PlaceBack, PlaceJob, TerrainJob, Worker, blend_tables_of, rank_of, source_of, structures_tag}
+import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, Wanted}
 import worldgen.pieces.{Start, start_of_tag}
@@ -174,6 +176,15 @@ pub struct Scheduler {
     level_height: i32 = HEIGHT
     // The running level's time, which each decoration it hands out carries (CAL-266).
     time: GenTime? = none
+    // What the blender needs of each old chunk looked at, what it asks of block states, and each
+    // old chunk's data once a blender's read it, worked out for its sides once, as vanilla's
+    // `calculateData` is (CAL-502).
+    olds: Map<i64, OldChunk> = Map<i64, OldChunk>()
+    blendings: Map<i64, Shared<BlendingData>> = Map<i64, Shared<BlendingData>>()
+    tables: BlendTables? = none
+    /// The old chunks whose data was worked out since this was last taken, with the
+    /// `blending_data` that saves it, for the server to save with a chunk it holds (CAL-502).
+    pub blended: List<(i32, i32, Blending)> = List<(i32, i32, Blending)>()
     /// What went wrong making chunks, to be logged, oldest first.
     pub problems: List<String>
 }
@@ -341,7 +352,7 @@ impl Scheduler {
             let decorated = seed == SAVED_DECORATED or (self.nodes.contains(n) and self.nodes[n].state == DONE)
             let refs = self.refs.remove(k) ?? create_references(self.structures, self.starts, x, z)
             let starts = if self.starts.chunks.contains(k) { self.starts.chunks[k].copy() } else { List<Start>() }
-            out.push(Parked { x: x, z: z, made: made, biomes: biomes, structures: structures_tag(self.structures, refs, starts), decorated: decorated })
+            out.push(Parked { x: x, z: z, made: made, biomes: biomes, structures: structures_tag(self.structures, refs, starts), decorated: decorated, blending: self.blending_kept(x, z) })
         }
         return out
     }
@@ -452,7 +463,7 @@ impl Scheduler {
     /// again, as vanilla's start keeps what it's placed. As a chunk is a pure function of where it
     /// is, what it makes is what this one would have (D220).
     pub fn renewed(own self) -> Scheduler {
-        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, time: time, .. } = self
+        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, time: time, olds: olds, blendings: blendings, tables: tables, .. } = self
         var fresh = Scheduler.new(structures, all)
         var kept = old_starts
         for (k, _) in changed {
@@ -470,6 +481,9 @@ impl Scheduler {
         }
         fresh.rings = rings
         fresh.time = time
+        fresh.olds = olds
+        fresh.blendings = blendings
+        fresh.tables = tables
         return fresh
     }
 
@@ -567,6 +581,118 @@ impl Scheduler {
     /// such as one a scheduler before this one asked for, changes nothing.
     pub fn peeked(mut self, x: i32, z: i32, saved: own Saved) {
         self.peeked_with(x, z, saved, none)
+    }
+
+    /// `peeked_with`, with what the blender needs of the chunk where it's old, saved with its
+    /// `blending_data` (CAL-502). What's known of an old chunk stays as it was first found, as
+    /// vanilla works out its data once while it holds it, so it's kept as schedulers start again.
+    pub fn peeked_old(mut self, x: i32, z: i32, saved: own Saved, starts: own Tag?, old: own OldChunk?) {
+        if let o = old {
+            let key = chunk_key(x, z)
+            if not self.olds.contains(key) {
+                self.olds.insert(key, o)
+            }
+        }
+        self.peeked_with(x, z, saved, starts)
+    }
+
+    /// Sets what the blender asks of block states, as `Worker.blend_tables` gives it (CAL-502).
+    pub fn set_blend_tables(mut self, tables: own BlendTables) {
+        self.tables = some(tables)
+    }
+
+    // The old chunk's data, at `minecraft:biomes` or after, worked out for its sides the first
+    // time it's asked for, `getOrUpdateBlendingData`: every chunk beside it is looked at by then,
+    // as it's 8 or less from the chunk whose blender asks.
+    fn ensure_blending(mut self, x: i32, z: i32) {
+        let key = chunk_key(x, z)
+        if self.blendings.contains(key) or not self.olds.contains(key) {
+            return
+        }
+        if not self.olds[key].biomes_done {
+            return
+        }
+        let sides = new_sides(x, z, |a, b| self.olds.contains(chunk_key(a, b)))
+        let data = match self.tables {
+            some(t) => calculate(self.olds[key], t, sides),
+            none => return,
+        }
+        let packed = data.packed()
+        if packed.heights != none {
+            self.blended.push((x, z, packed))
+        }
+        self.blendings.insert(key, Shared(data))
+    }
+
+    // The old chunk's data, where it's worked out.
+    fn blending_of(self, x: i32, z: i32) -> Shared<BlendingData>? {
+        let key = chunk_key(x, z)
+        if self.blendings.contains(key) {
+            return some(self.blendings[key].copy())
+        }
+        return none
+    }
+
+    // The old area of the chunk, as its bottom and height, where it's old.
+    fn old_area(self, x: i32, z: i32) -> (i32, i32)? {
+        let key = chunk_key(x, z)
+        if not self.olds.contains(key) {
+            return none
+        }
+        return some((self.olds[key].min_y(), self.olds[key].height()))
+    }
+
+    /// The blender of the chunk at `x`, `z`, `Blender.of`, none where it's empty (CAL-502).
+    pub fn blender_at(mut self, x: i32, z: i32) -> Blender? {
+        if self.olds.is_empty() {
+            return none
+        }
+        var any = false
+        for dz in -HEIGHT_CHUNKS..HEIGHT_CHUNKS + 1 {
+            for dx in -HEIGHT_CHUNKS..HEIGHT_CHUNKS + 1 {
+                if self.olds.contains(chunk_key(x + dx, z + dz)) {
+                    any = true
+                }
+            }
+        }
+        if not any {
+            return none
+        }
+        for dz in -HEIGHT_CHUNKS..HEIGHT_CHUNKS + 1 {
+            for dx in -HEIGHT_CHUNKS..HEIGHT_CHUNKS + 1 {
+                if dx * dx + dz * dz <= (HEIGHT_CHUNKS + 1) * (HEIGHT_CHUNKS + 1) {
+                    self.ensure_blending(x + dx, z + dz)
+                }
+            }
+        }
+        return blender_of(x, z, |a, b| self.blending_of(a, b), |a, b| self.old_area(a, b))
+    }
+
+    // What `generateBorderTicks` needs of the chunk decorated, where it's old.
+    fn border_at(self, x: i32, z: i32) -> Border? {
+        let (min_y, height) = self.old_area(x, z) else return none
+        var sides: u8 = 0
+        let dxs: [i32; 4] = [0, 1, 0, -1]
+        let dzs: [i32; 4] = [-1, 0, 1, 0]
+        for d in 0..4usize {
+            if not self.olds.contains(chunk_key(x + dxs[d], z + dzs[d])) {
+                sides = sides | u8.wrap(1u32 << u32.wrap(d))
+            }
+        }
+        return some(Border { min_y: min_y, max_y: min_y + height - 1, new_sides: sides })
+    }
+
+    // The `blending_data` an old chunk saves as it's finished or let go of: as it was saved, with
+    // the heights its data worked out where it was, `BlendingData.pack`.
+    fn blending_kept(self, x: i32, z: i32) -> Blending? {
+        let key = chunk_key(x, z)
+        if not self.olds.contains(key) {
+            return none
+        }
+        if self.blendings.contains(key) {
+            return some(self.blendings[key].value.packed())
+        }
+        return some(self.olds[key].blending.copy())
     }
 
     /// `peeked`, with the starts the chunk saved, its `structures.starts`, where it was saved at
@@ -701,7 +827,15 @@ impl Scheduler {
                 var rest = lists
                 for z in bz << BLOCK_SHIFT..(bz + 1) << BLOCK_SHIFT {
                     for x in bx << BLOCK_SHIFT..(bx + 1) << BLOCK_SHIFT {
-                        self.biomes.insert(chunk_key(x, z), rest.remove(0))
+                        let key = chunk_key(x, z)
+                        let fresh = rest.remove(0)
+                        // An old chunk at `minecraft:biomes` or after has the biomes it saved,
+                        // from before 26.3's generator (CAL-502).
+                        if self.olds.contains(key) and self.olds[key].biomes_done and self.olds[key].biomes.len() == fresh.len() {
+                            self.biomes.insert(key, self.olds[key].biomes.copy())
+                        } else {
+                            self.biomes.insert(key, fresh)
+                        }
                     }
                 }
                 self.noted(problems)
@@ -889,7 +1023,13 @@ impl Scheduler {
             return Job.Starts(x, z, self.rings.copy())
         }
         if kind == BIOMES {
-            return Job.Biomes(x, z)
+            var blenders = List<Blender?>()
+            for cz in z << BLOCK_SHIFT..(z + 1) << BLOCK_SHIFT {
+                for cx in x << BLOCK_SHIFT..(x + 1) << BLOCK_SHIFT {
+                    blenders.push(self.blender_at(cx, cz))
+                }
+            }
+            return Job.Biomes(x, z, blenders)
         }
         if kind == TERRAIN {
             // One whose terrain was saved is read from what was (D334).
@@ -898,7 +1038,8 @@ impl Scheduler {
             }
             let refs = self.refs_of(x, z)
             let beard: Beardifier? = beardifier_for(self.structures, self.starts, refs, x, z, List<f32>())
-            return Job.Terrain(TerrainJob { x: x, z: z, beard: beard, biomes: self.around(x, z) })
+            let blend = self.blender_at(x, z)
+            return Job.Terrain(TerrainJob { x: x, z: z, beard: beard, biomes: self.around(x, z), blend: blend })
         }
         if kind == DECORATE {
             var chunks = List<RegionChunk>()
@@ -920,7 +1061,8 @@ impl Scheduler {
                     }
                 }
             }
-            return Job.Decorate(DecorateJob { x: x, z: z, chunks: chunks, biomes: self.around(x, z), refs: refs, starts: starts, time: self.time })
+            let border = self.border_at(x, z)
+            return Job.Decorate(DecorateJob { x: x, z: z, chunks: chunks, biomes: self.around(x, z), refs: refs, starts: starts, time: self.time, border: border })
         }
         // Finishing: everything 1 or less from it is decorated, so nothing reads its terrain
         // again, nor its biomes, but for the terrain of a full chunk beside it decorated with no
@@ -936,7 +1078,8 @@ impl Scheduler {
         }
         let refs = self.refs.remove(key) ?? create_references(self.structures, self.starts, x, z)
         let starts = if self.starts.chunks.contains(key) { self.starts.chunks[key].copy() } else { List<Start>() }
-        return Job.Finish(FinishJob { x: x, z: z, made: made, biomes: biomes, refs: refs, starts: starts })
+        let blending = self.blending_kept(x, z)
+        return Job.Finish(FinishJob { x: x, z: z, made: made, biomes: biomes, refs: refs, starts: starts, blending: blending })
     }
 
     // The nodes the node needs, as far as what's been looked at says (D334): a chunk's terrain
@@ -952,6 +1095,17 @@ impl Scheduler {
             // A look at each of its chunks, whose saved starts are their own (CAL-271).
             for cz in z << BLOCK_SHIFT..(z + 1) << BLOCK_SHIFT {
                 for cx in x << BLOCK_SHIFT..(x + 1) << BLOCK_SHIFT {
+                    out.push(node(PEEK, cx, cz))
+                }
+            }
+            return out
+        }
+        if kind == BIOMES {
+            // A look at each chunk within 8 of its chunks, which says which are old, so its
+            // chunks' blenders are known (CAL-502).
+            let reach = HEIGHT_CHUNKS + 1
+            for cz in (z << BLOCK_SHIFT) - reach..((z + 1) << BLOCK_SHIFT) + reach {
+                for cx in (x << BLOCK_SHIFT) - reach..((x + 1) << BLOCK_SHIFT) + reach {
                     out.push(node(PEEK, cx, cz))
                 }
             }
@@ -1152,6 +1306,8 @@ pub fn scheduler_for(zip: Data, setup: GenSetup) -> Scheduler ! String {
     let searches = state.ring_searches(structures)
     var s = Scheduler.new(structures, searches)
     s.set_level((setup.min_y, setup.height))
+    let facts = try Facts.new(setup.blocks, setup.fluids, setup.table.copy())
+    s.set_blend_tables(blend_tables_of(facts))
     return s
 }
 
@@ -1178,6 +1334,7 @@ pub struct Generator {
     // none, as this thread reads no save (D334).
     given: Map<i64, Saved>
     given_starts: Map<i64, Tag> = Map<i64, Tag>()
+    given_olds: Map<i64, OldChunk> = Map<i64, OldChunk>()
     /// What went wrong making chunks, to be logged, oldest first.
     pub problems: List<String>
 }
@@ -1188,6 +1345,7 @@ impl Generator {
         let worker = try Worker.new(zip, setup)
         var s = Scheduler.new(worker.structures(), worker.ring_searches())
         s.set_level(worker.level())
+        s.set_blend_tables(worker.blend_tables())
         return Generator { worker: worker, s: s, finished: Map<i64, (Chunk, ChunkRest)>(), given: Map<i64, Saved>(), problems: List<String>() }
     }
 
@@ -1206,11 +1364,15 @@ impl Generator {
         self.given.insert(chunk_key(x, z), saved)
     }
 
-    /// `give`, with the starts it saved, as `Scheduler.peeked_with` takes them (CAL-271).
-    pub fn give_with(mut self, x: i32, z: i32, saved: own Saved, starts: own Tag?) {
+    /// `give`, with the starts it saved and what the blender needs of it where it's old, as
+    /// `Scheduler.peeked_old` takes them (CAL-271, CAL-502).
+    pub fn give_with(mut self, x: i32, z: i32, saved: own Saved, starts: own Tag?, old: own OldChunk?) {
         self.given.insert(chunk_key(x, z), saved)
         if let t = starts {
             self.given_starts.insert(chunk_key(x, z), t)
+        }
+        if let o = old {
+            self.given_olds.insert(chunk_key(x, z), o)
         }
     }
 
@@ -1266,7 +1428,7 @@ impl Generator {
             while not self.s.is_finished(x, z) {
                 if let at = self.s.next_peek() {
                     let (px, pz) = at
-                    self.s.peeked_with(px, pz, self.given.remove(chunk_key(px, pz)) ?? Saved.Nothing, self.given_starts.remove(chunk_key(px, pz)))
+                    self.s.peeked_old(px, pz, self.given.remove(chunk_key(px, pz)) ?? Saved.Nothing, self.given_starts.remove(chunk_key(px, pz)), self.given_olds.remove(chunk_key(px, pz)))
                     continue
                 }
                 let job = self.s.next() else fail Thrown { exception: "IllegalStateException", message: "chunk {x}, {z} can't be finished" }

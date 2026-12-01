@@ -49,7 +49,7 @@ import std.fs.{separator, write}
 import std.thread.{Task}
 import std.memory.{trim}
 import std.time.{Instant, Timestamp}
-import storage.chunk.{ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, this_version, written_whole}
+import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, this_version, written_whole}
 import storage.region.{Compression, ReadError, Stored, encode, unpack}
 import storage.regions.{ChunkRead, RegionStorage, read_root}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
@@ -57,6 +57,7 @@ import world.collision.{CollisionStates}
 import world.light.{LightStates, SkySources}
 import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{respawn_pos}
+import worldgen.blending.{OldChunk, old_chunk_of}
 import worldgen.generator.{GenSetup, GenTime, Job, Made, Parked, PlaceBack, PlaceJob, Worker, parked_data, setup_data, started_data}
 import worldgen.locate.{Nearest, Reach, Wanted}
 import worldgen.references.{chunk_key}
@@ -176,6 +177,9 @@ pub struct SavedChunk {
     /// read (D288), packed (D289). One that isn't whole has its ticks alone, if it has any, which
     /// run as it ticks (D322).
     pub rest: PackedRest? = none
+    /// Whether it's whole and old, saved with `blending_data`: vanilla saves it again once it's
+    /// lit, with the heights its data has worked out by then (CAL-502).
+    pub old: bool = false
     /// How many ticks it's been where mobs may spawn by a player, `InhabitedTime`, as it was
     /// saved, which the level goes on counting (CAL-145).
     pub inhabited: i64 = 0
@@ -247,6 +251,9 @@ pub enum Done {
     /// records it for a replay's generator to find (CAL-114): what it read, or `none` where it
     /// found it full, not yet written. A first look that found nothing isn't handed back.
     Look(ChunkPos, Stored?)
+    /// The `blending_data` the generator worked out for the old chunk, with its heights, which the
+    /// server saves with the chunk where it holds it (CAL-502).
+    Blended(ChunkPos, Blending)
 }
 
 /// A chunk the generator finished, with the rest of what it saves, as the server takes it: its
@@ -438,7 +445,7 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
         }
         rest = some(PackedRest.of(kept))
     }
-    let saved = SavedChunk { chunk: chunk.into_shared(), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: whole, rest: rest, inhabited: data.inhabited_time, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(data.status) }
+    let saved = SavedChunk { chunk: chunk.into_shared(), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: whole, rest: rest, old: whole and data.blending != none, inhabited: data.inhabited_time, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(data.status) }
     if lit_only {
         return Loaded.Lit(saved)
     }
@@ -810,13 +817,13 @@ impl IoState {
                 self.write_out()
             }
         } else if self.pending.contains(key) or self.encoding.contains(key) {
-            self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Full, none, none))
+            self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Full, none, none, none))
             return
         }
         var logged = List<Entry>()
         match self.storage.read_chunk(pos, mut logged) {
             ChunkRead.Stored(stored) => self.work.send(Work.Peek(pos, stored)),
-            _ => self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Nothing, none, none)),
+            _ => self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Nothing, none, none, none)),
         }
     }
 
@@ -931,8 +938,8 @@ impl Task for ChunkWorker {
                 Work.Peek(pos, stored) => {
                     if let held = generate.take() {
                         var g = held
-                        let (saved, starts) = saved_of(self.context, pos, stored)
-                        g.send(GenIn.Peeked(pos.x, pos.z, saved, starts, some(stored)))
+                        let (saved, starts, old) = saved_of(self.context, pos, stored)
+                        g.send(GenIn.Peeked(pos.x, pos.z, saved, starts, some(stored), old))
                         generate = some(g)
                     }
                 },
@@ -984,42 +991,44 @@ impl Task for ChunkWorker {
 /// still to spawn (D584); and the chunk as it was saved where it's part-way, unless it was saved
 /// at another position. What reading it logs isn't logged. With it, the starts it saved, its
 /// `structures.starts`, where it was saved at `minecraft:structure_starts` or after and at its
-/// own position, which the scheduler reads as its own (CAL-271).
-pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved, Tag?) {
+/// own position, which the scheduler reads as its own (CAL-271). And, where it was saved with
+/// `blending_data` at its own position, what the blender needs of it as an old chunk (CAL-502).
+pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved, Tag?, OldChunk?) {
     var io = List<Entry>()
     let unpacked: List<u8>? = match unpack(pos, stored, mut io) {
         ok(b) => b,
-        err(_) => return (Saved.Nothing, none),
+        err(_) => return (Saved.Nothing, none, none),
     }
-    let bytes = unpacked else return (Saved.Nothing, none)
+    let bytes = unpacked else return (Saved.Nothing, none, none)
     let fields = match read_root(bytes) {
         ok(Tag.Compound(f)) => f,
-        _ => return (Saved.Nothing, none),
+        _ => return (Saved.Nothing, none, none),
     }
     if not this_version(fields) {
-        return (Saved.Nothing, none)
+        return (Saved.Nothing, none, none)
     }
     var lines = List<Entry>()
     let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut lines) {
         ok(d) => d,
-        err(_) => return (Saved.Nothing, none),
+        err(_) => return (Saved.Nothing, none, none),
     }
-    let data = parsed else return (Saved.Nothing, none)
+    let data = parsed else return (Saved.Nothing, none, none)
     let own_place = data.pos.x == pos.x and data.pos.z == pos.z
     let starts = if own_place and context.format.has_starts(data.status) { starts_in(data.structures) } else { none }
+    let old = if own_place { old_chunk_of(context.format, context.table, data, context.min_section, context.sections) } else { none }
     if not context.format.has_terrain(data.status) {
-        return (Saved.Nothing, starts)
+        return (Saved.Nothing, starts, old)
     }
     if context.format.has_light(data.status) {
-        return (Saved.Full, starts)
+        return (Saved.Full, starts, old)
     }
     if not own_place {
-        return (Saved.Nothing, none)
+        return (Saved.Nothing, none, none)
     }
     if context.format.has_features(data.status) {
-        return (Saved.Decorated(data), starts)
+        return (Saved.Decorated(data), starts, old)
     }
-    return (Saved.Terrain(data), starts)
+    return (Saved.Terrain(data), starts, old)
 }
 
 // The starts of a chunk's saved `structures`, its `starts` compound, none where there's none.
@@ -1106,7 +1115,7 @@ enum GenIn {
     // What's saved of a chunk the scheduler asked to look at, with what was read of it, or none
     // where it's full and not yet written, for the server to record (CAL-114), and which chunks
     // a region's file has, by `chunk_key` of the region, for those looks (D334).
-    Peeked(i32, i32, Saved, Tag?, Stored?)
+    Peeked(i32, i32, Saved, Tag?, Stored?, OldChunk?)
     Presence(i64, List<u64>)
     // The server stops: once no chunk's out, what the scheduler keeps part-way is saved, and the
     // IO thread closes the region files after it (CAL-114).
@@ -1463,6 +1472,7 @@ impl Task for GenThread {
                         s.to_templates = some(made.serve_templates())
                         var sched = Scheduler.new(made.structures(), made.ring_searches())
                         sched.set_level(made.level())
+                        sched.set_blend_tables(made.blend_tables())
                         s.sched = some(sched)
                         // Each thread copies the one worker for itself, when it's first handed
                         // something, so the copies are made at once; one after another, the last
@@ -1682,7 +1692,7 @@ impl GenOut {
                 s.spawn = some(SpawnFind { x: x, z: z, offsets: spiral(), at: 0, asked: false })
             },
             GenIn.Free => s.tasks_out -= 1,
-            GenIn.Peeked(x, z, saved, starts, read) => {
+            GenIn.Peeked(x, z, saved, starts, read, old) => {
                 // A replay's generator finds what the first look did (CAL-114).
                 if s.record_looks and not s.looked.contains(chunk_key(x, z)) {
                     s.looked.insert(chunk_key(x, z), true)
@@ -1696,7 +1706,7 @@ impl GenOut {
                 }
                 if let g = s.sched.take() {
                     var sched = g
-                    sched.peeked_with(x, z, saved, starts)
+                    sched.peeked_old(x, z, saved, starts, old)
                     s.sched = some(sched)
                 }
             },
@@ -1846,6 +1856,14 @@ impl GenOut {
             s.lines.push(Entry.warn(p.copy()).on(gen_thread()))
         }
         sched.problems.clear()
+        // The old chunks' data worked out, for the server to save with each it holds (CAL-502).
+        if not sched.blended.is_empty() {
+            for (x, z, b) in sched.blended {
+                self.done.send(Done.Blended(ChunkPos { x: x, z: z }, b.copy()))
+            }
+            sched.blended.clear()
+            self.waker.wake()
+        }
         s.sched = some(sched)
         return progressed
     }
@@ -2467,6 +2485,7 @@ impl ChunkJobs {
                 Done.Spawn(_, _) => self.spawn_away -= 1,
                 Done.Closed(_) => self.closing_away -= 1,
                 Done.Look(_, _) => {},
+                Done.Blended(_, _) => {},
             }
             back.push_last(d)
         }

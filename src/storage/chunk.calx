@@ -50,6 +50,7 @@ pub struct ChunkFormat {
     empty_fluid: u32
     empty_status: u32
     starts_status: u32
+    biomes_status: u32
     full_status: u32
     terrain_status: u32
     features_status: u32
@@ -74,6 +75,7 @@ impl ChunkFormat {
         let empty_fluid = try fluids.parse("minecraft:empty")
         let empty_status = try statuses.parse("minecraft:empty")
         let starts_status = try statuses.parse("minecraft:structure_starts")
+        let biomes_status = try statuses.parse("minecraft:biomes")
         let full_status = try statuses.parse("minecraft:full")
         let terrain_status = try statuses.parse("minecraft:terrain")
         let features_status = try statuses.parse("minecraft:features")
@@ -89,6 +91,7 @@ impl ChunkFormat {
             empty_fluid: empty_fluid,
             empty_status: empty_status,
             starts_status: starts_status,
+            biomes_status: biomes_status,
             full_status: full_status,
             terrain_status: terrain_status,
             features_status: features_status,
@@ -106,6 +109,12 @@ impl ChunkFormat {
     /// `minecraft:structure_starts`, the status a chunk saved with only its starts has (CAL-271).
     pub fn started_status(self) -> u32 {
         return self.starts_status
+    }
+
+    /// Whether a chunk saved at `status` has its biomes, `minecraft:biomes` or a status after it,
+    /// as an old chunk's data blends only then, `getOrUpdateBlendingData` (CAL-502).
+    pub fn has_biomes(self, status: u32) -> bool {
+        return status >= self.biomes_status
     }
 
     /// Whether a chunk saved at `status` is full, `minecraft:full`, as its generation leaves it.
@@ -183,6 +192,9 @@ pub struct ChunkRest {
     pub post_processing: List<List<i16>?>
     pub structures: Tag
     pub entities: List<Tag> = List<Tag>()
+    /// The `blending_data` of a chunk from before the world was made with 26.3's generator, which it
+    /// keeps once it's full, `getBlendingData`, as the blender worked it out (CAL-502).
+    pub blending: Blending? = none
 }
 
 impl ChunkRest {
@@ -211,7 +223,8 @@ impl ChunkRest {
 /// The ticks and the marks are their numbers, each as a varint, 7 bits a byte with the low ones
 /// first, and a signed one zig-zagged first, as protobuf's are; a section's count of marks is one
 /// more than it has, and 0 where it has none. The block entities and the structures are NBT, as
-/// `write_unnamed` writes a save's root. Last, the entities of a chunk that isn't full yet, as
+/// `write_unnamed` writes a save's root. After the structures, the chunk's blending data: a byte of 0
+/// where it has none, else 1 and the data as NBT (CAL-502). Last, the entities of a chunk that isn't full yet, as
 /// many as there are and each NBT, then how many bytes they take, four from the low one up, and a
 /// byte of 1; or, where it has none, a byte of 0, so they're found from the end, and taken out,
 /// without reading the rest (D588).
@@ -241,6 +254,7 @@ impl PackedRest {
             t.write_unnamed(mut out)
         }
         rest.structures.write_unnamed(mut out)
+        put_blending(mut out, rest.blending)
         put_entities(mut out, rest.entities)
         // A copy holds as many bytes as there are, where the list grew to as many as twice.
         return PackedRest { bytes: out.copy() }
@@ -600,7 +614,31 @@ fn unpacked(b: List<u8>) -> ChunkRest {
     }
     let structures = read_unnamed(b, mut at, mut accounter)!
     let entities = entities_in(b, 0, b.len())
-    return ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities }
+    return ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities, blending: blending_at(b, mut at, mut accounter) }
+}
+
+// A packed rest's blending data, after its structures: a byte of 0 where it has none, else 1 and
+// the data as NBT, as `blending_data` saves it (CAL-502).
+fn put_blending(out: mut List<u8>, blending: Blending?) {
+    let b = blending else {
+        out.push(0)
+        return
+    }
+    out.push(1)
+    blending_tag(b).write_unnamed(mut out)
+}
+
+fn blending_at(b: List<u8>, at: mut usize, accounter: mut Accounter) -> Blending? {
+    let flag = b[at]
+    at += 1
+    if flag == 0 {
+        return none
+    }
+    let tag = read_unnamed(b, mut at, mut accounter)!
+    return match read_blending(tag) {
+        ok(read) => some(read),
+        err(_) => none,
+    }
 }
 
 // A packed rest's entities and their trailer, as `PackedRest.of` ends with them (D588).
@@ -856,7 +894,7 @@ impl ChunkData {
             let s = chunk.section(i)
             sections.push(SectionData { y: min_section + i32.wrap(i), blocks: some(s.states()), biomes: some(s.biomes()), block_light: none, sky_light: none, broken: none })
         }
-        let ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities } = rest
+        let ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities, blending: blending } = rest
         var heightmaps = List<List<i64>?>()
         for kind in 0..heightmap_names().len() {
             let k = i32.wrap(kind)
@@ -869,7 +907,7 @@ impl ChunkData {
             last_update: 0,
             inhabited_time: 0,
             status: format.full_status,
-            blending: none,
+            blending: blending,
             retrogen: none,
             upgrade: none,
             heightmaps: heightmaps,
@@ -923,13 +961,14 @@ impl ChunkData {
     /// it: full, or lit and waiting for its mobs as Calcite saves one (D584), from no time and no
     /// player's, with its sections, heightmaps and rest, and no entities of its own but those its
     /// generation made, where it isn't full, which its rest keeps till it is (D588, CAL-269), so
-    /// saving it again from what the server holds of it, with its rest as it was read, loses
-    /// nothing (D258, D288). `tags` is what `written_whole` said of its root.
+    /// saving it again from what the server holds of it, with its rest as it was read, its
+    /// `blending_data` too (CAL-502), loses nothing (D258, D288). `tags` is what `written_whole`
+    /// said of its root.
     pub fn whole(self, format: ChunkFormat, tags: bool) -> bool {
         if not tags or not format.has_light(self.status) {
             return false
         }
-        if self.blending != none or self.retrogen != none {
+        if self.retrogen != none {
             return false
         }
         if let u = self.upgrade {
@@ -940,9 +979,10 @@ impl ChunkData {
         return self.entities.is_empty() or not format.is_full(self.status)
     }
 
-    /// Takes its block entities, ticks, blocks to update and structures out, as the rest the
-    /// server keeps of it, for a world of `sections` sections: each section's blocks to update,
-    /// none past those saved and none for those past the world's (D288).
+    /// Takes its block entities, ticks, blocks to update and structures out, with a copy of its
+    /// blending data, as the rest the server keeps of it, for a world of `sections` sections:
+    /// each section's blocks to update, none past those saved and none for those past the
+    /// world's (D288).
     pub fn take_rest(mut self, sections: usize) -> ChunkRest {
         var post = List<List<i16>?>()
         for i in 0..sections {
@@ -951,7 +991,7 @@ impl ChunkData {
         self.post_processing = List<List<i16>?>()
         let structures = self.structures.copy()
         self.structures = Tag.Compound(JavaHashMap<String, Tag>())
-        let rest = ChunkRest { block_entities: self.block_entities.copy(), block_ticks: self.block_ticks.copy(), fluid_ticks: self.fluid_ticks.copy(), post_processing: post, structures: structures, entities: self.entities.copy() }
+        let rest = ChunkRest { block_entities: self.block_entities.copy(), block_ticks: self.block_ticks.copy(), fluid_ticks: self.fluid_ticks.copy(), post_processing: post, structures: structures, entities: self.entities.copy(), blending: self.blending.copy() }
         self.entities = List<Tag>()
         self.block_entities = List<Tag>()
         self.block_ticks = List<SavedTick>()
@@ -1898,7 +1938,7 @@ pub fn written_whole(root: JavaHashMap<String, Tag>) -> bool {
     if int_or(root, "DataVersion", 0) != DATA_VERSION {
         return false
     }
-    let names: List<String> = ["DataVersion", "xPos", "yPos", "zPos", "LastUpdate", "InhabitedTime", "Status", "sections", "isLightOn", "block_entities", "block_ticks", "fluid_ticks", "PostProcessing", "Heightmaps", "structures"]
+    let names: List<String> = ["DataVersion", "xPos", "yPos", "zPos", "LastUpdate", "InhabitedTime", "Status", "sections", "isLightOn", "block_entities", "block_ticks", "fluid_ticks", "PostProcessing", "Heightmaps", "structures", "blending_data"]
     var known: usize = 0
     for name in names {
         if root.contains(name) {

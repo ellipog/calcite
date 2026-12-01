@@ -38,7 +38,7 @@ import registry.registry.{Registry}
 import server.log.{Entry}
 import std.math.{PI, sin, cos}
 import std.palette.{PalettedContainer}
-import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, SavedTick}
+import storage.chunk.{Blending, ChunkData, ChunkFormat, ChunkRest, SavedTick}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.difficulty.{LocalDifficulty}
 import world.modes.{Difficulty}
@@ -49,11 +49,12 @@ import world.structure_mobs.{LiveMobs, WorldgenMobs, with_structure_tags}
 import world.variants.{MobFacts}
 import worldgen.beardifier.{Beardifier, beard_kernel}
 import worldgen.biome_manager.{SourceBiomes, Zoom}
+import worldgen.blending.{BlendTables, Blender, Border}
 import worldgen.biome_source.{BiomeSource, climate_of, holder_set, read_parameter, read_source}
 import worldgen.carver.{Carvers, Corners, carve_chunk}
 import worldgen.climate.{Parameter, quantize}
 import worldgen.density.{Functions, data_json}
-import worldgen.facts.{Facts}
+import worldgen.facts.{BlockSet, Facts}
 import worldgen.features.{Catalog, Decoration, Gen, place_feature, place_placed}
 import worldgen.interval.{Thrown}
 import worldgen.jigsaw.{Alias, JigsawConfig, Pools, jigsaw_from}
@@ -179,6 +180,8 @@ pub struct TerrainJob {
     pub beard: Beardifier?
     pub biomes: List<List<i32>>
     pub saved: ChunkData? = none
+    /// Its blender, `Blender.of`, where it isn't empty (CAL-502).
+    pub blend: Blender? = none
 }
 
 /// A chunk to decorate: the nine around it with their terrain, from the lower corner, `x`
@@ -194,6 +197,8 @@ pub struct DecorateJob {
     /// The running level's time as it went out, which its structures' mobs are finalized at;
     /// none where it's not known, a new world's first day (CAL-266).
     pub time: GenTime? = none
+    /// What `generateBorderTicks` needs of the chunk, where it's old (CAL-502).
+    pub border: Border? = none
 }
 
 /// What a decoration finalizes its structures' mobs at, as the running level has it,
@@ -307,6 +312,8 @@ pub struct FinishJob {
     pub biomes: List<i32>
     pub refs: List<Refs>
     pub starts: List<Start>
+    /// The `blending_data` it keeps, where it's old (CAL-502).
+    pub blending: Blending? = none
 }
 
 /// What a worker does.
@@ -316,8 +323,9 @@ pub enum Job {
     /// The starts of the chunks of the block, by blocks `1 << BLOCK_SHIFT` chunks across, with
     /// the rings.
     Starts(i32, i32, Rings)
-    /// The biomes of the chunks of the block.
-    Biomes(i32, i32)
+    /// The biomes of the chunks of the block, with each chunk's blender where it isn't empty, `z`
+    /// outer, `x` inner, or none for none of them (CAL-502).
+    Biomes(i32, i32, List<Blender?>)
     Terrain(TerrainJob)
     Decorate(DecorateJob)
     Finish(FinishJob)
@@ -401,16 +409,38 @@ impl Terrain {
         var zoom = Zoom { chunk_x: x, chunk_z: z, min_y: self.min_y, height: self.height, seed: self.biomes.seed, chunks: job.biomes }
         var ctx = Context.new(true)
         ctx.beard = job.beard
-        let levels = match self.levels.take() {
-            some(kept) => kept,
-            none => SurfaceLevels.kept(),
+        // A chunk with a blender, `blendOffsetAndFactor` worked out for its volume as its
+        // `NoiseChunk` is made, samples what's its own alone: the surface levels and the corners
+        // a worker keeps from chunk to chunk aren't its, nor are its theirs (CAL-502).
+        var blended = false
+        let job_blend = job.blend
+        match job_blend {
+            some(given) => {
+                var b = given
+                b.prepare(x << 4, z << 4)
+                ctx.blend = some(b)
+                blended = true
+            }
+            none => {}
         }
-        ctx.faces = some(match self.faces.take() {
-            some(kept) => kept,
-            none => CornerFaces.new(),
-        })
+        var kept_levels: SurfaceLevels? = none
+        var levels = SurfaceLevels.new()
+        if blended {
+            kept_levels = self.levels.take()
+        } else {
+            levels = match self.levels.take() {
+                some(kept) => kept,
+                none => SurfaceLevels.kept(),
+            }
+            ctx.faces = some(match self.faces.take() {
+                some(kept) => kept,
+                none => CornerFaces.new(),
+            })
+        }
         let (made, noise_aquifer) = try fill_noise(mut self.functions, self.shape, self.table, mut ctx, x, z, self.min_y, self.height, levels)
-        self.faces = ctx.faces.take()
+        if not blended {
+            self.faces = ctx.faces.take()
+        }
         var f = made
         var aquifer = noise_aquifer
         let (_, noise_height) = clamped(self.shape, self.min_y, self.height)
@@ -418,7 +448,11 @@ impl Terrain {
             try build_surface(mut f, mut self.functions, self.mat, self.rules, self.table, mut ctx, mut zoom, x, z)
             try carve_chunk(mut f, mut self.functions, self.shape, self.mat, self.rules, self.table, mut ctx, mut aquifer, mut self.biomes, mut self.corners, self.carvers, self.seed, x, z)
         }
-        self.levels = some(aquifer.give_back())
+        if blended {
+            self.levels = kept_levels
+        } else {
+            self.levels = some(aquifer.give_back())
+        }
         return f
     }
 }
@@ -546,6 +580,11 @@ impl Worker {
         return self.g.env.facts.table.copy()
     }
 
+    /// What `BlendingData` asks of each block state.
+    pub fn blend_tables(self) -> BlendTables {
+        return blend_tables_of(self.g.env.facts)
+    }
+
     /// The structures, as the starts name them.
     pub fn structures(self) -> Structures {
         return self.placer.structures.copy()
@@ -636,12 +675,13 @@ impl Worker {
                 self.state.set_rings(rings)
                 self.starts(bx, bz)
             },
-            Job.Biomes(bx, bz) => self.biomes(bx, bz),
+            Job.Biomes(bx, bz, blenders) => self.biomes(bx, bz, blenders),
             Job.Terrain(t) => self.make_terrain(t),
             Job.Decorate(d) => self.decorate(d),
             Job.Finish(f) => {
-                let FinishJob { x: x, z: z, made: made, biomes: biomes, refs: refs, starts: starts } = f
-                let rest = rest_of(self.g.env.facts, self.placer.structures, made, refs, starts)
+                let FinishJob { x: x, z: z, made: made, biomes: biomes, refs: refs, starts: starts, blending: blending } = f
+                var rest = rest_of(self.g.env.facts, self.placer.structures, made, refs, starts)
+                rest.blending = blending
                 Made.Finished(x, z, to_chunk(self.g.env.facts.table, made, biomes), rest)
             },
         }
@@ -723,14 +763,24 @@ impl Worker {
         return Made.Starts(bx, bz, lists, problems)
     }
 
-    // `BiomeSource.chunk` for each chunk of the block.
-    fn biomes(mut self, bx: i32, bz: i32) -> Made {
+    // `BiomeSource.chunk` for each chunk of the block, through its blender where it has one,
+    // `getBiomeResolver`, which gives the old biomes near the old chunks (CAL-502).
+    fn biomes(mut self, bx: i32, bz: i32, given: own List<Blender?>) -> Made {
         var lists = List<List<i32>>()
         var problems = List<String>()
+        var blenders = given
+        blenders.reverse()
         for z in bz << BLOCK_SHIFT..(bz + 1) << BLOCK_SHIFT {
             for x in bx << BLOCK_SHIFT..(bx + 1) << BLOCK_SHIFT {
+                var fixed = List<i32>()
+                if let one = blenders.pop() {
+                    if let given_blend = one {
+                        var blend = given_blend
+                        fixed = blended_biomes(mut blend, x, z, self.w.level_min, self.w.level_height)
+                    }
+                }
                 var b = List<i32>()
-                match self.w.biomes.chunk(self.w.functions.program, x, z, self.w.level_min, self.w.level_height, mut b) {
+                match self.w.biomes.chunk_fixed(self.w.functions.program, x, z, self.w.level_min, self.w.level_height, fixed, mut b) {
                     ok => {},
                     err(t) => {
                         problems.push("Couldn't make the biomes of chunk [{x}, {z}]: {t.exception}: {t.message}")
@@ -765,7 +815,7 @@ impl Worker {
     // Decorates the job's chunk, in the region of the nine around it, its starts first pointed at
     // this worker's pools and templates.
     fn decorate(mut self, job: own DecorateJob) -> Made {
-        let DecorateJob { x: x, z: z, chunks: chunks, biomes: biomes, refs: refs, starts: given, time: time } = job
+        let DecorateJob { x: x, z: z, chunks: chunks, biomes: biomes, refs: refs, starts: given, time: time, border: border } = job
         var starts = given
         var problems = List<String>()
         match self.localize(mut starts) {
@@ -789,7 +839,13 @@ impl Worker {
                 err(t) => problems.push("Couldn't decorate chunk [{x}, {z}]: {t.exception}: {t.message}"),
             }
         }
-        let Region { chunks: back, zoom: zoom_back, .. } = r
+        let Region { chunks: given_back, zoom: zoom_back, .. } = r
+        var back = given_back
+        if let b = border {
+            if back.len() == 9 {
+                border_ticks(self.g.env.facts, mut back[4], b)
+            }
+        }
         return Made.Decorated(DecorateJob { x: x, z: z, chunks: back, biomes: zoom_back.chunks, refs: refs, starts: starts, time: time }, problems)
     }
 
@@ -1215,6 +1271,8 @@ pub struct Parked {
     pub biomes: List<i32>
     pub structures: Tag
     pub decorated: bool
+    /// The `blending_data` it keeps, where it's old (CAL-502).
+    pub blending: Blending? = none
 }
 
 /// The parked chunk `p` as `SerializableChunkData.copyOf` saves a `ProtoChunk` (CAL-114): at
@@ -1224,12 +1282,13 @@ pub struct Parked {
 /// back as they were; its block entities as `part_way_block_entities` gives them, its ticks, its
 /// blocks to update, its structures and its entities.
 pub fn parked_data(format: ChunkFormat, table: BlockStates, p: own Parked) -> ChunkData {
-    let Parked { x: x, z: z, made: made, biomes: biomes, structures: structures, decorated: decorated } = p
+    let Parked { x: x, z: z, made: made, biomes: biomes, structures: structures, decorated: decorated, blending: blending } = p
     let min_y = made.filled.min_y
     let height = made.filled.height
     let surface = packed_heights(made.filled.world_surface, min_y, height)
     let floor = packed_heights(made.filled.ocean_floor, min_y, height)
-    let rest = rest_with(made, made.part_way_block_entities(), structures)
+    var rest = rest_with(made, made.part_way_block_entities(), structures)
+    rest.blending = blending
     var data = ChunkData.generated(format, ChunkPos { x: x, z: z }, to_chunk(table, made, biomes), rest)
     data.status = format.part_way_status(decorated)
     data.heightmaps[usize.wrap(WORLD_SURFACE_WG)] = some(surface)
@@ -1275,6 +1334,100 @@ fn with_own_uuids(entities: List<Tag>, x: i32, z: i32) -> List<Tag> {
         let least = (random.next_long() & 0x3FFFFFFFFFFFFFFFi64) | i64.MIN
         tag.insert("UUID", Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)]))
         out.push(Tag.Compound(tag))
+    }
+    return out
+}
+
+// `BlendingData.SURFACE_BLOCKS`.
+const SURFACE_BLOCKS: [str; 11] = ["minecraft:podzol", "minecraft:gravel", "minecraft:grass_block", "minecraft:stone", "minecraft:coarse_dirt", "minecraft:sand", "minecraft:red_sand", "minecraft:mycelium", "minecraft:snow_block", "minecraft:terracotta", "minecraft:dirt"]
+
+/// What `BlendingData` asks of each block state: `isGround`, which is no air, leaves, log or
+/// mushroom block and has a collision shape; and whether it's one of `SURFACE_BLOCKS`.
+pub fn blend_tables_of(facts: Facts) -> BlendTables {
+    let leaves = facts.tag_or_empty(String("minecraft:leaves"))
+    let logs = facts.tag_or_empty(String("minecraft:logs"))
+    let brown = facts.block_named(String("minecraft:brown_mushroom_block"))!
+    let red = facts.block_named(String("minecraft:red_mushroom_block"))!
+    var surface_blocks = BlockSet.empty(facts.block_count)
+    for name in SURFACE_BLOCKS {
+        surface_blocks.add(facts.block_named(String(name))!)
+    }
+    var ground = List<bool>()
+    var surface = List<bool>()
+    for block in 0..facts.block_count {
+        let first = facts.codec.first_state(block)
+        for state in first..first + facts.codec.state_count(block) {
+            let mushroom = block == brown or block == red
+            ground.push(not facts.is_air(state) and not leaves.contains(block) and not logs.contains(block) and not mushroom and not facts.collision_empty(state))
+            surface.push(surface_blocks.contains(block))
+        }
+    }
+    return BlendTables { ground: ground, surface: surface }
+}
+
+/// `Blender.generateBorderTicks` of an old chunk once it's decorated (CAL-502):
+/// its leaves and fluids are marked for post-processing just below and above its old area, and
+/// on each side whose chunk isn't old from the area's bottom up to its motion-blocking height, so
+/// they're made again from their neighbours as it starts to tick.
+pub fn border_ticks(facts: Facts, chunk: mut RegionChunk, b: Border) {
+    let leaves = facts.tag_or_empty(String("minecraft:leaves"))
+    // The chunk's own: old, so `isOldNoiseGeneration`.
+    for x in 0..16 {
+        for z in 0..16 {
+            border_tick(facts, mut chunk, leaves, x, b.min_y - 1, z)
+            border_tick(facts, mut chunk, leaves, x, b.min_y, z)
+            border_tick(facts, mut chunk, leaves, x, b.max_y, z)
+            border_tick(facts, mut chunk, leaves, x, b.max_y + 1, z)
+        }
+    }
+    // North, east, south and west.
+    for d in 0..4 {
+        if b.new_sides & u8.wrap(1u32 << u32.wrap(d)) == 0 {
+            continue
+        }
+        let min_x = if d == 1 { 15 } else { 0 }
+        let max_x = if d == 3 { 0 } else { 15 }
+        let min_z = if d == 2 { 15 } else { 0 }
+        let max_z = if d == 0 { 0 } else { 15 }
+        let heights = chunk.final_heights(facts, MOTION_BLOCKING)
+        for x in min_x..max_x + 1 {
+            for z in min_z..max_z + 1 {
+                // `getHeight`, the block below the first free one.
+                let top = b.max_y.min(heights[usize.wrap(x + z * 16)] - 1) + 1
+                for y in b.min_y..top {
+                    border_tick(facts, mut chunk, leaves, x, y, z)
+                }
+            }
+        }
+    }
+}
+
+// `generateBorderTick`: the block marked if it's leaves, and again if it has a fluid.
+fn border_tick(facts: Facts, chunk: mut RegionChunk, leaves: BlockSet, x: i32, y: i32, z: i32) {
+    let state = chunk.state_at(facts, x, y, z)
+    if facts.in_set(state, leaves) {
+        chunk.mark_at(x, y, z)
+    }
+    if facts.fluid(state) != 0 {
+        chunk.mark_at(x, y, z)
+    }
+}
+
+/// The old biomes the blender gives the chunk at `x`, `z`, `blendBiome` at each of its quarts in
+/// the order `BiomeSource.chunk` fills them, -1 where it gives none (CAL-502).
+pub fn blended_biomes(blend: mut Blender, x: i32, z: i32, min_y: i32, height: i32) -> List<i32> {
+    var out = List<i32>()
+    let qx = (x * 16) >> 2
+    let qz = (z * 16) >> 2
+    for section in min_y >> 4..(min_y + height) >> 4 {
+        let sy = section * 4
+        for dx in 0..4 {
+            for dy in 0..4 {
+                for dz in 0..4 {
+                    out.push(blend.biome(qx + dx, sy + dy, qz + dz) ?? -1)
+                }
+            }
+        }
     }
     return out
 }

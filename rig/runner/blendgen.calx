@@ -1,0 +1,416 @@
+module rig.runner.blendgen
+
+// Checks Calcite's blending of new terrain into old chunks against vanilla's (CAL-502). Vanilla
+// makes a world from one seed; some of its chunks are copied into a world of another seed with
+// the `blending_data` vanilla's upgrade gives a chunk saved before 26.3's generator, some full and
+// some put back to `minecraft:terrain`; both servers generate the chunks about them, and the
+// chunks both made are compared as rig/runner/terragen.calx compares them, with the old chunks'
+// `blending_data` too.
+//
+//     calx rig/runner/blendgen.calx [--reuse] [--control]
+//
+// It runs in build/rig/blendgen/, with Mojang's EULA accepted in its scratch folders only
+// (CAL-42). The new world has a data pack that takes every Overworld biome's features out and
+// neither world has structures, so what the order of decoration moves (D29) is nothing, and
+// every block of a chunk compared has to be vanilla's.
+//
+// 1. `old/`: vanilla, seeded `OLD_SEED`, freezes its ticks and force-loads the chunks the old
+//    ones are taken from, saves and stops.
+// 2. `vanilla/` and `calcite/`: each a world seeded `NEW_SEED` whose region file holds the old
+//    chunks. Each server freezes its ticks and force-loads the area's middle 8 by 8 chunks, so
+//    the ring 2 out from them, at the area's edge, is made full and never ticks, and the old
+//    chunks are held and lit, which has them saved again with the heights their data worked out.
+// 3. Each chunk of the ring is read from both and compared, and each old full chunk's
+//    `blending_data`. With --control, Calcite pregenerates the new world without the old chunks
+//    too, in `plain/`, and the blocks and biomes blending moves in vanilla's ring are counted
+//    against it.
+
+import std.cli.{cli}
+import std.fs.{exists, make_dir_all, read, remove_dir_all, write}
+import std.json
+import std.json.{Json}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.path
+import std.process.{exit}
+import std.zip.{Writer, Zip}
+import rig.runner.servers.{Server, adapter, adapter_cwd, build, free_port, put, vanilla_argv}
+import rig.runner.terragen.{chunk, compare}
+import tools.pynbt.{same_or_none}
+import tools.repo.{die, under}
+
+const OLD_SEED: i64 = 20261130
+const NEW_SEED: i64 = 502
+// The area, by its low chunk, away from both worlds' spawn chunks, which tick.
+const AX: i64 = 200
+const AZ: i64 = 200
+const SIDE: i64 = 12
+const INSET: i64 = 2
+
+/// The old chunks kept full, across the area: a column beside the ring's west side, so the ring's
+/// densities blend, a square in its middle, and one beside its east side.
+fn old_full() -> List<(i64, i64)> {
+    return [(1, 3), (1, 4), (1, 5), (1, 6), (1, 7), (1, 8), (5, 5), (6, 5), (5, 6), (6, 6), (10, 9)]
+}
+
+/// The old chunks put back to `minecraft:terrain`, in the ring, so each is decorated, with its
+/// border ticks, beside new chunks and, for one, an old one.
+fn old_terrain() -> List<(i64, i64)> {
+    return [(0, 1), (0, 5), (11, 5)]
+}
+
+fn is_old(dx: i64, dz: i64) -> bool {
+    for (x, z) in old_full() {
+        if x == dx and z == dz {
+            return true
+        }
+    }
+    for (x, z) in old_terrain() {
+        if x == dx and z == dz {
+            return true
+        }
+    }
+    return false
+}
+
+fn made_dir(dir: String) {
+    match make_dir_all(dir.copy()) {
+        ok => {},
+        err(e) => die("blendgen: {dir}: {e}"),
+    }
+}
+
+fn region_dir(folder: String) -> String {
+    return path.join(folder, "world/dimensions/minecraft/overworld/region")
+}
+
+/// A fresh server folder: its properties, without structures, and the EULA where it's vanilla's.
+fn prepare(folder: String, seed: i64, eula: bool) {
+    if exists(folder.copy()) {
+        match remove_dir_all(folder.copy()) {
+            ok => {},
+            err(e) => die("blendgen: removing {folder}: {e}"),
+        }
+    }
+    made_dir(path.join(folder.copy(), "world/datapacks"))
+    put(path.join(folder.copy(), "server.properties"), "online-mode=false\nserver-ip=127.0.0.1\nserver-port={free_port()}\nlevel-seed={seed}\ngenerate-structures=false\nview-distance=2\nsimulation-distance=2\nspawn-protection=0\n")
+    if eula {
+        // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42).
+        put(path.join(folder, "eula.txt"), String("eula=true\n"))
+    }
+}
+
+/// Has the server `argv` runs in `folder` force-load the chunks from `lo` to `hi`, wait till
+/// each of `wait` is loaded, save and stop.
+fn forceloaded(argv: List<String>, folder: String, lo: (i64, i64), hi: (i64, i64), wait: List<(i64, i64)>) {
+    var server = Server.start(argv, folder, String("server"))
+    var at = server.wait_for(String("Done ("), 0, 600)
+    server.send(String("tick freeze"))
+    at = server.wait_for(String("The game is frozen"), at, 180)
+    server.send("forceload add {lo.0 * 16} {lo.1 * 16} {hi.0 * 16 + 15} {hi.1 * 16 + 15}")
+    at = server.wait_for(String("to be force loaded"), at, 180)
+    for (cx, cz) in wait {
+        loop {
+            server.send("execute if loaded {cx * 16} 0 {cz * 16}")
+            at = server.wait_for(String("Test "), at, 600)
+            if server.lines[at - 1].contains("Test passed") {
+                break
+            }
+            _ = server.pump(250)
+        }
+    }
+    server.send(String("save-all flush"))
+    _ = server.wait_for(String("Saved the game"), at, 600)
+    server.stop()
+}
+
+/// The data pack that takes the features out of each of vanilla's biomes.
+fn featureless() -> List<u8> {
+    let jar_path = path.join(adapter_cwd(adapter()), "versions/26.3/server-26.3.jar")
+    let bytes = match read(jar_path.copy()) {
+        ok(b) => b,
+        err(e) => die("blendgen: {jar_path}: {e}"),
+    }
+    let jar = match Zip.open(bytes) {
+        ok(z) => z,
+        err(e) => die("blendgen: {jar_path}: {e}"),
+    }
+    var w = Writer.new()
+    w.add(String("pack.mcmeta"), String("\{\"pack\":\{\"description\":\"blendgen\",\"min_format\":121,\"max_format\":121\}\}").to_bytes())
+    var biomes = 0
+    for e in jar.entries() {
+        if not e.name.starts_with("data/minecraft/worldgen/biome/") or not e.name.ends_with(".json") {
+            continue
+        }
+        let raw = match jar.read_named(e.name.copy()) {
+            ok(b) => b,
+            err(m) => die("blendgen: {e.name}: {m}"),
+        }
+        let text = String.from_utf8(raw) ?? die("blendgen: {e.name} isn't UTF-8")
+        let parsed = match json.parse(text) {
+            ok(v) => v,
+            err(m) => die("blendgen: {e.name}: {m}"),
+        }
+        let Json.Object(members) = parsed else die("blendgen: {e.name} isn't an object")
+        var out = members.copy()
+        out.insert(String("features"), Json.Array([]))
+        w.add(e.name.copy(), "{Json.Object(out)}".to_bytes())
+        biomes += 1
+    }
+    println("  the pack takes the features out of {biomes} biomes")
+    return w.finish()
+}
+
+/// The old chunk at `cx`, `cz` of the old world, as vanilla's upgrade leaves a chunk saved before
+/// it: with `blending_data` over the world's height, and put back to `minecraft:terrain`, without
+/// its light, where `terrain`.
+fn old_chunk(old_regions: String, cx: i64, cz: i64, terrain: bool) -> Tag {
+    var c = chunk(old_regions, cx, cz) ?? die("blendgen: the old world has no chunk {cx}, {cz}")
+    if (c.get(String("Status")) ?? Tag.End).as_str() != some(String("minecraft:full")) {
+        die("blendgen: the old chunk {cx}, {cz} isn't full")
+    }
+    var blending = Tag.Compound(LinkedMap<String, Tag>())
+    _ = blending.insert(String("min_section"), Tag.Int(-4))
+    _ = blending.insert(String("max_section"), Tag.Int(20))
+    _ = c.insert(String("blending_data"), blending)
+    if terrain {
+        _ = c.insert(String("Status"), Tag.String(String("minecraft:terrain")))
+        _ = c.remove(String("isLightOn"))
+        if let Tag.Compound(m) = mut c {
+            // A proto chunk's ticks are saved due at once, as `ProtoChunkTicks` schedules them.
+            for kind in ["block_ticks", "fluid_ticks"] {
+                if m.contains(kind) {
+                    if let Tag.List(ticks) = mut m[kind] {
+                        for t in mut ticks {
+                            _ = t.insert(String("t"), Tag.Int(0))
+                        }
+                    }
+                }
+            }
+            if m.contains("sections") {
+                if let Tag.List(sections) = mut m["sections"] {
+                    for s in mut sections {
+                        _ = s.remove(String("BlockLight"))
+                        _ = s.remove(String("SkyLight"))
+                    }
+                }
+            }
+        }
+    }
+    return c
+}
+
+/// A new world in `folder`, seeded `NEW_SEED`, with the pack, and the old chunks where
+/// `old_regions` is given.
+fn new_world(folder: String, eula: bool, pack: List<u8>, olds: String?) {
+    prepare(folder.copy(), NEW_SEED, eula)
+    match write(path.join(folder.copy(), "world/datapacks/featureless.zip"), pack) {
+        ok => {},
+        err(e) => die("blendgen: writing the pack: {e}"),
+    }
+    let old_regions = olds else return
+    let regions = region_dir(folder.copy())
+    made_dir(regions.copy())
+    let file = path.join(regions, "r.{AX >> 5}.{AZ >> 5}.mca")
+    var region = match RegionFile.open(file.copy()) {
+        ok(r) => r,
+        err(e) => die("blendgen: {file}: {e}"),
+    }
+    for (dx, dz) in old_full() {
+        let c = old_chunk(old_regions.copy(), AX + dx, AZ + dz, false)
+        match region.write(i32.wrap(AX + dx), i32.wrap(AZ + dz), c) {
+            ok => {},
+            err(e) => die("blendgen: writing {dx}, {dz}: {e}"),
+        }
+    }
+    for (dx, dz) in old_terrain() {
+        let c = old_chunk(old_regions.copy(), AX + dx, AZ + dz, true)
+        match region.write(i32.wrap(AX + dx), i32.wrap(AZ + dz), c) {
+            ok => {},
+            err(e) => die("blendgen: writing {dx}, {dz}: {e}"),
+        }
+    }
+    match region.close() {
+        ok => {},
+        err(e) => die("blendgen: {file}: {e}"),
+    }
+}
+
+/// Has Calcite, built at `exe_path`, pregenerate the area in `folder`.
+fn calcite(exe_path: String, folder: String) {
+    put(path.join(folder.copy(), "calcite.properties"), String("console-dashboard=off\nrecord-inputs=false\n"))
+    var server = Server.start([exe_path.copy()], folder, String("calcite"))
+    var at = server.wait_for(String("Done ("), 0, 600)
+    let half = SIDE * 8
+    server.send("pregen center {AX * 16 + half} {AZ * 16 + half}")
+    server.send("pregen radius {half}")
+    server.send(String("pregen start"))
+    at = server.wait_for(String(" done: "), at, 3600)
+    server.stop()
+}
+
+// The ring's chunks, but the old ones, by their place in the area.
+fn ring() -> List<(i64, i64)> {
+    var out: List<(i64, i64)> = []
+    for dz in 0..SIDE {
+        for dx in 0..SIDE {
+            if dx == 0 or dx == SIDE - 1 or dz == 0 or dz == SIDE - 1 {
+                out.push((dx, dz))
+            }
+        }
+    }
+    return out
+}
+
+@cli(name: "blendgen")
+struct Args {
+    /// Compare the last run's worlds again.
+    reuse: bool
+    /// Have Calcite make the new world without the old chunks too, in plain/, and count what
+    /// blending moves in vanilla's.
+    control: bool
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let root = under("build/rig/blendgen")
+    let old = path.join(root.copy(), "old")
+    let vdir = path.join(root.copy(), "vanilla")
+    let cdir = path.join(root.copy(), "calcite")
+    let pdir = path.join(root.copy(), "plain")
+    made_dir(root.copy())
+    if not args.reuse {
+        // The old world: the chunks the old ones are taken from, and those about them.
+        prepare(old.copy(), OLD_SEED, true)
+        var wanted: List<(i64, i64)> = []
+        for (dx, dz) in old_full() {
+            wanted.push((AX + dx, AZ + dz))
+        }
+        for (dx, dz) in old_terrain() {
+            wanted.push((AX + dx, AZ + dz))
+        }
+        forceloaded(vanilla_argv(adapter(), false, false), old.copy(), (AX, AZ + 1), (AX + SIDE - 1, AZ + 9), wanted)
+        println("  vanilla made the old world")
+        let pack = featureless()
+        let old_regions = region_dir(old.copy())
+        new_world(vdir.copy(), true, pack.copy(), some(old_regions.copy()))
+        new_world(cdir.copy(), false, pack.copy(), some(old_regions))
+        if args.control {
+            new_world(pdir.copy(), false, pack, none)
+        }
+        var forced: List<(i64, i64)> = []
+        for dz in INSET..SIDE - INSET {
+            for dx in INSET..SIDE - INSET {
+                if not is_old(dx, dz) {
+                    forced.push((AX + dx, AZ + dz))
+                }
+            }
+        }
+        let lo = (AX + INSET, AZ + INSET)
+        let hi = (AX + SIDE - INSET - 1, AZ + SIDE - INSET - 1)
+        forceloaded(vanilla_argv(adapter(), false, false), vdir.copy(), lo, hi, forced.copy())
+        println("  vanilla made the new world")
+        // Calcite force-loads the same, so it holds and lights the old chunks as vanilla does,
+        // which saves them again (CAL-502).
+        let exe_path = build("src/calcite.calx", "calcite")
+        put(path.join(cdir.copy(), "calcite.properties"), String("console-dashboard=off\nrecord-inputs=false\n"))
+        forceloaded([exe_path.copy()], cdir.copy(), lo, hi, forced)
+        println("  Calcite made the new world")
+        if args.control {
+            calcite(exe_path, pdir.copy())
+            println("  Calcite made it without the old chunks")
+        }
+    }
+    let vreg = region_dir(vdir)
+    let creg = region_dir(cdir)
+    if args.control {
+        // What blending moves: vanilla's chunks beside the old ones against Calcite's without them.
+        let preg = region_dir(pdir)
+        var moved_chunks = 0
+        var moved_blocks = 0i64
+        var biomes = 0
+        var new_ones = 0
+        for (dx, dz) in ring() {
+            if is_old(dx, dz) {
+                continue
+            }
+            new_ones += 1
+            let got = compare(AX + dx, AZ + dz, chunk(vreg.copy(), AX + dx, AZ + dz), chunk(preg.copy(), AX + dx, AZ + dz))
+            if got.blocks > 0 {
+                moved_chunks += 1
+                moved_blocks += got.blocks
+            }
+            for d in got.diffs {
+                if d.starts_with("biomes") {
+                    biomes += 1
+                }
+            }
+        }
+        println("blendgen: blending moves {moved_blocks} blocks in {moved_chunks} and biomes in {biomes} of the ring's {new_ones} new chunks")
+    }
+    var same = 0
+    var compared = 0
+    var blocks = 0i64
+    var wrong: List<String> = []
+    for (dx, dz) in ring() {
+        let cx = AX + dx
+        let cz = AZ + dz
+        let vc = chunk(vreg.copy(), cx, cz)
+        let cc = chunk(creg.copy(), cx, cz)
+        var lines: List<String> = []
+        let vb = match vc {
+            some(t) => t.get(String("blending_data")),
+            none => none,
+        }
+        let cb = match cc {
+            some(t) => t.get(String("blending_data")),
+            none => none,
+        }
+        if not same_or_none(vb.copy(), cb.copy()) {
+            lines.push("blending_data: vanilla {vb ?? Tag.End}, Calcite {cb ?? Tag.End}")
+        }
+        let got = compare(cx, cz, vc, cc)
+        blocks += got.blocks
+        for d in got.diffs {
+            lines.push(d.copy())
+        }
+        for d in got.moved {
+            lines.push(d.copy())
+        }
+        compared += 1
+        if lines.is_empty() {
+            same += 1
+        } else {
+            var text = "chunk {dx}, {dz}{if is_old(dx, dz) { " (old)" } else { "" }}:"
+            for l in lines {
+                text = "{text}\n    {l}"
+            }
+            wrong.push(text)
+        }
+    }
+    println("blendgen: {same} of {compared} chunks are vanilla's whole; {blocks} blocks differ")
+    // The old full chunks, which both save again with the heights their data worked out.
+    var kept = 0
+    for (dx, dz) in old_full() {
+        let vb = match chunk(vreg.copy(), AX + dx, AZ + dz) {
+            some(t) => t.get(String("blending_data")),
+            none => none,
+        }
+        let cb = match chunk(creg.copy(), AX + dx, AZ + dz) {
+            some(t) => t.get(String("blending_data")),
+            none => none,
+        }
+        if same_or_none(vb.copy(), cb.copy()) {
+            kept += 1
+        } else {
+            wrong.push("old chunk {dx}, {dz}:\n    blending_data: vanilla {vb ?? Tag.End}, Calcite {cb ?? Tag.End}")
+        }
+    }
+    println("blendgen: {kept} of {old_full().len()} old full chunks are saved with vanilla's blending_data")
+    for w in wrong {
+        println("  {w}")
+    }
+    if not wrong.is_empty() {
+        exit(1)
+    }
+}

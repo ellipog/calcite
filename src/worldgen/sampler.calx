@@ -7,6 +7,7 @@
 module worldgen.sampler
 
 import worldgen.beardifier.{Beardifier}
+import worldgen.blending.{Blender}
 import worldgen.interval.{Thrown, java_log, java_pow, signum}
 import worldgen.noise.{Noise, Volume}
 
@@ -126,6 +127,12 @@ pub enum Sampler {
     FindTop { density: usize, upper: usize, lower: i32, cell: i32 }
     /// The `beardifier` marker, bound to the context's beardifier: 0 without one, as `EMPTY`.
     Beard
+    /// The `blend_alpha` and `blend_offset` markers, bound to the context's blender: 1 and 0
+    /// without one, as their `ContextBoundSampler`s fall back to (CAL-502).
+    BlendAlpha
+    BlendOffset
+    /// `BlendDensityFunction.Sampler`: the input, drawn by the context's blender where it has one.
+    BlendDensity { input: usize }
 }
 
 /// A cubic spline as a spline sampler holds it, `CubicSpline` with its coordinates compiled.
@@ -182,6 +189,9 @@ pub struct Context {
     cells: List<Cell>
     /// The chunk's beardifier, which `NoiseChunk` binds the marker to; none for `EMPTY`.
     pub beard: Beardifier?
+    /// The chunk's blender, which `NoiseChunk` binds the blending markers to where it isn't empty;
+    /// none for `EMPTY` (CAL-502).
+    pub blend: Blender? = none
     /// A volume filled a part at a time: each interpolated sampler filled over a part of it works
     /// out its input at the corners of the whole volume's cells once, as filling it whole would,
     /// and the parts after take theirs from those. None to fill each volume as it comes.
@@ -676,6 +686,25 @@ pub fn sample(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32)
             }
             return 0.0f32
         },
+        BlendAlpha => {
+            if let b = ctx.blend {
+                return b.alpha(bx, bz)
+            }
+            return 1.0f32
+        },
+        BlendOffset => {
+            if let b = ctx.blend {
+                return b.offset(bx, bz)
+            }
+            return 0.0f32
+        },
+        BlendDensity { input } => {
+            let v = try sample(p, mut ctx, input, bx, by, bz)
+            if let b = ctx.blend {
+                return b.density(bx, by, bz, v)
+            }
+            return v
+        },
         Noise { noise, xz, ys } => return p.noises[noise].get(f64(bx) * xz, f64(by) * ys, f64(bz) * xz),
         ShiftedXz { sx, sz, noise, xz, ys } => {
             let x = f64(bx) * xz + f64(try sample(p, mut ctx, sx, bx, by, bz))
@@ -909,6 +938,49 @@ pub fn fill(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volum
             } else {
                 for i in 0..out.len() {
                     out[i] = 0.0f32
+                }
+            }
+        },
+        BlendAlpha => {
+            if let b = ctx.blend {
+                // `sampleVolumeNaive`: each point on its own.
+                for z in 0..v.size_z {
+                    for x in 0..v.size_x {
+                        set_range(mut out, v.index(x, 0, z), v.size_y, b.alpha(v.block_x(x), v.block_z(z)))
+                    }
+                }
+            } else {
+                for i in 0..out.len() {
+                    out[i] = 1.0f32
+                }
+            }
+        },
+        BlendOffset => {
+            if let b = ctx.blend {
+                for z in 0..v.size_z {
+                    for x in 0..v.size_x {
+                        set_range(mut out, v.index(x, 0, z), v.size_y, b.offset(v.block_x(x), v.block_z(z)))
+                    }
+                }
+            } else {
+                for i in 0..out.len() {
+                    out[i] = 0.0f32
+                }
+            }
+        },
+        BlendDensity { input } => {
+            try fill(p, mut ctx, input, mut out, v)
+            if let b = ctx.blend {
+                var i: usize = 0
+                for z in 0..v.size_z {
+                    let bz = v.block_z(z)
+                    for x in 0..v.size_x {
+                        let bx = v.block_x(x)
+                        for y in 0..v.size_y {
+                            out[i] = b.density(bx, v.block_y(y), bz, out[i])
+                            i += 1
+                        }
+                    }
                 }
             }
         },
@@ -1445,6 +1517,9 @@ pub fn reads_beardifier(p: Program, s: usize) -> bool {
         seen[next] = true
         match p.samplers[next] {
             Beard => return true,
+            BlendAlpha => {},
+            BlendOffset => {},
+            BlendDensity { input } => samplers.push(input),
             Constant(_) => {},
             Noise { .. } => {},
             ShiftB { .. } => {},
@@ -2196,6 +2271,14 @@ pub fn cells_of(p: Program) -> i32 {
     return cell_height(p)
 }
 
+/// Whether the context has a blender bound, so the blending markers read it (CAL-502).
+pub fn blended(ctx: Context) -> bool {
+    return match ctx.blend {
+        some(_) => true,
+        none => false,
+    }
+}
+
 /// Bounds of what the sampler `s` gives at every block of each of the boxes `b`. An
 /// interpolated sampler's blocks are lerped between the corners of their cells, so they lie
 /// between the least and greatest of the corners the context keeps for it, and what's worked
@@ -2220,6 +2303,34 @@ pub fn bounds_over(p: Program, ctx: Context, s: usize, b: Boxes) -> Bounds {
                 out.high[i] = high
             }
             return out
+        },
+        // Unbound, the blending markers are their fallbacks' constants; bound, they're bounded
+        // by nothing known (CAL-502).
+        BlendAlpha => {
+            if blended(ctx) {
+                return unbounded(n)
+            }
+            var out = exactly(n, 1.0, 1.0)
+            for i in 0..n {
+                widen(mut out, i)
+            }
+            return out
+        },
+        BlendOffset => {
+            if blended(ctx) {
+                return unbounded(n)
+            }
+            var out = exactly(n, 0.0, 0.0)
+            for i in 0..n {
+                widen(mut out, i)
+            }
+            return out
+        },
+        BlendDensity { input } => {
+            if blended(ctx) {
+                return unbounded(n)
+            }
+            return bounds_over(p, ctx, input, b)
         },
         Caching { input, .. } => return bounds_over(p, ctx, input, b),
         Interpolated { xz, ys, .. } => return corner_bounds(ctx, s, xz, ys, b),

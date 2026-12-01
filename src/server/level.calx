@@ -68,7 +68,7 @@ import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightSe
 import server.log.{Entry}
 import server.pregen.{Holds}
 import server.entity_io.{EntityDone, EntityJobs}
-import storage.chunk.{ChunkRest, PackedRest, RestStore, SavedTick}
+import storage.chunk.{Blending, ChunkRest, PackedRest, RestStore, SavedTick}
 import storage.world.{read_gzipped}
 import std.fs.{is_file, read as read_file}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
@@ -137,6 +137,7 @@ import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick}
 import world.tnt.{DEFAULT_FUSE, short_fuse}
 import worldgen.signals.{best_neighbour_signal, is_source, weak_of}
 import worldgen.access.{BlockAccess, FeatureAccess}
+import worldgen.blending.{OldChunk}
 import worldgen.predicates.{PredAccess}
 import worldgen.biome_manager.{corner}
 import worldgen.block_entities.{fresh, front_across, loaded as loaded_block_entity}
@@ -875,6 +876,10 @@ pub struct Level {
     // saved, or changed by a run since they were lit. Each is saved as it unloads, and as the
     // server stops, as vanilla saves a chunk it's marked unsaved (D258).
     unsaved: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The blending data the generator worked out for old chunks, with their heights, which an
+    // old chunk's save writes, as vanilla's chunk keeps the `BlendingData` its neighbours'
+    // generation worked out (CAL-502).
+    blendings: Map<i64, Blending> = Map<i64, Blending>()
     // The chunks changed in play since they were saved, oldest first, which `save_eagerly`
     // saves, and when each may next be, by the server's clock in milliseconds, 10 seconds after
     // it last was, as `chunksToEagerlySave` and `nextChunkSaveTime` have them (CAL-145).
@@ -6943,12 +6948,14 @@ impl Level {
     pub fn looked(mut self, pos: ChunkPos, read: ChunkRead) {
         var saved = Saved.Full
         var starts: Tag? = none
+        var old: OldChunk? = none
         if let context = self.context {
             match read {
                 ChunkRead.Stored(s) => {
-                    let (found, own_starts) = saved_of(context, pos, s)
+                    let (found, own_starts, own_old) = saved_of(context, pos, s)
                     saved = found
                     starts = own_starts
+                    old = own_old
                 },
                 _ => {},
             }
@@ -6959,7 +6966,7 @@ impl Level {
             self.lines.push(e.copy())
         }
         var g = self.generator.take() else return
-        g.give_with(pos.x, pos.z, saved, starts)
+        g.give_with(pos.x, pos.z, saved, starts, old)
         self.generator = some(g)
     }
 
@@ -7304,9 +7311,10 @@ impl Level {
         _ = self.next_save.remove(k)
         match gone {
             Body.Saved(s) => {
-                let SavedChunk { chunk: chunk, whole: whole, rest: rest, .. } = s
+                let SavedChunk { chunk: chunk, whole: whole, rest: rest, old: old, .. } = s
                 if whole {
-                    let r = rest else return none
+                    let kept = rest else return none
+                    let r = if old { self.with_blending(k, kept) } else { kept }
                     let inhabited = self.inhabited.get(k) ?? 0
                     let due = self.spawn_due.contains(k)
                     if let t = ticks {
@@ -7643,6 +7651,9 @@ impl Level {
         if let t = self.ticks_now(k) {
             let (block, fluid) = t
             r = r.with_ticks(block, fluid)
+        }
+        if self.old_chunk(k) {
+            r = self.with_blending(k, r)
         }
         return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited.get(k) ?? 0, spawn_due: self.spawn_due.contains(k) })
     }
@@ -8029,8 +8040,10 @@ impl Level {
             if not self.current(k, covered) {
                 continue
             }
-            // Lit now and not as it was saved, as `setLightCorrect` marks it unsaved (D258).
-            if not self.lighted(k) and self.whole(k) {
+            // Lit now and not as it was saved, as `setLightCorrect` marks it unsaved (D258); and
+            // an old one however it was saved, as vanilla's light step marks every chunk it lights,
+            // so its save has the heights its blending data has worked out (CAL-502).
+            if (not self.lighted(k) or self.old_chunk(k)) and self.whole(k) {
                 self.marked_unsaved(k)
             }
             self.lit.insert(k)
@@ -8127,6 +8140,34 @@ impl Level {
                 _ = self.packets.remove(ChunkPos { x: x, z: z }.pack())
             }
         }
+    }
+
+    // Whether the chunk at `k` is held whole and old, saved with `blending_data` (CAL-502).
+    fn old_chunk(self, k: i64) -> bool {
+        if not self.columns.slots.contains(k) {
+            return false
+        }
+        return match self.columns.slots[k] {
+            Body.Saved(s) => s.old,
+            _ => false,
+        }
+    }
+
+    /// Takes in the blending data the generator worked out for the old chunk at `pos`, with its
+    /// heights, which the chunk's saves write from then on, as vanilla's chunk shares its
+    /// `BlendingData` with the generator's region. It isn't marked unsaved for it, as
+    /// `calculateData` doesn't mark it (CAL-502).
+    pub fn blended(mut self, pos: ChunkPos, blending: own Blending) {
+        self.blendings.insert(pos.pack(), blending)
+    }
+
+    // The rest of the old chunk at `k` with the blending data the generator worked out for it,
+    // where it has (CAL-502).
+    fn with_blending(self, k: i64, rest: own PackedRest) -> PackedRest {
+        let b = self.blendings.find(k) else return rest
+        var open = rest.unpack()
+        open.blending = some(b.copy())
+        return PackedRest.of(open)
     }
 
     // Whether the chunk at `k` was saved lit, so its light isn't spread again.

@@ -1,0 +1,163 @@
+/// Checks `worldgen.blending` (CAL-502): where `BlendingData` keeps its 16 columns, `heightToOffset`,
+/// `calculateData` of a chunk flat at a height, with each side's columns and the densities and
+/// biomes down them, the sides of a chunk that face new ones, a blender's offsets, alphas,
+/// densities and biomes about one old column, its carving filter, and a chunk's rest keeping its
+/// `blending_data` packed.
+module test.blending
+
+import storage.chunk.{Blending, ChunkRest, PackedRest}
+import worldgen.blending.{BlendTables, Blender, BlendingData, EAST, NORTH, NORTH_EAST, NO_VALUE, OldChunk, SOUTH, blender_of, calculate, column_block, column_x, column_z, height_to_offset, new_sides, shift_noise}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn check_f(got: f32, want: f32, what: str) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+// An old chunk over the whole world, -64 to 320, of stone up to `top` and air above, its every
+// biome `biome`. State 0 is air and 1 stone.
+fn flat(top: i32, biome: i32) -> OldChunk {
+    var columns = List<List<u32>>()
+    var biome_columns = List<List<i32>>()
+    for _ in 0..16 {
+        var c = List<u32>()
+        for y in -64..320 {
+            c.push(if y <= top { 1u32 } else { 0u32 })
+        }
+        columns.push(c)
+        biome_columns.push([biome; 96])
+    }
+    return OldChunk { blending: Blending { min_section: -4, max_section: 20, heights: none }, biomes_done: true, surface: none, columns: columns, biome_columns: biome_columns, biomes: [] }
+}
+
+fn tables() -> BlendTables {
+    return BlendTables { ground: [false, true], surface: [false, true] }
+}
+
+// The columns with a height, by index.
+fn with_heights(d: BlendingData) -> String {
+    var out = String()
+    for i in 0..16usize {
+        if d.heights[i] != NO_VALUE {
+            out = if out.is_empty() { "{i}" } else { "{out} {i}" }
+        }
+    }
+    return out
+}
+
+fn main() {
+    // `getX` and `getZ`: the 7 inside along the north and west edges, the 9 outside along the
+    // south and east.
+    var places = String()
+    for i in 0..16usize {
+        places = "{places}({column_x(i)},{column_z(i)})"
+    }
+    check(places, "(3,0)(2,0)(1,0)(0,0)(0,1)(0,2)(0,3)(0,4)(1,4)(2,4)(3,4)(4,4)(4,3)(4,2)(4,1)(4,0)", "the columns' cells")
+    check("{column_block(0)} {column_block(3)} {column_block(4)}", "0 12 15", "the columns' blocks")
+
+    // `heightToOffset`.
+    if height_to_offset(64.0) != -1948.0 / 3904.0 or height_to_offset(-0.5) != -1.0 {
+        panic("heightToOffset: {height_to_offset(64.0)} {height_to_offset(-0.5)}")
+    }
+
+    // `calculateData` with only the north new: the 4 columns along it, each at the top stone.
+    let north = calculate(flat(63, 7), tables(), NORTH)
+    check(with_heights(north), "0 1 2 3", "the north side's columns")
+    check_f(north.height_at(0, 0), 63.0f32, "the north-west corner's height")
+    check_f(north.height_at(1, 1), NO_VALUE, "a cell inside the chunk")
+    check_f(north.height_at(0, 1), NO_VALUE, "the west side's, which is old")
+    // The densities down the corner: air above the surface, ground below, and the two cells
+    // about the surface as `getDensityColumn` sets them, a tenth of each.
+    let min_cell = -7
+    check_f(north.density_at(0, -8, 0), 0.1f32, "the bottom cell's density")
+    check_f(north.density_at(0, min_cell + 46, 0), -1.0f32 * 0.1f32, "the top cell's density")
+    check_f(north.density_at(0, min_cell + 16, 0), -1.0f32 * 0.1f32, "the density above the surface")
+    check_f(north.density_at(0, min_cell + 13, 0), 1.0f32 * 0.1f32, "the density below the surface")
+    check_f(north.density_at(0, min_cell, 0), 1.0f32 * 0.1f32, "the lowest column cell's density")
+    check_f(north.density_at(0, min_cell + 14, 0), 4.0f32 * 0.1f32, "the surface's cell")
+    let in_cell = 63.5f32 % 8.0f32 / 8.0f32
+    let above = (1.0f32 - in_cell) / in_cell
+    check_f(north.density_at(0, min_cell + 15, 0), -above / 0.25f32 * 0.1f32, "the cell above the surface's")
+    check_f(north.density_at(0, min_cell + 48, 0), NO_VALUE, "past the column's top")
+    check_f(north.density_at(1, min_cell + 13, 1), NO_VALUE, "a column not worked out")
+    check("{north.biomes[3] != none} {north.biomes[8] != none}", "true false", "the biomes worked out")
+    let packed = north.packed()
+    check("{packed.min_section} {packed.max_section} {packed.heights != none}", "-4 20 true", "the data packed")
+    let none_new = calculate(flat(63, 7), tables(), 0u8)
+    check("{none_new.packed().heights == none}", "true", "no heights packed where none's known")
+
+    // The east side alone takes its middle 3; its north-east corner too only with that side
+    // new; the south side takes its 4 but the south-east corner.
+    check(with_heights(calculate(flat(63, 7), tables(), EAST)), "12 13 14", "the east side's columns")
+    check(with_heights(calculate(flat(63, 7), tables(), EAST | NORTH_EAST)), "12 13 14 15", "the east side's with the north-east")
+    check(with_heights(calculate(flat(63, 7), tables(), SOUTH)), "7 8 9 10", "the south side's columns")
+    // A saved height is kept: its column's densities start from it.
+    var saved = flat(63, 7)
+    var heights: List<f32> = [NO_VALUE; 16]
+    heights[3] = 40.0f32
+    saved.blending.heights = some(heights)
+    check_f(calculate(saved, tables(), NORTH).height_at(0, 0), 40.0f32, "a saved height")
+
+    // The sides of a chunk whose only old neighbour is east of it.
+    check("{new_sides(0, 0, |x, z| x == 1 and z == 0)}", "251", "the sides that face new chunks")
+
+    // A blender about one old column: the old chunk at 0, 0 with only its north-west corner's
+    // height, at 64, so a weighted mean of it is it.
+    var one = calculate(flat(63, 7), tables(), 0u8)
+    one.heights[3] = 64.0f32
+    one.biomes[3] = some([9; 96])
+    let shared = Shared(one)
+    check("{blender_of(20, 0, |_x, _z| none, |_x, _z| none) == none}", "true", "a chunk with no old one about it")
+    var b = blender_of(1, 0, |x, z| if x == 0 and z == 0 { some(shared.copy()) } else { none }, |x, z| if x == 0 and z == 0 { some((-64, 384)) } else { none })!
+    check("{b.near.len()} {b.dense.len()} {b.carving.len()}", "1 1 1", "the blender's old chunks")
+    let (fixed_alpha, fixed_offset) = b.offset_and_factor(0, 0)
+    check_f(fixed_alpha, 0.0f32, "the alpha at an old height")
+    check_f(fixed_offset, f32.nearest(height_to_offset(64.0)), "the offset at an old height")
+    let (near_alpha, near_offset) = b.offset_and_factor(-4, 0)
+    let a = 1.0 / 28.0
+    check_f(near_alpha, f32.nearest(3.0 * a * a - 2.0 * a * a * a), "the alpha a cell from it")
+    check_f(near_offset, f32.nearest(height_to_offset(64.0)), "the offset a cell from it")
+    let (far_alpha, far_offset) = b.offset_and_factor(4 * 40, 0)
+    check_f(far_alpha, 1.0f32, "the alpha far from it")
+    check_f(far_offset, 0.0f32, "the offset far from it")
+    // The chunk's buffer gives what each cell works out.
+    b.prepare(16, 0)
+    let (cell_alpha, cell_offset) = b.offset_and_factor(20, 8)
+    check_f(b.alpha(20, 8), cell_alpha, "the buffer's alpha")
+    check_f(b.offset(20, 8), cell_offset, "the buffer's offset")
+    // Densities: the old chunk's own where it has one, the noise's far from it.
+    check_f(b.density(0, -64, 0, 0.5f32), 0.1f32, "the density at the bottom cell")
+    check_f(b.density(40, 0, 40, 0.5f32), 0.5f32, "the density away from old columns")
+    // Biomes: the old one at its own column, unless the shift noise pushes it past half way;
+    // none far away.
+    let shift = shift_noise().get(0.0, 0.0, 0.0) * 12.0f32
+    let want = if (0.0f32 + shift) / 28.0f32 > 0.5f32 { "none" } else { "9" }
+    let at_old = match b.biome(0, 0, 0) {
+        some(v) => "{v}",
+        none => String("none"),
+    }
+    check(at_old, want, "the biome at the old column")
+    check("{b.biome(100, 0, 0) == none}", "true", "the biome far from it")
+    // The carving filter carves only near an old chunk: in the old chunk itself, not far above
+    // it, nor at the far side of the chunk east of it.
+    let old_own = blender_of(0, 0, |x, z| if x == 0 and z == 0 { some(shared.copy()) } else { none }, |x, z| if x == 0 and z == 0 { some((-64, 384)) } else { none })!
+    check("{old_own.carves(8, 0, 8)} {old_own.carves(8, 600, 8)} {b.carves(15, 0, 8)}", "true false false", "the carving filter")
+    var unfiltered = Blender { near: [], dense: [], at: Map<i64, usize>(), carving: [], filters: false }
+    unfiltered.prepare(0, 0)
+    check("{unfiltered.carves(15, 0, 8)}", "true", "no filter")
+
+    // A chunk's rest keeps its blending data packed.
+    var rest = ChunkRest.empty(24)
+    rest.blending = some(Blending { min_section: -4, max_section: 20, heights: some([1.5f32; 16]) })
+    let back = PackedRest.of(rest).unpack()
+    let got = back.blending!
+    check("{got.min_section} {got.max_section} {got.heights!.len()} {got.heights![15]}", "-4 20 16 1.5", "the rest's blending data")
+    check("{PackedRest.of(ChunkRest.empty(24)).unpack().blending == none}", "true", "a rest without blending data")
+    println("ok")
+}
