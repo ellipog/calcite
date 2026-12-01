@@ -7645,8 +7645,7 @@ impl Mob {
                         self.chicken_jockey(o, mut maker, mut r)
                     }
                 }
-                self.can_break_doors = r.next_float() < special * 0.1f32
-                self.navigation.can_open_doors = self.can_break_doors
+                self.set_can_break_doors(r.next_float() < special * 0.1f32)
                 if not o.conversion {
                     self.populate_equipment(o, mut r)
                     self.enchant_equipment(special, maker.world_loot(), mut r)
@@ -8041,8 +8040,7 @@ impl Mob {
             if heal {
                 self.living.data.set(HEALTH, Value.Float(f32.nearest(self.living.attributes.value(most))))
             }
-            self.can_break_doors = true
-            self.navigation.can_open_doors = true
+            self.set_can_break_doors(true)
         }
     }
 
@@ -14726,7 +14724,7 @@ impl Mob {
         self.gossips.add(who, MAJOR_NEGATIVE, 25)
         if let t = self.trading {
             if t.uuid == who {
-                self.update_special_prices(who)
+                self.update_special_prices(who, t.hero)
                 return true
             }
         }
@@ -20130,7 +20128,7 @@ impl Mob {
             self.gossips.add(who, TRADING, 2)
             if let t = self.trading {
                 if t.uuid == who {
-                    self.update_special_prices(who)
+                    self.update_special_prices(who, t.hero)
                     self.living.show(Shown.Repriced, sounds.len())
                 }
             }
@@ -21064,9 +21062,11 @@ impl Mob {
         } else if self.species == ZOMBIFIED_PIGLIN {
             self.zombified_piglin_step(f, m, blocks, players, mut sounds)
         } else if self.species == VINDICATOR {
-            // `Vindicator.customServerAiStep` (CAL-200): opening doors only where its block's in a
-            // raid, which none is in Calcite yet, `isRaided`.
-            self.navigation.can_open_doors = false
+            // `Vindicator.customServerAiStep` (CAL-200): with AI, opening doors only where its
+            // block's in a raid, `isRaided` (CAL-489).
+            if not self.no_ai() {
+                self.navigation.can_open_doors = raid_at(self.raids_near, self.block_position()) != none
+            }
         } else if self.species == EVOKER or self.species == ILLUSIONER {
             // `SpellcasterIllager.customServerAiStep` (CAL-200): a tick less of its casting.
             if self.spell_ticks > 0 {
@@ -25022,6 +25022,12 @@ impl Mob {
     fn door_goal<B: CollisionBlocks>(mut self, g: mut DoorGoal, call: i32, f: Facts, blocks: B, heard: usize) -> bool {
         let raiding = if let r = self.raid_view { r.active } else { false }
         let hard_enough = self.difficulty == 2 or self.difficulty == 3
+        // Its goals' tick going on from it once its level's broken the door it broke: it's had
+        // its tick, as vanilla's `tickRunningGoals` ticks each goal once (CAL-586).
+        if call == GOAL_TICK and g.broke {
+            g.broke = false
+            return false
+        }
         if call == GOAL_TICK {
             let nx = f32.nearest(f64(g.pos.x) + 0.5 - self.living.body.x)
             let nz = f32.nearest(f64(g.pos.z) + 0.5 - self.living.body.z)
@@ -25040,6 +25046,15 @@ impl Mob {
             }
             return false
         }
+        // A zombie's, `BreakDoorGoal` with `DOOR_BREAKING_PREDICATE`, hard only, in a raid or not, and
+        // drawing nothing to start (CAL-489).
+        let valid = if g.zombie { self.difficulty == 3 } else { hard_enough }
+        if g.zombie and call == GOAL_CAN_USE {
+            return self.door_can_use(mut g, f, blocks) and self.mob_griefing and valid and not door_open(mut g, f, blocks)
+        }
+        if g.zombie and call == GOAL_CONTINUE {
+            return g.break_time <= 240 and not door_open(mut g, f, blocks) and self.near_middle(g.pos, 2.0) and valid
+        }
         if call == GOAL_CAN_USE {
             if not raiding or self.living.body.random.next_int_below(reduced_tick_delay(10)) != 0 {
                 return false
@@ -25057,7 +25072,9 @@ impl Mob {
             g.dir_x = f32.nearest(f64(g.pos.x) + 0.5 - self.living.body.x)
             g.dir_z = f32.nearest(f64(g.pos.z) + 0.5 - self.living.body.z)
             g.break_time = 0
-            self.no_action_time = 0
+            if not g.zombie {
+                self.no_action_time = 0
+            }
         } else if call == GOAL_STOP {
             self.living.show(Shown.Cracked((g.pos.x, g.pos.y, g.pos.z, -1)), heard)
         } else if call == GOAL_TICK {
@@ -25073,9 +25090,10 @@ impl Mob {
                 self.living.show(Shown.Cracked((g.pos.x, g.pos.y, g.pos.z, stage)), heard)
                 g.last_stage = stage
             }
-            if g.break_time == 240 and hard_enough {
+            if g.break_time == 240 and valid {
                 self.living.show(Shown.Broke((g.pos.x, g.pos.y, g.pos.z)), heard)
                 self.goals_stop = true
+                g.broke = true
             }
         }
         return false
@@ -34893,6 +34911,22 @@ impl Mob {
         return self.mob_drops and (self.monster or not self.baby())
     }
 
+    /// `Zombie.setCanBreakDoors` (CAL-489): where it changes, its navigation opens doors as it may
+    /// break them, and its `BreakDoorGoal` is added at 1, last, or taken out, its cracks taken
+    /// away where it ran.
+    pub fn set_can_break_doors(mut self, can: bool) {
+        if self.can_break_doors == can {
+            return
+        }
+        self.can_break_doors = can
+        self.navigation.can_open_doors = can
+        if can {
+            self.goals.add(1, 0, true, Goal.Door(DoorGoal { breaks: true, zombie: true }))
+        } else if let p = self.goals.remove_zombie_door() {
+            self.living.show(Shown.Cracked((p.x, p.y, p.z, -1)), 0)
+        }
+    }
+
     // `die` in its own tick, of the damage `d`, `heard` the sounds of its tick so far (D424): it's
     // died, `killed`; where it drops loot, `drops_loot`, its loot table's, which its level rolls,
     // and what it wears and holds that it drops, `dropCustomDeathLoot`, drawn now; where a player
@@ -36144,7 +36178,7 @@ impl Mob {
                 // Its offers priced again where it's trading with them, sent to them.
                 if let t = self.trading {
                     if t.uuid == who {
-                        self.update_special_prices(who)
+                        self.update_special_prices(who, t.hero)
                         h.repriced = true
                         // `updateSellItem`'s `notifyTradeUpdated`, where they've a payment in
                         // its menu, `trade_pays`: its yes or no where its ambient sound's timer
@@ -36519,9 +36553,10 @@ impl Mob {
 
     // `updateSpecialPrices(player)` (CAL-160): each offer's special price 0 again,
     // `resetSpecialPrices`, then, where the player's reputation with it isn't 0, less by it times
-    // the offer's multiplier, floored, `addToSpecialPriceDiff`. The hero of the village's
-    // discount waits for players' effects (CAL-163).
-    fn update_special_prices(mut self, player: (i64, i64)) {
+    // the offer's multiplier, floored, `addToSpecialPriceDiff`; and where they have the hero of the
+    // village at the amplifier `hero`, less by `0.3F + 0.0625F * amplifier` of its first cost's
+    // count, `getBaseCostA`, floored, at least 1 (CAL-488).
+    fn update_special_prices(mut self, player: (i64, i64), hero: i32?) {
         if not self.kept.contains("Offers") {
             return
         }
@@ -36532,6 +36567,10 @@ impl Mob {
         }
         let Tag.List(offers) = m["Recipes"] else return
         let reputation = self.gossips.reputation(player)
+        let hero_modifier = match hero {
+            some(a) => f64(0.3f32 + 0.0625f32 * f32.nearest(a)),
+            none => 0.0,
+        }
         var priced = List<Tag>()
         for t in offers {
             let Tag.Compound(o) = t else {
@@ -36543,6 +36582,11 @@ impl Mob {
             if reputation != 0 {
                 let multiplier = if offer.contains("priceMultiplier") { offer["priceMultiplier"].number_float() ?? 0.0f32 } else { 0.0f32 }
                 diff -= i32.saturate(f64(f32.nearest(reputation) * multiplier).floor())
+            }
+            if hero_modifier > 0.0 {
+                let base = if offer.contains("buy") { count_of(some(offer["buy"].copy())) } else { 0 }
+                let reduction = i32.saturate((hero_modifier * f64(base)).floor())
+                diff -= if reduction > 1 { reduction } else { 1 }
             }
             if diff == 0 {
                 _ = offer.remove("specialPrice")
@@ -36556,16 +36600,29 @@ impl Mob {
         self.kept.insert(String("Offers"), Tag.Compound(kept))
     }
 
+    /// Its level telling it the player of the entity ID `player` has the hero of the village at
+    /// the amplifier `hero`, or not, which its prices for them go by where it trades with them,
+    /// `updateSpecialPrices` (CAL-488).
+    pub fn tell_hero(mut self, player: i32, hero: i32?) {
+        let held = self.trading.take() else return
+        var t = held
+        if t.id == player {
+            t.hero = hero
+        }
+        self.trading = some(t)
+    }
+
     /// `startTrading` with the player of the entity ID `id` and the UUID `uuid` (CAL-160): its
     /// offers priced by their reputation with it, `updateSpecialPrices`, then they're the player
     /// it trades with, `setTradingPlayer`, its ambient sound a trade's. Their merchant menu's the
-    /// level's to open, `openTradingScreen`.
-    pub fn start_trading(mut self, id: i32, uuid: (i64, i64)) {
+    /// level's to open, `openTradingScreen`. `hero` is the amplifier of their hero of the village,
+    /// where they have it (CAL-488).
+    pub fn start_trading(mut self, id: i32, uuid: (i64, i64), hero: i32?) {
         // A wandering trader's aren't, `WanderingTrader.mobInteract` (CAL-319).
         if self.species == VILLAGER {
-            self.update_special_prices(uuid)
+            self.update_special_prices(uuid, hero)
         }
-        self.trading = some(Trader { id: id, uuid: uuid })
+        self.trading = some(Trader { id: id, uuid: uuid, hero: hero })
         self.refresh_sounds()
     }
 
@@ -36685,7 +36742,7 @@ impl Mob {
     /// priced by their reputation with it; whether it does (CAL-160).
     pub fn reprice(mut self) -> bool {
         let t = self.trading else return false
-        self.update_special_prices(t.uuid)
+        self.update_special_prices(t.uuid, t.hero)
         return true
     }
 
@@ -37640,8 +37697,7 @@ impl Mob {
             self.set_color(int_or(tag, "Color", 0))
         } else if zombie_kind(species) {
             self.set_zombie_baby(bool_or(tag, "IsBaby"))
-            self.can_break_doors = bool_or(tag, "CanBreakDoors")
-            self.navigation.can_open_doors = self.can_break_doors
+            self.set_can_break_doors(bool_or(tag, "CanBreakDoors"))
             self.load_conversion(tag, "InWaterTime", "DrownedConversionTime", MONSTER_OWN + 2)
             if species == ZOMBIE_VILLAGER {
                 self.load_villager(lf, tag)
@@ -40639,6 +40695,9 @@ pub enum Hatch {
 pub struct Trader {
     pub id: i32
     pub uuid: (i64, i64)
+    /// The amplifier of their hero of the village, where they have it, as its level last told it,
+    /// which its prices go by, `updateSpecialPrices` (CAL-488).
+    pub hero: i32? = none
 }
 
 /// What a villager's trade gave, `rewardTradeXp` (CAL-160): the experience of the orb its level's
