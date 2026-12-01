@@ -11,4 +11,6 @@ What Calcite lacks against vanilla 26.3, area by area, checked against vanilla's
 | Blocks and block entities | [blocks.md](blocks.md) | [CAL-503](https://acta.aaenz.no/aaen-studios/calcite#CAL-503), [CAL-504](https://acta.aaenz.no/aaen-studios/calcite#CAL-504) |
 | Server, protocol and world-wide systems | [systems.md](systems.md) | [CAL-505](https://acta.aaenz.no/aaen-studios/calcite#CAL-505) to [CAL-510](https://acta.aaenz.no/aaen-studios/calcite#CAL-510), [CAL-58](https://acta.aaenz.no/aaen-studios/calcite#CAL-58) |
 
+Which of each area's behaviour a rig session runs, and what none does yet, by risk: [coverage.md](coverage.md) (G6.5).
+
 Known differences the rig shows, apart from these, are on the board under Phase 6 with the `sim` label: [CAL-478](https://acta.aaenz.no/aaen-studios/calcite#CAL-478), [CAL-246](https://acta.aaenz.no/aaen-studios/calcite#CAL-246), [CAL-312](https://acta.aaenz.no/aaen-studios/calcite#CAL-312), [CAL-400](https://acta.aaenz.no/aaen-studios/calcite#CAL-400), [CAL-236](https://acta.aaenz.no/aaen-studios/calcite#CAL-236), [CAL-247](https://acta.aaenz.no/aaen-studios/calcite#CAL-247), [CAL-302](https://acta.aaenz.no/aaen-studios/calcite#CAL-302), [CAL-305](https://acta.aaenz.no/aaen-studios/calcite#CAL-305).
