@@ -169,9 +169,6 @@ import world.pos.{BlockPos}
 
 const TICK_NS: u64 = 50000000
 const MS: u64 = 1000000
-// How long after a respawn's teleport comes the bot answers it, as a client handles it on its main
-// thread, on its next frame (D449).
-const RESPAWN_ANSWER: u64 = 25000000
 // How long the bot waits for the first chunk batch after it's gone into another level before it
 // answers the teleport anyway (CAL-436).
 const TRAVEL_ANSWER: u64 = 1000000000
@@ -354,8 +351,8 @@ struct Bot {
     // The game time it left at where it left by the server's clock, its steps' `Leave` or
     // `watch`'s, which the runner waits on the servers' pauses for (D506).
     left_at: i64 = -1
-    // Whether it's respawned and not yet had the teleport, and the answer to that held till its
-    // time (D449).
+    // Whether it's respawned and not yet had the teleport, whose answer is held till the first
+    // chunk batch after it (D449, CAL-553).
     respawned: bool = false
     // Whether it's asked to respawn and not yet been respawned, as a death or the credits have it.
     respawn_asked: bool = false
@@ -375,6 +372,9 @@ struct Bot {
     answered_at: u64 = 0
     held: List<List<u8>> = List<List<u8>>()
     held_until: u64 = 0
+    // Whether the ack of the time packets it's read waits till what's held is sent, as a
+    // respawn's answer is (CAL-553).
+    ack_after_held: bool = false
     // The time packets it's read in play, and how many of them it's said it's read, which each
     // server's next tick waits for under the rig's gate (CAL-539).
     times_read: u64 = 0
@@ -394,6 +394,11 @@ impl Bot {
             let p = self.held.remove(0)
             self.send(net, p)
         }
+        // A respawn's answer goes before the time packets' ack it held back (CAL-553).
+        if self.ack_after_held {
+            self.ack_after_held = false
+            self.ack(net)
+        }
     }
 
     fn send(mut self, net: Net, p: own List<u8>) {
@@ -407,6 +412,11 @@ impl Bot {
     // next tick, and `rig-gate` Calcite's, till it comes (CAL-539).
     fn ack(mut self, net: Net) {
         if self.state != State.Play or self.times_acked >= self.times_read {
+            return
+        }
+        // While a respawn's answer is held, so is the ack, so each server's next tick waits for
+        // the answer as well (CAL-553).
+        if self.ack_after_held and not self.held.is_empty() {
             return
         }
         self.times_acked = self.times_read
@@ -550,9 +560,6 @@ impl Bot {
                         self.z = if relatives & 4 != 0 { self.z + z } else { z }
                         let accept = packet(ServerboundAcceptTeleportation { teleport_id: teleport, x: self.x, y: self.y, z: self.z, y_rot: 0.0, x_rot: 0.0 }, State.Play)
                         let moved = packet(ServerboundMovePlayerPosRot { x: self.x, y: self.y, z: self.z, y_rot: 0.0, x_rot: 0.0, flags: ON_GROUND }, State.Play)
-                        // A respawn's is answered a little later, on its client's next frame, so
-                        // in the server's next tick on both servers, not in the respawn's own
-                        // pass where vanilla's packet loop might take one so quick (D449).
                         if self.travelled {
                             // Into another level: answered once the first chunk batch there comes,
                             // as each server sends it as the tick after ends, so both take it in
@@ -563,10 +570,18 @@ impl Bot {
                             self.held_for_batch = true
                             self.held_until = now + TRAVEL_ANSWER
                         } else if self.respawned {
+                            // Answered once the respawn's first chunk batch comes, as the tick
+                            // after the respawn's pass ends, and acked only after it, so each
+                            // server takes it after that batch and before its next tick: vanilla
+                            // pairs the bot with the entities in the chunks that batch sent then,
+                            // `ChunkMap.isChunkTracked`, where a wall-clock wait had it take it
+                            // before the batch, or a tick or more after, as the bot ran (CAL-553).
                             self.respawned = false
                             self.held.push(accept)
                             self.held.push(moved)
-                            self.held_until = now + RESPAWN_ANSWER
+                            self.held_for_batch = true
+                            self.ack_after_held = true
+                            self.held_until = now + TRAVEL_ANSWER
                         } else if self.bed_used {
                             self.bed_used = false
                             self.held.push(accept)
