@@ -1,20 +1,43 @@
 /// The `datafix` probe (rig/PROTOCOL.md): data saved by an older game, upgraded by datafix's
-/// port of vanilla's data fixes, as a structure template is when it loads.
+/// port of vanilla's data fixes, as the server upgrades it where it reads it.
 module rig.datafix
 
-import datafix.fixes.{fix_structure}
+import datafix.chunk.{ChunkContext, fix_chunk, fix_entity_chunk, fix_poi_chunk}
+import datafix.fixes.{fix_level, fix_player, fix_structure}
+import datafix.progress.{fix_advancements, fix_stats}
+import datafix.saved.{fix_saved_data}
+import json.gson.{JsonWriter}
+import json.strict.{parse_lenient}
+import storage.progress.{version_of}
+import datafix.world_gen.{fix_world_gen_settings}
+import protocol.ids.{DATA_VERSION}
 import json.tree.{Json, Member, as_string, take}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, Tag}
 import rig.frame.{Outcome}
 import storage.world.{read_gzipped}
 
-/// Runs a case: `type` is `structure`; the data is `snbt`, or a gzipped NBT file as the blob;
-/// `version` is the data version it's from, or else its `DataVersion`, 500 without one.
+/// Runs a case: `type` is `structure`, `chunk`, `entity_chunk`, `poi_chunk`, `player`, `level` or
+/// `world_gen_settings`; the data is `snbt`, or a gzipped NBT file as the blob; `version` is the
+/// data version it's from, or else its `DataVersion`, or the type's default without one: 500 for
+/// a template, 1945 for points of interest, 1343 for world generation settings and -1 for the
+/// rest. A chunk is upgraded in `dimension`, the Overworld if it says
+/// none, with `generator` if it gives one.
 pub fn run_datafix(input: own List<Member>, blobs: own List<List<u8>>) -> Outcome {
     var i = input
     let kind = as_string(take(mut i, "type") ?? Json.Null) ?? String()
-    if kind != "structure" {
+    if kind == "stats" or kind == "advancements" {
+        return run_json(kind, i)
+    }
+    let fallback = if kind == "structure" {
+        500
+    } else if kind == "poi_chunk" {
+        1945
+    } else if kind == "chunk" or kind == "entity_chunk" or kind == "player" or kind == "level" {
+        -1
+    } else if kind == "world_gen_settings" or kind.starts_with("saved_data_") {
+        1343
+    } else {
         return Outcome.Failed("unknown `type`: `{kind}`")
     }
     var root = JavaHashMap<String, Tag>()
@@ -35,7 +58,7 @@ pub fn run_datafix(input: own List<Member>, blobs: own List<List<u8>>) -> Outcom
             err(e) => return Outcome.Failed("the blob doesn't read: {e}"),
         }
     }
-    var from = 500
+    var from = fallback
     if let v = take(mut i, "version") {
         // A data version is an int64 of the protocol, so a string of digits.
         let text = as_string(v) else return Outcome.Failed(String("`version` must be a string"))
@@ -43,13 +66,123 @@ pub fn run_datafix(input: own List<Member>, blobs: own List<List<u8>>) -> Outcom
         // The vanilla probe's `(int)` cast.
         from = i32.wrap(long)
     } else if root.contains("DataVersion") {
-        from = root["DataVersion"].number_int() ?? 500
+        from = root["DataVersion"].number_int() ?? fallback
     }
-    let fixed = match fix_structure(root, from) {
+    let dimension = as_string(take(mut i, "dimension") ?? Json.Str(String("minecraft:overworld"))) ?? String("minecraft:overworld")
+    let generator = as_string(take(mut i, "generator") ?? Json.Null)
+    let fixed = match upgrade(kind, root, from, ChunkContext { dimension: dimension, generator: generator }) {
         ok(some(m)) => m,
-        // Vanilla's fixer throws, and the template doesn't load.
+        // Vanilla's fixer throws: a template doesn't load, and a chunk's reader reports a crash.
         ok(none) => return Outcome.Done { output: [Member { key: "loads", value: Json.Bool(false) }], blobs: [] },
         err(why) => return Outcome.Unimplemented(why),
     }
     return Outcome.Done { output: [Member { key: "snbt", value: Json.Str(Tag.Compound(fixed).to_snbt()) }], blobs: [] }
+}
+
+// A case of statistics or advancements: `json`, read as `LenientJsonParser` reads it, upgraded
+// from `version`, or else its `DataVersion` as an `int`, 1343 without one, advancements without
+// their `DataVersion`. The output is the JSON with every object's members sorted by name, as
+// the vanilla probe writes it, since the order a fix leaves them in is a hash map's, and vanilla
+// reads both into maps.
+fn run_json(kind: String, input: own List<Member>) -> Outcome {
+    var i = input
+    let text = as_string(take(mut i, "json") ?? Json.Null) else return Outcome.Failed(String("`json` must be a string"))
+    let json = match parse_lenient(text) {
+        ok(j) => j,
+        err(_) => return Outcome.Failed(String("`json` doesn't parse")),
+    }
+    var from = version_of(json) ?? 1343
+    if let v = take(mut i, "version") {
+        let t = as_string(v) else return Outcome.Failed(String("`version` must be a string"))
+        let long = i64.parse(t) else return Outcome.Failed(String("`version` must be a decimal 64-bit integer"))
+        from = i32.wrap(long)
+    }
+    var data = json
+    if kind == "advancements" {
+        data = match data {
+            Json.Object(members) => {
+                var kept = List<Member>()
+                for m in members {
+                    if m.key != "DataVersion" {
+                        kept.push(m.copy())
+                    }
+                }
+                Json.Object(kept)
+            },
+            other => other,
+        }
+    }
+    return match fix_progress(kind, data, from) {
+        ok(some(j)) => {
+            var writer = JsonWriter.new()
+            writer.tree(sorted(j))
+            Outcome.Done { output: [Member { key: "json", value: Json.Str(writer.into_string()) }], blobs: [] }
+        },
+        ok(none) => Outcome.Done { output: [Member { key: "loads", value: Json.Bool(false) }], blobs: [] },
+        err(why) => Outcome.Unimplemented(why),
+    }
+}
+
+fn fix_progress(kind: String, data: own Json, from: i32) -> Json? ! String {
+    if kind == "stats" {
+        return try fix_stats(data, from, DATA_VERSION)
+    }
+    return try fix_advancements(data, from, DATA_VERSION)
+}
+
+// `json` with each object's members sorted by name.
+fn sorted(json: own Json) -> Json {
+    return match json {
+        Json.Object(members) => {
+            var names = List<String>()
+            for m in members {
+                names.push(m.key.copy())
+            }
+            names.sort()
+            var out = List<Member>()
+            for n in names {
+                for m in members {
+                    if m.key == n {
+                        out.push(Member { key: n.copy(), value: sorted(m.value.copy()) })
+                        break
+                    }
+                }
+            }
+            Json.Object(out)
+        },
+        Json.Array(items) => {
+            var out = List<Json>()
+            for e in items {
+                out.push(sorted(e.copy()))
+            }
+            Json.Array(out)
+        },
+        other => other,
+    }
+}
+
+// The data of `kind` upgraded from `from`.
+fn upgrade(kind: String, root: own JavaHashMap<String, Tag>, from: i32, context: ChunkContext) -> JavaHashMap<String, Tag>? ! String {
+    if kind == "structure" {
+        return try fix_structure(root, from)
+    }
+    if kind == "chunk" {
+        return try fix_chunk(root, from, context)
+    }
+    if kind == "entity_chunk" {
+        return try fix_entity_chunk(root, from)
+    }
+    if kind == "player" {
+        return try fix_player(root, from)
+    }
+    if kind == "level" {
+        return try fix_level(root, from)
+    }
+    if kind == "world_gen_settings" {
+        return try fix_world_gen_settings(root, from, DATA_VERSION)
+    }
+    if kind.starts_with("saved_data_") {
+        return try fix_saved_data(kind["saved_data_".len()..], root, from, DATA_VERSION)
+    }
+    return some(fix_poi_chunk(root, from))
 }

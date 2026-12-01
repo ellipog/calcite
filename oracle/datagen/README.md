@@ -126,6 +126,26 @@ calx oracle/datagen/entity_facts.calx
 
 `categories` lists the `MobCategory` names in order. Each of `types`, in ID order, has its category; whether it can be summoned, is immune to fire, can spawn far from players and is allowed in peaceful; the block tag it's immune to; its spawn box's half width and height; and its `spawn_group`, which of the four kinds of type `isValidSpawn` treats differently it is: any other, immune to fire, ocelots and parrots, and polar bears. A type registered in `SpawnPlacements` also has its `placement`, `heightmap` and `rule`, the class and method of its spawn predicate. The predicates are lambdas and method references, so `EntityFacts` reads `SpawnPlacements`' class initializer with `java.lang.classfile` to find which method each type's is. `states` has a number for each block state, in ID order: bit 0 whether it's a signal source, and bit 1 + g whether `isValidSpawn` holds for spawn group g. `attributes` has each attribute, in ID order, with its `default`, the `min` and `max` `RangedAttribute.sanitizeValue` keeps it between, and whether it's `synced` to clients; `player_attributes` has those `DefaultAttributes` gives a player, in ID order, each with its `base` (D375); `type_attributes` has every type `DefaultAttributes` has a supplier for, by type ID, each with its attributes' IDs and bases (D398). And what pathfinding reads of each state (D409): `paths`, a number for each state, bits 2t and 2t + 1 what `isPathfindable` gives for the t-th of `LAND`, `WATER` and `AIR`, never, always, where its fluid is in `#water` or where it isn't in `#lava`, which `PathFacts` tells apart by asking with no fluid in either tag and with every fluid in both, and from bit 6 the class `getPathTypeFromState` asks about that it is, a door open, shut and opened by hand or not, a rail, leaves or a shut fence gate; `path_type_names` and `path_maluses`, `PathType`'s in its order; and, once `EntityFacts` has loaded vanilla's tags and checked every state's path type worked out from its facts and those tags against vanilla's own `getPathTypeFromState`, failing if any differ, `path_types`, what that gives each state, and `path_block_tags` and `path_fluid_tags`, the tags it reads with vanilla's blocks and fluids in them, for Calcite's test.
 
+### `schema_fields_4423.json`
+
+The fields vanilla's data fixer reads into the type at the top of each entity type's data and a player's, in schema 4423, which 4424's `AddFieldFix` keeps when it gives a locator bar icon back as the rest of the data, and the schemas each entity and block entity ID is in, from `DataFixerUpper`'s schemas, since data is read in the schema of its own version and one whose ID that schema hasn't isn't read into the type (CAL-74). [`schema_fields.calx`](schema_fields.calx) asks the vanilla adapter's `SchemaFields`, which walks the schema's types (`V4423` and those it inherits), and writes `src/datafix/typed_fields.calx` from it:
+
+```sh
+calx oracle/datagen/schema_fields.calx
+```
+
+`entities` has each entity type's fields, those every entity has with its own; `entity_tree` the passengers around each; `player` a player's; and `kinds` what each field's value has to be for the type to read it: `list`, `items` (a list of maps), `entity` (a map) or `any`.
+
+### `legacy_fixes.json`
+
+The tables vanilla's data fixes before 1.17 (data version 2700) work from (CAL-74). [`legacy_fixes.calx`](legacy_fixes.calx) asks the vanilla adapter's `LegacyFixes`, and writes `src/datafix/legacy_tables.calx` from it:
+
+```sh
+calx oracle/datagen/legacy_fixes.calx
+```
+
+`fixes` has each fix before 2700 in the fixer's order, with its key and class, and for a rename of items, blocks, entities, biomes, recipes, advancements or statistics, what it renames. A rename's table is read by what it does: its function is asked about every name the fixes hold (the string constants of `DataFixers` and of each fix's class, the keys of the maps it closes over and of its class's static maps), and the table has each one it changes. `stats_counter` has `StatsCounterFix`'s tables; `block_states` `BlockStateData`'s state of each legacy ID and data value, each block's default and the legacy names' IDs; `item_flattening` `ItemStackTheFlatteningFix`'s names and the items that keep their damage; and `item_ids` `ItemIdFix`'s numeric IDs.
+
 ### `command_tree.json`
 
 The dedicated server's command tree (D552, [CAL-165](https://acta.aaenz.no/aaen-studios/calcite#CAL-165)). The reports' `commands.json` sorts each node's children by name, but the commands packet numbers the nodes breadth first in the order vanilla registered them, and says which need a permission, so [`command_tree.calx`](command_tree.calx) asks the vanilla adapter's `CommandTree`, which walks vanilla's own `Commands` as a dedicated server builds it:

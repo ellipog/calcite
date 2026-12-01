@@ -1,0 +1,642 @@
+/// Vanilla's data fixes of saved data, the files of a `data` folder, as `SavedDataStorage` runs
+/// them with the type's `DataFixTypes.SAVED_DATA_*` as it reads a file saved by an older game:
+/// raids' renames (2514, 4309), forced chunks as tickets (4297, 4309), random sequences' settings
+/// (3565), the scoreboard's display slots (3566) and its objectives' criteria renamed, maps'
+/// frames and banners (3807.1, 3813), the world border's warning time (4657), legacy structures'
+/// pool features (2701), world generation settings, and the texts in the scoreboard, maps and
+/// boss bars, each as the text fixes leave them.
+module datafix.saved
+
+import datafix.blocks.{rename_block_between}
+import datafix.chunk.{feature_pool_start}
+import datafix.fixes.{OLDEST, Run, fix_keys, rename_item, reversed, texts_at}
+import datafix.older.{dimension_name}
+import datafix.util.{block_pos, inline_block_pos, rename, rename_block_pos, string_at}
+import datafix.world_gen.{fix_world_gen_settings}
+import nbt.tag.{Tag}
+
+/// The kind of saved data whose type is `id`, the lower-case name of its `DataFixTypes` without
+/// `saved_data_`, as the type's `SavedDataType` names it: `raids` for `minecraft:raids`,
+/// `forced_chunks` for `minecraft:chunk_tickets`, `map_data` for a map, `command_storage` for any
+/// namespace's command storage. `none` for a type vanilla has no fixes for, such as Calcite's own.
+pub fn saved_kind(namespace: String, path: String) -> String? {
+    if path == "command_storage" {
+        return some(String("command_storage"))
+    }
+    if namespace != "minecraft" {
+        return none
+    }
+    if path == "chunk_tickets" {
+        return some(String("forced_chunks"))
+    }
+    if path == "maps/last_id" {
+        return some(String("map_index"))
+    }
+    if path.starts_with("maps/") {
+        return some(String("map_data"))
+    }
+    let plain: List<str> = ["custom_boss_events", "ender_dragon_fight", "game_rules", "raids", "random_sequences", "scheduled_events", "scoreboard", "stopwatches", "wandering_trader", "weather", "world_border", "world_clocks", "world_gen_settings"]
+    for k in plain {
+        if path == k {
+            return some(String(k))
+        }
+    }
+    return none
+}
+
+/// A saved data file's compound, its `data` and `DataVersion`, saved at data version `from` as the
+/// type `kind` (`saved_kind`), upgraded to `to` as `DataFixTypes.SAVED_DATA_*` upgrades it, its
+/// `DataVersion` kept as vanilla keeps it. `none` where vanilla's fixer throws. Fails as
+/// unimplemented for what Calcite doesn't port.
+pub fn fix_saved_data(kind: String, given: own JavaHashMap<String, Tag>, from: i32, to: i32) -> JavaHashMap<String, Tag>? ! String {
+    if from >= to {
+        return some(given)
+    }
+    if kind == "map_index" and from < 1925 {
+        // `MapIdFix`: the whole of it in a `data`.
+        var wrapped = JavaHashMap<String, Tag>()
+        wrapped.insert(String("data"), Tag.Compound(given))
+        return some(wrapped)
+    }
+    let remainder: List<str> = ["command_storage", "ender_dragon_fight", "game_rules", "map_index", "scheduled_events", "stopwatches", "wandering_trader", "weather", "world_clocks"]
+    for k in remainder {
+        if kind == k {
+            return some(given)
+        }
+    }
+    var c = given
+    if kind == "world_gen_settings" {
+        match c.remove("data") {
+            some(Tag.Compound(d)) => {
+                match try fix_world_gen_settings(d, from, to) {
+                    some(fixed) => c.insert(String("data"), Tag.Compound(fixed)),
+                    none => return none,
+                }
+            },
+            some(other) => c.insert(String("data"), other),
+            none => {},
+        }
+        return some(c)
+    }
+    let untyped: List<str> = ["raids", "forced_chunks", "random_sequences", "world_border"]
+    var simple = false
+    for k in untyped {
+        if kind == k {
+            simple = true
+        }
+    }
+    if from < OLDEST and not simple {
+        fail "Unimplemented: {kind} saved data from data version {from}, older than the {OLDEST} Calcite upgrades it from"
+    }
+    var keys = List<i32>()
+    if kind == "raids" {
+        keys = [25140, 43090]
+    } else if kind == "forced_chunks" {
+        keys = [42970, 43090]
+    } else if kind == "random_sequences" {
+        keys = [35650]
+    } else if kind == "world_border" {
+        keys = [46570]
+    } else if kind == "structure_feature_indices" {
+        keys = [27010]
+    } else if kind == "scoreboard" {
+        keys = merged(fix_keys(), [27000, 27100, 35660])
+    } else if kind == "map_data" or kind == "custom_boss_events" {
+        keys = merged(fix_keys(), [38071, 38130])
+    } else {
+        fail "Unimplemented: saved data of the kind {kind}"
+    }
+    var data = match c.remove("data") {
+        some(d) => d,
+        none => return some(c),
+    }
+    // The scoreboard's objectives' criteria, unpacked as the objective type is read and packed
+    // again as it's written, which happens when a fix in the range reaches the scoreboard: the
+    // last that does is 5016's, on items in texts' hover events.
+    let criteria = kind == "scoreboard" and from < 5016
+    if criteria {
+        data = each_typed(data, "Objectives", unpack_criterion)
+    }
+    for key in keys {
+        if key <= from * 10 or key > to * 10 {
+            continue
+        }
+        var r = Run { key: key }
+        data = saved_rule(mut r, kind, data)
+        if r.throws {
+            return none
+        }
+        if not r.problems.is_empty() {
+            fail "Unimplemented: {r.problems[0]}, which vanilla's data fixer upgrades from data version {from}"
+        }
+    }
+    if criteria {
+        data = each_typed(data, "Objectives", repack_criterion)
+    }
+    c.insert(String("data"), data)
+    return some(c)
+}
+
+// `a` and `b`, each in order, merged in order, each key once.
+fn merged(a: List<i32>, b: List<i32>) -> List<i32> {
+    var out = List<i32>()
+    var i: usize = 0
+    var j: usize = 0
+    while i < a.len() or j < b.len() {
+        let next = if j >= b.len() or (i < a.len() and a[i] <= b[j]) { a[i] } else { b[j] }
+        if out.is_empty() or out[out.len() - 1] != next {
+            out.push(next)
+        }
+        if i < a.len() and a[i] == next {
+            i += 1
+        }
+        if j < b.len() and b[j] == next {
+            j += 1
+        }
+    }
+    return out
+}
+
+// The fix of `r.key` on a kind's `data`.
+fn saved_rule(r: mut Run, kind: String, data: own Tag) -> Tag {
+    if kind == "random_sequences" {
+        // `tag.emptyMap().set("sequences", tag)`, whatever `data` is.
+        var wrapped = JavaHashMap<String, Tag>()
+        wrapped.insert(String("sequences"), data)
+        return Tag.Compound(wrapped)
+    }
+    let Tag.Compound(m) = data else return data
+    var c = m
+    let k = r.key
+    if kind == "raids" {
+        if k == 25140 {
+            c = updated(c, "Raids", raids_uuids)
+        } else if k == 43090 {
+            if let raids = c.remove("Raids") {
+                c.insert(String("raids"), Tag.List(each_dynamic(raids, fix_raid)))
+            }
+            rename(mut c, "Tick", "tick")
+            rename(mut c, "NextAvailableID", "next_id")
+        }
+    } else if kind == "forced_chunks" {
+        if k == 42970 {
+            if let forced = c.remove("Forced") {
+                var tickets = List<Tag>()
+                for l in longs(forced) {
+                    var t = JavaHashMap<String, Tag>()
+                    t.insert(String("type"), Tag.Str(String("minecraft:forced")))
+                    t.insert(String("level"), Tag.Int(31))
+                    t.insert(String("ticks_left"), Tag.Long(0))
+                    t.insert(String("chunk_pos"), Tag.Long(l))
+                    tickets.push(Tag.Compound(t))
+                }
+                c.insert(String("tickets"), Tag.List(tickets))
+            }
+        } else if k == 43090 {
+            if let tickets = c.remove("tickets") {
+                c.insert(String("tickets"), Tag.List(each_dynamic(tickets, unpack_ticket)))
+            }
+        }
+    } else if kind == "world_border" {
+        if c.contains("warning_time") {
+            let ticks = c["warning_time"].number_int() ?? 15
+            c.insert(String("warning_time"), Tag.Int(ticks * 20))
+        }
+    } else if kind == "structure_feature_indices" {
+        match c.remove("Features") {
+            some(Tag.Compound(features)) => {
+                var out = JavaHashMap<String, Tag>()
+                for (name, f) in features {
+                    out.insert(name.copy(), feature_pool_start(f.copy()))
+                }
+                c.insert(String("Features"), Tag.Compound(out))
+            },
+            some(other) => c.insert(String("Features"), other),
+            none => {},
+        }
+    } else if kind == "scoreboard" {
+        if k == 35660 {
+            match c.remove("DisplaySlots") {
+                some(Tag.Compound(slots)) => {
+                    var out = JavaHashMap<String, Tag>()
+                    for (name, v) in slots {
+                        let renamed = slot_name(name)
+                        if out.contains(renamed) {
+                            // `Collectors.toMap` throws on two values for one key.
+                            r.throws = true
+                            return Tag.Compound(c)
+                        }
+                        out.insert(renamed, v.copy())
+                    }
+                    c.insert(String("DisplaySlots"), Tag.Compound(out))
+                },
+                some(other) => c.insert(String("DisplaySlots"), other),
+                none => {},
+            }
+        }
+        c = typed_list(mut r, c, "Objectives", objective_part)
+        c = typed_list(mut r, c, "Teams", team_part)
+        c = typed_list(mut r, c, "PlayerScores", score_part)
+    } else if kind == "map_data" {
+        if k == 25370 {
+            // `LegacyDimensionIdFix`.
+            if let v = c.remove("dimension") {
+                c.insert(String("dimension"), dimension_name(v))
+            }
+        } else if k == 38071 {
+            if c.contains("banners") and all_compounds(c["banners"]) {
+                if let banners = c.remove("banners") {
+                    c.insert(String("banners"), Tag.List(each_dynamic(banners, banner_pos)))
+                }
+            }
+        } else if k == 38130 {
+            if let frames = c.remove("frames") {
+                c.insert(String("frames"), Tag.List(each_dynamic(frames, map_frame)))
+            }
+            if let banners = c.remove("banners") {
+                c.insert(String("banners"), Tag.List(each_dynamic(banners, map_banner)))
+            }
+        }
+        c = typed_list(mut r, c, "banners", banner_name)
+    } else if kind == "custom_boss_events" {
+        var names = List<String>()
+        for (name, _) in c {
+            names.push(name.copy())
+        }
+        for name in names {
+            match c.remove(name) {
+                some(Tag.Compound(event)) => {
+                    var e = event
+                    texts_at(mut r, mut e, "Name")
+                    c.insert(name.copy(), Tag.Compound(e))
+                },
+                some(other) => c.insert(name.copy(), other),
+                none => {},
+            }
+        }
+    }
+    return Tag.Compound(c)
+}
+
+// `Dynamic.update(key, f)`: the value at `key` through `f`, if it's there.
+fn updated(c: own JavaHashMap<String, Tag>, key: str, f: fn(own Tag) -> Tag) -> JavaHashMap<String, Tag> {
+    var out = c
+    if let v = out.remove(key) {
+        out.insert(String(key), f(v))
+    }
+    return out
+}
+
+// `createList(asStream().map(f))`: each element of a list, or of an array as `NbtOps` streams
+// one, through `f`; nothing for anything else.
+fn each_dynamic(t: own Tag, f: fn(own Tag) -> Tag) -> List<Tag> {
+    var out = List<Tag>()
+    match t {
+        Tag.List(items) => {
+            var left = reversed(items)
+            while let e = left.pop() {
+                out.push(f(e))
+            }
+        },
+        Tag.ByteArray(b) => {
+            for v in b {
+                out.push(f(Tag.Byte(v)))
+            }
+        },
+        Tag.IntArray(a) => {
+            for v in a {
+                out.push(f(Tag.Int(v)))
+            }
+        },
+        Tag.LongArray(a) => {
+            for v in a {
+                out.push(f(Tag.Long(v)))
+            }
+        },
+        _ => {},
+    }
+    return out
+}
+
+// `asLongStream`: the numbers of a list or array, each as a `long`, or none if anything in it
+// isn't a number.
+fn longs(t: Tag) -> List<i64> {
+    var out = List<i64>()
+    match t {
+        Tag.List(items) => {
+            for e in items {
+                let v = e.number_long() else return List<i64>()
+                out.push(v)
+            }
+        },
+        Tag.ByteArray(b) => {
+            for v in b {
+                out.push(i64(v))
+            }
+        },
+        Tag.IntArray(a) => {
+            for v in a {
+                out.push(i64(v))
+            }
+        },
+        Tag.LongArray(a) => {
+            for v in a {
+                out.push(v)
+            }
+        },
+        _ => {},
+    }
+    return out
+}
+
+// `SavedDataUUIDFix` (2514): each raid's heroes from two longs to four ints, those that have
+// both.
+fn raids_uuids(t: own Tag) -> Tag {
+    return Tag.List(each_dynamic(t, raid_heroes))
+}
+
+fn raid_heroes(t: own Tag) -> Tag {
+    let Tag.Compound(m) = t else return t
+    var c = m
+    if let heroes = c.remove("HeroesOfTheVillage") {
+        c.insert(String("HeroesOfTheVillage"), Tag.List(each_dynamic(heroes, hero_uuid)))
+    }
+    return Tag.Compound(c)
+}
+
+fn hero_uuid(t: own Tag) -> Tag {
+    let Tag.Compound(m) = t else return t
+    let most = if m.contains("UUIDMost") { m["UUIDMost"].number_long() ?? 0 } else { 0 }
+    let least = if m.contains("UUIDLeast") { m["UUIDLeast"].number_long() ?? 0 } else { 0 }
+    if most == 0 or least == 0 {
+        return Tag.Compound(m)
+    }
+    return Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)])
+}
+
+// `RaidRenamesDataFix.fixRaid` (4309).
+fn fix_raid(t: own Tag) -> Tag {
+    let Tag.Compound(m) = t else return t
+    var c = m
+    inline_block_pos(mut c, "CX", "CY", "CZ", "center")
+    let renames: List<(str, str)> = [("Id", "id"), ("Started", "started"), ("Active", "active"), ("TicksActive", "ticks_active"), ("BadOmenLevel", "raid_omen_level"), ("GroupsSpawned", "groups_spawned"), ("PreRaidTicks", "cooldown_ticks"), ("PostRaidTicks", "post_raid_ticks"), ("TotalHealth", "total_health"), ("NumGroups", "group_count"), ("Status", "status"), ("HeroesOfTheVillage", "heroes_of_the_village")]
+    for (from, to) in renames {
+        rename(mut c, from, to)
+    }
+    return Tag.Compound(c)
+}
+
+// `ChunkTicketUnpackPosFix` (4309): a ticket's chunk, packed in a long, as two ints.
+fn unpack_ticket(t: own Tag) -> Tag {
+    let Tag.Compound(m) = t else return t
+    var c = m
+    if c.contains("chunk_pos") {
+        let key = c["chunk_pos"].number_long() ?? 0
+        c.insert(String("chunk_pos"), Tag.IntArray([i32.wrap(key), i32.wrap(key >> 32)]))
+    }
+    return Tag.Compound(c)
+}
+
+// `ScoreboardDisplaySlotFix`'s renames.
+fn slot_name(name: String) -> String {
+    let named: List<str> = ["list", "sidebar", "below_name", "sidebar.team.black", "sidebar.team.dark_blue", "sidebar.team.dark_green", "sidebar.team.dark_aqua", "sidebar.team.dark_red", "sidebar.team.dark_purple", "sidebar.team.gold", "sidebar.team.gray", "sidebar.team.dark_gray", "sidebar.team.blue", "sidebar.team.green", "sidebar.team.aqua", "sidebar.team.red", "sidebar.team.light_purple", "sidebar.team.yellow", "sidebar.team.white"]
+    for i in 0..named.len() {
+        if name == "slot_{i}" {
+            return String(named[i])
+        }
+    }
+    return name.copy()
+}
+
+// Whether `t` is a list the schema reads as a list of compounds: every element a compound.
+fn all_compounds(t: Tag) -> bool {
+    let Tag.List(items) = t else return false
+    for e in items {
+        match e {
+            Tag.Compound(_) => {},
+            _ => return false,
+        }
+    }
+    return true
+}
+
+// The list at `key`, where it reads as a list of compounds, each through `f`.
+fn typed_list(r: mut Run, c: own JavaHashMap<String, Tag>, key: str, f: fn(mut Run, own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var out = c
+    if not out.contains(key) or not all_compounds(out[key]) {
+        return out
+    }
+    match out.remove(key) {
+        some(Tag.List(items)) => {
+            var fixed = List<Tag>()
+            var left = reversed(items)
+            while let e = left.pop() {
+                match e {
+                    Tag.Compound(m) => fixed.push(Tag.Compound(f(mut r, m))),
+                    other => fixed.push(other),
+                }
+            }
+            out.insert(String(key), Tag.List(fixed))
+        },
+        some(other) => out.insert(String(key), other),
+        none => {},
+    }
+    return out
+}
+
+// The list at `key` of `data`, where it reads as a list of compounds, each through `f`.
+fn each_typed(data: own Tag, key: str, f: fn(own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag>) -> Tag {
+    let Tag.Compound(m) = data else return data
+    var c = m
+    if not c.contains(key) or not all_compounds(c[key]) {
+        return Tag.Compound(c)
+    }
+    match c.remove(key) {
+        some(Tag.List(items)) => {
+            var fixed = List<Tag>()
+            var left = reversed(items)
+            while let e = left.pop() {
+                match e {
+                    Tag.Compound(o) => fixed.push(Tag.Compound(f(o))),
+                    other => fixed.push(other),
+                }
+            }
+            c.insert(String(key), Tag.List(fixed))
+        },
+        some(other) => c.insert(String(key), other),
+        none => {},
+    }
+    return Tag.Compound(c)
+}
+
+// --- Objectives' criteria ----------------------------------------------------------------------
+
+// `V1451_6.UNPACK_OBJECTIVE_ID`: a criterion's name, `minecraft.mined:minecraft.stone`, as its
+// type and ID, `_special` for one without a colon or that isn't two identifiers.
+fn unpack_criterion(o: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var c = o
+    let name = string_at(c, "CriteriaName") else return c
+    var kind = String("_special")
+    var id = name.copy()
+    if let colon = name.find(":") {
+        if let stat_type = by_separator(name[..colon]) {
+            if let stat_id = by_separator(name[colon + 1..]) {
+                kind = stat_type
+                id = stat_id
+            }
+        }
+    }
+    var t = JavaHashMap<String, Tag>()
+    t.insert(String("type"), Tag.Str(kind))
+    t.insert(String("id"), Tag.Str(id))
+    c.insert(String("CriteriaType"), Tag.Compound(t))
+    return c
+}
+
+// `V1451_6.REPACK_OBJECTIVE_ID`: the type and ID back as the criterion's name, each with a dot
+// between its namespace and path.
+fn repack_criterion(o: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var c = o
+    let t = match c.remove("CriteriaType") {
+        some(Tag.Compound(t)) => t,
+        some(other) => {
+            c.insert(String("CriteriaType"), other)
+            return c
+        },
+        none => return c,
+    }
+    let kind = string_at(t, "type") ?? String()
+    let id = string_at(t, "id") ?? String()
+    if not t.contains("type") or not t.contains("id") or string_at(t, "type") == none or string_at(t, "id") == none {
+        c.insert(String("CriteriaType"), Tag.Compound(t))
+        return c
+    }
+    let name = if kind == "_special" { id } else { "{dotted(kind)}:{dotted(id)}" }
+    c.insert(String("CriteriaName"), Tag.Str(name))
+    return c
+}
+
+// `Identifier.bySeparator(s, '.')`: the identifier `s` names with a dot between its namespace
+// and path, `minecraft` if it has none, or `none` where it isn't one.
+fn by_separator(s: String) -> String? {
+    var namespace = String("minecraft")
+    var path = s.copy()
+    if let dot = s.find(".") {
+        if dot != 0 {
+            namespace = s[..dot]
+        }
+        path = s[dot + 1..]
+    }
+    for ch in namespace.chars() {
+        let u = u32(ch)
+        let fine = (u >= 97 and u <= 122) or (u >= 48 and u <= 57) or u == 95 or u == 45 or u == 46
+        if not fine {
+            return none
+        }
+    }
+    for ch in path.chars() {
+        let u = u32(ch)
+        let fine = (u >= 97 and u <= 122) or (u >= 48 and u <= 57) or u == 95 or u == 45 or u == 46 or u == 47
+        if not fine {
+            return none
+        }
+    }
+    return some("{namespace}:{path}")
+}
+
+// `packNamespacedWithDot`.
+fn dotted(location: String) -> String {
+    if let colon = location.find(":") {
+        return "{location[..colon]}.{location[colon + 1..]}"
+    }
+    return "minecraft.{location}"
+}
+
+// An objective: its criterion's block or item renamed as the fix of `r.key` renames them, and
+// its display name.
+fn objective_part(r: mut Run, o: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var c = o
+    texts_at(mut r, mut c, "DisplayName")
+    match c.remove("CriteriaType") {
+        some(Tag.Compound(t)) => {
+            var tc = t
+            let kind = string_at(tc, "type") ?? String()
+            if let id = string_at(tc, "id") {
+                let items: List<str> = ["minecraft:crafted", "minecraft:used", "minecraft:broken", "minecraft:picked_up", "minecraft:dropped"]
+                var renamed = id.copy()
+                if kind == "minecraft:mined" {
+                    renamed = rename_block_between(id, r.key - 1, r.key)
+                } else if kind == "minecraft:custom" {
+                    // `StatsRenameFix` (2710) renames the statistic in objectives too.
+                    if r.key == 27100 and id == "minecraft:play_one_minute" {
+                        renamed = String("minecraft:play_time")
+                    }
+                } else {
+                    for i in items {
+                        if kind == i {
+                            renamed = rename_item(r.key, id)
+                        }
+                    }
+                }
+                tc.insert(String("id"), Tag.Str(renamed))
+            }
+            c.insert(String("CriteriaType"), Tag.Compound(tc))
+        },
+        some(other) => c.insert(String("CriteriaType"), other),
+        none => {},
+    }
+    return c
+}
+
+fn team_part(r: mut Run, o: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var c = o
+    texts_at(mut r, mut c, "MemberNamePrefix")
+    texts_at(mut r, mut c, "MemberNameSuffix")
+    texts_at(mut r, mut c, "DisplayName")
+    return c
+}
+
+fn score_part(r: mut Run, o: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var c = o
+    texts_at(mut r, mut c, "display")
+    return c
+}
+
+// --- Maps --------------------------------------------------------------------------------------
+
+// `MapBannerBlockPosFormatFix` (3807.1): a banner's position as three ints.
+fn banner_pos(t: own Tag) -> Tag {
+    let Tag.Compound(m) = t else return t
+    var c = m
+    if let p = c.remove("Pos") {
+        c.insert(String("Pos"), block_pos(p))
+    }
+    return Tag.Compound(c)
+}
+
+// A banner's name, a text since 3813's schema.
+fn banner_name(r: mut Run, o: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var c = o
+    texts_at(mut r, mut c, "name")
+    return c
+}
+
+// `BlockPosFormatAndRenamesFix.fixMapSavedData` (3813): a frame's fields.
+fn map_frame(t: own Tag) -> Tag {
+    let Tag.Compound(m) = t else return t
+    var c = m
+    rename_block_pos(mut c, "Pos", "pos")
+    rename(mut c, "Rotation", "rotation")
+    rename(mut c, "EntityId", "entity_id")
+    return Tag.Compound(c)
+}
+
+// A banner's fields.
+fn map_banner(t: own Tag) -> Tag {
+    let Tag.Compound(m) = t else return t
+    var c = m
+    rename(mut c, "Pos", "pos")
+    rename(mut c, "Color", "color")
+    rename(mut c, "Name", "name")
+    return Tag.Compound(c)
+}

@@ -1,0 +1,362 @@
+/// Vanilla's data fixes of players' statistics and advancements, the JSON files of
+/// `players/stats` and `players/advancements`, as `ServerStatsCounter` and `PlayerAdvancements`
+/// run `DataFixTypes.STATS` and `DataFixTypes.ADVANCEMENTS` on them as they read them:
+/// `StatsCounterFix` (1451.6), which puts 1.12's statistics in groups, `StatsRenameFix` (1510,
+/// 2710), the renames of blocks, items and entities in statistics, `AdvancementsFix` (1501),
+/// `AdvancementsRenameFix` (2100, 2503, 2846, 4311, 4769), `CriteriaRenameFix` (3086, 3097), and
+/// the biomes and entities renamed in the typed advancements' criteria. The renames before 2700
+/// come from `datafix.legacy`.
+///
+/// The schema types some of each: statistics' groups of blocks, items and entities, and four
+/// advancements' criteria. Where a fix in the range reaches the type, the typed parts are read
+/// and written again, which puts `minecraft:` before a name without a namespace and reads a
+/// statistic as an `int`. A part that doesn't read, such as a group with a value that isn't a
+/// number, isn't typed, and stays as it was. Two names a rename makes one are kept as one, the
+/// last one's value, in a group or criteria the schema types, and make the fixer throw elsewhere,
+/// as `updateMapValues` collects them into a map that takes no key twice.
+module datafix.progress
+
+import datafix.blocks.{rename_block_between}
+import datafix.chunk.{rename_biome}
+import datafix.fixes.{rename_item}
+import datafix.legacy.{Renames, legacy_renames, stats_counter}
+import datafix.util.{namespaced}
+import json.gson.{int_value}
+import json.tree.{Json, Member}
+
+// `StatsCounterFix`, 1451.6, which puts the statistics of 1.12 and before in their groups.
+const STATS_COUNTER: i32 = 14516
+
+// The last fix that reaches statistics: 5012's rename of explorer maps.
+const STATS_LAST: i32 = 5012
+
+// The last fix that reaches advancements: 4769's rename of stonecutter recipes' advancements.
+const ADVANCEMENTS_LAST: i32 = 4769
+
+/// A statistics file's JSON, saved at data version `from`, upgraded to `to` as
+/// `DataFixTypes.STATS` upgrades it, its `DataVersion` kept. `none` where vanilla's fixer throws.
+pub fn fix_stats(given: own Json, from: i32, to: i32) -> Json? ! String {
+    if from >= to or from >= STATS_LAST {
+        return some(given)
+    }
+    var data = given
+    if from * 10 < STATS_COUNTER and STATS_COUNTER <= to * 10 {
+        data = stats_counter(data)
+    }
+    let legacy = legacy_renames()
+    let Json.Object(members) = data else return some(data)
+    var out = List<Member>()
+    for m in members {
+        if m.key != "stats" {
+            out.push(Member { key: m.key.copy(), value: m.value.copy() })
+            continue
+        }
+        let Json.Object(groups) = m.value.copy() else {
+            out.push(Member { key: m.key.copy(), value: m.value.copy() })
+            continue
+        }
+        var fixed_groups = List<Member>()
+        for g in groups {
+            let fixed = stat_group(legacy, g.key, g.value, from, to) else return none
+            fixed_groups.push(Member { key: g.key.copy(), value: fixed })
+        }
+        out.push(Member { key: m.key.copy(), value: Json.Object(fixed_groups) })
+    }
+    return some(Json.Object(out))
+}
+
+// What a group's names are: 0 a block, 1 an item, 2 an entity, 3 a custom statistic.
+fn group_kind(name: String) -> i32 {
+    if name == "minecraft:mined" {
+        return 0
+    }
+    let items: List<str> = ["minecraft:crafted", "minecraft:used", "minecraft:broken", "minecraft:picked_up", "minecraft:dropped"]
+    for i in items {
+        if name == i {
+            return 1
+        }
+    }
+    if name == "minecraft:killed" or name == "minecraft:killed_by" {
+        return 2
+    }
+    if name == "minecraft:custom" {
+        return 3
+    }
+    return -1
+}
+
+// A group, as the schema types it if it's one it knows and reads: each name renamed by the fixes
+// in the range, and each value an `int`. `none` where the fixer throws. The schema types groups
+// from `StatsCounterFix` on.
+fn stat_group(legacy: Renames, name: String, value: Json, from: i32, to: i32) -> Json? {
+    let kind = group_kind(name)
+    if kind < 0 {
+        return some(value.copy())
+    }
+    let Json.Object(entries) = value else return some(value.copy())
+    for e in entries {
+        match e.value {
+            Json.Number(_) => {},
+            _ => return some(value.copy()),
+        }
+    }
+    var keys = List<String>()
+    var values = List<i32>()
+    for e in entries {
+        let Json.Number(text) = e.value else return some(value.copy())
+        let v = int_value(text) else return none
+        var key = namespaced(e.key)
+        // The renames before 2700, from the counter fix on.
+        let after = if from * 10 > STATS_COUNTER { from * 10 } else { STATS_COUNTER }
+        let kinds: List<str> = ["block", "item", "entity", "stat"]
+        key = legacy.apply(kinds[usize.wrap(kind)], key, after, to * 10)
+        if kind == 0 {
+            key = rename_block_between(key, from * 10, to * 10)
+        } else if kind == 1 {
+            for k in [27170, 34380, 34470, 36920, 38000, 45410, 50120] {
+                if k > from * 10 and k <= to * 10 {
+                    key = namespaced(rename_item(k, key))
+                }
+            }
+        } else if kind == 3 {
+            if 27100 > from * 10 and 27100 <= to * 10 and key == "minecraft:play_one_minute" {
+                key = String("minecraft:play_time")
+            }
+        }
+        put(mut keys, mut values, key, v)
+    }
+    var out = List<Member>()
+    for i in 0..keys.len() {
+        out.push(Member { key: keys[i].copy(), value: Json.Number("{values[i]}") })
+    }
+    return some(Json.Object(out))
+}
+
+// `key` given `v`, where it first came if it's there already, as a JSON object takes a key again.
+fn put(keys: mut List<String>, values: mut List<i32>, key: own String, v: i32) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            values[i] = v
+            return
+        }
+    }
+    keys.push(key)
+    values.push(v)
+}
+
+/// An advancements file's JSON, without its `DataVersion`, as `DataFixTypes.wrapCodec` takes it
+/// out, saved at data version `from`, upgraded to `to` as `DataFixTypes.ADVANCEMENTS` upgrades
+/// it. `none` where vanilla's fixer throws.
+pub fn fix_advancements(given: own Json, from: i32, to: i32) -> Json? ! String {
+    if from >= to or from >= ADVANCEMENTS_LAST {
+        return some(given)
+    }
+    let Json.Object(members) = given else return some(given)
+    let legacy = legacy_renames()
+    var all = members
+    // The typed advancements' criteria, their names read as the schema types them.
+    for i in 0..all.len() {
+        let biomes = all[i].key == "minecraft:adventure/adventuring_time"
+        let entities = all[i].key == "minecraft:adventure/kill_a_mob" or all[i].key == "minecraft:adventure/kill_all_mobs" or all[i].key == "minecraft:husbandry/bred_all_animals"
+        if biomes or entities {
+            all[i].value = typed_criteria(legacy, all[i].value, biomes, from, to)
+        }
+    }
+    var keys = legacy.keys_of("advancement")
+    for k in [28460, 30860, 30970, 43110, 47690] {
+        keys.push(k)
+    }
+    for key in keys {
+        if key <= from * 10 or key > to * 10 {
+            continue
+        }
+        if key == 30860 or key == 30970 {
+            let fixed = catalogue(all, key) else return none
+            all = fixed
+        } else {
+            let fixed = renamed_advancements(legacy, all, key) else return none
+            all = fixed
+        }
+    }
+    return some(Json.Object(all))
+}
+
+// An advancement the schema types, its criteria's names namespaced and, for biomes, renamed, if
+// its criteria read: an object whose values are all strings.
+fn typed_criteria(legacy: Renames, value: Json, biomes: bool, from: i32, to: i32) -> Json {
+    let Json.Object(fields) = value else return value.copy()
+    var out = List<Member>()
+    for f in fields {
+        if f.key != "criteria" {
+            out.push(Member { key: f.key.copy(), value: f.value.copy() })
+            continue
+        }
+        var typed = true
+        match f.value {
+            Json.Object(criteria) => {
+                for c in criteria {
+                    match c.value {
+                        Json.Str(_) => {},
+                        _ => typed = false,
+                    }
+                }
+            },
+            _ => typed = false,
+        }
+        if not typed {
+            out.push(Member { key: f.key.copy(), value: f.value.copy() })
+            continue
+        }
+        let Json.Object(criteria) = f.value.copy() else continue
+        var keys = List<String>()
+        var values = List<Json>()
+        for c in criteria {
+            var key = namespaced(c.key)
+            key = legacy.apply(if biomes { "biome" } else { "entity" }, key, from * 10, to * 10)
+            if biomes {
+                for k in [28380, 28430] {
+                    if k > from * 10 and k <= to * 10 {
+                        key = rename_biome(k, key)
+                    }
+                }
+            }
+            var found = false
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    values[i] = c.value.copy()
+                    found = true
+                }
+            }
+            if not found {
+                keys.push(key)
+                values.push(c.value.copy())
+            }
+        }
+        var fixed = List<Member>()
+        for i in 0..keys.len() {
+            fixed.push(Member { key: keys[i].copy(), value: values[i].copy() })
+        }
+        out.push(Member { key: f.key.copy(), value: Json.Object(fixed) })
+    }
+    return Json.Object(out)
+}
+
+// Whether `key` is one of the advancements the schema types, which the renames of the rest don't
+// reach.
+fn typed_advancement(key: String) -> bool {
+    return key == "minecraft:adventure/adventuring_time" or key == "minecraft:adventure/kill_a_mob" or key == "minecraft:adventure/kill_all_mobs" or key == "minecraft:husbandry/bred_all_animals"
+}
+
+// `AdvancementsRenameFix` at `key`: the advancements the schema doesn't type, renamed. `none` where
+// two become one.
+fn renamed_advancements(legacy: Renames, all: List<Member>, key: i32) -> List<Member>? {
+    var out = List<Member>()
+    for m in all {
+        if typed_advancement(m.key) {
+            out.push(Member { key: m.key.copy(), value: m.value.copy() })
+            continue
+        }
+        // `createRenamer`: the namespaced ID looked up, the ID as it was if it isn't renamed;
+        // 1501's `AdvancementsFix` looks the ID up as it is.
+        var name = advancement_rename(key, m.key)
+        if name == m.key {
+            let full = if key == 15010 { m.key.copy() } else { namespaced(m.key) }
+            let renamed = legacy.apply("advancement", full.copy(), key - 1, key)
+            if renamed != full {
+                name = renamed
+            }
+        }
+        for o in out {
+            if o.key == name and not typed_advancement(o.key) {
+                return none
+            }
+        }
+        out.push(Member { key: name, value: m.value.copy() })
+    }
+    return some(out)
+}
+
+// The renames of advancements at `key`.
+fn advancement_rename(key: i32, id: String) -> String {
+    var renames = List<(str, str)>()
+    if key == 28460 {
+        renames = [("minecraft:husbandry/play_jukebox_in_meadows", "minecraft:adventure/play_jukebox_in_meadows"), ("minecraft:adventure/caves_and_cliff", "minecraft:adventure/fall_from_world_height"), ("minecraft:adventure/ride_strider_in_overworld_lava", "minecraft:nether/ride_strider_in_overworld_lava")]
+    } else if key == 43110 {
+        renames = [("minecraft:nether/use_lodestone", "minecraft:adventure/use_lodestone")]
+    } else if key == 47690 {
+        renames = [
+            ("minecraft:recipes/building_blocks/chiseled_stone_bricks_stone_from_stonecutting", "minecraft:recipes/building_blocks/chiseled_stone_bricks_from_stone_stonecutting"),
+            ("minecraft:recipes/building_blocks/end_stone_brick_slab_from_end_stone_brick_stonecutting", "minecraft:recipes/building_blocks/end_stone_brick_slab_from_end_stone_bricks_stonecutting"),
+            ("minecraft:recipes/building_blocks/end_stone_brick_stairs_from_end_stone_brick_stonecutting", "minecraft:recipes/building_blocks/end_stone_brick_stairs_from_end_stone_bricks_stonecutting"),
+            ("minecraft:recipes/decorations/end_stone_brick_wall_from_end_stone_brick_stonecutting", "minecraft:recipes/decorations/end_stone_brick_wall_from_end_stone_bricks_stonecutting"),
+            ("minecraft:recipes/building_blocks/mossy_stone_brick_slab_from_mossy_stone_brick_stonecutting", "minecraft:recipes/building_blocks/mossy_stone_brick_slab_from_mossy_stone_bricks_stonecutting"),
+            ("minecraft:recipes/building_blocks/mossy_stone_brick_stairs_from_mossy_stone_brick_stonecutting", "minecraft:recipes/building_blocks/mossy_stone_brick_stairs_from_mossy_stone_bricks_stonecutting"),
+            ("minecraft:recipes/building_blocks/mossy_stone_brick_wall_from_mossy_stone_brick_stonecutting", "minecraft:recipes/decorations/mossy_stone_brick_wall_from_mossy_stone_bricks_stonecutting"),
+            ("minecraft:recipes/building_blocks/prismarine_brick_slab_from_prismarine_stonecutting", "minecraft:recipes/building_blocks/prismarine_brick_slab_from_prismarine_bricks_stonecutting"),
+            ("minecraft:recipes/building_blocks/prismarine_brick_stairs_from_prismarine_stonecutting", "minecraft:recipes/building_blocks/prismarine_brick_stairs_from_prismarine_bricks_stonecutting"),
+            ("minecraft:recipes/building_blocks/quartz_slab_from_stonecutting", "minecraft:recipes/building_blocks/quartz_slab_from_quartz_block_stonecutting"),
+            ("minecraft:recipes/decorations/stone_brick_walls_from_stone_stonecutting", "minecraft:recipes/decorations/stone_brick_wall_from_stone_stonecutting"),
+        ]
+    }
+    // `createRenamer`: the namespaced ID looked up, the ID as it was if it isn't renamed.
+    let full = namespaced(id)
+    for (a, b) in renames {
+        if full == a {
+            return String(b)
+        }
+    }
+    return id.copy()
+}
+
+// `CriteriaRenameFix` at `key`, on the cat catalogue's criteria: `none` where two become one.
+fn catalogue(all: List<Member>, key: i32) -> List<Member>? {
+    var out = List<Member>()
+    for m in all {
+        if m.key != "minecraft:husbandry/complete_catalogue" {
+            out.push(Member { key: m.key.copy(), value: m.value.copy() })
+            continue
+        }
+        let Json.Object(fields) = m.value.copy() else {
+            out.push(Member { key: m.key.copy(), value: m.value.copy() })
+            continue
+        }
+        var fixed_fields = List<Member>()
+        for f in fields {
+            if f.key != "criteria" {
+                fixed_fields.push(Member { key: f.key.copy(), value: f.value.copy() })
+                continue
+            }
+            let Json.Object(criteria) = f.value.copy() else {
+                fixed_fields.push(Member { key: f.key.copy(), value: f.value.copy() })
+                continue
+            }
+            var renamed = List<Member>()
+            for c in criteria {
+                let name = cat_rename(key, c.key)
+                for r in renamed {
+                    if r.key == name {
+                        return none
+                    }
+                }
+                renamed.push(Member { key: name, value: c.value.copy() })
+            }
+            fixed_fields.push(Member { key: f.key.copy(), value: Json.Object(renamed) })
+        }
+        out.push(Member { key: m.key.copy(), value: Json.Object(fixed_fields) })
+    }
+    return some(out)
+}
+
+fn cat_rename(key: i32, name: String) -> String {
+    if key == 30860 {
+        let cats: List<(str, str)> = [("tabby", "tabby"), ("black", "black"), ("red", "red"), ("siamese", "siamese"), ("british_shorthair", "british"), ("calico", "calico"), ("persian", "persian"), ("ragdoll", "ragdoll"), ("white", "white"), ("jellie", "jellie"), ("all_black", "all_black")]
+        for (texture, id) in cats {
+            if name == "textures/entity/cat/{texture}.png" {
+                return "minecraft:{id}"
+            }
+        }
+    } else if key == 30970 and name == "minecraft:british" {
+        return String("minecraft:british_shorthair")
+    }
+    return name.copy()
+}

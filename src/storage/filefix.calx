@@ -1,0 +1,1430 @@
+/// Vanilla's file fixer, `FileFixerUpper`: a world saved before 26.3's layout of folders (data
+/// version 4899) is moved into it as the server starts, before its level data is read.
+///
+/// Vanilla runs its file fixes on a copy-on-write view of the world's folder, so the world isn't
+/// touched until the end. Calcite does the same with a tree of the folder kept in memory: each
+/// file a file of the world or what a fix wrote. The fixes move, delete and write in the tree,
+/// in vanilla's order, with vanilla's checks and lines. Then the new tree is staged in
+/// `filefix/new_world`, the files a fix wrote written there and the rest hard-linked to the
+/// world's own, or, where the file system has no hard links, moved there with a record of the
+/// moves in `filefix/upgrade_in_progress.json` that a server stopped part way continues from.
+/// The staged world takes the old one's place, and the old one is deleted.
+///
+/// The fixes, in their order:
+/// - 1493 `LegacyStructureFileFix`, for worlds from before 1.13, which only checks that no such
+///   world's structures are left to move into its chunks, as Calcite doesn't port that;
+/// - 4772 `ResourcePackLocationFileFix`, `DimensionStorageFileFix`, `PlayerStorageFileFix`,
+///   `LevelDatToSavedDataFileFix` and `RemoveObsoleteFilesFileFix`;
+/// - 4773 `GeneratedStructuresRenameFileFix`;
+/// - 4899 `ReenableSpectatorsGenerateChunksInHardcoreWorldsFileFix`.
+module storage.filefix
+
+import datafix.fixes.{OLDEST, fix_level, fix_level_to, fix_player_to}
+import datafix.world_gen.{fix_world_gen_settings}
+import nbt.tag.{Accounter, Tag}
+import protocol.ids.{DATA_VERSION, game_version}
+import server.log.{Entry}
+import std.c.{CLibrary}
+import std.crypto.{random_bytes}
+import std.env.{os}
+import std.fs.{FsError, Kind, is_file, kind, make_dir, read, read_text, remove_dir, remove_dir_all, remove_file, rename, separator, walk, write, write_text}
+import storage.world.{WorldFolder, exception, exists, gzipped, join, read_gzipped}
+
+/// The newest file fix's version, `latestFileFixerVersion`: a world saved before it is moved.
+pub const LATEST: i32 = 4899
+
+// The first file fix's version: a world saved before it is moved from the start.
+const INTRODUCED: i32 = 4772
+
+// The legacy structures whose saved data `LegacyStructureFileFix` reads, and
+// `RemoveObsoleteFilesFileFix` deletes with the village's.
+fn legacy() -> List<String> {
+    return ["Monument", "Stronghold", "Mineshaft", "Temple", "Mansion", "Fortress", "EndCity"]
+}
+
+/// `FileFixerUpper.requiresFileFixing`: whether a world saved at data version `version` is moved.
+pub fn requires_file_fixing(version: i32) -> bool {
+    let from = if version < INTRODUCED { 0 } else { version }
+    return from < LATEST
+}
+
+/// The level data `unfixed`, the `Data` of the world's `level.dat`, as
+/// `DataFixers.getFileFixer().fix` gives it to `Main`: the world moved into 26.3's layout first if
+/// it was saved before it, then upgraded with `DataFixTypes.LEVEL` and given the game's data
+/// version, `now` as `LastPlayed`, in milliseconds since 1970, and the game's version. What it
+/// logs goes into `lines`. It fails with what vanilla throws, which stops the server, as
+/// `net.minecraft.util.filefix.AbortedFileFixException: ...`, or as unimplemented for what
+/// Calcite doesn't port.
+pub fn fix_world(folder: mut WorldFolder, unfixed: own JavaHashMap<String, Tag>, now: i64, lines: mut List<Entry>) -> JavaHashMap<String, Tag> ! String {
+    var data = unfixed
+    var loaded = version_of(data)
+    if requires_file_fixing(loaded) {
+        lines.push(Entry.info("Starting upgrade for world \"{folder.name}\""))
+        let world = folder.path.copy()
+        let fix_dir = join(world, "filefix")
+        let temp = join(fix_dir, "new_world")
+        let moves = match start_or_continue(world, fix_dir, temp, loaded, now, mut lines) {
+            ok(m) => m,
+            err(Failure.Io(e)) => {
+                fail "net.minecraft.util.filefix.AbortedFileFixException: {e}"
+            },
+            err(Failure.Other(e)) => {
+                fail e
+            },
+        }
+        match swap(mut folder, moves, fix_dir, temp, mut lines) {
+            ok => {},
+            err(Swap.Aborted(e, reverted)) => {
+                if reverted {
+                    cleanup(fix_dir, mut lines)
+                }
+                fail "net.minecraft.util.filefix.AbortedFileFixException: {e}"
+            },
+            err(Swap.Failed(e)) => {
+                fail "net.minecraft.util.filefix.FailedCleanupFileFixException: {e}"
+            },
+        }
+        let main = join(folder.path, "level.dat")
+        var accounter = Accounter.with_quota(104857600)
+        let root = match read(main) {
+            ok(bytes) => match read_gzipped(bytes, mut accounter) {
+                ok(r) => r,
+                err(e) => {
+                    fail "java.io.UncheckedIOException: {e}"
+                },
+            },
+            err(e) => {
+                fail "java.io.UncheckedIOException: {exception(e, main)}"
+            },
+        }
+        data = compound_at(root, "Data")
+        loaded = version_of(data)
+    }
+    let fixed = match try fix_level(data, loaded) {
+        some(f) => f,
+        none => {
+            fail "Unimplemented: a level.dat from data version {loaded}, which vanilla's data fixer upgrades and Calcite doesn't"
+        },
+    }
+    return add_versions(fixed, now)
+}
+
+// What went wrong in `start_or_continue`: an `IOException`, which `fix` wraps as aborted, or
+// anything else, which it lets through.
+enum Failure {
+    Io(String)
+    Other(String)
+}
+
+// What went wrong in `swap`: aborted, with whether every move was put back, or the clean-up
+// failing once the new world was in.
+enum Swap {
+    Aborted(String, bool)
+    Failed(String)
+}
+
+// `startOrContinueFileFixing`: the moves of the world's files that are left to make.
+fn start_or_continue(world: String, fix_dir: String, temp: String, loaded: i32, now: i64, lines: mut List<Entry>) -> List<(String, String)> ! Failure {
+    let progress = join(fix_dir, "upgrade_in_progress.json")
+    if exists(progress) {
+        lines.push(Entry.warn("Found previously interrupted world upgrade, attempting to continue it"))
+        return match read_moves(world, temp, progress) {
+            ok(m) => m,
+            err(e) => {
+                fail Failure.Io(e)
+            },
+        }
+    }
+    if exists(fix_dir) {
+        delete_tree(fix_dir)
+    }
+    match make_dir(fix_dir) {
+        ok => {},
+        err(e) => {
+            fail Failure.Io(exception(e, fix_dir))
+        },
+    }
+    return match fix_on_copy(world, temp, loaded, now, mut lines) {
+        ok(m) => m,
+        err(e) => {
+            cleanup(fix_dir, mut lines)
+            fail e
+        },
+    }
+}
+
+// `deleteDirectory`: what can be deleted under the folder, and it.
+fn delete_tree(dir: String) {
+    match remove_dir_all(dir) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+// `cleanup`: the folder deleted, with vanilla's line if it can't be.
+fn cleanup(dir: String, lines: mut List<Entry>) {
+    delete_tree(dir)
+    if exists(dir) {
+        lines.push(Entry.error("Failed to clean up"))
+    }
+}
+
+// --- The world as the fixes see it ------------------------------------------------------------
+
+// What's at a path of the tree: a folder, a file of the world at its path there, or a file a fix
+// wrote.
+enum Node {
+    Dir(JavaHashMap<String, Node>)
+    Old(String)
+    New(List<u8>)
+}
+
+// The world's folder as the fixes change it, vanilla's `CopyOnWriteFileSystem`.
+struct Tree {
+    world: String
+    root: JavaHashMap<String, Node>
+    // The operations counted and finished, for the progress line.
+    total: i32
+    finished: i32
+}
+
+// `path`'s names after `base`'s, from the top if it starts with `/`, with `.` left out and
+// `..` going up, as a copy-on-write `Path` resolves and normalizes them.
+fn names(base: List<String>, path: String) -> List<String> {
+    var out = if path.starts_with("/") { List<String>() } else { base.copy() }
+    for part in path.split("/") {
+        if part.is_empty() or part == "." {
+            continue
+        }
+        if part == ".." {
+            _ = out.pop()
+            continue
+        }
+        out.push(part.copy())
+    }
+    return out
+}
+
+// A path of the tree as a copy-on-write `Path` writes it, from `/`.
+fn shown(p: List<String>) -> String {
+    return "/{p.join("/")}"
+}
+
+fn parent(p: List<String>) -> List<String> {
+    var out = p.copy()
+    _ = out.pop()
+    return out
+}
+
+fn child(p: List<String>, name: String) -> List<String> {
+    var out = p.copy()
+    out.push(name.copy())
+    return out
+}
+
+// 0 if nothing is at the path, 1 for a folder and 2 for a file.
+fn what_at(dir: JavaHashMap<String, Node>, p: List<String>, at: usize) -> i32 {
+    if at == p.len() {
+        return 1
+    }
+    if not dir.contains(p[at]) {
+        return 0
+    }
+    match dir[p[at]] {
+        Node.Dir(m) => {
+            if at + 1 == p.len() {
+                return 1
+            }
+            return what_at(m, p, at + 1)
+        },
+        _ => return if at + 1 == p.len() { 2 } else { 0 },
+    }
+}
+
+fn names_at(dir: JavaHashMap<String, Node>, p: List<String>, at: usize) -> List<String> {
+    if at == p.len() {
+        var out = List<String>()
+        for (k, _) in dir {
+            out.push(k.copy())
+        }
+        return out
+    }
+    if not dir.contains(p[at]) {
+        return []
+    }
+    match dir[p[at]] {
+        Node.Dir(m) => return names_at(m, p, at + 1),
+        _ => return [],
+    }
+}
+
+fn file_at(dir: JavaHashMap<String, Node>, p: List<String>, at: usize) -> Node? {
+    if at >= p.len() or not dir.contains(p[at]) {
+        return none
+    }
+    match dir[p[at]] {
+        Node.Dir(m) => {
+            if at + 1 == p.len() {
+                return none
+            }
+            return file_at(m, p, at + 1)
+        },
+        Node.Old(path) => return if at + 1 == p.len() { some(Node.Old(path.copy())) } else { none },
+        Node.New(bytes) => return if at + 1 == p.len() { some(Node.New(bytes.copy())) } else { none },
+    }
+}
+
+fn take_at(dir: mut JavaHashMap<String, Node>, p: List<String>, at: usize) -> Node? {
+    if at + 1 == p.len() {
+        return dir.remove(p[at])
+    }
+    if let c = mut dir.find(p[at]) {
+        match mut c {
+            Node.Dir(m) => return take_at(mut m, p, at + 1),
+            _ => return none,
+        }
+    }
+    return none
+}
+
+fn put_at(dir: mut JavaHashMap<String, Node>, p: List<String>, at: usize, node: own Node) -> bool {
+    if at + 1 == p.len() {
+        dir.insert(p[at].copy(), node)
+        return true
+    }
+    if let c = mut dir.find(p[at]) {
+        match mut c {
+            Node.Dir(m) => return put_at(mut m, p, at + 1, node),
+            _ => return false,
+        }
+    }
+    return false
+}
+
+fn make_dirs_at(dir: mut JavaHashMap<String, Node>, p: List<String>, at: usize) -> bool {
+    if at == p.len() {
+        return true
+    }
+    if not dir.contains(p[at]) {
+        dir.insert(p[at].copy(), Node.Dir(JavaHashMap<String, Node>()))
+    }
+    if let c = mut dir.find(p[at]) {
+        match mut c {
+            Node.Dir(m) => return make_dirs_at(mut m, p, at + 1),
+            _ => return false,
+        }
+    }
+    return false
+}
+
+impl Tree {
+    // `CopyOnWriteFileSystem.buildFileTreeFrom`: the world's folder, `filefix` left out. A
+    // symbolic link fails, as vanilla's does.
+    fn of(world: String) -> Tree ! String {
+        var t = Tree { world: world.copy(), root: JavaHashMap<String, Node>(), total: 0, finished: 0 }
+        let found = match walk(world) {
+            ok(f) => f,
+            err(e) => {
+                fail exception(e, world)
+            },
+        }
+        let sep = separator()
+        for e in found {
+            // `walk` gives the folder walked and the names down to each.
+            var rel = e.path[world.len()..]
+            while rel.starts_with(sep) or rel.starts_with("/") {
+                rel = rel[1..]
+            }
+            if rel.is_empty() {
+                continue
+            }
+            let p = names([], rel.replace(sep, "/"))
+            if p.is_empty() or p[0] == "filefix" {
+                continue
+            }
+            match e.kind {
+                Kind.Dir => _ = make_dirs_at(mut t.root, p, 0),
+                Kind.File => _ = put_at(mut t.root, p, 0, Node.Old(p.join("/"))),
+                _ => {
+                    fail "net.minecraft.util.filefix.virtualfilesystem.exception.CowFSSymlinkException: Cannot build copy-on-write file system when symlink is present: {e.path}"
+                },
+            }
+        }
+        return t
+    }
+
+    fn exists(self, p: List<String>) -> bool {
+        return what_at(self.root, p, 0) != 0
+    }
+
+    fn is_dir(self, p: List<String>) -> bool {
+        return what_at(self.root, p, 0) == 1
+    }
+
+    // `Files.list`: the names in a folder, in the order its `HashMap` keeps them.
+    fn list(self, p: List<String>) -> List<String> {
+        return names_at(self.root, p, 0)
+    }
+
+    // The folders in a folder, `FileRelation.directoriesInPath`.
+    fn folders(self, p: List<String>) -> List<List<String>> {
+        var out = List<List<String>>()
+        if not self.is_dir(p) {
+            return out
+        }
+        for n in self.list(p) {
+            let c = child(p, n)
+            if self.is_dir(c) {
+                out.push(c)
+            }
+        }
+        return out
+    }
+
+    // What a file holds, or `none` if it isn't there, `NoSuchFileException`.
+    fn read(self, p: List<String>) -> List<u8>? ! Failure {
+        return match file_at(self.root, p, 0) {
+            some(Node.Old(rel)) => {
+                let real = join(self.world, rel)
+                match read(real) {
+                    ok(b) => some(b),
+                    err(e) => {
+                        fail Failure.Io(exception(e, real))
+                    },
+                }
+            },
+            some(Node.New(b)) => some(b),
+            _ => none,
+        }
+    }
+
+    // A file made to hold `bytes`, with the folders on the way, as `CompressedNbt.writeFile`
+    // writes one.
+    fn write(mut self, p: List<String>, bytes: own List<u8>) ! Failure {
+        if not make_dirs_at(mut self.root, parent(p), 0) {
+            fail Failure.Io("java.nio.file.FileAlreadyExistsException: {shown(parent(p))}")
+        }
+        if self.is_dir(p) {
+            fail Failure.Io("net.minecraft.util.filefix.virtualfilesystem.exception.CowFSFileSystemException: {shown(p)}: not a regular file")
+        }
+        _ = put_at(mut self.root, p, 0, Node.New(bytes))
+    }
+
+    // `FileFixUtil.moveFile`: what's at `from` moved to `to`, both after `base`, if it's there.
+    fn move(mut self, base: List<String>, from: String, to: String) ! Failure {
+        let src = names(base, from)
+        if not self.exists(src) {
+            return
+        }
+        let dst = names(base, to)
+        if self.exists(dst) {
+            fail Failure.Io("java.nio.file.FileAlreadyExistsException: Cannot move file from {from} to {to}: Target already exists")
+        }
+        if not make_dirs_at(mut self.root, parent(dst), 0) {
+            fail Failure.Io("java.nio.file.FileAlreadyExistsException: {shown(parent(dst))}")
+        }
+        if let node = take_at(mut self.root, src, 0) {
+            _ = put_at(mut self.root, dst, 0, node)
+        }
+    }
+
+    // `FileFixUtil.deleteFileOrEmptyDirectory`: a file, or a folder if it's empty, but for a
+    // `.DS_Store`, which goes first.
+    fn delete(mut self, base: List<String>, target: String, lines: mut List<Entry>) {
+        let p = names(base, target)
+        if not self.exists(p) {
+            return
+        }
+        if self.is_dir(p) {
+            let first = self.list(p)
+            if first.len() == 1 and first[0] == ".DS_Store" {
+                _ = take_at(mut self.root, child(p, ".DS_Store"), 0)
+            }
+            let left = self.list(p)
+            if not left.is_empty() {
+                var shown_left = List<String>()
+                for n in left {
+                    shown_left.push(shown(child(p, n)))
+                }
+                lines.push(Entry.warn("Failed to delete directory '{shown(p)}', as it's not empty. Content: [{shown_left.join(", ")}]"))
+                return
+            }
+        }
+        _ = take_at(mut self.root, p, 0)
+    }
+
+    // `upgradeProgress.incrementFinishedOperations`, which logs the progress at most once a
+    // second; the operations take far less, so only the first is.
+    fn finish(mut self, lines: mut List<Entry>) {
+        self.finished += 1
+        if self.finished == 1 and self.total > 0 {
+            let percent = i32.wrap(i64.saturate(f32.nearest(self.finished) / f32.nearest(self.total) * 100.0f32))
+            lines.push(Entry.info("Upgrading progress: {percent}%"))
+        }
+    }
+}
+
+// --- The fixes -----------------------------------------------------------------------------
+
+// `applyFileFixersOnCow`: the fixes run on the tree, the files they wrote staged in `temp` with
+// the folders, and the moves of the rest of the world's files into it.
+fn fix_on_copy(world: String, temp: String, loaded: i32, now: i64, lines: mut List<Entry>) -> List<(String, String)> ! Failure {
+    var tree = match Tree.of(world) {
+        ok(t) => t,
+        err(e) => {
+            fail Failure.Io(e)
+        },
+    }
+    try apply_fixes(mut tree, loaded, now, mut lines)
+    match make_dir(temp) {
+        ok => {},
+        err(e) => {
+            fail Failure.Io(exception(e, temp))
+        },
+    }
+    var moves = List<(String, String)>()
+    match stage(tree.root, world, temp, mut moves) {
+        ok => {},
+        err(e) => {
+            fail Failure.Io(e)
+        },
+    }
+    return moves
+}
+
+// `collectMoveOperations`, then the folders made and the new files put in: each folder of the
+// tree, and each file a fix wrote, in `to`, and the moves of the world's own files into it.
+fn stage(dir: JavaHashMap<String, Node>, world: String, to: String, moves: mut List<(String, String)>) ! String {
+    for (name, node) in dir {
+        let target = join(to, name)
+        match node {
+            Node.Dir(m) => {
+                match make_dir(target) {
+                    ok => {},
+                    err(e) => {
+                        fail exception(e, target)
+                    },
+                }
+                try stage(m, world, target, mut moves)
+            },
+            Node.Old(rel) => moves.push((join(world, rel), target)),
+            Node.New(bytes) => {
+                match write(target, bytes) {
+                    ok => {},
+                    err(e) => {
+                        fail exception(e, target)
+                    },
+                }
+            },
+        }
+    }
+}
+
+// `applyFileFixers`: each fix past the world's version, then `writeUpdatedLevelData`, and
+// `level.dat_old` and `session.lock` deleted.
+fn apply_fixes(tree: mut Tree, loaded: i32, now: i64, lines: mut List<Entry>) ! Failure {
+    let from = if loaded < INTRODUCED { 0 } else { loaded }
+    // `countFileOperations` of each fix that runs.
+    if from < 1493 {
+        tree.total += 1
+    }
+    if from < 4772 {
+        tree.total += 1 + 8 + 3 + 1 + 5 + 2 * 8
+    }
+    if from < 4773 {
+        tree.total += 1
+    }
+    tree.total += 1
+    let root = List<String>()
+    if from < 1493 {
+        try legacy_structures(tree, mut lines)
+        tree.finish(mut lines)
+    }
+    if from < 4772 {
+        try tree.move(root, "resources.zip", "resourcepacks/resources.zip")
+        tree.finish(mut lines)
+        try dimension_storage(mut tree, mut lines)
+        try tree.move(root, "advancements", "players/advancements")
+        tree.finish(mut lines)
+        try tree.move(root, "playerdata", "players/data")
+        tree.finish(mut lines)
+        try tree.move(root, "stats", "players/stats")
+        tree.finish(mut lines)
+        try level_to_saved_data(mut tree, mut lines)
+        tree.finish(mut lines)
+        for t in ["data/villages.dat", "data/villages_end.dat", "data/villages_nether.dat", "data/advancements", "data/functions"] {
+            tree.delete(root, t, mut lines)
+            tree.finish(mut lines)
+        }
+        // `OVERWORLD_LEGACY_STRUCTURES`, the village, then the Nether's and the End's.
+        for s in ["Monument", "Stronghold", "Mineshaft", "Temple", "Mansion", "Village", "Fortress", "EndCity"] {
+            tree.delete(root, "data/{s}.dat", mut lines)
+            tree.finish(mut lines)
+            tree.delete(root, "data/{s}_index.dat", mut lines)
+            tree.finish(mut lines)
+        }
+    }
+    if from < 4773 {
+        for ns in tree.folders(names([], "generated")) {
+            try tree.move(ns, "structures", "structure")
+        }
+        tree.finish(mut lines)
+    }
+    try reenable_spectators(mut tree, mut lines)
+    tree.finish(mut lines)
+    try write_updated_level(mut tree, now)
+    _ = take_at(mut tree.root, names([], "level.dat_old"), 0)
+    _ = take_at(mut tree.root, names([], "session.lock"), 0)
+}
+
+// `LegacyStructureFileFix`: a world from before 1.13 keeps its structures in `data/<name>.dat`
+// until they're moved into its chunks. Calcite doesn't port that, so fails such a world as
+// unimplemented; with nothing to move, the fix does nothing but read level.dat.
+fn legacy_structures(tree: Tree, lines: mut List<Entry>) ! Failure {
+    let level = names([], "level.dat")
+    match tree.read(level) {
+        ok(some(_)) => {},
+        ok(none) => {
+            lines.push(Entry.error("Missing file: {shown(level)}"))
+            return
+        },
+        err(e) => {
+            fail e
+        },
+    }
+    for s in legacy() {
+        let p = names([], "data/{s}.dat")
+        let bytes = match tree.read(p) {
+            ok(some(b)) => b,
+            _ => continue,
+        }
+        var accounter = Accounter.unlimited()
+        let file = match read_gzipped(bytes, mut accounter) {
+            ok(f) => f,
+            err(_) => continue,
+        }
+        let data = compound_at(file, "data")
+        let features = compound_at(data, "Features")
+        if not features.is_empty() {
+            fail Failure.Other("Unimplemented: the structures of a world from before 1.13 in data/{s}.dat, which vanilla's file fixer moves into its chunks")
+        }
+    }
+}
+
+// `DimensionStorageFileFix`.
+fn dimension_storage(tree: mut Tree, lines: mut List<Entry>) ! Failure {
+    let root = List<String>()
+    for d in dimensions(tree) {
+        let data = child(d, "data")
+        try tree.move(data, "chunks.dat", "minecraft/chunk_tickets.dat")
+        try tree.move(data, "raids.dat", "minecraft/raids.dat")
+        try tree.move(data, "world_border.dat", "minecraft/world_border.dat")
+    }
+    tree.finish(mut lines)
+    let groups: List<(str, str)> = [("data", "dimensions/minecraft/overworld/data/minecraft"), ("DIM-1/data", "dimensions/minecraft/the_nether/data/minecraft"), ("DIM1/data", "dimensions/minecraft/the_end/data/minecraft")]
+    for (from, to) in groups {
+        for (a, b) in [("chunks.dat", "chunk_tickets.dat"), ("raids.dat", "raids.dat"), ("raids_end.dat", "raids.dat"), ("world_border.dat", "world_border.dat")] {
+            try tree.move(root, "{from}/{a}", "{to}/{b}")
+        }
+    }
+    tree.finish(mut lines)
+    tree.delete(root, "DIM1/data", mut lines)
+    tree.finish(mut lines)
+    tree.delete(root, "DIM-1/data", mut lines)
+    tree.finish(mut lines)
+    let data = names([], "data")
+    try tree.move(data, "scoreboard.dat", "minecraft/scoreboard.dat")
+    try tree.move(data, "stopwatches.dat", "minecraft/stopwatches.dat")
+    try regex_move(mut tree, data, true)
+    try tree.move(data, "idcounts.dat", "minecraft/maps/last_id.dat")
+    try regex_move(mut tree, data, false)
+    try tree.move(data, "random_sequences.dat", "minecraft/random_sequences.dat")
+    tree.finish(mut lines)
+    let places: List<(str, str)> = [("", "dimensions/minecraft/overworld"), ("DIM-1", "dimensions/minecraft/the_nether"), ("DIM1", "dimensions/minecraft/the_end")]
+    for (from, to) in places {
+        for f in ["region", "entities", "poi"] {
+            try tree.move(root, "{from}/{f}", "{to}/{f}")
+        }
+    }
+    tree.finish(mut lines)
+    tree.delete(root, "DIM-1", mut lines)
+    tree.finish(mut lines)
+    tree.delete(root, "DIM1", mut lines)
+    tree.finish(mut lines)
+}
+
+// `FileRelation.DIMENSIONS`: each folder in each namespace's folder in `dimensions`, or the
+// three of the game if there's none.
+fn dimensions(tree: Tree) -> List<List<String>> {
+    var found = List<List<String>>()
+    for ns in tree.folders(names([], "dimensions")) {
+        for d in tree.folders(ns) {
+            found.push(d.copy())
+        }
+    }
+    if found.is_empty() {
+        for d in ["overworld", "the_nether", "the_end"] {
+            found.push(names([], "dimensions/minecraft/{d}"))
+        }
+    }
+    return found
+}
+
+// `RegexMove` in `data`: `command_storage_([a-z0-9_.-]+)\.dat` to `$1/command_storage.dat`, or
+// `map_(\d+)\.dat` to `minecraft/maps/$1.dat`, each name in the folder that matches whole.
+fn regex_move(tree: mut Tree, dir: List<String>, storage: bool) ! Failure {
+    if not tree.is_dir(dir) {
+        return
+    }
+    for name in tree.list(dir) {
+        if not name.ends_with(".dat") {
+            continue
+        }
+        let stem = name[..name.len() - 4]
+        if storage {
+            if not stem.starts_with("command_storage_") or stem.len() <= 16 {
+                continue
+            }
+            let ns = stem[16..]
+            var fits = true
+            for c in ns.to_bytes() {
+                let fine = (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 46 or c == 45
+                if not fine {
+                    fits = false
+                }
+            }
+            if fits {
+                try tree.move(dir, name, "{ns}/command_storage.dat")
+            }
+        } else {
+            if not stem.starts_with("map_") or stem.len() <= 4 {
+                continue
+            }
+            let id = stem[4..]
+            var fits = true
+            for c in id.to_bytes() {
+                if c < 48 or c > 57 {
+                    fits = false
+                }
+            }
+            if fits {
+                try tree.move(dir, name, "minecraft/maps/{id}.dat")
+            }
+        }
+    }
+}
+
+// A saved-data file as `SavedDataNbt.write` writes it: `{data: tag, DataVersion: version}`.
+fn write_saved(tree: mut Tree, path: String, tag: own Tag, version: i32) ! Failure {
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("data"), tag)
+    root.insert(String("DataVersion"), Tag.Int(version))
+    try tree.write(names([], path), gzipped(Tag.Compound(root)))
+}
+
+// `LevelDat.read`: level.dat's `Data` upgraded to `target`, or `none`, logged, if there's no
+// level.dat.
+fn read_level(tree: Tree, target: i32, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? ! Failure {
+    let level = names([], "level.dat")
+    let bytes = match tree.read(level) {
+        ok(some(b)) => b,
+        ok(none) => {
+            lines.push(Entry.error("Missing file: {shown(level)}"))
+            return none
+        },
+        err(e) => {
+            fail e
+        },
+    }
+    var accounter = Accounter.unlimited()
+    let root = match read_gzipped(bytes, mut accounter) {
+        ok(r) => r,
+        err(e) => {
+            fail Failure.Io(e)
+        },
+    }
+    let content = compound_at(root, "Data")
+    let from = version_of(content)
+    return match fix_level_to(content, from, target) {
+        ok(some(c)) => some(c),
+        ok(none) => {
+            fail Failure.Other(String("a level.dat vanilla's data fixer can't upgrade"))
+        },
+        err(e) => {
+            fail Failure.Other(e)
+        },
+    }
+}
+
+// `LevelDatToSavedDataFileFix`: what 26.3 keeps as saved data, taken out of level.dat.
+fn level_to_saved_data(tree: mut Tree, lines: mut List<Entry>) ! Failure {
+    var content = match try read_level(tree, 4772, mut lines) {
+        some(c) => c,
+        none => return,
+    }
+    try extract(mut tree, mut content, "dragon_fight", "dimensions/minecraft/the_end/data/minecraft/ender_dragon_fight.dat")
+    if let p = content.remove("Player") {
+        let uuid = try player_uuid(mut tree, p)
+        content.insert(String("singleplayer_uuid"), uuid)
+    }
+    try extract(mut tree, mut content, "wandering_trader_migration_data", "data/minecraft/wandering_trader.dat")
+    try extract(mut tree, mut content, "CustomBossEvents", "data/minecraft/custom_boss_events.dat")
+    try extract(mut tree, mut content, "weather_data", "data/minecraft/weather.dat")
+    try extract(mut tree, mut content, "scheduled_events", "data/minecraft/scheduled_events.dat")
+    if content.contains("world_border") {
+        for (dim, divider) in [("overworld", 1.0), ("the_nether", 8.0), ("the_end", 1.0)] {
+            let border = match content["world_border"] {
+                Tag.Compound(m) => {
+                    var b = m.copy()
+                    for key in ["center_x", "center_z"] {
+                        if b.contains(key) {
+                            let v = b[key].number_double() ?? 0.0
+                            b.insert(String(key), Tag.Double(v / divider))
+                        }
+                    }
+                    Tag.Compound(b)
+                },
+                other => other.copy(),
+            }
+            try write_saved(mut tree, "dimensions/minecraft/{dim}/data/minecraft/world_border.dat", border, 4772)
+        }
+        _ = content.remove("world_border")
+    }
+    try extract(mut tree, mut content, "game_rules", "data/minecraft/game_rules.dat")
+    if let w = content.remove("world_gen_settings") {
+        let from = version_of(content)
+        let fixed = match w {
+            Tag.Compound(m) => match fix_world_gen_settings(m, from, 4772) {
+                ok(some(f)) => f,
+                ok(none) => {
+                    fail Failure.Other(String("net.minecraft.nbt.NbtFormatException: Unable load old custom worlds."))
+                },
+                err(e) => {
+                    fail Failure.Other(e)
+                },
+            },
+            _ => {
+                fail Failure.Other(String("Unimplemented: world generation settings that aren't a compound, which vanilla's file fixer upgrades"))
+            },
+        }
+        try write_saved(mut tree, "data/minecraft/world_gen_settings.dat", Tag.Compound(fixed), 4772)
+    }
+    try extract(mut tree, mut content, "world_clocks", "data/minecraft/world_clocks.dat")
+    try write_level(mut tree, content, 4772)
+}
+
+// `extractToFile`: the tag at `key` written as saved data at `path`, and taken out.
+fn extract(tree: mut Tree, content: mut JavaHashMap<String, Tag>, key: String, path: String) ! Failure {
+    if let tag = content.remove(key) {
+        try write_saved(mut tree, path, tag, 4772)
+    }
+}
+
+// `LevelDat.write`: `{Data: content}`, its `DataVersion` the fix's.
+fn write_level(tree: mut Tree, content: own JavaHashMap<String, Tag>, version: i32) ! Failure {
+    var data = content
+    data.insert(String("DataVersion"), Tag.Int(version))
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("Data"), Tag.Compound(data))
+    try tree.write(names([], "level.dat"), gzipped(Tag.Compound(root)))
+}
+
+// `extractPlayerDataToFile`: the singleplayer's UUID, from their data upgraded to 4772, or the
+// nil UUID with their data written to its file in `players/data` if they have none.
+fn player_uuid(tree: mut Tree, p: own Tag) -> Tag ! Failure {
+    let m = match p {
+        Tag.Compound(c) => c,
+        _ => {
+            fail Failure.Other(String("Unimplemented: a level.dat Player that isn't a compound, which vanilla's file fixer upgrades"))
+        },
+    }
+    let from = version_of(m)
+    if from < OLDEST {
+        // Vanilla upgrades it from its own data version, -1 without one, which Calcite can't;
+        // a UUID it has already, which no fix since changes, is used as it is.
+        if m.contains("UUID") {
+            match m["UUID"] {
+                Tag.IntArray(ints) => {
+                    if ints.len() == 4 {
+                        return Tag.IntArray(ints.copy())
+                    }
+                },
+                _ => {},
+            }
+        }
+        fail Failure.Other("Unimplemented: a level.dat Player from data version {from}, older than the {OLDEST} Calcite upgrades from")
+    }
+    let fixed = match fix_player_to(m, from, 4772) {
+        ok(some(f)) => f,
+        ok(none) => {
+            fail Failure.Other(String("a level.dat Player vanilla's data fixer can't upgrade"))
+        },
+        err(e) => {
+            fail Failure.Other(e)
+        },
+    }
+    if fixed.contains("UUID") {
+        return fixed["UUID"].copy()
+    }
+    var written = fixed
+    written.insert(String("DataVersion"), Tag.Int(4772))
+    try tree.write(names([], "players/data/00000000-0000-0000-0000-000000000000.dat"), gzipped(Tag.Compound(written)))
+    return Tag.IntArray([0, 0, 0, 0])
+}
+
+// `ReenableSpectatorsGenerateChunksInHardcoreWorldsFileFix`: a hardcore world that was played
+// in singleplayer lets spectators generate chunks again, if its game rules say otherwise.
+fn reenable_spectators(tree: mut Tree, lines: mut List<Entry>) ! Failure {
+    let content = match try read_level(tree, 4899, mut lines) {
+        some(c) => c,
+        none => return,
+    }
+    if not content.contains("singleplayer_uuid") {
+        return
+    }
+    let settings = compound_at(content, "difficulty_settings")
+    let hardcore = if settings.contains("hardcore") { (settings["hardcore"].number_int() ?? 0) != 0 } else { false }
+    if not hardcore {
+        return
+    }
+    let path = names([], "data/minecraft/game_rules.dat")
+    let bytes = match tree.read(path) {
+        ok(some(b)) => b,
+        ok(none) => {
+            lines.push(Entry.info("Missing file: {shown(path)}"))
+            return
+        },
+        err(e) => {
+            fail e
+        },
+    }
+    var accounter = Accounter.unlimited()
+    let file = match read_gzipped(bytes, mut accounter) {
+        ok(f) => f,
+        err(e) => {
+            fail Failure.Io(e)
+        },
+    }
+    if version_of(file) < 4658 {
+        fail Failure.Other(String("Unimplemented: game rules saved before data version 4658 in a world vanilla's file fixer upgrades"))
+    }
+    var rules = compound_at(file, "data")
+    if rules.contains("minecraft:spectators_generate_chunks") {
+        rules.insert(String("minecraft:spectators_generate_chunks"), Tag.Byte(1))
+    }
+    try write_saved(mut tree, "data/minecraft/game_rules.dat", Tag.Compound(rules), 4899)
+}
+
+// `writeUpdatedLevelData`: level.dat's `Data` upgraded to the game's version, with its
+// versions and the time.
+fn write_updated_level(tree: mut Tree, now: i64) ! Failure {
+    let level = names([], "level.dat")
+    let bytes = match tree.read(level) {
+        ok(some(b)) => b,
+        ok(none) => {
+            fail Failure.Io("java.nio.file.NoSuchFileException: {shown(level)}")
+        },
+        err(e) => {
+            fail e
+        },
+    }
+    var accounter = Accounter.with_quota(2097152)
+    let root = match read_gzipped(bytes, mut accounter) {
+        ok(r) => r,
+        err(e) => {
+            fail Failure.Io(e)
+        },
+    }
+    let data = compound_at(root, "Data")
+    let from = version_of(data)
+    let fixed = match fix_level_to(data, from, DATA_VERSION) {
+        ok(some(f)) => f,
+        ok(none) => {
+            fail Failure.Other(String("a level.dat vanilla's data fixer can't upgrade"))
+        },
+        err(e) => {
+            fail Failure.Other(e)
+        },
+    }
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("Data"), Tag.Compound(add_versions(fixed, now)))
+    try tree.write(level, gzipped(Tag.Compound(out)))
+}
+
+/// `addVersionsToLevelData`: the game's data version, `now` as `LastPlayed` and the game's
+/// version, as `PrimaryLevelData.writeVersionTag` writes it.
+pub fn add_versions(data: own JavaHashMap<String, Tag>, now: i64) -> JavaHashMap<String, Tag> {
+    var d = data
+    d.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    d.insert(String("LastPlayed"), Tag.Long(now))
+    var version = JavaHashMap<String, Tag>()
+    version.insert(String("Name"), Tag.Str(game_version()))
+    version.insert(String("Id"), Tag.Int(DATA_VERSION))
+    version.insert(String("Snapshot"), Tag.Byte(0))
+    version.insert(String("Series"), Tag.Str(String("main")))
+    d.insert(String("Version"), Tag.Compound(version))
+    return d
+}
+
+// `NbtUtils.getDataVersion`: `DataVersion` if it's a number, else -1.
+fn version_of(m: JavaHashMap<String, Tag>) -> i32 {
+    if not m.contains("DataVersion") {
+        return -1
+    }
+    return m["DataVersion"].number_int() ?? -1
+}
+
+// `getCompoundOrEmpty`.
+fn compound_at(m: JavaHashMap<String, Tag>, key: str) -> JavaHashMap<String, Tag> {
+    if not m.contains(key) {
+        return JavaHashMap<String, Tag>()
+    }
+    return match m[key] {
+        Tag.Compound(c) => c.copy(),
+        _ => JavaHashMap<String, Tag>(),
+    }
+}
+
+// --- Swapping the staged world in ------------------------------------------------------------
+
+// `swapInFixedWorld`.
+fn swap(folder: mut WorldFolder, moves: List<(String, String)>, fix_dir: String, temp: String, lines: mut List<Entry>) ! Swap {
+    let world = folder.path.copy()
+    let (saves, name) = split_last(world)
+    let atomic = match atomic_moves(fix_dir) {
+        ok(a) => a,
+        err(e) => {
+            fail Swap.Aborted(e, true)
+        },
+    }
+    let hard = match hard_links(fix_dir) {
+        ok(h) => h,
+        err(e) => {
+            fail Swap.Aborted(e, true)
+        },
+    }
+    let upgraded = match available(saves, "{name} upgraded") {
+        ok(n) => join(saves, n),
+        err(e) => {
+            fail Swap.Aborted(e, true)
+        },
+    }
+    let outdated = match available(saves, "{name} OUTDATED") {
+        ok(n) => join(saves, n),
+        err(e) => {
+            fail Swap.Aborted(e, true)
+        },
+    }
+    let caps = "FileSystemCapabilities[atomicMove={atomic}, hardLinks={hard}]"
+    if not atomic {
+        fail Swap.Aborted("net.minecraft.util.filefix.AtomicMoveNotSupportedFileFixException", true)
+    }
+    lines.push(Entry.info("File system capabilities: {caps}"))
+    let moves_file = join(fix_dir, "upgrade_in_progress.json")
+    if hard {
+        for (from, to) in moves {
+            if exists(to) {
+                continue
+            }
+            if not is_file(from) {
+                fail Swap.Aborted("java.lang.IllegalStateException: Not a regular file: {from}", true)
+            }
+            if not hard_link(from, to) {
+                fail Swap.Aborted("java.nio.file.FileSystemException: {to} -> {from}", true)
+            }
+        }
+    } else {
+        match write_moves(moves, world, temp, moves_file) {
+            ok => {},
+            err(e) => {
+                fail Swap.Aborted(e, true)
+            },
+        }
+    }
+    lines.push(Entry.info("Applying file structure changes for world \"{folder.name}\""))
+    if hard {
+        lines.push(Entry.info("Moving new hardlinked world to top level"))
+        match rename(temp, upgraded) {
+            ok => {},
+            err(e) => {
+                lines.push(Entry.error("Encountered error trying to move world folder:"))
+                fail Swap.Aborted(exception(e, temp), true)
+            },
+        }
+    } else {
+        var failed: String? = none
+        lines.push(Entry.info("Moving files into new file structure"))
+        for (from, to) in moves {
+            if exists(from) or not exists(to) {
+                if not is_file(from) {
+                    failed = some("java.io.IOException: Not a regular file: {from}")
+                    break
+                }
+                match rename(from, to) {
+                    ok => {},
+                    err(e) => {
+                        failed = some(exception(e, from))
+                        break
+                    },
+                }
+            }
+        }
+        if failed == none {
+            lines.push(Entry.info("Moving new world to top level"))
+            match rename(temp, upgraded) {
+                ok => {},
+                err(e) => failed = some(exception(e, temp)),
+            }
+        }
+        if let e = failed {
+            lines.push(Entry.error("Encountered error while trying to create new world folder:"))
+            let all = revert(moves, mut lines)
+            if all {
+                _ = delete_quietly(moves_file)
+            }
+            fail Swap.Aborted(e, all)
+        }
+        lines.push(Entry.info("Complete move"))
+        if not delete_quietly(moves_file) {
+            lines.push(Entry.warn("Failed to delete {moves_file}"))
+        }
+    }
+    lines.push(Entry.info("Start cleanup"))
+    let old_main = delete_quietly(join(world, "level.dat"))
+    let old_old = delete_quietly(join(world, "level.dat_old"))
+    if not old_main or not old_old {
+        lines.push(Entry.warn("Failed to delete outdated level.dat files: "))
+    }
+    // `releaseTemporarilyAndRun`: the lock let go while the folders are swapped, then taken on
+    // what's at the world's path.
+    _ = folder.unlock()
+    var swapped: String? = none
+    lines.push(Entry.info("Moving out old world folder"))
+    match rename(world, outdated) {
+        ok => {},
+        err(e) => {
+            lines.push(Entry.warn("Failed to move outdated world folder out of the way; will try to delete instead: "))
+            match remove_dir_all(world) {
+                ok => {},
+                err(_) => {
+                    lines.push(Entry.warn("Failed to delete outdated world folder: "))
+                    swapped = some(exception(e, world))
+                },
+            }
+        },
+    }
+    if swapped == none {
+        lines.push(Entry.info("Moving in new world folder"))
+        match rename(upgraded, world) {
+            ok => {},
+            err(e) => {
+                lines.push(Entry.warn("Failed to move in new world folder: "))
+                swapped = some(exception(e, upgraded))
+            },
+        }
+    }
+    let relocked: String? = match folder.relock() {
+        ok => none,
+        err(e) => some(e),
+    }
+    if let e = swapped {
+        fail Swap.Failed(e)
+    }
+    if let e = relocked {
+        fail Swap.Failed(e)
+    }
+    lines.push(Entry.info("Done applying file structure changes for world \"{folder.name}\". Cleaning up outdated data..."))
+    if exists(outdated) {
+        match remove_dir_all(outdated) {
+            ok => {},
+            err(_) => lines.push(Entry.warn("Failed to clean up old world folder")),
+        }
+    }
+    lines.push(Entry.info("Upgrade done for world \"{folder.name}\""))
+}
+
+// `tryRevertMoves`: each file moved back where it was, and whether every one was.
+fn revert(moves: List<(String, String)>, lines: mut List<Entry>) -> bool {
+    var all = true
+    for (from, to) in moves {
+        if exists(to) or not exists(from) {
+            if is_file(to) {
+                match rename(to, from) {
+                    ok => lines.push(Entry.info("Reverted move from {from} to {to}")),
+                    err(_) => {
+                        lines.push(Entry.error("Failed to revert move from {from} to {to}"))
+                        all = false
+                    },
+                }
+            } else {
+                lines.push(Entry.error("Skipping reverting move from {from} to {to} as it's not a file"))
+                all = false
+            }
+        }
+    }
+    if all {
+        lines.push(Entry.info("Successfully reverted back to previous world state"))
+    } else {
+        lines.push(Entry.error("Completed reverting with errors"))
+    }
+    return all
+}
+
+// `Files.deleteIfExists` of a file: whether nothing went wrong.
+fn delete_quietly(path: String) -> bool {
+    return match kind(path) {
+        ok(none) => true,
+        ok(some(_)) => match remove_file(path) {
+            ok => true,
+            err(_) => false,
+        },
+        err(_) => false,
+    }
+}
+
+// The folder a path is in, and its last name, as `getParent` and `getFileName` give them.
+fn split_last(path: String) -> (String, String) {
+    var cut: usize = 0
+    var found = false
+    for i in 0..path.len() {
+        let c = path.byte_at(i)
+        if c == 47 or c == 92 {
+            cut = i
+            found = true
+        }
+    }
+    if not found {
+        return (String("."), path.copy())
+    }
+    return (path[..cut], path[cut + 1..])
+}
+
+// A name nothing has in a folder, as `FileUtil.findAvailableName` finds one: `base` made safe
+// for a file's name, then ` (1)`, ` (2)` and so on after it until a folder can be made there,
+// which is then deleted.
+fn available(dir: String, base: String) -> String ! String {
+    // `SharedConstants.ILLEGAL_FILE_CHARACTERS`, then `[./"]`, each made `_`.
+    var name = base.copy()
+    for c in ["/", "\n", "\r", "\t", "`", "?", "*", "\\", "<", ">", "|", "\"", ":", "."] {
+        name = name.replace(c, "_")
+    }
+    if not portable(name) {
+        name = "_{name}_"
+    }
+    var count = 0
+    loop {
+        let test = if count == 0 { name.copy() } else { "{name} ({count})" }
+        let path = join(dir, test)
+        match make_dir(path) {
+            ok => {
+                match remove_dir(path) {
+                    ok => {},
+                    err(_) => {},
+                }
+                return test
+            },
+            err(FsError.Exists) => count += 1,
+            err(e) => {
+                fail exception(e, path)
+            },
+        }
+    }
+}
+
+// `FileUtil.isPathPartPortable`: not a name Windows keeps for itself, nor one ending in `.`.
+fn portable(name: String) -> bool {
+    if name.ends_with(".") {
+        return false
+    }
+    let upper = name.to_upper_root()
+    let stem = match upper.find(".") {
+        some(i) => upper[..i],
+        none => upper.copy(),
+    }
+    for r in ["CON", "PRN", "AUX", "NUL", "CLOCK$"] {
+        if stem == r {
+            return false
+        }
+    }
+    if stem.len() == 4 and (stem.starts_with("COM") or stem.starts_with("LPT")) {
+        let d = stem.byte_at(3)
+        if d >= 49 and d <= 57 {
+            return false
+        }
+    }
+    return true
+}
+
+// A new name in `dir` for a probe's file, as `UUID.randomUUID` names one.
+fn probe_name(dir: String) -> String {
+    let r = random_bytes(16)
+    var hex = String()
+    for b in r {
+        let digits = "0123456789abcdef"
+        hex.push_str(digits[usize(u32(b) >> 4)..usize(u32(b) >> 4) + 1])
+        hex.push_str(digits[usize(u32(b) & 15)..usize(u32(b) & 15) + 1])
+    }
+    return join(dir, hex)
+}
+
+// `supportsAtomicMove`: whether a file moves within the folder, made for the purpose.
+fn atomic_moves(dir: String) -> bool ! String {
+    let source = probe_name(dir)
+    let target = probe_name(dir)
+    match write(source, []) {
+        ok => {},
+        err(e) => {
+            fail exception(e, source)
+        },
+    }
+    let moved = match rename(source, target) {
+        ok => true,
+        err(_) => false,
+    }
+    _ = delete_quietly(source)
+    _ = delete_quietly(target)
+    return moved
+}
+
+// `supportsHardLinks`: whether a hard link can be made in the folder.
+fn hard_links(dir: String) -> bool ! String {
+    let source = probe_name(dir)
+    let target = probe_name(dir)
+    match write(source, []) {
+        ok => {},
+        err(e) => {
+            fail exception(e, source)
+        },
+    }
+    let linked = hard_link(source, target)
+    _ = delete_quietly(source)
+    _ = delete_quietly(target)
+    return linked
+}
+
+// `Files.createLink(link, existing)`: `CreateHardLinkW` on Windows, `link` elsewhere. std.fs has
+// no hard links yet (CLX-503).
+fn hard_link(existing: String, link: String) -> bool {
+    if os() == "windows" {
+        let lib = match unsafe { CLibrary.open("kernel32.dll") } {
+            ok(l) => l,
+            err(_) => return false,
+        }
+        var to = List<u16>()
+        for c in link.chars() {
+            to.push(u16(c))
+        }
+        to.push(0)
+        var from = List<u16>()
+        for c in existing.chars() {
+            from.push(u16(c))
+        }
+        from.push(0)
+        let none_given: List<u8> = []
+        let made = unsafe {
+            let f = lib.symbol("CreateHardLinkW").to_fn<extern "C" fn(*const u16, *const u16, *const u8) -> i32>()
+            f(to.as_ptr(), from.as_ptr(), none_given.as_ptr())
+        }
+        unsafe { lib.close() }
+        return made != 0
+    }
+    let name = if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+    let lib = match unsafe { CLibrary.open(name) } {
+        ok(l) => l,
+        err(_) => return false,
+    }
+    var to = link.to_bytes()
+    to.push(0)
+    var from = existing.to_bytes()
+    from.push(0)
+    let made = unsafe {
+        let f = lib.symbol("link").to_fn<extern "C" fn(*const u8, *const u8) -> i32>()
+        f(from.as_ptr(), to.as_ptr())
+    }
+    unsafe { lib.close() }
+    return made == 0
+}
+
+// `writeMoves`: the moves as `upgrade_in_progress.json`, each path relative to its folder, as
+// Gson pretty-prints them.
+fn write_moves(moves: List<(String, String)>, world: String, temp: String, file: String) ! String {
+    var text = String("\{\n  \"moves\": [")
+    var first = true
+    for (from, to) in moves {
+        if not first {
+            text.push_str(",")
+        }
+        first = false
+        text.push_str("\n    \{\n      \"from\": {quoted(relative(world, from))},\n      \"to\": {quoted(relative(temp, to))}\n    \}")
+    }
+    text.push_str(if moves.is_empty() { "]\n\}" } else { "\n  ]\n\}" })
+    match write_text(file, text) {
+        ok => {},
+        err(e) => {
+            fail exception(e, file)
+        },
+    }
+}
+
+// `readMoves`.
+fn read_moves(world: String, temp: String, file: String) -> List<(String, String)> ! String {
+    let text = match read_text(file) {
+        ok(some(t)) => t,
+        ok(none) => {
+            fail "java.nio.charset.MalformedInputException: {file}"
+        },
+        err(e) => {
+            fail exception(e, file)
+        },
+    }
+    var out = List<(String, String)>()
+    // Each `"from": "..."` and the `"to": "..."` after it.
+    var at: usize = 0
+    loop {
+        let rest = text[at..]
+        let f = rest.find("\"from\"") else break
+        let from_start = at + f + 6
+        let (from, after_from) = try string_after(text, from_start)
+        let rest2 = text[after_from..]
+        let t = rest2.find("\"to\"") else {
+            fail "com.google.gson.JsonSyntaxException: a move without `to` in {file}"
+        }
+        let (to, after_to) = try string_after(text, after_from + t + 4)
+        out.push((join(world, from.replace("\\", "/")), join(temp, to.replace("\\", "/"))))
+        at = after_to
+    }
+    return out
+}
+
+// The JSON string after the `:` at or past `start`, unescaped, and where it ends.
+fn string_after(text: String, start: usize) -> (String, usize) ! String {
+    var i = start
+    while i < text.len() and text.byte_at(i) != 34 {
+        i += 1
+    }
+    if i >= text.len() {
+        fail String("com.google.gson.JsonSyntaxException: a move that isn't a string")
+    }
+    i += 1
+    var out = String()
+    while i < text.len() and text.byte_at(i) != 34 {
+        if text.byte_at(i) == 92 and i + 1 < text.len() {
+            i += 1
+        }
+        out.push_str(text[i..i + 1])
+        i += 1
+    }
+    return (out, i + 1)
+}
+
+// `path` relative to `base`, as `relativize` writes it.
+fn relative(base: String, path: String) -> String {
+    if path.starts_with(base) and path.len() > base.len() {
+        return path[base.len() + 1..]
+    }
+    return path.copy()
+}
+
+fn quoted(s: String) -> String {
+    return "\"{s.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}

@@ -1,0 +1,486 @@
+/// Vanilla's data fixes of a world's generation settings, `DataFixTypes.WORLD_GEN_SETTINGS`, as
+/// level.dat kept them before 26.3 moved them to saved data: 1.18's raised height and multi-noise
+/// Overworld (2832), the refusal of 1.16's custom worlds (2833, 2852), the flattened structure
+/// settings (2967), and the renames of the biomes, blocks and biome presets they name.
+///
+/// DataFixerUpper reads the settings with the schema of the version they were saved at, and only
+/// what that schema types is fixed and namespaced: 1.17's schema (2551) types no multi-noise
+/// biome source, 1.18's (2832) only one with a `preset`. A biome source either can't read is left
+/// as it was by 2832's fix, and read again with 2832's schema after it. A dimension whose
+/// generator neither reads stays as it was, and the dimensions DataFixerUpper read after it are
+/// lost, by the order of the map; Calcite fails such settings with more than one dimension as
+/// unimplemented, since no vanilla world has one.
+module datafix.world_gen
+
+import datafix.blocks.{rename_block_between}
+import datafix.chunk.{rename_biome}
+import datafix.fixes.{OLDEST_LEVEL}
+import datafix.util.{bool_or, namespaced, string_at}
+import nbt.tag.{Tag}
+
+// What a string in the settings is to the schema.
+enum Kind {
+    Biome
+    Block
+    Preset
+}
+
+/// World generation settings saved at data version `from`, upgraded as
+/// `DataFixTypes.WORLD_GEN_SETTINGS` upgrades them to data version `to`. `none` where vanilla's
+/// fixer throws, as 2833's and 2852's do for a dimension with no `type`.
+pub fn fix_world_gen_settings(given: own JavaHashMap<String, Tag>, from: i32, to: i32) -> JavaHashMap<String, Tag>? ! String {
+    if from >= to {
+        return some(given)
+    }
+    if from < OLDEST_LEVEL {
+        fail "world generation settings from data version {from}, older than the {OLDEST_LEVEL} Calcite upgrades from"
+    }
+    var c = given
+    // Without dimensions the settings don't read at all, and stay as they were.
+    let dims = match c.remove("dimensions") {
+        some(Tag.Compound(d)) => d,
+        some(other) => {
+            c.insert(String("dimensions"), other)
+            return some(c)
+        },
+        none => return some(c),
+    }
+    // 2693's and 2707's `AddFlagIfNotPresentFix`es: settings from before 2693 aren't raised yet,
+    // and those from 2693 to 2706 are.
+    if from * 10 < 26930 and 26930 <= to * 10 and not c.contains("has_increased_height_already") {
+        c.insert(String("has_increased_height_already"), Tag.Byte(0))
+    }
+    if from * 10 < 27070 and 27070 <= to * 10 and not c.contains("has_increased_height_already") {
+        c.insert(String("has_increased_height_already"), Tag.Byte(1))
+    }
+    let schema = if from < 2832 { 2551 } else { 2832 }
+    // The dimensions as `CompoundListCodec` reads them: those DataFixerUpper types, by their
+    // namespaced names, if it can read them all; if it can't, only those it can't, as they were,
+    // since its failed result has no list, only the entries that failed.
+    var typed = JavaHashMap<String, Tag>()
+    var unread = JavaHashMap<String, Tag>()
+    var not_compound = false
+    for (name, value) in dims {
+        match value {
+            Tag.Compound(_) => {},
+            _ => not_compound = true,
+        }
+        if reads(value) {
+            typed.insert(namespaced(name), value.copy())
+        } else {
+            unread.insert(name.copy(), value.copy())
+        }
+    }
+    if not_compound {
+        // A dimension that isn't a compound reads in part, with no type, which 2833's and
+        // 2852's check throws for.
+        if from < 2852 {
+            return none
+        }
+        fail "Unimplemented: world generation settings with a dimension that isn't a compound, which vanilla's data fixer upgrades from data version {from}"
+    }
+    if not unread.is_empty() {
+        typed = JavaHashMap<String, Tag>()
+    }
+    all_strings(mut typed, schema, 0)
+    let keys: List<i32> = [26800, 26900, 26910, 26960, 27000, 27170, 28320, 28330, 28380, 28430, 28520, 29670, 34400, 36920, 45410]
+    for key in keys {
+        if key <= from * 10 or key > to * 10 {
+            continue
+        }
+        let now = if key <= 28320 { 2551 } else { 2832 }
+        if key == 28320 {
+            height_and_biome(mut c, mut typed)
+            // `writeAndReadTypedOrThrow`: read again with 1.18's schema.
+            all_strings(mut typed, 2832, 0)
+        } else if key == 28330 or key == 28520 {
+            // `WorldGenSettingsDisallowOldCustomWorldsFix`: "Unable load old custom worlds.", for
+            // a dimension it read with no type.
+            for (_, value) in typed {
+                if not has_type(value) {
+                    return none
+                }
+            }
+        } else if key == 29670 {
+            flatten_structures(mut typed)
+        } else {
+            all_strings(mut typed, now, key)
+        }
+    }
+    var out = typed
+    for (name, value) in unread {
+        out.insert(name.copy(), value.copy())
+    }
+    c.insert(String("dimensions"), Tag.Compound(out))
+    return some(c)
+}
+
+// Whether a dimension has a string `type`, as `value.get("type").asString()` reads one.
+fn has_type(value: Tag) -> bool {
+    return match value {
+        Tag.Compound(e) => string_at(e, "type") != none,
+        _ => false,
+    }
+}
+
+// Whether a dimension reads as the schemas' `fields("generator", taggedChoice("type", ...))`:
+// a generator with a type the schemas know.
+fn reads(value: Tag) -> bool {
+    match value {
+        Tag.Compound(e) => {
+            if not e.contains("generator") {
+                return false
+            }
+            match e["generator"] {
+                Tag.Compound(g) => {
+                    let t = string_at(g, "type") else return false
+                    return t == "minecraft:debug" or t == "minecraft:flat" or t == "minecraft:noise"
+                },
+                _ => return false,
+            }
+        },
+        _ => return false,
+    }
+}
+
+// Each string the schema types in each dimension, as `transform` leaves it for fix `key`, 0
+// for namespacing them as they're read.
+fn all_strings(dims: mut JavaHashMap<String, Tag>, schema: i32, key: i32) {
+    var names = List<String>()
+    for (name, _) in dims {
+        names.push(name.copy())
+    }
+    for name in names {
+        match dims.remove(name) {
+            some(Tag.Compound(e)) => {
+                var ec = e
+                match ec.remove("generator") {
+                    some(Tag.Compound(g)) => {
+                        var gc = g
+                        generator_strings(mut gc, schema, key)
+                        ec.insert(String("generator"), Tag.Compound(gc))
+                    },
+                    some(other) => ec.insert(String("generator"), other),
+                    none => {},
+                }
+                dims.insert(name.copy(), Tag.Compound(ec))
+            },
+            some(other) => dims.insert(name.copy(), other),
+            none => {},
+        }
+    }
+}
+
+fn generator_strings(g: mut JavaHashMap<String, Tag>, schema: i32, key: i32) {
+    let t = string_at(g, "type") ?? String()
+    if t == "minecraft:flat" {
+        match g.remove("settings") {
+            some(Tag.Compound(s)) => {
+                var sc = s
+                string_field(mut sc, "biome", Kind.Biome, key)
+                // A list of compounds, each `block` a block's name if it's a string; anything
+                // else in it leaves the list unread.
+                if sc.contains("layers") {
+                    match sc.remove("layers") {
+                        some(Tag.List(layers)) => {
+                            var all = true
+                            for l in layers {
+                                match l {
+                                    Tag.Compound(_) => {},
+                                    _ => all = false,
+                                }
+                            }
+                            if all {
+                                var out = List<Tag>()
+                                for l in layers {
+                                    match l {
+                                        Tag.Compound(m) => {
+                                            var lc = m.copy()
+                                            string_field(mut lc, "block", Kind.Block, key)
+                                            out.push(Tag.Compound(lc))
+                                        },
+                                        other => out.push(other.copy()),
+                                    }
+                                }
+                                sc.insert(String("layers"), Tag.List(out))
+                            } else {
+                                sc.insert(String("layers"), Tag.List(layers))
+                            }
+                        },
+                        some(other) => sc.insert(String("layers"), other),
+                        none => {},
+                    }
+                }
+                g.insert(String("settings"), Tag.Compound(sc))
+            },
+            some(other) => g.insert(String("settings"), other),
+            none => {},
+        }
+    } else if t == "minecraft:noise" {
+        match g.remove("biome_source") {
+            some(Tag.Compound(b)) => {
+                var bc = b
+                source_strings(mut bc, schema, key)
+                g.insert(String("biome_source"), Tag.Compound(bc))
+            },
+            some(other) => g.insert(String("biome_source"), other),
+            none => {},
+        }
+        match g.remove("settings") {
+            some(Tag.Compound(s)) => {
+                var sc = s
+                string_field(mut sc, "default_block", Kind.Block, key)
+                string_field(mut sc, "default_fluid", Kind.Block, key)
+                g.insert(String("settings"), Tag.Compound(sc))
+            },
+            some(other) => g.insert(String("settings"), other),
+            none => {},
+        }
+    }
+}
+
+// A noise generator's biome source, by its type, if the schema reads it.
+fn source_strings(b: mut JavaHashMap<String, Tag>, schema: i32, key: i32) {
+    if not source_reads(b, schema) {
+        return
+    }
+    let t = string_at(b, "type") ?? String()
+    if t == "minecraft:fixed" {
+        string_field(mut b, "biome", Kind.Biome, key)
+    } else if t == "minecraft:multi_noise" {
+        string_field(mut b, "preset", Kind.Preset, key)
+    } else if t == "minecraft:checkerboard" {
+        match b.remove("biomes") {
+            some(Tag.List(l)) => {
+                var out = List<Tag>()
+                for v in l {
+                    match v {
+                        Tag.Str(s) => out.push(Tag.Str(transform(Kind.Biome, key, s))),
+                        other => out.push(other.copy()),
+                    }
+                }
+                b.insert(String("biomes"), Tag.List(out))
+            },
+            some(other) => b.insert(String("biomes"), other),
+            none => {},
+        }
+    }
+}
+
+// Whether the schema reads a biome source: `fixed` with a `biome` string, `checkerboard` with
+// a list of strings, `the_end` and `vanilla_layered` as they are, and `multi_noise` only in
+// 1.18's schema, with a `preset` string; 1.17's reads it as a list, which it never is.
+fn source_reads(b: JavaHashMap<String, Tag>, schema: i32) -> bool {
+    let t = string_at(b, "type") else return false
+    if t == "minecraft:fixed" {
+        return string_at(b, "biome") != none
+    }
+    if t == "minecraft:checkerboard" {
+        if not b.contains("biomes") {
+            return false
+        }
+        return match b["biomes"] {
+            Tag.List(l) => {
+                var all = true
+                for v in l {
+                    match v {
+                        Tag.Str(_) => {},
+                        _ => all = false,
+                    }
+                }
+                all
+            },
+            _ => false,
+        }
+    }
+    if t == "minecraft:multi_noise" {
+        return schema >= 2832 and string_at(b, "preset") != none
+    }
+    return t == "minecraft:the_end" or t == "minecraft:vanilla_layered"
+}
+
+// The string at `field` as `transform` leaves it, if it's a string.
+fn string_field(m: mut JavaHashMap<String, Tag>, field: str, kind: Kind, key: i32) {
+    if let s = string_at(m, field) {
+        m.insert(String(field), Tag.Str(transform(kind, key, s)))
+    }
+}
+
+// A typed string as fix `key` leaves it: namespaced as it's read for 0, else renamed if the fix
+// renames its kind.
+fn transform(kind: Kind, key: i32, s: String) -> String {
+    if key == 0 {
+        return namespaced(s)
+    }
+    return match kind {
+        Kind.Biome => rename_biome(key, s),
+        Kind.Block => rename_block_between(s, key - 1, key),
+        Kind.Preset => if key == 34400 and s == "minecraft:overworld_update_1_20" { String("minecraft:overworld") } else { s.copy() },
+    }
+}
+
+// `WorldGenSettingsHeightAndBiomeFix`: the Overworld's layered biomes become the multi-noise
+// preset, large biomes moving to its noise settings, and a flat world not raised yet gets 64 of
+// air under its layers. Only what 1.17's schema read is seen: a biome source it couldn't stays.
+fn height_and_biome(c: mut JavaHashMap<String, Tag>, dims: mut JavaHashMap<String, Tag>) {
+    let exp_snap = not c.contains("has_increased_height_already")
+    // Settings that don't say aren't raised yet, as vanilla's own runs show, though the
+    // decompiled source reads `asBoolean(true)`.
+    let increased = bool_or(c, "has_increased_height_already", false)
+    _ = c.remove("has_increased_height_already")
+    let e = match dims.remove("minecraft:overworld") {
+        some(Tag.Compound(m)) => m,
+        some(other) => {
+            dims.insert(String("minecraft:overworld"), other)
+            return
+        },
+        none => return,
+    }
+    var ec = e
+    match ec.remove("generator") {
+        some(Tag.Compound(g)) => {
+            var gc = g
+            let t = string_at(gc, "type") ?? String()
+            if t == "minecraft:noise" {
+                var large = false
+                match gc.remove("biome_source") {
+                    some(Tag.Compound(b)) => {
+                        let bt = string_at(b, "type") ?? String()
+                        let seen = source_reads(b, 2551)
+                        if seen and (bt == "minecraft:vanilla_layered" or (exp_snap and bt == "minecraft:multi_noise")) {
+                            large = bool_or(b, "large_biomes", false)
+                            var fresh = JavaHashMap<String, Tag>()
+                            fresh.insert(String("preset"), Tag.Str(String("minecraft:overworld")))
+                            fresh.insert(String("type"), Tag.Str(String("minecraft:multi_noise")))
+                            gc.insert(String("biome_source"), Tag.Compound(fresh))
+                        } else {
+                            gc.insert(String("biome_source"), Tag.Compound(b))
+                        }
+                    },
+                    some(other) => gc.insert(String("biome_source"), other),
+                    none => {},
+                }
+                if large and string_at(gc, "settings") == some(String("minecraft:overworld")) {
+                    gc.insert(String("settings"), Tag.Str(String("minecraft:large_biomes")))
+                }
+            } else if t == "minecraft:flat" and not increased {
+                match gc.remove("settings") {
+                    some(Tag.Compound(s)) => {
+                        var sc = s
+                        if let layers = sc.remove("layers") {
+                            var air = JavaHashMap<String, Tag>()
+                            air.insert(String("height"), Tag.Int(64))
+                            air.insert(String("block"), Tag.Str(String("minecraft:air")))
+                            var out: List<Tag> = [Tag.Compound(air)]
+                            match layers {
+                                Tag.List(l) => {
+                                    for v in l {
+                                        out.push(v.copy())
+                                    }
+                                },
+                                _ => {},
+                            }
+                            sc.insert(String("layers"), Tag.List(out))
+                        }
+                        gc.insert(String("settings"), Tag.Compound(sc))
+                    },
+                    some(other) => gc.insert(String("settings"), other),
+                    none => {},
+                }
+            }
+            ec.insert(String("generator"), Tag.Compound(gc))
+        },
+        some(other) => ec.insert(String("generator"), other),
+        none => {},
+    }
+    dims.insert(String("minecraft:overworld"), Tag.Compound(ec))
+}
+
+// `StructureSettingsFlattenFix`: each generator's `settings.structures` flattened, its
+// structures given `random_spread` and its stronghold `concentric_rings` among them.
+fn flatten_structures(dims: mut JavaHashMap<String, Tag>) {
+    var names = List<String>()
+    for (name, _) in dims {
+        names.push(name.copy())
+    }
+    for name in names {
+        match dims.remove(name) {
+            some(Tag.Compound(e)) => {
+                var ec = e
+                match ec.remove("generator") {
+                    some(Tag.Compound(g)) => {
+                        var gc = g
+                        match gc.remove("settings") {
+                            some(Tag.Compound(s)) => {
+                                var sc = s
+                                if let old = sc.remove("structures") {
+                                    sc.insert(String("structures"), flattened(old))
+                                }
+                                gc.insert(String("settings"), Tag.Compound(sc))
+                            },
+                            some(other) => gc.insert(String("settings"), other),
+                            none => {},
+                        }
+                        ec.insert(String("generator"), Tag.Compound(gc))
+                    },
+                    some(other) => ec.insert(String("generator"), other),
+                    none => {},
+                }
+                dims.insert(name.copy(), Tag.Compound(ec))
+            },
+            some(other) => dims.insert(name.copy(), other),
+            none => {},
+        }
+    }
+}
+
+// `fixStructures`: `structures` (an empty compound if it's missing or `input` isn't one), each
+// compound in it given its type, with the stronghold beside them. `set` on what isn't a
+// compound leaves it.
+fn flattened(input: Tag) -> Tag {
+    var inner = Tag.Compound(JavaHashMap<String, Tag>())
+    var stronghold: Tag? = none
+    match input {
+        Tag.Compound(m) => {
+            if m.contains("structures") {
+                inner = m["structures"].copy()
+            }
+            if m.contains("stronghold") {
+                stronghold = some(m["stronghold"].copy())
+            }
+        },
+        _ => {},
+    }
+    let structures = match inner {
+        Tag.Compound(s) => {
+            var out = JavaHashMap<String, Tag>()
+            for (k, v) in s {
+                out.insert(k.copy(), with_type(v.copy(), "minecraft:random_spread"))
+            }
+            Tag.Compound(out)
+        },
+        other => other,
+    }
+    if let st = stronghold {
+        return match structures {
+            Tag.Compound(s) => {
+                var sc = s
+                sc.insert(String("minecraft:stronghold"), with_type(st, "minecraft:concentric_rings"))
+                Tag.Compound(sc)
+            },
+            other => other,
+        }
+    }
+    return structures
+}
+
+fn with_type(t: own Tag, kind: str) -> Tag {
+    return match t {
+        Tag.Compound(m) => {
+            var mc = m
+            mc.insert(String("type"), Tag.Str(String(kind)))
+            Tag.Compound(mc)
+        },
+        other => other,
+    }
+}

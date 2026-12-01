@@ -5,12 +5,13 @@
 /// taken out, and with `--recreateRegionFiles` every chunk is written to a fresh file in a
 /// `new_` folder beside its own, which then takes the old file's place.
 ///
-/// Calcite has no DataFixerUpper yet (CAL-74), so a chunk saved by an older version isn't
-/// upgraded: it's left as it is and counted as skipped, and how many there were is said once each
-/// kind is done. Chunks of this version go through as vanilla's do.
+/// A chunk saved by an older version is upgraded by `datafix`'s port of vanilla's fixes (CAL-74).
+/// One older than Calcite upgrades from yet is left as it is and counted as skipped, and how many
+/// there were is said once each kind is done.
 module storage.upgrade
 
 import chat.language.{Language}
+import datafix.chunk.{ChunkContext, fix_chunk, fix_entity_chunk, fix_poi_chunk}
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import server.log.{Entry, Log, Look}
@@ -50,9 +51,13 @@ struct Progress {
     last_report: u64
 }
 
-/// What one dimension's upgrade reads: its folder, which holds `region`, `entities` and `poi`.
+/// What one dimension's upgrade reads: its folder, which holds `region`, `entities` and `poi`;
+/// and its ID, none for the Overworld, and its generator's name for the data fixer, which an
+/// older block chunk is upgraded with, as `getDataFixContextTag` gives them.
 pub struct UpgradeDimension {
     pub folder: String
+    pub dimension: String? = none
+    pub generator: String? = none
 }
 
 // One kind of chunk, as `RegionStorageUpgrader.Builder` sets it up: its folder's name, the word
@@ -113,9 +118,25 @@ pub fn force_upgrade(dims: List<UpgradeDimension>, erase_cache: bool, recreate: 
                         break
                     }
                     var wrote = false
-                    match upgrade_chunk(mut source, mut fresh, pos, k, erase_cache, recreate, compression, mut older, mut log) {
+                    var crashed = false
+                    match upgrade_chunk(mut source, mut fresh, pos, k, dims[i], erase_cache, recreate, compression, mut older, mut crashed, mut log) {
                         ok(w) => wrote = w,
                         err(e) => line(mut log, Entry.error("Error upgrading chunk {show(pos)}\n{e}").on(String(UPGRADER_THREAD))),
+                    }
+                    if crashed {
+                        // The fixer threw: the upgrader's thread ends with it, as its uncaught
+                        // exception handler logs, and the upgrade is finished, failed, so
+                        // `forceUpgrade`'s loop ends with nothing more.
+                        line(mut log, Entry.error("Error upgrading world\nnet.minecraft.ReportedException: Updated chunk").on(String(UPGRADER_THREAD)).calcite(Look.Words("The data fixer couldn't upgrade chunk {show(pos)}, so the world upgrade stopped")))
+                        match source.close() {
+                            ok => {},
+                            err(_) => {},
+                        }
+                        match fresh.close() {
+                            ok => {},
+                            err(_) => {},
+                        }
+                        return
                     }
                     if wrote {
                         p.converted += 1
@@ -189,12 +210,13 @@ fn files_of(folder: String, log: mut Log) -> List<(String, ChunkPos, List<ChunkP
     return out
 }
 
-// `tryProcessOnePosition` of the chunk at `pos`: whether it was written. A chunk of this version
-// is changed only where `--eraseCache` takes something out, and written where it changed or the
-// files are made again; one from an older version is left, as there's no DataFixerUpper to
-// upgrade it, and counted in `older`. Fails where it can't be read, with the exception vanilla's
-// read throws.
-fn upgrade_chunk(source: mut RegionStorage, fresh: mut RegionStorage, pos: ChunkPos, k: Kind, erase_cache: bool, recreate: bool, compression: Compression, older: mut i32, log: mut Log) -> bool ! String {
+// `tryProcessOnePosition` of the chunk at `pos`: whether it was written. One from an older
+// version is upgraded as `upgradeChunkTag` upgrades it, with `dim`'s context for a block chunk,
+// and changed; one Calcite can't upgrade yet is left and counted in `older`, and where vanilla's
+// fixer throws, `crashed` is set. A block chunk's position is checked after, and with
+// `--eraseCache` it changes where something is taken out. It's written where it changed or the
+// files are made again. Fails where it can't be read, with the exception vanilla's read throws.
+fn upgrade_chunk(source: mut RegionStorage, fresh: mut RegionStorage, pos: ChunkPos, k: Kind, dim: UpgradeDimension, erase_cache: bool, recreate: bool, compression: Compression, older: mut i32, crashed: mut bool, log: mut Log) -> bool ! String {
     var lines = List<Entry>()
     var failed: String? = none
     let tag: Tag? = match source.read(pos, mut lines) {
@@ -212,13 +234,23 @@ fn upgrade_chunk(source: mut RegionStorage, fresh: mut RegionStorage, pos: Chunk
     }
     let found = tag else return false
     let Tag.Compound(m) = found else return false
+    let version = int_in(m, "DataVersion", -1)
+    let poi_version = int_in(m, "DataVersion", 1945)
+    var changed = version < DATA_VERSION
     var root = m
-    let version = int_in(root, "DataVersion", -1)
-    if version < DATA_VERSION {
-        older += 1
-        return false
+    if changed {
+        match fixed(k, dim, root, version, poi_version) {
+            ok(some(f)) => root = f,
+            ok(none) => {
+                crashed = true
+                return false
+            },
+            err(_) => {
+                older += 1
+                return false
+            },
+        }
     }
-    var changed = false
     if k.blocks {
         let x = int_in(root, "xPos", 0)
         let z = int_in(root, "zPos", 0)
@@ -226,7 +258,7 @@ fn upgrade_chunk(source: mut RegionStorage, fresh: mut RegionStorage, pos: Chunk
             line(mut log, Entry.warn("Chunk {show(pos)} has invalid position {show(ChunkPos { x: x, z: z })}").on(String(UPGRADER_THREAD)))
         }
         if erase_cache {
-            changed = erase(mut root)
+            changed = erase(mut root) or changed
         }
     }
     if not changed and not recreate {
@@ -255,6 +287,18 @@ fn upgrade_chunk(source: mut RegionStorage, fresh: mut RegionStorage, pos: Chunk
         line(mut log, e.copy())
     }
     return true
+}
+
+// `root`, of kind `k` and saved at `version`, upgraded by the fixes of its `DataFixTypes`; a
+// point of interest chunk without a version is upgraded from 1945, as `setDefaultVersion` says.
+fn fixed(k: Kind, dim: UpgradeDimension, root: own JavaHashMap<String, Tag>, version: i32, poi_version: i32) -> JavaHashMap<String, Tag>? ! String {
+    if k.blocks {
+        return try fix_chunk(root, version, ChunkContext { dimension: dim.dimension.copy() ?? String("minecraft:overworld"), generator: dim.generator.copy() })
+    }
+    if k.word == "poi" {
+        return some(fix_poi_chunk(root, poi_version))
+    }
+    return try fix_entity_chunk(root, version)
 }
 
 // The int at `key` in `root`, or `default` if there's none.

@@ -39,7 +39,9 @@
 /// column a player can stand on in the first chunk of the 11×11 around it that has one.
 module server.chunk_jobs
 
+import datafix.chunk.{ChunkContext as FixContext, fix_chunk}
 import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import server.crash.{Category, CrashReport, ReportKind, chunk_file}
 import server.log.{Entry}
@@ -128,6 +130,11 @@ pub struct ChunkContext {
     /// Where a chunk that can't be read or saved gets a report in `debug/`, as
     /// `storeChunkIoError` writes one, or none, as a replay or a test writes none (CAL-507).
     pub io_report: IoReport? = none
+    /// The dimension, none for the Overworld, and its generator's name for the data fixer,
+    /// `minecraft:noise` or `minecraft:flat`, which a chunk saved by an older game is upgraded
+    /// with.
+    pub dimension: String? = none
+    pub generator: String? = none
 }
 
 /// What a chunk IO report says of where the chunk is: the world's folder's name, its
@@ -321,13 +328,20 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
         return Loaded.Generate
     }
     let bytes = unpacked else return Loaded.Generate
-    let fields = match read_root(bytes) {
+    let root_read = match read_root(bytes) {
         ok(Tag.Compound(f)) => f,
         ok(_) => return Loaded.Generate,
         err(e) => {
             failed_read(pos, e, context.io_report, mut lines)
             return Loaded.Generate
         },
+    }
+    var upgrading = List<Entry>()
+    let upgraded = upgrade(pos, root_read, context, mut upgrading)
+    on(upgrading, upgrade_thread(), mut lines)
+    let fields = upgraded else {
+        lines.push(failed_load(pos))
+        return Loaded.Generate
     }
     var parsing = List<Entry>()
     var broken: ChunkError? = none
@@ -424,20 +438,24 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
     // One saved at another position isn't whole: its block entities and ticks are where it was.
     let here = data.pos.x == pos.x and data.pos.z == pos.z
     let whole = data.whole(context.format, tags_whole) and parsing.is_empty() and here
+    // A full chunk with entities of its own, as chunks kept them till 1.17.
+    let legacy = context.format.is_full(data.status)
     var rest: PackedRest? = none
     if whole {
         rest = some(PackedRest.of(data.take_rest(count)))
-    } else if here and (not data.block_ticks.is_empty() or not data.fluid_ticks.is_empty() or marked(data) or not data.block_entities.is_empty() or (lit_only and not data.entities.is_empty())) {
+    } else if here and (not data.block_ticks.is_empty() or not data.fluid_ticks.is_empty() or marked(data) or not data.block_entities.is_empty() or ((lit_only or legacy) and not data.entities.is_empty())) {
         // One that isn't whole, such as one vanilla saved once it had ticked, keeps its ticks
         // alone, which run as it ticks, though it isn't saved (D322), the blocks it marked for
         // post-processing, which are done as it starts to (D329), and its block entities, which
         // its packet sends (CAL-115); and, saved lit before it was full, the entities it had,
-        // which come into its level as it comes to be full, `postLoadProtoChunk` (CAL-209).
+        // which come into its level as it comes to be full, `postLoadProtoChunk` (CAL-209), as a
+        // full one's own do, which chunks kept till 1.17, `postLoadChunk`'s
+        // `addLegacyChunkEntities` (CAL-74).
         var kept = ChunkRest.empty(count)
         kept.block_ticks = data.block_ticks.copy()
         kept.fluid_ticks = data.fluid_ticks.copy()
         kept.block_entities = data.block_entities.copy()
-        if lit_only {
+        if lit_only or legacy {
             kept.entities = data.entities.copy()
         }
         for i in 0..count.min(data.post_processing.len()) {
@@ -516,6 +534,34 @@ fn nibbles(layer: List<i8>) -> List<u8> {
         out.push(u8.wrap(b))
     }
     return out
+}
+
+/// A chunk's root as `ChunkMap.upgradeChunkTag` gives it: as it is if it was saved by 26.3, else
+/// upgraded by vanilla's fixes from its `DataVersion`, -1 without one, with the dimension and the
+/// generator. `none` where the fixes throw, which vanilla reports as the chunk failing to load. One
+/// Calcite can't upgrade yet is read as it is, with a warning saying why.
+pub fn upgrade(pos: ChunkPos, fields: own JavaHashMap<String, Tag>, context: ChunkContext, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? {
+    var version = -1
+    if fields.contains("DataVersion") {
+        version = fields["DataVersion"].int_value() ?? -1
+    }
+    if version >= DATA_VERSION {
+        return some(fields)
+    }
+    let kept = fields.copy()
+    match fix_chunk(fields, version, FixContext { dimension: context.dimension.copy() ?? String("minecraft:overworld"), generator: context.generator.copy() }) {
+        ok(some(m)) => return some(m),
+        ok(none) => return none,
+        err(why) => {
+            lines.push(Entry.warn("Chunk {at(pos)} was saved in data version {version}, older than 26.3's {DATA_VERSION}, and is read as it is: {why}"))
+            return some(kept)
+        },
+    }
+}
+
+// The thread vanilla upgrades a chunk on.
+fn upgrade_thread() -> String {
+    return String("Worker-Main-upgradeChunk")
 }
 
 // What a read that failed logs: the IO worker's warning, then the server's error.
@@ -1000,10 +1046,12 @@ pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved,
         err(_) => return (Saved.Nothing, none, none),
     }
     let bytes = unpacked else return (Saved.Nothing, none, none)
-    let fields = match read_root(bytes) {
+    let saved = match read_root(bytes) {
         ok(Tag.Compound(f)) => f,
         _ => return (Saved.Nothing, none, none),
     }
+    var ignored = List<Entry>()
+    let fields = upgrade(pos, saved, context, mut ignored) else return (Saved.Nothing, none, none)
     if not this_version(fields) {
         return (Saved.Nothing, none, none)
     }

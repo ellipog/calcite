@@ -1,0 +1,230 @@
+module oracle.datagen.legacy_fixes
+
+// Writes src/datafix/legacy_tables.calx: the tables vanilla's data fixes before 1.17 (data
+// version 2700) work from, read from vanilla's own classes.
+//
+//     calx oracle/datagen/legacy_fixes.calx
+//
+// It runs LegacyFixes from the vanilla adapter, which oracle/adapter.calx builds, so the adapter
+// has to be built first. LegacyFixes writes generated/<version>/legacy_fixes.json, which this
+// reads: each fix before 2700 with what it renames, `StatsCounterFix`'s tables, the flattening's
+// block states and items, and `ItemIdFix`'s item IDs.
+
+import std.cli.{cli}
+import std.fs.{write_text}
+import std.json.{Json, parse}
+import std.process.{exit}
+import oracle.adapter.{generate}
+import oracle.datagen.tablekit.{items, members}
+import tools.repo.{under}
+
+/// Writes src/datafix/legacy_tables.calx from vanilla's data fixes before 2700.
+@cli(name: "legacy_fixes")
+struct Args {
+    /// The game version.
+    version: String = "26.3"
+}
+
+// `s` as a Calx string literal.
+fn lit(s: String) -> String {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{").replace("\}", "\\\}")
+    return "\"{escaped}\""
+}
+
+fn str_of(j: Json) -> String {
+    return j.as_str() ?? String()
+}
+
+fn list_of(names: List<String>) -> String {
+    var parts: List<String> = []
+    for n in names {
+        parts.push(lit(n.copy()))
+    }
+    return "[{parts.join(", ")}]"
+}
+
+// A function returning a list of strings, as many to a line as fit in 100 columns where it's long.
+fn strings_fn(lines: mut List<String>, doc: String, name: String, values: List<String>) {
+    lines.push("")
+    lines.push("/// {doc}")
+    lines.push("pub fn {name}() -> List<String> \{")
+    if values.len() <= 8 {
+        lines.push("    return {list_of(values)}")
+    } else {
+        lines.push("    return [")
+        var line = String("       ")
+        for v in values {
+            let part = " {lit(v.copy())},"
+            if line.len() + part.len() > 100 and line.len() > 7 {
+                lines.push(line.copy())
+                line = String("       ")
+            }
+            line = "{line}{part}"
+        }
+        if line.len() > 7 {
+            lines.push(line.copy())
+        }
+        lines.push("    ]")
+    }
+    lines.push("\}")
+}
+
+// A block state given as JSON, `{"Name":...,"Properties":{...}}`, as a flat block state: its name
+// and its properties in brackets, in the order they're given. "" stays "".
+fn flat_state(text: String) -> String {
+    if text.is_empty() {
+        return String()
+    }
+    let state = match parse(text) {
+        ok(j) => j,
+        err(e) => {
+            eprintln("legacy_fixes: a block state that isn't JSON: {text}: {e}")
+            exit(1)
+        },
+    }
+    let name = str_of(state.get("Name") ?? Json.Null)
+    let props = state.get("Properties") ?? Json.Null
+    if props.len() == 0 {
+        return name
+    }
+    var parts: List<String> = []
+    for (k, v) in members(props) {
+        parts.push("{k}={str_of(v)}")
+    }
+    return "{name}[{parts.join(",")}]"
+}
+
+// The two functions of a map of names: its keys, `<name>_from`, and their values, `<name>_to`.
+fn map_fns(lines: mut List<String>, doc: String, name: String, m: Json) {
+    var froms: List<String> = []
+    var tos: List<String> = []
+    for (k, v) in members(m) {
+        froms.push(k.copy())
+        tos.push(str_of(v))
+    }
+    strings_fn(mut lines, "{doc}: the names.", "{name}_from", froms)
+    strings_fn(mut lines, "{doc}: what each becomes.", "{name}_to", tos)
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let g = generate("legacy_fixes", "LegacyFixes", "legacy_fixes.json", args.version)
+    var lines: List<String> = [
+        "/// The tables vanilla {args.version}'s data fixes before 1.17 (data version 2700) work from. Written",
+        "/// by oracle/datagen/legacy_fixes.calx from vanilla's own classes: don't edit it.",
+        "module datafix.legacy_tables",
+    ]
+    // The renames, in the fixer's order.
+    var keys: List<String> = []
+    var kinds: List<String> = []
+    var froms: List<String> = []
+    var tos: List<String> = []
+    for f in items(g.doc.get("fixes") ?? Json.Null) {
+        let kind = str_of(f.get("kind") ?? Json.Null)
+        if kind.is_empty() {
+            continue
+        }
+        let renames = f.get("renames") ?? Json.Null
+        if renames.len() == 0 {
+            continue
+        }
+        keys.push("{(f.get("key") ?? Json.Null).as_i64() ?? 0}")
+        kinds.push(lit(kind))
+        var a: List<String> = []
+        var b: List<String> = []
+        for (k, v) in members(renames) {
+            a.push(k.copy())
+            b.push(str_of(v))
+        }
+        froms.push("        {list_of(a)},")
+        tos.push("        {list_of(b)},")
+    }
+    lines.push("")
+    lines.push("/// The keys, `version * 10 + subversion`, of the fixes before 2700 that rename something, in the")
+    lines.push("/// fixer's order.")
+    lines.push("pub fn rename_keys() -> List<i32> \{")
+    lines.push("    return [{keys.join(", ")}]")
+    lines.push("\}")
+    lines.push("")
+    lines.push("/// What each of those renames: `item`, `block`, `entity`, `biome`, `recipe`, `advancement` or `stat`.")
+    lines.push("pub fn rename_kinds() -> List<String> \{")
+    lines.push("    return [{kinds.join(", ")}]")
+    lines.push("\}")
+    lines.push("")
+    lines.push("/// The names each of those renames.")
+    lines.push("pub fn rename_from() -> List<List<String>> \{")
+    lines.push("    return [")
+    for f in froms {
+        lines.push(f.copy())
+    }
+    lines.push("    ]")
+    lines.push("\}")
+    lines.push("")
+    lines.push("/// What each of those names becomes.")
+    lines.push("pub fn rename_to() -> List<List<String>> \{")
+    lines.push("    return [")
+    for t in tos {
+        lines.push(t.copy())
+    }
+    lines.push("    ]")
+    lines.push("\}")
+    // `StatsCounterFix`.
+    let sc = g.doc.get("stats_counter") ?? Json.Null
+    map_fns(mut lines, "`StatsCounterFix`'s custom statistics", "stats_custom", sc.get("custom") ?? Json.Null)
+    map_fns(mut lines, "`StatsCounterFix`'s groups of items", "stats_item_groups", sc.get("items") ?? Json.Null)
+    map_fns(mut lines, "`StatsCounterFix`'s groups of entities", "stats_entity_groups", sc.get("entity_keys") ?? Json.Null)
+    map_fns(mut lines, "`StatsCounterFix`'s entity names", "stats_entities", sc.get("entities") ?? Json.Null)
+    var skip: List<String> = []
+    for s in items(sc.get("skip") ?? Json.Null) {
+        skip.push(str_of(s))
+    }
+    strings_fn(mut lines, "The statistics `StatsCounterFix` leaves out.", "stats_skip", skip)
+    // `BlockStateData`.
+    let bs = g.doc.get("block_states") ?? Json.Null
+    var states: List<String> = []
+    for s in items(bs.get("states") ?? Json.Null) {
+        states.push(flat_state(str_of(s)))
+    }
+    strings_fn(mut lines, "`BlockStateData`'s state of each legacy block ID and data value, by `id << 4 | data`, as a flat block state.", "block_states", states)
+    var defaults: List<String> = []
+    for s in items(bs.get("defaults") ?? Json.Null) {
+        defaults.push(flat_state(str_of(s)))
+    }
+    strings_fn(mut lines, "`BlockStateData`'s default state of each legacy block ID, as a flat block state, \"\" for none.", "block_defaults", defaults)
+    var names: List<String> = []
+    var ids: List<String> = []
+    for (k, v) in members(bs.get("ids_by_name") ?? Json.Null) {
+        names.push(k.copy())
+        ids.push("{v.as_i64() ?? 0}")
+    }
+    strings_fn(mut lines, "The legacy block names `BlockStateData` knows.", "block_old_names", names)
+    lines.push("")
+    lines.push("/// The state each of those names has in `block_states`, by `id << 4 | data`.")
+    lines.push("pub fn block_old_ids() -> List<i32> \{")
+    lines.push("    return [{ids.join(", ")}]")
+    lines.push("\}")
+    // `ItemStackTheFlatteningFix` and `ItemIdFix`.
+    let fl = g.doc.get("item_flattening") ?? Json.Null
+    map_fns(mut lines, "`ItemStackTheFlatteningFix`'s items, as `name.damage`", "item_flattening", fl.get("names") ?? Json.Null)
+    var damage: List<String> = []
+    for s in items(fl.get("damage_ids") ?? Json.Null) {
+        damage.push(str_of(s))
+    }
+    strings_fn(mut lines, "The items whose damage `ItemStackTheFlatteningFix` keeps as `Damage`.", "item_damage_ids", damage)
+    var by_id: List<String> = []
+    for (k, v) in members(g.doc.get("item_ids") ?? Json.Null) {
+        let id = i64.parse(k) ?? -1
+        while i64.wrap(by_id.len()) < id {
+            by_id.push(String())
+        }
+        by_id.push(str_of(v))
+    }
+    strings_fn(mut lines, "`ItemIdFix`'s name of each numeric item ID, \"\" for none.", "item_ids", by_id)
+    lines.push("")
+    let file = under("src/datafix/legacy_tables.calx")
+    if let err(e) = write_text(file, lines.join("\n")) {
+        eprintln("legacy_fixes: writing {file}: {e}")
+        exit(1)
+    }
+    println("wrote {file}: {keys.len()} renames, {states.len()} block states, {by_id.len()} item IDs")
+}

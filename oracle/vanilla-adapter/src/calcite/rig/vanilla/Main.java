@@ -70,6 +70,7 @@ public final class Main {
                 new FeaturesProbe(),
                 new StructuresProbe(),
                 new DatafixProbe(),
+                new FileFixProbe(),
                 new BlockEntityProbe(),
                 new EnvironmentProbe(),
                 new ItemsProbe(),

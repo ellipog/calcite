@@ -4,17 +4,17 @@
 ///
 /// The world's own `data` holds the scoreboard, command storage, maps, random sequences, the
 /// weather, the game rules and the like, and each dimension's holds its chunk tickets and
-/// raids. What's in `data` is each type's to read, with its codec. Vanilla upgrades a file saved
-/// by an older version as it reads it, which Calcite doesn't: it reads it as it is, with a
-/// warning (D169).
+/// raids. What's in `data` is each type's to read, with its codec. A file saved by an older
+/// version is upgraded as it's read, as vanilla upgrades it (`datafix.saved`).
 module storage.saved
 
+import datafix.saved.{fix_saved_data, saved_kind}
 import nbt.tag.{Accounter, Tag, read_unnamed}
 import protocol.ids.{DATA_VERSION}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.fs.{make_dir_all, read, separator}
-import storage.level.{data_version_or, older_file}
+import storage.level.{data_version_or, not_upgraded}
 import storage.world.{WorldFolder, exists, join, read_gzipped, write_compressed}
 
 /// A folder of saved data, vanilla's `SavedDataStorage`.
@@ -62,8 +62,9 @@ impl SavedFiles {
     /// it the first time a type is asked for: gzipped or not, as the file's first two bytes
     /// say, and with no quota. `none` if there's no file, or if it can't be read, which vanilla
     /// logs, and either way the type starts afresh. One saved in an older version than 26.3,
-    /// or with no `DataVersion`, which vanilla reads as 1343's, is read as it is, with
-    /// `older_file`'s warning.
+    /// or with no `DataVersion`, which vanilla reads as 1343's, is upgraded as the type's
+    /// `DataFixTypes.SAVED_DATA_*` upgrades it, and one the fixer throws on can't be read; one
+    /// Calcite can't upgrade is read as it is, with `not_upgraded`'s warning.
     pub fn load(self, id: Identifier, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? {
         let path = match self.file(id) {
             ok(p) => p,
@@ -75,18 +76,29 @@ impl SavedFiles {
         if not exists(path) {
             return none
         }
-        return match read_tag(path) {
-            ok(tags) => {
-                if let line = older_file(path, data_version_or(tags, 1343)) {
-                    lines.push(line)
-                }
-                some(tags)
-            },
+        let tags = match read_tag(path) {
+            ok(t) => t,
             err(_) => {
                 lines.push(Entry.error("Error loading saved data: {described(id)}"))
-                none
+                return none
             },
         }
+        let version = data_version_or(tags, 1343)
+        if version >= DATA_VERSION {
+            return some(tags)
+        }
+        let kind = saved_kind(id.namespace, id.path) else return some(tags)
+        let why = match fix_saved_data(kind, tags.copy(), version, DATA_VERSION) {
+            ok(some(fixed)) => return some(fixed),
+            ok(none) => {
+                // What the fixer throws, `readSavedData` catches, and the type starts afresh.
+                lines.push(Entry.error("Error loading saved data: {described(id)}"))
+                return none
+            },
+            err(e) => e,
+        }
+        lines.push(not_upgraded(path, version, why))
+        return some(tags)
     }
 
     /// Writes `data` as what's saved for `id`, with 26.3's `DataVersion`, as a save writes a

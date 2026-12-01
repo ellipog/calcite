@@ -23,7 +23,7 @@ How the rig works, and how to run it, is in [its README](../../rig/README.md).
 
 Worlds round-trip: Calcite reads and writes vanilla 26.3's format, its region files, `level.dat`, player data and the rest, so a world can move from vanilla to Calcite and back. Keep a backup anyway: Calcite is pre-release.
 
-A world from an older version goes through vanilla 26.3 first, which upgrades it. Calcite reads only what 26.3 writes.
+Calcite upgrades a world saved by 1.16 or later as vanilla 26.3 upgrades it. A world from an older version goes through vanilla 26.3 first.
 
 ## Data packs
 

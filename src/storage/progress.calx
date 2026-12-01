@@ -6,17 +6,18 @@
 /// vanilla moves them.
 ///
 /// What's in a file is for the advancements' and statistics' codecs to read, which come with
-/// them (P6.5). Vanilla upgrades a file saved by an older version as it reads it, which Calcite
-/// doesn't: it reads it as it is, with a warning (D169, D170).
+/// them (P6.5). A file saved by an older version is upgraded as it's read, as vanilla upgrades
+/// it (`datafix.progress`).
 module storage.progress
 
+import datafix.progress.{fix_advancements, fix_stats}
 import json.gson.{int_value, pretty}
 import json.strict.{Unread, parse_strict}
 import json.tree.{Json, Member}
 import protocol.ids.{DATA_VERSION}
 import server.log.{Entry}
 import std.fs.{is_file, kind, make_dir_all, read, rename, separator}
-import storage.level.{older_file}
+import storage.level.{not_upgraded}
 import storage.world.{WorldFolder, exists, join, replace_file}
 
 /// What a folder of progress files keeps.
@@ -120,21 +121,32 @@ impl ProgressFiles {
         }
     }
 
-    /// The JSON in the file at `path`, as `read_json` reads it, with Calcite's warning for an
-    /// object saved in an older version than 26.3, or with no `DataVersion`, or one vanilla
-    /// throws for (`version_of`), all of which it reads as they are.
+    /// The JSON in the file at `path`, as `read_json` reads it, upgraded from the version it was
+    /// saved in, its `DataVersion`, 1343 without one, as vanilla upgrades it: statistics with
+    /// `DataFixTypes.STATS`, and advancements with `DataFixTypes.ADVANCEMENTS`, without their
+    /// `DataVersion`, which is put back after them. What Calcite can't upgrade, and a
+    /// `DataVersion` vanilla throws for (`version_of`), is read as it is, with a warning.
     pub fn load(self, path: String, lines: mut List<Entry>) -> Json? {
         let json = self.read_json(path, mut lines) else return none
-        if is_object(json) {
-            match version_of(json) {
-                some(v) => {
-                    if let line = older_file(path, v) {
-                        lines.push(line)
-                    }
-                },
-                none => lines.push(Entry.warn("{path} has a DataVersion vanilla can't read as an int, and is read as it is")),
-            }
+        if not is_object(json) {
+            return some(json)
         }
+        let version = match version_of(json) {
+            some(v) => v,
+            none => {
+                lines.push(Entry.warn("{path} has a DataVersion vanilla can't read as an int, and is read as it is"))
+                return some(json)
+            },
+        }
+        if version >= DATA_VERSION {
+            return some(json)
+        }
+        let why = match upgraded(self.kind == Kind.Stats, json.copy(), version) {
+            ok(some(f)) => return some(f),
+            ok(none) => String("vanilla's data fixer throws on it"),
+            err(e) => e,
+        }
+        lines.push(not_upgraded(path, version, why))
         return some(json)
     }
 
@@ -242,6 +254,36 @@ fn valid_segment(segment: String) -> bool {
         }
     }
     return true
+}
+
+// Statistics, `stats`, or advancements upgraded from `version`.
+fn upgraded(stats: bool, json: own Json, version: i32) -> Json? ! String {
+    if stats {
+        return try fix_stats(json, version, DATA_VERSION)
+    }
+    return try fixed_advancements(json, version)
+}
+
+// Advancements upgraded from `version` as `DataFixTypes.wrapCodec` upgrades them: their
+// `DataVersion` taken out, the rest fixed, and the `DataVersion` put back after them.
+fn fixed_advancements(json: own Json, version: i32) -> Json? ! String {
+    let Json.Object(members) = json else return some(json)
+    var rest = List<Member>()
+    var kept: Member? = none
+    for m in members {
+        if m.key == "DataVersion" {
+            kept = some(m.copy())
+        } else {
+            rest.push(m.copy())
+        }
+    }
+    let fixed = try fix_advancements(Json.Object(rest), version, DATA_VERSION) else return none
+    let Json.Object(out) = fixed else return some(fixed)
+    var all = out
+    if let m = kept {
+        all.push(m)
+    }
+    return some(Json.Object(all))
 }
 
 fn is_object(json: Json) -> bool {

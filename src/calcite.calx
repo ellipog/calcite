@@ -87,7 +87,8 @@ import std.term.{cooked, raw}
 import std.process.{processors}
 import std.thread.{Task}
 import std.time.{Instant, Timestamp}
-import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Spawn, VANILLA_FEATURES, feature_ids}
+import storage.filefix.{fix_world}
+import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
 import storage.saved.{SavedFiles}
@@ -1406,17 +1407,51 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     // Then its `level.dat`, as `Main` reads it once the folder's open, if it has one: one that
     // can't be read stops the server. Players new to the world spawn at its spawn, or a new
-    // world's, the flat world's 0, 0.
+    // world's, the flat world's 0, 0. One that's read is checked as `fixAndGetSummaryFromTag`
+    // checks it, then upgraded by the file fixer (CAL-74): moved into 26.3's layout if it was
+    // saved before it, its level data upgraded and given 26.3's version.
     var level_lines = List<Entry>()
     var found = FileRead.Absent
-    if let f = folder {
+    // Why the server stops before it reads the world: the line vanilla logs, and its level.
+    var stop: (Level, String)? = none
+    if let held = folder.take() {
+        var f = held
         if f.has_level() {
             let now = unsafe { Timestamp.now() }
             found = match f.load_level(now.date_time(unsafe { now.local_offset() }), mut level_lines) {
-                some(data) => FileRead.Read(data),
+                some(data) => match openable(data) {
+                    ok(Openable.Yes) => match fix_world(mut f, data, now.unix_ms, mut level_lines) {
+                        ok(fixed) => FileRead.Read(fixed),
+                        err(message) => {
+                            stop = some((Level.Error, "Failed to start the minecraft server: {message}"))
+                            FileRead.Absent
+                        },
+                    },
+                    ok(Openable.Old) => {
+                        stop = some((Level.Info, String("This world must be opened in an older version (like 1.6.4) to be safely converted")))
+                        FileRead.Absent
+                    },
+                    ok(Openable.Incompatible) => {
+                        stop = some((Level.Info, String("This world was created by an incompatible version.")))
+                        FileRead.Absent
+                    },
+                    err(message) => {
+                        stop = some((Level.Error, "Failed to start the minecraft server: {message}"))
+                        FileRead.Absent
+                    },
+                },
                 none => FileRead.Unreadable,
             }
         }
+        folder = some(f)
+    }
+    if let s = stop {
+        let (level, line) = s
+        for e in level_lines {
+            main_log(mut out, e)
+        }
+        out.log("ServerMain", level, line)
+        return
     }
     let level_dat = link.file(found, mut level_lines)
     for e in level_lines {
@@ -1569,10 +1604,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             var dims = List<UpgradeDimension>()
             var compression = Compression.Deflate
             for d in world.dims {
-                dims.push(UpgradeDimension { folder: f.dimension(d.id) })
+                var dim = UpgradeDimension { folder: f.dimension(d.id) }
                 if let c = d.context {
                     compression = c.compression
+                    dim.dimension = c.dimension.copy()
+                    dim.generator = c.generator.copy()
                 }
+                dims.push(dim)
             }
             force_upgrade(dims, options.has("eraseCache"), options.has("recreateRegionFiles"), compression, language, mut out)
         }

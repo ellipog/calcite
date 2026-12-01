@@ -1,0 +1,198 @@
+/// The `filefix` probe (rig/PROTOCOL.md): a world saved by an older game, moved into 26.3's
+/// layout and upgraded by `storage.filefix` as the server does it as it starts.
+module rig.filefix
+
+import json.tree.{Json, Member, as_string, take}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Accounter, Tag}
+import rig.frame.{Outcome}
+import server.log.{Entry, Level}
+import std.fs.{Kind, make_dir_all, read, remove_dir_all, separator, temp_dir, walk, write_text}
+import std.time.{DateTime}
+import storage.filefix.{fix_world}
+import storage.world.{WorldFolder, join, read_gzipped, write_compressed}
+
+/// Runs a case: `files`, each `{path, snbt}` for a gzipped NBT file or `{path, text}` for one of
+/// text, and `dirs`, empty folders, make the world `world` in a new folder; it's opened, its
+/// level data read and the file fixer run, and the output is what was logged, what it threw or
+/// the level data it gave, and every folder and file in the folder afterwards, as the vanilla
+/// probe gives them.
+pub fn run_filefix(input: own List<Member>) -> Outcome {
+    var fields = input
+    let files = match take(mut fields, "files") {
+        some(Json.Array(items)) => items,
+        _ => return Outcome.Failed(String("`files` must be an array")),
+    }
+    let dirs = match take(mut fields, "dirs") {
+        some(Json.Array(items)) => items,
+        _ => List<Json>(),
+    }
+    let universe = match temp_dir() {
+        ok(d) => d,
+        err(_) => return Outcome.Failed(String("no temporary folder")),
+    }
+    let outcome = run_in(universe, files, dirs)
+    match remove_dir_all(universe) {
+        ok => {},
+        err(_) => return Outcome.Failed(String("the folder wasn't removed")),
+    }
+    return outcome
+}
+
+fn run_in(universe: String, files: List<Json>, dirs: List<Json>) -> Outcome {
+    let world = join(universe, "world")
+    match make_dir_all(world) {
+        ok => {},
+        err(_) => return Outcome.Failed(String("the world's folder wasn't made")),
+    }
+    for d in dirs {
+        let name = as_string(d) ?? String()
+        match make_dir_all(join(world, name)) {
+            ok => {},
+            err(_) => return Outcome.Failed("`{name}` wasn't made"),
+        }
+    }
+    for f in files {
+        let members = match f {
+            Json.Object(m) => m.copy(),
+            _ => return Outcome.Failed(String("a file isn't an object")),
+        }
+        var m = members
+        let name = as_string(take(mut m, "path") ?? Json.Null) ?? String()
+        let path = join(world, name)
+        let (dir, _) = split(path)
+        match make_dir_all(dir) {
+            ok => {},
+            err(_) => return Outcome.Failed("`{name}`'s folder wasn't made"),
+        }
+        if let s = take(mut m, "snbt") {
+            let text = as_string(s) ?? String()
+            let tag = match parse_compound(text) {
+                ok(t) => t,
+                err(_) => return Outcome.Failed(String("`snbt` doesn't parse")),
+            }
+            match write_compressed(tag, path) {
+                ok => {},
+                err(_) => return Outcome.Failed("`{name}` wasn't written"),
+            }
+        } else {
+            let text = as_string(take(mut m, "text") ?? Json.Null) ?? String()
+            match write_text(path, text) {
+                ok => {},
+                err(_) => return Outcome.Failed("`{name}` wasn't written"),
+            }
+        }
+    }
+    let folder_prefix = "{universe}{separator()}"
+    var lines = List<Entry>()
+    var output = List<Member>()
+    var opened = match WorldFolder.open(universe, String("world"), mut lines) {
+        ok(f) => f,
+        err(e) => return Outcome.Failed("the world didn't open: {e}"),
+    }
+    let now = DateTime { year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0, milli: 0 }
+    match opened.load_level(now, mut lines) {
+        some(data) => {
+            match fix_world(mut opened, data, 0, mut lines) {
+                ok(fixed) => {
+                    var level = fixed
+                    if level.contains("LastPlayed") {
+                        level.insert(String("LastPlayed"), Tag.Long(0))
+                    }
+                    output.push(Member { key: String("level"), value: Json.Str(Tag.Compound(level).to_snbt()) })
+                },
+                err(e) => {
+                    if e.starts_with("Unimplemented") {
+                        var closing = List<Entry>()
+                        opened.close(mut closing)
+                        return Outcome.Unimplemented(e)
+                    }
+                    output.push(Member { key: String("threw"), value: Json.Str(normal(e, folder_prefix)) })
+                },
+            }
+        },
+        none => {},
+    }
+    opened.close(mut lines)
+    var logged = List<Json>()
+    for e in lines {
+        let message = normal(e.message, folder_prefix)
+        if message.starts_with("Upgrading progress: ") {
+            continue
+        }
+        let level = match e.level {
+            Level.Warn => "WARN",
+            Level.Error => "ERROR",
+            _ => "INFO",
+        }
+        logged.push(Json.Str("{level} {message}"))
+    }
+    output.push(Member { key: String("lines"), value: Json.Array(logged) })
+    let found = match walk(universe) {
+        ok(f) => f,
+        err(_) => return Outcome.Failed(String("the folder wasn't walked")),
+    }
+    var order = List<String>()
+    var entries = Map<String, Json>()
+    for e in found {
+        if e.path.len() <= folder_prefix.len() {
+            continue
+        }
+        let rel = e.path[folder_prefix.len()..].replace(separator(), "/")
+        var members: List<Member> = [Member { key: String("path"), value: Json.Str(rel.copy()) }]
+        match e.kind {
+            Kind.Dir => members.push(Member { key: String("dir"), value: Json.Bool(true) }),
+            _ => {
+                let bytes = match read(e.path) {
+                    ok(b) => b,
+                    err(_) => return Outcome.Failed("`{rel}` wasn't read"),
+                }
+                var accounter = Accounter.unlimited()
+                match read_gzipped(bytes, mut accounter) {
+                    ok(root) => {
+                        var r = root
+                        if rel.ends_with("/level.dat") {
+                            if let d = mut r.find("Data") {
+                                match mut d {
+                                    Tag.Compound(data) => {
+                                        if data.contains("LastPlayed") {
+                                            data.insert(String("LastPlayed"), Tag.Long(0))
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        }
+                        members.push(Member { key: String("snbt"), value: Json.Str(Tag.Compound(r).to_snbt()) })
+                    },
+                    err(_) => members.push(Member { key: String("text"), value: Json.Str(String.from_utf8(bytes) ?? String()) }),
+                }
+            },
+        }
+        order.push(rel.copy())
+        entries.insert(rel, Json.Object(members))
+    }
+    order.sort()
+    var tree = List<Json>()
+    for k in order {
+        tree.push(entries[k].copy())
+    }
+    output.push(Member { key: String("tree"), value: Json.Array(tree) })
+    return Outcome.Done { output: output, blobs: [] }
+}
+
+// What was logged with the universe's folder taken out and `/` between names.
+fn normal(text: String, prefix: String) -> String {
+    return text.replace(prefix, "").replace(separator(), "/")
+}
+
+fn split(path: String) -> (String, String) {
+    var cut: usize = 0
+    for i in 0..path.len() {
+        let c = path.byte_at(i)
+        if c == 47 or c == 92 {
+            cut = i
+        }
+    }
+    return (path[..cut], path[cut + 1..])
+}

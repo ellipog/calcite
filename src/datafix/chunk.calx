@@ -1,0 +1,2191 @@
+/// Vanilla's data fixes since 1.13 of a region file's chunks, as `SimpleRegionStorage.upgradeChunkTag`
+/// runs them: a chunk (`DataFixTypes.CHUNK`), an entity chunk (`ENTITY_CHUNK`) and a chunk of
+/// points of interest (`POI_CHUNK`). Each fix runs in vanilla's order, by its key, `version * 10 +
+/// subversion`, on every part of the data its type is: the chunk's own fixes on its root, and the
+/// block entities, entities, items and texts in it through `datafix.fixes`, the block states of
+/// its palettes, the blocks its ticks name and the biomes of its sections.
+///
+/// A fix that touches what Calcite doesn't port yet fails the chunk as `Unimplemented`, as a
+/// structure template's do, rather than leave it as vanilla wouldn't.
+module datafix.chunk
+
+import datafix.blocks.{fix_block_state_between, rename_block_between}
+import datafix.fixes.{OLDEST, Run, be_id, be_states, block_entity, entity_states, entity_tree, fix_keys, forget_marks, reversed, strip_unread}
+import datafix.util.{bool_or, int_or, namespaced, rename, string_at, take_compound, take_list}
+import java.number.{parse_int}
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import std.java.math.{log}
+
+/// What a chunk is upgraded with besides its data: `ChunkMap.getChunkDataFixContextTag`'s
+/// dimension and the generator's name for the fixer, `minecraft:noise`, `minecraft:flat` or
+/// `minecraft:debug`, which a world of another kind of generator hasn't.
+pub struct ChunkContext {
+    pub dimension: String
+    pub generator: String?
+}
+
+/// The keys of the fixes of a chunk itself, or of what's in it besides block entities, entities
+/// and items, in order.
+fn chunk_keys() -> List<i32> {
+    return [16240, 19050, 19110, 19200, 19610, 22020, 22110, 25030, 25270, 25310, 26790, 27000, 27010, 27170, 28320, 28380, 28410, 28420, 28430, 29700, 30770, 31080, 34500, 34510, 36920, 42940, 43050, 45370, 45410, 48850, 49970, 50060, 50090, 50130]
+}
+
+// Two ascending lists of keys as one, each key once.
+fn merged(a: List<i32>, b: List<i32>) -> List<i32> {
+    var out = List<i32>()
+    var i: usize = 0
+    var j: usize = 0
+    while i < a.len() or j < b.len() {
+        var next = 0
+        if j >= b.len() or (i < a.len() and a[i] <= b[j]) {
+            next = a[i]
+            i += 1
+        } else {
+            next = b[j]
+            j += 1
+        }
+        if out.is_empty() or out[out.len() - 1] != next {
+            out.push(next)
+        }
+    }
+    return out
+}
+
+/// A chunk saved at data version `from`, upgraded to 26.3's as `ChunkMap.upgradeChunkTag` upgrades
+/// it: as it is if it's as new, else with `context` beside it while the fixes run, as vanilla's
+/// `__context`, and 26.3's `DataVersion` after. `none` where vanilla's fixer throws, which the
+/// server reports as a crash, and as it was given, with 26.3's `DataVersion`, where a fix's
+/// result is an error.
+pub fn fix_chunk(given: own JavaHashMap<String, Tag>, from: i32, context: ChunkContext) -> JavaHashMap<String, Tag>? ! String {
+    if from >= DATA_VERSION {
+        return some(given)
+    }
+    if from < OLDEST {
+        fail "a chunk from data version {from}, older than the {OLDEST} Calcite upgrades from"
+    }
+    let original = given.copy()
+    var root = given
+    var tag = JavaHashMap<String, Tag>()
+    tag.insert(String("dimension"), Tag.Str(context.dimension.copy()))
+    if let g = context.generator {
+        tag.insert(String("generator"), Tag.Str(g.copy()))
+    }
+    root.insert(String("__context"), Tag.Compound(tag))
+    var first = true
+    var marked = false
+    for key in merged(fix_keys(), chunk_keys()) {
+        if key <= from * 10 {
+            continue
+        }
+        var r = Run { key: key, from: from, first: first }
+        first = false
+        if key <= 28420 {
+            // Inside `Level` until `ChunkRenamesFix` lifts it out.
+            if let level = take_compound(mut root, "Level") {
+                var l = level
+                chunk_parts(mut r, mut l, true)
+                root.insert(String("Level"), Tag.Compound(l))
+            }
+        } else {
+            chunk_parts(mut r, mut root, false)
+        }
+        chunk_rule(mut r, mut root, context.dimension)
+        marked = marked or r.marked
+        if r.fails {
+            var kept = original.copy()
+            kept.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+            return some(kept)
+        }
+        if r.throws {
+            return none
+        }
+        if not r.problems.is_empty() {
+            fail "Unimplemented: {r.problems[0]}, which vanilla's data fixer upgrades from data version {from}"
+        }
+    }
+    _ = root.remove("__context")
+    // The block states in block entities and entities, which the fixes of `BLOCK_STATE` reach.
+    states_in(mut root, "block_entities", from, be_states)
+    states_in(mut root, "entities", from, entity_states)
+    if marked {
+        if let Tag.Compound(stripped) = strip_unread(Tag.Compound(root.copy())) {
+            root = stripped
+        }
+    }
+    root.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    return some(root)
+}
+
+// Each element of the list at `key` of `m` with its block states fixed from `from` by `f`.
+fn states_in(m: mut JavaHashMap<String, Tag>, key: str, from: i32, f: fn(own Tag, i32) -> Tag) {
+    match m.remove(key) {
+        some(Tag.List(items)) => {
+            var out = List<Tag>()
+            var left = reversed(items)
+            while let e = left.pop() {
+                out.push(f(e, from))
+            }
+            m.insert(String(key), Tag.List(out))
+        },
+        some(other) => m.insert(String(key), other),
+        none => {},
+    }
+}
+
+/// An entity chunk saved at data version `from`, upgraded as `EntityStorage` upgrades it: each of
+/// its `Entities`, and 26.3's `DataVersion` after; as it was given, with that version, where a
+/// fix's result is an error.
+pub fn fix_entity_chunk(given: own JavaHashMap<String, Tag>, from: i32) -> JavaHashMap<String, Tag>? ! String {
+    if from >= DATA_VERSION {
+        return some(given)
+    }
+    if from < OLDEST {
+        fail "an entity chunk from data version {from}, older than the {OLDEST} Calcite upgrades from"
+    }
+    let original = given.copy()
+    var root = given
+    var first = true
+    var marked = false
+    for key in fix_keys() {
+        if key <= from * 10 {
+            continue
+        }
+        var r = Run { key: key, from: from, first: first }
+        first = false
+        each(mut r, mut root, "Entities", entity_tree)
+        marked = marked or r.marked
+        if r.fails {
+            var kept = original.copy()
+            kept.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+            return some(kept)
+        }
+        if r.throws {
+            return none
+        }
+        if not r.problems.is_empty() {
+            fail "Unimplemented: {r.problems[0]}, which vanilla's data fixer upgrades from data version {from}"
+        }
+    }
+    states_in(mut root, "Entities", from, entity_states)
+    if marked {
+        if let Tag.Compound(stripped) = strip_unread(Tag.Compound(root.copy())) {
+            root = stripped
+        }
+    }
+    root.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    return some(root)
+}
+
+/// A chunk of points of interest saved at data version `from`, upgraded as `SectionStorage`
+/// upgrades it, from 1945 where it says none, by every fix of `POI_CHUNK`: `ReorganizePoi` (1946)
+/// puts each section's records, at the root under its height, in `Sections`; `PoiTypeRenameFix`
+/// (2209) calls a bee hive a beehive; `ForcePoiRebuild` (2218) takes out each section's `Valid`,
+/// so the section is worked out again; and `PoiTypeRemoveFix` (3097) drops the records of
+/// unemployed villagers and nitwits, and each whose type isn't a string. Then 26.3's
+/// `DataVersion`.
+pub fn fix_poi_chunk(given: own JavaHashMap<String, Tag>, from: i32) -> JavaHashMap<String, Tag> {
+    if from >= DATA_VERSION {
+        return given
+    }
+    var root = given
+    if from < 1946 {
+        var sections = JavaHashMap<String, Tag>()
+        for i in 0..16 {
+            let key = "{i}"
+            if let records = root.remove(key) {
+                var section = JavaHashMap<String, Tag>()
+                section.insert(String("Records"), records)
+                sections.insert(key, Tag.Compound(section))
+            }
+        }
+        root.insert(String("Sections"), Tag.Compound(sections))
+    }
+    for key in [22090, 22180, 30970] {
+        if key <= from * 10 {
+            continue
+        }
+        match root.remove("Sections") {
+            some(Tag.Compound(sections)) => {
+                var out = JavaHashMap<String, Tag>()
+                for (y, records) in sections {
+                    out.insert(y.copy(), poi_section(key, records.copy()))
+                }
+                root.insert(String("Sections"), Tag.Compound(out))
+            },
+            some(other) => root.insert(String("Sections"), other),
+            none => {},
+        }
+    }
+    root.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    return root
+}
+
+// A section of points of interest with the fix of `key`.
+fn poi_section(key: i32, t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            if key == 22180 {
+                _ = c.remove("Valid")
+                return Tag.Compound(c)
+            }
+            match c.remove("Records") {
+                some(Tag.List(records)) => {
+                    var kept = List<Tag>()
+                    for record in records {
+                        if key == 22090 {
+                            kept.push(match record {
+                                Tag.Compound(rm) => {
+                                    var r = rm.copy()
+                                    if let kind = string_at(r, "type") {
+                                        if namespaced(kind) == "minecraft:bee_hive" {
+                                            r.insert(String("type"), Tag.Str(String("minecraft:beehive")))
+                                        }
+                                    }
+                                    Tag.Compound(r)
+                                },
+                                other => other.copy(),
+                            })
+                            continue
+                        }
+                        let keep = match record {
+                            Tag.Compound(rm) => match string_at(rm, "type") {
+                                some(kind) => kind != "minecraft:unemployed" and kind != "minecraft:nitwit",
+                                none => false,
+                            },
+                            _ => false,
+                        }
+                        if keep {
+                            kept.push(record.copy())
+                        }
+                    }
+                    c.insert(String("Records"), Tag.List(kept))
+                },
+                some(other) => c.insert(String("Records"), other),
+                none => {},
+            }
+            return Tag.Compound(c)
+        },
+        _ => return t,
+    }
+}
+
+// --- The parts of a chunk ----------------------------------------------------------------------
+
+// Each element of the list at `key` of `m` through `f`.
+fn each(r: mut Run, m: mut JavaHashMap<String, Tag>, key: str, f: fn(mut Run, own Tag) -> Tag) {
+    match m.remove(key) {
+        some(Tag.List(items)) => {
+            var out = List<Tag>()
+            var left = reversed(items)
+            while let e = left.pop() {
+                out.push(f(mut r, e))
+            }
+            m.insert(String(key), Tag.List(out))
+        },
+        some(other) => m.insert(String(key), other),
+        none => {},
+    }
+}
+
+// Each element of the list at `key` of `m` through `f`, with the fix's key.
+fn each_at(k: i32, m: mut JavaHashMap<String, Tag>, key: str, f: fn(i32, own Tag) -> Tag) {
+    match m.remove(key) {
+        some(Tag.List(items)) => {
+            var out = List<Tag>()
+            var left = reversed(items)
+            while let e = left.pop() {
+                out.push(f(k, e))
+            }
+            m.insert(String(key), Tag.List(out))
+        },
+        some(other) => m.insert(String(key), other),
+        none => {},
+    }
+}
+
+// The parts of a chunk, or of its `Level` (`old`), for the fixes of `r.key`: its entities, block
+// entities, the blocks its ticks name, its sections' block states and biomes, and its starts.
+fn chunk_parts(r: mut Run, m: mut JavaHashMap<String, Tag>, old: bool) {
+    each(mut r, mut m, if old { "Entities" } else { "entities" }, entity_tree)
+    each(mut r, mut m, if old { "TileEntities" } else { "block_entities" }, block_entity)
+    each_at(r.key, mut m, if old { "TileTicks" } else { "block_ticks" }, block_tick)
+    each_at(r.key, mut m, if old { "Sections" } else { "sections" }, section_part)
+    if r.key == 27010 {
+        if let s = take_compound(mut m, if old { "Structures" } else { "structures" }) {
+            var structures = s
+            let starts_key = if old { "Starts" } else { "starts" }
+            match structures.remove(starts_key) {
+                some(Tag.Compound(starts)) => {
+                    var out = JavaHashMap<String, Tag>()
+                    for (name, start) in starts {
+                        out.insert(name.copy(), feature_pool_start(start.copy()))
+                    }
+                    structures.insert(String(starts_key), Tag.Compound(out))
+                },
+                some(other) => structures.insert(String(starts_key), other),
+                none => {},
+            }
+            m.insert(String(if old { "Structures" } else { "structures" }), Tag.Compound(structures))
+        }
+    }
+}
+
+// A block tick: the block its `i` names, namespaced as `BLOCK_NAME` reads it, and renamed.
+fn block_tick(key: i32, t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            if let name = string_at(c, "i") {
+                c.insert(String("i"), Tag.Str(rename_block_between(namespaced(name), key - 1, key)))
+            }
+            return Tag.Compound(c)
+        },
+        _ => return t,
+    }
+}
+
+// A section: the block states of its palette, `Palette` until `ChunkHeightAndBiomeFix` and
+// `block_states`' after, and the biomes of `biomes`' palette, namespaced as `BIOME` reads them and
+// renamed.
+fn section_part(key: i32, t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            if key <= 28320 {
+                if let p = c.remove("Palette") {
+                    c.insert(String("Palette"), states(key, p))
+                }
+            } else {
+                if let bs = take_compound(mut c, "block_states") {
+                    var b = bs
+                    if let p = b.remove("palette") {
+                        b.insert(String("palette"), states(key, p))
+                    }
+                    c.insert(String("block_states"), Tag.Compound(b))
+                }
+                if let bi = take_compound(mut c, "biomes") {
+                    var b = bi
+                    match b.remove("palette") {
+                        some(Tag.List(names)) => {
+                            var out = List<Tag>()
+                            for n in names {
+                                out.push(match n {
+                                    Tag.Str(s) => Tag.Str(rename_biome(key, namespaced(s))),
+                                    other => other.copy(),
+                                })
+                            }
+                            b.insert(String("palette"), Tag.List(out))
+                        },
+                        some(other) => b.insert(String("palette"), other),
+                        none => {},
+                    }
+                    c.insert(String("biomes"), Tag.Compound(b))
+                }
+            }
+            return Tag.Compound(c)
+        },
+        _ => return t,
+    }
+}
+
+// A palette's block states, each with the fixes of `key`.
+fn states(key: i32, t: own Tag) -> Tag {
+    match t {
+        Tag.List(items) => {
+            var out = List<Tag>()
+            var left = reversed(items)
+            while let s = left.pop() {
+                out.push(match s {
+                    Tag.Compound(m) => {
+                        var c = m
+                        fix_block_state_between(mut c, key - 1, key)
+                        Tag.Compound(c)
+                    },
+                    other => other,
+                })
+            }
+            return Tag.List(out)
+        },
+        _ => return t,
+    }
+}
+
+// The biome renames, `NamespacedTypeRenameFix`es of `BIOME`: Caves & Cliffs' at 2838, and the
+// deep warm ocean's at 2843.
+pub fn rename_biome(key: i32, id: String) -> String {
+    if key == 28380 {
+        let renames: List<(str, str)> = [
+            ("badlands_plateau", "badlands"), ("bamboo_jungle_hills", "bamboo_jungle"), ("birch_forest_hills", "birch_forest"),
+            ("dark_forest_hills", "dark_forest"), ("desert_hills", "desert"), ("desert_lakes", "desert"),
+            ("giant_spruce_taiga_hills", "old_growth_spruce_taiga"), ("giant_spruce_taiga", "old_growth_spruce_taiga"),
+            ("giant_tree_taiga_hills", "old_growth_pine_taiga"), ("giant_tree_taiga", "old_growth_pine_taiga"),
+            ("gravelly_mountains", "windswept_gravelly_hills"), ("jungle_edge", "sparse_jungle"), ("jungle_hills", "jungle"),
+            ("modified_badlands_plateau", "badlands"), ("modified_gravelly_mountains", "windswept_gravelly_hills"),
+            ("modified_jungle_edge", "sparse_jungle"), ("modified_jungle", "jungle"),
+            ("modified_wooded_badlands_plateau", "wooded_badlands"), ("mountain_edge", "windswept_hills"),
+            ("mountains", "windswept_hills"), ("mushroom_field_shore", "mushroom_fields"), ("shattered_savanna", "windswept_savanna"),
+            ("shattered_savanna_plateau", "windswept_savanna"), ("snowy_mountains", "snowy_plains"), ("snowy_taiga_hills", "snowy_taiga"),
+            ("snowy_taiga_mountains", "snowy_taiga"), ("snowy_tundra", "snowy_plains"), ("stone_shore", "stony_shore"),
+            ("swamp_hills", "swamp"), ("taiga_hills", "taiga"), ("taiga_mountains", "taiga"),
+            ("tall_birch_forest", "old_growth_birch_forest"), ("tall_birch_hills", "old_growth_birch_forest"),
+            ("wooded_badlands_plateau", "wooded_badlands"), ("wooded_hills", "forest"), ("wooded_mountains", "windswept_forest"),
+            ("lofty_peaks", "jagged_peaks"), ("snowcapped_peaks", "frozen_peaks"),
+        ]
+        for (a, b) in renames {
+            if id == "minecraft:{a}" {
+                return "minecraft:{b}"
+            }
+        }
+    }
+    if key == 28430 and id == "minecraft:deep_warm_ocean" {
+        return String("minecraft:warm_ocean")
+    }
+    return id.copy()
+}
+
+// --- A chunk's own fixes -------------------------------------------------------------------
+
+fn chunk_rule(r: mut Run, root: mut JavaHashMap<String, Tag>, dimension: String) {
+    let k = r.key
+    if k < 27000 {
+        if let level = take_compound(mut root, "Level") {
+            var l = level
+            older_level(mut r, mut l)
+            root.insert(String("Level"), Tag.Compound(l))
+        }
+        return
+    }
+    if k == 28320 {
+        if let level = take_compound(mut root, "Level") {
+            var l = level
+            let context = context_of(root)
+            height_and_biome(mut r, mut l, context.0, context.1)
+            root.insert(String("Level"), Tag.Compound(l))
+        }
+    } else if k == 28410 {
+        if let level = take_compound(mut root, "Level") {
+            var l = level
+            proto_tick_list(mut l)
+            root.insert(String("Level"), Tag.Compound(l))
+        }
+    } else if k == 28420 {
+        chunk_renames(mut root)
+    } else if k == 28430 {
+        overreaching_ticks(mut root)
+    } else if k == 29700 {
+        structures_become_configured(mut root)
+    } else if k == 30770 {
+        if not bool_or(root, "isLightOn", false) {
+            delete_light(mut root)
+        }
+    } else if k == 31080 {
+        if dimension != "minecraft:overworld" {
+            _ = root.remove("blending_data")
+        }
+    } else if k == 34500 {
+        remap_status(mut root)
+    } else if k == 34510 or k == 45370 {
+        _ = root.remove("isLightOn")
+        delete_light(mut root)
+    } else if k == 48850 {
+        match root.remove("block_entities") {
+            some(Tag.List(items)) => {
+                var kept = List<Tag>()
+                var left = reversed(items)
+                while let e = left.pop() {
+                    if be_id(e) != "minecraft:bed" {
+                        kept.push(e)
+                    }
+                }
+                root.insert(String("block_entities"), Tag.List(kept))
+            },
+            some(other) => root.insert(String("block_entities"), other),
+            none => {},
+        }
+    } else if k == 49970 {
+        blending_data(mut root, dimension)
+    } else if k == 50090 {
+        no_value_heights(mut root)
+    } else if k == 50130 {
+        merge_terrain_status(mut root)
+    }
+}
+
+// --- 1.13 to 1.16's fixes of a chunk's `Level` ------------------------------------------------
+
+fn older_level(r: mut Run, l: mut JavaHashMap<String, Tag>) {
+    let k = r.key
+    if k == 16240 {
+        trapped_chests(mut r, mut l)
+    } else if k == 19050 {
+        if string_at(l, "Status") == some(String("postprocessed")) {
+            l.insert(String("Status"), Tag.Str(String("fullchunk")))
+        }
+    } else if k == 19110 {
+        let status = string_at(l, "Status") ?? String("empty")
+        let renames: List<(str, str)> = [
+            ("structure_references", "empty"), ("biomes", "empty"), ("base", "surface"), ("carved", "carvers"), ("liquid_carved", "liquid_carvers"),
+            ("decorated", "features"), ("lighted", "light"), ("mobs_spawned", "spawn"), ("finalized", "heightmaps"), ("fullchunk", "full"),
+        ]
+        var now = String("empty")
+        for (a, b) in renames {
+            if status == a {
+                now = String(b)
+            }
+        }
+        if now != status {
+            l.insert(String("Status"), Tag.Str(now))
+        }
+    } else if k == 19200 {
+        new_village(mut l)
+    } else if k == 19610 {
+        _ = l.remove("isLightOn")
+    } else if k == 22020 {
+        if l.contains("Biomes") {
+            let old = l["Biomes"].int_stream() ?? List<i32>()
+            if old.len() == 256 {
+                var biomes = List<i32>()
+                for i in 0..1024 {
+                    let z = (i % 16) >> 2
+                    let x = (i % 16) & 3
+                    biomes.push(old[usize.wrap(((z << 2) + 2) << 4 | ((x << 2) + 2))])
+                }
+                l.insert(String("Biomes"), Tag.IntArray(biomes))
+            }
+        }
+    } else if k == 22110 {
+        starts_of(mut l, reference_count)
+    } else if k == 25270 {
+        align_storage(mut l)
+    }
+}
+
+// Each start in `Structures`' `Starts`, where both are compounds, through `f`.
+fn starts_of(l: mut JavaHashMap<String, Tag>, f: fn(own Tag) -> Tag) {
+    let s = take_compound(mut l, "Structures") else return
+    var structures = s
+    if let st = take_compound(mut structures, "Starts") {
+        var out = JavaHashMap<String, Tag>()
+        for (name, start) in st {
+            out.insert(name.copy(), f(start.copy()))
+        }
+        structures.insert(String("Starts"), Tag.Compound(out))
+    }
+    l.insert(String("Structures"), Tag.Compound(structures))
+}
+
+// `StructureReferenceCountFix`: a start's `references`, where it has them, at least 1.
+fn reference_count(t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            if c.contains("references") {
+                let n = c["references"].number_int() ?? 0
+                c.insert(String("references"), Tag.Int(if n > 0 { n } else { 1 }))
+            }
+            return Tag.Compound(c)
+        },
+        other => return other,
+    }
+}
+
+// `NewVillageStartFix`: a start of `new_village` is of `village`.
+fn new_village_start(t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            if let id = string_at(c, "id") {
+                if namespaced(id) == "minecraft:new_village" {
+                    c.insert(String("id"), Tag.Str(String("minecraft:village")))
+                }
+            }
+            return Tag.Compound(c)
+        },
+        other => return other,
+    }
+}
+
+// `NewVillageFix` (1920): the old village's start dropped and the new one's called `Village`, its
+// references the same, though the fix then drops `Village`'s references too; and the starts of
+// `new_village` made `village`'s.
+fn new_village(l: mut JavaHashMap<String, Tag>) {
+    if let s = take_compound(mut l, "Structures") {
+        var structures = s
+        if let st = take_compound(mut structures, "Starts") {
+            var out = JavaHashMap<String, Tag>()
+            for (name, start) in st {
+                if name == "Village" {
+                    continue
+                }
+                out.insert(if name == "New_Village" { String("Village") } else { name.copy() }, start.copy())
+            }
+            structures.insert(String("Starts"), Tag.Compound(out))
+        }
+        if let refs = take_compound(mut structures, "References") {
+            var rc = refs
+            if let v = rc.remove("New_Village") {
+                rc.insert(String("Village"), v)
+            }
+            _ = rc.remove("Village")
+            structures.insert(String("References"), Tag.Compound(rc))
+        } else if structures.contains("References") {
+            // `update` on what isn't a map leaves it.
+        }
+        l.insert(String("Structures"), Tag.Compound(structures))
+    }
+    starts_of(mut l, new_village_start)
+}
+
+// `PackedBitStorage.get`: the value at `index` of `bits` each, packed across longs.
+fn packed_get(data: List<i64>, bits: i32, index: i32) -> i32 {
+    let mask = (1i64 << i64(bits)) - 1
+    let position = index * bits
+    let start = position >> 6
+    let end = ((index + 1) * bits - 1) >> 6
+    let start_bit = position ^ (start << 6)
+    if start == end {
+        return i32.wrap((data[usize.wrap(start)] >>> i64(start_bit)) & mask)
+    }
+    let shift = 64 - start_bit
+    return i32.wrap(((data[usize.wrap(start)] >>> i64(start_bit)) | (data[usize.wrap(end)] << i64(shift))) & mask)
+}
+
+// `TrappedChestBlockEntityFix` (1624): each chest block entity where a section's blocks have a
+// trapped chest made a trapped chest's, as `LeavesFix.Section` reads the blocks. Where a
+// section's states don't have the length its palette needs, the storage throws.
+fn trapped_chests(r: mut Run, l: mut JavaHashMap<String, Tag>) {
+    if not l.contains("Sections") {
+        return
+    }
+    let Tag.List(sections) = l["Sections"].copy() else return
+    var chests = JavaHashSet<i32>()
+    for s in sections {
+        let Tag.Compound(sc) = s else continue
+        var palette = List<Tag>()
+        if sc.contains("Palette") {
+            if let Tag.List(p) = sc["Palette"] {
+                palette = p.copy()
+            }
+        }
+        var ids = List<i32>()
+        for (i, p) in palette.enumerate() {
+            let name = match p {
+                Tag.Compound(pm) => string_at(pm, "Name") ?? String(),
+                _ => String(),
+            }
+            if name == "minecraft:trapped_chest" {
+                ids.push(i32.wrap(i))
+            }
+        }
+        if ids.is_empty() {
+            continue
+        }
+        let packed = if sc.contains("BlockStates") { longs_of(sc["BlockStates"].copy()) } else { List<i64>() }
+        let bits = ceil_log2(i32.wrap(palette.len())).max(4)
+        if packed.len() != usize.wrap((4096 * bits + 63) / 64) {
+            r.throws = true
+            return
+        }
+        let y = int_or(sc, "Y", 0)
+        for i in 0..4096 {
+            if ids.contains(packed_get(packed, bits, i)) {
+                chests.insert((y << 12) | i)
+            }
+        }
+    }
+    let cx = int_or(l, "xPos", 0)
+    let cz = int_or(l, "zPos", 0)
+    let entities = take_list(mut l, "TileEntities") else return
+    var out = List<Tag>()
+    for e in entities {
+        match e {
+            Tag.Compound(m) => {
+                var c = m.copy()
+                let x = int_or(c, "x", 0) - (cx << 4)
+                let y = int_or(c, "y", 0)
+                let z = int_or(c, "z", 0) - (cz << 4)
+                if c.contains("id") and chests.contains((y << 8) | (z << 4) | x) {
+                    c.insert(String("id"), Tag.Str(String("minecraft:trapped_chest")))
+                }
+                out.push(Tag.Compound(c))
+            },
+            other => out.push(other.copy()),
+        }
+    }
+    l.insert(String("TileEntities"), Tag.List(out))
+}
+
+// `BitStorageAlignFix.addPadding`: `data`, `size` values of `bits` each packed across longs,
+// packed again with none across two.
+fn add_padding(size: i32, bits: i32, data: List<i64>) -> List<i64> {
+    if data.is_empty() {
+        return data.copy()
+    }
+    let mask = (1i64 << i64(bits)) - 1
+    let per_long = 64 / bits
+    let required = (size + per_long - 1) / per_long
+    var result = List<i64>()
+    for _ in 0..required {
+        result.push(0)
+    }
+    var out_index = 0
+    var out_start = 0
+    var out_data: i64 = 0
+    var current_index = 0
+    var current = data[0]
+    var next: i64 = if data.len() > 1 { data[1] } else { 0 }
+    for index in 0..size {
+        let position = index * bits
+        let start = position >> 6
+        let end = ((index + 1) * bits - 1) >> 6
+        let start_bit = position ^ (start << 6)
+        if start != current_index {
+            current = next
+            next = if usize.wrap(start + 1) < data.len() { data[usize.wrap(start + 1)] } else { 0 }
+            current_index = start
+        }
+        let value = if start == end {
+            (current >>> i64(start_bit)) & mask
+        } else {
+            ((current >>> i64(start_bit)) | (next << i64(64 - start_bit))) & mask
+        }
+        let out_end = out_start + bits
+        if out_end >= 64 {
+            result[usize.wrap(out_index)] = out_data
+            out_index += 1
+            out_data = value
+            out_start = bits
+        } else {
+            out_data = out_data | (value << i64(out_start))
+            out_start = out_end
+        }
+    }
+    if out_data != 0 {
+        result[usize.wrap(out_index)] = out_data
+    }
+    return result
+}
+
+// `BitStorageAlignFix` (2527): each section's states whose palette needs bits that aren't a power
+// of two, and each heightmap, packed again with no value across two longs.
+fn align_storage(l: mut JavaHashMap<String, Tag>) {
+    if let sections = take_list(mut l, "Sections") {
+        var out = List<Tag>()
+        for s in sections {
+            match s {
+                Tag.Compound(m) => {
+                    var c = m.copy()
+                    var bits = 0
+                    if c.contains("Palette") {
+                        if let Tag.List(p) = c["Palette"] {
+                            bits = ceil_log2(i32.wrap(p.len())).max(4)
+                        }
+                    }
+                    if bits != 0 and (bits & (bits - 1)) != 0 and c.contains("BlockStates") {
+                        let packed = longs_of(c["BlockStates"].copy())
+                        c.insert(String("BlockStates"), Tag.LongArray(add_padding(4096, bits, packed)))
+                    }
+                    out.push(Tag.Compound(c))
+                },
+                other => out.push(other.copy()),
+            }
+        }
+        l.insert(String("Sections"), Tag.List(out))
+    }
+    if let h = take_compound(mut l, "Heightmaps") {
+        var out = JavaHashMap<String, Tag>()
+        for (name, v) in h {
+            out.insert(name.copy(), Tag.LongArray(add_padding(256, 9, longs_of(v.copy()))))
+        }
+        l.insert(String("Heightmaps"), Tag.Compound(out))
+    }
+}
+
+// The dimension and generator of the chunk's `__context`, "" where it has none.
+fn context_of(root: JavaHashMap<String, Tag>) -> (String, String) {
+    if root.contains("__context") {
+        match root["__context"] {
+            Tag.Compound(c) => return (string_at(c, "dimension") ?? String(), string_at(c, "generator") ?? String()),
+            _ => {},
+        }
+    }
+    return (String(), String())
+}
+
+// `ChunkDeleteLightFix`'s and `ChunkDeleteIgnoredLightDataFix`'s: each section's light taken out.
+fn delete_light(root: mut JavaHashMap<String, Tag>) {
+    match root.remove("sections") {
+        some(Tag.List(sections)) => {
+            var out = List<Tag>()
+            var left = reversed(sections)
+            while let s = left.pop() {
+                out.push(match s {
+                    Tag.Compound(m) => {
+                        var c = m
+                        _ = c.remove("BlockLight")
+                        _ = c.remove("SkyLight")
+                        Tag.Compound(c)
+                    },
+                    other => other,
+                })
+            }
+            root.insert(String("sections"), Tag.List(out))
+        },
+        some(other) => root.insert(String("sections"), other),
+        none => {},
+    }
+}
+
+// --- `ChunkHeightAndBiomeFix` (2832) ---------------------------------------------------------
+
+// `getBiomeContainers`' biomes by their old numeric IDs.
+fn biome_by_id(id: i32) -> String {
+    let named: List<(i32, str)> = [
+        (0, "ocean"), (1, "plains"), (2, "desert"), (3, "mountains"), (4, "forest"), (5, "taiga"), (6, "swamp"), (7, "river"),
+        (8, "nether_wastes"), (9, "the_end"), (10, "frozen_ocean"), (11, "frozen_river"), (12, "snowy_tundra"),
+        (13, "snowy_mountains"), (14, "mushroom_fields"), (15, "mushroom_field_shore"), (16, "beach"), (17, "desert_hills"),
+        (18, "wooded_hills"), (19, "taiga_hills"), (20, "mountain_edge"), (21, "jungle"), (22, "jungle_hills"),
+        (23, "jungle_edge"), (24, "deep_ocean"), (25, "stone_shore"), (26, "snowy_beach"), (27, "birch_forest"),
+        (28, "birch_forest_hills"), (29, "dark_forest"), (30, "snowy_taiga"), (31, "snowy_taiga_hills"),
+        (32, "giant_tree_taiga"), (33, "giant_tree_taiga_hills"), (34, "wooded_mountains"), (35, "savanna"),
+        (36, "savanna_plateau"), (37, "badlands"), (38, "wooded_badlands_plateau"), (39, "badlands_plateau"),
+        (40, "small_end_islands"), (41, "end_midlands"), (42, "end_highlands"), (43, "end_barrens"), (44, "warm_ocean"),
+        (45, "lukewarm_ocean"), (46, "cold_ocean"), (47, "deep_warm_ocean"), (48, "deep_lukewarm_ocean"),
+        (49, "deep_cold_ocean"), (50, "deep_frozen_ocean"), (127, "the_void"), (129, "sunflower_plains"),
+        (130, "desert_lakes"), (131, "gravelly_mountains"), (132, "flower_forest"), (133, "taiga_mountains"),
+        (134, "swamp_hills"), (140, "ice_spikes"), (149, "modified_jungle"), (151, "modified_jungle_edge"),
+        (155, "tall_birch_forest"), (156, "tall_birch_hills"), (157, "dark_forest_hills"), (158, "snowy_taiga_mountains"),
+        (160, "giant_spruce_taiga"), (161, "giant_spruce_taiga_hills"), (162, "modified_gravelly_mountains"),
+        (163, "shattered_savanna"), (164, "shattered_savanna_plateau"), (165, "eroded_badlands"),
+        (166, "modified_wooded_badlands_plateau"), (167, "modified_badlands_plateau"), (168, "bamboo_jungle"),
+        (169, "bamboo_jungle_hills"), (170, "soul_sand_valley"), (171, "crimson_forest"), (172, "warped_forest"),
+        (173, "basalt_deltas"), (174, "dripstone_caves"), (175, "lush_caves"), (177, "meadow"), (178, "grove"),
+        (179, "snowy_slopes"), (180, "snowcapped_peaks"), (181, "lofty_peaks"), (182, "stony_peaks"),
+    ]
+    for (n, name) in named {
+        if n == id {
+            return "minecraft:{name}"
+        }
+    }
+    return String("minecraft:plains")
+}
+
+/// `ChunkHeightAndBiomeFix.ceillog2`: `ceil(log(n) / log(2))` in doubles, as Java works it out,
+/// and 0 for 0.
+pub fn ceil_log2(n: i32) -> i32 {
+    if n == 0 {
+        return 0
+    }
+    return i32.saturate((log(f64(n)) / log(2.0)).ceil())
+}
+
+// A paletted container of `palette` alone, or with `data`.
+fn container(palette: own Tag, data: own Tag?) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("palette"), palette)
+    if let d = data {
+        m.insert(String("data"), d)
+    }
+    return Tag.Compound(m)
+}
+
+// `makeBiomeContainer`: the 64 biomes `ids` gives, as a paletted container of names, in the order
+// they come first.
+fn biome_container(ids: List<i32>) -> Tag {
+    var order = List<i32>()
+    for id in ids {
+        if not order.contains(id) {
+            order.push(id)
+        }
+    }
+    var names = List<Tag>()
+    for id in order {
+        names.push(Tag.Str(biome_by_id(id)))
+    }
+    let bits = ceil_log2(i32.wrap(order.len()))
+    if bits == 0 {
+        return container(Tag.List(names), none)
+    }
+    let per_long = 64 / bits
+    let length = (64 + per_long - 1) / per_long
+    var storage = List<i64>()
+    for _ in 0..length {
+        storage.push(0)
+    }
+    var cell: usize = 0
+    var bit = 0
+    for id in ids {
+        var index: i64 = 0
+        for (i, o) in order.enumerate() {
+            if o == id {
+                index = i64.wrap(i)
+            }
+        }
+        storage[cell] = storage[cell] | (index << bit)
+        bit += bits
+        if bit + bits > 64 {
+            cell += 1
+            bit = 0
+        }
+    }
+    return container(Tag.List(names), some(Tag.LongArray(storage)))
+}
+
+// The numbers of a tag as `Dynamic.asLongStream` reads them: a long array's, or each element's of
+// a list or another array where all are numbers, or none.
+fn longs_of(t: Tag) -> List<i64> {
+    match t {
+        Tag.LongArray(v) => return v.copy(),
+        Tag.IntArray(v) => {
+            var out = List<i64>()
+            for x in v {
+                out.push(i64(x))
+            }
+            return out
+        },
+        Tag.ByteArray(v) => {
+            var out = List<i64>()
+            for x in v {
+                out.push(i64(x))
+            }
+            return out
+        },
+        Tag.List(items) => {
+            var out = List<i64>()
+            for e in items {
+                let n = e.number_long() else return List<i64>()
+                out.push(n)
+            }
+            return out
+        },
+        _ => return List<i64>(),
+    }
+}
+
+// The bytes of a tag as `Dynamic.asByteBuffer` reads them, or none.
+fn bytes_of(t: Tag) -> List<u8> {
+    var out = List<u8>()
+    match t {
+        Tag.ByteArray(v) => {
+            for b in v {
+                out.push(u8.wrap(b))
+            }
+        },
+        _ => {
+            for n in longs_of(t) {
+                out.push(u8.wrap(n))
+            }
+        },
+    }
+    return out
+}
+
+// `getBiomeContainers`: each section's biomes, from the chunk's old `Biomes`.
+fn biome_containers(level: JavaHashMap<String, Tag>, overworld: bool, min_section: i32, increased: mut bool) -> List<Tag> {
+    let count: usize = if overworld { 24 } else { 16 }
+    var old: List<i32>? = none
+    if level.contains("Biomes") {
+        old = level["Biomes"].int_stream()
+    }
+    var out = List<Tag>()
+    if let biomes = old {
+        if biomes.len() == 1536 {
+            increased = true
+            for y in 0usize..24 {
+                var ids = List<i32>()
+                for i in 0usize..64 {
+                    ids.push(biomes[y * 64 + i] & 255)
+                }
+                out.push(biome_container(ids))
+            }
+            return out
+        }
+        if biomes.len() == 1024 {
+            var made = List<Tag?>()
+            for _ in 0usize..count {
+                made.push(none)
+            }
+            for y in 0..16 {
+                var ids = List<i32>()
+                for i in 0..64 {
+                    ids.push(biomes[usize.wrap(y * 64 + i)] & 255)
+                }
+                made[usize.wrap(y - min_section)] = some(biome_container(ids))
+            }
+            if overworld {
+                var below = List<i32>()
+                var above = List<i32>()
+                for i in 0..64 {
+                    below.push(biomes[usize.wrap(i % 16)] & 255)
+                    above.push(biomes[usize.wrap((i % 16) + 1008)] & 255)
+                }
+                let below_tag = biome_container(below)
+                let above_tag = biome_container(above)
+                for i in 0usize..4 {
+                    made[i] = some(below_tag.copy())
+                }
+                for i in 20usize..24 {
+                    made[i] = some(above_tag.copy())
+                }
+            }
+            for m in made {
+                out.push(m.copy() ?? Tag.End)
+            }
+            return out
+        }
+    }
+    for _ in 0usize..count {
+        out.push(container(Tag.List([Tag.Str(String("minecraft:plains"))]), none))
+    }
+    return out
+}
+
+// `{Name: "minecraft:air"}`.
+fn air_state() -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("Name"), Tag.Str(String("minecraft:air")))
+    return Tag.Compound(m)
+}
+
+// `makeOptimizedPalettedContainer`: a section's old `Palette` and `BlockStates` as a container,
+// its palette padded with air to the size its data was written for.
+fn optimized_container(palette: Tag, data: Tag) -> Tag {
+    var entries = List<Tag>()
+    match palette {
+        Tag.List(items) => {
+            for e in items {
+                entries.push(e.copy())
+            }
+        },
+        _ => {},
+    }
+    if entries.len() == 1 {
+        return container(palette.copy(), none)
+    }
+    let bits_of_data = i64.wrap(longs_of(data).len()) * 64
+    let estimated = bits_of_data / 4096
+    let expected = i64(ceil_log2(i32.wrap(entries.len())))
+    if estimated <= expected {
+        return container(palette.copy(), some(data.copy()))
+    }
+    let minimum = (1 << i32.wrap(estimated - 1)) + 1
+    let extra = minimum - i32.wrap(entries.len())
+    for _ in 0..extra {
+        entries.push(air_state())
+    }
+    return container(Tag.List(entries), some(data.copy()))
+}
+
+// `PoorMansPalettedContainer.get`: the palette's entry at a section's `(x, y, z)`, or none.
+fn poor_get(palette: List<Tag>, data: List<i64>, x: i32, y: i32, z: i32) -> Tag? {
+    let count = palette.len()
+    if count < 1 {
+        return none
+    }
+    if count == 1 {
+        return some(palette[0].copy())
+    }
+    var bits = ceil_log2(i32.wrap(count))
+    if bits < 4 {
+        bits = 4
+    }
+    let mask = (1i64 << bits) - 1
+    let per_long = 64 / bits
+    let index = (((y << 4) | z) << 4) | x
+    let cell = index / per_long
+    if cell < 0 or usize.wrap(cell) >= data.len() {
+        return none
+    }
+    let value = data[usize.wrap(cell)]
+    let bit = (index - cell * per_long) * bits
+    let entry = i32.wrap((value >> bit) & mask)
+    if entry >= 0 and usize.wrap(entry) < count {
+        return some(palette[usize.wrap(entry)].copy())
+    }
+    return none
+}
+
+// A palette entry's `Name`, or `fallback`.
+fn name_or(t: Tag?, fallback: str) -> String {
+    match t {
+        some(Tag.Compound(m)) => return string_at(m, "Name") ?? String(fallback),
+        _ => return String(fallback),
+    }
+}
+
+// The blocks `predictChunkStatusBeforeSurface` counts as made before features.
+fn before_features(name: String) -> bool {
+    let names: List<str> = ["air", "basalt", "bedrock", "blackstone", "calcite", "cave_air", "coarse_dirt", "crimson_nylium", "dirt", "end_stone", "grass_block", "gravel", "ice", "lava", "mycelium", "nether_wart_block", "netherrack", "orange_terracotta", "packed_ice", "podzol", "powder_snow", "red_sand", "red_sandstone", "sand", "sandstone", "snow_block", "soul_sand", "soul_soil", "stone", "terracotta", "warped_nylium", "warped_wart_block", "water", "white_terracotta"]
+    for n in names {
+        if name == "minecraft:{n}" {
+            return true
+        }
+    }
+    return false
+}
+
+fn in_list(s: String, names: List<str>) -> bool {
+    for n in names {
+        if s == n {
+            return true
+        }
+    }
+    return false
+}
+
+// `ChunkHeightAndBiomeFix`, on a chunk's `Level`: its sections each with a container of block
+// states and of biomes, the world's 24 in the Overworld, its heightmaps, lists by section, carving
+// masks and upgrade data moved up for the 4 below, and for a chunk of a noise generator in the
+// Overworld its blending data and what's missing of its bedrock, to be made again below zero.
+fn height_and_biome(r: mut Run, level: mut JavaHashMap<String, Tag>, dimension: String, generator: String) {
+    let overworld = dimension == "minecraft:overworld"
+    var increased = false
+    let min_section = if overworld { -4 } else { 0 }
+    let biomes = biome_containers(level, overworld, min_section, mut increased)
+    let air = container(Tag.List([air_state()]), none)
+    var blocks_in_chunk = List<String>()
+    var bedrock: (List<Tag>, List<i64>)? = none
+    match level.remove("Sections") {
+        some(Tag.List(sections)) => {
+            var done = List<i32>()
+            var out = List<Tag>()
+            for s in sections {
+                let m = match s {
+                    Tag.Compound(c) => c.copy(),
+                    // A section that isn't a compound doesn't read as one, nor the list.
+                    _ => {
+                        r.throws = true
+                        return
+                    },
+                }
+                let y = int_or(m, "Y", 0)
+                var held = air.copy()
+                if m.contains("Palette") {
+                    match m["Palette"] {
+                        Tag.List(entries) => {
+                            for e in entries {
+                                let name = name_or(some(e.copy()), "minecraft:air")
+                                if not blocks_in_chunk.contains(name) {
+                                    blocks_in_chunk.push(name)
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                    if m.contains("BlockStates") {
+                        held = optimized_container(m["Palette"], m["BlockStates"])
+                    }
+                }
+                var result = m.copy()
+                let index = y - min_section
+                if index >= 0 and usize.wrap(index) < biomes.len() {
+                    result.insert(String("biomes"), biomes[usize.wrap(index)].copy())
+                }
+                if not done.contains(y) {
+                    done.push(y)
+                }
+                if int_or(m, "Y", i32.MAX) == 0 {
+                    match held {
+                        Tag.Compound(sc) => {
+                            var palette = List<Tag>()
+                            if sc.contains("palette") {
+                                match sc["palette"] {
+                                    Tag.List(p) => palette = p.copy(),
+                                    _ => {},
+                                }
+                            }
+                            let data = if sc.contains("data") { longs_of(sc["data"]) } else { List<i64>() }
+                            bedrock = some((palette, data))
+                        },
+                        _ => {},
+                    }
+                }
+                result.insert(String("block_states"), held)
+                _ = result.remove("Palette")
+                _ = result.remove("BlockStates")
+                out.push(Tag.Compound(result))
+            }
+            for (i, b) in biomes.enumerate() {
+                let y = i32.wrap(i) + min_section
+                if not done.contains(y) {
+                    done.push(y)
+                    var made = JavaHashMap<String, Tag>()
+                    made.insert(String("Y"), Tag.Int(y))
+                    made.insert(String("block_states"), air.copy())
+                    made.insert(String("biomes"), b.copy())
+                    out.push(Tag.Compound(made))
+                }
+            }
+            level.insert(String("Sections"), Tag.List(out))
+        },
+        some(other) => level.insert(String("Sections"), other),
+        none => {},
+    }
+    if overworld {
+        predict_status(mut level, blocks_in_chunk)
+    }
+    _ = level.remove("Biomes")
+    if not overworld {
+        carving_masks(mut r, mut level, 16, 0)
+        return
+    }
+    if increased {
+        carving_masks(mut r, mut level, 24, 0)
+        return
+    }
+    if let h = take_compound(mut level, "Heightmaps") {
+        var heights = h
+        for kind in ["WORLD_SURFACE_WG", "WORLD_SURFACE", "WORLD_SURFACE_IGNORE_SNOW", "OCEAN_FLOOR_WG", "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"] {
+            if let v = heights.remove(kind) {
+                heights.insert(String(kind), Tag.LongArray(raised_heightmap(longs_of(v))))
+            }
+        }
+        level.insert(String("Heightmaps"), Tag.Compound(heights))
+    } else if level.contains("Heightmaps") {
+        // `update` of what isn't a map leaves it.
+    }
+    for key in ["LiquidsToBeTicked", "PostProcessing", "ToBeTicked"] {
+        pad_entries(mut level, key)
+    }
+    carving_masks(mut r, mut level, 24, 4)
+    if let u = take_compound(mut level, "UpgradeData") {
+        var upgrade = u
+        shift_upgrade_data(mut upgrade)
+        level.insert(String("UpgradeData"), Tag.Compound(upgrade))
+    }
+    if generator != "minecraft:noise" or not level.contains("Status") {
+        return
+    }
+    let last = match level["Status"] {
+        Tag.Str(s) => s.copy(),
+        _ => String(),
+    }
+    if last == "empty" {
+        return
+    }
+    let noise_or_after = in_list(last.copy(), ["noise", "surface", "carvers", "liquid_carvers", "features", "light", "spawn", "heightmaps", "full"])
+    var blending = JavaHashMap<String, Tag>()
+    blending.insert(String("old_noise"), Tag.Byte(if noise_or_after { 1i8 } else { 0i8 }))
+    level.insert(String("blending_data"), Tag.Compound(blending))
+    let (palette, data) = bedrock else return
+    var missing = List<i64>()
+    for _ in 0..4 {
+        missing.push(0)
+    }
+    var any_bedrock = last == "noise"
+    for z in 0..16 {
+        for x in 0..16 {
+            let state = poor_get(palette, data, x, 0, z)
+            var present = false
+            if let _ = state {
+                present = true
+            }
+            let name = name_or(state, "")
+            if present and name == "minecraft:air" {
+                let bit = z * 16 + x
+                missing[usize.wrap(bit / 64)] = missing[usize.wrap(bit / 64)] | (1i64 << (bit % 64))
+            }
+            if present and name == "minecraft:bedrock" {
+                any_bedrock = true
+            }
+        }
+    }
+    var count = 0
+    for w in missing {
+        count += w.count_ones()
+    }
+    if any_bedrock and count != 256 {
+        // `BitSet.toLongArray`: its words up to the last that isn't 0.
+        while not missing.is_empty() and missing[missing.len() - 1] == 0 {
+            _ = missing.pop()
+        }
+        var retrogen = JavaHashMap<String, Tag>()
+        retrogen.insert(String("target_status"), if last == "full" { Tag.Str(String("heightmaps")) } else { level["Status"].copy() })
+        retrogen.insert(String("missing_bedrock"), Tag.LongArray(missing))
+        level.insert(String("below_zero_retrogen"), Tag.Compound(retrogen))
+        level.insert(String("Status"), Tag.Str(String("empty")))
+    }
+    level.insert(String("isLightOn"), Tag.Byte(0))
+}
+
+// `predictChunkStatusBeforeSurface`: a status before `surface` guessed again from the blocks in
+// the chunk.
+fn predict_status(level: mut JavaHashMap<String, Tag>, blocks: List<String>) {
+    if not level.contains("Status") {
+        return
+    }
+    let status = match level["Status"] {
+        Tag.Str(s) => s.copy(),
+        _ => String("empty"),
+    }
+    if in_list(status.copy(), ["surface", "carvers", "liquid_carvers", "features", "light", "spawn", "heightmaps", "full"]) {
+        return
+    }
+    var non_air = false
+    var feature = false
+    for b in blocks {
+        if b != "minecraft:air" {
+            non_air = true
+            if not before_features(b.copy()) {
+                feature = true
+            }
+        }
+    }
+    if feature {
+        level.insert(String("Status"), Tag.Str(String("liquid_carvers")))
+    } else if status == "noise" or non_air {
+        level.insert(String("Status"), Tag.Str(String("noise")))
+    } else if status == "biomes" {
+        level.insert(String("Status"), Tag.Str(String("structure_references")))
+    }
+}
+
+// `getFixedHeightmap`: each 9-bit height of each long moved up 64, but 0, at most 511.
+fn raised_heightmap(values: List<i64>) -> List<i64> {
+    var out = List<i64>()
+    for value in values {
+        var now: i64 = 0
+        var bit = 0
+        while bit + 9 <= 64 {
+            let old = (value >> bit) & 511
+            let raised: i64 = if old == 0 { 0 } else { (old + 64).min(511) }
+            now = now | (raised << bit)
+            bit += 9
+        }
+        out.push(now)
+    }
+    return out
+}
+
+// `addPaddingEntries`: the list at `key`, made if it isn't there, with 4 empty lists before and
+// after unless it has 24.
+fn pad_entries(level: mut JavaHashMap<String, Tag>, key: str) {
+    var list = List<Tag>()
+    if level.contains(key) {
+        match level[key] {
+            Tag.List(items) => list = items.copy(),
+            _ => {},
+        }
+    }
+    if list.len() == 24 {
+        return
+    }
+    var out = List<Tag>()
+    for _ in 0..4 {
+        out.push(Tag.List([]))
+    }
+    for e in list {
+        out.push(e.copy())
+    }
+    for _ in 0..4 {
+        out.push(Tag.List([]))
+    }
+    level.insert(String(key), Tag.List(out))
+}
+
+// `updateCarvingMasks`: each mask's bits as longs, for `count` sections, `below` of them added
+// below. A mask too long for them throws, as `System.arraycopy` does.
+fn carving_masks(r: mut Run, level: mut JavaHashMap<String, Tag>, count: i32, below: i32) {
+    var masks = Tag.Compound(JavaHashMap<String, Tag>())
+    if let m = level.remove("CarvingMasks") {
+        masks = m
+    }
+    match masks {
+        Tag.Compound(m) => {
+            var out = JavaHashMap<String, Tag>()
+            for (name, v) in m {
+                let bytes = bytes_of(v)
+                // `BitSet.valueOf(bytes).toLongArray()`.
+                var words = List<i64>()
+                var i: usize = 0
+                while i < bytes.len() {
+                    var w: i64 = 0
+                    for b in 0usize..8 {
+                        if i + b < bytes.len() {
+                            w = w | (i64(bytes[i + b]) << i32.wrap(b * 8))
+                        }
+                    }
+                    words.push(w)
+                    i += 8
+                }
+                while not words.is_empty() and words[words.len() - 1] == 0 {
+                    _ = words.pop()
+                }
+                let size = usize.wrap(64 * count)
+                let offset = usize.wrap(64 * below)
+                if offset + words.len() > size {
+                    r.throws = true
+                    return
+                }
+                var values = List<i64>()
+                for _ in 0usize..size {
+                    values.push(0)
+                }
+                for (j, w) in words.enumerate() {
+                    values[offset + j] = w
+                }
+                out.insert(name.copy(), Tag.LongArray(values))
+            }
+            level.insert(String("CarvingMasks"), Tag.Compound(out))
+        },
+        other => level.insert(String("CarvingMasks"), other),
+    }
+}
+
+// `shiftUpgradeData`: the sections of `Indices` moved up 4, dropping each whose name isn't a
+// number.
+fn shift_upgrade_data(upgrade: mut JavaHashMap<String, Tag>) {
+    match upgrade.remove("Indices") {
+        some(Tag.Compound(indices)) => {
+            var out = JavaHashMap<String, Tag>()
+            for (name, v) in indices {
+                match parse_int(name.copy(), 10) {
+                    ok(i) => out.insert("{i32.wrap(i64(i) + 4)}", v.copy()),
+                    err(_) => {},
+                }
+            }
+            upgrade.insert(String("Indices"), Tag.Compound(out))
+        },
+        some(other) => upgrade.insert(String("Indices"), other),
+        none => {},
+    }
+}
+
+// --- `ChunkProtoTickListFix` (2841) ----------------------------------------------------------
+
+fn proto_tick_list(level: mut JavaHashMap<String, Tag>) {
+    rename(mut level, "LiquidTicks", "fluid_ticks")
+    var lowest = 0
+    var containers = List<(i32, List<Tag>, List<i64>)>()
+    if level.contains("Sections") {
+        match level["Sections"] {
+            Tag.List(sections) => {
+                for s in sections {
+                    match s {
+                        Tag.Compound(m) => {
+                            let y = int_or(m, "Y", i32.MAX)
+                            if y != i32.MAX {
+                                if m.contains("biomes") and is_compound(m["biomes"]) {
+                                    lowest = lowest.min(y)
+                                }
+                                if m.contains("block_states") {
+                                    match m["block_states"] {
+                                        Tag.Compound(b) => {
+                                            var palette = List<Tag>()
+                                            if b.contains("palette") {
+                                                match b["palette"] {
+                                                    Tag.List(p) => palette = p.copy(),
+                                                    _ => {},
+                                                }
+                                            }
+                                            let data = if b.contains("data") { longs_of(b["data"]) } else { List<i64>() }
+                                            containers.push((y, palette, data))
+                                        },
+                                        _ => {},
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let min_y = i8.wrap(lowest)
+    if level.contains("yPos") {
+        level.insert(String("yPos"), Tag.Byte(min_y))
+    }
+    if level.contains("TileTicks") or level.contains("fluid_ticks") {
+        return
+    }
+    let x = int_or(level, "xPos", 0)
+    let z = int_or(level, "zPos", 0)
+    let fluids = tick_list(level, containers, i32(min_y), x, z, "LiquidsToBeTicked", true)
+    let blocks = tick_list(level, containers, i32(min_y), x, z, "ToBeTicked", false)
+    level.insert(String("TileTicks"), Tag.List(blocks))
+    _ = level.remove("ToBeTicked")
+    _ = level.remove("LiquidsToBeTicked")
+    level.insert(String("fluid_ticks"), Tag.List(fluids))
+}
+
+fn is_compound(t: Tag) -> bool {
+    return match t {
+        Tag.Compound(_) => true,
+        _ => false,
+    }
+}
+
+// `makeTickList`: the ticks of a proto chunk's lists by section, each position but 0 a tick of
+// what's there, at time 0 and priority 0.
+fn tick_list(level: JavaHashMap<String, Tag>, containers: List<(i32, List<Tag>, List<i64>)>, min_y: i32, cx: i32, cz: i32, key: str, liquid: bool) -> List<Tag> {
+    var out = List<Tag>()
+    if not level.contains(key) {
+        return out
+    }
+    let per_section = match level[key] {
+        Tag.List(l) => l.copy(),
+        _ => List<Tag>(),
+    }
+    for (index, ticks) in per_section.enumerate() {
+        let sy = i32.wrap(index) + min_y
+        var palette: List<Tag>? = none
+        var data = List<i64>()
+        for (y, p, d) in containers {
+            if y == sy {
+                palette = some(p.copy())
+                data = d.copy()
+            }
+        }
+        let positions = match ticks {
+            Tag.List(l) => l.copy(),
+            _ => List<Tag>(),
+        }
+        for p in positions {
+            let pos = i32(p.short_value() ?? -1)
+            if pos <= 0 {
+                continue
+            }
+            let rx = pos & 15
+            let ry = (pos >>> 4) & 15
+            let rz = (pos >>> 8) & 15
+            var state: Tag? = none
+            if let pal = palette {
+                state = poor_get(pal, data, rx, ry, rz)
+            }
+            let kind = if liquid { liquid_of(state) } else { name_or(state, "minecraft:air") }
+            var tick = JavaHashMap<String, Tag>()
+            tick.insert(String("i"), Tag.Str(kind))
+            tick.insert(String("x"), Tag.Int((cx * 16) + rx))
+            tick.insert(String("y"), Tag.Int((sy * 16) + ry))
+            tick.insert(String("z"), Tag.Int((cz * 16) + rz))
+            tick.insert(String("t"), Tag.Int(0))
+            tick.insert(String("p"), Tag.Int(0))
+            out.push(Tag.Compound(tick))
+        }
+    }
+    return out
+}
+
+// `getLiquid`: the fluid a palette entry holds. Its properties are strings, which `asInt` and
+// `asBoolean` read as their fallbacks, so water and lava are always still, and only the blocks
+// always in water are waterlogged.
+fn liquid_of(state: Tag?) -> String {
+    let s = state else return String("minecraft:empty")
+    let block = name_or(some(s.copy()), "")
+    if block == "minecraft:water" {
+        return String("minecraft:water")
+    }
+    if block == "minecraft:lava" {
+        return String("minecraft:lava")
+    }
+    if in_list(block, ["minecraft:bubble_column", "minecraft:kelp", "minecraft:kelp_plant", "minecraft:seagrass", "minecraft:tall_seagrass"]) {
+        return String("minecraft:water")
+    }
+    return String("minecraft:empty")
+}
+
+// --- `ChunkRenamesFix` (2842) ----------------------------------------------------------------
+
+// `Level`'s fields lifted into the chunk, over any of the same name, and the typed ones renamed.
+fn chunk_renames(root: mut JavaHashMap<String, Tag>) {
+    let level = take_compound(mut root, "Level") else return
+    for (key, v) in level {
+        var name = key.copy()
+        let renames: List<(str, str)> = [("TileEntities", "block_entities"), ("TileTicks", "block_ticks"), ("Entities", "entities"), ("Sections", "sections"), ("Structures", "structures")]
+        for (a, b) in renames {
+            if key == a {
+                name = String(b)
+            }
+        }
+        if name == "structures" {
+            match v {
+                Tag.Compound(s) => {
+                    var c = s.copy()
+                    rename(mut c, "Starts", "starts")
+                    root.insert(name, Tag.Compound(c))
+                },
+                _ => root.insert(name, v.copy()),
+            }
+        } else {
+            root.insert(name, v.copy())
+        }
+    }
+}
+
+// --- `OverreachingTickFix` (2843) ------------------------------------------------------------
+
+fn overreaching_ticks(root: mut JavaHashMap<String, Tag>) {
+    let x = int_or(root, "xPos", 0)
+    let z = int_or(root, "zPos", 0)
+    let blocks = if root.contains("block_ticks") { some(root["block_ticks"].copy()) } else { none }
+    let fluids = if root.contains("fluid_ticks") { some(root["fluid_ticks"].copy()) } else { none }
+    overreaching(mut root, x, z, blocks, "neighbor_block_ticks")
+    overreaching(mut root, x, z, fluids, "neighbor_fluid_ticks")
+}
+
+// The ticks of `ticks` in a chunk beside this one, in its `UpgradeData` as `name`.
+fn overreaching(root: mut JavaHashMap<String, Tag>, cx: i32, cz: i32, ticks: Tag?, name: str) {
+    let list = ticks else return
+    var found = List<Tag>()
+    match list {
+        Tag.List(items) => {
+            for t in items {
+                match t {
+                    Tag.Compound(m) => {
+                        let dx = (cx - (int_or(m, "x", 0) >> 4)).abs()
+                        let dz = (cz - (int_or(m, "z", 0) >> 4)).abs()
+                        if (dx != 0 or dz != 0) and dx <= 1 and dz <= 1 {
+                            found.push(t.copy())
+                        }
+                    },
+                    _ => {
+                        // `asInt(0)` of what isn't a map: the tick is at 0, 0.
+                        let dx = cx.abs()
+                        let dz = cz.abs()
+                        if (dx != 0 or dz != 0) and dx <= 1 and dz <= 1 {
+                            found.push(t.copy())
+                        }
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+    if found.is_empty() {
+        return
+    }
+    var upgrade = JavaHashMap<String, Tag>()
+    match root.remove("UpgradeData") {
+        some(Tag.Compound(u)) => upgrade = u,
+        some(other) => {
+            // `set` on what isn't a map fails, and the field stays.
+            root.insert(String("UpgradeData"), other)
+            return
+        },
+        none => {},
+    }
+    upgrade.insert(String(name), Tag.List(found))
+    root.insert(String("UpgradeData"), Tag.Compound(upgrade))
+}
+
+// --- `StructuresBecomeConfiguredFix` (2970) ---------------------------------------------------
+
+// A structure's name as the fix finds its configured structure: by the biomes most of its
+// sections' palettes map, or else the fallback, or none for one it doesn't know.
+fn configured(key: String, root: JavaHashMap<String, Tag>) -> String? {
+    let k = key.to_lower_root()
+    let (mapping, fallback) = conversion(k) else return none
+    if mapping.is_empty() {
+        return some(fallback)
+    }
+    var names = List<String>()
+    var counts = List<i32>()
+    if root.contains("sections") {
+        match root["sections"] {
+            Tag.List(sections) => {
+                for sec in sections {
+                    let palette = biome_palette(sec)
+                    for biome in palette {
+                        let name = match biome {
+                            Tag.Str(s) => s.copy(),
+                            _ => String(),
+                        }
+                        for (b, to) in mapping {
+                            if b == name {
+                                var found = false
+                                for (i, n) in names.enumerate() {
+                                    if n == to {
+                                        counts[i] += 1
+                                        found = true
+                                    }
+                                }
+                                if not found {
+                                    names.push(to.copy())
+                                    counts.push(1)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if names.is_empty() {
+        return some(fallback)
+    }
+    // `Stream.max` keeps the first of the most.
+    var best: usize = 0
+    for (i, c) in counts.enumerate() {
+        if c > counts[best] {
+            best = i
+        }
+    }
+    return some(names[best].copy())
+}
+
+// A section's biomes' palette, or none.
+fn biome_palette(t: Tag) -> List<Tag> {
+    match t {
+        Tag.Compound(m) => {
+            if not m.contains("biomes") {
+                return List<Tag>()
+            }
+            match m["biomes"] {
+                Tag.Compound(b) => {
+                    if not b.contains("palette") {
+                        return List<Tag>()
+                    }
+                    match b["palette"] {
+                        Tag.List(p) => return p.copy(),
+                        _ => return List<Tag>(),
+                    }
+                },
+                _ => return List<Tag>(),
+            }
+        },
+        _ => return List<Tag>(),
+    }
+}
+
+// `CONVERSION_MAP`: the biome mapping and fallback of an old structure's name.
+fn conversion(key: String) -> (List<(String, String)>, String)? {
+    var mapping = List<(String, String)>()
+    var fallback = ""
+    if key == "mineshaft" {
+            for b in ["badlands", "eroded_badlands", "wooded_badlands"] {
+                mapping.push(("minecraft:{b}", String("minecraft:mineshaft_mesa")))
+            }
+        fallback = "mineshaft"
+    } else if key == "shipwreck" {
+            for b in ["beach", "snowy_beach"] {
+                mapping.push(("minecraft:{b}", String("minecraft:shipwreck_beached")))
+            }
+        fallback = "shipwreck"
+    } else if key == "ocean_ruin" {
+            for b in ["warm_ocean", "lukewarm_ocean", "deep_lukewarm_ocean"] {
+                mapping.push(("minecraft:{b}", String("minecraft:ocean_ruin_warm")))
+            }
+        fallback = "ocean_ruin_cold"
+    } else if key == "village" {
+            let villages: List<(str, str)> = [("desert", "village_desert"), ("savanna", "village_savanna"), ("snowy_plains", "village_snowy"), ("taiga", "village_taiga")]
+            for (b, to) in villages {
+                mapping.push(("minecraft:{b}", "minecraft:{to}"))
+            }
+        fallback = "village_plains"
+    } else if key == "ruined_portal" {
+            mapping.push((String("minecraft:desert"), String("minecraft:ruined_portal_desert")))
+            for b in ["badlands", "eroded_badlands", "wooded_badlands", "windswept_hills", "windswept_forest", "windswept_gravelly_hills", "savanna_plateau", "windswept_savanna", "stony_shore", "meadow", "frozen_peaks", "jagged_peaks", "stony_peaks", "snowy_slopes"] {
+                mapping.push(("minecraft:{b}", String("minecraft:ruined_portal_mountain")))
+            }
+            for b in ["bamboo_jungle", "jungle", "sparse_jungle"] {
+                mapping.push(("minecraft:{b}", String("minecraft:ruined_portal_jungle")))
+            }
+            for b in ["deep_frozen_ocean", "deep_cold_ocean", "deep_ocean", "deep_lukewarm_ocean", "frozen_ocean", "ocean", "cold_ocean", "lukewarm_ocean", "warm_ocean"] {
+                mapping.push(("minecraft:{b}", String("minecraft:ruined_portal_ocean")))
+            }
+        fallback = "ruined_portal"
+    } else if key == "endcity" {
+        fallback = "end_city"
+    } else {
+        let trivial: List<str> = ["pillager_outpost", "mansion", "jungle_pyramid", "desert_pyramid", "igloo", "swamp_hut", "stronghold", "monument", "fortress", "buried_treasure", "nether_fossil", "bastion_remnant"]
+        for t in trivial {
+            if key == t {
+                fallback = t
+            }
+        }
+        if fallback.is_empty() {
+            return none
+        }
+    }
+    return some((mapping, "minecraft:{fallback}"))
+}
+
+// The chunk's `structures`' starts and references, each under its configured structure. The fix
+// writes the chunk and reads it again, so what its entities were last read as is now.
+fn structures_become_configured(root: mut JavaHashMap<String, Tag>) {
+    refresh_entities(mut root)
+    let s = take_compound(mut root, "structures") else return
+    var structures = s
+    match structures.remove("starts") {
+        some(Tag.Compound(starts)) => {
+            var out = JavaHashMap<String, Tag>()
+            for (key, start) in starts {
+                let id = match start {
+                    Tag.Compound(m) => string_at(m, "id") ?? String("INVALID"),
+                    _ => String("INVALID"),
+                }
+                if id == "INVALID" {
+                    continue
+                }
+                let to = configured(key.copy(), root) else continue
+                if out.contains(to) {
+                    continue
+                }
+                match start {
+                    Tag.Compound(m) => {
+                        var c = m.copy()
+                        c.insert(String("id"), Tag.Str(to.copy()))
+                        out.insert(to, Tag.Compound(c))
+                    },
+                    _ => {},
+                }
+            }
+            structures.insert(String("starts"), Tag.Compound(out))
+        },
+        some(_) => structures.insert(String("starts"), Tag.Compound(JavaHashMap<String, Tag>())),
+        none => {},
+    }
+    match structures.remove("References") {
+        some(Tag.Compound(references)) => {
+            var out = JavaHashMap<String, Tag>()
+            for (key, list) in references {
+                let refs = longs_of(list)
+                if refs.is_empty() {
+                    continue
+                }
+                let to = configured(key.copy(), root) else continue
+                match out.remove(to) {
+                    some(before) => {
+                        var all = longs_of(before)
+                        for v in refs {
+                            all.push(v)
+                        }
+                        out.insert(to, Tag.LongArray(all))
+                    },
+                    none => out.insert(to, list.copy()),
+                }
+            }
+            structures.insert(String("References"), Tag.Compound(out))
+        },
+        some(_) => structures.insert(String("References"), Tag.Compound(JavaHashMap<String, Tag>())),
+        none => {},
+    }
+    root.insert(String("structures"), Tag.Compound(structures))
+}
+
+// What a proto chunk's entities were last read as, forgotten: they were written and read again.
+fn refresh_entities(root: mut JavaHashMap<String, Tag>) {
+    match root.remove("entities") {
+        some(Tag.List(items)) => {
+            var out = List<Tag>()
+            for e in items {
+                out.push(forget_reads(e.copy()))
+            }
+            root.insert(String("entities"), Tag.List(out))
+        },
+        some(other) => root.insert(String("entities"), other),
+        none => {},
+    }
+}
+
+fn forget_reads(t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            forget_marks(mut c)
+            match c.remove("Passengers") {
+                some(Tag.List(ps)) => {
+                    var out = List<Tag>()
+                    for p in ps {
+                        out.push(forget_reads(p.copy()))
+                    }
+                    c.insert(String("Passengers"), Tag.List(out))
+                },
+                some(other) => c.insert(String("Passengers"), other),
+                none => {},
+            }
+            return Tag.Compound(c)
+        },
+        _ => return t,
+    }
+}
+
+// --- `SavedDataFeaturePoolElementFix` (2701) --------------------------------------------------
+
+// A structure start's jigsaw pieces whose pool element is a feature, that feature's name.
+pub fn feature_pool_start(t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            match c.remove("Children") {
+                some(Tag.List(children)) => {
+                    var out = List<Tag>()
+                    for child in children {
+                        out.push(feature_pool_child(child.copy()))
+                    }
+                    c.insert(String("Children"), Tag.List(out))
+                },
+                some(other) => c.insert(String("Children"), other),
+                none => {},
+            }
+            return Tag.Compound(c)
+        },
+        _ => return t,
+    }
+}
+
+fn feature_pool_child(t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            let id = string_at(m, "id") ?? String()
+            if not in_list(id, ["minecraft:jigsaw", "minecraft:nvi", "minecraft:pcp", "minecraft:bastionremnant", "minecraft:runtime"]) {
+                return Tag.Compound(m)
+            }
+            var c = m
+            match c.remove("pool_element") {
+                some(Tag.Compound(p)) => {
+                    var pool = p
+                    if string_at(pool, "element_type") == some(String("minecraft:feature_pool_element")) {
+                        if let f = pool.remove("feature") {
+                            pool.insert(String("feature"), fix_feature(f))
+                        }
+                    }
+                    c.insert(String("pool_element"), Tag.Compound(pool))
+                },
+                some(other) => c.insert(String("pool_element"), other),
+                none => {},
+            }
+            return Tag.Compound(c)
+        },
+        _ => return t,
+    }
+}
+
+// The string at a path of `t`, its steps names or `[i]` indices of lists, or "".
+fn path_string(t: Tag, path: List<str>) -> String {
+    var now = t.copy()
+    for step in path {
+        var next = Tag.End
+        if step.starts_with("[") {
+            let digits = step[1..step.len() - 1]
+            let i = match parse_int(String(digits), 10) {
+                ok(n) => n,
+                err(_) => return String(),
+            }
+            match now {
+                Tag.List(items) => {
+                    if i < 0 or usize.wrap(i) >= items.len() {
+                        return String()
+                    }
+                    next = items[usize.wrap(i)].copy()
+                },
+                _ => return String(),
+            }
+        } else {
+            match now {
+                Tag.Compound(m) => {
+                    if not m.contains(step) {
+                        return String()
+                    }
+                    next = m[step].copy()
+                },
+                _ => return String(),
+            }
+        }
+        now = next
+    }
+    return match now {
+        Tag.Str(s) => s.copy(),
+        _ => String(),
+    }
+}
+
+// `fixFeature`: a feature written out in place as the name of what it was.
+fn fix_feature(value: own Tag) -> Tag {
+    let kind = path_string(value, ["type"])
+    let name = path_string(value, ["name"])
+    let provider = path_string(value, ["config", "state_provider", "type"])
+    let state = path_string(value, ["config", "state_provider", "state", "Name"])
+    let first = path_string(value, ["config", "state_provider", "entries", "[0]", "data", "Name"])
+    let foliage = path_string(value, ["config", "foliage_placer", "type"])
+    let leaves = path_string(value, ["config", "leaves_provider", "state", "Name"])
+    var feature = String()
+    if not kind.is_empty() {
+        feature = kind
+    } else {
+        if name.is_empty() {
+            return value
+        }
+        feature = if name == "minecraft:normal_tree" { String("minecraft:tree") } else { name }
+    }
+    var out: str = ""
+    if feature == "minecraft:random_patch" {
+        if provider == "minecraft:simple_state_provider" {
+            if state == "minecraft:sweet_berry_bush" {
+                out = "minecraft:patch_berry_bush"
+            } else if state == "minecraft:cactus" {
+                out = "minecraft:patch_cactus"
+            }
+        } else if provider == "minecraft:weighted_state_provider" and (first == "minecraft:grass" or first == "minecraft:fern") {
+            out = "minecraft:patch_taiga_grass"
+        }
+    } else if feature == "minecraft:block_pile" {
+        if provider != "minecraft:simple_state_provider" and provider != "minecraft:rotated_block_provider" {
+            if provider == "minecraft:weighted_state_provider" {
+                if first == "minecraft:packed_ice" or first == "minecraft:blue_ice" {
+                    out = "minecraft:pile_ice"
+                } else if first == "minecraft:jack_o_lantern" or first == "minecraft:pumpkin" {
+                    out = "minecraft:pile_pumpkin"
+                }
+            }
+        } else if state == "minecraft:hay_block" {
+            out = "minecraft:pile_hay"
+        } else if state == "minecraft:melon" {
+            out = "minecraft:pile_melon"
+        } else if state == "minecraft:snow" {
+            out = "minecraft:pile_snow"
+        }
+    } else if feature == "minecraft:flower" {
+        out = "minecraft:flower_plain"
+    } else if feature == "minecraft:tree" {
+        if foliage == "minecraft:acacia_foliage_placer" {
+            out = "minecraft:acacia"
+        } else if foliage == "minecraft:blob_foliage_placer" and leaves == "minecraft:oak_leaves" {
+            out = "minecraft:oak"
+        } else if foliage == "minecraft:pine_foliage_placer" {
+            out = "minecraft:pine"
+        } else if foliage == "minecraft:spruce_foliage_placer" {
+            out = "minecraft:spruce"
+        }
+    }
+    if out.is_empty() {
+        return value
+    }
+    return Tag.Str(String(out))
+}
+
+// --- Statuses and blending -------------------------------------------------------------------
+
+// `RemapChunkStatusFix` (3450): a status namespaced, `liquid_carvers` now `carvers` and
+// `heightmaps` now `spawn`, in `Status` and `below_zero_retrogen`'s `target_status`.
+fn remap_status(root: mut JavaHashMap<String, Tag>) {
+    remap_one(mut root, "Status")
+    if let b = take_compound(mut root, "below_zero_retrogen") {
+        var retrogen = b
+        remap_one(mut retrogen, "target_status")
+        root.insert(String("below_zero_retrogen"), Tag.Compound(retrogen))
+    }
+}
+
+fn remap_one(m: mut JavaHashMap<String, Tag>, key: str) {
+    let s = string_at(m, key) else return
+    let full = namespaced(s)
+    let now = if full == "minecraft:liquid_carvers" { String("minecraft:carvers") } else if full == "minecraft:heightmaps" { String("minecraft:spawn") } else { full }
+    m.insert(String(key), Tag.Str(now))
+}
+
+// `BlendingDataFix` (4997): blending data made again, for an Overworld chunk past its biomes, or
+// one to be made again below zero past them.
+fn blending_data(root: mut JavaHashMap<String, Tag>, dimension: String) {
+    _ = root.remove("blending_data")
+    if dimension != "minecraft:overworld" or not root.contains("Status") {
+        return
+    }
+    let skip: List<str> = ["minecraft:empty", "minecraft:structure_starts", "minecraft:structure_references", "minecraft:biomes"]
+    let status = namespaced(match root["Status"] {
+        Tag.Str(s) => s.copy(),
+        _ => String("empty"),
+    })
+    if not in_list(status, skip) {
+        root.insert(String("blending_data"), sections_between(-4, 20))
+    } else if root.contains("below_zero_retrogen") {
+        let target = match root["below_zero_retrogen"] {
+            Tag.Compound(b) => string_at(b, "target_status") ?? String("empty"),
+            _ => String("empty"),
+        }
+        if not in_list(namespaced(target), skip) {
+            root.insert(String("blending_data"), sections_between(0, 16))
+        }
+    }
+}
+
+fn sections_between(min: i32, max: i32) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("min_section"), Tag.Int(min))
+    m.insert(String("max_section"), Tag.Int(max))
+    return Tag.Compound(m)
+}
+
+// `BlendingDataNoValueHeightFix` (5009): blending data's heights as floats, the largest for none.
+fn no_value_heights(root: mut JavaHashMap<String, Tag>) {
+    let b = take_compound(mut root, "blending_data") else return
+    var blending = b
+    if let h = blending.remove("heights") {
+        var out = List<Tag>()
+        match h {
+            Tag.List(items) => {
+                for v in items {
+                    let d = v.number_double() ?? f64.MAX
+                    out.push(Tag.Float(if d == f64.MAX { f32.MAX } else { f32.nearest(d) }))
+                }
+            },
+            _ => {},
+        }
+        blending.insert(String("heights"), Tag.List(out))
+    }
+    root.insert(String("blending_data"), Tag.Compound(blending))
+}
+
+// `MergeTerrainChunkStatusFix` (5013): `noise` and `surface` now `biomes`, and `carvers`
+// `terrain`, a chunk at one of the first two losing its block states, or those below zero where
+// only its target was before them.
+fn merge_terrain_status(root: mut JavaHashMap<String, Tag>) {
+    let old = namespaced(string_at(root, "Status") ?? String("minecraft:empty"))
+    root.insert(String("Status"), Tag.Str(merged_status(old.copy())))
+    var old_target: String? = none
+    if let b = take_compound(mut root, "below_zero_retrogen") {
+        var retrogen = b
+        let target = namespaced(string_at(retrogen, "target_status") ?? String("minecraft:empty"))
+        retrogen.insert(String("target_status"), Tag.Str(merged_status(target.copy())))
+        old_target = some(target)
+        root.insert(String("below_zero_retrogen"), Tag.Compound(retrogen))
+    }
+    let intermediate: List<str> = ["minecraft:noise", "minecraft:surface"]
+    let status_between = in_list(old, intermediate)
+    var target_between = false
+    if let t = old_target {
+        target_between = in_list(t.copy(), intermediate)
+    }
+    if not status_between and not target_between {
+        return
+    }
+    let only_below_zero = old_target != none and not target_between
+    _ = root.remove("Heightmaps")
+    _ = root.remove("blending_data")
+    match root.remove("sections") {
+        some(Tag.List(sections)) => {
+            var out = List<Tag>()
+            for s in sections {
+                out.push(match s {
+                    Tag.Compound(m) => {
+                        var c = m.copy()
+                        let y = i8.wrap(int_or(c, "Y", 0))
+                        if not (y >= 0 and only_below_zero) {
+                            _ = c.remove("block_states")
+                        }
+                        Tag.Compound(c)
+                    },
+                    other => other.copy(),
+                })
+            }
+            root.insert(String("sections"), Tag.List(out))
+        },
+        some(other) => root.insert(String("sections"), other),
+        none => {},
+    }
+}
+
+fn merged_status(status: String) -> String {
+    if status == "minecraft:carvers" {
+        return String("minecraft:terrain")
+    }
+    if status == "minecraft:noise" or status == "minecraft:surface" {
+        return String("minecraft:biomes")
+    }
+    return status.copy()
+}

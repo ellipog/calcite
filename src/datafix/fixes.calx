@@ -1,5 +1,6 @@
-/// Vanilla's data fixes since 1.17, as DataFixerUpper runs them on a structure template: each fix
-/// in its schema's order, over every part of the template its type is, the innermost first, as
+/// Vanilla's data fixes since 1.13, as DataFixerUpper runs them on a structure template or a
+/// player's data, and on the entities and block entities `datafix.chunk` finds in chunks: each fix
+/// in its schema's order, over every part of the data its type is, the innermost first, as
 /// `fixTypeEverywhere` reaches them. A part's type is what the schema of the fix's input says it
 /// is: block entities by their `id`, entities by theirs, the items and texts in them, and the data
 /// components of each. Block states are fixed once at the end, since no other fix reads them.
@@ -8,57 +9,965 @@
 /// as `Unimplemented`, rather than leave it as vanilla wouldn't.
 module datafix.fixes
 
-import datafix.blocks.{fix_block_state, fix_flat_block_state}
-import datafix.text.{empty_component, fix_text, hover_typed, reads_whole, strictly_valid, translate_json, translation_of, unflatten}
-import datafix.util.{block_pos, bool_or, dye_color, inline_block_pos, int_or, namespaced, rename, rename_block_pos, string_at, take_compound}
+import datafix.blocks.{fix_block_state, fix_block_state_between, fix_flat_block_state_between}
+import datafix.legacy.{legacy_renames}
+import datafix.names.{add_names}
+import datafix.older.{attribute_names, block_entity_uuids, cat_split, cat_type, dimension_name, entity_uuids, furnace_recipes, golem_gossip, gossip_uuids, item_uuids, jigsaw_properties, memory_expiry, modifier_names, ominous_name, player_uuids, projectile_owner, shulker_rotation, strider_gravity, villager_data, villager_follow_range, villager_rebuild, weaponsmith_chest, zombie_villager_xp}
+import datafix.particle.{unflatten_particle}
+import datafix.text.{empty_component, fix_text, hover_typed, legacy_hovers, reads_whole, strictly_valid, text_json, translate_json, translation_of, unflatten}
+import datafix.trial.{config_in_registry, move_to_config}
+import datafix.typed_fields.{block_entity_span, entity_fields, entity_ids, entity_span, entity_tree_fields, list_fields, map_fields, map_list_fields, player_fields}
+import datafix.util.{block_pos, bool_or, dye_color, inline_block_pos, int_or, namespaced, rename, rename_block_pos, stream_of, string_at, take_compound, take_list}
+import java.number.{parse_int}
 import java.text.{java_trim}
 import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
 
-/// The oldest data a template can be upgraded from: 1.17's first snapshot of the Caves & Cliffs
-/// schemas. Older data needs fixes Calcite doesn't port.
-pub const OLDEST: i32 = 2700
+/// The oldest data a template, a chunk or a player can be upgraded from: 1.13's release, the first
+/// after the flattening. Older data needs fixes Calcite doesn't port.
+pub const OLDEST: i32 = 1519
 
-// The fixes' keys, `version * 10 + subversion`, in vanilla's order: each schema that has a fix
-// Calcite runs or checks for.
-fn fix_keys() -> List<i32> {
-    return [27020, 27170, 28310, 30860, 30870, 30900, 30930, 30940, 30970, 32090, 33220, 34380, 34390, 34391, 34470, 34480, 35640, 35641, 35680, 36830, 36850, 36920, 38000, 38030, 38080, 38081, 38082, 38090, 38120, 38130, 38140, 38180, 38181, 38182, 38184, 38185, 38186, 38200, 38250, 38280, 38330, 39380, 39450, 40540, 40550, 40590, 40610, 40640, 40670, 40680, 40810, 41730, 41750, 41760, 41810, 41870, 42900, 42910, 42920, 42930, 42960, 42990, 43000, 43010, 43030, 43060, 43070, 43140, 44200, 44240, 45350, 45410, 46490, 47630, 48850, 48880, 49960, 49961, 50020, 50070, 50080, 50120, 50140, 50160]
+/// The oldest level data can be upgraded from: 1.16's last schema with a fix, as 2538 to 2558's
+/// world generation settings aren't ported.
+pub const OLDEST_LEVEL: i32 = 2558
+
+/// The fixes' keys, `version * 10 + subversion`, in vanilla's order: each schema that has a fix
+/// Calcite runs or checks for on what a structure template holds. Those before 2700 rename items,
+/// from `datafix.legacy`'s tables; 2679's `CauldronRenameFix` and the renames of blocks reach
+/// only block states, which are fixed last.
+pub fn fix_keys() -> List<i32> {
+    return [18000, 18020, 18030, 19040, 19140, 19170, 19180, 19280, 19480, 19530, 19550, 19630, 21000, 22090, 25010, 25050, 25080, 25090, 25110, 25111, 25140, 25160, 25180, 25230, 25280, 25290, 25330, 25350, 25370, 26800, 26900, 26910, 26960, 27020, 27170, 28310, 30860, 30870, 30900, 30930, 30940, 30970, 32090, 33220, 34380, 34390, 34391, 34470, 34480, 35640, 35641, 35680, 36830, 36850, 36920, 38000, 38030, 38080, 38081, 38082, 38090, 38120, 38130, 38140, 38180, 38181, 38182, 38184, 38185, 38186, 38200, 38250, 38280, 38330, 39380, 39450, 40540, 40550, 40590, 40610, 40640, 40670, 40680, 40810, 41730, 41750, 41760, 41810, 41870, 42900, 42910, 42920, 42930, 42960, 42990, 43000, 43010, 43030, 43060, 43070, 43140, 44200, 44240, 45350, 45410, 46490, 47630, 48850, 48880, 49960, 49961, 50020, 50070, 50080, 50120, 50140, 50160]
 }
 
-// One fix's run over the template: its key, what it met that Calcite doesn't port, and whether
-// vanilla's fixer throws there.
-struct Run {
-    key: i32
-    problems: List<String>
-    throws: bool = false
+/// One fix's run over the data: its key, what it met that Calcite doesn't port, whether vanilla's
+/// fixer throws there, and whether a fix's result is an error there, for which the fixer gives
+/// back the data as it was given, every fix undone.
+pub struct Run {
+    pub key: i32
+    pub problems: List<String> = List<String>()
+    pub throws: bool = false
+    pub fails: bool = false
+    /// The data version the data was saved at, whose schema reads it into the type, and whether
+    /// this is the first fix run on it, which meets the IDs as they were read; 0 where it isn't
+    /// known.
+    pub from: i32 = 0
+    pub first: bool = false
+    /// Whether this fix marked an entity or a block entity the schema didn't read (`UNREAD`).
+    pub marked: bool = false
+}
+
+/// The mark on an entity or a block entity whose ID the schema of its data's version hasn't, so
+/// it isn't read into the type and no fix reaches it or what's in it. `strip_unread` takes the
+/// marks out once the fixes are done.
+pub const UNREAD: str = "calcite:unread"
+
+// Whether `span`, an ID's schemas as `entity_span` gives them, has the schema data saved at
+// `from` is read in, the last at or before `from * 10`.
+fn known_at(span: List<i32>, from: i32) -> bool {
+    let key = from * 10
+    var i: usize = 0
+    while i < span.len() {
+        if span[i] <= key and (i + 1 >= span.len() or key < span[i + 1]) {
+            return true
+        }
+        i += 2
+    }
+    return false
+}
+
+// Whether the entity or block entity `c`, its ID's schemas `span`, isn't in the type: marked so by
+// the first fix where its data's schema hasn't its ID, and skipped by every fix after.
+fn unread(r: mut Run, c: mut JavaHashMap<String, Tag>, span: List<i32>) -> bool {
+    if c.contains(UNREAD) {
+        return true
+    }
+    if r.first and r.from > 0 and string_at(c, "id") != none and not known_at(span, r.from) {
+        c.insert(String(UNREAD), Tag.Byte(1))
+        r.marked = true
+        return true
+    }
+    return false
+}
+
+/// `t` with every `UNREAD` mark in it taken out.
+pub fn strip_unread(t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            _ = c.remove(UNREAD)
+            var keys = List<String>()
+            for (k, v) in c {
+                match v {
+                    Tag.Compound(_) => keys.push(k.copy()),
+                    Tag.List(_) => keys.push(k.copy()),
+                    _ => {},
+                }
+            }
+            for k in keys {
+                // Put in place of the value, so the compound's order stays.
+                let v = c[k.copy()].copy()
+                c.insert(k.copy(), strip_unread(v))
+            }
+            return Tag.Compound(c)
+        },
+        Tag.List(items) => {
+            var out = List<Tag>()
+            var left = reversed(items)
+            while let e = left.pop() {
+                out.push(strip_unread(e))
+            }
+            return Tag.List(out)
+        },
+        other => return other,
+    }
 }
 
 impl Run {
-    fn unported(mut self, what: own String) {
+    pub fn unported(mut self, what: own String) {
         if not self.problems.contains(what) {
             self.problems.push(what)
         }
     }
 }
 
+/// A world's `level.dat` data, its `Data`, saved at data version `from`, upgraded as
+/// `DataFixTypes.LEVEL` upgrades it to 26.3's, its `DataVersion` kept as vanilla keeps it: its
+/// boss bars' names, its feature flags, its dragon fight, world border, spawn, game rules and
+/// clock, and 4771's split of its difficulty, weather, wandering trader, scheduled events and
+/// world generation settings ready for saved data. `none` where vanilla's fixer throws.
+pub fn fix_level(given: own JavaHashMap<String, Tag>, from: i32) -> JavaHashMap<String, Tag>? ! String {
+    return try fix_level_to(given, from, DATA_VERSION)
+}
+
+/// A world's `level.dat` data upgraded from data version `from` to `to`, as `fix_level` upgrades
+/// it, as the file fixer's `LevelDat` reads it up to its own fix's version. No fix of the level's
+/// own is past 4771.
+pub fn fix_level_to(given: own JavaHashMap<String, Tag>, from: i32, to: i32) -> JavaHashMap<String, Tag>? ! String {
+    if from >= to {
+        return some(given)
+    }
+    if from < OLDEST_LEVEL {
+        fail "level data from data version {from}, older than the {OLDEST_LEVEL} Calcite upgrades it from"
+    }
+    var c = given
+    let level_keys: List<i32> = [34400, 34590, 39390, 40670, 41800, 44240, 45440, 45480, 46580, 47660, 47710]
+    var keys = List<i32>()
+    var i: usize = 0
+    for key in fix_keys() {
+        while i < level_keys.len() and level_keys[i] < key {
+            keys.push(level_keys[i])
+            i += 1
+        }
+        if i < level_keys.len() and level_keys[i] == key {
+            i += 1
+        }
+        keys.push(key)
+    }
+    while i < level_keys.len() {
+        keys.push(level_keys[i])
+        i += 1
+    }
+    for key in keys {
+        if key <= from * 10 or key > to * 10 {
+            continue
+        }
+        var r = Run { key: key }
+        // Its boss bars' names, texts until 4771 leaves them out of the type.
+        if key <= 47710 {
+            if let v = c.remove("CustomBossEvents") {
+                c.insert(String("CustomBossEvents"), match v {
+                    Tag.Compound(events) => {
+                        var ec = events
+                        var names = List<String>()
+                        for (name, _) in ec {
+                            names.push(name.copy())
+                        }
+                        for name in names {
+                            match ec.remove(name) {
+                                some(Tag.Compound(event)) => {
+                                    var bc = event
+                                    texts_at(mut r, mut bc, "Name")
+                                    ec.insert(name.copy(), Tag.Compound(bc))
+                                },
+                                some(other) => ec.insert(name.copy(), other),
+                                none => {},
+                            }
+                        }
+                        Tag.Compound(ec)
+                    },
+                    other => other,
+                })
+            }
+        }
+        level_rule(key, mut c)
+        if r.throws {
+            return none
+        }
+        if not r.problems.is_empty() {
+            fail "Unimplemented: {r.problems[0]}, which vanilla's data fixer upgrades from data version {from}"
+        }
+    }
+    return some(c)
+}
+
+// The fixes of a world's own fields.
+fn level_rule(k: i32, c: mut JavaHashMap<String, Tag>) {
+    if k == 34400 {
+        remove_feature_flag(mut c, "minecraft:update_1_20")
+    } else if k == 34590 {
+        // `LegacyDragonFightFix`: the End's fight from where 1.20.2 kept it.
+        if not c.contains("DragonFight") {
+            var fight = JavaHashMap<String, Tag>()
+            if c.contains("DimensionData") {
+                match c["DimensionData"] {
+                    Tag.Compound(dims) => {
+                        if dims.contains("1") {
+                            match dims["1"] {
+                                Tag.Compound(end) => {
+                                    if end.contains("DragonFight") {
+                                        match end["DragonFight"] {
+                                            Tag.Compound(f) => fight = f.copy(),
+                                            _ => {},
+                                        }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if let p = fight.remove("ExitPortalLocation") {
+                fight.insert(String("ExitPortalLocation"), block_pos(p))
+            }
+            c.insert(String("DragonFight"), Tag.Compound(fight))
+        }
+    } else if k == 39390 {
+        remove_feature_flag(mut c, "minecraft:update_1_21")
+    } else if k == 40670 {
+        remove_feature_flag(mut c, "minecraft:bundle")
+    } else if k == 41800 {
+        remove_feature_flag(mut c, "minecraft:winter_drop")
+    } else if k == 44240 {
+        remove_feature_flag(mut c, "minecraft:locator_bar")
+    } else if k == 45440 {
+        // `LegacyWorldBorderFix`.
+        var border = JavaHashMap<String, Tag>()
+        border.insert(String("center_x"), Tag.Double(double_or(c, "BorderCenterX", 0.0)))
+        border.insert(String("center_z"), Tag.Double(double_or(c, "BorderCenterZ", 0.0)))
+        border.insert(String("size"), Tag.Double(double_or(c, "BorderSize", f64(5.999997e7f32))))
+        var lerp_time = 0i64
+        if c.contains("BorderSizeLerpTime") {
+            lerp_time = c["BorderSizeLerpTime"].number_long() ?? 0i64
+        }
+        border.insert(String("lerp_time"), Tag.Long(lerp_time))
+        border.insert(String("lerp_target"), Tag.Double(double_or(c, "BorderSizeLerpTarget", 0.0)))
+        border.insert(String("safe_zone"), Tag.Double(double_or(c, "BorderSafeZone", 5.0)))
+        border.insert(String("damage_per_block"), Tag.Double(double_or(c, "BorderDamagePerBlock", 0.2)))
+        border.insert(String("warning_blocks"), Tag.Int(int_or(c, "BorderWarningBlocks", 5)))
+        border.insert(String("warning_time"), Tag.Int(int_or(c, "BorderWarningTime", 15)))
+        for f in ["BorderCenterX", "BorderCenterZ", "BorderSize", "BorderSizeLerpTime", "BorderSizeLerpTarget", "BorderSafeZone", "BorderDamagePerBlock", "BorderWarningBlocks", "BorderWarningTime"] {
+            _ = c.remove(f)
+        }
+        c.insert(String("world_border"), Tag.Compound(border))
+    } else if k == 45480 {
+        // `WorldSpawnDataFix`.
+        var spawn = JavaHashMap<String, Tag>()
+        spawn.insert(String("dimension"), Tag.Str(String("minecraft:overworld")))
+        spawn.insert(String("pos"), Tag.IntArray([int_or(c, "SpawnX", 0), int_or(c, "SpawnY", 0), int_or(c, "SpawnZ", 0)]))
+        var angle = 0.0f32
+        if c.contains("SpawnAngle") {
+            angle = c["SpawnAngle"].number_float() ?? 0.0f32
+        }
+        spawn.insert(String("yaw"), Tag.Float(angle))
+        spawn.insert(String("pitch"), Tag.Float(0.0f32))
+        for f in ["SpawnX", "SpawnY", "SpawnZ", "SpawnAngle"] {
+            _ = c.remove(f)
+        }
+        c.insert(String("spawn"), Tag.Compound(spawn))
+    } else if k == 46580 {
+        if let v = c.remove("GameRules") {
+            c.insert(String("game_rules"), match v {
+                Tag.Compound(rules) => {
+                    var rc = rules
+                    game_rules(mut rc)
+                    Tag.Compound(rc)
+                },
+                other => other,
+            })
+        }
+    } else if k == 47660 {
+        // `DayTimeToClockFix`.
+        var game_time = 0i64
+        if c.contains("Time") {
+            game_time = c["Time"].number_long() ?? 0i64
+        }
+        var day_time = game_time
+        if let v = c.remove("DayTime") {
+            day_time = v.number_long() ?? game_time
+        }
+        var clock = JavaHashMap<String, Tag>()
+        clock.insert(String("total_ticks"), Tag.Long(day_time))
+        clock.insert(String("paused"), Tag.Byte(0))
+        var clocks = JavaHashMap<String, Tag>()
+        clocks.insert(String("minecraft:overworld"), Tag.Compound(clock))
+        c.insert(String("world_clocks"), Tag.Compound(clocks))
+    } else if k == 47710 {
+        level_difficulty(mut c)
+        level_to_saved_data(mut c)
+    }
+}
+
+// `Dynamic.asDouble(fallback)` of the number at `key`.
+fn double_or(m: JavaHashMap<String, Tag>, key: str, fallback: f64) -> f64 {
+    if not m.contains(key) {
+        return fallback
+    }
+    return m[key].number_double() ?? fallback
+}
+
+// `Dynamic.asBoolean(fallback)` of the number at `key`.
+fn truth_or(m: JavaHashMap<String, Tag>, key: str, fallback: bool) -> bool {
+    if not m.contains(key) {
+        return fallback
+    }
+    return m[key].number_bool() ?? fallback
+}
+
+// `Dynamic.asString(fallback)` of the string at `key`.
+fn text_or(m: JavaHashMap<String, Tag>, key: str, fallback: str) -> String {
+    return string_at(m, key) ?? String(fallback)
+}
+
+// `FeatureFlagRemoveFix`: the flag taken out of `enabled_features` and put in `removed_features`.
+fn remove_feature_flag(c: mut JavaHashMap<String, Tag>, flag: str) {
+    var inactive = List<Tag>()
+    if c.contains("removed_features") {
+        if let old = stream_of(c["removed_features"].copy()) {
+            inactive = old
+        }
+    }
+    if c.contains("enabled_features") {
+        if let features = stream_of(c["enabled_features"].copy()) {
+            var kept = List<Tag>()
+            for f in features {
+                match f {
+                    Tag.Str(name) => {
+                        if name == flag {
+                            inactive.push(Tag.Str(name.copy()))
+                        } else {
+                            kept.push(Tag.Str(name.copy()))
+                        }
+                    },
+                    other => kept.push(other.copy()),
+                }
+            }
+            c.insert(String("enabled_features"), Tag.List(kept))
+        }
+    }
+    if not inactive.is_empty() {
+        c.insert(String("removed_features"), Tag.List(inactive))
+    }
+}
+
+// `Boolean.parseBoolean` of the string a game rule was kept as.
+fn rule_true(v: Tag) -> bool {
+    return match v {
+        Tag.Str(s) => s.to_lower_root() == "true",
+        _ => false,
+    }
+}
+
+// `GameRuleRegistryFix`: the rules by their registry names, as booleans and ints.
+fn game_rules(g: mut JavaHashMap<String, Tag>) {
+    let fire_tick = text_or(g, "doFireTick", "true").to_lower_root() == "true"
+    let away = text_or(g, "allowFireTicksAwayFromPlayer", "false").to_lower_root() == "true"
+    let radius = if not fire_tick { 0 } else if not away { 128 } else { -1 }
+    if radius != 128 {
+        g.insert(String("minecraft:fire_spread_radius_around_player"), Tag.Int(radius))
+    }
+    for f in ["spawnChunkRadius", "entitiesWithPassengersCanUsePortals", "gameLoopFunction", "doFireTick", "allowFireTicksAwayFromPlayer"] {
+        _ = g.remove(f)
+    }
+    // (old, new, kind): 0 a boolean, 1 one inverted, 2 an int of at least `min`, at most `max`.
+    let rules: List<(str, str, i32, i32, i32)> = [
+        ("allowEnteringNetherUsingPortals", "allow_entering_nether_using_portals", 0, 0, 0),
+        ("announceAdvancements", "show_advancement_messages", 0, 0, 0),
+        ("blockExplosionDropDecay", "block_explosion_drop_decay", 0, 0, 0),
+        ("commandBlockOutput", "command_block_output", 0, 0, 0),
+        ("enableCommandBlocks", "command_blocks_work", 0, 0, 0),
+        ("commandBlocksEnabled", "command_blocks_work", 0, 0, 0),
+        ("commandModificationBlockLimit", "max_block_modifications", 2, 1, i32.MAX),
+        ("disableElytraMovementCheck", "elytra_movement_check", 1, 0, 0),
+        ("disablePlayerMovementCheck", "player_movement_check", 1, 0, 0),
+        ("disableRaids", "raids", 1, 0, 0),
+        ("doDaylightCycle", "advance_time", 0, 0, 0),
+        ("doEntityDrops", "entity_drops", 0, 0, 0),
+        ("doImmediateRespawn", "immediate_respawn", 0, 0, 0),
+        ("doInsomnia", "spawn_phantoms", 0, 0, 0),
+        ("doLimitedCrafting", "limited_crafting", 0, 0, 0),
+        ("doMobLoot", "mob_drops", 0, 0, 0),
+        ("doMobSpawning", "spawn_mobs", 0, 0, 0),
+        ("doPatrolSpawning", "spawn_patrols", 0, 0, 0),
+        ("doTileDrops", "block_drops", 0, 0, 0),
+        ("doTraderSpawning", "spawn_wandering_traders", 0, 0, 0),
+        ("doVinesSpread", "spread_vines", 0, 0, 0),
+        ("doWardenSpawning", "spawn_wardens", 0, 0, 0),
+        ("doWeatherCycle", "advance_weather", 0, 0, 0),
+        ("drowningDamage", "drowning_damage", 0, 0, 0),
+        ("enderPearlsVanishOnDeath", "ender_pearls_vanish_on_death", 0, 0, 0),
+        ("fallDamage", "fall_damage", 0, 0, 0),
+        ("fireDamage", "fire_damage", 0, 0, 0),
+        ("forgiveDeadPlayers", "forgive_dead_players", 0, 0, 0),
+        ("freezeDamage", "freeze_damage", 0, 0, 0),
+        ("globalSoundEvents", "global_sound_events", 0, 0, 0),
+        ("keepInventory", "keep_inventory", 0, 0, 0),
+        ("lavaSourceConversion", "lava_source_conversion", 0, 0, 0),
+        ("locatorBar", "locator_bar", 0, 0, 0),
+        ("logAdminCommands", "log_admin_commands", 0, 0, 0),
+        ("maxCommandChainLength", "max_command_sequence_length", 2, 0, i32.MAX),
+        ("maxCommandForkCount", "max_command_forks", 2, 0, i32.MAX),
+        ("maxEntityCramming", "max_entity_cramming", 2, 0, i32.MAX),
+        ("minecartMaxSpeed", "max_minecart_speed", 2, i32.MIN, i32.MAX),
+        ("mobExplosionDropDecay", "mob_explosion_drop_decay", 0, 0, 0),
+        ("mobGriefing", "mob_griefing", 0, 0, 0),
+        ("naturalRegeneration", "natural_health_regeneration", 0, 0, 0),
+        ("playersNetherPortalCreativeDelay", "players_nether_portal_creative_delay", 2, 0, i32.MAX),
+        ("playersNetherPortalDefaultDelay", "players_nether_portal_default_delay", 2, 0, i32.MAX),
+        ("playersSleepingPercentage", "players_sleeping_percentage", 2, 0, i32.MAX),
+        ("projectilesCanBreakBlocks", "projectiles_can_break_blocks", 0, 0, 0),
+        ("pvp", "pvp", 0, 0, 0),
+        ("randomTickSpeed", "random_tick_speed", 2, 0, i32.MAX),
+        ("reducedDebugInfo", "reduced_debug_info", 0, 0, 0),
+        ("sendCommandFeedback", "send_command_feedback", 0, 0, 0),
+        ("showDeathMessages", "show_death_messages", 0, 0, 0),
+        ("snowAccumulationHeight", "max_snow_accumulation_height", 2, 0, 8),
+        ("spawnMonsters", "spawn_monsters", 0, 0, 0),
+        ("spawnRadius", "respawn_radius", 2, i32.MIN, i32.MAX),
+        ("spawnerBlocksEnabled", "spawner_blocks_work", 0, 0, 0),
+        ("spectatorsGenerateChunks", "spectators_generate_chunks", 0, 0, 0),
+        ("tntExplodes", "tnt_explodes", 0, 0, 0),
+        ("tntExplosionDropDecay", "tnt_explosion_drop_decay", 0, 0, 0),
+        ("universalAnger", "universal_anger", 0, 0, 0),
+        ("waterSourceConversion", "water_source_conversion", 0, 0, 0),
+    ]
+    for (old, new, kind, min, max) in rules {
+        let v = g.remove(old) else continue
+        let fixed = if kind == 0 {
+            Tag.Byte(if rule_true(v) { 1i8 } else { 0i8 })
+        } else if kind == 1 {
+            Tag.Byte(if rule_true(v) { 0i8 } else { 1i8 })
+        } else {
+            let text = match v {
+                Tag.Str(s) => s.copy(),
+                _ => String(),
+            }
+            match parse_int(text, 10) {
+                ok(n) => Tag.Int(if n < min { min } else if n > max { max } else { n }),
+                err(_) => v,
+            }
+        }
+        g.insert("minecraft:{new}", fixed)
+    }
+}
+
+// `LevelDatDifficultyFix`.
+fn level_difficulty(c: mut JavaHashMap<String, Tag>) {
+    let names: List<str> = ["peaceful", "easy", "normal", "hard"]
+    let d = int_or(c, "Difficulty", 2)
+    var settings = JavaHashMap<String, Tag>()
+    settings.insert(String("difficulty"), Tag.Str(String(if d >= 0 and d <= 3 { names[usize.wrap(d)] } else { "normal" })))
+    settings.insert(String("hardcore"), Tag.Byte(if truth_or(c, "hardcore", false) { 1i8 } else { 0i8 }))
+    settings.insert(String("locked"), Tag.Byte(if truth_or(c, "DifficultyLocked", false) { 1i8 } else { 0i8 }))
+    c.insert(String("difficulty_settings"), Tag.Compound(settings))
+    for f in ["Difficulty", "hardcore", "DifficultyLocked"] {
+        _ = c.remove(f)
+    }
+}
+
+// `LevelDatToSavedDataPreparationFix`: what 4772 moves into saved data, in its new shape.
+fn level_to_saved_data(c: mut JavaHashMap<String, Tag>) {
+    if let v = c.remove("DragonFight") {
+        c.insert(String("dragon_fight"), match v {
+            Tag.Compound(f) => {
+                var fc = f
+                for (old, new) in [("NeedsStateScanning", "needs_state_scanning"), ("DragonKilled", "dragon_killed"), ("PreviouslyKilled", "previously_killed"), ("Dragon", "dragon_uuid"), ("ExitPortalLocation", "exit_portal_location"), ("Gateways", "gateways")] {
+                    rename(mut fc, old, new)
+                }
+                if truth_or(fc, "IsRespawning", false) {
+                    fc.insert(String("respawn_stage"), Tag.Str(String("start")))
+                    fc.insert(String("respawn_time"), Tag.Int(0))
+                }
+                _ = fc.remove("IsRespawning")
+                Tag.Compound(fc)
+            },
+            other => other,
+        })
+    }
+    var trader = JavaHashMap<String, Tag>()
+    trader.insert(String("spawn_delay"), Tag.Int(int_or(c, "WanderingTraderSpawnDelay", 24000)))
+    trader.insert(String("spawn_chance"), Tag.Int(int_or(c, "WanderingTraderSpawnChance", 25)))
+    c.insert(String("wandering_trader_migration_data"), Tag.Compound(trader))
+    for f in ["WanderingTraderSpawnDelay", "WanderingTraderSpawnChance", "WanderingTraderId"] {
+        _ = c.remove(f)
+    }
+    var weather = JavaHashMap<String, Tag>()
+    weather.insert(String("clear_weather_time"), Tag.Int(int_or(c, "clearWeatherTime", 0)))
+    weather.insert(String("rain_time"), Tag.Int(int_or(c, "rainTime", 0)))
+    weather.insert(String("thunder_time"), Tag.Int(int_or(c, "thunderTime", 0)))
+    weather.insert(String("raining"), Tag.Byte(if truth_or(c, "raining", false) { 1i8 } else { 0i8 }))
+    weather.insert(String("thundering"), Tag.Byte(if truth_or(c, "thundering", false) { 1i8 } else { 0i8 }))
+    for f in ["clearWeatherTime", "rainTime", "thunderTime", "raining", "thundering"] {
+        _ = c.remove(f)
+    }
+    c.insert(String("weather_data"), Tag.Compound(weather))
+    var events = List<Tag>()
+    if let v = c.remove("ScheduledEvents") {
+        if let list = stream_of(v) {
+            for e in list {
+                events.push(match e {
+                    Tag.Compound(em) => {
+                        var ec = em.copy()
+                        rename(mut ec, "Name", "id")
+                        rename(mut ec, "TriggerTime", "trigger_time")
+                        if let cb = ec.remove("Callback") {
+                            ec.insert(String("callback"), match cb {
+                                Tag.Compound(cm) => {
+                                    var cc = cm
+                                    rename(mut cc, "Type", "type")
+                                    rename(mut cc, "Name", "id")
+                                    Tag.Compound(cc)
+                                },
+                                other => other,
+                            })
+                        }
+                        Tag.Compound(ec)
+                    },
+                    other => other.copy(),
+                })
+            }
+        }
+    }
+    var scheduled = JavaHashMap<String, Tag>()
+    scheduled.insert(String("events"), Tag.List(events))
+    c.insert(String("scheduled_events"), Tag.Compound(scheduled))
+    if let v = c.remove("WorldGenSettings") {
+        c.insert(String("world_gen_settings"), match v {
+            Tag.Compound(w) => {
+                var wc = w
+                rename(mut wc, "generate_features", "generate_structures")
+                Tag.Compound(wc)
+            },
+            other => other,
+        })
+    }
+}
+
+/// A player's data saved at data version `from`, upgraded as `DataFixTypes.PLAYER` upgrades it to
+/// 26.3's, its `DataVersion` kept as vanilla keeps it: its items, the entities it rides and
+/// carries, its recipes' names and its own fields. `none` where vanilla's fixer throws,
+/// and as it was given where a fix's result is an error.
+pub fn fix_player(given: own JavaHashMap<String, Tag>, from: i32) -> JavaHashMap<String, Tag>? ! String {
+    return try fix_player_to(given, from, DATA_VERSION)
+}
+
+/// A player's data saved at data version `from`, upgraded as `DataFixTypes.PLAYER.update` upgrades
+/// it to data version `to`, as the file fixer upgrades the player it takes out of level.dat.
+pub fn fix_player_to(given: own JavaHashMap<String, Tag>, from: i32, to: i32) -> JavaHashMap<String, Tag>? ! String {
+    if from >= to {
+        return some(given)
+    }
+    if from < OLDEST {
+        fail "player data from data version {from}, older than the {OLDEST} Calcite upgrades from"
+    }
+    let original = given.copy()
+    var c = given
+    // The keys of the fixes only players have, with the rest.
+    var keys = List<i32>()
+    for key in fix_keys() {
+        if key == 43140 {
+            keys.push(43120)
+        } else if key == 46490 {
+            keys.push(45480)
+        }
+        keys.push(key)
+    }
+    var first = true
+    var marked = false
+    for key in keys {
+        if key <= from * 10 or key > to * 10 {
+            continue
+        }
+        var r = Run { key: key, from: from, first: first }
+        first = false
+        player_parts(mut r, mut c)
+        player_rule(mut r, mut c)
+        marked = marked or r.marked
+        if r.fails {
+            return some(original.copy())
+        }
+        if r.throws {
+            return none
+        }
+        if not r.problems.is_empty() {
+            fail "Unimplemented: {r.problems[0]}, which vanilla's data fixer upgrades from data version {from}"
+        }
+    }
+    // The block states in the entities it rides and carries, last.
+    if let v = c.remove("RootVehicle") {
+        c.insert(String("RootVehicle"), match v {
+            Tag.Compound(rv) => {
+                var rc = rv
+                if let e = rc.remove("Entity") {
+                    rc.insert(String("Entity"), entity_states_to(e, from, to))
+                }
+                Tag.Compound(rc)
+            },
+            other => other,
+        })
+    }
+    if let v = c.remove("ender_pearls") {
+        c.insert(String("ender_pearls"), map_list_to(v, from, to, entity_states_to))
+    }
+    for side in ["ShoulderEntityLeft", "ShoulderEntityRight"] {
+        if let v = c.remove(side) {
+            c.insert(String(side), entity_states_to(v, from, to))
+        }
+    }
+    if marked {
+        if let Tag.Compound(stripped) = strip_unread(Tag.Compound(c.copy())) {
+            c = stripped
+        }
+    }
+    return some(c)
+}
+
+// The parts of a player's data the schema types.
+fn player_parts(r: mut Run, c: mut JavaHashMap<String, Tag>) {
+    each_item(mut r, mut c, "Inventory")
+    each_item(mut r, mut c, "EnderItems")
+    inner(mut r, mut c, "RootVehicle", "Entity", entity_tree)
+    each(mut r, mut c, "ender_pearls", entity_tree)
+    field(mut r, mut c, "ShoulderEntityLeft", entity_tree)
+    field(mut r, mut c, "ShoulderEntityRight", entity_tree)
+    if let book = take_compound(mut c, "recipeBook") {
+        var bc = book
+        for key in ["recipes", "toBeDisplayed"] {
+            // A list with anything but a name in it isn't read as names, so stays as it is.
+            var all_names = true
+            if bc.contains(key) {
+                match bc[key] {
+                    Tag.List(names) => {
+                        for n in names {
+                            match n {
+                                Tag.Str(_) => {},
+                                _ => all_names = false,
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if not all_names {
+                continue
+            }
+            match bc.remove(key) {
+                some(Tag.List(names)) => {
+                    var out = List<Tag>()
+                    var left = reversed(names)
+                    while let n = left.pop() {
+                        out.push(match n {
+                            // Renamed by the `NamespacedTypeRenameFix`s of recipes before 2700.
+                            Tag.Str(name) => Tag.Str(if r.key < 27000 { legacy_renames().apply("recipe", namespaced(name), r.key - 1, r.key) } else { namespaced(name) }),
+                            other => other,
+                        })
+                    }
+                    bc.insert(String(key), Tag.List(out))
+                },
+                some(other) => bc.insert(String(key), other),
+                none => {},
+            }
+        }
+        c.insert(String("recipeBook"), Tag.Compound(bc))
+    }
+    if r.key > 43120 {
+        if let v = c.remove("equipment") {
+            c.insert(String("equipment"), match v {
+                Tag.Compound(e) => {
+                    var ec = e
+                    for slot in ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"] {
+                        field(mut r, mut ec, slot, item_part)
+                    }
+                    Tag.Compound(ec)
+                },
+                other => other,
+            })
+        }
+    }
+}
+
+// The fixes of a player's own fields.
+fn player_rule(r: mut Run, c: mut JavaHashMap<String, Tag>) {
+    let k = r.key
+    if k == 25140 {
+        player_uuids(mut c)
+    } else if k == 25230 {
+        attribute_names(mut c)
+    } else if k == 25370 {
+        if let v = c.remove("Dimension") {
+            c.insert(String("Dimension"), dimension_name(v))
+        }
+    } else if k == 33220 {
+        for key in ["Effects", "ActiveEffects", "CustomPotionEffects"] {
+            duration_list(mut c, key)
+        }
+    } else if k == 35680 {
+        effect_list(mut c, "ActiveEffects", "active_effects")
+    } else if k == 38140 {
+        if let v = c.remove("Attributes") {
+            c.insert(String("Attributes"), map_attributes(v, "Name", jump_strength))
+        }
+    } else if k == 39450 {
+        if let v = c.remove("Attributes") {
+            c.insert(String("attributes"), match v {
+                Tag.List(attrs) => {
+                    var out = List<Tag>()
+                    var attrs_left = reversed(attrs)
+                    while let a = attrs_left.pop() {
+                        out.push(fix_attribute(a))
+                    }
+                    Tag.List(out)
+                },
+                other => other,
+            })
+        }
+    } else if k == 40550 {
+        if let v = c.remove("attributes") {
+            c.insert(String("attributes"), map_attributes(v, "id", prefix_free))
+        }
+    } else if k == 43030 {
+        if let v = c.remove("FallDistance") {
+            c.insert(String("fall_distance"), Tag.Double(f64(v.number_float() ?? 0.0f32)))
+        }
+    } else if k == 43120 {
+        player_equipment(mut c)
+    } else if k == 43140 {
+        inline_block_pos(mut c, "SleepingX", "SleepingY", "SleepingZ", "sleeping_pos")
+        player_respawn(mut c)
+        if let pos = c.remove("enteredNetherPosition") {
+            var xyz = List<Tag>()
+            for axis in ["x", "y", "z"] {
+                var v = 0.0
+                match pos {
+                    Tag.Compound(pm) => {
+                        if pm.contains(axis) {
+                            v = pm[axis].number_double() ?? 0.0
+                        }
+                    },
+                    _ => {},
+                }
+                xyz.push(Tag.Double(v))
+            }
+            c.insert(String("entered_nether_pos"), Tag.List(xyz))
+        }
+    } else if k == 44240 {
+        if c.contains("locator_bar_icon") {
+            icon_remainder(mut r, mut c, player_fields(), false)
+        }
+    } else if k == 48880 {
+        if let v = c.remove("attributes") {
+            c.insert(String("attributes"), map_attributes(v, "id", name_tag_distance))
+        }
+    } else if k == 45480 {
+        // `PlayerRespawnDataFix`.
+        if let v = c.remove("respawn") {
+            c.insert(String("respawn"), match v {
+                Tag.Compound(rm) => {
+                    var rc = rm
+                    let dimension = string_at(rc, "dimension") ?? String("minecraft:overworld")
+                    rc.insert(String("dimension"), Tag.Str(dimension))
+                    var yaw = 0.0f32
+                    if let angle = rc.remove("angle") {
+                        yaw = angle.number_float() ?? 0.0f32
+                    }
+                    rc.insert(String("yaw"), Tag.Float(yaw))
+                    rc.insert(String("pitch"), Tag.Float(0.0f32))
+                    Tag.Compound(rc)
+                },
+                other => other,
+            })
+        }
+    }
+}
+
+// `PlayerEquipmentFix`, which writes the player and reads it again: the armour and offhand slots
+// of `Inventory` moved to `equipment`.
+fn player_equipment(c: mut JavaHashMap<String, Tag>) {
+    var worn = JavaHashMap<String, Tag>()
+    if let v = c.remove("Inventory") {
+        var kept = List<Tag>()
+        if let items = stream_of(v) {
+            var left = reversed(items)
+            while let item = left.pop() {
+                var slot = -1
+                match item {
+                    Tag.Compound(im) => {
+                        if im.contains("Slot") {
+                            slot = im["Slot"].number_int() ?? -1
+                        }
+                    },
+                    _ => {},
+                }
+                let name = if slot == 100 {
+                    "feet"
+                } else if slot == 101 {
+                    "legs"
+                } else if slot == 102 {
+                    "chest"
+                } else if slot == 103 {
+                    "head"
+                } else if slot == -106 {
+                    "offhand"
+                } else {
+                    ""
+                }
+                if name == "" {
+                    kept.push(item)
+                } else {
+                    match item {
+                        Tag.Compound(im) => {
+                            var ic = im
+                            _ = ic.remove("Slot")
+                            worn.insert(String(name), Tag.Compound(ic))
+                        },
+                        other => worn.insert(String(name), other),
+                    }
+                }
+            }
+        }
+        c.insert(String("Inventory"), Tag.List(kept))
+    }
+    c.insert(String("equipment"), Tag.Compound(worn))
+    for key in ["ShoulderEntityLeft", "ShoulderEntityRight"] {
+        if let e = c.remove(key) {
+            c.insert(String(key), forget_read(e))
+        }
+    }
+    if let v = c.remove("ender_pearls") {
+        c.insert(String("ender_pearls"), match v {
+            Tag.List(items) => {
+                var out = List<Tag>()
+                var left = reversed(items)
+                while let e = left.pop() {
+                    out.push(forget_read(e))
+                }
+                Tag.List(out)
+            },
+            other => other,
+        })
+    }
+    if let v = c.remove("RootVehicle") {
+        c.insert(String("RootVehicle"), match v {
+            Tag.Compound(rv) => {
+                var rc = rv
+                if let e = rc.remove("Entity") {
+                    rc.insert(String("Entity"), forget_read(e))
+                }
+                Tag.Compound(rc)
+            },
+            other => other,
+        })
+    }
+}
+
+/// What an entity was last read as, which an entity written and read again forgets: the
+/// remainder it was read with, and whether its particle was read into the type.
+pub fn forget_marks(c: mut JavaHashMap<String, Tag>) {
+    for mark in ["calcite:remainder", "calcite:particle", "calcite:untyped_particle", "calcite:untyped_custom_particle"] {
+        _ = c.remove(mark)
+    }
+}
+
+// An entity written and read again: what it was last read as forgotten, its passengers' too.
+fn forget_read(t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            forget_marks(mut c)
+            if let v = c.remove("Passengers") {
+                c.insert(String("Passengers"), match v {
+                    Tag.List(ps) => {
+                        var out = List<Tag>()
+                        var left = reversed(ps)
+                        while let p = left.pop() {
+                            out.push(forget_read(p))
+                        }
+                        Tag.List(out)
+                    },
+                    other => other,
+                })
+            }
+            return Tag.Compound(c)
+        },
+        _ => return t,
+    }
+}
+
+// `InlineBlockPosFormatFix.fixPlayer`'s spawn point: `SpawnX`, `SpawnY` and `SpawnZ` as the
+// position of `respawn`, with the angle, dimension and whether it's forced beside it.
+fn player_respawn(c: mut JavaHashMap<String, Tag>) {
+    var xyz = List<i32>()
+    for f in ["SpawnX", "SpawnY", "SpawnZ"] {
+        if c.contains(f) {
+            if let n = c[f].number_int() {
+                xyz.push(n)
+            }
+        }
+    }
+    if xyz.len() != 3 {
+        return
+    }
+    var respawn = JavaHashMap<String, Tag>()
+    respawn.insert(String("pos"), Tag.IntArray(xyz))
+    for (from_key, to_key) in [("SpawnAngle", "angle"), ("SpawnDimension", "dimension"), ("SpawnForced", "forced")] {
+        if c.contains(from_key) {
+            respawn.insert(String(to_key), c[from_key].copy())
+        }
+    }
+    for f in ["SpawnX", "SpawnY", "SpawnZ", "SpawnAngle", "SpawnDimension", "SpawnForced"] {
+        _ = c.remove(f)
+    }
+    c.insert(String("respawn"), Tag.Compound(respawn))
+}
+
 /// A structure template saved at data version `from`, upgraded as `DataFixTypes.STRUCTURE`
 /// upgrades it to 26.3's. Its `DataVersion` is kept, as vanilla keeps it. `none` where vanilla's
 /// fixer throws, as it does for a text whose JSON is a number: `TemplateSource.load` logs that
-/// and has no template.
+/// and has no template; as it was given where a fix's result is an error.
 pub fn fix_structure(given: own JavaHashMap<String, Tag>, from: i32) -> JavaHashMap<String, Tag>? ! String {
     if from < OLDEST {
         fail "a structure template from data version {from}, older than the {OLDEST} Calcite upgrades from"
     }
+    let original = given.copy()
     var root = given
+    var first = true
+    var marked = false
     for key in fix_keys() {
         if key <= from * 10 {
             continue
         }
-        var r = Run { key: key, problems: List<String>() }
+        var r = Run { key: key, problems: List<String>(), from: from, first: first }
+        first = false
         if let blocks = root.remove("blocks") {
             root.insert(String("blocks"), structure_blocks(mut r, blocks))
         }
         if let entities = root.remove("entities") {
             root.insert(String("entities"), structure_entities(mut r, entities))
+        }
+        marked = marked or r.marked
+        if r.fails {
+            return some(original.copy())
         }
         if r.throws {
             return none
@@ -89,6 +998,11 @@ pub fn fix_structure(given: own JavaHashMap<String, Tag>, from: i32) -> JavaHash
     }
     if let entities = root.remove("entities") {
         root.insert(String("entities"), map_list(entities, from, block_states_of_entry))
+    }
+    if marked {
+        if let Tag.Compound(stripped) = strip_unread(Tag.Compound(root.copy())) {
+            root = stripped
+        }
     }
     return some(root)
 }
@@ -184,7 +1098,7 @@ fn structure_entities(r: mut Run, t: own Tag) -> Tag {
 }
 
 // A block entity's ID, namespaced, or "".
-fn be_id(t: Tag) -> String {
+pub fn be_id(t: Tag) -> String {
     return match t {
         Tag.Compound(m) => namespaced(string_at(m, "id") ?? String()),
         _ => String(),
@@ -222,6 +1136,45 @@ fn each_of(r: mut Run, t: own Tag, f: fn(mut Run, own Tag) -> Tag) -> Tag {
 }
 
 // The compound at `key`, and its field `inner` through `f`.
+// A list of items at `key`, each through `item_part`, where the list reads as the type: one
+// with an element that isn't a map doesn't, so it stays out of the type and no fix reaches it.
+fn each_item(r: mut Run, m: mut JavaHashMap<String, Tag>, key: str) {
+    if m.contains(key) and all_maps(m[key], "") {
+        each(mut r, mut m, key, item_part)
+    }
+}
+
+// A `container` component's slots, where each is a map whose `item` is one, as `each_item`.
+fn each_slot(r: mut Run, m: mut JavaHashMap<String, Tag>) {
+    if m.contains("minecraft:container") and all_maps(m["minecraft:container"], "item") {
+        each(mut r, mut m, "minecraft:container", slot_item)
+    }
+}
+
+// Whether every element of a list is a map, and its value at `key`, where it has one and `key`
+// isn't empty, is one too.
+fn all_maps(t: Tag, key: str) -> bool {
+    match t {
+        Tag.List(items) => {
+            for e in items {
+                match e {
+                    Tag.Compound(c) => {
+                        if key != "" and c.contains(key) {
+                            match c[key] {
+                                Tag.Compound(_) => {},
+                                _ => return false,
+                            }
+                        }
+                    },
+                    _ => return false,
+                }
+            }
+            return true
+        },
+        _ => return true,
+    }
+}
+
 fn inner(r: mut Run, m: mut JavaHashMap<String, Tag>, key: str, inner_key: str, f: fn(mut Run, own Tag) -> Tag) {
     if let v = m.remove(key) {
         m.insert(String(key), match v {
@@ -235,53 +1188,14 @@ fn inner(r: mut Run, m: mut JavaHashMap<String, Tag>, key: str, inner_key: str, 
     }
 }
 
-// Whether a text, or a text in it, has a hover event with a `value` and an action that isn't
-// `show_text`, `show_item` or `show_entity`.
-fn legacy_hover(t: Tag) -> bool {
-    match t {
-        Tag.List(items) => {
-            for e in items {
-                if legacy_hover(e) {
-                    return true
-                }
-            }
-            return false
-        },
-        Tag.Compound(m) => {
-            if m.contains("hoverEvent") {
-                match m["hoverEvent"] {
-                    Tag.Compound(h) => {
-                        let action = string_at(h, "action") ?? String()
-                        let typed = action == "show_text" or action == "show_item" or action == "show_entity"
-                        if h.contains("value") and not typed {
-                            return true
-                        }
-                    },
-                    _ => {},
-                }
-            }
-            if m.contains("extra") and legacy_hover(m["extra"]) {
-                return true
-            }
-            return m.contains("separator") and legacy_hover(m["separator"])
-        },
-        _ => return false,
-    }
-}
-
 // Whether the fix of `key` reaches texts: the three text fixes, and after them the fixes of
 // items, which reach the items of `show_item` hover events once texts are NBT.
 fn is_text_key(key: i32) -> bool {
     return key >= 42900
 }
 
-// A text component, at one of the text fixes or after. `LegacyHoverEventFix`, at 4291, is for a
-// hover event whose action the schema doesn't know, which keeps its legacy `value`; Calcite
-// doesn't port it.
+// A text component, at one of the text fixes or after.
 fn text_part(r: mut Run, t: own Tag) -> Tag {
-    if r.key == 42910 and legacy_hover(t) {
-        r.unported(String("a legacy hover event"))
-    }
     if r.key == 42900 {
         return match unflatten(t) {
             some(read) => read,
@@ -294,7 +1208,8 @@ fn text_part(r: mut Run, t: own Tag) -> Tag {
     // The items in it first, which are inside it.
     let walked = hover_items(mut r, t)
     if r.key == 42910 {
-        return fix_text(walked, 1)
+        // `TextComponentStringifiedFlagsFix` and `LegacyHoverEventFix`.
+        return legacy_hovers(fix_text(walked, 1))
     }
     if r.key == 42920 {
         return fix_text(walked, 2)
@@ -361,7 +1276,7 @@ fn hover_items(r: mut Run, t: own Tag) -> Tag {
     }
 }
 
-fn texts_at(r: mut Run, m: mut JavaHashMap<String, Tag>, key: str) {
+pub fn texts_at(r: mut Run, m: mut JavaHashMap<String, Tag>, key: str) {
     if is_text_key(r.key) {
         field(mut r, mut m, key, text_part)
     }
@@ -390,12 +1305,15 @@ fn nameable(id: String) -> bool {
 }
 
 // A block entity, with what's in it.
-fn block_entity(r: mut Run, t: own Tag) -> Tag {
+pub fn block_entity(r: mut Run, t: own Tag) -> Tag {
     match t {
         Tag.Compound(m) => {
             var c = m
             let raw = string_at(c, "id") ?? String()
             let id = namespaced(raw)
+            if unread(mut r, mut c, block_entity_span(id.copy())) {
+                return Tag.Compound(c)
+            }
             if c.contains("id") {
                 c.insert(String("id"), Tag.Str(id.copy()))
             }
@@ -404,7 +1322,7 @@ fn block_entity(r: mut Run, t: own Tag) -> Tag {
                 field(mut r, mut c, "components", components)
             }
             if inventory(id) {
-                each(mut r, mut c, "Items", item_part)
+                each_item(mut r, mut c, "Items")
             }
             if id == "minecraft:jukebox" {
                 field(mut r, mut c, "RecordItem", item_part)
@@ -452,7 +1370,7 @@ fn block_entity(r: mut Run, t: own Tag) -> Tag {
                     c.insert(String("server_data"), match v {
                         Tag.Compound(sd) => {
                             var s = sd
-                            each(mut r, mut s, "items_to_eject", item_part)
+                            each_item(mut r, mut s, "items_to_eject")
                             Tag.Compound(s)
                         },
                         other => other,
@@ -487,10 +1405,33 @@ fn block_entity(r: mut Run, t: own Tag) -> Tag {
                     }
                 }
                 if id == "minecraft:test_instance_block" {
-                    r.unported(String("a test instance block's texts"))
+                    // 4302's type: `data.error_message`, and each of `errors`' `text`.
+                    if let v = c.remove("data") {
+                        c.insert(String("data"), match v {
+                            Tag.Compound(d) => {
+                                var dc = d
+                                texts_at(mut r, mut dc, "error_message")
+                                Tag.Compound(dc)
+                            },
+                            other => other,
+                        })
+                    }
+                    each(mut r, mut c, "errors", test_error)
                 }
             }
-            be_rule(mut r, id, mut c)
+            be_rule(r, id, mut c)
+            return Tag.Compound(c)
+        },
+        _ => return t,
+    }
+}
+
+// One of a test instance block's errors: its `text`.
+fn test_error(r: mut Run, t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            texts_at(mut r, mut c, "text")
             return Tag.Compound(c)
         },
         _ => return t,
@@ -567,10 +1508,14 @@ fn spawn_entry(r: mut Run, t: own Tag) -> Tag {
 }
 
 // An entity with its passengers.
-fn entity_tree(r: mut Run, t: own Tag) -> Tag {
+pub fn entity_tree(r: mut Run, t: own Tag) -> Tag {
     match t {
         Tag.Compound(m) => {
             var c = m
+            let span = entity_span(namespaced(string_at(c, "id") ?? String()))
+            if unread(mut r, mut c, span) {
+                return Tag.Compound(c)
+            }
             each(mut r, mut c, "Passengers", entity_tree)
             entity(mut r, mut c)
             return Tag.Compound(c)
@@ -592,15 +1537,22 @@ fn holds_item(id: String) -> bool {
 
 // An entity, with what's in it.
 fn entity(r: mut Run, c: mut JavaHashMap<String, Tag>) {
-    let id = namespaced(string_at(c, "id") ?? String())
+    var id = namespaced(string_at(c, "id") ?? String())
+    if r.key < 27000 and c.contains("id") {
+        // `SimplestEntityRenameFix`s, and 1904's cats split from ocelots.
+        id = legacy_renames().apply("entity", id, r.key - 1, r.key)
+        if r.key == 19040 {
+            id = cat_split(id, mut c)
+        }
+    }
     if c.contains("id") {
         c.insert(String("id"), Tag.Str(id.copy()))
     }
     // Its equipment, its remainder kept as it's first read.
     if r.key <= 43010 {
         keep_remainder(mut c, false)
-        each(mut r, mut c, "ArmorItems", item_part)
-        each(mut r, mut c, "HandItems", item_part)
+        each_item(mut r, mut c, "ArmorItems")
+        each_item(mut r, mut c, "HandItems")
         field(mut r, mut c, "body_armor_item", item_part)
         if r.key > 43000 {
             field(mut r, mut c, "saddle", item_part)
@@ -619,7 +1571,24 @@ fn entity(r: mut Run, c: mut JavaHashMap<String, Tag>) {
             })
         }
     }
-    if holds_item(id) {
+    if id == "minecraft:potion" and r.key <= 25111 {
+        // A thrown potion's item is its `Potion` until 2511.1 casts it to a type that calls it
+        // `Item`: the item is written there, and `Potion` comes back from the remainder as it was
+        // read.
+        if c.contains("Potion") and not c.contains("calcite:potion_read") {
+            let read = c["Potion"].copy()
+            c.insert(String("calcite:potion_read"), read)
+        }
+        field(mut r, mut c, "Potion", item_part)
+        if r.key == 25111 {
+            if let fixed = c.remove("Potion") {
+                c.insert(String("Item"), fixed)
+            }
+            if let read = c.remove("calcite:potion_read") {
+                c.insert(String("Potion"), read)
+            }
+        }
+    } else if holds_item(id) {
         field(mut r, mut c, "Item", item_part)
     }
     if id == "minecraft:ominous_item_spawner" or id == "minecraft:item_display" {
@@ -640,17 +1609,17 @@ fn entity(r: mut Run, c: mut JavaHashMap<String, Tag>) {
     let with_inventory: List<str> = ["villager", "wandering_trader", "pillager", "piglin", "allay"]
     for k in with_inventory {
         if id == "minecraft:{k}" {
-            each(mut r, mut c, "Inventory", item_part)
+            each_item(mut r, mut c, "Inventory")
         }
     }
     let with_items: List<str> = ["chest_minecart", "hopper_minecart", "llama", "trader_llama", "donkey", "mule"]
     for k in with_items {
         if id == "minecraft:{k}" {
-            each(mut r, mut c, "Items", item_part)
+            each_item(mut r, mut c, "Items")
         }
     }
     if id.ends_with("_chest_boat") or id == "minecraft:chest_boat" or id == "minecraft:chest_raft" {
-        each(mut r, mut c, "Items", item_part)
+        each_item(mut r, mut c, "Items")
     }
     if r.key <= 43000 {
         field(mut r, mut c, "SaddleItem", item_part)
@@ -663,11 +1632,23 @@ fn entity(r: mut Run, c: mut JavaHashMap<String, Tag>) {
     if id == "minecraft:spawner_minecart" {
         spawner_parts(mut r, mut c)
     }
-    let projectiles: List<str> = ["arrow", "spectral_arrow", "trident", "firework_rocket", "area_effect_cloud"]
-    for k in projectiles {
-        if id == "minecraft:{k}" and (c.contains("item") or c.contains("weapon") or c.contains("Trident") or c.contains("FireworksItem") or c.contains("Potion") or c.contains("potion_contents")) {
-            r.unported("a {id}'s items")
-        }
+    // A projectile's items: a trident's `Trident` until 3685 leaves it out of the type, the
+    // `item` an arrow or a trident is given then, and the `weapon` of 3938.
+    let arrow = id == "minecraft:arrow" or id == "minecraft:spectral_arrow"
+    if id == "minecraft:trident" and r.key <= 36850 {
+        field(mut r, mut c, "Trident", item_part)
+    }
+    if (arrow or id == "minecraft:trident") and r.key > 36850 {
+        field(mut r, mut c, "item", item_part)
+    }
+    if arrow and r.key > 39380 {
+        field(mut r, mut c, "weapon", item_part)
+    }
+    if id == "minecraft:firework_rocket" {
+        field(mut r, mut c, "FireworksItem", item_part)
+    }
+    if id == "minecraft:area_effect_cloud" {
+        cloud_particle(mut r, mut c)
     }
     if is_text_key(r.key) {
         texts_at(mut r, mut c, "CustomName")
@@ -679,6 +1660,33 @@ fn entity(r: mut Run, c: mut JavaHashMap<String, Tag>) {
         }
     }
     entity_rule(mut r, id, mut c)
+}
+
+// An area effect cloud's particle. Until 3818.4 the type is a string, so a `Particle` that isn't
+// one isn't read into it; from there it's a map, and a string isn't. Where it's read, the
+// remainder keeps it as it was, `calcite:particle`, for 4420's cast; where it isn't,
+// `calcite:untyped_particle` says so. From 4420 the type is `custom_particle`, which a cloud
+// read before then has only by that cast, `calcite:untyped_custom_particle` saying it doesn't.
+fn cloud_particle(r: mut Run, c: mut JavaHashMap<String, Tag>) {
+    let k = r.key
+    if k <= 44200 and c.contains("Particle") and not c.contains("calcite:particle") and not c.contains("calcite:untyped_particle") {
+        let typed = match c["Particle"] {
+            Tag.Str(_) => k <= 38184,
+            Tag.Compound(_) => k > 38184,
+            _ => false,
+        }
+        if typed {
+            c.insert(String("calcite:particle"), c["Particle"].copy())
+        } else {
+            c.insert(String("calcite:untyped_particle"), Tag.Byte(1))
+        }
+    }
+    if k > 38184 and c.contains("calcite:particle") {
+        inner(mut r, mut c, "Particle", "item", item_part)
+    }
+    if k > 44200 and not c.contains("calcite:untyped_custom_particle") {
+        inner(mut r, mut c, "custom_particle", "item", item_part)
+    }
 }
 
 // A villager's trade, its three items.
@@ -732,7 +1740,10 @@ fn names_at(k: i32, m: mut JavaHashMap<String, Tag>, key: str) {
 
 // The renames of items, `ItemRenameFix`, at `key`: `createRenamer`'s rename of the namespaced
 // ID, or the ID as it was.
-fn rename_item(key: i32, id: String) -> String {
+pub fn rename_item(key: i32, id: String) -> String {
+    if key < 27000 {
+        return legacy_renames().renamed("item", id, key - 1, key)
+    }
     let full = namespaced(id)
     if key == 27170 and full == "minecraft:azalea_leaves_flowers" {
         return String("minecraft:flowering_azalea_leaves")
@@ -774,7 +1785,7 @@ fn rename_item(key: i32, id: String) -> String {
 }
 
 // An item stack, with what's in it.
-fn item_part(r: mut Run, t: own Tag) -> Tag {
+pub fn item_part(r: mut Run, t: own Tag) -> Tag {
     match t {
         Tag.Compound(m) => {
             var c = m
@@ -788,23 +1799,18 @@ fn item_part(r: mut Run, t: own Tag) -> Tag {
                     c.insert(String("tag"), match v {
                         Tag.Compound(tg) => {
                             var tc = tg
-                            if tc.contains("BlockEntityTag") {
-                                var has_id = false
-                                match tc["BlockEntityTag"] {
-                                    Tag.Compound(b) => has_id = b.contains("id"),
-                                    _ => {},
-                                }
-                                if not has_id {
-                                    r.unported(String("an item's block entity without its ID"))
-                                }
-                                field(mut r, mut tc, "BlockEntityTag", block_entity)
-                            }
-                            field(mut r, mut tc, "EntityTag", entity_tree)
+                            // The names the item stack's type gives as it's read.
+                            add_names(mut tc, id)
+                            field(mut r, mut tc, "BlockEntityTag", typed_block_entity)
+                            field(mut r, mut tc, "EntityTag", typed_entity)
                             if id == "minecraft:bundle" {
-                                each(mut r, mut tc, "Items", item_part)
+                                each_item(mut r, mut tc, "Items")
                             }
                             if id == "minecraft:crossbow" {
-                                each(mut r, mut tc, "ChargedProjectiles", item_part)
+                                each_item(mut r, mut tc, "ChargedProjectiles")
+                            }
+                            if r.key < 27000 {
+                                older_item_tag(r.key, id.copy(), mut tc)
                             }
                             Tag.Compound(tc)
                         },
@@ -814,10 +1820,83 @@ fn item_part(r: mut Run, t: own Tag) -> Tag {
             } else {
                 field(mut r, mut c, "components", components)
             }
-            item_rule(mut r, mut c)
+            item_rule(r, mut c)
             return Tag.Compound(c)
         },
         _ => return t,
+    }
+}
+
+// The fixes of an item's `tag` from 1.14 to 1.16: 1803's lore made texts, 1948's ominous
+// banner's name, 2514's UUIDs and 2523's attributes.
+fn older_item_tag(k: i32, id: String, tag: mut JavaHashMap<String, Tag>) {
+    if k == 18030 {
+        if let d = take_compound(mut tag, "display") {
+            var dc = d
+            // `Lore` is a list of texts, which a list with anything but a string in it isn't.
+            if let lore = take_list(mut dc, "Lore") {
+                var all_text = true
+                for line in lore {
+                    match line {
+                        Tag.Str(_) => {},
+                        _ => all_text = false,
+                    }
+                }
+                var out = List<Tag>()
+                for line in lore {
+                    out.push(match line {
+                        Tag.Str(s) => if all_text { Tag.Str(text_json(s.copy())) } else { line.copy() },
+                        other => other.copy(),
+                    })
+                }
+                dc.insert(String("Lore"), Tag.List(out))
+            }
+            tag.insert(String("display"), Tag.Compound(dc))
+        }
+    } else if k == 19480 and id == "minecraft:white_banner" {
+        if let d = take_compound(mut tag, "display") {
+            var dc = d
+            if let name = string_at(dc, "Name") {
+                dc.insert(String("Name"), Tag.Str(ominous_name(name)))
+            }
+            tag.insert(String("display"), Tag.Compound(dc))
+        }
+    } else if k == 25140 {
+        item_uuids(id, mut tag)
+    } else if k == 25230 {
+        modifier_names(mut tag)
+    }
+}
+
+// An item's block entity, which its type reads by its ID: one without an ID isn't read into
+// the type, and no fix reaches it.
+fn typed_block_entity(r: mut Run, t: own Tag) -> Tag {
+    if has_string_id(t) {
+        return block_entity(mut r, t)
+    }
+    return t
+}
+
+// An item's entity, read into the type by its ID as a block entity is.
+fn typed_entity(r: mut Run, t: own Tag) -> Tag {
+    if has_string_id(t) {
+        // A fix that fails on the entity in an item throws, where the same entity elsewhere
+        // has the data given back as it was.
+        let failed_before = r.fails
+        let fixed = entity_tree(mut r, t)
+        if r.fails and not failed_before {
+            r.fails = false
+            r.throws = true
+        }
+        return fixed
+    }
+    return t
+}
+
+fn has_string_id(t: Tag) -> bool {
+    match t {
+        Tag.Compound(m) => return string_at(m, "id") != none,
+        _ => return false,
     }
 }
 
@@ -827,11 +1906,11 @@ fn components(r: mut Run, t: own Tag) -> Tag {
         Tag.Compound(m) => {
             var c = m
             each(mut r, mut c, "minecraft:bees", bee)
-            field(mut r, mut c, "minecraft:block_entity_data", block_entity)
-            each(mut r, mut c, "minecraft:bundle_contents", item_part)
-            each(mut r, mut c, "minecraft:charged_projectiles", item_part)
-            each(mut r, mut c, "minecraft:container", slot_item)
-            field(mut r, mut c, "minecraft:entity_data", entity_tree)
+            field(mut r, mut c, "minecraft:block_entity_data", typed_block_entity)
+            each_item(mut r, mut c, "minecraft:bundle_contents")
+            each_item(mut r, mut c, "minecraft:charged_projectiles")
+            each_slot(mut r, mut c)
+            field(mut r, mut c, "minecraft:entity_data", typed_entity)
             if r.key <= 40590 {
                 inner(mut r, mut c, "minecraft:food", "using_converts_to", item_part)
             } else {
@@ -859,7 +1938,7 @@ fn components(r: mut Run, t: own Tag) -> Tag {
                     })
                 }
             }
-            components_rule(mut r, mut c)
+            components_rule(r, mut c)
             return Tag.Compound(c)
         },
         _ => return t,
@@ -896,12 +1975,38 @@ fn page(r: mut Run, t: own Tag) -> Tag {
 
 // --- Block entities -------------------------------------------------------------------------
 
-fn be_rule(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
+// The fixes of a block entity's own fields from 1.14 to 1.16: 1914's weaponsmith's chest, 1953's
+// ominous banner, 2501's furnaces' recipes, 2514's UUIDs and 2518's jigsaw.
+fn older_be_rule(k: i32, id: String, c: mut JavaHashMap<String, Tag>) {
+    if k == 19140 and id == "minecraft:chest" {
+        weaponsmith_chest(mut c)
+    } else if k == 19530 and id == "minecraft:banner" {
+        if let name = string_at(c, "CustomName") {
+            c.insert(String("CustomName"), Tag.Str(ominous_name(name)))
+        }
+    } else if k == 25010 and (id == "minecraft:furnace" or id == "minecraft:blast_furnace" or id == "minecraft:smoker") {
+        furnace_recipes(mut c)
+    } else if k == 25140 {
+        block_entity_uuids(id, mut c)
+    } else if k == 25180 and id == "minecraft:jigsaw" {
+        jigsaw_properties(mut c)
+    }
+}
+
+fn be_rule(r: Run, id: String, c: mut JavaHashMap<String, Tag>) {
     let k = r.key
     let sign = id == "minecraft:sign"
     let hanging = id == "minecraft:hanging_sign"
+    if k < 27000 {
+        older_be_rule(k, id, mut c)
+        return
+    }
     if k == 28310 and id == "minecraft:mob_spawner" {
         spawner_data_fix(mut c)
+    } else if k == 35680 and id == "minecraft:beacon" {
+        // `MobEffectIdFix`.
+        effect_id_field(mut c, "Primary", "primary_effect")
+        effect_id_field(mut c, "Secondary", "secondary_effect")
     } else if k == 30970 and sign {
         for n in ["FilteredText1", "FilteredText2", "FilteredText3", "FilteredText4"] {
             _ = c.remove(n)
@@ -973,8 +2078,55 @@ fn be_rule(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
                 _ = c.remove("CustomName")
             }
         }
-    } else if (k == 38250 or k == 40610) and id == "minecraft:trial_spawner" {
-        r.unported(String("a trial spawner's configuration"))
+    } else if k == 38250 and id == "minecraft:trial_spawner" {
+        // `TrialSpawnerConfigFix`, which writes the spawner and reads it again: its
+        // configuration in `normal_config`, out of the type, and its entity read again.
+        // Its potentials' entities, written, are out of the type in `normal_config`.
+        if let v = c.remove("spawn_potentials") {
+            c.insert(String("spawn_potentials"), match v {
+                Tag.List(entries) => {
+                    var out = List<Tag>()
+                    for e in entries {
+                        out.push(match e.copy() {
+                            Tag.Compound(em) => {
+                                var ec = em
+                                if let d = ec.remove("data") {
+                                    ec.insert(String("data"), match d {
+                                        Tag.Compound(dm) => {
+                                            var dc = dm
+                                            if let ent = dc.remove("entity") {
+                                                dc.insert(String("entity"), forget_read(ent))
+                                            }
+                                            Tag.Compound(dc)
+                                        },
+                                        other => other,
+                                    })
+                                }
+                                Tag.Compound(ec)
+                            },
+                            other => other,
+                        })
+                    }
+                    Tag.List(out)
+                },
+                other => other,
+            })
+        }
+        move_to_config(mut c)
+        if let v = c.remove("spawn_data") {
+            c.insert(String("spawn_data"), match v {
+                Tag.Compound(sd) => {
+                    var s = sd
+                    if let e = s.remove("entity") {
+                        s.insert(String("entity"), forget_read(e))
+                    }
+                    Tag.Compound(s)
+                },
+                other => other,
+            })
+        }
+    } else if k == 40610 and id == "minecraft:trial_spawner" {
+        config_in_registry(mut c)
     } else if k == 38330 and id == "minecraft:brushable_block" {
         if c.contains("item") {
             var empty = false
@@ -1268,7 +2420,8 @@ fn fix_profile(t: Tag) -> Tag {
             return Tag.Compound(profile)
         },
         _ => {
-            // `get("Name")` of what isn't a map fails: an empty profile.
+            // `get("Name").asString("")` of what isn't a map is "", a valid name.
+            profile.insert(String("name"), Tag.Str(String()))
             return Tag.Compound(profile)
         },
     }
@@ -1423,8 +2576,63 @@ fn unpack_sherds(t: own Tag) -> Tag {
 
 // --- Entities -------------------------------------------------------------------------------
 
+// The fixes of an entity's own fields from 1.14 to 1.16.
+fn older_entity_rule(k: i32, id: String, c: mut JavaHashMap<String, Tag>) {
+    let villager = id == "minecraft:villager"
+    let zombie_villager = id == "minecraft:zombie_villager"
+    if k == 19170 and id == "minecraft:cat" {
+        cat_type(mut c)
+    } else if k == 19180 and (villager or zombie_villager) {
+        villager_data(mut c)
+    } else if k == 19550 and villager {
+        let offers = offer_count(c)
+        villager_rebuild(mut c, offers)
+    } else if k == 19550 and zombie_villager {
+        zombie_villager_xp(mut c)
+    } else if k == 19630 and villager {
+        golem_gossip(mut c)
+    } else if k == 25050 and villager {
+        memory_expiry(mut c)
+    } else if k == 25110 {
+        projectile_owner(id, mut c)
+    } else if k == 25140 {
+        entity_uuids(id, mut c)
+    } else if k == 25160 and (villager or zombie_villager) {
+        gossip_uuids(mut c)
+    } else if k == 25230 {
+        attribute_names(mut c)
+    } else if k == 25290 and id == "minecraft:strider" {
+        strider_gravity(mut c)
+    } else if k == 25330 and villager {
+        villager_follow_range(mut c)
+    } else if k == 25350 and id == "minecraft:shulker" {
+        shulker_rotation(mut c)
+    }
+}
+
+// How many recipes a villager's typed offers hold: its `Offers`' `Recipes`, where that's a list
+// of compounds, else none.
+fn offer_count(c: JavaHashMap<String, Tag>) -> i32 {
+    if not c.contains("Offers") {
+        return 0
+    }
+    let Tag.Compound(offers) = c["Offers"] else return 0
+    if not offers.contains("Recipes") {
+        return 0
+    }
+    let Tag.List(recipes) = offers["Recipes"] else return 0
+    if not all_maps(offers["Recipes"].copy(), "") {
+        return 0
+    }
+    return i32.wrap(recipes.len())
+}
+
 fn entity_rule(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
     let k = r.key
+    if k < 27000 {
+        older_entity_rule(k, id, mut c)
+        return
+    }
     if k == 27020 and (id == "minecraft:arrow" or id == "minecraft:spectral_arrow" or id == "minecraft:trident") {
         if not c.contains("pickup") {
             let from_player = bool_or(c, "player", true)
@@ -1434,39 +2642,98 @@ fn entity_rule(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
     } else if k == 28310 and id == "minecraft:spawner_minecart" {
         spawner_data_fix(mut c)
     } else if k == 30860 and id == "minecraft:cat" {
+        // `EntityVariantFix`: a number as its name, anything else copied as it is.
         if c.contains("CatType") {
-            if let n = c["CatType"].number_int() {
+            let v = c["CatType"].copy()
+            if let n = v.number_int() {
                 let names: List<str> = ["tabby", "black", "red", "siamese", "british", "calico", "persian", "ragdoll", "white", "jellie", "all_black"]
                 let name = if n >= 0 and n < 11 { names[usize.wrap(n)] } else { "tabby" }
                 c.insert(String("variant"), Tag.Str("minecraft:{name}"))
+            } else {
+                c.insert(String("variant"), v)
             }
         }
     } else if k == 30870 and id == "minecraft:frog" {
         if c.contains("Variant") {
-            if let n = c["Variant"].number_int() {
+            let v = c["Variant"].copy()
+            if let n = v.number_int() {
                 let names: List<str> = ["temperate", "warm", "cold"]
                 if n >= 0 and n < 3 {
                     c.insert(String("variant"), Tag.Str("minecraft:{names[usize.wrap(n)]}"))
                 } else {
-                    r.unported(String("a frog's unknown variant"))
+                    // A number with no name has none, and `createString(null)` throws.
+                    r.throws = true
                 }
+            } else {
+                c.insert(String("variant"), v)
             }
         }
     } else if k == 30900 and id == "minecraft:painting" {
         rename(mut c, "Motive", "variant")
         rename(mut c, "Facing", "facing")
     } else if k == 30930 and id == "minecraft:goat" {
-        r.unported(String("a goat"))
+        c.insert(String("HasLeftHorn"), Tag.Byte(1))
+        c.insert(String("HasRightHorn"), Tag.Byte(1))
     } else if k == 30970 and id == "minecraft:cat" {
         if string_at(c, "variant") == some(String("minecraft:british")) {
             c.insert(String("variant"), Tag.Str("minecraft:british_shorthair"))
         }
-    } else if (k == 33220 or k == 35680) and (c.contains("ActiveEffects") or c.contains("active_effects") or c.contains("Effects") or c.contains("effects")) {
-        r.unported(String("an entity's effects"))
-    } else if k == 36830 and (id == "minecraft:tnt" or id == "minecraft:tnt_minecart") {
-        r.unported(String("primed TNT"))
-    } else if k == 36850 and (id == "minecraft:arrow" or id == "minecraft:spectral_arrow" or id == "minecraft:trident" or id == "minecraft:potion") {
-        r.unported("a {id}'s stored item")
+    } else if k == 33220 {
+        // `EffectDurationFix`.
+        for key in ["Effects", "ActiveEffects", "CustomPotionEffects"] {
+            duration_list(mut c, key)
+        }
+    } else if k == 35680 {
+        // `MobEffectIdFix`.
+        if id == "minecraft:mooshroom" {
+            stew_entity(mut c)
+        } else if id == "minecraft:arrow" {
+            effect_list(mut c, "CustomPotionEffects", "custom_potion_effects")
+        } else if id == "minecraft:area_effect_cloud" {
+            effect_list(mut c, "Effects", "effects")
+        }
+        effect_list(mut c, "ActiveEffects", "active_effects")
+    } else if k == 36830 and id == "minecraft:tnt" {
+        // `PrimedTntBlockStateFixer`, which writes the entity and reads it again.
+        var state = JavaHashMap<String, Tag>()
+        state.insert(String("Name"), Tag.Str(String("minecraft:tnt")))
+        c.insert(String("block_state"), Tag.Compound(state))
+        if c.contains("Fuse") {
+            c.insert(String("fuse"), c["Fuse"].copy())
+        }
+        keep_remainder(mut c, true)
+    } else if k == 36850 and (id == "minecraft:arrow" or id == "minecraft:spectral_arrow") {
+        // `FixProjectileStoredItem`, which writes the arrow and reads it again; a trident is cast.
+        var item = JavaHashMap<String, Tag>()
+        let potion = string_at(c, "Potion") ?? String("minecraft:empty")
+        let name = if id == "minecraft:spectral_arrow" {
+            "minecraft:spectral_arrow"
+        } else if potion == "minecraft:empty" {
+            "minecraft:arrow"
+        } else {
+            "minecraft:tipped_arrow"
+        }
+        item.insert(String("id"), Tag.Str(String(name)))
+        item.insert(String("Count"), Tag.Int(1))
+        c.insert(String("item"), Tag.Compound(item))
+        keep_remainder(mut c, true)
+    } else if k == 36850 and id == "minecraft:trident" {
+        // The trident is cast to 3685's type, whose `item` is where `Trident` was, so the item
+        // is written there, and `Trident` comes back from the remainder as it was last read.
+        if let fixed = c.remove("Trident") {
+            c.insert(String("item"), fixed)
+            match c.remove("calcite:remainder") {
+                some(Tag.Compound(kept)) => {
+                    var k2 = kept
+                    if let read = k2.remove("Trident") {
+                        c.insert(String("Trident"), read)
+                    }
+                    c.insert(String("calcite:remainder"), Tag.Compound(k2))
+                },
+                some(other) => c.insert(String("calcite:remainder"), other),
+                none => {},
+            }
+        }
     } else if k == 38080 and id == "minecraft:horse" {
         // `HorseBodyArmorItemFix`s write the entity and read it again.
         horse_armor(mut c, "ArmorItem", true)
@@ -1478,9 +2745,32 @@ fn entity_rule(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
         horse_armor(mut c, "DecorItem", false)
         keep_remainder(mut c, true)
     } else if k == 38090 and (id == "minecraft:llama" or id == "minecraft:trader_llama" or id == "minecraft:donkey" or id == "minecraft:mule") and c.contains("Items") {
-        r.unported(String("a chested horse's inventory"))
+        // `ChestedHorsesInventoryZeroIndexingFix`: each item's slot counted from 0.
+        if let v = c.remove("Items") {
+            c.insert(String("Items"), match v {
+                Tag.List(items) => {
+                    var out = List<Tag>()
+                    var left = reversed(items)
+                    while let item = left.pop() {
+                        out.push(match item {
+                            Tag.Compound(im) => {
+                                var ic = im
+                                if let slot = ic.remove("Slot") {
+                                    let n = slot.number_int() ?? 2
+                                    ic.insert(String("Slot"), Tag.Byte(i8.wrap(i64(n) - 2)))
+                                }
+                                Tag.Compound(ic)
+                            },
+                            other => other,
+                        })
+                    }
+                    Tag.List(out)
+                },
+                other => other,
+            })
+        }
     } else if k == 38120 and id == "minecraft:wolf" {
-        r.unported(String("a wolf's health"))
+        wolf_health(mut c)
     } else if k == 38130 {
         if id == "minecraft:bee" {
             rename_block_pos(mut c, "HivePos", "hive_pos")
@@ -1502,12 +2792,53 @@ fn entity_rule(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
         if let v = c.remove("Attributes") {
             c.insert(String("Attributes"), map_attributes(v, "Name", jump_strength))
         }
-    } else if (k == 38182 or k == 38186 or k == 38184) and (id == "minecraft:arrow" or id == "minecraft:area_effect_cloud") {
-        r.unported("a {id}'s potion")
+    } else if k == 38182 and id == "minecraft:arrow" {
+        tipped_arrow(mut c)
+        keep_remainder(mut c, true)
+    } else if k == 38184 and id == "minecraft:area_effect_cloud" and c.contains("calcite:particle") {
+        // `ParticleUnflatteningFix`: the particle's text as its type and options.
+        if let text = string_at(c, "Particle") {
+            c.insert(String("Particle"), unflatten_particle(text))
+        }
+    } else if k == 44200 and id == "minecraft:area_effect_cloud" {
+        // `AreaEffectCloudCustomParticleFix` casts the cloud to 4420's type, whose
+        // `custom_particle` is where `Particle` was: the particle is written there, and
+        // `Particle` comes back from the remainder as it was read. A `custom_particle` already
+        // there stays in the remainder, out of the type.
+        _ = c.remove("calcite:untyped_particle")
+        if let raw = c.remove("calcite:particle") {
+            if let typed = c.remove("Particle") {
+                c.insert(String("custom_particle"), typed)
+            }
+            c.insert(String("Particle"), raw)
+        } else if c.contains("custom_particle") {
+            c.insert(String("calcite:untyped_custom_particle"), Tag.Byte(1))
+        }
+    } else if k == 50160 and id == "minecraft:area_effect_cloud" {
+        _ = c.remove("calcite:untyped_custom_particle")
+    } else if k == 38186 and id == "minecraft:area_effect_cloud" {
+        // `AreaEffectCloudPotionFix`: its colour, effects and potion as its potion contents.
+        let color = c.remove("Color")
+        let effects = c.remove("effects")
+        let potion = c.remove("Potion")
+        if color != none or effects != none or potion != none {
+            var contents = JavaHashMap<String, Tag>()
+            if let v = color {
+                contents.insert(String("custom_color"), v)
+            }
+            if let v = effects {
+                contents.insert(String("custom_effects"), v)
+            }
+            if let v = potion {
+                contents.insert(String("potion"), v)
+            }
+            c.insert(String("potion_contents"), Tag.Compound(contents))
+        }
     } else if k == 38280 {
         // The trades, in `trade`.
     } else if k == 39380 and (id == "minecraft:arrow" or id == "minecraft:spectral_arrow") {
-        r.unported("a {id}'s weapon")
+        // `ProjectileStoredWeaponFix` only writes the arrow and reads it again.
+        keep_remainder(mut c, true)
     } else if k == 39450 {
         if let v = c.remove("Attributes") {
             c.insert(String("attributes"), match v {
@@ -1526,10 +2857,29 @@ fn entity_rule(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
         if let v = c.remove("attributes") {
             c.insert(String("attributes"), map_attributes(v, "id", prefix_free))
         }
-    } else if k == 40670 and (id.ends_with("boat") or id.ends_with("raft")) {
-        r.unported(String("a boat"))
+    } else if k == 40670 and (id == "minecraft:boat" or id == "minecraft:chest_boat") {
+        // `BoatSplitFix`: a boat of each wood its own entity.
+        // It takes `Type` out of the remainder it finds in the type it casts to, which isn't the
+        // data's, so `Type` stays.
+        let wood = string_at(c, "Type")
+        let chest = id == "minecraft:chest_boat"
+        var name = String(if chest { "minecraft:oak_chest_boat" } else { "minecraft:oak_boat" })
+        if let w = wood {
+            let woods: List<str> = ["spruce", "birch", "jungle", "acacia", "cherry", "dark_oak", "mangrove"]
+            for each_wood in woods {
+                if w == each_wood {
+                    name = if chest { "minecraft:{each_wood}_chest_boat" } else { "minecraft:{each_wood}_boat" }
+                }
+            }
+            if w == "bamboo" {
+                name = String(if chest { "minecraft:bamboo_chest_raft" } else { "minecraft:bamboo_raft" })
+            }
+        }
+        c.insert(String("id"), Tag.Str(name))
     } else if k == 40810 and id == "minecraft:salmon" {
-        r.unported(String("a salmon"))
+        if string_at(c, "type") != some(String("large")) {
+            c.insert(String("type"), Tag.Str(String("medium")))
+        }
     } else if k == 41730 and id == "minecraft:tnt_minecart" {
         rename(mut c, "TNTFuse", "fuse")
     } else if k == 41870 {
@@ -1542,7 +2892,7 @@ fn entity_rule(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
     } else if k == 42930 {
         drop_chances(mut c)
     } else if k == 42960 and id == "minecraft:area_effect_cloud" {
-        r.unported(String("an area effect cloud"))
+        c.insert(String("potion_duration_scale"), Tag.Float(0.25f32))
     } else if k == 43000 {
         saddle(mut c, id)
     } else if k == 43010 {
@@ -1552,7 +2902,15 @@ fn entity_rule(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
             c.insert(String("fall_distance"), Tag.Double(f64(v.number_float() ?? 0.0f32)))
         }
     } else if k == 43060 and id == "minecraft:potion" {
-        r.unported(String("a thrown potion"))
+        // `ThrownPotionSplitFix`: a splash potion unless its item is a lingering one.
+        var item_id = String()
+        if c.contains("Item") {
+            match c["Item"] {
+                Tag.Compound(im) => item_id = namespaced(string_at(im, "id") ?? String()),
+                _ => {},
+            }
+        }
+        c.insert(String("id"), Tag.Str(String(if item_id == "minecraft:lingering_potion" { "minecraft:lingering_potion" } else { "minecraft:splash_potion" })))
     } else if k == 43140 {
         inline_block_pos(mut c, "SleepingX", "SleepingY", "SleepingZ", "sleeping_pos")
         if id == "minecraft:vex" {
@@ -1572,20 +2930,229 @@ fn entity_rule(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
         }
     } else if k == 44240 {
         // `AddFieldFix`, which gives back the field at its path with `style` set in place of the
-        // entity it's in, where the entity has it.
+        // entity's remainder, where the entity has it. An entity of a type the schema doesn't know
+        // isn't read into one, so it stays as it is.
         if c.contains("locator_bar_icon") {
-            r.unported(String("an entity's locator bar icon"))
+            let ids = entity_ids()
+            var at: usize? = none
+            for i in 0..ids.len() {
+                if ids[i] == id {
+                    at = some(i)
+                }
+            }
+            if let i = at {
+                var kept = entity_fields()[i].copy()
+                kept.push(String("id"))
+                for f in entity_tree_fields() {
+                    kept.push(f.copy())
+                }
+                icon_remainder(mut r, mut c, kept, true)
+            }
+        }
+    } else if k == 48880 {
+        if let v = c.remove("attributes") {
+            c.insert(String("attributes"), map_attributes(v, "id", name_tag_distance))
         }
     } else if k == 45350 and id == "minecraft:copper_golem" {
-        r.unported(String("a copper golem"))
-    } else if k == 46490 and id == "minecraft:trident" {
-        r.unported(String("a trident"))
+        if let v = c.remove("weather_state") {
+            let names: List<str> = ["unaffected", "exposed", "weathered", "oxidized"]
+            let n = v.number_int() ?? 0
+            c.insert(String("weather_state"), Tag.Str(String(if n >= 1 and n <= 3 { names[usize.wrap(n)] } else { "unaffected" })))
+        }
     } else if k == 47630 and (id == "minecraft:villager" or id == "minecraft:zombie_villager") {
         c.insert(String("VillagerDataFinalized"), Tag.Byte(1))
     } else if k == 48850 and id == "minecraft:falling_block" {
         if c.contains("TileEntityData") and be_id(c["TileEntityData"]) == "minecraft:bed" {
             _ = c.remove("TileEntityData")
         }
+    }
+}
+
+// The items `EffectDurationFix` and `MobEffectIdFix` fix the potion effects of.
+fn potion_carrier(id: String) -> bool {
+    return id == "minecraft:potion" or id == "minecraft:splash_potion" or id == "minecraft:lingering_potion" or id == "minecraft:tipped_arrow"
+}
+
+// `EffectDurationFix`: the list at `key`, if there is one, each effect's timestamp made how long
+// it's been active; anything but a list becomes an empty one.
+fn duration_list(m: mut JavaHashMap<String, Tag>, key: str) {
+    let v = m.remove(key) else return
+    var out = List<Tag>()
+    if let effects = stream_of(v) {
+        var left = reversed(effects)
+        while let e = left.pop() {
+            out.push(effect_duration(e))
+        }
+    }
+    m.insert(String(key), Tag.List(out))
+}
+
+fn effect_duration(t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            match c.remove("FactorCalculationData") {
+                some(Tag.Compound(f)) => {
+                    var fc = f
+                    var timestamp = -1
+                    if let ts = fc.remove("effect_changed_timestamp") {
+                        timestamp = ts.number_int() ?? -1
+                    }
+                    var duration = -1
+                    if c.contains("Duration") {
+                        duration = c["Duration"].number_int() ?? -1
+                    }
+                    fc.insert(String("ticks_active"), Tag.Int(i32.wrap(i64(timestamp) - i64(duration))))
+                    c.insert(String("FactorCalculationData"), Tag.Compound(fc))
+                },
+                some(other) => c.insert(String("FactorCalculationData"), other),
+                none => {},
+            }
+            return Tag.Compound(c)
+        },
+        _ => return t,
+    }
+}
+
+// `MobEffectIdFix.ID_MAP`: the effect of a numeric ID.
+fn effect_name(t: Tag) -> String? {
+    let n = t.number_int() else return none
+    let names: List<str> = ["speed", "slowness", "haste", "mining_fatigue", "strength", "instant_health", "instant_damage", "jump_boost", "nausea", "regeneration", "resistance", "fire_resistance", "water_breathing", "invisibility", "blindness", "night_vision", "hunger", "weakness", "poison", "wither", "health_boost", "absorption", "saturation", "glowing", "levitation", "luck", "unluck", "slow_falling", "conduit_power", "dolphins_grace", "bad_omen", "hero_of_the_village", "darkness"]
+    if n < 1 or n > 33 {
+        return none
+    }
+    return some("minecraft:{names[usize.wrap(n - 1)]}")
+}
+
+// `updateMobEffectIdField`: the numeric ID at `old` taken out, and its name put at `new` if it has
+// one.
+fn effect_id_field(m: mut JavaHashMap<String, Tag>, old: str, new: str) {
+    let v = m.remove(old) else return
+    if let name = effect_name(v) {
+        m.insert(String(new), Tag.Str(name))
+    }
+}
+
+// `updateMobEffectInstance`.
+fn effect_instance(t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            effect_id_field(mut c, "Id", "id")
+            rename(mut c, "Ambient", "ambient")
+            rename(mut c, "Amplifier", "amplifier")
+            rename(mut c, "Duration", "duration")
+            rename(mut c, "ShowParticles", "show_particles")
+            rename(mut c, "ShowIcon", "show_icon")
+            if let hidden = c.remove("HiddenEffect") {
+                c.insert(String("hidden_effect"), effect_instance(hidden))
+            }
+            return Tag.Compound(c)
+        },
+        _ => return t,
+    }
+}
+
+// `updateMobEffectInstanceList`: the list at `old` moved to `new`, each effect fixed; anything but
+// a list is dropped.
+fn effect_list(m: mut JavaHashMap<String, Tag>, old: str, new: str) {
+    let v = m.remove(old) else return
+    let effects = stream_of(v) else return
+    var out = List<Tag>()
+    var left = reversed(effects)
+    while let e = left.pop() {
+        out.push(effect_instance(e))
+    }
+    m.insert(String(new), Tag.List(out))
+}
+
+// `updateSuspiciousStewEntry` for an entry of a stew's `Effects`.
+fn stew_entry(t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            effect_id_field(mut c, "EffectId", "id")
+            rename(mut c, "EffectDuration", "duration")
+            return Tag.Compound(c)
+        },
+        _ => return t,
+    }
+}
+
+// `fixMooshroomTag`: the stew a brown mooshroom gives, as one of `stew_effects`.
+fn stew_entity(c: mut JavaHashMap<String, Tag>) {
+    var entry = JavaHashMap<String, Tag>()
+    if let id = c.remove("EffectId") {
+        if let name = effect_name(id) {
+            entry.insert(String("id"), Tag.Str(name))
+        }
+    }
+    if let duration = c.remove("EffectDuration") {
+        entry.insert(String("duration"), duration)
+    }
+    if not entry.is_empty() {
+        c.insert(String("stew_effects"), Tag.List([Tag.Compound(entry)]))
+    }
+}
+
+// `TippedArrowPotionToItemFix`: the arrow's potion, effects and colour moved into its item's tag.
+fn tipped_arrow(c: mut JavaHashMap<String, Tag>) {
+    if not c.contains("Potion") and not c.contains("custom_potion_effects") and not c.contains("Color") {
+        return
+    }
+    let potion = c.remove("Potion")
+    let effects = c.remove("custom_potion_effects")
+    let color = c.remove("Color")
+    let stack = c.remove("item") else return
+    c.insert(String("item"), match stack {
+        Tag.Compound(m) => {
+            var sm = m
+            var tag = take_compound(mut sm, "tag") ?? JavaHashMap<String, Tag>()
+            if let p = potion {
+                tag.insert(String("Potion"), p)
+            }
+            if let e = effects {
+                tag.insert(String("custom_potion_effects"), e)
+            }
+            if let col = color {
+                tag.insert(String("CustomPotionColor"), col)
+            }
+            sm.insert(String("tag"), Tag.Compound(tag))
+            Tag.Compound(sm)
+        },
+        other => other,
+    })
+}
+
+// `FixWolfHealth`: a maximum health of 20 made 40, and the health doubled with it.
+fn wolf_health(c: mut JavaHashMap<String, Tag>) {
+    let attrs = c.remove("Attributes") else return
+    var adjusted = false
+    var out = List<Tag>()
+    let items = match attrs {
+        Tag.List(list) => list,
+        _ => List<Tag>(),
+    }
+    {
+        var left = reversed(items)
+        while let a = left.pop() {
+            match a {
+                Tag.Compound(m) => {
+                    var am = m
+                    if namespaced(string_at(am, "Name") ?? String()) == "minecraft:generic.max_health" and am.contains("Base") and (am["Base"].number_double() ?? 0.0) == 20.0 {
+                        am.insert(String("Base"), Tag.Double(40.0))
+                        adjusted = true
+                    }
+                    out.push(Tag.Compound(am))
+                },
+                other => out.push(other),
+            }
+        }
+    }
+    c.insert(String("Attributes"), Tag.List(out))
+    if adjusted and c.contains("Health") {
+        let health = c["Health"].number_float() ?? 0.0f32
+        c.insert(String("Health"), Tag.Float(health * 2.0f32))
     }
 }
 
@@ -1647,6 +3214,11 @@ fn map_attributes(t: own Tag, key: str, f: fn(String) -> String) -> Tag {
 // `AttributesRenameLegacy`'s rename at 3814.
 fn jump_strength(id: String) -> String {
     return if namespaced(id) == "minecraft:horse.jump_strength" { String("minecraft:generic.jump_strength") } else { id.copy() }
+}
+
+// `RenameNameplateToNameTagFix`, of the namespaced ID only, as it's written.
+fn name_tag_distance(id: String) -> String {
+    return if id == "minecraft:nameplate_distance" { String("minecraft:name_tag_distance") } else { id.copy() }
 }
 
 // `AttributeIdPrefixFix`: the prefixes `generic.`, `horse.`, `player.` and `zombie.` dropped.
@@ -1999,17 +3571,78 @@ fn saddle(c: mut JavaHashMap<String, Tag>, id: String) {
 // one: `ArmorItems`, `HandItems`, `body_armor_item` and `saddle` stay beside `equipment` as they
 // were when the entity was read, which is as the template had them unless a fix since wrote the
 // entity and read it again. Each entity keeps them under a key no game data has until then.
-fn keep_remainder(c: mut JavaHashMap<String, Tag>, fresh: bool) {
+pub fn keep_remainder(c: mut JavaHashMap<String, Tag>, fresh: bool) {
     if not fresh and c.contains("calcite:remainder") {
         return
     }
     var kept = JavaHashMap<String, Tag>()
-    for f in ["ArmorItems", "HandItems", "body_armor_item", "saddle"] {
+    for f in ["ArmorItems", "HandItems", "body_armor_item", "saddle", "Trident"] {
         if c.contains(f) {
             kept.insert(String(f), c[f].copy())
         }
     }
     c.insert(String("calcite:remainder"), Tag.Compound(kept))
+}
+
+// 4424's `AddFieldFix` on data with a `locator_bar_icon`: it sets `style` on the icon and gives
+// that back as the data's remainder, so only the fields of `kept` its type reads stay, written
+// over it, with Calcite's own marks. An entity's icon that isn't a map fails the fix, as its `id`
+// can't be written over it, and vanilla's fixer gives the data back as it was; a player's throws.
+fn icon_remainder(r: mut Run, c: mut JavaHashMap<String, Tag>, kept: List<String>, of_entity: bool) {
+    let untyped_particle = c.contains("calcite:untyped_custom_particle")
+    var typed = List<String>()
+    for name in kept {
+        if c.contains(name) and reads_as_typed(name, c[name]) and not (untyped_particle and name == "custom_particle") {
+            typed.push(name.copy())
+        }
+    }
+    var out = match c["locator_bar_icon"] {
+        Tag.Compound(icon) => icon.copy(),
+        _ => {
+            if of_entity {
+                r.fails = true
+            } else {
+                r.throws = true
+            }
+            return
+        },
+    }
+    out.insert(String("style"), Tag.Str(String("minecraft:default")))
+    for name in typed {
+        out.insert(name.copy(), c[name].copy())
+    }
+    // A `custom_particle` the type doesn't read stays out of it, where the icon has one.
+    if untyped_particle and out.contains("custom_particle") {
+        out.insert(String("calcite:untyped_custom_particle"), Tag.Byte(1))
+    }
+    var names = List<String>()
+    for (name, _) in c {
+        names.push(name.copy())
+    }
+    for name in names {
+        _ = c.remove(name)
+    }
+    for (name, v) in out {
+        c.insert(name.copy(), v.copy())
+    }
+}
+
+// Whether the type reads the field `name` from `v`: lists of items and entities only where each
+// is a map, an entity only from a map.
+fn reads_as_typed(name: String, v: Tag) -> bool {
+    if list_fields().contains(name) {
+        return match v {
+            Tag.List(_) => not map_list_fields().contains(name) or all_maps(v, ""),
+            _ => false,
+        }
+    }
+    if map_fields().contains(name) {
+        return match v {
+            Tag.Compound(_) => true,
+            _ => false,
+        }
+    }
+    return true
 }
 
 // The fields `keep_remainder` kept, back as vanilla writes them past `EquipmentFormatFix`.
@@ -2157,11 +3790,23 @@ fn fish_pattern(n: i32) -> str {
     return "kob"
 }
 
-fn item_rule(r: mut Run, c: mut JavaHashMap<String, Tag>) {
+fn item_rule(r: Run, c: mut JavaHashMap<String, Tag>) {
     let k = r.key
     let id = namespaced(string_at(c, "id") ?? String())
     if k == 30940 and id == "minecraft:goat_horn" {
-        r.unported(String("a goat horn"))
+        // `GoatHornIdFix`: its sound variant, 0 where it's out of range or not a number, as
+        // its instrument.
+        if let tag = take_compound(mut c, "tag") {
+            var tc = tag
+            let n = match tc.remove("SoundVariant") {
+                some(v) => v.number_int() ?? 0,
+                none => 0,
+            }
+            let horns: List<str> = ["ponder", "sing", "seek", "feel", "admire", "call", "yearn", "dream"]
+            let horn = if n >= 0 and n < 8 { horns[usize.wrap(n)] } else { "ponder" }
+            tc.insert(String("instrument"), Tag.Str("minecraft:{horn}_goat_horn"))
+            c.insert(String("tag"), Tag.Compound(tc))
+        }
     } else if k == 30970 and (id == "minecraft:writable_book" or id == "minecraft:written_book") {
         if let v = c.remove("tag") {
             c.insert(String("tag"), match v {
@@ -2174,10 +3819,41 @@ fn item_rule(r: mut Run, c: mut JavaHashMap<String, Tag>) {
                 other => other,
             })
         }
-    } else if k == 32090 and id.ends_with("_spawn_egg") {
-        r.unported(String("a spawn egg"))
-    } else if (k == 33220 or k == 35680) and has_tag(c, ["CustomPotionEffects", "custom_potion_effects", "effects", "Effects"]) {
-        r.unported(String("an item's effects"))
+    } else if k == 32090 and id == "minecraft:pig_spawn_egg" {
+        // `ItemStackSpawnEggFix`: a pig's egg holding another entity made that entity's egg, a
+        // pig's where 1.12 had none for it.
+        if let mob = spawn_egg_entity(c) {
+            c.insert(String("id"), Tag.Str(egg_of(mob)))
+        }
+    } else if k == 33220 and potion_carrier(id) {
+        // `EffectDurationFix`.
+        if let tag = take_compound(mut c, "tag") {
+            var tc = tag
+            if tc.contains("CustomPotionEffects") {
+                duration_list(mut tc, "CustomPotionEffects")
+            }
+            c.insert(String("tag"), Tag.Compound(tc))
+        }
+    } else if k == 35680 and (id == "minecraft:suspicious_stew" or potion_carrier(id)) {
+        // `MobEffectIdFix`.
+        if let tag = take_compound(mut c, "tag") {
+            var tc = tag
+            if id == "minecraft:suspicious_stew" {
+                if let v = tc.remove("Effects") {
+                    if let entries = stream_of(v) {
+                        var out = List<Tag>()
+                        var left = reversed(entries)
+                        while let e = left.pop() {
+                            out.push(stew_entry(e))
+                        }
+                        tc.insert(String("effects"), Tag.List(out))
+                    }
+                }
+            } else {
+                effect_list(mut tc, "CustomPotionEffects", "custom_potion_effects")
+            }
+            c.insert(String("tag"), Tag.Compound(tc))
+        }
     } else if k == 38030 {
         tag_lists(mut c, ["Enchantments", "StoredEnchantments"], "id", sweeping)
     } else if k == 38130 and id == "minecraft:compass" {
@@ -2196,7 +3872,7 @@ fn item_rule(r: mut Run, c: mut JavaHashMap<String, Tag>) {
     } else if k == 38140 {
         tag_lists(mut c, ["AttributeModifiers"], "AttributeName", jump_strength)
     } else if k == 38185 {
-        componentize(mut r, mut c)
+        componentize(mut c)
     } else if k == 38250 {
         if id == "minecraft:white_banner" or id == "minecraft:filled_map" {
             if let v = c.remove("components") {
@@ -2218,28 +3894,102 @@ fn item_rule(r: mut Run, c: mut JavaHashMap<String, Tag>) {
                 other => other,
             })
         }
-    } else if (k == 50080 or k == 50160) and id == "minecraft:filled_map" {
-        r.unported(String("a map"))
-    } else if k == 48880 and id == "minecraft:name_tag" {
-        r.unported(String("a name tag"))
+    } else if k == 50080 and id == "minecraft:filled_map" {
+        explorer_map(mut c)
+    } else if k == 50160 and id == "minecraft:map" {
+        // `UnfilledBuriedTreasureMapFix`: the old name of a buried treasure map's, on an empty
+        // map, its new one.
+        if let comps = take_compound(mut c, "components") {
+            var cc = comps
+            if plain_translation(cc, "minecraft:item_name") == some(String("filled_map.buried_treasure")) {
+                match cc.remove("minecraft:item_name") {
+                    some(Tag.Compound(n)) => {
+                        var nc = n
+                        nc.insert(String("translate"), Tag.Str(String("item.minecraft.buried_treasure_map")))
+                        cc.insert(String("minecraft:item_name"), Tag.Compound(nc))
+                    },
+                    some(other) => cc.insert(String("minecraft:item_name"), other),
+                    none => {},
+                }
+            }
+            c.insert(String("components"), Tag.Compound(cc))
+        }
     }
 }
 
-fn has_tag(c: JavaHashMap<String, Tag>, names: List<str>) -> bool {
-    if not c.contains("tag") {
-        return false
-    }
-    match c["tag"] {
-        Tag.Compound(tg) => {
-            for k in names {
-                if tg.contains(k) {
-                    return true
+// `ExplorerMapItemFix`: a map whose decorations have an explorer's `+` made that explorer's
+// map, without the name that map was given before it had its own item.
+fn explorer_map(c: mut JavaHashMap<String, Tag>) {
+    let comps = take_compound(mut c, "components") else return
+    var cc = comps
+    var kind = String()
+    var found = false
+    if cc.contains("minecraft:map_decorations") {
+        match cc["minecraft:map_decorations"] {
+            Tag.Compound(d) => {
+                if d.contains("+") {
+                    found = true
+                    match d["+"] {
+                        Tag.Compound(plus) => kind = string_at(plus, "type") ?? String(),
+                        _ => {},
+                    }
                 }
-            }
-            return false
-        },
-        _ => return false,
+            },
+            _ => {},
+        }
     }
+    let maps: List<(str, str, str)> = [("mansion", "woodland_explorer_map", "filled_map.mansion"), ("monument", "ocean_explorer_map", "filled_map.monument"), ("trial_chambers", "trial_explorer_map", "filled_map.trial_chambers"), ("jungle_temple", "jungle_explorer_map", "filled_map.explorer_jungle"), ("swamp_hut", "swamp_explorer_map", "filled_map.explorer_swamp"), ("village_desert", "desert_village_map", "filled_map.village_desert"), ("village_plains", "plains_village_map", "filled_map.village_plains"), ("village_savanna", "savanna_village_map", "filled_map.village_savanna"), ("village_snowy", "snowy_village_map", "filled_map.village_snowy"), ("village_taiga", "taiga_village_map", "filled_map.village_taiga"), ("red_x", "buried_treasure_map", "filled_map.buried_treasure")]
+    if found {
+        let full = namespaced(kind)
+        for (decoration, item, legacy) in maps {
+            if full == "minecraft:{decoration}" {
+                c.insert(String("id"), Tag.Str("minecraft:{item}"))
+                if plain_translation(cc, "minecraft:item_name") == some(String(legacy)) {
+                    _ = cc.remove("minecraft:item_name")
+                }
+                break
+            }
+        }
+    }
+    c.insert(String("components"), Tag.Compound(cc))
+}
+
+// `ExtraDataFixUtils.getPlainTranslationKey` of the text at `key`: its `translate`, where that's
+// all it has.
+fn plain_translation(m: JavaHashMap<String, Tag>, key: str) -> String? {
+    if not m.contains(key) {
+        return none
+    }
+    let Tag.Compound(text) = m[key] else return none
+    if text.len() != 1 {
+        return none
+    }
+    return string_at(text, "translate")
+}
+
+// The ID of the entity in an item's `tag.EntityTag`, namespaced as it's read.
+fn spawn_egg_entity(c: JavaHashMap<String, Tag>) -> String? {
+    if not c.contains("tag") {
+        return none
+    }
+    let Tag.Compound(tag) = c["tag"] else return none
+    if not tag.contains("EntityTag") {
+        return none
+    }
+    let Tag.Compound(mob) = tag["EntityTag"] else return none
+    let id = string_at(mob, "id") else return none
+    return some(namespaced(id))
+}
+
+// `ItemStackSpawnEggFix.MAP`: the egg of each entity 1.12 had one for, else a pig's.
+fn egg_of(mob: String) -> String {
+    let eggs: List<str> = ["bat", "blaze", "cave_spider", "chicken", "cow", "creeper", "donkey", "elder_guardian", "ender_dragon", "enderman", "endermite", "evocation_illager", "ghast", "guardian", "horse", "husk", "iron_golem", "llama", "magma_cube", "mooshroom", "mule", "ocelot", "pufferfish", "parrot", "pig", "polar_bear", "rabbit", "sheep", "shulker", "silverfish", "skeleton", "skeleton_horse", "slime", "snow_golem", "spider", "squid", "stray", "turtle", "vex", "villager", "vindication_illager", "witch", "wither", "wither_skeleton", "wolf", "zombie", "zombie_horse", "zombie_pigman", "zombie_villager"]
+    for e in eggs {
+        if mob == "minecraft:{e}" {
+            return "minecraft:{e}_spawn_egg"
+        }
+    }
+    return String("minecraft:pig_spawn_egg")
 }
 
 // In each list at `lists` of the item's tag, each element's string at `key` through `f`.
@@ -2293,7 +4043,7 @@ fn custom_name_override(t: own Tag, banner: bool) -> Tag {
 
 // `ItemStackComponentizationFix`: an item's `Count` and `tag` as its `count` and components.
 // An item without a string ID and a numeric count stays as it is.
-fn componentize(r: mut Run, c: mut JavaHashMap<String, Tag>) {
+fn componentize(c: mut JavaHashMap<String, Tag>) {
     let raw_id = string_at(c, "id") else return
     if not c.contains("Count") {
         return
@@ -2301,23 +4051,24 @@ fn componentize(r: mut Run, c: mut JavaHashMap<String, Tag>) {
     let count = c["Count"].number_int() else return
     let item_id = namespaced(raw_id)
     var tag = JavaHashMap<String, Tag>()
+    // `orElseEmptyMap` of what isn't a map is that value: the fixes on it find nothing, and
+    // it's written as the custom data.
+    var odd_tag: Tag? = none
     match c.remove("tag") {
         some(Tag.Compound(t)) => tag = t,
-        some(other) => {
-            // `orElseEmptyMap` of what isn't a map is that value; the fixes on it find nothing.
-            r.unported(String("an item whose tag isn't a compound"))
-            _ = other
-        },
+        some(other) => odd_tag = some(other),
         none => {},
     }
     _ = c.remove("id")
     _ = c.remove("Count")
     var s = Stack { item: item_id, tag: tag, components: JavaHashMap<String, Tag>() }
-    fix_item_stack(mut r, mut s)
+    fix_item_stack(mut s)
     // `write`, merged over what's left of the item.
     c.insert(String("id"), Tag.Str(s.item.copy()))
     c.insert(String("count"), Tag.Int(count))
-    if not s.tag.is_empty() {
+    if let odd = odd_tag {
+        s.components.insert(String("minecraft:custom_data"), odd)
+    } else if not s.tag.is_empty() {
         s.components.insert(String("minecraft:custom_data"), Tag.Compound(s.tag.copy()))
     }
     if not s.components.is_empty() {
@@ -2368,7 +4119,79 @@ impl Stack {
     }
 }
 
-fn fix_item_stack(r: mut Run, s: mut Stack) {
+// What `fixSubTag` leaves of a sub-tag: back in the tag, unless it's an empty map.
+fn keep_unless_empty(s: mut Stack, key: str, left: own Tag) {
+    let empty = match left {
+        Tag.Compound(m) => m.is_empty(),
+        _ => false,
+    }
+    if not empty {
+        s.tag.insert(String(key), left)
+    }
+}
+
+// `fixFireworkExplosion`: its type as a shape's name, and its fields' new names.
+fn firework_explosion(t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var e = m
+            let n = if e.contains("Type") { e["Type"].number_int() ?? 0 } else { 0 }
+            let shapes: List<str> = ["small_ball", "large_ball", "star", "creeper", "burst"]
+            let shape = if n >= 1 and n <= 4 { shapes[usize.wrap(n)] } else { "small_ball" }
+            e.insert(String("shape"), Tag.Str(String(shape)))
+            _ = e.remove("Type")
+            rename(mut e, "Colors", "colors")
+            rename(mut e, "FadeColors", "fade_colors")
+            rename(mut e, "Trail", "has_trail")
+            rename(mut e, "Flicker", "has_twinkle")
+            return Tag.Compound(e)
+        },
+        _ => return t,
+    }
+}
+
+// `fixMapDecoration`: a decoration's ID, `""` where it has none, and its type, place and
+// rotation.
+fn map_decoration(t: Tag) -> (String, Tag) {
+    var id = String()
+    var kind = 0
+    var x = 0.0
+    var z = 0.0
+    var rot = 0.0
+    match t {
+        Tag.Compound(m) => {
+            if m.contains("id") {
+                match m["id"] {
+                    Tag.Str(s) => id = s.copy(),
+                    _ => {},
+                }
+            }
+            if m.contains("type") {
+                kind = m["type"].number_int() ?? 0
+            }
+            if m.contains("x") {
+                x = m["x"].number_double() ?? 0.0
+            }
+            if m.contains("z") {
+                z = m["z"].number_double() ?? 0.0
+            }
+            if m.contains("rot") {
+                rot = m["rot"].number_double() ?? 0.0
+            }
+        },
+        _ => {},
+    }
+    let types: List<str> = ["player", "frame", "red_marker", "blue_marker", "target_x", "target_point", "player_off_map", "player_off_limits", "mansion", "monument", "banner_white", "banner_orange", "banner_magenta", "banner_light_blue", "banner_yellow", "banner_lime", "banner_pink", "banner_gray", "banner_light_gray", "banner_cyan", "banner_purple", "banner_blue", "banner_brown", "banner_green", "banner_red", "banner_black", "red_x", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga", "jungle_temple", "swamp_hut"]
+    let name = if kind >= 1 and kind <= 33 { types[usize.wrap(kind)] } else { "player" }
+    var value = JavaHashMap<String, Tag>()
+    value.insert(String("type"), Tag.Str(String(name)))
+    value.insert(String("x"), Tag.Double(x))
+    value.insert(String("z"), Tag.Double(z))
+    value.insert(String("rotation"), Tag.Float(f32.nearest(rot)))
+    return (id, Tag.Compound(value))
+}
+
+fn fix_item_stack(s: mut Stack) {
     let hide = match s.take("HideFlags") {
         some(t) => t.number_int() ?? 0,
         none => 0,
@@ -2386,7 +4209,7 @@ fn fix_item_stack(r: mut Run, s: mut Stack) {
             some(Tag.Compound(b)) => {
                 let inner_id = namespaced(string_at(b, "id") ?? String())
                 var be = b
-                block_entity_tag(mut r, mut s, mut be, inner_id)
+                block_entity_tag(mut s, mut be, inner_id)
                 var without_id = be.copy()
                 _ = without_id.remove("id")
                 let kept = if without_id.is_empty() { without_id } else { be }
@@ -2395,7 +4218,6 @@ fn fix_item_stack(r: mut Run, s: mut Stack) {
                 }
             },
             some(other) => {
-                r.unported(String("an item's block entity that isn't a compound"))
                 s.tag.insert(String("BlockEntityTag"), other)
             },
             none => {},
@@ -2424,7 +4246,10 @@ fn fix_item_stack(r: mut Run, s: mut Stack) {
         none => {},
     }
     if let other = display_other {
-        r.unported(String("an item's display that isn't a compound"))
+        // `fixDisplay` finds nothing in what isn't a map, and gives it back as it was; only
+        // the hidden dye's flag still makes a colour.
+        var nothing = JavaHashMap<String, Tag>()
+        fix_display(mut s, mut nothing, hide)
         s.tag.insert(String("display"), other)
     } else {
         fix_display(mut s, mut display, hide)
@@ -2461,8 +4286,21 @@ fn fix_item_stack(r: mut Run, s: mut Stack) {
     }
     if s.is("minecraft:filled_map") {
         s.move_to("map", "minecraft:map_id")
-        if s.tag.contains("Decorations") {
-            r.unported(String("a map's decorations"))
+        // Each decoration by its ID, the first of each, as `map_decorations`.
+        var decorations = JavaHashMap<String, Tag>()
+        match s.take("Decorations") {
+            some(Tag.List(list)) => {
+                for d in list {
+                    let (key, value) = map_decoration(d)
+                    if not decorations.contains(key) {
+                        decorations.insert(key, value)
+                    }
+                }
+            },
+            _ => {},
+        }
+        if not decorations.is_empty() {
+            s.set("minecraft:map_decorations", Tag.Compound(decorations))
         }
     }
     let potions: List<str> = ["minecraft:potion", "minecraft:splash_potion", "minecraft:lingering_potion", "minecraft:tipped_arrow"]
@@ -2508,9 +4346,52 @@ fn fix_item_stack(r: mut Run, s: mut Stack) {
     if s.is("minecraft:compass") {
         lodestone_tracker(mut s)
     }
-    if s.is("minecraft:firework_rocket") or s.is("minecraft:firework_star") {
-        if s.tag.contains("Fireworks") or s.tag.contains("Explosion") {
-            r.unported(String("a firework"))
+    if s.is("minecraft:firework_rocket") {
+        // `fixSubTag("Fireworks", true, ...)`: its explosions and flight as `fireworks`, what's
+        // left kept in the tag unless it's an empty map.
+        if let fireworks = s.take("Fireworks") {
+            var explosions = List<Tag>()
+            var flight = 0
+            var left = fireworks.copy()
+            match fireworks {
+                Tag.Compound(f) => {
+                    var fc = f
+                    match fc.remove("Explosions") {
+                        some(Tag.List(list)) => {
+                            for e in list {
+                                explosions.push(firework_explosion(e.copy()))
+                            }
+                        },
+                        _ => {},
+                    }
+                    if let v = fc.remove("Flight") {
+                        flight = v.number_int() ?? 0
+                    }
+                    left = Tag.Compound(fc)
+                },
+                _ => {},
+            }
+            var comp = JavaHashMap<String, Tag>()
+            comp.insert(String("explosions"), Tag.List(explosions))
+            comp.insert(String("flight_duration"), Tag.Byte(i8.wrap(flight)))
+            s.set("minecraft:fireworks", Tag.Compound(comp))
+            keep_unless_empty(mut s, "Fireworks", left)
+        }
+    }
+    if s.is("minecraft:firework_star") {
+        if let explosion = s.take("Explosion") {
+            s.set("minecraft:firework_explosion", firework_explosion(explosion.copy()))
+            let left = match explosion {
+                Tag.Compound(e) => {
+                    var ec = e
+                    for key in ["Type", "Colors", "FadeColors", "Trail", "Flicker"] {
+                        _ = ec.remove(key)
+                    }
+                    Tag.Compound(ec)
+                },
+                other => other,
+            }
+            keep_unless_empty(mut s, "Explosion", left)
         }
     }
     if s.is("minecraft:player_head") {
@@ -2558,7 +4439,7 @@ fn block_state_tag(t: own Tag) -> Tag {
 }
 
 // `fixBlockEntityTag`: what an item's block entity holds that's a component now.
-fn block_entity_tag(r: mut Run, s: mut Stack, be: mut JavaHashMap<String, Tag>, id: String) {
+fn block_entity_tag(s: mut Stack, be: mut JavaHashMap<String, Tag>, id: String) {
     if let lock = be.remove("Lock") {
         s.set("minecraft:lock", lock)
     }
@@ -2620,7 +4501,14 @@ fn block_entity_tag(r: mut Run, s: mut Stack, be: mut JavaHashMap<String, Tag>, 
                                     sl.insert(String("item"), Tag.Compound(ic))
                                     slots.push(Tag.Compound(sl))
                                 },
-                                _ => r.unported(String("an item's container slot that isn't a compound")),
+                                other => {
+                                    // `Slot` of what isn't a map is 0, and taking it out
+                                    // leaves the value as the item.
+                                    var sl = JavaHashMap<String, Tag>()
+                                    sl.insert(String("slot"), Tag.Int(0))
+                                    sl.insert(String("item"), other)
+                                    slots.push(Tag.Compound(sl))
+                                },
                             }
                         }
                     },
@@ -2961,7 +4849,7 @@ fn lodestone_tracker(s: mut Stack) {
 
 // --- Data components ------------------------------------------------------------------------
 
-fn components_rule(r: mut Run, c: mut JavaHashMap<String, Tag>) {
+fn components_rule(r: Run, c: mut JavaHashMap<String, Tag>) {
     let k = r.key
     if k == 38200 {
         // `LodestoneCompassComponentFix`.
@@ -3011,10 +4899,28 @@ fn components_rule(r: mut Run, c: mut JavaHashMap<String, Tag>) {
                 other => other,
             })
         }
+    } else if k == 46490 {
+        // `TridentAnimationFix`.
+        if let v = c.remove("minecraft:consumable") {
+            c.insert(String("minecraft:consumable"), match v {
+                Tag.Compound(m) => {
+                    var cm = m
+                    if string_at(cm, "animation") == some(String("spear")) {
+                        cm.insert(String("animation"), Tag.Str(String("trident")))
+                    }
+                    Tag.Compound(cm)
+                },
+                other => other,
+            })
+        }
     } else if k == 40590 and c.contains("minecraft:food") {
-        r.unported(String("a food component"))
+        food_to_consumable(mut c)
     } else if k == 40640 and c.contains("minecraft:fire_resistant") {
-        r.unported(String("a fire resistant component"))
+        // `FireResistantToDamageResistantComponentFix`.
+        _ = c.remove("minecraft:fire_resistant")
+        var resistant = JavaHashMap<String, Tag>()
+        resistant.insert(String("types"), Tag.Str(String("#minecraft:is_fire")))
+        c.insert(String("minecraft:damage_resistant"), Tag.Compound(resistant))
     } else if k == 40680 {
         if let lock = c.remove("minecraft:lock") {
             if let fixed = lock_predicate(lock) {
@@ -3053,11 +4959,91 @@ fn components_rule(r: mut Run, c: mut JavaHashMap<String, Tag>) {
         if let v = c.remove("minecraft:pot_decorations") {
             c.insert(String("minecraft:pot_decorations"), unpack_sherds(v))
         }
-    } else if (k == 50070 or k == 50140) and (c.contains("minecraft:swing_animation") or c.contains("minecraft:block_transformer")) {
-        r.unported(String("a swing animation or block transformer component"))
-    } else if k == 50080 and (c.contains("minecraft:map_color") or c.contains("minecraft:map_decorations")) {
-        r.unported(String("a map's color"))
+    } else if k == 48880 {
+        // `RenameNameplateToNameTagFix`.
+        if let v = c.remove("minecraft:attribute_modifiers") {
+            c.insert(String("minecraft:attribute_modifiers"), map_attributes(v, "type", name_tag_distance))
+        }
+    } else if k == 50070 {
+        // `SwingAnimationComponentSplitFix`.
+        if let v = c.remove("minecraft:swing_animation") {
+            c.insert(String("minecraft:attack_animation"), v.copy())
+            c.insert(String("minecraft:interact_animation"), v)
+        }
+    } else if k == 50080 {
+        _ = c.remove("minecraft:map_color")
+    } else if k == 50140 {
+        _ = c.remove("minecraft:block_transformer")
     }
+}
+
+// `FoodToConsumableFix`: how long food takes to eat and what it does as its `consumable`, and
+// what's left of it as its `use_remainder`.
+fn food_to_consumable(c: mut JavaHashMap<String, Tag>) {
+    if not c.contains("minecraft:food") {
+        return
+    }
+    let food = c["minecraft:food"].copy()
+    var seconds = 1.6f32
+    var effects = List<Tag>()
+    match food {
+        Tag.Compound(f) => {
+            if f.contains("eat_seconds") {
+                seconds = f["eat_seconds"].number_float() ?? 1.6f32
+            }
+            if f.contains("effects") {
+                match f["effects"] {
+                    Tag.List(list) => {
+                        for e in list {
+                            effects.push(consume_effect(e))
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    let rest = match food {
+        Tag.Compound(f) => {
+            var fc = f
+            if fc.contains("using_converts_to") {
+                c.insert(String("minecraft:use_remainder"), fc["using_converts_to"].copy())
+            }
+            for key in ["eat_seconds", "effects", "using_converts_to"] {
+                _ = fc.remove(key)
+            }
+            Tag.Compound(fc)
+        },
+        other => other,
+    }
+    c.insert(String("minecraft:food"), rest)
+    var consumable = JavaHashMap<String, Tag>()
+    consumable.insert(String("consume_seconds"), Tag.Float(seconds))
+    consumable.insert(String("on_consume_effects"), Tag.List(effects))
+    c.insert(String("minecraft:consumable"), Tag.Compound(consumable))
+}
+
+// One of food's effects as an effect it applies: the effect, if it has one, and its chance.
+fn consume_effect(e: Tag) -> Tag {
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("type"), Tag.Str(String("minecraft:apply_effects")))
+    var applied = List<Tag>()
+    var chance = 1.0f32
+    match e {
+        Tag.Compound(m) => {
+            if m.contains("effect") {
+                applied.push(m["effect"].copy())
+            }
+            if m.contains("probability") {
+                chance = m["probability"].number_float() ?? 1.0f32
+            }
+        },
+        _ => {},
+    }
+    out.insert(String("effects"), Tag.List(applied))
+    out.insert(String("probability"), Tag.Float(chance))
+    return Tag.Compound(out)
 }
 
 // `TooltipDisplayComponentFix`.
@@ -3167,11 +5153,11 @@ fn block_states_of_entry(t: own Tag, from: i32) -> Tag {
     }
 }
 
-fn state_at(c: mut JavaHashMap<String, Tag>, key: str, from: i32) {
+fn state_at(c: mut JavaHashMap<String, Tag>, key: str, from: i32, to: i32) {
     match c.remove(key) {
         some(Tag.Compound(m)) => {
             var s = m
-            fix_block_state(mut s, from)
+            fix_block_state_between(mut s, from * 10, to * 10)
             c.insert(String(key), Tag.Compound(s))
         },
         some(other) => c.insert(String(key), other),
@@ -3179,17 +5165,27 @@ fn state_at(c: mut JavaHashMap<String, Tag>, key: str, from: i32) {
     }
 }
 
-fn be_states(t: own Tag, from: i32) -> Tag {
+/// The block states in a block entity saved at data version `from`, as vanilla's fixes leave
+/// them for 26.3.
+pub fn be_states(t: own Tag, from: i32) -> Tag {
+    return be_states_to(t, from, DATA_VERSION)
+}
+
+/// The block states in a block entity, with the fixes past data version `from` up to `to`.
+pub fn be_states_to(t: own Tag, from: i32, to: i32) -> Tag {
     match t {
         Tag.Compound(m) => {
             var c = m
+            if c.contains(UNREAD) {
+                return Tag.Compound(c)
+            }
             let id = namespaced(string_at(c, "id") ?? String())
             if id == "minecraft:jigsaw" {
                 if let s = string_at(c, "final_state") {
-                    c.insert(String("final_state"), Tag.Str(fix_flat_block_state(s, from)))
+                    c.insert(String("final_state"), Tag.Str(fix_flat_block_state_between(s, from * 10, to * 10)))
                 }
             } else if id == "minecraft:piston" {
-                state_at(mut c, "blockState", from)
+                state_at(mut c, "blockState", from, to)
             }
             return Tag.Compound(c)
         },
@@ -3197,27 +5193,41 @@ fn be_states(t: own Tag, from: i32) -> Tag {
     }
 }
 
-fn entity_states(t: own Tag, from: i32) -> Tag {
+/// The block states in an entity and those it carries, saved at data version `from`, as
+/// vanilla's fixes leave them for 26.3.
+pub fn entity_states(t: own Tag, from: i32) -> Tag {
+    return entity_states_to(t, from, DATA_VERSION)
+}
+
+/// The block states in an entity, with the fixes past data version `from` up to `to`.
+pub fn entity_states_to(t: own Tag, from: i32, to: i32) -> Tag {
     match t {
         Tag.Compound(m) => {
             var c = m
+            if c.contains(UNREAD) {
+                return Tag.Compound(c)
+            }
             let id = namespaced(string_at(c, "id") ?? String())
             if let p = c.remove("Passengers") {
-                c.insert(String("Passengers"), map_list(p, from, entity_states))
+                c.insert(String("Passengers"), map_list_to(p, from, to, entity_states_to))
             }
             if id == "minecraft:falling_block" {
-                state_at(mut c, "BlockState", from)
+                state_at(mut c, "BlockState", from, to)
                 if let te = c.remove("TileEntityData") {
-                    c.insert(String("TileEntityData"), be_states(te, from))
+                    c.insert(String("TileEntityData"), be_states_to(te, from, to))
                 }
             } else if id == "minecraft:enderman" {
-                state_at(mut c, "carriedBlockState", from)
+                state_at(mut c, "carriedBlockState", from, to)
             } else if id == "minecraft:arrow" or id == "minecraft:spectral_arrow" or id == "minecraft:trident" {
-                state_at(mut c, "inBlockState", from)
+                state_at(mut c, "inBlockState", from, to)
             } else if id.ends_with("minecart") {
-                state_at(mut c, "DisplayState", from)
+                state_at(mut c, "DisplayState", from, to)
             } else if id == "minecraft:block_display" {
-                state_at(mut c, "block_state", from)
+                state_at(mut c, "block_state", from, to)
+            } else if id == "minecraft:tnt" {
+                state_at(mut c, "block_state", from, to)
+            } else if id == "minecraft:area_effect_cloud" {
+                cloud_states(mut c, from, to)
             }
             return Tag.Compound(c)
         },
@@ -3225,8 +5235,78 @@ fn entity_states(t: own Tag, from: i32) -> Tag {
     }
 }
 
+// The block state of an area effect cloud's particle, fixed from where the type holds it: from
+// 3818.4, when `Particle` becomes a map, or as it's read. Past 4420 that's `custom_particle`,
+// which a cloud read before then has only where its `Particle` was read into the type, as
+// `cloud_particle` reads it.
+fn cloud_states(c: mut JavaHashMap<String, Tag>, from: i32, to: i32) {
+    let typed_mark = c.contains("calcite:particle")
+    for mark in ["calcite:particle", "calcite:untyped_particle", "calcite:untyped_custom_particle"] {
+        _ = c.remove(mark)
+    }
+    let start = if from * 10 > 38184 { from * 10 } else { 38184 }
+    if to * 10 < 44200 {
+        if typed_mark {
+            particle_state(mut c, "Particle", start, to * 10)
+        }
+        return
+    }
+    if from * 10 >= 44200 {
+        particle_state(mut c, "custom_particle", start, to * 10)
+        return
+    }
+    let cast = if c.contains("Particle") {
+        match c["Particle"] {
+            Tag.Str(_) => from * 10 < 38184,
+            Tag.Compound(_) => from * 10 >= 38184,
+            _ => false,
+        }
+    } else {
+        false
+    }
+    if cast {
+        particle_state(mut c, "custom_particle", start, to * 10)
+    }
+}
+
+fn particle_state(c: mut JavaHashMap<String, Tag>, key: str, from_key: i32, to_key: i32) {
+    match c.remove(key) {
+        some(Tag.Compound(p)) => {
+            var pc = p
+            match pc.remove("block_state") {
+                some(Tag.Compound(s)) => {
+                    var sc = s
+                    fix_block_state_between(mut sc, from_key, to_key)
+                    pc.insert(String("block_state"), Tag.Compound(sc))
+                },
+                some(other) => pc.insert(String("block_state"), other),
+                none => {},
+            }
+            c.insert(String(key), Tag.Compound(pc))
+        },
+        some(other) => c.insert(String(key), other),
+        none => {},
+    }
+}
+
+// Each element of a list through `f`, with the versions it's fixed between.
+fn map_list_to(t: own Tag, from: i32, to: i32, f: fn(own Tag, i32, i32) -> Tag) -> Tag {
+    match t {
+        Tag.List(items) => {
+            var out = List<Tag>()
+            var items_left = reversed(items)
+            while let e = items_left.pop() {
+                out.push(f(e, from, to))
+            }
+            return Tag.List(out)
+        },
+        _ => return t,
+    }
+}
+
+
 // The elements of `l`, last first, each moved out: popping them again gives them in order.
-fn reversed(l: own List<Tag>) -> List<Tag> {
+pub fn reversed(l: own List<Tag>) -> List<Tag> {
     var from = l
     var out = List<Tag>()
     out.reserve(from.len())

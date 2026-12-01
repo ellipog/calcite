@@ -1,0 +1,392 @@
+module cases.datafix.chunks
+
+// Writes cases/datafix/chunks.json: chunks, entity chunks and chunks of points of interest as
+// older games saved them, which vanilla's data fixer upgrades to 26.3's as they're read (CAL-74).
+// Each is our own small chunk, written to reach one fix or a few, at data versions on both sides
+// of each.
+//
+//     calx cases/datafix/chunks.calx
+
+import std.json.{Json}
+import cases.kit.{case, file, obj, s}
+import rig.runner.cases.{write_file}
+
+fn cat(parts: List<String>) -> String {
+    return parts.join("")
+}
+
+// A long array in SNBT.
+fn longs(values: List<i64>) -> String {
+    var parts = List<String>()
+    for v in values {
+        parts.push("{v}L")
+    }
+    return "[L;{parts.join(",")}]"
+}
+
+// An int array in SNBT.
+fn int_array(values: List<i64>) -> String {
+    var parts = List<String>()
+    for v in values {
+        parts.push("{v}")
+    }
+    return "[I;{parts.join(",")}]"
+}
+
+// A byte array in SNBT.
+fn byte_array(values: List<i64>) -> String {
+    var parts = List<String>()
+    for v in values {
+        parts.push("{v}B")
+    }
+    return "[B;{parts.join(",")}]"
+}
+
+// 4096 palette indices of `bits` each, packed as 1.16 to 1.17 pack them, none across two longs.
+// `at` gives the index at a section's `x + z * 16 + y * 256`.
+fn packed(bits: i64, at: fn(i64) -> i64) -> List<i64> {
+    let per_long = 64 / bits
+    let count = (4096 + per_long - 1) / per_long
+    var out = List<i64>()
+    for cell in 0..count {
+        var v: i64 = 0
+        for j in 0..per_long {
+            let index = (cell * per_long) + j
+            if index < 4096 {
+                v = v | (at(index) << (j * bits))
+            }
+        }
+        out.push(v)
+    }
+    return out
+}
+
+// A section's bottom layer mostly bedrock (0), with air (2) at a few places and stone (1) above.
+fn bedrock_layer(index: i64) -> i64 {
+    if index < 256 {
+        if index % 17 == 3 {
+            return 2
+        }
+        return 0
+    }
+    if index < 1024 {
+        return 1
+    }
+    return 2
+}
+
+// The bottom layer all air (1), stone (0) above.
+fn no_bedrock(index: i64) -> i64 {
+    if index < 256 {
+        return 1
+    }
+    return 0
+}
+
+// The bottom layer all bedrock.
+fn all_bedrock(index: i64) -> i64 {
+    if index < 256 {
+        return 1
+    }
+    return 0
+}
+
+// Every index of a palette of 5, in turn.
+fn mixed(index: i64) -> i64 {
+    return index % 5
+}
+
+// 1.17's 1024 biomes: four bands of the old numeric IDs, and one an ID that's no biome.
+fn old_biomes(kind: i64) -> List<i64> {
+    var out = List<i64>()
+    for i in 0..1024 {
+        if kind == 0 {
+            out.push(1)
+        } else if kind == 1 {
+            let ids: List<i64> = [3, 4, 24, 168, 999, 257]
+            out.push(ids[usize.wrap((i / 64) % 6)])
+        } else {
+            let ids: List<i64> = [2, 35, 12, 30, 5, 37, 16, 47]
+            out.push(ids[usize.wrap(i % 8)])
+        }
+    }
+    return out
+}
+
+// A heightmap of 37 longs of 7 nine-bit heights, some 0 and some near the top.
+fn heightmap() -> List<i64> {
+    var out = List<i64>()
+    for i in 0i64..37 {
+        var v: i64 = 0
+        for j in 0i64..7 {
+            let h = ((i * 7) + j) * 13 % 512
+            v = v | (h << (j * 9))
+        }
+        out.push(v)
+    }
+    return out
+}
+
+// A 1.17 section: its `Y`, palette and packed states.
+fn old_section(y: i64, palette: String, states: List<i64>) -> String {
+    return "\{Y:{y}b,Palette:{palette},BlockStates:{longs(states)},BlockLight:{byte_array([1, 2, 3])},SkyLight:{byte_array([4, 5])}\}"
+}
+
+// A 1.17 chunk's `Level` fields besides its sections, by what it's for.
+fn old_level(status: String, extra: String, sections: String, biomes: String) -> String {
+    let heights = longs(heightmap())
+    var mask = List<i64>()
+    for i in 0..8192 {
+        mask.push(if i % 97 == 0 { 5 } else { 0 })
+    }
+    return cat([
+        "\{xPos:3,zPos:-2,Status:\"", status.copy(), "\",LastUpdate:100L,InhabitedTime:50L,isLightOn:1b,",
+        "Sections:[", sections.copy(), "],",
+        biomes.copy(),
+        "Heightmaps:\{MOTION_BLOCKING:", heights.copy(), ",WORLD_SURFACE:", heights.copy(), ",OCEAN_FLOOR:", longs([0, -1]), "\},",
+        "CarvingMasks:\{AIR:", byte_array(mask), ",LIQUID:", byte_array([0, 0, 1]), "\},",
+        "PostProcessing:[[],[],[],[],[],[],[],[],[],[],[],[],[],[],[],[]]",
+        extra.copy(), "\}",
+    ])
+}
+
+fn bedrock_sections() -> String {
+    let palette = #"[{Name:"minecraft:bedrock"},{Name:"minecraft:stone"},{Name:"minecraft:air"}]"#
+    return cat([
+        "\{Y:-1b,BlockLight:", byte_array([0]), "\},",
+        old_section(0, String(palette), packed(4, bedrock_layer)), ",",
+        #"{Y:1b,Palette:[{Name:"minecraft:stone"}],BlockStates:"#, longs([0, 0]), "\},",
+        old_section(2, String(#"[{Name:"minecraft:cave_vines_head",Properties:{age:"3",berries:"true"}},{Name:"minecraft:grass"},{Name:"minecraft:air"},{Name:"minecraft:chain"},{Name:"minecraft:oak_leaves",Properties:{waterlogged:"true"}}]"#), packed(4, mixed)), ",",
+        "\{Y:16b,SkyLight:", byte_array([7]), "\}",
+    ])
+}
+
+fn add(cases: mut List<Json>, id: own String, kind: str, snbt: own String, dimension: str, generator: str) {
+    var input: List<(String, Json)> = [(String("type"), s(String(kind))), (String("snbt"), s(snbt))]
+    if not dimension.is_empty() {
+        input.push((String("dimension"), s(String(dimension))))
+    }
+    if not generator.is_empty() {
+        input.push((String("generator"), s(String(generator))))
+    }
+    cases.push(case(id, obj(input)))
+}
+
+// 1.17's chunks, at 2730 and 2700, through every fix since: their height, biomes, sections,
+// ticks, names, structures and statuses.
+fn old_chunks(cases: mut List<Json>) {
+    let tile = #",TileEntities:[{id:"minecraft:chest",x:48,y:3,z:-32,Items:[{Slot:0b,id:"minecraft:grass",Count:3b},{Slot:1b,id:"minecraft:scute",Count:1b}]},{id:"furnace",x:49,y:3,z:-32,BurnTime:5s,CookTime:2s,CookTimeTotal:200s}],TileTicks:[{i:"water",x:48,y:3,z:-32,t:5,p:0},{i:"minecraft:grass",x:63,y:3,z:-17,t:1,p:0},{i:"minecraft:stone",x:47,y:3,z:-32,t:1,p:0},{i:"minecraft:stone",x:64,y:3,z:-48,t:1,p:0}],LiquidTicks:[{i:"minecraft:water",x:48,y:4,z:-33,t:2,p:0},{i:"minecraft:lava",x:80,y:4,z:-32,t:2,p:0}],Structures:{Starts:{Village:{id:"village",ChunkX:3,ChunkZ:-2,Children:[]},mineshaft:{id:"INVALID"},Unknown:{id:"unknown"},Ruined_Portal:{id:"ruined_portal"}},References:{village:[L;1L,2L],Mineshaft:[L;3L],ruined_portal:[L;],igloo:[L;4L],nope:[L;5L]}}"#
+    for (kind, biome) in [(0i64, "plains"), (1, "mountains"), (2, "mixed")] {
+        let level = old_level(String("full"), String(tile), bedrock_sections(), "Biomes:{int_array(old_biomes(kind))},")
+        let chunk = "\{DataVersion:2730,Level:{level}\}"
+        add(mut cases, "chunk-2730-full-{biome}", "chunk", chunk.copy(), "", "minecraft:noise")
+        if kind == 0 {
+            add(mut cases, "chunk-2730-full-nether", "chunk", chunk.copy(), "minecraft:the_nether", "minecraft:noise")
+            add(mut cases, "chunk-2730-full-end", "chunk", chunk.copy(), "minecraft:the_end", "")
+            add(mut cases, "chunk-2730-full-flat", "chunk", chunk.copy(), "", "minecraft:flat")
+            add(mut cases, "chunk-2730-full-no-generator", "chunk", chunk.copy(), "", "")
+            add(mut cases, "chunk-2700-full", "chunk", chunk.replace("DataVersion:2730", "DataVersion:2700"), "", "minecraft:noise")
+            add(mut cases, "chunk-2586-full", "chunk", chunk.replace("DataVersion:2730", "DataVersion:2586"), "", "minecraft:noise")
+        }
+    }
+    // 1.16's chunks, from 2558 to 2680: 2679's water cauldrons, 2680's dirt path, and entities
+    // still in the chunk.
+    let palette_116 = #"[{Name:"minecraft:cauldron",Properties:{level:"2"}},{Name:"minecraft:cauldron",Properties:{level:"0"}},{Name:"minecraft:grass_path"},{Name:"minecraft:air"}]"#
+    let sections_116 = cat([old_section(0, String(palette_116), packed(4, bedrock_layer)), ",\{Y:16b,SkyLight:", byte_array([7]), "\}"])
+    let extra_116 = #",TileEntities:[{id:"minecraft:chest",x:48,y:3,z:-32,Items:[{Slot:0b,id:"minecraft:grass_path",Count:3b},{Slot:1b,id:"minecraft:lightly_weathered_copper_block",Count:1b}]}],Entities:[{id:"minecraft:item",Pos:[48.5d,4.0d,-31.5d],Item:{id:"minecraft:grass_path",Count:1b}},{id:"minecraft:falling_block",Pos:[49.5d,4.0d,-31.5d],BlockState:{Name:"minecraft:cauldron",Properties:{level:"1"}}}]"#
+    for v in [2558i64, 2586, 2679, 2680] {
+        let level = old_level(String("full"), String(extra_116), sections_116.copy(), "Biomes:{int_array(old_biomes(0))},")
+        add(mut cases, "chunk-{v}-cauldrons", "chunk", "\{DataVersion:{v},Level:{level}\}", "", "minecraft:noise")
+    }
+    // Statuses before the surface, guessed again from the blocks, each made again below zero or
+    // not.
+    let stone_only = cat(["\{Y:0b,Palette:[\{Name:\"minecraft:bedrock\"\},\{Name:\"minecraft:stone\"\}],BlockStates:", longs(packed(4, all_bedrock)), "\}"])
+    let no_floor = cat(["\{Y:0b,Palette:[\{Name:\"minecraft:stone\"\},\{Name:\"minecraft:air\"\}],BlockStates:", longs(packed(4, no_bedrock)), "\}"])
+    let flowers = #"{Y:3b,Palette:[{Name:"minecraft:poppy"}]}"#
+    let statuses: List<(str, String)> = [
+        ("empty", String()), ("structure_starts", String()), ("biomes", String()), ("biomes", stone_only.copy()), ("noise", no_floor.copy()),
+        ("noise", stone_only.copy()), ("noise", String(flowers)), ("surface", stone_only.copy()), ("carvers", stone_only.copy()),
+        ("liquid_carvers", stone_only.copy()), ("features", stone_only.copy()), ("light", stone_only.copy()), ("spawn", stone_only.copy()),
+        ("heightmaps", stone_only.copy()), ("full", stone_only.copy()), ("full", no_floor.copy()), ("structure_references", String()),
+    ]
+    for (i, (status, sections)) in statuses.enumerate() {
+        let level = old_level(String(status), String(), sections.copy(), "Biomes:{int_array(old_biomes(0))},")
+        add(mut cases, "chunk-2730-status-{i}-{status}", "chunk", "\{DataVersion:2730,Level:{level}\}", "", "minecraft:noise")
+    }
+    // Biomes of 1536 entries, already 24 sections high; and none at all.
+    var tall = List<i64>()
+    for i in 0i64..1536 {
+        tall.push(i % 3)
+    }
+    let level_tall = old_level(String("full"), String(), bedrock_sections(), "Biomes:{int_array(tall)},")
+    add(mut cases, "chunk-2730-tall-biomes", "chunk", "\{DataVersion:2730,Level:{level_tall}\}", "", "minecraft:noise")
+    let level_none = old_level(String("full"), String(), bedrock_sections(), String())
+    add(mut cases, "chunk-2730-no-biomes", "chunk", "\{DataVersion:2730,Level:{level_none}\}", "", "minecraft:noise")
+    // Upgrade data, its indices moved up four.
+    let upgrade = #",UpgradeData:{Indices:{"0":[I;1,2],"5":[I;3],x:[I;4],"-1":[I;5]},Sides:3b}"#
+    let level_up = old_level(String("full"), String(upgrade), bedrock_sections(), "Biomes:{int_array(old_biomes(0))},")
+    add(mut cases, "chunk-2730-upgrade-data", "chunk", "\{DataVersion:2730,Level:{level_up}\}", "", "minecraft:noise")
+    // A palette whose data was written for more entries than it has, padded with air.
+    let wide = cat(["\{Y:4b,Palette:[\{Name:\"minecraft:stone\"\},\{Name:\"minecraft:dirt\"\}],BlockStates:", longs(packed(8, mixed)), "\}"])
+    let level_wide = old_level(String("full"), String(), wide, "Biomes:{int_array(old_biomes(0))},")
+    add(mut cases, "chunk-2730-padded-palette", "chunk", "\{DataVersion:2730,Level:{level_wide}\}", "", "minecraft:noise")
+    // A proto chunk: its ticks by section as lists of positions, and its entities.
+    let proto_extra = cat([
+        #",ToBeTicked:[[],[1s,0s,4095s,-3s],[],[],[],[],[],[],[],[],[],[],[],[],[],[]],LiquidsToBeTicked:[[16s,17s],[18s],[256s],[],[],[],[],[],[],[],[],[],[],[],[],[]]"#,
+        #",Entities:[{id:"minecraft:cat",CatType:4,Pos:[48.5d,3.0d,-31.5d]},{id:"pig",Passengers:[{id:"minecraft:arrow",player:0b}]}]"#,
+    ])
+    let proto_sections = cat([
+        old_section(0, String(#"[{Name:"minecraft:water",Properties:{level:"0"}},{Name:"minecraft:lava",Properties:{level:"3"}},{Name:"minecraft:kelp"},{Name:"minecraft:stone",Properties:{waterlogged:"true"}},{Name:"minecraft:sand"}]"#), packed(4, mixed)), ",",
+        old_section(1, String(#"[{Name:"minecraft:bedrock"},{Name:"minecraft:stone"},{Name:"minecraft:air"}]"#), packed(4, bedrock_layer)),
+    ])
+    for status in ["features", "noise", "carvers"] {
+        let level_proto = old_level(String(status), proto_extra.copy(), proto_sections.copy(), "Biomes:{int_array(old_biomes(2))},")
+        add(mut cases, "chunk-2730-proto-{status}", "chunk", "\{DataVersion:2730,Level:{level_proto}\}", "", "minecraft:noise")
+    }
+    add(mut cases, "chunk-2730-proto-nether", "chunk", "\{DataVersion:2730,Level:{old_level(String("features"), proto_extra.copy(), proto_sections.copy(), String())}\}", "minecraft:the_nether", "minecraft:noise")
+    // A start of jigsaw pieces whose features were written out in place, at 2700.
+    let feature = #",Structures:{Starts:{village:{id:"village",Children:[{id:"minecraft:jigsaw",pool_element:{element_type:"minecraft:feature_pool_element",feature:{name:"minecraft:normal_tree",config:{foliage_placer:{type:"minecraft:blob_foliage_placer"},leaves_provider:{state:{Name:"minecraft:oak_leaves"}}}}}},{id:"minecraft:jigsaw",pool_element:{element_type:"minecraft:feature_pool_element",feature:{type:"minecraft:random_patch",config:{state_provider:{type:"minecraft:weighted_state_provider",entries:[{data:{Name:"minecraft:fern"},weight:1}]}}}}},{id:"minecraft:jigsaw",pool_element:{element_type:"minecraft:feature_pool_element",feature:{type:"minecraft:block_pile",config:{state_provider:{type:"minecraft:simple_state_provider",state:{Name:"minecraft:melon"}}}}}},{id:"minecraft:nvi",pool_element:{element_type:"minecraft:single_pool_element",feature:{type:"minecraft:flower"}}},{id:"minecraft:pcp",pool_element:{element_type:"minecraft:feature_pool_element",feature:{type:"minecraft:flower"}}}]}}}"#
+    let level_feature = old_level(String("full"), String(feature), bedrock_sections(), "Biomes:{int_array(old_biomes(0))},")
+    add(mut cases, "chunk-2700-feature-pool", "chunk", "\{DataVersion:2700,Level:{level_feature}\}", "", "minecraft:noise")
+    add(mut cases, "chunk-2701-feature-pool", "chunk", "\{DataVersion:2701,Level:{level_feature}\}", "", "minecraft:noise")
+}
+
+// A chunk as 1.18 and after saved it, in its own data version's names.
+fn new_chunk(version: i64, status: String, extra: String) -> String {
+    let full_status = if version >= 3450 { "minecraft:{status}" } else { status.copy() }
+    let state_name = String(if version >= 5006 { "id" } else { "Name" })
+    let props = String(if version >= 5006 { "properties" } else { "Properties" })
+    let biomes = #"biomes:{palette:["minecraft:plains","snowy_tundra","minecraft:deep_warm_ocean","minecraft:mountains"],data:[L;1L]}"#
+    return cat([
+        "\{DataVersion:", "{version}", ",xPos:1,zPos:2,yPos:-4,Status:\"", full_status, "\",LastUpdate:10L,InhabitedTime:0L,isLightOn:1b,",
+        "sections:[\{Y:-5b,SkyLight:", byte_array([1]), "\},",
+        "\{Y:-4b,block_states:\{palette:[\{", state_name.copy(), ":\"minecraft:bedrock\"\},\{", state_name.copy(), ":\"minecraft:grass\"\}],data:[L;0L]\},", String(biomes), ",BlockLight:", byte_array([2]), "\},",
+        "\{Y:0b,block_states:\{palette:[\{", state_name.copy(), ":\"minecraft:chain\",", props.copy(), ":\{axis:\"y\"\}\},\{", state_name.copy(), ":\"minecraft:creaking_heart\",", props.copy(), ":\{active:\"true\"\}\}],data:[L;5L]\},biomes:\{palette:[\"minecraft:desert\"]\}\}],",
+        "block_entities:[\{id:\"minecraft:bed\",x:16,y:0,z:32\},\{id:\"minecraft:sign\",x:17,y:0,z:32,Text1:'\{\"text\":\"Hi\"\}',Text2:'\"\"',Text3:'\"\"',Text4:'\"\"'\},\{id:\"minecraft:furnace\",x:18,y:0,z:32,BurnTime:3s\}],",
+        "block_ticks:[\{i:\"minecraft:grass\",x:16,y:0,z:32,t:1,p:0\},\{i:\"chain\",x:31,y:0,z:47,t:1,p:0\},\{i:\"minecraft:stone\",x:0,y:0,z:32,t:1,p:0\}],",
+        "fluid_ticks:[\{i:\"minecraft:water\",x:16,y:1,z:48,t:2,p:0\}],",
+        "Heightmaps:\{MOTION_BLOCKING:", longs([1, 2]), "\},",
+        "structures:\{starts:\{\"minecraft:village_plains\":\{id:\"minecraft:village_plains\",Children:[]\}\},References:\{\"minecraft:mineshaft\":[L;7L]\}\},",
+        "PostProcessing:[[],[]]", extra.copy(), "\}",
+    ])
+}
+
+// 1.18's and later chunks, through each fix since their version.
+fn new_chunks(cases: mut List<Json>) {
+    let versions: List<i64> = [2843, 2860, 2969, 2975, 3076, 3077, 3107, 3108, 3120, 3337, 3449, 3450, 3451, 3465, 3691, 3700, 3953, 4189, 4293, 4294, 4325, 4440, 4536, 4537, 4540, 4541, 4884, 4885, 4996, 4997, 5005, 5006, 5008, 5009, 5012, 5013, 5014, 5016, 5022, 5023]
+    let blending = #",blending_data:{old_noise:1b,heights:[1.5d,1.7976931348623157E308d,-3.0d],min_section:-4,max_section:20}"#
+    for v in versions {
+        add(mut cases, "chunk-{v}-full", "chunk", new_chunk(v, String("full"), String(blending)), "", "minecraft:noise")
+    }
+    for v in [3107i64, 4996] {
+        add(mut cases, "chunk-{v}-full-nether", "chunk", new_chunk(v, String("full"), String(blending)), "minecraft:the_nether", "minecraft:noise")
+    }
+    add(mut cases, "chunk-3076-dark", "chunk", new_chunk(3076, String("full"), String(",isLightOn:0b")).replace("isLightOn:1b,", ""), "", "minecraft:noise")
+    let retrogen = #",below_zero_retrogen:{target_status:"heightmaps",missing_bedrock:[L;1L,0L,4L]}"#
+    let retrogen_noise = #",below_zero_retrogen:{target_status:"noise",missing_bedrock:[L;1L]}"#
+    for (status, extra, name) in [("empty", retrogen, "retrogen"), ("empty", retrogen_noise, "retrogen-noise"), ("noise", "", "noise"), ("surface", "", "surface"), ("carvers", "", "carvers"), ("liquid_carvers", "", "liquid-carvers"), ("structure_starts", "", "starts"), ("biomes", "", "biomes"), ("noise", retrogen, "noise-retrogen")] {
+        for v in [3337i64, 4996, 5012] {
+            add(mut cases, "chunk-{v}-{name}", "chunk", new_chunk(v, String(status), String(extra)), "", "minecraft:noise")
+        }
+    }
+    add(mut cases, "chunk-3337-retrogen-end", "chunk", new_chunk(3337, String("empty"), String(retrogen)), "minecraft:the_end", "")
+    // A proto chunk's entities, in its own `entities`.
+    let mobs = #",entities:[{id:"minecraft:goat",Pos:[1.0d,2.0d,3.0d]},{id:"minecraft:villager",Offers:{Recipes:[{buy:{id:"minecraft:emerald",Count:1b},sell:{id:"minecraft:scute",Count:2b}}]}},{id:"minecraft:painting",Motive:"minecraft:kebab",Facing:2b,TileX:1,TileY:2,TileZ:3}]"#
+    for v in [2860i64, 3080, 3700, 4300] {
+        add(mut cases, "chunk-{v}-proto-entities", "chunk", new_chunk(v, String("features"), String(mobs)), "", "minecraft:noise")
+    }
+    // Block states in a block entity and in entities, which the block states' fixes reach.
+    let held = #",entities:[{id:"minecraft:falling_block",BlockState:{Name:"minecraft:grass"},Time:1},{id:"minecraft:enderman",carriedBlockState:{Name:"minecraft:chain",Properties:{axis:"x"}}}],block_entities:[{id:"minecraft:piston",x:16,y:1,z:32,blockState:{Name:"minecraft:grass"},facing:1,progress:0.5f,extending:1b,source:0b}]"#
+    for v in [2860i64, 3700, 4300, 4540, 5005] {
+        add(mut cases, "chunk-{v}-proto-states", "chunk", new_chunk(v, String("features"), String(held)).replace(",block_entities:[\{id:\"minecraft:bed\"", ",old_block_entities:[\{id:\"minecraft:bed\""), "", "minecraft:noise")
+    }
+    // A beacon's effects, and potions' and a stew's in a chest.
+    let effects = #",block_entities:[{id:"minecraft:beacon",x:16,y:1,z:32,Primary:1,Secondary:10,Levels:4},{id:"minecraft:beacon",x:17,y:1,z:32,Primary:0,Secondary:-1},{id:"minecraft:chest",x:18,y:1,z:32,Items:[{Slot:0b,id:"minecraft:potion",Count:1b,tag:{Potion:"minecraft:healing",CustomPotionEffects:[{Id:5b,Duration:20,FactorCalculationData:{effect_changed_timestamp:3,padding_duration:0}}]}},{Slot:1b,id:"minecraft:suspicious_stew",Count:1b,tag:{Effects:[{EffectId:16b,EffectDuration:100},{EffectId:40b}]}},{Slot:2b,id:"minecraft:tipped_arrow",Count:3b,tag:{Potion:"minecraft:poison"}}]}]"#
+    for v in [2860i64, 3321, 3322, 3567, 3568, 3700, 3818, 4000] {
+        add(mut cases, "chunk-{v}-effects", "chunk", new_chunk(v, String("full"), String(effects)).replace(",block_entities:[\{id:\"minecraft:bed\"", ",old_block_entities:[\{id:\"minecraft:bed\""), "", "minecraft:noise")
+    }
+    // What's dropped: no DataVersion at all is version -1, older than any Calcite upgrades.
+    add(mut cases, "chunk-current-no-change", "chunk", new_chunk(5023, String("full"), String(",anything:1b")), "", "minecraft:noise")
+}
+
+// Entity chunks.
+fn entity_chunks(cases: mut List<Json>) {
+    let mobs = #"[{id:"minecraft:cat",CatType:2,Pos:[1.0d,2.0d,3.0d]},{id:"minecraft:painting",Motive:"minecraft:kebab",Facing:2b,TileX:1,TileY:2,TileZ:3},{id:"zombie",ArmorItems:[{},{},{},{id:"minecraft:grass",Count:1b}],HandItems:[{id:"minecraft:iron_sword",Count:1b,tag:{Damage:3}},{}],ArmorDropChances:[0.085f,0.085f,0.085f,2.0f],HandDropChances:[0.085f,0.085f]},{id:"minecraft:villager",Attributes:[{Name:"minecraft:generic.follow_range",Base:48.0d}],Brain:{memories:{}},Offers:{Recipes:[{buy:{id:"minecraft:emerald",Count:1b},buyB:{id:"minecraft:air",Count:0b},sell:{id:"minecraft:grass",Count:2b}}]}},{id:"minecraft:item_frame",TileX:5,TileY:6,TileZ:7,Item:{id:"minecraft:scute",Count:1b}},{id:"minecraft:tnt_minecart",TNTFuse:-1},{id:"minecraft:bee",HivePos:{X:1,Y:2,Z:3},FlowerPos:{X:4,Y:5,Z:6}}]"#
+    for v in [2730i64, 2865, 3086, 3089, 3096, 3337, 3700, 3812, 3813, 3814, 3944, 3945, 4054, 4186, 4292, 4300, 4310, 4440, 4762, 5022, 5023] {
+        add(mut cases, "entity-chunk-{v}", "entity_chunk", "\{DataVersion:{v},Position:[I;1,2],Entities:{mobs}\}", "", "")
+    }
+    add(mut cases, "entity-chunk-2730-empty", "entity_chunk", String(#"{DataVersion:2730,Position:[I;0,0],Entities:[]}"#), "", "")
+    // Goats' horns, primed TNT's block, wolves' health, salmon's sizes and the block states
+    // entities hold.
+    let more = #"[{id:"minecraft:goat"},{id:"minecraft:tnt",Fuse:80s},{id:"tnt"},{id:"minecraft:wolf",Attributes:[{Name:"generic.max_health",Base:20.0d},{Name:"minecraft:generic.movement_speed",Base:0.3d}],Health:8.5f},{id:"minecraft:wolf",Attributes:[{Name:"minecraft:generic.max_health",Base:8.0d}],Health:8.0f},{id:"minecraft:wolf",Attributes:[{Name:"minecraft:generic.max_health",Base:20}]},{id:"minecraft:wolf",Attributes:5,Health:3.0f},{id:"minecraft:salmon",type:"small"},{id:"minecraft:salmon",type:"large"},{id:"minecraft:salmon"},{id:"minecraft:falling_block",BlockState:{Name:"minecraft:grass"},TileEntityData:{id:"minecraft:piston",blockState:{Name:"minecraft:chain",Properties:{axis:"y"}}}},{id:"minecraft:pig",Passengers:[{id:"minecraft:enderman",carriedBlockState:{Name:"minecraft:grass"}},{id:"minecraft:falling_block",BlockState:{Name:"minecraft:chain"}}]}]"#
+    for v in [2730i64, 3092, 3093, 3682, 3683, 3700, 3811, 3812, 4080, 4081, 4293, 4294, 4304, 4305, 5005, 5006] {
+        add(mut cases, "entity-chunk-{v}-more", "entity_chunk", "\{DataVersion:{v},Position:[I;1,2],Entities:{more}\}", "", "")
+    }
+    // Entities added since 1.17, from versions that have them: a block display's block, an area
+    // effect cloud's duration and a copper golem's weather.
+    let display = #"[{id:"minecraft:block_display",block_state:{Name:"minecraft:grass"}}]"#
+    for v in [3700i64, 4305, 5005] {
+        add(mut cases, "entity-chunk-{v}-display", "entity_chunk", "\{DataVersion:{v},Position:[I;1,2],Entities:{display}\}", "", "")
+    }
+    // Projectiles' items and potions, and effects on mobs.
+    let shot = #"[{id:"minecraft:arrow",pickup:1b},{id:"minecraft:arrow",Potion:"minecraft:healing",Color:-1,CustomPotionEffects:[{Id:1b,Amplifier:0b,Duration:100,FactorCalculationData:{effect_changed_timestamp:50,padding_duration:22}}]},{id:"minecraft:arrow",Potion:"minecraft:empty"},{id:"minecraft:arrow",Color:5},{id:"minecraft:spectral_arrow",Duration:200},{id:"minecraft:trident",Trident:{id:"minecraft:trident",Count:1b,tag:{Damage:2}}},{id:"trident",Trident:{id:"trident",Count:1b,tag:{Damage:3,display:{Name:"{\"text\":\"T\"}"}}}},{id:"minecraft:zombie",ActiveEffects:[{Id:1b,Amplifier:0b,Duration:200,Ambient:0b,ShowParticles:1b,ShowIcon:1b,HiddenEffect:{Id:1b,Amplifier:0b,Duration:100}},{Id:99,Duration:5},{Id:"x"},7]},{id:"minecraft:skeleton",ActiveEffects:5},{id:"minecraft:mooshroom",Type:"brown",EffectId:3b,EffectDuration:160},{id:"minecraft:mooshroom",Type:"brown",EffectDuration:160},{id:"minecraft:mooshroom",Type:"red"}]"#
+    for v in [2730i64, 3321, 3322, 3567, 3568, 3684, 3685, 3700, 3817, 3818, 3937, 3938, 4000] {
+        add(mut cases, "entity-chunk-{v}-shot", "entity_chunk", "\{DataVersion:{v},Position:[I;1,2],Entities:{shot}\}", "", "")
+    }
+    // Boats of each wood, chested horses' slots and thrown potions.
+    let rides = #"[{id:"minecraft:boat",Type:"spruce"},{id:"boat",Type:"bamboo"},{id:"minecraft:boat",Type:5},{id:"minecraft:boat",Type:"teak"},{id:"minecraft:chest_boat",Type:"dark_oak",Items:[{Slot:0b,id:"minecraft:stone",Count:1b}]},{id:"minecraft:chest_boat"},{id:"minecraft:donkey",ChestedHorse:1b,Items:[{Slot:2b,id:"minecraft:stone",Count:1b},{Slot:5b,id:"minecraft:dirt",Count:2b},{id:"minecraft:dirt",Count:1b},{Slot:"x",id:"minecraft:dirt",Count:1b}]},{id:"minecraft:llama",Items:[{Slot:3b,id:"minecraft:stone",Count:1b}]},{id:"minecraft:horse",Items:[{Slot:3b,id:"minecraft:stone",Count:1b}]},{id:"minecraft:potion",Item:{id:"minecraft:lingering_potion",Count:1b,tag:{Potion:"minecraft:healing"}}},{id:"minecraft:potion",Item:{id:"lingering_potion",Count:1b}},{id:"minecraft:potion",Item:{id:"minecraft:splash_potion",Count:1b}},{id:"minecraft:potion"}]"#
+    for v in [3120i64, 3808, 3809, 4066] {
+        add(mut cases, "entity-chunk-{v}-rides", "entity_chunk", "\{DataVersion:{v},Position:[I;1,2],Entities:{rides}\}", "", "")
+    }
+    let potions = #"[{id:"minecraft:potion",Item:{id:"minecraft:lingering_potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:healing"}}}},{id:"minecraft:potion",Item:{id:"lingering_potion",count:1}},{id:"minecraft:potion"}]"#
+    for v in [4067i64, 4305] {
+        add(mut cases, "entity-chunk-{v}-potions", "entity_chunk", "\{DataVersion:{v},Position:[I;1,2],Entities:{potions}\}", "", "")
+    }
+    let potion_clouds = #"[{id:"minecraft:area_effect_cloud",Duration:600,Color:5,Potion:"minecraft:healing",Effects:[{Id:1b,Duration:20,Amplifier:0b}]},{id:"minecraft:area_effect_cloud",Radius:1.0f},{id:"minecraft:area_effect_cloud",Potion:"minecraft:poison"}]"#
+    for v in [2730i64, 3700, 3817, 3818, 4000] {
+        add(mut cases, "entity-chunk-{v}-potion-clouds", "entity_chunk", "\{DataVersion:{v},Position:[I;1,2],Entities:{potion_clouds}\}", "", "")
+    }
+    let cloud = #"[{id:"minecraft:area_effect_cloud",Duration:600,Radius:3.0f}]"#
+    for v in [4295i64, 4296] {
+        add(mut cases, "entity-chunk-{v}-cloud", "entity_chunk", "\{DataVersion:{v},Position:[I;1,2],Entities:{cloud}\}", "", "")
+    }
+    let golems = #"[{id:"minecraft:copper_golem",weather_state:2},{id:"minecraft:copper_golem",weather_state:0},{id:"minecraft:copper_golem",weather_state:7b},{id:"minecraft:copper_golem",weather_state:"x"},{id:"minecraft:copper_golem"}]"#
+    for v in [4534i64, 4535] {
+        add(mut cases, "entity-chunk-{v}-golems", "entity_chunk", "\{DataVersion:{v},Position:[I;1,2],Entities:{golems}\}", "", "")
+    }
+    // The unit tests' (test.entities_poi).
+    // Entities with a locator bar icon at 4423, and one whose icon isn't a map.
+    add(mut cases, "entity-chunk-4423-locator", "entity_chunk", String(#"{DataVersion:4423,Position:[I;0,0],Entities:[{id:"minecraft:cow",UUID:[I;1,2,3,4],Pos:[0.5d,1.0d,0.5d],locator_bar_icon:{color:3}},{id:"minecraft:pig",Health:2.0f}]}"#), "", "")
+    add(mut cases, "entity-chunk-4423-locator-odd", "entity_chunk", String(#"{DataVersion:4423,Position:[I;0,0],Entities:[{id:"minecraft:cow",locator_bar_icon:3},{id:"minecraft:falling_block",BlockState:{Name:"minecraft:chain"}}]}"#), "", "")
+    add(mut cases, "entity-chunk-4000-minecart", "entity_chunk", String(#"{DataVersion:4000,Position:[I;0,0],Entities:[{id:"tnt_minecart",TNTFuse:3,FallDistance:1.5f},{id:"minecraft:painting",Facing:2b,TileX:1,TileY:2,TileZ:3}]}"#), "", "")
+    add(mut cases, "entity-chunk-3321-unit", "entity_chunk", String(#"{DataVersion:3321,Position:[I;0,0],Entities:[{id:"minecraft:zombie",ActiveEffects:[{Id:1b,Amplifier:0b,Duration:200,FactorCalculationData:{effect_changed_timestamp:50,padding_duration:22}}]},{id:"minecraft:mooshroom",Type:"brown",EffectId:3b,EffectDuration:160},{id:"minecraft:trident",Trident:{id:"trident",Count:1b}},{id:"minecraft:arrow",Potion:"minecraft:healing"}]}"#), "", "")
+    add(mut cases, "entity-chunk-2730-unit","entity_chunk", String(#"{DataVersion:2730,Position:[I;1,2],Entities:[{id:"minecraft:goat"},{id:"minecraft:tnt",Fuse:80s},{id:"minecraft:wolf",Attributes:[{Name:"generic.max_health",Base:20.0d},{Name:"minecraft:generic.movement_speed",Base:0.3d}],Health:8.5f},{id:"minecraft:salmon",type:"small"},{id:"minecraft:pig",Passengers:[{id:"minecraft:enderman",carriedBlockState:{Name:"minecraft:grass"}},{id:"minecraft:falling_block",BlockState:{Name:"minecraft:chain"}}]}]}"#), "", "")
+}
+
+// Chunks of points of interest.
+fn poi_chunks(cases: mut List<Json>) {
+    let sections = #"Sections:{"0":{Valid:1b,Records:[{pos:[I;1,2,3],type:"minecraft:home",free_tickets:1},{pos:[I;1,2,4],type:"minecraft:unemployed",free_tickets:1},{pos:[I;1,2,5],type:"minecraft:nitwit",free_tickets:1},{pos:[I;1,2,6],type:7,free_tickets:1},{pos:[I;1,2,7],type:"unemployed",free_tickets:0}]},"3":{Valid:0b,Records:"broken"},"-1":{Valid:1b}}"#
+    for v in [2730i64, 3096, 3097, 5022, 5023] {
+        add(mut cases, "poi-chunk-{v}", "poi_chunk", "\{DataVersion:{v},{sections}\}", "", "")
+    }
+    // From before 1946, each section's records at the root under its height, which a chunk with
+    // no data version is read as; and through the bee hive's rename and `Valid`'s removal.
+    let old = #""0":[{pos:[I;1,2,3],type:"minecraft:bee_hive",free_tickets:0},{pos:[I;1,2,4],type:"bee_hive",free_tickets:0},{pos:[I;1,2,5],type:"minecraft:nitwit",free_tickets:1},7],"15":[],"16":[{pos:[I;0,0,0],type:"minecraft:home"}],"-1":5,Sections:{"9":{Valid:1b,Records:[]}}"#
+    add(mut cases, "poi-chunk-none", "poi_chunk", "\{{old}\}", "", "")
+    add(mut cases, "poi-chunk-1945", "poi_chunk", "\{DataVersion:1945,{old}\}", "", "")
+    let mid = #"Sections:{"0":{Valid:1b,Records:[{pos:[I;1,2,3],type:"minecraft:bee_hive",free_tickets:0},{pos:[I;1,2,4],type:"bee_hive",free_tickets:0},{pos:[I;1,2,5],type:"minecraft:home"},4]},"1":3,"2":{Valid:0b}}"#
+    for v in [1946i64, 2208, 2209, 2217, 2218, 2586] {
+        add(mut cases, "poi-chunk-{v}-renames", "poi_chunk", "\{DataVersion:{v},{mid}\}", "", "")
+    }
+    // The unit tests' (test.entities_poi).
+    add(mut cases, "poi-chunk-3000-unit", "poi_chunk", String(#"{DataVersion:3000,Sections:{"0":{Valid:1b,Records:[{pos:[I;1,2,3],type:"minecraft:home",free_tickets:1},{pos:[I;1,2,4],type:"minecraft:nitwit",free_tickets:1}]}}}"#), "", "")
+}
+
+pub fn main() {
+    var cases: List<Json> = []
+    old_chunks(mut cases)
+    new_chunks(mut cases)
+    entity_chunks(mut cases)
+    poi_chunks(mut cases)
+    write_file(file("datafix", "chunks.json"), String("datafix"), String("cases/datafix/chunks.calx"), cases, 2)
+}

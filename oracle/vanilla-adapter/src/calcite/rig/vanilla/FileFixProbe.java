@@ -1,0 +1,189 @@
+package calcite.rig.vanilla;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.mojang.serialization.Dynamic;
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.stream.Stream;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.Tag;
+import net.minecraft.nbt.TagParser;
+import net.minecraft.util.datafix.DataFixers;
+import net.minecraft.util.worldupdate.UpgradeProgress;
+import net.minecraft.world.level.storage.LevelStorageSource;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+
+/**
+ * `filefix`: a world saved by an older game, upgraded as `Main` upgrades it as the server starts:
+ * opened with `validateAndCreateAccess`, its level data read with
+ * `getUnfixedDataTagWithFallback`, then `DataFixers.getFileFixer().fix`, which runs the file
+ * fixes on a copy-on-write view of the world, stages the result in `filefix/new_world` and swaps
+ * it in for the world's folder.
+ *
+ * <p>Input `{"files": [{"path": p, "snbt": s} | {"path": p, "text": t}], "dirs": [p]}`: the
+ * world's files, a gzipped NBT file from SNBT or a file of UTF-8 text, and empty folders, each
+ * path in `world` with `/` between names. Output: `lines`, what was logged as `LEVEL message`
+ * with the universe's path taken out, `/` between names and the progress lines left out, since
+ * they're timed; `threw`, what `fix` threw, if it did; `level`, the level data it gave, as SNBT;
+ * and `tree`, every folder and file in the universe afterwards, sorted, a file as SNBT if it's
+ * gzipped NBT, else as text. A `level.dat`'s `LastPlayed`, and the given level data's, is 0, as
+ * it's the clock's.
+ */
+final class FileFixProbe implements Probe {
+    @Override
+    public String name() {
+        return "filefix";
+    }
+
+    @Override
+    public int version() {
+        return 1;
+    }
+
+    @Override
+    public Result run(JsonObject input, List<byte[]> blobs) throws Exception {
+        // Built before anything is logged, since building it logs.
+        DataFixers.getDataFixer();
+        Path universe = Files.createTempDirectory("calcite-filefix");
+        Path world = universe.resolve("world");
+        Files.createDirectories(world);
+        Lines lines = new Lines(universe.toString() + File.separator);
+        Logger root = (Logger) LogManager.getRootLogger();
+        JsonObject output = new JsonObject();
+        try {
+            if (input.has("dirs")) {
+                for (JsonElement d : Args.array(input, "dirs")) {
+                    Files.createDirectories(inside(world, Args.asString(d, "a folder")));
+                }
+            }
+            for (JsonElement e : Args.array(input, "files")) {
+                if (!e.isJsonObject()) {
+                    throw new CaseError("a file isn't an object");
+                }
+                JsonObject f = e.getAsJsonObject();
+                Path file = inside(world, Args.string(f, "path"));
+                Files.createDirectories(file.getParent());
+                if (f.has("snbt")) {
+                    CompoundTag tag;
+                    try {
+                        tag = TagParser.parseCompoundFully(Args.string(f, "snbt"));
+                    } catch (Exception ex) {
+                        throw new CaseError("`snbt` doesn't parse: " + ex.getMessage());
+                    }
+                    NbtIo.writeCompressed(tag, file);
+                } else {
+                    Files.writeString(file, Args.string(f, "text"), StandardCharsets.UTF_8);
+                }
+            }
+            root.addAppender(lines);
+            LevelStorageSource.LevelStorageAccess access = LevelStorageSource.createDefault(universe).validateAndCreateAccess("world");
+            try {
+                Dynamic<?> unfixed = access.getUnfixedDataTagWithFallback();
+                try {
+                    Dynamic<?> fixed = DataFixers.getFileFixer().fix(access, unfixed, new UpgradeProgress());
+                    Tag tag = fixed.convert(NbtOps.INSTANCE).getValue();
+                    if (tag instanceof CompoundTag c && c.contains("LastPlayed")) {
+                        c.putLong("LastPlayed", 0L);
+                    }
+                    output.addProperty("level", tag.toString());
+                } catch (RuntimeException ex) {
+                    output.addProperty("threw", lines.normal(ex.getClass().getName() + ": " + ex.getMessage()));
+                }
+            } finally {
+                access.close();
+            }
+        } finally {
+            root.removeAppender(lines);
+        }
+        JsonArray logged = new JsonArray();
+        for (LogEvent event : lines.taken) {
+            String message = lines.normal(event.getMessage().getFormattedMessage());
+            if (!message.startsWith("Upgrading progress: ")) {
+                logged.add(event.getLevel().name() + " " + message);
+            }
+        }
+        output.add("lines", logged);
+        JsonArray tree = new JsonArray();
+        List<Path> paths;
+        try (Stream<Path> walk = Files.walk(universe)) {
+            paths = new ArrayList<>(walk.filter(p -> !p.equals(universe)).toList());
+        }
+        paths.sort(Comparator.comparing(p -> universe.relativize(p).toString().replace(File.separatorChar, '/')));
+        for (Path p : paths) {
+            JsonObject entry = new JsonObject();
+            String name = universe.relativize(p).toString().replace(File.separatorChar, '/');
+            entry.addProperty("path", name);
+            if (Files.isDirectory(p)) {
+                entry.addProperty("dir", true);
+            } else {
+                byte[] bytes = Files.readAllBytes(p);
+                CompoundTag nbt = null;
+                try {
+                    nbt = NbtIo.readCompressed(new ByteArrayInputStream(bytes), NbtAccounter.unlimitedHeap());
+                } catch (Exception ex) {
+                    nbt = null;
+                }
+                if (nbt != null) {
+                    if (p.getFileName().toString().equals("level.dat") && nbt.get("Data") instanceof CompoundTag data && data.contains("LastPlayed")) {
+                        data.putLong("LastPlayed", 0L);
+                    }
+                    entry.addProperty("snbt", nbt.toString());
+                } else {
+                    entry.addProperty("text", new String(bytes, StandardCharsets.UTF_8));
+                }
+            }
+            tree.add(entry);
+        }
+        output.add("tree", tree);
+        try (Stream<Path> walk = Files.walk(universe)) {
+            for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
+                Files.delete(p);
+            }
+        }
+        return Result.ok(output);
+    }
+
+    private static Path inside(Path world, String name) {
+        Path file = world.resolve(name).normalize();
+        if (!file.startsWith(world) || file.equals(world)) {
+            throw new CaseError("`" + name + "` isn't a path in the world");
+        }
+        return file;
+    }
+
+    /** What vanilla logs, with the universe's path taken out and `/` between names. */
+    private static final class Lines extends AbstractAppender {
+        final List<LogEvent> taken = new ArrayList<>();
+        final String folder;
+
+        Lines(String folder) {
+            super("filefix-probe", null, null, true, Property.EMPTY_ARRAY);
+            this.folder = folder;
+            start();
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            taken.add(event.toImmutable());
+        }
+
+        String normal(String text) {
+            return text.replace(folder, "").replace(File.separatorChar, '/');
+        }
+    }
+}

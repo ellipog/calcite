@@ -7,7 +7,7 @@ import datafix.util.{namespaced, string_at}
 import java.uri.{Uri}
 import json.gson.{JsonWriter}
 import json.strict.{parse_lenient, parse_strict}
-import json.tree.{Json}
+import json.tree.{Json, Member}
 import nbt.tag.{Tag}
 
 /// `createTextComponentJson`: `{"text":...}`, as `GsonHelper.toStableString` writes it.
@@ -245,6 +245,124 @@ pub fn fix_text(t: own Tag, stage: i32) -> Tag {
         },
         _ => return t,
     }
+}
+
+/// 4291's `LegacyHoverEventFix` over a text and the texts in it that are typed, the innermost
+/// first: a hover event that still has its legacy `value` made `show_text`'s `contents` where
+/// its action is `show_text`, and else a `show_text` that says what it was. DataFixerUpper runs it
+/// with 4291's flags fix in one pass from the innermost text out, so a `contents` it makes isn't
+/// reached by that fix; run after `fix_text` at stage 1, it's the same.
+pub fn legacy_hovers(t: own Tag) -> Tag {
+    match t {
+        Tag.List(items) => {
+            var out = List<Tag>()
+            var items_left = reversed(items)
+            while let e = items_left.pop() {
+                if reads_whole(e) {
+                    let fixed = legacy_hovers(e)
+                    out.push(fixed)
+                } else {
+                    out.push(e)
+                }
+            }
+            return Tag.List(out)
+        },
+        Tag.Compound(m) => {
+            var c = m
+            if let extra = c.remove("extra") {
+                if reads_whole(extra) {
+                    let fixed = legacy_hovers(extra)
+                    c.insert(String("extra"), fixed)
+                } else {
+                    c.insert(String("extra"), extra)
+                }
+            }
+            if let sep = c.remove("separator") {
+                if reads_whole(sep) {
+                    let fixed = legacy_hovers(sep)
+                    c.insert(String("separator"), fixed)
+                } else {
+                    c.insert(String("separator"), sep)
+                }
+            }
+            let typed = hover_typed(c, "hoverEvent")
+            if not c.contains("hoverEvent") {
+                return Tag.Compound(c)
+            }
+            let Tag.Compound(h) = c["hoverEvent"].copy() else return Tag.Compound(c)
+            if not h.contains("value") {
+                // A `show_text`'s contents, as typed.
+                if typed and string_at(h, "action") == some(String("show_text")) and h.contains("contents") and reads_whole(h["contents"]) {
+                    var hc = h
+                    let inner = hc.remove("contents") ?? Tag.End
+                    let fixed = legacy_hovers(inner)
+                    hc.insert(String("contents"), fixed)
+                    c.insert(String("hoverEvent"), Tag.Compound(hc))
+                }
+                return Tag.Compound(c)
+            }
+            let action = if typed { string_at(h, "action") ?? String() } else { String() }
+            if action == "show_text" {
+                var hc = h
+                let v = hc.remove("value") ?? Tag.End
+                hc.insert(String("contents"), v)
+                c.insert(String("hoverEvent"), Tag.Compound(hc))
+            } else {
+                var contents = JavaHashMap<String, Tag>()
+                contents.insert(String("text"), Tag.Str("Legacy hoverEvent: {stable_json(Tag.Compound(h))}"))
+                var placeholder = JavaHashMap<String, Tag>()
+                placeholder.insert(String("action"), Tag.Str(String("show_text")))
+                placeholder.insert(String("contents"), Tag.Compound(contents))
+                c.insert(String("hoverEvent"), Tag.Compound(placeholder))
+            }
+            return Tag.Compound(c)
+        },
+        _ => return t,
+    }
+}
+
+/// `GsonHelper.toStableString` of a tag converted to JSON: compact, each object's members in
+/// the order of their keys.
+pub fn stable_json(t: Tag) -> String {
+    var w = JsonWriter.new()
+    w.tree(sorted_json(t.to_json()))
+    return w.into_string()
+}
+
+fn sorted_json(value: Json) -> Json {
+    return match value {
+        Json.Object(members) => {
+            var out = List<Member>()
+            for m in members {
+                var at = out.len()
+                while at > 0 and key_before(m.key, out[at - 1].key) {
+                    at -= 1
+                }
+                out.insert(at, Member { key: m.key.copy(), value: sorted_json(m.value) })
+            }
+            Json.Object(out)
+        },
+        Json.Array(items) => {
+            var out = List<Json>()
+            for item in items {
+                out.push(sorted_json(item))
+            }
+            Json.Array(out)
+        },
+        _ => value.copy(),
+    }
+}
+
+// Whether key `a` comes before `b` as `String.compareTo` orders them, which UTF-8's bytes keep
+// but for characters past the Basic Multilingual Plane.
+fn key_before(a: String, b: String) -> bool {
+    let n = a.len().min(b.len())
+    for i in 0..n {
+        if a.byte_at(i) != b.byte_at(i) {
+            return a.byte_at(i) < b.byte_at(i)
+        }
+    }
+    return a.len() < b.len()
 }
 
 // The texts in a typed hover event the fixes reach: `show_text`'s contents. A `show_entity`'s

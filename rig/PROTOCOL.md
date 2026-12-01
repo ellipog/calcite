@@ -792,15 +792,47 @@ Calcite answers `unimplemented` for a case that reaches a structure type, a plac
 
 Version 2 added `bearded` and `ring_bearded`.
 
-### `datafix` (v1)
+### `datafix` (v2)
 
-Data saved by an older game, upgraded to 26.3's by vanilla's data fixers, as a structure template is when it loads: `TemplateSource.readStructure` runs `DataFixTypes.STRUCTURE.updateToCurrentVersion` on it.
+Data saved by an older game, upgraded to 26.3's by vanilla's data fixers, as the server upgrades it where it reads it.
 
-Input `{"type": "structure", "snbt": text, "version": v}`. The data is `text`, a compound in SNBT as `TagParser.parseCompoundFully` reads it, or, without `snbt`, the one blob, a gzipped NBT file as `NbtIo.readCompressed` reads it. `v`, optional, is the data version it's upgraded from, a decimal integer as a string, cast to an `int`; without it, it's the data's own `DataVersion`, 500 without one, as `NbtUtils.getDataVersion` reads it.
+Input `{"type": kind, "snbt": text, "version": v, "dimension": d, "generator": g}`. `kind` is a `DataFixTypes` name in lower case:
 
-The output is `{"snbt": s}`, `s` the upgraded compound as `CompoundTag.toString` writes it, its keys sorted. Where the fixers throw, as they do for a text whose JSON is a number, the output is `{"loads": false}`: `TemplateSource.load` logs what reading a template throws and has no template.
+| `kind` | Upgraded as | Version without one |
+| --- | --- | --- |
+| `structure` | `TemplateSource.readStructure` runs `DataFixTypes.STRUCTURE.updateToCurrentVersion` | 500 |
+| `chunk` | `ChunkMap.upgradeChunkTag` through `SimpleRegionStorage.upgradeChunkTag`: as it is if it's as new as the game, else with `__context` put in, `{dimension: d, generator: g}`, `d` the Overworld unless given and `g` only if given, fixed, `__context` taken out, and the game's `DataVersion` put in | -1 |
+| `entity_chunk` | `EntityStorage`, the same with no context | -1 |
+| `poi_chunk` | `SectionStorage`, the same with no context | 1945 |
+| `player` | `PlayerDataStorage.load` runs `DataFixTypes.PLAYER.updateToCurrentVersion`, its `DataVersion` kept | -1 |
+| `level` | `FileFixerUpper.fix` runs `DataFixTypes.LEVEL.updateToCurrentVersion` on level.dat's `Data`, its `DataVersion` kept; the file fixes aren't run | -1 |
+| `world_gen_settings` | `DataFixTypes.WORLD_GEN_SETTINGS.updateToCurrentVersion`, as `LevelDatToSavedDataFileFix` runs it on level.dat's `WorldGenSettings` to 4772, here to the game's version | 1343 |
+| `saved_data_*`, such as `saved_data_raids` | `SavedDataStorage.readTagFromDisk` runs the type's `DataFixTypes` on the file's compound, its `data` and `DataVersion` | 1343 |
+| `stats` | `ServerStatsCounter.parse` runs `DataFixTypes.STATS` on the file's JSON, its `DataVersion` kept | 1343 |
+| `advancements` | `PlayerAdvancements`' codec, `DataFixTypes.wrapCodec`, runs `DataFixTypes.ADVANCEMENTS` on the file's JSON without its `DataVersion` | 1343 |
+
+The data is `text`, a compound in SNBT as `TagParser.parseCompoundFully` reads it, or, without `snbt`, the one blob, a gzipped NBT file as `NbtIo.readCompressed` reads it. `v`, optional, is the data version it's upgraded from, a decimal integer as a string, cast to an `int`; without it, it's the data's own `DataVersion`, or the kind's version above without one, as `NbtUtils.getDataVersion` reads it.
+
+The output is `{"snbt": s}`, `s` the upgraded compound as `CompoundTag.toString` writes it, its keys sorted. For `stats` and `advancements` the data is `json`, read as `LenientJsonParser` reads it, and the output is `{"json": j}`, `j` the upgraded JSON as `JsonElement.toString` writes it with each object's members sorted by name: a fix that renames members collects them into a hash map, so the order it leaves is the map's, and the game reads both kinds into maps. Where the fixers throw, as they do for a text whose JSON is a number, the output is `{"loads": false}`: `TemplateSource.load` logs what reading a template throws and has no template, and a chunk's reader reports it as a crash.
 
 Calcite answers `unimplemented` for data older than 2700, or with a part that only fixes it doesn't port yet reach (D285).
+
+Version 2 added the kinds besides `structure`, and `dimension` and `generator`.
+
+### `filefix` (v1)
+
+A world saved by an older game, upgraded as `Main` upgrades it as the server starts: `validateAndCreateAccess("world")` in a new folder of its own, the universe, `getUnfixedDataTagWithFallback`, then `DataFixers.getFileFixer().fix`, which moves a world saved before data version 4899 into 26.3's layout and upgrades its level data.
+
+Input `{"files": [...], "dirs": [...]}`, with no blobs. Each file is `{"path": name, "snbt": text}`, a compound in SNBT written as a gzipped NBT file, or `{"path": name, "text": text}`, written as UTF-8; each dir is a name, an empty folder made. A name is a path in `world` with `/` between names.
+
+The output is `{"lines": [...], "level": s, "tree": [...]}`, or `"threw"` in place of `"level"`:
+
+- `lines`: what was logged, each `INFO`, `WARN` or `ERROR`, a space and the message, with the universe's path and its separator taken out and `/` between names. `Upgrading progress` lines are left out, since how many there are depends on timing.
+- `level`: the level data `fix` gave, as `CompoundTag.toString` writes it, `LastPlayed` 0.
+- `threw`: what `fix` threw, its class's full name, `: ` and its message, normalized as the lines are.
+- `tree`: every file and folder in the universe afterwards, sorted by path: `{"path": p, "dir": true}` for a folder, `{"path": p, "snbt": s}` for a file that reads as gzipped NBT, `LastPlayed` 0 in a `level.dat`, or `{"path": p, "text": t}` otherwise.
+
+Calcite answers `unimplemented` for a world from before 1.13 with legacy structures in `data`, for world generation settings it can't type and for players older than data version 2700 (D285).
 
 ### `block_entity` (v1)
 
