@@ -113,7 +113,7 @@ import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
 import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKING, VaultConfig, VaultServer, VaultShared}
 import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, names_entity}
 import world.currents.{fluids_at, push as current_push}
-import world.damage.{damage_tag_names, Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_SHIELD, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FIRE, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, resists}
+import world.damage.{damage_tag_names, Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FIRE, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
 import world.knot.{LeashKnot}
 import world.hanging.{FRAME, GLOW_FRAME, Hanging, PAINTING, data_2d, step as hanging_step}
@@ -627,6 +627,9 @@ struct Player {
     next_chat_index: i32 = 0
     chat_spam: Throttler = Throttler()
     command_spam: Throttler = Throttler()
+    // How fast they've thrown stacks out of the creative inventory lately, `dropSpamThrottler`,
+    // `TickThrottler(20, 1480)` (CAL-496).
+    drop_spam: Throttler = Throttler { step: 20, threshold: 1480 }
     // The request for suggestions waiting, by its ID, and whether the budget of one a tick is
     // left, as `ServerCommandSuggestionsProvider` keeps them (CAL-165).
     suggest_request: (i32, String)? = none
@@ -6045,7 +6048,12 @@ impl Network {
                     mobs.push((id, eyes))
                 }
             } else if all.list.is_stand(id) {
-                self.levels[d].unimplemented(String("Nausea from potent sulfur on an armor stand"))
+                // An armor stand takes it too, as `addEffect` doesn't ask `isAffectedByPotions`
+                // (CAL-496).
+                let a = all.list.stand(id)
+                if a.living.alive() {
+                    mobs.push((id, (a.living.body.x, a.living.body.y + f64(a.living.body.eyes), a.living.body.z)))
+                }
             }
         }
         for (id, eyes) in mobs {
@@ -6059,6 +6067,13 @@ impl Network {
                     _ = t.add_effect(lf, nausea.copy(), mut unheard)
                 }
                 all.list.give_back_mob(t)
+            } else if let lent = all.list.lend_stand(id) {
+                var a = lent
+                if let lf = self.living_facts {
+                    var unheard = List<EntitySound>()
+                    _ = a.living.add_effect(lf, nausea.copy(), mut unheard)
+                }
+                all.list.give_back_stand(a)
             }
         }
         self.put_entities(d, all)
@@ -7741,6 +7756,15 @@ impl Network {
             // Given, not sent, by `send_level_events` (D520).
             Heard.Pulse(_) => (List<u8>(), 0.0, 0.0, 0.0, -1.0, -1, false),
             Heard.Sound(s) => {
+                if s.inline {
+                    // A direct holder, written out in full, heard within its fixed range where
+                    // it has one, `SoundEvent.getRange` (CAL-496).
+                    let heard = match s.fixed_range {
+                        some(r) => f64(r),
+                        none => if s.volume > 1.0f32 { f64(16.0f32 * s.volume) } else { 16.0 },
+                    }
+                    return (encode_play(ClientboundSound { sound: SoundHolder { id: 0, name: s.sound.copy(), range: s.fixed_range }, source: s.source, x: i32.saturate(s.x * 8.0), y: i32.saturate(s.y * 8.0), z: i32.saturate(s.z * 8.0), volume: s.volume, pitch: s.pitch, seed: s.seed }), s.x, s.y, s.z, heard, s.except, false)
+                }
                 let id = self.sound_id(s.sound)
                 let range = if s.volume > 1.0f32 { 16.0 * f64(s.volume) } else { 16.0 }
                 if s.entity >= 0 {
@@ -13005,7 +13029,8 @@ impl Network {
         if c.container_id != 0 {
             return true
         }
-        if con.player.mode == GameType.Spectator {
+        // A spectator, or one dead or dying, `isDeadOrDying` (CAL-496).
+        if con.player.mode == GameType.Spectator or not (con.player.entity_data.float(HEALTH) > 0.0f32) {
             self.send_inventory(mut con)
             return true
         }
@@ -13021,7 +13046,7 @@ impl Network {
         var menu = con.player.menu.copy()
         menu.suppress()
         var fx = List<Effect>()
-        var slots = Slots { inv: con.player.inventory.copy(), recipes: self.world.recipes.copy(), used: menu.used }
+        var slots = Slots { inv: con.player.inventory.copy(), recipes: self.world.recipes.copy(), used: menu.used, limited: self.crafting_book(con) }
         let done = menu.click(mut slots, taken, who, slot, i32(c.button), input, mut fx)
         con.player.inventory = slots.inv
         menu.used = slots.used
@@ -13264,7 +13289,7 @@ impl Network {
         let d = con.player.dim
         let menu_held = holds_own(open.opening.kind)
         let held = if menu_held { open.held.copy() } else if open.opening.ender { con.player.ender.items.copy() } else if let boat = open.opening.vehicle { self.boat_items(d, boat) } else { items_of(self.levels[d], open.opening) }
-        var slots = Slots { inv: con.player.inventory.copy(), container: held, kind: open.opening.kind, recipes: self.world.recipes.copy() }
+        var slots = Slots { inv: con.player.inventory.copy(), container: held, kind: open.opening.kind, recipes: self.world.recipes.copy(), limited: self.crafting_book(con) }
         // A merchant's offers, as it has them now, and its menu's picked trade and active offer.
         if let trader = open.opening.trader {
             if d < self.entities.len() {
@@ -13415,7 +13440,7 @@ impl Network {
         var placed = BookPlaced.Nothing
         if kind == INVENTORY_MENU {
             let taken = self.items.take() else return
-            var slots = Slots { inv: con.player.inventory.copy(), recipes: some(r.copy()), used: con.player.menu.used }
+            var slots = Slots { inv: con.player.inventory.copy(), recipes: some(r.copy()), used: con.player.menu.used, limited: self.crafting_book(con) }
             placed = place_recipe(mut slots, placing, recipe, takes, p.use_max, creative, taken, who, mut fx)
             self.items = some(taken)
             con.player.inventory = slots.inv
@@ -14468,7 +14493,8 @@ impl Network {
         if c.container_id != id {
             return true
         }
-        if con.player.mode == GameType.Spectator {
+        // A spectator, or one dead or dying, `isDeadOrDying` (CAL-496).
+        if con.player.mode == GameType.Spectator or not (con.player.entity_data.float(HEALTH) > 0.0f32) {
             self.send_container(mut con)
             return true
         }
@@ -14479,11 +14505,6 @@ impl Network {
             some(open) => (open.menu.slots(), open.opening.kind == LECTERN_MENU),
             none => return true,
         }
-        // A lectern's screen has no slots to click (CAL-229).
-        if lectern {
-            self.levels[con.player.dim].unimplemented(String("A click in a lectern's menu"))
-            return true
-        }
         let slot = i32(c.slot)
         if slot != -1 and slot != OUTSIDE and slot >= i32.wrap(size) {
             return true
@@ -14492,6 +14513,7 @@ impl Network {
         let who = clicker(con)
         self.ready_menu_maps(con)
         var slots = self.container_slots(con)
+        let had_book = lectern and slots.container.len() > 0 and slots.container[0] != none
         var open = con.player.container.take() else return true
         let resync = c.state_id != open.state
         let taken = self.items.take() else {
@@ -14532,7 +14554,12 @@ impl Network {
                 _ => {},
             }
         }
-        if changed {
+        if lectern {
+            // A lectern's book, an ordinary slot of its `bookAccess` (CAL-496): taken out,
+            // `removeItem`'s `onBookItemRemove`, the lectern reset; else only `setChanged`.
+            let gone = had_book and (slots.container.is_empty() or slots.container[0] == none)
+            self.lectern_clicked(con.player.dim, open.opening, gone, changed)
+        } else if changed {
             self.container_changed(mut con, open.opening, slots.container)
         }
         // A furnace's input set, its cooking started again where it's another (CAL-336).
@@ -14574,8 +14601,37 @@ impl Network {
                 self.listen_container(mut con)
             }
             self.broadcast_container(mut con)
+            // A lectern's page, its data slot, after its slot, as `broadcastChanges` has them
+            // (CAL-496).
+            if lectern {
+                self.send_menu_data(mut con, false)
+            }
         }
         return true
+    }
+
+    // What a click in the menu of the lectern `o` opens did to it, in the level `d` (CAL-496): its
+    // book taken out, `gone`, `bookAccess.removeItem`'s `onBookItemRemove` then the slot's
+    // `setChanged`, as `take_lectern_book` has them; else, where the slot was set or clicked,
+    // `changed`, its `setChanged`, telling the comparators by it.
+    fn lectern_clicked(mut self, d: usize, o: Opening, gone: bool, changed: bool) {
+        let (x, y, z) = o.at else return
+        let shared = self.levels[d].shared_env() else return
+        let Env { facts: f, .. } = shared.value
+        if gone {
+            match take_lectern_book(f, mut self.levels[d], x, y, z) {
+                ok(_) => {},
+                err(thrown) => self.levels[d].unimplemented(thrown.message),
+            }
+            return
+        }
+        if changed {
+            let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
+            match update_output_signal(f, mut self.levels[d], state, x, y, z) {
+                ok => {},
+                err(thrown) => self.levels[d].unimplemented(thrown.message),
+            }
+        }
     }
 
     // What the chest at `pos` of the level `d` holds now that a copper golem took or put items
@@ -15433,9 +15489,10 @@ impl Network {
     // `handleSetCreativeModeSlot`, its stack read first as the packet's codec reads it, which
     // stops the connection where it doesn't read: a player with infinite materials puts a stack
     // in a slot of their inventory menu, from 1 to 45, where it's no more than its item stacks
-    // to. What's thrown out, under 0, is dropped as an item, which Calcite has no entities for
-    // yet, so it's gone. A stack with a component whose stream Calcite doesn't read yet is let
-    // be, with a warning.
+    // to. What's thrown out, under 0, is dropped as an item thrown from their hand, its swing
+    // predicted by their client, `drop(stack, true, PREDICTED)`, where they've not thrown too
+    // much lately, `dropSpamThrottler`, else it's let be with a warning (CAL-496). A stack with a
+    // component whose stream Calcite doesn't read yet is let be, with a warning.
     fn creative_slot(mut self, con: mut Connection, c: ServerboundSetCreativeModeSlot) -> bool {
         var stack: Tag? = none
         var valid_data = true
@@ -15465,11 +15522,25 @@ impl Network {
             let n = usize.wrap(slot)
             var fx = List<Effect>()
             let codecs = self.items.take() else return true
-            put_by_player(mut con.player.inventory, self.world.recipes.copy(), n, stack, codecs, mut fx)
+            let book = self.crafting_book(con)
+            put_by_player(mut con.player.inventory, self.world.recipes.copy(), book, n, stack, codecs, mut fx)
             self.items = some(codecs)
             self.menu_effects(mut con, fx)
+            // An equip sound goes out as `onEquipItem` plays it, before what `broadcastChanges`
+            // then sends, the recipes and advancements the stack unlocks (CAL-496).
+            let d = con.player.dim
+            self.send_level_events_with(d, mut con)
             con.player.menu.set_remote(n, stack)
             self.broadcast_inventory(mut con)
+        } else if slot < 0 and valid_data {
+            if con.player.drop_spam.is_under_threshold() {
+                con.player.drop_spam.increment()
+                if let s = stack {
+                    self.drop_item(mut con, s, true, false)
+                }
+            } else {
+                self.logs.push(Entry.warn("Player {player_name(con)} was dropping items too fast in creative mode, ignoring."))
+            }
         }
         return true
     }
@@ -16065,6 +16136,7 @@ impl Network {
         let alive = self.keep_alive(mut con, now)
         con.player.chat_spam.tick()
         con.player.command_spam.tick()
+        con.player.drop_spam.tick()
         // `ServerCommandSuggestionsProvider.tick`: a request a tick (CAL-165).
         con.player.suggest_budget = true
         return some(alive)
@@ -20231,7 +20303,8 @@ impl Network {
     // enchantments change its damage, `modifyDamage`, and its knockback, `getKnockback`, against
     // the mob; where it hurt it, what the mob wears does after, `mob_worn_on_mob`, then what the
     // enchantments do to it, `mob_weapon_on_mob`, `doPostAttackEffects` (CAL-214). A mace's
-    // smash is said to be missing.
+    // smash is `mace_smash`, its bonus added past the enchantments', and smashes once the
+    // knockback's done, `mob_smash_mob` (CAL-496).
     fn mob_attack_mob(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, ax: f64, ay: f64, az: f64) -> LevelEntities {
         var all = es
         if not all.list.is_mob(id) {
@@ -20251,13 +20324,15 @@ impl Network {
         let this = attacker.loot_entity()
         let uuid = attacker.living.body.uuid
         let zombie = attacker.zombie_class()
-        let smash = stack_item(held.copy()) == "minecraft:mace" and attacker.living.body.fall > 1.5
+        let fall = attacker.living.body.fall
+        let smash = stack_item(held.copy()) == "minecraft:mace" and fall > 1.5
         var damage = f32.nearest(attacker.living.attributes.value(attribute_id(String("attack_damage")) ?? 0))
         let raw_knock = f32.nearest(attacker.living.attributes.value(attribute_id(String("attack_knockback")) ?? 0))
         let turn = attacker.living.body.y_rot * 0.017453292f32
         var kind = -1
         if let lf = self.living_facts {
-            kind = lf.damage.id("mob_attack")
+            // `MaceItem.getItemDamageSource`: a smash is `mace_smash` (CAL-496).
+            kind = if smash { lf.damage.id("mace_smash") } else { lf.damage.id("mob_attack") }
         }
         var enchanted = false
         if let items = self.items {
@@ -20277,9 +20352,6 @@ impl Network {
         if kind < 0 {
             return all
         }
-        if smash {
-            self.levels[d].unimplemented(String("A mace's smash in a mob's attack on a mob"))
-        }
         var source = Damage { kind: kind, cause: id, direct: id, at: some((ax, ay, az)), living_cause: true, mob: some(uuid), tamed_by: all.list.mob(id).tame_owner(), cause_species: all.list.mob(id).species }
         // Its damage as its weapon's enchantments change it against the mob, `modifyDamage`.
         if enchanted and all.list.is_mob(target) {
@@ -20288,6 +20360,19 @@ impl Network {
                 all = back
                 damage = changed
             }
+        }
+        // A mace's smash bonus, `MaceItem.getAttackDamageBonus`, as `mob_smash_bonus` has it on a
+        // player, density's against the mob (CAL-496).
+        if smash {
+            var bonus = if fall <= 3.0 { 4.0 * fall } else if fall <= 8.0 { 12.0 + 2.0 * (fall - 3.0) } else { 22.0 + fall - 8.0 }
+            if enchanted and all.list.is_mob(target) {
+                if let stack = held.copy() {
+                    let (back, per) = self.mob_enchanted_on_mob(all, d, id, target, stack, "minecraft:smash_damage_per_fallen_block", 0.0f32)
+                    all = back
+                    bonus = bonus + f64(per) * fall
+                }
+            }
+            damage = damage + f32.nearest(bonus)
         }
         let villager = all.list.mob(target).species == VILLAGER
         // `Zombie.killedEntity`: on normal or hard, a zombie turns a villager it kills into a
@@ -20348,6 +20433,9 @@ impl Network {
                 a.living.body.vz = a.living.body.vz * 0.6
                 all.list.give_back_mob(a)
             }
+        }
+        if smash {
+            all = self.mob_smash_mob(all, d, id, target)
         }
         // What the mob wears does after, then what its weapon's enchantments do to it,
         // `doPostAttackEffects`.
@@ -21168,6 +21256,67 @@ impl Network {
         }
         self.put_entities(d, es)
         self.living_facts = some(lf)
+    }
+
+    // `MaceItem.hurtEnemy` of the mob `id`'s smash on the mob `target` of the level `d`, of `es`
+    // (CAL-496), as `mob_hurt_enemy` has it on a player: its motion up 0.01 and its impulse kept,
+    // the smash's sound where the mob it hit is on the ground or not, level event 2013 at the
+    // block that mob's on, and each player, then each living entity, whose box meets its own 3.5
+    // larger each way, but the two of them and a marker armor stand, pushed away from it.
+    fn mob_smash_mob(mut self, es: own LevelEntities, d: usize, id: i32, target: i32) -> LevelEntities {
+        var all = es
+        if not all.list.is_mob(target) {
+            return all
+        }
+        let hit = all.list.mob(target).living.body.copy()
+        var mob = all.list.lend_mob(id) else return all
+        let (x, y, z) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
+        mob.living.body.vy = f64(0.01f32)
+        var impact = (x, y, z)
+        if let at = mob.living.impulse_at {
+            let (_, iy, _) = at
+            if iy <= y {
+                impact = at
+            }
+        }
+        mob.living.impulse_grace = mob.living.impulse_grace.max(40)
+        mob.living.impulse_at = some(impact)
+        let fell = mob.living.body.fall
+        let source = mob.living.body.sound_source
+        all.list.give_back_mob(mob)
+        var sound = "item.mace.smash_air"
+        if hit.on_ground {
+            sound = if fell > 5.0 { "item.mace.smash_ground_heavy" } else { "item.mace.smash_ground" }
+        }
+        self.levels[d].play_sound_from_source(String(sound), x, y, z, source, 1.0f32, 1.0f32)
+        let shared = self.levels[d].shared_env() else return all
+        let Env { facts: f, .. } = shared.value
+        let t = self.item_facts.take() else return all
+        let (ox, oy, oz) = on_pos_of(f, t, self.levels[d], hit.support, hit.x, hit.y, hit.z, 1.0e-5f32)
+        self.item_facts = some(t)
+        self.levels[d].level_event(2013, ox, oy, oz, 750)
+        self.send_level_events(d)
+        let around = hit.bounding_box().inflate(3.5, 3.5, 3.5)
+        self.smash_players(d, none, id, target, (hit.x, hit.y, hit.z), around, fell)
+        let lf = self.living_facts.take() else return all
+        for near in all.list.find_living(around, target) {
+            if near == id {
+                continue
+            }
+            if all.list.is_stand(near) {
+                var a = all.list.lend_stand(near) ?? panic("an armor stand a smash pushed went missing")
+                if not a.marker() {
+                    smash_push(mut a.living, lf, hit.x, hit.y, hit.z, fell)
+                }
+                all.list.give_back_stand(a)
+            } else if all.list.is_mob(near) {
+                var m = all.list.lend_mob(near) ?? panic("a mob a smash pushed went missing")
+                smash_push(mut m.living, lf, hit.x, hit.y, hit.z, fell)
+                all.list.give_back_mob(m)
+            }
+        }
+        self.living_facts = some(lf)
+        return all
     }
 
     // A projectile's hit on the boat or minecart `id` of the level `d` by `amount` of `source`
@@ -28960,6 +29109,7 @@ impl Network {
             if let m = made.take() {
                 var zv = m
                 zv.turned_from(lf, villager)
+                self.converted_heard(d, mut zv, false)
                 maker.spawning_in(mut zv, biome)
                 made = some(zv)
             }
@@ -29039,6 +29189,7 @@ impl Network {
             if let m = made.take() {
                 var v = m
                 v.cured_from(lf, zv)
+                self.converted_heard(d, mut v, false)
                 maker.spawning_in(mut v, biome)
                 if not bound.is_empty() {
                     if let shared = self.levels[d].shared_env() {
@@ -29177,6 +29328,7 @@ impl Network {
                 }
                 let zombie_from = from.zombie_class()
                 c.converted_from(lf, from, true)
+                self.converted_heard(d, mut c, false)
                 if mid_tick {
                     // `Hoglin.finishConversion`'s and `AbstractPiglin.finishConversion`'s: nausea for
                     // 10 seconds.
@@ -29270,6 +29422,7 @@ impl Network {
             if let m = made.take() {
                 var c = m
                 c.converted_from(lf, old, false)
+                self.converted_heard(d, mut c, false)
                 if species == ZOMBIFIED_PIGLIN {
                     c.can_pick_up_loot = old.can_pick_up_loot
                     c.default_equipment(mut old.living.body.random)
@@ -29348,6 +29501,7 @@ impl Network {
             if let m = made.take() {
                 var c = m
                 c.converted_from(lf, old, false)
+                self.converted_heard(d, mut c, false)
                 maker.spawning_in(mut c, biome)
                 made = some(c)
             }
@@ -30170,6 +30324,7 @@ impl Network {
             if let m = made.take() {
                 var c = m
                 c.converted_from(lf, old, false)
+                self.converted_heard(d, mut c, false)
                 made = some(c)
             }
         }
@@ -30235,6 +30390,23 @@ impl Network {
         self.put_entities(d, es)
     }
 
+    // The sounds the mob `m` made in the level `d` as it took the effects of what it was converted
+    // from, `converted_sounds`, `MobEffect.onEffectAdded`'s, played then, before it's added
+    // (CAL-496): where it is, or at the level's origin where it's split from a cube, `at_origin`,
+    // as `SPLIT_ON_DEATH` takes them before the new cube's placed. They're sent at once, as
+    // `playSound` sends them, so they come before the new mob's added (CAL-496).
+    fn converted_heard(mut self, d: usize, m: mut Mob, at_origin: bool) {
+        if m.converted_sounds.is_empty() {
+            return
+        }
+        for s in m.converted_sounds {
+            let (x, y, z) = if at_origin { (0.0, 0.0, 0.0) } else { (s.x, s.y, s.z) }
+            self.levels[d].play_sound_from_source(s.sound.copy(), x, y, z, s.source, s.volume, s.pitch)
+        }
+        m.converted_sounds.clear()
+        self.send_level_events(d)
+    }
+
     // The smaller cubes a slime splits into as it's taken out dying, in the level `d` (D430), as
     // `convertTo` makes each: of the next ID, made as a mob of its type is, `EntityType.create`,
     // with what `convertCommon` took from it; of half its size, its health full,
@@ -30252,6 +30424,7 @@ impl Network {
             var cube = Mob.made(lf, facts, s.species, s.kind, id, seed, x, y, z)
             self.mob_facts = some(facts)
             cube.convert_from(lf, s.common)
+            self.converted_heard(d, mut cube, true)
             cube.set_slime_size(s.size, true)
             cube.living.snap_to(x, y, z, yaw, 0.0f32)
             self.add_mob(d, cube)
@@ -47442,37 +47615,6 @@ impl Network {
         return some((s, b, dealt, at))
     }
 
-    // A riptide spin's hit on the mob `id` of the level `d`, `doAutoAttackOnTouch`, which is
-    // `Player.attack` (CAL-214), in the middle of the player `con`'s tick, `checkAutoSpinAttack`,
-    // so with their connection out throughout: as `attack_mob`, but a sweep, which needs a sword
-    // in their main hand and the ground under them, is said to be missing, and the explosions
-    // its enchantments queue go off without them, said to be missing too.
-    fn spin_hit_mob(mut self, con: mut Connection, d: usize, id: i32) {
-        let struck = self.mob_struck(mut con, d, id)
-        let (s, _, dealt, at) = struck else return
-        if s.sweep and s.hurt {
-            self.levels[d].unimplemented(String("A riptide spin's sweep"))
-        }
-        self.spin_bursts(d)
-        if not s.hurt {
-            return
-        }
-        self.follow_looks(mut con, d, s)
-        self.spin_bursts(d)
-        self.attack_after(mut con, d, s, dealt, at)
-    }
-
-    // The explosions queued in `bursts` gone off in the level `d` while the player who set them
-    // off is out of the others, said to be missing, as they'd be pushed and hurt by them too
-    // (CAL-214).
-    fn spin_bursts(mut self, d: usize) {
-        if self.bursts.is_empty() {
-            return
-        }
-        self.levels[d].unimplemented(String("Explosions a riptide spin's hit sets off"))
-        self.run_bursts(d)
-    }
-
     // `Player.attack` on the player in the slot `t` by the player in the slot `slot`, in the
     // level `d` (CAL-162), each connection out of the others only while what's done to it is:
     // `swing`, of the target's view, `player_view`, the armor effectiveness of an enchanted
@@ -48272,8 +48414,8 @@ impl Network {
     // it, a magic boost, where there's any to do (D438). A mace's smash, where they can smash,
     // `canSmashAttack`, is a `mace_smash` damage, `getItemDamageSource`, its bonus added past the
     // knockback attack's sound, before a critical hit's, `smash_bonus` (D443); a weapon's own
-    // damage type, `minecraft:damage_type`, is said to be missing. What it'll do, not yet hurt, or
-    // none where it has no damage to do.
+    // damage type, `minecraft:damage_type`, comes first, `getDamageSource` (CAL-496). What it'll
+    // do, not yet hurt, or none where it has no damage to do.
     fn swing(mut self, con: mut Connection, d: usize, living: mut Living, this: LootEntity) -> Struck? {
         var armored = false
         if let items = self.items {
@@ -48301,9 +48443,12 @@ impl Network {
         let held = weapon_of(con)
         let item = stack_item(held.copy())
         let smash = item == "minecraft:mace" and can_smash(con)
+        // `ItemStack.getDamageSource` (CAL-496): the weapon's own damage type,
+        // `minecraft:damage_type`, ahead of a mace's smash and the player's attack.
+        var item_kind = -1
         if let s = held.copy() {
-            if items.component(s, String("minecraft:damage_type")) != none {
-                self.levels[d].unimplemented(String("Weapons' own damage types"))
+            if let Tag.Str(typed) = items.component(s, String("minecraft:damage_type")) ?? Tag.End {
+                item_kind = lf.damage.id_named(typed.copy())
             }
         }
         let enchanted = match held.copy() {
@@ -48316,7 +48461,9 @@ impl Network {
         var source = Damage.player_attack(lf.damage, me, con.player.x, con.player.y, con.player.z, (who.most, who.least), con.player.abilities.instabuild)
         let eyes = scaled_eye_height(con.player.entity_data.number(POSE_ID), con.player.scale)
         source.aim = some(Aim { eyes: (con.player.x, con.player.y + eyes, con.player.z), look: view_vector(con.player.x_rot, con.player.y_rot), feet: (con.player.x, con.player.y, con.player.z) })
-        if smash {
+        if item_kind >= 0 {
+            source.kind = item_kind
+        } else if smash {
             source.kind = lf.damage.id("mace_smash")
         }
         let strength = strength_scale(con)
@@ -49909,8 +50056,14 @@ impl Network {
                 ward.armor = self.weapon_armor(d, con, mob.living, it, held, mut missing)
             }
         }
-        // Whether a villager's ambient sound's timer would let it say yes or no (CAL-160).
-        let gate = mob.ambient_sound_time > -mob.ambient_interval + 20
+        // Whether the player has a payment in the menu of the merchant they hurt, which is told
+        // of it as its hurt prices its offers again (CAL-496).
+        mob.trade_pays = false
+        if trader_of(con) == some(mob.living.body.id) {
+            if let open = con.player.container {
+                mob.trade_pays = (open.held.len() > 0 and open.held[0] != none) or (open.held.len() > 1 and open.held[1] != none)
+            }
+        }
         if mob.spikes(lf.damage, source) and source.direct == con.player.entity_id {
             // A guardian's spikes, before it's hurt, `Guardian.hurtServer` (CAL-200): the player
             // hurt by its thorns, 2, `thorns(this)`, caused and dealt by it where it is.
@@ -49934,6 +50087,7 @@ impl Network {
             some(p) => mob.hurt_part(lf, lf.damage, source, amount, now, ward, p, mut sounds, mut missing),
             none => mob.hurt(lf, lf.damage, source, amount, now, ward, mut sounds, mut missing),
         }
+        mob.trade_pays = false
         if source.player != none {
             dealt_counted(mut con, h)
         }
@@ -49944,7 +50098,7 @@ impl Network {
         let attacker = con.player.entity_id
         // The sounds of its `actuallyHurt` first, an armadillo's rolling up, then its damage event
         // and the rest (CAL-160).
-        let k = self.play_until(d, sounds, 0, h.early)
+        var k = self.play_until(d, sounds, 0, h.early)
         // A wolf's armor worn by what it took, before its damage event (CAL-201).
         let wearers = if es.trackers.contains(id) { es.trackers[id].seen_by.copy() } else { List<i32>() }
         self.wear_body_now(d, wearers, mut mob, items)
@@ -49952,11 +50106,24 @@ impl Network {
         if h.repriced {
             // A villager's offers priced again for the player trading with it, who hurt it, what
             // their payments buy made again, and the offers sent them, `updateSpecialPrices`,
-            // before its anger (CAL-160). Its yes or no there, where its ambient sound's timer
-            // let it say one before its hurt put it back, is missing.
+            // before its anger (CAL-160). Its yes or no there, where it said one, yes where the
+            // payments buy something, `notifyTradeUpdated` (CAL-496).
             let told = self.resold(mut con)
-            if gate and not told.is_empty() {
-                self.levels[d].unimplemented(String("A villager's yes or no as the player trading with it hurts it, notifyTradeUpdated"))
+            if let i = h.trade_said {
+                var valid = false
+                for e in told {
+                    if let Effect.TradeUpdated(v) = e {
+                        valid = v
+                    }
+                }
+                k = self.play_until(d, sounds, k, i)
+                if i < sounds.len() {
+                    var said = sounds[i].copy()
+                    said.sound = String(if valid { "entity.villager.yes" } else { "entity.villager.no" })
+                    self.play_item_sound(d, said)
+                    k = i + 1
+                }
+                self.send_level_events_with(d, mut con)
             }
             self.send_offers(mut con, mob.offers(), mob.villager_level(), mob.villager_xp, true)
         }
@@ -56495,7 +56662,8 @@ impl Network {
             var fx = List<Effect>()
             if let items = self.items.take() {
                 let recipes = self.world.recipes.copy()
-                put_by_player(mut con.player.inventory, recipes, usize.wrap(id - 499), stack, items, mut fx)
+                let book = self.crafting_book(con)
+                put_by_player(mut con.player.inventory, recipes, book, usize.wrap(id - 499), stack, items, mut fx)
                 self.items = some(items)
             }
             // The grid's `setItem` tells the menu, then `SlotAccess.set` tells it again,
@@ -62656,7 +62824,8 @@ impl Network {
                         var fx = List<Effect>()
                         if let items = self.items.take() {
                             let recipes = self.world.recipes.copy()
-                            inventory_slots_changed(mut con.player.inventory, recipes, items, mut fx)
+                            let book = self.crafting_book(con)
+                            inventory_slots_changed(mut con.player.inventory, recipes, book, items, mut fx)
                             self.items = some(items)
                         }
                         self.menu_effects(mut con, fx)
@@ -62684,7 +62853,8 @@ impl Network {
                 var fx = List<Effect>()
                 if let items = self.items.take() {
                     let recipes = self.world.recipes.copy()
-                    inventory_slots_changed(mut con.player.inventory, recipes, items, mut fx)
+                    let book = self.crafting_book(con)
+                    inventory_slots_changed(mut con.player.inventory, recipes, book, items, mut fx)
                     self.items = some(items)
                 }
                 self.menu_effects(mut con, fx)
@@ -69142,13 +69312,7 @@ impl Network {
             }
             if let Tag.Compound(c) = k {
                 if c.contains("sound") {
-                    match c["sound"] {
-                        Tag.Str(s) => {
-                            let sound = if s.starts_with("minecraft:") { s[10..].copy() } else { s.copy() }
-                            self.levels[d].play_sound_except(sound, con.player.x, con.player.y, con.player.z, PLAYERS, 1.0f32, 1.0f32, con.player.entity_id)
-                        },
-                        _ => self.levels[d].unimplemented(String("A spear's own sound event")),
-                    }
+                    self.play_holder(d, c["sound"].copy(), con.player.x, con.player.y, con.player.z, PLAYERS, con.player.entity_id)
                 }
             }
         }
@@ -69815,10 +69979,10 @@ impl Network {
 
     // `LivingEntity.aiStep`'s spin (CAL-214): where the player's spinning, a tick less of it, then
     // `checkAutoSpinAttack` over their box before they travelled, `before`, and now: of what's in
-    // it but them, not spectating, `getEntities`, the first that's living ends the spin, their
-    // motion turned back to a fifth of itself, and its hit by them, `doAutoAttackOnTouch`, is
-    // said missing; with nothing in it, the spin ends where they hit something across,
-    // `horizontalCollision`. Its end, their living flag 4 off and its damage and trident gone.
+    // it but them, not spectating, `getEntities`, the first that's living is hit by them,
+    // `doAutoAttackOnTouch`, a mob, a player or an armor stand (CAL-496), which ends the spin,
+    // their motion turned back to a fifth of itself; with nothing in it, the spin ends where they
+    // hit something across, `horizontalCollision`. Its end, their living flag 4 off and its damage and trident gone.
     fn spin_tick(mut self, con: mut Connection, before: Aabb) {
         if con.player.spin_ticks <= 0 {
             return
@@ -69832,7 +69996,7 @@ impl Network {
         var living = false
         var hit = -1
         var hit_mob = false
-        var hit_player = false
+        var hit_player: usize? = none
         if d < self.entities.len() and self.entities[d] != none {
             let es = self.take_entities(d)
             for id in es.list.in_box_order(b) {
@@ -69847,7 +70011,7 @@ impl Network {
                     }
                     met = true
                     living = true
-                    hit_player = true
+                    hit_player = some(slot)
                     break
                 }
                 met = true
@@ -69861,10 +70025,22 @@ impl Network {
             self.put_entities(d, es)
         }
         if living {
-            if hit_mob {
-                self.spin_hit_mob(mut con, d, hit)
-            } else {
-                self.levels[d].unimplemented(String(if hit_player { "A riptide spin's hit on a player" } else { "A riptide spin's hit on an armor stand" }))
+            // `doAutoAttackOnTouch` is `Player.attack`, made as their attack packet's is, with
+            // them back among the others while it's made, so its sweep and the explosions it sets
+            // off reach them, and what it sends them goes out in its place (CAL-496).
+            let slot = con.conn.slot()
+            if slot < self.connections.len() and self.connections[slot] == none {
+                self.connections[slot] = some(con.copy())
+                if let t = hit_player {
+                    self.attack_player(slot, t, d)
+                } else if hit_mob {
+                    self.attack_mob(slot, d, hit)
+                } else {
+                    self.attack_stand(slot, d, hit)
+                }
+                if let back = self.connections[slot].take() {
+                    con = back
+                }
             }
             con.player.spin_ticks = 0
             con.player.vx = con.player.vx * -0.2
@@ -72270,6 +72446,44 @@ impl Network {
         return items.component(stack, name)
     }
 
+    // `level.playSound(except, x, y, z, sound, source, 1, 1)` in the level `d` of `holder`, a
+    // `Holder<SoundEvent>` as a component writes it (CAL-496): a sound event by its name, or one
+    // written out in full, its `sound_id` and its fixed `range` where it has one, sent so.
+    fn play_holder(mut self, d: usize, holder: Tag, x: f64, y: f64, z: f64, source: i32, except: i32) {
+        match holder {
+            Tag.Str(s) => {
+                let sound = if s.starts_with("minecraft:") { s[10..].copy() } else { s.copy() }
+                self.levels[d].play_sound_except(sound, x, y, z, source, 1.0f32, 1.0f32, except)
+            },
+            Tag.Compound(c) => {
+                if not c.contains("sound_id") {
+                    return
+                }
+                let Tag.Str(id) = c["sound_id"] else return
+                let name = if id.contains(":") { id.copy() } else { "minecraft:{id}" }
+                let range: f32? = if c.contains("range") { c["range"].number_float() } else { none }
+                self.levels[d].play_inline_sound_except(name, range, x, y, z, source, 1.0f32, 1.0f32, except)
+            },
+            _ => {},
+        }
+    }
+
+    // The recipe book of the player `con` where the game rule `limited_crafting` is on, which their
+    // crafting grids make only what they know of, `setRecipeUsed`; none where it's off (CAL-496).
+    fn crafting_book(self, con: Connection) -> RecipeBook? {
+        if not self.world.game_rules.flag("limited_crafting") {
+            return none
+        }
+        return some(con.player.recipe_book.copy())
+    }
+
+    // Whether the damage type `kind` is in `set`, a `HolderSet<DamageType>` as a component writes
+    // it, `HolderSet.contains` (CAL-496).
+    fn damage_set_has(self, set: Tag, kind: i32) -> bool {
+        let items = self.items else return false
+        return items.synced_set_has("damage_type", set, kind)
+    }
+
     // `startUsingItem` of the player's hand `hand` for `ticks` (D519): where it holds something
     // and they use nothing, they use it for its use's ticks, `getUseDuration`, those who see them
     // sent the stack, `updatePlayersWithNewEquipment`, and their living flags set, the off hand's
@@ -72545,22 +72759,10 @@ impl Network {
         self.piercing_effects(mut con)
         if let Tag.Compound(c) = p {
             if hit and c.contains("hit_sound") {
-                match c["hit_sound"] {
-                    Tag.Str(s) => {
-                        let sound = if s.starts_with("minecraft:") { s[10..].copy() } else { s.copy() }
-                        self.levels[d].play_sound_from_source(sound, con.player.x, con.player.y, con.player.z, PLAYERS, 1.0f32, 1.0f32)
-                    },
-                    _ => self.levels[d].unimplemented(String("A piercing weapon's own sound event")),
-                }
+                self.play_holder(d, c["hit_sound"].copy(), con.player.x, con.player.y, con.player.z, PLAYERS, -1)
             }
             if c.contains("sound") {
-                match c["sound"] {
-                    Tag.Str(s) => {
-                        let sound = if s.starts_with("minecraft:") { s[10..].copy() } else { s.copy() }
-                        self.levels[d].play_sound_except(sound, con.player.x, con.player.y, con.player.z, PLAYERS, 1.0f32, 1.0f32, con.player.entity_id)
-                    },
-                    _ => self.levels[d].unimplemented(String("A piercing weapon's own sound event")),
-                }
+                self.play_holder(d, c["sound"].copy(), con.player.x, con.player.y, con.player.z, PLAYERS, con.player.entity_id)
             }
         }
         self.send_level_events_with(d, mut con)
@@ -72571,8 +72773,7 @@ impl Network {
     // `Player.stabAttack` of the player's spear in the hand `hand` on the mob `s` names, as
     // `damageEntities` has it (CAL-214): `mob_struck_by`; where it's to be dismounted, it off what
     // it rides, `stab_dismount`; then, where it did any of those, the attack's look,
-    // `follow_looks`, its enchantments' explosions, said to be missing as a spin's are, and the
-    // rest, `attack_after`.
+    // `follow_looks`, its enchantments' explosions, `stab_bursts`, and the rest, `attack_after`.
     // A spear in their off hand is said to be missing, as its wear and enchantments are their main
     // hand's. Whether it did anything.
     fn player_stab_mob(mut self, con: mut Connection, d: usize, s: Stab, hand: i32) -> bool {
@@ -72592,9 +72793,9 @@ impl Network {
         if not st.hurt and not s.knocks and not dismounted {
             return false
         }
-        self.stab_bursts(d)
+        self.stab_bursts(mut con, d)
         self.follow_looks(mut con, d, st)
-        self.stab_bursts(d)
+        self.stab_bursts(mut con, d)
         self.attack_after(mut con, d, st, dealt, at)
         return true
     }
@@ -72692,7 +72893,7 @@ impl Network {
             }
             self.send_level_events_with(d, mut con)
         }
-        self.stab_bursts(d)
+        self.stab_bursts(mut con, d)
         self.attack_after(mut con, d, st, dealt, at)
         return true
     }
@@ -73057,8 +73258,9 @@ impl Network {
 
     // `ServerPlayer.getKnownSpeed` of the player `con` (CAL-214), a tick's: their client's last
     // movement, `lastKnownClientMovement`, where they ride nothing or steer what they ride; else
-    // what they ride's, `Entity.getKnownSpeed`, its move over its last tick, `computeSpeed`. Where
-    // another player rides it too, who may steer it and whose it'd be, that's said to be missing.
+    // what they ride's, `Entity.getKnownSpeed`: where another player rides it and steers it, its
+    // controlling passenger, that player's last movement (CAL-496), else its move over its last
+    // tick, `computeSpeed`.
     fn player_known_speed(mut self, con: Connection) -> (f64, f64, f64) {
         let theirs = (con.player.known_x, con.player.known_y, con.player.known_z)
         let vehicle = con.player.vehicle else return theirs
@@ -73066,10 +73268,11 @@ impl Network {
             return theirs
         }
         let d = con.player.dim
-        for c in self.connections {
-            if let other = c {
-                if other.player.entity_id != con.player.entity_id and other.player.vehicle == some(vehicle) {
-                    self.levels[d].unimplemented(String("A spear's charge riding with another player"))
+        for slot in 0..self.connections.len() {
+            let other = self.connections[slot].copy() else continue
+            if other.player.entity_id != con.player.entity_id and other.player.dim == d and other.player.vehicle == some(vehicle) {
+                if self.steered_of(other) != none {
+                    return (other.player.known_x, other.player.known_y, other.player.known_z)
                 }
             }
         }
@@ -73203,23 +73406,31 @@ impl Network {
         con.player.hurt_mob = some(s.target)
         con.player.hurt_mob_stamp = con.player.own_ticks
         // What the spear's enchantments and what they wear do after a hurt,
-        // `doPostAttackEffectsWithItemSource`, and their explosions, said to be missing as a
-        // spin's are.
+        // `doPostAttackEffectsWithItemSource`, and their explosions.
         if hurt {
             self.player_post_attack(mut con, t, d)
-            self.stab_bursts(d)
+            self.stab_bursts(mut con, d)
         }
         self.attack_after(mut con, d, st, dealt, at)
         return true
     }
 
-    // The explosions queued in `bursts` gone off in the level `d` while the player whose spear
-    // set them off is out of the others, said to be missing, as a spin's are (CAL-214).
-    fn stab_bursts(mut self, d: usize) {
+    // The explosions queued in `bursts` gone off in the level `d` while the player `con` whose
+    // spear set them off is out of the others, as their tick has them (CAL-214): with them back
+    // among the others while they go off, so they push and hurt them too (CAL-496).
+    fn stab_bursts(mut self, con: mut Connection, d: usize) {
         if self.bursts.is_empty() {
             return
         }
-        self.levels[d].unimplemented(String("Explosions a spear's charge sets off"))
+        let slot = con.conn.slot()
+        if slot < self.connections.len() and self.connections[slot] == none {
+            self.connections[slot] = some(con.copy())
+            self.run_bursts(d)
+            if let back = self.connections[slot].take() {
+                con = back
+            }
+            return
+        }
         self.run_bursts(d)
     }
 
@@ -73737,19 +73948,8 @@ impl Network {
             return 0.0f32
         }
         let d = con.player.dim
-        if c.contains("bypassed_by") {
-            match c["bypassed_by"] {
-                Tag.Str(s) => {
-                    if s == "#minecraft:bypasses_shield" {
-                        if lf.damage.is(source.kind, BYPASSES_SHIELD) {
-                            return 0.0f32
-                        }
-                    } else {
-                        self.levels[d].unimplemented(String("A blocks_attacks bypassed_by other than #minecraft:bypasses_shield"))
-                    }
-                },
-                _ => self.levels[d].unimplemented(String("A blocks_attacks bypassed_by other than #minecraft:bypasses_shield")),
-            }
+        if c.contains("bypassed_by") and self.damage_set_has(c["bypassed_by"], source.kind) {
+            return 0.0f32
         }
         let (pierces, direct_living) = self.direct_marks(d, source.direct)
         if pierces {
@@ -73784,8 +73984,7 @@ impl Network {
             if angle > f64(0.017453292f32 * widest) {
                 continue
             }
-            if r.contains("type") {
-                self.levels[d].unimplemented(String("A blocks_attacks damage reduction of some damage types alone"))
+            if r.contains("type") and not self.damage_set_has(r["type"], source.kind) {
                 continue
             }
             let base = if r.contains("base") { r["base"].number_float() ?? 0.0f32 } else { 0.0f32 }
@@ -76617,7 +76816,7 @@ fn respawned_player(old: Player, information: ClientInformation, random: own Leg
     status.sent_xp = -1
     let inventory = if keeps { old.inventory.copy() } else { Inventory.empty() }
     let selected = if keeps { old.selected } else { 0 }
-    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: old.data.copy(), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker }
+    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: old.data.copy(), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker }
 }
 
 // What a player's saved data `d` says of their death (D427): the ticks they've been dead,
