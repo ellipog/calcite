@@ -1,0 +1,1056 @@
+/// The text filter vanilla's dedicated server sends players' chat, signs, books and anvil names
+/// to, `ServerTextFilter`, made from `text-filtering-config` and `text-filtering-version`: the
+/// config read as `LegacyTextFilter` (version 0) or `PlayerSafetyServiceTextFilter` (version 1)
+/// reads it, each text POSTed as JSON to the service, and its answer made a `FilteredText`, the
+/// text and a `FilterMask` of what to hide.
+///
+/// Each player has a stream of requests, `PlayerContext`'s `ConsecutiveExecutor`, which sends one
+/// at a time, in order, on a pool of `maxConcurrentRequests` workers, `Chat-Filter-Worker-1` and
+/// up, shared by every player's stream, as vanilla's `newFixedThreadPool` makes them. A bundle of
+/// texts, a sign's lines or a book's pages, is a request each, and is done once they all are.
+/// Requests go through the server's `Link`, so a replay has the answers the recording had.
+///
+/// The Player Safety Service's filter signs in to Azure with a certificate, through MSAL
+/// (`ConfidentialClientApplication`), which Calcite can't: its config is read and checked as
+/// vanilla checks it, and then it's said to be missing and there's no filter.
+module server.text_filter
+
+import auth.profile.{GameProfile}
+import java.base64.{encode as base64}
+import java.character.{is_whitespace}
+import java.uri.{Uri, exception_message}
+import json.gson.{JsonWriter, compact, int_value}
+import json.strict.{Unread, parse_first, parse_lenient}
+import json.tree.{Json, Member, get}
+import nbt.snbt.{from_units, units_of}
+import protocol.chat.{FilterMask}
+import protocol.ids.{game_version}
+import server.link.{Call, Link}
+import server.log.{Entry}
+import std.fs.{read}
+import std.http.{Error, Header, Response}
+import std.text.utf8.{decode_lossy}
+
+/// A text and what of it a filter hides, vanilla's `FilteredText`.
+pub struct FilteredText {
+    pub raw: String
+    pub mask: FilterMask
+}
+
+impl FilteredText {
+    /// `passThrough`: nothing hidden.
+    pub fn pass_through(raw: String) -> FilteredText {
+        return FilteredText { raw: raw.copy(), mask: FilterMask.PassThrough }
+    }
+
+    /// `fullyFiltered`: all of it hidden.
+    pub fn fully_filtered(raw: String) -> FilteredText {
+        return FilteredText { raw: raw.copy(), mask: FilterMask.FullyFiltered }
+    }
+
+    /// `filtered`: the text with what's hidden as `#`, or `none` where it's all hidden.
+    pub fn filtered(self) -> String? {
+        return apply_mask(self.mask, self.raw)
+    }
+
+    /// `filteredOrEmpty`.
+    pub fn filtered_or_empty(self) -> String {
+        return self.filtered() ?? String()
+    }
+
+    /// `isFiltered`: whether anything's hidden, so the mask isn't `PASS_THROUGH`.
+    pub fn is_filtered(self) -> bool {
+        return self.mask != FilterMask.PassThrough
+    }
+}
+
+/// `FilterMask.apply`: the text with each UTF-16 unit whose bit is set made `#`, all of it where
+/// none is hidden, or `none` where it's all hidden.
+pub fn apply_mask(mask: FilterMask, text: String) -> String? {
+    return match mask {
+        FilterMask.PassThrough => some(text.copy()),
+        FilterMask.FullyFiltered => none,
+        FilterMask.PartiallyFiltered(bits) => {
+            var units = units_of(text)
+            for i in 0..units.len() {
+                if bit_set(bits, i) {
+                    units[i] = '#'
+                }
+            }
+            some(from_units(units, 0, units.len()))
+        },
+    }
+}
+
+// Whether the `BitSet` whose `toByteArray` the bytes are has the bit `i`.
+fn bit_set(bits: List<u8>, i: usize) -> bool {
+    let at = i / 8
+    if at >= bits.len() {
+        return false
+    }
+    return (u32(bits[at]) >> u32.wrap(i % 8)) & 1 != 0
+}
+
+/// When a mask hides the whole text instead, `IgnoreStrategy`: never; where every unit's hidden;
+/// or where at least so many are.
+pub enum IgnoreStrategy {
+    Never
+    FullyFiltered
+    OverThreshold(i32)
+}
+
+impl IgnoreStrategy {
+    /// `select` by `hashesToDrop`: -1 never, 0 where it's all hidden, else that many.
+    pub fn select(hashes_to_drop: i32) -> IgnoreStrategy {
+        if hashes_to_drop == -1 {
+            return IgnoreStrategy.Never
+        }
+        if hashes_to_drop == 0 {
+            return IgnoreStrategy.FullyFiltered
+        }
+        return IgnoreStrategy.OverThreshold(hashes_to_drop)
+    }
+
+    /// `shouldIgnore`.
+    pub fn should_ignore(self, message: String, removed: i32) -> bool {
+        return match self {
+            IgnoreStrategy.Never => false,
+            IgnoreStrategy.FullyFiltered => i64.wrap(message.utf16_len()) == i64(removed),
+            IgnoreStrategy.OverThreshold(threshold) => removed >= threshold,
+        }
+    }
+}
+
+/// `parseMask`: the units the service removed, by their places, as a mask, or none hidden where
+/// it removed none, or all where the strategy says so. Fails as vanilla throws for a place that
+/// isn't a number or is below 0.
+pub fn parse_mask(message: String, removed: List<Json>, ignore: IgnoreStrategy) -> FilterMask ! String {
+    if removed.is_empty() {
+        return FilterMask.PassThrough
+    }
+    if ignore.should_ignore(message, i32.wrap(removed.len())) {
+        return FilterMask.FullyFiltered
+    }
+    var bits = List<u8>()
+    for v in removed {
+        let i = try element_int(v)
+        if i < 0 {
+            fail "java.lang.IndexOutOfBoundsException: bitIndex < 0: {i}"
+        }
+        let at = usize.wrap(i) / 8
+        while bits.len() <= at {
+            bits.push(0)
+        }
+        bits[at] = bits[at] | u8.wrap(1u32 << u32.wrap(i % 8))
+    }
+    return FilterMask.PartiallyFiltered(bits)
+}
+
+// `JsonElement.getAsInt` of an array's element: a number's `int`, a string's as
+// `Integer.parseInt` reads it.
+fn element_int(v: Json) -> i32 ! String {
+    return match v {
+        Json.Number(t) => match int_value(t) {
+            some(n) => n,
+            none => fail "java.lang.NumberFormatException: For input string: \"{t}\"",
+        },
+        Json.Str(s) => match i32.parse(s) {
+            some(n) => n,
+            none => fail "java.lang.NumberFormatException: For input string: \"{s}\"",
+        },
+        Json.Bool(b) => fail "java.lang.NumberFormatException: For input string: \"{b}\"",
+        Json.Null => fail String("java.lang.UnsupportedOperationException: JsonNull"),
+        Json.Array(items) => {
+            if items.len() == 1 {
+                return try element_int(items[0])
+            }
+            fail "java.lang.IllegalStateException: Array must have size 1, but has size {items.len()}"
+        },
+        Json.Object(_) => fail "java.lang.UnsupportedOperationException: JsonObject",
+    }
+}
+
+// Which service the filter is, and what it needs of its own.
+enum Service {
+    /// `LegacyTextFilter`: where joins and leaves go, and the API key for `Basic`, in Base64.
+    Legacy(String, String, String)
+    /// `PlayerSafetyServiceTextFilter`: the events whose text is hidden whole.
+    PlayerSafety(List<String>)
+}
+
+// How a chat request's body is written, `MessageEncoder`: the legacy service's `v1/chat`, with
+// the rule's number; its other endpoints, with the rule as text; or the Player Safety Service's.
+enum Encoder {
+    LegacyChat(i32)
+    LegacyOther(String)
+    PlayerSafety
+}
+
+/// The filter the server's config makes, `ServerTextFilter`.
+pub struct TextFilter {
+    service: Service
+    chat_endpoint: String
+    encoder: Encoder
+    server_id: String
+    room_id: String
+    ignore: IgnoreStrategy
+    /// `maxConcurrentRequests`: how many workers the pool has.
+    pub max_requests: i32
+    read_timeout_ms: i32
+}
+
+/// What making the filter came to: a filter, none, with what vanilla logs as it makes none, or
+/// the exception that stops vanilla's server from starting.
+pub fn from_config(config: String, version: i32, lines: mut List<Entry>) -> TextFilter? ! String {
+    if is_blank(config) {
+        return none
+    }
+    if version == 0 {
+        return match legacy(config) {
+            ok(f) => some(f),
+            err(exception) => {
+                lines.push(Entry.warn("Failed to parse chat filter config {config}\n{exception}"))
+                none
+            },
+        }
+    }
+    if version == 1 {
+        return try player_safety(config, mut lines)
+    }
+    lines.push(Entry.warn(String("Could not create text filter - unsupported text filtering version used")))
+    return none
+}
+
+// `StringUtil.isBlank`: empty, or only white space.
+fn is_blank(text: String) -> bool {
+    for c in text.chars() {
+        if not is_whitespace(c) {
+            return false
+        }
+    }
+    return true
+}
+
+// `LegacyTextFilter.createTextFilterFromConfig`, failing with what it catches.
+fn legacy(config: String) -> TextFilter ! String {
+    let parsed = try parse_config(config)
+    let host = try uri_of(try get_string(parsed, "apiServer"))
+    let key = try get_string(parsed, "apiKey")
+    if key.is_empty() {
+        fail String("java.lang.IllegalArgumentException: Missing API key")
+    }
+    let rule_id = try get_int_or(parsed, "ruleId", 1)
+    let server_id = try get_string_or(parsed, "serverId", "")
+    let room_id = try get_string_or(parsed, "roomId", "Java:Chat")
+    let hashes = try get_int_or(parsed, "hashesToDrop", -1)
+    let max_requests = try get_int_or(parsed, "maxConcurrentRequests", 7)
+    let endpoints = try get_object_or(parsed, "endpoints")
+    let chat = try endpoint_of(endpoints, "chat", "v1/chat")
+    let chat_url = try resolve_root(host, chat)
+    let join_url = try resolve_root(host, try endpoint_of(endpoints, "join", "v1/join"))
+    let leave_url = try resolve_root(host, try endpoint_of(endpoints, "leave", "v1/leave"))
+    let encoder = if chat == "v1/chat" { Encoder.LegacyChat(rule_id) } else { Encoder.LegacyOther("{rule_id}") }
+    // `newFixedThreadPool` throws for a pool of no workers.
+    if max_requests <= 0 {
+        fail String("java.lang.IllegalArgumentException")
+    }
+    // The key's bytes as US-ASCII, where anything else is `?`.
+    var ascii = List<u8>()
+    for c in key.chars() {
+        let v = u32(c)
+        ascii.push(if v < 128 { u8.wrap(v) } else { 63 })
+    }
+    return TextFilter { service: Service.Legacy(join_url, leave_url, base64(ascii)), chat_endpoint: chat_url, encoder: encoder, server_id: server_id, room_id: room_id, ignore: IgnoreStrategy.select(hashes), max_requests: max_requests, read_timeout_ms: 2000 }
+}
+
+// `getEndpointFromConfig`.
+fn endpoint_of(endpoints: List<Member>?, id: str, default: str) -> String ! String {
+    let e = endpoints else return String(default)
+    return try get_string_or(e, id, default)
+}
+
+// `PlayerSafetyServiceTextFilter.createTextFilterFromConfig`, which catches nothing of its config,
+// so what it throws stops the server. A certificate that can't be read is logged, and makes no
+// filter. One that can is where Calcite stops: it can't sign in to Azure with it.
+fn player_safety(config: String, lines: mut List<Entry>) -> TextFilter? ! String {
+    let parsed = try parse_config(config)
+    let api_server = try get_string(parsed, "apiServer")
+    // `URI.create`, which wraps what it can't parse.
+    let host = match Uri.parse(api_server) {
+        ok(u) => u,
+        err(e) => fail "java.lang.IllegalArgumentException: {exception_message(e)}",
+    }
+    let api_path = try get_string(parsed, "apiPath")
+    _ = try get_string(parsed, "scope")
+    let server_id = try get_string_or(parsed, "serverId", "")
+    _ = try get_string(parsed, "applicationId")
+    _ = try get_string(parsed, "tenantId")
+    let room_id = try get_string_or(parsed, "roomId", "Java:Chat")
+    let certificate = try get_string(parsed, "certificatePath")
+    _ = try get_string_or(parsed, "certificatePassword", "")
+    let hashes = try get_int_or(parsed, "hashesToDrop", -1)
+    let max_requests = try get_int_or(parsed, "maxConcurrentRequests", 7)
+    let events = try get_array(parsed, "fullyFilteredEvents")
+    var fully = List<String>()
+    for e in events {
+        fully.push(try convert_string(e, "filteredEvent"))
+    }
+    let timeout = try get_int_or(parsed, "connectionReadTimeoutMs", 2000)
+    let chat_url = try resolve(host, api_path)
+    if max_requests <= 0 {
+        fail String("java.lang.IllegalArgumentException")
+    }
+    if let err(_) = read(certificate) {
+        lines.push(Entry.warn(String("Failed to open certificate file")))
+        return none
+    }
+    // `ClientCredentialFactory.createFromCertificate` and `ConfidentialClientApplication`, and
+    // each request's `acquireToken`: MSAL's sign-in to Azure with the certificate.
+    lines.push(Entry.warn(String("The Player Safety Service's sign-in to Azure, MSAL's ConfidentialClientApplication, isn't in Calcite yet, so it's left out")))
+    let made = TextFilter { service: Service.PlayerSafety(fully), chat_endpoint: chat_url, encoder: Encoder.PlayerSafety, server_id: server_id, room_id: room_id, ignore: IgnoreStrategy.select(hashes), max_requests: max_requests, read_timeout_ms: timeout }
+    _ = made
+    return none
+}
+
+impl TextFilter {
+    /// The legacy filter, for tests: its service at `host`, as its config would have it.
+    pub fn legacy_for_test(config: String) -> TextFilter ! String {
+        return try legacy(config)
+    }
+
+    /// The Player Safety Service's filter with what its config would give it, for tests, though
+    /// Calcite can't sign in to it.
+    pub fn player_safety_for_test(chat_url: String, fully: List<String>, hashes: i32) -> TextFilter {
+        return TextFilter { service: Service.PlayerSafety(fully.copy()), chat_endpoint: chat_url.copy(), encoder: Encoder.PlayerSafety, server_id: String(), room_id: String("Java:Chat"), ignore: IgnoreStrategy.select(hashes), max_requests: 7, read_timeout_ms: 2000 }
+    }
+
+    /// Where texts go.
+    pub fn chat_url(self) -> String {
+        return self.chat_endpoint.copy()
+    }
+
+    /// Where a join goes, for the legacy filter, which tells the service of joins and leaves.
+    pub fn join_url(self) -> String? {
+        return match self.service {
+            Service.Legacy(join, _, _) => some(join.copy()),
+            Service.PlayerSafety(_) => none,
+        }
+    }
+
+    /// Where a leave goes, as `join_url`.
+    pub fn leave_url(self) -> String? {
+        return match self.service {
+            Service.Legacy(_, leave, _) => some(leave.copy()),
+            Service.PlayerSafety(_) => none,
+        }
+    }
+
+    /// The chat request's body for `message` from the player, `chatEncoder`, as Gson writes it.
+    pub fn chat_body(self, sender: GameProfile, message: String) -> String {
+        var w = JsonWriter.new()
+        w.begin_object()
+        match self.encoder {
+            Encoder.LegacyChat(rule) => {
+                w.name(String("rule"))
+                w.i32(rule)
+                w.name(String("server"))
+                w.string(self.server_id)
+                w.name(String("room"))
+                w.string(self.room_id)
+                w.name(String("player"))
+                w.string(sender.id.to_string())
+                w.name(String("player_display_name"))
+                w.string(sender.name)
+            },
+            Encoder.LegacyOther(rule) => {
+                w.name(String("rule_id"))
+                w.string(rule)
+                w.name(String("category"))
+                w.string(self.server_id)
+                w.name(String("subcategory"))
+                w.string(self.room_id)
+                w.name(String("user_id"))
+                w.string(sender.id.to_string())
+                w.name(String("user_display_name"))
+                w.string(sender.name)
+            },
+            Encoder.PlayerSafety => {
+                w.name(String("userId"))
+                w.string(sender.id.to_string())
+                w.name(String("userDisplayName"))
+                w.string(sender.name)
+                w.name(String("server"))
+                w.string(self.server_id)
+                w.name(String("room"))
+                w.string(self.room_id)
+                w.name(String("area"))
+                w.string(String("JavaChatRealms"))
+            },
+        }
+        w.name(String(if self.encoder == Encoder.PlayerSafety { "data" } else { "text" }))
+        w.string(message)
+        w.name(String("language"))
+        w.string(String("*"))
+        w.end_object()
+        return w.into_string()
+    }
+
+    /// A join's or leave's body for the player, the legacy filter's `JoinOrLeaveEncoder`.
+    pub fn join_body(self, user: GameProfile) -> String {
+        var w = JsonWriter.new()
+        w.begin_object()
+        w.name(String("server"))
+        w.string(self.server_id)
+        w.name(String("room"))
+        w.string(self.room_id)
+        w.name(String("user_id"))
+        w.string(user.id.to_string())
+        w.name(String("user_display_name"))
+        w.string(user.name)
+        w.end_object()
+        return w.into_string()
+    }
+
+    /// The headers of each request, `getURLConnection` and `setAuthorizationProperty`.
+    pub fn headers(self) -> List<Header> {
+        var out: List<Header> = [
+            Header { name: "Content-Type", value: "application/json; charset=utf-8" },
+            Header { name: "Accept", value: "application/json" },
+            Header { name: "User-Agent", value: "Minecraft server{game_version()}" },
+        ]
+        if let Service.Legacy(_, _, key) = self.service {
+            out.push(Header { name: "Authorization", value: "Basic {key}" })
+        }
+        return out
+    }
+
+    /// How long a request may take: the read timeout, 2 seconds or `connectionReadTimeoutMs`,
+    /// as `std.http` has one timeout for the whole request.
+    pub fn timeout_ms(self) -> u32 {
+        return u32.wrap(self.read_timeout_ms.max(1))
+    }
+
+    /// What the service's answer to the chat request for `message` comes to,
+    /// `requestMessageProcessing`, or the exception it threw, which vanilla logs and hides the
+    /// whole text for.
+    pub fn answer(self, message: String, url: String, got: Reply) -> FilteredText ! String {
+        let response = try answered(url, got)
+        // `processRequestResponse`: `{}` for 204, else the body as lenient Gson reads it.
+        var members = List<Member>()
+        if response.status != 204 {
+            let text = decode_lossy(response.body, 0, response.body.len())
+            match parse_lenient(text) {
+                ok(Json.Object(m)) => members = m,
+                ok(v) => fail "java.lang.IllegalStateException: Not a JSON Object: {compact(v)}",
+                err(Unread.Syntax(m)) => fail "com.google.gson.JsonSyntaxException: com.google.gson.stream.MalformedJsonException: {m}",
+                err(Unread.Io) => fail String("com.google.gson.JsonIOException: java.nio.charset.MalformedInputException"),
+            }
+        }
+        return try self.filter_text(message, members)
+    }
+
+    /// `filterText` of the service's answer.
+    pub fn filter_text(self, message: String, result: List<Member>) -> FilteredText ! String {
+        match self.service {
+            Service.Legacy(_, _, _) => {
+                if try get_bool_or(result, "response", false) {
+                    return FilteredText.pass_through(message)
+                }
+                let hashed = get(result, "hashed") else return FilteredText.fully_filtered(message)
+                _ = try convert_string(hashed, "hashed")
+                let removed = try get_array(result, "hashes")
+                return FilteredText { raw: message.copy(), mask: try parse_mask(message, removed, self.ignore) }
+            },
+            Service.PlayerSafety(fully) => {
+                let inner = try get_object_or(result, "result")
+                let r = inner else return FilteredText.fully_filtered(message)
+                if not try get_bool_or(r, "filtered", true) {
+                    return FilteredText.pass_through(message)
+                }
+                for e in try get_array_or(r, "events") {
+                    let Json.Object(event) = e else fail "java.lang.IllegalStateException: Not a JSON Object: {compact(e)}"
+                    let id = try get_string_or(event, "id", "")
+                    if fully.contains(id) {
+                        return FilteredText.fully_filtered(message)
+                    }
+                }
+                let removed = try get_array_or(r, "redactedTextIndex")
+                return FilteredText { raw: message.copy(), mask: try parse_mask(message, removed, self.ignore) }
+            },
+        }
+    }
+}
+
+/// What a request came to: the service's response, or why there was none.
+pub enum Reply {
+    Got(Response)
+    Failed(Error)
+}
+
+// `makeRequest`'s answer: a response from 200 to 299, or what Java's `HttpURLConnection` throws.
+fn answered(url: String, got: Reply) -> Response ! String {
+    let response = match got {
+        Reply.Got(r) => r.copy(),
+        Reply.Failed(e) => fail exception_of(url, e),
+    }
+    if response.status < 200 or response.status >= 300 {
+        fail "net.minecraft.server.network.ServerTextFilter$RequestFailedException: {response.status} {reason(response.status)}"
+    }
+    return response
+}
+
+/// What a join's or leave's request came to: nothing, or the exception vanilla logs.
+pub fn join_answer(url: String, got: Reply) ! String {
+    _ = try answered(url, got)
+}
+
+// The exception Java's `HttpURLConnection` throws where `std.http` got no answer.
+fn exception_of(url: String, e: Error) -> String {
+    return match e {
+        Error.Resolve => "java.net.UnknownHostException: {host_of(url)}",
+        Error.Connect => String("java.net.ConnectException: Connection refused"),
+        Error.Timeout => String("java.net.SocketTimeoutException: Read timed out"),
+        Error.Tls => String("javax.net.ssl.SSLHandshakeException: the TLS handshake failed"),
+        Error.BadUrl => "java.lang.ClassCastException: {url} isn't an HTTP URL",
+        Error.Protocol => String("java.io.IOException: Premature EOF"),
+        _ => "java.io.IOException: {e}",
+    }
+}
+
+// The host of a URL, for `UnknownHostException`.
+fn host_of(url: String) -> String {
+    let start = (url.find("://") ?? 0) + 3
+    if start > url.len() {
+        return url.copy()
+    }
+    var rest = url[start..]
+    for stop in ["/", "?", "#", ":"] {
+        if let at = rest.find(stop) {
+            rest = rest[..at]
+        }
+    }
+    return rest
+}
+
+// The reason phrase a server gives with the status, which `getResponseMessage` reads; Calcite
+// gives the standard one, as `std.http` doesn't keep the server's.
+fn reason(status: u32) -> String {
+    return String(match status {
+        100 => "Continue",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "null",
+    })
+}
+
+/// A player as authlib's `GameProfile` writes itself, which vanilla's log of a join or leave
+/// that failed names them by.
+pub fn profile_string(p: GameProfile) -> String {
+    var names = List<String>()
+    for prop in p.properties {
+        if not names.contains(prop.name) {
+            names.push(prop.name.copy())
+        }
+    }
+    var map = String()
+    for n in names {
+        if not map.is_empty() {
+            map.push_str(", ")
+        }
+        var listed = String()
+        for prop in p.properties {
+            if prop.name == n {
+                if not listed.is_empty() {
+                    listed.push_str(", ")
+                }
+                let signature = prop.signature.copy() ?? String("null")
+                listed.push_str("Property[name={prop.name}, value={prop.value}, signature={signature}]")
+            }
+        }
+        map.push_str("{n}=[{listed}]")
+    }
+    return "GameProfile[id={p.id.to_string()}, name={p.name}, properties=\{{map}\}]"
+}
+
+// --- The config, as `GsonHelper` reads it ---
+
+// `GsonHelper.parse`: the JSON object at the start of the text.
+fn parse_config(config: String) -> List<Member> ! String {
+    var units = List<u16>()
+    for c in config.chars() {
+        units.push(u16(c))
+    }
+    return match parse_first(units) {
+        ok(some(Json.Object(m))) => m,
+        ok(some(Json.Null)) => fail String("com.google.gson.JsonParseException: JSON data was null or empty"),
+        ok(some(v)) => fail "com.google.gson.JsonSyntaxException: Expected a com.google.gson.JsonObject but was {gson_class(v)}; at path $",
+        ok(none) => fail String("com.google.gson.JsonParseException: java.io.EOFException: End of input at line 1 column 1 path $"),
+        err(Unread.Syntax(m)) => {
+            if m.starts_with("End of input") {
+                fail "com.google.gson.JsonParseException: java.io.EOFException: {m}"
+            }
+            fail "com.google.gson.JsonParseException: com.google.gson.stream.MalformedJsonException: {m}"
+        },
+        err(Unread.Io) => fail String("com.google.gson.JsonParseException: java.io.IOException"),
+    }
+}
+
+fn gson_class(v: Json) -> String {
+    return String(match v {
+        Json.Null => "com.google.gson.JsonNull",
+        Json.Array(_) => "com.google.gson.JsonArray",
+        Json.Object(_) => "com.google.gson.JsonObject",
+        _ => "com.google.gson.JsonPrimitive",
+    })
+}
+
+// `GsonHelper.getType`: what the value is, with it in the middle cut to 10 characters,
+// `StringUtils.abbreviateMiddle`.
+fn gson_type(v: Json) -> String {
+    let text = compact(v)
+    let units = units_of(text)
+    let shown = if units.len() <= 10 { text.copy() } else { "{from_units(units, 0, 4)}...{from_units(units, units.len() - 3, units.len())}" }
+    return match v {
+        Json.Null => String("null (json)"),
+        Json.Array(_) => "an array ({shown})",
+        Json.Object(_) => "an object ({shown})",
+        Json.Number(_) => "a number ({shown})",
+        Json.Bool(_) => "a boolean ({shown})",
+        Json.Str(_) => "a string ({shown})",
+    }
+}
+
+fn syntax(message: String) -> String {
+    return "com.google.gson.JsonSyntaxException: {message}"
+}
+
+// `convertToString`: a string, a number's text or a boolean's.
+fn convert_string(v: Json, name: str) -> String ! String {
+    return match v {
+        Json.Str(s) => s.copy(),
+        Json.Number(t) => t.copy(),
+        Json.Bool(b) => String(if b { "true" } else { "false" }),
+        _ => fail syntax("Expected {name} to be a string, was {gson_type(v)}"),
+    }
+}
+
+fn get_string(m: List<Member>, name: str) -> String ! String {
+    let v = get(m, String(name)) else fail syntax("Missing {name}, expected to find a string")
+    return try convert_string(v, name)
+}
+
+fn get_string_or(m: List<Member>, name: str, default: str) -> String ! String {
+    let v = get(m, String(name)) else return String(default)
+    return try convert_string(v, name)
+}
+
+fn get_int_or(m: List<Member>, name: str, default: i32) -> i32 ! String {
+    let v = get(m, String(name)) else return default
+    if let Json.Number(t) = v {
+        let n = int_value(t) else fail "java.lang.NumberFormatException: For input string: \"{t}\""
+        return n
+    }
+    fail syntax("Expected {name} to be a Int, was {gson_type(v)}")
+}
+
+// `getAsBoolean` with a default: a boolean, or text as `Boolean.parseBoolean` reads it.
+fn get_bool_or(m: List<Member>, name: str, default: bool) -> bool ! String {
+    let v = get(m, String(name)) else return default
+    return match v {
+        Json.Bool(b) => b,
+        Json.Str(s) => s.to_lower_root() == "true",
+        Json.Number(_) => false,
+        _ => fail syntax("Expected {name} to be a Boolean, was {gson_type(v)}"),
+    }
+}
+
+fn get_object_or(m: List<Member>, name: str) -> List<Member>? ! String {
+    let v = get(m, String(name)) else return none
+    return match v {
+        Json.Object(members) => some(members.copy()),
+        _ => fail syntax("Expected {name} to be a JsonObject, was {gson_type(v)}"),
+    }
+}
+
+fn get_array(m: List<Member>, name: str) -> List<Json> ! String {
+    let v = get(m, String(name)) else fail syntax("Missing {name}, expected to find a JsonArray")
+    return match v {
+        Json.Array(items) => items.copy(),
+        _ => fail syntax("Expected {name} to be a JsonArray, was {gson_type(v)}"),
+    }
+}
+
+// `getAsJsonArray` with an empty array for the default.
+fn get_array_or(m: List<Member>, name: str) -> List<Json> ! String {
+    if get(m, String(name)) == none {
+        return List<Json>()
+    }
+    return try get_array(m, name)
+}
+
+// --- URLs, as `java.net.URI` resolves them and `toURL` takes them ---
+
+// `new URI(text)`.
+fn uri_of(text: String) -> Uri ! String {
+    return try Uri.parse(text)
+}
+
+// `host.resolve("/" + endpoint).toURL()`.
+fn resolve_root(host: Uri, endpoint: String) -> String ! String {
+    return try resolve(host, "/{endpoint}")
+}
+
+// `host.resolve(path).toURL()`: a path from the root takes the host's scheme and authority; any
+// other is resolved against the host's path, without `.` and `..` worked out. A host with no
+// scheme, or opaque, gives the path, which isn't absolute.
+fn resolve(host: Uri, path: String) -> String ! String {
+    // `URI.create` of the path.
+    let child = match Uri.parse(path) {
+        ok(u) => u,
+        err(e) => fail "java.lang.IllegalArgumentException: {exception_message(e)}",
+    }
+    if child.scheme != none {
+        return try to_url(child.text)
+    }
+    let scheme = host.scheme else fail String("java.lang.IllegalArgumentException: URI is not absolute")
+    let rest = host.text[scheme.len() + 1..]
+    if not rest.starts_with("/") {
+        fail String("java.lang.IllegalArgumentException: URI is not absolute")
+    }
+    // The authority, after `//`, up to the path, query or fragment.
+    var authority = String()
+    var host_path = rest.copy()
+    if rest.starts_with("//") {
+        var end = rest.len()
+        for stop in ["/", "?", "#"] {
+            if let at = rest[2..].find(stop) {
+                end = end.min(at + 2)
+            }
+        }
+        authority = rest[..end]
+        host_path = rest[end..]
+    }
+    for stop in ["?", "#"] {
+        if let at = host_path.find(stop) {
+            host_path = host_path[..at]
+        }
+    }
+    if path.starts_with("/") {
+        return try to_url("{scheme}:{authority}{path}")
+    }
+    // The host's path up to its last `/`, then the path.
+    let base = match host_path.find_last("/") {
+        some(at) => host_path[..at + 1],
+        none => String("/"),
+    }
+    return try to_url("{scheme}:{authority}{base}{path}")
+}
+
+// `URI.toURL`: a protocol Java has a handler for.
+fn to_url(text: String) -> String ! String {
+    let colon = text.find(":") ?? 0
+    let scheme = text[..colon].to_lower_root()
+    if scheme != "http" and scheme != "https" and scheme != "file" and scheme != "jar" and scheme != "ftp" and scheme != "mailto" {
+        fail "java.net.MalformedURLException: unknown protocol: {scheme}"
+    }
+    return text.copy()
+}
+
+// --- Each player's stream, and the pool ---
+
+// A request in a player's stream: its URL and body, and the job and the text's place in it it's
+// for, with the text, or none for a join or a leave.
+struct Asked {
+    url: String
+    body: String
+    job: (u64, usize)?
+    text: String
+}
+
+// A player's stream, `PlayerContext` and its `ConsecutiveExecutor`: the player as the service is
+// told of them; what's waiting; whether it's in the pool's queue or a worker has it; and whether
+// the player's left, so it goes once it's sent what it has.
+struct Stream {
+    key: u64
+    profile: GameProfile
+    asked: Deque<Asked>
+    scheduled: bool
+    left: bool
+}
+
+// A request a worker's sending: the stream's, the worker's number, and the call.
+struct Running {
+    stream: u64
+    worker: i32
+    asked: Asked
+    call: Call
+}
+
+// Texts sent together, and their results, once each has come.
+struct Job {
+    id: u64
+    results: List<FilteredText?>
+}
+
+/// The filter, its players' streams, and the pool their requests go out on.
+pub struct Filtering {
+    filter: TextFilter
+    streams: List<Stream> = List<Stream>()
+    // The streams waiting for a worker, in order.
+    queue: Deque<u64> = Deque<u64>()
+    running: List<Running> = List<Running>()
+    // How many workers the pool has made, and those waiting for work, the longest first.
+    workers: i32 = 0
+    idle: Deque<i32> = Deque<i32>()
+    jobs: List<Job> = List<Job>()
+    next_job: u64 = 1
+}
+
+impl Filtering {
+    pub fn new(filter: own TextFilter) -> Filtering {
+        return Filtering { filter: filter }
+    }
+
+    /// `createContext`: the player's stream, by `key`, which names it from then on; and
+    /// `join`, which the legacy filter tells the service of.
+    pub fn join(mut self, key: u64, profile: GameProfile) {
+        self.context(key, profile)
+        if let url = self.filter.join_url() {
+            let body = self.filter.join_body(profile)
+            self.schedule(key, Asked { url: url, body: body, job: none, text: String() })
+        }
+    }
+
+    /// `createContext` alone: the player's stream, by `key`, with no join, as a respawn's new
+    /// `ServerPlayer` makes one.
+    pub fn context(mut self, key: u64, profile: GameProfile) {
+        self.streams.push(Stream { key: key, profile: profile.copy(), asked: Deque<Asked>(), scheduled: false, left: false })
+    }
+
+    /// A stream nothing more goes into, as the `ServerPlayer` a respawn replaced keeps its
+    /// context: what it has yet to send still goes, with no leave, and it goes once it's sent it.
+    pub fn abandon(mut self, key: u64) {
+        let at = self.stream_at(key) else return
+        self.streams[at].left = true
+        self.drop_finished()
+    }
+
+    /// `leave`: the legacy filter tells the service, after what the player's stream has yet to
+    /// send. The stream goes once it's sent all it has.
+    pub fn leave(mut self, key: u64) {
+        let at = self.stream_at(key) else return
+        self.streams[at].left = true
+        let profile = self.streams[at].profile.copy()
+        if let url = self.filter.leave_url() {
+            let body = self.filter.join_body(profile)
+            self.schedule(key, Asked { url: url, body: body, job: none, text: String() })
+        }
+        self.drop_finished()
+    }
+
+    /// `processMessageBundle`, or `processStreamMessage` of one text: the texts sent in the
+    /// player's stream, one request each, but that an empty one is passed through at once, as
+    /// `requestMessageProcessing` passes it. The job they make, by its number.
+    pub fn submit(mut self, key: u64, texts: List<String>) -> u64 {
+        let id = self.next_job
+        self.next_job += 1
+        var profile: GameProfile? = none
+        if let at = self.stream_at(key) {
+            profile = some(self.streams[at].profile.copy())
+        }
+        // A player with no stream has nothing filtered, as `TextFilter.DUMMY` filters nothing.
+        var results = List<FilteredText?>()
+        for t in texts {
+            results.push(if t.is_empty() or profile == none { some(FilteredText.pass_through(t)) } else { none })
+        }
+        self.jobs.push(Job { id: id, results: results })
+        let p = profile else return id
+        let url = self.filter.chat_url()
+        for i in 0..texts.len() {
+            if not texts[i].is_empty() {
+                let body = self.filter.chat_body(p, texts[i])
+                self.schedule(key, Asked { url: url.copy(), body: body, job: some((id, i)), text: texts[i].copy() })
+            }
+        }
+        return id
+    }
+
+    /// The results of the job, once each of its texts has one, which it's then forgotten with.
+    pub fn take(mut self, id: u64) -> List<FilteredText>? {
+        var at: usize? = none
+        for i in 0..self.jobs.len() {
+            if self.jobs[i].id == id {
+                at = some(i)
+            }
+        }
+        let i = at else return none
+        for r in self.jobs[i].results {
+            if r == none {
+                return none
+            }
+        }
+        let job = self.jobs.remove(i)
+        var out = List<FilteredText>()
+        for r in job.results {
+            if let t = r {
+                out.push(t.copy())
+            }
+        }
+        return some(out)
+    }
+
+    /// The job's results are no longer wanted. Its requests still go.
+    pub fn forget(mut self, id: u64) {
+        var i: usize = 0
+        while i < self.jobs.len() {
+            if self.jobs[i].id == id {
+                _ = self.jobs.remove(i)
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    /// `close`, `shutdownNow`, as the server stops: nothing more goes.
+    pub fn close(mut self) {
+        self.streams.clear()
+        self.queue.clear()
+        self.running.clear()
+        self.jobs.clear()
+    }
+
+    /// The requests the workers have finished, each made a result or logged, as each worker logs
+    /// on its own thread; then the next requests started where there's a worker for them.
+    pub fn poll(mut self, link: mut Link, logs: mut List<Entry>) {
+        var i: usize = 0
+        while i < self.running.len() {
+            if not link.done(self.running[i].call) {
+                i += 1
+                continue
+            }
+            var r = self.running.remove(i)
+            let got = match link.wait(mut r.call) {
+                ok(response) => Reply.Got(response),
+                err(e) => Reply.Failed(e),
+            }
+            let thread = "Chat-Filter-Worker-{r.worker}"
+            match r.asked.job {
+                some((id, place)) => {
+                    let result = match self.filter.answer(r.asked.text, r.asked.url, got) {
+                        ok(t) => t,
+                        err(exception) => {
+                            logs.push(Entry.warn("Failed to validate message '{r.asked.text}'\n{exception}").on(thread.copy()))
+                            FilteredText.fully_filtered(r.asked.text)
+                        },
+                    }
+                    for j in 0..self.jobs.len() {
+                        if self.jobs[j].id == id and place < self.jobs[j].results.len() {
+                            self.jobs[j].results[place] = some(result.copy())
+                        }
+                    }
+                },
+                none => {
+                    if let err(exception) = join_answer(r.asked.url, got) {
+                        var who = String()
+                        if let at = self.stream_at(r.stream) {
+                            who = profile_string(self.streams[at].profile)
+                        }
+                        logs.push(Entry.warn("Failed to send join/leave packet to {r.asked.url} for player {who}\n{exception}").on(thread.copy()))
+                    }
+                },
+            }
+            // The stream schedules itself again, before its worker waits for more.
+            if let at = self.stream_at(r.stream) {
+                self.streams[at].scheduled = false
+                if not self.streams[at].asked.is_empty() {
+                    self.streams[at].scheduled = true
+                    self.queue.push_last(r.stream)
+                }
+            }
+            self.idle.push_last(r.worker)
+        }
+        self.drop_finished()
+        self.start(link)
+    }
+
+    // Puts a request in the player's stream, which is scheduled where it isn't already.
+    fn schedule(mut self, key: u64, asked: own Asked) {
+        let at = self.stream_at(key) else return
+        self.streams[at].asked.push_last(asked)
+        if not self.streams[at].scheduled {
+            self.streams[at].scheduled = true
+            self.queue.push_last(key)
+        }
+    }
+
+    // Starts the streams waiting, each its next request, while there's a worker: a new one while
+    // the pool has fewer than it may, `addWorker`, else the one that's waited longest.
+    fn start(mut self, link: Link) {
+        while not self.queue.is_empty() {
+            var worker = 0
+            if self.workers < self.filter.max_requests {
+                self.workers += 1
+                worker = self.workers
+            } else if let w = self.idle.pop_first() {
+                worker = w
+            } else {
+                return
+            }
+            let key = self.queue.pop_first()!
+            let at = self.stream_at(key) else continue
+            let asked = self.streams[at].asked.pop_first() else {
+                self.streams[at].scheduled = false
+                self.idle.push_first(worker)
+                continue
+            }
+            let call = link.post(asked.url, self.filter.headers(), asked.body.to_bytes(), self.filter.timeout_ms(), 16777216)
+            self.running.push(Running { stream: key, worker: worker, asked: asked, call: call })
+        }
+    }
+
+    // The streams of players who've left that have sent all they had.
+    fn drop_finished(mut self) {
+        var i: usize = 0
+        while i < self.streams.len() {
+            if self.streams[i].left and self.streams[i].asked.is_empty() and not self.streams[i].scheduled {
+                _ = self.streams.remove(i)
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    fn stream_at(self, key: u64) -> usize? {
+        for i in 0..self.streams.len() {
+            if self.streams[i].key == key {
+                return some(i)
+            }
+        }
+        return none
+    }
+
+    /// How many requests are being sent, and waiting, for tests.
+    pub fn in_flight(self) -> (usize, usize) {
+        var waiting: usize = 0
+        for s in self.streams {
+            waiting += s.asked.len()
+        }
+        return (self.running.len(), waiting)
+    }
+}

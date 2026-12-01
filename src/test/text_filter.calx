@@ -1,0 +1,485 @@
+/// Checks server.text_filter: vanilla's `FilterMask` applied to text by UTF-16 units, the ignore
+/// strategies, the masks made of what a service removed, the config as `LegacyTextFilter` and
+/// `PlayerSafetyServiceTextFilter` read it with what's logged or thrown, the requests' bodies and
+/// headers, what each service's answers come to, and players' streams sent to a service on
+/// loopback: one request at a time each, in order, on the pool's workers, with their failures
+/// logged on the worker's thread.
+module test.text_filter
+
+import auth.profile.{GameProfile, ProfileProperty}
+import java.uuid.{Uuid}
+import json.tree.{Json, parse}
+import protocol.chat.{FilterMask}
+import server.link.{Link}
+import server.log.{Entry}
+import server.text_filter.{FilteredText, Filtering, IgnoreStrategy, Reply, TextFilter, apply_mask, from_config, parse_mask, profile_string}
+import std.http.{Error, Header, Response, Timings}
+import std.http.server.{Request as Asked, Response as Answer, Server}
+import std.net.{Net}
+
+fn check(got: String, want: String) {
+    if got != want {
+        panic("got {got}, want {want}")
+    }
+}
+
+fn check_true(got: bool, what: String) {
+    if not got {
+        panic("not so: {what}")
+    }
+}
+
+fn shown(s: String?) -> String {
+    return s.copy() ?? String("<none>")
+}
+
+fn mask_text(m: FilterMask) -> String {
+    return match m {
+        FilterMask.PassThrough => String("pass"),
+        FilterMask.FullyFiltered => String("full"),
+        FilterMask.PartiallyFiltered(bits) => {
+            var out = String("bits")
+            for b in bits {
+                out.push_str(" {b}")
+            }
+            out
+        },
+    }
+}
+
+fn numbers(values: List<i32>) -> List<Json> {
+    var out = List<Json>()
+    for v in values {
+        out.push(Json.Number("{v}"))
+    }
+    return out
+}
+
+fn lines_text(lines: List<Entry>) -> String {
+    var out = List<String>()
+    for e in lines {
+        out.push("{e.thread.copy() ?? String("-")}|{e.message}")
+    }
+    return out.join("\n")
+}
+
+fn response(status: u32, body: str) -> Response {
+    let none_taken = Timings { resolve_ns: 0, connect_ns: 0, tls_ns: 0, first_byte_ns: 0, total_ns: 0 }
+    return Response { status: status, headers: List<Header>(), body: String(body).to_bytes(), version: String("HTTP/1.1"), reused: false, timings: none_taken }
+}
+
+fn answered(f: TextFilter, message: str, got: Reply) -> String {
+    return match f.answer(String(message), String("http://filter.test/v1/chat"), got) {
+        ok(t) => "{mask_text(t.mask)} {shown(t.filtered())}",
+        err(e) => e,
+    }
+}
+
+fn reply(status: u32, body: str) -> Reply {
+    return Reply.Got(response(status, body))
+}
+
+fn masks() {
+    check(shown(apply_mask(FilterMask.PassThrough, "hello")), "hello")
+    check(shown(apply_mask(FilterMask.FullyFiltered, "hello")), "<none>")
+    // Bits 1 and 3, and one past the end, which hides nothing.
+    check(shown(apply_mask(FilterMask.PartiallyFiltered([10, 0, 1]), "hello")), "h#l#o")
+    // By UTF-16 units: the emoji is two, and hiding one half of it leaves `?` for the other.
+    check(shown(apply_mask(FilterMask.PartiallyFiltered([6]), "a\u{1F600}b")), "a##b")
+    check(shown(apply_mask(FilterMask.PartiallyFiltered([2]), "a\u{1F600}b")), "a#?b")
+    let t = FilteredText { raw: String("bad word"), mask: FilterMask.PartiallyFiltered([7]) }
+    check(t.filtered_or_empty(), "### word")
+    check_true(t.is_filtered(), "partly hidden is filtered")
+    check(FilteredText.fully_filtered(String("x")).filtered_or_empty(), "")
+    check_true(not FilteredText.pass_through(String("x")).is_filtered(), "passed through isn't filtered")
+
+    check_true(not IgnoreStrategy.select(-1).should_ignore(String("abc"), 3), "never")
+    check_true(IgnoreStrategy.select(0).should_ignore(String("abc"), 3), "all of it")
+    check_true(not IgnoreStrategy.select(0).should_ignore(String("abc"), 2), "not all of it")
+    check_true(IgnoreStrategy.select(0).should_ignore(String("\u{1F600}"), 2), "all of it in UTF-16 units")
+    check_true(IgnoreStrategy.select(2).should_ignore(String("abcdef"), 2), "at the threshold")
+    check_true(not IgnoreStrategy.select(3).should_ignore(String("abcdef"), 2), "under it")
+
+    check(mask_text(parse_mask(String("hello"), [], IgnoreStrategy.Never)!), "pass")
+    check(mask_text(parse_mask(String("hello"), numbers([1, 3]), IgnoreStrategy.Never)!), "bits 10")
+    check(mask_text(parse_mask(String("hello"), numbers([9, 0]), IgnoreStrategy.Never)!), "bits 1 2")
+    check(mask_text(parse_mask(String("hi"), numbers([0, 1]), IgnoreStrategy.FullyFiltered)!), "full")
+    // A place as text is read as `Integer.parseInt` reads it.
+    check(mask_text(parse_mask(String("hello"), [Json.Str(String("2"))], IgnoreStrategy.Never)!), "bits 4")
+    match parse_mask(String("hello"), numbers([-1]), IgnoreStrategy.Never) {
+        ok(_) => panic("a place below 0 makes no mask"),
+        err(e) => check(e, "java.lang.IndexOutOfBoundsException: bitIndex < 0: -1"),
+    }
+    match parse_mask(String("hello"), [Json.Bool(true)], IgnoreStrategy.Never) {
+        ok(_) => panic("a boolean is no place"),
+        err(e) => check(e, "java.lang.NumberFormatException: For input string: \"true\""),
+    }
+}
+
+fn making(config: String, version: i32) -> String {
+    var lines = List<Entry>()
+    let made = match from_config(config, version, mut lines) {
+        ok(some(f)) => "filter {f.chat_url()} {shown(f.join_url())} {shown(f.leave_url())}",
+        ok(none) => String("none"),
+        err(e) => "throws {e}",
+    }
+    if lines.is_empty() {
+        return made
+    }
+    return "{made}\n{lines_text(lines)}"
+}
+
+// What `made` gives for a legacy config vanilla can't read: no filter, and the config logged with
+// what was thrown.
+fn unread(config: String, exception: str) -> String {
+    return "none\n-|Failed to parse chat filter config {config}\n{exception}"
+}
+
+fn configs() {
+    check(making(String(""), 0), "none")
+    check(making(String("  \n "), 1), "none")
+    check(making(String(#"{}"#), 2), "none\n-|Could not create text filter - unsupported text filtering version used")
+    check(making(String(#"{"apiServer":"https://filter.test","apiKey":"k"}"#), 0), "filter https://filter.test/v1/chat https://filter.test/v1/join https://filter.test/v1/leave")
+    check(making(String(#"{"apiServer":"https://filter.test:8443/base/x?q","apiKey":"k","endpoints":{"chat":"v2/text","leave":"bye"}}"#), 0), "filter https://filter.test:8443/v2/text https://filter.test:8443/v1/join https://filter.test:8443/bye")
+    // What's wrong is logged with the config, and there's no filter.
+    let no_key = String(#"{"apiServer":"https://filter.test"}"#)
+    check(making(no_key, 0), unread(no_key, "com.google.gson.JsonSyntaxException: Missing apiKey, expected to find a string"))
+    let empty_key = String(#"{"apiServer":"https://filter.test","apiKey":""}"#)
+    check(making(empty_key, 0), unread(empty_key, "java.lang.IllegalArgumentException: Missing API key"))
+    let text_rule = String(#"{"apiServer":"https://filter.test","apiKey":"k","ruleId":"one"}"#)
+    check(making(text_rule, 0), unread(text_rule, #"com.google.gson.JsonSyntaxException: Expected ruleId to be a Int, was a string ("one")"#))
+    let listed = String(#"{"apiServer":"https://filter.test","apiKey":"k","endpoints":[1,2,3,4,5]}"#)
+    check(making(listed, 0), unread(listed, "com.google.gson.JsonSyntaxException: Expected endpoints to be a JsonObject, was an array ([1,2...,5])"))
+    let relative = String(#"{"apiServer":"filter.test","apiKey":"k"}"#)
+    check(making(relative, 0), unread(relative, "java.lang.IllegalArgumentException: URI is not absolute"))
+    let gopher = String(#"{"apiServer":"gopher://filter.test","apiKey":"k"}"#)
+    check(making(gopher, 0), unread(gopher, "java.net.MalformedURLException: unknown protocol: gopher"))
+    check(making(String("[1]"), 0), unread(String("[1]"), "com.google.gson.JsonSyntaxException: Expected a com.google.gson.JsonObject but was com.google.gson.JsonArray; at path $"))
+
+    // The Player Safety Service's: what's wrong with its config stops the server.
+    check(making(String(#"{"apiServer":"https://pss.test"}"#), 1), "throws com.google.gson.JsonSyntaxException: Missing apiPath, expected to find a string")
+    let pss = #"{"apiServer":"https://pss.test","apiPath":"/filter/v1","scope":"s","applicationId":"a","tenantId":"t","certificatePath":"no/such/certificate.p12""#
+    check(making(#"#{pss}}"#, 1), "throws com.google.gson.JsonSyntaxException: Missing fullyFilteredEvents, expected to find a JsonArray")
+    check(making(#"#{pss},"fullyFilteredEvents":["x",[1]]}"#, 1), "throws com.google.gson.JsonSyntaxException: Expected filteredEvent to be a string, was an array ([1])")
+    // A certificate that can't be opened is logged, and there's no filter.
+    check(making(#"#{pss},"fullyFilteredEvents":["x"]}"#, 1), "none\n-|Failed to open certificate file")
+}
+
+fn steve() -> GameProfile {
+    return GameProfile { id: Uuid.new(0x0123456789abcdef, 0x0fedcba987654321), name: String("Steve"), properties: List<ProfileProperty>() }
+}
+
+fn requests() {
+    let legacy = TextFilter.legacy_for_test(String(#"{"apiServer":"https://filter.test","apiKey":"key","ruleId":4,"serverId":"srv","hashesToDrop":0}"#))!
+    check(legacy.chat_body(steve(), String(#"hi "you" <3"#)), #"{"rule":4,"server":"srv","room":"Java:Chat","player":"01234567-89ab-cdef-0fed-cba987654321","player_display_name":"Steve","text":"hi \"you\" <3","language":"*"}"#)
+    check(legacy.join_body(steve()), #"{"server":"srv","room":"Java:Chat","user_id":"01234567-89ab-cdef-0fed-cba987654321","user_display_name":"Steve"}"#)
+    var headers = List<String>()
+    for h in legacy.headers() {
+        headers.push("{h.name}: {h.value}")
+    }
+    check(headers.join("|"), "Content-Type: application/json; charset=utf-8|Accept: application/json|User-Agent: Minecraft server26.3|Authorization: Basic a2V5")
+    let other = TextFilter.legacy_for_test(String(#"{"apiServer":"https://filter.test","apiKey":"key","endpoints":{"chat":"v2/chat"}}"#))!
+    check(other.chat_body(steve(), String("hi")), #"{"rule_id":"1","category":"","subcategory":"Java:Chat","user_id":"01234567-89ab-cdef-0fed-cba987654321","user_display_name":"Steve","text":"hi","language":"*"}"#)
+    let pss = TextFilter.player_safety_for_test(String("https://pss.test/filter"), [String("hate")], -1)
+    check(pss.chat_body(steve(), String("hi")), #"{"userId":"01234567-89ab-cdef-0fed-cba987654321","userDisplayName":"Steve","server":"","room":"Java:Chat","area":"JavaChatRealms","data":"hi","language":"*"}"#)
+
+    // The legacy service's answers.
+    check(answered(legacy, "hello", reply(200, #"{"response":true}"#)), "pass hello")
+    check(answered(legacy, "hello", reply(200, #"{"response":false}"#)), "full <none>")
+    check(answered(legacy, "hello", reply(204, "")), "full <none>")
+    check(answered(legacy, "hello", reply(200, #"{"hashed":"h#l#o","hashes":[1,3]}"#)), "bits 10 h#l#o")
+    check(answered(legacy, "hello", reply(200, #"{"hashed":"hello","hashes":[]}"#)), "pass hello")
+    // `hashesToDrop` 0: every unit removed hides it whole.
+    check(answered(legacy, "hi", reply(200, #"{"hashed":"??","hashes":[0,1]}"#)), "full <none>")
+    // Lenient JSON, as `LenientJsonParser` reads it.
+    check(answered(legacy, "hello", reply(200, #"{response: 'true'}"#)), "pass hello")
+    check(answered(legacy, "hello", reply(200, #"{"hashed":"x"}"#)), "com.google.gson.JsonSyntaxException: Missing hashes, expected to find a JsonArray")
+    check(answered(legacy, "hello", reply(200, "")), "java.lang.IllegalStateException: Not a JSON Object: null")
+    check(answered(legacy, "hello", reply(200, "[]")), "java.lang.IllegalStateException: Not a JSON Object: []")
+    check(answered(legacy, "hello", reply(500, #"{"response":true}"#)), "net.minecraft.server.network.ServerTextFilter$RequestFailedException: 500 Internal Server Error")
+    check(answered(legacy, "hello", Reply.Failed(Error.Connect)), "java.net.ConnectException: Connection refused")
+    check(answered(legacy, "hello", Reply.Failed(Error.Resolve)), "java.net.UnknownHostException: filter.test")
+    check(answered(legacy, "hello", Reply.Failed(Error.Timeout)), "java.net.SocketTimeoutException: Read timed out")
+
+    // The Player Safety Service's.
+    check(answered(pss, "hello", reply(200, #"{}"#)), "full <none>")
+    check(answered(pss, "hello", reply(200, #"{"result":{"filtered":false}}"#)), "pass hello")
+    check(answered(pss, "hello", reply(200, #"{"result":{}}"#)), "pass hello")
+    check(answered(pss, "hello", reply(200, #"{"result":{"events":[{"id":"spam"},{"id":"hate"}]}}"#)), "full <none>")
+    check(answered(pss, "hello", reply(200, #"{"result":{"events":[{"id":"spam"}],"redactedTextIndex":[0,4]}}"#)), "bits 17 #ell#")
+    check(answered(pss, "hello", reply(200, #"{"result":{"events":[1]}}"#)), "java.lang.IllegalStateException: Not a JSON Object: 1")
+
+    check(profile_string(steve()), #"GameProfile[id=01234567-89ab-cdef-0fed-cba987654321, name=Steve, properties={}]"#)
+    var signed = steve()
+    signed.properties = [ProfileProperty { name: String("textures"), value: String("v"), signature: some(String("s")) }, ProfileProperty { name: String("x"), value: String("w"), signature: none }]
+    check(profile_string(signed), #"GameProfile[id=01234567-89ab-cdef-0fed-cba987654321, name=Steve, properties={textures=[Property[name=textures, value=v, signature=s]], x=[Property[name=x, value=w, signature=null]]}]"#)
+}
+
+// The text of a request's body's member `key`.
+fn member(body: String, key: str) -> String {
+    let Json.Object(m) = parse(body) ?? Json.Null else return String()
+    for x in m {
+        if x.key == key {
+            return match x.value {
+                Json.Str(s) => s.copy(),
+                _ => String(),
+            }
+        }
+    }
+    return String()
+}
+
+// The service's answer to a chat request for `text`: each `x` hidden, `boom` a failure.
+fn chat_answer(text: String) -> Answer {
+    if text == "boom" {
+        return Answer.text(String("no"), 503)
+    }
+    var hashes = List<String>()
+    var hashed = String()
+    var i = 0
+    for c in text.chars() {
+        if u32(c) == 120 {
+            hashes.push("{i}")
+            hashed.push('#')
+        } else {
+            hashed.push('?')
+        }
+        i += 1
+    }
+    if hashes.is_empty() {
+        return Answer.json(String(#"{"response":true}"#))
+    }
+    var body = String(#"{"response":false,"hashed":""#)
+    body.push_str(hashed)
+    body.push_str(#"","hashes":["#)
+    body.push_str(hashes.join(","))
+    body.push_str(#"]}"#)
+    return Answer.json(body)
+}
+
+// Two players' streams against a service on loopback, with a pool of 2 workers.
+fn streams() {
+    var server = Server.listen(0)!
+    server.log = false
+    let config = #"{"apiServer":"#{server.url()}","apiKey":"key","maxConcurrentRequests":2}"#
+    var lines = List<Entry>()
+    let found = from_config(config, 0, mut lines)!
+    let f = found else panic("no filter: {lines_text(lines)}")
+    var filtering = Filtering.new(f)
+    var link = Link.live(Net.new()!)
+    var alex = steve()
+    alex.id = Uuid.new(1, 2)
+    alex.name = String("Alex")
+    filtering.join(1, steve())
+    filtering.join(2, alex)
+    let first = filtering.submit(1, [String("max"), String(""), String("boom")])
+    let second = filtering.submit(1, [String("xx")])
+    let third = filtering.submit(2, [String("fine")])
+    // An empty bundle is done at once.
+    let empty = filtering.submit(2, [String("")])
+    let passed = filtering.take(empty) ?? List<FilteredText>()
+    check_true(passed.len() == 1 and passed[0].raw.is_empty() and not passed[0].is_filtered(), String("an empty text passes at once"))
+    var seen = List<String>()
+    var logs = List<Entry>()
+    var most: usize = 0
+    var results = List<(u64, List<FilteredText>)>()
+    var rounds = 0
+    while results.len() < 3 {
+        rounds += 1
+        if rounds > 2000 {
+            panic("the service wasn't answered: {seen.join(",")}")
+        }
+        filtering.poll(mut link, mut logs)
+        let (running, _) = filtering.in_flight()
+        most = most.max(running)
+        if let req = server.next(5) {
+            let body = req.text() ?? String()
+            check(req.method, "POST")
+            check(req.header("Authorization") ?? String(), "Basic a2V5")
+            check(req.header("Content-Type") ?? String(), "application/json; charset=utf-8")
+            let who = if body.contains("Alex") { "alex" } else { "steve" }
+            if req.path == "/v1/chat" {
+                let text = member(body, "text")
+                seen.push("{who}:{text}")
+                server.respond(req, chat_answer(text))
+            } else {
+                seen.push("{who}:{req.path}")
+                server.respond(req, Answer.text(String(), 204))
+            }
+        }
+        for id in [first, second, third] {
+            if let r = filtering.take(id) {
+                results.push((id, r))
+            }
+        }
+    }
+    check_true(most <= 2, String("no more than the pool's workers at once"))
+    // Each player's requests went one at a time, in order.
+    var steve_seen = List<String>()
+    var alex_seen = List<String>()
+    for s in seen {
+        if s.starts_with("steve:") {
+            steve_seen.push(s.copy())
+        } else {
+            alex_seen.push(s.copy())
+        }
+    }
+    check(steve_seen.join(","), "steve:/v1/join,steve:max,steve:boom,steve:xx")
+    check(alex_seen.join(","), "alex:/v1/join,alex:fine")
+    for (id, r) in results {
+        var out = List<String>()
+        for t in r {
+            out.push("{mask_text(t.mask)} {shown(t.filtered())}")
+        }
+        let text = out.join(", ")
+        if id == first {
+            check(text, "bits 4 ma#, pass , full <none>")
+        } else if id == second {
+            check(text, "bits 3 ##")
+        } else {
+            check(text, "pass fine")
+        }
+    }
+    // The failure was logged on its worker's thread, one of the 2.
+    check_true(logs.len() == 1, "lines logged: {lines_text(logs)}")
+    check(logs[0].message, "Failed to validate message 'boom'\nnet.minecraft.server.network.ServerTextFilter$RequestFailedException: 503 Service Unavailable")
+    let thread = logs[0].thread.copy() ?? String()
+    check_true(thread == "Chat-Filter-Worker-1" or thread == "Chat-Filter-Worker-2", "a worker's thread: {thread}")
+
+    // A leave goes after what the stream has left; a result nobody wants is forgotten.
+    let late = filtering.submit(2, [String("late")])
+    filtering.forget(late)
+    filtering.leave(2)
+    var after = List<String>()
+    rounds = 0
+    while after.len() < 2 {
+        rounds += 1
+        if rounds > 2000 {
+            panic("the leave wasn't sent: {after.join(",")}")
+        }
+        filtering.poll(mut link, mut logs)
+        if let req = server.next(5) {
+            if req.path == "/v1/chat" {
+                after.push(member(req.text() ?? String(), "text"))
+                server.respond(req, Answer.json(String(#"{"response":true}"#)))
+            } else {
+                after.push(req.path.copy())
+                server.respond(req, Answer.text(String(), 404))
+            }
+        }
+    }
+    check(after.join(","), "late,/v1/leave")
+    rounds = 0
+    while filtering.in_flight() != (0, 0) {
+        rounds += 1
+        if rounds > 2000 {
+            panic("the leave's answer didn't come")
+        }
+        filtering.poll(mut link, mut logs)
+        _ = server.next(5)
+    }
+    check_true(filtering.take(late) == none, String("forgotten"))
+    check(logs[1].message, "Failed to send join/leave packet to {server.url()}v1/leave for player GameProfile[id=00000000-0000-0001-0000-000000000002, name=Alex, properties=\{\}]\nnet.minecraft.server.network.ServerTextFilter$RequestFailedException: 404 Not Found")
+}
+
+// A respawn's new player (CAL-506), whose `ServerPlayer` makes its own context: its stream isn't
+// joined, and what's sent in it doesn't wait for what the old one had, which still goes and is
+// answered, and which the old one's never left for. The leave goes in the new one, and the old
+// one's gone once it's sent all it had.
+fn respawned() {
+    var server = Server.listen(0)!
+    server.log = false
+    let config = #"{"apiServer":"#{server.url()}","apiKey":"key"}"#
+    var lines = List<Entry>()
+    let found = from_config(config, 0, mut lines)!
+    let f = found else panic("no filter: {lines_text(lines)}")
+    var filtering = Filtering.new(f)
+    var link = Link.live(Net.new()!)
+    var logs = List<Entry>()
+    filtering.join(1, steve())
+    let before = filtering.submit(1, [String("before")])
+    filtering.context(2, steve())
+    filtering.abandon(1)
+    let after = filtering.submit(2, [String("after")])
+    // The join's answered; both messages are held, each sent while the other waits.
+    var seen = List<String>()
+    var held = List<Asked>()
+    var texts = List<String>()
+    var rounds = 0
+    while held.len() < 2 {
+        rounds += 1
+        if rounds > 2000 {
+            panic("both weren't sent: {seen.join(",")}")
+        }
+        filtering.poll(mut link, mut logs)
+        if let req = server.next(5) {
+            if req.path == "/v1/chat" {
+                let text = member(req.text() ?? String(), "text")
+                seen.push(text.copy())
+                texts.push(text)
+                held.push(req)
+            } else {
+                seen.push(req.path.copy())
+                server.respond(req, Answer.text(String(), 204))
+            }
+        }
+    }
+    // Answered in either order, each result's its own.
+    while not held.is_empty() {
+        let req = held.remove(0)
+        let text = texts.remove(0)
+        server.respond(req, chat_answer(text))
+    }
+    var results = List<String>()
+    rounds = 0
+    while results.len() < 2 {
+        rounds += 1
+        if rounds > 2000 {
+            panic("the answers didn't come")
+        }
+        filtering.poll(mut link, mut logs)
+        if let req = server.next(5) {
+            panic("asked more: {req.path}")
+        }
+        for id in [before, after] {
+            if let r = filtering.take(id) {
+                results.push("{id == before} {r[0].raw} {mask_text(r[0].mask)}")
+            }
+        }
+    }
+    results.sort()
+    check(results.join(","), "false after pass,true before pass")
+    filtering.leave(2)
+    rounds = 0
+    while filtering.in_flight() != (0, 0) or seen.len() < 4 {
+        rounds += 1
+        if rounds > 2000 {
+            panic("the leave wasn't sent: {seen.join(",")}")
+        }
+        filtering.poll(mut link, mut logs)
+        if let req = server.next(5) {
+            seen.push(req.path.copy())
+            server.respond(req, Answer.text(String(), 204))
+        }
+    }
+    // One join and one leave, the leave last.
+    check(seen[3], "/v1/leave")
+    seen.sort()
+    check(seen.join(","), "/v1/join,/v1/leave,after,before")
+    check_true(logs.is_empty(), "lines logged: {lines_text(logs)}")
+    // Both streams are gone: what's sent in them now isn't filtered, as `TextFilter.DUMMY`'s.
+    for key in [1u64, 2u64] {
+        let id = filtering.submit(key, [String("gone")])
+        let passed = filtering.take(id) ?? List<FilteredText>()
+        check_true(passed.len() == 1 and not passed[0].is_filtered(), "stream {key} gone")
+    }
+}
+
+fn main() {
+    masks()
+    configs()
+    requests()
+    streams()
+    respawned()
+    println("ok")
+}

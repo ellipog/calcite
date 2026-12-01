@@ -49,6 +49,9 @@ import server.play.{World, WorldState, display_name}
 import world.clocks.{Clocks}
 import world.weather.{Weather}
 import server.status.{ServerStatus}
+import server.text_filter.{TextFilter}
+import json.tree.{Json, parse}
+import std.http.server.{Response as Answer, Server}
 import std.crypto.{RsaKey}
 import std.hash.{Algorithm}
 import std.fs.{append, is_file, make_dir_all, remove_dir_all, write}
@@ -328,6 +331,15 @@ impl Rig {
     fn replays(mut self, services: own Services) {
         _ = self.server.take_logs()
         var replay = new_server(Link.replay(self.server.take_log())!, services, self.rate_limit, self.login_throttle, self.force_view)
+        let report = replay.replay_all()
+        assert(report.same(), "the replay differs: {report.to_string()}")
+    }
+
+    // As `replays`, for a server with the text filter `config` makes (CAL-506).
+    fn replays_filtered(mut self, config: String) {
+        _ = self.server.take_logs()
+        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view)
+        replay.set_text_filter(some(TextFilter.legacy_for_test(config)!))
         let report = replay.replay_all()
         assert(report.same(), "the replay differs: {report.to_string()}")
     }
@@ -1881,6 +1893,7 @@ fn main() {
     keep_alive()
     idle_kick()
     chatting()
+    filtered_chat()
     commands()
     spam()
     acknowledgements()
@@ -2305,4 +2318,136 @@ fn expect_change(rig: mut Rig, client: usize, id: str, type_id: i32, state: i32)
     var c = Reader.new(content.body)
     check("{c.varint()!} {c.varint()!}", "0 {state}")
     rig.expect(client, ["set_held_slot", "post_effects", "system_chat"])
+}
+
+// The text filter's answer to a request (CAL-506): a join's or a leave's, none; a chat message's,
+// each `x` hidden, all of it where it's `bad`.
+fn filter_answer(text: String?) -> Answer {
+    let said = text else return Answer.text(String(), 204)
+    if said == "bad" {
+        return Answer.json(String(#"{"response":false}"#))
+    }
+    var hashes = List<String>()
+    var i = 0
+    for c in said.chars() {
+        if u32(c) == 120 {
+            hashes.push("{i}")
+        }
+        i += 1
+    }
+    if hashes.is_empty() {
+        return Answer.json(String(#"{"response":true}"#))
+    }
+    var body = String(#"{"response":false,"hashed":"","hashes":["#)
+    body.push_str(hashes.join(","))
+    body.push_str(#"]}"#)
+    return Answer.json(body)
+}
+
+// Ticks the rig and answers the filter service till it's had `count` requests in all, as each
+// names who and what, and the server's taken in every answer.
+fn serve_filter(rig: mut Rig, service: mut Server, seen: mut List<String>, count: usize) {
+    var rounds = 0
+    while seen.len() < count or rig.server.filter_requests() > 0 {
+        rounds += 1
+        if rounds > 400 {
+            panic("the filter wasn't answered: {seen.join(",")}")
+        }
+        rig.tick(50)
+        while let req = service.next(10) {
+            let body = req.text() ?? String()
+            let who = if body.contains("Steve") { "Steve" } else { "Alex" }
+            var text: String? = none
+            if req.path == "/v1/chat" {
+                if let Json.Object(m) = parse(body) ?? Json.Null {
+                    for member in m {
+                        if member.key == "text" {
+                            if let Json.Str(s) = member.value {
+                                text = some(s.copy())
+                            }
+                        }
+                    }
+                }
+            }
+            seen.push("{who} {text.copy() ?? req.path.copy()}")
+            service.respond(req, filter_answer(text))
+        }
+    }
+}
+
+// The chat each client was sent since the last call, by name, and for a player's message, its
+// text and what of it was hidden.
+fn chat_sent(rig: mut Rig, client: usize) -> String {
+    var out = List<String>()
+    loop {
+        let got = rig.next(client)
+        if got.name == "nothing" or got.name == "closed" {
+            return out.join(", ")
+        }
+        if got.name == "player_chat" {
+            var r = Reader.new(got.body)
+            let p = ClientboundPlayerChat.read(mut r)!
+            let mask = match p.filter_mask {
+                FilterMask.PassThrough => String("pass"),
+                FilterMask.FullyFiltered => String("full"),
+                FilterMask.PartiallyFiltered(bits) => {
+                    var shown = String("bits")
+                    for b in bits {
+                        shown.push_str(" {b}")
+                    }
+                    shown
+                },
+            }
+            out.push("{p.global_index} {p.body.content} {mask}")
+        } else if got.name == "system_chat" {
+            var r = Reader.new(got.body)
+            let s = ClientboundSystemChat.read(mut r)!
+            out.push(s.content.to_json())
+        }
+    }
+}
+
+// The text filter (CAL-506), a legacy service on loopback: each player's join goes to it, and
+// each chat message, which goes out once it's answered, a tick after, with what it hid from the
+// players who filter text and not from the sender; one hidden whole is sent to none of those,
+// and its sender's told.
+fn filtered_chat() {
+    var service = Server.listen(0)!
+    service.log = false
+    let config = "\{\"apiServer\":\"{service.url()}\",\"apiKey\":\"key\"\}"
+    var rig = new_rig()
+    rig.server.set_text_filter(some(TextFilter.legacy_for_test(config)!))
+    let (steve, alex) = two(mut rig)
+    var seen = List<String>()
+    serve_filter(mut rig, mut service, mut seen, 2)
+    check(seen.join(","), "Steve /v1/join,Alex /v1/join")
+    var filtering = information()
+    filtering.text_filtering_enabled = true
+    rig.send(alex, play(ServerboundClientInformation { information: filtering }))
+    rig.tick(50)
+    rig.clients[steve].drain()
+    rig.clients[alex].drain()
+    // Nothing goes out till the filter's answered.
+    rig.send(steve, say("xbox"))
+    check(chat_sent(mut rig, steve), "")
+    check(chat_sent(mut rig, alex), "")
+    check(rig.logs(), "")
+    serve_filter(mut rig, mut service, mut seen, 3)
+    check(chat_sent(mut rig, steve), "0 xbox pass")
+    check(chat_sent(mut rig, alex), "0 xbox bits 9")
+    check(rig.logs(), "[Not Secure] Steve says xbox|")
+    // All of it hidden: not sent to Alex, and Steve's told.
+    rig.send(steve, say("bad"))
+    serve_filter(mut rig, mut service, mut seen, 4)
+    check(chat_sent(mut rig, steve), #"1 bad pass, {"translate":"chat.filtered_full"}"#)
+    check(chat_sent(mut rig, alex), "")
+    // Alex filters, so what Alex says is filtered for everyone else.
+    rig.send(alex, say("fine"))
+    serve_filter(mut rig, mut service, mut seen, 5)
+    check(chat_sent(mut rig, steve), "2 fine pass")
+    check(chat_sent(mut rig, alex), "1 fine pass")
+    check(seen.join(","), "Steve /v1/join,Alex /v1/join,Steve xbox,Steve bad,Alex fine")
+    _ = rig.logs()
+    rig.replays_filtered(config)
+    println("ok filtered_chat")
 }
