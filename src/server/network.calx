@@ -70,7 +70,7 @@ import server.commands.{ComputeFrom, TestAction, TestNear, TestPick, DebugAction
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.layout.{Layout, Placed}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, Heard, Level, LevelEvent, LevelParticles, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, VERSION_SHIFT, Vehicle, region_about, section_key}
-import server.link.{FileRead, Input, Link, Report}
+import server.link.{FileRead, InPass, Input, Link, Report}
 import server.functions.{Function, FunctionFiles, instantiate, read_function}
 import server.gate.{GATE_GIVE_UP_NS, gate_ack, packet_is}
 import server.log.{Entry, Look}
@@ -85,7 +85,8 @@ import server.saving.{Save, Saving}
 import server.waypoints.{Beacon, Told, Waypoints, receives, transmits}
 import std.crypto.{RsaKey, RsaPublicKey}
 import std.net.{Conn, Event, NetError, Address, Ip, Waker}
-import std.time.{Timestamp}
+import std.thread
+import std.time.{Instant, Timestamp}
 import storage.entities.{EntityChunk, logger as entity_logger, write_entities}
 import storage.level.{LevelData, MINECART_IMPROVEMENTS, Spawn, data_version_or}
 import storage.region.{Compression, unpack}
@@ -1725,6 +1726,33 @@ const SHRIEKER_SHRIEKS: i32 = 3007
 // when it's done (D600), in nanoseconds: most are done by then, and answered at once, as
 // vanilla's are.
 const LOCATE_WAIT_NANOS: u64 = 25000000
+
+// How long a main-thread pass in the tick parks between its steps when nothing's come back, as
+// `BlockableEventLoop.waitForTasks` parks for 100 microseconds, and how long it waits for a
+// chunk before it gives up on it (CAL-478), in nanoseconds.
+const PASS_PARK_NANOS: u64 = 100000
+const PASS_GIVES_UP_NANOS: u64 = 60000000000
+
+// A main-thread pass inside the tick (CAL-478), `pass_open`: the level whose chunk source it
+// waits in, or none for the server's; each level's `in_tick` and light parking as they were;
+// when it began, and how many steps it's taken.
+struct Pass {
+    level: usize?
+    ticking: List<bool>
+    parked: List<bool>
+    start: Instant
+    steps: u64
+}
+
+impl Pass {
+    // Whether the pass runs the level `i`'s chunk source's tasks.
+    fn takes(self, i: usize) -> bool {
+        return match self.level {
+            some(d) => d == i,
+            none => true,
+        }
+    }
+}
 
 // What a `locate structure` is for (D600): the tag `key`, where `tag`, or the structure.
 fn sought_of(key: Identifier, tag: bool) -> Sought {
@@ -3552,6 +3580,13 @@ impl Network {
             return false
         }
         self.replay_starts()
+        self.given(input)
+        return true
+    }
+
+    // What the server's loop, or a main-thread pass in its tick, handed it as it ran, handed
+    // again in a replay.
+    fn given(mut self, input: own Input) {
         match input {
             Input.Event(e, now) => _ = self.handle(e, now),
             Input.Tick(now) => self.tick(now),
@@ -3564,7 +3599,7 @@ impl Network {
             Input.Region(d, region, lines, presence) => {
                 if d >= self.levels.len() or not self.levels[d].read_region(region, lines, presence) {
                     self.link.diverged("the IO thread said which chunks region {region.x}, {region.z} of dimension {d} has, which the server didn't ask")
-                    return true
+                    return
                 }
                 self.level_lines()
                 self.levels[d].dispatch()
@@ -3585,7 +3620,7 @@ impl Network {
                 self.sequences_to(d)
                 if d >= self.levels.len() or not self.levels[d].replay_light(covered) {
                     self.link.diverged("light took a step over {covered} asks of dimension {d}, which the server hadn't asked")
-                    return true
+                    return
                 }
                 self.level_lines()
                 // As `light_done` spawns what the step's light lets spawn (CAL-161).
@@ -3595,7 +3630,7 @@ impl Network {
             Input.Chunk(d, pos, io, bytes) => {
                 if d >= self.levels.len() {
                     self.link.diverged("the IO thread read chunk {pos.x}, {pos.z} of dimension {d}, which the server hasn't")
-                    return true
+                    return
                 }
                 // What the workers made of what the IO thread read is made again here, from it.
                 var made = List<Entry>()
@@ -3610,7 +3645,7 @@ impl Network {
             Input.Withdrawn(d, pos, io, made) => {
                 if d >= self.levels.len() or not self.levels[d].withdrawn(pos, io, made) {
                     self.link.diverged("the generator handed back chunk {pos.x}, {pos.z} of dimension {d} unmade, which the server didn't ask for")
-                    return true
+                    return
                 }
                 self.level_lines()
                 self.levels[d].dispatch()
@@ -3620,14 +3655,14 @@ impl Network {
                 // as it looks (CAL-114).
                 if d >= self.levels.len() {
                     self.link.diverged("the generator looked at chunk {pos.x}, {pos.z} of dimension {d}, which the server doesn't have")
-                    return true
+                    return
                 }
                 self.levels[d].looked(pos, got)
             },
             Input.Pois(d, pos, io, got) => {
                 if d >= self.levels.len() or not self.levels[d].pois_read(pos, io, got) {
                     self.link.diverged("the POI IO thread read POI chunk {pos.x}, {pos.z} of dimension {d}, which the server didn't ask for")
-                    return true
+                    return
                 }
                 self.level_lines()
                 self.levels[d].dispatch()
@@ -3635,14 +3670,13 @@ impl Network {
             Input.Entities(d, pos, io, got) => {
                 if d >= self.levels.len() or not self.entity_chunk_read(d, pos, io, got) {
                     self.link.diverged("the entities' IO thread read entity chunk {pos.x}, {pos.z} of dimension {d}, which the server didn't ask for")
-                    return true
+                    return
                 }
                 if self.halted {
                     self.stop_entities(d)
                 }
             },
         }
-        return true
     }
 
     /// A line typed into the console, kept for the next tick, as vanilla's `handleConsoleInput`
@@ -3677,6 +3711,10 @@ impl Network {
         let input = if line.starts_with("/") { line[1..] } else { line.copy() }
         let source = self.rcon_source()
         self.run_command(source, input, [])
+        // Then the chunk sources polled, as after a player's command between ticks (CAL-478).
+        if not self.in_tick_now() and self.pass_allowed() {
+            self.settle_between()
+        }
         self.stop_if_due()
         self.record_starts()
         self.dispatch_all()
@@ -4483,12 +4521,12 @@ impl Network {
         // (CAL-412).
         self.kill_deferred()
         self.locates_in()
-        // A respawn waiting on where it goes holds the tick, as vanilla's thread waits on its
-        // search (D428).
-        // And a portal waiting on what its way reads, as vanilla's waits in the player's tick
-        // (D577). And a dragon fight's scan waiting on its arena's chunks (D625). Its
-        // `managedBlock` polls as it waits, so light's told at once till the tick runs.
-        if self.respawns_wait() or self.portals_wait() or self.fights_wait() {
+        // A respawn no pass in the tick could wait for, `respawn_pass`, holds the tick, as
+        // vanilla's thread waits on its search (D428, CAL-478). And a portal waiting on what its
+        // way reads, as vanilla's waits in the player's tick (D577); a dragon fight's scan waits
+        // in the tick, `read_arena` (CAL-478). Its `managedBlock` polls as it waits, so light's
+        // told at once till the tick runs.
+        if self.respawns_wait() or self.portals_wait() {
             self.set_in_tick(false)
             self.park_light(false)
             self.dispatch_all()
@@ -5326,9 +5364,9 @@ impl Network {
     // and with none it's given up, `abortRespawnSequence`, and the tick done, else its stage's
     // tick, the ticks at it counted on (CAL-167); and where its dragon isn't killed, its dragon
     // found or made and its crystals counted, `fight_dragon_tick` (D626); while it's shown to none,
-    // its ticket's taken away. An arena whose chunks aren't all full as it scans, which the tick's
-    // wait didn't see coming, `fights_wait`, as when a player came into the level in another's
-    // tick, is scanned the next tick, as they're read.
+    // its ticket's taken away. Its scan reads the arena's chunks there and then, waiting in the
+    // tick for those that aren't full, `read_arena` (CAL-478); where no pass may run then, it's
+    // scanned in a later tick, once they're read.
     fn tick_dragon_fight(mut self, d: usize) {
         var fight = self.world.dims[d].fight.take() else return
         var sent = List<BossSent>()
@@ -5345,7 +5383,7 @@ impl Network {
             self.levels[d].load_dragon()
             if self.levels[d].arena_loaded() {
                 if fight.scanning {
-                    if not self.levels[d].arena_read() {
+                    if not self.read_arena(d) {
                         self.world.dims[d].fight = some(fight)
                         return
                     }
@@ -5385,46 +5423,6 @@ impl Network {
             }
         }
         self.world.dims[d].fight = some(fight)
-    }
-
-    // Whether a dragon fight that scans its arena this tick has a chunk of it that isn't full,
-    // which holds the server's tick, as vanilla's thread waits on the chunks its scan reads,
-    // `getChunk` (D625): each fight that's to scan, `needsStateScanning`, whose level ticks it,
-    // its empty time under 300 once it's counted, whose boss bar's shown to someone once it's
-    // looked for its players where it's to look, and whose arena's loaded; those chunks asked
-    // for, and, where any's waiting, the levels settle, as the main-thread tasks run while it
-    // waits.
-    fn fights_wait(mut self) -> bool {
-        var waiting = false
-        for d in 0..self.world.dims.len() {
-            if d >= self.levels.len() {
-                continue
-            }
-            let (scanning, looks, shown) = match self.world.dims[d].fight {
-                some(f) => (f.scanning, f.since_scan + 1 >= PLAYER_SCANS, f.has_players()),
-                none => (false, false, false),
-            }
-            if not scanning {
-                continue
-            }
-            let empty = if self.levels[d].dm.tickets.keeps_dimension_active() { 1 } else { self.levels[d].empty_time.wrapping_add(1) }
-            if empty >= EMPTY_TICKS {
-                continue
-            }
-            let has_players = if looks { not self.fight_players(d).is_empty() } else { shown }
-            if not has_players or not self.levels[d].arena_loaded() {
-                continue
-            }
-            if not self.levels[d].arena_read() {
-                waiting = true
-            }
-        }
-        if waiting {
-            self.set_in_tick(false)
-            self.settle_between()
-            self.set_in_tick(true)
-        }
-        return waiting
     }
 
     // `scanState` of the level `d`'s dragon fight `fight`, its arena's chunks read (D625), each
@@ -31840,6 +31838,13 @@ impl Network {
     // the server's loop hands it over (CAL-160).
     fn pois_read(mut self) {
         for d in 0..self.levels.len() {
+            self.pois_read_in(d)
+        }
+    }
+
+    // `pois_read` of the dimension `d` alone.
+    fn pois_read_in(mut self, d: usize) {
+        if d < self.levels.len() {
             var done = self.levels[d].take_poi_done()
             var any = false
             while let x = done.pop_first() {
@@ -51909,13 +51914,21 @@ impl Network {
         return none
     }
 
-    // Runs what was queued while the players' connections were out of their slots.
+    // Runs what was queued while the players' connections were out of their slots. A command
+    // run between ticks is a task of the server's own, `server.execute`, and once vanilla's wait
+    // for the next tick has no more of those, it polls each level's chunk source,
+    // `pollTaskInternal`, which runs its distance manager and its main thread's tasks, the
+    // player ticket throttler's among them, so a player a command took into another level has
+    // their loading tickets there as the next tick starts; the levels settle so after the
+    // commands (CAL-478). In the tick they wait for its end, as there (D449).
     fn run_queued(mut self) {
+        var commands = false
         while let q = self.queued.pop_first() {
             match q {
                 Queued.Command(slot, input, signed) => {
                     if let source = self.player_source(slot) {
                         self.run_command(source, input, signed)
+                        commands = true
                     }
                 },
                 Queued.Suggest(slot) => {
@@ -51932,6 +51945,19 @@ impl Network {
                 },
             }
         }
+        if commands and not self.in_tick_now() and self.pass_allowed() {
+            self.settle_between()
+        }
+    }
+
+    // Whether the server's in its tick, as it last told its levels (D447).
+    fn in_tick_now(self) -> bool {
+        for level in self.levels {
+            if level.ticking_now() {
+                return true
+            }
+        }
+        return false
     }
 
     // `ServerCommandSuggestionsProvider.request`, as the packet's read: the request kept in
@@ -63666,8 +63692,9 @@ impl Network {
     // `BlockPos.containing`; the chunks from there to its size on from there full, else
     // `argument.pos.unloaded`, `checkLoaded`; then placed by the level, rotated, mirrored, by its
     // integrity and seed, strict or not, failing with `commands.place.template.failed` where it
-    // doesn't place. The chunks of the box it covers must be full too, as Calcite doesn't load one
-    // for a block set in it. The source and the operators are told. It gives 1.
+    // doesn't place. The chunks of the box it covers, turned, which can reach past that, are read
+    // on the server's thread as its blocks are, those that aren't full waited for in the tick,
+    // `read_area_now` (CAL-478). The source and the operators are told. It gives 1.
     fn place_template_command(mut self, source: Source, id: own Identifier, at: own Coordinates?, rotation: own String, mirror: own String, integrity: f32, seed: i32, strict: bool) -> i32 ! Failure {
         var x = mth_floor(source.x)
         var y = mth_floor(source.y)
@@ -63697,7 +63724,12 @@ impl Network {
         lines.clear()
         let (size, bounds) = found else fail Failure.alone(Component.translatable("commands.place.template.invalid", [Component.literal(id.to_string())]))
         let (sx, _, sz) = size
-        if not self.chunks_loaded(d, x, z, x + sx, z + sz) or not self.chunks_loaded(d, bounds.min_x, bounds.min_z, bounds.max_x, bounds.max_z) {
+        if not self.chunks_loaded(d, x, z, x + sx, z + sz) {
+            fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
+        }
+        // The chunks of the box it covers, turned, read as its blocks are set, which waits for
+        // those that aren't full (CAL-478).
+        if not self.read_area_now(d, bounds.min_x, bounds.min_z, bounds.max_x, bounds.max_z) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
         let placed = self.levels[d].place_template(tp, x, y, z, bounds, mut lines)
@@ -63718,8 +63750,8 @@ impl Network {
     // `commands.place.jigsaw.invalid`; at the loaded block given, else the source's; its chunk
     // full, else `argument.pos.unloaded`, `checkLoaded`; then `generateJigsaw`: the pieces made,
     // else `commands.place.jigsaw.failed`, then placed. Vanilla sets a block in a chunk that isn't
-    // loaded by loading it; Calcite asks each chunk the pieces cover to be full, else
-    // `argument.pos.unloaded`. The source and the operators are told. It gives 1.
+    // loaded by loading it there and then, as Calcite reads each chunk the pieces cover,
+    // `read_area_now` (CAL-478). The source and the operators are told. It gives 1.
     fn place_jigsaw_command(mut self, source: Source, pool: own Identifier, target: own Identifier, depth: i32, at: own Coordinates?) -> i32 ! Failure {
         let d = source.dim
         var (px, py, pz) = (source.x, source.y, source.z)
@@ -63752,7 +63784,9 @@ impl Network {
         }
         let start = back.start else fail Failure.alone(Component.translatable("commands.place.jigsaw.failed", []))
         let b = back.bounds else fail Failure.alone(Component.translatable("commands.place.jigsaw.failed", []))
-        if not self.chunks_loaded(d, b.min_x, b.min_z, b.max_x, b.max_z) {
+        // The chunks its pieces cover, read as their blocks are set, which waits for those that
+        // aren't full (CAL-478).
+        if not self.read_area_now(d, b.min_x, b.min_z, b.max_x, b.max_z) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
         let (cx, cz, reach) = region_about(b)
@@ -74467,9 +74501,51 @@ impl Network {
         if con.player.respawn != none {
             con.prepare.block = true
             self.respawn_block(mut con)
+        } else {
+            self.world_respawn(mut con)
+        }
+        self.respawn_pass(mut con)
+    }
+
+    // The server's thread waits for where a respawn goes there and then, as the packet's handled,
+    // `adjustSpawnLocation`'s `managedBlock` on the server, whose `pollTask` polls every level's
+    // chunk source (CAL-478): a main-thread pass in the tick, each step the levels settling, then
+    // the search going on, `respawn_goes_on`, till they've respawned. The search, and the respawn
+    // it ends in, go on with the levels in their tick, as `respawns_wait`'s do: vanilla's runs as
+    // the server's thread's task, not the chunk sources', and the respawn after the wait, in the
+    // tick, `pass_resume`. Where no pass may run, the tick holds as it begins till it's done,
+    // `respawns_wait` (D428).
+    fn respawn_pass(mut self, con: mut Connection) {
+        if not con.player.respawning or con.closing {
             return
         }
-        self.world_respawn(mut con)
+        let opened = self.pass_open(none) else return
+        var p = opened
+        loop {
+            let done = not con.player.respawning
+            if not self.pass_more(mut p, done) {
+                break
+            }
+            self.pass_settle(p)
+            self.pass_resume(p)
+            self.respawn_goes_on(mut con)
+            self.pass_suspend(p)
+        }
+        self.pass_close(p)
+    }
+
+    // A step of a respawn's search for where it goes (D428): where it waits on the chunks of the
+    // block the spawn's set by, that goes on first (D576); else the search for a place about the
+    // world's spawn, and they respawn once it's found.
+    fn respawn_goes_on(mut self, con: mut Connection) {
+        if con.prepare.block {
+            self.respawn_block(mut con)
+        } else {
+            self.search_spawn(mut con)
+            if con.prepare.found {
+                self.respawned(mut con)
+            }
+        }
     }
 
     // A respawn at the world's spawn (D428), facing as it does, found as a new player's place is,
@@ -74597,9 +74673,231 @@ impl Network {
         return all
     }
 
+    // The chunks of the dragon fight's arena in the level `d` read on the server's thread as its
+    // scan reads them, `hasActiveExitPortal`'s `getChunk`, x then z from -8 to 8, each waited for
+    // in the tick where it isn't full, up to the first with an end portal, where vanilla's stops
+    // (D625, CAL-478); its `findExitPortal` reads only chunks read by then. Whether they're all
+    // full; where no pass could run, they're asked for, and the fight scans in a later tick.
+    fn read_arena(mut self, d: usize) -> bool {
+        for x in -8..9 {
+            for z in -8..9 {
+                let pos = ChunkPos { x: x, z: z }
+                if not self.read_now(d, pos) {
+                    return false
+                }
+                if self.levels[d].end_portal_in(pos) {
+                    return true
+                }
+            }
+        }
+        return true
+    }
+
+    // The chunks of the blocks from x0, z0 to x1, z1 in the level `d` read on the server's thread
+    // as a placement's reads and writes read them, `getChunk` for `FULL`, one after the other,
+    // `x` fastest (CAL-478): each has `UNKNOWN`'s ticket, `getChunkFutureMainThread`, full or
+    // not, and one that isn't full is waited for there and then, `managedBlock`, as `read_now`
+    // waits. Whether they're all full.
+    fn read_area_now(mut self, d: usize, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        var all = true
+        for cz in (z0 >> 4)..((z1 >> 4) + 1) {
+            for cx in (x0 >> 4)..((x1 >> 4) + 1) {
+                if not self.read_now(d, ChunkPos { x: cx, z: cz }) {
+                    all = false
+                }
+            }
+        }
+        return all
+    }
+
+    // The chunk at `pos` of the level `d` read on the server's thread, as vanilla's main-thread
+    // `ServerChunkCache.getChunk` reads it for `FULL` (CAL-478): `UNKNOWN`'s ticket added at the
+    // chunk alone, `getChunkFutureMainThread`, and the distance manager run where that's left it
+    // without a holder, `runDistanceManagerUpdates`; then, where the chunk isn't full, the
+    // server's thread waits for it in a main-thread pass, `main_pass`. Whether it's full.
+    fn read_now(mut self, d: usize, pos: ChunkPos) -> bool {
+        self.levels[d].load_now(pos)
+        self.level_lines()
+        self.levels[d].dispatch()
+        if self.levels[d].full(pos) {
+            return true
+        }
+        return self.main_pass(d, pos)
+    }
+
+    // A main-thread pass inside the tick while the server's thread waits for the chunk at `pos`
+    // of the level `d` to be full, as vanilla's `getChunk` waits in its chunk source's
+    // `managedBlock` (CAL-478), `pass_open`'s for that level alone. Whether it's full.
+    fn main_pass(mut self, d: usize, pos: ChunkPos) -> bool {
+        let opened = self.pass_open(some(d)) else return false
+        var p = opened
+        loop {
+            let full = self.levels[d].full(pos)
+            if not self.pass_more(mut p, full) {
+                break
+            }
+            self.pass_settle(p)
+        }
+        self.pass_close(p)
+        return self.levels[d].full(pos)
+    }
+
+    // Opens a main-thread pass inside the tick (CAL-478): the server's thread waits in a
+    // `managedBlock`, whose every `pollTask` is a step, `pass_settle`, and which takes in what's
+    // come back between steps, `pass_more`. Waiting in the chunk source of the level `level`, as
+    // `getChunk` waits, a step runs that chunk source's tasks alone: its distance manager, light
+    // told what it's been told, `tryScheduleUpdate`, and its main thread's tasks, the player
+    // ticket throttler's among them (D449), its chunks coming to be full and to tick (D447);
+    // between steps, what its IO thread, generator, points of interest's thread and light hand
+    // back is taken in. Waiting in the server's, with no level, as a respawn's search waits, a
+    // step polls every level's chunk source, as `pollTaskInternal` does, `settle_between`. Either
+    // way the packets queued wait, as vanilla's `PacketProcessor` runs them only as a tick starts,
+    // and so do the entity chunks read, which its entity manager takes in in its tick (D579);
+    // what else the server's own tasks run between ticks, the chat commands, Calcite runs as
+    // they're read. Those levels are out of their tick while it runs, `set_in_tick`, and what
+    // their light's told goes to it at once. None where the levels' entities, or a level's points
+    // of interest or random, are out for their tick, as what it takes in would need them.
+    fn pass_open(mut self, level: usize?) -> Pass? {
+        if not self.pass_allowed() {
+            return none
+        }
+        var p = Pass { level: level, ticking: List<bool>(), parked: List<bool>(), start: unsafe { Instant.now() }, steps: 0 }
+        for i in 0..self.levels.len() {
+            p.ticking.push(self.levels[i].ticking_now())
+            p.parked.push(self.levels[i].light_waits())
+        }
+        self.pass_suspend(p)
+        return some(p)
+    }
+
+    // The levels the pass `p` waits in out of their tick, what their light's told going to it at
+    // once (CAL-478).
+    fn pass_suspend(mut self, p: Pass) {
+        for i in 0..self.levels.len() {
+            if p.takes(i) {
+                self.levels[i].set_in_tick(false)
+                self.levels[i].park_light(false)
+            }
+        }
+    }
+
+    // The levels the pass `p` waits in back in their tick as they were, while what waits goes on
+    // between its steps (CAL-478); `pass_suspend` takes them out again.
+    fn pass_resume(mut self, p: Pass) {
+        for i in 0..self.levels.len() {
+            if p.takes(i) and i < p.ticking.len() {
+                self.levels[i].set_in_tick(p.ticking[i])
+                self.levels[i].park_light(p.parked[i])
+            }
+        }
+    }
+
+    // Whether the pass `p` takes another step, its wait over where `done` (CAL-478). Live, it
+    // ends where it's done; else, past its first step, it parks for 100 microseconds, as
+    // `waitForTasks` parks, and takes in what's come back, recording it as the loop records it,
+    // then records the step. A wait for something that never comes is given up on after a minute,
+    // which vanilla would wait for forever, and one whose levels' chunks aren't read on threads
+    // after its first step. A replay goes by the log instead: what the recording took in, then
+    // its step, or its end.
+    fn pass_more(mut self, p: mut Pass, done: bool) -> bool {
+        if self.link.replaying() {
+            while let next = self.link.next_in_pass() {
+                match next {
+                    InPass.Step => return true,
+                    InPass.End => return false,
+                    InPass.Given(input) => self.pass_given(input),
+                }
+            }
+            return false
+        }
+        if done {
+            self.link.pass_end()
+            return false
+        }
+        if p.steps > 0 {
+            var threaded = false
+            for i in 0..self.levels.len() {
+                if p.takes(i) and self.levels[i].threaded() {
+                    threaded = true
+                }
+            }
+            if not threaded {
+                self.link.pass_end()
+                return false
+            }
+            if unsafe { Instant.now() }.nanos_since(p.start) >= PASS_GIVES_UP_NANOS {
+                self.logs.push(Entry.warn(String("Gave up waiting on the server thread for chunks to load")).calcite(Look.Quiet))
+                self.link.pass_end()
+                return false
+            }
+            unsafe { thread.sleep(PASS_PARK_NANOS) }
+            for i in 0..self.levels.len() {
+                if p.takes(i) {
+                    self.pois_read_in(i)
+                    self.dimension_read(i)
+                    self.light_done_in(i)
+                }
+            }
+        }
+        self.link.pass_step()
+        p.steps += 1
+        return true
+    }
+
+    // A step of the pass `p` (CAL-478): its level's chunk source polled, or every level's.
+    fn pass_settle(mut self, p: Pass) {
+        let d = p.level else {
+            self.settle_between()
+            return
+        }
+        if d >= self.levels.len() {
+            return
+        }
+        self.levels[d].wake_light()
+        self.levels[d].pump()
+        self.level_lines()
+        self.levels[d].dispatch()
+        self.entity_visibility(d)
+    }
+
+    // Closes the pass `p` (CAL-478): its levels back in their tick as they were.
+    fn pass_close(mut self, p: own Pass) {
+        self.pass_resume(p)
+    }
+
+    // Whether a main-thread pass may run now: not while a level's entities, points of interest or
+    // random are out for their tick, which what it takes in would need (CAL-478).
+    fn pass_allowed(self) -> bool {
+        for es in self.entities {
+            match es {
+                some(_) => {},
+                none => return false,
+            }
+        }
+        for level in self.levels {
+            if level.lent_out() {
+                return false
+            }
+        }
+        return true
+    }
+
+    // What a replay hands the server in a main-thread pass in its tick (CAL-478): only what the
+    // pass takes in, the IO thread's reads, the generator's, the points of interest's thread's
+    // and what its saves logged, and light's steps; anything else is the recording going another
+    // way.
+    fn pass_given(mut self, input: own Input) {
+        match input {
+            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.Spawn(_) | Input.Saved(_) => self.given(input),
+            _ => self.link.diverged(String("the server was handed something its loop hands it in a main-thread pass in its tick")),
+        }
+    }
+
     // Whether a respawn's still waiting on where it goes, which holds the server's tick, as
     // `managedBlock` holds vanilla's thread on the search (D428): the levels settle, then each
-    // respawning player's search goes on, and those whose place is found respawn.
+    // respawning player's search goes on, and those whose place is found respawn. A respawn waits
+    // in a pass in the tick as its packet's handled, `respawn_pass`, so only one no pass could
+    // run for comes here (CAL-478).
     fn respawns_wait(mut self) -> bool {
         var any = false
         for slot in 0..self.connections.len() {
@@ -74620,16 +74918,7 @@ impl Network {
         for slot in 0..self.connections.len() {
             var con = self.connections[slot].take() else continue
             if con.player.respawning and not con.closing {
-                // Where it waits on the chunks of the block the spawn's set by, that goes on
-                // first (D576).
-                if con.prepare.block {
-                    self.respawn_block(mut con)
-                } else {
-                    self.search_spawn(mut con)
-                    if con.prepare.found {
-                        self.respawned(mut con)
-                    }
-                }
+                self.respawn_goes_on(mut con)
                 if con.player.respawning {
                     waiting = true
                 }
@@ -75191,19 +75480,27 @@ impl Network {
     // another order otherwise (D515).
     fn light_done(mut self) {
         for dim in 0..self.levels.len() {
-            var any = false
-            while let d = self.levels[dim].take_light() {
-                // The random sequences with it, as what it comes to may drop or spawn.
-                self.sequences_to(dim)
-                self.link.light(dim, d.covered)
-                self.levels[dim].light_done(d)
-                self.level_lines()
-                self.generation_spawns(dim)
-                any = true
-            }
-            if any {
-                self.levels[dim].dispatch()
-            }
+            self.light_done_in(dim)
+        }
+    }
+
+    // `light_done` of the dimension `dim` alone.
+    fn light_done_in(mut self, dim: usize) {
+        if dim >= self.levels.len() {
+            return
+        }
+        var any = false
+        while let d = self.levels[dim].take_light() {
+            // The random sequences with it, as what it comes to may drop or spawn.
+            self.sequences_to(dim)
+            self.link.light(dim, d.covered)
+            self.levels[dim].light_done(d)
+            self.level_lines()
+            self.generation_spawns(dim)
+            any = true
+        }
+        if any {
+            self.levels[dim].dispatch()
         }
     }
 

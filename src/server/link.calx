@@ -85,6 +85,16 @@ pub enum Input {
     Look(usize, ChunkPos, ChunkRead)
 }
 
+/// What a replay hands the server next in a main-thread pass inside its tick (CAL-478).
+pub enum InPass {
+    /// The levels settle, as the pass's `pollTask` runs the main thread's tasks.
+    Step
+    /// The pass is over.
+    End
+    /// What the server's threads handed it, as its loop hands it between ticks.
+    Given(Input)
+}
+
 /// What reading one of the world's files, such as level.dat, came to.
 pub enum FileRead {
     /// There's no such file.
@@ -172,8 +182,12 @@ const RCON: u8 = 31
 // What it sends and logs, which a replay compares with what it sends and logs:
 const SENT: u8 = 32
 const LOGGED: u8 = 33
-// Requests a management client sent, which the server's thread ran (CAL-509). 34 and 35 are
-// CAL-478's.
+// The start and end of a main-thread pass the server ran inside its tick, as vanilla's
+// `managedBlock` runs one while its `getChunk` waits (CAL-478): what its loop handed it between
+// them, which a replay hands it there.
+const PASS: u8 = 34
+const PASSED: u8 = 35
+// Requests a management client sent, which the server's thread ran (CAL-509).
 const RPC: u8 = 36
 
 // What a record of each kind is, as a replay that went another way says.
@@ -209,6 +223,8 @@ fn kind_name(tag: u8) -> String {
         STARTS => String("read a chunk's saved structure starts"),
         SAVED_POIS => String("read the saved chunks with points of interest"),
         LIGHT_WAITED => String("waited for a step of light"),
+        PASS => String("began a main-thread pass in its tick"),
+        PASSED => String("ended a main-thread pass in its tick"),
         RPC => String("ran a management client's requests"),
         _ => "did something this build doesn't know ({tag})",
     }
@@ -723,6 +739,54 @@ impl Link {
     /// it can't have been as it was recorded: `why` says what.
     pub fn diverged(mut self, why: own String) {
         self.stop(why)
+    }
+
+    /// Records a step of a main-thread pass the server runs inside its tick (CAL-478): what it
+    /// was handed since the last step goes in now, the levels settling after it.
+    pub fn pass_step(mut self) {
+        if self.recording() {
+            self.put(PASS, Writer.new())
+        }
+    }
+
+    /// Records the end of a main-thread pass the server ran inside its tick (CAL-478).
+    pub fn pass_end(mut self) {
+        if self.recording() {
+            self.put(PASSED, Writer.new())
+        }
+    }
+
+    /// Replaying, what the server was handed next in a main-thread pass inside its tick, as
+    /// `pass_step` and `pass_end` recorded it (CAL-478): a step, the pass's end, or what its
+    /// threads handed it between steps. `none` where the log ended or the replay stopped, or
+    /// where the recording did something else there, which stops it.
+    pub fn next_in_pass(mut self) -> InPass? {
+        if self.stopped != none {
+            return none
+        }
+        let record = self.inputs.pop_first() else {
+            self.stop("the log ended where the server ran a main-thread pass in its tick")
+            return none
+        }
+        if record.tag == PASS {
+            return some(InPass.Step)
+        }
+        if record.tag == PASSED {
+            return some(InPass.End)
+        }
+        var r = Reader.new(record.body)
+        let tag = record.tag
+        return match read_input(tag, mut r) {
+            ok(some(i)) => some(InPass.Given(i)),
+            ok(none) => {
+                self.stop("the server ran a main-thread pass in its tick, where as it was recorded it {kind_name(tag)}")
+                none
+            },
+            err(e) => {
+                self.damaged(e)
+                none
+            },
+        }
     }
 
     /// Replaying, what the server's loop handed it next as it ran, or `none` at the end of the
