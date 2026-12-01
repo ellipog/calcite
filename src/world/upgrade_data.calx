@@ -1,0 +1,174 @@
+/// What a chunk's upgrade from before 1.13 left to do, done as it starts to tick: vanilla's
+/// `UpgradeData.upgrade`, the last of `LevelChunk.postProcessGeneration` (CAL-74). The flattening
+/// marked the blocks whose states their neighbours decide, such as fences, stairs, doors and
+/// chests, by section, and the sides of the chunk whose neighbours weren't there to look at. Each
+/// marked block, and each block of the column of blocks along each marked side, is made again
+/// from its six neighbours, in `Direction`'s order, by the block's fixer, and set with flags 18,
+/// or broken where it becomes air. Then the ticks it kept for its neighbours are scheduled.
+module world.upgrade_data
+
+import random.source.{RandomSource}
+import storage.chunk.{Upgrade}
+import world.block_level.{BlockLevel, update_or_destroy}
+import world.level_writer.{UPDATE_LIMIT}
+import worldgen.access.{BlockAccess}
+import worldgen.facts.{DOWN, EAST, EMPTY_FLUID, Facts, NORTH, SOUTH, UP, WEST, clockwise, direction_name, direction_named, step_x, step_y, step_z}
+import worldgen.interval.{Thrown}
+import worldgen.shapes.{update_shape}
+import worldgen.survive.{Env}
+
+/// The flags vanilla sets an upgraded block with, 18: `UPDATE_CLIENTS` and `UPDATE_KNOWN_SHAPE`.
+pub const UPGRADE_FLAGS: i32 = 18
+
+// `UpgradeData.BlockFixers`, each block's: none of its own, so its shape's updated as any is.
+const DEFAULT: i32 = 0
+// Left as it is, `BLACKLIST`.
+const KEPT: i32 = 1
+// `CHEST`: two single chests side by side, facing the same way, joined.
+const CHEST: i32 = 2
+// `STEM_BLOCK`: a grown stem beside its fruit attached to it.
+const STEM: i32 = 3
+
+// The blocks `BLACKLIST` leaves as they are.
+fn kept_blocks() -> List<str> {
+    return [
+        "observer", "nether_portal",
+        "white_concrete_powder", "orange_concrete_powder", "magenta_concrete_powder", "light_blue_concrete_powder", "yellow_concrete_powder", "lime_concrete_powder", "pink_concrete_powder", "gray_concrete_powder",
+        "light_gray_concrete_powder", "cyan_concrete_powder", "purple_concrete_powder", "blue_concrete_powder", "brown_concrete_powder", "green_concrete_powder", "red_concrete_powder", "black_concrete_powder",
+        "anvil", "chipped_anvil", "damaged_anvil", "dragon_egg", "gravel", "sand", "red_sand",
+        "oak_sign", "spruce_sign", "birch_sign", "acacia_sign", "cherry_sign", "jungle_sign", "dark_oak_sign", "pale_oak_sign", "poplar_sign",
+        "oak_wall_sign", "spruce_wall_sign", "birch_wall_sign", "acacia_wall_sign", "jungle_wall_sign", "dark_oak_wall_sign", "pale_oak_wall_sign", "poplar_wall_sign",
+        "oak_hanging_sign", "spruce_hanging_sign", "birch_hanging_sign", "acacia_hanging_sign", "jungle_hanging_sign", "dark_oak_hanging_sign", "pale_oak_hanging_sign", "poplar_hanging_sign",
+        "oak_wall_hanging_sign", "spruce_wall_hanging_sign", "birch_wall_hanging_sign", "acacia_wall_hanging_sign", "jungle_wall_hanging_sign", "dark_oak_wall_hanging_sign", "pale_oak_wall_hanging_sign", "poplar_wall_hanging_sign",
+    ]
+}
+
+// The fixer of the block `state` is.
+fn fixer_of(f: Facts, state: u32) -> i32 {
+    let name = f.codec.blocks.name(f.block(state))
+    if name == "minecraft:chest" or name == "minecraft:trapped_chest" {
+        return CHEST
+    }
+    if name == "minecraft:melon_stem" or name == "minecraft:pumpkin_stem" {
+        return STEM
+    }
+    for k in kept_blocks() {
+        if name == "minecraft:{k}" {
+            return KEPT
+        }
+    }
+    // `LEAVES` updates a leaf's shape as any block's, which leaves its state as it was, and queues
+    // nothing, as only a state its shape changed is queued.
+    return DEFAULT
+}
+
+/// The upgrade of the chunk at `cx`, `cz`, in a world from `min_y` up, `height` blocks high, done
+/// as `UpgradeData.upgrade` does it.
+pub fn upgrade_chunk<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, cx: i32, cz: i32, min_y: i32, height: i32, upgrade: Upgrade) ! Thrown {
+    let Env { facts: f, .. } = e
+    // `upgradeInside`: each section's marked blocks, by their places in it.
+    for i in 0..upgrade.indices.len() {
+        let list = upgrade.indices[i] else continue
+        let bottom = min_y + i32.wrap(i) * 16
+        for c in list {
+            let x = cx * 16 + (c & 15)
+            let y = bottom + ((c >> 8) & 15)
+            let z = cz * 16 + ((c >> 4) & 15)
+            try upgrade_block(e, mut level, x, y, z)
+        }
+    }
+    // `upgradeSides`, in `Direction8`'s order: north, north-east, east, south-east, south,
+    // south-west, west, north-west.
+    let sides: List<(bool, bool, bool, bool)> = [(true, false, false, false), (true, true, false, false), (false, true, false, false), (false, true, true, false), (false, false, true, false), (false, false, true, true), (false, false, false, true), (true, false, false, true)]
+    for i in 0..sides.len() {
+        if (u32(upgrade.sides) >> u32.wrap(i)) & 1 == 0 {
+            continue
+        }
+        let (north, east, south, west) = sides[i]
+        let singular = i % 2 == 0
+        let along_x = singular and (north or south)
+        let along_z = singular and (east or west)
+        let min_x = cx * 16 + (if along_x { 1 } else if west { 0 } else { 15 })
+        let max_x = cx * 16 + (if along_x { 14 } else if west { 0 } else { 15 })
+        let min_z = cz * 16 + (if along_z { 1 } else if north { 0 } else { 15 })
+        let max_z = cz * 16 + (if along_z { 14 } else if north { 0 } else { 15 })
+        // `BlockPos.betweenClosed`: x first, then y, then z.
+        for z in min_z..max_z + 1 {
+            for y in min_y..min_y + height {
+                for x in min_x..max_x + 1 {
+                    try upgrade_block(e, mut level, x, y, z)
+                }
+            }
+        }
+    }
+    let air = f.block(f.ids.air_state)
+    for t in upgrade.neighbor_block_ticks {
+        let block = if t.kind == air { f.block(try level.state(f, t.x, t.y, t.z)) } else { t.kind }
+        level.schedule_block(block, t.x, t.y, t.z, t.delay, t.priority)
+    }
+    for t in upgrade.neighbor_fluid_ticks {
+        let fluid = if t.kind == EMPTY_FLUID { f.fluid(try level.state(f, t.x, t.y, t.z)) } else { t.kind }
+        level.schedule_fluid_at(fluid, t.x, t.y, t.z, t.delay, t.priority)
+    }
+}
+
+// The block at `x`, `y`, `z` made again from its six neighbours by its fixer, then set, or broken
+// where it's become air.
+fn upgrade_block<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32) ! Thrown {
+    let Env { facts: f, .. } = e
+    let state = try level.state(f, x, y, z)
+    var now = state
+    for d in [DOWN, UP, NORTH, SOUTH, WEST, EAST] {
+        let nx = x + step_x(d)
+        let ny = y + step_y(d)
+        let nz = z + step_z(d)
+        let neighbour = try level.state(f, nx, ny, nz)
+        now = match fixer_of(f, now) {
+            1 => now,
+            2 => try chest_joined(f, mut level, now, d, neighbour, x, y, z, nx, ny, nz),
+            3 => try stem_attached(f, now, d, neighbour),
+            _ => try update_shape(e, mut level, now, x, y, z, d, neighbour),
+        }
+    }
+    try update_or_destroy(e, mut level, state, now, x, y, z, UPGRADE_FLAGS, UPDATE_LIMIT)
+}
+
+// `BlockFixers.CHEST`: a single chest beside one of its kind, single too and facing the same way,
+// across from neither its front nor its back, made its left or right half, the other its other
+// half; where they face north or east, their contents swapped, so each keeps the side it was on.
+fn chest_joined<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, d: i32, neighbour: u32, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32) -> u32 ! Thrown {
+    if f.block(neighbour) != f.block(state) or d == UP or d == DOWN {
+        return state
+    }
+    if f.get_name(state, String("type")) != some(String("single")) or f.get_name(neighbour, String("type")) != some(String("single")) {
+        return state
+    }
+    let facing = direction_named(f.get_name(state, String("facing")) ?? String()) ?? NORTH
+    let theirs = direction_named(f.get_name(neighbour, String("facing")) ?? String()) ?? NORTH
+    let across_x = d == EAST or d == WEST
+    let facing_x = facing == EAST or facing == WEST
+    if across_x == facing_x or facing != theirs {
+        return state
+    }
+    let left = d == clockwise(facing)
+    _ = level.set_block_limited(nx, ny, nz, try f.with_name(neighbour, String("type"), String(if left { "right" } else { "left" })), UPGRADE_FLAGS, UPDATE_LIMIT)
+    if facing == NORTH or facing == EAST {
+        level.swap_chest_items(x, y, z, nx, ny, nz)
+    }
+    return try f.with_name(state, String("type"), String(if left { "left" } else { "right" }))
+}
+
+// `BlockFixers.STEM_BLOCK`: a stem grown to age 7 beside its fruit attached to it, facing it;
+// else as it was.
+fn stem_attached(f: Facts, state: u32, d: i32, neighbour: u32) -> u32 ! Thrown {
+    if f.get_int(state, String("age")) != some(7) {
+        return state
+    }
+    let pumpkin = f.codec.blocks.name(f.block(state)) == "minecraft:pumpkin_stem"
+    let fruit = try f.named_block(String(if pumpkin { "pumpkin" } else { "melon" }))
+    if f.block(neighbour) != fruit {
+        return state
+    }
+    let attached = f.default_state(try f.named_block(String(if pumpkin { "attached_pumpkin_stem" } else { "attached_melon_stem" })))
+    return try f.with_name(attached, String("facing"), direction_name(d))
+}

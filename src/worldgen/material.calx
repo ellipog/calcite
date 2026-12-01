@@ -15,7 +15,7 @@ import random.any.{AnyPositional, AnyRandom}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import world.block_flags.{FLUID}
-import world.chunk.{BlockStates, OCEAN_FLOOR_WG, WORLD_SURFACE_WG}
+import world.chunk.{AIR_STATE, BlockStates, OCEAN_FLOOR_WG, WORLD_SURFACE_WG}
 import world.states.{StateCodec}
 import worldgen.biome_manager.{BlockBiomes}
 import worldgen.biome_source.{holder_set}
@@ -27,7 +27,7 @@ import worldgen.normal.{NormalNoise, read_parameters}
 import worldgen.providers.{Anchor, GenContext, anchor_field}
 import worldgen.sampler.{Context, Program, fill, sample, volume, zeros}
 import worldgen.temperature.{Temperatures}
-import worldgen.terrain.{Filled, Shape, clamped, update}
+import worldgen.terrain.{Filled, Shape, UPGRADE_HEIGHT, UPGRADE_MIN_Y, clamped, update}
 
 /// What a rule gives where it gives nothing: vanilla's `null`.
 pub const NONE: u32 = 0xFFFFFFFF
@@ -1553,6 +1553,9 @@ pub fn block_at(f: Filled, void_air: u32, x: i32, z: i32, y: i32) -> u32 {
 /// The column's `setBlock`: inside the world, the block and the `_WG` heightmaps, and the block
 /// marked for post-processing if it holds a fluid.
 pub fn set_block(f: mut Filled, states: BlockStates, x: i32, z: i32, y: i32, state: u32) {
+    if y < f.write_low or y > f.write_high {
+        return
+    }
     place(mut f, states, x, z, y, state)
     if states.flags(state) & FLUID != 0 {
         mark(mut f, x, z, y)
@@ -1577,6 +1580,68 @@ pub fn mark(f: mut Filled, x: i32, z: i32, y: i32) {
         return
     }
     f.marked[usize.wrap((y - f.min_y) >> 4)].push(u16.wrap(x | ((y & 15) << 4) | (z << 8)))
+}
+
+/// `doFill` of a chunk saved before the world grew down (CAL-74): `noise`, the noise filled only
+/// where `UPGRADE_HEIGHT_ACCESSOR` reaches, put in `f`, which holds what was saved, each block but
+/// air set with its `_WG` heightmaps updated, and the fluids it marked marked.
+pub fn fill_over(f: mut Filled, states: BlockStates, noise: Filled) {
+    for i in 0..usize.wrap(noise.height) / 16 {
+        let section_y = (noise.min_y >> 4) + i32.wrap(i)
+        let to = section_y - (f.min_y >> 4)
+        if to < 0 or to >= f.height >> 4 {
+            continue
+        }
+        let base = i * 4096
+        for k in 0..4096usize {
+            if base + k >= noise.states.len() {
+                break
+            }
+            let state = u32(noise.states[base + k])
+            if state == AIR_STATE {
+                continue
+            }
+            let x = i32.wrap(k & 15)
+            let z = i32.wrap((k >> 4) & 15)
+            let y = section_y * 16 + i32.wrap(k >> 8)
+            place(mut f, states, x, z, y, state)
+        }
+        if i < noise.marked.len() {
+            for packed in noise.marked[i] {
+                f.marked[usize.wrap(to)].push(packed)
+            }
+        }
+    }
+}
+
+/// `replaceOldBedrock`, the bedrock in the five layers from zero up of a chunk made again below
+/// zero made deepslate, then `applyBedrockMask`, each of its columns `missing` names, a bit each
+/// by x + 16z, made air from -64 to -1, as `ProtoChunk.setBlockState` sets them (CAL-74).
+pub fn old_bedrock_replaced(f: mut Filled, states: BlockStates, bedrock: u32, deepslate: u32, air: u32, missing: List<i64>) {
+    for y in 0..5 {
+        for z in 0..16 {
+            for x in 0..16 {
+                if y >= f.min_y and y < f.min_y + f.height and u32(f.states[usize.wrap(((y - f.min_y) << 8) | (z << 4) | x)]) == bedrock {
+                    place(mut f, states, x, z, y, deepslate)
+                }
+            }
+        }
+    }
+    for x in 0..16 {
+        for z in 0..16 {
+            let bit = z * 16 + x
+            let word = usize.wrap(bit / 64)
+            if word >= missing.len() or (missing[word] >> i64(bit % 64)) & 1 == 0 {
+                continue
+            }
+            for y in UPGRADE_MIN_Y..UPGRADE_MIN_Y + UPGRADE_HEIGHT {
+                // Air set where there's air already changes nothing, as an empty section skips it.
+                if y >= f.min_y and y < f.min_y + f.height and u32(f.states[usize.wrap(((y - f.min_y) << 8) | (z << 4) | x)]) != air {
+                    place(mut f, states, x, z, y, air)
+                }
+            }
+        }
+    }
 }
 
 /// `erodedBadlandsExtension`: a pillar of the default block up from the ground, where the

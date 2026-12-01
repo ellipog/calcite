@@ -15,14 +15,14 @@ import resources.identifier.{Identifier}
 import world.block_flags.{FLUID}
 import world.chunk.{BlockStates}
 import world.states.{StateCodec}
-import worldgen.biome_manager.{SourceBiomes}
+import worldgen.biome_manager.{SourceBiomes, Zoom}
 import worldgen.codec.{field, float_field, float_range_field, int_range_field, map_of, optional_bool_field, type_of}
 import worldgen.density.{Functions, data_json}
 import worldgen.interval.{Thrown}
-import worldgen.material.{Materials, NONE, Rules, block_at, mark, place, top_material}
+import worldgen.material.{Materials, NONE, Rules, block_at, build_surface, fill_over, mark, place, top_material}
 import worldgen.providers.{FloatProvider, GenContext, HeightProvider, IntProvider, float_provider_field, height_field, int_provider_field, read_float}
 import worldgen.sampler.{Context}
-import worldgen.terrain.{Aquifer, Filled, Shape}
+import worldgen.terrain.{Aquifer, Filled, Shape, SurfaceLevels, UPGRADE_HEIGHT, UPGRADE_MIN_Y, clamped, fill_noise}
 
 /// How far a carver's tunnels reach: `getRange() * 2 - 1` chunks, 112 blocks.
 const MAX_DISTANCE: i32 = 112
@@ -339,13 +339,48 @@ fn corner_place(x: i32, z: i32) -> usize {
     return usize.wrap((x & (CORNER_SIDE - 1)) | ((z & (CORNER_SIDE - 1)) * CORNER_SIDE))
 }
 
+/// `buildTerrain` of the chunk at `cx`, `cz` saved before the world grew down, `f` holding what was
+/// saved of it, as `BelowZeroRetrogen` has it made again (CAL-74): the noise filled only where
+/// `UPGRADE_HEIGHT_ACCESSOR` reaches, from -64 to -1, and set over what's there; the surface built
+/// in a `WorldGenerationContext` of that height, each column scanned from the `_WG` heightmap
+/// down through the old blocks, but set only from -64 to -1; then, with `carvers`, the carvers in
+/// the same context, with no blocks kept on top of them, if `carve`. `zoom` gives the surface its
+/// biomes.
+pub fn retrogen_terrain(f: mut Filled, functions: mut Functions, shape: Shape, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, zoom: mut Zoom, biomes: mut SourceBiomes, corners: mut Corners, carvers: Carvers, carve: bool, seed: i64, cx: i32, cz: i32) ! Thrown {
+    let (noise, noise_aquifer) = try fill_noise(mut functions, shape, states, mut ctx, cx, cz, UPGRADE_MIN_Y, UPGRADE_HEIGHT, SurfaceLevels.new())
+    fill_over(mut f, states, noise)
+    var aquifer = noise_aquifer
+    let (_, noise_height) = clamped(shape, UPGRADE_MIN_Y, UPGRADE_HEIGHT)
+    if noise_height <= 0 {
+        return
+    }
+    var upgrade_mat = mat.copy()
+    upgrade_mat.gen = GenContext.new(shape.min_y, shape.height, shape.sea_level, UPGRADE_MIN_Y, UPGRADE_HEIGHT)
+    f.write_low = UPGRADE_MIN_Y
+    f.write_high = UPGRADE_MIN_Y + UPGRADE_HEIGHT - 1
+    var thrown: Thrown? = none
+    match build_surface(mut f, mut functions, upgrade_mat, rules, states, mut ctx, mut zoom, cx, cz) {
+        ok => {},
+        err(t) => thrown = some(t),
+    }
+    f.write_low = i32.MIN
+    f.write_high = i32.MAX
+    if let t = thrown {
+        fail t
+    }
+    if carve {
+        try carve_chunk(mut f, mut functions, shape, upgrade_mat, rules, states, mut ctx, mut aquifer, mut biomes, mut corners, carvers, seed, cx, cz, true)
+    }
+}
+
 /// `generateCarvers` of the chunk at `cx`, `cz` in a world of seed `seed`, filled into `f` with
 /// `aquifer` through `ctx` and given its materials with `rules`: the carvers of each chunk up to
 /// 8 away, by the biome of its corner at height 0, then the carved blocks filled. Each of those
 /// chunks' biomes is kept in `corners`, as each is asked for by the 289 chunks around it.
-pub fn carve_chunk(f: mut Filled, functions: mut Functions, shape: Shape, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, aquifer: mut Aquifer, biomes: mut SourceBiomes, corners: mut Corners, carvers: Carvers, seed: i64, cx: i32, cz: i32) ! Thrown {
+pub fn carve_chunk(f: mut Filled, functions: mut Functions, shape: Shape, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, aquifer: mut Aquifer, biomes: mut SourceBiomes, corners: mut Corners, carvers: Carvers, seed: i64, cx: i32, cz: i32, upgrading: bool) ! Thrown {
     let gen = mat.gen
-    let max_y = gen.min_y + gen.depth - 1 - PROTECTED_ON_TOP
+    // A chunk made again below zero carves up to the top of what's made, `isUpgrading` (CAL-74).
+    let max_y = gen.min_y + gen.depth - 1 - (if upgrading { 0 } else { PROTECTED_ON_TOP })
     let min_y = gen.min_y + 1
     let height = max_y - min_y + 1
     var c = Carving {

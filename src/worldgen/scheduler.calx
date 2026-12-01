@@ -78,13 +78,28 @@ const SAVED_FULL: u8 = 3
 /// made from the start, as a chunk saved before its terrain, or by another version, is; its
 /// terrain, at `minecraft:terrain`; its features too, at `minecraft:features` or
 /// `minecraft:initialize_light`; or the chunk full, or lit, from `minecraft:light` on, which has
-/// what the features of the eight around it put in it as a full one has (D584).
+/// what the features of the eight around it put in it as a full one has (D584); or a chunk saved
+/// before the world grew down, to be made again below zero (CAL-74).
 pub enum Saved {
     Nothing
     Terrain(ChunkData)
     Decorated(ChunkData)
     Full
+    Retrogen(Retro)
 }
+
+/// A chunk saved before the world grew down, to be made again below zero, vanilla's
+/// `BelowZeroRetrogen` (CAL-74): what was saved of it, and whether it's to be made so past its
+/// features, so its decoration sets blocks only below zero, and to `minecraft:spawn` or past it,
+/// so its mobs aren't spawned.
+pub struct Retro {
+    pub data: ChunkData
+    pub past_features: bool
+    pub past_spawn: bool
+}
+
+// What's saved of a chunk made again below zero.
+const SAVED_RETROGEN: u8 = 4
 
 // What a node is doing.
 const WAITING: u8 = 0
@@ -185,6 +200,10 @@ pub struct Scheduler {
     /// The old chunks whose data was worked out since this was last taken, with the
     /// `blending_data` that saves it, for the server to save with a chunk it holds (CAL-502).
     pub blended: List<(i32, i32, Blending)> = List<(i32, i32, Blending)>()
+    // The chunks made again below zero, whether past their features and past `minecraft:spawn`,
+    // and the biomes such a chunk keeps where the noise puts them (CAL-74).
+    retros: Map<i64, (bool, bool)> = Map<i64, (bool, bool)>()
+    retained: List<i32> = List<i32>()
     /// What went wrong making chunks, to be logged, oldest first.
     pub problems: List<String>
 }
@@ -601,6 +620,12 @@ impl Scheduler {
         self.tables = some(tables)
     }
 
+    /// Sets the biomes a chunk made again below zero keeps where the noise puts them, as
+    /// `Worker.retained_biomes` gives them (CAL-74).
+    pub fn set_retained(mut self, ids: own List<i32>) {
+        self.retained = ids
+    }
+
     // The old chunk's data, at `minecraft:biomes` or after, worked out for its sides the first
     // time it's asked for, `getOrUpdateBlendingData`: every chunk beside it is looked at by then,
     // as it's 8 or less from the chunk whose blender asks.
@@ -720,6 +745,12 @@ impl Scheduler {
                 seed = SAVED_DECORATED
             },
             Saved.Full => seed = SAVED_FULL,
+            Saved.Retrogen(r) => {
+                let Retro { data: d, past_features: features, past_spawn: spawn } = r
+                self.saved.insert(key, d)
+                self.retros.insert(key, (features, spawn))
+                seed = SAVED_RETROGEN
+            },
         }
         self.seeds.insert(key, seed)
         let n = node(PEEK, x, z)
@@ -802,9 +833,14 @@ impl Scheduler {
                         // and those a chunk saved are its own (CAL-271).
                         let key = chunk_key(x, z)
                         if not self.starts.chunks.contains(key) {
-                            let own_starts = match self.saved_starts.remove(key) {
-                                some(saved) => in_fresh_order(list, saved),
-                                none => list,
+                            let saved_list = self.saved_starts.remove(key)
+                            let own_starts = if self.retros.contains(key) {
+                                self.retro_starts(list, saved_list ?? List<Start>())
+                            } else {
+                                match saved_list {
+                                    some(saved) => in_fresh_order(list, saved),
+                                    none => list,
+                                }
                             }
                             self.starts.chunks.insert(key, own_starts)
                         }
@@ -833,6 +869,9 @@ impl Scheduler {
                         // from before 26.3's generator (CAL-502).
                         if self.olds.contains(key) and self.olds[key].biomes_done and self.olds[key].biomes.len() == fresh.len() {
                             self.biomes.insert(key, self.olds[key].biomes.copy())
+                        } else if self.retros.contains(key) and self.olds.contains(key) and self.olds[key].biomes.len() == fresh.len() {
+                            let kept = self.retro_biomes(fresh, self.olds[key].biomes)
+                            self.biomes.insert(key, kept)
                         } else {
                             self.biomes.insert(key, fresh)
                         }
@@ -1032,6 +1071,16 @@ impl Scheduler {
             return Job.Biomes(x, z, blenders)
         }
         if kind == TERRAIN {
+            // One made again below zero has its terrain made, and what was saved put back over
+            // it from zero up (CAL-74).
+            if let retro = self.retros.get(chunk_key(x, z)) {
+                let (_, spawn) = retro
+                let data = self.saved.remove(chunk_key(x, z))
+                let refs = self.refs_of(x, z)
+                let beard: Beardifier? = beardifier_for(self.structures, self.starts, refs, x, z, List<f32>())
+                let blend = self.blender_at(x, z)
+                return Job.Terrain(TerrainJob { x: x, z: z, beard: beard, biomes: self.around(x, z), blend: blend, retro: data, upgrading: spawn })
+            }
             // One whose terrain was saved is read from what was (D334).
             if let data = self.saved.remove(chunk_key(x, z)) {
                 return Job.Terrain(TerrainJob { x: x, z: z, beard: none, biomes: List<List<i32>>(), saved: some(data) })
@@ -1062,7 +1111,8 @@ impl Scheduler {
                 }
             }
             let border = self.border_at(x, z)
-            return Job.Decorate(DecorateJob { x: x, z: z, chunks: chunks, biomes: self.around(x, z), refs: refs, starts: starts, time: self.time, border: border })
+            let (below_zero, _) = self.retros.get(chunk_key(x, z)) ?? (false, false)
+            return Job.Decorate(DecorateJob { x: x, z: z, chunks: chunks, biomes: self.around(x, z), refs: refs, starts: starts, time: self.time, border: border, below_zero: below_zero })
         }
         // Finishing: everything 1 or less from it is decorated, so nothing reads its terrain
         // again, nor its biomes, but for the terrain of a full chunk beside it decorated with no
@@ -1079,6 +1129,7 @@ impl Scheduler {
         let refs = self.refs.remove(key) ?? create_references(self.structures, self.starts, x, z)
         let starts = if self.starts.chunks.contains(key) { self.starts.chunks[key].copy() } else { List<Start>() }
         let blending = self.blending_kept(x, z)
+        _ = self.retros.remove(key)
         return Job.Finish(FinishJob { x: x, z: z, made: made, biomes: biomes, refs: refs, starts: starts, blending: blending })
     }
 
@@ -1192,6 +1243,87 @@ impl Scheduler {
         let key = chunk_key(x, z)
         let first = self.seeds.get(key) == some(SAVED_TERRAIN) and not self.own_terrain.contains(key)
         return rank_of(x, z) + if first { 0 } else { 9 }
+    }
+
+    // The starts of a chunk made again below zero (CAL-74): those it saved, which vanilla's chunk
+    // read back has, and of the fresh ones, as `createStructures` makes them, those of a set none
+    // of whose structures it saved a start of, and whose boxes are from -64 to -1, as
+    // `ProtoChunk.setStartForStructure` keeps no other. In the fresh ones' order, as
+    // `in_fresh_order` puts them, then the rest it saved.
+    fn retro_starts(self, fresh: own List<Start>, saved: own List<Start>) -> List<Start> {
+        var rest = saved
+        var taken = List<usize>()
+        for s in rest {
+            for i in 0..self.structures.sets.len() {
+                if let at = self.structures.structure_ids.get(s.id) {
+                    if self.structures.sets[i].structures.contains(at) and not taken.contains(i) {
+                        taken.push(i)
+                    }
+                }
+            }
+        }
+        var out = List<Start>()
+        for f in fresh {
+            var found = false
+            for i in 0..rest.len() {
+                if rest[i].id == f.id {
+                    out.push(rest.remove(i))
+                    found = true
+                    break
+                }
+            }
+            if found {
+                continue
+            }
+            var blocked = false
+            if let at = self.structures.structure_ids.get(f.id) {
+                for i in taken {
+                    if self.structures.sets[i].structures.contains(at) {
+                        blocked = true
+                    }
+                }
+            }
+            if blocked or f.pieces.is_empty() {
+                continue
+            }
+            var low = f.pieces[0].bb.min_y
+            var high = f.pieces[0].bb.max_y
+            for p in f.pieces {
+                low = low.min(p.bb.min_y)
+                high = high.max(p.bb.max_y)
+            }
+            if low >= -64 and high <= -1 {
+                out.push(f.copy())
+            }
+        }
+        for s in rest {
+            out.push(s.copy())
+        }
+        return out
+    }
+
+    // The biomes of a chunk made again below zero (CAL-74), `BelowZeroRetrogen.getBiomeResolver`:
+    // each fresh one the noise put there where it's one the chunk keeps, else the chunk's own
+    // saved at its column's quart at height 0.
+    fn retro_biomes(self, fresh: own List<i32>, saved: List<i32>) -> List<i32> {
+        var out = fresh
+        // The section, and the quart in it, of height 0; a chunk's list is 64 a section, by x,
+        // then y, then z.
+        let quart = (0 - self.level_min) >> 2
+        let section = usize.wrap(quart >> 2)
+        let qy = usize.wrap(quart & 3)
+        for i in 0..out.len() {
+            if self.retained.contains(out[i]) {
+                continue
+            }
+            let qx = (i % 64) / 16
+            let qz = i % 4
+            let at = section * 64 + qx * 16 + qy * 4 + qz
+            if at < saved.len() {
+                out[i] = saved[at]
+            }
+        }
+        return out
     }
 
     // The chunk's references to the structures started within 8 of it, whose starts are all made.
@@ -1308,6 +1440,13 @@ pub fn scheduler_for(zip: Data, setup: GenSetup) -> Scheduler ! String {
     s.set_level((setup.min_y, setup.height))
     let facts = try Facts.new(setup.blocks, setup.fluids, setup.table.copy())
     s.set_blend_tables(blend_tables_of(facts))
+    var retained = List<i32>()
+    for name in ["minecraft:lush_caves", "minecraft:dripstone_caves", "minecraft:deep_dark"] {
+        if let id = setup.biomes.id_named(String(name)) {
+            retained.push(id)
+        }
+    }
+    s.set_retained(retained)
     return s
 }
 
@@ -1346,6 +1485,7 @@ impl Generator {
         var s = Scheduler.new(worker.structures(), worker.ring_searches())
         s.set_level(worker.level())
         s.set_blend_tables(worker.blend_tables())
+        s.set_retained(worker.retained_biomes())
         return Generator { worker: worker, s: s, finished: Map<i64, (Chunk, ChunkRest)>(), given: Map<i64, Saved>(), problems: List<String>() }
     }
 

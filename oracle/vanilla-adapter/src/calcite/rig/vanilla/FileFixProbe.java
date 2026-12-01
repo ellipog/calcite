@@ -5,7 +5,13 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mojang.serialization.Dynamic;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -13,6 +19,9 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Stream;
+import java.util.zip.DeflaterOutputStream;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
@@ -35,14 +44,15 @@ import org.apache.logging.log4j.core.config.Property;
  * fixes on a copy-on-write view of the world, stages the result in `filefix/new_world` and swaps
  * it in for the world's folder.
  *
- * <p>Input `{"files": [{"path": p, "snbt": s} | {"path": p, "text": t}], "dirs": [p]}`: the
- * world's files, a gzipped NBT file from SNBT or a file of UTF-8 text, and empty folders, each
- * path in `world` with `/` between names. Output: `lines`, what was logged as `LEVEL message`
- * with the universe's path taken out, `/` between names and the progress lines left out, since
- * they're timed; `threw`, what `fix` threw, if it did; `level`, the level data it gave, as SNBT;
- * and `tree`, every folder and file in the universe afterwards, sorted, a file as SNBT if it's
- * gzipped NBT, else as text. A `level.dat`'s `LastPlayed`, and the given level data's, is 0, as
- * it's the clock's.
+ * <p>Input `{"files": [{"path": p, "snbt": s} | {"path": p, "text": t} | {"path": p, "chunks":
+ * [{"x": x, "z": z, "snbt": s}]}], "dirs": [p]}`: the world's files, a gzipped NBT file from
+ * SNBT, a file of UTF-8 text or a region file of chunks by their places in it, and empty folders,
+ * each path in `world` with `/` between names. Output: `lines`, what was logged as `LEVEL
+ * message` with the universe's path taken out, `/` between names and the progress lines left out,
+ * since they're timed; `threw`, what `fix` threw, if it did; `level`, the level data it gave, as
+ * SNBT; and `tree`, every folder and file in the universe afterwards, sorted, a region file as its
+ * chunks, another file as SNBT if it's gzipped NBT, else as text. A `level.dat`'s `LastPlayed`,
+ * and the given level data's, is 0, as it's the clock's.
  */
 final class FileFixProbe implements Probe {
     @Override
@@ -52,7 +62,7 @@ final class FileFixProbe implements Probe {
 
     @Override
     public int version() {
-        return 1;
+        return 2;
     }
 
     @Override
@@ -78,7 +88,9 @@ final class FileFixProbe implements Probe {
                 JsonObject f = e.getAsJsonObject();
                 Path file = inside(world, Args.string(f, "path"));
                 Files.createDirectories(file.getParent());
-                if (f.has("snbt")) {
+                if (f.has("chunks")) {
+                    Files.write(file, region(Args.array(f, "chunks")));
+                } else if (f.has("snbt")) {
                     CompoundTag tag;
                     try {
                         tag = TagParser.parseCompoundFully(Args.string(f, "snbt"));
@@ -132,6 +144,11 @@ final class FileFixProbe implements Probe {
                 entry.addProperty("dir", true);
             } else {
                 byte[] bytes = Files.readAllBytes(p);
+                if (name.endsWith(".mca")) {
+                    entry.add("chunks", chunks(bytes));
+                    tree.add(entry);
+                    continue;
+                }
                 CompoundTag nbt = null;
                 try {
                     nbt = NbtIo.readCompressed(new ByteArrayInputStream(bytes), NbtAccounter.unlimitedHeap());
@@ -156,6 +173,91 @@ final class FileFixProbe implements Probe {
             }
         }
         return Result.ok(output);
+    }
+
+    /** A region file holding each chunk at its place, zlib-compressed, from the third sector on. */
+    private static byte[] region(JsonArray chunks) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(new byte[8192]);
+        int[] offsets = new int[1024];
+        int sector = 2;
+        for (JsonElement e : chunks) {
+            if (!e.isJsonObject()) {
+                throw new CaseError("a chunk isn't an object");
+            }
+            JsonObject c = e.getAsJsonObject();
+            int x = Args.asInt(Args.field(c, "x"), "`x`");
+            int z = Args.asInt(Args.field(c, "z"), "`z`");
+            CompoundTag tag;
+            try {
+                tag = TagParser.parseCompoundFully(Args.string(c, "snbt"));
+            } catch (Exception ex) {
+                throw new CaseError("a chunk's `snbt` doesn't parse: " + ex.getMessage());
+            }
+            ByteArrayOutputStream raw = new ByteArrayOutputStream();
+            try (DataOutputStream data = new DataOutputStream(new DeflaterOutputStream(raw))) {
+                NbtIo.write(tag, data);
+            }
+            byte[] compressed = raw.toByteArray();
+            ByteBuffer head = ByteBuffer.allocate(5);
+            head.putInt(compressed.length + 1);
+            head.put((byte) 2);
+            out.write(head.array());
+            out.write(compressed);
+            int length = 5 + compressed.length;
+            int count = (length + 4095) / 4096;
+            out.write(new byte[count * 4096 - length]);
+            offsets[(x & 31) + (z & 31) * 32] = sector << 8 | count;
+            sector += count;
+        }
+        byte[] bytes = out.toByteArray();
+        ByteBuffer header = ByteBuffer.wrap(bytes);
+        for (int i = 0; i < 1024; i++) {
+            header.putInt(i * 4, offsets[i]);
+        }
+        return bytes;
+    }
+
+    /** Each chunk a region file's header has a place for, in the header's order. */
+    private static JsonArray chunks(byte[] bytes) {
+        JsonArray out = new JsonArray();
+        ByteBuffer file = ByteBuffer.wrap(bytes);
+        for (int i = 0; i < 1024 && i * 4 + 4 <= bytes.length; i++) {
+            int offset = file.getInt(i * 4);
+            if (offset == 0) {
+                continue;
+            }
+            JsonObject chunk = new JsonObject();
+            chunk.addProperty("x", i % 32);
+            chunk.addProperty("z", i / 32);
+            CompoundTag tag = null;
+            try {
+                int start = (offset >>> 8) * 4096;
+                int length = file.getInt(start);
+                byte kind = bytes[start + 4];
+                InputStream in = new ByteArrayInputStream(bytes, start + 5, length - 1);
+                InputStream stream = switch (kind) {
+                    case 1 -> new GZIPInputStream(in);
+                    case 2 -> new InflaterInputStream(in);
+                    case 3 -> in;
+                    default -> null;
+                };
+                if (stream != null) {
+                    try (DataInputStream data = new DataInputStream(stream)) {
+                        tag = NbtIo.read(data);
+                    }
+                }
+            } catch (Exception ex) {
+                tag = null;
+            }
+            if (tag != null) {
+                chunk.addProperty("snbt", tag.toString());
+            } else {
+                chunk.addProperty("unreadable", true);
+            }
+            out.add(chunk);
+        }
+        return out;
     }
 
     private static Path inside(Path world, String name) {

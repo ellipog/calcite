@@ -1,21 +1,22 @@
 /// Vanilla's data fixes of a world's generation settings, `DataFixTypes.WORLD_GEN_SETTINGS`, as
-/// level.dat kept them before 26.3 moved them to saved data: 1.18's raised height and multi-noise
-/// Overworld (2832), the refusal of 1.16's custom worlds (2833, 2852), the flattened structure
-/// settings (2967), and the renames of the biomes, blocks and biome presets they name.
+/// level.dat kept them before 26.3 moved them to saved data: 1.16's settings built from level.dat's
+/// own fields (2550), the renamed biomes (2552, 2553), the dimensions of settings with none
+/// (2558), 1.18's raised height and multi-noise Overworld (2832), the refusal of 1.16's custom
+/// worlds (2833, 2852), the flattened structure settings (2967), and the renames of the biomes,
+/// blocks and biome presets they name.
 ///
 /// DataFixerUpper reads the settings with the schema of the version they were saved at, and only
 /// what that schema types is fixed and namespaced: 1.17's schema (2551) types no multi-noise
 /// biome source, 1.18's (2832) only one with a `preset`. A biome source either can't read is left
 /// as it was by 2832's fix, and read again with 2832's schema after it. A dimension whose
-/// generator neither reads stays as it was, and the dimensions DataFixerUpper read after it are
-/// lost, by the order of the map; Calcite fails such settings with more than one dimension as
-/// unimplemented, since no vanilla world has one.
+/// generator neither reads stays as it was: where the settings are first read every other
+/// dimension is lost with it, and where 2832 reads them again only those after it in the map.
 module datafix.world_gen
 
 import datafix.blocks.{rename_block_between}
 import datafix.chunk.{rename_biome}
-import datafix.fixes.{OLDEST_LEVEL}
-import datafix.util.{bool_or, namespaced, string_at}
+import datafix.util.{bool_or, int_or, namespaced, stream_of, string_at}
+import java.number.{parse_int}
 import nbt.tag.{Tag}
 
 // What a string in the settings is to the schema.
@@ -32,10 +33,14 @@ pub fn fix_world_gen_settings(given: own JavaHashMap<String, Tag>, from: i32, to
     if from >= to {
         return some(given)
     }
-    if from < OLDEST_LEVEL {
-        fail "world generation settings from data version {from}, older than the {OLDEST_LEVEL} Calcite upgrades from"
-    }
+    // No fix before 2550 reaches them, so data from before 1.9's first schema is upgraded as
+    // DataFixerUpper reads it, as of that schema.
     var c = given
+    // Until 2551 the settings aren't typed: 2550 builds them from level.dat's old fields, and
+    // 2551's `WriteAndReadFix` reads them with its schema.
+    if from * 10 < 25500 and 25500 <= to * 10 {
+        c = built_settings(c)
+    }
     // Without dimensions the settings don't read at all, and stay as they were.
     let dims = match c.remove("dimensions") {
         some(Tag.Compound(d)) => d,
@@ -56,21 +61,16 @@ pub fn fix_world_gen_settings(given: own JavaHashMap<String, Tag>, from: i32, to
     let schema = if from < 2832 { 2551 } else { 2832 }
     // The dimensions as `CompoundListCodec` reads them: those DataFixerUpper types, by their
     // namespaced names, if it can read them all; if it can't, only those it can't, as they were,
-    // since its failed result has no list, only the entries that failed.
-    var typed = JavaHashMap<String, Tag>()
-    var unread = JavaHashMap<String, Tag>()
+    // since the fixer's first read keeps no list from a failed result, only the entries that
+    // failed.
     var not_compound = false
-    for (name, value) in dims {
+    for (_, value) in dims {
         match value {
             Tag.Compound(_) => {},
             _ => not_compound = true,
         }
-        if reads(value) {
-            typed.insert(namespaced(name), value.copy())
-        } else {
-            unread.insert(name.copy(), value.copy())
-        }
     }
+    var (typed, unread) = read_dims(dims)
     if not_compound {
         // A dimension that isn't a compound reads in part, with no type, which 2833's and
         // 2852's check throws for.
@@ -83,7 +83,7 @@ pub fn fix_world_gen_settings(given: own JavaHashMap<String, Tag>, from: i32, to
         typed = JavaHashMap<String, Tag>()
     }
     all_strings(mut typed, schema, 0)
-    let keys: List<i32> = [26800, 26900, 26910, 26960, 27000, 27170, 28320, 28330, 28380, 28430, 28520, 29670, 34400, 36920, 45410]
+    let keys: List<i32> = [25520, 25530, 25580, 26800, 26900, 26910, 26960, 27000, 27170, 28320, 28330, 28380, 28430, 28520, 29670, 34400, 36920, 45410]
     for key in keys {
         if key <= from * 10 or key > to * 10 {
             continue
@@ -91,7 +91,11 @@ pub fn fix_world_gen_settings(given: own JavaHashMap<String, Tag>, from: i32, to
         let now = if key <= 28320 { 2551 } else { 2832 }
         if key == 28320 {
             height_and_biome(mut c, mut typed)
-            // `writeAndReadTypedOrThrow`: read again with 1.18's schema.
+            // `writeAndReadTypedOrThrow`: written with what wasn't read, and read again with
+            // 1.18's schema.
+            let (again, still) = read_dims(merged(typed, unread))
+            typed = again
+            unread = still
             all_strings(mut typed, 2832, 0)
         } else if key == 28330 or key == 28520 {
             // `WorldGenSettingsDisallowOldCustomWorldsFix`: "Unable load old custom worlds.", for
@@ -103,16 +107,49 @@ pub fn fix_world_gen_settings(given: own JavaHashMap<String, Tag>, from: i32, to
             }
         } else if key == 29670 {
             flatten_structures(mut typed)
+        } else if key == 25580 {
+            // `MissingDimensionFix`: settings with no dimensions read get the three vanilla
+            // ones, of the settings' seed.
+            if typed.is_empty() {
+                let seed = long_or(c, "seed", 0)
+                typed = vanilla_levels(seed, default_overworld(seed), false)
+            }
         } else {
             all_strings(mut typed, now, key)
         }
     }
-    var out = typed
-    for (name, value) in unread {
+    c.insert(String("dimensions"), Tag.Compound(merged(typed, unread)))
+    return some(c)
+}
+
+// The dimensions as `CompoundListCodec` writes them: those it read over what it didn't, as they
+// were, the codec's prefix.
+fn merged(typed: JavaHashMap<String, Tag>, unread: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var out = unread.copy()
+    for (name, value) in typed {
         out.insert(name.copy(), value.copy())
     }
-    c.insert(String("dimensions"), Tag.Compound(out))
-    return some(c)
+    return out
+}
+
+// The dimensions as `CompoundListCodec` reads them, in the compound's order: those read before
+// the first that can't be, by their namespaced names; each that can't be, as it was; and those
+// that could be after it lost, as the codec stops adding to its list at the first failure.
+fn read_dims(dims: JavaHashMap<String, Tag>) -> (JavaHashMap<String, Tag>, JavaHashMap<String, Tag>) {
+    var typed = JavaHashMap<String, Tag>()
+    var unread = JavaHashMap<String, Tag>()
+    var failed = false
+    for (name, value) in dims {
+        if reads(value) {
+            if not failed {
+                typed.insert(namespaced(name), value.copy())
+            }
+        } else {
+            unread.insert(name.copy(), value.copy())
+            failed = true
+        }
+    }
+    return (typed, unread)
 }
 
 // Whether a dimension has a string `type`, as `value.get("type").asString()` reads one.
@@ -483,4 +520,286 @@ fn with_type(t: own Tag, kind: str) -> Tag {
         },
         other => other,
     }
+}
+
+// --- 1.16's settings, from level.dat's own fields (2550), and its missing dimensions (2558) ---
+
+// `Dynamic.asLong(fallback)` of the number at `key`.
+fn long_or(m: JavaHashMap<String, Tag>, key: str, fallback: i64) -> i64 {
+    if not m.contains(key) {
+        return fallback
+    }
+    return m[key].number_long() ?? fallback
+}
+
+fn map_of(entries: own List<(String, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries {
+        m.insert(k.copy(), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+fn text(s: str) -> Tag {
+    return Tag.Str(String(s))
+}
+
+fn truth(b: bool) -> Tag {
+    return Tag.Byte(if b { 1i8 } else { 0i8 })
+}
+
+// `noise`: a noise generator of `settings` and `source`.
+fn noise(seed: i64, settings: own Tag, source: own Tag) -> Tag {
+    return map_of([(String("type"), text("minecraft:noise")), (String("biome_source"), source), (String("seed"), Tag.Long(seed)), (String("settings"), settings)])
+}
+
+// `vanillaBiomeSource`: the layered biomes, `legacy_biome_init_layer` only where it's set.
+fn layered(seed: i64, legacy: bool, large: bool) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("type"), text("minecraft:vanilla_layered"))
+    m.insert(String("seed"), Tag.Long(seed))
+    m.insert(String("large_biomes"), truth(large))
+    if legacy {
+        m.insert(String("legacy_biome_init_layer"), truth(legacy))
+    }
+    return Tag.Compound(m)
+}
+
+// `defaultOverworld`.
+fn default_overworld(seed: i64) -> Tag {
+    return noise(seed, text("minecraft:overworld"), layered(seed, false, false))
+}
+
+// `vanillaLevels`: the Overworld of `overworld`, the Nether and the End.
+fn vanilla_levels(seed: i64, overworld: own Tag, caves: bool) -> JavaHashMap<String, Tag> {
+    var dims = JavaHashMap<String, Tag>()
+    let kind = if caves { "minecraft:overworld_caves" } else { "minecraft:overworld" }
+    dims.insert(String("minecraft:overworld"), map_of([(String("type"), text(kind)), (String("generator"), overworld)]))
+    let nether_source = map_of([(String("type"), text("minecraft:multi_noise")), (String("seed"), Tag.Long(seed)), (String("preset"), text("minecraft:nether"))])
+    dims.insert(String("minecraft:the_nether"), map_of([(String("type"), text("minecraft:the_nether")), (String("generator"), noise(seed, text("minecraft:nether"), nether_source))]))
+    let end_source = map_of([(String("type"), text("minecraft:the_end")), (String("seed"), Tag.Long(seed))])
+    dims.insert(String("minecraft:the_end"), map_of([(String("type"), text("minecraft:the_end")), (String("generator"), noise(seed, text("minecraft:end"), end_source))]))
+    return dims
+}
+
+// `WorldGenSettingsFix`: the settings 2538 gathered from level.dat's `RandomSeed`,
+// `generatorName`, `generatorOptions`, `generatorVersion`, `legacy_custom_options`, `MapFeatures`
+// and `BonusChest`, built into 1.16's seed, features, bonus chest and three dimensions; anything
+// else in them is dropped.
+fn built_settings(input: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    let seed = long_or(input, "RandomSeed", 0)
+    let name: String? = match string_at(input, "generatorName") {
+        some(n) => some(n.to_lower_root()),
+        none => none,
+    }
+    var custom = string_at(input, "legacy_custom_options")
+    if custom == none and name == some(String("customized")) {
+        custom = string_at(input, "generatorOptions")
+    }
+    var caves = false
+    let options: Tag? = if input.contains("generatorOptions") { some(input["generatorOptions"].copy()) } else { none }
+    var generator = default_overworld(seed)
+    if let n = name {
+        if n == "customized" {
+            // The default Overworld, its options kept as `legacy_custom_options`.
+        } else if n == "flat" {
+            generator = flat_generator(options)
+        } else if n == "debug_all_block_states" {
+            generator = map_of([(String("type"), text("minecraft:debug"))])
+        } else if n == "buffet" {
+            let (g, in_caves) = buffet_generator(seed, options)
+            generator = g
+            caves = in_caves
+        } else {
+            let normal = n == "default"
+            let legacy = n == "default_1_1" or (normal and int_or(input, "generatorVersion", 0) == 0)
+            let settings = if n == "amplified" { "minecraft:amplified" } else { "minecraft:overworld" }
+            generator = noise(seed, text(settings), layered(seed, legacy, n == "largebiomes"))
+        }
+    }
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("seed"), Tag.Long(seed))
+    out.insert(String("generate_features"), truth(bool_or(input, "MapFeatures", true)))
+    out.insert(String("bonus_chest"), truth(bool_or(input, "BonusChest", false)))
+    out.insert(String("dimensions"), Tag.Compound(vanilla_levels(seed, generator, caves)))
+    if let o = custom {
+        out.insert(String("legacy_custom_options"), Tag.Str(o))
+    }
+    return out
+}
+
+// A flat world's generator: its structures, its layers as they were or the default three, and
+// its biome, plains where it isn't a string.
+fn flat_generator(options: Tag?) -> Tag {
+    var layers: Tag? = none
+    var biome = String("minecraft:plains")
+    if let Tag.Compound(o) = options {
+        if o.contains("layers") {
+            layers = some(o["layers"].copy())
+        }
+        if let b = string_at(o, "biome") {
+            biome = b
+        }
+    }
+    let given = layers ?? Tag.List([
+        map_of([(String("height"), Tag.Int(1)), (String("block"), text("minecraft:bedrock"))]),
+        map_of([(String("height"), Tag.Int(2)), (String("block"), text("minecraft:dirt"))]),
+        map_of([(String("height"), Tag.Int(1)), (String("block"), text("minecraft:grass_block"))]),
+    ])
+    let settings = map_of([(String("structures"), Tag.Compound(flat_structures(options))), (String("layers"), given), (String("biome"), Tag.Str(biome))])
+    return map_of([(String("type"), text("minecraft:flat")), (String("settings"), settings)])
+}
+
+// `StructureFeatureConfiguration`'s defaults: spacing, separation and salt.
+fn structure_default(name: str) -> (i32, i32, i32) {
+    return match name {
+        "minecraft:village" => (32, 8, 10387312),
+        "minecraft:desert_pyramid" => (32, 8, 14357617),
+        "minecraft:igloo" => (32, 8, 14357618),
+        "minecraft:jungle_pyramid" => (32, 8, 14357619),
+        "minecraft:swamp_hut" => (32, 8, 14357620),
+        "minecraft:pillager_outpost" => (32, 8, 165745296),
+        "minecraft:monument" => (32, 5, 10387313),
+        "minecraft:endcity" => (20, 11, 10387313),
+        _ => (80, 20, 10387319),
+    }
+}
+
+// `getInt(input, fallback, least)`: `NumberUtils.toInt`, at least `least`.
+fn int_at_least(input: String, fallback: i32, least: i32) -> i32 {
+    let v = match parse_int(input, 10) {
+        ok(n) => n,
+        err(_) => fallback,
+    }
+    return if v > least { v } else { least }
+}
+
+// The configuration `config` has for `name`, or its default.
+fn config_of(config: JavaHashMap<String, (i32, i32, i32)>, name: str) -> (i32, i32, i32) {
+    if config.contains(name) {
+        return config[name]
+    }
+    return structure_default(name)
+}
+
+// `setSpacing`.
+fn set_spacing(config: mut JavaHashMap<String, (i32, i32, i32)>, name: str, value: String, least: i32) {
+    let (spacing, separation, salt) = config_of(config, name)
+    config.insert(String(name), (int_at_least(value, spacing, least), separation, salt))
+}
+
+// `fixFlatStructures`: the flat world's options' structures, each option a string, made the
+// spacing of the structures they set and the stronghold's rings.
+fn flat_structures(options: Tag?) -> JavaHashMap<String, Tag> {
+    var distance = 32
+    var spread = 3
+    var count = 128
+    var stronghold = false
+    var config = JavaHashMap<String, (i32, i32, i32)>()
+    if options == none {
+        stronghold = true
+        config.insert(String("minecraft:village"), structure_default("minecraft:village"))
+    }
+    if let Tag.Compound(o) = options {
+        if o.contains("structures") {
+            if let Tag.Compound(structures) = o["structures"] {
+                for (structure, value) in structures {
+                    let Tag.Compound(entries) = value else continue
+                    for (option, v) in entries {
+                        let given = match v {
+                            Tag.Str(s) => s.copy(),
+                            _ => String(),
+                        }
+                        if structure == "stronghold" {
+                            stronghold = true
+                            if option == "distance" {
+                                distance = int_at_least(given, distance, 1)
+                            } else if option == "spread" {
+                                spread = int_at_least(given, spread, 1)
+                            } else if option == "count" {
+                                count = int_at_least(given, count, 1)
+                            }
+                        } else if option == "distance" {
+                            if structure == "village" {
+                                set_spacing(mut config, "minecraft:village", given, 9)
+                            } else if structure == "biome_1" {
+                                for s in ["minecraft:desert_pyramid", "minecraft:igloo", "minecraft:jungle_pyramid", "minecraft:swamp_hut", "minecraft:pillager_outpost"] {
+                                    set_spacing(mut config, s, given.copy(), 9)
+                                }
+                            } else if structure == "endcity" {
+                                set_spacing(mut config, "minecraft:endcity", given, 1)
+                            } else if structure == "mansion" {
+                                set_spacing(mut config, "minecraft:mansion", given, 1)
+                            }
+                        } else if option == "separation" and structure == "oceanmonument" {
+                            // As vanilla has it: the separation is read into the spacing.
+                            let (_, separation, salt) = config_of(config, "minecraft:monument")
+                            config.insert(String("minecraft:monument"), (int_at_least(given, separation, 1), separation, salt))
+                        } else if option == "spacing" and structure == "oceanmonument" {
+                            set_spacing(mut config, "minecraft:monument", given, 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var configured = JavaHashMap<String, Tag>()
+    for (name, c) in config {
+        let (spacing, separation, salt) = c
+        configured.insert(name.copy(), map_of([(String("spacing"), Tag.Int(spacing)), (String("separation"), Tag.Int(separation)), (String("salt"), Tag.Int(salt))]))
+    }
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("structures"), Tag.Compound(configured))
+    if stronghold {
+        out.insert(String("stronghold"), map_of([(String("distance"), Tag.Int(distance)), (String("spread"), Tag.Int(spread)), (String("count"), Tag.Int(count))]))
+    }
+    return out
+}
+
+// A buffet world's generator: caves, floating islands or the Overworld's noise, and its biome
+// source, a fixed one given the first of its options' biomes; and whether it's caves.
+fn buffet_generator(seed: i64, options: Tag?) -> (Tag, bool) {
+    var kind: String? = none
+    var source = map_of([(String("type"), text("minecraft:fixed"))])
+    if let Tag.Compound(o) = options {
+        if o.contains("chunk_generator") {
+            if let Tag.Compound(g) = o["chunk_generator"] {
+                kind = string_at(g, "type")
+            }
+        }
+        if o.contains("biome_source") {
+            source = o["biome_source"].copy()
+        }
+    }
+    var caves = false
+    var settings = text("minecraft:overworld")
+    if kind == some(String("minecraft:caves")) {
+        settings = text("minecraft:caves")
+        caves = true
+    } else if kind == some(String("minecraft:floating_islands")) {
+        settings = text("minecraft:floating_islands")
+    }
+    if let Tag.Compound(s) = source.copy() {
+        if string_at(s, "type") == some(String("minecraft:fixed")) {
+            var biome = String("minecraft:ocean")
+            if s.contains("options") {
+                if let Tag.Compound(o) = s["options"] {
+                    if o.contains("biomes") {
+                        if let items = stream_of(o["biomes"].copy()) {
+                            if not items.is_empty() {
+                                if let Tag.Str(b) = items[0] {
+                                    biome = b.copy()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            var fixed = s.copy()
+            _ = fixed.remove("options")
+            fixed.insert(String("biome"), Tag.Str(biome))
+            source = Tag.Compound(fixed)
+        }
+    }
+    return (noise(seed, settings, source), caves)
 }

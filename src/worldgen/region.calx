@@ -19,14 +19,15 @@ import random.source.{RandomSource}
 import registry.components.{ItemCodecs}
 import registry.songs.{JukeboxSong}
 import std.palette.{BitStorage}
-import storage.chunk.{ChunkData}
+import storage.chunk.{ChunkData, Upgrade}
 import world.chunk.{HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.biome_manager.{Zoom}
 import worldgen.block_entities.{fresh, loaded}
 import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
-import worldgen.terrain.{Filled}
+import worldgen.material.{old_bedrock_replaced}
+import worldgen.terrain.{Filled, padded}
 
 /// `Block.UPDATE_KNOWN_SHAPE`: a set with this flag doesn't mark its block for post-processing.
 pub const UPDATE_KNOWN_SHAPE: i32 = 16
@@ -113,6 +114,12 @@ pub struct RegionChunk {
     /// Whether a `_WG` heightmap of it was read, `get_height`, which a running level's chunk keeps
     /// from then on as it's primed (CAL-472).
     pub wg_read: bool = false
+    /// What the upgrade from before 1.13 of a chunk made again below zero left to do, which its
+    /// finished chunk keeps (CAL-74).
+    pub upgrade: Upgrade? = none
+    /// Whether it's made again below zero to `minecraft:spawn` or past it, so its mobs aren't
+    /// spawned (CAL-74).
+    pub upgrading: bool = false
 }
 
 impl RegionChunk {
@@ -344,6 +351,38 @@ impl RegionChunk {
         return c
     }
 
+    /// A chunk saved before the world grew down, made again below zero, vanilla's
+    /// `BelowZeroRetrogen` (CAL-74), as its terrain step leaves it: `made`, the terrain
+    /// `retrogen_terrain` made over what was saved of it, `old`, as `saved` reads it, or `old`'s
+    /// blocks alone where that threw; then `replaceOldBedrock`, the bedrock in the five layers from
+    /// zero up made deepslate, and `applyBedrockMask`, each column `missing` names made air from -64
+    /// to -1; with `old`'s block entities, ticks and entities, and `upgrade`, its `UpgradeData`, kept
+    /// till it ticks. Its heightmaps are made from its blocks, as `buildTerrain` primes them.
+    pub fn retrogen(facts: Facts, made: own Filled?, old: own RegionChunk, missing: List<i64>, upgrade: own Upgrade?, upgrading: bool) -> RegionChunk {
+        let RegionChunk { filled: old_filled, block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, entities: entities, .. } = old
+        var f = padded(made ?? old_filled)
+        let air = facts.ids.air_state
+        var bedrock = air
+        var deepslate = air
+        if let b = facts.block_named(String("minecraft:bedrock")) {
+            bedrock = facts.default_state(b)
+        }
+        if let d = facts.block_named(String("minecraft:deepslate")) {
+            deepslate = facts.default_state(d)
+        }
+        if bedrock != air and deepslate != air {
+            old_bedrock_replaced(mut f, facts.table, bedrock, deepslate, air, missing)
+        }
+        var c = RegionChunk.live(facts, f)
+        c.block_entities = block_entities
+        c.block_ticks = block_ticks
+        c.fluid_ticks = fluid_ticks
+        c.entities = entities
+        c.upgrade = upgrade
+        c.upgrading = upgrading
+        return c
+    }
+
     /// A chunk of the running level's, its blocks `filled` (CAL-362): its `_WG` heightmaps made
     /// from them, as a full chunk's `getHeight` makes one it lacks, and its final ones as they're
     /// asked for.
@@ -437,6 +476,10 @@ pub struct Region {
     /// are then that many more each way, from the lower corner, `x` fastest. Its biomes are only
     /// ever the nine's.
     pub chunk_reach: i32 = 1
+    /// Whether its middle chunk is being made again below zero past its features, so a block
+    /// may be set only from -64 to -1, as `ensureCanWrite` checks `UPGRADE_HEIGHT_ACCESSOR`
+    /// (CAL-74).
+    pub below_zero_only: bool = false
 }
 
 /// A structure's piece, its structure's name and its box's corners, least and most.
@@ -551,8 +594,12 @@ impl Region {
         return u32(self.chunks[c].filled.states[i])
     }
 
-    /// `ensureCanWrite`: whether a block there may be set.
-    pub fn can_write(self, x: i32, z: i32) -> bool {
+    /// `ensureCanWrite`: whether a block there may be set: in the chunks it may write, and, where
+    /// its middle chunk is made again below zero, below zero (CAL-74).
+    pub fn can_write(self, x: i32, y: i32, z: i32) -> bool {
+        if self.below_zero_only and (y < -64 or y >= 0) {
+            return false
+        }
         return self.chunk_at(x, z) != none
     }
 
@@ -560,6 +607,9 @@ impl Region {
     /// blocks: the block only, its section's counts with it, and nothing else. The caller has
     /// checked `can_write` and the world's height.
     pub fn set_section(mut self, facts: Facts, x: i32, y: i32, z: i32, state: u32) {
+        if self.below_zero_only and (y < -64 or y >= 0) {
+            return
+        }
         let c = self.chunk_at(x, z) else return
         self.note(Placing.Section(x, y, z, state))
         let i = index(self.min_y, x, y, z)
@@ -580,6 +630,9 @@ impl Region {
     /// entity away, and marks the block for post-processing if its block asks and `flags`
     /// don't say otherwise.
     pub fn set_block(mut self, facts: Facts, x: i32, y: i32, z: i32, state: u32, flags: i32) -> bool {
+        if self.below_zero_only and (y < -64 or y >= 0) {
+            return false
+        }
         let c = self.chunk_at(x, z) else return false
         self.note(Placing.Set(x, y, z, state, flags))
         let old = self.set_in_chunk(facts, c, x, y, z, state)

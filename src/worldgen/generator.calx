@@ -51,7 +51,7 @@ import worldgen.beardifier.{Beardifier, beard_kernel}
 import worldgen.biome_manager.{SourceBiomes, Zoom}
 import worldgen.blending.{BlendTables, Blender, Border}
 import worldgen.biome_source.{BiomeSource, climate_of, holder_set, read_parameter, read_source}
-import worldgen.carver.{Carvers, Corners, carve_chunk}
+import worldgen.carver.{Carvers, Corners, carve_chunk, retrogen_terrain}
 import worldgen.climate.{Parameter, quantize}
 import worldgen.density.{Functions, data_json}
 import worldgen.facts.{BlockSet, Facts}
@@ -72,7 +72,7 @@ import worldgen.structure_world.{FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LE
 import worldgen.structures.{RingSearch, Rings, StructureState, Structures, create_structures, generate, ring_search}
 import worldgen.survive.{Env}
 import worldgen.template.{Bounds, Processor, Settings, Template, TemplateAsk, TemplateService, Templates, place_in_world}
-import worldgen.terrain.{Filled, Shape, SurfaceLevels, air_filled, clamped, fill_noise, read_shape}
+import worldgen.terrain.{Filled, Shape, SurfaceLevels, air_filled, clamped, fill_noise, padded, read_shape}
 
 /// The Overworld's bottom and height, which a `GenSetup` has unless it's given another's.
 pub const MIN_Y: i32 = -64
@@ -182,6 +182,11 @@ pub struct TerrainJob {
     pub saved: ChunkData? = none
     /// Its blender, `Blender.of`, where it isn't empty (CAL-502).
     pub blend: Blender? = none
+    /// What was saved of a chunk saved before the world grew down, to be made again below zero,
+    /// its terrain made as any chunk's and then what was saved put back from zero up, with
+    /// whether it's to be made so to `minecraft:spawn` or past it (CAL-74).
+    pub retro: ChunkData? = none
+    pub upgrading: bool = false
 }
 
 /// A chunk to decorate: the nine around it with their terrain, from the lower corner, `x`
@@ -199,6 +204,9 @@ pub struct DecorateJob {
     pub time: GenTime? = none
     /// What `generateBorderTicks` needs of the chunk, where it's old (CAL-502).
     pub border: Border? = none
+    /// Whether the chunk is being made again below zero past its features, so its decoration
+    /// sets blocks only from -64 to -1 (CAL-74).
+    pub below_zero: bool = false
 }
 
 /// What a decoration finalizes its structures' mobs at, as the running level has it,
@@ -446,13 +454,37 @@ impl Terrain {
         let (_, noise_height) = clamped(self.shape, self.min_y, self.height)
         if noise_height > 0 {
             try build_surface(mut f, mut self.functions, self.mat, self.rules, self.table, mut ctx, mut zoom, x, z)
-            try carve_chunk(mut f, mut self.functions, self.shape, self.mat, self.rules, self.table, mut ctx, mut aquifer, mut self.biomes, mut self.corners, self.carvers, self.seed, x, z)
+            try carve_chunk(mut f, mut self.functions, self.shape, self.mat, self.rules, self.table, mut ctx, mut aquifer, mut self.biomes, mut self.corners, self.carvers, self.seed, x, z, false)
         }
         if blended {
             self.levels = kept_levels
         } else {
             self.levels = some(aquifer.give_back())
         }
+        return f
+    }
+
+    /// The terrain of a chunk saved before the world grew down, `old` holding what was saved of
+    /// it: made again from -64 to -1 over what's there, by `retrogen_terrain` (CAL-74). Its
+    /// samplers keep nothing for the chunks beside it, nor take what they kept, as the noise is
+    /// only that high.
+    pub fn make_retro(mut self, job: own TerrainJob, old: own Filled) -> Filled ! Thrown {
+        let x = job.x
+        let z = job.z
+        var zoom = Zoom { chunk_x: x, chunk_z: z, min_y: self.min_y, height: self.height, seed: self.biomes.seed, chunks: job.biomes }
+        var ctx = Context.new(true)
+        ctx.beard = job.beard
+        let job_blend = job.blend
+        match job_blend {
+            some(given) => {
+                var b = given
+                b.prepare(x << 4, z << 4)
+                ctx.blend = some(b)
+            }
+            none => {}
+        }
+        var f = old
+        try retrogen_terrain(mut f, mut self.functions, self.shape, self.mat, self.rules, self.table, mut ctx, mut zoom, mut self.biomes, mut self.corners, self.carvers, true, self.seed, x, z)
         return f
     }
 }
@@ -583,6 +615,18 @@ impl Worker {
     /// What `BlendingData` asks of each block state.
     pub fn blend_tables(self) -> BlendTables {
         return blend_tables_of(self.g.env.facts)
+    }
+
+    /// The biomes a chunk made again below zero keeps where the noise puts them,
+    /// `BelowZeroRetrogen.RETAINED_RETROGEN_BIOMES`, by their IDs (CAL-74).
+    pub fn retained_biomes(self) -> List<i32> {
+        var out = List<i32>()
+        for name in ["minecraft:lush_caves", "minecraft:dripstone_caves", "minecraft:deep_dark"] {
+            if let id = self.rd.biomes.id_named(String(name)) {
+                out.push(id)
+            }
+        }
+        return out
     }
 
     /// The structures, as the starts name them.
@@ -806,6 +850,23 @@ impl Worker {
             beard.set_kernel(self.kernel.copy())
             j.beard = some(beard)
         }
+        // One saved before the world grew down is made again below zero, over what was saved of
+        // it (CAL-74).
+        let retro = j.retro.take()
+        let upgrading = j.upgrading
+        if let given = retro {
+            var data = given
+            var missing = List<i64>()
+            if let r = data.retrogen {
+                missing = r.missing_bedrock.copy()
+            }
+            let upgrade = data.upgrade.take()
+            let old = RegionChunk.saved(self.g.env.facts, data, self.w.level_min, self.w.level_height)
+            return match self.terrain.make_retro(j, padded(old.filled.copy())) {
+                ok(f) => Made.Terrain(x, z, RegionChunk.retrogen(self.g.env.facts, some(f), old, missing, upgrade, upgrading), List<String>()),
+                err(t) => Made.Terrain(x, z, RegionChunk.retrogen(self.g.env.facts, none, old, missing, upgrade, upgrading), ["Couldn't make the terrain of chunk [{x}, {z}] below zero, so it's air there: {t.exception}: {t.message}"]),
+            }
+        }
         return match self.terrain.make(j) {
             ok(f) => Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, f), List<String>()),
             err(t) => Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height)), ["Couldn't make the terrain of chunk [{x}, {z}], so it's air: {t.exception}: {t.message}"]),
@@ -815,7 +876,7 @@ impl Worker {
     // Decorates the job's chunk, in the region of the nine around it, its starts first pointed at
     // this worker's pools and templates.
     fn decorate(mut self, job: own DecorateJob) -> Made {
-        let DecorateJob { x: x, z: z, chunks: chunks, biomes: biomes, refs: refs, starts: given, time: time, border: border } = job
+        let DecorateJob { x: x, z: z, chunks: chunks, biomes: biomes, refs: refs, starts: given, time: time, border: border, below_zero: below_zero } = job
         var starts = given
         var problems = List<String>()
         match self.localize(mut starts) {
@@ -826,6 +887,7 @@ impl Worker {
         var region_hash = self.w.functions.positional().from_hash_of(String("minecraft:worldgen_region_random"))
         let region_random = region_hash.fork_positional().at(x * 16, 0, z * 16)
         var r = Region.around(x, z, chunks, zoom, self.seed, self.w.sea_level(), region_random)
+        r.below_zero_only = below_zero
         var mobs = self.mobs.copy()
         if let t = time {
             // At the level's time and moon, as the worker reads them (CAL-266).
@@ -1235,7 +1297,7 @@ fn rest_with(made: RegionChunk, block_entities: own List<Tag>, structures: own T
         }
         post.push(packed)
     }
-    return ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: made.entities.copy() }
+    return ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: made.entities.copy(), upgrade: made.upgrade.copy(), upgrading: made.upgrading }
 }
 
 /// A chunk's structures as `packStructureData` writes them: its own starts by structure, and its

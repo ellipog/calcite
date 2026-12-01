@@ -1,4 +1,4 @@
-/// Vanilla's data fixes since 1.13 of a region file's chunks, as `SimpleRegionStorage.upgradeChunkTag`
+/// Vanilla's data fixes since 1.9's first schema of a region file's chunks, as `upgradeChunkTag`
 /// runs them: a chunk (`DataFixTypes.CHUNK`), an entity chunk (`ENTITY_CHUNK`) and a chunk of
 /// points of interest (`POI_CHUNK`). Each fix runs in vanilla's order, by its key, `version * 10 +
 /// subversion`, on every part of the data its type is: the chunk's own fixes on its root, and the
@@ -10,7 +10,10 @@
 module datafix.chunk
 
 import datafix.blocks.{fix_block_state_between, rename_block_between}
-import datafix.fixes.{OLDEST, Run, be_id, be_states, block_entity, entity_states, entity_tree, fix_keys, forget_marks, reversed, strip_unread}
+import datafix.chunk_flattening.{fix_starts, leaf_distances, palette_chunk, protochunk, rename_heightmaps}
+import datafix.early.{inject_beds}
+import datafix.names.{name_read_items}
+import datafix.fixes.{Run, UNREAD, be_id, be_states, block_entity, entity_list, entity_states, fix_keys, forget_marks, reversed, schema_version, strip_unread}
 import datafix.util.{bool_or, int_or, namespaced, rename, string_at, take_compound, take_list}
 import java.number.{parse_int}
 import nbt.tag.{Tag}
@@ -28,7 +31,7 @@ pub struct ChunkContext {
 /// The keys of the fixes of a chunk itself, or of what's in it besides block entities, entities
 /// and items, in order.
 fn chunk_keys() -> List<i32> {
-    return [16240, 19050, 19110, 19200, 19610, 22020, 22110, 25030, 25270, 25310, 26790, 27000, 27010, 27170, 28320, 28380, 28410, 28420, 28430, 29700, 30770, 31080, 34500, 34510, 36920, 42940, 43050, 45370, 45410, 48850, 49970, 50060, 50090, 50130]
+    return [14511, 14660, 14840, 14880, 14920, 14960, 16240, 19050, 19110, 19200, 19610, 22020, 22110, 25030, 25270, 25310, 26790, 27000, 27010, 27170, 28320, 28380, 28410, 28420, 28430, 29700, 30770, 31080, 34500, 34510, 36920, 42940, 43050, 45370, 45410, 48850, 49970, 50060, 50090, 50130]
 }
 
 // Two ascending lists of keys as one, each key once.
@@ -58,12 +61,16 @@ fn merged(a: List<i32>, b: List<i32>) -> List<i32> {
 /// server reports as a crash, and as it was given, with 26.3's `DataVersion`, where a fix's
 /// result is an error.
 pub fn fix_chunk(given: own JavaHashMap<String, Tag>, from: i32, context: ChunkContext) -> JavaHashMap<String, Tag>? ! String {
-    if from >= DATA_VERSION {
+    return try fix_chunk_to(given, from, context, DATA_VERSION)
+}
+
+/// `fix_chunk`, upgrading to data version `to` instead of 26.3's, as `upgradeChunkTag` does with
+/// a target, which 1493's file fix of legacy structures gives.
+pub fn fix_chunk_to(given: own JavaHashMap<String, Tag>, version: i32, context: ChunkContext, to: i32) -> JavaHashMap<String, Tag>? ! String {
+    if version >= to {
         return some(given)
     }
-    if from < OLDEST {
-        fail "a chunk from data version {from}, older than the {OLDEST} Calcite upgrades from"
-    }
+    let from = schema_version(version)
     let original = given.copy()
     var root = given
     var tag = JavaHashMap<String, Tag>()
@@ -75,7 +82,7 @@ pub fn fix_chunk(given: own JavaHashMap<String, Tag>, from: i32, context: ChunkC
     var first = true
     var marked = false
     for key in merged(fix_keys(), chunk_keys()) {
-        if key <= from * 10 {
+        if key <= from * 10 or key > to * 10 {
             continue
         }
         var r = Run { key: key, from: from, first: first }
@@ -94,7 +101,7 @@ pub fn fix_chunk(given: own JavaHashMap<String, Tag>, from: i32, context: ChunkC
         marked = marked or r.marked
         if r.fails {
             var kept = original.copy()
-            kept.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+            kept.insert(String("DataVersion"), Tag.Int(to))
             return some(kept)
         }
         if r.throws {
@@ -106,14 +113,16 @@ pub fn fix_chunk(given: own JavaHashMap<String, Tag>, from: i32, context: ChunkC
     }
     _ = root.remove("__context")
     // The block states in block entities and entities, which the fixes of `BLOCK_STATE` reach.
-    states_in(mut root, "block_entities", from, be_states)
-    states_in(mut root, "entities", from, entity_states)
+    if to >= DATA_VERSION {
+        states_in(mut root, "block_entities", from, be_states)
+        states_in(mut root, "entities", from, entity_states)
+    }
     if marked {
         if let Tag.Compound(stripped) = strip_unread(Tag.Compound(root.copy())) {
             root = stripped
         }
     }
-    root.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    root.insert(String("DataVersion"), Tag.Int(to))
     return some(root)
 }
 
@@ -136,13 +145,11 @@ fn states_in(m: mut JavaHashMap<String, Tag>, key: str, from: i32, f: fn(own Tag
 /// An entity chunk saved at data version `from`, upgraded as `EntityStorage` upgrades it: each of
 /// its `Entities`, and 26.3's `DataVersion` after; as it was given, with that version, where a
 /// fix's result is an error.
-pub fn fix_entity_chunk(given: own JavaHashMap<String, Tag>, from: i32) -> JavaHashMap<String, Tag>? ! String {
-    if from >= DATA_VERSION {
+pub fn fix_entity_chunk(given: own JavaHashMap<String, Tag>, version: i32) -> JavaHashMap<String, Tag>? ! String {
+    if version >= DATA_VERSION {
         return some(given)
     }
-    if from < OLDEST {
-        fail "an entity chunk from data version {from}, older than the {OLDEST} Calcite upgrades from"
-    }
+    let from = schema_version(version)
     let original = given.copy()
     var root = given
     var first = true
@@ -153,7 +160,7 @@ pub fn fix_entity_chunk(given: own JavaHashMap<String, Tag>, from: i32) -> JavaH
         }
         var r = Run { key: key, from: from, first: first }
         first = false
-        each(mut r, mut root, "Entities", entity_tree)
+        entity_list(mut r, mut root, "Entities")
         marked = marked or r.marked
         if r.fails {
             var kept = original.copy()
@@ -308,7 +315,7 @@ fn each_at(k: i32, m: mut JavaHashMap<String, Tag>, key: str, f: fn(i32, own Tag
 // The parts of a chunk, or of its `Level` (`old`), for the fixes of `r.key`: its entities, block
 // entities, the blocks its ticks name, its sections' block states and biomes, and its starts.
 fn chunk_parts(r: mut Run, m: mut JavaHashMap<String, Tag>, old: bool) {
-    each(mut r, mut m, if old { "Entities" } else { "entities" }, entity_tree)
+    entity_list(mut r, mut m, if old { "Entities" } else { "entities" })
     each(mut r, mut m, if old { "TileEntities" } else { "block_entities" }, block_entity)
     each_at(r.key, mut m, if old { "TileTicks" } else { "block_ticks" }, block_tick)
     each_at(r.key, mut m, if old { "Sections" } else { "sections" }, section_part)
@@ -412,9 +419,39 @@ fn states(key: i32, t: own Tag) -> Tag {
     }
 }
 
-// The biome renames, `NamespacedTypeRenameFix`es of `BIOME`: Caves & Cliffs' at 2838, and the
-// deep warm ocean's at 2843.
+// The biome renames, `NamespacedTypeRenameFix`es of `BIOME`: the Nether's at 2552, 2553's
+// `BiomeFix` of the names from before the flattening, Caves & Cliffs' at 2838, and the deep warm
+// ocean's at 2843.
 pub fn rename_biome(key: i32, id: String) -> String {
+    if key == 25520 and id == "minecraft:nether" {
+        return String("minecraft:nether_wastes")
+    }
+    if key == 25530 {
+        let renames: List<(str, str)> = [
+            ("extreme_hills", "mountains"), ("swampland", "swamp"), ("hell", "nether_wastes"), ("sky", "the_end"), ("ice_flats", "snowy_tundra"),
+            ("ice_mountains", "snowy_mountains"), ("mushroom_island", "mushroom_fields"), ("mushroom_island_shore", "mushroom_field_shore"),
+            ("beaches", "beach"), ("forest_hills", "wooded_hills"), ("smaller_extreme_hills", "mountain_edge"), ("stone_beach", "stone_shore"),
+            ("cold_beach", "snowy_beach"), ("roofed_forest", "dark_forest"), ("taiga_cold", "snowy_taiga"), ("taiga_cold_hills", "snowy_taiga_hills"),
+            ("redwood_taiga", "giant_tree_taiga"), ("redwood_taiga_hills", "giant_tree_taiga_hills"), ("extreme_hills_with_trees", "wooded_mountains"),
+            ("savanna_rock", "savanna_plateau"), ("mesa", "badlands"), ("mesa_rock", "wooded_badlands_plateau"), ("mesa_clear_rock", "badlands_plateau"),
+            ("sky_island_low", "small_end_islands"), ("sky_island_medium", "end_midlands"), ("sky_island_high", "end_highlands"),
+            ("sky_island_barren", "end_barrens"), ("void", "the_void"), ("mutated_plains", "sunflower_plains"), ("mutated_desert", "desert_lakes"),
+            ("mutated_extreme_hills", "gravelly_mountains"), ("mutated_forest", "flower_forest"), ("mutated_taiga", "taiga_mountains"),
+            ("mutated_swampland", "swamp_hills"), ("mutated_ice_flats", "ice_spikes"), ("mutated_jungle", "modified_jungle"),
+            ("mutated_jungle_edge", "modified_jungle_edge"), ("mutated_birch_forest", "tall_birch_forest"), ("mutated_birch_forest_hills", "tall_birch_hills"),
+            ("mutated_roofed_forest", "dark_forest_hills"), ("mutated_taiga_cold", "snowy_taiga_mountains"), ("mutated_redwood_taiga", "giant_spruce_taiga"),
+            ("mutated_redwood_taiga_hills", "giant_spruce_taiga_hills"), ("mutated_extreme_hills_with_trees", "modified_gravelly_mountains"),
+            ("mutated_savanna", "shattered_savanna"), ("mutated_savanna_rock", "shattered_savanna_plateau"), ("mutated_mesa", "eroded_badlands"),
+            ("mutated_mesa_rock", "modified_wooded_badlands_plateau"), ("mutated_mesa_clear_rock", "modified_badlands_plateau"),
+            ("warm_deep_ocean", "deep_warm_ocean"), ("lukewarm_deep_ocean", "deep_lukewarm_ocean"), ("cold_deep_ocean", "deep_cold_ocean"),
+            ("frozen_deep_ocean", "deep_frozen_ocean"),
+        ]
+        for (a, b) in renames {
+            if id == "minecraft:{a}" {
+                return "minecraft:{b}"
+            }
+        }
+    }
     if key == 28380 {
         let renames: List<(str, str)> = [
             ("badlands_plateau", "badlands"), ("bamboo_jungle_hills", "bamboo_jungle"), ("birch_forest_hills", "birch_forest"),
@@ -476,6 +513,7 @@ fn chunk_rule(r: mut Run, root: mut JavaHashMap<String, Tag>, dimension: String)
         overreaching_ticks(mut root)
     } else if k == 29700 {
         structures_become_configured(mut root)
+        name_chunk_items(mut root, 2970)
     } else if k == 30770 {
         if not bool_or(root, "isLightOn", false) {
             delete_light(mut root)
@@ -513,11 +551,58 @@ fn chunk_rule(r: mut Run, root: mut JavaHashMap<String, Tag>, dimension: String)
     }
 }
 
+// The items in a chunk's entities and block entities given the names their hook gives as they're
+// read, as 1451.1's `ChunkPalettedStorageFix`, 1466's `ChunkToProtochunkFix` and 2970's
+// `StructuresBecomeConfiguredFix` write the chunk and read it again (`writeFixAndRead`) in the
+// schema of data version `schema`.
+fn name_chunk_items(m: mut JavaHashMap<String, Tag>, schema: i32) {
+    for key in ["Entities", "TileEntities", "entities", "block_entities"] {
+        match m.remove(key) {
+            some(Tag.List(items)) => {
+                var out = List<Tag>()
+                for e in items {
+                    out.push(match e {
+                        Tag.Compound(c) => {
+                            var cc = c.copy()
+                            name_read_items(mut cc, schema, true)
+                            Tag.Compound(cc)
+                        },
+                        other => other.copy(),
+                    })
+                }
+                m.insert(String(key), Tag.List(out))
+            },
+            some(other) => m.insert(String(key), other),
+            none => {},
+        }
+    }
+}
+
 // --- 1.13 to 1.16's fixes of a chunk's `Level` ------------------------------------------------
 
 fn older_level(r: mut Run, l: mut JavaHashMap<String, Tag>) {
     let k = r.key
-    if k == 16240 {
+    if k == 11250 {
+        inject_beds(mut l)
+    } else if k == 14511 {
+        if not palette_chunk(mut l) {
+            r.throws = true
+        }
+        name_chunk_items(mut l, 1451)
+    } else if k == 14660 {
+        if not protochunk(mut l) {
+            r.throws = true
+        }
+        name_chunk_items(mut l, 1466)
+    } else if k == 14840 {
+        rename_heightmaps(mut l)
+    } else if k == 14880 or k == 14920 {
+        fix_starts(k, mut l)
+    } else if k == 14960 {
+        if not leaf_distances(mut l) {
+            r.throws = true
+        }
+    } else if k == 16240 {
         trapped_chests(mut r, mut l)
     } else if k == 19050 {
         if string_at(l, "Status") == some(String("postprocessed")) {
@@ -1590,26 +1675,65 @@ fn liquid_of(state: Tag?) -> String {
 
 // --- `ChunkRenamesFix` (2842) ----------------------------------------------------------------
 
-// `Level`'s fields lifted into the chunk, over any of the same name, and the typed ones renamed.
+// Whether a field `renameField` renames reads as its type, a list, or for `Sections` a list of
+// compounds, or for `Entities` one its schema read (`entity_list`). One that doesn't is in the
+// remainder, which `renameField` takes it out of.
+fn renamed_reads(key: String, v: Tag) -> bool {
+    return match v {
+        Tag.List(items) => {
+            for e in items {
+                match e {
+                    Tag.Compound(c) => {
+                        if key == "Entities" and (c.contains(UNREAD) or string_at(c, "id") == none) {
+                            return false
+                        }
+                    },
+                    _ => {
+                        if key == "Sections" or key == "Entities" {
+                            return false
+                        }
+                    },
+                }
+            }
+            true
+        },
+        Tag.ByteArray(_) => key != "Sections",
+        Tag.IntArray(_) => key != "Sections",
+        Tag.LongArray(_) => key != "Sections",
+        _ => false,
+    }
+}
+
+// `Level`'s fields lifted into the chunk, over any of the same name, and the typed ones renamed;
+// a typed one that doesn't read is gone.
 fn chunk_renames(root: mut JavaHashMap<String, Tag>) {
     let level = take_compound(mut root, "Level") else return
     for (key, v) in level {
         var name = key.copy()
         let renames: List<(str, str)> = [("TileEntities", "block_entities"), ("TileTicks", "block_ticks"), ("Entities", "entities"), ("Sections", "sections"), ("Structures", "structures")]
+        var typed = false
         for (a, b) in renames {
             if key == a {
                 name = String(b)
+                typed = true
             }
         }
         if name == "structures" {
             match v {
                 Tag.Compound(s) => {
                     var c = s.copy()
-                    rename(mut c, "Starts", "starts")
+                    if c.contains("Starts") {
+                        match c["Starts"] {
+                            Tag.Compound(_) => rename(mut c, "Starts", "starts"),
+                            _ => _ = c.remove("Starts"),
+                        }
+                    }
                     root.insert(name, Tag.Compound(c))
                 },
-                _ => root.insert(name, v.copy()),
+                _ => {},
             }
+        } else if typed and not renamed_reads(key, v) {
+            // Left out.
         } else {
             root.insert(name, v.copy())
         }

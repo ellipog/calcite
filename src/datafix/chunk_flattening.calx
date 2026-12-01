@@ -1,0 +1,1172 @@
+/// Vanilla's data fixes of a chunk's `Level` from 1.12's last release to 1.13's (data versions
+/// 1343 to 1518): 1451.1's `ChunkPalettedStorageFix`, which flattens a section's legacy block IDs
+/// into a palette and packed states, with the blocks its block entities and neighbours decide;
+/// 1466's `ChunkToProtochunkFix`; 1484's `HeightmapRenamingFix`; 1488's `IglooMetadataRemovalFix`
+/// and 1492's `ChunkStructuresTemplateRenameFix` of structure starts; and 1496's `LeavesFix`, each
+/// leaf's distance from a log. Each returns `false` where vanilla's fixer throws.
+module datafix.chunk_flattening
+
+import datafix.flattening.{state_compound}
+import datafix.legacy_tables.{banners_keys, banners_values, beds_keys, beds_values, block_state_identities, block_states, chunk_fix_values, chunk_virtual_values, doors_keys, doors_values, flower_pots_keys, flower_pots_values, leaves_keys, leaves_values, logs_values, note_blocks_keys, note_blocks_values, skulls_keys, skulls_values}
+import datafix.util.{bool_or, int_or, stream_of, string_at}
+import nbt.tag.{Tag}
+
+// --- `ChunkPalettedStorageFix` (1451.1) ----------------------------------------------------------
+
+// The states the fix uses besides `BlockStateData`'s, each its own object, as numbers past the
+// legacy IDs': `MappingConstants`' single states, then each map's, by the index of its key.
+const AIR: i32 = 4096
+const PUMPKIN: i32 = 4097
+const SNOWY_PODZOL: i32 = 4098
+const SNOWY_GRASS: i32 = 4099
+const SNOWY_MYCELIUM: i32 = 4100
+const UPPER_SUNFLOWER: i32 = 4101
+const UPPER_LILAC: i32 = 4102
+const UPPER_TALL_GRASS: i32 = 4103
+const UPPER_LARGE_FERN: i32 = 4104
+const UPPER_ROSE_BUSH: i32 = 4105
+const UPPER_PEONY: i32 = 4106
+const FLOWER_POTS: i32 = 5000
+const SKULLS: i32 = 6000
+const DOORS: i32 = 7000
+const NOTE_BLOCKS: i32 = 8000
+const BEDS: i32 = 9000
+const BANNERS: i32 = 10000
+// How many such numbers there are.
+const STATES: i32 = 11000
+
+// The fix's tables, read once for a chunk.
+struct Tables {
+    states: List<String>
+    identities: List<i32>
+    fix: List<bool>
+    virtual: List<bool>
+    pot_keys: List<String>
+    pot_values: List<String>
+    skull_keys: List<String>
+    skull_values: List<String>
+    door_keys: List<String>
+    door_values: List<String>
+    note_keys: List<String>
+    note_values: List<String>
+    bed_keys: List<String>
+    bed_values: List<String>
+    banner_keys: List<String>
+    banner_values: List<String>
+}
+
+fn bit_set(values: List<String>) -> List<bool> {
+    var out = List<bool>()
+    for _ in 0..4096 {
+        out.push(false)
+    }
+    for v in values {
+        let i = i32.parse(v) ?? -1
+        if i >= 0 and i < 4096 {
+            out[usize.wrap(i)] = true
+        }
+    }
+    return out
+}
+
+fn tables() -> Tables {
+    return Tables {
+        states: block_states(),
+        identities: block_state_identities(),
+        fix: bit_set(chunk_fix_values()),
+        virtual: bit_set(chunk_virtual_values()),
+        pot_keys: flower_pots_keys(),
+        pot_values: flower_pots_values(),
+        skull_keys: skulls_keys(),
+        skull_values: skulls_values(),
+        door_keys: doors_keys(),
+        door_values: doors_values(),
+        note_keys: note_blocks_keys(),
+        note_values: note_blocks_values(),
+        bed_keys: beds_keys(),
+        bed_values: beds_values(),
+        banner_keys: banners_keys(),
+        banner_values: banners_values(),
+    }
+}
+
+// The index of `key` in `keys`, or -1.
+fn index_of(keys: List<String>, key: String) -> i32 {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return i32.wrap(i)
+        }
+    }
+    return -1
+}
+
+// The flat block state of one of the fix's states.
+fn flat(t: Tables, state: i32) -> String {
+    if state >= 0 and state < 4096 {
+        let s = t.states[usize.wrap(state)].copy()
+        return if s.is_empty() { t.states[0].copy() } else { s }
+    }
+    let singles: List<str> = ["minecraft:air", "minecraft:pumpkin", "minecraft:podzol[snowy=true]", "minecraft:grass_block[snowy=true]", "minecraft:mycelium[snowy=true]", "minecraft:sunflower[half=upper]", "minecraft:lilac[half=upper]", "minecraft:tall_grass[half=upper]", "minecraft:large_fern[half=upper]", "minecraft:rose_bush[half=upper]", "minecraft:peony[half=upper]"]
+    if state < FLOWER_POTS {
+        return String(singles[usize.wrap(state - AIR)])
+    }
+    if state >= BANNERS {
+        return t.banner_values[usize.wrap(state - BANNERS)].copy()
+    }
+    if state >= BEDS {
+        return t.bed_values[usize.wrap(state - BEDS)].copy()
+    }
+    if state >= NOTE_BLOCKS {
+        return t.note_values[usize.wrap(state - NOTE_BLOCKS)].copy()
+    }
+    if state >= DOORS {
+        return t.door_values[usize.wrap(state - DOORS)].copy()
+    }
+    if state >= SKULLS {
+        return t.skull_values[usize.wrap(state - SKULLS)].copy()
+    }
+    return t.pot_values[usize.wrap(state - FLOWER_POTS)].copy()
+}
+
+// `getName` of a flat block state.
+fn name_of(state: String) -> String {
+    return if let open = state.find("[") { state[..open].copy() } else { state.copy() }
+}
+
+// `getProperty` of a flat block state, "" where it hasn't the property.
+fn property_of(state: String, property: str) -> String {
+    let open = state.find("[") else return String()
+    let inside = state[open + 1..state.len() - 1].copy()
+    for part in inside.split(",") {
+        if let eq = part.find("=") {
+            if part[..eq] == property {
+                return part[eq + 1..].copy()
+            }
+        }
+    }
+    return String()
+}
+
+// The state `BlockStateData.getTag` gives for a legacy `id << 4 | data`.
+fn legacy(t: Tables, id: i32) -> i32 {
+    if id >= 0 and id < 4096 {
+        return t.identities[usize.wrap(id)]
+    }
+    return 0
+}
+
+// `DataFixUtils.ceillog2`: the bits that hold values below `n`, 0 for 1 or less.
+fn bits_for(n: i32) -> i32 {
+    var bits = 0
+    while (1i64 << i64(bits)) < i64(n) {
+        bits += 1
+    }
+    return bits
+}
+
+/// `PackedBitStorage.set`: `value` put at `index` of `data`, values of `bits` each packed across
+/// longs.
+pub fn packed_set(data: mut List<i64>, bits: i32, index: i32, value: i32) {
+    let mask = (1i64 << i64(bits)) - 1
+    let position = index * bits
+    let start = position >> 6
+    let end = ((index + 1) * bits - 1) >> 6
+    let start_bit = position ^ (start << 6)
+    let v = i64(value) & mask
+    let s = usize.wrap(start)
+    data[s] = (data[s] & ~(mask << i64(start_bit))) | (v << i64(start_bit))
+    if start != end {
+        let shift = 64 - start_bit
+        let wanted = bits - shift
+        let e = usize.wrap(end)
+        data[e] = ((data[e] >>> i64(wanted)) << i64(wanted)) | (v >> i64(shift))
+    }
+}
+
+/// `PackedBitStorage.get`.
+pub fn packed_at(data: List<i64>, bits: i32, index: i32) -> i32 {
+    let mask = (1i64 << i64(bits)) - 1
+    let position = index * bits
+    let start = position >> 6
+    let end = ((index + 1) * bits - 1) >> 6
+    let start_bit = position ^ (start << 6)
+    if start == end {
+        return i32.wrap((data[usize.wrap(start)] >>> i64(start_bit)) & mask)
+    }
+    let shift = 64 - start_bit
+    return i32.wrap(((data[usize.wrap(start)] >>> i64(start_bit)) | (data[usize.wrap(end)] << i64(shift))) & mask)
+}
+
+// A tag's bytes as `Dynamic.asByteBufferOpt` reads them: a byte array's, or each number of a list
+// or another array, each as a byte; `none` for anything else.
+fn byte_buffer(t: Tag) -> List<i32>? {
+    var out = List<i32>()
+    match t {
+        Tag.ByteArray(v) => {
+            for b in v {
+                out.push(i32(b))
+            }
+        },
+        Tag.IntArray(v) => {
+            for n in v {
+                out.push(i32(i8.wrap(n)))
+            }
+        },
+        Tag.LongArray(v) => {
+            for n in v {
+                out.push(i32(i8.wrap(n)))
+            }
+        },
+        Tag.List(items) => {
+            for e in items {
+                let n = e.number_long() else return none
+                out.push(i32(i8.wrap(n)))
+            }
+        },
+        _ => return none,
+    }
+    return some(out)
+}
+
+// A section's nibble array, `DataLayer`: `none` where it isn't 2048 bytes, which throws, and
+// empty for one there isn't, read as zeros.
+fn nibbles(m: JavaHashMap<String, Tag>, key: str) -> List<i32>? {
+    if not m.contains(key) {
+        return some(List<i32>())
+    }
+    let bytes = byte_buffer(m[key]) else return some(List<i32>())
+    if bytes.len() != 2048 {
+        return none
+    }
+    return some(bytes)
+}
+
+fn nibble(layer: List<i32>, index: i32) -> i32 {
+    if layer.is_empty() {
+        return 0
+    }
+    let b = layer[usize.wrap(index >> 1)]
+    return if (index & 1) == 0 { b & 15 } else { (b >> 4) & 15 }
+}
+
+// `getSideMask`.
+fn side_mask(west: bool, east: bool, north: bool, south: bool) -> i32 {
+    if north {
+        return if east { 2 } else if west { 128 } else { 1 }
+    }
+    if south {
+        return if west { 32 } else if east { 8 } else { 16 }
+    }
+    if east {
+        return 4
+    }
+    if west {
+        return 64
+    }
+    return 0
+}
+
+// The chunk as `UpgradeChunk` holds it: its sixteen sections by height, each's palette of the
+// fix's states, the palette's index of each block, and each block's legacy ID, -1 where the
+// section has no blocks; and its block entities by position, in the order they came.
+struct Chunk {
+    present: List<bool>
+    has_data: List<bool>
+    sections: List<Tag>
+    palettes: List<List<i32>>
+    lookup: List<i32>
+    buffer: List<i32>
+    legacy_ids: List<i32>
+    entity_keys: List<i32>
+    entities: List<Tag>
+}
+
+// `getBlock`: the state at a chunk position, air outside the chunk or where there's no section.
+fn block_at(c: Chunk, pos: i32) -> i32 {
+    if pos < 0 or pos > 65535 {
+        return AIR
+    }
+    let sy = usize.wrap(pos >> 12)
+    if not c.present[sy] {
+        return AIR
+    }
+    let id = c.buffer[usize.wrap(pos)]
+    if usize.wrap(id) < c.palettes[sy].len() {
+        return c.palettes[sy][usize.wrap(id)]
+    }
+    return AIR
+}
+
+// `setBlock`: the state put at a chunk position, added to its section's palette if it's new.
+fn set_block(c: mut Chunk, pos: i32, state: i32) {
+    if pos < 0 or pos > 65535 {
+        return
+    }
+    let sy = usize.wrap(pos >> 12)
+    if not c.present[sy] {
+        return
+    }
+    let at = sy * usize.wrap(STATES) + usize.wrap(state)
+    var id = c.lookup[at]
+    if id < 0 {
+        id = i32.wrap(c.palettes[sy].len())
+        c.palettes[sy].push(state)
+        c.lookup[at] = id
+    }
+    c.buffer[usize.wrap(pos)] = id
+}
+
+// `relative`: the position next to `pos` up (1) or down (-1), -1 past the chunk's height.
+fn vertical(pos: i32, step: i32) -> i32 {
+    let y = (pos >> 8) + step
+    return if y >= 0 and y <= 255 { (pos & 255) | (y << 8) } else { -1 }
+}
+
+fn entity_at(c: Chunk, key: i32) -> Tag? {
+    for i in 0..c.entity_keys.len() {
+        if c.entity_keys[i] == key {
+            return some(c.entities[i].copy())
+        }
+    }
+    return none
+}
+
+fn remove_entity(c: mut Chunk, key: i32) -> Tag? {
+    for i in 0..c.entity_keys.len() {
+        if c.entity_keys[i] == key {
+            _ = c.entity_keys.remove(i)
+            return some(c.entities.remove(i))
+        }
+    }
+    return none
+}
+
+// `Dynamic.get(key).asInt(0)` of a block entity, which may not be a compound.
+fn entity_int(t: Tag, key: str) -> i32 {
+    return match t {
+        Tag.Compound(m) => int_or(m, key, 0),
+        _ => 0,
+    }
+}
+
+// `Section.upgrade`: a section's legacy blocks read into the chunk, with the sides its blocks
+// that need their neighbours touch put in `sides`. `false` where vanilla throws: blocks it can't
+// read or too few of them, nibbles that aren't 2048 bytes, or a height outside the chunk.
+fn upgrade_section(c: mut Chunk, t: Tables, section: Tag, sides: mut i32) -> bool {
+    var y = 0
+    var has_data = false
+    var blocks = List<i32>()
+    var data = List<i32>()
+    var add = List<i32>()
+    if let Tag.Compound(m) = section {
+        y = int_or(m, "Y", 0)
+        has_data = m.contains("Blocks")
+        if has_data {
+            blocks = byte_buffer(m["Blocks"]) ?? {
+                return false
+            }
+            data = nibbles(m, "Data") ?? {
+                return false
+            }
+            add = nibbles(m, "Add") ?? {
+                return false
+            }
+            if blocks.len() < 4096 {
+                return false
+            }
+        }
+    }
+    var ids = List<i32>()
+    if has_data {
+        for idx in 0..4096 {
+            let xx = idx & 15
+            let yy = (idx >> 8) & 15
+            let zz = (idx >> 4) & 15
+            let at = (yy << 8) | (zz << 4) | xx
+            let id = (nibble(add, at) << 12) | ((blocks[usize.wrap(idx)] & 255) << 4) | nibble(data, at)
+            ids.push(id)
+            if t.virtual[usize.wrap(id >> 4)] {
+                sides |= side_mask(xx == 0, xx == 15, zz == 0, zz == 15)
+            }
+        }
+    }
+    if y < 0 or y > 15 {
+        return false
+    }
+    // A later section of the same height takes the earlier's place.
+    let sy = usize.wrap(y)
+    c.present[sy] = true
+    c.has_data[sy] = has_data
+    c.sections[sy] = section.copy()
+    c.palettes[sy] = List<i32>()
+    for s in 0..usize.wrap(STATES) {
+        c.lookup[sy * usize.wrap(STATES) + s] = -1
+    }
+    for idx in 0usize..4096 {
+        c.buffer[sy * 4096 + idx] = 0
+        c.legacy_ids[sy * 4096 + idx] = -1
+    }
+    if not has_data {
+        return true
+    }
+    set_block(mut c, y << 12, AIR)
+    for idx in 0..4096 {
+        let id = ids[usize.wrap(idx)]
+        c.legacy_ids[sy * 4096 + usize.wrap(idx)] = id >> 4
+        set_block(mut c, (y << 12) | idx, legacy(t, id))
+    }
+    return true
+}
+
+// The fix for the legacy block `id` at chunk position `pos`, from its block entity or the blocks
+// around it. `false` where vanilla throws, at a door whose state `DOOR_MAP` hasn't.
+fn fix_block(c: mut Chunk, t: Tables, id: i32, pos: i32, alpha: bool) -> bool {
+    let here = flat(t, block_at(c, pos))
+    let name = name_of(here.copy())
+    if id == 2 or id == 3 or id == 110 {
+        let (wanted, snowy) = if id == 2 { ("minecraft:grass_block", SNOWY_GRASS) } else if id == 3 { ("minecraft:podzol", SNOWY_PODZOL) } else { ("minecraft:mycelium", SNOWY_MYCELIUM) }
+        if name == wanted {
+            let above = name_of(flat(t, block_at(c, vertical(pos, 1))))
+            if above == "minecraft:snow" or above == "minecraft:snow_layer" {
+                set_block(mut c, pos, snowy)
+            }
+        }
+    } else if id == 25 {
+        if let e = remove_entity(mut c, pos) {
+            let powered = match e {
+                Tag.Compound(m) => bool_or(m, "powered", false),
+                _ => false,
+            }
+            let note = entity_int(e, "note").max(0).min(24)
+            let at = index_of(t.note_keys, "{powered}{note}")
+            set_block(mut c, pos, NOTE_BLOCKS + (if at >= 0 { at } else { index_of(t.note_keys, String("false0")) }))
+        }
+    } else if id == 26 {
+        if let e = entity_at(c, pos) {
+            let color = entity_int(e, "color")
+            if color != 14 and color >= 0 and color < 16 {
+                let at = index_of(t.bed_keys, "{property_of(here.copy(), "facing")}{property_of(here.copy(), "occupied")}{property_of(here.copy(), "part")}{color}")
+                if at >= 0 {
+                    set_block(mut c, pos, BEDS + at)
+                }
+            }
+        }
+    } else if id == 64 or id == 71 or (id >= 193 and id <= 197) {
+        if name.ends_with("_door") and property_of(here.copy(), "half") == "lower" {
+            let above_pos = vertical(pos, 1)
+            let upper = flat(t, block_at(c, above_pos))
+            if name == name_of(upper.copy()) {
+                let facing = property_of(here.copy(), "facing")
+                let open = property_of(here.copy(), "open")
+                let hinge = if alpha { String("left") } else { property_of(upper.copy(), "hinge") }
+                let powered = if alpha { String("false") } else { property_of(upper.copy(), "powered") }
+                let lower_at = index_of(t.door_keys, "{name}{facing}lower{hinge}{open}{powered}")
+                if lower_at < 0 {
+                    return false
+                }
+                set_block(mut c, pos, DOORS + lower_at)
+                let upper_at = index_of(t.door_keys, "{name}{facing}upper{hinge}{open}{powered}")
+                if upper_at < 0 {
+                    return false
+                }
+                set_block(mut c, above_pos, DOORS + upper_at)
+            }
+        }
+    } else if id == 86 {
+        if name == "minecraft:carved_pumpkin" {
+            let below = name_of(flat(t, block_at(c, vertical(pos, -1))))
+            if below == "minecraft:grass_block" or below == "minecraft:dirt" {
+                set_block(mut c, pos, PUMPKIN)
+            }
+        }
+    } else if id == 140 {
+        if let e = remove_entity(mut c, pos) {
+            let item = match e {
+                Tag.Compound(m) => string_at(m, "Item") ?? String(),
+                _ => String(),
+            }
+            let at = index_of(t.pot_keys, "{item}{entity_int(e, "Data")}")
+            set_block(mut c, pos, FLOWER_POTS + (if at >= 0 { at } else { index_of(t.pot_keys, String("minecraft:air0")) }))
+        }
+    } else if id == 144 {
+        if let e = entity_at(c, pos) {
+            let kind = entity_int(e, "SkullType")
+            let facing = property_of(here.copy(), "facing")
+            let key = if facing != "up" and facing != "down" { "{kind}{facing}" } else { "{kind}{entity_int(e, "Rot")}" }
+            // The block entity's `remove`s give new data that's thrown away, so it keeps them.
+            let at = index_of(t.skull_keys, key)
+            set_block(mut c, pos, SKULLS + (if at >= 0 { at } else { index_of(t.skull_keys, String("0north")) }))
+        }
+    } else if id == 175 {
+        if property_of(here.copy(), "half") == "upper" {
+            let below = name_of(flat(t, block_at(c, vertical(pos, -1))))
+            let plants: List<(str, i32)> = [("minecraft:sunflower", UPPER_SUNFLOWER), ("minecraft:lilac", UPPER_LILAC), ("minecraft:tall_grass", UPPER_TALL_GRASS), ("minecraft:large_fern", UPPER_LARGE_FERN), ("minecraft:rose_bush", UPPER_ROSE_BUSH), ("minecraft:peony", UPPER_PEONY)]
+            for (plant, upper) in plants {
+                if below == plant {
+                    set_block(mut c, pos, upper)
+                }
+            }
+        }
+    } else if id == 176 or id == 177 {
+        if let e = entity_at(c, pos) {
+            let color = entity_int(e, "Base")
+            if color != 15 and color >= 0 and color < 16 {
+                let at = index_of(t.banner_keys, "{property_of(here.copy(), if id == 176 { "rotation" } else { "facing" })}_{color}")
+                if at >= 0 {
+                    set_block(mut c, pos, BANNERS + at)
+                }
+            }
+        }
+    }
+    return true
+}
+
+// `Section.write`: a section with blocks as its palette, `%%FILTER_ME%%` written as air, and its
+// states packed, its legacy arrays taken out.
+fn write_section(c: Chunk, t: Tables, sy: usize) -> Tag {
+    let section = c.sections[sy].copy()
+    if not c.has_data[sy] {
+        return section
+    }
+    let Tag.Compound(m) = section else return section
+    var out = m
+    var palette = List<Tag>()
+    for state in c.palettes[sy] {
+        let f = flat(t, state)
+        palette.push(state_compound(if name_of(f.copy()) == "%%FILTER_ME%%" { String("minecraft:air") } else { f }))
+    }
+    let bits = bits_for(i32.wrap(palette.len())).max(4)
+    var data = List<i64>()
+    for _ in 0..64 * bits {
+        data.push(0)
+    }
+    for idx in 0..4096 {
+        packed_set(mut data, bits, idx, c.buffer[sy * 4096 + usize.wrap(idx)])
+    }
+    out.insert(String("Palette"), Tag.List(palette))
+    out.insert(String("BlockStates"), Tag.LongArray(data))
+    _ = out.remove("Blocks")
+    _ = out.remove("Data")
+    _ = out.remove("Add")
+    return Tag.Compound(out)
+}
+
+/// `ChunkPalettedStorageFix` (1451.1) on a chunk's `Level` whose `Sections` are a list: each
+/// section's legacy blocks as a palette of flattened states and their packed indices; grass,
+/// podzol and mycelium under snow made snowy, a pumpkin on grass or dirt left uncarved, each
+/// door's halves and each tall flower's upper half made whole, and note blocks, flower pots,
+/// beds, banners and skulls made the states their block entities say, the note blocks' and flower
+/// pots' block entities taken out; and `UpgradeData` with the sides and the blocks whose shapes
+/// their neighbours decide, for when the chunk loads. `false` where vanilla throws.
+pub fn palette_chunk(l: mut JavaHashMap<String, Tag>) -> bool {
+    if not l.contains("Sections") {
+        return true
+    }
+    let sections = stream_of(l["Sections"].copy()) else return true
+    let t = tables()
+    var c = Chunk {
+        present: List<bool>(),
+        has_data: List<bool>(),
+        sections: List<Tag>(),
+        palettes: List<List<i32>>(),
+        lookup: List<i32>(),
+        buffer: List<i32>(),
+        legacy_ids: List<i32>(),
+        entity_keys: List<i32>(),
+        entities: List<Tag>(),
+    }
+    for _ in 0..16 {
+        c.present.push(false)
+        c.has_data.push(false)
+        c.sections.push(Tag.End)
+        c.palettes.push(List<i32>())
+    }
+    for _ in 0..16 * usize.wrap(STATES) {
+        c.lookup.push(-1)
+    }
+    for _ in 0..65536 {
+        c.buffer.push(0)
+        c.legacy_ids.push(-1)
+    }
+    let cx = int_or(l, "xPos", 0) << 4
+    let cz = int_or(l, "zPos", 0) << 4
+    if l.contains("TileEntities") {
+        if let entities = stream_of(l["TileEntities"].copy()) {
+            for e in entities {
+                let x = (entity_int(e, "x") - cx) & 15
+                let y = entity_int(e, "y")
+                let z = (entity_int(e, "z") - cz) & 15
+                let key = i32.wrap((i64(y) << 8) | i64(z << 4) | i64(x))
+                var found = false
+                for i in 0..c.entity_keys.len() {
+                    if c.entity_keys[i] == key {
+                        // A second at one place takes the first's value, in the first's place.
+                        c.entities[i] = e.copy()
+                        found = true
+                    }
+                }
+                if not found {
+                    c.entity_keys.push(key)
+                    c.entities.push(e.copy())
+                }
+            }
+        }
+    }
+    let alpha = bool_or(l, "convertedFromAlphaFormat", false)
+    var sides = 0
+    for s in sections {
+        if not upgrade_section(mut c, t, s, mut sides) {
+            return false
+        }
+    }
+    for sy in 0usize..16 {
+        if not c.present[sy] or not c.has_data[sy] {
+            continue
+        }
+        // The fixes by legacy ID, in the order each ID first comes in the section.
+        var order = List<i32>()
+        for idx in 0usize..4096 {
+            let id = c.legacy_ids[sy * 4096 + idx]
+            if id >= 0 and t.fix[usize.wrap(id)] and not order.contains(id) {
+                order.push(id)
+            }
+        }
+        for id in order {
+            for idx in 0usize..4096 {
+                if c.legacy_ids[sy * 4096 + idx] == id {
+                    if not fix_block(mut c, t, id, (i32.wrap(sy) << 12) | i32.wrap(idx), alpha) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    if c.entities.is_empty() {
+        _ = l.remove("TileEntities")
+    } else {
+        l.insert(String("TileEntities"), Tag.List(c.entities.copy()))
+    }
+    var indices = JavaHashMap<String, Tag>()
+    var written = List<Tag>()
+    for sy in 0usize..16 {
+        if not c.present[sy] {
+            continue
+        }
+        written.push(write_section(c, t, sy))
+        var update = List<i32>()
+        for idx in 0..4096 {
+            let id = c.legacy_ids[sy * 4096 + usize.wrap(idx)]
+            if id >= 0 and t.virtual[usize.wrap(id)] and side_mask((idx & 15) == 0, (idx & 15) == 15, ((idx >> 4) & 15) == 0, ((idx >> 4) & 15) == 15) == 0 {
+                update.push(idx)
+            }
+        }
+        indices.insert("{sy}", Tag.IntArray(update))
+    }
+    var upgrade = JavaHashMap<String, Tag>()
+    upgrade.insert(String("Sides"), Tag.Byte(i8.wrap(sides)))
+    upgrade.insert(String("Indices"), Tag.Compound(indices))
+    l.insert(String("UpgradeData"), Tag.Compound(upgrade))
+    l.insert(String("Sections"), Tag.List(written))
+    return true
+}
+
+// --- `ChunkToProtochunkFix` (1466) ---------------------------------------------------------------
+
+/// `ChunkToProtochunkFix` (1466): a chunk's `Level` as a proto-chunk's: its status from whether
+/// it was populated and lit, its biomes as ints, its block ticks as each section's positions to
+/// tick, and `hasLegacyStructureData`. `false` where vanilla throws, at a tick outside the chunk's
+/// height.
+pub fn protochunk(l: mut JavaHashMap<String, Tag>) -> bool {
+    let populated = bool_or(l, "TerrainPopulated", false)
+    let lit = not l.contains("LightPopulated") or l["LightPopulated"].number_long() == none or bool_or(l, "LightPopulated", false)
+    let status = if populated { if lit { "mobs_spawned" } else { "decorated" } } else { "carved" }
+    if l.contains("Biomes") {
+        if let bytes = byte_buffer(l["Biomes"]) {
+            var biomes = List<i32>()
+            for i in 0..256 {
+                biomes.push(if usize.wrap(i) < bytes.len() { bytes[usize.wrap(i)] & 255 } else { 0 })
+            }
+            l.insert(String("Biomes"), Tag.IntArray(biomes))
+        }
+    }
+    if l.contains("TileTicks") {
+        if let ticks = stream_of(l["TileTicks"].copy()) {
+            var by_section = List<List<Tag>>()
+            for _ in 0..16 {
+                by_section.push(List<Tag>())
+            }
+            for tick in ticks {
+                let x = entity_int(tick, "x")
+                let y = entity_int(tick, "y")
+                let z = entity_int(tick, "z")
+                let section = y >> 4
+                if section < 0 or section > 15 {
+                    return false
+                }
+                by_section[usize.wrap(section)].push(Tag.Short(i16.wrap((x & 15) | ((y & 15) << 4) | ((z & 15) << 8))))
+            }
+            _ = l.remove("TileTicks")
+            var lists = List<Tag>()
+            for s in by_section {
+                lists.push(Tag.List(s.copy()))
+            }
+            l.insert(String("ToBeTicked"), Tag.List(lists))
+        }
+    }
+    l.insert(String("Status"), Tag.Str(String(status)))
+    l.insert(String("hasLegacyStructureData"), Tag.Byte(1))
+    return true
+}
+
+// --- `HeightmapRenamingFix` (1484) ---------------------------------------------------------------
+
+/// `HeightmapRenamingFix` (1484): a proto-chunk's heightmaps by their new names.
+pub fn rename_heightmaps(l: mut JavaHashMap<String, Tag>) {
+    if not l.contains("Heightmaps") {
+        return
+    }
+    let Tag.Compound(h) = l["Heightmaps"].copy() else return
+    var out = h
+    let renames: List<(str, List<str>)> = [("LIQUID", ["WORLD_SURFACE_WG"]), ("SOLID", ["OCEAN_FLOOR_WG", "OCEAN_FLOOR"]), ("LIGHT", ["LIGHT_BLOCKING"]), ("RAIN", ["MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"])]
+    for (old, news) in renames {
+        if let v = out.remove(old) {
+            for n in news {
+                out.insert(String(n), v.copy())
+            }
+        }
+    }
+    l.insert(String("Heightmaps"), Tag.Compound(out))
+}
+
+// --- Structure starts (1488, 1492) ---------------------------------------------------------------
+
+// Whether a structure piece is an igloo's, `Iglu`.
+fn igloo_piece(t: Tag) -> bool {
+    return match t {
+        Tag.Compound(m) => string_at(m, "id") == some(String("Iglu")),
+        _ => false,
+    }
+}
+
+/// `IglooMetadataRemovalFix` (1488): a start whose pieces are all an igloo's made an `Igloo` with
+/// none, and the igloo's pieces taken out of any other.
+pub fn igloo_start(t: own Tag) -> Tag {
+    let Tag.Compound(m) = t else return t
+    var c = m
+    if not c.contains("Children") {
+        return Tag.Compound(c)
+    }
+    let children = stream_of(c["Children"].copy()) else return Tag.Compound(c)
+    var all = true
+    for child in children {
+        if not igloo_piece(child) {
+            all = false
+        }
+    }
+    if all {
+        c.insert(String("id"), Tag.Str(String("Igloo")))
+        _ = c.remove("Children")
+        return Tag.Compound(c)
+    }
+    var kept = List<Tag>()
+    for child in children {
+        if not igloo_piece(child) {
+            kept.push(child.copy())
+        }
+    }
+    c.insert(String("Children"), Tag.List(kept))
+    return Tag.Compound(c)
+}
+
+// `ChunkStructuresTemplateRenameFix.RENAMES`: the piece each structure's templates are in, and
+// the templates' new names.
+fn template_renames(structure: String) -> (String, List<(String, String)>)? {
+    if structure == "EndCity" {
+        return some((String("ECP"), [(String("second_floor"), String("second_floor_1")), (String("third_floor"), String("third_floor_1")), (String("third_floor_c"), String("third_floor_2"))]))
+    }
+    if structure == "Mansion" {
+        return some((String("WMP"), [(String("carpet_south"), String("carpet_south_1")), (String("carpet_west"), String("carpet_west_1")), (String("indoors_door"), String("indoors_door_1")), (String("indoors_wall"), String("indoors_wall_1"))]))
+    }
+    if structure == "Igloo" {
+        return some((String("Iglu"), [(String("minecraft:igloo/igloo_bottom"), String("minecraft:igloo/bottom")), (String("minecraft:igloo/igloo_middle"), String("minecraft:igloo/middle")), (String("minecraft:igloo/igloo_top"), String("minecraft:igloo/top"))]))
+    }
+    if structure == "Ocean_Ruin" {
+        var renames = List<(String, String)>()
+        let kinds: List<str> = ["brick", "cracked", "mossy"]
+        for n in [1, 2, 3, 8] {
+            for k in kinds {
+                renames.push(("minecraft:ruin/big_ruin{n}_{k}", "minecraft:underwater_ruin/big_{k}_{n}"))
+            }
+        }
+        for n in 4..8 {
+            renames.push(("minecraft:ruin/big_ruin_warm{n}", "minecraft:underwater_ruin/big_warm_{n}"))
+        }
+        for k in kinds {
+            for n in 1..9 {
+                renames.push(("minecraft:ruin/ruin{n}_{k}", "minecraft:underwater_ruin/{k}_{n}"))
+            }
+        }
+        for n in 1..9 {
+            renames.push(("minecraft:ruin/ruin_warm{n}", "minecraft:underwater_ruin/warm_{n}"))
+        }
+        let big: List<str> = ["brick", "mossy", "cracked"]
+        for k in big {
+            for n in [1, 2, 3, 8] {
+                renames.push(("minecraft:ruin/big_{k}_{n}", "minecraft:underwater_ruin/big_{k}_{n}"))
+            }
+        }
+        for n in 4..8 {
+            renames.push(("minecraft:ruin/big_warm_{n}", "minecraft:underwater_ruin/big_warm_{n}"))
+        }
+        return some((String("ORP"), renames))
+    }
+    return none
+}
+
+/// `ChunkStructuresTemplateRenameFix` (1492): the templates of a start's pieces by their new
+/// names; `Children` that aren't a list become an empty one, as `asStream` reads them.
+pub fn renamed_templates(t: own Tag) -> Tag {
+    let Tag.Compound(m) = t else return t
+    var c = m
+    if not c.contains("Children") {
+        return Tag.Compound(c)
+    }
+    let children = stream_of(c["Children"].copy()) ?? List<Tag>()
+    let structure = string_at(c, "id") ?? String()
+    let renames = template_renames(structure)
+    var out = List<Tag>()
+    for child in children {
+        var fixed = child.copy()
+        if let (piece, names) = renames {
+            if let Tag.Compound(cm) = child {
+                if string_at(cm, "id") == some(piece.copy()) {
+                    var cc = cm.copy()
+                    let template = string_at(cc, "Template") ?? String()
+                    var renamed = template.copy()
+                    for (a, b) in names {
+                        if a == template {
+                            renamed = b.copy()
+                        }
+                    }
+                    cc.insert(String("Template"), Tag.Str(renamed))
+                    fixed = Tag.Compound(cc)
+                }
+            }
+        }
+        out.push(fixed)
+    }
+    c.insert(String("Children"), Tag.List(out))
+    return Tag.Compound(c)
+}
+
+/// The structure starts in a proto-chunk's `Structures`, at 1488 or 1492.
+pub fn fix_starts(k: i32, l: mut JavaHashMap<String, Tag>) {
+    if not l.contains("Structures") {
+        return
+    }
+    let Tag.Compound(s) = l["Structures"].copy() else return
+    var structures = s
+    if not structures.contains("Starts") {
+        return
+    }
+    let Tag.Compound(starts) = structures["Starts"].copy() else return
+    var out = JavaHashMap<String, Tag>()
+    for (name, start) in starts {
+        out.insert(name.copy(), if k == 14880 { igloo_start(start.copy()) } else { renamed_templates(start.copy()) })
+    }
+    structures.insert(String("Starts"), Tag.Compound(out))
+    l.insert(String("Structures"), Tag.Compound(structures))
+}
+
+// --- `LeavesFix` (1496) --------------------------------------------------------------------------
+
+// A section as `LeavesFix.LeavesSection` reads it.
+struct Leaves {
+    index: i32
+    palette: List<Tag>
+    leaf: List<bool>
+    log: List<bool>
+    state_ids: OpenHashMap<i32, i32>
+    bits: i32
+    storage: List<i64>
+    skippable: bool
+}
+
+fn palette_name(t: Tag) -> String {
+    return match t {
+        Tag.Compound(m) => string_at(m, "Name") ?? String(),
+        _ => String(),
+    }
+}
+
+// `getProperty`-like: a palette entry's property as a string, "" where it hasn't it.
+fn palette_property(t: Tag, property: str) -> String {
+    let Tag.Compound(m) = t else return String()
+    if not m.contains("Properties") {
+        return String()
+    }
+    return match m["Properties"] {
+        Tag.Compound(p) => string_at(p, property) ?? String(),
+        _ => String(),
+    }
+}
+
+fn leaf_tag(name: own String, persistent: bool, distance: i32) -> Tag {
+    var props = JavaHashMap<String, Tag>()
+    props.insert(String("persistent"), Tag.Str(String(if persistent { "true" } else { "false" })))
+    props.insert(String("distance"), Tag.Str("{distance}"))
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("Properties"), Tag.Compound(props))
+    m.insert(String("Name"), Tag.Str(name))
+    return Tag.Compound(m)
+}
+
+fn leaf_number(name: String) -> i32 {
+    let keys = leaves_keys()
+    for i in 0..keys.len() {
+        if keys[i] == name {
+            return i32.parse(leaves_values()[i]) ?? 0
+        }
+    }
+    return -1
+}
+
+fn state_id(name: String, persistent: bool, distance: i32) -> i32 {
+    return (leaf_number(name) << 5) | (if persistent { 16 } else { 0 }) | distance
+}
+
+// `LeavesSection`: its palette with each leaf's state made `persistent` and `distance` 7, and its
+// states, unless it has neither leaves nor logs. `none` where its states don't have the length
+// its palette needs, which throws.
+fn leaves_section(m: JavaHashMap<String, Tag>) -> Leaves? {
+    var palette = List<Tag>()
+    if m.contains("Palette") {
+        if let Tag.List(p) = m["Palette"] {
+            palette = p.copy()
+        }
+    }
+    let logs = logs_values()
+    var s = Leaves { index: int_or(m, "Y", 0), palette: List<Tag>(), leaf: List<bool>(), log: List<bool>(), state_ids: OpenHashMap<i32, i32>(), bits: 0, storage: List<i64>(), skippable: true }
+    for i in 0..palette.len() {
+        let entry = palette[i].copy()
+        let name = palette_name(entry)
+        var leafy = false
+        if leaf_number(name.copy()) >= 0 {
+            let persistent = palette_property(entry, "decayable") == "false"
+            leafy = true
+            s.state_ids.insert(state_id(name.copy(), persistent, 7), i32.wrap(i))
+            s.palette.push(leaf_tag(name.copy(), persistent, 7))
+        } else {
+            s.palette.push(entry.copy())
+        }
+        s.leaf.push(leafy)
+        s.log.push(logs.contains(name))
+        if leafy or s.log[i] {
+            s.skippable = false
+        }
+    }
+    if s.skippable {
+        return some(s)
+    }
+    let states = if m.contains("BlockStates") { long_stream(m["BlockStates"]) } else { List<i64>() }
+    s.bits = bits_for(i32.wrap(s.palette.len())).max(4)
+    if states.len() != usize.wrap(64 * s.bits) {
+        return none
+    }
+    s.storage = states
+    return some(s)
+}
+
+// `asLongStream`: a long array's numbers, or each number of a list or another array, empty for
+// anything else.
+fn long_stream(t: Tag) -> List<i64> {
+    var out = List<i64>()
+    match t {
+        Tag.LongArray(v) => return v.copy(),
+        Tag.IntArray(v) => {
+            for n in v {
+                out.push(i64(n))
+            }
+        },
+        Tag.ByteArray(v) => {
+            for n in v {
+                out.push(i64(n))
+            }
+        },
+        Tag.List(items) => {
+            for e in items {
+                let n = e.number_long() else return List<i64>()
+                out.push(n)
+            }
+        },
+        _ => {},
+    }
+    return out
+}
+
+fn is_leaf(s: Leaves, block: i32) -> bool {
+    return block >= 0 and usize.wrap(block) < s.leaf.len() and s.leaf[usize.wrap(block)]
+}
+
+fn is_log(s: Leaves, block: i32) -> bool {
+    return block >= 0 and usize.wrap(block) < s.log.len() and s.log[usize.wrap(block)]
+}
+
+// `setDistance`: the leaf at `pos` given the state of its kind at `distance`, added to the
+// palette if it's new, with a bit more to the states where the palette outgrows them.
+fn set_distance(s: mut Leaves, pos: i32, block: i32, distance: i32) {
+    let base = s.palette[usize.wrap(block)].copy()
+    let name = palette_name(base)
+    let persistent = palette_property(base, "persistent") == "true"
+    let key = state_id(name.copy(), persistent, distance)
+    if not s.state_ids.contains(key) {
+        let id = i32.wrap(s.palette.len())
+        s.leaf.push(true)
+        s.log.push(false)
+        s.state_ids.insert(key, id)
+        s.palette.push(leaf_tag(name, persistent, distance))
+    }
+    let id = s.state_ids[key]
+    if (1 << s.bits) <= id {
+        let bits = s.bits + 1
+        var grown = List<i64>()
+        for _ in 0..64 * bits {
+            grown.push(0)
+        }
+        for i in 0..4096 {
+            packed_set(mut grown, bits, i, packed_at(s.storage, s.bits, i))
+        }
+        s.bits = bits
+        s.storage = grown
+    }
+    packed_set(mut s.storage, s.bits, pos, id)
+}
+
+/// `LeavesFix` (1496): each leaf's distance from the nearest log, up to 7, through the chunk's
+/// sections, as its state's `distance`, with `persistent` for leaves that didn't decay; and the
+/// sides with leaves at their edges added to `UpgradeData`'s. `false` where vanilla throws: two
+/// sections at one height, or states without the length their palette needs.
+pub fn leaf_distances(l: mut JavaHashMap<String, Tag>) -> bool {
+    if not l.contains("Sections") {
+        return true
+    }
+    let Tag.List(given) = l["Sections"].copy() else return true
+    for s in given {
+        match s {
+            Tag.Compound(_) => {},
+            _ => return true,
+        }
+    }
+    // `Collectors.toMap`'s `HashMap`, then the `Int2ObjectOpenHashMap` made from it.
+    var by_height = JavaHashMap<i32, usize>()
+    var read = List<Leaves>()
+    for s in given {
+        let Tag.Compound(m) = s else return true
+        let section = leaves_section(m) else return false
+        if by_height.contains(section.index) {
+            return false
+        }
+        by_height.insert(section.index, read.len())
+        read.push(section)
+    }
+    var map = OpenHashMap<i32, usize>(by_height.len())
+    map.reserve(by_height.len())
+    for (k, v) in by_height {
+        map.insert(k, v)
+    }
+    var all_skippable = true
+    for (_, i) in map {
+        if not read[i].skippable {
+            all_skippable = false
+        }
+    }
+    if all_skippable {
+        return true
+    }
+    var sides = 0
+    var queue = List<OpenHashSet<i32>>()
+    for _ in 0..7 {
+        queue.push(OpenHashSet<i32>())
+    }
+    for (_, i) in map {
+        if read[i].skippable {
+            continue
+        }
+        for p in 0..4096 {
+            let block = packed_at(read[i].storage, read[i].bits, p)
+            if is_log(read[i], block) {
+                queue[0].insert((read[i].index << 12) | p)
+            } else if is_leaf(read[i], block) {
+                let x = p & 15
+                let z = (p >> 4) & 15
+                sides |= side_mask(x == 0, x == 15, z == 0, z == 15)
+            }
+        }
+    }
+    let directions: List<(i32, i32, i32)> = [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)]
+    for level in 1..7 {
+        var from = List<i32>()
+        for p in queue[usize.wrap(level - 1)] {
+            from.push(p)
+        }
+        for p in from {
+            let x = p & 15
+            let y = (p >> 8) & 255
+            let z = (p >> 4) & 15
+            for (dx, dy, dz) in directions {
+                let nx = x + dx
+                let ny = y + dy
+                let nz = z + dz
+                if nx < 0 or nx > 15 or nz < 0 or nz > 15 or ny < 0 or ny > 255 {
+                    continue
+                }
+                let i = map.find(ny >> 4) else continue
+                if read[i].skippable {
+                    continue
+                }
+                let at = ((ny & 15) << 8) | (nz << 4) | nx
+                let block = packed_at(read[i].storage, read[i].bits, at)
+                if is_leaf(read[i], block) {
+                    let old = i32.parse(palette_property(read[i].palette[usize.wrap(block)], "distance")) ?? 0
+                    if old > level {
+                        set_distance(mut read[i], at, block, level)
+                        queue[usize.wrap(level)].insert((ny << 8) | (nz << 4) | nx)
+                    }
+                }
+            }
+        }
+    }
+    var out = List<Tag>()
+    for (n, s) in given.enumerate() {
+        let Tag.Compound(m) = s else return true
+        let section = read[n].copy()
+        if section.skippable {
+            out.push(s.copy())
+            continue
+        }
+        var c = m.copy()
+        c.insert(String("BlockStates"), Tag.LongArray(section.storage.copy()))
+        c.insert(String("Palette"), Tag.List(section.palette.copy()))
+        out.push(Tag.Compound(c))
+    }
+    l.insert(String("Sections"), Tag.List(out))
+    if sides != 0 {
+        let upgrade = match l.remove("UpgradeData") {
+            some(Tag.Compound(u)) => {
+                var uc = u
+                let old = if uc.contains("Sides") { i32(i8.wrap(uc["Sides"].number_long() ?? 0)) } else { 0 }
+                uc.insert(String("Sides"), Tag.Byte(i8.wrap(old | sides)))
+                Tag.Compound(uc)
+            },
+            // `set` on what isn't a map leaves it.
+            some(other) => other,
+            none => {
+                var uc = JavaHashMap<String, Tag>()
+                uc.insert(String("Sides"), Tag.Byte(i8.wrap(sides)))
+                Tag.Compound(uc)
+            },
+        }
+        l.insert(String("UpgradeData"), upgrade)
+    }
+    return true
+}

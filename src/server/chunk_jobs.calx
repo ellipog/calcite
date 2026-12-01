@@ -51,7 +51,7 @@ import std.fs.{separator, write}
 import std.thread.{Task}
 import std.memory.{trim}
 import std.time.{Instant, Timestamp}
-import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, this_version, written_whole}
+import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, Upgrade, this_version, written_whole}
 import storage.region.{Compression, ReadError, Stored, encode, unpack}
 import storage.regions.{ChunkRead, RegionStorage, read_root}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
@@ -64,7 +64,7 @@ import worldgen.generator.{GenSetup, GenTime, Job, Made, Parked, PlaceBack, Plac
 import worldgen.locate.{Nearest, Reach, Wanted}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing}
-import worldgen.scheduler.{Saved, Scheduler}
+import worldgen.scheduler.{Retro, Saved, Scheduler}
 import worldgen.structures.{Rings}
 import worldgen.template.{TemplateAsk}
 
@@ -201,6 +201,12 @@ pub struct SavedChunk {
     /// spawns them (D584).
     pub lit_only: bool = false
     pub unspawned: bool = false
+    /// What its upgrade from before 1.13 left to do, `UpgradeData`, done as it starts to tick
+    /// and then let go of, as `postProcessGeneration` does it (CAL-74).
+    pub upgrade: Upgrade? = none
+    /// Whether the generator made it again below zero up to `minecraft:spawn` or past it, so its
+    /// mobs aren't spawned (CAL-74).
+    pub upgrading: bool = false
 }
 
 /// A chunk read lit before it was full, `loaded`, as one saved: its mobs still to spawn where the
@@ -227,6 +233,17 @@ pub struct Whole {
     pub last_update: i64 = 0
     pub inhabited: i64 = 0
     pub spawn_due: bool = false
+    /// What its upgrade from before 1.13 has still to do, when it hasn't started to tick (CAL-74).
+    pub upgrade: Upgrade? = none
+}
+
+impl Whole {
+    /// Its rest unpacked, with what its upgrade has still to do, to be saved.
+    fn unpacked_rest(self) -> ChunkRest {
+        var r = self.rest.unpack()
+        r.upgrade = self.upgrade.copy()
+        return r
+    }
 }
 
 impl SavedChunk {
@@ -273,7 +290,11 @@ pub fn generated(chunk: own Chunk, rest: own ChunkRest, light: LightStates, sect
     // No light was saved for it, so its lists of saved light are empty, not a `none` for each
     // section: two lists of 26 took 1.8 KB a chunk.
     _ = sections
-    return SavedChunk { chunk: chunk.into_shared(), sources: some(sources), sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(rest)) }
+    var r = rest
+    // A chunk made again below zero keeps what its upgrade from before 1.13 left (CAL-74).
+    let kept_upgrade = r.upgrade.take()
+    let upgrading = r.upgrading
+    return SavedChunk { chunk: chunk.into_shared(), sources: some(sources), sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(r)), upgrade: kept_upgrade, upgrading: upgrading }
 }
 
 /// What a chunk read from its region file comes to, as vanilla's `ChunkMap.scheduleChunkLoad`
@@ -336,6 +357,8 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
             return Loaded.Generate
         },
     }
+    // Saved by an older version, so upgraded where its fixes go through (CAL-74).
+    let older = not this_version(root_read)
     var upgrading = List<Entry>()
     let upgraded = upgrade(pos, root_read, context, mut upgrading)
     on(upgrading, upgrade_thread(), mut lines)
@@ -345,7 +368,8 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
     }
     var parsing = List<Entry>()
     var broken: ChunkError? = none
-    let tags_whole = written_whole(fields)
+    let fixed = older and this_version(fields)
+    let tags_whole = written_whole(fields, fixed)
     let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut parsing) {
         ok(d) => d,
         err(e) => {
@@ -437,7 +461,7 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
     let lighted = context.format.has_light(data.status) and data.light_correct
     // One saved at another position isn't whole: its block entities and ticks are where it was.
     let here = data.pos.x == pos.x and data.pos.z == pos.z
-    let whole = data.whole(context.format, tags_whole) and parsing.is_empty() and here
+    let whole = data.whole(context.format, tags_whole, fixed) and parsing.is_empty() and here
     // A full chunk with entities of its own, as chunks kept them till 1.17.
     let legacy = context.format.is_full(data.status)
     var rest: PackedRest? = none
@@ -463,7 +487,7 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
         }
         rest = some(PackedRest.of(kept))
     }
-    let saved = SavedChunk { chunk: chunk.into_shared(), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: whole, rest: rest, old: whole and data.blending != none, inhabited: data.inhabited_time, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(data.status) }
+    let saved = SavedChunk { chunk: chunk.into_shared(), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: whole, rest: rest, old: whole and data.blending != none, inhabited: data.inhabited_time, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(data.status), upgrade: if here { data.upgrade.take() } else { none } }
     if lit_only {
         return Loaded.Lit(saved)
     }
@@ -978,7 +1002,7 @@ impl Task for ChunkWorker {
         var states: LightStates? = none
         while let w = work.wait() {
             match w {
-                Work.Save(pos, whole, light) => to_io.send(Ask.Saved(pos, saved_bytes(self.context, pos, whole.chunk.value, whole.rest.unpack(), light, whole.last_update, whole.inhabited, whole.spawn_due))),
+                Work.Save(pos, whole, light) => to_io.send(Ask.Saved(pos, saved_bytes(self.context, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.last_update, whole.inhabited, whole.spawn_due))),
                 Work.Park(pos, parked) => to_io.send(Ask.Saved(pos, encoded(self.context, parked_data(self.context.format, self.context.table, parked)))),
                 Work.ParkStarts(pos, structures) => to_io.send(Ask.Saved(pos, encoded(self.context, started_data(self.context.format, self.context.table, pos.x, pos.z, self.context.min_section, self.context.sections, structures)))),
                 Work.Peek(pos, stored) => {
@@ -1065,6 +1089,16 @@ pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved,
     let starts = if own_place and context.format.has_starts(data.status) { starts_in(data.structures) } else { none }
     let old = if own_place { old_chunk_of(context.format, context.table, data, context.min_section, context.sections) } else { none }
     if not context.format.has_terrain(data.status) {
+        // Saved before the world grew down, it's made again below zero, with the starts it
+        // saved, which vanilla's `ProtoChunk` read back keeps whatever its status (CAL-74).
+        if own_place {
+            if let r = data.retrogen {
+                let target = r.target_status
+                let saved_starts = starts_in(data.structures)
+                let retro = Retro { data: data.copy(), past_features: context.format.has_features(target), past_spawn: context.format.has_spawned(target) }
+                return (Saved.Retrogen(retro), saved_starts, old)
+            }
+        }
         return (Saved.Nothing, starts, old)
     }
     if context.format.has_light(data.status) {
@@ -1297,7 +1331,7 @@ impl Task for GenWorker {
                             match made {
                                 Made.Finished(x, z, chunk, rest) => {
                                     var saved = generated(chunk, rest, light, context.sections)
-                                    saved.spawn_due = w.mob_generation
+                                    saved.spawn_due = w.mob_generation and not saved.upgrading
                                     saved.legacy = w.legacy
                                     out.send(GenIn.Finished(epoch, x, z, saved, unsafe { Instant.now() }.nanos_since(began)))
                                 },
@@ -1521,6 +1555,7 @@ impl Task for GenThread {
                         var sched = Scheduler.new(made.structures(), made.ring_searches())
                         sched.set_level(made.level())
                         sched.set_blend_tables(made.blend_tables())
+                        sched.set_retained(made.retained_biomes())
                         s.sched = some(sched)
                         // Each thread copies the one worker for itself, when it's first handed
                         // something, so the copies are made at once; one after another, the last
@@ -1995,7 +2030,7 @@ impl GenOut {
             if epoch == s.epoch {
                 // Let go while it was being finished (D243).
                 if let rest = saved.rest {
-                    s.to_io.send(Ask.Save(ChunkPos { x: x, z: z }, Whole { chunk: saved.chunk.copy(), rest: rest.copy(), spawn_due: saved.spawn_due }, none))
+                    s.to_io.send(Ask.Save(ChunkPos { x: x, z: z }, Whole { chunk: saved.chunk.copy(), rest: rest.copy(), spawn_due: saved.spawn_due, upgrade: saved.upgrade.copy() }, none))
                 }
                 s.finished.insert(key, saved)
             }
@@ -2006,7 +2041,7 @@ impl GenOut {
             // it's on the disk, full, for a scheduler started again to find (CAL-114).
             if works.is_empty() and epoch == s.epoch {
                 if let rest = saved.rest {
-                    s.to_io.send(Ask.Save(ChunkPos { x: x, z: z }, Whole { chunk: saved.chunk.copy(), rest: rest.copy(), spawn_due: saved.spawn_due }, none))
+                    s.to_io.send(Ask.Save(ChunkPos { x: x, z: z }, Whole { chunk: saved.chunk.copy(), rest: rest.copy(), spawn_due: saved.spawn_due, upgrade: saved.upgrade.copy() }, none))
                 }
             }
             while not works.is_empty() {

@@ -78,6 +78,7 @@ public final class LegacyFixes {
         out.add("block_states", blockStates());
         out.add("item_flattening", itemFlattening());
         out.add("item_ids", itemIds());
+        out.add("tables", tables());
         String text = new GsonBuilder().disableHtmlEscaping().setPrettyPrinting().create().toJson(out);
         Files.writeString(Path.of(args[0]), text + "\n", StandardCharsets.UTF_8);
     }
@@ -317,6 +318,23 @@ public final class LegacyFixes {
         JsonObject o = new JsonObject();
         o.add("states", dynamics((Dynamic<?>[]) staticField(BlockStateData.class, "MAP")));
         o.add("defaults", dynamics((Dynamic<?>[]) staticField(BlockStateData.class, "BLOCK_DEFAULTS")));
+        // Which of those are the same object, as `ChunkPalettedStorageFix`'s palettes tell them
+        // apart: the first ID whose state is the very one `getTag` gives, air's for none.
+        Dynamic<?>[] map = (Dynamic<?>[]) staticField(BlockStateData.class, "MAP");
+        JsonArray identities = new JsonArray();
+        for (int i = 0; i < map.length; i++) {
+            int first = 0;
+            if (map[i] != null) {
+                for (int j = 0; j <= i; j++) {
+                    if (map[j] == map[i]) {
+                        first = j;
+                        break;
+                    }
+                }
+            }
+            identities.add(first);
+        }
+        o.add("identities", identities);
         Map<?, ?> byName = (Map<?, ?>) staticField(BlockStateData.class, "ID_BY_OLD_NAME");
         JsonObject names = new JsonObject();
         for (Map.Entry<?, ?> e : new TreeMap<>(byName).entrySet()) {
@@ -346,6 +364,105 @@ public final class LegacyFixes {
         o.add("names", stringMap((Map<?, ?>) staticField(ItemStackTheFlatteningFix.class, "MAP")));
         o.add("damage_ids", stringSet((Collection<?>) staticField(ItemStackTheFlatteningFix.class, "DAMAGE_IDS")));
         return o;
+    }
+
+    // The fixes' other static tables before the flattening, each by the name the Calx tables give
+    // it: the class (nested classes after a `$`), in `fixes` unless it names its package, and its
+    // field.
+    private static final String[][] TABLES = {
+        {"v99_block_entities", "schemas.V99", "ITEM_TO_BLOCKENTITY"},
+        {"v99_entities", "schemas.V99", "ITEM_TO_ENTITY"},
+        {"old_state_ids", "BlockStateData", "ID_BY_OLD"},
+        {"entity_block_ids", "EntityBlockStateFix", "MAP"},
+        {"spawn_egg_items", "ItemStackSpawnEggFix", "MAP"},
+        {"enchantment_names", "ItemStackEnchantmentNamesFix", "MAP"},
+        {"painting_motives", "EntityPaintingMotiveFix", "MAP"},
+        {"nameable_block_entities", "BlockEntityCustomNameToComponentFix", "NAMEABLE_BLOCK_ENTITIES"},
+        {"chunk_virtual", "ChunkPalettedStorageFix$MappingConstants", "VIRTUAL"},
+        {"chunk_fix", "ChunkPalettedStorageFix$MappingConstants", "FIX"},
+        {"flower_pots", "ChunkPalettedStorageFix$MappingConstants", "FLOWER_POT_MAP"},
+        {"skulls", "ChunkPalettedStorageFix$MappingConstants", "SKULL_MAP"},
+        {"doors", "ChunkPalettedStorageFix$MappingConstants", "DOOR_MAP"},
+        {"note_blocks", "ChunkPalettedStorageFix$MappingConstants", "NOTE_BLOCK_MAP"},
+        {"dye_colors", "ChunkPalettedStorageFix$MappingConstants", "DYE_COLOR_MAP"},
+        {"beds", "ChunkPalettedStorageFix$MappingConstants", "BED_BLOCK_MAP"},
+        {"banners", "ChunkPalettedStorageFix$MappingConstants", "BANNER_BLOCK_MAP"},
+        {"leaves", "LeavesFix", "LEAVES"},
+        {"logs", "LeavesFix", "LOGS"},
+        {"entity_ids", "EntityIdFix", "ID_MAP"},
+        {"block_entity_ids", "BlockEntityIdFix", "ID_MAP"},
+        {"spawn_egg_entities", "ItemSpawnEggFix", "ID_TO_ENTITY"},
+        {"potions", "ItemPotionFix", "POTIONS"},
+        {"shulker_boxes", "ItemShulkerBoxColorFix", "NAMES_BY_COLOR"},
+        {"flat_biomes", "LevelDataGeneratorOptionsFix", "MAP"},
+    };
+
+    // Each of `TABLES`: a map as `keys` and `values`, a set, a bit set or an array as `values`;
+    // block states as JSON, a legacy one used as a key with its properties sorted.
+    private static JsonObject tables() throws ReflectiveOperationException {
+        JsonObject out = new JsonObject();
+        for (String[] t : TABLES) {
+            Class<?> cls = Class.forName("net.minecraft.util.datafix." + (t[1].contains(".") ? t[1] : "fixes." + t[1]));
+            Object v = staticField(cls, t[2]);
+            JsonObject o = new JsonObject();
+            JsonArray keys = new JsonArray();
+            JsonArray values = new JsonArray();
+            if (v instanceof Map<?, ?> m) {
+                TreeMap<String, String> sorted = new TreeMap<>();
+                for (Map.Entry<?, ?> e : m.entrySet()) {
+                    sorted.put(text(e.getKey(), true), text(e.getValue(), false));
+                }
+                for (Map.Entry<String, String> e : sorted.entrySet()) {
+                    keys.add(e.getKey());
+                    values.add(e.getValue());
+                }
+                o.add("keys", keys);
+            } else if (v instanceof java.util.BitSet b) {
+                for (int i = b.nextSetBit(0); i >= 0; i = b.nextSetBit(i + 1)) {
+                    values.add(Integer.toString(i));
+                }
+            } else if (v instanceof Collection<?> c) {
+                TreeSet<String> sorted = new TreeSet<>();
+                for (Object e : c) {
+                    sorted.add(text(e, false));
+                }
+                for (String s : sorted) {
+                    values.add(s);
+                }
+            } else if (v instanceof Object[] a) {
+                for (Object e : a) {
+                    values.add(e == null ? "" : text(e, false));
+                }
+            } else {
+                throw new IllegalStateException("no table in " + t[1] + "." + t[2]);
+            }
+            o.add("values", values);
+            out.add(t[0], o);
+        }
+        return out;
+    }
+
+    // A table's key or value as text: a block state as JSON, a key's properties sorted.
+    private static String text(Object o, boolean key) {
+        if (o instanceof Dynamic<?> d) {
+            JsonElement j = d.convert(JsonOps.INSTANCE).getValue();
+            if (key && j.isJsonObject() && j.getAsJsonObject().has("Properties")) {
+                JsonObject sorted = new JsonObject();
+                TreeMap<String, JsonElement> props = new TreeMap<>();
+                for (Map.Entry<String, JsonElement> e : j.getAsJsonObject().getAsJsonObject("Properties").entrySet()) {
+                    props.put(e.getKey(), e.getValue());
+                }
+                JsonObject p = new JsonObject();
+                for (Map.Entry<String, JsonElement> e : props.entrySet()) {
+                    p.add(e.getKey(), e.getValue());
+                }
+                sorted.add("Name", j.getAsJsonObject().get("Name"));
+                sorted.add("Properties", p);
+                return sorted.toString();
+            }
+            return j.toString();
+        }
+        return o.toString();
     }
 
     // `ItemIdFix`: each numeric item ID's name.

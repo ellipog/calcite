@@ -2,21 +2,24 @@
 /// layout and upgraded by `storage.filefix` as the server does it as it starts.
 module rig.filefix
 
-import json.tree.{Json, Member, as_string, take}
+import json.tree.{Json, Member, as_i32, as_string, take}
 import nbt.snbt.{parse_compound}
-import nbt.tag.{Accounter, Tag}
+import nbt.tag.{Accounter, Tag, read_unnamed}
 import rig.frame.{Outcome}
 import server.log.{Entry, Level}
-import std.fs.{Kind, make_dir_all, read, remove_dir_all, separator, temp_dir, walk, write_text}
+import std.fs.{Kind, make_dir_all, read, remove_dir_all, separator, temp_dir, walk, write, write_text}
 import std.time.{DateTime}
 import storage.filefix.{fix_world}
+import storage.region.{Compression, encode, index_of, region_of, stored_in, unpack}
 import storage.world.{WorldFolder, join, read_gzipped, write_compressed}
+import world.pos.{ChunkPos}
 
-/// Runs a case: `files`, each `{path, snbt}` for a gzipped NBT file or `{path, text}` for one of
-/// text, and `dirs`, empty folders, make the world `world` in a new folder; it's opened, its
-/// level data read and the file fixer run, and the output is what was logged, what it threw or
-/// the level data it gave, and every folder and file in the folder afterwards, as the vanilla
-/// probe gives them.
+/// Runs a case: `files`, each `{path, snbt}` for a gzipped NBT file, `{path, text}` for one of
+/// text or `{path, chunks: [{x, z, snbt}]}` for a region file of those chunks, each by its place
+/// in the region, and `dirs`, empty folders, make the world `world` in a new folder; it's opened,
+/// its level data read and the file fixer run, and the output is what was logged, what it threw
+/// or the level data it gave, and every folder and file in the folder afterwards, as the vanilla
+/// probe gives them, a region file as its chunks.
 pub fn run_filefix(input: own List<Member>) -> Outcome {
     var fields = input
     let files = match take(mut fields, "files") {
@@ -65,7 +68,31 @@ fn run_in(universe: String, files: List<Json>, dirs: List<Json>) -> Outcome {
             ok => {},
             err(_) => return Outcome.Failed("`{name}`'s folder wasn't made"),
         }
-        if let s = take(mut m, "snbt") {
+        if let c = take(mut m, "chunks") {
+            let items = match c {
+                Json.Array(a) => a,
+                _ => return Outcome.Failed(String("`chunks` must be an array")),
+            }
+            var chunks = List<(usize, List<u8>)>()
+            for item in items {
+                let Json.Object(cm) = item else return Outcome.Failed(String("a chunk isn't an object"))
+                var fields = cm.copy()
+                let x = number(take(mut fields, "x"))
+                let z = number(take(mut fields, "z"))
+                let text = as_string(take(mut fields, "snbt") ?? Json.Null) ?? String()
+                let tag = match parse_compound(text) {
+                    ok(t) => t,
+                    err(_) => return Outcome.Failed(String("a chunk's `snbt` doesn't parse")),
+                }
+                var raw = List<u8>()
+                tag.write_unnamed(mut raw)
+                chunks.push((index_of(ChunkPos { x: x, z: z }), encode(raw, Compression.Deflate)))
+            }
+            match write(path, region_of(chunks)) {
+                ok => {},
+                err(_) => return Outcome.Failed("`{name}` wasn't written"),
+            }
+        } else if let s = take(mut m, "snbt") {
             let text = as_string(s) ?? String()
             let tag = match parse_compound(text) {
                 ok(t) => t,
@@ -147,6 +174,12 @@ fn run_in(universe: String, files: List<Json>, dirs: List<Json>) -> Outcome {
                     ok(b) => b,
                     err(_) => return Outcome.Failed("`{rel}` wasn't read"),
                 }
+                if rel.ends_with(".mca") {
+                    members.push(Member { key: String("chunks"), value: Json.Array(region_chunks(bytes)) })
+                    order.push(rel.copy())
+                    entries.insert(rel, Json.Object(members))
+                    continue
+                }
                 var accounter = Accounter.unlimited()
                 match read_gzipped(bytes, mut accounter) {
                     ok(root) => {
@@ -179,6 +212,47 @@ fn run_in(universe: String, files: List<Json>, dirs: List<Json>) -> Outcome {
     }
     output.push(Member { key: String("tree"), value: Json.Array(tree) })
     return Outcome.Done { output: output, blobs: [] }
+}
+
+// A number of JSON, or 0.
+fn number(v: Json?) -> i32 {
+    return match v {
+        some(n) => as_i32(n) ?? 0,
+        none => 0,
+    }
+}
+
+// Each chunk a region file's header has a place for, `{x, z, snbt}`, its place in the region and
+// its data, in the header's order, or `{x, z, unreadable: true}` for one that can't be read.
+fn region_chunks(bytes: List<u8>) -> List<Json> {
+    var out = List<Json>()
+    for index in 0usize..1024 {
+        let stored = stored_in(bytes, index) else continue
+        let x = i32.wrap(index % 32)
+        let z = i32.wrap(index / 32)
+        var members: List<Member> = [Member { key: String("x"), value: Json.Number("{x}") }, Member { key: String("z"), value: Json.Number("{z}") }]
+        var ignored = List<Entry>()
+        var shown = false
+        match unpack(ChunkPos { x: x, z: z }, stored, mut ignored) {
+            ok(some(raw)) => {
+                var at: usize = 0
+                var accounter = Accounter.unlimited()
+                match read_unnamed(raw, mut at, mut accounter) {
+                    ok(t) => {
+                        members.push(Member { key: String("snbt"), value: Json.Str(t.to_snbt()) })
+                        shown = true
+                    },
+                    err(_) => {},
+                }
+            },
+            _ => {},
+        }
+        if not shown {
+            members.push(Member { key: String("unreadable"), value: Json.Bool(true) })
+        }
+        out.push(Json.Object(members))
+    }
+    return out
 }
 
 // What was logged with the universe's folder taken out and `/` between names.

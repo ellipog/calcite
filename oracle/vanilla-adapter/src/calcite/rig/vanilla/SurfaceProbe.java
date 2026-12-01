@@ -23,6 +23,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.QuartPos;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
@@ -40,6 +41,8 @@ import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.BelowZeroRetrogen;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseChunk;
@@ -221,6 +224,13 @@ final class SurfaceProbe implements Probe {
             }
             carvers = parsedCarvers.getOrThrow();
         }
+        Retro retro = null;
+        if (input.has("retrogen")) {
+            if (!carve) {
+                throw new CaseError("`retrogen` is only for `carvers`");
+            }
+            retro = Retro.read(Args.field(input, "retrogen"), minY, height);
+        }
         NoiseBasedChunkGenerator generator = new NoiseBasedChunkGenerator(source, settings);
         LevelHeightAccessor heights = LevelHeightAccessor.create(minY, height);
         PalettedContainerFactory containers = PalettedContainerFactory.create(access);
@@ -229,7 +239,7 @@ final class SurfaceProbe implements Probe {
         try {
             RandomState state = RandomState.create(access.lookupOrThrow(Registries.NOISE), seed, settings.value());
             for (int[] op : steps) {
-                surface(generator, settings.value(), state, source, seed, rule, carve, carvers, heights, containers, op[0], op[1], out);
+                surface(generator, settings.value(), state, source, seed, rule, carve, carvers, heights, containers, retro, op[0], op[1], out);
             }
         } catch (CaseError e) {
             throw e;
@@ -241,6 +251,92 @@ final class SurfaceProbe implements Probe {
             return Result.rejected(e);
         }
         return Result.ok(new JsonObject(), bytes.toByteArray());
+    }
+
+    /**
+     * A chunk saved before the world grew down, to be made again below zero as
+     * {@code BelowZeroRetrogen} has it (CAL-74): what was saved of it, layers of one block across
+     * the chunk and then single blocks, each block's default state, and its {@code
+     * below_zero_retrogen}, with the columns whose bedrock was missing.
+     */
+    private record Retro(List<Object[]> blocks, BelowZeroRetrogen retrogen) {
+        static Retro read(JsonElement value, int minY, int height) {
+            if (!value.isJsonObject()) {
+                throw new CaseError("`retrogen` must be an object");
+            }
+            JsonObject m = value.getAsJsonObject();
+            List<Object[]> blocks = new ArrayList<>();
+            JsonArray layers = Args.array(m, "layers");
+            for (int i = 0; i < layers.size(); i++) {
+                String what = "`retrogen.layers`[" + i + "]";
+                JsonArray layer = layers.get(i).getAsJsonArray();
+                if (layer.size() != 3) {
+                    throw new CaseError(what + " must be [from_y, to_y, block]");
+                }
+                int from = Args.asInt(layer.get(0), what + "[0]");
+                int to = Args.asInt(layer.get(1), what + "[1]");
+                BlockState state = block(layer.get(2), what + "[2]");
+                for (int y = from; y <= to; y++) {
+                    within(y, minY, height, what);
+                    for (int z = 0; z < 16; z++) {
+                        for (int x = 0; x < 16; x++) {
+                            blocks.add(new Object[] {x, y, z, state});
+                        }
+                    }
+                }
+            }
+            JsonArray singles = Args.array(m, "blocks");
+            for (int i = 0; i < singles.size(); i++) {
+                String what = "`retrogen.blocks`[" + i + "]";
+                JsonArray b = singles.get(i).getAsJsonArray();
+                if (b.size() != 4) {
+                    throw new CaseError(what + " must be [x, y, z, block]");
+                }
+                int x = Args.asInt(b.get(0), what + "[0]") & 15;
+                int y = Args.asInt(b.get(1), what + "[1]");
+                int z = Args.asInt(b.get(2), what + "[2]") & 15;
+                within(y, minY, height, what);
+                blocks.add(new Object[] {x, y, z, block(b.get(3), what + "[3]")});
+            }
+            long[] words = new long[4];
+            JsonArray missing = Args.array(m, "missing_bedrock");
+            for (int i = 0; i < missing.size(); i++) {
+                String what = "`retrogen.missing_bedrock`[" + i + "]";
+                JsonArray c = missing.get(i).getAsJsonArray();
+                int bit = (Args.asInt(c.get(1), what + "[1]") & 15) * 16 + (Args.asInt(c.get(0), what + "[0]") & 15);
+                words[bit / 64] |= 1L << (bit % 64);
+            }
+            JsonObject tag = new JsonObject();
+            tag.addProperty("target_status", Args.string(m, "target_status"));
+            JsonArray longs = new JsonArray();
+            for (long w : java.util.BitSet.valueOf(words).toLongArray()) {
+                longs.add(w);
+            }
+            tag.add("missing_bedrock", longs);
+            var parsed = BelowZeroRetrogen.CODEC.parse(JsonOps.INSTANCE, tag);
+            if (parsed.isError()) {
+                throw new CaseError("`retrogen` doesn't read: " + parsed.error().orElseThrow().message());
+            }
+            return new Retro(blocks, parsed.getOrThrow());
+        }
+
+        private static void within(int y, int minY, int height, String what) {
+            if (y < minY || y >= minY + height) {
+                throw new CaseError(what + ": y must be inside the level");
+            }
+        }
+
+        private static BlockState block(JsonElement item, String what) {
+            Identifier name;
+            try {
+                name = Identifier.parse(Args.asString(item, what));
+            } catch (IdentifierException e) {
+                throw new CaseError(what + " must be a block's identifier");
+            }
+            return BuiltInRegistries.BLOCK.getOptional(name)
+                    .orElseThrow(() -> new CaseError(what + ": no block `" + name + "`"))
+                    .defaultBlockState();
+        }
     }
 
     private static Result invalid(String what) {
@@ -264,6 +360,7 @@ final class SurfaceProbe implements Probe {
             HolderSet<WorldCarver> carvers,
             LevelHeightAccessor heights,
             PalettedContainerFactory containers,
+            Retro retro,
             int chunkX,
             int chunkZ,
             DataOutputStream out) throws IOException {
@@ -291,6 +388,14 @@ final class SurfaceProbe implements Probe {
                 }
             }
         }
+        if (retro != null) {
+            // What was saved of it, as SerializableChunkData.read puts it in its sections, with
+            // its `_WG` heightmaps as the blocks leave them, then its below_zero_retrogen.
+            for (Object[] b : retro.blocks()) {
+                center.setBlockState(new BlockPos(chunkX * 16 + (int) b[0], (int) b[1], chunkZ * 16 + (int) b[2]), (BlockState) b[3], 0);
+            }
+            center.setBelowZeroRetrogen(retro.retrogen());
+        }
         Set<Holder<Biome>> possibleBiomes = new ObjectOpenHashSet<>();
         for (int dz = -1; dz <= 1; dz++) {
             for (int dx = -1; dx <= 1; dx++) {
@@ -317,6 +422,13 @@ final class SurfaceProbe implements Probe {
                 } else if (carve) {
                     carveWith(generator, carvers, center, noiseChunk, state, biomes, rule);
                 }
+            }
+        }
+        if (retro != null) {
+            // As ChunkStatusTasks.buildTerrain finishes one made again below zero.
+            BelowZeroRetrogen.replaceOldBedrock(center);
+            if (retro.retrogen().hasBedrockHoles()) {
+                retro.retrogen().applyBedrockMask(center);
             }
         }
         TerrainProbe.write(center, out);

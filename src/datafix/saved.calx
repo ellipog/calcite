@@ -1,16 +1,20 @@
 /// Vanilla's data fixes of saved data, the files of a `data` folder, as `SavedDataStorage` runs
 /// them with the type's `DataFixTypes.SAVED_DATA_*` as it reads a file saved by an older game:
 /// raids' renames (2514, 4309), forced chunks as tickets (4297, 4309), random sequences' settings
-/// (3565), the scoreboard's display slots (3566) and its objectives' criteria renamed, maps'
+/// (3565), the scoreboard's legacy criteria (1451.6), display names and render types (1514), its
+/// display slots (3566) and its objectives' criteria renamed, maps'
 /// frames and banners (3807.1, 3813), the world border's warning time (4657), legacy structures'
-/// pool features (2701), world generation settings, and the texts in the scoreboard, maps and
-/// boss bars, each as the text fixes leave them.
+/// igloos (1488), templates (1492) and pool features (2701), world generation settings, and the
+/// texts in the scoreboard, maps and boss bars, each as the text fixes leave them.
 module datafix.saved
 
 import datafix.blocks.{rename_block_between}
 import datafix.chunk.{feature_pool_start}
-import datafix.fixes.{OLDEST, Run, fix_keys, rename_item, reversed, texts_at}
+import datafix.chunk_flattening.{igloo_start, renamed_templates}
+import datafix.fixes.{Run, fix_keys, rename_item, reversed, texts_at}
+import datafix.legacy.{legacy_renames, unpack_stat}
 import datafix.older.{dimension_name}
+import datafix.text.{text_json}
 import datafix.util.{block_pos, inline_block_pos, rename, rename_block_pos, string_at}
 import datafix.world_gen.{fix_world_gen_settings}
 import nbt.tag.{Tag}
@@ -48,10 +52,13 @@ pub fn saved_kind(namespace: String, path: String) -> String? {
 /// type `kind` (`saved_kind`), upgraded to `to` as `DataFixTypes.SAVED_DATA_*` upgrades it, its
 /// `DataVersion` kept as vanilla keeps it. `none` where vanilla's fixer throws. Fails as
 /// unimplemented for what Calcite doesn't port.
-pub fn fix_saved_data(kind: String, given: own JavaHashMap<String, Tag>, from: i32, to: i32) -> JavaHashMap<String, Tag>? ! String {
-    if from >= to {
+pub fn fix_saved_data(kind: String, given: own JavaHashMap<String, Tag>, version: i32, to: i32) -> JavaHashMap<String, Tag>? ! String {
+    if version >= to {
         return some(given)
     }
+    // No fix before 1.12's last release reaches saved data, and no schema before it changes its
+    // types, so what's older is upgraded as of 1343, as data without a version is.
+    let from = if version < 1343 { 1343 } else { version }
     if kind == "map_index" and from < 1925 {
         // `MapIdFix`: the whole of it in a `data`.
         var wrapped = JavaHashMap<String, Tag>()
@@ -78,16 +85,6 @@ pub fn fix_saved_data(kind: String, given: own JavaHashMap<String, Tag>, from: i
         }
         return some(c)
     }
-    let untyped: List<str> = ["raids", "forced_chunks", "random_sequences", "world_border"]
-    var simple = false
-    for k in untyped {
-        if kind == k {
-            simple = true
-        }
-    }
-    if from < OLDEST and not simple {
-        fail "Unimplemented: {kind} saved data from data version {from}, older than the {OLDEST} Calcite upgrades it from"
-    }
     var keys = List<i32>()
     if kind == "raids" {
         keys = [25140, 43090]
@@ -98,9 +95,9 @@ pub fn fix_saved_data(kind: String, given: own JavaHashMap<String, Tag>, from: i
     } else if kind == "world_border" {
         keys = [46570]
     } else if kind == "structure_feature_indices" {
-        keys = [27010]
+        keys = [14880, 14920, 27010]
     } else if kind == "scoreboard" {
-        keys = merged(fix_keys(), [27000, 27100, 35660])
+        keys = merged(fix_keys(), [15140, 27000, 27100, 35660])
     } else if kind == "map_data" or kind == "custom_boss_events" {
         keys = merged(fix_keys(), [38071, 38130])
     } else {
@@ -112,9 +109,10 @@ pub fn fix_saved_data(kind: String, given: own JavaHashMap<String, Tag>, from: i
     }
     // The scoreboard's objectives' criteria, unpacked as the objective type is read and packed
     // again as it's written, which happens when a fix in the range reaches the scoreboard: the
-    // last that does is 5016's, on items in texts' hover events.
+    // last that does is 5016's, on items in texts' hover events. Before 1451.6 an objective is
+    // read as it is, and that fix unpacks it.
     let criteria = kind == "scoreboard" and from < 5016
-    if criteria {
+    if criteria and from > 1451 {
         data = each_typed(data, "Objectives", unpack_criterion)
     }
     for key in keys {
@@ -207,7 +205,8 @@ fn saved_rule(r: mut Run, kind: String, data: own Tag) -> Tag {
             some(Tag.Compound(features)) => {
                 var out = JavaHashMap<String, Tag>()
                 for (name, f) in features {
-                    out.insert(name.copy(), feature_pool_start(f.copy()))
+                    let fixed = if k == 14880 { igloo_start(f.copy()) } else if k == 14920 { renamed_templates(f.copy()) } else { feature_pool_start(f.copy()) }
+                    out.insert(name.copy(), fixed)
                 }
                 c.insert(String("Features"), Tag.Compound(out))
             },
@@ -233,6 +232,12 @@ fn saved_rule(r: mut Run, kind: String, data: own Tag) -> Tag {
                 some(other) => c.insert(String("DisplaySlots"), other),
                 none => {},
             }
+        }
+        if k == 14516 {
+            c = each_compound(c, "Objectives", legacy_criterion)
+        } else if k == 15140 {
+            c = each_compound(c, "Objectives", named_objective)
+            c = each_compound(c, "Teams", named_team)
         }
         c = typed_list(mut r, c, "Objectives", objective_part)
         c = typed_list(mut r, c, "Teams", team_part)
@@ -447,9 +452,14 @@ fn typed_list(r: mut Run, c: own JavaHashMap<String, Tag>, key: str, f: fn(mut R
 // The list at `key` of `data`, where it reads as a list of compounds, each through `f`.
 fn each_typed(data: own Tag, key: str, f: fn(own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag>) -> Tag {
     let Tag.Compound(m) = data else return data
+    return Tag.Compound(each_compound(m, key, f))
+}
+
+// The list at `key` of `m`, where it reads as a list of compounds, each through `f`.
+fn each_compound(m: own JavaHashMap<String, Tag>, key: str, f: fn(own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
     var c = m
     if not c.contains(key) or not all_compounds(c[key]) {
-        return Tag.Compound(c)
+        return c
     }
     match c.remove(key) {
         some(Tag.List(items)) => {
@@ -466,7 +476,7 @@ fn each_typed(data: own Tag, key: str, f: fn(own JavaHashMap<String, Tag>) -> Ja
         some(other) => c.insert(String(key), other),
         none => {},
     }
-    return Tag.Compound(c)
+    return c
 }
 
 // --- Objectives' criteria ----------------------------------------------------------------------
@@ -519,13 +529,19 @@ fn repack_criterion(o: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag>
 // `Identifier.bySeparator(s, '.')`: the identifier `s` names with a dot between its namespace
 // and path, `minecraft` if it has none, or `none` where it isn't one.
 fn by_separator(s: String) -> String? {
+    return identifier(s, ".")
+}
+
+// The identifier `s` names with `separator` between its namespace and path, `minecraft` if it
+// has none, or `none` where it isn't one.
+fn identifier(s: String, separator: str) -> String? {
     var namespace = String("minecraft")
     var path = s.copy()
-    if let dot = s.find(".") {
-        if dot != 0 {
-            namespace = s[..dot]
+    if let at = s.find(separator) {
+        if at != 0 {
+            namespace = s[..at]
         }
-        path = s[dot + 1..]
+        path = s[at + 1..]
     }
     for ch in namespace.chars() {
         let u = u32(ch)
@@ -552,8 +568,77 @@ fn dotted(location: String) -> String {
     return "minecraft.{location}"
 }
 
-// An objective: its criterion's block or item renamed as the fix of `r.key` renames them, and
-// its display name.
+// `V1451_6.packNamespacedWithDot`: `location` with a dot between its namespace and path, as it
+// is where it isn't an identifier.
+fn pack_dotted(location: String) -> String {
+    return match identifier(location.copy(), ":") {
+        some(full) => dotted(full),
+        none => location.copy(),
+    }
+}
+
+// `StatsCounterFix.SPECIAL_OBJECTIVE_CRITERIA`.
+fn special_criterion(name: String) -> bool {
+    let plain: List<str> = ["dummy", "trigger", "deathCount", "playerKillCount", "totalKillCount", "health", "food", "air", "armor", "xp", "level"]
+    for p in plain {
+        if name == p {
+            return true
+        }
+    }
+    let colors: List<str> = ["aqua", "black", "blue", "dark_aqua", "dark_blue", "dark_gray", "dark_green", "dark_purple", "dark_red", "gold", "gray", "green", "light_purple", "red", "white", "yellow"]
+    for color in colors {
+        if name == "killedByTeam.{color}" or name == "teamkill.{color}" {
+            return true
+        }
+    }
+    return false
+}
+
+// `StatsCounterFix` (1451.6) on an objective: a legacy statistic's criterion as its group and
+// name, each with a dot, `dummy` for one it doesn't know, then unpacked as 1451.6's schema reads
+// it.
+fn legacy_criterion(o: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var c = o
+    if let name = string_at(c, "CriteriaName") {
+        if not special_criterion(name.copy()) {
+            let packed = match unpack_stat(name) {
+                some((group, id)) => "{pack_dotted(group)}:{pack_dotted(id)}",
+                none => String("dummy"),
+            }
+            c.insert(String("CriteriaName"), Tag.Str(packed))
+        }
+    }
+    return unpack_criterion(c)
+}
+
+// `ScoreboardDisplayNameFix` (1514) on a display name: a string as a text's JSON.
+fn display_json(c: mut JavaHashMap<String, Tag>) {
+    if let name = string_at(c, "DisplayName") {
+        c.insert(String("DisplayName"), Tag.Str(text_json(name)))
+    }
+}
+
+// 1514's `ObjectiveDisplayNameFix` and `ObjectiveRenderTypeFix`: the display name as a text, and
+// a render type for an objective without one, `hearts` for health.
+fn named_objective(o: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var c = o
+    display_json(mut c)
+    if string_at(c, "RenderType") == none {
+        let health = string_at(c, "CriteriaName") == some(String("health"))
+        c.insert(String("RenderType"), Tag.Str(String(if health { "hearts" } else { "integer" })))
+    }
+    return c
+}
+
+// 1514's `TeamDisplayNameFix`.
+fn named_team(o: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var c = o
+    display_json(mut c)
+    return c
+}
+
+// An objective: its criterion's block, item or entity renamed as the fix of `r.key` renames
+// them, and its display name.
 fn objective_part(r: mut Run, o: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
     var c = o
     texts_at(mut r, mut c, "DisplayName")
@@ -566,6 +651,11 @@ fn objective_part(r: mut Run, o: own JavaHashMap<String, Tag>) -> JavaHashMap<St
                 var renamed = id.copy()
                 if kind == "minecraft:mined" {
                     renamed = rename_block_between(id, r.key - 1, r.key)
+                } else if kind == "minecraft:killed" or kind == "minecraft:killed_by" {
+                    // `SimplestEntityRenameFix`'s renames of entity names.
+                    if r.key < 27000 {
+                        renamed = legacy_renames().renamed("entity", id, r.key - 1, r.key)
+                    }
                 } else if kind == "minecraft:custom" {
                     // `StatsRenameFix` (2710) renames the statistic in objectives too.
                     if r.key == 27100 and id == "minecraft:play_one_minute" {

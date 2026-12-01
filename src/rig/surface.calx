@@ -6,6 +6,7 @@
 module rig.surface
 
 import json.tree.{Json, Member, as_i32, as_string, get, take}
+import nbt.tag.{Tag}
 import pack.data.{Data}
 import registry.registry.{Registry}
 import rig.frame.{Outcome}
@@ -13,12 +14,12 @@ import world.chunk.{AIR_STATE, BlockStates}
 import world.states.{StateCodec}
 import worldgen.biome_manager.{SourceBiomes, Zoom}
 import worldgen.biome_source.{climate_of, read_source}
-import worldgen.carver.{Carvers, Corners, carve_chunk}
+import worldgen.carver.{Carvers, Corners, carve_chunk, retrogen_terrain}
 import worldgen.density.{Functions, data_json, qualified}
 import worldgen.interval.{Thrown}
-import worldgen.material.{Materials, Rules, build_surface, materials, read_rules}
+import worldgen.material.{Materials, Rules, build_surface, materials, old_bedrock_replaced, place, read_rules}
 import worldgen.sampler.{Context}
-import worldgen.terrain.{Filled, Shape, SurfaceLevels, clamped, fill_noise, read_shape}
+import worldgen.terrain.{Filled, Shape, SurfaceLevels, air_filled, clamped, fill_noise, read_shape}
 
 /// The most blocks a case's ops may ask for.
 const MAX_VALUES: i64 = 4194304
@@ -131,6 +132,16 @@ fn run(input: own List<Member>, blobs: List<List<u8>>, zip: Data, codec: StateCo
             },
         }
     }
+    var retro: Retro? = none
+    if let value = take(mut fields, "retrogen") {
+        if not carve {
+            return Outcome.Failed("`retrogen` is only for `carvers`")
+        }
+        match read_retro(value, codec, min_y, height) {
+            ok(r) => retro = some(r),
+            err(e) => return Outcome.Failed(e),
+        }
+    }
     let router = match get(members, "noise_router") {
         some(Json.Object(m)) => m,
         _ => return Outcome.Failed("noise settings `{name}` have no router"),
@@ -149,7 +160,7 @@ fn run(input: own List<Member>, blobs: List<List<u8>>, zip: Data, codec: StateCo
     }
     var world = World { shape: shape, mat: mat, rules: rules, biomes: SourceBiomes.new(source, climate, seed), seed: seed, min_y: min_y, height: height }
     var out = List<u8>()
-    match evaluate(mut functions, mut world, states, carvers, steps, mut out) {
+    match evaluate(mut functions, mut world, states, carvers, retro, steps, mut out) {
         ok => {},
         err(thrown) => return rejected(thrown),
     }
@@ -159,8 +170,14 @@ fn run(input: own List<Member>, blobs: List<List<u8>>, zip: Data, codec: StateCo
 
 /// The ops, as the vanilla adapter does them: the first exception thrown is the case's. A
 /// parameter list's search starts from the entry it found last, across the case.
-fn evaluate(functions: mut Functions, w: mut World, states: BlockStates, carvers: Carvers?, steps: List<(i32, i32)>, out: mut List<u8>) ! Thrown {
+fn evaluate(functions: mut Functions, w: mut World, states: BlockStates, carvers: Carvers?, retro: Retro?, steps: List<(i32, i32)>, out: mut List<u8>) ! Thrown {
     for (cx, cz) in steps {
+        if let r = retro {
+            if let k = carvers {
+                try evaluate_retro(mut functions, mut w, states, k, r, cx, cz, mut out)
+                continue
+            }
+        }
         // The chunk and its neighbours, with their biomes, as `createBiomes` gives them.
         var chunks = List<List<i32>>()
         for dz in 0..3 {
@@ -180,7 +197,7 @@ fn evaluate(functions: mut Functions, w: mut World, states: BlockStates, carvers
             try build_surface(mut f, mut functions, w.mat, w.rules, states, mut ctx, mut zoom, cx, cz)
             if let k = carvers {
                 var corners = Corners.new()
-                try carve_chunk(mut f, mut functions, w.shape, w.mat, w.rules, states, mut ctx, mut aquifer, mut w.biomes, mut corners, k, w.seed, cx, cz)
+                try carve_chunk(mut f, mut functions, w.shape, w.mat, w.rules, states, mut ctx, mut aquifer, mut w.biomes, mut corners, k, w.seed, cx, cz, false)
             }
         }
         write(f, states, mut out)
@@ -234,6 +251,131 @@ pub fn write(f: Filled, states: BlockStates, out: mut List<u8>) {
             put_u32(mut out, u32(packed))
         }
     }
+}
+
+/// A chunk saved before the world grew down, to be made again below zero (CAL-74): what was saved
+/// of it, each block by x, y, z and state in the order it's set, and the columns whose bedrock
+/// was missing, a bit each by x + 16z.
+struct Retro {
+    blocks: List<(i32, i32, i32, u32)>
+    missing: List<i64>
+    bedrock: u32
+    deepslate: u32
+}
+
+/// The case's `retrogen`: `layers`, each [from_y, to_y, block] across the chunk, then `blocks`,
+/// each [x, y, z, block], each block's default state; `missing_bedrock`, each [x, z]; and
+/// `target_status`, which the terrain doesn't read.
+fn read_retro(value: own Json, codec: StateCodec, min_y: i32, height: i32) -> Retro ! String {
+    let m = match value {
+        Json.Object(m) => m,
+        _ => fail "`retrogen` must be an object",
+    }
+    var blocks = List<(i32, i32, i32, u32)>()
+    let layers = match get(m, "layers") {
+        some(Json.Array(items)) => items,
+        _ => fail "`retrogen.layers` must be an array",
+    }
+    for i in 0..layers.len() {
+        let what = "`retrogen.layers`[{i}]"
+        let layer = match layers[i] {
+            Json.Array(items) => items.copy(),
+            _ => fail "{what} must be [from_y, to_y, block]",
+        }
+        if layer.len() != 3 {
+            fail "{what} must be [from_y, to_y, block]"
+        }
+        let from = as_i32(layer[0]) else fail "{what}[0] must be an int"
+        let to = as_i32(layer[1]) else fail "{what}[1] must be an int"
+        let state = try block_named(codec, layer[2], what)
+        for y in from..to + 1 {
+            if y < min_y or y >= min_y + height {
+                fail "{what}: y must be inside the level"
+            }
+            for z in 0..16 {
+                for x in 0..16 {
+                    blocks.push((x, y, z, state))
+                }
+            }
+        }
+    }
+    let singles = match get(m, "blocks") {
+        some(Json.Array(items)) => items,
+        _ => fail "`retrogen.blocks` must be an array",
+    }
+    for i in 0..singles.len() {
+        let what = "`retrogen.blocks`[{i}]"
+        let b = match singles[i] {
+            Json.Array(items) => items.copy(),
+            _ => fail "{what} must be [x, y, z, block]",
+        }
+        if b.len() != 4 {
+            fail "{what} must be [x, y, z, block]"
+        }
+        let x = as_i32(b[0]) else fail "{what}[0] must be an int"
+        let y = as_i32(b[1]) else fail "{what}[1] must be an int"
+        let z = as_i32(b[2]) else fail "{what}[2] must be an int"
+        if y < min_y or y >= min_y + height {
+            fail "{what}: y must be inside the level"
+        }
+        blocks.push((x & 15, y, z & 15, try block_named(codec, b[3], what)))
+    }
+    var missing: List<i64> = [0; 4]
+    let columns = match get(m, "missing_bedrock") {
+        some(Json.Array(items)) => items,
+        _ => fail "`retrogen.missing_bedrock` must be an array",
+    }
+    for i in 0..columns.len() {
+        let what = "`retrogen.missing_bedrock`[{i}]"
+        let c = match columns[i] {
+            Json.Array(items) => items.copy(),
+            _ => fail "{what} must be [x, z]",
+        }
+        if c.len() != 2 {
+            fail "{what} must be [x, z]"
+        }
+        let x = as_i32(c[0]) else fail "{what}[0] must be an int"
+        let z = as_i32(c[1]) else fail "{what}[1] must be an int"
+        let bit = (z & 15) * 16 + (x & 15)
+        missing[usize.wrap(bit / 64)] = missing[usize.wrap(bit / 64)] | (1i64 << i64(bit % 64))
+    }
+    let bedrock = try block_named(codec, Json.Str(String("minecraft:bedrock")), "bedrock")
+    let deepslate = try block_named(codec, Json.Str(String("minecraft:deepslate")), "deepslate")
+    return Retro { blocks: blocks, missing: missing, bedrock: bedrock, deepslate: deepslate }
+}
+
+// The default state of the block `value` names.
+fn block_named(codec: StateCodec, value: Json, what: String) -> u32 ! String {
+    let name = as_string(value) else fail "{what}: a block must be a string"
+    return match codec.decode(Tag.Str(name.copy())) {
+        ok(s) => s,
+        err(_) => fail "{what}: no block `{name}`",
+    }
+}
+
+/// `buildTerrain` of the chunk at `cx`, `cz` saved before the world grew down, as
+/// `ChunkStatusTasks.buildTerrain` makes it with its `BelowZeroRetrogen`: what was saved set in
+/// it, `retrogen_terrain`, then the old bedrock made deepslate and the missing bedrock's columns
+/// made air below zero.
+fn evaluate_retro(functions: mut Functions, w: mut World, states: BlockStates, carvers: Carvers, r: Retro, cx: i32, cz: i32, out: mut List<u8>) ! Thrown {
+    var chunks = List<List<i32>>()
+    for dz in 0..3 {
+        for dx in 0..3 {
+            var biomes = List<i32>()
+            try w.biomes.chunk(functions.program, cx + dx - 1, cz + dz - 1, w.min_y, w.height, mut biomes)
+            chunks.push(biomes)
+        }
+    }
+    var zoom = Zoom { chunk_x: cx, chunk_z: cz, min_y: w.min_y, height: w.height, seed: w.biomes.seed, chunks: chunks }
+    var f = air_filled(w.min_y, w.height)
+    for (x, y, z, state) in r.blocks {
+        place(mut f, states, x, z, y, state)
+    }
+    var ctx = Context.new(true)
+    var corners = Corners.new()
+    try retrogen_terrain(mut f, mut functions, w.shape, w.mat, w.rules, states, mut ctx, mut zoom, mut w.biomes, mut corners, carvers, true, w.seed, cx, cz)
+    old_bedrock_replaced(mut f, states, r.bedrock, r.deepslate, AIR_STATE, r.missing)
+    write(f, states, mut out)
 }
 
 fn read_op(value: Json, i: usize, name: str) -> (i32, i32) ! String {

@@ -1,0 +1,671 @@
+/// Vanilla's data fixes of the flattening, from 1.12's last release to 1.13's (data versions 1343
+/// to 1518), of what isn't a chunk: block states read from `BlockStateData`'s tables, items'
+/// damage made their names (1451.4), the blocks entities and their block entities hold, names made
+/// texts (1458), a painting's motive, a wolf's collar and the rest, each as its class in
+/// `net.minecraft.util.datafix.fixes` does it. `datafix.fixes` calls them for the parts their types
+/// reach.
+module datafix.flattening
+
+import datafix.legacy.{upgrade_block, upgrade_item}
+import datafix.legacy_tables.{block_states, enchantment_names_keys, enchantment_names_values, entity_block_ids_keys, entity_block_ids_values, flat_biomes_keys, flat_biomes_values, item_damage_ids, item_ids, nameable_block_entities_values, old_state_ids_keys, old_state_ids_values, painting_motives_keys, painting_motives_values, spawn_egg_items_keys, spawn_egg_items_values}
+import datafix.text.{nbt_of_json, parse_json, text_json}
+import datafix.util.{int_or, namespaced, stream_of, string_at}
+import json.tree.{Json}
+import nbt.tag.{Tag}
+
+// `datafix.fixes`' `UNREAD`, the mark on an entity its schema didn't read.
+const UNREAD_MARK: str = "calcite:unread"
+
+// The value of `key` in a table given as its keys and values.
+fn lookup(keys: List<String>, values: List<String>, key: String) -> String? {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return some(values[i].copy())
+        }
+    }
+    return none
+}
+
+/// A flat block state, `name[a=b,...]`, as a compound: its `Name`, and its `Properties` where it
+/// has any.
+pub fn state_compound(flat: String) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    let open = flat.find("[") else {
+        m.insert(String("Name"), Tag.Str(flat.copy()))
+        return Tag.Compound(m)
+    }
+    m.insert(String("Name"), Tag.Str(flat[..open].copy()))
+    var props = JavaHashMap<String, Tag>()
+    let inside = flat[open + 1..flat.len() - 1].copy()
+    for part in inside.split(",") {
+        if let eq = part.find("=") {
+            props.insert(part[..eq].copy(), Tag.Str(part[eq + 1..].copy()))
+        }
+    }
+    m.insert(String("Properties"), Tag.Compound(props))
+    return Tag.Compound(m)
+}
+
+/// `BlockStateData.getTag`: the flattened state of the legacy block ID and data value `index`,
+/// `id << 4 | data`, or air's where the table has none.
+pub fn legacy_state(index: i32) -> Tag {
+    let states = block_states()
+    if index >= 0 and index < 4096 {
+        let s = states[usize.wrap(index)].copy()
+        if not s.is_empty() {
+            return state_compound(s)
+        }
+    }
+    return state_compound(states[0].copy())
+}
+
+/// `BlockStateData.upgradeBlock(int)`: the flattened name at `index` of the table, as it takes a
+/// block name's number, or air.
+pub fn legacy_block_name(index: i32) -> String {
+    if index >= 0 and index < 4096 {
+        let s = block_states()[usize.wrap(index)].copy()
+        if not s.is_empty() {
+            return if let p = s.find("[") { s[..p].copy() } else { s }
+        }
+    }
+    return String("minecraft:air")
+}
+
+/// `BlockStateData.upgradeBlockStateTag` (1450): a legacy block state, as a template's palette
+/// held one, made the flattened state it's registered for, if it's one exactly: a string `Name`
+/// and, where it has them, `Properties` of strings, with nothing else.
+pub fn upgrade_state_tag(m: mut JavaHashMap<String, Tag>) {
+    let name = string_at(m, "Name") else return
+    var parts = List<String>()
+    for (k, _) in m {
+        if k != "Name" and k != "Properties" {
+            return
+        }
+    }
+    if m.contains("Properties") {
+        match m["Properties"] {
+            Tag.Compound(p) => {
+                for (k, v) in p {
+                    match v {
+                        Tag.Str(s) => parts.push("{k}={s}"),
+                        _ => return,
+                    }
+                }
+            },
+            _ => return,
+        }
+    }
+    parts.sort()
+    let key = if parts.is_empty() { name } else { "{name}[{parts.join(",")}]" }
+    let id = lookup(old_state_ids_keys(), old_state_ids_values(), key) else return
+    let index = i32.parse(id) ?? -1
+    if index < 0 or index >= 4096 {
+        return
+    }
+    let s = block_states()[usize.wrap(index)].copy()
+    if s.is_empty() {
+        return
+    }
+    if let Tag.Compound(state) = state_compound(s) {
+        _ = m.remove("Name")
+        _ = m.remove("Properties")
+        for (k, v) in state {
+            m.insert(k.copy(), v.copy())
+        }
+    }
+}
+
+/// `BlockNameFlatteningFix` (1451.4) of a `BLOCK_NAME`: a number by `upgradeBlock(int)`, a name
+/// namespaced and by `upgradeBlock`.
+pub fn flatten_block_name(t: own Tag) -> Tag {
+    return match t {
+        Tag.Int(n) => Tag.Str(legacy_block_name(n)),
+        Tag.Str(s) => Tag.Str(upgrade_block(namespaced(s))),
+        other => other,
+    }
+}
+
+// `getOrCreateTyped` of an item's `tag`, through `f`.
+fn item_tag(c: mut JavaHashMap<String, Tag>, f: fn(mut JavaHashMap<String, Tag>, i32), data: i32) {
+    match c.remove("tag") {
+        some(Tag.Compound(t)) => {
+            var tc = t
+            f(mut tc, data)
+            c.insert(String("tag"), Tag.Compound(tc))
+        },
+        some(other) => c.insert(String("tag"), other),
+        none => {
+            var tc = JavaHashMap<String, Tag>()
+            f(mut tc, data)
+            c.insert(String("tag"), Tag.Compound(tc))
+        },
+    }
+}
+
+fn set_map(t: mut JavaHashMap<String, Tag>, data: i32) {
+    t.insert(String("map"), Tag.Int(data))
+}
+
+fn set_damage(t: mut JavaHashMap<String, Tag>, data: i32) {
+    t.insert(String("Damage"), Tag.Int(data))
+}
+
+/// The flattening's fixes of an item stack's own fields at `k`: 1451.3's map ID from its damage,
+/// 1451.4's flattened name, and 1451.5's spawn egg named for its entity.
+pub fn flatten_item(k: i32, c: mut JavaHashMap<String, Tag>) {
+    let id = string_at(c, "id") else return
+    if k == 14513 and id == "minecraft:filled_map" {
+        let data = int_or(c, "Damage", 0)
+        item_tag(mut c, set_map, data)
+    } else if k == 14514 {
+        let data = int_or(c, "Damage", 0)
+        if let name = upgrade_item(id.copy(), data) {
+            c.insert(String("id"), Tag.Str(name))
+        }
+        if item_damage_ids().contains(id) {
+            item_tag(mut c, set_damage, data)
+        }
+        _ = c.remove("Damage")
+    } else if k == 14515 and id == "minecraft:spawn_egg" {
+        // The entity of `tag.EntityTag` where it's read into the type; where it isn't, the
+        // fix's `getOrCreateTyped` makes the type's default entity, a wither, as vanilla's runs
+        // show.
+        var entity = String("minecraft:wither")
+        if c.contains("tag") {
+            if let Tag.Compound(t) = c["tag"] {
+                if t.contains("EntityTag") {
+                    if let Tag.Compound(e) = t["EntityTag"] {
+                        if not e.contains(UNREAD_MARK) {
+                            if let named = string_at(e, "id") {
+                                entity = namespaced(named)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let egg = lookup(spawn_egg_items_keys(), spawn_egg_items_values(), entity) ?? String("minecraft:pig_spawn_egg")
+        c.insert(String("id"), Tag.Str(egg))
+    }
+}
+
+// An enchantment's numeric `id` made its name, "null" for one it doesn't know.
+fn enchantment(t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            let n = int_or(c, "id", 0)
+            let name = lookup(enchantment_names_keys(), enchantment_names_values(), "{n}") ?? String("null")
+            c.insert(String("id"), Tag.Str(name))
+            return Tag.Compound(c)
+        },
+        other => return other,
+    }
+}
+
+// `asStreamOpt` of `list`, each through `enchantment`, or `none` where it isn't a list.
+fn enchantments(list: Tag) -> Tag? {
+    let items = stream_of(list.copy()) else return none
+    var out = List<Tag>()
+    for e in items {
+        out.push(enchantment(e.copy()))
+    }
+    return some(Tag.List(out))
+}
+
+/// The flattening's fixes of an item's `tag` at `k`: 1451.4's and 1451.5's block entity of a note
+/// block or a flower pot taken out, 1458's name made a text, and 1494's enchantments named.
+pub fn flatten_item_tag(k: i32, tag: mut JavaHashMap<String, Tag>) {
+    if k == 14515 {
+        drop_block_entity(mut tag, "BlockEntityTag")
+    } else if k == 14580 {
+        if tag.contains("display") {
+            if let Tag.Compound(d) = tag["display"].copy() {
+                var dc = d
+                if let name = string_at(dc, "Name") {
+                    dc.insert(String("Name"), Tag.Str(text_json(name)))
+                    tag.insert(String("display"), Tag.Compound(dc))
+                }
+            }
+        }
+    } else if k == 14940 {
+        if tag.contains("ench") {
+            if let named = enchantments(tag["ench"].copy()) {
+                _ = tag.remove("ench")
+                tag.insert(String("Enchantments"), named)
+            }
+        }
+        if tag.contains("StoredEnchantments") {
+            if let named = enchantments(tag["StoredEnchantments"].copy()) {
+                tag.insert(String("StoredEnchantments"), named)
+            }
+        }
+    }
+}
+
+/// `RemoveBlockEntityTagFix` (1451.5): the block entity at `key`, if it's a note block's or a
+/// flower pot's.
+pub fn drop_block_entity(m: mut JavaHashMap<String, Tag>, key: str) {
+    if not m.contains(key) {
+        return
+    }
+    var id = String()
+    if let Tag.Compound(be) = m[key] {
+        id = namespaced(string_at(be, "id") ?? String())
+    }
+    if id == "minecraft:noteblock" or id == "minecraft:flower_pot" {
+        _ = m.remove(key)
+    }
+}
+
+// --- Entities -------------------------------------------------------------------------------
+
+// `EntityBlockStateFix.getBlockId`: a legacy block name's number, 0 for one it doesn't know.
+fn block_id(name: String) -> i32 {
+    let n = lookup(entity_block_ids_keys(), entity_block_ids_values(), name) else return 0
+    return i32.parse(n) ?? 0
+}
+
+// A `BLOCK_NAME` as `EntityBlockStateFix` reads it: its number, or a name's; `none` where it's
+// neither.
+fn block_of(t: Tag) -> i32? {
+    return match t {
+        Tag.Int(n) => some(n),
+        Tag.Str(s) => some(block_id(namespaced(s))),
+        _ => none,
+    }
+}
+
+// `updateBlockToBlockState`: the block at `old` and its data at `data` made the state at `new`;
+// the data is taken out whether there's a block or not. `old` leaves the type but not the data
+// around it, so it stays as it was read, as `keep_remainder` in `datafix.fixes` says.
+fn block_to_state(c: mut JavaHashMap<String, Tag>, old: str, data: str, new: str) {
+    let d = int_or(c, data, 0) & 15
+    if c.contains(old) {
+        if let block = block_of(c[old]) {
+            c.insert(String(new), legacy_state(block << 4 | d))
+        }
+    }
+    _ = c.remove(data)
+}
+
+fn in_list(id: String, names: List<str>) -> bool {
+    for n in names {
+        if id == "minecraft:{n}" {
+            return true
+        }
+    }
+    return false
+}
+
+/// The flattening's fixes of an entity `id`'s own fields at `k`, the entity's ID as its schema
+/// names it then: 1451.3's blocks made states, 1451.5's wolf's collar and falling block's note
+/// block or flower pot, 1456's item frame's facing, 1458's name made a text, 1460's painting's
+/// motive, 1474's colorless shulker and 1488's command block minecart's name.
+pub fn flatten_entity(k: i32, id: String, c: mut JavaHashMap<String, Tag>) {
+    if k == 14513 {
+        if id == "minecraft:falling_block" {
+            // `Block` where it's read as a block's name, which stays as it was read; else
+            // `TileID`, or `Tile`'s byte.
+            var index = 0
+            var read = false
+            if c.contains("Block") {
+                if let b = block_of(c["Block"]) {
+                    index = b
+                    read = true
+                }
+            }
+            if not read {
+                if c.contains("TileID") and c["TileID"].number_int() != none {
+                    index = c["TileID"].number_int() ?? 0
+                } else {
+                    index = int_or(c, "Tile", 0) & 255
+                }
+            }
+            let d = int_or(c, "Data", 0) & 15
+            c.insert(String("BlockState"), legacy_state(index << 4 | d))
+            for f in ["Data", "TileID", "Tile"] {
+                _ = c.remove(f)
+            }
+        } else if id == "minecraft:enderman" {
+            block_to_state(mut c, "carried", "carriedData", "carriedBlockState")
+        } else if id == "minecraft:arrow" or id == "minecraft:spectral_arrow" {
+            block_to_state(mut c, "inTile", "inData", "inBlockState")
+        } else if in_list(id, ["commandblock_minecart", "minecart", "chest_minecart", "furnace_minecart", "tnt_minecart", "hopper_minecart", "spawner_minecart"]) {
+            block_to_state(mut c, "DisplayTile", "DisplayData", "DisplayState")
+        }
+    } else if k == 14515 {
+        if id == "minecraft:wolf" and c.contains("CollarColor") {
+            let color = int_or(c, "CollarColor", 0)
+            c.insert(String("CollarColor"), Tag.Byte(i8.wrap(15 - color)))
+        }
+        if id == "minecraft:falling_block" {
+            drop_block_entity(mut c, "TileEntityData")
+        }
+    } else if k == 14560 and id == "minecraft:item_frame" {
+        // `asByte(0)`: the number's low byte.
+        let facing = int_or(c, "Facing", 0) & 255
+        let now: i8 = if facing == 0 { 3 } else if facing == 1 { 4 } else if facing == 3 { 5 } else { 2 }
+        c.insert(String("Facing"), Tag.Byte(now))
+    } else if k == 14580 {
+        if let name = string_at(c, "CustomName") {
+            if name.is_empty() {
+                _ = c.remove("CustomName")
+            } else if id != "minecraft:commandblock_minecart" {
+                c.insert(String("CustomName"), Tag.Str(text_json(name)))
+            }
+        }
+    } else if k == 14600 and id == "minecraft:painting" {
+        if let motive = string_at(c, "Motive") {
+            let lower = motive.to_lower_root()
+            let named = lookup(painting_motives_keys(), painting_motives_values(), lower.copy()) ?? lower
+            c.insert(String("Motive"), Tag.Str(namespaced(named)))
+        }
+    } else if k == 14740 and id == "minecraft:shulker" {
+        if int_or(c, "Color", 0) == 10 {
+            c.insert(String("Color"), Tag.Byte(16))
+        }
+    } else if k == 14880 and id == "minecraft:commandblock_minecart" {
+        if let name = string_at(c, "CustomName") {
+            c.insert(String("CustomName"), Tag.Str(text_json(name)))
+        }
+    }
+}
+
+// --- Block entities ---------------------------------------------------------------------------
+
+// `fixTagCustomName`: an empty `CustomName` taken out, any other made a text.
+fn custom_name(c: mut JavaHashMap<String, Tag>) {
+    let name = string_at(c, "CustomName") ?? String()
+    if name.is_empty() {
+        _ = c.remove("CustomName")
+    } else {
+        c.insert(String("CustomName"), Tag.Str(text_json(name)))
+    }
+}
+
+// `15 - asInt(0)` of the number at `key`, as an int, where there's a value.
+fn flip_color(m: mut JavaHashMap<String, Tag>, key: str) {
+    if m.contains(key) {
+        let v = int_or(m, key, 0)
+        m.insert(String(key), Tag.Int(15 - v))
+    }
+}
+
+/// The flattening's fixes of a block entity `id`'s own fields at `k`: 1451.2's piston's block
+/// made a state, 1451.5's banner's colors, 1451.6's jukebox's record made an item, 1458's names
+/// made texts, and 1488's command block's.
+pub fn flatten_block_entity(k: i32, id: String, c: mut JavaHashMap<String, Tag>) {
+    if k == 14512 and id == "minecraft:piston" {
+        let block = int_or(c, "blockId", 0)
+        _ = c.remove("blockId")
+        let data = int_or(c, "blockData", 0) & 15
+        _ = c.remove("blockData")
+        c.insert(String("blockState"), legacy_state(block << 4 | data))
+    } else if k == 14515 and id == "minecraft:banner" {
+        flip_color(mut c, "Base")
+        if c.contains("Patterns") {
+            if let items = stream_of(c["Patterns"].copy()) {
+                var out = List<Tag>()
+                for p in items {
+                    out.push(match p {
+                        Tag.Compound(pm) => {
+                            var pc = pm.copy()
+                            flip_color(mut pc, "Color")
+                            Tag.Compound(pc)
+                        },
+                        other => other.copy(),
+                    })
+                }
+                c.insert(String("Patterns"), Tag.List(out))
+            }
+        }
+    } else if k == 14516 and id == "minecraft:jukebox" {
+        // `tag.remove("Record")` is thrown away, so `Record` stays.
+        let record = int_or(c, "Record", 0)
+        if record > 0 {
+            let ids = item_ids()
+            let old = if usize.wrap(record) < ids.len() { ids[usize.wrap(record)].copy() } else { String() }
+            if let name = upgrade_item(old, 0) {
+                var item = JavaHashMap<String, Tag>()
+                item.insert(String("id"), Tag.Str(name))
+                item.insert(String("Count"), Tag.Byte(1))
+                c.insert(String("RecordItem"), Tag.Compound(item))
+            }
+        }
+    } else if k == 14580 {
+        if id.is_empty() or nameable_block_entities_values().contains(id) {
+            custom_name(mut c)
+        }
+    } else if k == 14880 and id == "minecraft:command_block" {
+        custom_name(mut c)
+    } else if k == 15000 and id == "DUMMY" {
+        // `BlockEntityKeepPacked`: a proto-chunk's stand-in block entity kept packed.
+        c.insert(String("keepPacked"), Tag.Byte(1))
+    }
+}
+
+// --- The world's level data ---------------------------------------------------------------------
+
+// `LevelFlatGeneratorInfoFix.DEFAULT`.
+const DEFAULT_FLAT: str = "minecraft:bedrock,2*minecraft:dirt,minecraft:grass_block;1;village"
+
+// `Integer.parseInt`: a decimal `int`, its sign `+` or `-`, or `none`.
+fn java_int(s: String) -> i32? {
+    var n: i64 = 0
+    var negative = false
+    var digits = 0
+    var first = true
+    for ch in s.chars() {
+        let u = u32(ch)
+        if first and (u == 43 or u == 45) {
+            negative = u == 45
+        } else if u >= 48 and u <= 57 {
+            n = n * 10 + i64(u - 48)
+            digits += 1
+            if n > 2147483648 {
+                return none
+            }
+        } else {
+            return none
+        }
+        first = false
+    }
+    if digits == 0 {
+        return none
+    }
+    let v = if negative { -n } else { n }
+    if v > 2147483647 {
+        return none
+    }
+    return some(i32.wrap(v))
+}
+
+// Guava's `Splitter.on(separator)`: the parts between each `separator`, empty ones too, one for
+// empty text.
+fn split_all(s: String, separator: str) -> List<String> {
+    if s.is_empty() {
+        return [String()]
+    }
+    return s.split(separator)
+}
+
+// Guava's `Splitter.on(separator).limit(limit)`, and Java's `split` with a limit: at most `limit`
+// parts, the last with the rest as it is.
+fn split_limit(s: String, separator: str, limit: usize) -> List<String> {
+    let all = split_all(s, separator)
+    if all.len() <= limit {
+        return all
+    }
+    var out = List<String>()
+    for i in 0..limit - 1 {
+        out.push(all[i].copy())
+    }
+    var rest = List<String>()
+    for i in limit - 1..all.len() {
+        rest.push(all[i].copy())
+    }
+    out.push(rest.join(separator))
+    return out
+}
+
+// Java's `split` without a limit: the parts, without the empty ones at the end, the text itself
+// where `separator` isn't in it.
+fn java_split(s: String, separator: str) -> List<String> {
+    if s.find(separator) == none {
+        return [s.copy()]
+    }
+    var parts = s.split(separator)
+    while not parts.is_empty() and parts[parts.len() - 1].is_empty() {
+        _ = parts.pop()
+    }
+    return parts
+}
+
+// `LevelFlatGeneratorInfoFix.fixString`: a flat world's options from before 1.13, each layer's
+// legacy block as its flattened name; `none` where a layer is only `minecraft`, which vanilla
+// throws on.
+fn flat_info(options: String) -> String? {
+    if options.is_empty() {
+        return some(String(DEFAULT_FLAT))
+    }
+    let parts = split_limit(options, ";", 5)
+    var version = 0
+    var layer_info = parts[0].copy()
+    var rest: usize = 1
+    if parts.len() > 1 {
+        version = java_int(parts[0].copy()) ?? 0
+        layer_info = parts[1].copy()
+        rest = 2
+    }
+    if version < 0 or version > 3 {
+        return some(String(DEFAULT_FLAT))
+    }
+    var layers = List<String>()
+    for layer in split_all(layer_info, ",") {
+        let amount = split_limit(layer, if version < 3 { "x" } else { "*" }, 2)
+        var height = 1
+        var layer_type = amount[0].copy()
+        if amount.len() == 2 {
+            height = java_int(amount[0].copy()) ?? 0
+            layer_type = amount[1].copy()
+        }
+        let block_parts = split_limit(layer_type, ":", 3)
+        let name_index: usize = if block_parts[0] == "minecraft" { 1 } else { 0 }
+        if name_index >= block_parts.len() {
+            return none
+        }
+        let block_string = block_parts[name_index].copy()
+        let block = if version == 3 { block_id("minecraft:{block_string}") } else { java_int(block_string) ?? 0 }
+        let data = if block_parts.len() > name_index + 1 { java_int(block_parts[name_index + 1].copy()) ?? 0 } else { 0 }
+        let name = legacy_block_name(i32.wrap(i64(block) << 4) | data)
+        layers.push(if height == 1 { name } else { "{height}*{name}" })
+    }
+    var out = layers.join(",")
+    for i in rest..parts.len() {
+        out = "{out};{parts[i]}"
+    }
+    return some(out)
+}
+
+// `LevelDataGeneratorOptionsFix.getLayersInfoFromString`: each layer's height and block, or none
+// where a height isn't a number.
+fn flat_layers(input: String) -> List<(i32, String)> {
+    var out = List<(i32, String)>()
+    for depth in java_split(input, ",") {
+        let parts = split_limit(depth, "*", 2)
+        var height = 1
+        if parts.len() == 2 {
+            height = java_int(parts[0].copy()) ?? {
+                return List<(i32, String)>()
+            }
+        }
+        out.push((height, parts[parts.len() - 1].copy()))
+    }
+    return out
+}
+
+// `LevelDataGeneratorOptionsFix.convert`: a flat world's options as a compound of its layers,
+// biome and structures.
+fn flat_options(options: String) -> Tag {
+    let parts = split_all(options.copy(), ";")
+    var biome = String("minecraft:plains")
+    var structures = JavaHashMap<String, Tag>()
+    var layers = List<(i32, String)>()
+    if not options.is_empty() {
+        layers = flat_layers(parts[0].copy())
+        if not layers.is_empty() {
+            if parts.len() > 1 {
+                biome = lookup(flat_biomes_keys(), flat_biomes_values(), parts[1].copy()) ?? biome
+            }
+            if parts.len() > 2 {
+                for structure in java_split(parts[2].to_lower_root(), ",") {
+                    let separated = split_limit(structure, "(", 2)
+                    if separated[0].is_empty() {
+                        continue
+                    }
+                    var settings = JavaHashMap<String, Tag>()
+                    if separated.len() > 1 and separated[1].ends_with(")") and separated[1].len() > 1 {
+                        let inside = separated[1][..separated[1].len() - 1].copy()
+                        for part in java_split(inside, " ") {
+                            let split = split_limit(part, "=", 2)
+                            if split.len() == 2 {
+                                settings.insert(split[0].copy(), Tag.Str(split[1].copy()))
+                            }
+                        }
+                    }
+                    structures.insert(separated[0].copy(), Tag.Compound(settings))
+                }
+            } else {
+                structures.insert(String("village"), Tag.Compound(JavaHashMap<String, Tag>()))
+            }
+        }
+    } else {
+        layers = [(1, String("minecraft:bedrock")), (2, String("minecraft:dirt")), (1, String("minecraft:grass_block"))]
+        structures.insert(String("village"), Tag.Compound(JavaHashMap<String, Tag>()))
+    }
+    var list = List<Tag>()
+    for (height, block) in layers {
+        var layer = JavaHashMap<String, Tag>()
+        layer.insert(String("height"), Tag.Int(height))
+        layer.insert(String("block"), Tag.Str(block.copy()))
+        list.push(Tag.Compound(layer))
+    }
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("layers"), Tag.List(list))
+    out.insert(String("biome"), Tag.Str(biome))
+    out.insert(String("structures"), Tag.Compound(structures))
+    return Tag.Compound(out)
+}
+
+/// The flattening's fixes of a world's level data at `k`: a flat world's options' legacy blocks
+/// as their names (1451.5), and a flat or buffet world's options made a compound (1506), a buffet
+/// world's from its JSON. `false` where vanilla throws.
+pub fn flatten_level(k: i32, c: mut JavaHashMap<String, Tag>) -> bool {
+    let generator = (string_at(c, "generatorName") ?? String()).to_lower_root()
+    if k == 14515 and generator == "flat" {
+        if let options = string_at(c, "generatorOptions") {
+            let fixed = flat_info(options) else return false
+            c.insert(String("generatorOptions"), Tag.Str(fixed))
+        }
+    } else if k == 15060 {
+        let options = string_at(c, "generatorOptions")
+        if generator == "flat" {
+            c.insert(String("generatorOptions"), flat_options(options ?? String()))
+        } else if generator == "buffet" {
+            if let o = options {
+                // `LenientJsonParser.parse` throws where it can't read the JSON. `null` is
+                // `EndTag`, which the level takes but a compound or a list in it can't.
+                let v = parse_json(o) else return false
+                let nbt = match v {
+                    Json.Null => Tag.End,
+                    _ => nbt_of_json(v) ?? {
+                        return false
+                    },
+                }
+                c.insert(String("generatorOptions"), nbt)
+            }
+        }
+    }
+    return true
+}

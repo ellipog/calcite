@@ -18,7 +18,7 @@ import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.palette.{BitStorage}
-import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, SavedTick}
+import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, Retrogen, SavedTick, Upgrade}
 import storage.regions.{read_root}
 import world.chunk.{BlockStates, Chunk, OCEAN_FLOOR_WG, WORLD_SURFACE}
 import world.pos.{ChunkPos}
@@ -27,7 +27,7 @@ import worldgen.generator.{FinishJob, Job, Made, Parked, TerrainJob, parked_data
 import worldgen.pieces.{Start}
 import worldgen.region.{RegionChunk}
 import worldgen.references.{chunk_key}
-import worldgen.scheduler.{Saved, Scheduler}
+import worldgen.scheduler.{Retro, Saved, Scheduler}
 import worldgen.structures.{RingSearch, Structure, StructureSet, Structures}
 import worldgen.terrain.{air_filled}
 
@@ -547,9 +547,129 @@ fn full_beside_finished(f: Facts, format: ChunkFormat) {
     check("{remade}", "true", "the full chunk at 0, 0 made again beside the finished one")
 }
 
+// `RegionChunk.retrogen` of a chunk saved before the world grew down (CAL-74), its terrain made
+// over what it saved: from zero up the
+// blocks it saved, stone at y 0 with bedrock at 6, 0, 6, and a gold block, which is made
+// deepslate, as `replaceOldBedrock` makes it; below zero the terrain made, stone, but for the
+// column at 2, 0 whose bedrock was missing, made air from -64 to -1; and the upgrade it saved
+// kept, with whether its mobs are left.
+fn retrogen_reading(f: Facts, format: ChunkFormat) {
+    let table = BlockStates.new([1], [1], 1)
+    var chunk = Chunk.new(table, -64, 24, format.plains)
+    let stone = named(f, "stone")
+    for z in 0..16 {
+        for x in 0..16 {
+            _ = chunk.set_block(table, x, 0, z, stone)
+        }
+    }
+    _ = chunk.set_block(table, 6, 0, 6, named(f, "bedrock"))
+    _ = chunk.set_block(table, 5, 70, 5, named(f, "gold_block"))
+    let data = ChunkData.generated(format, ChunkPos { x: 2, z: -3 }, chunk, ChunkRest.empty(24))
+    var indices: List<List<i32>?> = []
+    for _ in 0..24 {
+        indices.push(none)
+    }
+    let upgrade = some(Upgrade { indices: indices, sides: 3, neighbor_block_ticks: [], neighbor_fluid_ticks: [] })
+    let old = RegionChunk.saved(f, data, -64, 384)
+    var made = old.filled.copy()
+    for i in 0..64 * 256 {
+        made.states[usize.wrap(i)] = u16.wrap(stone)
+    }
+    let c = RegionChunk.retrogen(f, some(made), old, [1i64 << 2], upgrade, true)
+    let air = named(f, "air")
+    let deepslate = named(f, "deepslate")
+    check("{c.filled.states[at(5, 70, 5)]} {c.filled.states[at(7, 0, 7)]} {c.filled.states[at(6, 0, 6)]}", "{named(f, "gold_block")} {stone} {deepslate}", "the blocks saved from zero up")
+    check("{c.filled.states[at(9, -10, 9)]} {c.filled.states[at(2, -10, 0)]} {c.filled.states[at(2, -64, 0)]} {c.filled.states[at(2, 0, 0)]}", "{stone} {air} {air} {stone}", "the blocks made below zero")
+    check("{c.filled.world_surface[5 + 5 * 16]} {c.upgrade != none} {c.upgrading}", "71 true true", "the heightmap and the upgrade")
+}
+
+// A chunk saved before the world grew down, at 0, 0, carried to `minecraft:features` with
+// nothing saved around it (CAL-74): its terrain made with what it saved, decorated only below
+// zero, as the chunks around it are decorated as any, and finished with its blocks from zero up.
+fn retrogen_scheduling(f: Facts, format: ChunkFormat) {
+    let table = BlockStates.new([1], [1], 1)
+    var chunk = Chunk.new(table, -64, 24, format.plains)
+    let gold = named(f, "gold_block")
+    _ = chunk.set_block(table, 5, 70, 5, gold)
+    var data = ChunkData.generated(format, ChunkPos { x: 0, z: 0 }, chunk, ChunkRest.empty(24))
+    data.retrogen = some(Retrogen { target_status: format.statuses.parse("minecraft:features")!, missing_bedrock: [] })
+    var s = scheduler()
+    var retro_terrains = 0
+    var below_zero = List<(i32, i32, bool)>()
+    var finished = List<(i32, i32, RegionChunk)>()
+    s.want(0, 0)
+    while not s.is_finished(0, 0) {
+        if let spot = s.next_peek() {
+            let (x, z) = spot
+            if x == 0 and z == 0 {
+                s.peeked(x, z, Saved.Retrogen(Retro { data: data.copy(), past_features: true, past_spawn: false }))
+            } else {
+                s.peeked(x, z, Saved.Nothing)
+            }
+            continue
+        }
+        let job = s.next() else panic("nothing to do, with the chunk made again below zero not finished")
+        match job {
+            Job.Ring(_) => panic("there's no ring to search"),
+            Job.Starts(bx, bz, _) => {
+                var lists = List<List<Start>>()
+                for _ in 0..16 {
+                    lists.push(List<Start>())
+                }
+                s.take(Made.Starts(bx, bz, lists, List<String>()))
+            },
+            Job.Biomes(bx, bz, _) => {
+                var lists = List<List<i32>>()
+                for _ in 0..16 {
+                    lists.push([0; 1536])
+                }
+                s.take(Made.Biomes(bx, bz, lists, List<String>()))
+            },
+            Job.Terrain(t) => {
+                let TerrainJob { x: x, z: z, retro: given, upgrading: upgrading, .. } = t
+                var retro = given
+                if let old = retro.take() {
+                    retro_terrains += 1
+                    let saved_part = RegionChunk.saved(f, old, -64, 384)
+                    s.take(Made.Terrain(x, z, RegionChunk.retrogen(f, none, saved_part, [], none, upgrading), List<String>()))
+                } else {
+                    s.take(Made.Terrain(x, z, RegionChunk.of(f, air_filled(-64, 384)), List<String>()))
+                }
+            },
+            Job.Decorate(d) => {
+                below_zero.push((d.x, d.z, d.below_zero))
+                s.take(Made.Decorated(d, List<String>()))
+            },
+            Job.Finish(fj) => {
+                let FinishJob { x: x, z: z, made: made, .. } = fj
+                finished.push((x, z, made))
+                s.finished_at(x, z)
+            },
+        }
+    }
+    check("{retro_terrains}", "1", "the terrains made with what was saved")
+    var marked = String()
+    for d in below_zero {
+        if d.2 {
+            marked.push_str("{d.0},{d.1} ")
+        }
+    }
+    check(marked, "0,0 ", "the decorations only below zero")
+    var at_zero = false
+    for c in finished {
+        if c.0 == 0 and c.1 == 0 {
+            at_zero = true
+            check("{c.2.filled.states[at(5, 70, 5)]} {c.2.upgrading}", "{gold} false", "the chunk made again below zero")
+        }
+    }
+    check("{at_zero}", "true", "the chunk made again below zero finished")
+}
+
 fn main() {
     let f = facts()
     let format = chunk_format()
+    retrogen_reading(f, format)
+    retrogen_scheduling(f, format)
     reading(f, format)
     scheduling(f, format)
     parking_one(f, format)

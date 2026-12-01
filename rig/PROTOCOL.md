@@ -737,6 +737,8 @@ The input may also have `"carvers": c`, read by `WorldCarver.LIST_CODEC` with th
 - Without `c`, `generateCarvers` itself, through reflection, with `Blender.empty()`, the biome manager of step 2, no `WorldGenRegion`, and the rule. So the carvers are those of the biome the generator's uncached resolver gives at each chunk's corner at height 0, for the chunks up to 8 away.
 - With `c`, a copy of `generateCarvers`' loop with `c` in every chunk up to 8 away in place of its biome's: the same `WorldgenRandom`, seeded with `setLargeFeatureSeed(seed + index, x, z)` for each carver, the same `WorldGenerationContext` and `CarvingMask`, then vanilla's own `applyCarvingMask`, through reflection, with the biome manager over the uncached resolver and no filter.
 
+The input may also have `"retrogen": {"target_status": s, "layers": [[from_y, to_y, block], ...], "blocks": [[x, y, z, block], ...], "missing_bedrock": [[x, z], ...]}`, a chunk saved before the world grew down (CAL-74). Each block is a block's ID, set in its default state; `x` and `z` are taken `& 15`, and a `y` outside the level is an `error` status. Before step 2, the centre chunk has each layer set across it and then each block, by `ProtoChunk.setBlockState`, so its `_WG` heightmaps follow them, and then the `BelowZeroRetrogen` that `CODEC` reads from `s` and the columns' bits, so `getHeightAccessorForGeneration` is `UPGRADE_HEIGHT_ACCESSOR`: the noise is filled from -64 to -1, the surface built and the carvers run in that context, and `isUpgrading` keeps no blocks on top of the carvers. After them, `replaceOldBedrock`, and `applyBedrockMask` if any column is missing, as `ChunkStatusTasks.buildTerrain` does.
+
 The chunk is written as in `surface`. After a source and a rule, carvers that don't read are `{"invalid": "carvers"}`, with no blob; a weighted list whose weights add up past an `int` throws as it's read, and counts as not reading. An op that isn't `carve` is an `error` status.
 
 ### `features` (v10)
@@ -815,24 +817,26 @@ The data is `text`, a compound in SNBT as `TagParser.parseCompoundFully` reads i
 
 The output is `{"snbt": s}`, `s` the upgraded compound as `CompoundTag.toString` writes it, its keys sorted. For `stats` and `advancements` the data is `json`, read as `LenientJsonParser` reads it, and the output is `{"json": j}`, `j` the upgraded JSON as `JsonElement.toString` writes it with each object's members sorted by name: a fix that renames members collects them into a hash map, so the order it leaves is the map's, and the game reads both kinds into maps. Where the fixers throw, as they do for a text whose JSON is a number, the output is `{"loads": false}`: `TemplateSource.load` logs what reading a template throws and has no template, and a chunk's reader reports it as a crash.
 
-Calcite answers `unimplemented` for data older than 2700, or with a part that only fixes it doesn't port yet reach (D285).
+Calcite answers `unimplemented` for data with a part that only fixes it doesn't port yet reach (D285).
 
 Version 2 added the kinds besides `structure`, and `dimension` and `generator`.
 
-### `filefix` (v1)
+### `filefix` (v2)
 
 A world saved by an older game, upgraded as `Main` upgrades it as the server starts: `validateAndCreateAccess("world")` in a new folder of its own, the universe, `getUnfixedDataTagWithFallback`, then `DataFixers.getFileFixer().fix`, which moves a world saved before data version 4899 into 26.3's layout and upgrades its level data.
 
-Input `{"files": [...], "dirs": [...]}`, with no blobs. Each file is `{"path": name, "snbt": text}`, a compound in SNBT written as a gzipped NBT file, or `{"path": name, "text": text}`, written as UTF-8; each dir is a name, an empty folder made. A name is a path in `world` with `/` between names.
+Input `{"files": [...], "dirs": [...]}`, with no blobs. Each file is `{"path": name, "snbt": text}`, a compound in SNBT written as a gzipped NBT file, `{"path": name, "text": text}`, written as UTF-8, or `{"path": name, "chunks": [{"x": x, "z": z, "snbt": text}]}`, a region file holding each compound at `x`, `z` in the region, 0 to 31, zlib-compressed, one after another from its third sector; each dir is a name, an empty folder made. A name is a path in `world` with `/` between names.
 
 The output is `{"lines": [...], "level": s, "tree": [...]}`, or `"threw"` in place of `"level"`:
 
 - `lines`: what was logged, each `INFO`, `WARN` or `ERROR`, a space and the message, with the universe's path and its separator taken out and `/` between names. `Upgrading progress` lines are left out, since how many there are depends on timing.
 - `level`: the level data `fix` gave, as `CompoundTag.toString` writes it, `LastPlayed` 0.
 - `threw`: what `fix` threw, its class's full name, `: ` and its message, normalized as the lines are.
-- `tree`: every file and folder in the universe afterwards, sorted by path: `{"path": p, "dir": true}` for a folder, `{"path": p, "snbt": s}` for a file that reads as gzipped NBT, `LastPlayed` 0 in a `level.dat`, or `{"path": p, "text": t}` otherwise.
+- `tree`: every file and folder in the universe afterwards, sorted by path: `{"path": p, "dir": true}` for a folder, `{"path": p, "snbt": s}` for a file that reads as gzipped NBT, `LastPlayed` 0 in a `level.dat`, `{"path": p, "chunks": [...]}` for a file whose name ends in `.mca`, each chunk its header has a place for, in the header's order, as `{"x": x, "z": z, "snbt": s}` or, where it can't be read, `{"x": x, "z": z, "unreadable": true}`, or `{"path": p, "text": t}` otherwise.
 
-Calcite answers `unimplemented` for a world from before 1.13 with legacy structures in `data`, for world generation settings it can't type and for players older than data version 2700 (D285).
+Calcite answers `unimplemented` for world generation settings it can't type and for a chunk that 1493's fix of legacy structures can't read (D285).
+
+Version 2 added region files.
 
 ### `block_entity` (v1)
 

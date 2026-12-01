@@ -68,7 +68,7 @@ import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightSe
 import server.log.{Entry}
 import server.pregen.{Holds}
 import server.entity_io.{EntityDone, EntityJobs}
-import storage.chunk.{Blending, ChunkRest, PackedRest, RestStore, SavedTick}
+import storage.chunk.{Blending, ChunkRest, PackedRest, RestStore, SavedTick, Upgrade}
 import storage.world.{read_gzipped}
 import std.fs.{is_file, read as read_file}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
@@ -95,6 +95,7 @@ import world.hopper.{Hoppers, cart_pulls, container_slots, crafter_puts, distrib
 import world.infested.{Infested}
 import world.inside.{GatewayExit, Gateways, Rain}
 import world.post_process.{post_process}
+import world.upgrade_data.{upgrade_chunk}
 import world.precipitation.{Precipitation}
 import world.push_ups.{PushUps}
 import world.random_ticks.{RandomTicks, TickPlace}
@@ -252,6 +253,36 @@ impl Columns {
         }
     }
 
+    // Whether the column at `k` was read with an upgrade from before 1.13 left to do (CAL-74).
+    fn upgrading(self, k: i64) -> bool {
+        let held = self.slots.find(k) else return false
+        return match held {
+            Body.Saved(s) => s.upgrade != none,
+            _ => false,
+        }
+    }
+
+    // Takes out what the upgrade from before 1.13 of the column at `k` left to do, if it has any,
+    // so it's done once (CAL-74).
+    fn take_upgrade(mut self, k: i64) -> Upgrade? {
+        if not self.upgrading(k) {
+            return none
+        }
+        let gone = self.slots.remove(k) else return none
+        match gone {
+            Body.Saved(s) => {
+                var saved = s
+                let upgrade = saved.upgrade.take()
+                self.slots.insert(k, Body.Saved(saved))
+                return upgrade
+            },
+            other => {
+                self.slots.insert(k, other)
+                return none
+            },
+        }
+    }
+
     // Puts in the body of the column at `k`, its rest in with the others.
     fn put(mut self, k: i64, given: own Body) {
         _ = self.live.remove(k)
@@ -389,6 +420,16 @@ impl Columns {
         self.listening.insert(k, kept.copy())
         return kept
     }
+}
+
+// The items a saved chest holds, as its `Items`, none where it has none (CAL-74).
+fn items_of(saved: Tag?) -> Tag {
+    if let Tag.Compound(m) = saved {
+        if let items = m.find("Items") {
+            return items.copy()
+        }
+    }
+    return Tag.List(List<Tag>())
 }
 
 // Whether the saved block entity listens for game events, its type's `GameEventListener.Provider`
@@ -6813,7 +6854,7 @@ impl Level {
                 ok(made) => {
                     let (chunk, rest) = made
                     var saved = generated(chunk, rest, f.states, self.sections)
-                    saved.spawn_due = due
+                    saved.spawn_due = due and not saved.upgrading
                     saved.legacy = legacy
                     Loaded.Saved(saved)
                 },
@@ -6929,10 +6970,10 @@ impl Level {
         match gone {
             Body.Saved(s) => {
                 if s.fresh and s.whole {
-                    let SavedChunk { chunk: chunk, rest: rest, spawn_due: due, .. } = s
+                    let SavedChunk { chunk: chunk, rest: rest, spawn_due: due, upgrade: upgrade_left, .. } = s
                     let r = rest else return
                     var jobs = self.jobs.take() else return
-                    jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, spawn_due: due }, none)
+                    jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, spawn_due: due, upgrade: upgrade_left }, none)
                     self.jobs = some(jobs)
                 }
             },
@@ -7138,10 +7179,10 @@ impl Level {
 
     // The chunk at `k`, come to tick, post-processed once the level has its light, which what it
     // does reads, as a chunk vanilla ticks is lit (D329): at once if the light's here or there's
-    // none to wait for, else once light gives it, which is asked for. One that marked nothing
-    // has nothing to do.
+    // none to wait for, else once light gives it, which is asked for. One that marked nothing,
+    // with no upgrade from before 1.13 left, has nothing to do.
     fn post_process_lit(mut self, k: i64) {
-        if not self.columns.rests.marked(k) {
+        if not self.columns.rests.marked(k) and not self.columns.upgrading(k) {
             return
         }
         if self.lighting and not self.light_data.contains(k) and not self.flat_around(unpacked(k)) {
@@ -7160,9 +7201,10 @@ impl Level {
     // The chunk at `k`, coming to tick, post-processed as `postProcessGeneration` does it before
     // `startTickingChunk` and before it's sent (D329): each block its generation marked, in each
     // section from the bottom and in the order marked, done as `world.post_process` has it, and
-    // the marks cleared from its rest, as vanilla clears each list, so it's done once. A level
-    // without the block facts yet keeps the chunk waiting for them. What isn't in Calcite yet is
-    // reported.
+    // the marks cleared from its rest, as vanilla clears each list, so it's done once; then what
+    // its upgrade from before 1.13 left, `UpgradeData.upgrade`, done as `world.upgrade_data` has
+    // it and let go of (CAL-74). A level without the block facts yet keeps the chunk waiting for
+    // them. What isn't in Calcite yet is reported.
     fn post_process_chunk(mut self, k: i64) {
         let some_env = self.env.copy()
         let shared = some_env else {
@@ -7187,6 +7229,13 @@ impl Level {
                 }
             }
             section_y += 1
+        }
+        if let upgrade = self.columns.take_upgrade(k) {
+            let (bottom, height) = (self.min_section * 16, self.sections * 16)
+            match upgrade_chunk(shared.value, mut self, pos.x, pos.z, bottom, height, upgrade) {
+                ok => {},
+                err(thrown) => self.report(thrown.message),
+            }
         }
     }
 
@@ -7311,7 +7360,7 @@ impl Level {
         _ = self.next_save.remove(k)
         match gone {
             Body.Saved(s) => {
-                let SavedChunk { chunk: chunk, whole: whole, rest: rest, old: old, .. } = s
+                let SavedChunk { chunk: chunk, whole: whole, rest: rest, old: old, upgrade: upgrade_left, .. } = s
                 if whole {
                     let kept = rest else return none
                     let r = if old { self.with_blending(k, kept) } else { kept }
@@ -7319,9 +7368,9 @@ impl Level {
                     let due = self.spawn_due.contains(k)
                     if let t = ticks {
                         let (block, fluid) = t
-                        return some(Whole { chunk: chunk, rest: r.with_ticks(block, fluid), last_update: self.game_time, inhabited: inhabited, spawn_due: due })
+                        return some(Whole { chunk: chunk, rest: r.with_ticks(block, fluid), last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left })
                     }
-                    return some(Whole { chunk: chunk, rest: r, last_update: self.game_time, inhabited: inhabited, spawn_due: due })
+                    return some(Whole { chunk: chunk, rest: r, last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left })
                 }
             },
             _ => {},
@@ -7627,6 +7676,7 @@ impl Level {
             chunk = some(Shared(self.columns.live[k].copy()))
         }
         var rest = self.columns.rests.copied(k)
+        var upgrade_left: Upgrade? = none
         match self.columns.slots[k] {
             Body.Saved(s) => {
                 if not s.whole {
@@ -7635,6 +7685,7 @@ impl Level {
                 if chunk == none {
                     chunk = some(s.chunk.copy())
                 }
+                upgrade_left = s.upgrade.copy()
             },
             Body.Flat => {
                 if rest == none {
@@ -7655,7 +7706,7 @@ impl Level {
         if self.old_chunk(k) {
             r = self.with_blending(k, r)
         }
-        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited.get(k) ?? 0, spawn_due: self.spawn_due.contains(k) })
+        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited.get(k) ?? 0, spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left })
     }
 
     /// The chunk at `pos` had a tick where mobs may spawn in it, `incrementInhabitedTime`, which
@@ -9290,6 +9341,14 @@ impl BlockLevel for Level {
         try post(f, mut self, String("minecraft:block_destroy"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, by, some(state))
     }
 
+    // `ChestBlockEntity.swapContents`: the two chests' items swapped, each as it saves them.
+    fn swap_chest_items(mut self, x: i32, y: i32, z: i32, ox: i32, oy: i32, oz: i32) {
+        let one = items_of(self.block_entity_tag(x, y, z))
+        let two = items_of(self.block_entity_tag(ox, oy, oz))
+        self.set_block_entity_value(x, y, z, "Items", two)
+        self.set_block_entity_value(ox, oy, oz, "Items", one)
+    }
+
     // `Level.setBlock` (D321, D326): in the world's height and a full chunk, the block's state
     // set, as `LevelChunk.setBlockState` sets it, with the heightmaps, in the chunk's own copy;
     // the chunk marked unsaved, and its kept packet dropped, as the next player to be sent it is
@@ -10635,6 +10694,10 @@ impl BlockAccess for Level {
     fn schedule_fluid(mut self, fluid: u32, x: i32, y: i32, z: i32) {
         let delay = if fluid == FLOWING_LAVA or fluid == LAVA_FLUID { self.lava_delay } else { 5 }
         self.schedule_fluid_tick(fluid, x, y, z, delay, 0)
+    }
+
+    fn schedule_fluid_at(mut self, fluid: u32, x: i32, y: i32, z: i32, delay: i32, priority: i32) {
+        self.schedule_fluid_tick(fluid, x, y, z, delay, priority)
     }
 
     // `hasScheduledTick` of the block `block`.

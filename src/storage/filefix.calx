@@ -11,36 +11,35 @@
 /// The staged world takes the old one's place, and the old one is deleted.
 ///
 /// The fixes, in their order:
-/// - 1493 `LegacyStructureFileFix`, for worlds from before 1.13, which only checks that no such
-///   world's structures are left to move into its chunks, as Calcite doesn't port that;
+/// - 1493 `LegacyStructureFileFix`, for worlds from before 1.13, which moves the structures in
+///   their `data` folders into their chunks;
 /// - 4772 `ResourcePackLocationFileFix`, `DimensionStorageFileFix`, `PlayerStorageFileFix`,
 ///   `LevelDatToSavedDataFileFix` and `RemoveObsoleteFilesFileFix`;
 /// - 4773 `GeneratedStructuresRenameFileFix`;
 /// - 4899 `ReenableSpectatorsGenerateChunksInHardcoreWorldsFileFix`.
 module storage.filefix
 
-import datafix.fixes.{OLDEST, fix_level, fix_level_to, fix_player_to}
+import datafix.chunk.{ChunkContext, fix_chunk_to}
+import datafix.fixes.{fix_level, fix_level_to, fix_player_to}
+import datafix.saved.{fix_saved_data}
+import datafix.util.{string_at}
 import datafix.world_gen.{fix_world_gen_settings}
-import nbt.tag.{Accounter, Tag}
+import nbt.tag.{Accounter, Tag, read_unnamed}
 import protocol.ids.{DATA_VERSION, game_version}
 import server.log.{Entry}
 import std.c.{CLibrary}
 import std.crypto.{random_bytes}
 import std.env.{os}
 import std.fs.{FsError, Kind, is_file, kind, make_dir, read, read_text, remove_dir, remove_dir_all, remove_file, rename, separator, walk, write, write_text}
+import storage.region.{Compression, Stored, encode, file_name, index_of, region_of, stored_in, unpack}
 import storage.world.{WorldFolder, exception, exists, gzipped, join, read_gzipped}
+import world.pos.{ChunkPos}
 
 /// The newest file fix's version, `latestFileFixerVersion`: a world saved before it is moved.
 pub const LATEST: i32 = 4899
 
 // The first file fix's version: a world saved before it is moved from the start.
 const INTRODUCED: i32 = 4772
-
-// The legacy structures whose saved data `LegacyStructureFileFix` reads, and
-// `RemoveObsoleteFilesFileFix` deletes with the village's.
-fn legacy() -> List<String> {
-    return ["Monument", "Stronghold", "Mineshaft", "Temple", "Mansion", "Fortress", "EndCity"]
-}
 
 /// `FileFixerUpper.requiresFileFixing`: whether a world saved at data version `version` is moved.
 pub fn requires_file_fixing(version: i32) -> bool {
@@ -537,7 +536,7 @@ fn apply_fixes(tree: mut Tree, loaded: i32, now: i64, lines: mut List<Entry>) ! 
     tree.total += 1
     let root = List<String>()
     if from < 1493 {
-        try legacy_structures(tree, mut lines)
+        try legacy_structures(mut tree, mut lines)
         tree.finish(mut lines)
     }
     if from < 4772 {
@@ -577,37 +576,229 @@ fn apply_fixes(tree: mut Tree, loaded: i32, now: i64, lines: mut List<Entry>) ! 
     _ = take_at(mut tree.root, names([], "session.lock"), 0)
 }
 
-// `LegacyStructureFileFix`: a world from before 1.13 keeps its structures in `data/<name>.dat`
-// until they're moved into its chunks. Calcite doesn't port that, so fails such a world as
-// unimplemented; with nothing to move, the fix does nothing but read level.dat.
-fn legacy_structures(tree: Tree, lines: mut List<Entry>) ! Failure {
-    let level = names([], "level.dat")
-    match tree.read(level) {
-        ok(some(_)) => {},
-        ok(none) => {
-            lines.push(Entry.error("Missing file: {shown(level)}"))
-            return
-        },
+// What `LegacyStructureFileFix` puts in a chunk, its `LegacyStructureData`: the starts in it by
+// their names, and the positions of the starts within 8 chunks of it, by theirs.
+struct LegacyData {
+    pos: ChunkPos
+    starts: JavaHashMap<String, Tag>
+    indexes: JavaHashMap<String, List<i64>>
+}
+
+// `LegacyStructureFileFix`: a world from before 1.13 keeps its structures in `data/<name>.dat`,
+// each dimension's in its own. Each start goes into the chunk it starts in, and its position into
+// each chunk within 8 of that one, as the chunk's `Structures`, the chunk upgraded to 1493 first
+// as `ChunkNbt.updateChunk` upgrades it, and a chunk that isn't there left out. Without a
+// level.dat nothing is done.
+//
+// Vanilla reads a file's `Features` into a `HashMap` keyed by `Dynamic`s, whose hashes are the
+// `NbtOps` instance's identity hash plus the name's, so its order, and so the order of the
+// positions in a chunk's references to two starts of the same structure, changes from one run to
+// the next. Calcite takes them in the order of `Features` itself.
+fn legacy_structures(tree: mut Tree, lines: mut List<Entry>) ! Failure {
+    let level = match try read_level(tree, 1493, mut lines) {
+        some(l) => l,
+        none => return,
+    }
+    let name = string_at(level, "generatorName") ?? String("buffet")
+    let generator = if name == "flat" { "minecraft:flat" } else if name == "debug_all_block_states" { "minecraft:debug" } else { "minecraft:noise" }
+    let overworld: List<str> = ["Monument", "Stronghold", "Mineshaft", "Temple", "Mansion"]
+    let nether: List<str> = ["Fortress"]
+    let end: List<str> = ["EndCity"]
+    let dims: List<(str, List<str>, str, str)> = [("region", overworld, "minecraft:overworld", generator), ("DIM-1/region", nether, "minecraft:the_nether", "minecraft:noise"), ("DIM1/region", end, "minecraft:the_end", "minecraft:noise")]
+    // Every dimension's files read first, as vanilla counts the chunks before it writes any.
+    var found = List<List<LegacyData>>()
+    for (_, files, _, _) in dims {
+        var structures = List<LegacyData>()
+        var at = Map<i64, usize>()
+        for s in files {
+            let bytes = match try tree.read(names([], "data/{s}.dat")) {
+                some(b) => b,
+                none => continue,
+            }
+            var accounter = Accounter.unlimited()
+            let root = match read_gzipped(bytes, mut accounter) {
+                ok(r) => r,
+                err(e) => {
+                    fail Failure.Io(e)
+                },
+            }
+            let from = version_of(root)
+            let fixed = match fix_saved_data(String("structure_feature_indices"), root, from, 1493) {
+                ok(some(f)) => f,
+                ok(none) => {
+                    fail Failure.Other("Unimplemented: legacy structures' data/{s}.dat, on which vanilla's data fixer throws")
+                },
+                err(e) => {
+                    fail Failure.Other(e)
+                },
+            }
+            extract_structures(compound_at(compound_at(fixed, "data"), "Features"), mut structures, mut at)
+        }
+        tree.total += i32.wrap(structures.len())
+        found.push(structures)
+    }
+    var d: usize = 0
+    for (folder, _, dimension, gen) in dims {
+        let context = ChunkContext { dimension: String(dimension), generator: some(String(gen)) }
+        try store_structures(mut tree, names([], folder), found[d], context, mut lines)
+        d += 1
+    }
+}
+
+// `ChunkPos.pack`.
+fn pack(x: i32, z: i32) -> i64 {
+    return (i64(x) & 0xFFFFFFFF) | ((i64(z) & 0xFFFFFFFF) << 32)
+}
+
+// `extractLegacyStructureData`: each feature of `features` with an `id`, or with a first piece of
+// a legacy temple's or igloo's, whose `id` is then the structure's, as a start in its chunk and a
+// reference in each within 8 of it.
+fn extract_structures(features: JavaHashMap<String, Tag>, structures: mut List<LegacyData>, at: mut Map<i64, usize>) {
+    for (_, value) in features {
+        let Tag.Compound(m) = value.copy() else continue
+        var f = m
+        let x = if f.contains("ChunkX") { f["ChunkX"].number_int() ?? 0 } else { 0 }
+        let z = if f.contains("ChunkZ") { f["ChunkZ"].number_int() ?? 0 } else { 0 }
+        var piece = String()
+        if f.contains("Children") {
+            if let Tag.List(items) = f["Children"] {
+                if not items.is_empty() {
+                    if let Tag.Compound(first) = items[0] {
+                        piece = string_at(first, "id") ?? String()
+                    }
+                }
+            }
+        }
+        let renamed = if piece == "Iglu" { "Igloo" } else if piece == "TeDP" { "Desert_Pyramid" } else if piece == "TeJP" { "Jungle_Pyramid" } else if piece == "TeSH" { "Swamp_Hut" } else { "" }
+        if renamed != "" {
+            f.insert(String("id"), Tag.Str(String(renamed)))
+        }
+        let id = string_at(f, "id") else continue
+        let start = pack(x, z)
+        let i = legacy_data(mut structures, mut at, x, z)
+        structures[i].starts.insert(id.copy(), Tag.Compound(f))
+        for nx in x - 8..x + 9 {
+            for nz in z - 8..z + 9 {
+                let j = legacy_data(mut structures, mut at, nx, nz)
+                if let list = mut structures[j].indexes.find(id) {
+                    list.push(start)
+                } else {
+                    structures[j].indexes.insert(id.copy(), [start])
+                }
+            }
+        }
+    }
+}
+
+// The place in `structures` of the chunk at `x`, `z`'s, made if it isn't there.
+fn legacy_data(structures: mut List<LegacyData>, at: mut Map<i64, usize>, x: i32, z: i32) -> usize {
+    let key = pack(x, z)
+    if let i = at.get(key) {
+        return i
+    }
+    structures.push(LegacyData { pos: ChunkPos { x: x, z: z }, starts: JavaHashMap<String, Tag>(), indexes: JavaHashMap<String, List<i64>>() })
+    at.insert(key, structures.len() - 1)
+    return structures.len() - 1
+}
+
+// `storeLegacyStructureDataToChunks`: each chunk of `structures` in `folder`'s region files that
+// is there, upgraded and given its structures, and its region file written again.
+fn store_structures(tree: mut Tree, folder: List<String>, structures: List<LegacyData>, context: ChunkContext, lines: mut List<Entry>) ! Failure {
+    var files = List<String>()
+    var by_file = Map<String, List<usize>>()
+    for i in 0..structures.len() {
+        let file = file_name(structures[i].pos)
+        if let list = mut by_file.find(file) {
+            list.push(i)
+        } else {
+            files.push(file.copy())
+            by_file.insert(file, [i])
+        }
+    }
+    for file in files {
+        let p = child(folder, file)
+        let entries = by_file[file].copy()
+        let bytes = match try tree.read(p) {
+            some(b) => b,
+            none => {
+                for _ in entries {
+                    tree.finish(mut lines)
+                }
+                continue
+            },
+        }
+        var replaced = Map<usize, List<u8>>()
+        for i in entries {
+            let data = structures[i].copy()
+            let index = index_of(data.pos)
+            if let stored = stored_in(bytes, index) {
+                if let chunk = try read_chunk(data.pos, stored, mut lines) {
+                    let from = version_of(chunk)
+                    let upgraded = match fix_chunk_to(chunk, from, ChunkContext { dimension: context.dimension.copy(), generator: context.generator.copy() }, 1493) {
+                        ok(some(c)) => c,
+                        ok(none) => {
+                            fail Failure.Other("Unimplemented: a chunk on which vanilla's data fixer throws as 1493's file fix of legacy structures upgrades it")
+                        },
+                        err(e) => {
+                            fail Failure.Other(if e.starts_with("Unimplemented") { e } else { "Unimplemented: {e}" })
+                        },
+                    }
+                    var root = upgraded
+                    var level = compound_at(root, "Level")
+                    var structure = compound_at(level, "Structures")
+                    var starts = compound_at(structure, "Starts")
+                    var references = compound_at(structure, "References")
+                    for (id, v) in data.starts {
+                        starts.insert(id.copy(), v.copy())
+                    }
+                    for (id, positions) in data.indexes {
+                        references.insert(id.copy(), Tag.LongArray(positions.copy()))
+                    }
+                    structure.insert(String("Starts"), Tag.Compound(starts))
+                    structure.insert(String("References"), Tag.Compound(references))
+                    level.insert(String("Structures"), Tag.Compound(structure))
+                    root.insert(String("Level"), Tag.Compound(level))
+                    var raw = List<u8>()
+                    Tag.Compound(root).write_unnamed(mut raw)
+                    replaced.insert(index, encode(raw, Compression.Deflate))
+                }
+            }
+            tree.finish(mut lines)
+        }
+        if replaced.is_empty() {
+            continue
+        }
+        var chunks = List<(usize, List<u8>)>()
+        for index in 0usize..1024 {
+            if let b = replaced.find(index) {
+                chunks.push((index, b.copy()))
+            } else if let s = stored_in(bytes, index) {
+                if not s.sectors.is_empty() {
+                    chunks.push((index, s.sectors.copy()))
+                }
+            }
+        }
+        try tree.write(p, region_of(chunks))
+    }
+}
+
+// A chunk's data as `RegionFileStorage.read` reads it, or `none` if it can't be read; what
+// vanilla's reading throws, which fails the fix, Calcite doesn't port.
+fn read_chunk(pos: ChunkPos, stored: Stored, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? ! Failure {
+    let raw = match unpack(pos, stored, mut lines) {
+        ok(some(r)) => r,
+        ok(none) => return none,
         err(e) => {
-            fail e
+            fail Failure.Other("Unimplemented: a chunk that can't be read ({e.exception}: {e.message}) as 1493's file fix of legacy structures reads it")
         },
     }
-    for s in legacy() {
-        let p = names([], "data/{s}.dat")
-        let bytes = match tree.read(p) {
-            ok(some(b)) => b,
-            _ => continue,
-        }
-        var accounter = Accounter.unlimited()
-        let file = match read_gzipped(bytes, mut accounter) {
-            ok(f) => f,
-            err(_) => continue,
-        }
-        let data = compound_at(file, "data")
-        let features = compound_at(data, "Features")
-        if not features.is_empty() {
-            fail Failure.Other("Unimplemented: the structures of a world from before 1.13 in data/{s}.dat, which vanilla's file fixer moves into its chunks")
-        }
+    var at: usize = 0
+    var accounter = Accounter.unlimited()
+    return match read_unnamed(raw, mut at, mut accounter) {
+        ok(Tag.Compound(c)) => some(c),
+        _ => {
+            fail Failure.Other(String("Unimplemented: a chunk that isn't a compound as 1493's file fix of legacy structures reads it"))
+        },
     }
 }
 
@@ -838,22 +1029,8 @@ fn player_uuid(tree: mut Tree, p: own Tag) -> Tag ! Failure {
             fail Failure.Other(String("Unimplemented: a level.dat Player that isn't a compound, which vanilla's file fixer upgrades"))
         },
     }
+    // From its own data version, -1 without one.
     let from = version_of(m)
-    if from < OLDEST {
-        // Vanilla upgrades it from its own data version, -1 without one, which Calcite can't;
-        // a UUID it has already, which no fix since changes, is used as it is.
-        if m.contains("UUID") {
-            match m["UUID"] {
-                Tag.IntArray(ints) => {
-                    if ints.len() == 4 {
-                        return Tag.IntArray(ints.copy())
-                    }
-                },
-                _ => {},
-            }
-        }
-        fail Failure.Other("Unimplemented: a level.dat Player from data version {from}, older than the {OLDEST} Calcite upgrades from")
-    }
     let fixed = match fix_player_to(m, from, 4772) {
         ok(some(f)) => f,
         ok(none) => {
