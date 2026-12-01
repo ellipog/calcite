@@ -72,6 +72,7 @@ import server.layout.{Layout, Placed}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, Heard, Level, LevelEvent, LevelParticles, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, VERSION_SHIFT, Vehicle, region_about, section_key}
 import server.link.{FileRead, Input, Link, Report}
 import server.functions.{Function, FunctionFiles, instantiate, read_function}
+import server.gate.{GATE_GIVE_UP_NS, gate_ack, packet_is}
 import server.log.{Entry, Look}
 import server.pregen.{Choice, Run, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
 import server.management.{Job, ToManagement}
@@ -437,6 +438,10 @@ struct Connection {
     // them out before it disconnects them: they're out of the world, and wait only to be told
     // they're gone (CAL-509).
     listed_out: bool = false
+    // With `rig-gate`, the time packets it's been sent in play, and how many its client's said
+    // it's read, `calcite:ack/N`, which the next tick waits for (CAL-539).
+    times_sent: u64 = 0
+    times_read: u64 = 0
 }
 
 // Where a joining player goes, as vanilla's `PrepareSpawnTask` works it out: the search for the
@@ -2458,6 +2463,10 @@ pub struct Network {
     tick_time_subscribers: List<usize> = List<usize>()
     last_tick_start: u64? = none
     last_tick_took: u64 = 0
+    // With `rig-gate`, when the next tick began to wait for the players' acks, on the caller's
+    // clock, and what the loop's to log of the last wait (CAL-539).
+    gate_since: u64? = none
+    gate_note: String? = none
     // The server's key pair and its public key as the client is sent it, once the first online
     // login needs them, from the queue they come on from the thread making them.
     key: RsaKey?
@@ -4382,6 +4391,61 @@ impl Network {
         self.ticked(now)
         self.record_starts()
         self.management_turn()
+    }
+
+    /// With `rig-gate`, whether the next tick waits, at `now` on the caller's clock: a player's
+    /// client hasn't yet said, `calcite:ack/N`, that it's read each time packet it was sent, so
+    /// what the rig's bot sends on reading one comes before the tick however late it's sent, as
+    /// the rig's agent has vanilla's `waitUntilNextTick` wait (CAL-539). The caller handles what
+    /// comes meanwhile as it always does. A client that's said nothing for `GATE_GIVE_UP_NS` is
+    /// let go. Neither the wait nor the letting go changes what a replay does: it has the ticks
+    /// where they came.
+    pub fn gate_shut(mut self, now: u64) -> bool {
+        if not self.world.settings.rig_gate {
+            return false
+        }
+        var behind = List<usize>()
+        for slot in 0..self.connections.len() {
+            if let c = self.connections[slot] {
+                if in_world(c) and not c.closing and not c.gone and c.times_read < c.times_sent {
+                    behind.push(slot)
+                }
+            }
+        }
+        let since = self.gate_since
+        if behind.is_empty() {
+            if let from = since {
+                self.gate_note = some("the gate held the tick {(now - from) / 1000000} ms for its players' acks")
+            }
+            self.gate_since = none
+            return false
+        }
+        let from = since else {
+            self.gate_since = some(now)
+            return true
+        }
+        if now - from < GATE_GIVE_UP_NS {
+            return true
+        }
+        var who = String()
+        for slot in behind {
+            var con = self.connections[slot].take() else continue
+            let name = match con.name {
+                some(n) => n.copy(),
+                none => String("?"),
+            }
+            who.push_str(" {name} ({con.times_read} of {con.times_sent})")
+            con.times_read = con.times_sent
+            self.connections[slot] = some(con)
+        }
+        self.gate_note = some("no ack in {(now - from) / 1000000} ms from{who}; the tick goes on")
+        self.gate_since = none
+        return false
+    }
+
+    /// What the caller's to log of the gate's last wait, once (CAL-539).
+    pub fn take_gate_note(mut self) -> String? {
+        return self.gate_note.take()
     }
 
     fn ticked(mut self, now: u64) {
@@ -46298,8 +46362,19 @@ impl Network {
             },
             // Plugin channels, pongs and custom click actions are for plugins, so far, and the
             // resource pack was settled in configuration. A client that has loaded the world
-            // counts as loaded from the start, as vanilla's joining player does.
-            PlayIn.CustomPayload(_) => return true,
+            // counts as loaded from the start, as vanilla's joining player does. With `rig-gate`,
+            // `calcite:ack/N` says the client's read N time packets, which the next tick waits for
+            // (CAL-539).
+            PlayIn.CustomPayload(c) => {
+                if self.world.settings.rig_gate {
+                    if let n = gate_ack(c.channel.namespace.copy(), c.channel.path.copy()) {
+                        if n > con.times_read {
+                            con.times_read = n
+                        }
+                    }
+                }
+                return true
+            },
             PlayIn.Pong(_) => return true,
             PlayIn.ResourcePack(_) => return true,
             PlayIn.CustomClickAction(_) => return true,
@@ -74415,6 +74490,11 @@ impl Network {
         // sends each score as it's awarded (CAL-164).
         if con.player.stats.has_scored() {
             self.stat_scores(mut con)
+        }
+        // With `rig-gate`, a time packet in play counts toward what the next tick waits for its
+        // client to say it's read (CAL-539).
+        if self.world.settings.rig_gate and con.outbound == State.Play and packet_is(packet, ClientboundSetTime.id(State.Play)) {
+            con.times_sent += 1
         }
         self.link.sent(con.conn, packet)
         con.out.packet(packet)

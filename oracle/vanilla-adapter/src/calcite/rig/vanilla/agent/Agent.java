@@ -26,7 +26,9 @@ import java.security.ProtectionDomain;
  * makes to a tape.
  *
  * <p>Started as
- * {@code -javaagent:agent.jar=seed=N[,tape=PATH][,reseed=T][,reseed:LEVEL=T]...[,ticks=S][,trace=PATH[,controls]][,mobtape=ID]...}.
+ * {@code -javaagent:agent.jar=seed=N[,tape=PATH][,reseed=T][,reseed:LEVEL=T]...[,ticks=S][,trace=PATH[,controls]][,mobtape=ID]...[,gate]}.
+ * With {@code gate}, the next tick waits for the players' clients to say they've read each time
+ * packet they were sent, {@link Gate} (CAL-539).
  * Each {@code ServerLevel}'s constructor, once {@code Level}'s returns, calls {@link Levels#made},
  * which seeds the level's random with {@code mixStafford13(N ^ name.hashCode())}, with the name
  * the dimension's, such as {@code minecraft:overworld}, and sets the entity counter back to 0 as
@@ -79,6 +81,8 @@ public final class Agent {
     private static final String LIVING = "net/minecraft/world/entity/LivingEntity";
     private static final String REGION = "net/minecraft/server/level/WorldGenRegion";
     private static final String SERVER = "net/minecraft/server/MinecraftServer";
+    private static final String COMMON = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
+    private static final String GAME = "net/minecraft/server/network/ServerGamePacketListenerImpl";
 
     private Agent() {
     }
@@ -97,6 +101,7 @@ public final class Agent {
         Path tape = null;
         Path trace = null;
         boolean controls = false;
+        boolean gate = false;
         long reseed = -1;
         for (String part : (arguments == null ? "" : arguments).split(",")) {
             if (part.isEmpty()) {
@@ -116,6 +121,7 @@ public final class Agent {
                 case "ticks" -> Levels.ticksAfter(Integer.parseInt(value));
                 case "trace" -> trace = Path.of(value);
                 case "controls" -> controls = true;
+                case "gate" -> gate = true;
                 case "mobtape" -> Entities.tapeMob(Integer.parseInt(value));
                 default -> throw new IllegalArgumentException("agent: unknown argument " + key);
             }
@@ -127,6 +133,10 @@ public final class Agent {
         Trace.start(trace, controls);
         Levels.reseedAt(reseed);
         inst.addTransformer(new Transformer());
+        // Turned on once the transformer's in place, as the gate's class names the server's.
+        if (gate) {
+            Gate.start();
+        }
     }
 
     private static final class Transformer implements ClassFileTransformer {
@@ -135,7 +145,7 @@ public final class Agent {
             if (!LEVEL.equals(name) && !LEGACY.equals(name) && !ENTITY.equals(name) && !PLAYER.equals(name)
                     && !PROVIDER.equals(name) && !SHUFFLING.equals(name) && !INSIDE.equals(name) && !LONG_JUMP.equals(name) && !PILLARS.equals(name)
                     && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name) && !REGION.equals(name)
-                    && !SERVER.equals(name)) {
+                    && !SERVER.equals(name) && !COMMON.equals(name) && !GAME.equals(name)) {
                 return null;
             }
             try {
@@ -149,6 +159,7 @@ public final class Agent {
                         : PILLARS.equals(name) ? pillars(cf, bytes) : CHUNKS.equals(name) ? chunks(cf, bytes)
                         : RAID.equals(name) ? raid(cf, bytes) : LIVING.equals(name) ? living(cf, bytes)
                         : REGION.equals(name) ? region(cf, bytes) : SERVER.equals(name) ? server(cf, bytes)
+                        : COMMON.equals(name) ? common(cf, bytes) : GAME.equals(name) ? game(cf, bytes)
                         : legacy(cf, bytes);
             } catch (Throwable t) {
                 // A transformer's exception is swallowed by the JVM, and the class loads unchanged,
@@ -510,10 +521,28 @@ public final class Agent {
     // a task of this tick for when there's time, or 3 ticks on, so a command or a chunk the bot's
     // machine was too busy to have in time landed a tick or more late; Calcite takes in all it's
     // given before each tick. The wait for the next tick still goes by the clock.
+    //
+    // With `gate`, waitUntilNextTick hands the server to Gate.await as it returns, which holds the
+    // next tick till the players' clients have said they've read the time packets they were sent
+    // (CAL-539).
     private static byte[] server(ClassFile cf, byte[] bytes) {
         ClassDesc owner = ClassDesc.ofInternalName(SERVER);
+        MethodTypeDesc withOne = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object);
         int[] swapped = {0};
+        int[] gated = {0};
         ClassTransform each = (cb, ce) -> {
+            if (ce instanceof MethodModel m && m.methodName().equalsString("waitUntilNextTick") && m.methodType().equalsString("()V")) {
+                CodeTransform gate = (b, e) -> {
+                    if (e instanceof ReturnInstruction) {
+                        b.aload(0);
+                        b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Gate"), "await", withOne);
+                        gated[0]++;
+                    }
+                    b.with(e);
+                };
+                cb.transformMethod(m, MethodTransform.transformingCode(gate));
+                return;
+            }
             if (!(ce instanceof MethodModel m) || !(m.methodName().equalsString("shouldRun")
                     || m.methodName().equalsString("pollTaskInternal"))) {
                 cb.with(ce);
@@ -533,6 +562,51 @@ public final class Agent {
         byte[] out = cf.transformClass(cf.parse(bytes), each);
         if (swapped[0] != 2) {
             throw new IllegalStateException("MinecraftServer's shouldRun and pollTaskInternal call haveTime " + swapped[0] + " times, not twice");
+        }
+        if (gated[0] != 1) {
+            throw new IllegalStateException("MinecraftServer's waitUntilNextTick returns in " + gated[0] + " places, not one");
+        }
+        return out;
+    }
+
+    // ServerCommonPacketListenerImpl.send(Packet, ChannelFutureListener), which every packet a
+    // listener sends goes through, hands the listener and the packet to Gate.sent as it starts
+    // (CAL-539).
+    private static byte[] common(ClassFile cf, byte[] bytes) {
+        return handing(cf, bytes, "send", "(Lnet/minecraft/network/protocol/Packet;Lio/netty/channel/ChannelFutureListener;)V",
+                "sent", "ServerCommonPacketListenerImpl's send");
+    }
+
+    // ServerGamePacketListenerImpl.handleCustomPayload, which does nothing, hands the listener and
+    // the packet to Gate.payload as it starts, on the connection's thread, as it's read (CAL-539).
+    private static byte[] game(ClassFile cf, byte[] bytes) {
+        return handing(cf, bytes, "handleCustomPayload", "(Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)V",
+                "payload", "ServerGamePacketListenerImpl's handleCustomPayload");
+    }
+
+    // The one method `name` of type `type` hands `this` and its first argument to Gate's `hook` as
+    // it starts.
+    private static byte[] handing(ClassFile cf, byte[] bytes, String name, String type, String hook, String what) {
+        MethodTypeDesc withTwo = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object, ConstantDescs.CD_Object);
+        int[] hooked = {0};
+        CodeTransform hand = new CodeTransform() {
+            @Override
+            public void atStart(CodeBuilder b) {
+                b.aload(0);
+                b.aload(1);
+                b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Gate"), hook, withTwo);
+                hooked[0]++;
+            }
+
+            @Override
+            public void accept(CodeBuilder b, CodeElement e) {
+                b.with(e);
+            }
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethodBodies(
+                m -> m.methodName().equalsString(name) && m.methodType().equalsString(type), hand));
+        if (hooked[0] != 1) {
+            throw new IllegalStateException(what + " was found " + hooked[0] + " times, not once");
         }
         return out;
     }

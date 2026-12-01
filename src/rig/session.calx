@@ -4,7 +4,13 @@
 /// Calcite's protocol code, as the bot benchmark's players are, but what it's sent is read with
 /// vanilla's own codecs (D145), so it agrees with neither server on a mistake.
 ///
-///     calx run --release src/rig/session.calx -- PORT VIEW SCENARIO OUT [MATE_OUT]
+///     calx run --release src/rig/session.calx -- [--late MS] PORT VIEW SCENARIO OUT [MATE_OUT]
+///
+/// In play, once it's read all that's come, it says how many time packets it's read, with a custom
+/// payload `calcite:ack/N`, after what it sent on reading them; the rig's agent holds vanilla's
+/// next tick till it comes, and `rig-gate` Calcite's, so a step the server's clock times comes in
+/// the same tick on both, however late it's sent. `--late MS` has it wait that long before it
+/// sends those steps, which shows it (CAL-539).
 ///
 /// The scenarios:
 ///
@@ -151,9 +157,11 @@ import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.builtin.{builtin_entries, builtin_names}
 import resources.identifier.{Identifier}
 import server.chunks.{in_view_count}
+import server.gate.{ack_channel}
 import std.env.{args}
 import std.fs.{write}
 import std.net.{Net, Conn, Event}
+import std.thread
 import std.time.{Instant}
 import world.modes.{Difficulty}
 import world.pos.{BlockPos}
@@ -362,6 +370,13 @@ struct Bot {
     answered_at: u64 = 0
     held: List<List<u8>> = List<List<u8>>()
     held_until: u64 = 0
+    // The time packets it's read in play, and how many of them it's said it's read, which each
+    // server's next tick waits for under the rig's gate (CAL-539).
+    times_read: u64 = 0
+    times_acked: u64 = 0
+    // With `--late MS`, how long it waits before it sends the steps a time packet makes due, as a
+    // machine too busy to send them at once would (CAL-539).
+    late_ns: u64 = 0
 }
 
 impl Bot {
@@ -380,6 +395,18 @@ impl Bot {
         if not self.closed {
             net.write(self.conn, self.codec.encode(p)!)
         }
+    }
+
+    // Says it's read the time packets it has, once what it sent on reading them is sent: a custom
+    // payload `calcite:ack/N`, which vanilla ignores, and for which the rig's agent holds vanilla's
+    // next tick, and `rig-gate` Calcite's, till it comes (CAL-539).
+    fn ack(mut self, net: Net) {
+        if self.state != State.Play or self.times_acked >= self.times_read {
+            return
+        }
+        self.times_acked = self.times_read
+        let said = packet(ServerboundCustomPayload { channel: ack_channel(self.times_read), payload: [] }, State.Play)
+        self.send(net, said)
     }
 
     fn record(mut self, state: u8, bytes: List<u8>) {
@@ -422,7 +449,12 @@ impl Bot {
         loop {
             let body = match self.codec.next() {
                 ok(some(b)) => b,
-                ok(none) => return,
+                // All that's come is read: it says it's read the time packets among it, after
+                // what it sent on them (CAL-539).
+                ok(none) => {
+                    self.ack(net)
+                    return
+                },
                 err(_) => {
                     self.mark(String("undecodable"))
                     self.closed = true
@@ -480,9 +512,22 @@ impl Bot {
                         }
                         let first = String(if self.watching() { "watch" } else { "join" })
                         self.step(first, now)
+                        // A Mate whose steps only mark the bot's by the server's clock has them
+                        // from the start of play, so each comes on the same `set_time` on both
+                        // servers, where waiting for it to load and settle by the wall clock had
+                        // the first come on another when the bot ran late (CAL-539).
+                        let steps = steps_of(self.scenario)
+                        if self.scenario.ends_with("-mate") and steps.len() == 1 and marks_only(steps[0].copy()) {
+                            for p in steps[0].packets {
+                                self.send_dug(net, p)
+                            }
+                        }
                     }
                 },
                 State.Play => {
+                    if name == "set_time" {
+                        self.times_read += 1
+                    }
                     if name == "keep_alive" {
                         self.send(net, packet(ServerboundKeepAlive { challenge: r.i64()! }, State.Play))
                     } else if name == "ping" {
@@ -633,6 +678,11 @@ impl Bot {
                         if self.mate_at >= 0 and time >= self.mate_at {
                             self.mate_due = true
                         }
+                        // With `--late`, what's due goes late, as a busy machine would send it
+                        // (CAL-539).
+                        if self.late_ns > 0 and not self.timed.is_empty() and self.timed[0].0 <= time {
+                            unsafe { thread.sleep(self.late_ns) }
+                        }
                         while not self.timed.is_empty() and self.timed[0].0 <= time {
                             let (_, step, act) = self.timed.remove(0)
                             if not step.is_empty() {
@@ -643,6 +693,7 @@ impl Bot {
                         if self.timed.is_empty() and self.leave_at >= 0 and time >= self.leave_at {
                             self.left_at = time
                             self.step(String("leave"), now)
+                            self.ack(net)
                             net.close(self.conn)
                             self.closed = true
                             self.done = true
@@ -655,6 +706,7 @@ impl Bot {
                         } else if time >= self.joined_at + WATCH {
                             self.left_at = time
                             self.step(String("leave"), now)
+                            self.ack(net)
                             net.close(self.conn)
                             self.closed = true
                             self.done = true
@@ -20947,9 +20999,17 @@ fn creative_slots() -> List<(i16, List<u8>)> {
 }
 
 fn main() {
-    let given = args()
+    // `--late MS` first has the bot wait that long before it sends the steps a time packet makes
+    // due, as a busy machine would, which the rig's gate makes come in the same tick anyway
+    // (CAL-539).
+    var given = args()
+    var late_ms: u64 = 0
+    if given.len() >= 2 and given[0] == "--late" {
+        late_ms = number(given[1].copy())
+        given = given[2..given.len()]
+    }
     if given.len() != 4 and given.len() != 5 {
-        panic("usage: session PORT VIEW SCENARIO OUT [MATE_OUT]")
+        panic("usage: session [--late MS] PORT VIEW SCENARIO OUT [MATE_OUT]")
     }
     let port = u16.wrap(number(given[0]))
     let view_chunks = u64(in_view_count(i32.wrap(number(given[1]))))
@@ -20964,6 +21024,7 @@ fn main() {
     let start = unsafe { Instant.now() }
     var bots = List<Bot>()
     bots.push(new_bot(net, port, scenario.copy(), String("Bot")))
+    bots[0].late_ns = late_ms * 1000000
     if has_mate(scenario) {
         bots[0].mate_at = 100
     }
@@ -20974,6 +21035,7 @@ fn main() {
         // Mate joins once the bot's seen the game time it's to (CAL-162).
         if bots.len() == 1 and bots[0].mate_due {
             bots.push(new_bot(net, port, "{scenario}-mate", String("Mate")))
+            bots[1].late_ns = late_ms * 1000000
             bots[1].start(net, port)
         }
         let now = unsafe { Instant.now() }.nanos_since(start)
@@ -21096,6 +21158,20 @@ fn new_bot(net: Net, port: u16, scenario: own String, name: own String) -> Bot {
         }
     }
     return bot
+}
+
+// Whether `d` holds nothing but marks by the server's clock and the leave, as a Mate's steps that
+// mark the bot's do (CAL-539).
+fn marks_only(d: Dig) -> bool {
+    var left = false
+    for p in d.packets {
+        match p {
+            Dug.Mark(_, _) => {},
+            Dug.Leave(_) => left = true,
+            _ => return false,
+        }
+    }
+    return left
 }
 
 // Whether every bot's done.
