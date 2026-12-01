@@ -3039,13 +3039,19 @@ struct Blow {
 /// `doPostAttackEffectsWithItemSource` (CAL-547): the slot of what it wears it's at, and how far
 /// through that; then the weapon as it was before, `getWeaponItem`, and how far through that; and
 /// whether it's all done. `post_attack` stops after each `explode` or `run_function` so its
-/// caller can give back what it lent while the effect goes off.
+/// caller can give back what it lent while the effect goes off; and at the weapon's
+/// `damage_entity` on what it hurt, `hurt`, its type and amount, for its caller to hurt it with,
+/// the weapon's effects after it kept, `pending`, and whether the weapon's are done once they are
+/// (CAL-584).
 struct PostCursor {
     slot: usize = 0
     worn: EffectCursor = EffectCursor {}
     weapon: Tag? = none
     held: EffectCursor = EffectCursor {}
     done: bool = false
+    hurt: (String, f32)? = none
+    pending: List<PostAttack> = List<PostAttack>()
+    held_done: bool = false
 }
 
 /// How far `Projectile.applyOnProjectileSpawned` has got (CAL-559): through the effects of what
@@ -5296,12 +5302,32 @@ impl Network {
             // item codecs back for its commands meanwhile (CAL-410).
             self.levels[d].runs_commands = true
             self.levels[d].start_block_ticks()
+            // What hoppers reach of its entities, lent where a dispenser, dropper or crafter is to
+            // tick, for the container entity in front of it, and put back while a command block
+            // runs (CAL-585).
+            let lends = self.levels[d].ticks_droppers()
+            if lends {
+                let es = self.take_entities(d)
+                self.levels[d].hopper_world = some(es.list.hopper_world())
+                self.put_entities(d, es)
+            }
             loop {
                 let due = self.levels[d].resume_block_ticks() else break
                 self.items = self.levels[d].items.take()
+                if lends {
+                    self.hopper_world_back(d)
+                }
                 let (cx, cy, cz) = due
                 self.tick_due(d, cx, cy, cz)
+                if lends {
+                    let es = self.take_entities(d)
+                    self.levels[d].hopper_world = some(es.list.hopper_world())
+                    self.put_entities(d, es)
+                }
                 self.levels[d].items = self.items.take()
+            }
+            if lends {
+                self.hopper_world_back(d)
             }
             self.items = self.levels[d].items.take()
             self.levels[d].run_fluid_ticks()
@@ -13413,11 +13439,14 @@ impl Network {
     }
 
     // `Player.openMenu` of the container `o` opens (CAL-144): the menu they have open closed
-    // first, `closeContainer`; the next container ID, from 1 to 100; each of its containers'
-    // loot made for them, `createMenu`'s `unpackLootTable` (CAL-295); the menu made, whose
-    // `startOpen` counts them, unless they're a spectator, its sounds sent at once; then
-    // `ClientboundOpenScreenPacket` with its type and title, and the whole menu sent,
-    // `setSynchronizer`.
+    // first, `closeContainer`; the next container ID, from 1 to 100; where it's locked and their
+    // main hand doesn't hold each lock's item predicate, unless they're a spectator,
+    // `LockCode.canUnlock`, no menu, but `sendChestLockedNotifications`: `container.isLocked` with
+    // its title over their hotbar, then `block.chest.locked` where it says, sent at once
+    // (CAL-581); each of its containers' loot made for them, `createMenu`'s `unpackLootTable`
+    // (CAL-295); the menu made, whose `startOpen` counts them, unless they're a spectator, its
+    // sounds sent at once; then `ClientboundOpenScreenPacket` with its type and title, and the
+    // whole menu sent, `setSynchronizer`.
     fn open_container(mut self, con: mut Connection, o: Opening) {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return
@@ -13429,6 +13458,13 @@ impl Network {
             self.close_and_tell(mut con)
         }
         con.player.container_counter = con.player.container_counter % 100 + 1
+        if not o.locks.is_empty() and con.player.mode != GameType.Spectator and not self.unlocks(con, o.locks) {
+            self.send(mut con, ClientboundSystemChat { content: Component.translatable(String("container.isLocked"), [o.title.copy()]), overlay: true }, State.Play)
+            let (lx, ly, lz) = o.locked_at
+            self.levels[d].play_sound_at(lx, ly, lz, String("block.chest.locked"), 1.0f32, 1.0f32)
+            self.send_level_events_with(d, mut con)
+            return
+        }
         if not o.ender {
             for p in o.parts {
                 self.unpack_for(mut con, p.x, p.y, p.z)
@@ -13471,6 +13507,26 @@ impl Network {
         // `inventory_changed` for each stack of the player's inventory (CAL-164).
         self.listen_container(mut con)
         self.send_container(mut con)
+    }
+
+    // Whether the player's main hand holds each of `locks`, `LockCode.unlocksWith`, an item
+    // predicate's `ItemPredicate.test` (CAL-581). What loot can't test is said to be missing, and
+    // doesn't.
+    fn unlocks(mut self, con: Connection, locks: List<Tag>) -> bool {
+        let d = con.player.dim
+        let shared = self.levels[d].world_loot() else return false
+        let held = con.player.inventory.selected(con.player.selected)
+        var missing = List<String>()
+        var all = true
+        for lock in locks {
+            if all and not item_holds(shared.value, lock, held.copy(), mut missing) {
+                all = false
+            }
+        }
+        for m in missing {
+            self.levels[d].unimplemented(m)
+        }
+        return all
     }
 
     // `openCustomInventoryScreen` of the horse `horse` for the player (CAL-179): tamed, with
@@ -26590,7 +26646,7 @@ impl Network {
                     }
                 }
             }
-            if adventure and not self.adventure_breaks(d, s.item.copy(), block, true) {
+            if adventure and not self.adventure_breaks(d, f, s.item.copy(), s.state, true) {
                 return all
             }
             let owner = if by != none { s.owner } else { none }
@@ -26748,11 +26804,8 @@ impl Network {
         if free {
             return true
         }
-        let block = match self.levels[d].shared_env() {
-            some(env) => env.value.facts.block(s.state),
-            none => return false,
-        }
-        return self.adventure_breaks(d, s.can_break.copy(), block, false)
+        let env = self.levels[d].shared_env() else return false
+        return self.adventure_breaks(d, env.value.facts, s.can_break.copy(), s.state, false)
     }
 
     // Whether the projectile of the type `kind` is one of `#impact_projectiles`, which may break
@@ -26766,11 +26819,11 @@ impl Network {
         return items.holder_set_has("entity_type", Tag.Str(String("#minecraft:impact_projectiles")), id)
     }
 
-    // Whether `given` lets the block `block` be broken in adventure mode in the level `d`
+    // Whether `given` lets the block state `state` be broken in adventure mode in the level `d`
     // (CAL-491): a stack's `can_break`, `ItemStack.canBreakBlockInAdventureMode`, where `stack`,
     // else a projectile's own, `Projectile.canBreak`; none never does. What it can't test is said
     // to be missing.
-    fn adventure_breaks(mut self, d: usize, given: Tag?, block: u32, stack: bool) -> bool {
+    fn adventure_breaks(mut self, d: usize, f: Facts, given: Tag?, state: u32, stack: bool) -> bool {
         if given == none or not self.items_ready() {
             return false
         }
@@ -26778,9 +26831,9 @@ impl Network {
         var may = false
         if let items = self.items {
             if stack {
-                may = may_break_in_adventure(given, i32.wrap(block), items, mut missing)
+                may = may_break_in_adventure(given, f, state, items, mut missing)
             } else if let g = given {
-                may = adventure_allows(g, i32.wrap(block), items, mut missing)
+                may = adventure_allows(g, f, state, items, mut missing)
             }
         }
         for m in missing {
@@ -41889,7 +41942,7 @@ impl Network {
             // `getMenuProvider`: a container's menu, which a spectator opens without counting
             // (CAL-144).
             var missing = List<String>()
-            let found = match opening(f, mut self.levels[d], p.use_class(block), state, x, y, z, true, mut missing) {
+            let found = match opening(f, mut self.levels[d], p.use_class(block), state, x, y, z, true) {
                 ok(o) => o,
                 err(thrown) => {
                     missing.push(thrown.message)
@@ -45209,7 +45262,7 @@ impl Network {
             var missing = List<String>()
             var may = false
             if let items = self.items {
-                may = may_use_in_adventure(some(held.copy()), i32.wrap(f.block(clicked)), items, "minecraft:can_place_on", mut missing)
+                may = may_use_in_adventure(some(held.copy()), f, clicked, items, "minecraft:can_place_on", mut missing)
             }
             for m in missing {
                 self.levels[d].unimplemented(m)
@@ -47128,7 +47181,7 @@ impl Network {
         var missing = List<String>()
         var may = false
         if let items = self.items {
-            may = may_break_in_adventure(held, i32.wrap(f.block(state)), items, mut missing)
+            may = may_break_in_adventure(held, f, state, items, mut missing)
         }
         for m in missing {
             self.levels[con.player.dim].unimplemented(m)
@@ -49345,9 +49398,9 @@ impl Network {
     // who wields it and dealt the hit, as `effect_on_living` and `effect_on_player` do them
     // (CAL-493): fire aspect's `ignite`, bane of arthropods' `apply_mob_effect`, and the rest;
     // `change_item_damage` wears the weapon, whoever it's done to; `damage_entity` on the player
-    // is theirs, `self_damage`. `damage_entity` on what's lent out is said to be missing. It
-    // stops after an `explode` or a `run_function`, `at` saying how far it got, for the caller to
-    // give back what it lent while it goes off, then go on (CAL-547).
+    // is theirs, `self_damage`; on what's lent out, it stops there, `at.hurt`, for the caller to
+    // hurt it (CAL-584). It stops after an `explode` or a `run_function`, `at` saying how far it
+    // got, for the caller to give back what it lent while it goes off, then go on (CAL-547).
     fn post_attack(mut self, con: mut Connection, d: usize, living: mut Living, this: LootEntity, at: mut PostCursor) {
         let shared = self.levels[d].world_loot() else {
             at.done = true
@@ -49360,6 +49413,10 @@ impl Network {
         let Env { facts: f, .. } = env.value
         let params = damage_context(con, living, this)
         var missing = List<String>()
+        // The sounds and particles its effects make held back, as the player's connection is out
+        // of its slot, then sent them with the others, `send_level_events_with` (CAL-584).
+        let was_held = self.held_effects
+        self.held_effects = true
         // It's lent out, so where what it wears hurts the player, the hurt's and the death's
         // triggers and the death's kill credit find it as `lent_mob` (CAL-164).
         let was_lent = self.lent_mob.take()
@@ -49387,7 +49444,12 @@ impl Network {
         self.lent_mob = was_lent
         var done = List<PostAttack>()
         if not stopped {
-            if let held = at.weapon.copy() {
+            if not at.pending.is_empty() {
+                // What came after the weapon's last `damage_entity` on it (CAL-584).
+                done = at.pending.copy()
+                at.pending = List<PostAttack>()
+                at.done = at.held_done
+            } else if let held = at.weapon.copy() {
                 var random = self.levels[d].lend_level_random()
                 done = post_attack_until(shared.value, f, self.levels[d], mut random, held, 0, "attacker", params, mut at.held, mut missing)
                 self.levels[d].give_back_level_random(random)
@@ -49397,7 +49459,13 @@ impl Network {
             }
         }
         let me = some(con.player.entity_id)
-        for p in done {
+        var hurt_at: usize? = none
+        for i in 0..done.len() {
+            if hurt_at != none {
+                at.pending.push(done[i].copy())
+                continue
+            }
+            let p = done[i].copy()
             if let Attacked.ItemDamage(by) = p.what.copy() {
                 self.weapon_wear(mut con, truncated(by), mut missing)
                 continue
@@ -49410,12 +49478,24 @@ impl Network {
                 }
                 continue
             }
-            if let Attacked.Damage(_, low, high) = p.what.copy() {
-                _ = living.body.random.next_float() * (high - low) + low
-                missing.push(String("An enchantment's damage_entity on what a player's weapon hurt"))
+            if let Attacked.Damage(name, low, high) = p.what.copy() {
+                // `DamageEntity.apply`: its damage drawn from its random, `Mth.randomBetween`,
+                // then `hurtServer` of `new DamageSource(type, owner)`, which the caller does
+                // with what it lent, the effects after it kept till it has (CAL-584).
+                let amount = living.body.random.next_float() * (high - low) + low
+                at.hurt = some((name, amount))
+                hurt_at = some(i)
                 continue
             }
             self.effect_on_living(d, mut living, p.lv, p.what, me, mut missing)
+        }
+        if hurt_at != none and not at.pending.is_empty() {
+            at.held_done = at.done
+            at.done = false
+        }
+        self.held_effects = was_held
+        if not was_held {
+            self.send_level_events_with(d, mut con)
         }
         for m in missing {
             self.levels[d].unimplemented(m)
@@ -49424,14 +49504,22 @@ impl Network {
 
     // `post_attack` of the mob `mob`, lent out of the level `d`'s entities, which are in, hurt by
     // the player `con`, whose connection's out of its slot (CAL-547): both given back as each
-    // `explode` and `run_function` goes off, `con_mob_bursts`. Whether it's still there to give
-    // back.
+    // `explode` and `run_function` goes off, `con_mob_bursts`; and hurt by the weapon's
+    // `damage_entity` as thorns hurts it, `thorns_on`, where it comes to one (CAL-584). Whether
+    // it's still there to give back.
     fn post_attack_mob(mut self, con: mut Connection, d: usize, mob: mut Mob) -> bool {
         let it = mob.loot_entity()
         var at = PostCursor { weapon: weapon_of(con) }
         var here = true
         while here and not at.done {
             self.post_attack(mut con, d, mut mob.living, it.copy(), mut at)
+            if let (name, amount) = at.hurt.take() {
+                var missing = List<String>()
+                mob = self.thorns_on(mut con, d, mob.copy(), name, amount, mut missing)
+                for m in missing {
+                    self.levels[d].unimplemented(m)
+                }
+            }
             here = self.con_mob_bursts(mut con, d, mut mob)
         }
         return here
@@ -49447,6 +49535,9 @@ impl Network {
         var here = true
         while here and not at.done {
             self.post_attack(mut con, d, mut stand.living, it.copy(), mut at)
+            if at.hurt.take() != none {
+                self.levels[d].unimplemented(String("An enchantment's damage_entity on an armor stand a player's weapon hurt"))
+            }
             if gone {
                 self.stab_bursts(mut con, d)
             } else {
@@ -72926,7 +73017,7 @@ impl Network {
             var missing = List<String>()
             var may = false
             if let items = self.items {
-                may = may_use_in_adventure(some(held.copy()), i32.wrap(f.block(clicked)), items, "minecraft:can_place_on", mut missing)
+                may = may_use_in_adventure(some(held.copy()), f, clicked, items, "minecraft:can_place_on", mut missing)
             }
             for missed in missing {
                 self.levels[d].unimplemented(missed)
@@ -73208,7 +73299,7 @@ impl Network {
             var missing = List<String>()
             var may = false
             if let items = self.items {
-                may = may_use_in_adventure(some(held.copy()), i32.wrap(f.block(state)), items, "minecraft:can_place_on", mut missing)
+                may = may_use_in_adventure(some(held.copy()), f, state, items, "minecraft:can_place_on", mut missing)
             }
             for missed in missing {
                 self.levels[d].unimplemented(missed)

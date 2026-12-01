@@ -64,6 +64,12 @@ pub struct Opening {
     pub mount_slots: usize = 0
     /// The chest boat it's the chest of, by its entity ID, its 27 slots its own (CAL-315).
     pub vehicle: i32? = none
+    /// Its block entities' locks, each `LockCode`'s item predicate, which the player's main hand
+    /// must hold to all to open it, `canUnlock`; and where a refused player hears it's locked,
+    /// `sendChestLockedNotifications`: the block's middle, or between a large chest's halves
+    /// (CAL-581).
+    pub locks: List<Tag> = List<Tag>()
+    pub locked_at: (f64, f64, f64) = (0.0, 0.0, 0.0)
 }
 
 impl Opening {
@@ -111,12 +117,12 @@ impl Opening {
 /// `getMenuProvider`, which a spectator's opening doesn't count; or a crafting table's, as
 /// `CraftingTableBlock` opens it for anyone (CAL-147). `none` where it opens none: a
 /// chest with a block that conducts redstone above it or its other half; an ender chest under
-/// one, or for a spectator; and one whose loot is still to come, for a spectator. What opening it
-/// needs that Calcite doesn't have yet is put in `missing`, and it opens none.
-pub fn opening<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, kind: String, state: u32, x: i32, y: i32, z: i32, spectator: bool, missing: mut List<String>) -> Opening? ! Thrown {
+/// one, or for a spectator; and one whose loot is still to come, for a spectator. A locked one
+/// opens with its `locks`, which opening it tests (CAL-581).
+pub fn opening<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, kind: String, state: u32, x: i32, y: i32, z: i32, spectator: bool) -> Opening? ! Thrown {
     let block = f.block(state)
     if kind == "ChestBlock" {
-        return try chest_opening(f, level, state, x, y, z, spectator, mut missing)
+        return try chest_opening(f, level, state, x, y, z, spectator)
     }
     if kind == "CraftingTableBlock" {
         return some(Opening { kind: CRAFTING_MENU, menu_type: String("minecraft:crafting"), title: named("container.crafting"), parts: List<Part>(), at: some((x, y, z)) })
@@ -174,10 +180,10 @@ pub fn opening<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, kind: String
             return none
         }
         let tags = own_tags(f, level, block, x, y, z)
-        if not can_open(tags, spectator, mut missing) {
+        if not can_open(tags, spectator) {
             return none
         }
-        return some(Opening { kind: BEACON_MENU, menu_type: String("minecraft:beacon"), title: title_of(tags, "container.beacon"), parts: List<Part>(), at: some((x, y, z)) })
+        return some(Opening { kind: BEACON_MENU, menu_type: String("minecraft:beacon"), title: title_of(tags, "container.beacon"), parts: List<Part>(), at: some((x, y, z)), locks: locks_of([tags]), locked_at: middle(x, y, z) })
     }
     if kind == "EnderChestBlock" {
         if spectator or f.redstone_conductor(try level.state(f, x, y + 1, z)) {
@@ -246,32 +252,31 @@ pub fn opening<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, kind: String
     } else if kind != "BarrelBlock" {
         return none
     }
-    if not can_open(tags, spectator, mut missing) {
+    if not can_open(tags, spectator) {
         return none
     }
-    return some(Opening { kind: menu, menu_type: menu_type, title: title_of(tags, name), parts: [Part { x: x, y: y, z: z, slots: slots }], room: room, at: at })
+    return some(Opening { kind: menu, menu_type: menu_type, title: title_of(tags, name), parts: [Part { x: x, y: y, z: z, slots: slots }], room: room, at: at, locks: locks_of([tags]), locked_at: middle(x, y, z) })
 }
 
 // `ChestBlock.getMenuProvider`, `combine` with what blocks it, then `MENU_PROVIDER_COMBINER`: a
 // large chest's six rows, its halves the right's first, named for the first's custom name, else
 // the second's, else `container.chestDouble`, where both may be opened; else the chest's own
 // three rows.
-fn chest_opening<L: BlockAccess>(f: Facts, level: L, state: u32, x: i32, y: i32, z: i32, spectator: bool, missing: mut List<String>) -> Opening? ! Thrown {
+fn chest_opening<L: BlockAccess>(f: Facts, level: L, state: u32, x: i32, y: i32, z: i32, spectator: bool) -> Opening? ! Thrown {
     let halves = try chest_halves(f, level, state, x, y, z) else return none
     let block = f.block(state)
     if halves.len() == 1 {
         let tags = own_tags(f, level, block, x, y, z)
-        if not can_open(tags, spectator, mut missing) {
+        if not can_open(tags, spectator) {
             return none
         }
-        return some(Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x3"), title: title_of(tags, "container.chest"), parts: [Part { x: x, y: y, z: z, slots: 27 }] })
+        return some(Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x3"), title: title_of(tags, "container.chest"), parts: [Part { x: x, y: y, z: z, slots: 27 }], locks: locks_of([tags]), locked_at: middle(x, y, z) })
     }
     let (fx, fy, fz) = halves[0]
     let (sx, sy, sz) = halves[1]
     let first = own_tags(f, level, block, fx, fy, fz)
     let second = own_tags(f, level, block, sx, sy, sz)
-    let opens_first = can_open(first, spectator, mut missing)
-    if not opens_first or not can_open(second, spectator, mut missing) {
+    if not can_open(first, spectator) or not can_open(second, spectator) {
         return none
     }
     var title = named("container.chestDouble")
@@ -280,7 +285,11 @@ fn chest_opening<L: BlockAccess>(f: Facts, level: L, state: u32, x: i32, y: i32,
     } else if second.contains("CustomName") {
         title = title_of(second, "container.chest")
     }
-    return some(Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x6"), title: title, parts: [Part { x: fx, y: fy, z: fz, slots: 27 }, Part { x: sx, y: sy, z: sz, slots: 27 }] })
+    // A refused player hears it between the halves, the first's middle half a block toward the
+    // second, `getConnectedDirection`.
+    let (mx, my, mz) = middle(fx, fy, fz)
+    let between = (mx + f64(sx - fx) / 2.0, my, mz + f64(sz - fz) / 2.0)
+    return some(Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x6"), title: title, parts: [Part { x: fx, y: fy, z: fz, slots: 27 }, Part { x: sx, y: sy, z: sz, slots: 27 }], locks: locks_of([first, second]), locked_at: between })
 }
 
 /// `ChestBlock.combine` of the chest `state` at x, y, z, not ignoring what blocks it,
@@ -320,19 +329,31 @@ pub fn chest_parts<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z
     return some([(x, y, z)])
 }
 
-// `RandomizableContainerBlockEntity.canOpen`: a lock's key, `LockCode.canUnlock`, which Calcite
-// doesn't have yet; and a container whose loot is still to come, which no spectator opens, and
-// which makes its loot as the player opening it opens it, `server.network`'s `unpack_for`
-// (CAL-295).
-fn can_open(tags: JavaHashMap<String, Tag>, spectator: bool, missing: mut List<String>) -> bool {
-    if tags.contains("LootTable") and spectator {
-        return false
+// `RandomizableContainerBlockEntity.canOpen`: a container whose loot is still to come, which no
+// spectator opens, and which makes its loot as the player opening it opens it, `server.network`'s
+// `unpack_for` (CAL-295). Its lock, `LockCode.canUnlock`, is the `Opening`'s `locks`, which
+// `server.network`'s `open_container` tests against the player's main hand (CAL-581).
+fn can_open(tags: JavaHashMap<String, Tag>, spectator: bool) -> bool {
+    return not (tags.contains("LootTable") and spectator)
+}
+
+// The locks of the block entities whose saved data is `each`, `LockCode.fromTag`: each `lock` that
+// is an item predicate, a compound (CAL-581).
+fn locks_of(each: List<JavaHashMap<String, Tag>>) -> List<Tag> {
+    var out = List<Tag>()
+    for tags in each {
+        if tags.contains("lock") {
+            if let Tag.Compound(_) = tags["lock"] {
+                out.push(tags["lock"].copy())
+            }
+        }
     }
-    if tags.contains("lock") {
-        missing.push(String("A locked container's key, `LockCode.canUnlock`"))
-        return false
-    }
-    return true
+    return out
+}
+
+// `Vec3.atCenterOf` the block at x, y, z.
+fn middle(x: i32, y: i32, z: i32) -> (f64, f64, f64) {
+    return (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)
 }
 
 // `getDisplayName`: the block entity's `CustomName`, where it has one that reads, as
