@@ -156,7 +156,7 @@ import world.difficulty.{LocalDifficulty, moon_brightness}
 import world.vibrations.{Hearing}
 import world.mob.{board as mount_rider, MANNEQUIN, enemy_kind, squid_kind, ALLAY, WARDEN, CREAKING, COPPER_GOLEM, GOAT, FROG, TADPOLE, AXOLOTL, stack_of, charging_sounds, SNIFFER, camel_kind, GIANT, ILLUSIONER, CAMEL, CAMEL_HUSK, BREEZE, STRIDER, HAPPY_GHAST, NAUTILUS, ZOMBIE_NAUTILUS, nautilus_kind, WANDERING_TRADER, TRADER_LLAMA, IRON_GOLEM, SULFUR_CUBE, WITHER_BOSS, SNOW_GOLEM, ARMADILLO, TROPICAL_FISH, PUFFERFISH, SQUID, GLOW_SQUID, DOLPHIN, WOLF, CAT, OCELOT, RABBIT, POLAR_BEAR, FOX, LLAMA, PANDA, PARROT, TURTLE, BAT, SALMON, parrot_mimics, whole_stack, own_component, bow_power, uncounted, charged_of, crossbow_charged, charge_duration, without_component, illager_kind, EVOKER, MAGMA_CUBE, BLAZE, GHAST, ZOMBIFIED_PIGLIN, SHULKER, HOGLIN, ZOGLIN, PIGLIN_BRUTE, PIGLIN, RED_WOOL, BEE, CHICKEN, COD, COW, Hatch, Interaction, dye_id, passenger_point, CREEPER, DONKEY, DROWNED, ENDERMAN, ENDERMITE, ENDER_DRAGON, HORSE, INTERACT_PASS, INTERACT_SUCCESS, INTERACT_SERVER, MOOSHROOM, Making, Mob, Occasion, PIG, SHEEP, SILVERFISH, SKELETON, SLIME, STRAY, HUSK, BOGGED, PARCHED, WITHER_SKELETON, CAVE_SPIDER, PHANTOM, GUARDIAN, ELDER_GUARDIAN, VINDICATOR, PILLAGER, RAVAGER, VEX, zombie_kind, SPIDER, SpawnGroup, VILLAGER, WITCH, ZOMBIE, ZOMBIE_HORSE, SKELETON_HORSE, MULE, ZOMBIE_VILLAGER, bed_sleep_height, bed_yaw, held_name, species_named, type_name}
 import world.variants.{MobFacts, SpawnAt}
-import world.loot.{Attacked, context_float_exact, context_int_exact, provider_storages, provider_attributes, contents_can_grow, Burst, Located, LocatedEntry, Loot, LootEntity, LootParams, PostAttack, condition_holds, modify_stack, disk_blocks, disk_holds, distance_holds, doubles_match, doubles_match_sqr, enchanted_amount, equipment_drop_chance, item_entity_value, mob_experience as enchanted_experience, float_sample, ints_hold, inventory_may_hold, item_holds, item_may_hold, item_test_holds, place_holds, location_entries, location_holds, piercing_entries, post_attack_until, hit_block_until, EffectCursor, random_sequence, spawned_effects, state_holds, tick_entries, tick_holds, trade_sequence, weapon_effects, looted_entity, texts_to_resolve}
+import world.loot.{Attacked, context_float_exact, context_int_exact, provider_storages, provider_attributes, contents_can_grow, Burst, Located, LocatedEntry, Loot, LootEntity, LootParams, PostAttack, condition_holds, modify_stack, disk_blocks, disk_holds, distance_holds, doubles_match, doubles_match_sqr, enchanted_amount, equipment_drop_chance, item_entity_value, mob_experience as enchanted_experience, float_sample, ints_hold, inventory_may_hold, item_holds, item_may_hold, item_test_holds, place_holds, location_entries, location_holds, piercing_entries, post_attack_until, hit_block_until, EffectCursor, random_sequence, state_holds, tick_entries, tick_holds, trade_sequence, weapon_effects, looted_entity, texts_to_resolve, spawned_until}
 import world.item_tracker.{PathStep, Tracker, Sent, delta_bytes, pack_degrees, lp_vec3_bytes, path_bytes, section_of}
 import world.movement.{AXIS_Y, MovementStates, Mover, collide_along, lit_campfire, meets}
 import math.mth.{RAD_TO_DEG, floor as mth_floor, round_double, round_float, table_atan2, table_cos, table_sin}
@@ -3001,6 +3001,18 @@ struct PostCursor {
     worn: EffectCursor = EffectCursor {}
     weapon: Tag? = none
     held: EffectCursor = EffectCursor {}
+    done: bool = false
+}
+
+/// How far `Projectile.applyOnProjectileSpawned` has got (CAL-559): through the effects of what
+/// the projectile was made of or thrown from, then, `on_weapon`, of `weapon`, what an arrow was
+/// shot from, where that's there and another item; and whether it's all done. `spawned_step` stops
+/// after each `explode` or `run_function` so its caller can give back what it lent while the
+/// effect goes off.
+struct SpawnedCursor {
+    weapon: Tag? = none
+    on_weapon: bool = false
+    effects: EffectCursor = EffectCursor {}
     done: bool = false
 }
 
@@ -34441,13 +34453,13 @@ impl Network {
     // `Projectile.applyOnProjectileSpawned` of the projectile `id` the level `d` has just taken in,
     // `addFreshEntity` (CAL-159, CAL-493): what the enchantments on `stack`, what it was made of or
     // thrown from, do to it, `EnchantmentHelper.onProjectileSpawned`; then, for an arrow, those of
-    // `weapon`, what it was shot from, where that's there and another item.
+    // `weapon`, what it was shot from, where that's there and another item. The explosions and
+    // functions go off where the iteration comes to them, with the level's entities in (CAL-559).
     fn projectile_spawned(mut self, d: usize, id: i32, stack: Tag, weapon: Tag?) {
-        self.spawned_with(d, id, stack.copy())
-        if let w = weapon {
-            if count_of(w.copy()) > 0 and held_name(some(w.copy())) != held_name(some(stack.copy())) {
-                self.spawned_with(d, id, w)
-            }
+        var at = spawned_cursor(stack.copy(), weapon)
+        while not at.done {
+            self.spawned_step(d, id, stack.copy(), none, mut at)
+            self.run_bursts(d)
         }
     }
 
@@ -34466,41 +34478,68 @@ impl Network {
 
     // `projectile_spawned` of what the player `con` shot or threw, their connection out (CAL-493):
     // the sounds and particles its effects make held back, `held_effects`, to be sent them with
-    // the others after.
+    // the others after. They're back among the level's players as each explosion and function
+    // goes off, `stab_bursts` (CAL-559), and a bolt's cause.
     fn projectile_spawned_by(mut self, con: mut Connection, d: usize, id: i32, stack: Tag, weapon: Tag?) {
         self.held_effects = true
-        self.projectile_spawned(d, id, stack, weapon)
+        var at = spawned_cursor(stack.copy(), weapon)
+        while not at.done {
+            self.spawned_step(d, id, stack.copy(), some(con.player.entity_id), mut at)
+            self.stab_bursts(mut con, d)
+        }
         self.held_effects = false
         self.send_level_events_with(d, mut con)
     }
 
-    // `EnchantmentHelper.onProjectileSpawned` of `stack` for the projectile `id` of the level `d`
-    // (CAL-159, CAL-493): `spawned_effects` in its context, it as `this` where it is, tested with
-    // the level's random; each done to it where it is, `projectile_body_effect`, a bolt's cause the
-    // player who owns it. The explosions and functions they queue go off once they're done.
-    fn spawned_with(mut self, d: usize, id: i32, stack: Tag) {
-        var one = List<Tag?>()
-        one.push(some(stack.copy()))
-        if not self.any_enchanted(one) {
-            return
+    // `EnchantmentHelper.onProjectileSpawned` for the projectile `id` of the level `d` from `at` on
+    // (CAL-159, CAL-493): of `stack`, or of the weapon where `at`'s on it, `spawned_until` in its
+    // context, it as `this` where it is, tested with the level's random; each done to it where it
+    // is, `projectile_body_effect`, a bolt's cause the player who owns it, `shooter` where their
+    // connection's out. It stops after an `explode` or a `run_function`, queued in `bursts`, for
+    // the caller to set off with what it lent given back, then go on (CAL-559); `at` is done once
+    // all are, or once the projectile's gone.
+    fn spawned_step(mut self, d: usize, id: i32, stack: Tag, shooter: i32?, at: mut SpawnedCursor) {
+        let item = if at.on_weapon { at.weapon.copy() } else { some(stack.copy()) }
+        let enchanted = match item.copy() {
+            some(s) => {
+                var one = List<Tag?>()
+                one.push(some(s))
+                self.any_enchanted(one)
+            },
+            none => false,
         }
-        let shared = self.levels[d].world_loot() else return
-        let env = self.levels[d].shared_env() else return
-        let Env { facts: f, .. } = env.value
+        let shared = self.levels[d].world_loot()
+        let env = self.levels[d].shared_env()
         var all = self.take_entities(d)
         let seen = projectile_seen(mut all, id)
         self.put_entities(d, all)
-        let (me, at, owner) = seen else return
-        let params = LootParams { origin: some(at), this_entity: true, this: some(me) }
+        let (me, origin, owner) = seen else {
+            at.done = true
+            return
+        }
+        let s = item else {
+            at.done = true
+            return
+        }
+        if not enchanted or shared == none or env == none {
+            next_spawned(mut at)
+            return
+        }
+        let loot = shared ?? panic("checked above")
+        let e = env ?? panic("checked above")
+        let Env { facts: f, .. } = e.value
+        let params = LootParams { origin: some(origin), this_entity: true, this: some(me) }
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
-        let done = spawned_effects(shared.value, f, self.levels[d], mut random, stack, params, mut missing)
+        let done = spawned_until(loot.value, f, self.levels[d], mut random, s, params, mut at.effects, mut missing)
         self.levels[d].give_back_level_random(random)
-        var cause: i32? = none
-        if let who = owner {
-            if let slot = self.slot_of_uuid(d, who) {
-                if let c = self.connections[slot] {
-                    cause = some(c.player.entity_id)
+        var cause = shooter
+        if cause == none {
+            if let who = owner {
+                if let slot = self.slot_of_uuid(d, who) {
+                    if let c = self.connections[slot] {
+                        cause = some(c.player.entity_id)
+                    }
                 }
             }
         }
@@ -34508,7 +34547,7 @@ impl Network {
             var es = self.take_entities(d)
             let place = match es.list.bounds_of(id) {
                 some(b) => ((b.min_x + b.max_x) / 2.0, b.min_y, (b.min_z + b.max_z) / 2.0),
-                none => at,
+                none => origin,
             }
             es = self.projectile_body_effect(es, d, id, place, p.lv, p.what, cause, mut missing)
             self.put_entities(d, es)
@@ -34516,7 +34555,9 @@ impl Network {
         for m in missing {
             self.levels[d].unimplemented(m)
         }
-        self.run_bursts(d)
+        if at.effects.done {
+            next_spawned(mut at)
+        }
     }
 
     // An enchantment's entity effect `what` at its level `lv` done to the projectile `id` of the
@@ -80193,6 +80234,30 @@ fn projectile_seen(es: mut LevelEntities, id: i32) -> (LootEntity, (f64, f64, f6
         return some(out)
     }
     return none
+}
+
+// Where `applyOnProjectileSpawned` of a projectile made of or thrown from `stack` starts
+// (CAL-559): at its effects, then, for an arrow, those of `weapon`, what it was shot from, where
+// that's there and another item.
+fn spawned_cursor(stack: Tag, weapon: Tag?) -> SpawnedCursor {
+    var at = SpawnedCursor {}
+    if let w = weapon {
+        if count_of(w.copy()) > 0 and held_name(some(w.copy())) != held_name(some(stack.copy())) {
+            at.weapon = some(w.copy())
+        }
+    }
+    return at
+}
+
+// `at` moved on past the stack it's at (CAL-559): to the weapon's effects where there are any to
+// come, else done.
+fn next_spawned(at: mut SpawnedCursor) {
+    if not at.on_weapon and at.weapon != none {
+        at.on_weapon = true
+        at.effects = EffectCursor {}
+        return
+    }
+    at.done = true
 }
 
 // `(int)` of a float, toward 0, as `ChangeItemDamage` takes its amount (CAL-493).
