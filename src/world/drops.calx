@@ -15,7 +15,8 @@ import world.block_facts.{loot_table_blocks, loot_table_names, xp_range_blocks, 
 import world.block_level.{BlockLevel}
 import world.digging.{enchanted_value}
 import world.experience_orb.{orb_values}
-import world.loot.{Explored, ExploreAsk, Loot, LootParams, has_enchantment_of, random_sequence, roll_table}
+import world.loot.{Explored, ExploreAsk, Loot, LootParams, has_enchantment_of, random_sequence, roll_asking}
+import world.be_components.{collect_components, container_size, decorations_of, kind_of, randomizable, slots_of}
 import world.menu.{count_of, with_count}
 import world.random_sequences.{SequenceRandom}
 import worldgen.access.{BlockAccess}
@@ -131,22 +132,24 @@ fn rolled_at<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, st
 }
 
 // The loot table `table` rolled with `params`, drawn from its random sequence where it has one,
-// else the level's random; what's missing said to be.
+// else the level's random, its exploration maps answered by the level (CAL-519); what's missing
+// said to be.
 fn rolled_with<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, loot: Loot, params: LootParams, table: String) -> List<Tag?> {
     var out = List<Tag?>()
     var missing = List<String>()
+    let given = loot.table(table.copy()) else return out
     match random_sequence(loot, table.copy()) {
         some(name) => {
             var random = level.lend_sequence(name.copy()) else {
                 level.unimplemented(String("Random sequences where a level hasn't them"))
                 return out
             }
-            out = roll_table(loot, f, level, mut random, params, table, mut missing)
+            out = roll_exploring(loot, f, mut level, mut random, params, given, some(table.copy()), mut missing)
             level.give_back_sequence(name, random)
         },
         none => {
             var random = level.lend_level_random()
-            out = roll_table(loot, f, level, mut random, params, table, mut missing)
+            out = roll_exploring(loot, f, mut level, mut random, params, given, some(table.copy()), mut missing)
             level.give_back_level_random(random)
         },
     }
@@ -326,17 +329,6 @@ pub fn loot_table_of(f: Facts, block: u32) -> String? {
     return some("{full[..colon]}:blocks/{full[colon + 1..]}")
 }
 
-// The block entity's type, as its saved data's `id` names it.
-fn kind_of(be: Tag) -> String {
-    let Tag.Compound(m) = be else return String()
-    if not m.contains("id") {
-        return String()
-    }
-    return match m["id"] {
-        Tag.Str(s) => s.copy(),
-        _ => String(),
-    }
-}
 
 /// A block's clone with what its block entity, saved as `be`, holds (CAL-465): a banner's,
 /// `BannerBlockEntity.getItem`, the item `item` with `applyComponents(collectComponents())`; a
@@ -457,188 +449,6 @@ pub fn holds_items(be: Tag) -> bool {
     }
 }
 
-/// `BlockEntity.collectComponents` of the block entity whose saved data is `be`: its own
-/// `components`, then what its type sets of what it holds, each taken away where it holds none:
-/// a container's name, lock and items, and its loot table where it has one; a banner's patterns
-/// and name; a beacon's name and lock; an enchanting table's name; a beehive's bees; a decorated
-/// pot's sherds and item; a skull's profile, sound and name; a chiseled bookshelf's, a shelf's
-/// and a campfire's items; and a sign's two sides and whether it's waxed.
-/// They're in the order they're set, as `DataComponentMap.Builder`'s array map keeps them, which
-/// is the order they're applied to a stack in (CAL-465).
-pub fn collect_components(items: ItemCodecs, be: Tag) -> JavaHashMap<String, Tag> {
-    var out = JavaHashMap<String, Tag>()
-    out.keep_order()
-    let Tag.Compound(m) = be else return out
-    if m.contains("components") {
-        if let Tag.Compound(c) = m["components"] {
-            for (k, v) in c {
-                out.insert(k.copy(), v.copy())
-            }
-        }
-    }
-    let kind = kind_of(be)
-    let size = container_size(kind)
-    if size > 0 {
-        set_from(mut out, m, "minecraft:custom_name", "CustomName")
-        lock_from(mut out, m)
-        out.insert(String("minecraft:container"), contents(items, slots_of(be, size)))
-        if randomizable(kind) and m.contains("LootTable") {
-            var loot = JavaHashMap<String, Tag>()
-            loot.insert(String("loot_table"), m["LootTable"].copy())
-            if m.contains("LootTableSeed") {
-                if (m["LootTableSeed"].number_long() ?? 0) != 0 {
-                    loot.insert(String("seed"), m["LootTableSeed"].copy())
-                }
-            }
-            out.insert(String("minecraft:container_loot"), Tag.Compound(loot))
-        }
-    } else if kind == "minecraft:banner" {
-        out.insert(String("minecraft:banner_patterns"), if m.contains("patterns") { m["patterns"].copy() } else { Tag.List([]) })
-        set_from(mut out, m, "minecraft:custom_name", "CustomName")
-    } else if kind == "minecraft:beacon" {
-        set_from(mut out, m, "minecraft:custom_name", "CustomName")
-        lock_from(mut out, m)
-    } else if kind == "minecraft:enchanting_table" {
-        set_from(mut out, m, "minecraft:custom_name", "CustomName")
-    } else if kind == "minecraft:beehive" {
-        out.insert(String("minecraft:bees"), if m.contains("bees") { m["bees"].copy() } else { Tag.List([]) })
-    } else if kind == "minecraft:decorated_pot" {
-        out.insert(String("minecraft:pot_decorations"), decorations_of(items, be))
-        var held = List<Tag?>()
-        held.push(if m.contains("item") { some(m["item"].copy()) } else { none })
-        out.insert(String("minecraft:container"), contents(items, held))
-    } else if kind == "minecraft:skull" {
-        set_from(mut out, m, "minecraft:profile", "profile")
-        set_from(mut out, m, "minecraft:note_block_sound", "note_block_sound")
-        set_from(mut out, m, "minecraft:custom_name", "custom_name")
-    } else if kind == "minecraft:sign" or kind == "minecraft:hanging_sign" {
-        set_from(mut out, m, "minecraft:sign_text_front", "front_text")
-        set_from(mut out, m, "minecraft:sign_text_back", "back_text")
-        if m.contains("is_waxed") and (m["is_waxed"].number_bool() ?? false) {
-            out.insert(String("minecraft:waxed"), Tag.Compound(JavaHashMap<String, Tag>()))
-        }
-    }
-    return out
-}
-
-// `components.set(name, value)` from the saved field `key`, taken away where it hasn't one.
-fn set_from(out: mut JavaHashMap<String, Tag>, m: JavaHashMap<String, Tag>, name: str, key: str) {
-    if m.contains(key) {
-        out.insert(String(name), m[key].copy())
-    } else {
-        _ = out.remove(String(name))
-    }
-}
-
-// The lock, `LockCode.fromTag`'s `lock`, set where it isn't `NO_LOCK`, which is no predicate.
-fn lock_from(out: mut JavaHashMap<String, Tag>, m: JavaHashMap<String, Tag>) {
-    if not m.contains("lock") {
-        return
-    }
-    if let Tag.Compound(l) = m["lock"] {
-        if l.is_empty() {
-            return
-        }
-    }
-    out.insert(String("minecraft:lock"), m["lock"].copy())
-}
-
-// How many slots the container block entity `kind` has, `getContainerSize`, or 0 for one whose
-// items aren't a container's: those `BaseContainerBlockEntity`'s components come from, and the
-// others with their items as a container.
-fn container_size(kind: String) -> usize {
-    let sizes: List<(str, usize)> = [
-        ("minecraft:chest", 27), ("minecraft:trapped_chest", 27), ("minecraft:barrel", 27), ("minecraft:shulker_box", 27),
-        ("minecraft:dispenser", 9), ("minecraft:dropper", 9), ("minecraft:crafter", 9), ("minecraft:hopper", 5),
-        ("minecraft:furnace", 3), ("minecraft:blast_furnace", 3), ("minecraft:smoker", 3), ("minecraft:brewing_stand", 5),
-        ("minecraft:chiseled_bookshelf", 6), ("minecraft:shelf", 3), ("minecraft:campfire", 4),
-    ]
-    for (k, n) in sizes {
-        if kind == String(k) {
-            return n
-        }
-    }
-    return 0
-}
-
-// Whether the block entity `kind` is a `RandomizableContainerBlockEntity`, whose loot table is
-// one of its components.
-fn randomizable(kind: String) -> bool {
-    let kinds: List<str> = ["minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel", "minecraft:shulker_box", "minecraft:dispenser", "minecraft:dropper", "minecraft:crafter", "minecraft:hopper"]
-    for k in kinds {
-        if kind == String(k) {
-            return true
-        }
-    }
-    return false
-}
-
-// A block entity's `size` slots, as `ContainerHelper.loadAllItems` reads its `Items`: each by its
-// `Slot`, a later one in the same slot over an earlier, and one past the last left out; none for
-// an empty one.
-fn slots_of(be: Tag, size: usize) -> List<Tag?> {
-    var out = List<Tag?>()
-    for _ in 0..size {
-        out.push(none)
-    }
-    let Tag.Compound(m) = be else return out
-    if not m.contains("Items") {
-        return out
-    }
-    let Tag.List(items) = m["Items"] else return out
-    for each in items {
-        let Tag.Compound(item) = each else continue
-        let slot = if item.contains("Slot") { (item["Slot"].number_int() ?? 0) & 255 } else { 0 }
-        if usize.wrap(slot) >= size {
-            continue
-        }
-        var stack = item.copy()
-        _ = stack.remove(String("Slot"))
-        out[usize.wrap(slot)] = some(Tag.Compound(stack))
-    }
-    return out
-}
-
-// `ItemContainerContents.fromItems(stacks)`, as its codec writes it: each stack that isn't empty
-// with its slot, in their order, the stack as `ItemStackTemplate.fromNonEmptyStack` makes it a
-// template, which leaves out a count of 1.
-fn contents(items: ItemCodecs, stacks: List<Tag?>) -> Tag {
-    var out = List<Tag>()
-    for i in 0..stacks.len() {
-        let s = stacks[i].copy() else continue
-        if let Tag.Compound(m) = s {
-            if m.contains("count") and (m["count"].number_int() ?? 1) <= 0 {
-                continue
-            }
-        }
-        var entry = JavaHashMap<String, Tag>()
-        entry.insert(String("slot"), Tag.Int(i32.wrap(i)))
-        entry.insert(String("item"), items.template(s) ?? s.copy())
-        out.push(Tag.Compound(entry))
-    }
-    return Tag.List(out)
-}
-
-// The pot's `sherds`, as `PotDecorations.CODEC` reads them and writes them back: each side
-// there, `back`, `left`, `right` and `front`, as a template, bricks too; none, as
-// `PotDecorations.EMPTY` has them, where it hasn't them or a side doesn't read.
-fn decorations_of(items: ItemCodecs, be: Tag) -> Tag {
-    var out = JavaHashMap<String, Tag>()
-    let Tag.Compound(m) = be else return Tag.Compound(out)
-    if not m.contains("sherds") {
-        return Tag.Compound(out)
-    }
-    let Tag.Compound(sides) = m["sherds"] else return Tag.Compound(out)
-    let names: List<str> = ["back", "left", "right", "front"]
-    for side in names {
-        if not sides.contains(side) {
-            continue
-        }
-        let read = items.template(sides[side]) else return Tag.Compound(JavaHashMap<String, Tag>())
-        out.insert(String(side), read)
-    }
-    return Tag.Compound(out)
-}
 
 // A decorated pot's sherds as `DecoratedPotBlock.getDrops` gives them: its left, back, front and
 // right sides' items, each its template's `create`, as `ItemStack.CODEC` writes it.
@@ -659,3 +469,37 @@ fn sherds_of(items: ItemCodecs, be: Tag) -> List<Tag?> {
     }
     return out
 }
+
+/// The table `table`, named `name` where it's one of the world's, rolled with `params` from
+/// `random`, its exploration maps answered by the level, each answer rolled again from the random
+/// as it was, which draws the same till the next it asks for, so the stacks and the random are as
+/// one roll's making them (CAL-167). One the level can't answer is missing, and so not made.
+pub fn roll_exploring<R: RandomSource, L: BlockAccess + BlockLevel + DropLevel>(loot: Loot, f: Facts, level: mut L, random: mut R, params: LootParams, table: Tag, name: String?, missing: mut List<String>) -> List<Tag?> {
+    var answers = List<Explored>()
+    loop {
+        var drawing = random.copy()
+        var p = params.copy()
+        p.explored = answers.copy()
+        var said = missing.copy()
+        let rolled = roll_asking(loot, f, level, mut drawing, p, table.copy(), name.copy(), mut said)
+        var asked = rolled.asks.len() > 0
+        for ask in rolled.asks {
+            if let answer = level.explore(f, ask.copy()) {
+                answers.push(answer)
+            } else {
+                asked = false
+                said.push(String("An exploration map rolled where its level can't make one, findNearestMapStructure"))
+                break
+            }
+        }
+        if not asked {
+            random = drawing
+            missing.clear()
+            for m in said {
+                missing.push(m.copy())
+            }
+            return rolled.items
+        }
+    }
+}
+

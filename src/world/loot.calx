@@ -35,6 +35,7 @@ import registry.components.{ItemCodecs}
 import std.java.math.{pow}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
+import world.be_components.{collect_components}
 import world.attributes.{group_has, slot_names}
 import world.block_level.{BlockLevel}
 import world.collision.{Aabb}
@@ -46,6 +47,7 @@ import world.enchanting.{Enchanting, enchanting_of, upgrade}
 import world.flowing.{liquid_of}
 import world.movement.{MovementStates, lit_campfire}
 import world.recipes.{Brewing, Cooking, brewing_of, cooking_of}
+import world.slots.{range_slots}
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{EMPTY_FLUID, FLOWING_LAVA, FLOWING_WATER, Facts}
 import worldgen.providers.{read_int}
@@ -269,6 +271,10 @@ pub struct LootParams {
     /// The world's clocks' ticks, `totalTicks`, by their IDs, as `time_check` reads them, where
     /// the caller gave them; else the level's (CAL-494).
     pub clocks: List<(String, i64)> = List<(String, i64)>()
+    /// The texts of `set_name` and `set_lore` that name an entity, each with the entity, its
+    /// context target, and the text as its level resolved it for that entity, `ComponentUtils.resolve`
+    /// (CAL-519).
+    pub resolved_texts: List<(String, Tag, Tag)> = List<(String, Tag, Tag)>()
 }
 
 /// What a loot table's entity predicates read of an entity, `EntityPredicate` (D416): its type,
@@ -345,6 +351,10 @@ pub struct LootEntity {
     pub custom_name: Tag? = none
     pub profile: Tag? = none
     pub data: Tag? = none
+    /// Its components, `Entity.get` of each, where they're asked for (CAL-519).
+    pub components: JavaHashMap<String, Tag>? = none
+    /// Its ID in its level, which its level resolves text for it by (CAL-519).
+    pub id: i32? = none
     /// What else entity predicates read of it, each where it's known (CAL-494): its effects,
     /// `getActiveEffectsMap`, each its ID, amplifier, duration and whether it's ambient and
     /// visible, empty for what isn't living; its tags, `entityTags`; its team's name, `getTeam`,
@@ -362,6 +372,8 @@ pub struct LootEntity {
     pub target: List<LootEntity>? = none
     pub vehicle: List<LootEntity>? = none
     pub raider: (bool, bool)? = none
+    /// Whether it's a `LivingEntity`, which an equipment predicate holds only of (CAL-519).
+    pub living: bool = true
     pub slots: List<(String, List<Tag?>)>? = none
     /// A player's experience level; of the stats, recipes and advancements asked of them, each
     /// stat's type, ID and value, each recipe's ID and whether they know it, and each
@@ -476,6 +488,9 @@ impl Stack {
 /// `zoom`.
 pub struct ExploreAsk {
     pub destination: String
+    /// The structures of a destination given as a list of them, in its order, where it is one
+    /// (CAL-519).
+    pub listed: List<String> = List<String>()
     pub x: i32
     pub y: i32
     pub z: i32
@@ -2369,7 +2384,15 @@ fn slot_stacks(loot: Loot, roll: mut Roll, params: LootParams, source: Tag, dept
                     return out
                 }
                 if from == "block_entity" {
-                    roll.miss(String("A block entity's slots in a loot table's slot source"))
+                    // `BLOCK_ENTITY` as a `SlotProvider`, a `Container`'s slots from 0 below its
+                    // size, `getSlot`; none of another block entity (CAL-519).
+                    let data = params.block_entity_data.copy() else return out
+                    let slots = block_entity_slots(data) else return out
+                    for id in range_slots(range) ?? List<i32>() {
+                        if id >= 0 and usize.wrap(id) < slots.len() {
+                            out.push(slots[usize.wrap(id)].copy())
+                        }
+                    }
                     return out
                 }
                 let e = looted_entity(params, from) else return out
@@ -2604,13 +2627,24 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                         s.set(loot.items, String("minecraft:map_decorations"), Tag.Compound(marks))
                     }
                 } else if m.contains("destination") {
+                    // Its destination one structure, a tag, or a list of them (CAL-519).
+                    var listed = List<String>()
                     let destination = match m["destination"] {
                         Tag.Str(d) => some(d.copy()),
+                        Tag.List(each) => {
+                            for one in each {
+                                if let Tag.Str(name) = one {
+                                    listed.push(whole_name(name.copy()))
+                                }
+                            }
+                            some(String())
+                        },
                         _ => none,
                     }
                     if let wanted = destination {
                         roll.asks.push(ExploreAsk {
                             destination: wanted,
+                            listed: listed,
                             x: i32.saturate(ox.floor()), y: i32.saturate(oy.floor()), z: i32.saturate(oz.floor()),
                             radius: if m.contains("search_radius") { m["search_radius"].number_int() ?? 50 } else { 50 },
                             skip: if m.contains("skip_existing_chunks") { (m["skip_existing_chunks"].number_int() ?? 1) != 0 } else { true },
@@ -2738,7 +2772,7 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         // writes it.
         if m.contains("name") {
             let target = if m.contains("target") { text_of(m, "target") } else { String("custom_name") }
-            if let name = loot_component(mut roll, m["name"], m.contains("entity")) {
+            if let name = loot_component(mut roll, params, m["name"], entity_target(m)) {
                 s.set(loot.items, "minecraft:{target}", name)
             }
         }
@@ -2749,7 +2783,7 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         if m.contains("lore") {
             if let Tag.List(given) = m["lore"] {
                 for line in given {
-                    if let c = loot_component(mut roll, line, m.contains("entity")) {
+                    if let c = loot_component(mut roll, params, line, entity_target(m)) {
                         lines.push(c)
                     }
                 }
@@ -3230,7 +3264,7 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
 // `ComponentSerialization.CODEC`'s form of the text `t`, read and written again (CAL-320), or none
 // where it can't be read, which is said to be missing. Text an item modifier resolves for an
 // entity, `updateForEntity`, with a score, selector or NBT part is said to be missing too.
-fn loot_component(roll: mut Roll, t: Tag, resolved: bool) -> Tag? {
+fn loot_component(roll: mut Roll, params: LootParams, t: Tag, entity: String?) -> Tag? {
     let c = match Component.from_nbt(t.copy()) {
         ok(c) => c,
         err(_) => {
@@ -3239,10 +3273,79 @@ fn loot_component(roll: mut Roll, t: Tag, resolved: bool) -> Tag? {
         },
     }
     let out = c.to_nbt()
-    if resolved and needs_entity(out) {
-        roll.miss(String("Text an item modifier resolves for an entity, `updateForEntity`"))
+    // Resolved for its entity where the modifier names one and the context has it,
+    // `createResolver` (CAL-519), as its level resolved it before the roll.
+    let target = entity else return some(out)
+    if not needs_entity(out) or looted_entity(params, target.copy()) == none {
+        return some(out)
     }
+    for (named, original, resolved) in params.resolved_texts {
+        if named == target and original == t {
+            return some(resolved.copy())
+        }
+    }
+    roll.miss(String("Text an item modifier resolves for an entity its level didn't resolve it for"))
     return some(out)
+}
+
+// The context target `entity` a `set_name` or `set_lore` modifier `m` resolves its text for,
+// where it names one (CAL-519).
+fn entity_target(m: JavaHashMap<String, Tag>) -> String? {
+    if not m.contains("entity") {
+        return none
+    }
+    return some(text_of(m, "entity"))
+}
+
+/// The texts of the `set_name` and `set_lore` modifiers in `t`, a table or modifier, and those it
+/// names, that resolve for an entity, each with the context target it names, for the roll's level
+/// to resolve before the roll, `resolved_texts` (CAL-519).
+pub fn texts_to_resolve(loot: Loot, t: Tag) -> List<(String, Tag)> {
+    var out = List<(String, Tag)>()
+    var seen = List<String>()
+    texts_in(loot, t, mut out, mut seen)
+    return out
+}
+
+fn texts_in(loot: Loot, t: Tag, out: mut List<(String, Tag)>, seen: mut List<String>) {
+    match t {
+        Tag.Str(id) => {
+            if seen.contains(id) {
+                return
+            }
+            seen.push(id.copy())
+            for kind in [MODIFIERS, TABLES] {
+                if let named = loot.entry(kind, id.copy()) {
+                    texts_in(loot, named, mut out, mut seen)
+                }
+            }
+        },
+        Tag.Compound(m) => {
+            let kind = text_of(m, "type")
+            if (kind == "minecraft:set_name" or kind == "set_name" or kind == "minecraft:set_lore" or kind == "set_lore") and m.contains("entity") {
+                let target = text_of(m, "entity")
+                if m.contains("name") and needs_entity(m["name"]) {
+                    out.push((target.copy(), m["name"].copy()))
+                }
+                if let Tag.List(lines) = tag_at(m, "lore") ?? Tag.End {
+                    for line in lines {
+                        if needs_entity(line) {
+                            out.push((target.copy(), line.copy()))
+                        }
+                    }
+                }
+            }
+            for (_, v) in m {
+                texts_in(loot, v, mut out, mut seen)
+            }
+        },
+        Tag.List(items) => {
+            for v in items {
+                texts_in(loot, v, mut out, mut seen)
+            }
+        },
+        _ => {},
+    }
 }
 
 // Whether the text `t` has a part an entity resolves, a score, selector or NBT one.
@@ -3736,13 +3839,15 @@ fn copied_state(loot: Loot, f: Facts, stack: own Stack, m: JavaHashMap<String, T
 
 // `CopyComponentsFunction`: from a block entity's components, those `include` names and
 // `exclude` doesn't, each set on the stack; from the tool's, the same of each component it has,
-// in the order its item's and patch's give them. From an entity comes with entities.
+// in the order its item's and patch's give them. From an entity, each component it has, in the
+// order of the component type registry, as `CopyComponentsFunction` walks it (CAL-519).
 fn copied_components(loot: Loot, params: LootParams, roll: mut Roll, stack: own Stack, m: JavaHashMap<String, Tag>) -> Stack {
     var s = stack
     let source = text_of(m, "source")
     let include: List<String>? = names_of(m, "include")
     let exclude = names_of(m, "exclude") ?? List<String>()
     var given = JavaHashMap<String, Tag>()
+    let from_entity = source != "block_entity" and source != "tool"
     if source == "block_entity" {
         let found = params.block_entity else return s
         given = found.copy()
@@ -3763,10 +3868,26 @@ fn copied_components(loot: Loot, params: LootParams, roll: mut Roll, stack: own 
             }
         }
     } else {
-        roll.miss("Copying components from {source}")
-        return s
+        // An entity's, `Entity.get` of each component (CAL-519).
+        let e = looted_entity(params, source.copy()) else return s
+        let had = e.components else {
+            roll.miss("The components of {e.kind} for copy_components")
+            return s
+        }
+        given = had.copy()
     }
-    for (k, v) in given {
+    // An entity's are set in the registry's order; the others in the order their map gives.
+    var order = List<(i32, usize)>()
+    var names = List<String>()
+    for (k, _) in given {
+        let rank = if from_entity { loot.items.builtin_id("data_component_type", k.copy()) ?? i32.MAX } else { 0 }
+        order.push((rank, names.len()))
+        names.push(k.copy())
+    }
+    order.sort()
+    for (_, i) in order {
+        let k = names[i].copy()
+        let v = given[k].copy()
         var wanted = true
         if let only = include {
             wanted = false
@@ -3902,7 +4023,7 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
             some(be) => some(Tag.Compound(be.copy())),
             none => none,
         }
-        return block_matches(f, mut roll, m, state, entity)
+        return block_matches(loot, f, mut roll, m, state, entity)
     }
     if kind == "minecraft:match_tool" {
         if not params.has_tool {
@@ -4224,6 +4345,10 @@ fn entity_matches<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r
             // `EntityEquipmentPredicate`: what's in each slot it names, by `EquipmentSlot`'s
             // name, where what it wears is known (CAL-164), else only its main hand.
             let Tag.Compound(slots) = value else return false
+            // Of what isn't living, never (CAL-519).
+            if not e.living {
+                return false
+            }
             for (slot, wanted) in slots {
                 let n = equipment_slot(slot) else {
                     roll.miss("The equipment slot {slot} in loot")
@@ -4886,7 +5011,7 @@ fn level_field(roll: mut Roll, m: JavaHashMap<String, Tag>, key: str, lv: i32) -
 // block entity's data holds, `NbtPredicate.matches`, as SNBT or a compound, none matching where
 // there's no block entity (CAL-375). Its components' tests, `collectComponents`, are said to be
 // missing.
-fn block_matches(f: Facts, roll: mut Roll, m: JavaHashMap<String, Tag>, state: u32, entity: Tag?) -> bool {
+fn block_matches(loot: Loot, f: Facts, roll: mut Roll, m: JavaHashMap<String, Tag>, state: u32, entity: Tag?) -> bool {
     if m.contains("blocks") {
         if not block_in(f, m["blocks"], state) {
             return false
@@ -4910,9 +5035,20 @@ fn block_matches(f: Facts, roll: mut Roll, m: JavaHashMap<String, Tag>, state: u
             return false
         }
     }
+    // Its block entity's components, `collectComponents`, as a stack's are tested: each of
+    // `components` exactly, and each of `predicates` as `DataComponentMatchers` tests it, none
+    // holding where there's no block entity (CAL-519).
     if m.contains("components") or m.contains("predicates") {
-        roll.miss(String("A block entity's components in block predicates, collectComponents"))
-        return false
+        let data = entity.copy() else return false
+        let held = Stack { id: String("calcite:block_entity"), count: 1, patch: collect_components(loot.items, data) }
+        var wanted = JavaHashMap<String, Tag>()
+        if m.contains("components") {
+            wanted.insert(String("components"), m["components"].copy())
+        }
+        if m.contains("predicates") {
+            wanted.insert(String("predicates"), m["predicates"].copy())
+        }
+        return components_match(loot, mut roll, wanted, held)
     }
     return true
 }
@@ -5051,7 +5187,7 @@ fn location_matches<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B,
         }
     }
     if m.contains("block") {
-        if not loaded or not block_holds(f, level, mut roll, m["block"], bx, by, bz) {
+        if not loaded or not block_holds(loot, f, level, mut roll, m["block"], bx, by, bz) {
             return false
         }
     }
@@ -5237,7 +5373,7 @@ fn fluid_value(is_level: bool, text: String) -> i32? {
 }
 
 // `BlockPredicate.matches` of the block at x, y, z, loaded, as it reads it.
-fn block_holds<B: BlockAccess + BlockLevel>(f: Facts, level: B, roll: mut Roll, given: Tag, bx: i32, by: i32, bz: i32) -> bool {
+fn block_holds<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, roll: mut Roll, given: Tag, bx: i32, by: i32, bz: i32) -> bool {
     let state = match level.state(f, bx, by, bz) {
         ok(s) => s,
         err(e) => {
@@ -5246,7 +5382,7 @@ fn block_holds<B: BlockAccess + BlockLevel>(f: Facts, level: B, roll: mut Roll, 
         },
     }
     let Tag.Compound(b) = given else return false
-    return block_matches(f, mut roll, b, state, level.block_entity_tag(bx, by, bz))
+    return block_matches(loot, f, mut roll, b, state, level.block_entity_tag(bx, by, bz))
 }
 
 // `ItemPredicate.test` of `stack`, `none` for `ItemStack.EMPTY`: its item among `items`, its
@@ -5266,6 +5402,12 @@ fn item_matches(loot: Loot, roll: mut Roll, given: Tag, stack: Tag?) -> bool {
             return false
         }
     }
+    return components_match(loot, mut roll, m, s)
+}
+
+// `DataComponentMatchers.test` of `s`'s components (drawn out of `item_matches` for CAL-519): each of
+// `components` exactly, and each of `predicates` holding.
+fn components_match(loot: Loot, roll: mut Roll, m: JavaHashMap<String, Tag>, s: Stack) -> bool {
     if m.contains("components") {
         if let Tag.Compound(exact) = m["components"] {
             for (k, v) in exact {
@@ -5944,7 +6086,7 @@ fn text_of(m: JavaHashMap<String, Tag>, key: str) -> String {
 // The entity `target` names in the context, `LootContext.EntityTarget`: `this`, `attacker`,
 // `direct_attacker`, `target_entity` (CAL-320), `attacking_player` or `interacting_entity`
 // (CAL-494), where it's known.
-fn looted_entity(params: LootParams, target: String) -> LootEntity? {
+pub fn looted_entity(params: LootParams, target: String) -> LootEntity? {
     if target == "this" {
         return params.this.copy()
     }
@@ -7198,6 +7340,8 @@ pub struct Asks {
     pub advancements: List<String> = List<String>()
     pub scores: bool = false
     pub related: bool = false
+    /// Whether it copies the components of an entity, `copy_components` from one (CAL-519).
+    pub components: bool = false
 }
 
 /// The `Asks` of `t`, a table, a condition, a modifier or a provider (CAL-494).
@@ -7228,6 +7372,13 @@ fn asks_in(loot: Loot, t: Tag, asks: mut Asks, seen: mut List<String>) {
             }
             if kind == "minecraft:copy_custom_data" or kind == "copy_custom_data" {
                 asks.data = true
+            }
+            // An entity's components, `copy_components` of one (CAL-519).
+            if kind == "minecraft:copy_components" or kind == "copy_components" {
+                let source = text_of(m, "source")
+                if source != "block_entity" and source != "tool" {
+                    asks.components = true
+                }
             }
             // A slot source's range of an entity's, as a `slots` entry reads it.
             if kind == "minecraft:slot_range" {
@@ -7345,4 +7496,64 @@ fn tag_at(m: JavaHashMap<String, Tag>, key: str) -> Tag? {
         return some(v.copy())
     }
     return none
+}
+
+// The slots of the block entity saved as `be` where it's a `Container`, `getSlot`, as a slot
+// source reaches them (CAL-519): a container's `Items` by their `Slot`, `loadAllItems`, below its
+// size, `getContainerSize`; a decorated pot's `item` and a jukebox's `RecordItem`, its one; none
+// of another.
+fn block_entity_slots(be: Tag) -> List<Tag?>? {
+    let Tag.Compound(m) = be else return none
+    let kind = text_of(m, "id")
+    let single = if kind == "minecraft:decorated_pot" { "item" } else if kind == "minecraft:jukebox" { "RecordItem" } else { "" }
+    if not single.is_empty() {
+        if m.contains(single) {
+            if let Tag.Compound(_) = m[single] {
+                return some([some(m[single].copy())])
+            }
+        }
+        return some([none])
+    }
+    let sizes: List<(str, usize)> = [
+        ("minecraft:chest", 27), ("minecraft:trapped_chest", 27), ("minecraft:barrel", 27), ("minecraft:shulker_box", 27),
+        ("minecraft:dispenser", 9), ("minecraft:dropper", 9), ("minecraft:crafter", 9), ("minecraft:hopper", 5),
+        ("minecraft:furnace", 3), ("minecraft:blast_furnace", 3), ("minecraft:smoker", 3), ("minecraft:brewing_stand", 5),
+        ("minecraft:chiseled_bookshelf", 6), ("minecraft:shelf", 3),
+    ]
+    var size: usize = 0
+    for (k, n) in sizes {
+        if kind == String(k) {
+            size = n
+        }
+    }
+    if size == 0 {
+        return none
+    }
+    var out = List<Tag?>()
+    for _ in 0..size {
+        out.push(none)
+    }
+    if m.contains("Items") {
+        if let Tag.List(items) = m["Items"] {
+            for it in items {
+                let Tag.Compound(s) = it else continue
+                let slot = if s.contains("Slot") { s["Slot"].number_int() ?? -1 } else { -1 }
+                if slot < 0 or usize.wrap(slot) >= size {
+                    continue
+                }
+                var stack = s.copy()
+                _ = stack.remove("Slot")
+                out[usize.wrap(slot)] = some(Tag.Compound(stack))
+            }
+        }
+    }
+    return some(out)
+}
+
+/// `PotionsPredicate`'s `effects`, a collection of `MobEffectsPredicate`s, of the potion contents
+/// `contents`, its potion's effects and then its own, `getAllEffects`, as brewing's potion
+/// ingredients and `brewed_potion` test them (CAL-519).
+pub fn potion_effects_hold(loot: Loot, effects: Tag, contents: Tag) -> bool {
+    var r = Roll { missing: List<String>(), visited: List<String>() }
+    return collection_holds(loot, mut r, effects, potion_effect_tags(contents), ELEMENT_EFFECT)
 }
