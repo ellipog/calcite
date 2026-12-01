@@ -76,7 +76,7 @@ import world.movement.{MovementStates, Mover, meets}
 import world.navigation.{NavLevel}
 import world.paths.{PathTypeCache, state_at}
 import world.poi.{Pois}
-import world.portal.{free_position}
+import world.portal.{free_center}
 import world.pos.{BlockPos, ChunkPos}
 import world.vibrations.{EntityListener}
 import world.lodestone.{TrackerTick, lodestone_tick}
@@ -416,6 +416,10 @@ pub struct Entities {
     /// the sounds of the tick going on had been played as each went.
     pub gone: List<i32> = List<i32>()
     pub gone_after: List<usize> = List<usize>()
+    // The falling blocks that landed in their tick, which vanilla discards there and then, so
+    // what rides one gets off it gone before its ride's tick, though its level lands it after
+    // (CAL-530).
+    landing: List<i32> = List<i32>()
     // The items that went emptied, their stacks shrunk to nothing, by their IDs, with the game
     // time each went, kept 40 ticks: what a brain that remembers one finds it holds then, which a
     // piglin doesn't love (CAL-200).
@@ -1524,7 +1528,8 @@ impl Entities {
     }
 
     /// The boxes of those that block building, `blocksBuilding`: each mob and armor stand but a
-    /// marker, each end crystal, and primed TNT (CAL-182).
+    /// marker, each end crystal, and primed TNT (CAL-182); and each falling block, boat and
+    /// minecart, `FallingBlockEntity`'s, `AbstractBoat`'s and `AbstractMinecart`'s (CAL-530).
     pub fn blocking(self) -> List<Aabb> {
         var out = List<Aabb>()
         for slot in self.all {
@@ -1548,6 +1553,21 @@ impl Entities {
                     Entity.Tnt(p) => {
                         if not p.body.removed {
                             out.push(p.body.bounding_box())
+                        }
+                    },
+                    Entity.Falling(b) => {
+                        if not b.body.removed {
+                            out.push(b.body.bounding_box())
+                        }
+                    },
+                    Entity.Boat(b) => {
+                        if not b.body.removed {
+                            out.push(b.body.bounding_box())
+                        }
+                    },
+                    Entity.Cart(c) => {
+                        if not c.body.removed {
+                            out.push(c.body.bounding_box())
                         }
                     },
                     _ => {},
@@ -4273,8 +4293,20 @@ impl Entities {
             return ((off.x, off.top, off.z), none)
         }
         let (x, y, z) = at
-        let bottom = (x, if y > off.y { y } else { off.y }, z)
-        return (free_position(f, m, blocks, border, bottom, width, heights[0], mover), none)
+        let bottom_y = if y > off.y { y } else { off.y }
+        let height = heights[0]
+        if width > 4.0f32 or height > 4.0f32 {
+            return ((x, bottom_y, z), none)
+        }
+        // Its centers in its own box about its center, `AABB.ofSize(center, w, h, w)`, not a
+        // portal's flat one a block tall.
+        let w = f64(width)
+        let h = f64(height)
+        let half = h / 2.0
+        let cy = bottom_y + half
+        let allowed = Aabb { min_x: x - w / 2.0, min_y: cy - half, min_z: z - w / 2.0, max_x: x + w / 2.0, max_y: cy + half, max_z: z + w / 2.0 }
+        let (px, py, pz) = free_center(f, m, blocks, border, allowed, (x, cy, z), (w, h, w), mover) else return ((x, bottom_y, z), none)
+        return ((px, py - half, pz), none)
     }
 
     /// `handleMoveVehicle` for the mob `id` a player steers, their client having moved it `to`,
@@ -6049,6 +6081,14 @@ impl Entities {
             self.stop_riding(rider)
             return
         }
+        // A falling block that landed is discarded in its tick, `FallingBlockEntity.tick`, but on
+        // a moving piston, so what rode it gets off it gone, `setRemoved`'s `stopRiding`, where it
+        // is, and ticks as the tick list reaches it, not as a passenger (CAL-530).
+        if self.landing.contains(vehicle) {
+            self.leave(rider, true)
+            self.seat_off(f, m, blocks)
+            return
+        }
         // What's alive gets off what goes under water as its eyes are in water, but for a bubble
         // column there, `dismountsUnderwater`, put where it gets off, and ticks as it is (D710).
         if self.off_underwater(vehicle, i, f, t, blocks) {
@@ -6062,6 +6102,23 @@ impl Entities {
         let mount = match self.body_at(vehicle) {
             some(vb) => some(vb.bounding_box()),
             none => none,
+        }
+        // A boat's rider looks for fluids above it only, where it isn't under water,
+        // `modifyPassengerFluidInteractionBox` (CAL-530).
+        var boat_top: f64? = none
+        if self.is_boat(vehicle) {
+            if let vb = self.body_at(vehicle) {
+                if not (vb.water_eyes and vb.in_water) {
+                    boat_top = some(vb.bounding_box().max_y)
+                }
+            }
+        }
+        if boat_top != none {
+            if let got = self.body_at(rider) {
+                var rb = got
+                rb.boat_top = boat_top
+                self.put_body(rider, rb)
+            }
         }
         let held = self.all[i].take() else return
         self.heard = 0
@@ -6079,6 +6136,13 @@ impl Entities {
         }
         let ready = opened(given, self.portal_open, self.end_portal_open)
         _ = self.tick_at(i, ready, true, true, f, m, t, lf, codecs, blocks, min_y, fast_lava, players, mut sounds)
+        if boat_top != none {
+            if let got = self.body_at(rider) {
+                var rb = got
+                rb.boat_top = none
+                self.put_body(rider, rb)
+            }
+        }
     }
 
     // Whether the living entity at `i` gets off the mob `vehicle` it rides as its tick begins
@@ -6639,7 +6703,19 @@ impl Entities {
     fn tick_boat<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, i: usize, boat: own Boat, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var b = boat
         let steered = not b.body.passengers.is_empty() and self.riding_player(b.body.passengers[0]) != none
-        let reach = b.body.vx.abs() + b.body.vy.abs() + b.body.vz.abs() + 0.5
+        // The player steering it moves its splash, `doWaterSplashEffect`'s
+        // `getControllingPassenger`, as their motion is as its tick begins: their own tick's
+        // fall, as `Mob.steering_motion` has it (CAL-530).
+        b.body.steered_motion = none
+        if steered {
+            for p in players {
+                if p.id == b.body.passengers[0] {
+                    let fall = if p.in_water { -0.08 / 16.0 } else { -0.08 * f64(0.98f32) }
+                    b.body.steered_motion = some((0.0, fall, 0.0))
+                }
+            }
+        }
+        let reach =b.body.vx.abs() + b.body.vy.abs() + b.body.vz.abs() + 0.5
         b.body.others = self.boat_others(lf, f, blocks, b.body, b.body.bounding_box().inflate(reach, reach, reach), players)
         // What holds its leash, and how it's known to move, for its leash's tick (CAL-315).
         b.known = boat_known(b, players)
@@ -7442,6 +7518,15 @@ impl Entities {
         let block = f.block(p.state)
         let air = f.is_air(p.state)
         let concrete = f.is_a(block, String("ConcretePowderBlock"))
+        if self.landing.contains(p.body.id) {
+            var kept = List<i32>()
+            for l in self.landing {
+                if l != p.body.id {
+                    kept.push(l)
+                }
+            }
+            self.landing = kept
+        }
         p.tick(f, m, t, blocks, air, concrete, min_y, self.max_y, mut sounds)
         if let landed = p.body.farmland_fall.take() {
             let (fell, _, _, _) = landed
@@ -7460,6 +7545,9 @@ impl Entities {
             self.shown.push(Shown.Fell(fell))
             self.shown_by.push(id)
             self.shown_after.push(sounds.len())
+            if not p.body.passengers.is_empty() {
+                self.landing.push(id)
+            }
         }
         let key = section_key(p.body.x, p.body.y, p.body.z)
         let removed = p.body.removed
@@ -9029,7 +9117,9 @@ impl Entities {
         a.controlled = false
         a.vehicle_kind = none
         a.on_warm_strider = false
+        a.in_boat = false
         if let v = a.living.body.vehicle {
+            a.in_boat = self.is_boat(v)
             if self.is_mob(v) {
                 let ridden = self.mob(v)
                 a.on_warm_strider = ridden.species == STRIDER and not ridden.suffocating()
@@ -9040,6 +9130,18 @@ impl Entities {
             let first = a.living.body.passengers[0]
             a.carries_mob = self.is_mob(first)
             a.controlled = not a.no_ai() and a.species != MANNEQUIN and self.may_steer(first)
+        }
+        // What steers it moves its splash, `doWaterSplashEffect`'s `getControllingPassenger`
+        // (CAL-530): a mob riding it, or the player steering it, `player_controller`, as their
+        // motion is as its tick begins, their own tick's fall, as `steering_motion` has it.
+        a.living.body.steered_motion = none
+        if a.controlled {
+            if let Entity.Mob(rider) = self.all[self.at[a.living.body.passengers[0]]] {
+                a.living.body.steered_motion = some((rider.living.body.vx, rider.living.body.vy, rider.living.body.vz))
+            }
+        } else if let p = a.player_controller(players) {
+            let fall = if p.in_water { -0.08 / 16.0 } else { -0.08 * f64(0.98f32) }
+            a.living.body.steered_motion = some((0.0, fall, 0.0))
         }
         if a.wants_kin() {
             a.kin = self.kin_near(a)

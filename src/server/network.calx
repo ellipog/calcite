@@ -201,7 +201,7 @@ import world.beds.{BedRule}
 import world.dismount.{anchor_stand_up_position, stand_up_position}
 import world.end_portal.{fill_frame}
 import world.golem_building.{COPPER_GOLEM_BUILT, IRON_GOLEM_BUILT, check_wither_spawn}
-import world.block_updates.{after_removal, chain_next, command_block_automatic, command_block_begins, command_block_ends, command_block_mode_switched, comparator_turns_on, falling_free, fire_state, tilt_leaf}
+import world.block_updates.{after_removal, chain_next, command_block_automatic, command_block_begins, command_block_ends, command_block_mode_switched, command_block_placed, comparator_turns_on, falling_free, fire_state, tilt_leaf}
 import world.states.{Prop, StateCodec}
 import worldgen.shapes.{concrete_of, mossy_topper, touches_liquid, update_from_neighbours}
 import worldgen.generator.{JigsawPlacement, Placement as GenPlacement, StructurePlacement, TemplatePlacement}
@@ -2816,6 +2816,8 @@ pub struct Network {
     // A display being read, not in its level yet, as `@s` finds it and names it while its text is
     // resolved, `createCommandSourceStackForNameResolution` (CAL-515).
     pending_pick: Picking? = none
+    // The item `entity_from` last read whose stack was nothing, which it discards (CAL-530).
+    discarded_item: ItemEntity? = none
     // The attack a player's packet asked for, by their connection's slot and the entity ID of what
     // they attack, made once their connection's back among the others, `attack_deferred`, so
     // the players it hurts are heard by them as by everyone (CAL-162).
@@ -2861,6 +2863,8 @@ pub struct Network {
     spawn_state: SpawnState? = none
     making: MobMaking? = none
     entity_base: i64? = none
+    // Whether the levels' randoms are taped, `tape_levels`, those made after it too.
+    taping_levels: bool = false
     entity_seeds: i64 = 0
     // When each vault, by its level and place, last told a player its key was wrong, which vanilla
     // doesn't save, `lastInsertFailTimestamp`; and the vaults whose shared data a key changed,
@@ -3104,6 +3108,11 @@ impl Network {
             self.levels[d].lava_source_conversion = lava_converts
             let seed = if seeds.is_empty() { 0i64 } else { seeds.remove(0) }
             self.levels[d].set_random(TapedRandom.new(seed))
+            if self.taping_levels {
+                let name = self.world.dims[d].id.to_string()
+                self.levels[d].tape_random(name)
+                self.levels[d].set_random_time(self.world.game_time)
+            }
             self.world.dims[d].block_random.value = i32.wrap(seed)
             if self.world.dims[d].weathered {
                 self.world.dims[d].weather = WeatherLevels.prepared(self.world.weather)
@@ -3296,11 +3305,16 @@ impl Network {
     }
 
     /// Has each level's random write each value it draws to the RNG tape from now on, which
-    /// `take_tape` hands out (D312).
+    /// `take_tape` hands out (D312), and the randoms `set_world_state` makes later from the
+    /// first, so the End's fight's draws as it's made are on it, as the rig's agent tapes
+    /// vanilla's from `Level`'s constructor (CAL-530).
     pub fn tape_levels(mut self) {
+        self.taping_levels = true
         for d in 0..self.levels.len() {
-            let name = self.world.dims[d].id.to_string()
-            self.levels[d].tape_random(name)
+            if self.levels[d].has_random() {
+                let name = self.world.dims[d].id.to_string()
+                self.levels[d].tape_random(name)
+            }
         }
     }
 
@@ -8102,6 +8116,33 @@ impl Network {
         return true
     }
 
+    // `playAmbientSound` of the mob `mob` just spawned in the level `d`, by a spawn egg or an event
+    // (CAL-530): with its level's random lent and the world's difficulty, as a parrot's sound,
+    // `Parrot.getAmbient`, draws from the one and reads the other.
+    fn spawned_ambient(mut self, d: usize, mob: mut Mob) -> List<EntitySound> {
+        var sounds = List<EntitySound>()
+        mob.level_random = some(self.levels[d].lend_random())
+        mob.difficulty = self.world.settings.difficulty.id()
+        mob.play_ambient_in(self.levels[d], mut sounds)
+        if let back = mob.level_random.take() {
+            self.levels[d].give_back_random(back)
+        }
+        return sounds
+    }
+
+    // The boxes of the level `d`'s entities that may be collided with in `area`, a boat or a
+    // living shulker, as `getCollisions(null, area)` adds them, `getEntityCollisions`, which
+    // `getYOffset` puts what it spawns on top of (CAL-530).
+    fn hard_boxes_in(mut self, d: usize, area: Aabb) -> List<Aabb> {
+        if d >= self.entities.len() or self.entities[d] == none {
+            return List<Aabb>()
+        }
+        let es = self.take_entities(d)
+        let out = es.list.boat_boxes(area.inflate(1.0e-7, 1.0e-7, 1.0e-7), -1)
+        self.put_entities(d, es)
+        return out
+    }
+
     // `EntityType.spawn` of the species `species`, of the entity type `kind`, at the block x, y, z
     // of the level `d` for an event, `EntitySpawnReason.EVENT` (CAL-319): made as
     // `EntityType.create` makes it, as low as it goes from a block above, no lower than the block,
@@ -8131,7 +8172,8 @@ impl Network {
             var y_off = 0.0
             if let states = self.movement.take() {
                 let block = Aabb { min_x: f64(x), min_y: f64(y), min_z: f64(z), max_x: f64(x) + 1.0, max_y: f64(y) + 1.0, max_z: f64(z) + 1.0 }
-                let shapes = states.colliders(f, self.levels[d], block, Mover { y: -1.0e300, fall: 0.0 })
+                let boats = self.hard_boxes_in(d, block)
+                let shapes = states.colliders(f, self.levels[d], block, Mover { y: -1.0e300, fall: 0.0 }).after_entities(boats)
                 y_off = 1.0 + collide_along(shapes, AXIS_Y, mob.living.body.bounding_box(), -1.0)
                 self.movement = some(states)
             }
@@ -8148,8 +8190,7 @@ impl Network {
             var drawing = self.levels[d].lend_random()
             _ = mob.finalize_spawn(none, o, mut maker, mut drawing)
             self.levels[d].give_back_random(drawing)
-            var sounds = List<EntitySound>()
-            mob.play_ambient(mut sounds)
+            let sounds = self.spawned_ambient(d, mut mob)
             out = some((mob, sounds))
         }
         self.entity_ids = maker.ids
@@ -14454,12 +14495,27 @@ impl Network {
         // A container whose block entity's gone, replaced as `/setblock` does, is let be: vanilla's
         // menu keeps the block entity it had, as it was, till it closes (CAL-338).
         let gone = self.container_gone(con)
+        // Where it went with what it held dropped, `Containers.dropContents`, the stacks the menu
+        // keeps were emptied as they were split, and are seen so (CAL-530).
+        var parts_emptied = List<bool>()
+        if gone {
+            if let open = con.player.container {
+                for p in open.opening.parts {
+                    parts_emptied.push(self.levels[con.player.dim].opener_emptied(p.id))
+                }
+            }
+        }
         for n in 0..size {
             let slots = self.container_slots(con)
+            var current = stack_in(slots, n)
             if gone and not of_inventory(slots, n) {
-                continue
+                let per_part: usize = if parts_emptied.is_empty() { 0 } else { slots.container.len() / parts_emptied.len() }
+                let part: usize = if per_part == 0 { 0 } else { n / per_part }
+                if part >= parts_emptied.len() or not parts_emptied[part] {
+                    continue
+                }
+                current = none
             }
-            let current = stack_in(slots, n)
             var open = con.player.container.take() else return
             let heard = open.menu.listen(n, current.copy())
             con.player.container = some(open)
@@ -26537,7 +26593,7 @@ impl Network {
         // shown after its death, as `Squid.hurtServer` inks once `super.hurtServer` is done
         // (CAL-465).
         var late = List<Shown>()
-        var late_from = hurt_end
+        var late_from = after_death_from(mob.species, h.dies, sounds, hurt_end)
         if h.hurt {
             if h.dies {
                 mob.die_outside(items, source)
@@ -32799,10 +32855,14 @@ impl Network {
         self.entity_ids += 1
         let id = self.entity_ids
         let seed = self.entity_seed(id)
-        if let e = ItemEntity.loaded(id, seed, tag, stack, mut lines) {
-            return some(ReadEntity.Item(e))
+        let e = ItemEntity.read(id, seed, tag, stack, mut lines) else return none
+        if e.is_empty() {
+            // Discarded as it's read, `readAdditionalSaveData`, which `summon` still reports
+            // (CAL-530).
+            self.discarded_item = some(e)
+            return none
         }
-        return none
+        return some(ReadEntity.Item(e))
     }
 
     // A mob of the kind `species` loaded from `tag`, with the next ID and a seed from it, as
@@ -38386,10 +38446,33 @@ impl Network {
         let at = con.player.status.xp_level
         if levels > 0 and at % 5 == 0 and f32.nearest(con.player.last_level_up) < f32.nearest(con.player.own_ticks) - 100.0f32 {
             let loud = if at > 30 { 1.0f32 } else { f32.nearest(at) / 30.0f32 }
-            self.levels[con.player.dim].play_sound_from_source(String("entity.player.levelup"), con.player.x, con.player.y, con.player.z, 7, loud * 0.75f32, 1.0f32)
+            let d = con.player.dim
+            self.levels[d].play_sound_from_source(String("entity.player.levelup"), con.player.x, con.player.y, con.player.z, 7, loud * 0.75f32, 1.0f32)
+            // Sent at once, as `playSound` broadcasts it, so an advancement's experience a
+            // command's item set off is heard before the item's sent (CAL-530).
+            if let h = self.levels[d].take_last_heard() {
+                self.send_heard_now(mut con, d, h)
+            }
             con.player.last_level_up = con.player.own_ticks
         }
         con.player.status.sent_xp = -1
+    }
+
+    // `send_heard` of `h`, heard in the level `d`, at once, with the player whose connection is
+    // `con` lent back to its slot while it's sent, as it's out of it, so they hear it too.
+    fn send_heard_now(mut self, con: mut Connection, d: usize, h: own Heard) {
+        let slot = con.conn.slot()
+        var lent = false
+        if slot < self.connections.len() and self.connections[slot] == none {
+            self.connections[slot] = some(con.copy())
+            lent = true
+        }
+        self.send_heard(d, [h])
+        if lent {
+            if let back = self.connections[slot].take() {
+                con = back
+            }
+        }
     }
 
     // `ItemEntity.playerTouch`: an item that may be picked up, and is for them if it's for
@@ -38652,6 +38735,25 @@ impl Network {
         if con.player.impulse_grace > 0 {
             con.player.impulse_grace -= 1
         }
+        // `Player.tick`'s attack strength (D416): a tick more, from 0 again where the item in their
+        // main hand changed, `resetAttackStrengthTicker`, the stack kept where it changed at all.
+        con.player.attack_ticker += 1
+        let main = con.player.inventory.selected(con.player.selected)
+        if not same_stack(con.player.last_main_hand.copy(), main.copy()) {
+            if stack_item(con.player.last_main_hand.copy()) != stack_item(main.copy()) {
+                con.player.attack_ticker = 0
+            }
+            con.player.last_main_hand = main
+        }
+        // `Player.aiStep`'s `setSpeed`: their movement speed, a float (D417).
+        con.player.speed = f32.nearest(con.player.attributes.value(attribute_id(String("movement_speed")) ?? 0))
+        // `Player.tick`'s cooldowns: a tick more, the client told of each that ended, 0 (D579),
+        // and their pose, as `Player.tick` ends, before `doTick` goes on to their food and
+        // health (CAL-530).
+        for group in con.player.cooldowns.tick() {
+            self.cooldown_told(mut con, group, 0)
+        }
+        self.update_pose(mut con)
         // `stillValid`, a container's menu closed once it's not (CAL-144).
         if not self.container_valid(con) {
             self.close_and_tell(mut con)
@@ -38706,23 +38808,6 @@ impl Network {
         }
         // `SwingState.tick` (CAL-186): a swing under way a tick on, over once past its length.
         tick_swing(mut con.player)
-        // `Player.tick`'s attack strength (D416): a tick more, from 0 again where the item in their
-        // main hand changed, `resetAttackStrengthTicker`, the stack kept where it changed at all.
-        con.player.attack_ticker += 1
-        let main = con.player.inventory.selected(con.player.selected)
-        if not same_stack(con.player.last_main_hand.copy(), main.copy()) {
-            if stack_item(con.player.last_main_hand.copy()) != stack_item(main.copy()) {
-                con.player.attack_ticker = 0
-            }
-            con.player.last_main_hand = main
-        }
-        // `Player.aiStep`'s `setSpeed`: their movement speed, a float (D417).
-        con.player.speed = f32.nearest(con.player.attributes.value(attribute_id(String("movement_speed")) ?? 0))
-        // `Player.tick`'s cooldowns: a tick more, the client told of each that ended, 0 (D579).
-        for group in con.player.cooldowns.tick() {
-            self.cooldown_told(mut con, group, 0)
-        }
-        self.update_pose(mut con)
         if self.tracing {
             self.trace_player(con)
         }
@@ -44328,7 +44413,8 @@ impl Network {
         var y_off = 0.0
         if let moving = self.movement.take() {
             let block = Aabb { min_x: f64(x), min_y: py - 1.0, min_z: f64(z), max_x: f64(x) + 1.0, max_y: py + 1.0, max_z: f64(z) + 1.0 }
-            let shapes = moving.colliders(f, self.levels[d], block, Mover { y: -1.0e300, fall: 0.0 })
+            let boats = self.hard_boxes_in(d, block)
+            let shapes = moving.colliders(f, self.levels[d], block, Mover { y: -1.0e300, fall: 0.0 }).after_entities(boats)
             y_off = 1.0 + collide_along(shapes, AXIS_Y, a.living.body.bounding_box(), -2.0)
             self.movement = some(moving)
         }
@@ -45524,6 +45610,7 @@ impl Network {
             let v = value else continue
             self.world.game_rules.set(name.copy(), v)
             self.rule_changed(name.copy(), v)
+            self.rule_told(mut con, name.copy(), v != 0)
             let shown = rule_shown(number ?? false, v)
             // The rule by its short name, `id`'s `toShortString`.
             let message = Component.translatable_args("commands.gamerule.set", [named_text(name.copy()), named_text(shown)])
@@ -46096,6 +46183,16 @@ impl Network {
             // (CAL-443).
             return
         }
+        if kind == "CommandBlock" {
+            // `CommandBlock.setPlacedBy` (CAL-530): its output tracked as the rule says and a
+            // chain's always active, where the item has no block entity data; then powered.
+            let own_data = component_of(c.held.copy(), "minecraft:block_entity_data") != none
+            let track = self.world.game_rules.flag("send_command_feedback")
+            if self.levels[d].block_entity_tag(x, y, z) != none {
+                try command_block_placed(f, mut self.levels[d], state, x, y, z, own_data, track)
+            }
+            return
+        }
         if kind == "WitherSkullBlock" or kind == "WitherWallSkullBlock" {
             // `WitherSkullBlock.setPlacedBy`, `checkSpawn` (CAL-401).
             let min_y = self.levels[d].min_y()
@@ -46105,8 +46202,10 @@ impl Network {
         self.levels[d].unimplemented("What placing {f.codec.blocks.name(block)} sets up, `{kind}.setPlacedBy`")
     }
 
-    // `isUnobstructed` of the state at `x`, `y`, `z`: whether no player but a spectator, standing,
-    // is in its collision shape, the placing player among them.
+    // `isUnobstructed` of the state at `x`, `y`, `z`: whether nothing that blocks building,
+    // `blocksBuilding`, is in its collision shape: none of the level's entities that do, and no
+    // player but a spectator, standing, the placing player among them. A mob in the way keeps a
+    // block from being placed, as an iron golem by a shulker box in vanilla's (CAL-530).
     fn obstructed(mut self, con: Connection, d: usize, state: u32, x: i32, y: i32, z: i32) -> bool {
         if self.collisions == none {
             self.collisions = some(CollisionStates.new())
@@ -46114,6 +46213,14 @@ impl Network {
         let states = self.collisions.copy() else return false
         if con.player.mode != GameType.Spectator and states.meets(state, x, y, z, scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) {
             return true
+        }
+        let es = self.take_entities(d)
+        let blocking = es.list.blocking()
+        self.put_entities(d, es)
+        for b in blocking {
+            if states.meets(state, x, y, z, b) {
+                return true
+            }
         }
         var hit = false
         for i in 0..self.connections.len() {
@@ -49646,6 +49753,8 @@ impl Network {
     fn cart_gone(mut self, con: mut Connection, d: usize, c: mut Minecart, destroyed: bool) {
         let id = c.body.id
         var es = self.take_entities(d)
+        // Put back gone, so what rides it gets off where it was, `setRemoved`'s `stopRiding`.
+        es.list.give_back_cart(c.copy())
         es.list.remove(id)
         _ = es.list.take_gone()
         _ = es.tracked.remove(id)
@@ -49938,6 +50047,8 @@ impl Network {
         if knot != 0 {
             es = self.knot_left_with(es, d, knot, mut con)
         }
+        // Put back gone, so what rides it gets off where it was, `setRemoved`'s `stopRiding`.
+        es.list.give_back_boat(b.copy())
         es.list.remove(id)
         _ = es.list.take_gone()
         _ = es.tracked.remove(id)
@@ -50514,6 +50625,7 @@ impl Network {
         }
         // A sleeper got up first, `hurtServer`'s `stopSleeping` (CAL-205).
         self.wake_hurt(d, mut mob, lf.damage, source, ward.immune, now, sounds)
+        let shown_before = mob.living.shown.len()
         let h = match part {
             some(p) => mob.hurt_part(lf, lf.damage, source, amount, now, ward, p, mut sounds, mut missing),
             none => mob.hurt(lf, lf.damage, source, amount, now, ward, mut sounds, mut missing),
@@ -50524,6 +50636,26 @@ impl Network {
         }
         if not h.hurt {
             return h
+        }
+        // A squid's ink, `spawnInk`, as `Squid.hurtServer` ends, after its squirt, the last of its
+        // sounds: sent then, or after its death where the hurt killed it, not with the rest of
+        // what it shows (CAL-530).
+        var ink = List<Shown>()
+        if squid_kind(mob.species) {
+            var kept = List<Shown>()
+            var kept_after = List<usize>()
+            for n in 0..mob.living.shown.len() {
+                if n >= shown_before and is_spread(mob.living.shown[n]) {
+                    ink.push(mob.living.shown[n].copy())
+                } else {
+                    kept.push(mob.living.shown[n].copy())
+                    kept_after.push(mob.living.shown_after[n])
+                }
+            }
+            if not ink.is_empty() {
+                mob.living.shown = kept
+                mob.living.shown_after = kept_after
+            }
         }
         let id = mob.living.body.id
         let attacker = con.player.entity_id
@@ -50568,7 +50700,11 @@ impl Network {
             let packet = ClientboundDamageEvent { entity_id: id, source_type: source.kind, source_cause: attacker + 1, source_direct: attacker + 1, source_position: at }
             self.send_to_seen_with(seen, encode_play(packet), mut con)
         }
-        _ = self.play_until(d, sounds, k, sounds.len())
+        let late = after_death_from(mob.species, h.dies, sounds, sounds.len())
+        _ = self.play_until(d, sounds, k, late)
+        if not h.dies {
+            self.spread_ink(d, ink.copy())
+        }
         self.send_level_events_with(d, mut con)
         // A totem's save, `broadcastEntityEvent` 35, after what it played (D518).
         if h.totem and es.trackers.contains(id) {
@@ -50577,6 +50713,13 @@ impl Network {
         if h.dies {
             let died_as = EventSource { id: id, uuid: some(mob.living.body.uuid) }
             self.mob_dies(mut con, d, items, mut mob, lf.damage.tags_of(source.kind), died_as)
+        }
+        if late < sounds.len() or (h.dies and not ink.is_empty()) {
+            _ = self.play_until(d, sounds, late, sounds.len())
+            if h.dies {
+                self.spread_ink(d, ink)
+            }
+            self.send_level_events_with(d, mut con)
         }
         // `PLAYER_HURT_ENTITY` as its `hurtServer` ends, the player both what caused it and what
         // dealt it (CAL-164).
@@ -50621,6 +50764,15 @@ impl Network {
         var out = h
         out.reinforce = mob.after_hurt(h, hard, source)
         return out
+    }
+
+    // The squid's ink `ink`, its particles of the level `d` kept to send, `sendParticles` (CAL-530).
+    fn spread_ink(mut self, d: usize, ink: List<Shown>) {
+        for w in ink {
+            if let Shown.Spread(s) = w {
+                self.levels[d].spread_particles(s.particle.copy(), s.x, s.y, s.z, s.count, s.dx, s.dy, s.dz, s.speed)
+            }
+        }
     }
 
     // What the piglin `told`, lent out of `es` of the level `d`, told by another of a target, reads
@@ -51112,7 +51264,7 @@ impl Network {
         var caught = false
         if let (cat, at) = self.levels[d].take_catalyst_death(by.id) {
             caught = true
-            let base = mob.experience_reward()
+            let base = mob.reward_early.take() ?? mob.experience_reward()
             let dying = mob.loot_entity()
             let would = self.experience_by(d, worn_by(con), mut mob.living.body.random, dying, (x, y, z), base)
             if mob.experience_drops() and would > 0 {
@@ -51164,7 +51316,7 @@ impl Network {
             self.levels[d].add_dropped(x, y, z, stack.copy())
         }
         if not caught and killed_by_player and mob.experience_drops() and mob.mob_drops {
-            let base = mob.experience_reward()
+            let base = mob.reward_early.take() ?? mob.experience_reward()
             let dying = mob.loot_entity()
             let reward = self.experience_by(d, worn_by(con), mut mob.living.body.random, dying, (x, y, z), base)
             for value in orb_values(reward) {
@@ -62504,6 +62656,26 @@ impl Network {
         }
     }
 
+    // What `rule_changed` tells every player, told the one whose connection is out of its slot
+    // as its game rule screen sets the rule `name`, now `on`, as `broadcastAll` tells them too
+    // (CAL-530): `reduced_debug_info`'s entity event, `limited_crafting`'s and
+    // `immediate_respawn`'s game events, the locator bar's links looked at again, and
+    // `advance_time`'s clocks.
+    fn rule_told(mut self, con: mut Connection, name: own String, on: bool) {
+        if name == "reduced_debug_info" {
+            let id = con.player.entity_id
+            self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(if on { 22 } else { 23 }) }, State.Play)
+        } else if name == "limited_crafting" or name == "immediate_respawn" {
+            let event = if name == "limited_crafting" { 12u8 } else { 11u8 }
+            self.send(mut con, ClientboundGameEvent { event: event, param: if on { 1.0f32 } else { 0.0f32 } }, State.Play)
+        } else if name == "locator_bar" and on {
+            self.waypoints_seek(mut con)
+        } else if name == "advance_time" {
+            let sync = ClientboundSetTime { game_time: self.world.game_time, clocks: self.world.clocks.updates(self.world.advance_time) }
+            self.send(mut con, sync, State.Play)
+        }
+    }
+
     // `kill`, `KillCommand`: each named, or the one running it, killed in turn, `kill`: a player
     // or a mob, as `LivingEntity.kill` kills it, hurt by `generic_kill` as much as a float may
     // be; an armor stand or another entity removed, `remove(KILLED)`. Then the source told, and
@@ -62566,8 +62738,14 @@ impl Network {
             }
         }
         self.put_entities(d, all)
+        // Its effect's sound, `onMobEffectAdded`'s, sent at once, as `playSound` broadcasts it,
+        // before the command's feedback (CAL-530).
+        let heard = not sounds.is_empty()
         for s in sounds {
             self.play_item_sound(d, s)
+        }
+        if heard {
+            self.send_level_events(d)
         }
         return changed
     }
@@ -64573,14 +64751,31 @@ impl Network {
     // `tryAddFreshEntityWithPassengers`, else `commands.summon.failed.uuid`; then the source told
     // its name, an item's its stack's, `ItemEntity.getName`, and the operators. What Calcite
     // keeps but doesn't run it can't summon yet. An item whose stack is nothing, which vanilla
-    // discards as it's read and says it summoned, logging that it can't add it, Calcite fails
-    // to, `commands.summon.failed`, as it reads it as none.
+    // discards as it's read, `discarded_item`, is said to be summoned all the same, named as air,
+    // while `addEntity` logs that it can't add it (CAL-530).
     fn summon_other(mut self, source: Source, d: usize, name: String, tag: own JavaHashMap<String, Tag>, riders: List<Tag>, x: f64, y: f64, z: f64, quiet: bool) -> i32 ! Failure {
         var lines = List<Entry>()
+        self.discarded_item = none
         let remade = self.entity_from(d, tag, mut lines)
         for e in lines {
             self.logs.push(e.copy())
         }
+        if remade == none and riders.is_empty() {
+            if let gone = self.discarded_item.take() {
+                if self.uuid_loaded(d, gone.body.uuid) {
+                    fail Failure.alone(Component.translatable("commands.summon.failed.uuid", []))
+                }
+                self.logs.push(Entry.warn("Tried to add entity minecraft:item but it was marked as removed already"))
+                let uuid = gone.body.uuid
+                let air = Component.translatable("block.minecraft.air", List<Component>())
+                let shown = display_name_typed(name.copy(), Uuid.new(uuid.0, uuid.1), custom_name_in(gone.body), air)
+                if not quiet {
+                    self.success(source, Component.translatable("commands.summon.success", [shown]), true)
+                }
+                return gone.body.id
+            }
+        }
+        self.discarded_item = none
         let made = remade else fail Failure.alone(Component.translatable("commands.summon.failed", []))
         let root_id = read_id(made) ?? 0
         var uuid = (0i64, 0i64)
@@ -71718,7 +71913,8 @@ impl Network {
                 if let states = self.movement.take() {
                     let below = if moved_up { 1.0 } else { 0.0 }
                     let block = Aabb { min_x: f64(x), min_y: f64(y) - below, min_z: f64(z), max_x: f64(x) + 1.0, max_y: f64(y) + 1.0, max_z: f64(z) + 1.0 }
-                    let shapes = states.colliders(f, self.levels[d], block, Mover { y: -1.0e300, fall: 0.0 })
+                    let boats = self.hard_boxes_in(d, block)
+                    let shapes = states.colliders(f, self.levels[d], block, Mover { y: -1.0e300, fall: 0.0 }).after_entities(boats)
                     y_off = 1.0 + collide_along(shapes, AXIS_Y, mob.living.body.bounding_box(), if moved_up { -2.0 } else { -1.0 })
                     self.movement = some(states)
                 }
@@ -71755,9 +71951,18 @@ impl Network {
                     // `appendCustomEntityStackConfig` (CAL-513): an egg's `entity_data`, which
                     // every spawn egg has, `Item.Properties.spawnEgg`, loaded into it,
                     // `TypedEntityData.loadInto`: it saved without its ID, the egg's data but
-                    // its `id` merged in, and loaded from that, keeping its UUID.
+                    // its `id` merged in, and loaded from that, keeping its UUID. An egg whose
+                    // stack doesn't change it has its item's, of no data but its type, so it's
+                    // loaded too, which its loading's side effects show, such as an enderman's
+                    // or a zombie's speed made and sent as it's paired (CAL-530).
+                    var egg_data: Tag? = none
                     if components.contains("minecraft:entity_data") {
-                        if let Tag.Compound(given) = components["minecraft:entity_data"] {
+                        egg_data = some(components["minecraft:entity_data"].copy())
+                    } else if not components.contains("!minecraft:entity_data") {
+                        egg_data = some(Tag.Compound(JavaHashMap<String, Tag>()))
+                    }
+                    if let given_data = egg_data {
+                        if let Tag.Compound(given) = given_data {
                             var data = given.copy()
                             _ = data.remove("id")
                             mob.living.body.without_id = true
@@ -71777,8 +71982,7 @@ impl Network {
             for missed in missing {
                 self.levels[d].unimplemented(missed)
             }
-            var sounds = List<EntitySound>()
-            mob.play_ambient(mut sounds)
+            let sounds = self.spawned_ambient(d, mut mob)
             maker.add(mob)
             self.entity_ids = maker.ids
             self.entity_seeds = maker.seeds
@@ -80111,6 +80315,17 @@ fn rule_shown(number: bool, v: i32) -> String {
         return "{v}"
     }
     return String(if v != 0 { "true" } else { "false" })
+}
+
+// Where the sounds of a mob's hurt, those of `sounds` before `end`, that come after its death
+// begin: an iron golem's crack, the last of them, where it dies, as `IronGolem.hurtServer` plays
+// it once `super.hurtServer`, which ran its death, its drops and its event 3, is done; else at
+// `end`, none (CAL-530).
+fn after_death_from(species: i32, dies: bool, sounds: List<EntitySound>, end: usize) -> usize {
+    if species == IRON_GOLEM and dies and end > 0 and sounds[end - 1].sound == "entity.iron_golem.damage" {
+        return end - 1
+    }
+    return end
 }
 
 // The player `p` as a brain mob of the type `kind` reads them as what hurt it, `Near` (CAL-200).
