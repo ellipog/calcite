@@ -40,7 +40,7 @@ import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.java.math.{atan2 as java_atan2, cos as java_cos, pow}
 import world.arrow.{ArrowHit, BlockStruck}
-import world.attributes.{ADD_VALUE, Attributes, Modifier, Wearing, attribute_id, equip, slot_names, unworn}
+import world.attributes.{ADD_VALUE, Attributes, Modifier, Wearing, attribute_id, equip, operation_names, slot_names, unworn}
 import world.event_source.{EventSource}
 import world.block_facts.{fall_sound_names, place_sound_pitches, place_sound_volumes, state_place_sounds, step_sound_names}
 import world.body.{Body, BodyFacts, EntitySound, Moved, PORTAL_DELAY, bool_or, int_or, short_or}
@@ -62,7 +62,7 @@ import world.infested.{Infested}
 import world.inside.{Acted, CLEAR_FREEZE, Collector, EXTINGUISH, BlockEffect, bubble_open_above, FIRE_IGNITE, FREEZE, GatewayMove, Gateways, Inside, LAVA_IGNITE, Movement, PortalProcess, Rain, Touched, Travel, fluid_effects, inside_blocks, touch_block}
 import world.lightning.{BoltDue}
 import world.omen_spawner.{OmenDue}
-import world.loot.{LootEntity, LootParams, effect_list}
+import world.loot.{Located, LocatedEntry, Loot, LootEntity, LootParams, effect_list}
 import world.movement.{Mover, MovementStates, meets, moved}
 import world.paths.{PathStates}
 import world.portal.{free_center}
@@ -1316,6 +1316,10 @@ pub struct LivingFacts {
     /// The entity types, by their IDs, that a wind charge's hurt doesn't anger,
     /// `#no_anger_from_wind_charge` (D676).
     pub calm_in_wind: List<u32> = List<u32>()
+    /// The world's loot, with its items' enchantments' definitions, which a crossbow's charge
+    /// reads, `crossbow_charge_time` and `crossbow_charging_sounds` (CAL-547). None where the
+    /// world hasn't its registries, as a test's.
+    pub loot: Shared<Loot>? = none
 }
 
 /// What a hurt did, as `hurtServer` has it (D416): whether it hurt, its answer; whether it took
@@ -1784,6 +1788,38 @@ impl Living {
     pub fn made(lf: LivingFacts, kind: u32, id: i32, seed: i64, x: f64, y: f64, z: f64, width: f32, height: f32, eyes: f32, data: own EntityData) -> Living {
         let (l, _) = Living.made_drawing(lf, kind, id, seed, x, y, z, width, height, eyes, data, 0)
         return l
+    }
+
+    /// An attribute's modifier of a location-changed effect put on it as the effect begins to
+    /// hold, `addTransientModifier` (CAL-218): its ID, its amount and its operation, by name.
+    pub fn put_located(mut self, id: String, name: String, amount: f64, operation: String) {
+        let a = attribute_id(name.copy()) else return
+        let modifier = match Identifier.parse(id.copy()) {
+            ok(i) => i,
+            err(_) => return,
+        }
+        let names = operation_names()
+        var op = 0
+        for i in 0..names.len() {
+            if names[i] == operation {
+                op = i32.wrap(i)
+            }
+        }
+        self.attributes.replace(a, Modifier { id: modifier, amount: amount, operation: op })
+    }
+
+    /// What the location-changed effect `gone` undoes as it stops holding for it, `onDeactivated`
+    /// (CAL-218): its attributes' modifiers taken off.
+    pub fn located_off(mut self, gone: LocatedEntry) {
+        for what in gone.what {
+            if let Located.Attribute(id, name, _, _) = what {
+                let a = attribute_id(name.copy()) else continue
+                match Identifier.parse(id.copy()) {
+                    ok(i) => self.attributes.take_off(a, i),
+                    err(_) => {},
+                }
+            }
+        }
     }
 
     /// `made`, with a draw from its random of a number below `bound` as its type defines its
@@ -4775,8 +4811,22 @@ pub struct StandBreak {
     pub particles: bool = false
 }
 
+/// A location-changed effect of an enchantment on what a mob or armor stand has in the equipment
+/// slot `slot` that holds, `entry` (CAL-218, CAL-547).
+pub struct WornLocated {
+    pub slot: usize
+    pub entry: LocatedEntry
+}
+
 pub struct ArmorStand {
     pub living: Living
+    /// The block it was last in as it came to tick, `lastPos`, none at first; the location-changed
+    /// effects of its enchantments that hold, `activeLocationDependentEnchantments`; and what it
+    /// wore and held as its enchantments last looked, `lastEquipmentItems` (CAL-547). None is
+    /// saved, as vanilla's aren't.
+    pub last_block: (i32, i32, i32)? = none
+    pub located: List<WornLocated> = List<WornLocated>()
+    pub located_worn: List<Tag?> = List<Tag?>()
     /// Whether it's invisible, as it was set, and the slots that can't be taken from or put in,
     /// `disabledSlots`, kept for its save.
     pub invisible: bool = false
@@ -4922,6 +4972,31 @@ impl ArmorStand {
     pub fn loot_entity(self) -> LootEntity {
         // With what it wears and its effects (CAL-494).
         return LootEntity { kind: String("minecraft:armor_stand"), on_fire: self.living.body.fire > 0 or self.living.body.extras.contains("HasVisualFire"), baby: self.small(), hand: self.living.equipment[0].copy(), worn: self.living.equipment.copy(), effects: some(effect_list(self.living.effects)), in_water: some(self.living.body.in_water), fall_flying: some(false), sneaking: some(false), sprinting: some(false), swimming: some(false), on_ground: self.living.body.on_ground, name_known: true, custom_name: if self.living.body.extras.contains("CustomName") { some(self.living.body.extras["CustomName"].copy()) } else { none } }
+    }
+
+    /// What an enchantment's location and entity contexts read of it (CAL-547), as `loot_entity`
+    /// has it, where it is, whether it rides something, its known movement and its fall, as
+    /// `Mob.located_entity` has a mob's.
+    pub fn located_entity(self) -> LootEntity {
+        var e = self.loot_entity()
+        e.at = some((self.living.body.x, self.living.body.y, self.living.body.z))
+        e.has_vehicle = self.living.body.vehicle != none
+        e.moved_x = self.living.body.vx
+        e.moved_y = self.living.body.vy
+        e.moved_z = self.living.body.vz
+        e.fall_distance = self.living.body.fall
+        return e
+    }
+
+    /// Where the location-changed effect `index` of the enchantment `enchantment` in the slot
+    /// `slot` is among those that hold, `located` (CAL-547), none where it isn't.
+    pub fn located_at(self, slot: usize, enchantment: String, index: usize) -> usize? {
+        for i in 0..self.located.len() {
+            if self.located[i].slot == slot and self.located[i].entry.enchantment == enchantment and self.located[i].entry.index == index {
+                return some(i)
+            }
+        }
+        return none
     }
 
     /// `hurtServer` of the damage `d` of `types` at the game time `now` (D441), `by` who's behind

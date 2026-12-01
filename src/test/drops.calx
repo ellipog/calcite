@@ -15,7 +15,9 @@
 /// an arrow it shot is spawned. Then the arithmetic int providers (D523), as `ContextIntProvider`'s
 /// own work them out, each input in turn, an overflow anywhere making the whole 0, as `getInt`
 /// catches `getIntUnsafe`'s. Then looting's raise of a mob's equipment drop chances (D526). And an
-/// infested block's silverfish, let out but for silk touch or where blocks don't drop (CAL-172).
+/// infested block's silverfish, let out but for silk touch or where blocks don't drop (CAL-172). And a
+/// pack's `mob_experience` on a killer's gear, a crossbow's charge by its enchantments and a
+/// trident's loyalty (CAL-547).
 module test.drops
 
 import nbt.snbt.{parse}
@@ -26,11 +28,13 @@ import world.chunk.{BlockStates}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
 import registry.components.{ItemCodecs}
+import registry.registries.{Registries}
 import world.digging.{enchanted_value, value_effect}
 import world.drops.{get_drops, loot_table_of}
+import world.mob.{charge_duration, charging_sounds}
 import world.damage.{DamageTypes}
 import world.living.{after_absorb, after_magic_absorb, armor_share}
-import world.loot.{Attacked, Loot, LootEntity, LootParams, PostAttack, context_int, distance_holds, enchanted_amount, equipment_drop_chance, post_attack_effects, random_sequence, roll_table, spawned_effects, weapon_effects, worn_amount, worn_immune}
+import world.loot.{Attacked, EffectCursor, Loot, LootEntity, LootParams, PostAttack, context_int, distance_holds, enchanted_amount, equipment_drop_chance, hit_block_until, item_entity_value, mob_experience, post_attack_effects, post_attack_until, random_sequence, roll_table, spawned_effects, weapon_effects, worn_amount, worn_immune}
 import world.random_sequences.{RandomSequences}
 import worldgen.facts.{Facts}
 
@@ -808,7 +812,171 @@ fn main() {
     bowed(f, level, loot, loaded.items.value.copy())
     int_providers(f, level, loot)
     distances()
+    experienced(f, level, r.copy())
+    resumed(f, level, r.copy())
+    charged(loot, loaded.items.value.copy())
+    loyal(f, level, loot, loaded.items.value.copy())
     println("ok")
+}
+
+// A trident's loyalty as `getTridentReturnToOwnerAcceleration` has it (CAL-547): loyalty III's
+// `trident_return_acceleration` adds 3 to 0, and a plain trident's stays 0.
+fn loyal(f: Facts, level: Level, loot: Loot, items: ItemCodecs) {
+    let three = armor(items, "trident", "\"minecraft:loyalty\":3")
+    let plain = items.stack(parse(String("\{id:\"minecraft:trident\",count:1\}"))!, false) ?? panic("no trident")
+    let params = LootParams { origin: some((0.5, -60.0, 0.5)), this_entity: true, this: some(LootEntity { kind: String("minecraft:trident") }) }
+    let tridents: List<(Tag, f32)> = [(three, 3.0f32), (plain, 0.0f32)]
+    for (stack, want) in tridents {
+        var random = TapedRandom.new(0)
+        var drawn = TapedRandom.new(0)
+        var missing = List<String>()
+        let got = item_entity_value(loot, f, level, mut random, mut drawn, stack.copy(), "minecraft:trident_return_acceleration", params, 0.0f32, mut missing)
+        for m in missing {
+            panic("loyalty: missing {m}")
+        }
+        if got != want {
+            panic("loyalty of {stack.to_snbt()}: {got}, want {want}")
+        }
+    }
+}
+
+// A crossbow's charge as its enchantments make it (CAL-547), quick charge's own components:
+// 25 ticks plain, 20 at quick charge I and 10 at III, `crossbow_charge_time` taking a quarter of a
+// second a level; its sounds the loading's start, middle and end plain, and at III the third
+// quick charge sound, no middle, and the loading's end, `crossbow_charging_sounds`. Without the
+// world's loot nothing changes it.
+fn charged(loot: Loot, items: ItemCodecs) {
+    let plain = items.stack(parse(String("\{id:\"minecraft:crossbow\",count:1\}"))!, false) ?? panic("no crossbow")
+    let one = armor(items, "crossbow", "\"minecraft:quick_charge\":1")
+    let three = armor(items, "crossbow", "\"minecraft:quick_charge\":3")
+    let shared = Shared(loot.copy())
+    var random = TapedRandom.new(0)
+    let lengths: List<(Tag, i32)> = [(plain.copy(), 25), (one.copy(), 20), (three.copy(), 10)]
+    for (stack, want) in lengths {
+        let got = charge_duration(some(shared.copy()), some(stack.copy()), mut random)
+        if got != want {
+            panic("charge_duration of {stack.to_snbt()}: {got}, want {want}")
+        }
+    }
+    if charge_duration(none, some(three.copy()), mut random) != 25 {
+        panic("charge_duration without loot changed")
+    }
+    let plain_sounds = charging_sounds(some(shared.copy()), some(plain))
+    if plain_sounds.start != some(String("item.crossbow.loading_start")) or plain_sounds.mid != some(String("item.crossbow.loading_middle")) or plain_sounds.end != some(String("item.crossbow.loading_end")) {
+        panic("a plain crossbow's charging sounds")
+    }
+    let quick = charging_sounds(some(shared), some(three))
+    if quick.start != some(String("item.crossbow.quick_charge_3")) or quick.mid != none or quick.end != some(String("item.crossbow.loading_end")) {
+        panic("quick charge III's charging sounds: {quick.start ?? String("-")} {quick.mid ?? String("-")} {quick.end ?? String("-")}")
+    }
+}
+
+// The item codecs and loot of `given` with mending made a pack's enchantment for the main hand
+// whose effects are `members`, as SNBT, without their braces (CAL-547).
+fn mended_as(given: own Registries, members: String) -> (ItemCodecs, Loot) {
+    var r = given
+    let place = r.find(String("minecraft:enchantment")) ?? panic("no enchantments")
+    let id = r.synced[place].id_named(String("minecraft:mending")) ?? panic("no mending")
+    let text = "\{description:\"x\",supported_items:\"#minecraft:enchantable/sword\",weight:1,max_level:1,min_cost:\{base:1,per_level_above_first:1\},max_cost:\{base:1,per_level_above_first:1\},anvil_cost:1,slots:[\"mainhand\"],effects:\{{members}\}\}"
+    var bytes = List<u8>()
+    parse(text)!.write_any(mut bytes)!
+    r.synced[place].contents[usize.wrap(id)] = bytes
+    let shared = Shared(r)
+    return (ItemCodecs.new(shared.copy()), Loot.new(shared))
+}
+
+// A pack's post-attack and hit-block effects found as `doPostAttack` and `onHitBlock` run them
+// (CAL-547), each `post_attack_until` or `hit_block_until` stopping after an `explode` or a
+// `run_function`, the requirements after it not yet tested, so not yet drawn for: of the post-
+// attack effects, an ignite behind a sure chance, an `all_of` of a sound, an explosion and an
+// ignite, a function behind a sure chance and an ignite come in three goes, drawing once, once,
+// then not at all; of the hit-block ones, a function then an ignite behind a sure chance, in two,
+// drawing not at all, then once. All at once, `post_attack_effects` finds the six.
+fn resumed(f: Facts, level: Level, given: own Registries) {
+    let sure = "requirements:\{type:\"minecraft:random_chance\",chance:1.0f\}"
+    let attacks = "\"minecraft:post_attack\":[\{enchanted:\"attacker\",affected:\"victim\",{sure},effect:\{type:\"minecraft:ignite\",duration:1.0f\}\},\{enchanted:\"attacker\",affected:\"victim\",effect:\{type:\"minecraft:all_of\",effects:[\{type:\"minecraft:play_sound\",sound:\"minecraft:block.note_block.bell\",volume:1.0f,pitch:1.0f\},\{type:\"minecraft:explode\",radius:1.0f,block_interaction:\"none\",small_particle:\{type:\"minecraft:explosion\"\},large_particle:\{type:\"minecraft:explosion_emitter\"\},sound:\"minecraft:entity.generic.explode\"\},\{type:\"minecraft:ignite\",duration:2.0f\}]\}\},\{enchanted:\"attacker\",affected:\"attacker\",{sure},effect:\{type:\"minecraft:run_function\",function:\"rig:struck\"\}\},\{enchanted:\"attacker\",affected:\"victim\",effect:\{type:\"minecraft:ignite\",duration:3.0f\}\}]"
+    let hits = "\"minecraft:hit_block\":[\{effect:\{type:\"minecraft:run_function\",function:\"rig:hit\"\}\},\{{sure},effect:\{type:\"minecraft:ignite\",duration:4.0f\}\}]"
+    let (items, loot) = mended_as(given, "{attacks},{hits}")
+    let mended = sword(items, "\"minecraft:mending\":1")
+    let params = LootParams { origin: some((0.5, -60.0, 0.5)), this_entity: true, this: some(LootEntity { kind: String("minecraft:cow") }) }
+    var random = TapedRandom.new(0)
+    random.tape(String("t"))
+    var missing = List<String>()
+    var cursor = EffectCursor {}
+    let goes: List<(str, usize)> = [("victim ignite 1, victim sound, victim explode", 1), ("victim ignite 2, attacker function rig:struck", 1), ("victim ignite 3", 0)]
+    for (want, drawn) in goes {
+        let got = shown(post_attack_until(loot, f, level, mut random, mended.copy(), 0, "attacker", params, mut cursor, mut missing))
+        let lines = random.take_lines().split("\n").count(|l| not l.is_empty())
+        if got != String(want) or lines != drawn {
+            panic("post_attack_until: {got} after {lines} draws, want {want} after {drawn}")
+        }
+        random.tape(String("t"))
+    }
+    if not cursor.done {
+        panic("post_attack_until: not done after the last ignite")
+    }
+    let all = post_attack_effects(loot, f, level, mut random, mended.copy(), 0, "attacker", params, mut missing)
+    if all.len() != 6 {
+        panic("post_attack_effects: {all.len()} effects, want 6")
+    }
+    _ = random.take_lines()
+    var hit = EffectCursor {}
+    let first =shown(hit_block_until(loot, f, level, mut random, mended.copy(), params, mut hit, mut missing))
+    let none_drawn = random.take_lines().is_empty()
+    let second = shown(hit_block_until(loot, f, level, mut random, mended.copy(), params, mut hit, mut missing))
+    let one_drawn = not random.take_lines().is_empty()
+    if first != " function rig:hit" or not none_drawn or second != " ignite 4" or not one_drawn or not hit.done {
+        panic("hit_block_until: {first} then {second}")
+    }
+    for m in missing {
+        panic("resumed: missing {m}")
+    }
+}
+
+// The effects `found`, each whom it's done to and what, in short, as `resumed` checks them.
+fn shown(found: List<PostAttack>) -> String {
+    var parts = List<String>()
+    for p in found {
+        let what = match p.what {
+            Attacked.Ignite(s) => "ignite {i32.saturate(f64(s))}",
+            Attacked.Sound(_) => String("sound"),
+            Attacked.Explode(_) => String("explode"),
+            Attacked.Function(name) => "function {name}",
+            _ => String("other"),
+        }
+        parts.push("{p.affected} {what}")
+    }
+    return parts.join(", ")
+}
+
+// A data pack's `mob_experience` (CAL-547), as `processMobExperience` runs it over the killer's
+// gear: mending here made to multiply by 1.5 for the main hand, then add 3 where what died is a
+// zombie. 5 becomes 7 from a cow, `intValue` of 7.5, and 10 from a zombie, of 10.5; nothing on the
+// feet, or nothing enchanted, leaves it 5. Its value effects draw nothing.
+fn experienced(f: Facts, level: Level, given: own Registries) {
+    let (items, loot) = mended_as(given, String("\"minecraft:mob_experience\":[\{effect:\{type:\"minecraft:multiply\",factor:1.5f\}\},\{requirements:\{type:\"minecraft:entity_properties\",entity:\"this\",predicate:\{\"minecraft:entity_type\":\"minecraft:zombie\"\}\},effect:\{type:\"minecraft:add\",value:3\}\}]"))
+    let mended = sword(items, "\"minecraft:mending\":1")
+    let cow = LootEntity { kind: String("minecraft:cow") }
+    let zombie = LootEntity { kind: String("minecraft:zombie") }
+    let kills: List<(List<Tag?>, LootEntity, i32)> = [
+        (worn_set(some(mended.copy()), none, none, none), cow.copy(), 7),
+        (worn_set(some(mended.copy()), none, none, none), zombie.copy(), 10),
+        (worn_set(none, some(mended.copy()), none, none), zombie.copy(), 5),
+        (worn_set(none, none, none, none), zombie.copy(), 5),
+    ]
+    for (worn, dying, want) in kills {
+        var random = TapedRandom.new(0)
+        var drawn = TapedRandom.new(0)
+        var missing = List<String>()
+        let params = LootParams { origin: some((0.5, -60.0, 0.5)), this_entity: true, this: some(dying.copy()) }
+        let got = mob_experience(loot, f, level, mut random, mut drawn, worn, params, 5, mut missing)
+        for m in missing {
+            panic("mob_experience: missing {m}")
+        }
+        if got != want {
+            panic("mob_experience from a {dying.kind}: {got}, want {want}")
+        }
+    }
 }
 
 // A mace with density III and breach IV (D443): density's damage for each block fallen, 1.5, as

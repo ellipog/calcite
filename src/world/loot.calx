@@ -40,7 +40,7 @@ import world.block_level.{BlockLevel}
 import world.collision.{Aabb}
 import world.crafting.{dye_name, mixed_dyes}
 import world.damage.{damage_tag_names}
-import world.digging.{value_effect}
+import world.digging.{java_int, value_effect}
 import world.effects.{ActiveEffect, effect_facts, effect_id, effect_names, potion_effects}
 import world.enchanting.{Enchanting, enchanting_of, upgrade}
 import world.flowing.{liquid_of}
@@ -833,43 +833,132 @@ pub struct PostAttack {
     pub lv: i32 = 1
 }
 
+/// Where `post_attack_until` and `hit_block_until` are in the effects of the enchantments on an
+/// item (CAL-547): the enchantment, in the enchantments' order; the effect among its component's;
+/// and the part of an `all_of` past which it goes on, its requirements tested already where
+/// that's past the first. Done once each is.
+pub struct EffectCursor {
+    pub enchantment: usize = 0
+    pub entry: usize = 0
+    pub part: usize = 0
+    pub done: bool = false
+}
+
 /// The post-attack effects of the enchantments on `stack`, worn in the slot `slot`,
 /// `EnchantmentHelper.runIterationOnItem` (D438): of each enchantment for that slot,
 /// `matchingSlot`, in the enchantments' order, each `minecraft:post_attack` effect for
 /// `enchanted`, `attacker` for the weapon or `victim` for what the victim wears,
 /// `Enchantment.doPostAttack`, whose requirements hold of the damage's context `params`, tested
-/// with the level's random `random` before any is done, as vanilla's own don't tell apart: fire
-/// aspect's and bane of arthropods'. What they ask that loot can't tell is said to be missing.
+/// with the level's random `random`. All of them at once, `post_attack_until` to the end. What
+/// they ask that loot can't tell is said to be missing.
 pub fn post_attack_effects<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, stack: Tag, slot: usize, enchanted: str, params: LootParams, missing: mut List<String>) -> List<PostAttack> {
     var out = List<PostAttack>()
-    var r = Roll { missing: missing.copy(), visited: List<String>() }
-    for (lv, definition) in loot.items.enchantments(stack) {
-        if not in_slot(definition, slot) {
-            continue
-        }
-        for m in effects_of(definition, "minecraft:post_attack") {
-            if text_of(m, "enchanted") != String(enchanted) or not m.contains("effect") {
-                continue
-            }
-            if m.contains("requirements") {
-                r.enchanted_at = some(lv)
-                let met = test(loot, f, level, mut random, params, mut r, m["requirements"].copy())
-                r.enchanted_at = none
-                if not met {
-                    continue
-                }
-            }
-            let Tag.Compound(effect) = m["effect"] else continue
-            for what in attacked_by(loot, mut r, effect.copy(), lv) {
-                out.push(PostAttack { affected: text_of(m, "affected"), what: what.copy(), lv: lv })
-            }
+    var cursor = EffectCursor {}
+    while not cursor.done {
+        for p in post_attack_until(loot, f, level, mut random, stack, slot, enchanted, params, mut cursor, mut missing) {
+            out.push(p.copy())
         }
     }
+    return out
+}
+
+/// `post_attack_effects` from `cursor` on, as `doPostAttack` runs them in its iteration
+/// (CAL-547): each effect's requirements tested as it comes to it, and its parts found, up to and
+/// with the first `explode` or `run_function`, which vanilla runs there, before it tests the next
+/// effect's requirements; `cursor` left past it, or done at the end. The caller runs what it gets,
+/// that last one too, then asks again till `cursor`'s done.
+pub fn post_attack_until<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, stack: Tag, slot: usize, enchanted: str, params: LootParams, cursor: mut EffectCursor, missing: mut List<String>) -> List<PostAttack> {
+    return effects_until(loot, f, level, mut random, stack, some(slot), "minecraft:post_attack", some(enchanted), params, mut cursor, mut missing)
+}
+
+// The effects of the component `component` of the enchantments on `stack` from `cursor` on
+// (CAL-547), as `post_attack_until` has them: of each enchantment for the slot `slot`, where
+// there's one, `matchingSlot`, each effect for `enchanted`, where there's one, whose
+// requirements hold of `params`, tested with `random` as it comes to it, each part of it in turn,
+// up to and with the first `explode` or `run_function`. Each with whom it's done to, its
+// `affected`, and its enchantment's level. An `all_of` resumed past its first part has its
+// requirements tested already, and what its parts ask that loot can't tell said to be missing.
+fn effects_until<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, stack: Tag, slot: usize?, component: str, enchanted: str?, params: LootParams, cursor: mut EffectCursor, missing: mut List<String>) -> List<PostAttack> {
+    var out = List<PostAttack>()
+    var r = Roll { missing: missing.copy(), visited: List<String>() }
+    let enchantments = loot.items.enchantments(stack)
+    while cursor.enchantment < enchantments.len() {
+        let (lv, definition) = enchantments[cursor.enchantment].copy()
+        var fits = true
+        if let s = slot {
+            fits = in_slot(definition, s)
+        }
+        let entries = if fits { effects_of(definition, component) } else { List<JavaHashMap<String, Tag>>() }
+        while cursor.entry < entries.len() {
+            let m = entries[cursor.entry].copy()
+            var wanted = m.contains("effect")
+            if let e = enchanted {
+                wanted = wanted and text_of(m, "enchanted") == String(e)
+            }
+            if not wanted {
+                cursor.entry += 1
+                cursor.part = 0
+                continue
+            }
+            let Tag.Compound(effect) = m["effect"] else {
+                cursor.entry += 1
+                cursor.part = 0
+                continue
+            }
+            var parts = List<Attacked>()
+            if cursor.part == 0 {
+                if m.contains("requirements") {
+                    r.enchanted_at = some(lv)
+                    let met = test(loot, f, level, mut random, params, mut r, m["requirements"].copy())
+                    r.enchanted_at = none
+                    if not met {
+                        cursor.entry += 1
+                        continue
+                    }
+                }
+                parts = attacked_by(loot, mut r, effect.copy(), lv)
+            } else {
+                // Found again where it stopped, what it asked said to be missing the first time.
+                var again = Roll { missing: List<String>(), visited: List<String>() }
+                parts = attacked_by(loot, mut again, effect.copy(), lv)
+            }
+            let affected = if m.contains("affected") { text_of(m, "affected") } else { String() }
+            while cursor.part < parts.len() {
+                let what = parts[cursor.part].copy()
+                cursor.part += 1
+                let stops = stops_iteration(what)
+                out.push(PostAttack { affected: affected.copy(), what: what, lv: lv })
+                if stops {
+                    missing.clear()
+                    for each in r.missing {
+                        missing.push(each.copy())
+                    }
+                    return out
+                }
+            }
+            cursor.entry += 1
+            cursor.part = 0
+        }
+        cursor.enchantment += 1
+        cursor.entry = 0
+        cursor.part = 0
+    }
+    cursor.done = true
     missing.clear()
     for each in r.missing {
         missing.push(each.copy())
     }
     return out
+}
+
+/// Whether the effect `what` is one vanilla runs where it comes in its iteration and Calcite stops
+/// at to run it there, `post_attack_until` (CAL-547): `explode` or `run_function`.
+pub fn stops_iteration(what: Attacked) -> bool {
+    return match what {
+        Attacked.Explode(_) => true,
+        Attacked.Function(_) => true,
+        _ => false,
+    }
 }
 
 /// The effects of the enchantments on `stack` as a projectile shot from it or made of it comes
@@ -911,36 +1000,24 @@ pub fn spawned_effects<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot,
 /// The effects of the enchantments on `stack` as a projectile shot from it or made of it hits a
 /// block, `EnchantmentHelper.onHitBlock` (CAL-326): of each enchantment, whatever its slots, in
 /// the enchantments' order, each `minecraft:hit_block` effect whose requirements hold of `params`,
-/// the hit's context, `Enchantment.blockHitContext`, tested with the level's random `random`
-/// before any is done, as vanilla's own, channeling's, draw nothing; each with its enchantment's
-/// level. What they ask that loot can't tell is said to be missing.
+/// the hit's context, `Enchantment.blockHitContext`, tested with the level's random `random`;
+/// each with its enchantment's level. All of them at once, `hit_block_until` to the end. What they
+/// ask that loot can't tell is said to be missing.
 pub fn hit_block_effects<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, stack: Tag, params: LootParams, missing: mut List<String>) -> List<PostAttack> {
     var out = List<PostAttack>()
-    var r = Roll { missing: missing.copy(), visited: List<String>() }
-    for (lv, definition) in loot.items.enchantments(stack) {
-        for m in effects_of(definition, "minecraft:hit_block") {
-            if not m.contains("effect") {
-                continue
-            }
-            if m.contains("requirements") {
-                r.enchanted_at = some(lv)
-                let met = test(loot, f, level, mut random, params, mut r, m["requirements"].copy())
-                r.enchanted_at = none
-                if not met {
-                    continue
-                }
-            }
-            let Tag.Compound(effect) = m["effect"] else continue
-            for what in attacked_by(loot, mut r, effect.copy(), lv) {
-                out.push(PostAttack { affected: String(), what: what.copy(), lv: lv })
-            }
+    var cursor = EffectCursor {}
+    while not cursor.done {
+        for p in hit_block_until(loot, f, level, mut random, stack, params, mut cursor, mut missing) {
+            out.push(p.copy())
         }
     }
-    missing.clear()
-    for each in r.missing {
-        missing.push(each.copy())
-    }
     return out
+}
+
+/// `hit_block_effects` from `cursor` on, as `onHitBlock` runs them in its iteration (CAL-547), up
+/// to and with the first `explode` or `run_function`, as `post_attack_until` has a hit's.
+pub fn hit_block_until<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, stack: Tag, params: LootParams, cursor: mut EffectCursor, missing: mut List<String>) -> List<PostAttack> {
+    return effects_until(loot, f, level, mut random, stack, none, "minecraft:hit_block", none, params, mut cursor, mut missing)
 }
 
 // What the entity effect `effect` of an enchantment at the level `lv` does, as
@@ -1246,6 +1323,74 @@ pub fn equipment_drop_chance<R: RandomSource, E: RandomSource, B: BlockAccess + 
                         out = value_effect(m["effect"].copy(), lv, out, mut theirs)
                     }
                 }
+            }
+        }
+    }
+    return out
+}
+
+/// `EnchantmentHelper.processMobExperience` of `amount`, the experience a living thing drops as
+/// it dies (CAL-547): of what its killer wears and holds, `worn` by slot in `EquipmentSlot`'s
+/// order, `runIterationOnEquipment`, each `mob_experience` effect of each enchantment for the
+/// slot, `modifyEntityFilteredValue`, its requirements tested with the level's random in
+/// `params`, the dying thing's context, `entityContext`: it as `this`, where it is, at the
+/// enchantment's level. Each value effect draws from the dying thing's own random, `theirs`;
+/// the end, `MutableFloat.intValue`. What they ask that loot can't tell is said to be missing.
+pub fn mob_experience<R: RandomSource, E: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, theirs: mut E, worn: List<Tag?>, params: LootParams, amount: i32, missing: mut List<String>) -> i32 {
+    var out = f32.nearest(f64(amount))
+    for slot in 0..worn.len() {
+        let stack = worn[slot].copy() else continue
+        for (_, lv, definition) in loot.items.named_enchantments(stack) {
+            if not in_slot(definition, slot) {
+                continue
+            }
+            for m in effects_of(definition, "minecraft:mob_experience") {
+                if not m.contains("effect") {
+                    continue
+                }
+                var holds = true
+                if m.contains("requirements") {
+                    var r = Roll { missing: missing.copy(), visited: List<String>() }
+                    r.enchanted_at = some(lv)
+                    holds = test(loot, f, level, mut random, params, mut r, m["requirements"].copy())
+                    missing.clear()
+                    for each in r.missing {
+                        missing.push(each.copy())
+                    }
+                }
+                if holds {
+                    out = value_effect(m["effect"].copy(), lv, out, mut theirs)
+                }
+            }
+        }
+    }
+    return java_int(out)
+}
+
+/// `Enchantment.modifyEntityFilteredValue` of `start` by each enchantment on `stack` in turn,
+/// `runIterationOnItem` (CAL-547), as `getTridentReturnToOwnerAcceleration` runs it: each effect
+/// `component` of it, its requirements tested with the level's random in `params`, the entity's
+/// context, `entityContext`, at the enchantment's level, each value effect drawing from the
+/// entity's own random, `theirs`. What they ask that loot can't tell is said to be missing.
+pub fn item_entity_value<R: RandomSource, E: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, theirs: mut E, stack: Tag, component: str, params: LootParams, start: f32, missing: mut List<String>) -> f32 {
+    var out = start
+    for (_, lv, definition) in loot.items.named_enchantments(stack) {
+        for m in effects_of(definition, component) {
+            if not m.contains("effect") {
+                continue
+            }
+            var holds = true
+            if m.contains("requirements") {
+                var r = Roll { missing: missing.copy(), visited: List<String>() }
+                r.enchanted_at = some(lv)
+                holds = test(loot, f, level, mut random, params, mut r, m["requirements"].copy())
+                missing.clear()
+                for each in r.missing {
+                    missing.push(each.copy())
+                }
+            }
+            if holds {
+                out = value_effect(m["effect"].copy(), lv, out, mut theirs)
             }
         }
     }

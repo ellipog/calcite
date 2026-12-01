@@ -125,11 +125,12 @@ import java.text.{string_hash}
 import nbt.tag.{Tag}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource, shuffle}
+import world.digging.{value_effect}
 import random.taped.{TapedRandom}
 import registry.builtin.{builtin_entries}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
-import world.attributes.{ADD_MULTIPLIED_BASE, ADD_MULTIPLIED_TOTAL, ADD_VALUE, Modifier, Wearing, approximate_with, attribute_id, operation_names, slot_names, sprint}
+import world.attributes.{ADD_MULTIPLIED_BASE, ADD_MULTIPLIED_TOTAL, ADD_VALUE, Modifier, Wearing, approximate_with, attribute_id, slot_names, sprint}
 import world.block_use.{compost_layers, item_stack}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, PORTAL_DELAY, bool_or, clamp_pitch, insecure_uuid, int_or}
 import world.uuids.{uuid_of, uuid_tag}
@@ -160,8 +161,8 @@ import world.inside.{BlockEffect, Collector, fluid_effects, fluid_met, Gateways,
 import world.leash.{ELASTIC_DISTANCE, Held, Holding, Leash, SNAP_DISTANCE, box_distance, lead_stack, leash_pull}
 import world.fireball.{BREEZE_WIND_CHARGE, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WITHER_SKULL}
 import world.event_source.{EventSource}
-import world.living.{CubeKnock, infested_silverfish, BODY_SLOT, Spread, drawn_block, Hunt, Barter, FireballFired, Common, CrossbowShot, equip_sound, Creep, Death, Fired, Flung, Hurled, Hurt, Kinetic, Laid, Living, LivingFacts, Reach, Removed, Sent, Shown, Spilled, Split, StabDue, Stepped, Tossed, Ward, Warding, kinetic_of, random_teleport_spot, reach_of, view_vector}
-import world.loot.{Located, LocatedEntry, Loot, LootEntity, LootParams, effect_list, provider_enchanted, spawn_enchanted}
+import world.living.{WornLocated, CubeKnock, infested_silverfish, BODY_SLOT, Spread, drawn_block, Hunt, Barter, FireballFired, Common, CrossbowShot, equip_sound, Creep, Death, Fired, Flung, Hurled, Hurt, Kinetic, Laid, Living, LivingFacts, Reach, Removed, Sent, Shown, Spilled, Split, StabDue, Stepped, Tossed, Ward, Warding, kinetic_of, random_teleport_spot, reach_of, view_vector}
+import world.loot.{Loot, LootEntity, LootParams, effect_list, provider_enchanted, spawn_enchanted}
 import java.uuid.{Uuid as JavaUuid}
 import world.menu.{count_of, same_components, same_stack, with_count}
 import world.modes.{Difficulty}
@@ -1342,7 +1343,7 @@ pub struct Mob {
     /// location-changed effects of its enchantments that hold, `activeLocationDependentEnchantments`
     /// (CAL-218). Neither is saved, as vanilla's aren't.
     pub last_block: (i32, i32, i32)? = none
-    pub located: List<MobLocated> = List<MobLocated>()
+    pub located: List<WornLocated> = List<WornLocated>()
     /// What it wore and held as its enchantments last looked, `collectEquipmentChanges`'
     /// `lastEquipmentItems` (CAL-218), nothing at first, so what it starts with runs them.
     pub located_worn: List<Tag?> = List<Tag?>()
@@ -8236,7 +8237,7 @@ impl Mob {
         self.base_tick_end(lf, blocks, items, mut sounds)
         if let left = self.living.updating_using(sounds.len()) {
             self.kinetic_tick(left)
-            self.crossbow_use_tick(left, mut sounds)
+            self.crossbow_use_tick(lf, left, mut sounds)
             self.trader_drink_tick(lf, items, left, mut sounds)
         }
     }
@@ -16534,7 +16535,7 @@ impl Mob {
     // What the running behavior of the kind `kind` does each tick, `tick`.
     fn tick_behavior<B: CollisionBlocks + MobLight + NavLevel>(mut self, brain: mut Brain, kind: Behavior, keep: mut Keep, now: i64, random: mut TapedRandom, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32, sounds: mut List<EntitySound>) {
         match kind {
-            Behavior.CrossbowAttack(_) => self.crossbow_tick(mut brain, mut keep, mut random, mut sounds),
+            Behavior.CrossbowAttack(_) => self.crossbow_tick(lf, mut brain, mut keep, mut random, mut sounds),
             Behavior.TransportItems(speed) => self.transport_tick(mut brain, speed, mut keep, now, lf, f, m, blocks, mut cache, min_y, mut sounds),
             Behavior.ChargeAttack(_) => {
                 // `ChargeAttack.tick` (CAL-316): turned to its target's eyes at once, `lookAt`,
@@ -26111,8 +26112,9 @@ impl Mob {
                 g.state = CROSSBOW_UNCHARGED
             }
             let pull = self.living.ticks_using()
-            if pull >= charge_duration(self.living.use_item.copy()) {
-                self.release_crossbow(mut sounds)
+            let using = self.living.use_item.copy()
+            if pull >= charge_duration(lf.loot.copy(), using, mut self.living.body.random) {
+                self.release_crossbow(lf, mut sounds)
                 g.state = CROSSBOW_CHARGED
                 g.attack_delay = 20 + self.living.body.random.next_int_below(20)
                 self.living.data.set(MONSTER_OWN + 1, Value.Bool(false))
@@ -26198,7 +26200,7 @@ impl Mob {
     // ticks, drawn from its own random, no longer charging; charged, ready once that's done;
     // ready, its shot, `performRangedAttack`, a piglin's `performCrossbowAttack` at 1.6, and
     // uncharged again.
-    fn crossbow_tick(mut self, brain: mut Brain, keep: mut Keep, random: mut TapedRandom, sounds: mut List<EntitySound>) {
+    fn crossbow_tick(mut self, lf: LivingFacts, brain: mut Brain, keep: mut Keep, random: mut TapedRandom, sounds: mut List<EntitySound>) {
         let id = brain.entity(MEMORY_ATTACK_TARGET) else return
         brain.set(MEMORY_LOOK_TARGET, Memo.Look(Tracker.Entity(Follow { id: id, eyes: true })))
         if keep.crossbow_state == CROSSBOW_UNCHARGED {
@@ -26211,11 +26213,12 @@ impl Mob {
                 keep.crossbow_state = CROSSBOW_UNCHARGED
             }
             let pull = self.living.ticks_using()
-            if pull >= charge_duration(self.living.use_item.copy()) {
+            let using = self.living.use_item.copy()
+            if pull >= charge_duration(lf.loot.copy(), using, mut self.living.body.random) {
                 // Its loading's end, as it lets go, draws from the level's random, which its brain
                 // holds as it ticks.
                 self.level_random = some(random.copy())
-                self.release_crossbow(mut sounds)
+                self.release_crossbow(lf, mut sounds)
                 if let back = self.level_random.take() {
                     random = back
                 }
@@ -26249,12 +26252,12 @@ impl Mob {
 
     // `releaseUsingItem` of its crossbow (CAL-200): where it still holds what it uses, its use
     // ticked once more, as a crossbow's used on its release, `useOnRelease`, then stopped.
-    fn release_crossbow(mut self, sounds: mut List<EntitySound>) {
+    fn release_crossbow(mut self, lf: LivingFacts, sounds: mut List<EntitySound>) {
         if self.living.using_item() {
             let held = self.living.equipment[self.crossbow_hand()].copy()
             if held != none and held_name(held) == held_name(self.living.use_item.copy()) {
                 if let left = self.living.updating_using(sounds.len()) {
-                    self.crossbow_use_tick(left, mut sounds)
+                    self.crossbow_use_tick(lf, left, mut sounds)
                 }
             }
         }
@@ -26265,44 +26268,48 @@ impl Mob {
     // its use's ticks over its charge's length; under a fifth, its sounds not yet played, as the
     // crossbow item keeps them, which its level lends it, `crossbow_sounds`; from a fifth, once,
     // its loading's start, at half volume from the players' source, and from half its middle,
-    // each its charging sounds', a quick charge's own, `crossbow_charging_sounds`; charged and
+    // each its charging sounds', `charging_sounds`, as its enchantments' `crossbow_charging_sounds`
+    // make them (CAL-547), its charge's length as theirs `crossbow_charge_time` make it; charged and
     // not loaded, its projectiles loaded, `tryLoadProjectiles`, and its loading's end from its own
     // sounds' source, its pitch drawn from its level's random.
-    fn crossbow_use_tick(mut self, left: i32, sounds: mut List<EntitySound>) {
+    fn crossbow_use_tick(mut self, lf: LivingFacts, left: i32, sounds: mut List<EntitySound>) {
         let stack = self.living.use_item.copy() else return
         if held_name(some(stack.copy())) != "minecraft:crossbow" {
             return
         }
+        let charging = charging_sounds(lf.loot.copy(), some(stack.copy()))
         let used = 72000 - left
-        let pct = f32.nearest(used) / f32.nearest(charge_duration(some(stack.copy())))
+        let ticks = charge_duration(lf.loot.copy(), some(stack.copy()), mut self.living.body.random)
+        let pct = f32.nearest(used) / f32.nearest(ticks)
         if pct < 0.2f32 {
             self.crossbow_sounds = (false, false)
         }
-        let quick = own_enchantment_level(some(stack.copy()), "minecraft:quick_charge")
         let (start, mid) = self.crossbow_sounds
         if pct >= 0.2f32 and not start {
             self.crossbow_sounds = (true, mid)
-            let q = if quick > 3 { 3 } else { quick }
-            let sound = if quick > 0 { "item.crossbow.quick_charge_{q}" } else { String("item.crossbow.loading_start") }
-            sounds.push(EntitySound { sound: sound, x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, volume: 0.5f32, pitch: 1.0f32, source: PLAYERS_SOURCE })
+            if let sound = charging.start {
+                sounds.push(EntitySound { sound: sound.copy(), x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, volume: 0.5f32, pitch: 1.0f32, source: PLAYERS_SOURCE })
+            }
         }
         let (now_start, now_mid) = self.crossbow_sounds
         if pct >= 0.5f32 and not now_mid {
             self.crossbow_sounds = (now_start, true)
-            if quick == 0 {
-                sounds.push(EntitySound { sound: String("item.crossbow.loading_middle"), x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, volume: 0.5f32, pitch: 1.0f32, source: PLAYERS_SOURCE })
+            if let sound = charging.mid {
+                sounds.push(EntitySound { sound: sound.copy(), x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, volume: 0.5f32, pitch: 1.0f32, source: PLAYERS_SOURCE })
             }
         }
         if pct >= 1.0f32 and not crossbow_charged(stack.copy()) {
             self.load_crossbow()
-            // Its pitch drawn from its level's random, which its level lends it.
-            var pitch = 1.0f32
-            if let lent = self.level_random.take() {
-                var r = lent
-                pitch = 1.0f32 / (r.next_float() * 0.5f32 + 1.0f32) + 0.2f32
-                self.level_random = some(r)
+            if let sound = charging.end {
+                // Its pitch drawn from its level's random, which its level lends it.
+                var pitch = 1.0f32
+                if let lent = self.level_random.take() {
+                    var r = lent
+                    pitch = 1.0f32 / (r.next_float() * 0.5f32 + 1.0f32) + 0.2f32
+                    self.level_random = some(r)
+                }
+                sounds.push(EntitySound { sound: sound.copy(), x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, volume: 1.0f32, pitch: pitch, source: self.living.body.sound_source })
             }
-            sounds.push(EntitySound { sound: String("item.crossbow.loading_end"), x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, volume: 1.0f32, pitch: pitch, source: self.living.body.sound_source })
         }
     }
 
@@ -36250,38 +36257,6 @@ impl Mob {
         return none
     }
 
-    /// An attribute's modifier of a location-changed effect put on it as the effect begins to
-    /// hold, `addTransientModifier` (CAL-218): its ID, its amount and its operation, by name.
-    pub fn put_located(mut self, id: String, name: String, amount: f64, operation: String) {
-        let a = attribute_id(name.copy()) else return
-        let modifier = match Identifier.parse(id.copy()) {
-            ok(i) => i,
-            err(_) => return,
-        }
-        let names = operation_names()
-        var op = 0
-        for i in 0..names.len() {
-            if names[i] == operation {
-                op = i32.wrap(i)
-            }
-        }
-        self.living.attributes.replace(a, Modifier { id: modifier, amount: amount, operation: op })
-    }
-
-    /// What the location-changed effect `gone` undoes as it stops holding for it, `onDeactivated`
-    /// (CAL-218): its attributes' modifiers taken off.
-    pub fn located_off(mut self, gone: LocatedEntry) {
-        for what in gone.what {
-            if let Located.Attribute(id, name, _, _) = what {
-                let a = attribute_id(name.copy()) else continue
-                match Identifier.parse(id.copy()) {
-                    ok(i) => self.living.attributes.take_off(a, i),
-                    err(_) => {},
-                }
-            }
-        }
-    }
-
     pub fn loot_entity(self) -> LootEntity {
         var e = LootEntity { kind: String(type_name(self.species)), on_fire: self.living.body.fire > 0 or self.living.body.extras.contains("HasVisualFire"), baby: self.baby(), hand: self.living.equipment[0].copy(), at: some((self.living.body.x, self.living.body.y, self.living.body.z)), worn: self.living.equipment.copy(), name_known: true }
         // Its flags and movement, as `minecraft:flags` and `minecraft:movement` read them, a mob's
@@ -37150,8 +37125,9 @@ impl Mob {
     /// water animal's 1 to 3, drawn (CAL-178); an endermite's 3 (D583); a ravager's and a piglin brute's 20 and a vex's 3
     /// (CAL-200); another monster's 5, a
     /// baby zombie's 12, `xpReward * 2.5`, and a slime's its size, each with 1 to 3 more, drawn,
-    /// for each slot but the saddle with a stack it may drop, a chance of 1 or less. A killer's
-    /// enchantments' `mob_experience` come with them.
+    /// for each slot but the saddle with a stack it may drop, a chance of 1 or less. What a
+    /// killer's enchantments' `mob_experience` make of it is its level's, `killer_experience`
+    /// (CAL-547).
     pub fn experience_reward(mut self) -> i32 {
         if self.species == CREAKING {
             // A creaking's `xpReward`, 0 (CAL-412).
@@ -41124,13 +41100,88 @@ pub fn crossbow_charged(stack: Tag) -> bool {
     return not charged_of(stack).is_empty()
 }
 
-// `CrossbowItem.getChargeDuration` (CAL-200): 1.25 seconds, a quarter less for each level of
-// quick charge, `crossbow_charge_time`, none below 0, in ticks, floored.
-pub fn charge_duration(stack: Tag?) -> i32 {
-    let quick = own_enchantment_level(stack, "minecraft:quick_charge")
-    let less = 1.25f32 + -0.25f32 * f32.nearest(quick)
-    let seconds = if less < 0.0f32 { 0.0f32 } else { less }
-    return i32.saturate(f64(seconds * 20.0f32).floor())
+// `CrossbowItem.getChargeDuration` (CAL-200): 1.25 seconds as the enchantments on `stack` make
+// it, `modifyCrossbowChargingTime` (CAL-547), each one's `crossbow_charge_time` in turn at its
+// level, its value effect drawing from the holder's random `random`, none below 0, in ticks,
+// floored. Without the world's loot, as a test's, nothing changes it.
+pub fn charge_duration<R: RandomSource>(loot: Shared<Loot>?, stack: Tag?, random: mut R) -> i32 {
+    var seconds = 1.25f32
+    if let l = loot {
+        if let s = stack {
+            for (_, lv, definition) in l.value.items.named_enchantments(s) {
+                if not definition.contains("effects") {
+                    continue
+                }
+                let Tag.Compound(effects) = definition["effects"] else continue
+                if effects.contains("minecraft:crossbow_charge_time") {
+                    seconds = value_effect(effects["minecraft:crossbow_charge_time"].copy(), lv, seconds, mut random)
+                }
+            }
+        }
+    }
+    let kept = if seconds < 0.0f32 { 0.0f32 } else { seconds }
+    return i32.saturate(f64(kept * 20.0f32).floor())
+}
+
+/// A crossbow's charging sounds, `CrossbowItem.ChargingSounds`, each a sound's name without
+/// `minecraft:`, none where it plays none (CAL-547).
+pub struct ChargingSounds {
+    pub start: String?
+    pub mid: String?
+    pub end: String?
+}
+
+// `CrossbowItem.getChargingSounds` of `stack` (CAL-547): `pickHighestLevel` of its enchantments'
+// `crossbow_charging_sounds`, the first with any of the highest level, the one of its list at
+// that level, the last where the list's shorter; else `DEFAULT_SOUNDS`, the loading's start,
+// middle and end. A sound given whole, `sound_id` and its range, is played by its ID.
+pub fn charging_sounds(loot: Shared<Loot>?, stack: Tag?) -> ChargingSounds {
+    var out = ChargingSounds { start: some(String("item.crossbow.loading_start")), mid: some(String("item.crossbow.loading_middle")), end: some(String("item.crossbow.loading_end")) }
+    let l = loot else return out
+    let s = stack else return out
+    var best = 0
+    for (_, lv, definition) in l.value.items.named_enchantments(s) {
+        if best != 0 and best >= lv {
+            continue
+        }
+        if not definition.contains("effects") {
+            continue
+        }
+        let Tag.Compound(effects) = definition["effects"] else continue
+        if not effects.contains("minecraft:crossbow_charging_sounds") {
+            continue
+        }
+        let Tag.List(list) = effects["minecraft:crossbow_charging_sounds"] else continue
+        if list.is_empty() {
+            continue
+        }
+        best = lv
+        let at = usize.wrap(lv.min(i32.wrap(list.len())) - 1)
+        let Tag.Compound(m) = list[at] else continue
+        out = ChargingSounds { start: sound_named(m, "start"), mid: sound_named(m, "mid"), end: sound_named(m, "end") }
+    }
+    return out
+}
+
+// The sound `key` of `m`, a `SoundEvent` holder by its ID or whole, by its name without
+// `minecraft:`; none where it isn't there (CAL-547).
+fn sound_named(m: JavaHashMap<String, Tag>, key: str) -> String? {
+    if not m.contains(key) {
+        return none
+    }
+    var name = String()
+    match m[key] {
+        Tag.Str(s) => name = s.copy(),
+        Tag.Compound(c) => {
+            if not c.contains("sound_id") {
+                return none
+            }
+            let Tag.Str(s) = c["sound_id"] else return none
+            name = s.copy()
+        },
+        _ => return none,
+    }
+    return some(if name.starts_with("minecraft:") { name[10..].copy() } else { name })
 }
 
 // `Mth.clamp` of a block difference to within 127 either way, as `clampedPackDifferenceInPosition`
@@ -41572,13 +41623,6 @@ fn bucket_component(components: JavaHashMap<String, Tag>, key: str) -> Tag {
         return components[key].copy()
     }
     return Tag.End
-}
-
-/// A location-changed effect of an enchantment on what a mob has in the equipment slot `slot`
-/// that holds, `entry` (CAL-218).
-pub struct MobLocated {
-    pub slot: usize
-    pub entry: LocatedEntry
 }
 
 // `Vec3.yRot(90.0F)` of the offset, as `LongDistancePatrolGoal` turns it, by 90 radians through
