@@ -184,7 +184,7 @@ import world.bone_meal.{BONE_MEAL_USE, Meal, grow_crop, grow_water_plant}
 import world.copper.{waxed_state}
 import world.game_events.{force_step, post}
 import world.transformers.{Transformers, transform_at}
-import world.loot.{Asks, Drawless, asks_of, effect_list}
+import world.loot.{Asks, Drawless, asks_of, effect_block_at, effect_list, effect_state, with_properties}
 import world.containers.{chest_parts}
 import worldgen.generator.{GenTime, setup_data}
 import worldgen.features.{FeatureCheck}
@@ -2770,6 +2770,9 @@ pub struct Network {
     // The `explode` enchantment effects an attack's post-attack effects found, each to go off once
     // what it lent out is back, `run_bursts` (CAL-182).
     bursts: List<PendingBurst> = List<PendingBurst>()
+    // Whether the sounds and particles enchantments' effects make wait to be sent, as a player's
+    // connection is out while what they shot comes into the level, to be sent them too (CAL-493).
+    held_effects: bool = false
     // The blocks the last explosion reached, as its packet counts them (CAL-259).
     blast_count: i32 = 0
     // The chunk, of a level and packed, whose generation's entities are being added as it comes
@@ -15160,7 +15163,7 @@ impl Network {
     // What a dispenser shot in the level `d`, `shot` (CAL-378): an arrow or a spectral arrow,
     // anyone may pick up; a snowball, an egg, a bottle o' enchanting or a thrown potion; each with
     // no owner, made at its place and shot, `Projectile.shoot`, from its own random, then added.
-    // What enchantments on it would do as it's spawned, `applyOnProjectileSpawned`, is said missing.
+    // Then what enchantments on it do as it's spawned, `applyOnProjectileSpawned` (CAL-493).
     // A boat or minecart a dispenser placed, `v` (CAL-378): made as its item makes it, named as its
     // stack is, `createDefaultStackConfig`, and added, seen by the level's players.
     fn dispensed_vehicle(mut self, d: usize, v: own Vehicle) -> i32? {
@@ -15206,11 +15209,6 @@ impl Network {
         let id = self.entity_ids
         let seed = self.entity_seed(id)
         let (dx, dy, dz) = (f64(shot.dx), f64(shot.dy), f64(shot.dz))
-        var one = List<Tag?>()
-        one.push(some(shot.stack.copy()))
-        if self.any_enchanted(one) {
-            self.levels[d].unimplemented(String("Enchantments' effects on a dispensed projectile as it's spawned"))
-        }
         if let aim = shot.aim {
             // A fire charge's small fireball, holding one of it, `setItem`, or a wind charge
             // (CAL-378).
@@ -15223,6 +15221,7 @@ impl Network {
             }
             shoot_body(mut b.body, dx, dy, dz, shot.power, shot.uncertainty)
             self.add_fireball(d, b)
+            self.projectile_spawned(d, id, shot.stack.copy(), none)
             return some(id)
         }
         if item == "minecraft:firework_rocket" {
@@ -15234,12 +15233,14 @@ impl Network {
             r.at_angle = true
             r.shoot(dx, dy, dz, shot.power, shot.uncertainty)
             self.add_thrown(d, r)
+            self.projectile_spawned(d, id, shot.stack.copy(), none)
             return some(id)
         }
         if item == "minecraft:arrow" or item == "minecraft:tipped_arrow" or item == "minecraft:spectral_arrow" {
             var a = Arrow.dispensed(id, seed, shot.x, shot.y, shot.z, with_count(shot.stack, 1) ?? shot.stack.copy(), item == "minecraft:spectral_arrow")
             a.shoot(dx, dy, dz, shot.power, shot.uncertainty)
             self.add_arrow(d, a)
+            self.projectile_spawned(d, id, shot.stack.copy(), none)
             return some(id)
         }
         var p = if item == "minecraft:snowball" {
@@ -15256,6 +15257,7 @@ impl Network {
         p.owner = none
         p.shoot(dx, dy, dz, shot.power, shot.uncertainty)
         self.add_thrown(d, p)
+        self.projectile_spawned(d, id, shot.stack.copy(), none)
         return some(id)
     }
 
@@ -19405,13 +19407,16 @@ impl Network {
                 mob = self.victim_post_attack(mut c, d, mob, context)
                 if enchanted {
                     if let stack = held.copy() {
-                        self.weapon_post_attack(mut c, d, mob, stack)
+                        self.weapon_post_attack(mut c, d, mut mob, stack)
                     }
                 }
                 self.connections[slot] = some(c)
             }
             mob.hurt_mob(target)
             self.rabbit_attack_sound(d, mut mob)
+            // `postPiercingAttack`, the end of `Mob.doHurtTarget`, before what a zombie, a husk,
+            // a wither skeleton or a cave spider does after it (CAL-493).
+            mob = self.lent_mob_piercing(d, mob)
             if mob.zombie_class() and held == none and mob.living.on_fire() {
                 // `Zombie.doHurtTarget`: by a draw under 0.3 of the local difficulty, the player
                 // set on fire for twice its whole part in seconds, `igniteForSeconds`, their
@@ -19463,6 +19468,9 @@ impl Network {
                     }
                 }
             }
+        } else {
+            // `postPiercingAttack`, as `Mob.doHurtTarget` ends hurt or not (CAL-493).
+            mob = self.lent_mob_piercing(d, mob)
         }
         return self.mob_back(d, mob)
     }
@@ -20313,7 +20321,8 @@ impl Network {
             }
         }
         if not hurt {
-            return all
+            // `postPiercingAttack`, as `Mob.doHurtTarget` ends hurt or not (CAL-493).
+            return self.mob_piercing_effects(all, d, id)
         }
         // Its knockback as its weapon's enchantments change it, halved, `getKnockback`, its own
         // motion across slowed to 0.6 with it, `causeExtraKnockback`, before what's done after.
@@ -20362,6 +20371,11 @@ impl Network {
         }
         mob.hurt_mob(target)
         self.rabbit_attack_sound(d, mut mob)
+        // `postPiercingAttack`, the end of `Mob.doHurtTarget`, before what a zombie or the like
+        // does after it (CAL-493).
+        all.list.give_back_mob(mob)
+        all = self.mob_piercing_effects(all, d, id)
+        mob = all.list.lend_mob(id) ?? panic("a mob whose post-piercing effects ran went missing")
         var lit = 0
         if zombie and held == none and mob.living.on_fire() {
             let (bx, bz) = (i32.saturate(mob.living.body.x.floor()), i32.saturate(mob.living.body.z.floor()))
@@ -20444,6 +20458,8 @@ impl Network {
         if affected and all.trackers.contains(id) {
             self.send_to_seen(all.trackers[id].seen_by, encode_play(ClientboundEntityEvent { entity_id: id, event: 2i8 }))
         }
+        // No `postPiercingAttack` here: `KineticWeapon.damageEntities` doesn't run it, only
+        // `PiercingWeapon.attack`'s jab and a melee blow do (CAL-493).
         return all
     }
 
@@ -20540,7 +20556,7 @@ impl Network {
             mob = self.victim_post_attack(mut con, d, mob, context)
             if enchanted {
                 if let stack = held.copy() {
-                    self.weapon_post_attack(mut con, d, mob, stack)
+                    self.weapon_post_attack(mut con, d, mut mob, stack)
                 }
             }
         }
@@ -25251,18 +25267,34 @@ impl Network {
                         }
                         let (vx, vy, vz) = place ?? (h.x, h.y, h.z)
                         for p in done {
-                            if p.affected != "victim" {
-                                missing.push("Post-attack effects of the weapons arrows are shot from on the {p.affected}")
+                            // The weapon's wear is of the arrow's own copy of it; and what's done
+                            // to the arrow itself, what dealt the hit, Calcite hasn't (CAL-493).
+                            if let Attacked.ItemDamage(_) = p.what.copy() {
+                                missing.push(String("An enchantment's change_item_damage of the weapon an arrow was shot from"))
                                 continue
                             }
-                            match p.what {
-                                Attacked.Summon(kinds) => {
+                            if let Attacked.Damage(_, _, _) = p.what.copy() {
+                                missing.push(String("An enchantment's damage_entity from the weapon an arrow was shot from"))
+                                continue
+                            }
+                            if p.affected == "damaging_entity" {
+                                missing.push(String("Post-attack effects of the weapons arrows are shot from on the arrow"))
+                                continue
+                            }
+                            if p.affected == "victim" {
+                                if let Attacked.Summon(kinds) = p.what.copy() {
                                     self.put_entities(d, all)
                                     self.enchanted_summon(d, vx, vy, vz, kinds, cause)
                                     all = self.take_entities(d)
-                                },
-                                Attacked.Sound(effect) => all = self.victim_enchanted_sound(all, d, h, p.lv, effect),
-                                _ => missing.push(String("Post-attack effects of the weapons arrows are shot from")),
+                                    continue
+                                }
+                                let slot = if h.player { self.slot_of_entity(h.target) } else { none }
+                                all = self.effect_on_entity(all, d, h.target, slot, p.lv, p.what, cause, mut missing)
+                                continue
+                            }
+                            // Done to who shot it, a player or a mob (CAL-493).
+                            if let o = by.copy() {
+                                all = self.effect_on_entity(all, d, o.id, o.slot, p.lv, p.what, cause, mut missing)
                             }
                         }
                         for m in missing {
@@ -25326,7 +25358,18 @@ impl Network {
                 } else if p.affected == "damaging_entity" {
                     missing.push("Post-attack effects of what a player wears on {what} that hurt them")
                 } else {
-                    missing.push("Post-attack effects of what a player wears on themselves against {what}")
+                    // Done to themselves, whose gear it is (CAL-493), `change_item_damage`
+                    // wearing it.
+                    var wearer = self.connections[t].take() else continue
+                    let cause = some(wearer.player.entity_id)
+                    if let Attacked.ItemDamage(by) = p.what.copy() {
+                        self.located_wear(mut wearer, at, truncated(by))
+                    } else if let Attacked.Damage(name, low, high) = p.what.copy() {
+                        self.self_damage(mut wearer, name, low, high)
+                    } else {
+                        self.effect_on_player(mut wearer, p.lv, p.what, cause, mut missing)
+                    }
+                    self.connections[t] = some(wearer)
                 }
             }
         }
@@ -25398,8 +25441,17 @@ impl Network {
             let found = post_attack_effects(shared.value, f, self.levels[d], mut random, worn, at, "victim", params, mut missing)
             self.levels[d].give_back_level_random(random)
             for p in found {
+                if p.affected == "victim" {
+                    // Done to itself, whose gear it is (CAL-493).
+                    match p.what {
+                        Attacked.ItemDamage(by) => self.wear_lent(d, mut mob.living, at, truncated(by)),
+                        Attacked.Damage(_, low, high) => mob_self_damage(mut mob, low, high, mut missing),
+                        other => self.effect_on_living(d, mut mob.living, p.lv, other, none, mut missing),
+                    }
+                    continue
+                }
                 if p.affected != "attacker" {
-                    missing.push(String("Post-attack effects of what a mob wears on itself or the projectile that hurt it"))
+                    missing.push(String("Post-attack effects of what a mob wears on the projectile that hurt it"))
                     continue
                 }
                 match p.what {
@@ -25494,28 +25546,6 @@ impl Network {
         return (none, none)
     }
 
-    // `PlaySoundEffect.apply` on what the arrow hit `h` hit (CAL-326), at the enchantment's level
-    // `lv`: a mob's, `mob_enchanted_sound`, or a player's, `enchanted_sound`; another's is said to
-    // be missing.
-    fn victim_enchanted_sound(mut self, es: own LevelEntities, d: usize, h: ArrowHit, lv: i32, effect: JavaHashMap<String, Tag>) -> LevelEntities {
-        let all = es
-        if h.player {
-            if let slot = self.slot_of_entity(h.target) {
-                if let held = self.connections[slot].take() {
-                    var con = held
-                    self.enchanted_sound(mut con, lv, effect)
-                    self.connections[slot] = some(con)
-                }
-            }
-            return all
-        }
-        if all.list.is_mob(h.target) {
-            return self.mob_enchanted_sound(all, d, h.target, lv, effect)
-        }
-        self.levels[d].unimplemented(String("The play_sound effect on what isn't a mob or a player"))
-        return all
-    }
-
     // `SummonEntityEffect.apply` at x, y, z in the level `d` (CAL-326): where its block is in
     // spawnable bounds, `isInSpawnableBounds`, one of the entity types `kinds` drawn from the
     // level's random, `getRandomElement`; a lightning bolt made at the block's bottom middle,
@@ -25589,8 +25619,8 @@ impl Network {
     // the block does of it (CAL-326): `EnchantmentHelper.onHitBlock` of its weapon, in the hit's
     // context, the arrow, where it struck clamped within the block, `clampLocationWithin`, and the
     // block's state, `blockHitContext`; each effect done there, `summon_entity`'s bolt's cause its
-    // owner where they're a player in the level, and `play_sound` from the arrow unless it's
-    // silent. Others are said to be missing.
+    // owner where they're a player in the level, the rest done to the arrow there (CAL-493). The
+    // explosions and functions they queue go off once they're done.
     fn hit_block_effects(mut self, es: own LevelEntities, d: usize, id: i32, s: BlockStruck) -> LevelEntities {
         var all = es
         if not all.list.is_arrow(id) {
@@ -25605,7 +25635,6 @@ impl Network {
         let w = held else return all
         let seen = LootEntity { kind: String(a.type_name()), at: some((a.body.x, a.body.y, a.body.z)) }
         let silent = a.silent()
-        let source = a.body.sound_source
         let (hx, hy, hz) = s.at
         let ox = hx.max(f64(s.x)).min(f64(s.x + 1))
         let oy = hy.max(f64(s.y)).min(f64(s.y + 1))
@@ -25626,6 +25655,7 @@ impl Network {
                 }
             }
         }
+        let at = (ox, oy, oz)
         for p in done {
             match p.what {
                 Attacked.Summon(kinds) => {
@@ -25633,18 +25663,89 @@ impl Network {
                     self.enchanted_summon(d, ox, oy, oz, kinds, cause)
                     all = self.take_entities(d)
                 },
+                // Done to the arrow, there (CAL-493): its sound and particles drawn from its
+                // random; lit, `igniteForSeconds`; pushed as it faces, `syncVelocity`; hurt,
+                // `damage_entity`'s draw from its random, which an arrow only marks;
+                // explosions and functions queued to go off from there once it's done.
                 Attacked.Sound(effect) => {
-                    if not silent {
-                        self.effect_sound(d, p.lv, effect, ox, oy, oz, source)
+                    if let lent = all.list.lend_arrow(id) {
+                        var arrow = lent
+                        self.body_sound(d, mut arrow.body, silent, at, p.lv, effect.copy())
+                        all.list.give_back_arrow(arrow)
                     }
                 },
-                _ => missing.push(String("What a weapon's enchantments do as what it shot hits a block, but summon_entity and play_sound")),
+                Attacked.Particles(effect) => {
+                    if let lent = all.list.lend_arrow(id) {
+                        var arrow = lent
+                        self.body_particles(d, mut arrow.body, at, effect.copy())
+                        all.list.give_back_arrow(arrow)
+                    }
+                },
+                Attacked.Ignite(seconds) => {
+                    if let lent = all.list.lend_arrow(id) {
+                        var arrow = lent
+                        arrow.body.ignite_for(i32.saturate(f64(seconds * 20.0f32).floor()))
+                        all.list.give_back_arrow(arrow)
+                    }
+                },
+                Attacked.Impulse(direction, scale, magnitude) => {
+                    if let lent = all.list.lend_arrow(id) {
+                        var arrow = lent
+                        let q = Quatf.rotation_y(-arrow.body.y_rot * 0.017453292f32).rotate_x(arrow.body.x_rot * 0.017453292f32)
+                        let (dx, dy, dz) = direction
+                        let (tx, ty, tz) = q.transform_d(dx, dy, dz)
+                        let (sx, sy, sz) = scale
+                        let m = f64(magnitude)
+                        arrow.body.vx += tx * sx * m
+                        arrow.body.vy += ty * sy * m
+                        arrow.body.vz += tz * sz * m
+                        arrow.body.sync_velocity = true
+                        all.list.give_back_arrow(arrow)
+                    }
+                },
+                Attacked.Damage(_, low, high) => {
+                    self.put_entities(d, all)
+                    self.projectile_drawn(d, id, low, high)
+                    all = self.take_entities(d)
+                },
+                Attacked.Explode(b) => {
+                    if all.list.is_arrow(id) {
+                        let arrow = all.list.arrow(id)
+                        self.bursts.push(PendingBurst { b: b.copy(), id: id, at: at, silent: silent, uuid: arrow.body.uuid, living: false })
+                    }
+                },
+                Attacked.Function(name) => {
+                    if all.list.is_arrow(id) {
+                        let arrow = all.list.arrow(id)
+                        self.bursts.push(PendingBurst { b: empty_burst(), id: id, at: at, silent: silent, uuid: arrow.body.uuid, living: false, function: some(name.copy()), rot: (arrow.body.x_rot, arrow.body.y_rot) })
+                    }
+                },
+                Attacked.Disk(_) | Attacked.Block(_) | Attacked.Properties(_) => {
+                    var blocking = all.list.blocking()
+                    for slot in self.level_slots(d) {
+                        let c = self.connections[slot] else continue
+                        if c.player.mode != GameType.Spectator {
+                            blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
+                        }
+                    }
+                    var by = EventSource { id: id }
+                    if all.list.is_arrow(id) {
+                        let arrow = all.list.arrow(id)
+                        by = EventSource { id: id, uuid: some(arrow.body.uuid), owner: s.owner }
+                    }
+                    self.effect_on_blocks(d, p.lv, p.what, ox, oy, oz, by, blocking, mut missing)
+                },
+                // Of what isn't living or a player, nothing.
+                Attacked.Effect(_, _, _, _, _) => {},
+                Attacked.Exhaustion(_) => {},
+                Attacked.ItemDamage(_) => missing.push(String("An enchantment's change_item_damage of the weapon an arrow was shot from")),
+                Attacked.Other(kind) => missing.push("The enchantment effect {kind}"),
             }
         }
         for m in missing {
             self.levels[d].unimplemented(m)
         }
-        return all
+        return self.bursts_now(all, d)
     }
 
     // `PlaySoundEffect.apply`'s sound at x, y, z in the level `d` from the source `source`, at the
@@ -27457,10 +27558,22 @@ impl Network {
                 attacker = a
             }
             let fangs = LootEntity { kind: String("minecraft:evoker_fangs"), at: some((b.x, b.y, b.z)) }
-            let (back, _, _) = self.shoot_mob(all, d, id, source, 6.0f32, attacker, some(fangs), false, false, none)
+            let (back, hurt, _) = self.shoot_mob(all, d, id, source, 6.0f32, attacker, some(fangs), false, false, none)
             all = back
+            // What it wears does after, `doPostAttackEffects`, where an owner hurt it, a mob
+            // (CAL-493); fangs have no weapon of their own.
+            if hurt {
+                if let o = owner {
+                    if o.mob {
+                        all = self.mob_worn_on_mob(all, d, o.id, id)
+                    } else if all.list.is_mob(id) and self.any_enchanted(all.list.mob(id).living.equipment.copy()) {
+                        self.levels[d].unimplemented(String("Post-attack effects of what a mob wears against a player's evoker fangs"))
+                    }
+                }
+            }
         }
         self.put_entities(d, all)
+        self.run_bursts(d)
         var bitten = List<usize>()
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
@@ -27492,11 +27605,29 @@ impl Network {
                 blame = bl
             }
             var con = self.connections[slot].take() else continue
+            var hurt = false
             if let held = self.living_facts.take() {
-                _ = self.hurt_player_by(mut con, held, source, 6.0f32, blame)
+                hurt = self.hurt_player_by(mut con, held, source, 6.0f32, blame)
                 self.living_facts = some(held)
             }
+            // What they wear does to the mob that owns the fangs, `doPostAttackEffects` (CAL-493).
+            if hurt {
+                if let o = owner {
+                    if o.mob {
+                        var es3 = self.take_entities(d)
+                        if let lent = es3.list.lend_mob(o.id) {
+                            self.put_entities(d, es3)
+                            let context = mob_damage_context(con, lent)
+                            let touched = self.victim_post_attack(mut con, d, lent, context)
+                            es3 = self.take_entities(d)
+                            es3.list.give_back_mob(touched)
+                        }
+                        self.put_entities(d, es3)
+                    }
+                }
+            }
             self.connections[slot] = some(con)
+            self.run_bursts(d)
         }
         return self.take_entities(d)
     }
@@ -28150,11 +28281,17 @@ impl Network {
     }
 
     // The `explode` effects queued in `bursts`, each gone off in the level `d` in turn, `burst`, as
-    // an attack's post-attack effects found them, once what it lent out is back (CAL-182).
+    // an attack's post-attack effects found them, once what it lent out is back (CAL-182); and
+    // the `run_function` effects queued among them, each run in its turn, `enchanted_function`
+    // (CAL-493), which vanilla runs as it comes to it.
     fn run_bursts(mut self, d: usize) {
         let queued = self.bursts.copy()
         self.bursts.clear()
         for q in queued {
+            if let name = q.function.copy() {
+                self.enchanted_function(d, q, name)
+                continue
+            }
             self.burst(d, q)
         }
     }
@@ -28499,6 +28636,17 @@ impl Network {
         let e = Explosion { x: b.x, y: b.y, z: b.z, radius: b.power, interaction: interaction, calculator: calculator, source: some(id), indirect: indirect, by_player: by_player, mob_griefing: self.world.mob_griefing }
         let kind = if b.cart { "minecraft:tnt_minecart" } else { "minecraft:tnt" }
         self.explode_gone(d, e, source, plain_look(), b.silent, LootEntity { kind: String(kind), at: some(b.at) })
+    }
+
+    // `mob_piercing_effects` of the mob `mob`, lent out of the level `d`'s entities, its
+    // connections back (CAL-493): given back for them, then lent again.
+    fn lent_mob_piercing(mut self, d: usize, mob: own Mob) -> Mob {
+        let id = mob.living.body.id
+        var all = self.mob_back(d, mob)
+        all = self.mob_piercing_effects(all, d, id)
+        let back = all.list.lend_mob(id) ?? panic("a mob whose post-piercing effects ran went missing")
+        self.put_entities(d, all)
+        return back
     }
 
     // The mob `mob`, lent out of the level `d`'s entities, given back, and the entities taken
@@ -31865,8 +32013,11 @@ impl Network {
                 }
             }
             let (loyalty, _) = self.trident_marks(item.copy() ?? trident_item())
+            let hits = self.hits_blocks(item.copy())
             if let a = Arrow.loaded_trident(id, seed, tag, item, weapon, state, loyalty, mut lines) {
-                return some(ReadEntity.Arrow(a))
+                var arrow = a
+                arrow.hit_effects = hits
+                return some(ReadEntity.Arrow(arrow))
             }
             return none
         }
@@ -31895,9 +32046,13 @@ impl Network {
                 }
             }
             // A spectral arrow (CAL-214), read as an arrow is, with its duration.
+            // What its weapon does as it hits a block, `hitBlockEnchantmentEffects` (CAL-493).
+            let hits = self.hits_blocks(weapon.copy())
             let arrow_read = if type_id == "minecraft:spectral_arrow" { Arrow.loaded_spectral(id, seed, tag, item, weapon, state, mut lines) } else { Arrow.loaded(id, seed, tag, item, weapon, state, mut lines) }
             if let a = arrow_read {
-                return some(ReadEntity.Arrow(a))
+                var arrow = a
+                arrow.hit_effects = hits
+                return some(ReadEntity.Arrow(arrow))
             }
             return none
         }
@@ -33340,14 +33495,12 @@ impl Network {
             }
         }
         let pierce = self.piercing_count(d, s.weapon.copy())
-        if hits_blocks {
-            // `hitBlockEnchantmentEffects`, as the arrow lands, `EnchantmentHelper.onHitBlock`.
-            self.levels[d].unimplemented(String("What the weapons arrows are shot from do as they hit blocks"))
-        }
         self.entity_ids += 1
         let id = self.entity_ids
         let seed = self.entity_seed(id)
         var a = Arrow.fired(id, seed, s.x, s.y, s.z, s.owner, s.item.copy(), s.weapon.copy())
+        // What its weapon does as it hits a block, `hitBlockEnchantmentEffects` (CAL-493).
+        a.hit_effects = hits_blocks
         // A spectral arrow, as it holds one, `SpectralArrowItem.createArrow` (CAL-214).
         if held_name(some(s.item.copy())) == "minecraft:spectral_arrow" {
             a.make_spectral()
@@ -33373,11 +33526,8 @@ impl Network {
         let zd = s.tz - s.z
         let across = (xd * xd + zd * zd).sqrt()
         a.shoot(xd, yd + across * f64(0.2f32), zd, 1.6f32, f32.nearest(14 - difficulty * 4))
-        self.projectile_spawned(d, mut a, s.item.copy())
-        if held_name(some(s.weapon.copy())) != held_name(some(s.item.copy())) {
-            self.projectile_spawned(d, mut a, s.weapon.copy())
-        }
         self.add_arrow(d, a)
+        self.projectile_spawned(d, id, s.item.copy(), some(s.weapon.copy()))
     }
 
     // A drowned's trident thrown in the level `d`, `Drowned.performRangedAttack` (CAL-200): a
@@ -33385,8 +33535,8 @@ impl Network {
     // its eyes, picked up as one of the trident it holds, its loyalty and glint that item's; shot
     // at its target a fifth of the way across above a third of the way up them at 1.6 blocks a
     // tick, less off the harder the difficulty, `spawnProjectileUsingShoot`; added,
-    // `addFreshEntity`; then what the enchantments on its item do as it's spawned. What the item's
-    // enchantments do as it lands on a block is said missing.
+    // `addFreshEntity`; then what the enchantments on its item do as it's spawned. Where they've
+    // `hit_block` effects, it does them as it lands on a block, `hit_effects` (CAL-493).
     fn mob_throws_trident(mut self, d: usize, s: Fired) {
         let item = s.item.copy()
         let (loyalty, foil) = self.trident_marks(item.copy())
@@ -33407,8 +33557,8 @@ impl Network {
         let zd = s.tz - s.z
         let across = (xd * xd + zd * zd).sqrt()
         a.shoot(xd, yd + across * f64(0.2f32), zd, s.power, f32.nearest(14 - difficulty * 4))
-        self.projectile_spawned(d, mut a, item)
         self.add_arrow(d, a)
+        self.projectile_spawned(d, id, item, none)
     }
 
     // A mob's crossbow's shot in the level `d`, `CrossbowItem.performShooting` (CAL-200): for each
@@ -33455,6 +33605,7 @@ impl Network {
             let id = self.entity_ids
             let seed = self.entity_seed(id)
             var a = Arrow.fired(id, seed, s.x, s.eye_y, s.z, s.owner, item.copy(), weapon.copy())
+            a.hit_effects = self.hits_blocks(some(weapon.copy()))
             if held_name(some(p.copy())) == "minecraft:spectral_arrow" {
                 a.make_spectral()
             }
@@ -33475,11 +33626,8 @@ impl Network {
             self.levels[d].play_sound_from_source(String("item.crossbow.shoot"), s.x, s.y, s.z, s.source, 1.0f32, pitch)
             // Heard as it's played, before the arrow's tracked.
             self.send_level_events(d)
-            self.projectile_spawned(d, mut a, item.copy())
-            if held_name(some(weapon.copy())) != held_name(some(item.copy())) {
-                self.projectile_spawned(d, mut a, weapon.copy())
-            }
             self.add_arrow(d, a)
+            self.projectile_spawned(d, id, item.copy(), some(weapon.copy()))
             match self.wear_crossbow(d, s.owner, s.hand, weapon.copy()) {
                 some(worn) => weapon = worn,
                 none => break,
@@ -33559,11 +33707,47 @@ impl Network {
         self.add_thrown(d, thrown)
     }
 
-    // What the enchantments on `stack` do to the arrow `a` the level `d` takes in,
-    // `EnchantmentHelper.onProjectileSpawned` (CAL-159): `spawned_effects` in its context, it as
-    // `this` where it is; flame's `ignite` lights it for its seconds, `igniteForSeconds`, where
-    // it's lit for less; what else they'd do is said to be missing.
-    fn projectile_spawned(mut self, d: usize, a: mut Arrow, stack: Tag) {
+    // `Projectile.applyOnProjectileSpawned` of the projectile `id` the level `d` has just taken in,
+    // `addFreshEntity` (CAL-159, CAL-493): what the enchantments on `stack`, what it was made of or
+    // thrown from, do to it, `EnchantmentHelper.onProjectileSpawned`; then, for an arrow, those of
+    // `weapon`, what it was shot from, where that's there and another item.
+    fn projectile_spawned(mut self, d: usize, id: i32, stack: Tag, weapon: Tag?) {
+        self.spawned_with(d, id, stack.copy())
+        if let w = weapon {
+            if count_of(w.copy()) > 0 and held_name(some(w.copy())) != held_name(some(stack.copy())) {
+                self.spawned_with(d, id, w)
+            }
+        }
+    }
+
+    // Whether the enchantments on `stack` do anything as what it shot hits a block, `hit_block`,
+    // which has an arrow's or a trident's landing look for it (CAL-493).
+    fn hits_blocks(self, stack: Tag?) -> bool {
+        let s = stack else return false
+        let items = self.items else return false
+        for (_, e) in items.enchantments(s) {
+            if enchantment_has(e, "minecraft:hit_block") {
+                return true
+            }
+        }
+        return false
+    }
+
+    // `projectile_spawned` of what the player `con` shot or threw, their connection out (CAL-493):
+    // the sounds and particles its effects make held back, `held_effects`, to be sent them with
+    // the others after.
+    fn projectile_spawned_by(mut self, con: mut Connection, d: usize, id: i32, stack: Tag, weapon: Tag?) {
+        self.held_effects = true
+        self.projectile_spawned(d, id, stack, weapon)
+        self.held_effects = false
+        self.send_level_events_with(d, mut con)
+    }
+
+    // `EnchantmentHelper.onProjectileSpawned` of `stack` for the projectile `id` of the level `d`
+    // (CAL-159, CAL-493): `spawned_effects` in its context, it as `this` where it is, tested with
+    // the level's random; each done to it where it is, `projectile_body_effect`, a bolt's cause the
+    // player who owns it. The explosions and functions they queue go off once they're done.
+    fn spawned_with(mut self, d: usize, id: i32, stack: Tag) {
         var one = List<Tag?>()
         one.push(some(stack.copy()))
         if not self.any_enchanted(one) {
@@ -33572,25 +33756,120 @@ impl Network {
         let shared = self.levels[d].world_loot() else return
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
-        let me = LootEntity { kind: String(a.type_name()), on_fire: a.body.fire > 0 }
-        let params = LootParams { origin: some((a.body.x, a.body.y, a.body.z)), this_entity: true, this: some(me) }
+        var all = self.take_entities(d)
+        let seen = projectile_seen(mut all, id)
+        self.put_entities(d, all)
+        let (me, at, owner) = seen else return
+        let params = LootParams { origin: some(at), this_entity: true, this: some(me) }
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         let done = spawned_effects(shared.value, f, self.levels[d], mut random, stack, params, mut missing)
         self.levels[d].give_back_level_random(random)
-        for what in done {
-            match what {
-                Attacked.Ignite(seconds) => {
-                    let ticks = i32.saturate(f64(seconds * 20.0f32).floor())
-                    if a.body.fire < ticks {
-                        a.body.fire = ticks
-                    }
-                },
-                _ => missing.push(String("Enchantments' effects on projectiles as they're spawned, but ignite")),
+        var cause: i32? = none
+        if let who = owner {
+            if let slot = self.slot_of_uuid(d, who) {
+                if let c = self.connections[slot] {
+                    cause = some(c.player.entity_id)
+                }
             }
+        }
+        for p in done {
+            var es = self.take_entities(d)
+            let place = match es.list.bounds_of(id) {
+                some(b) => ((b.min_x + b.max_x) / 2.0, b.min_y, (b.min_z + b.max_z) / 2.0),
+                none => at,
+            }
+            es = self.projectile_body_effect(es, d, id, place, p.lv, p.what, cause, mut missing)
+            self.put_entities(d, es)
         }
         for m in missing {
             self.levels[d].unimplemented(m)
+        }
+        self.run_bursts(d)
+    }
+
+    // An enchantment's entity effect `what` at its level `lv` done to the projectile `id` of the
+    // level `d`, of `es`, about `place` (CAL-493): an arrow, a thrown item or a fireball, lent out
+    // for it, `body_effect`. Another kind is said to be missing.
+    fn projectile_body_effect(mut self, es: own LevelEntities, d: usize, id: i32, place: (f64, f64, f64), lv: i32, what: Attacked, cause: i32?, missing: mut List<String>) -> LevelEntities {
+        var all = es
+        if let lent = all.list.lend_arrow(id) {
+            var a = lent
+            let silent = a.silent()
+            self.put_entities(d, all)
+            self.body_effect(d, mut a.body, silent, place, lv, what, cause, mut missing)
+            all = self.take_entities(d)
+            all.list.give_back_arrow(a)
+            return all
+        }
+        if let lent = all.list.lend_thrown(id) {
+            var t = lent
+            let silent = t.silent()
+            self.put_entities(d, all)
+            self.body_effect(d, mut t.body, silent, place, lv, what, cause, mut missing)
+            all = self.take_entities(d)
+            all.list.give_back_thrown(t)
+            return all
+        }
+        if let lent = all.list.lend_fireball(id) {
+            var b = lent
+            let silent = b.silent()
+            self.put_entities(d, all)
+            self.body_effect(d, mut b.body, silent, place, lv, what, cause, mut missing)
+            all = self.take_entities(d)
+            all.list.give_back_fireball(b)
+            return all
+        }
+        missing.push(String("An enchantment's effect on a projectile Calcite can't lend"))
+        return all
+    }
+
+    // An enchantment's entity effect `what` at its level `lv` done to what has the body `body` in
+    // the level `d`, silent or not, which isn't living, lent out of its entities, which are in it,
+    // about `place`, `EnchantmentEntityEffect.apply` (CAL-493): `ignite` lights it,
+    // `igniteForSeconds`; `play_sound` and `spawn_particles` from its random, `body_sound` and
+    // `body_particles`; `apply_impulse` added to its motion as it faces, to be sent,
+    // `syncVelocity`; `damage_entity`'s draw from its random, which hurts a projectile not at all;
+    // `summon_entity` there, its bolt's cause `cause`; blocks set about it, `effect_on_blocks`;
+    // `explode` and `run_function` queued from there, `bursts`. `apply_mob_effect` and
+    // `apply_exhaustion` do nothing to it; `change_item_damage` is said to be missing.
+    fn body_effect(mut self, d: usize, body: mut Body, silent: bool, place: (f64, f64, f64), lv: i32, what: Attacked, cause: i32?, missing: mut List<String>) {
+        let (x, y, z) = place
+        match what {
+            Attacked.Ignite(seconds) => body.ignite_for(i32.saturate(f64(seconds * 20.0f32).floor())),
+            Attacked.Sound(effect) => self.body_sound(d, mut body, silent, place, lv, effect.copy()),
+            Attacked.Particles(effect) => self.body_particles(d, mut body, place, effect.copy()),
+            Attacked.Impulse(direction, scale, magnitude) => {
+                let q = Quatf.rotation_y(-body.y_rot * 0.017453292f32).rotate_x(body.x_rot * 0.017453292f32)
+                let (dx, dy, dz) = direction
+                let (tx, ty, tz) = q.transform_d(dx, dy, dz)
+                let (sx, sy, sz) = scale
+                let m = f64(magnitude)
+                body.vx += tx * sx * m
+                body.vy += ty * sy * m
+                body.vz += tz * sz * m
+                body.sync_velocity = true
+            },
+            Attacked.Damage(_, low, high) => _ = body.random.next_float() * (high - low) + low,
+            Attacked.Summon(kinds) => self.enchanted_summon(d, x, y, z, kinds, cause),
+            Attacked.Explode(b) => self.bursts.push(PendingBurst { b: b.copy(), id: body.id, at: place, silent: silent, uuid: body.uuid, living: false }),
+            Attacked.Function(name) => self.bursts.push(PendingBurst { b: empty_burst(), id: body.id, at: place, silent: silent, uuid: body.uuid, living: false, function: some(name.copy()), rot: (body.x_rot, body.y_rot) }),
+            Attacked.Disk(_) | Attacked.Block(_) | Attacked.Properties(_) => {
+                let es = self.take_entities(d)
+                var blocking = es.list.blocking()
+                self.put_entities(d, es)
+                for slot in self.level_slots(d) {
+                    let c = self.connections[slot] else continue
+                    if c.player.mode != GameType.Spectator {
+                        blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
+                    }
+                }
+                self.effect_on_blocks(d, lv, what, x, y, z, EventSource { id: body.id, uuid: some(body.uuid) }, blocking, mut missing)
+            },
+            Attacked.Effect(_, _, _, _, _) => {},
+            Attacked.Exhaustion(_) => {},
+            Attacked.ItemDamage(_) => missing.push(String("An enchantment's change_item_damage of what a projectile was made of or shot from")),
+            Attacked.Other(kind) => missing.push("The enchantment effect {kind}"),
         }
     }
 
@@ -37096,9 +37375,11 @@ impl Network {
     // seconds, `igniteForSeconds`, their freezing gone; bane of arthropods' `apply_mob_effect`
     // draws its effect, its duration and its amplifier from their random and gives it them,
     // `effect_player` (D514); `explode`, about either, queued, `bursts`, to go off once the
-    // attack's done (CAL-259); what else is done to the mob, or of another kind, is said to be
-    // missing.
-    fn weapon_post_attack(mut self, con: mut Connection, d: usize, mob: Mob, held: Tag) {
+    // attack's done (CAL-259). The rest as `effect_on_player` and `effect_on_living` do them
+    // (CAL-493), to the player or to the mob, its wielder and the hit's dealer: `damage_entity`
+    // caused by the mob, `mob_damage_player` or `mob_self_damage`, and `change_item_damage`
+    // wearing its main hand, `wear_living`.
+    fn weapon_post_attack(mut self, con: mut Connection, d: usize, mob: mut Mob, held: Tag) {
         let shared = self.levels[d].world_loot() else return
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
@@ -37108,15 +37389,23 @@ impl Network {
         let done = post_attack_effects(shared.value, f, self.levels[d], mut random, held, 0, "attacker", params, mut missing)
         self.levels[d].give_back_level_random(random)
         for p in done {
-            if let Attacked.Explode(b) = p.what.copy() {
-                self.bursts.push(if p.affected == "victim" { player_burst(con, b) } else { living_burst(mob.living, b) })
+            if let Attacked.ItemDamage(by) = p.what.copy() {
+                self.wear_lent(d, mut mob.living, 0, truncated(by))
                 continue
             }
             if p.affected != "victim" {
-                missing.push("Enchantments' post-attack effects on the {p.affected}")
+                if let Attacked.Damage(_, low, high) = p.what.copy() {
+                    mob_self_damage(mut mob, low, high, mut missing)
+                } else {
+                    self.effect_on_living(d, mut mob.living, p.lv, p.what, none, mut missing)
+                }
                 continue
             }
-            self.weapon_on_player(mut con, p.what, mut missing)
+            if let Attacked.Damage(name, low, high) = p.what.copy() {
+                self.mob_damage_player(mut con, mob, name, low, high)
+                continue
+            }
+            self.effect_on_player(mut con, p.lv, p.what, none, mut missing)
         }
         for m in missing {
             self.levels[d].unimplemented(m)
@@ -37148,12 +37437,19 @@ impl Network {
             let found = post_attack_effects(shared.value, f, self.levels[d], mut random, each, k, "victim", params, mut missing)
             self.levels[d].give_back_level_random(random)
             for p in found {
-                if let Attacked.Explode(b) = p.what.copy() {
-                    self.bursts.push(if p.affected == "victim" { player_burst(con, b) } else { living_burst(m.living, b) })
+                // `change_item_damage` wears what's enchanted, whoever it's done to (CAL-493).
+                if let Attacked.ItemDamage(by) = p.what.copy() {
+                    self.wear_worn(mut con, k, truncated(by))
                     continue
                 }
+                let me = some(con.player.entity_id)
                 if p.affected == "victim" {
-                    missing.push(String("Enchantments' post-attack effects of what's hurt on itself"))
+                    // Done to the player themselves, whose gear it is (CAL-493).
+                    if let Attacked.Damage(name, low, high) = p.what.copy() {
+                        self.self_damage(mut con, name, low, high)
+                    } else {
+                        self.effect_on_player(mut con, p.lv, p.what, me, mut missing)
+                    }
                     continue
                 }
                 match p.what {
@@ -37161,16 +37457,7 @@ impl Network {
                         let amount = m.living.body.random.next_float() * (high - low) + low
                         m = self.thorns_on(mut con, d, m, name, amount, mut missing)
                     },
-                    Attacked.ItemDamage(by) => {
-                        let v = f64(by)
-                        self.wear_worn(mut con, k, i32.saturate(if v < 0.0 { v.ceil() } else { v.floor() }))
-                    },
-                    Attacked.Ignite(seconds) => m.living.ignite_for_ticks(i32.saturate(f64(seconds * 20.0f32).floor())),
-                    Attacked.Effect(n, low, high, weak, strong) => self.enchanted_effect(mut m.living, n, low, high, weak, strong, mut missing),
-                    Attacked.Explode(_) => {},
-                    Attacked.Summon(_) => missing.push(String("The enchantment effect minecraft:summon_entity")),
-                    Attacked.Sound(_) => missing.push(String("The enchantment effect minecraft:play_sound")),
-                    Attacked.Other(kind) => missing.push("The enchantment effect {kind} of what's worn"),
+                    other => self.effect_on_living(d, mut m.living, p.lv, other, me, mut missing),
                 }
             }
         }
@@ -45651,7 +45938,7 @@ impl Network {
             }
         }
         if effects {
-            self.dig_hit_effects(con, f, state, x, y, z)
+            self.dig_hit_effects(mut con, f, state, x, y, z)
         }
         let by = event_source_of(con)
         match attack(f, mut self.levels[d], state, x, y, z, by) {
@@ -45664,10 +45951,11 @@ impl Network {
     }
 
     // `EnchantmentHelper.onHitBlock` of the main hand of the player who starts to dig the block
-    // `state` at x, y, z: the player `this`, at the block's middle; `summon_entity`'s bolt caused
-    // by them, and `play_sound` there from their source. Vanilla's own,
+    // `state` at x, y, z: the player `this`, at the block's middle; each effect done to them
+    // there, as `effect_on_player_at` does it (CAL-493), `summon_entity`'s bolt caused by them,
+    // `change_item_damage` wearing their main hand and `damage_entity` theirs. Vanilla's own,
     // channeling's, asks for a trident, so does nothing here.
-    fn dig_hit_effects(mut self, con: Connection, f: Facts, state: u32, x: i32, y: i32, z: i32) {
+    fn dig_hit_effects(mut self, con: mut Connection, f: Facts, state: u32, x: i32, y: i32, z: i32) {
         let d = con.player.dim
         let held = con.player.inventory.selected(con.player.selected) else return
         let me = self.looted(con) else return
@@ -45678,16 +45966,20 @@ impl Network {
         var random = self.levels[d].lend_level_random()
         let done = hit_block_effects(shared.value, f, self.levels[d], mut random, held.copy(), params, mut missing)
         self.levels[d].give_back_level_random(random)
+        let cause = some(con.player.entity_id)
         for p in done {
             match p.what {
-                Attacked.Summon(kinds) => self.enchanted_summon(d, ox, oy, oz, kinds, some(con.player.entity_id)),
-                Attacked.Sound(effect) => self.effect_sound(d, p.lv, effect, ox, oy, oz, PLAYERS_SOURCE),
-                _ => missing.push(String("What a held item's enchantments do as its player starts to dig, but summon_entity and play_sound")),
+                Attacked.ItemDamage(by) => self.located_wear(mut con, 0, truncated(by)),
+                Attacked.Damage(name, low, high) => self.self_damage(mut con, name, low, high),
+                other => self.effect_on_player_at(mut con, (ox, oy, oz), p.lv, other, cause, mut missing),
             }
         }
         for m in missing {
             self.levels[d].unimplemented(m)
         }
+        // What they queued goes off now, without them among the level's players, as their
+        // connection's out while they dig.
+        self.run_bursts(d)
     }
 
     // `getDestroyProgress` of the block `state` for the player as they are now (D376).
@@ -47054,6 +47346,13 @@ impl Network {
         } else if let t = self.player_slot(d, id) {
             self.attack_player(slot, t, d)
         }
+        // `postPiercingAttack`, the end of `Player.attack`, whatever it hit (CAL-493).
+        if let back = self.connections[slot].take() {
+            var c = back
+            self.piercing_effects(mut c)
+            self.connections[slot] = some(c)
+            self.run_bursts(d)
+        }
     }
 
     // `Player.attack` on the mob `id` of the level `d` by the player in the slot `slot` (D416). A
@@ -47356,34 +47655,33 @@ impl Network {
             let effects = post_attack_effects(shared.value, f, self.levels[d], mut random, w, 0, "attacker", params, mut missing)
             self.levels[d].give_back_level_random(random)
             for p in effects {
-                if let Attacked.Explode(b) = p.what.copy() {
-                    self.player_burst_on(con, t, p.affected == "victim", b)
+                // `change_item_damage` wears the weapon, whoever it's done to (CAL-493).
+                if let Attacked.ItemDamage(by) = p.what.copy() {
+                    self.weapon_wear(mut con, truncated(by), mut missing)
                     continue
                 }
+                let me = some(con.player.entity_id)
                 if p.affected != "victim" {
-                    missing.push("Enchantments' post-attack effects on the {p.affected}")
+                    // Done to the attacker, who wields it and dealt the hit (CAL-493).
+                    if let Attacked.Damage(name, low, high) = p.what.copy() {
+                        self.self_damage(mut con, name, low, high)
+                    } else {
+                        self.effect_on_player(mut con, p.lv, p.what, me, mut missing)
+                    }
                     continue
                 }
                 var target = self.connections[t].take() else continue
-                self.weapon_on_player(mut target, p.what, mut missing)
+                if let Attacked.Damage(name, low, high) = p.what.copy() {
+                    self.player_damage_player(mut target, con, name, low, high)
+                } else {
+                    self.effect_on_player(mut target, p.lv, p.what, me, mut missing)
+                }
                 self.connections[t] = some(target)
             }
         }
         for m in missing {
             self.levels[d].unimplemented(m)
         }
-    }
-
-    // An `explode` post-attack effect `b` of an attack by the player `con` on the player in the
-    // slot `t` queued, `bursts` (CAL-182): about the target where `on_target`, else the attacker.
-    fn player_burst_on(mut self, con: Connection, t: usize, on_target: bool, b: own Burst) {
-        if not on_target {
-            self.bursts.push(player_burst(con, b))
-            return
-        }
-        let target = self.connections[t].take() else return
-        self.bursts.push(player_burst(target, b))
-        self.connections[t] = some(target)
     }
 
     // `Player.attack` by the player of `con` on the interaction `id` of the level `d`, whose
@@ -47434,6 +47732,10 @@ impl Network {
             self.put_entities(d, all)
             return true
         }
+        // A ghast's fireball or a wind charge is deflected, `deflectProjectile`, which ends the
+        // attack before `postPiercingAttack` (CAL-493).
+        let kind = if all.list.is_fireball(id) { all.list.fireball_kind(id) } else { -1 }
+        let deflected = kind == LARGE_FIREBALL or kind == WIND_CHARGE or kind == BREEZE_WIND_CHARGE
         let strength = strength_scale(con)
         con.player.attack_ticker = 0
         if projectile {
@@ -47458,6 +47760,11 @@ impl Network {
             self.player_sound(d, con, "entity.player.attack.nodamage")
             self.send_level_events_with(d, mut con)
         }
+        // `postPiercingAttack`, the end of `Player.attack` (CAL-493).
+        if not deflected {
+            self.piercing_effects(mut con)
+            self.run_bursts(d)
+        }
         return true
     }
 
@@ -47468,76 +47775,78 @@ impl Network {
     // target, `new DamageSource(type, owner)`, from where they are, `hurt_player_by`, named as
     // the target's death message would name them; `change_item_damage` wears what's in that
     // slot by its amount, its fraction dropped, `hurtAndBreak` with them its owner,
-    // `located_wear`; `explode`, done to either, is queued. What else is said to be missing.
+    // `located_wear`, whoever it's done to. The rest is done to the attacker, or to the target
+    // themselves, as `effect_on_player` does it, `damage_entity` on the target caused by them,
+    // `self_damage` (CAL-493).
     fn worn_on_player(mut self, con: mut Connection, t: usize, slot: usize, p: PostAttack, missing: mut List<String>) {
-        if let Attacked.Explode(b) = p.what.copy() {
-            self.player_burst_on(con, t, p.affected == "victim", b)
+        if let Attacked.ItemDamage(by) = p.what.copy() {
+            var owner = self.connections[t].take() else return
+            self.located_wear(mut owner, slot, truncated(by))
+            self.connections[t] = some(owner)
             return
         }
-        match p.what {
-            Attacked.Damage(name, low, high) => {
-                if p.affected == "victim" {
-                    missing.push(String("Enchantments' post-attack damage of what's hurt by what it wears"))
-                    return
-                }
-                var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
-                let amount = random.next_float() * (high - low) + low
-                con.player.random = some(random)
-                let owner = self.connections[t].take() else return
-                let who = player_id(owner)
-                let id = owner.player.entity_id
-                let lf = self.living_facts.take() else {
-                    self.connections[t] = some(owner)
-                    return
-                }
-                let source = Damage { kind: lf.damage.id_named(name.copy()), cause: id, direct: id, at: some((owner.player.x, owner.player.y, owner.player.z)), player: some((who.most, who.least)), creative: owner.player.abilities.instabuild }
-                let blame = self.blame_of(owner)
-                self.connections[t] = some(owner)
-                _ = self.hurt_player_by(mut con, lf, source, amount, blame)
-                self.living_facts = some(lf)
-            },
-            Attacked.ItemDamage(by) => {
-                let v = f64(by)
-                var owner = self.connections[t].take() else return
-                self.located_wear(mut owner, slot, i32.saturate(if v < 0.0 { v.ceil() } else { v.floor() }))
-                self.connections[t] = some(owner)
-            },
-            Attacked.Summon(_) => missing.push(String("The enchantment effect minecraft:summon_entity")),
-            Attacked.Sound(_) => missing.push(String("The enchantment effect minecraft:play_sound")),
-            Attacked.Other(kind) => missing.push("The enchantment effect {kind} of what's worn"),
-            _ => missing.push(String("Enchantments' post-attack effects of what a player wears but damage, as a player hurts them")),
+        if p.affected == "victim" {
+            var owner = self.connections[t].take() else return
+            let cause = some(owner.player.entity_id)
+            if let Attacked.Damage(name, low, high) = p.what.copy() {
+                self.self_damage(mut owner, name, low, high)
+            } else {
+                self.effect_on_player(mut owner, p.lv, p.what, cause, mut missing)
+            }
+            self.connections[t] = some(owner)
+            return
         }
+        let Attacked.Damage(name, low, high) = p.what.copy() else {
+            let cause = match self.connections[t] {
+                some(c) => some(c.player.entity_id),
+                none => none,
+            }
+            self.effect_on_player(mut con, p.lv, p.what, cause, mut missing)
+            return
+        }
+        var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
+        let amount = random.next_float() * (high - low) + low
+        con.player.random = some(random)
+        let owner = self.connections[t].take() else return
+        let who = player_id(owner)
+        let id = owner.player.entity_id
+        let lf = self.living_facts.take() else {
+            self.connections[t] = some(owner)
+            return
+        }
+        let source = Damage { kind: lf.damage.id_named(name.copy()), cause: id, direct: id, at: some((owner.player.x, owner.player.y, owner.player.z)), player: some((who.most, who.least)), creative: owner.player.abilities.instabuild }
+        let blame = self.blame_of(owner)
+        self.connections[t] = some(owner)
+        _ = self.hurt_player_by(mut con, lf, source, amount, blame)
+        self.living_facts = some(lf)
     }
 
-    // The post-attack effect `what` of a weapon's enchantment done to the player `con` it hurt
-    // (CAL-159, CAL-185), `Enchantment.doPostAttack`: fire aspect's `ignite` lights them for its
-    // seconds, `igniteForSeconds`, their freezing gone; bane of arthropods' `apply_mob_effect`
-    // draws its effect, its duration and its amplifier from their random and gives it them,
-    // `effect_player` (D514); what else is said to be missing.
-    fn weapon_on_player(mut self, con: mut Connection, what: Attacked, missing: mut List<String>) {
-        match what {
-            Attacked.Ignite(seconds) => {
-                let ticks = i32.saturate(f64(seconds * 20.0f32).floor())
-                if con.player.fire < ticks {
-                    set_player_fire(mut con, ticks)
-                }
-                con.player.entity_data.set(TICKS_FROZEN, Value.Number(0))
-            },
-            Attacked.Effect(n, low, high, weak, strong) => {
-                if not n.is_empty() {
-                    var theirs = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
-                    let pick = n[usize.wrap(theirs.next_int_below(i32.wrap(n.len())))]
-                    let seconds = theirs.next_float() * (high - low) + low
-                    let level = theirs.next_float() * (strong - weak) + weak
-                    con.player.random = some(theirs)
-                    _ = self.effect_player(mut con, ActiveEffect.new(pick, round_float(seconds * 20.0f32), round_float(level).max(0)))
-                }
-            },
-            Attacked.Summon(_) => missing.push(String("The enchantment effect minecraft:summon_entity")),
-            Attacked.Sound(_) => missing.push(String("The enchantment effect minecraft:play_sound")),
-            Attacked.Other(kind) => missing.push("The enchantment effect {kind}"),
-            _ => missing.push(String("Enchantments' post-attack damage of the victim by the weapon")),
+    // `DamageEntity.apply` to the player `con` of what the player `owner` owns (CAL-493): its
+    // damage drawn from `con`'s random, its type `name` caused and dealt by the owner, from where
+    // they are, `hurt_player_by`, named as the owner's attack would name them.
+    fn player_damage_player(mut self, con: mut Connection, owner: Connection, name: String, low: f32, high: f32) {
+        var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
+        let amount = random.next_float() * (high - low) + low
+        con.player.random = some(random)
+        let lf = self.living_facts.take() else return
+        let who = player_id(owner)
+        let id = owner.player.entity_id
+        let source = Damage { kind: lf.damage.id_named(name), cause: id, direct: id, at: some((owner.player.x, owner.player.y, owner.player.z)), player: some((who.most, who.least)), creative: owner.player.abilities.instabuild }
+        let blame = self.blame_of(owner)
+        _ = self.hurt_player_by(mut con, lf, source, amount, blame)
+        self.living_facts = some(lf)
+    }
+
+    // `ChangeItemDamage.apply` to the player `con`'s weapon, `getWeaponItem` (CAL-493): what's in
+    // the hand they stab or attack with, `located_wear`. The trident they spin with is said to be
+    // missing.
+    fn weapon_wear(mut self, con: mut Connection, amount: i32, missing: mut List<String>) {
+        if (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none {
+            missing.push(String("An enchantment's change_item_damage of a spinning trident"))
+            return
         }
+        let hand: usize = if con.player.stab_hand == 0 { 0 } else { 1 }
+        self.located_wear(mut con, hand, amount)
     }
 
     // What a sweep of the attack `s` by the player in the slot `slot` reaches in the level `d`,
@@ -47827,12 +48136,13 @@ impl Network {
     // they carry: first those of what it wears and holds, each for its slot, whose post-attack
     // effects for the victim have their requirements tested, drawing from the level's random,
     // and are done in turn, `worn_post_attack`, before the next slot's are tested, thorns' (D442);
-    // then those of the player's main hand as it was before, each of their post-attack effects
-    // for the attacker whose requirements hold of the damage, in order: fire aspect's `ignite`
-    // lights it for its seconds, `igniteForSeconds`; bane of arthropods' `apply_mob_effect` gives
-    // it its effect, `enchanted_effect` (D512); wind burst's `explode`, done to the player or to
-    // it, is queued, `bursts`, to go off once it's back (CAL-182); any other done to the player or
-    // of another kind is said to be missing.
+    // then those of the player's weapon as it was before, each of their post-attack effects for
+    // the attacker whose requirements hold of the damage, in order, done to it or to the player,
+    // who wields it and dealt the hit, as `effect_on_living` and `effect_on_player` do them
+    // (CAL-493): fire aspect's `ignite`, bane of arthropods' `apply_mob_effect`, wind burst's
+    // `explode` queued to go off once it's back (CAL-182), and the rest; `change_item_damage`
+    // wears the weapon, whoever it's done to; `damage_entity` on the player is theirs,
+    // `self_damage`. `damage_entity` on what's lent out is said to be missing.
     fn post_attack(mut self, con: mut Connection, d: usize, living: mut Living, this: LootEntity) {
         let shared = self.levels[d].world_loot() else return
         let env = self.levels[d].shared_env() else return
@@ -47860,23 +48170,26 @@ impl Network {
             done = post_attack_effects(shared.value, f, self.levels[d], mut random, held, 0, "attacker", params, mut missing)
             self.levels[d].give_back_level_random(random)
         }
+        let me = some(con.player.entity_id)
         for p in done {
-            if let Attacked.Explode(b) = p.what.copy() {
-                self.bursts.push(if p.affected == "victim" { living_burst(living, b) } else { player_burst(con, b) })
+            if let Attacked.ItemDamage(by) = p.what.copy() {
+                self.weapon_wear(mut con, truncated(by), mut missing)
                 continue
             }
             if p.affected != "victim" {
-                missing.push("Enchantments' post-attack effects on the {p.affected}")
+                if let Attacked.Damage(name, low, high) = p.what.copy() {
+                    self.self_damage(mut con, name, low, high)
+                } else {
+                    self.effect_on_player(mut con, p.lv, p.what, me, mut missing)
+                }
                 continue
             }
-            match p.what {
-                Attacked.Ignite(seconds) => living.ignite_for_ticks(i32.saturate(f64(seconds * 20.0f32).floor())),
-                Attacked.Effect(n, low, high, weak, strong) => self.enchanted_effect(mut living, n, low, high, weak, strong, mut missing),
-                Attacked.Summon(_) => missing.push(String("The enchantment effect minecraft:summon_entity")),
-                Attacked.Sound(_) => missing.push(String("The enchantment effect minecraft:play_sound")),
-                Attacked.Other(kind) => missing.push("The enchantment effect {kind}"),
-                _ => missing.push(String("Enchantments' post-attack damage of the victim by the weapon")),
+            if let Attacked.Damage(_, low, high) = p.what.copy() {
+                _ = living.body.random.next_float() * (high - low) + low
+                missing.push(String("An enchantment's damage_entity on what a player's weapon hurt"))
+                continue
             }
+            self.effect_on_living(d, mut living, p.lv, p.what, me, mut missing)
         }
         for m in missing {
             self.levels[d].unimplemented(m)
@@ -47911,48 +48224,39 @@ impl Network {
     // `damage_entity` hurts them, its damage drawn from their own random between its least and
     // most, `Mth.randomBetween`, its type caused and dealt by the living entity, from where it is,
     // `hurt_player_by`, its name in their combat; `change_item_damage` wears what's in that slot
-    // by its amount, its fraction dropped, as `hurtAndBreak` does with no player, `wear_living`;
-    // `explode`, done to either, is queued, `bursts` (CAL-182). What else is done to the living
-    // entity itself, or of another kind, is said to be missing.
+    // by its amount, its fraction dropped, as `hurtAndBreak` does with no player, `wear_lent`,
+    // whoever it's done to. The rest is done to the player, or to the living entity itself, as
+    // `effect_on_player` and `effect_on_living` do it (CAL-493); `damage_entity` on the living
+    // entity itself, lent out, is said to be missing.
     fn worn_post_attack(mut self, con: mut Connection, d: usize, living: mut Living, this: LootEntity, slot: usize, p: PostAttack, missing: mut List<String>) {
-        if let Attacked.Explode(b) = p.what.copy() {
-            self.bursts.push(if p.affected == "victim" { living_burst(living, b) } else { player_burst(con, b) })
+        if let Attacked.ItemDamage(by) = p.what.copy() {
+            self.wear_lent(d, mut living, slot, truncated(by))
             return
         }
         if p.affected == "victim" {
-            missing.push(String("Enchantments' post-attack effects of what's hurt on itself"))
+            if let Attacked.Damage(_, low, high) = p.what.copy() {
+                _ = living.body.random.next_float() * (high - low) + low
+                missing.push(String("An enchantment's damage_entity on what wears it, hurt by a player"))
+                return
+            }
+            self.effect_on_living(d, mut living, p.lv, p.what, none, mut missing)
             return
         }
-        match p.what {
-            Attacked.Damage(name, low, high) => {
-                var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
-                let amount = random.next_float() * (high - low) + low
-                con.player.random = some(random)
-                let lf = self.living_facts.take() else return
-                let id = living.body.id
-                let source = Damage { kind: lf.damage.id_named(name.copy()), cause: id, direct: id, at: some((living.body.x, living.body.y, living.body.z)), living_cause: true, mob: some(living.body.uuid) }
-                let shown = living_display_name(living, this.kind.copy())
-                let weapon = self.weapon_name(living.equipment[0].copy())
-                let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: weapon }
-                _ = self.hurt_player_by(mut con, lf, source, amount, blame)
-                self.living_facts = some(lf)
-            },
-            Attacked.ItemDamage(by) => {
-                let items = self.items.take() else return
-                let v = f64(by)
-                let n = i32.saturate(if v < 0.0 { v.ceil() } else { v.floor() })
-                let es = self.take_entities(d)
-                let id = living.body.id
-                let seen = if es.trackers.contains(id) { es.trackers[id].seen_by.copy() } else { List<i32>() }
-                self.put_entities(d, es)
-                self.wear_living(seen, d, mut living, slot, n, items)
-                self.items = some(items)
-            },
-            Attacked.Summon(_) => missing.push(String("The enchantment effect minecraft:summon_entity")),
-            Attacked.Sound(_) => missing.push(String("The enchantment effect minecraft:play_sound")),
-            Attacked.Other(kind) => missing.push("The enchantment effect {kind} of what's worn"),
-            _ => missing.push(String("Enchantments' post-attack effects of what's worn but damage, on who hurt it")),
+        let Attacked.Damage(name, low, high) = p.what.copy() else {
+            self.effect_on_player(mut con, p.lv, p.what, none, mut missing)
+            return
         }
+        var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
+        let amount = random.next_float() * (high - low) + low
+        con.player.random = some(random)
+        let lf = self.living_facts.take() else return
+        let id = living.body.id
+        let source = Damage { kind: lf.damage.id_named(name.copy()), cause: id, direct: id, at: some((living.body.x, living.body.y, living.body.z)), living_cause: true, mob: some(living.body.uuid) }
+        let shown = living_display_name(living, this.kind.copy())
+        let weapon = self.weapon_name(living.equipment[0].copy())
+        let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: weapon }
+        _ = self.hurt_player_by(mut con, lf, source, amount, blame)
+        self.living_facts = some(lf)
     }
 
     // The start of `Player.attack` on the living entity `living` of the level `d`, `this` to loot's
@@ -49415,17 +49719,41 @@ impl Network {
                 }
                 continue
             }
-            if p.affected != "victim" {
-                missing.push("Enchantments' post-attack effects on the {p.affected}")
+            // `change_item_damage` wears the weapon; what's done to the player, who wields it,
+            // is done as `effect_on_player` does it (CAL-493).
+            if let Attacked.ItemDamage(by) = p.what.copy() {
+                self.weapon_wear(mut con, truncated(by), mut missing)
                 continue
             }
+            let me = some(con.player.entity_id)
+            if p.affected != "victim" {
+                if let Attacked.Damage(name, low, high) = p.what.copy() {
+                    self.self_damage(mut con, name, low, high)
+                } else {
+                    self.effect_on_player(mut con, p.lv, p.what, me, mut missing)
+                }
+                continue
+            }
+            // Done to it (CAL-493): a bolt summoned, its sound, constant, from where it is unless
+            // it's silent, blocks set about it, a function queued to run as it.
             match p.what {
                 Attacked.Ignite(_) => {},
                 Attacked.Effect(_, _, _, _, _) => {},
-                Attacked.Summon(_) => missing.push(String("The enchantment effect minecraft:summon_entity")),
-                Attacked.Sound(_) => missing.push(String("The enchantment effect minecraft:play_sound")),
+                Attacked.Exhaustion(_) => {},
+                Attacked.Summon(kinds) => self.enchanted_summon(d, body.x, body.y, body.z, kinds, me),
+                Attacked.Sound(effect) => {
+                    if not silent {
+                        self.effect_sound(d, p.lv, effect, body.x, body.y, body.z, body.sound_source)
+                    }
+                },
+                Attacked.Disk(_) | Attacked.Block(_) | Attacked.Properties(_) => {
+                    let blocking = self.building_blockers(con)
+                    let by = EventSource { id: body.id, uuid: some(body.uuid) }
+                    self.effect_on_blocks(d, p.lv, p.what, body.x, body.y, body.z, by, blocking, mut missing)
+                },
+                Attacked.Function(name) => self.bursts.push(PendingBurst { b: empty_burst(), id: body.id, at: (body.x, body.y, body.z), silent: silent, uuid: body.uuid, living: false, function: some(name.copy()), rot: (body.x_rot, body.y_rot) }),
                 Attacked.Other(kind) => missing.push("The enchantment effect {kind}"),
-                _ => missing.push(String("Enchantments' post-attack damage of the victim by the weapon")),
+                _ => missing.push(String("An enchantment's damage, particles or impulse on what isn't living")),
             }
         }
         for m in missing {
@@ -67126,6 +67454,45 @@ impl Network {
         return all
     }
 
+    // `LivingEntity.postPiercingAttack` of the mob `id` of the level `d`, of `es`, the end of
+    // `Mob.doHurtTarget` (CAL-493), as `piercing_effects` has a player's:
+    // of what's in its main hand, `getWeaponItem`, each `post_piercing_attack` effect of each of
+    // its enchantments for the main hand, in turn, tested in its entity context with the level's
+    // random, does what it does where it holds, `mob_located_do`.
+    fn mob_piercing_effects(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+        var all = es
+        if not all.list.is_mob(id) {
+            return all
+        }
+        let stack = all.list.mob(id).living.equipment[0].copy() else return all
+        let shared = self.levels[d].world_loot() else return all
+        let entries = piercing_entries(shared.value, stack)
+        if entries.is_empty() {
+            return all
+        }
+        let env = self.levels[d].shared_env() else return all
+        let Env { facts: f, .. } = env.value
+        for conditional in entries {
+            if not all.list.is_mob(id) {
+                return all
+            }
+            let me = self.mob_located_this(all, d, f, id, 0)
+            let origin = (all.list.mob(id).living.body.x, all.list.mob(id).living.body.y, all.list.mob(id).living.body.z)
+            let params = LootParams { origin: some(origin), this_entity: true, this: some(me) }
+            var missing = List<String>()
+            var random = self.levels[d].lend_level_random()
+            let holds = tick_holds(shared.value, f, self.levels[d], mut random, conditional, params, mut missing)
+            self.levels[d].give_back_level_random(random)
+            for w in missing {
+                self.levels[d].unimplemented(w)
+            }
+            if holds {
+                all = self.mob_located_do(all, d, f, shared.value, id, 0, conditional, false)
+            }
+        }
+        return all
+    }
+
     // What an enchantment's location and entity contexts read of the mob `id` of the level `d`
     // (CAL-218): `located_entity`'s, with the block below it that its movement's affected by,
     // `getBlockPosBelowThatAffectsMyMovement`, and its ticks, `ahead` past what Calcite's counted,
@@ -67142,85 +67509,6 @@ impl Network {
             self.item_facts = some(t)
         }
         return me
-    }
-
-    // `SpawnParticlesEffect.apply` for the mob `id` (CAL-218), as `enchanted_particles` has it for
-    // a player: about it or in its box, with its motion for its known movement, each drawn from
-    // its own random, sent to those near at once.
-    fn mob_enchanted_particles(mut self, es: own LevelEntities, d: usize, id: i32, effect: JavaHashMap<String, Tag>) -> LevelEntities {
-        var all = es
-        let lent = all.list.lend_mob(id) else return all
-        var mob = lent
-        let (width, height) = (mob.living.body.width, mob.living.body.height)
-        let (px, py, pz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
-        let horizontal: Tag? = if effect.contains("horizontal_position") { some(effect["horizontal_position"].copy()) } else { none }
-        let vertical: Tag? = if effect.contains("vertical_position") { some(effect["vertical_position"].copy()) } else { none }
-        let across: Tag? = if effect.contains("horizontal_velocity") { some(effect["horizontal_velocity"].copy()) } else { none }
-        let up: Tag? = if effect.contains("vertical_velocity") { some(effect["vertical_velocity"].copy()) } else { none }
-        let x = particle_coordinate(horizontal.copy(), px, px, width, mut mob.living.body.random)
-        let y = particle_coordinate(vertical, py, py + f64(height / 2.0f32), height, mut mob.living.body.random)
-        let z = particle_coordinate(horizontal, pz, pz, width, mut mob.living.body.random)
-        let vx = particle_velocity(across.copy(), mob.living.body.vx, mut mob.living.body.random)
-        let vy = particle_velocity(up, mob.living.body.vy, mut mob.living.body.random)
-        let vz = particle_velocity(across, mob.living.body.vz, mut mob.living.body.random)
-        let speed = if effect.contains("speed") { float_sample(mut mob.living.body.random, effect["speed"].copy()) } else { 0.0f32 }
-        all.list.give_back_mob(mob)
-        let Tag.Compound(particle) = if effect.contains("particle") { effect["particle"].copy() } else { Tag.End } else return all
-        let kind = match particle["type"] {
-            Tag.Str(k) => k.copy(),
-            _ => String(),
-        }
-        if particle.len() != 1 or not kind.starts_with("minecraft:") {
-            self.levels[d].unimplemented("An enchantment's particle {kind} with options")
-            return all
-        }
-        self.levels[d].named_particles(kind[10..].copy(), x, y, z, 0, vx, vy, vz, f64(speed))
-        self.send_level_events(d)
-        return all
-    }
-
-    // `PlaySoundEffect.apply` for the mob `id` at the enchantment's level `lv` (CAL-218), as
-    // `enchanted_sound` has it for a player: unless it's silent, its sound for the level from
-    // where it is, in its own sound source, its volume then its pitch drawn from its own random,
-    // sent at once.
-    fn mob_enchanted_sound(mut self, es: own LevelEntities, d: usize, id: i32, lv: i32, effect: JavaHashMap<String, Tag>) -> LevelEntities {
-        var all = es
-        if not effect.contains("sound") {
-            return all
-        }
-        let lent = all.list.lend_mob(id) else return all
-        var mob = lent
-        if mob.living.silent() {
-            all.list.give_back_mob(mob)
-            return all
-        }
-        var sounds = List<Tag>()
-        match effect["sound"] {
-            Tag.List(list) => {
-                for each in list {
-                    sounds.push(each.copy())
-                }
-            },
-            other => sounds.push(other.copy()),
-        }
-        if sounds.is_empty() {
-            all.list.give_back_mob(mob)
-            return all
-        }
-        let at = usize.wrap((lv - 1).max(0).min(i32.wrap(sounds.len()) - 1))
-        let name = match sounds[at].copy() {
-            Tag.Str(sid) => sid.copy(),
-            Tag.Compound(m) => text_of_tag(m, "sound_id"),
-            _ => String(),
-        }
-        let volume = if effect.contains("volume") { float_sample(mut mob.living.body.random, effect["volume"].copy()) } else { 1.0f32 }
-        let pitch = if effect.contains("pitch") { float_sample(mut mob.living.body.random, effect["pitch"].copy()) } else { 1.0f32 }
-        let (x, y, z, source) = (mob.living.body.x, mob.living.body.y, mob.living.body.z, mob.living.body.sound_source)
-        all.list.give_back_mob(mob)
-        let short = if name.starts_with("minecraft:") { name[10..].copy() } else { name.copy() }
-        self.levels[d].play_sound_from_source(short, x, y, z, source, volume, pitch)
-        self.send_level_events(d)
-        return all
     }
 
     // `runLocationChangedEffects` of `stack` in the mob `id`'s slot `slot` (CAL-218), as
@@ -67324,10 +67612,34 @@ impl Network {
                     }
                     self.items = some(items)
                 },
-                Located.Particles(effect) => all = self.mob_enchanted_particles(all, d, id, effect),
-                Located.Sound(effect) => all = self.mob_enchanted_sound(all, d, id, conditional.lv, effect),
+                Located.Particles(effect) => {
+                    var missing = List<String>()
+                    all = self.effect_on_mob(all, d, id, conditional.lv, Attacked.Particles(effect.copy()), none, mut missing)
+                },
+                Located.Sound(effect) => {
+                    var missing = List<String>()
+                    all = self.effect_on_mob(all, d, id, conditional.lv, Attacked.Sound(effect.copy()), none, mut missing)
+                },
+                // `ApplyExhaustion` does nothing to what isn't a player (CAL-493).
+                Located.Exhaustion(_) => {},
+                Located.Impulse(direction, scale, magnitude) => {
+                    var missing = List<String>()
+                    all = self.effect_on_mob(all, d, id, conditional.lv, Attacked.Impulse(direction, scale, magnitude), none, mut missing)
+                },
+                // Any other entity effect, done to it as a post-attack effect is (CAL-493).
+                Located.Entity(a) => {
+                    var missing = List<String>()
+                    if let Attacked.Damage(name, low, high) = a.copy() {
+                        all = self.mob_damaged_by(all, d, id, id, name, low, high)
+                    } else {
+                        all = self.effect_on_mob(all, d, id, conditional.lv, a, none, mut missing)
+                        all = self.bursts_now(all, d)
+                    }
+                    for w in missing {
+                        self.levels[d].unimplemented(w)
+                    }
+                },
                 Located.Other(kind) => self.levels[d].unimplemented("An enchantment's effect {kind} for a mob"),
-                _ => self.levels[d].unimplemented(String("An enchantment's exhaustion or impulse for a mob")),
             }
         }
         return all
@@ -67361,8 +67673,14 @@ impl Network {
                     }
                 },
                 Located.ItemDamage(amount) => self.located_wear(mut con, slot, amount),
-                Located.Particles(effect) => self.enchanted_particles(mut con, effect),
-                Located.Sound(effect) => self.enchanted_sound(mut con, conditional.lv, effect),
+                Located.Particles(effect) => {
+                    let at = (con.player.x, con.player.y, con.player.z)
+                    self.enchanted_particles(mut con, at, effect)
+                },
+                Located.Sound(effect) => {
+                    let at = (con.player.x, con.player.y, con.player.z)
+                    self.enchanted_sound(mut con, at, conditional.lv, effect)
+                },
                 // `ApplyExhaustion.apply`, `causeFoodExhaustion`, but where they're invulnerable
                 // (CAL-214).
                 Located.Exhaustion(amount) => {
@@ -67371,6 +67689,23 @@ impl Network {
                     }
                 },
                 Located.Impulse(direction, scale, magnitude) => self.enchanted_impulse(mut con, direction, scale, magnitude),
+                // Any other entity effect, done to them as a post-attack effect is (CAL-493):
+                // `damage_entity` caused by them, who own what's enchanted.
+                Located.Entity(a) => {
+                    if let Attacked.Damage(name, low, high) = a.copy() {
+                        self.self_damage(mut con, name, low, high)
+                        continue
+                    }
+                    var missing = List<String>()
+                    let me = some(con.player.entity_id)
+                    self.effect_on_player(mut con, conditional.lv, a, me, mut missing)
+                    for m in missing {
+                        self.levels[d].unimplemented(m)
+                    }
+                    // What it queued goes off now, without them among the level's players, as
+                    // their connection's out.
+                    self.run_bursts(d)
+                },
                 Located.Other(kind) => self.levels[d].unimplemented("An enchantment's effect {kind} for a player"),
             }
         }
@@ -67393,6 +67728,444 @@ impl Network {
         let (vx, vy, vz) = (con.player.vx, con.player.vy, con.player.vz)
         self.send(mut con, ClientboundSetEntityMotion { entity_id: me, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
         con.player.impulse_grace = con.player.impulse_grace.max(10)
+    }
+
+    // An enchantment's entity effect `what` at its level `lv` done to the player `con`, where they
+    // are, `EnchantmentEntityEffect.apply` (CAL-493), the level's entities in their level and
+    // `cause` the player who owns what's enchanted, where one does: `ignite` lights them for its
+    // seconds, `igniteForSeconds`, by their burning time; `apply_mob_effect` draws its effect from
+    // their random and gives it them; `explode` is queued, `bursts`; `summon_entity` summons at
+    // them; `play_sound` and `spawn_particles` draw from their random; `apply_impulse` pushes them
+    // as they look; `apply_exhaustion` tires them but where they're invulnerable; `replace_disk`,
+    // `replace_block` and `set_block_properties` set blocks about them, `effect_on_blocks`; and
+    // `run_function` is queued with the bursts to run as them. `damage_entity` and
+    // `change_item_damage`, which read what's enchanted, are its caller's, as is anything else,
+    // said to be missing.
+    fn effect_on_player(mut self, con: mut Connection, lv: i32, what: Attacked, cause: i32?, missing: mut List<String>) {
+        let at = (con.player.x, con.player.y, con.player.z)
+        self.effect_on_player_at(mut con, at, lv, what, cause, mut missing)
+    }
+
+    // `effect_on_player` done about `at`, where a block they dig was hit, `onHitBlock` (CAL-493).
+    fn effect_on_player_at(mut self, con: mut Connection, at: (f64, f64, f64), lv: i32, what: Attacked, cause: i32?, missing: mut List<String>) {
+        let d = con.player.dim
+        let (x, y, z) = at
+        match what {
+            Attacked.Ignite(seconds) => {
+                let burning = con.player.attributes.value(attribute_id(String("burning_time")) ?? 0)
+                let ticks = i32.saturate((f64(i32.saturate(f64(seconds * 20.0f32).floor())) * burning).ceil())
+                if con.player.fire < ticks {
+                    set_player_fire(mut con, ticks)
+                }
+                con.player.entity_data.set(TICKS_FROZEN, Value.Number(0))
+            },
+            Attacked.Effect(n, low, high, weak, strong) => {
+                if not n.is_empty() {
+                    var theirs = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
+                    let pick = n[usize.wrap(theirs.next_int_below(i32.wrap(n.len())))]
+                    let seconds = theirs.next_float() * (high - low) + low
+                    let level = theirs.next_float() * (strong - weak) + weak
+                    con.player.random = some(theirs)
+                    _ = self.effect_player(mut con, ActiveEffect.new(pick, round_float(seconds * 20.0f32), round_float(level).max(0)))
+                }
+            },
+            Attacked.Explode(b) => {
+                var q = player_burst(con, b.copy())
+                q.at = at
+                self.bursts.push(q)
+            },
+            Attacked.Summon(kinds) => self.enchanted_summon(d, x, y, z, kinds, cause),
+            Attacked.Sound(effect) => self.enchanted_sound(mut con, at, lv, effect),
+            Attacked.Particles(effect) => self.enchanted_particles(mut con, at, effect),
+            Attacked.Impulse(direction, scale, magnitude) => self.enchanted_impulse(mut con, direction, scale, magnitude),
+            Attacked.Exhaustion(amount) => {
+                if not con.player.abilities.invulnerable {
+                    con.player.status.exhaust(amount)
+                }
+            },
+            Attacked.Disk(_) | Attacked.Block(_) | Attacked.Properties(_) => {
+                let blocking = self.building_blockers(con)
+                let by = event_source_of(con)
+                self.effect_on_blocks(d, lv, what, x, y, z, by, blocking, mut missing)
+            },
+            Attacked.Function(name) => {
+                var q = player_burst(con, empty_burst())
+                q.function = some(name.copy())
+                q.rot = (con.player.x_rot, con.player.y_rot)
+                q.at = at
+                self.bursts.push(q)
+            },
+            Attacked.Damage(_, _, _) => missing.push(String("An enchantment's damage_entity on a player here")),
+            Attacked.ItemDamage(_) => missing.push(String("An enchantment's change_item_damage here")),
+            Attacked.Other(kind) => missing.push("The enchantment effect {kind}"),
+        }
+    }
+
+    // `DamageEntity.apply` to the player `con` of what they own themselves (CAL-493): its damage
+    // drawn from their own random between its least and most, `Mth.randomBetween`, its type
+    // `name` caused and dealt by them, `new DamageSource(type, owner)`, from where they are,
+    // `hurt_player_by`.
+    fn self_damage(mut self, con: mut Connection, name: String, low: f32, high: f32) {
+        var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
+        let amount = random.next_float() * (high - low) + low
+        con.player.random = some(random)
+        let lf = self.living_facts.take() else return
+        let who = player_id(con)
+        let me = con.player.entity_id
+        let source = Damage { kind: lf.damage.id_named(name), cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.abilities.instabuild }
+        let blame = self.blame_of(con)
+        _ = self.hurt_player_by(mut con, lf, source, amount, blame)
+        self.living_facts = some(lf)
+    }
+
+    // `ChangeItemDamage.apply` to what the living entity `living` of the level `d`, lent out of its
+    // entities, which are in it, has in `slot` (CAL-493): `hurtAndBreak` with no player,
+    // `wear_living`, shown to those who see it.
+    fn wear_lent(mut self, d: usize, living: mut Living, slot: usize, amount: i32) {
+        let items = self.items.take() else return
+        let es = self.take_entities(d)
+        let id = living.body.id
+        let seen = if es.trackers.contains(id) { es.trackers[id].seen_by.copy() } else { List<i32>() }
+        self.put_entities(d, es)
+        self.wear_living(seen, d, mut living, slot, amount, items)
+        self.items = some(items)
+    }
+
+    // `DamageEntity.apply` to the player `con` of what the mob `mob` owns (CAL-493): its damage
+    // drawn from their random, its type `name` caused and dealt by the mob, from where it is,
+    // `hurt_player_by`, named as the mob's attack would name it.
+    fn mob_damage_player(mut self, con: mut Connection, mob: Mob, name: String, low: f32, high: f32) {
+        var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
+        let amount = random.next_float() * (high - low) + low
+        con.player.random = some(random)
+        let lf = self.living_facts.take() else return
+        let id = mob.living.body.id
+        let source = Damage { kind: lf.damage.id_named(name), cause: id, direct: id, at: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), living_cause: true, mob: some(mob.living.body.uuid), tamed_by: mob.tame_owner() }
+        let shown = living_display_name(mob.living, mob.loot_entity().kind)
+        let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: self.weapon_name(mob.living.equipment[0].copy()) }
+        _ = self.hurt_player_by(mut con, lf, source, amount, blame)
+        self.living_facts = some(lf)
+    }
+
+    // `effect_on_player` of the living entity `living` of the level `d`, a mob or an armor stand,
+    // lent out of the level's entities, which are in it (CAL-493): `ignite` by its burning time,
+    // `igniteForTicks`; `apply_mob_effect`, `enchanted_effect`; `explode` queued; `summon_entity`
+    // at it; `play_sound` and `spawn_particles` from its random, `living_sound` and
+    // `living_particles`; `apply_impulse` added to its motion as it looks, to be sent,
+    // `syncVelocity`, its impulse's grace 10 ticks at least; `apply_exhaustion` nothing, as it's no
+    // player; blocks set about it; `run_function` queued to run as it.
+    fn effect_on_living(mut self, d: usize, living: mut Living, lv: i32, what: Attacked, cause: i32?, missing: mut List<String>) {
+        let (x, y, z) = (living.body.x, living.body.y, living.body.z)
+        match what {
+            Attacked.Ignite(seconds) => {
+                let burning = living.attributes.value(attribute_id(String("burning_time")) ?? 0)
+                living.ignite_for_ticks(i32.saturate((f64(i32.saturate(f64(seconds * 20.0f32).floor())) * burning).ceil()))
+            },
+            Attacked.Effect(n, low, high, weak, strong) => self.enchanted_effect(mut living, n, low, high, weak, strong, mut missing),
+            Attacked.Explode(b) => self.bursts.push(living_burst(living, b.copy())),
+            Attacked.Summon(kinds) => self.enchanted_summon(d, x, y, z, kinds, cause),
+            Attacked.Sound(effect) => self.living_sound(d, mut living, lv, effect),
+            Attacked.Particles(effect) => self.living_particles(d, mut living, effect),
+            Attacked.Impulse(direction, scale, magnitude) => {
+                let q = Quatf.rotation_y(-living.body.y_rot * 0.017453292f32).rotate_x(living.body.x_rot * 0.017453292f32)
+                let (dx, dy, dz) = direction
+                let (tx, ty, tz) = q.transform_d(dx, dy, dz)
+                let (sx, sy, sz) = scale
+                let m = f64(magnitude)
+                living.body.vx += tx * sx * m
+                living.body.vy += ty * sy * m
+                living.body.vz += tz * sz * m
+                living.body.sync_velocity = true
+                living.impulse_grace = living.impulse_grace.max(10)
+            },
+            Attacked.Exhaustion(_) => {},
+            Attacked.Disk(_) | Attacked.Block(_) | Attacked.Properties(_) => {
+                let es = self.take_entities(d)
+                var blocking = es.list.blocking()
+                self.put_entities(d, es)
+                blocking.push(living.body.bounding_box())
+                for slot in self.level_slots(d) {
+                    let c = self.connections[slot] else continue
+                    if c.player.mode != GameType.Spectator {
+                        blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
+                    }
+                }
+                self.effect_on_blocks(d, lv, what, x, y, z, EventSource { id: living.body.id, uuid: some(living.body.uuid), dampens: living.body.dampens }, blocking, mut missing)
+            },
+            Attacked.Function(name) => {
+                var q = living_burst(living, empty_burst())
+                q.function = some(name.copy())
+                q.rot = (living.body.x_rot, living.body.y_rot)
+                self.bursts.push(q)
+            },
+            Attacked.Damage(_, _, _) => missing.push(String("An enchantment's damage_entity on a mob here")),
+            Attacked.ItemDamage(_) => missing.push(String("An enchantment's change_item_damage here")),
+            Attacked.Other(kind) => missing.push("The enchantment effect {kind}"),
+        }
+    }
+
+    // `effect_on_living` of the mob `id` of the level `d`, of `es`, lent out for it (CAL-493).
+    fn effect_on_mob(mut self, es: own LevelEntities, d: usize, id: i32, lv: i32, what: Attacked, cause: i32?, missing: mut List<String>) -> LevelEntities {
+        var all = es
+        let lent = all.list.lend_mob(id) else return all
+        var mob = lent
+        self.put_entities(d, all)
+        self.effect_on_living(d, mut mob.living, lv, what, cause, mut missing)
+        all = self.take_entities(d)
+        all.list.give_back_mob(mob)
+        return all
+    }
+
+    // An enchantment's entity effect done to the entity `id` of the level `d`, of `es`, where it is
+    // (CAL-493): the player in the slot `slot`, `effect_on_player`; a mob, `effect_on_mob`; an
+    // armor stand, `effect_on_living`, lent out for it. Another kind is said to be missing.
+    fn effect_on_entity(mut self, es: own LevelEntities, d: usize, id: i32, slot: usize?, lv: i32, what: Attacked, cause: i32?, missing: mut List<String>) -> LevelEntities {
+        var all = es
+        if let s = slot {
+            var con = self.connections[s].take() else return all
+            self.put_entities(d, all)
+            self.effect_on_player(mut con, lv, what, cause, mut missing)
+            all = self.take_entities(d)
+            self.connections[s] = some(con)
+            return all
+        }
+        if all.list.is_mob(id) {
+            return self.effect_on_mob(all, d, id, lv, what, cause, mut missing)
+        }
+        if all.list.is_stand(id) {
+            let lent = all.list.lend_stand(id) else return all
+            var stand = lent
+            self.put_entities(d, all)
+            self.effect_on_living(d, mut stand.living, lv, what, cause, mut missing)
+            all = self.take_entities(d)
+            all.list.give_back_stand(stand)
+            return all
+        }
+        missing.push(String("An enchantment's entity effect on what isn't a player, a mob or an armor stand"))
+        return all
+    }
+
+    // `DamageEntity.apply` to the mob `id` of the level `d`, of `es`, of what the mob `owner` owns
+    // (CAL-214, CAL-493): its damage drawn from its own random, `Mth.randomBetween`, its type
+    // `name` caused and dealt by the owner, from where that is, `new DamageSource(type, owner)`,
+    // `shoot_mob`. A type Calcite doesn't know hurts nothing.
+    fn mob_damaged_by(mut self, es: own LevelEntities, d: usize, id: i32, owner: i32, name: String, low: f32, high: f32) -> LevelEntities {
+        var all = es
+        if not all.list.is_mob(id) or not all.list.is_mob(owner) {
+            return all
+        }
+        var kind = -1
+        if let lf = self.living_facts {
+            kind = lf.damage.id_named(name)
+        }
+        if kind < 0 {
+            return all
+        }
+        var amount = low
+        if let lent = all.list.lend_mob(id) {
+            var a = lent
+            amount = a.living.body.random.next_float() * (high - low) + low
+            all.list.give_back_mob(a)
+        }
+        let by = all.list.mob(owner)
+        let at = (by.living.body.x, by.living.body.y, by.living.body.z)
+        let source = Damage { kind: kind, cause: owner, direct: owner, at: some(at), living_cause: true, mob: some(by.living.body.uuid), tamed_by: by.tame_owner() }
+        let this = by.loot_entity()
+        let (back, _, _) = self.shoot_mob(all, d, id, source, amount, some(this), none, false, false, none)
+        return back
+    }
+
+    // What `replace_disk`, `replace_block` and `set_block_properties` do about x, y, z in the level
+    // `d` at the enchantment's level `lv` (CAL-493), `by` what they're done to, `blocking` the boxes
+    // of what blocks building there. A disk's blocks, each where its predicate holds as it comes to
+    // it, `ReplaceDisk`; `replace_block`'s block, moved by its offset, where its predicate holds;
+    // `set_block_properties`' block, moved by its offset, its properties set, where that changes
+    // it. Each set, `setBlockAndUpdate`, flags 3, and where it was, its `trigger_game_event` from
+    // `by` there. A state provider or a predicate Calcite can't tell is said to be missing.
+    fn effect_on_blocks(mut self, d: usize, lv: i32, what: Attacked, x: f64, y: f64, z: f64, by: EventSource, blocking: List<Aabb>, missing: mut List<String>) {
+        let shared = self.levels[d].world_loot() else return
+        let env = self.levels[d].shared_env() else return
+        let Env { facts: f, .. } = env.value
+        match what {
+            Attacked.Disk(effect) => {
+                for (bx, by_, bz, state) in disk_blocks(f, effect, lv, x, y, z, mut missing) {
+                    if disk_holds(shared.value, f, self.levels[d], effect, bx, by_, bz, blocking, mut missing) {
+                        if self.levels[d].set_block_limited(bx, by_, bz, state, 3, UPDATE_LIMIT) {
+                            self.effect_event(d, effect, bx, by_, bz, by)
+                        }
+                    }
+                }
+            },
+            Attacked.Block(effect) => {
+                let (bx, by_, bz) = effect_block_at(effect, x, y, z)
+                if not disk_holds(shared.value, f, self.levels[d], effect, bx, by_, bz, blocking, mut missing) {
+                    return
+                }
+                let state = effect_state(f, effect) else {
+                    missing.push(String("A replace_block effect's block state"))
+                    return
+                }
+                if self.levels[d].set_block_limited(bx, by_, bz, state, 3, UPDATE_LIMIT) {
+                    self.effect_event(d, effect, bx, by_, bz, by)
+                }
+            },
+            Attacked.Properties(effect) => {
+                let (bx, by_, bz) = effect_block_at(effect, x, y, z)
+                let state = match self.levels[d].state(f, bx, by_, bz) {
+                    ok(s) => s,
+                    err(e) => {
+                        missing.push(e.message.copy())
+                        return
+                    },
+                }
+                let modified = with_properties(f, effect, state)
+                if modified != state and self.levels[d].set_block_limited(bx, by_, bz, modified, 3, UPDATE_LIMIT) {
+                    self.effect_event(d, effect, bx, by_, bz, by)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // The `trigger_game_event` of a block-setting enchantment effect `effect`, where it has one,
+    // `level.gameEvent(entity, event, pos)` at x, y, z from `by` (CAL-493).
+    fn effect_event(mut self, d: usize, effect: JavaHashMap<String, Tag>, x: i32, y: i32, z: i32, by: EventSource) {
+        if not effect.contains("trigger_game_event") {
+            return
+        }
+        let Tag.Str(name) = effect["trigger_game_event"] else return
+        let event = if name.contains(":") { name.copy() } else { "minecraft:{name}" }
+        let f = self.block_facts(d) else return
+        match post(f, mut self.levels[d], event, f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, by, none) {
+            ok => {},
+            err(thrown) => self.levels[d].unimplemented(thrown.message),
+        }
+    }
+
+    // `RunFunction.apply` of the queued `q` in the level `d` (CAL-493): the function its effect
+    // names, where there's one, run by `ServerFunctionManager.execute` with the server's source,
+    // at the game masters' level, its output suppressed, as what it was done to, where it was done,
+    // in that level, turned as that is. A macro function isn't run, as `execute` runs none; a
+    // function that isn't there is logged.
+    fn enchanted_function(mut self, d: usize, q: PendingBurst, name: String) {
+        let id = match Identifier.parse(name.copy()) {
+            ok(i) => i,
+            err(_) => return,
+        }
+        var found: usize? = none
+        if let names = self.function_names {
+            if let f = names.id(id) {
+                found = some(usize.wrap(f))
+            }
+        }
+        let f = found else {
+            self.logs.push(Entry.error("Enchantment run_function effect failed for non-existent function {name}"))
+            return
+        }
+        if self.functions[f].is_macro() {
+            return
+        }
+        var sender = self.console_source()
+        sender.level = GAMEMASTERS
+        sender.silent = true
+        // A player's by their slot, found as it runs, as they're out of it while it's queued.
+        let slot = if q.player != none { self.slot_of_entity(q.id) } else { none }
+        sender.entity = slot
+        sender.other = if slot == none { some((d, q.id)) } else { none }
+        let (x, y, z) = q.at
+        sender.x = x
+        sender.y = y
+        sender.z = z
+        sender.dim = d
+        let (x_rot, y_rot) = q.rot
+        sender.x_rot = x_rot
+        sender.y_rot = y_rot
+        self.in_context(sender, Action.Call(f, sender, 0, false), 0, some(id))
+    }
+
+    // `PlaySoundEffect.apply` for the living entity `living` of the level `d` at the enchantment's
+    // level `lv` (CAL-218, CAL-493), as `enchanted_sound` has it for a player, `body_sound` from
+    // where it is.
+    fn living_sound(mut self, d: usize, living: mut Living, lv: i32, effect: JavaHashMap<String, Tag>) {
+        let silent = living.silent()
+        let at = (living.body.x, living.body.y, living.body.z)
+        self.body_sound(d, mut living.body, silent, at, lv, effect)
+    }
+
+    // `PlaySoundEffect.apply` for what has the body `body` in the level `d`, silent or not, at the
+    // enchantment's level `lv`, about `place` (CAL-493): unless it's silent, its sound for the
+    // level, the last of its list past it, from `place` in its sound source, its volume then its
+    // pitch drawn from its random, sent at once.
+    fn body_sound(mut self, d: usize, body: mut Body, silent: bool, place: (f64, f64, f64), lv: i32, effect: JavaHashMap<String, Tag>) {
+        if not effect.contains("sound") or silent {
+            return
+        }
+        var sounds = List<Tag>()
+        match effect["sound"] {
+            Tag.List(list) => {
+                for each in list {
+                    sounds.push(each.copy())
+                }
+            },
+            other => sounds.push(other.copy()),
+        }
+        if sounds.is_empty() {
+            return
+        }
+        let at = usize.wrap((lv - 1).max(0).min(i32.wrap(sounds.len()) - 1))
+        let name = match sounds[at].copy() {
+            Tag.Str(sid) => sid.copy(),
+            Tag.Compound(m) => text_of_tag(m, "sound_id"),
+            _ => String(),
+        }
+        let volume = if effect.contains("volume") { float_sample(mut body.random, effect["volume"].copy()) } else { 1.0f32 }
+        let pitch = if effect.contains("pitch") { float_sample(mut body.random, effect["pitch"].copy()) } else { 1.0f32 }
+        let short = if name.starts_with("minecraft:") { name[10..].copy() } else { name.copy() }
+        let (x, y, z) = place
+        self.levels[d].play_sound_from_source(short, x, y, z, body.sound_source, volume, pitch)
+        if not self.held_effects {
+            self.send_level_events(d)
+        }
+    }
+
+    // `SpawnParticlesEffect.apply` for the living entity `living` of the level `d` (CAL-218,
+    // CAL-493), as `enchanted_particles` has it for a player, `body_particles` about where it is.
+    fn living_particles(mut self, d: usize, living: mut Living, effect: JavaHashMap<String, Tag>) {
+        let at = (living.body.x, living.body.y, living.body.z)
+        self.body_particles(d, mut living.body, at, effect)
+    }
+
+    // `SpawnParticlesEffect.apply` for what has the body `body` in the level `d`, about `place`
+    // (CAL-493): about it or in its box, with its motion for its known movement, each drawn from
+    // its random, sent to those near at once. A particle with options of its own is said to be
+    // missing, its draws made all the same.
+    fn body_particles(mut self, d: usize, body: mut Body, place: (f64, f64, f64), effect: JavaHashMap<String, Tag>) {
+        let (width, height) = (body.width, body.height)
+        let (px, py, pz) = place
+        let horizontal: Tag? = if effect.contains("horizontal_position") { some(effect["horizontal_position"].copy()) } else { none }
+        let vertical: Tag? = if effect.contains("vertical_position") { some(effect["vertical_position"].copy()) } else { none }
+        let across: Tag? = if effect.contains("horizontal_velocity") { some(effect["horizontal_velocity"].copy()) } else { none }
+        let up: Tag? = if effect.contains("vertical_velocity") { some(effect["vertical_velocity"].copy()) } else { none }
+        let x = particle_coordinate(horizontal.copy(), px, px, width, mut body.random)
+        let y = particle_coordinate(vertical, py, py + f64(height / 2.0f32), height, mut body.random)
+        let z = particle_coordinate(horizontal, pz, pz, width, mut body.random)
+        let vx = particle_velocity(across.copy(), body.vx, mut body.random)
+        let vy = particle_velocity(up, body.vy, mut body.random)
+        let vz = particle_velocity(across, body.vz, mut body.random)
+        let speed = if effect.contains("speed") { float_sample(mut body.random, effect["speed"].copy()) } else { 0.0f32 }
+        let Tag.Compound(particle) = if effect.contains("particle") { effect["particle"].copy() } else { Tag.End } else return
+        let kind = match particle["type"] {
+            Tag.Str(k) => k.copy(),
+            _ => String(),
+        }
+        if particle.len() != 1 or not kind.starts_with("minecraft:") {
+            self.levels[d].unimplemented("An enchantment's particle {kind} with options")
+            return
+        }
+        self.levels[d].named_particles(kind[10..].copy(), x, y, z, 0, vx, vy, vz, f64(speed))
+        if not self.held_effects {
+            self.send_level_events(d)
+        }
     }
 
     // `EnchantmentHelper.doPostPiercingAttackEffects` for the player after a jab (CAL-214): of
@@ -67491,10 +68264,11 @@ impl Network {
     // does about their middle, with the velocity each way of their known movement scaled and a
     // base, and its speed, each drawn from their own random as it comes; sent to those near, count
     // 0. A particle with options of its own is said to be missing, its draws made all the same.
-    fn enchanted_particles(mut self, con: mut Connection, effect: JavaHashMap<String, Tag>) {
+    // About t, where it's done, their place or where a block they dig was hit (CAL-493).
+    fn enchanted_particles(mut self, con: mut Connection, at: (f64, f64, f64), effect: JavaHashMap<String, Tag>) {
         let d = con.player.dim
         let (width, height) = scaled_pose_size(con.player.entity_data.number(POSE_ID), con.player.scale)
-        let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
+        let (px, py, pz) = at
         let horizontal: Tag? = if effect.contains("horizontal_position") { some(effect["horizontal_position"].copy()) } else { none }
         let vertical: Tag? = if effect.contains("vertical_position") { some(effect["vertical_position"].copy()) } else { none }
         let across: Tag? = if effect.contains("horizontal_velocity") { some(effect["horizontal_velocity"].copy()) } else { none }
@@ -67525,7 +68299,7 @@ impl Network {
     // silent, its sound for the level, the last of its list past it, from where they are as a
     // player's sound, `playSound(null, ...)`, its volume then its pitch drawn from their own
     // random.
-    fn enchanted_sound(mut self, con: mut Connection, lv: i32, effect: JavaHashMap<String, Tag>) {
+    fn enchanted_sound(mut self, con: mut Connection, place: (f64, f64, f64), lv: i32, effect: JavaHashMap<String, Tag>) {
         if con.player.entity_data.flag(SILENT) or not effect.contains("sound") {
             return
         }
@@ -67553,7 +68327,8 @@ impl Network {
         let pitch = if effect.contains("pitch") { float_sample(mut random, effect["pitch"].copy()) } else { 1.0f32 }
         con.player.random = some(random)
         let short = if name.starts_with("minecraft:") { name[10..].copy() } else { name.copy() }
-        self.levels[d].play_sound_from_source(short, con.player.x, con.player.y, con.player.z, PLAYERS_SOURCE, volume, pitch)
+        let (sx, sy, sz) = place
+        self.levels[d].play_sound_from_source(short, sx, sy, sz, PLAYERS_SOURCE, volume, pitch)
         self.send_level_events_with(d, mut con)
     }
 
@@ -68466,8 +69241,8 @@ impl Network {
     // drawn from the level's random; `spawnProjectileFromRotation` of a thrown potion of it from
     // a tenth below their eyes, `shootFromRotation` 20 degrees above where they face at half a
     // block a tick, a little off, their known movement added, added to the level,
-    // `addFreshEntity`, which pairs them with it too; what enchantments on it would do as it's
-    // spawned, said missing; its `ITEM_USED` (CAL-164); and, unless they're in creative, one of it
+    // `addFreshEntity`, which pairs them with it too; what enchantments on it do as it's spawned,
+    // `projectile_spawned_by` (CAL-493); its `ITEM_USED` (CAL-164); and, unless they're in creative, one of it
     // used, `consume`, what's left in their hand and their inventory sent them,
     // `sendAllDataToRemote`.
     fn throw_potion(mut self, con: mut Connection, hand: i32, held: Tag, lingering: bool) {
@@ -68494,11 +69269,7 @@ impl Network {
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
-        var one = List<Tag?>()
-        one.push(some(held.copy()))
-        if self.any_enchanted(one) {
-            self.levels[d].unimplemented(String("Enchantments' effects on a thrown potion as it's spawned"))
-        }
+        self.projectile_spawned_by(mut con, d, id, held.copy(), none)
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         // What it was before it was used, cooled, `applyAfterUseComponentSideEffects` (D579).
         self.use_cooldown(mut con, held.copy())
@@ -69165,11 +69936,11 @@ impl Network {
         a.pickup = if creative { 2 } else { 1 }
         a.shoot_from_rotation(con.player.y_rot, con.player.x_rot, 0.0f32, 2.5f32, 1.0f32, (con.player.known_x, con.player.known_y, con.player.known_z), con.player.on_ground)
         let (tx, ty, tz) = (a.body.x, a.body.y, a.body.z)
-        self.projectile_spawned(d, mut a, thrown.copy())
         self.add_arrow(d, a)
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
+        self.projectile_spawned_by(mut con, d, id, thrown.copy(), none)
         self.levels[d].play_from_entity(sound, id, tx, ty, tz, PLAYERS_SOURCE, 1.0f32, 1.0f32, -1)
         self.send_level_events_with(d, mut con)
         if self.stack_component(worn.copy(), String("minecraft:use_remainder")) != none {
@@ -69355,6 +70126,7 @@ impl Network {
             let seed = self.entity_seed(id)
             let eyes = scaled_eye_height(con.player.entity_data.number(POSE_ID), con.player.scale)
             var a = Arrow.fired_by_player(id, seed, con.player.x, con.player.y + eyes - f64(0.1f32), con.player.z, owner, item.copy(), crossbow.copy(), seen)
+            a.hit_effects = self.hits_blocks(some(crossbow.copy()))
             if name == "minecraft:spectral_arrow" {
                 a.make_spectral()
             }
@@ -69365,14 +70137,11 @@ impl Network {
             a.sound = String("minecraft:item.crossbow.hit")
             a.shoot(f64(shot.x), f64(shot.y), f64(shot.z), power, 1.0f32)
             self.crossbow_shot_heard(mut con, i)
-            self.projectile_spawned(d, mut a, item.copy())
-            if stack_item(some(crossbow.copy())) != stack_item(some(item.copy())) {
-                self.projectile_spawned(d, mut a, crossbow.copy())
-            }
             self.add_arrow(d, a)
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
+            self.projectile_spawned_by(mut con, d, id, item.copy(), some(crossbow.copy()))
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
             let now = held_in(con, hand) else break
             if count_of(now.copy()) <= 0 {
@@ -69424,6 +70193,7 @@ impl Network {
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
+        self.projectile_spawned_by(mut con, d, id, stack.copy(), none)
     }
 
     // `BowItem.use` of the bow in the player's hand `hand` (CAL-214): where they've something to
@@ -69614,6 +70384,7 @@ impl Network {
             let seed = self.entity_seed(id)
             let eyes = scaled_eye_height(con.player.entity_data.number(POSE_ID), con.player.scale)
             var a = Arrow.fired_by_player(id, seed, con.player.x, con.player.y + eyes - f64(0.1f32), con.player.z, owner, item.copy(), bow.copy(), seen)
+            a.hit_effects = self.hits_blocks(some(bow.copy()))
             if stack_item(some(p.copy())) == "minecraft:spectral_arrow" {
                 a.make_spectral()
             }
@@ -69624,14 +70395,11 @@ impl Network {
                 a.set_crit(true)
             }
             a.shoot_from_rotation(con.player.y_rot + angle, con.player.x_rot, 0.0f32, power, 1.0f32, (con.player.known_x, con.player.known_y, con.player.known_z), con.player.on_ground)
-            self.projectile_spawned(d, mut a, item.copy())
-            if stack_item(some(bow.copy())) != stack_item(some(item.copy())) {
-                self.projectile_spawned(d, mut a, bow.copy())
-            }
             self.add_arrow(d, a)
             if not con.player.removed {
                 self.item_sees(d, id, mut con)
             }
+            self.projectile_spawned_by(mut con, d, id, item.copy(), some(bow.copy()))
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
             let now = held_in(con, hand) else break
             if count_of(now.copy()) <= 0 {
@@ -70099,8 +70867,8 @@ impl Network {
     // `FireworkRocketItem.useOn` of the rocket `held` in the player's hand `hand` on the block `c`
     // (CAL-214): nothing while they glide, `isFallFlying`; else a rocket of the stack, whole, owned
     // by them, launched from where they clicked, 0.15 out from the face clicked, added to the
-    // level and seen, `spawnProjectile`; what enchantments on it would do as it's spawned said
-    // missing; one of it used, `shrink`, but where they have infinite materials, as
+    // level and seen, `spawnProjectile`; what enchantments on it do as it's spawned,
+    // `projectile_spawned_by` (CAL-493); one of it used, `shrink`, but where they have infinite materials, as
     // `ServerPlayerGameMode.useItemOn` puts its count back then, `hasInfiniteMaterials`; and their
     // `ITEM_USED`, as `ItemStack.useOn` counts it.
     fn rocket_on(mut self, con: mut Connection, hand: i32, held: Tag, c: Placement) -> bool {
@@ -70124,11 +70892,7 @@ impl Network {
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
-        var one = List<Tag?>()
-        one.push(some(held.copy()))
-        if self.any_enchanted(one) {
-            self.levels[d].unimplemented(String("Enchantments' effects on a firework rocket as it's spawned"))
-        }
+        self.projectile_spawned_by(mut con, d, id, held.copy(), none)
         if not con.player.abilities.instabuild {
             set_held(mut con, hand, shrunk(held.copy(), 1))
         }
@@ -70143,8 +70907,8 @@ impl Network {
     // all they carry sent them, `useItem`'s `sendAllDataToRemote`. Else the cast's
     // sound, at half volume, its pitch drawn so; their hook cast, `spawnProjectile`, with the
     // rod's lure in ticks, `getFishingTimeReduction`, and luck, `getFishingLuckBonus`; what the
-    // rod's enchantments would do as it's spawned, `onProjectileSpawned`, said missing where they
-    // would; and their `ITEM_USED`. Either way `SUCCESS`, their hand swung for those who see them.
+    // rod's enchantments do as it's spawned, `onProjectileSpawned`, `projectile_spawned_by`
+    // (CAL-493); and their `ITEM_USED`. Either way `SUCCESS`, their hand swung for those who see them.
     fn use_rod(mut self, con: mut Connection, hand: i32, held: Tag) {
         let d = con.player.dim
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
@@ -70187,17 +70951,7 @@ impl Network {
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
-        var spawned = false
-        if let codecs = self.items {
-            for (_, e) in codecs.enchantments(held.copy()) {
-                if enchantment_has(e, "minecraft:projectile_spawned") {
-                    spawned = true
-                }
-            }
-        }
-        if spawned {
-            self.levels[d].unimplemented(String("Enchantments' effects on a fishing hook as it's cast"))
-        }
+        self.projectile_spawned_by(mut con, d, id, held.copy(), none)
         con.player.stats.award(String("minecraft:used"), String("minecraft:fishing_rod"), 1)
         self.use_swung = true
     }
@@ -70400,6 +71154,7 @@ impl Network {
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
+        self.projectile_spawned_by(mut con, d, id, held.copy(), none)
         if not con.player.abilities.instabuild {
             set_held(mut con, hand, shrunk(held.copy(), 1))
             self.send_inventory(mut con)
@@ -70574,8 +71329,8 @@ impl Network {
     // half volume, its pitch drawn from the level's random; `spawnProjectileFromRotation` of a
     // thrown ender pearl of it from a tenth below their eyes, `shootFromRotation` where they face
     // at 1.5 blocks a tick, a little off, their known movement added, added to the level,
-    // `addFreshEntity`; what enchantments on it would do as it's spawned, said missing; its
-    // `ITEM_USED`; its cooldown begun, `use_cooldown`, a second; and one of it used unless
+    // `addFreshEntity`; what enchantments on it do as it's spawned, `projectile_spawned_by`
+    // (CAL-493); its `ITEM_USED`; its cooldown begun, `use_cooldown`, a second; and one of it used unless
     // they're in creative, `consume`, what's left sent them.
     fn throw_pearl(mut self, con: mut Connection, hand: i32, held: Tag) {
         let d = con.player.dim
@@ -70601,11 +71356,7 @@ impl Network {
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
-        var one = List<Tag?>()
-        one.push(some(held.copy()))
-        if self.any_enchanted(one) {
-            self.levels[d].unimplemented(String("Enchantments' effects on a thrown ender pearl as it's spawned"))
-        }
+        self.projectile_spawned_by(mut con, d, id, held.copy(), none)
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.use_cooldown(mut con, held.copy())
         if not con.player.abilities.instabuild {
@@ -70620,8 +71371,9 @@ impl Network {
     // level's random; then `spawnProjectileFromRotation` of a snowball, owned by them, at their
     // eyes' height less a tenth, `shootFromRotation` where they face at 1.5 blocks a tick, a
     // little off, their known movement added, added to the level, `addFreshEntity`; what
-    // enchantments on it would do as it's spawned, said missing; its `ITEM_USED`; and one of it
-    // used unless they're in creative, `consume`, what's left sent them. It has no cooldown.
+    // enchantments on it do as it's spawned, `projectile_spawned_by` (CAL-493); its `ITEM_USED`;
+    // and one of it used unless they're in creative, `consume`, what's left sent them. It has no
+    // cooldown.
     fn throw_snowball(mut self, con: mut Connection, hand: i32, held: Tag) {
         let d = con.player.dim
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
@@ -70644,11 +71396,7 @@ impl Network {
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
-        var one = List<Tag?>()
-        one.push(some(held.copy()))
-        if self.any_enchanted(one) {
-            self.levels[d].unimplemented(String("Enchantments' effects on a thrown snowball as it's spawned"))
-        }
+        self.projectile_spawned_by(mut con, d, id, held.copy(), none)
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         if not con.player.abilities.instabuild {
             set_held(mut con, hand, shrunk(held, 1))
@@ -70660,8 +71408,8 @@ impl Network {
     // `EggItem.use` of the egg `held` in the player's hand `hand` (CAL-214), as `throw_snowball`
     // throws a snowball: its throw sound, of the players' source, at half volume, its pitch drawn
     // from the level's random; a thrown egg of it, `spawnProjectileFromRotation`, at 1.5 blocks a
-    // tick; what enchantments on it would do as it's spawned, said missing; its `ITEM_USED`; and,
-    // unless they're in creative, one of it used.
+    // tick; what enchantments on it do as it's spawned, `projectile_spawned_by` (CAL-493); its
+    // `ITEM_USED`; and, unless they're in creative, one of it used.
     fn throw_egg(mut self, con: mut Connection, hand: i32, held: Tag) {
         let d = con.player.dim
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
@@ -70684,11 +71432,7 @@ impl Network {
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
-        var one = List<Tag?>()
-        one.push(some(held.copy()))
-        if self.any_enchanted(one) {
-            self.levels[d].unimplemented(String("Enchantments' effects on a thrown egg as it's spawned"))
-        }
+        self.projectile_spawned_by(mut con, d, id, held.copy(), none)
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         if not con.player.abilities.instabuild {
             set_held(mut con, hand, shrunk(held, 1))
@@ -70749,8 +71493,8 @@ impl Network {
     // (CAL-214), as `throw_potion` throws a potion: its throw sound, of the neutral source, at
     // half volume, its pitch drawn from the level's random; a thrown bottle of it,
     // `spawnProjectileFromRotation`, 20 degrees above where they face at 0.7 blocks a tick; what
-    // enchantments on it would do as it's spawned, said missing; its `ITEM_USED`; and, unless
-    // they're in creative, one of it used.
+    // enchantments on it do as it's spawned, `projectile_spawned_by` (CAL-493); its
+    // `ITEM_USED`; and, unless they're in creative, one of it used.
     fn throw_xp_bottle(mut self, con: mut Connection, hand: i32, held: Tag) {
         let d = con.player.dim
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
@@ -70773,11 +71517,7 @@ impl Network {
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
-        var one = List<Tag?>()
-        one.push(some(held.copy()))
-        if self.any_enchanted(one) {
-            self.levels[d].unimplemented(String("Enchantments' effects on a thrown bottle o' enchanting as it's spawned"))
-        }
+        self.projectile_spawned_by(mut con, d, id, held.copy(), none)
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         if not con.player.abilities.instabuild {
             set_held(mut con, hand, shrunk(held, 1))
@@ -70813,7 +71553,8 @@ impl Network {
     // `throw_pearl` throws a pearl: `spawnProjectileFromRotation` of a wind charge, owned by
     // them, where they are at their eyes' height, `shootFromRotation` where they face at 1.5
     // blocks a tick, a little off, their known movement added, added to the level,
-    // `addFreshEntity`; what enchantments on it would do as it's spawned, said missing; then its
+    // `addFreshEntity`; what enchantments on it do as it's spawned, `projectile_spawned_by`
+    // (CAL-493); then its
     // throw sound where they are, of the neutral source, at half volume, its pitch drawn from the
     // level's random; its `ITEM_USED`; its cooldown begun, `use_cooldown`, half a second; and one
     // of it used unless they're in creative, `consume`, what's left sent them.
@@ -70834,11 +71575,7 @@ impl Network {
         if not con.player.removed {
             self.item_sees(d, id, mut con)
         }
-        var one = List<Tag?>()
-        one.push(some(held.copy()))
-        if self.any_enchanted(one) {
-            self.levels[d].unimplemented(String("Enchantments' effects on a thrown wind charge as it's spawned"))
-        }
+        self.projectile_spawned_by(mut con, d, id, held.copy(), none)
         var random = self.levels[d].lend_level_random()
         let pitch = 0.4f32 / (random.next_float() * 0.4f32 + 0.8f32)
         self.levels[d].give_back_level_random(random)
@@ -71450,8 +72187,20 @@ impl Network {
             attacker = o.loot.copy()
         }
         let me = LootEntity { kind: String(kind_name) }
+        // A llama's spit that hurt runs what its victim wears after, `LlamaSpit.onHitEntity`'s
+        // `doPostAttackEffects`, against the llama that spat it (CAL-493).
+        let spat_by: i32? = match by {
+            some(o) => if kind_name == "minecraft:llama_spit" and o.mob { some(o.id) } else { none },
+            none => none,
+        }
         if all.list.is_mob(target) {
-            let (back, _, _) = self.shoot_mob(all, d, target, source, amount, attacker, some(me), false, false, none)
+            let (back, hurt, _) = self.shoot_mob(all, d, target, source, amount, attacker, some(me), false, false, none)
+            if hurt {
+                if let llama = spat_by {
+                    let after = self.mob_worn_on_mob(back, d, llama, target)
+                    return self.bursts_now(after, d)
+                }
+            }
             return back
         }
         if all.list.is_stand(target) {
@@ -71471,11 +72220,26 @@ impl Network {
         if let slot = self.slot_of_entity(target) {
             if let held = self.connections[slot].take() {
                 var con = held
+                var hurt = false
                 if let lf = self.living_facts.take() {
-                    _ = self.hurt_player_by(mut con, lf, source, amount, blame)
+                    hurt = self.hurt_player_by(mut con, lf, source, amount, blame)
                     self.living_facts = some(lf)
                 }
+                if hurt {
+                    if let llama = spat_by {
+                        var spat = self.take_entities(d)
+                        if let lent = spat.list.lend_mob(llama) {
+                            self.put_entities(d, spat)
+                            let context = mob_damage_context(con, lent)
+                            let touched = self.victim_post_attack(mut con, d, lent, context)
+                            spat = self.take_entities(d)
+                            spat.list.give_back_mob(touched)
+                        }
+                        self.put_entities(d, spat)
+                    }
+                }
                 self.connections[slot] = some(con)
+                self.run_bursts(d)
             }
         }
         return self.take_entities(d)
@@ -72002,71 +72766,27 @@ impl Network {
                 if not all.list.is_mob(id) or not all.list.is_mob(target) {
                     break
                 }
-                if let Attacked.Explode(b) = p.what.copy() {
-                    let about = if p.affected == "victim" { target } else { id }
-                    self.bursts.push(living_burst(all.list.mob(about).living, b))
-                    continue
-                }
-                if p.affected == "victim" {
-                    missing.push(String("Enchantments' post-attack effects of what's hurt on itself"))
+                // `change_item_damage` wears what's enchanted, whoever it's done to (CAL-493).
+                if let Attacked.ItemDamage(by) = p.what.copy() {
+                    let items = self.items.take() else continue
+                    let seen = if all.trackers.contains(target) { all.trackers[target].seen_by.copy() } else { List<i32>() }
+                    if let lent = all.list.lend_mob(target) {
+                        var t = lent
+                        self.wear_living(seen, d, mut t.living, k, truncated(by), items)
+                        all.list.give_back_mob(t)
+                    }
+                    self.items = some(items)
                     continue
                 }
                 if p.affected == "damaging_entity" and shot != none {
                     missing.push(String("Post-attack effects of what a mob wears on the arrow that hurt it"))
                     continue
                 }
+                // Done to the target itself, whose gear it is, or to the attacker (CAL-493).
+                let about = if p.affected == "victim" { target } else { id }
                 match p.what {
-                    Attacked.Damage(name, low, high) => {
-                        var kind = -1
-                        if let lf = self.living_facts {
-                            kind = lf.damage.id_named(name.copy())
-                        }
-                        if kind < 0 {
-                            continue
-                        }
-                        var amount = low
-                        if let lent = all.list.lend_mob(id) {
-                            var a = lent
-                            amount = a.living.body.random.next_float() * (high - low) + low
-                            all.list.give_back_mob(a)
-                        }
-                        let victim = all.list.mob(target)
-                        let at = (victim.living.body.x, victim.living.body.y, victim.living.body.z)
-                        let source = Damage { kind: kind, cause: target, direct: target, at: some(at), living_cause: true, mob: some(victim.living.body.uuid), tamed_by: victim.tame_owner() }
-                        let this = victim.loot_entity()
-                        let (back, _, _) = self.shoot_mob(all, d, id, source, amount, some(this), none, false, false, none)
-                        all = back
-                    },
-                    Attacked.ItemDamage(by) => {
-                        let items = self.items.take() else continue
-                        let v = f64(by)
-                        let n = i32.saturate(if v < 0.0 { v.ceil() } else { v.floor() })
-                        let seen = if all.trackers.contains(target) { all.trackers[target].seen_by.copy() } else { List<i32>() }
-                        if let lent = all.list.lend_mob(target) {
-                            var t = lent
-                            self.wear_living(seen, d, mut t.living, k, n, items)
-                            all.list.give_back_mob(t)
-                        }
-                        self.items = some(items)
-                    },
-                    Attacked.Ignite(seconds) => {
-                        if let lent = all.list.lend_mob(id) {
-                            var a = lent
-                            a.living.ignite_for_ticks(i32.saturate(f64(seconds * 20.0f32).floor()))
-                            all.list.give_back_mob(a)
-                        }
-                    },
-                    Attacked.Effect(n, low, high, weak, strong) => {
-                        if let lent = all.list.lend_mob(id) {
-                            var a = lent
-                            self.enchanted_effect(mut a.living, n, low, high, weak, strong, mut missing)
-                            all.list.give_back_mob(a)
-                        }
-                    },
-                    Attacked.Explode(_) => {},
-                    Attacked.Summon(_) => missing.push(String("The enchantment effect minecraft:summon_entity")),
-                    Attacked.Sound(_) => missing.push(String("The enchantment effect minecraft:play_sound")),
-                    Attacked.Other(kind) => missing.push("The enchantment effect {kind} of what's worn"),
+                    Attacked.Damage(name, low, high) => all = self.mob_damaged_by(all, d, about, target, name, low, high),
+                    other => all = self.effect_on_mob(all, d, about, p.lv, other, none, mut missing),
                 }
             }
         }
@@ -72107,10 +72827,11 @@ impl Network {
     // What the enchantments on the mob `id`'s weapon `held` do after it hurt the mob `target` of
     // the level `d`, of `es`, `doPostAttackEffectsWithItemSource`'s for the attacker (CAL-214), as
     // `post_attack` has a player's: their requirements tested with the level's random, then done in
-    // turn to it, fire aspect's `ignite` lighting it for its seconds, bane of arthropods'
-    // `apply_mob_effect` giving it its effect, `enchanted_effect`; `explode`, about either, queued,
-    // `bursts`, to go off once the attack's done (CAL-259); what else is done to the attacker, or
-    // another kind, is said to be missing.
+    // turn to the target or to the mob, its wielder and the hit's dealer, as `effect_on_mob` does
+    // them (CAL-493): fire aspect's `ignite`, bane of arthropods' `apply_mob_effect`, `explode`
+    // queued, `bursts`, to go off once the attack's done (CAL-259), and the rest;
+    // `damage_entity` caused by the mob, `mob_damaged_by`; `change_item_damage` wearing its main
+    // hand, whoever it's done to.
     fn mob_weapon_on_mob(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, held: Tag) -> LevelEntities {
         var all = es
         let shared = self.levels[d].world_loot() else return all
@@ -72121,36 +72842,34 @@ impl Network {
         }
         let them = all.list.mob(id).loot_entity()
         let lent = all.list.lend_mob(target) else return all
-        var victim = lent
+        let victim = lent
         let params = mob_on_mob_context(victim, them)
+        all.list.give_back_mob(victim)
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         let done = post_attack_effects(shared.value, f, self.levels[d], mut random, held, 0, "attacker", params, mut missing)
         self.levels[d].give_back_level_random(random)
         for p in done {
-            if let Attacked.Explode(b) = p.what.copy() {
-                if p.affected == "victim" {
-                    self.bursts.push(living_burst(victim.living, b))
-                } else if all.list.is_mob(id) {
-                    self.bursts.push(living_burst(all.list.mob(id).living, b))
+            if not all.list.is_mob(id) {
+                break
+            }
+            if let Attacked.ItemDamage(by) = p.what.copy() {
+                let items = self.items.take() else continue
+                let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
+                if let wielder = all.list.lend_mob(id) {
+                    var w = wielder
+                    self.wear_living(seen, d, mut w.living, 0, truncated(by), items)
+                    all.list.give_back_mob(w)
                 }
+                self.items = some(items)
                 continue
             }
-            if p.affected != "victim" {
-                missing.push("Enchantments' post-attack effects on the {p.affected}")
-                continue
-            }
+            let about = if p.affected == "victim" { target } else { id }
             match p.what {
-                Attacked.Ignite(seconds) => victim.living.ignite_for_ticks(i32.saturate(f64(seconds * 20.0f32).floor())),
-                Attacked.Effect(n, low, high, weak, strong) => self.enchanted_effect(mut victim.living, n, low, high, weak, strong, mut missing),
-                Attacked.Explode(_) => {},
-                Attacked.Summon(_) => missing.push(String("The enchantment effect minecraft:summon_entity")),
-                Attacked.Sound(_) => missing.push(String("The enchantment effect minecraft:play_sound")),
-                Attacked.Other(kind) => missing.push("The enchantment effect {kind}"),
-                _ => missing.push(String("Enchantments' post-attack damage of the victim by a mob's weapon")),
+                Attacked.Damage(name, low, high) => all = self.mob_damaged_by(all, d, about, id, name, low, high),
+                other => all = self.effect_on_mob(all, d, about, p.lv, other, none, mut missing),
             }
         }
-        all.list.give_back_mob(victim)
         for m in missing {
             self.levels[d].unimplemented(m)
         }
@@ -77065,6 +77784,51 @@ struct PendingBurst {
     player: (i64, i64)? = none
     creative: bool = false
     living: bool = true
+    // A `run_function` effect queued in its place, by its function's ID, to run as what it's
+    // done to, turned as that is (CAL-493).
+    function: String? = none
+    rot: (f32, f32) = (0.0f32, 0.0f32)
+}
+
+// What an enchantment's entity context reads of the projectile `id` of `es`, an arrow, a thrown
+// item or a fireball (CAL-493): its type and fire, where it is, and its owner's UUID. None for
+// another kind.
+fn projectile_seen(es: mut LevelEntities, id: i32) -> (LootEntity, (f64, f64, f64), (i64, i64)?)? {
+    if es.list.is_arrow(id) {
+        let a = es.list.arrow(id)
+        return some((LootEntity { kind: String(a.type_name()), on_fire: a.body.fire > 0 }, (a.body.x, a.body.y, a.body.z), a.owner))
+    }
+    if let t = es.list.lend_thrown(id) {
+        let out = (LootEntity { kind: String(t.type_name()), on_fire: t.body.fire > 0 }, (t.body.x, t.body.y, t.body.z), t.owner)
+        es.list.give_back_thrown(t)
+        return some(out)
+    }
+    if let b = es.list.lend_fireball(id) {
+        let out = (LootEntity { kind: String(b.type_name()), on_fire: b.body.fire > 0 }, (b.body.x, b.body.y, b.body.z), b.owner)
+        es.list.give_back_fireball(b)
+        return some(out)
+    }
+    return none
+}
+
+// `(int)` of a float, toward 0, as `ChangeItemDamage` takes its amount (CAL-493).
+fn truncated(v: f32) -> i32 {
+    let x = f64(v)
+    return i32.saturate(if x < 0.0 { x.ceil() } else { x.floor() })
+}
+
+// `DamageEntity.apply` to the mob `mob` of what it owns itself, lent out of its level's entities
+// (CAL-493): its damage drawn from its own random; the hurt itself, of a mob that's lent out, is
+// said to be missing.
+fn mob_self_damage(mob: mut Mob, low: f32, high: f32, missing: mut List<String>) {
+    _ = mob.living.body.random.next_float() * (high - low) + low
+    missing.push(String("An enchantment's damage_entity on the mob that wields it"))
+}
+
+// A `Burst` that does nothing, for a queued `run_function`, which `run_bursts` doesn't explode
+// (CAL-493).
+fn empty_burst() -> Burst {
+    return Burst { to_user: false, damage: none, knockback: none, immune: none, offset: (0.0, 0.0, 0.0), radius: 0.0f32, fire: false, interaction: String("none"), small: Tag.End, large: Tag.End, block_particles: Tag.End, sound: Tag.End }
 }
 
 // The player `con`'s pending `explode` effect `b`, done to them (CAL-182).

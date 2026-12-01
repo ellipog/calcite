@@ -784,6 +784,21 @@ pub enum Attacked {
     Summon(Tag)
     /// `play_sound`, as written (CAL-326).
     Sound(JavaHashMap<String, Tag>)
+    /// `apply_impulse`'s direction and coordinate scale, as written, and its magnitude at the
+    /// level (CAL-493).
+    Impulse((f64, f64, f64), (f64, f64, f64), f32)
+    /// `apply_exhaustion`'s amount at the level (CAL-493).
+    Exhaustion(f32)
+    /// `spawn_particles`, as written (CAL-493).
+    Particles(JavaHashMap<String, Tag>)
+    /// `replace_disk`, as written (CAL-493).
+    Disk(JavaHashMap<String, Tag>)
+    /// `replace_block`, as written (CAL-493).
+    Block(JavaHashMap<String, Tag>)
+    /// `set_block_properties`, as written (CAL-493).
+    Properties(JavaHashMap<String, Tag>)
+    /// `run_function`'s function, by its ID (CAL-493).
+    Function(String)
     Other(String)
 }
 
@@ -862,9 +877,10 @@ pub fn post_attack_effects<R: RandomSource, B: BlockAccess + BlockLevel>(loot: L
 /// whatever its slots, in the enchantments' order, each `minecraft:projectile_spawned` effect whose
 /// requirements hold of `params`, the projectile's context, `Enchantment.entityContext`, tested
 /// with the level's random `random` before any is done, as vanilla's own have none: flame's
-/// `ignite`. What they ask that loot can't tell is said to be missing.
-pub fn spawned_effects<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, stack: Tag, params: LootParams, missing: mut List<String>) -> List<Attacked> {
-    var out = List<Attacked>()
+/// `ignite`; each with its enchantment's level (CAL-493). What they ask that loot can't tell is
+/// said to be missing.
+pub fn spawned_effects<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, stack: Tag, params: LootParams, missing: mut List<String>) -> List<PostAttack> {
+    var out = List<PostAttack>()
     var r = Roll { missing: missing.copy(), visited: List<String>() }
     for (lv, definition) in loot.items.enchantments(stack) {
         for m in effects_of(definition, "minecraft:projectile_spawned") {
@@ -881,7 +897,7 @@ pub fn spawned_effects<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot,
             }
             let Tag.Compound(effect) = m["effect"] else continue
             for what in attacked_by(loot, mut r, effect.copy(), lv) {
-                out.push(what.copy())
+                out.push(PostAttack { affected: String(), what: what.copy(), lv: lv })
             }
         }
     }
@@ -967,8 +983,56 @@ fn attacked_by(loot: Loot, r: mut Roll, effect: JavaHashMap<String, Tag>, lv: i3
         out.push(Attacked.Summon(if effect.contains("entity") { effect["entity"].copy() } else { Tag.End }))
     } else if kind == "minecraft:play_sound" {
         out.push(Attacked.Sound(effect.copy()))
+    } else if kind == "minecraft:apply_impulse" {
+        let direction = if effect.contains("direction") { doubles_of(effect["direction"].copy()) } else { (0.0, 0.0, 0.0) }
+        let scale = if effect.contains("coordinate_scale") { doubles_of(effect["coordinate_scale"].copy()) } else { (0.0, 0.0, 0.0) }
+        let magnitude = if effect.contains("magnitude") { level_based(mut r, effect["magnitude"].copy(), lv) } else { 0.0f32 }
+        out.push(Attacked.Impulse(direction, scale, magnitude))
+    } else if kind == "minecraft:apply_exhaustion" {
+        out.push(Attacked.Exhaustion(if effect.contains("amount") { level_based(mut r, effect["amount"].copy(), lv) } else { 0.0f32 }))
+    } else if kind == "minecraft:spawn_particles" {
+        out.push(Attacked.Particles(effect.copy()))
+    } else if kind == "minecraft:replace_disk" {
+        out.push(Attacked.Disk(effect.copy()))
+    } else if kind == "minecraft:replace_block" {
+        out.push(Attacked.Block(effect.copy()))
+    } else if kind == "minecraft:set_block_properties" {
+        out.push(Attacked.Properties(effect.copy()))
+    } else if kind == "minecraft:run_function" {
+        let named = text_of(effect, "function")
+        out.push(Attacked.Function(if named.contains(":") { named } else { "minecraft:{named}" }))
     } else {
         out.push(Attacked.Other(kind.copy()))
+    }
+    return out
+}
+
+/// Where `replace_block` and `set_block_properties`, `effect` as their codecs write them, are
+/// done about x, y, z (CAL-493): the block there, `BlockPos.containing`, moved by their `offset`.
+pub fn effect_block_at(effect: JavaHashMap<String, Tag>, x: f64, y: f64, z: f64) -> (i32, i32, i32) {
+    let (ox, oy, oz) = if effect.contains("offset") { vec3_of(effect["offset"]) } else { (0, 0, 0) }
+    return (i32.saturate(x.floor()) + ox, i32.saturate(y.floor()) + oy, i32.saturate(z.floor()) + oz)
+}
+
+/// The state `replace_block`'s `block_state` gives, `effect` as its codec writes it (CAL-493), as
+/// a disk's: a state, or a simple state provider's. None for a provider Calcite can't tell.
+pub fn effect_state(f: Facts, effect: JavaHashMap<String, Tag>) -> u32? {
+    return disk_state(f, if effect.contains("block_state") { effect["block_state"].copy() } else { Tag.End })
+}
+
+/// `BlockItemStateProperties.apply` of `set_block_properties`' `properties`, `effect` as its
+/// codec writes it, to `state` (CAL-493): each property its block has set to the value named,
+/// where the value is one it can take; the others passed over.
+pub fn with_properties(f: Facts, effect: JavaHashMap<String, Tag>, state: u32) -> u32 {
+    var out = state
+    if not effect.contains("properties") {
+        return out
+    }
+    let Tag.Compound(props) = effect["properties"] else return out
+    for (k, v) in props {
+        if let Tag.Str(value) = v {
+            out = f.try_name(out, k.copy(), value.copy())
+        }
     }
     return out
 }
@@ -1109,6 +1173,10 @@ pub enum Located {
     /// `apply_impulse`'s direction and coordinate scale, as written, and its magnitude at the
     /// level (CAL-214).
     Impulse((f64, f64, f64), (f64, f64, f64), f32)
+    /// Any other entity effect, `EnchantmentEntityEffect.onChangedBlock`, as a post-attack effect
+    /// has it: `ignite`, `apply_mob_effect`, `damage_entity`, `explode`, `summon_entity`,
+    /// `replace_block`, `set_block_properties` and `run_function` (CAL-493).
+    Entity(Attacked)
     Other(String)
 }
 
@@ -1199,7 +1267,7 @@ fn slot_entries(loot: Loot, stack: Tag, slot: usize, component: str) -> List<Loc
             var what = List<Located>()
             if m.contains("effect") {
                 if let Tag.Compound(effect) = m["effect"] {
-                    located(mut roll, effect.copy(), lv, names[slot].copy(), mut what)
+                    located(loot, mut roll, effect.copy(), lv, names[slot].copy(), mut what)
                 }
             }
             let requirements: Tag? = if m.contains("requirements") { some(m["requirements"].copy()) } else { none }
@@ -1408,14 +1476,14 @@ fn entry_holds<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fact
 
 // What the location-based effect `effect` of an enchantment at the level `lv` in the slot named
 // `slot` does, put on `out` (D524): an `all_of`'s, each in turn, else the one.
-fn located(r: mut Roll, effect: JavaHashMap<String, Tag>, lv: i32, slot: String, out: mut List<Located>) {
+fn located(loot: Loot, r: mut Roll, effect: JavaHashMap<String, Tag>, lv: i32, slot: String, out: mut List<Located>) {
     let kind = text_of(effect, "type")
     if kind == "minecraft:all_of" {
         if effect.contains("effects") {
             if let Tag.List(list) = effect["effects"] {
                 for each in list {
                     if let Tag.Compound(e) = each {
-                        located(mut r, e.copy(), lv, slot.copy(), mut out)
+                        located(loot, mut r, e.copy(), lv, slot.copy(), mut out)
                     }
                 }
             }
@@ -1443,7 +1511,14 @@ fn located(r: mut Roll, effect: JavaHashMap<String, Tag>, lv: i32, slot: String,
         let magnitude = if effect.contains("magnitude") { level_based(mut r, effect["magnitude"].copy(), lv) } else { 0.0f32 }
         out.push(Located.Impulse(direction, scale, magnitude))
     } else {
-        out.push(Located.Other(kind.copy()))
+        // An entity effect done as a post-attack effect does it, `onChangedBlock`'s `apply`
+        // (CAL-493); one of a kind Calcite hasn't is `Attacked.Other`.
+        for a in attacked_by(loot, mut r, effect.copy(), lv) {
+            out.push(match a {
+                Attacked.Other(other) => Located.Other(other.copy()),
+                _ => Located.Entity(a.copy()),
+            })
+        }
     }
 }
 
