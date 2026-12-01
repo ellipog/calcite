@@ -1,0 +1,1041 @@
+/// Seeded random play for the rig's protocol bot (CAL-530): a session's steps drawn from a seed,
+/// so vanilla and Calcite get the same inputs, and the rig compares them as it compares a
+/// hand-written session's. The scenario `fuzz-SEED-COUNT` is the first COUNT steps the seed draws;
+/// `fuzz-SEED-COUNT-MASK` is those of them the hexadecimal MASK keeps, step `i` by its bit `i`, so
+/// a session that differs is shrunk by dropping steps (rig/README.md, "Seeded random play"). A
+/// step's text never depends on which others are kept: the whole list is drawn, then filtered.
+///
+/// Each step is what `talks` in src/rig/session.calx reads: a command, or one of its `#` steps.
+/// What's drawn comes from vanilla's own registries where Calcite has them, `registry.builtin`,
+/// `world.blocks` and `world.game_rule_map`, so it reaches entities, items, block states, effects,
+/// potions, professions and rules no session names. The data-driven ones, enchantments and mob
+/// variants, are listed here as 26.3's data has them.
+module rig.play_fuzz
+
+import registry.builtin.{builtin_entries}
+import world.blocks.{block_properties, property_names, property_starts, property_values}
+import world.game_rule_map.{RULES}
+
+// The built-in registries' places in `builtin_names`.
+const EFFECTS: usize = 3
+const BLOCKS: usize = 4
+const ENTITIES: usize = 6
+const ITEMS: usize = 7
+const POTIONS: usize = 8
+const VILLAGER_TYPES: usize = 23
+const PROFESSIONS: usize = 24
+
+/// The most steps a session may have: the bot runs a scenario for at most 660 seconds by the wall
+/// clock (rig/runner/sessions.calx, `BOT_SECONDS`), and a step takes a second, a wait up to four.
+pub const MOST_STEPS: usize = 300
+
+// Entities never summoned: the player, and the two bosses, which wreck the world the rest acts in.
+const NO_ENTITIES: [str; 3] = ["player", "ender_dragon", "wither"]
+// Entities that wreck the ground about them: at most one a session, `wrecker`, at `FAR_X` and more
+// east of the spawn, out of reach of the ground the bot stands on.
+const WRECKERS: [str; 4] = ["tnt", "lightning_bolt", "tnt_minecart", "end_crystal"]
+const FAR_X: i32 = 12
+// Game rules never set: `respawn_radius`, which the configuration keeps at 0, as past it a respawn
+// lands where vanilla's `PlayerSpawnFinder` draws from a random of its thread's, seeded by
+// nothing the rig sets, so the two servers put the bot in different places (CAL-530, seed 12).
+const NO_RULES: [str; 1] = ["respawn_radius"]
+// The ground the bot stands on: the columns from -1 to 1 about the spawn, at y -61, where every
+// `#move` goes, put back where it's gone before each `#move` and `#turn`, as a move or a turn with
+// nothing but air about the bot in survival or adventure starts the count that has the server
+// kick it for floating, `ServerGamePacketListenerImpl.clientIsFloating`.
+const GROUND: str = "fill -1 -61 -1 1 -61 1 minecraft:grass_block keep"
+// Entities never hit or used: a hit on these has the server disconnect the bot,
+// `ServerGamePacketListenerImpl.handleAttack`, which would end the session.
+const NO_TARGETS: [str; 6] = ["item", "experience_orb", "arrow", "spectral_arrow", "trident", "player"]
+// Blocks never set: those that take the bot to another dimension.
+const NO_BLOCKS: [str; 3] = ["end_portal", "nether_portal", "end_gateway"]
+
+// 26.3's enchantments, `Enchantments`, which its data pack defines.
+const ENCHANTMENTS: [str; 43] = ["protection", "fire_protection", "feather_falling", "blast_protection", "projectile_protection",
+    "respiration", "aqua_affinity", "thorns", "depth_strider", "frost_walker", "binding_curse", "soul_speed", "swift_sneak",
+    "sharpness", "smite", "bane_of_arthropods", "knockback", "fire_aspect", "looting", "sweeping_edge", "efficiency",
+    "silk_touch", "unbreaking", "fortune", "power", "punch", "flame", "infinity", "luck_of_the_sea", "lure", "loyalty",
+    "impaling", "riptide", "channeling", "multishot", "quick_charge", "piercing", "density", "breach", "wind_burst",
+    "lunge", "mending", "vanishing_curse"]
+// The data pack's wolf and cat variants, `WolfVariants` and `CatVariants`, and the climates the
+// pig's, cow's, chicken's and frog's are named for.
+const WOLF_VARIANTS: [str; 9] = ["pale", "spotted", "snowy", "black", "ashen", "rusty", "woods", "chestnut", "striped"]
+const CAT_VARIANTS: [str; 11] = ["tabby", "black", "red", "siamese", "british_shorthair", "calico", "persian", "ragdoll", "white", "jellie", "all_black"]
+const CLIMATES: [str; 3] = ["temperate", "warm", "cold"]
+const PANDA_GENES: [str; 7] = ["normal", "lazy", "worried", "playful", "brown", "weak", "aggressive"]
+// What each animal is fed to breed it, or tame it.
+const FOODS: [(str, str); 25] = [("cow", "wheat"), ("mooshroom", "wheat"), ("sheep", "wheat"), ("goat", "wheat"), ("pig", "carrot"),
+    ("chicken", "wheat_seeds"), ("rabbit", "carrot"), ("horse", "golden_carrot"), ("donkey", "golden_apple"), ("llama", "hay_block"),
+    ("wolf", "bone"), ("cat", "cod"), ("ocelot", "cod"), ("fox", "sweet_berries"), ("bee", "dandelion"), ("panda", "bamboo"),
+    ("turtle", "seagrass"), ("strider", "warped_fungus"), ("hoglin", "crimson_fungus"), ("frog", "slime_ball"),
+    ("axolotl", "tropical_fish_bucket"), ("camel", "cactus"), ("sniffer", "torchflower_seeds"), ("armadillo", "spider_eye"),
+    ("parrot", "wheat_seeds")]
+// What can be ridden by `ride`.
+const MOUNTS: [str; 12] = ["horse", "donkey", "mule", "pig", "strider", "camel", "llama", "minecart", "oak_boat", "skeleton_horse", "happy_ghast", "nautilus"]
+// Items thrown with a use in the air.
+const THROWN: [str; 10] = ["snowball", "egg", "blue_egg", "brown_egg", "ender_pearl", "splash_potion", "lingering_potion",
+    "experience_bottle", "wind_charge", "firework_rocket"]
+// How an item's name ends, or what it is, for gear an enchantment may go on.
+const GEAR_ENDS: [str; 10] = ["_sword", "_axe", "_pickaxe", "_shovel", "_hoe", "_helmet", "_chestplate", "_leggings", "_boots", "_spear"]
+const GEAR: [str; 13] = ["bow", "crossbow", "trident", "mace", "fishing_rod", "shears", "elytra", "book", "shield", "flint_and_steel",
+    "brush", "carrot_on_a_stick", "turtle_helmet"]
+// How a block's name ends, for blocks with a menu.
+const CONTAINER_ENDS: [str; 19] = ["chest", "barrel", "shulker_box", "furnace", "smoker", "hopper", "dispenser", "dropper",
+    "brewing_stand", "crafting_table", "crafter", "anvil", "grindstone", "stonecutter", "loom", "cartography_table",
+    "smithing_table", "enchanting_table", "beacon"]
+// The armor slots `item replace` names.
+const ARMOR_SLOTS: [str; 5] = ["armor.head", "armor.chest", "armor.legs", "armor.feet", "weapon.offhand"]
+// The equipment slots a summoned mob's `equipment` holds.
+const EQUIPMENT_SLOTS: [str; 8] = ["mainhand", "offhand", "head", "chest", "legs", "feet", "body", "saddle"]
+
+/// The draws: SplitMix64, so a seed gives the same steps on every machine and every build.
+struct Draws {
+    state: u64
+}
+
+impl Draws {
+    fn next(mut self) -> u64 {
+        self.state = self.state + 0x9E3779B97F4A7C15u64
+        var z = self.state
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+        return z ^ (z >> 31)
+    }
+}
+
+/// What the steps are drawn from, from the registries.
+struct Words {
+    entities: List<String>
+    items: List<String>
+    /// Each block that may be set, by its ID, with its name.
+    blocks: List<(usize, String)>
+    block_names: List<String>
+    block_items: List<String>
+    /// The kinds a spawn egg makes, by the egg's name without `_spawn_egg`.
+    eggs: List<String>
+    effects: List<String>
+    potions: List<String>
+    professions: List<String>
+    villager_types: List<String>
+    gear: List<String>
+    containers: List<String>
+    rules: List<(str, bool, i32, i32, i32)>
+    starts: List<u32>
+    props: List<u32>
+    prop_names: List<String>
+    prop_values: List<List<String>>
+}
+
+fn listed(names: List<str>, name: String) -> bool {
+    for w in names {
+        if name == w {
+            return true
+        }
+    }
+    return false
+}
+
+fn ends_in(ends: List<str>, name: String) -> bool {
+    for e in ends {
+        if name.ends_with(e) {
+            return true
+        }
+    }
+    return false
+}
+
+fn words() -> Words {
+    var entities = List<String>()
+    for e in builtin_entries(ENTITIES) {
+        if not listed(NO_ENTITIES.to_list(), e.copy()) and not listed(WRECKERS.to_list(), e.copy()) {
+            entities.push(e.copy())
+        }
+    }
+    var items = List<String>()
+    var known = Map<String, bool>()
+    var eggs = List<String>()
+    var gear = List<String>()
+    for i in builtin_entries(ITEMS) {
+        if i == "air" {
+            continue
+        }
+        known.insert(i.copy(), true)
+        if i.ends_with("_spawn_egg") {
+            eggs.push(i[..i.len() - 10].copy())
+        }
+        if ends_in(GEAR_ENDS.to_list(), i.copy()) or listed(GEAR.to_list(), i.copy()) {
+            gear.push(i.copy())
+        }
+        items.push(i.copy())
+    }
+    var blocks = List<(usize, String)>()
+    var block_names = List<String>()
+    var block_items = List<String>()
+    var containers = List<String>()
+    for (id, b) in builtin_entries(BLOCKS).enumerate() {
+        block_names.push(b.copy())
+        if listed(NO_BLOCKS.to_list(), b.copy()) {
+            continue
+        }
+        blocks.push((id, b.copy()))
+        if b != "air" and known.contains(b.copy()) {
+            block_items.push(b.copy())
+        }
+        if ends_in(CONTAINER_ENDS.to_list(), b.copy()) {
+            containers.push(b.copy())
+        }
+    }
+    var rules = List<(str, bool, i32, i32, i32)>()
+    for r in RULES {
+        if not listed(NO_RULES.to_list(), String(r.0)) {
+            rules.push(r)
+        }
+    }
+    return Words {
+        entities: entities, items: items, blocks: blocks, block_names: block_names, block_items: block_items, eggs: eggs,
+        effects: builtin_entries(EFFECTS), potions: builtin_entries(POTIONS), professions: builtin_entries(PROFESSIONS),
+        villager_types: builtin_entries(VILLAGER_TYPES), gear: gear, containers: containers, rules: rules,
+        starts: property_starts(), props: block_properties(), prop_names: property_names(), prop_values: property_values(),
+    }
+}
+
+/// The steps as they're drawn, and what's been made so far that later steps aim at.
+struct Gen {
+    draws: Draws
+    out: List<(String, String)> = List<(String, String)>()
+    /// Each kind summoned, with how many, so a step aims at the `k`th of a kind the bot was sent.
+    summoned: List<(String, usize)> = List<(String, usize)>()
+    /// Each block set or placed.
+    placed: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
+    /// Whether the session's one TNT, lightning bolt, TNT minecart or end crystal is summoned.
+    wrecked: bool = false
+}
+
+impl Gen {
+    fn below(mut self, n: usize) -> usize {
+        return usize.wrap(self.draws.next() % u64(n))
+    }
+
+    /// A number from `low` to `high`, both included.
+    fn int(mut self, low: i32, high: i32) -> i32 {
+        return low + i32.wrap(self.below(usize.wrap(high - low + 1)))
+    }
+
+    fn chance(mut self, percent: i32) -> bool {
+        return self.int(0, 99) < percent
+    }
+
+    fn pick(mut self, xs: List<String>) -> String {
+        let i = self.below(xs.len())
+        return xs[i].copy()
+    }
+
+    fn word(mut self, xs: List<str>) -> String {
+        let i = self.below(xs.len())
+        return String(xs[i])
+    }
+
+    /// A step, named for its place and what it does.
+    fn put(mut self, text: own String, what: str) {
+        let n = "{self.out.len()}".pad_start(3, '0')
+        self.out.push((text, "f{n}-{what}"))
+    }
+
+    fn summoned_one(mut self, kind: own String) {
+        for i in 0..self.summoned.len() {
+            if self.summoned[i].0 == kind {
+                let n = self.summoned[i].1
+                self.summoned[i] = (kind, n + 1)
+                return
+            }
+        }
+        self.summoned.push((kind, 1))
+    }
+
+    fn summoned_count(self, kind: String) -> usize {
+        for (k, n) in self.summoned {
+            if k == kind {
+                return n
+            }
+        }
+        return 0
+    }
+
+    /// The kind and place among those of its kind of something summoned that may be hit or used,
+    /// if anything is.
+    fn some_summoned(mut self) -> (String, usize)? {
+        var kinds = List<(String, usize)>()
+        for (kind, n) in self.summoned {
+            if not listed(NO_TARGETS.to_list(), kind.copy()) {
+                kinds.push((kind.copy(), n))
+            }
+        }
+        if kinds.is_empty() {
+            return none
+        }
+        let i = self.below(kinds.len())
+        let (kind, count) = kinds[i].copy()
+        let k = self.below(count)
+        return some((kind, k))
+    }
+
+    /// A column the bot's steps reach from about the spawn, `-3` to `3` across.
+    fn spot(mut self) -> (i32, i32) {
+        let x = self.int(-3, 3)
+        let z = self.int(-3, 3)
+        return (x, z)
+    }
+
+    /// A column nearer, `-2` to `2` across, that a use reaches from wherever the bot has moved.
+    fn near(mut self) -> (i32, i32) {
+        let x = self.int(-2, 2)
+        let z = self.int(-2, 2)
+        return (x, z)
+    }
+
+    /// A column of the ground the bot stands on, `-1` to `1` across, `GROUND`.
+    fn home(mut self) -> (i32, i32) {
+        let x = self.int(-1, 1)
+        let z = self.int(-1, 1)
+        return (x, z)
+    }
+
+    /// The ground the bot stands on put back, then a move to one of its columns.
+    fn move_home(mut self) {
+        self.put(String(GROUND), "ground")
+        let (x, z) = self.home()
+        self.put("#move {center(x)} -60.0 {center(z)}", "move")
+    }
+
+    /// A block to use or break: one set before, or the grass under a near column.
+    fn target(mut self) -> (i32, i32, i32) {
+        if not self.placed.is_empty() and self.chance(50) {
+            let n = self.placed.len()
+            let i = self.below(n)
+            return self.placed[i]
+        }
+        let (x, z) = self.near()
+        return (x, -61, z)
+    }
+
+    /// A yaw and pitch, in steps of 15 degrees.
+    fn aim(mut self) -> String {
+        let yaw = 15 * self.int(-12, 12)
+        let pitch = 15 * self.int(-4, 5)
+        return "{yaw} {pitch}"
+    }
+}
+
+fn center(n: i32) -> f64 {
+    return f64(n) + 0.5
+}
+
+fn in_hand(item: String, count: i32) -> String {
+    return "item replace entity @s weapon.mainhand with minecraft:{item} {count}"
+}
+
+/// A random state of the block `b`, each of its properties a value of its own.
+fn block_state(g: mut Gen, w: Words, b: usize) -> String {
+    let (id, name) = w.blocks[b].copy()
+    var out = "minecraft:{name}"
+    let from = usize(w.starts[id])
+    let to = usize(w.starts[id + 1])
+    if from < to {
+        var props = List<String>()
+        for k in from..to {
+            let p = usize(w.props[k])
+            let v = g.below(w.prop_values[p].len())
+            props.push("{w.prop_names[p]}={w.prop_values[p][v]}")
+        }
+        let joined = props.join(",")
+        out.push_str("[{joined}]")
+    }
+    return out
+}
+
+/// What a mob of `kind` is summoned with: each part drawn by itself, its variant's as its kind
+/// has them, and a rider, which has no rider itself.
+fn mob_data(g: mut Gen, w: Words, kind: String, riders: bool) -> List<String> {
+    var parts = List<String>()
+    if g.chance(35) {
+        parts.push("NoAI:1b")
+    }
+    if g.chance(25) {
+        parts.push("Age:-24000")
+    }
+    if g.chance(10) {
+        parts.push("IsBaby:1b")
+    }
+    variant(mut g, w, kind.copy(), mut parts)
+    if g.chance(12) {
+        parts.push(#"CustomName:"Fuzz""#)
+    }
+    if g.chance(8) {
+        parts.push("Glowing:1b")
+    }
+    if g.chance(8) {
+        parts.push("Silent:1b")
+    }
+    if g.chance(6) {
+        parts.push("Invulnerable:1b")
+    }
+    if g.chance(8) {
+        parts.push("PersistenceRequired:1b")
+    }
+    if g.chance(6) {
+        parts.push("NoGravity:1b")
+    }
+    if g.chance(8) {
+        parts.push("Fire:{g.int(20, 200)}s")
+    }
+    if g.chance(10) {
+        parts.push("Health:{g.int(1, 20)}.0f")
+    }
+    if g.chance(10) {
+        let dx = f64(g.int(-10, 10)) / 10.0
+        let dy = f64(g.int(0, 8)) / 10.0
+        let dz = f64(g.int(-10, 10)) / 10.0
+        parts.push("Motion:[{dx},{dy},{dz}]")
+    }
+    if g.chance(15) {
+        parts.push("Rotation:[{15 * g.int(-12, 12)}.0f,0.0f]")
+    }
+    if g.chance(20) {
+        var slots = List<String>()
+        let n = g.int(1, 3)
+        for _ in 0..n {
+            let slot = g.word(EQUIPMENT_SLOTS.to_list())
+            let item = g.pick(w.items)
+            slots.push(#"#{slot}:{id:"minecraft:#{item}",count:1}"#)
+        }
+        let joined = slots.join(",")
+        parts.push("equipment:\{{joined}\}")
+    }
+    if riders and g.chance(12) {
+        let rider = g.pick(w.entities)
+        g.summoned_one(rider.copy())
+        var inner: List<String> = [#"id:"minecraft:#{rider}""#]
+        inner.extend(mob_data(mut g, w, rider, false))
+        let joined = inner.join(",")
+        parts.push("Passengers:[\{{joined}\}]")
+    }
+    return parts
+}
+
+/// The parts of a mob's data that pick its variant, by its kind, as each saves it.
+fn variant(g: mut Gen, w: Words, kind: String, parts: mut List<String>) {
+    if kind == "wolf" or kind == "cat" {
+        let v = if kind == "wolf" { g.word(WOLF_VARIANTS.to_list()) } else { g.word(CAT_VARIANTS.to_list()) }
+        parts.push(#"variant:"minecraft:#{v}""#)
+        if g.chance(50) {
+            parts.push("CollarColor:{g.int(0, 15)}b")
+        }
+    } else if kind == "pig" or kind == "cow" or kind == "chicken" or kind == "frog" {
+        let v = g.word(CLIMATES.to_list())
+        parts.push(#"variant:"minecraft:#{v}""#)
+    } else if kind == "sheep" {
+        parts.push("Color:{g.int(0, 15)}b")
+        if g.chance(30) {
+            parts.push("Sheared:1b")
+        }
+    } else if kind == "parrot" or kind == "axolotl" {
+        parts.push("Variant:{g.int(0, 4)}")
+    } else if kind == "llama" or kind == "trader_llama" {
+        parts.push("Variant:{g.int(0, 3)}")
+    } else if kind == "horse" {
+        parts.push("Variant:{g.int(0, 6) + 256 * g.int(0, 4)}")
+    } else if kind == "fox" {
+        let v = if g.chance(50) { "red" } else { "snow" }
+        parts.push(#"Type:"#{v}""#)
+    } else if kind == "mooshroom" {
+        let v = if g.chance(50) { "red" } else { "brown" }
+        parts.push(#"Type:"#{v}""#)
+    } else if kind == "rabbit" {
+        let v = if g.chance(10) { 99 } else { g.int(0, 5) }
+        parts.push("RabbitType:{v}")
+    } else if kind == "panda" {
+        let main = g.word(PANDA_GENES.to_list())
+        let hidden = g.word(PANDA_GENES.to_list())
+        parts.push(#"MainGene:"#{main}",HiddenGene:"#{hidden}""#)
+    } else if kind == "tropical_fish" {
+        parts.push("Variant:{g.int(0, 1) + 256 * g.int(0, 5) + 65536 * g.int(0, 15) + 16777216 * g.int(0, 15)}")
+    } else if kind == "slime" or kind == "magma_cube" {
+        parts.push("Size:{g.int(0, 3)}")
+    } else if kind == "creeper" {
+        if g.chance(40) {
+            parts.push("powered:1b")
+        }
+        parts.push("Fuse:{g.int(5, 40)}s")
+    } else if kind == "villager" or kind == "zombie_villager" {
+        let p = g.pick(w.professions)
+        let t = g.pick(w.villager_types)
+        parts.push(#"VillagerData:{profession:"minecraft:#{p}",type:"minecraft:#{t}",level:#{g.int(1, 5)}}"#)
+    }
+}
+
+/// The session's one wrecker, `WRECKERS`: a TNT with a fuse drawn, a lightning bolt, a TNT
+/// minecart or an end crystal, at least `FAR_X` blocks east of the spawn, so what it blows up or
+/// burns is out of reach of the ground the bot stands on; then a wait to watch it.
+fn wrecker(g: mut Gen) {
+    g.wrecked = true
+    let kind = g.word(WRECKERS.to_list())
+    g.summoned_one(kind.copy())
+    let x = FAR_X + g.int(0, 2)
+    let z = g.int(-2, 2)
+    var data = String()
+    if kind == "tnt" {
+        let fuse = g.int(10, 80)
+        data = " \{fuse:{fuse}s\}"
+    }
+    g.put("summon minecraft:{kind} {center(x)} -60 {center(z)}{data}", "wrecker")
+    let drawn = g.int(2, 5)
+    g.put("#wait {drawn}", "wrecked")
+}
+
+/// `summon`: a kind from the registry, at a column about the spawn or at the bot, a third with no
+/// data, so it's finalized as a spawn, the rest with data drawn for it; sometimes a wait to watch it.
+/// One summon in 25 is the session's wrecker, while it has none.
+fn summon(g: mut Gen, w: Words) {
+    if not g.wrecked and g.chance(4) {
+        wrecker(mut g)
+        return
+    }
+    let kind = g.pick(w.entities)
+    g.summoned_one(kind.copy())
+    if g.chance(33) {
+        // A third with no data, which `SummonCommand` finalizes as a spawn, `finalizeSpawn`, as it
+        // doesn't one given data: its equipment, its variant drawn, a skeleton's bow (CAL-530).
+        if g.chance(50) {
+            g.put("summon minecraft:{kind} ~ ~ ~", "summon-bare")
+        } else {
+            let (x, z) = g.spot()
+            g.put("summon minecraft:{kind} {center(x)} -60 {center(z)}", "summon-bare")
+        }
+        if g.chance(30) {
+            let drawn = g.int(1, 3)
+            g.put("#wait {drawn}", "watch")
+        }
+        return
+    }
+    let parts = mob_data(mut g, w, kind.copy(), true)
+    let data = if parts.is_empty() { String() } else { " \{{parts.join(",")}\}" }
+    if g.chance(10) {
+        g.put("summon minecraft:{kind} ~ ~ ~{data}", "summon")
+    } else {
+        let (x, z) = g.spot()
+        g.put("summon minecraft:{kind} {center(x)} -60 {center(z)}{data}", "summon")
+    }
+    if g.chance(30) {
+        let drawn = g.int(1, 3)
+        g.put("#wait {drawn}", "watch")
+    }
+}
+
+/// A spawn egg used on the grass, or on a mob of its kind, which makes its baby.
+fn egg(g: mut Gen, w: Words) {
+    let kind = g.pick(w.eggs)
+    let count = g.int(1, 4)
+    g.put(in_hand("{kind}_spawn_egg", count), "egg")
+    if g.chance(25) {
+        let k = g.int(0, 1)
+        g.put("#use-kind {kind} {k}", "egg-mob")
+    } else {
+        let (x, z) = g.near()
+        g.put("#use {x} -61 {z}", "egg-use")
+    }
+    g.summoned_one(kind)
+}
+
+/// An item from the registry in the main hand, used on a block, on its side, on something
+/// summoned, or in the air; sometimes let go of after, as a drawn bow or eaten food is.
+fn give_use(g: mut Gen, w: Words) {
+    let item = g.pick(w.items)
+    let counts: List<i32> = [1, 1, 1, 2, 16, 64]
+    let count = counts[g.below(counts.len())]
+    g.put(in_hand(item, count), "give")
+    let how = g.int(0, 9)
+    if how < 4 {
+        let (x, y, z) = g.target()
+        g.put("#use {x} {y} {z}", "use")
+        g.placed.push((x, y + 1, z))
+    } else if how == 4 {
+        let (x, y, z) = g.target()
+        g.put("#use-north {x} {y} {z}", "use-side")
+    } else if how < 8 {
+        if let (kind, k) = g.some_summoned() {
+            let sneak = if g.chance(20) { "#sneak-use-kind" } else { "#use-kind" }
+            g.put("{sneak} {kind} {k}", "use-mob")
+        } else {
+            let drawn = g.aim()
+            g.put("#throw {drawn}", "use-air")
+        }
+    } else {
+        let drawn = g.aim()
+        g.put("#throw {drawn}", "use-air")
+    }
+    if g.chance(25) {
+        g.put("#release", "release")
+    }
+}
+
+/// A block set in a state drawn from all its properties' values.
+fn set_block(g: mut Gen, w: Words) {
+    let b = g.below(w.blocks.len())
+    let state = block_state(mut g, w, b)
+    let (x, z) = g.spot()
+    let y = if g.chance(70) { -60 } else { -59 }
+    let mode = if g.chance(20) { " destroy" } else { "" }
+    g.put("setblock {x} {y} {z} {state}{mode}", "set")
+    g.placed.push((x, y, z))
+}
+
+/// A block's item placed from the hand, on the grass or on top of a block set before.
+fn place(g: mut Gen, w: Words) {
+    let item = g.pick(w.block_items)
+    let count = g.int(1, 8)
+    g.put(in_hand(item, count), "give-block")
+    let (x, y, z) = g.target()
+    if g.chance(15) {
+        g.put("#sneak", "sneak")
+        g.put("#use {x} {y} {z}", "place")
+        g.put("#unsneak", "unsneak")
+    } else {
+        g.put("#use {x} {y} {z}", "place")
+    }
+    g.placed.push((x, y + 1, z))
+}
+
+/// A block broken: dug at, which breaks it at once in creative and starts it in survival, or set
+/// to air with its drops, or a small box of it filled with a block.
+fn break_block(g: mut Gen, w: Words) {
+    let how = g.int(0, 9)
+    if how < 6 {
+        let (x, y, z) = g.target()
+        g.put("#dig {x} {y} {z}", "dig")
+    } else if how < 8 {
+        let (x, y, z) = g.target()
+        g.put("setblock {x} {y} {z} minecraft:air destroy", "break")
+    } else {
+        let (x0, z0) = g.spot()
+        let (x1, z1) = g.spot()
+        let fill = if g.chance(50) { String("air") } else { g.pick(w.block_names) }
+        let mode = if g.chance(50) { " destroy" } else { "" }
+        g.put("fill {x0} -61 {z0} {x1} -60 {z1} minecraft:{fill}{mode}", "fill")
+    }
+}
+
+/// Something hit, perhaps with a weapon from the registry's gear first, once to three times.
+fn attack(g: mut Gen, w: Words) {
+    if g.chance(50) {
+        let weapon = g.pick(w.gear)
+        g.put(in_hand(weapon, 1), "arm")
+    }
+    if g.summoned.is_empty() {
+        summon(mut g, w)
+    }
+    let n = g.int(1, 3)
+    for _ in 0..n {
+        if g.chance(10) {
+            let drawn = g.int(0, 3)
+            g.put("#hit-any {drawn}", "hit-any")
+        } else if let (kind, k) = g.some_summoned() {
+            g.put("#hit-kind {kind} {k}", "hit")
+        }
+    }
+}
+
+/// The bot moves to a column of the ground it stands on, turns, holds another hotbar slot,
+/// sneaks and stops, drops what it holds, or swings at the air; a move and a turn each after the
+/// ground's put back, `GROUND`.
+fn move(g: mut Gen) {
+    let how = g.int(0, 9)
+    if how < 4 {
+        g.move_home()
+    } else if how < 6 {
+        g.put(String(GROUND), "ground")
+        let drawn = g.aim()
+        g.put("#turn {drawn}", "turn")
+    } else if how == 6 {
+        let drawn = g.int(0, 8)
+        g.put("#hold {drawn}", "hold")
+    } else if how == 7 {
+        g.put("#sneak", "sneak")
+        g.put("#unsneak", "unsneak")
+    } else if how == 8 {
+        g.put("#drop", "drop")
+    } else {
+        g.put("#punch", "punch")
+    }
+}
+
+/// A game rule set to a value its type takes: by command, or as the client's screen sets it.
+fn game_rule(g: mut Gen, w: Words) {
+    let i = g.below(w.rules.len())
+    let (name, number, value, low, high) = w.rules[i]
+    var set = if g.chance(50) { String("true") } else { String("false") }
+    if number {
+        // Its least, its default, or one from its least to a little past twice its default.
+        let top = i32.wrap((i64(low) + 2 * i64(value) + 10).min(i64(high)))
+        let how = g.int(0, 2)
+        set = if how == 0 { "{low}" } else if how == 1 { "{value}" } else { "{g.int(low, top)}" }
+    }
+    if g.chance(25) {
+        g.put("#game-rule minecraft:{name} {set}", "rule-screen")
+    } else {
+        g.put("gamerule {name} {set}", "rule")
+    }
+}
+
+/// The time or the weather changed or asked for.
+fn time_weather(g: mut Gen) {
+    let how = g.int(0, 11)
+    if how < 2 {
+        let markers: List<str> = ["day", "noon", "night", "midnight"]
+        let drawn = g.word(markers)
+        g.put("time set {drawn}", "time")
+    } else if how < 4 {
+        let drawn = g.int(0, 24000)
+        g.put("time set {drawn}", "time")
+    } else if how == 4 {
+        let drawn = g.int(1, 12000)
+        g.put("time add {drawn}", "time")
+    } else if how == 5 {
+        let rates: List<str> = ["0.5", "1", "2", "4"]
+        let drawn = g.word(rates)
+        g.put("time rate {drawn}", "time-rate")
+    } else if how == 6 {
+        let queries: List<str> = ["time", "gametime", "minecraft:day"]
+        let drawn = g.word(queries)
+        g.put("time query {drawn}", "time-query")
+    } else {
+        let kinds: List<str> = ["clear", "rain", "thunder"]
+        let kind = g.word(kinds)
+        if g.chance(50) {
+            g.put("weather {kind}", "weather")
+        } else {
+            let drawn = g.int(1, 60)
+            g.put("weather {kind} {drawn}s", "weather")
+        }
+    }
+}
+
+/// An effect from the registry given to the bot or to something summoned, or effects cleared.
+fn effect(g: mut Gen, w: Words) {
+    var target = String("@s")
+    if g.chance(30) {
+        if let (kind, _) = g.some_summoned() {
+            target = "@e[type=minecraft:{kind},limit=1,sort=nearest]"
+        }
+    }
+    if g.chance(10) {
+        g.put("effect clear {target}", "effect-clear")
+        return
+    }
+    let e = g.pick(w.effects)
+    let time = if g.chance(10) { String("infinite") } else { "{g.int(1, 60)}" }
+    let hide = if g.chance(30) { " true" } else { "" }
+    let drawn = g.int(0, 4)
+    g.put("effect give {target} minecraft:{e} {time} {drawn}{hide}", "effect")
+}
+
+/// Gear from the registry enchanted: held and enchanted by command, which may refuse it, or made
+/// with enchantments of any level, in the hand or worn.
+fn enchant(g: mut Gen, w: Words) {
+    let item = g.pick(w.gear)
+    if g.chance(50) {
+        g.put(in_hand(item, 1), "give-gear")
+        let e = g.word(ENCHANTMENTS.to_list())
+        let drawn = g.int(1, 5)
+        g.put("enchant @s {e} {drawn}", "enchant")
+    } else {
+        var levels = List<String>()
+        let n = g.int(1, 3)
+        for _ in 0..n {
+            let e = g.word(ENCHANTMENTS.to_list())
+            levels.push("{e}:{g.int(1, 10)}")
+        }
+        let joined = levels.join(",")
+        let slot = if g.chance(50) { String("weapon.mainhand") } else { g.word(ARMOR_SLOTS.to_list()) }
+        g.put("item replace entity @s {slot} with minecraft:{item}[enchantments=\{{joined}\}]", "enchanted")
+    }
+}
+
+/// Two animals of a kind summoned side by side, the food each breeds or is tamed with put in the
+/// hand, and each fed; then a wait as they breed.
+fn feed(g: mut Gen) {
+    let i = g.below(FOODS.len())
+    let (kind, food) = FOODS[i]
+    let k = String(kind)
+    let (x, z) = g.near()
+    let first = g.summoned_count(k.copy())
+    g.put("summon minecraft:{kind} {center(x)} -60 {center(z)}", "summon-pair")
+    g.put("summon minecraft:{kind} {center(x) + 1.0} -60 {center(z)}", "summon-pair")
+    g.summoned_one(k.copy())
+    g.summoned_one(k.copy())
+    g.put(in_hand(String(food), 16), "give-food")
+    g.put("#use-kind {kind} {first}", "feed")
+    g.put("#use-kind {kind} {first + 1}", "feed")
+    let drawn = g.int(2, 4)
+    g.put("#wait {drawn}", "breed")
+}
+
+/// A block with a menu from the registry set near the bot, with items drawn into it where it
+/// holds some; opened, clicked in, and closed.
+fn container(g: mut Gen, w: Words) {
+    let block = g.pick(w.containers)
+    var stacks = List<String>()
+    let n = g.int(0, 3)
+    for _ in 0..n {
+        let item = g.pick(w.items)
+        stacks.push(#"{Slot:#{g.int(0, 4)}b,id:"minecraft:#{item}",count:#{g.int(1, 16)}}"#)
+    }
+    let joined = stacks.join(",")
+    let (x, z) = g.near()
+    g.put("setblock {x} -60 {z} minecraft:{block}\{Items:[{joined}]\}", "container")
+    g.placed.push((x, -60, z))
+    g.put("#use {x} -60 {z}", "open")
+    let clicks = g.int(1, 4)
+    for _ in 0..clicks {
+        let input = g.int(0, 4)
+        let button = if input == 2 { g.int(0, 8) } else { g.int(0, 1) }
+        let slot = if g.chance(5) { -999 } else { g.int(0, 40) }
+        let kind = if input == 3 { 6 } else { input }
+        g.put("#click {slot} {button} {kind}", "click")
+    }
+    g.put("#close", "close")
+}
+
+/// A projectile: a bow drawn and let go, a crossbow loaded and shot, a trident thrown, or
+/// something thrown with a use, each facing a way drawn.
+fn projectile(g: mut Gen, w: Words) {
+    let how = g.int(0, 5)
+    let aim = g.aim()
+    if how == 0 {
+        g.put("#all {in_hand(String("bow"), 1)};give @s minecraft:arrow 16", "give-bow")
+        g.put("#throw {aim}", "draw")
+        g.put("#release", "loose")
+    } else if how == 1 {
+        let ammo = if g.chance(70) { String("arrow") } else { String("firework_rocket") }
+        g.put("#all {in_hand(String("crossbow"), 1)};give @s minecraft:{ammo} 8", "give-crossbow")
+        g.put("#throw {aim}", "load")
+        g.put("#wait 2", "loading")
+        g.put("#release", "loaded")
+        g.put("#throw {aim}", "shoot")
+    } else if how == 2 {
+        g.put(in_hand(String("trident"), 1), "give-trident")
+        g.put("#throw {aim}", "ready")
+        g.put("#release", "throw")
+    } else {
+        let item = g.word(THROWN.to_list())
+        if item == "splash_potion" or item == "lingering_potion" {
+            let p = g.pick(w.potions)
+            g.put(#"item replace entity @s weapon.mainhand with minecraft:#{item}[potion_contents={potion:"minecraft:#{p}"}] 4"#, "give-thrown")
+        } else {
+            g.put(in_hand(item, 8), "give-thrown")
+        }
+        g.put("#throw {aim}", "throw")
+    }
+}
+
+/// The bot's game mode changed: never spectator, which does nothing.
+fn game_mode(g: mut Gen) {
+    let modes: List<str> = ["survival", "survival", "creative", "creative", "adventure"]
+    let drawn = g.word(modes)
+    g.put("gamemode {drawn}", "mode")
+}
+
+/// The difficulty changed, by command or as the client's screen changes it.
+fn difficulty(g: mut Gen) {
+    let level = g.int(0, 3)
+    if g.chance(30) {
+        g.put("#difficulty {level}", "difficulty-screen")
+    } else {
+        let names: List<str> = ["peaceful", "easy", "normal", "hard"]
+        g.put("difficulty {names[usize.wrap(level)]}", "difficulty")
+    }
+}
+
+/// A block or a mob picked, as a middle click picks it.
+fn pick(g: mut Gen) {
+    let how = g.int(0, 2)
+    if how == 0 {
+        let drawn = g.int(0, 3)
+        g.put("#pick-mob {drawn}", "pick-mob")
+    } else {
+        let (x, y, z) = g.target()
+        let data = if how == 2 { "#pick-data" } else { "#pick" }
+        g.put("{data} {x} {y} {z}", "pick")
+    }
+}
+
+/// The bot rides something summoned for it, then gets off, and moves back onto the ground it
+/// stands on, as getting off can leave it beside it.
+fn ride(g: mut Gen) {
+    let kind = g.word(MOUNTS.to_list())
+    let (x, z) = g.near()
+    g.put("summon minecraft:{kind} {center(x)} -60 {center(z)}", "summon-mount")
+    g.summoned_one(kind.copy())
+    g.put("ride @s mount @e[type=minecraft:{kind},limit=1,sort=nearest]", "mount")
+    let drawn = g.int(1, 3)
+    g.put("#wait {drawn}", "riding")
+    g.put("ride @s dismount", "dismount")
+    g.move_home()
+}
+
+/// What's been summoned killed, all of it or one kind.
+fn kill(g: mut Gen) {
+    if let (kind, _) = g.some_summoned() {
+        if g.chance(50) {
+            g.put("kill @e[type=minecraft:{kind}]", "kill")
+            return
+        }
+    }
+    g.put("kill @e[type=!minecraft:player]", "kill-all")
+}
+
+/// Each of what a step may do, with how often it's drawn.
+const ACTIONS: [(str, i32); 20] = [("summon", 14), ("egg", 5), ("give-use", 12), ("set", 8), ("place", 5), ("break", 6),
+    ("attack", 8), ("move", 7), ("rule", 3), ("time", 4), ("effect", 5), ("enchant", 4), ("feed", 5), ("container", 6),
+    ("projectile", 6), ("wait", 3), ("mode", 3), ("difficulty", 1), ("pick", 2), ("ride", 2)]
+
+fn act(g: mut Gen, w: Words) {
+    var total = 1
+    for (_, weight) in ACTIONS {
+        total += weight
+    }
+    var roll = g.int(0, total - 1)
+    var chosen = "kill"
+    for (name, weight) in ACTIONS {
+        if roll < weight {
+            chosen = name
+            break
+        }
+        roll -= weight
+    }
+    if chosen == "summon" {
+        summon(mut g, w)
+    } else if chosen == "egg" {
+        egg(mut g, w)
+    } else if chosen == "give-use" {
+        give_use(mut g, w)
+    } else if chosen == "set" {
+        set_block(mut g, w)
+    } else if chosen == "place" {
+        place(mut g, w)
+    } else if chosen == "break" {
+        break_block(mut g, w)
+    } else if chosen == "attack" {
+        attack(mut g, w)
+    } else if chosen == "move" {
+        move(mut g)
+    } else if chosen == "rule" {
+        game_rule(mut g, w)
+    } else if chosen == "time" {
+        time_weather(mut g)
+    } else if chosen == "effect" {
+        effect(mut g, w)
+    } else if chosen == "enchant" {
+        enchant(mut g, w)
+    } else if chosen == "feed" {
+        feed(mut g)
+    } else if chosen == "container" {
+        container(mut g, w)
+    } else if chosen == "projectile" {
+        projectile(mut g, w)
+    } else if chosen == "wait" {
+        let drawn = g.int(1, 4)
+        g.put("#wait {drawn}", "wait")
+    } else if chosen == "mode" {
+        game_mode(mut g)
+    } else if chosen == "difficulty" {
+        difficulty(mut g)
+    } else if chosen == "pick" {
+        pick(mut g)
+    } else if chosen == "ride" {
+        ride(mut g)
+    } else {
+        kill(mut g)
+    }
+}
+
+/// The first `count` steps the seed `seed` draws, each its text, as `talks` reads it, and its
+/// name, `fNNN-what`, by its place.
+pub fn fuzz_steps(seed: u64, count: usize) -> List<(String, String)> {
+    let w = words()
+    var g = Gen { draws: Draws { state: seed } }
+    while g.out.len() < count {
+        act(mut g, w)
+    }
+    var out = g.out.copy()
+    out.truncate(count)
+    return out
+}
+
+/// A seeded random play scenario's seed, its count of steps and its mask, empty for all of
+/// them, from its name, `fuzz-SEED-COUNT` or `fuzz-SEED-COUNT-MASK`; none for any other name.
+pub fn fuzz_name(name: String) -> (u64, usize, String)? {
+    if not name.starts_with("fuzz-") {
+        return none
+    }
+    let parts = name[5..].split("-")
+    if parts.len() != 2 and parts.len() != 3 {
+        return none
+    }
+    let seed = u64.parse(parts[0].copy()) else return none
+    let count = usize.parse(parts[1].copy()) else return none
+    if count == 0 or count > MOST_STEPS {
+        return none
+    }
+    if parts.len() == 2 {
+        return some((seed, count, String()))
+    }
+    let mask = parts[2].copy()
+    if mask.is_empty() {
+        return none
+    }
+    for r in mask.runes() {
+        if hex_value(r) == none {
+            return none
+        }
+    }
+    return some((seed, count, mask))
+}
+
+fn hex_value(r: rune) -> u32? {
+    let c = u32(r)
+    if c >= 48 and c <= 57 {
+        return some(c - 48)
+    }
+    if c >= 97 and c <= 102 {
+        return some(c - 87)
+    }
+    return none
+}
+
+/// Whether the hexadecimal `mask` keeps step `i`: its bit `i`, step 0 the lowest bit of the last
+/// digit. An empty mask keeps every step.
+pub fn kept(mask: String, i: usize) -> bool {
+    if mask.is_empty() {
+        return true
+    }
+    let digit = i / 4
+    if digit >= mask.len() {
+        return false
+    }
+    let byte = mask.byte_at(mask.len() - 1 - digit)
+    let v = hex_value(rune(byte)) ?? 0
+    return (v >> u32.wrap(i % 4)) & 1 == 1
+}
+
+/// The steps of the seeded random play scenario `name`, those its mask keeps; empty for a name
+/// that isn't one.
+pub fn scenario_steps(name: String) -> List<(String, String)> {
+    let (seed, count, mask) = fuzz_name(name) else return []
+    var out = List<(String, String)>()
+    for (i, s) in fuzz_steps(seed, count).enumerate() {
+        if kept(mask.copy(), i) {
+            out.push(s.copy())
+        }
+    }
+    return out
+}

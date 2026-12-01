@@ -1,0 +1,472 @@
+module rig.runner.fuzz
+
+// Seeded random play (CAL-530): runs seeds' sessions, each `fuzz-SEED-STEPS`, through the
+// protocol suites' runner, rig/runner/sessions.calx, in a runner worktree, as the batches run
+// theirs, and says for each where vanilla and Calcite first differ: the packet and the step, and
+// what the step sends. With --shrink, drops a differing session's steps while the difference
+// stays, to the fewest that still show it (rig/README.md, "Seeded random play").
+//
+//     calx rig/runner/fuzz.calx --out DIR [--worktree WT] [--first 1] [--seeds 5] [--steps 40]
+//                               [--forever | --until HH:MM] [--clean] [--tag fuzz]
+//                               [--build-agent] [--no-trace]
+//     calx rig/runner/fuzz.calx --out DIR [--worktree WT] --shrink fuzz-SEED-STEPS [--most-runs 80]
+//                               [--clean]
+//
+// Each session's output goes to DIR/sessTAG-NAME.txt, a line `done NAME: play ...` to
+// DIR/doneTAG.txt, as the batches write theirs, and what each first differs in to
+// DIR/fuzzTAG.txt, which it prints too. A seed whose session folder is left over from an earlier
+// run is skipped. With --forever or --until it goes on to new seeds till then; it stops between
+// sessions once DIR/fuzz.stop is there. With --clean, a session's folder under build/rig/sessions/
+// is deleted once it's summarised, unless it differed.
+
+import std.cli.{cli}
+import std.fs.{absolute, append_text, is_dir, is_file, make_dir_all, remove_dir_all, write_text}
+import std.path
+import std.process.{Command, Stdio}
+import std.time.{Timestamp}
+import rig.runner.session_configs.{is_fuzz}
+import tools.repo.{die, find_calx, root}
+
+/// The file whose being there has a run stop between sessions, in the results' folder.
+const STOP_FILE: str = "fuzz.stop"
+
+/// Seeded random play: seeds' sessions run against vanilla and Calcite, and where each first
+/// differs.
+@cli(name: "fuzz")
+struct Args {
+    /// Where the results go.
+    out: String
+    /// The runner worktree the sessions run in, at the commit to test; this one if not given.
+    worktree: String?
+    /// The first seed.
+    first: u64 = 1
+    /// How many seeds, from the first.
+    seeds: u64 = 5
+    /// Go on to new seeds till stopped, rather than --seeds of them.
+    forever: bool
+    /// Go on to new seeds till this local time, HH:MM, the next time it comes.
+    until: String?
+    /// Delete each session's folder once it's summarised, unless it differed.
+    clean: bool
+    /// Each session's steps, at most 300.
+    steps: usize = 40
+    /// What the results' files are named with.
+    tag: String = "fuzz"
+    /// Build the vanilla agent in the worktree first, as the batches do.
+    build_agent: bool
+    /// Run the sessions without --trace-controls.
+    no_trace: bool
+    /// A differing scenario, `fuzz-SEED-STEPS`, to shrink.
+    shrink: String?
+    /// The most sessions a shrink runs.
+    most_runs: i64 = 80
+}
+
+/// Where a session first differs: the packet's key, `session:SCENARIO/STEP/KIND`, by its step and
+/// kind, with what's said of it.
+pub struct First {
+    pub step: String
+    pub kind: String
+    pub lines: List<String>
+}
+
+/// What a session's output says.
+pub struct Finding {
+    pub name: String
+    /// The `play` line, its count of packets that match and differ.
+    pub play: String
+    /// The first difference, by the earliest of the session's own steps, `fNNN-...`.
+    pub first: First?
+    /// Each packet that differs, by its step and kind.
+    pub keys: List<(String, String)>
+    /// The levels' draws that differ once seeded again.
+    pub draws: List<String>
+    /// What both saved that differs.
+    pub saved: List<String>
+    /// Why the session didn't finish, where it didn't.
+    pub failed: String?
+}
+
+impl Finding {
+    pub fn differs(self) -> bool {
+        return self.first != none or not self.draws.is_empty() or not self.saved.is_empty() or self.failed != none
+    }
+
+    pub fn has(self, step: String, kind: String) -> bool {
+        for (s, k) in self.keys {
+            if s == step and k == kind {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// The step `fNNN-...`'s place, NNN; none for the session's other steps.
+fn step_place(step: String) -> usize? {
+    if step.len() < 5 or not step.starts_with("f") or step.byte_at(4) != 45u8 {
+        return none
+    }
+    return usize.parse(step[1..4].copy())
+}
+
+/// What a session's output says, rig/runner/sessions.calx's report.
+pub fn read_finding(name: String, text: String) -> Finding {
+    let lines = text.lines()
+    var play = String("play: no report")
+    var keys = List<(String, String)>()
+    var first: First? = none
+    var first_place = 1000000usize
+    var draws = List<String>()
+    var saved = List<String>()
+    var failed: String? = none
+    var i = 0usize
+    while i < lines.len() {
+        let line = lines[i].copy()
+        if line.starts_with("play ") {
+            play = line.copy()
+        } else if line.starts_with("sessions: ") and failed == none {
+            failed = some(line.copy())
+        } else if line.contains("seeded again:") and line.contains("differ") {
+            draws.push(line.copy())
+        } else if line.starts_with("saved ") and not line.contains(" PASS") {
+            saved.push(line.copy())
+            if i + 1 < lines.len() and lines[i + 1].starts_with("  ") {
+                saved.push(lines[i + 1].copy())
+            }
+        } else if line.contains("] session:") and not line.contains("(deliberate") {
+            let at = line.find("] session:") ?? 0
+            let rest = line[at + 10..].copy()
+            let key = if let (k, _) = rest.split_once(": ") { k } else { rest.copy() }
+            let parts = key.split("/")
+            if parts.len() >= 3 {
+                let step = parts[1].copy()
+                let kind = parts[2..].join("/")
+                keys.push((step.copy(), kind.copy()))
+                let place = step_place(step.copy()) ?? 999999usize
+                if first == none or place < first_place {
+                    var said: List<String> = [line.trim().copy()]
+                    var j = i + 1
+                    while j < lines.len() and lines[j].starts_with("      ") and said.len() < 6 {
+                        said.push(lines[j].trim().copy())
+                        j += 1
+                    }
+                    first = some(First { step: step, kind: kind, lines: said })
+                    first_place = place
+                }
+            }
+        }
+        i += 1
+    }
+    return Finding { name: name.copy(), play: play, first: first, keys: keys, draws: draws, saved: saved, failed: failed }
+}
+
+/// Runs a calx program in the worktree, with its output and errors as one text.
+fn calx_in(wt: String, argv: List<String>) -> String {
+    let got = match Command.new(find_calx()).args(argv).dir(wt.copy()).stderr(Stdio.Stdout).output() {
+        ok(o) => o,
+        err(e) => die("fuzz: running calx in {wt}: {e}"),
+    }
+    return got.text()
+}
+
+/// The session `name` run against both servers, its output kept as the batches keep theirs.
+fn run_session(a: Args, wt: String, name: String) -> Finding {
+    var argv: List<String> = [String("rig/runner/sessions.calx"), String("--config"), name.copy()]
+    if not a.no_trace {
+        argv.push(String("--trace-controls"))
+    }
+    println("{name}: running")
+    var text = calx_in(wt, argv)
+    text.push_str("session done\n")
+    let file = path.join(a.out.copy(), "sess{a.tag}-{name}.txt")
+    if let err(e) = write_text(file.copy(), text.copy()) {
+        die("fuzz: {file}: {e}")
+    }
+    let found = read_finding(name.copy(), text)
+    let done = path.join(a.out.copy(), "done{a.tag}.txt")
+    if let err(e) = append_text(done.copy(), "done {name}: {found.play}\n") {
+        die("fuzz: {done}: {e}")
+    }
+    return found
+}
+
+/// The steps of the scenario `name`, by their names, as the bot runs them (src/rig/fuzz_steps.calx).
+fn steps_of(wt: String, name: String) -> List<(String, String)> {
+    var out = List<(String, String)>()
+    for line in calx_in(wt, [String("src/rig/fuzz_steps.calx"), name.copy()]).lines() {
+        if let (step, command) = line.split_once("\t") {
+            out.push((step.copy(), command.copy()))
+        }
+    }
+    return out
+}
+
+fn command_of(steps: List<(String, String)>, step: String) -> String? {
+    for (s, c) in steps {
+        if s == step {
+            return some(c.copy())
+        }
+    }
+    return none
+}
+
+/// What's said of a session: where it first differs, and in which step, with what it sends.
+fn told(wt: String, f: Finding) -> List<String> {
+    var out: List<String> = ["{f.name}: {f.play}"]
+    if let why = f.failed {
+        out.push("  failed: {why}")
+    }
+    if let first = f.first {
+        out.push("  first difference: {first.step} {first.kind}")
+        for l in first.lines {
+            out.push("    {l}")
+        }
+        if let command = command_of(steps_of(wt.copy(), f.name.copy()), first.step.copy()) {
+            out.push("  step {first.step}: {command}")
+        }
+    }
+    for d in f.draws {
+        out.push("  draws: {d.trim()}")
+    }
+    for s in f.saved {
+        out.push("  {s.trim()}")
+    }
+    if not f.differs() {
+        out.push("  the same")
+    }
+    return out
+}
+
+/// The folder the scenario `name`'s sessions are in, in the worktree, as sessions.calx names it
+/// (rig/runner/servers.calx, `sessions_dir`).
+fn session_dir(wt: String, name: String) -> String {
+    return path.join(path.join(wt, "build/rig/sessions"), name)
+}
+
+/// Deletes the session folder of the seeded play scenario `name`: made absolute, and only if its
+/// name is the scenario's and it's in a `sessions` folder.
+fn clean_session(a: Args, wt: String, name: String) {
+    if not is_fuzz(name.copy()) {
+        die("fuzz: won't delete the session folder of {name}, which isn't a seeded play scenario")
+    }
+    let dir = match absolute(session_dir(wt, name.copy())) {
+        ok(d) => d,
+        err(e) => die("fuzz: {name}'s session folder: {e}"),
+    }
+    let parent = path.parent_dir(dir.copy()) ?? String()
+    if path.file_name(dir.copy()) != some(name.copy()) or path.file_name(parent) != some(String("sessions")) {
+        die("fuzz: won't delete {dir}, which isn't a session folder")
+    }
+    if not is_dir(dir.copy()) {
+        return
+    }
+    if let err(e) = remove_dir_all(dir.copy()) {
+        report(a, ["{name}: its session folder wasn't deleted: {e}"])
+    }
+}
+
+/// Whether the stop file is in the results' folder.
+fn stopping(a: Args) -> bool {
+    return is_file(path.join(a.out.copy(), STOP_FILE))
+}
+
+/// The wall clock's time in milliseconds.
+fn now_ms() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+/// The time, in milliseconds on the wall clock, when the local time is next `hh_mm`, HH:MM, by the
+/// system's offset from UTC now; none if it isn't a time.
+pub fn deadline(hh_mm: String, now: i64, offset: i32) -> i64? {
+    let (h, m) = hh_mm.split_once(":") else return none
+    let hours = i64.parse(h.copy()) else return none
+    let minutes = i64.parse(m.copy()) else return none
+    if hours < 0 or hours > 23 or minutes < 0 or minutes > 59 or m.len() != 2 {
+        return none
+    }
+    let day: i64 = 86400000
+    let local = now + i64(offset) * 1000
+    let into_day = ((local % day) + day) % day
+    var wait = (hours * 60 + minutes) * 60000 - into_day
+    if wait <= 0 {
+        wait += day
+    }
+    return some(now + wait)
+}
+
+fn report(a: Args, lines: List<String>) {
+    let file = path.join(a.out.copy(), "fuzz{a.tag}.txt")
+    var text = String()
+    for l in lines {
+        println(l)
+        text.push_str(l)
+        text.push('\n')
+    }
+    if let err(e) = append_text(file.copy(), text) {
+        die("fuzz: {file}: {e}")
+    }
+}
+
+/// The scenario of `seed` and `steps` with the steps `keep` says, as a hexadecimal mask, step 0
+/// the lowest bit (src/rig/play_fuzz.calx, `kept`).
+pub fn masked(seed: String, keep: List<bool>) -> String {
+    var digits = String()
+    var d = (keep.len() + 3) / 4
+    var started = false
+    while d > 0 {
+        d -= 1
+        var v = 0u32
+        for b in 0..4usize {
+            let i = d * 4 + b
+            if i < keep.len() and keep[i] {
+                v = v | (1u32 << u32.wrap(b))
+            }
+        }
+        if v != 0 or started or d == 0 {
+            started = true
+            digits.push_str("0123456789abcdef"[usize(v)..usize(v) + 1])
+        }
+    }
+    return "fuzz-{seed}-{keep.len()}-{digits}"
+}
+
+/// Drops steps of the differing scenario `name` while the difference its first is, by its step
+/// and kind, stays: the steps after that one first, then runs of them from half the rest down to
+/// one at a time, as delta debugging does, never that step itself.
+fn shrink(a: Args, wt: String, name: String) {
+    let parts = name[5..].split("-")
+    if parts.len() != 2 {
+        die("fuzz: --shrink takes a scenario with no mask, fuzz-SEED-STEPS, not {name}")
+    }
+    let seed = parts[0].copy()
+    let found = run_session(a.copy(), wt.copy(), name.copy())
+    report(a.copy(), told(wt.copy(), found.copy()))
+    let first = found.first else {
+        report(a.copy(), ["{name}: no packet differs, so there's nothing to shrink"])
+        return
+    }
+    let k = step_place(first.step.copy()) else {
+        report(a.copy(), ["{name}: it first differs in {first.step}, before its own steps, so there's nothing to shrink"])
+        return
+    }
+    var keep = List<bool>()
+    for _ in 0..=k {
+        keep.push(true)
+    }
+    var runs = 1i64
+    var best = masked(seed.copy(), keep.copy())
+    // Whether `best` is a session run here, whose folder --clean deletes once a better one's found.
+    var best_ran = false
+    var size = if k / 2 > 0 { k / 2 } else { 1usize }
+    while size >= 1 and k > 0 and runs < a.most_runs and not stopping(a.copy()) {
+        var i = 0usize
+        while i < k and runs < a.most_runs and not stopping(a.copy()) {
+            var trial = keep.copy()
+            var dropped = 0
+            for j in i..(i + size).min(k) {
+                if trial[j] {
+                    trial[j] = false
+                    dropped += 1
+                }
+            }
+            if dropped > 0 {
+                let candidate = masked(seed.copy(), trial.copy())
+                let got = run_session(a.copy(), wt.copy(), candidate.copy())
+                runs += 1
+                let still = got.has(first.step.copy(), first.kind.copy())
+                report(a.copy(), ["{candidate}: {if still { "still differs" } else { "doesn't" }} in {first.step} {first.kind}"])
+                if still {
+                    if a.clean and best_ran {
+                        clean_session(a.copy(), wt.copy(), best.copy())
+                    }
+                    keep = trial
+                    best = candidate
+                    best_ran = true
+                } else if a.clean {
+                    clean_session(a.copy(), wt.copy(), candidate.copy())
+                }
+            }
+            i += size
+        }
+        size = size / 2
+    }
+    let why = if stopping(a.copy()) { ", stopped by {STOP_FILE}" } else { "" }
+    var lines: List<String> = ["shrunk {name} to {best}, after {runs} sessions{why}:"]
+    for (step, command) in steps_of(wt.copy(), best.copy()) {
+        lines.push("  {step}\t{command}")
+    }
+    report(a, lines)
+}
+
+pub fn main() {
+    let a = Args.parse()
+    let wt = a.worktree.copy() ?? root()
+    if let err(e) = make_dir_all(a.out.copy()) {
+        die("fuzz: {a.out}: {e}")
+    }
+    if a.build_agent {
+        println("building the vanilla agent in {wt}")
+        let got = match Command.new(find_calx()).args([String("oracle/adapter.calx")]).dir(wt.copy()).stderr(Stdio.Stdout).output() {
+            ok(o) => o,
+            err(e) => die("fuzz: building the agent: {e}"),
+        }
+        if not got.status.success() {
+            die("fuzz: the agent didn't build:\n{got.text()}")
+        }
+    }
+    if let name = a.shrink {
+        if not is_fuzz(name.copy()) {
+            die("fuzz: {name} isn't a seeded play scenario, fuzz-SEED-STEPS")
+        }
+        shrink(a.copy(), wt, name.copy())
+        return
+    }
+    if a.steps == 0 or a.steps > 300 {
+        die("fuzz: --steps is 1 to 300")
+    }
+    var until: i64? = none
+    if let hh_mm = a.until {
+        let now = now_ms()
+        until = deadline(hh_mm.copy(), now, unsafe { Timestamp { unix_ms: now }.local_offset() })
+        if until == none {
+            die("fuzz: --until takes a local time, HH:MM, not {hh_mm}")
+        }
+    }
+    let endless = a.forever or until != none
+    var differing = 0
+    var ran = 0
+    var s = a.first
+    loop {
+        if not endless and s >= a.first + a.seeds {
+            break
+        }
+        if stopping(a.copy()) {
+            report(a.copy(), ["stopped before seed {s}: {path.join(a.out.copy(), STOP_FILE)} is there"])
+            break
+        }
+        if let end = until {
+            if now_ms() >= end {
+                report(a.copy(), ["stopped before seed {s}: it's past {a.until.copy() ?? String()}"])
+                break
+            }
+        }
+        let name = "fuzz-{s}-{a.steps}"
+        s += 1
+        if is_dir(session_dir(wt.copy(), name.copy())) {
+            report(a.copy(), ["{name}: skipped, as its session folder is left over from an earlier run"])
+            continue
+        }
+        let found = run_session(a.copy(), wt.copy(), name.copy())
+        ran += 1
+        let differs = found.differs()
+        if differs {
+            differing += 1
+        }
+        report(a.copy(), told(wt.copy(), found))
+        if a.clean and not differs {
+            clean_session(a.copy(), wt.copy(), name.copy())
+        }
+    }
+    report(a.copy(), ["{differing} of {ran} seeds run differ"])
+}

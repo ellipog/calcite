@@ -285,6 +285,7 @@ The scenarios:
 | `spider` | `skeleton`'s steps, on the spider fixture's pillar: it stands while the spider climbs to it and bites it ([D460](../docs/decisions.md)) |
 | `creeper` | `skeleton`'s steps, on the creeper fixture's pillar: it stands while the creeper comes to the pillar's foot ([D461](../docs/decisions.md)) |
 | `enderman` | In survival with empty hands on the enderman fixture's pillar, its steps by the server's clock from once it's loaded: at 110 it turns east and 46 degrees down, staring at the enderman's eyes; at 250 a mark as the enderman, angry, comes back for it; it leaves at 400 ([D462](../docs/decisions.md)) |
+| `fuzz-SEED-STEPS` | STEPS steps drawn from SEED, one every 20 ticks by the server's clock, on the fuzz fixture's flat world; `fuzz-SEED-STEPS-MASK` runs those the hexadecimal MASK keeps ([seeded random play](#seeded-random-play), CAL-530) |
 
 The bot cuts its session into steps, `login`, `configuration`, `join`, `walk`, `chat`, `command` and `leave`, and ends a step once the server has sent nothing for a second but its clock and entities' moves, which vanilla's mobs keep sending as long as they wander where Calcite has no mobs yet ([D377](../docs/decisions.md)); `watch` has `login`, `configuration`, `watch` and `leave`, and ends `watch` at the server's time; `creative` has `login`, `configuration`, `join`, `creative` and `leave`; `clicks` has `login`, `configuration`, `join`, a step for each click, and `leave`. The vanilla adapter's [`SessionDump`](../oracle/vanilla-adapter/README.md#reading-sessions) reads both servers' packets with vanilla's own codecs, so the bot's reading agrees with neither server on a mistake, and [`sessiondiff.calx`](runner/sessiondiff.calx) lines each step's packets up by kind, as `diff` lines up text, a block event or a sound by where it is too, so a piston's run of them, the same two kinds over and over, lines up event by event ([D352](../docs/decisions.md)). Two lined-up packets match when their values are the same tree and their bytes are the same. What depends on timing rather than on the server is taken out first:
 
@@ -298,13 +299,98 @@ The bot cuts its session into steps, `login`, `configuration`, `join`, `walk`, `
 - **Entities.** What an entity other than the bot is sent comes on its own clock, from the tick it came in, as its tracker runs every so many ticks, so a step that ends a second after the bot last heard anything else ends between two of them where the clock has it. Each entity's packets are lined up across the session instead, by its ID ([D390](../docs/decisions.md)): its coming, its data, its going and its pickup in the order it was sent them, which must be the same, apart from those its moves, in theirs, and its head's turns, `rotate_head`, which its tracker sends on the moves' clock, in theirs. Two entities that came in different ticks, as the bot's packets fell between the server's ticks, meet, merge or are picked up a tick or two apart on each server, so where its state comes among its moves, and how many moves it's sent before it goes, aren't the server's to fix: one side's moves may go on past the other's by as many as 6, three of an item tracker's runs.
 - **What vanilla draws.** The session ID a server draws as it starts, which `login_finished` carries, the time on a chat message without a signature, a sound's seed, which vanilla draws from a random seeded afresh as it starts, and a player's latency, how long their client took to answer a keep-alive, 0 or 1 milliseconds on one machine ([D558](../docs/decisions.md)), are left out of both sides, and so are the milliseconds on the wall clock a game test took, in its `passed!` line ([D1144](../docs/decisions.md)).
 
-Each packet that differs is keyed `session:SCENARIO/STEP/KIND`, such as `session:join/configuration/custom_payload`, which a file in [`differences/`](differences/) can cover, with `*` for any scenario. The status scenario and the login and configuration steps are the suites the Phase 4 gate needs (`G4.2`): `sessions.calx` exits with 1 if one of them has a difference no file covers, or if the bot's saved data differs after a configuration that gives it some. Play is reported, not gated, until Calcite sends what vanilla sends there. After a configuration that loads a fixture, what both servers saved of the fixture's chunks, from -1, -1 to 0, 0, is compared by [`savediff.calx`](runner/savediff.calx) ([D384](../docs/decisions.md)), reported, not gated: each block's state, by its place, not by how its section's palette is written, each block entity by its position, the block and fluid ticks waiting, as sets, the heightmaps and the rest of each chunk's tags, and the light. So are their entity chunks, each chunk's entities by their UUIDs in the order it saved them, and each entity's tags but those that tell when the server stopped, an item's age and its motion ([D391](../docs/decisions.md)). `LastUpdate` and `InhabitedTime` are left out, as the bot's steps land on different game times on the two servers, and so is the section below the world's sky layer of 0s, which vanilla gives some chunks and not others (see "The sky under the world"). Both servers save a chunk marked unsaved soon after by the game time, 50 milliseconds a tick, 10 seconds at the soonest after it last was, vanilla's `ChunkMap` as the agent has it and Calcite with `level-random-seed`, which saves those made full or lit that way too, as vanilla does; by their own clocks the saves came at different ticks on each. As neither marks a chunk unsaved for a scheduled tick, made or run, a chunk's waiting ticks are saved as they were when it last was ([D673](../docs/decisions.md)). After `dig`, `dig_creative`, `place`, `place_creative`, `use`, `use_items`, `use_books`, `use_containers` and `crafts`, every chunk both saved is the same. A run of every scenario also notes a difference file whose session cases covered nothing, as `score` does.
+Each packet that differs is keyed `session:SCENARIO/STEP/KIND`, such as `session:join/configuration/custom_payload`, which a file in [`differences/`](differences/) can cover, with `*` for any scenario. The status scenario and the login and configuration steps are the suites the Phase 4 gate needs (`G4.2`): `sessions.calx` exits with 1 if one of them has a difference no file covers, or if the bot's saved data differs after a configuration that gives it some. Play is reported, not gated, until Calcite sends what vanilla sends there. After a configuration that loads a fixture, what both servers saved of the fixture's chunks, from -1, -1 to 0, 0, is compared by [`savediff.calx`](runner/savediff.calx) ([D384](../docs/decisions.md)), reported, not gated: each block's state, by its place, not by how its section's palette is written, each block entity by its position, the block and fluid ticks waiting, as sets, the heightmaps and the rest of each chunk's tags, and the light. So are their entity chunks, each chunk's entities by their UUIDs in the order it saved them, and each entity's tags but those that tell when the server stopped, an item's age and its motion ([D391](../docs/decisions.md)). `LastUpdate` and `InhabitedTime` are left out, as the bot's steps land on different game times on the two servers, and so is the section below the world's sky layer of 0s, which vanilla gives some chunks and not others (see "The sky under the world"). Both servers save a chunk marked unsaved soon after by the game time, 50 milliseconds a tick, 10 seconds at the soonest after it last was, vanilla's `ChunkMap` as the agent has it and Calcite with `level-random-seed`, which saves those made full or lit that way too, as vanilla does; by their own clocks the saves came at different ticks on each. As neither marks a chunk unsaved for a scheduled tick, made or run, a chunk's waiting ticks are saved as they were when it last was ([D673](../docs/decisions.md)). Where the two saved a chunk at different game times, as when one's light marked it unsaved after the other's last save, the earlier file still holds ticks the later one's server has run, so only the ticks due from the later save on are compared (CAL-530). After `dig`, `dig_creative`, `place`, `place_creative`, `use`, `use_items`, `use_books`, `use_containers` and `crafts`, every chunk both saved is the same. A run of every scenario also notes a difference file whose session cases covered nothing, as `score` does.
 
 Status, login and configuration pass in every configuration, with the server's [brand](differences/brand.md) the one deliberate difference. Play matches in its positions, where the player spawns among them, its chat, the unknown command's answer and every chunk on the flat world, 166 packets ([D343](../docs/decisions.md)), and differs where Calcite has yet to do what vanilla does, each with the phase that brings it:
 
 - the recipe book's recipes, the command tree and advancements (Phase 6); `update_recipes` is the same since ([D385](../docs/decisions.md)); the player's entity data, health and experience are the same since [D380](../docs/decisions.md)
 
 On the saved world, the two servers read the same chunks and light them the same: 73 of the 81 match byte for byte, light included. A step's chunks that differ are reported as the first, then the rest grouped by the fields they differ in. Six differ only by their block entities (Phase 6). Two hold the round trip's sand and water, whose ticks wait in the save: vanilla runs them as the player joins, so its sand falls and its water spreads, with the light and heightmaps that change with them, where Calcite ticks no blocks yet (Phase 6). Vanilla also sends light updates for the chunks at the edge of what it's lit, which carry the light their chunk packets did, and others with the block changes of water flowing in caves ([D184](../docs/decisions.md)). Its mobs and the round trip's entities keep moving, so its join step never goes quiet and ends at the bot's timeout.
+
+## Seeded random play
+
+The hand-written scenarios reach what someone thought to write. Seeded random play (CAL-530) draws a session's steps from a seed instead, so it reaches mobs, items, blocks and their states, effects and rules no scenario names, in orders no one would write, and the rig compares the two servers on them as on any scenario: every packet, the levels' draws and what both save.
+
+```sh
+calx rig/runner/fuzz.calx --worktree WT --out DIR --seeds 5 --steps 40
+calx rig/runner/fuzz.calx --worktree WT --out DIR --shrink fuzz-3-40
+calx src/rig/fuzz_steps.calx fuzz-3-40            # a scenario's steps, a line each
+```
+
+A scenario is `fuzz-SEED-STEPS`: the first STEPS steps, at most 300, that SEED draws, each 20 ticks after the last by the server's clock, as `talks` runs a hand-written scenario's. [`src/rig/play_fuzz.calx`](../src/rig/play_fuzz.calx) draws them with SplitMix64 in the bot itself, so both servers get the same steps, and a seed gives the same ones on every machine. Each step is named for its place and what it does, `f012-summon`, so a difference's key, `session:fuzz-3-40/f012-summon/add_entity`, says which step it's in. A seed's first steps are the same whatever STEPS is, so a longer session goes on from a shorter one.
+
+What a step does, drawn with these weights:
+
+| Action | Weight | What it sends |
+| --- | --- | --- |
+| summon | 14 | `summon` of any entity type but the player, the dragon, the wither and the wreckers below, at a column within 3 blocks of the spawn or at the bot. A third have no data, `fNNN-summon-bare`, which `summon` finalizes as a spawn, `finalizeSpawn`, with its equipment and variant, as it doesn't a mob given data; the rest have data drawn for them: no AI, a baby's age, `IsBaby`, its variant as its kind saves it (wolf and cat variants, pig, cow, chicken and frog climates, sheep colours and shearing, parrot, axolotl, llama, horse, fox, mooshroom, rabbit, panda genes, tropical fish patterns, slime sizes, a charged creeper's fuse, a villager's profession, type and level), a name, glowing, silent, invulnerable, persistent, no gravity, fire, health, motion, a turn, equipment of any items in any of its slots, and a rider with its own data; sometimes a wait to watch it |
+| egg | 5 | A spawn egg of any kind used on the grass, or on a mob of its kind, which makes a baby |
+| give-use | 12 | Any item, 1 to 64 of it, used on a block's top or side, on something summoned, sneaking or not, or in the air facing a way drawn, sometimes let go of after |
+| set | 8 | `setblock` of any block but the portals and gateway, each of its properties a value drawn from its own, sometimes with `destroy` |
+| place | 5 | A block's item placed on the grass or on a block set before, sometimes sneaking |
+| break | 6 | A block dug at, set to air with `destroy`, or a box filled with air or any block |
+| attack | 8 | One to three hits on something summoned, or on the `k`th mob sent, sometimes with any weapon, tool or armor piece first |
+| move | 7 | A move to a column of the ground the bot stands on, or a turn, each after the ground is put back (below); a hotbar slot held (`#hold`), a sneak, a drop (`#drop`) or a swing at the air (`#punch`) |
+| rule | 3 | Any game rule but `respawn_radius`, past 0 of which a respawn lands where a random of vanilla's no seed sets draws, by `gamerule` or the client's screen (`#game-rule`), true or false, or a number from its least to a little past twice its default |
+| time | 4 | `time set`, to a marker or a number, `time add`, `time rate`, `time query`, or the weather, with a duration or without |
+| effect | 5 | Any effect, for seconds or forever, of any amplifier to 4, on the bot or something summoned, sometimes hidden; or effects cleared |
+| enchant | 4 | Gear held and enchanted by `enchant`, which may refuse it, or made with up to three enchantments of any level to 10, in a hand or worn |
+| feed | 5 | Two animals of a kind that breeds summoned side by side, the food it breeds or is tamed with given, both fed, then a wait as they breed |
+| container | 6 | Any block with a menu set by the bot, with any items in it, opened, clicked in one to four times with any click type, and closed |
+| projectile | 6 | A bow drawn and let go, a crossbow loaded with arrows or rockets and shot, a trident thrown, or something thrown: snowballs, eggs, pearls, splash and lingering potions of any potion, bottles o' enchanting, wind charges, rockets |
+| wait | 3 | `#wait` one to four seconds |
+| mode | 3 | Survival, creative or adventure |
+| difficulty | 1 | By `difficulty` or the client's screen |
+| pick | 2 | A block, with its data or not, or a mob, picked as a middle click picks it |
+| ride | 2 | Something rideable summoned, ridden by `ride`, and got off, then a move back onto the ground |
+| kill | 1 | All but the bot, or one kind |
+
+The types, items, blocks, block states, effects, potions, professions and villager types come from vanilla's own registries as Calcite has them from its data, `registry.builtin` and `world.blocks`, and the game rules from `world.game_rule_map`. Enchantments and mob variants, which vanilla's data pack defines, are listed in the generator. Nothing is ever hit or used that has the server disconnect the bot for it, an item, an orb or an arrow, `handleAttack`.
+
+Two things would end a session early, so the steps keep clear of them:
+
+- **Floating.** A move or a turn with nothing but air about the bot, in survival or adventure, starts the count that has the server kick it, `clientIsFloating`; the bot never falls, as a client would. Every move goes to a column of the ground the bot stands on, the 3×3 about the spawn, and every move and turn comes after a step that puts that ground back where it's gone, `fill -1 -61 -1 1 -61 1 minecraft:grass_block keep`, named `fNNN-ground`. Everything else may still dig, break, fill or blow up any block, the bot's ground too, and the bot plays in survival and adventure as much as in creative.
+- **Wrecks.** TNT, lightning bolts, TNT minecarts and end crystals are never drawn as summons or riders. Instead one summon in 25, while the session has none, is its one wrecker of those four, 12 to 14 blocks east of the spawn, past where the strongest of their blasts, an end crystal's, reaches the bot's ground, then a wait to watch it, named `fNNN-wrecker`.
+
+The configuration of `fuzz-SEED-STEPS` is its own, named for it, so each seed's sessions are in a folder of their own under `build/rig/sessions/`: the [fuzz fixture](fixtures/fuzz.txt)'s flat world, the bot an operator in creative mode with nothing in its hands at the spawn, on normal difficulty, with no natural spawning and no advancement messages, at a view of 3, taped, and comparing what the bot saves with its health, food and effects. `--config fuzz` runs `fuzz-1-40`.
+
+### Running seeds
+
+[`fuzz.calx`](runner/fuzz.calx) runs each seed's scenario through `sessions.calx --config fuzz-SEED-STEPS --trace-controls` in the worktree given, as a batch runs its sessions, from `--first` (1) for `--seeds` (5) seeds of `--steps` (40). Each session's output goes to `DIR/sessTAG-NAME.txt` and a line `done NAME: play ...` to `DIR/doneTAG.txt`, the tag `fuzz` unless `--tag` says otherwise; `--no-trace` runs without the traces, and `--build-agent` builds the vanilla agent in the worktree first, `calx oracle/adapter.calx`. For each seed it writes to `DIR/fuzzTAG.txt`, and prints:
+
+- its `play` line;
+- the first packet that differs, by the earliest of its own steps, with what differs in it, and what that step sends;
+- the levels' draws that differ once seeded again;
+- what both saved that differs;
+- why the session didn't finish, where it didn't.
+
+The worktree is a checkout of the commit to test, with the vanilla adapter built in it (`calx oracle/adapter.calx`, or `--build-agent`) and calx on PATH or in `CALX`. The sessions build Calcite and the bot in it themselves. A session of 40 steps takes about a minute of play on each server, past their starts.
+
+A seed whose session folder, `build/rig/sessions/fuzz-SEED-STEPS` in the worktree, is left over from an earlier run is skipped, with a line saying so. A seed that's run again, to check a fix, needs its folder deleted first.
+
+### Long runs
+
+```sh
+calx rig/runner/fuzz.calx --worktree WT --out DIR --first 1000 --forever --clean
+calx rig/runner/fuzz.calx --worktree WT --out DIR --first 1000 --until 07:30 --clean
+```
+
+- `--forever` goes on to the next seed after each, past `--seeds`; `--until HH:MM` does till the local clock next says that time, checked before each session, so the last one can run past it.
+- Each seed's summary is added to `DIR/fuzzTAG.txt` as it's done, and the run's last line there says how many of the seeds it ran differ.
+- A file `DIR/fuzz.stop` stops it between sessions: the one running finishes and is summarised, and it stops before the next, `stopped before seed N`. It stops a shrink between its tries the same way. It's left there, so a run started while it's there stops at once; delete it to run again.
+- `--clean` deletes a session's folder under `build/rig/sessions/` once it's summarised, unless it differed in any way: a packet, a draw, what's saved, or a session that didn't finish. In a shrink it deletes each try that didn't keep the difference, and each kept one once a smaller one's found, leaving the seed's own session and the last one kept. Without it, each session's two worlds stay.
+
+### Shrinking
+
+A seed that differs is shrunk to the fewest steps that still differ the same way: steps are dropped while the first difference, by its step and its packet's kind, stays.
+
+```sh
+calx rig/runner/fuzz.calx --worktree WT --out DIR --shrink fuzz-3-40 [--most-runs 80]
+```
+
+It runs `fuzz-3-40` and finds its first difference, `f012-summon/add_entity` say. The steps after `f012` can't have made it, so it keeps steps 0 to 12, then tries dropping runs of the rest, half of them at a time, then a quarter, down to one at a time, never step 12 itself, as delta debugging does: a drop is kept where the session still has a packet of that kind differing in that step. Each try is a session of its own, `fuzz-3-13-MASK`, whose hexadecimal MASK has bit `i`, the last digit's lowest first, set for each step kept, so `fuzz-3-13-1005` runs steps 0, 2 and 12. A step's text never depends on which others are kept: the whole list is drawn, then the mask picks from it. It stops after `--most-runs` sessions, and prints the scenario it got to with its steps, which are the repro: a hand-written scenario of those steps, or the masked name itself, `--config fuzz-3-13-1005`, runs them again.
+
+To shrink by hand, run masked names with `sessions.calx --config` and read where they differ, and `fuzz_steps.calx` with the same name lists the steps each runs. Each name's sessions keep a folder, so a long shrink without `--clean` leaves many under `build/rig/sessions/`; they can go once it's done.
 
 ## Fixture worlds
 
@@ -1040,6 +1126,8 @@ calx test rig/runner/tests/test_sessiondiff.calx  # the protocol suites' compari
 calx test rig/runner/tests/test_savediff.calx     # the save comparison
 calx test rig/runner/tests/test_tapediff.calx     # the RNG tapes lined up
 calx test rig/runner/tests/test_sessions.calx     # the suites' configurations and what they compare saved
+calx test rig/runner/tests/test_fuzz.calx         # seeded random play's runner
+calx src/test/play_fuzz.calx                      # seeded random play's steps, the same for a seed
 ```
 
 The runner's tests never need the vanilla jar. They cover:

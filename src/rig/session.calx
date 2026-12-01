@@ -130,6 +130,9 @@
 /// - `zombie`: in survival with empty hands at the zombie fixture's spawn, its steps from once it's
 ///   loaded: Rot, a zombie with his AI, takes it up, comes for it and hits it; it hits him back
 ///   once, then he hits it till it dies, and it leaves dead (CAL-159).
+/// - `fuzz-SEED-COUNT` and `fuzz-SEED-COUNT-MASK`: seeded random play, COUNT steps drawn from
+///   SEED by `rig.play_fuzz`, those the hexadecimal MASK keeps, each in a step named for its
+///   place, `fNNN-what`, 20 ticks after the last by the server's clock (CAL-530).
 ///
 /// OUT gets each packet in the order it came: its state's number, as vanilla's
 /// `ConnectionProtocol` orders them from handshake at 0, its length as 4 bytes, big-endian, then
@@ -156,6 +159,7 @@ import protocol.state.{State, Bound}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.builtin.{builtin_entries, builtin_names}
+import rig.play_fuzz.{fuzz_name, scenario_steps}
 import resources.identifier.{Identifier}
 import server.chunks.{in_view_count}
 import server.gate.{ack_channel}
@@ -842,15 +846,16 @@ impl Bot {
             Dug.Mark(at, step) => self.timed.push((at, String(step), Timed.Mark)),
             Dug.RawAt(bytes, at, step) => self.timed.push((at, String(step), Timed.Raw(bytes.copy()))),
             Dug.CommandCartAt(k, track, command, at, step) => self.timed.push((at, String(step), Timed.CommandCart(k, track, command.copy()))),
-            Dug.CommandAt(text, at, step) => self.timed.push((at, String(step), Timed.Command(String(text)))),
+            Dug.Named(at, name) => self.timed.push((at, name.copy(), Timed.Mark)),
+            Dug.CommandAt(text, at, step) => self.timed.push((at, String(step), Timed.Command(text.copy()))),
             Dug.CommandsAt(text, at, step) => {
-                let all = String(text)[5..String(text).len()].split(";")
+                let all = text[5..].split(";")
                 for (k, one) in all.enumerate() {
                     let named = if k == 0 { String(step) } else { String() }
                     self.timed.push((at, named, Timed.Command(one.copy())))
                 }
             },
-            Dug.SuggestAt(text, at, step) => self.timed.push((at, String(step), Timed.Suggest(String(text)))),
+            Dug.SuggestAt(text, at, step) => self.timed.push((at, String(step), Timed.Suggest(text.copy()))),
             Dug.DropAt(at, step) => self.timed.push((at, String(step), Timed.Drop)),
             Dug.TurnAt(y_rot, x_rot, at, step) => self.timed.push((at, String(step), Timed.Turn(y_rot, x_rot))),
             Dug.CloseAt(at, step) => self.timed.push((at, String(step), Timed.Close)),
@@ -1591,13 +1596,15 @@ enum Dug {
     // A command typed, which a step that waits sends for the server's answer (CAL-148), and one
     // typed at a game time, in a step of the name given (CAL-165).
     Command(str)
-    CommandAt(str, i64, str)
+    CommandAt(String, i64, str)
     // Commands typed in one tick, after `#all `, split at `;`, the first in a step of the name
     // given (D709).
-    CommandsAt(str, i64, str)
+    CommandsAt(String, i64, str)
     // A request for the suggestions for what's typed, with its `/`, at a game time, in a step of
     // the name given (CAL-165).
-    SuggestAt(str, i64, str)
+    SuggestAt(String, i64, str)
+    // A step of the name given, made as the session runs, begun at a game time (CAL-530).
+    Named(i64, String)
     // A move to x, y, z on the ground, made in a tick of its own.
     Move(f64, f64, f64)
     // A use of the main hand's stack on the `k`th sheep the server sent, or the `k`th cow, at a
@@ -1922,6 +1929,10 @@ fn on_side(x: i32, y: i32, z: i32, face: i32, up: f32, n: i32) -> Dug {
 // The steps of the scenario, if it's `dig`, `dig-creative`, `place`, `place-creative`, `use`,
 // `use-items`, `use-books`, `use-containers` or `crafts`, or none.
 fn steps_of(scenario: String) -> List<Dig> {
+    // Seeded random play's, drawn from its name (CAL-530).
+    if scenario.starts_with("fuzz-") {
+        return talks_named(scenario_steps(scenario))
+    }
     if scenario == "dig" or scenario == "dig-creative" {
         return digs(scenario == "dig-creative")
     }
@@ -20640,392 +20651,425 @@ fn talks(steps: List<(str, str)>) -> List<Dig> {
     // The uses' sequence numbers (D574).
     var sequence = 100
     for (command, step) in steps {
-        if String(command).starts_with("/") {
-            packets.push(Dug.SuggestAt(command, at, step))
-        } else if String(command).starts_with("#use ") {
-            sequence += 1
-            let (x, y, z) = use_place(command)
-            packets.push(Dug.UseOnAt(x, y, z, sequence, at, step))
-        } else if String(command).starts_with("#use-north ") {
-            // A use of the main hand on the north face of the block at x, y, z (CAL-354).
-            sequence += 1
-            let (x, y, z) = use_place(command)
-            packets.push(Dug.UseSideAt(x, y, z, sequence, at, step))
-        } else if String(command).starts_with("#use-mob ") or String(command).starts_with("#sneak-use-mob ") {
-            // A use of the main hand on the `k`th mob of any kind (CAL-179), sneaking or not.
-            let parts = String(command).split_whitespace()
-            let k = if parts.len() == 2 { usize.parse(parts[1].copy()) ?? 0 } else { 0 }
-            packets.push(Dug.UseMob(k, String(command).starts_with("#sneak-"), at, step))
-        } else if command == "#sneak" or command == "#unsneak" {
-            // Shift held, or let go, `ServerboundPlayerInput` (CAL-179).
-            packets.push(Dug.ShiftAt(command == "#sneak", at, step))
-        } else if String(command).starts_with("#paddle ") {
-            // The paddles worked, 1 for a paddle that's worked, left then right (CAL-315).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 3 {
-                packets.push(Dug.PaddleAt(parts[1] == "1", parts[2] == "1", at, step))
-            }
-        } else if String(command).starts_with("#input ") {
-            // The keys held, `ServerboundPlayerInput`'s flags (CAL-179).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 2 {
-                packets.push(Dug.InputAt(u8.parse(parts[1].copy()) ?? 0u8, at, step))
-            }
-        } else if String(command).starts_with("#ride ") {
-            // What the bot steers moved from x, y, z by dz along z each client tick, n of them,
-            // each on the ground (CAL-179).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 6 {
-                let x = f64.parse(parts[1].copy()) ?? 0.0
-                let y = f64.parse(parts[2].copy()) ?? 0.0
-                let z = f64.parse(parts[3].copy()) ?? 0.0
-                let dz = f64.parse(parts[4].copy()) ?? 0.0
-                let n = i32.parse(parts[5].copy()) ?? 0
-                for k in 1..=n {
-                    packets.push(Dug.RideAt(x, y, z + dz * f64(k), true, at, if k == 1 { step } else { "" }))
-                }
-            }
-        } else if String(command).starts_with("#charge ") {
-            // The bot moved from x, y, z by dz along z each client tick, n of them, each on the
-            // ground, as it runs with a spear readied (CAL-214).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 6 {
-                let x = f64.parse(parts[1].copy()) ?? 0.0
-                let y = f64.parse(parts[2].copy()) ?? 0.0
-                let z = f64.parse(parts[3].copy()) ?? 0.0
-                let dz = f64.parse(parts[4].copy()) ?? 0.0
-                let n = i32.parse(parts[5].copy()) ?? 0
-                var path = List<(f64, f64, f64)>()
-                for k in 1..=n {
-                    path.push((x, y, z + dz * f64(k)))
-                }
-                packets.push(Dug.RunAt(path, at, step))
-            }
-        } else if String(command).starts_with("#move ") {
-            // A move to x, y, z on the ground in one client tick (CAL-179).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 4 {
-                let x = f64.parse(parts[1].copy()) ?? 0.0
-                let y = f64.parse(parts[2].copy()) ?? 0.0
-                let z = f64.parse(parts[3].copy()) ?? 0.0
-                packets.push(Dug.MoveAt(x, y, z, true, at, step))
-            }
-        } else if String(command).starts_with("#hit-mob ") {
-            // A hit on the `k`th mob `HitZombie` counts (CAL-177).
-            let parts = String(command).split_whitespace()
-            let k = if parts.len() == 2 { usize.parse(parts[1].copy()) ?? 0 } else { 0 }
-            packets.push(Dug.HitZombie(k, at, step))
-        } else if String(command).starts_with("#hit-kind ") {
-            // A hit on the `k`th entity of a type, by its name, the server sent (CAL-465).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 3 {
-                let k = usize.parse(parts[2].copy()) ?? 0
-                packets.push(Dug.HitKindAt(parts[1].copy(), k, at, step))
-            }
-        } else if String(command).starts_with("#use-kind ") or String(command).starts_with("#sneak-use-kind ") {
-            // A use of the `k`th entity of a type, by its name, the server sent (CAL-469).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 3 {
-                let k = usize.parse(parts[2].copy()) ?? 0
-                packets.push(Dug.UseKindAt(parts[1].copy(), k, String(command).starts_with("#sneak-"), at, step))
-            }
-        } else if String(command).starts_with("#hit-any ") {
-            // A hit on the `k`th mob of any kind (CAL-179).
-            let parts = String(command).split_whitespace()
-            let k = if parts.len() == 2 { usize.parse(parts[1].copy()) ?? 0 } else { 0 }
-            packets.push(Dug.HitAnyAt(k, at, step))
-        } else if String(command).starts_with("#hit-move ") {
-            // A hit on the `k`th mob `HitZombie` counts, then a move to x, y, z on the ground, in
-            // the same client tick, before its goals see the hit (CAL-179).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 5 {
-                let k = usize.parse(parts[1].copy()) ?? 0
-                let x = f64.parse(parts[2].copy()) ?? 0.0
-                let y = f64.parse(parts[3].copy()) ?? 0.0
-                let z = f64.parse(parts[4].copy()) ?? 0.0
-                packets.push(Dug.HitZombie(k, at, step))
-                packets.push(Dug.MoveAt(x, y, z, true, at, ""))
-            }
-        } else if String(command).starts_with("#dig ") {
-            // `START_DESTROY_BLOCK` on the block at x, y, z (CAL-177).
-            sequence += 1
-            let (x, y, z) = use_place(command)
-            packets.push(Dug.DigAt(x, y, z, sequence, at, step))
-        } else if String(command).starts_with("#throw-off ") {
-            // `#throw`'s with the off hand (CAL-214).
-            sequence += 1
-            let (y_rot, x_rot) = throw_aim(command)
-            packets.push(Dug.UseItemTurnedAt(1, sequence, y_rot, x_rot, at, step))
-        } else if String(command).starts_with("#throw ") {
-            sequence += 1
-            let (y_rot, x_rot) = throw_aim(command)
-            packets.push(Dug.UseItemTurnedAt(0, sequence, y_rot, x_rot, at, step))
-        } else if String(command).starts_with("#hop ") {
-            let (up, down) = hop_paths(command)
-            moves_at(up, at, step, mut packets)
-            moves_at(down, at + 20, "", mut packets)
-        } else if String(command) == "#use-bed" or String(command) == "#use-straw" {
-            sequence += 1
-            let z = if String(command) == "#use-bed" { 20 } else { 22 }
-            packets.push(Dug.UseOnAt(21, -60, z, sequence, at, step))
-        } else if String(command) == "#use-frame" {
-            sequence += 1
-            packets.push(Dug.UseOnAt(-1, -60, 1, sequence, at, step))
-        } else if String(command) == "#eye-frame" or String(command) == "#eye-up" {
-            sequence += 1
-            let (y_rot, x_rot) = if String(command) == "#eye-frame" { (45.0f32, 38.0f32) } else { (0.0f32, -90.0f32) }
-            packets.push(Dug.UseItemTurnedAt(0, sequence, y_rot, x_rot, at, step))
-        } else if String(command) == "#release" {
-            packets.push(Dug.ReleaseAt(at, step))
-        } else if String(command).starts_with("#turn ") {
-            // A turn to a yaw and pitch, which a player's head follows (CAL-214).
-            let (y_rot, x_rot) = throw_aim(command)
-            packets.push(Dug.TurnAt(y_rot, x_rot, at, step))
-        } else if String(command) == "#stab" {
-            // A jab with what the main hand holds, `STAB` (CAL-214).
-            packets.push(Dug.StabAt(at, step))
-        } else if String(command) == "#leave-bed" {
-            packets.push(Dug.LeaveBedAt(at, step))
-        } else if String(command).starts_with("#click ") {
-            // A click on the open menu's slot, with a button and an input, `ClickType`'s ordinal,
-            // saying no slot changed and nothing carried, so the server sends what did (CAL-179).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 4 {
-                let slot = i16.parse(parts[1].copy()) ?? 0i16
-                let button = i8.parse(parts[2].copy()) ?? 0i8
-                let input = i32.parse(parts[3].copy()) ?? 0
-                packets.push(Dug.ClickAt(press(slot, button, input, [], nothing()), at, step))
-            }
-        } else if String(command).starts_with("#creative-drop ") {
-            // An item thrown out of a creative inventory `n` times in the one tick, `#creative-drop
-            // item count n`, each a `ServerboundSetCreativeModeSlot` with slot -1, the step marked
-            // at the first alone (CAL-496).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 4 {
-                let count = i32.parse(parts[2].copy()) ?? 1
-                let n = i32.parse(parts[3].copy()) ?? 1
-                for i in 0..n {
-                    packets.push(Dug.CreativeAt(-1i16, parts[1].copy(), count, at, if i == 0 { step } else { "" }))
-                }
-            }
-        } else if String(command).starts_with("#bundle-select ") {
-            // A bundle's item selected in the open menu, by the menu's slot and the item's place,
-            // -1 for none (CAL-446).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 3 {
-                packets.push(Dug.BundleSelectAt(i32.parse(parts[1].copy()) ?? 0, i32.parse(parts[2].copy()) ?? -1, at, step))
-            }
-        } else if String(command).starts_with("#button ") {
-            // A button clicked in the open menu, by its ID, as a stonecutter's recipe's picked
-            // (CAL-338).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 2 {
-                packets.push(Dug.ButtonAt(i32.parse(parts[1].copy()) ?? 0, at, step))
-            }
-        } else if String(command).starts_with("#recipe ") or String(command).starts_with("#recipe-inventory ") {
-            // A recipe placed from the recipe book, by its display's number and `max` or `one`, in
-            // the open menu, or with `#recipe-inventory` the inventory's (CAL-339).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 3 {
-                packets.push(Dug.RecipeAt(i32.parse(parts[1].copy()) ?? 0, parts[2] == "max", parts[0] == "#recipe-inventory", at, step))
-            }
-        } else if String(command).starts_with("#slot-state ") {
-            // A crafter's slot turned on or off, by its place and `on` or `off` (CAL-338).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 3 {
-                packets.push(Dug.SlotStateAt(i32.parse(parts[1].copy()) ?? 0, parts[2] == "on", at, step))
-            }
-        } else if String(command) == "#rename" or String(command).starts_with("#rename ") {
-            // A name typed in an anvil's menu, all after the word, nothing where there's nothing
-            // (CAL-338).
-            let typed = if String(command).len() > 8 { String(command)[8..].copy() } else { String() }
-            packets.push(Dug.RenameAt(typed, at, step))
-        } else if String(command).starts_with("#difficulty ") {
-            // The difficulty chosen from the client's screen, by its ID,
-            // `ServerboundChangeDifficulty` (CAL-446).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 2 {
-                packets.push(Dug.DifficultyAt(i32.parse(parts[1].copy()) ?? 0, at, step))
-            }
-        } else if String(command) == "#lock-difficulty" {
-            // The difficulty locked, `ServerboundLockDifficulty` (CAL-446).
-            packets.push(Dug.LockAt(true, at, step))
-        } else if String(command).starts_with("#game-rule ") {
-            // A game rule set from the client's screen, `#game-rule id value`,
-            // `ServerboundSetGameRule` (CAL-446).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 3 {
-                packets.push(Dug.RuleAt(parts[1].copy(), parts[2].copy(), at, step))
-            }
-
-        } else if String(command).starts_with("#query-block ") {
-            // An op's F3+I on the block at x, y, z, `ServerboundBlockEntityTagQuery` (CAL-446).
-            let (x, y, z) = use_place(command)
-            packets.push(Dug.QueryBlockAt(x, y, z, at, step))
-        } else if String(command).starts_with("#query-mob ") {
-            // An op's F3+I on the `k`th mob, `ServerboundEntityTagQuery` (CAL-446).
-            let parts = String(command).split_whitespace()
-            let k = if parts.len() == 2 { usize.parse(parts[1].copy()) ?? 0 } else { 0 }
-            packets.push(Dug.QueryMobAt(k, at, step))
-
-        } else if String(command).starts_with("#seen-tab ") or String(command) == "#seen-close" {
-            // The advancements screen's tab opened, `#seen-tab id`, or the screen closed,
-            // `ServerboundSeenAdvancements` (CAL-446).
-            let parts = String(command).split_whitespace()
-            let tab: String? = if parts.len() == 2 { some(parts[1].copy()) } else { none }
-            packets.push(Dug.SeenTabAt(tab, at, step))
-
-        } else if String(command).starts_with("#book-tab ") {
-            // A recipe book tab set, `#book-tab tab open filtering`, each 0 or 1,
-            // `ServerboundRecipeBookChangeSettings` (CAL-446).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 4 {
-                packets.push(Dug.BookTabAt(i32.parse(parts[1].copy()) ?? 0, parts[2] == "1", parts[3] == "1", at, step))
-            }
-        } else if String(command).starts_with("#recipe-seen ") {
-            // A highlighted recipe's display looked at, `ServerboundRecipeBookSeenRecipe` (CAL-446).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 2 {
-                packets.push(Dug.RecipeSeenAt(i32.parse(parts[1].copy()) ?? 0, at, step))
-            }
-
-        } else if String(command).starts_with("#book ") or String(command).starts_with("#sign-book ") {
-            // A book and quill in the hotbar slot written, `#book slot` then its pages split by
-            // `|`, or signed, `#sign-book slot title` then its pages, `ServerboundEditBook`
-            // (CAL-446).
-            let signing = String(command).starts_with("#sign-book ")
-            let parts = String(command).split_whitespace()
-            let words = if signing { 3usize } else { 2usize }
-            if parts.len() >= words {
-                var skip = 0usize
-                for i in 0..words {
-                    skip += parts[i].len() + 1
-                }
-                let rest = if String(command).len() > skip { String(command)[skip..].copy() } else { String() }
-                var pages = List<String>()
-                if not rest.is_empty() {
-                    for page in rest.split("|") {
-                        pages.push(page.copy())
-                    }
-                }
-                let title: String? = if signing { some(parts[2].copy()) } else { none }
-                packets.push(Dug.EditBookAt(i32.parse(parts[1].copy()) ?? 0, pages, title, at, step))
-            }
-
-        } else if String(command).starts_with("#pick ") or String(command).starts_with("#pick-data ") {
-            // A middle click on the block at x, y, z, its data asked for with `#pick-data`,
-            // `ServerboundPickItemFromBlock` (CAL-446).
-            let (x, y, z) = use_place(command)
-            packets.push(Dug.PickBlockAt(x, y, z, String(command).starts_with("#pick-data "), at, step))
-        } else if String(command).starts_with("#pick-mob ") {
-            // A middle click on the `k`th mob, `ServerboundPickItemFromEntity` (CAL-446).
-            let parts = String(command).split_whitespace()
-            let k = if parts.len() == 2 { usize.parse(parts[1].copy()) ?? 0 } else { 0 }
-            packets.push(Dug.PickMobAt(k, at, step))
-        } else if String(command).starts_with("#pick-kind ") or String(command).starts_with("#pick-kind-data ") {
-            // A middle click on the `k`th entity of a type, by its name, the server sent, with its
-            // data where `#pick-kind-data` (CAL-485).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 3 {
-                let k = usize.parse(parts[2].copy()) ?? 0
-                packets.push(Dug.PickKindAt(parts[1].copy(), k, String(command).starts_with("#pick-kind-data "), at, step))
-            }
-
-        } else if String(command).starts_with("#sign ") {
-            // A sign's side edited, `ServerboundSignUpdate` (CAL-443): `#sign x y z front|back`
-            // then its four lines, split by `|`.
-            let parts = String(command).split_whitespace()
-            if parts.len() >= 5 {
-                let rest = String(command)[(parts[0].len() + parts[1].len() + parts[2].len() + parts[3].len() + parts[4].len() + 5)..].copy()
-                var lines = List<String>()
-                for l in rest.split("|") {
-                    lines.push(l.copy())
-                }
-                while lines.len() < 4 {
-                    lines.push(String())
-                }
-                packets.push(Dug.SignAt(i32.parse(parts[1].copy()) ?? 0, i32.parse(parts[2].copy()) ?? 0, i32.parse(parts[3].copy()) ?? 0, parts[4] == "front", lines, at, step))
-            }
-
-        } else if String(command) == "#close" {
-            packets.push(Dug.CloseAt(at, step))
-        } else if String(command) == "#open-inventory" {
-            // What the bot rides's inventory opened, `OPEN_INVENTORY` (CAL-179).
-            packets.push(Dug.PlayerCommandAt(5, 0, at, step))
-        } else if String(command).starts_with("#ride-jump ") {
-            // What the bot steers jumped with a strength, `START_RIDING_JUMP` (CAL-179).
-            let parts = String(command).split_whitespace()
-            let strength = if parts.len() == 2 { i32.parse(parts[1].copy()) ?? 0 } else { 0 }
-            packets.push(Dug.PlayerCommandAt(3, strength, at, step))
-        } else if String(command).starts_with("#jump-leap ") {
-            // What the bot steers jumped with a strength, `START_RIDING_JUMP`, and in the same
-            // tick its leap begun, `leap_moves` (CAL-179).
-            let parts = String(command).split_whitespace()
-            if parts.len() == 7 {
-                packets.push(Dug.PlayerCommandAt(3, i32.parse(parts[1].copy()) ?? 0, at, step))
-                leap_moves(parts[2..7], at, mut packets)
-            }
-        } else if String(command).starts_with("#leap ") {
-            let parts = String(command).split_whitespace()
-            if parts.len() == 6 {
-                packets.push(Dug.Mark(at, step))
-                leap_moves(parts[1..6], at, mut packets)
-            }
-        } else if String(command) == "#hit-crystal" {
-            packets.push(Dug.HitCrystalAt(at, step))
-        } else if String(command) == "#hit-dragon" {
-            packets.push(Dug.HitDragonAt(at, step))
-        } else if String(command).starts_with("#hit-part ") {
-            let k = i32.parse(String(command).split_whitespace()[1].copy()) ?? 0
-            packets.push(Dug.HitPartAt(k, at, step))
-        } else if String(command).starts_with("#pearl-") {
-            let (y_rot, x_rot) = pearl_aim(command)
-            sequence += 1
-            packets.push(Dug.UseItemTurnedAt(0, sequence, y_rot, x_rot, at, step))
-            if String(command) == "#pearl-down" {
-                sequence += 1
-                packets.push(Dug.UseItemTurnedAt(0, sequence, y_rot, x_rot, at, "pearl-cooling"))
-            }
-        } else if String(command).starts_with("#all ") {
-            // Commands sent in one tick, split at `;`, the first marked as the step (D709).
-            packets.push(Dug.CommandsAt(command, at, step))
-        } else if String(command).starts_with("#wait ") {
-            // A mark, then `n` seconds' wait in all, not one, by the server's clock, whose time
-            // packets keep the step from its limit, `STEP_LIMIT` (CAL-200, CAL-552).
-            let parts = String(command).split_whitespace()
-            let n = if parts.len() == 2 { i32.parse(parts[1].copy()) ?? 1 } else { 1 }
-            packets.push(Dug.Mark(at, step))
-            at += 20 * i64(n - 1)
-        } else if String(command).starts_with("#command-block ") {
-            packets.push(Dug.RawAt(command_block_edit(String(command)[15..].copy()), at, step))
-        } else if String(command).starts_with("#command-cart ") {
-            // `#command-cart k track command`: the `k`th mob seen, tracking its output where
-            // `track` is 1 (CAL-433).
-            let parts = String(command)[14..].split(" ")
-            var text = String()
-            for i in 2..parts.len() {
-                if i > 2 {
-                    text.push_str(" ")
-                }
-                text.push_str(parts[i])
-            }
-            let k = if parts.len() > 0 { usize.wrap((i32.parse(parts[0].copy()) ?? 0).max(0)) } else { 0 }
-            let track = parts.len() > 1 and parts[1] == "1"
-            packets.push(Dug.CommandCartAt(k, track, text, at, step))
-        } else if String(command).starts_with("#structure-block ") {
-            packets.push(Dug.RawAt(structure_block_edit(String(command)[17..].copy()), at, step))
-        } else if String(command).starts_with("#test-block ") {
-            packets.push(Dug.RawAt(test_block_edit(String(command)[12..].copy()), at, step))
-        } else if String(command).is_empty() {
-            packets.push(Dug.Mark(at, step))
-        } else {
-            packets.push(Dug.CommandAt(command, at, step))
-        }
-        at += 20
+        talk(String(command), step, mut at, mut sequence, mut packets)
     }
     packets.push(Dug.Mark(at, "after"))
     packets.push(Dug.Leave(at + 40))
     return [Dig { name: String(), packets: packets }]
+}
+
+// `talks`' for steps made as the session runs, seeded random play's (CAL-530): each step's name
+// marked at its game time, then what it does, as `talks` does it, in no step of its own.
+fn talks_named(steps: List<(String, String)>) -> List<Dig> {
+    var packets: List<Dug> = [Dug.Mark(100, "mate-joins")]
+    var at: i64 = 140
+    var sequence = 100
+    for (command, step) in steps {
+        packets.push(Dug.Named(at, step.copy()))
+        talk(command.copy(), "", mut at, mut sequence, mut packets)
+    }
+    packets.push(Dug.Mark(at, "after"))
+    packets.push(Dug.Leave(at + 40))
+    return [Dig { name: String(), packets: packets }]
+}
+
+// A step of `talks`, `command`, in a step of the name given, at the game time `at`, which it then
+// moves on 20 ticks, or for `#wait n`, 20 times n; `sequence` is the uses' sequence number.
+fn talk(command: String, step: str, at: mut i64, sequence: mut i32, packets: mut List<Dug>) {
+    if command.starts_with("/") {
+        packets.push(Dug.SuggestAt(command.copy(), at, step))
+    } else if command.starts_with("#use ") {
+        sequence += 1
+        let (x, y, z) = use_place(command)
+        packets.push(Dug.UseOnAt(x, y, z, sequence, at, step))
+    } else if command.starts_with("#use-north ") {
+        // A use of the main hand on the north face of the block at x, y, z (CAL-354).
+        sequence += 1
+        let (x, y, z) = use_place(command)
+        packets.push(Dug.UseSideAt(x, y, z, sequence, at, step))
+    } else if command.starts_with("#use-mob ") or command.starts_with("#sneak-use-mob ") {
+        // A use of the main hand on the `k`th mob of any kind (CAL-179), sneaking or not.
+        let parts = command.split_whitespace()
+        let k = if parts.len() == 2 { usize.parse(parts[1].copy()) ?? 0 } else { 0 }
+        packets.push(Dug.UseMob(k, command.starts_with("#sneak-"), at, step))
+    } else if command == "#sneak" or command == "#unsneak" {
+        // Shift held, or let go, `ServerboundPlayerInput` (CAL-179).
+        packets.push(Dug.ShiftAt(command == "#sneak", at, step))
+    } else if command.starts_with("#paddle ") {
+        // The paddles worked, 1 for a paddle that's worked, left then right (CAL-315).
+        let parts = command.split_whitespace()
+        if parts.len() == 3 {
+            packets.push(Dug.PaddleAt(parts[1] == "1", parts[2] == "1", at, step))
+        }
+    } else if command.starts_with("#input ") {
+        // The keys held, `ServerboundPlayerInput`'s flags (CAL-179).
+        let parts = command.split_whitespace()
+        if parts.len() == 2 {
+            packets.push(Dug.InputAt(u8.parse(parts[1].copy()) ?? 0u8, at, step))
+        }
+    } else if command.starts_with("#ride ") {
+        // What the bot steers moved from x, y, z by dz along z each client tick, n of them,
+        // each on the ground (CAL-179).
+        let parts = command.split_whitespace()
+        if parts.len() == 6 {
+            let x = f64.parse(parts[1].copy()) ?? 0.0
+            let y = f64.parse(parts[2].copy()) ?? 0.0
+            let z = f64.parse(parts[3].copy()) ?? 0.0
+            let dz = f64.parse(parts[4].copy()) ?? 0.0
+            let n = i32.parse(parts[5].copy()) ?? 0
+            for k in 1..=n {
+                packets.push(Dug.RideAt(x, y, z + dz * f64(k), true, at, if k == 1 { step } else { "" }))
+            }
+        }
+    } else if command.starts_with("#charge ") {
+        // The bot moved from x, y, z by dz along z each client tick, n of them, each on the
+        // ground, as it runs with a spear readied (CAL-214).
+        let parts = command.split_whitespace()
+        if parts.len() == 6 {
+            let x = f64.parse(parts[1].copy()) ?? 0.0
+            let y = f64.parse(parts[2].copy()) ?? 0.0
+            let z = f64.parse(parts[3].copy()) ?? 0.0
+            let dz = f64.parse(parts[4].copy()) ?? 0.0
+            let n = i32.parse(parts[5].copy()) ?? 0
+            var path = List<(f64, f64, f64)>()
+            for k in 1..=n {
+                path.push((x, y, z + dz * f64(k)))
+            }
+            packets.push(Dug.RunAt(path, at, step))
+        }
+    } else if command.starts_with("#move ") {
+        // A move to x, y, z on the ground in one client tick (CAL-179).
+        let parts = command.split_whitespace()
+        if parts.len() == 4 {
+            let x = f64.parse(parts[1].copy()) ?? 0.0
+            let y = f64.parse(parts[2].copy()) ?? 0.0
+            let z = f64.parse(parts[3].copy()) ?? 0.0
+            packets.push(Dug.MoveAt(x, y, z, true, at, step))
+        }
+    } else if command.starts_with("#hit-mob ") {
+        // A hit on the `k`th mob `HitZombie` counts (CAL-177).
+        let parts = command.split_whitespace()
+        let k = if parts.len() == 2 { usize.parse(parts[1].copy()) ?? 0 } else { 0 }
+        packets.push(Dug.HitZombie(k, at, step))
+    } else if command.starts_with("#hit-kind ") {
+        // A hit on the `k`th entity of a type, by its name, the server sent (CAL-465).
+        let parts = command.split_whitespace()
+        if parts.len() == 3 {
+            let k = usize.parse(parts[2].copy()) ?? 0
+            packets.push(Dug.HitKindAt(parts[1].copy(), k, at, step))
+        }
+    } else if command.starts_with("#use-kind ") or command.starts_with("#sneak-use-kind ") {
+        // A use of the `k`th entity of a type, by its name, the server sent (CAL-469).
+        let parts = command.split_whitespace()
+        if parts.len() == 3 {
+            let k = usize.parse(parts[2].copy()) ?? 0
+            packets.push(Dug.UseKindAt(parts[1].copy(), k, command.starts_with("#sneak-"), at, step))
+        }
+    } else if command.starts_with("#hit-any ") {
+        // A hit on the `k`th mob of any kind (CAL-179).
+        let parts = command.split_whitespace()
+        let k = if parts.len() == 2 { usize.parse(parts[1].copy()) ?? 0 } else { 0 }
+        packets.push(Dug.HitAnyAt(k, at, step))
+    } else if command.starts_with("#hit-move ") {
+        // A hit on the `k`th mob `HitZombie` counts, then a move to x, y, z on the ground, in
+        // the same client tick, before its goals see the hit (CAL-179).
+        let parts = command.split_whitespace()
+        if parts.len() == 5 {
+            let k = usize.parse(parts[1].copy()) ?? 0
+            let x = f64.parse(parts[2].copy()) ?? 0.0
+            let y = f64.parse(parts[3].copy()) ?? 0.0
+            let z = f64.parse(parts[4].copy()) ?? 0.0
+            packets.push(Dug.HitZombie(k, at, step))
+            packets.push(Dug.MoveAt(x, y, z, true, at, ""))
+        }
+    } else if command.starts_with("#dig ") {
+        // `START_DESTROY_BLOCK` on the block at x, y, z (CAL-177).
+        sequence += 1
+        let (x, y, z) = use_place(command)
+        packets.push(Dug.DigAt(x, y, z, sequence, at, step))
+    } else if command.starts_with("#throw-off ") {
+        // `#throw`'s with the off hand (CAL-214).
+        sequence += 1
+        let (y_rot, x_rot) = throw_aim(command)
+        packets.push(Dug.UseItemTurnedAt(1, sequence, y_rot, x_rot, at, step))
+    } else if command.starts_with("#throw ") {
+        sequence += 1
+        let (y_rot, x_rot) = throw_aim(command)
+        packets.push(Dug.UseItemTurnedAt(0, sequence, y_rot, x_rot, at, step))
+    } else if command.starts_with("#hop ") {
+        let (up, down) = hop_paths(command)
+        moves_at(up, at, step, mut packets)
+        moves_at(down, at + 20, "", mut packets)
+    } else if command == "#use-bed" or command == "#use-straw" {
+        sequence += 1
+        let z = if command == "#use-bed" { 20 } else { 22 }
+        packets.push(Dug.UseOnAt(21, -60, z, sequence, at, step))
+    } else if command == "#use-frame" {
+        sequence += 1
+        packets.push(Dug.UseOnAt(-1, -60, 1, sequence, at, step))
+    } else if command == "#eye-frame" or command == "#eye-up" {
+        sequence += 1
+        let (y_rot, x_rot) = if command == "#eye-frame" { (45.0f32, 38.0f32) } else { (0.0f32, -90.0f32) }
+        packets.push(Dug.UseItemTurnedAt(0, sequence, y_rot, x_rot, at, step))
+    } else if command == "#release" {
+        packets.push(Dug.ReleaseAt(at, step))
+    } else if command.starts_with("#turn ") {
+        // A turn to a yaw and pitch, which a player's head follows (CAL-214).
+        let (y_rot, x_rot) = throw_aim(command)
+        packets.push(Dug.TurnAt(y_rot, x_rot, at, step))
+    } else if command == "#stab" {
+        // A jab with what the main hand holds, `STAB` (CAL-214).
+        packets.push(Dug.StabAt(at, step))
+    } else if command == "#leave-bed" {
+        packets.push(Dug.LeaveBedAt(at, step))
+    } else if command.starts_with("#click ") {
+        // A click on the open menu's slot, with a button and an input, `ClickType`'s ordinal,
+        // saying no slot changed and nothing carried, so the server sends what did (CAL-179).
+        let parts = command.split_whitespace()
+        if parts.len() == 4 {
+            let slot = i16.parse(parts[1].copy()) ?? 0i16
+            let button = i8.parse(parts[2].copy()) ?? 0i8
+            let input = i32.parse(parts[3].copy()) ?? 0
+            packets.push(Dug.ClickAt(press(slot, button, input, [], nothing()), at, step))
+        }
+    } else if command.starts_with("#creative-drop ") {
+        // An item thrown out of a creative inventory `n` times in the one tick, `#creative-drop
+        // item count n`, each a `ServerboundSetCreativeModeSlot` with slot -1, the step marked
+        // at the first alone (CAL-496).
+        let parts = command.split_whitespace()
+        if parts.len() == 4 {
+            let count = i32.parse(parts[2].copy()) ?? 1
+            let n = i32.parse(parts[3].copy()) ?? 1
+            for i in 0..n {
+                packets.push(Dug.CreativeAt(-1i16, parts[1].copy(), count, at, if i == 0 { step } else { "" }))
+            }
+        }
+    } else if command.starts_with("#bundle-select ") {
+        // A bundle's item selected in the open menu, by the menu's slot and the item's place,
+        // -1 for none (CAL-446).
+        let parts = command.split_whitespace()
+        if parts.len() == 3 {
+            packets.push(Dug.BundleSelectAt(i32.parse(parts[1].copy()) ?? 0, i32.parse(parts[2].copy()) ?? -1, at, step))
+        }
+    } else if command.starts_with("#button ") {
+        // A button clicked in the open menu, by its ID, as a stonecutter's recipe's picked
+        // (CAL-338).
+        let parts = command.split_whitespace()
+        if parts.len() == 2 {
+            packets.push(Dug.ButtonAt(i32.parse(parts[1].copy()) ?? 0, at, step))
+        }
+    } else if command.starts_with("#recipe ") or command.starts_with("#recipe-inventory ") {
+        // A recipe placed from the recipe book, by its display's number and `max` or `one`, in
+        // the open menu, or with `#recipe-inventory` the inventory's (CAL-339).
+        let parts = command.split_whitespace()
+        if parts.len() == 3 {
+            packets.push(Dug.RecipeAt(i32.parse(parts[1].copy()) ?? 0, parts[2] == "max", parts[0] == "#recipe-inventory", at, step))
+        }
+    } else if command.starts_with("#slot-state ") {
+        // A crafter's slot turned on or off, by its place and `on` or `off` (CAL-338).
+        let parts = command.split_whitespace()
+        if parts.len() == 3 {
+            packets.push(Dug.SlotStateAt(i32.parse(parts[1].copy()) ?? 0, parts[2] == "on", at, step))
+        }
+    } else if command == "#rename" or command.starts_with("#rename ") {
+        // A name typed in an anvil's menu, all after the word, nothing where there's nothing
+        // (CAL-338).
+        let typed = if command.len() > 8 { command[8..].copy() } else { String() }
+        packets.push(Dug.RenameAt(typed, at, step))
+    } else if command.starts_with("#difficulty ") {
+        // The difficulty chosen from the client's screen, by its ID,
+        // `ServerboundChangeDifficulty` (CAL-446).
+        let parts = command.split_whitespace()
+        if parts.len() == 2 {
+            packets.push(Dug.DifficultyAt(i32.parse(parts[1].copy()) ?? 0, at, step))
+        }
+    } else if command == "#lock-difficulty" {
+        // The difficulty locked, `ServerboundLockDifficulty` (CAL-446).
+        packets.push(Dug.LockAt(true, at, step))
+    } else if command.starts_with("#game-rule ") {
+        // A game rule set from the client's screen, `#game-rule id value`,
+        // `ServerboundSetGameRule` (CAL-446).
+        let parts = command.split_whitespace()
+        if parts.len() == 3 {
+            packets.push(Dug.RuleAt(parts[1].copy(), parts[2].copy(), at, step))
+        }
+
+    } else if command.starts_with("#query-block ") {
+        // An op's F3+I on the block at x, y, z, `ServerboundBlockEntityTagQuery` (CAL-446).
+        let (x, y, z) = use_place(command)
+        packets.push(Dug.QueryBlockAt(x, y, z, at, step))
+    } else if command.starts_with("#query-mob ") {
+        // An op's F3+I on the `k`th mob, `ServerboundEntityTagQuery` (CAL-446).
+        let parts = command.split_whitespace()
+        let k = if parts.len() == 2 { usize.parse(parts[1].copy()) ?? 0 } else { 0 }
+        packets.push(Dug.QueryMobAt(k, at, step))
+
+    } else if command.starts_with("#seen-tab ") or command == "#seen-close" {
+        // The advancements screen's tab opened, `#seen-tab id`, or the screen closed,
+        // `ServerboundSeenAdvancements` (CAL-446).
+        let parts = command.split_whitespace()
+        let tab: String? = if parts.len() == 2 { some(parts[1].copy()) } else { none }
+        packets.push(Dug.SeenTabAt(tab, at, step))
+
+    } else if command.starts_with("#book-tab ") {
+        // A recipe book tab set, `#book-tab tab open filtering`, each 0 or 1,
+        // `ServerboundRecipeBookChangeSettings` (CAL-446).
+        let parts = command.split_whitespace()
+        if parts.len() == 4 {
+            packets.push(Dug.BookTabAt(i32.parse(parts[1].copy()) ?? 0, parts[2] == "1", parts[3] == "1", at, step))
+        }
+    } else if command.starts_with("#recipe-seen ") {
+        // A highlighted recipe's display looked at, `ServerboundRecipeBookSeenRecipe` (CAL-446).
+        let parts = command.split_whitespace()
+        if parts.len() == 2 {
+            packets.push(Dug.RecipeSeenAt(i32.parse(parts[1].copy()) ?? 0, at, step))
+        }
+
+    } else if command.starts_with("#book ") or command.starts_with("#sign-book ") {
+        // A book and quill in the hotbar slot written, `#book slot` then its pages split by
+        // `|`, or signed, `#sign-book slot title` then its pages, `ServerboundEditBook`
+        // (CAL-446).
+        let signing = command.starts_with("#sign-book ")
+        let parts = command.split_whitespace()
+        let words = if signing { 3usize } else { 2usize }
+        if parts.len() >= words {
+            var skip = 0usize
+            for i in 0..words {
+                skip += parts[i].len() + 1
+            }
+            let rest = if command.len() > skip { command[skip..].copy() } else { String() }
+            var pages = List<String>()
+            if not rest.is_empty() {
+                for page in rest.split("|") {
+                    pages.push(page.copy())
+                }
+            }
+            let title: String? = if signing { some(parts[2].copy()) } else { none }
+            packets.push(Dug.EditBookAt(i32.parse(parts[1].copy()) ?? 0, pages, title, at, step))
+        }
+
+    } else if command.starts_with("#pick ") or command.starts_with("#pick-data ") {
+        // A middle click on the block at x, y, z, its data asked for with `#pick-data`,
+        // `ServerboundPickItemFromBlock` (CAL-446).
+        let (x, y, z) = use_place(command)
+        packets.push(Dug.PickBlockAt(x, y, z, command.starts_with("#pick-data "), at, step))
+    } else if command.starts_with("#pick-mob ") {
+        // A middle click on the `k`th mob, `ServerboundPickItemFromEntity` (CAL-446).
+        let parts = command.split_whitespace()
+        let k = if parts.len() == 2 { usize.parse(parts[1].copy()) ?? 0 } else { 0 }
+        packets.push(Dug.PickMobAt(k, at, step))
+    } else if command.starts_with("#pick-kind ") or command.starts_with("#pick-kind-data ") {
+        // A middle click on the `k`th entity of a type, by its name, the server sent, with its
+        // data where `#pick-kind-data` (CAL-485).
+        let parts = command.split_whitespace()
+        if parts.len() == 3 {
+            let k = usize.parse(parts[2].copy()) ?? 0
+            packets.push(Dug.PickKindAt(parts[1].copy(), k, command.starts_with("#pick-kind-data "), at, step))
+        }
+
+    } else if command.starts_with("#sign ") {
+        // A sign's side edited, `ServerboundSignUpdate` (CAL-443): `#sign x y z front|back`
+        // then its four lines, split by `|`.
+        let parts = command.split_whitespace()
+        if parts.len() >= 5 {
+            let rest = command[(parts[0].len() + parts[1].len() + parts[2].len() + parts[3].len() + parts[4].len() + 5)..].copy()
+            var lines = List<String>()
+            for l in rest.split("|") {
+                lines.push(l.copy())
+            }
+            while lines.len() < 4 {
+                lines.push(String())
+            }
+            packets.push(Dug.SignAt(i32.parse(parts[1].copy()) ?? 0, i32.parse(parts[2].copy()) ?? 0, i32.parse(parts[3].copy()) ?? 0, parts[4] == "front", lines, at, step))
+        }
+
+    } else if command == "#close" {
+        packets.push(Dug.CloseAt(at, step))
+    } else if command == "#open-inventory" {
+        // What the bot rides's inventory opened, `OPEN_INVENTORY` (CAL-179).
+        packets.push(Dug.PlayerCommandAt(5, 0, at, step))
+    } else if command.starts_with("#ride-jump ") {
+        // What the bot steers jumped with a strength, `START_RIDING_JUMP` (CAL-179).
+        let parts = command.split_whitespace()
+        let strength = if parts.len() == 2 { i32.parse(parts[1].copy()) ?? 0 } else { 0 }
+        packets.push(Dug.PlayerCommandAt(3, strength, at, step))
+    } else if command.starts_with("#jump-leap ") {
+        // What the bot steers jumped with a strength, `START_RIDING_JUMP`, and in the same
+        // tick its leap begun, `leap_moves` (CAL-179).
+        let parts = command.split_whitespace()
+        if parts.len() == 7 {
+            packets.push(Dug.PlayerCommandAt(3, i32.parse(parts[1].copy()) ?? 0, at, step))
+            leap_moves(parts[2..7], at, mut packets)
+        }
+    } else if command.starts_with("#leap ") {
+        let parts = command.split_whitespace()
+        if parts.len() == 6 {
+            packets.push(Dug.Mark(at, step))
+            leap_moves(parts[1..6], at, mut packets)
+        }
+    } else if command == "#hit-crystal" {
+        packets.push(Dug.HitCrystalAt(at, step))
+    } else if command == "#hit-dragon" {
+        packets.push(Dug.HitDragonAt(at, step))
+    } else if command.starts_with("#hit-part ") {
+        let k = i32.parse(command.split_whitespace()[1].copy()) ?? 0
+        packets.push(Dug.HitPartAt(k, at, step))
+    } else if command.starts_with("#pearl-") {
+        let (y_rot, x_rot) = pearl_aim(command)
+        sequence += 1
+        packets.push(Dug.UseItemTurnedAt(0, sequence, y_rot, x_rot, at, step))
+        if command == "#pearl-down" {
+            sequence += 1
+            packets.push(Dug.UseItemTurnedAt(0, sequence, y_rot, x_rot, at, "pearl-cooling"))
+        }
+    } else if command.starts_with("#hold ") {
+        // A slot of the hotbar held, 0 to 8 (CAL-530).
+        let parts = command.split_whitespace()
+        if parts.len() == 2 {
+            packets.push(Dug.HoldAt(i16.parse(parts[1].copy()) ?? 0i16, at, step))
+        }
+    } else if command == "#drop" {
+        // One of what the main hand holds dropped, `DROP_ITEM` (CAL-530).
+        packets.push(Dug.DropAt(at, step))
+    } else if command == "#punch" {
+        // The main hand swung at nothing, `ServerboundPunchPacket` (CAL-530).
+        packets.push(Dug.PunchAt(at, step))
+    } else if command.starts_with("#all ") {
+        // Commands sent in one tick, split at `;`, the first marked as the step (D709).
+        packets.push(Dug.CommandsAt(command.copy(), at, step))
+    } else if command.starts_with("#wait ") {
+        // A mark, then `n` seconds' wait in all, not one, by the server's clock, whose time
+        // packets keep the step from its limit, `STEP_LIMIT` (CAL-200, CAL-552).
+        let parts = command.split_whitespace()
+        let n = if parts.len() == 2 { i32.parse(parts[1].copy()) ?? 1 } else { 1 }
+        packets.push(Dug.Mark(at, step))
+        at += 20 * i64(n - 1)
+    } else if command.starts_with("#command-block ") {
+        packets.push(Dug.RawAt(command_block_edit(command[15..].copy()), at, step))
+    } else if command.starts_with("#command-cart ") {
+        // `#command-cart k track command`: the `k`th mob seen, tracking its output where
+        // `track` is 1 (CAL-433).
+        let parts = command[14..].split(" ")
+        var text = String()
+        for i in 2..parts.len() {
+            if i > 2 {
+                text.push_str(" ")
+            }
+            text.push_str(parts[i])
+        }
+        let k = if parts.len() > 0 { usize.wrap((i32.parse(parts[0].copy()) ?? 0).max(0)) } else { 0 }
+        let track = parts.len() > 1 and parts[1] == "1"
+        packets.push(Dug.CommandCartAt(k, track, text, at, step))
+    } else if command.starts_with("#structure-block ") {
+        packets.push(Dug.RawAt(structure_block_edit(command[17..].copy()), at, step))
+    } else if command.starts_with("#test-block ") {
+        packets.push(Dug.RawAt(test_block_edit(command[12..].copy()), at, step))
+    } else if command.is_empty() {
+        packets.push(Dug.Mark(at, step))
+    } else {
+        packets.push(Dug.CommandAt(command.copy(), at, step))
+    }
+    at += 20
 }
 
 // A command block's screen's edit, a `#command-block x y z mode flags command` step of `talks`
@@ -21097,8 +21141,8 @@ fn leap_moves(parts: List<String>, at: i64, packets: mut List<Dug>) {
 
 // The block a `#use x y z` step of `talks` uses the main hand on (CAL-182), or a `#dig x y z`
 // step digs (CAL-177), 0, 0, 0 where it doesn't say.
-fn use_place(command: str) -> (i32, i32, i32) {
-    let parts = String(command).split_whitespace()
+fn use_place(command: String) -> (i32, i32, i32) {
+    let parts = command.split_whitespace()
     if parts.len() != 4 {
         return (0, 0, 0)
     }
@@ -21113,10 +21157,10 @@ fn use_place(command: str) -> (i32, i32, i32) {
 // on, down again as `falling` falls, onto the ground where it began. Its moves come in one of the
 // server's ticks, as the steps are sent by its clock, which a fall begun and landed in one never
 // starts, `trackStartFallingPosition`. None where it doesn't say.
-fn hop_paths(command: str) -> (List<(f64, f64, f64, bool)>, List<(f64, f64, f64, bool)>) {
+fn hop_paths(command: String) -> (List<(f64, f64, f64, bool)>, List<(f64, f64, f64, bool)>) {
     var up = List<(f64, f64, f64, bool)>()
     var down = List<(f64, f64, f64, bool)>()
-    let parts = String(command).split_whitespace()
+    let parts = command.split_whitespace()
     if parts.len() != 5 {
         return (up, down)
     }
@@ -21137,8 +21181,8 @@ fn hop_paths(command: str) -> (List<(f64, f64, f64, bool)>, List<(f64, f64, f64,
 
 // The yaw and pitch a `#throw yaw pitch` step of `talks` uses the main hand facing (CAL-182),
 // none where it doesn't say.
-fn throw_aim(command: str) -> (f32, f32) {
-    let parts = String(command).split_whitespace()
+fn throw_aim(command: String) -> (f32, f32) {
+    let parts = command.split_whitespace()
     if parts.len() != 3 {
         return (0.0f32, 0.0f32)
     }
@@ -21150,16 +21194,16 @@ fn throw_aim(command: str) -> (f32, f32) {
 // Where `select`'s bot throws an ender pearl of the step `command` (D579), its yaw and pitch:
 // straight down, as `#pearl-drop` too (D583), straight up (D580), up and far to the north-west,
 // a little down to the south, at a pig (D581), and a little up to the north or south.
-fn pearl_aim(command: str) -> (f32, f32) {
-    if String(command) == "#pearl-down" or String(command) == "#pearl-drop" {
+fn pearl_aim(command: String) -> (f32, f32) {
+    if command == "#pearl-down" or command == "#pearl-drop" {
         return (0.0f32, 90.0f32)
-    } else if String(command) == "#pearl-pig" {
+    } else if command == "#pearl-pig" {
         return (0.0f32, 20.0f32)
-    } else if String(command) == "#pearl-up" {
+    } else if command == "#pearl-up" {
         return (0.0f32, -90.0f32)
-    } else if String(command) == "#pearl-far" {
+    } else if command == "#pearl-far" {
         return (135.0f32, -20.0f32)
-    } else if String(command) == "#pearl-north" {
+    } else if command == "#pearl-north" {
         return (180.0f32, -5.0f32)
     }
     return (0.0f32, -5.0f32)
@@ -22931,6 +22975,9 @@ fn has_mate(scenario: String) -> bool {
 }
 
 fn known_scenario(scenario: String) -> bool {
+    if fuzz_name(scenario.copy()) != none {
+        return true
+    }
     let names: List<str> = ["status", "outdated", "bad-name", "stranger", "join", "ticked", "watch", "watch-late", "creative", "clicks", "crafts", "dig", "dig-creative", "dig-timed", "spill", "place", "place-creative", "use", "use-items", "use-books", "use-containers", "items", "items-saved", "orbs", "feed", "attack", "sweep", "enchant", "protect", "stand-hits", "thorns", "thorns-sword", "fall", "mace", "mace-wind", "swim", "checks", "duel", "zombie", "arrows", "skeleton", "spider", "creeper", "enderman", "ender", "armadillo", "brush", "villager", "villagers", "compost", "asleep", "breed", "hearsay", "bell", "bane", "tipped", "dosed", "lifted", "undying", "eaten", "beacons", "beacon-menu", "traders", "frost", "soul", "splash", "linger", "talk", "select", "mites", "end", "crystals", "tnt", "blasts", "gateways", "eyes", "throws", "locate", "compass", "bossbars", "dragon", "dragon-parts", "dragon-strikes", "mob-targets", "zombie-convert", "dragon-flight", "dragon-charge", "dragon-breath", "dragon-fireball", "dragon-strafe", "dragon-death", "forceload", "fight", "fight-kill", "fight-abort", "fight-respawn", "fight-crystal", "silverfish", "eggs", "cauldrons", "lids", "webs", "bushes", "powder", "honey", "bubbles", "plates", "trips", "dripleaves", "rails", "lid-riders", "lid-ceiling", "snowfall", "riding", "jockeys", "steering", "bucking", "freezing", "husks", "drowned", "cure", "split-rider", "snowstep", "bees", "hives", "beeflight", "beehome", "hivebreak", "beealert", "cod", "naming", "shearing", "agelock", "saddles", "fishing", "stand-use", "leads", "leashwalk", "knots", "beetied", "horsefeed", "mounted", "steered", "horseinv", "leaps", "donkeychest", "flowered", "requeue", "smashes", "duel-fire", "glide", "glide-boost", "rod-casts", "rod-hooks", "hook-border", "chorus", "riptide", "riptide-hit", "huddle", "bogged", "bogshear", "withered", "caves", "phantoms", "nightmares", "gamerules", "guardians", "elders", "vindicators", "vindicated", "leaders", "pillagers", "pillaged", "ravagers", "ravaged", "vexes", "vexbound", "evokers", "evoked", "tridents", "piercing", "multishot", "magmacubes", "blazes", "ghasts", "zpiglins", "shulkers", "shulkerbullets", "hoglins", "zoglins", "brutes", "piglins", "barter", "piglin-shiny", "piglin-crossbows", "piglin-spears", "piglin-hunt", "piglin-ride", "golems", "golem-repair", "golem-call", "snowballs", "snow-golems", "snow-golem-shear", "wolves", "wolf-beg", "wolf-anger", "wolf-shake", "wolf-tame", "wolf-defend", "wolf-breed", "wolf-armor", "cats", "cat-tame", "cat-blocks", "cat-lie", "cat-breed", "cat-relax", "village-cats", "ocelots", "ocelot-trust", "creeper-cats", "phantom-cats", "spider-armadillo", "withered-piglins", "rabbits", "rabbit-breed", "rabbit-garden", "killer-bunny", "rabbit-wolf", "rabbit-husk", "polar-bears", "polar-cub", "polar-anger", "polar-hit", "foxes", "fox-sleep", "fox-hunt", "fox-berries", "fox-items", "fox-flee", "fox-breed", "llamas", "llama-spit", "llama-wolf", "llama-caravan", "llama-chest", "pandas", "panda-eat", "panda-babies", "panda-breed", "panda-hurt", "parrots", "parrot-tame", "parrot-shoulder", "turtles", "turtle-eggs", "turtle-breed", "zombie-eggs", "bats", "salmon", "tropical-fish", "pufferfish", "squid", "dolphin", "golem-build", "selectors", "entity-commands", "entity-tp", "entity-damage", "entity-tags", "entity-items", "entity-nbt", "entity-predicate", "entity-data", "egg-throws", "xp-bottles", "bottle-fill", "bucket-use", "fish-buckets", "armor-swap", "horn-spyglass", "bow-shots", "crossbow-shots", "trident-throws", "trident-loyalty", "shields", "trident-drop", "spectral-arrows", "ravager-shield", "zoglin-shield", "ravager-stand", "spear-unseat", "spear-villager", "villager-thorns", "golem-thorns", "spear-thorns", "mob-lunge", "sword-lunge", "enchant-effects", "enderman-drop", "frost-zombie", "soul-zombie", "hurt-save", "honey-smoke", "container-loot", "furnaces", "furnace-menu", "brewing", "stonecutter", "grindstone", "enchanting", "anvil", "smithing", "loom", "crafter-menu", "crafter-craft", "loot-unpack", "hive-shear", "item-modifiers", "structure-piece", "spear-charge", "spear-jab", "spear-lunge", "spear-duel", "spear-stand", "spear-dismount", "spear-offhand", "spear-ride", "spear-magic", "book-uses", "water-placing", "spawn-eggs", "spawn-egg-kinds", "spawn-egg-bosses", "bundle-uses", "rocket-launches", "rocket-bursts", "crossbow-rockets", "lightning", "channeling", "ride-save", "ride-back", "spear-kill", "recipe-book", "hoppers", "crafter-into", "composter-hoppers", "pot-hoppers", "bookshelf-hoppers", "shelf-hoppers", "crafter-hoppers", "jukebox-hoppers", "loot-hoppers", "maps", "cartography", "map-extending", "clear", "block-items", "world-commands", "place-commands", "dispensers", "growth", "falling", "bone-meal", "boats", "minecarts", "new-minecarts", "chest-minecarts", "furnace-minecarts", "tnt-minecarts", "dolphin-boats", "boat-leads", "hopper-entities", "dispense-vehicles", "dispense-shears-skulls", "hopper-minecarts", "dispense-entities", "raid", "raid-wave", "raid-villagers", "infested", "hanging", "framed-maps", "patrol", "siege", "tp-dimension", "placed-components", "wither", "wither-death", "sulfur-cubes", "sulfur-swallow", "sulfur-fuse", "sulfur-dispense", "explorer-maps", "hero-gifts", "raid-hurt", "cure-kept", "fox-eat", "fox-kit", "watched-uses", "farmland-dry", "raid-banner", "fox-stand", "path-dirt", "skeleton-trap", "drowned-villager", "parrot-snow", "parrot-race", "hopper-cart-menu", "spawners", "wind-deflect", "lectern-menu", "sleep-hurt", "compute-env", "command-blocks", "pistons", "path-placed", "command-carts", "spawner-cart", "command-edit", "template-loot", "wind-redirect", "wind-thorns", "mob-burst", "horse-breed", "horse-gear", "wandering-trader", "portal-carts", "witnesses", "cart-loot", "detector-carts", "cart-spill", "piglin-guard", "arrow-vehicles", "striders", "strider-ride", "happy-ghasts", "happy-ghast-ride", "ghastlings", "nautiluses", "nautilus-fight", "zombie-nautiluses", "nautilus-ride", "nautilus-breed", "dolphin-nautilus", "goats", "goat-breed", "goat-jump", "goat-ram", "goat-horn", "camels", "camel-breed", "camel-ride", "camel-husks", "sniffers", "sniffer-breed", "frogs", "frog-breed", "frog-tongue", "tadpoles", "axolotls", "axolotl-breed", "allays", "breezes", "breeze-deflect", "sculk", "sculk-steps", "sculk-blocks", "sculk-shriek", "sculk-uses", "sculk-eaten", "sculk-catalyst", "allay-notes", "sculk-removed", "wardens", "warden-summon", "creakings", "creaking-heart", "creaking-hits", "sculk-bounce", "arrow-riders", "spawner-rules", "spawner-kinds", "spawner-guardians", "giants", "poplar-boats", "illusioners", "fortress-spawns", "copper-golems", "copper-chests", "sculk-lids", "copper-golem-shear", "structure-blocks", "shulker-scale", "component-predicates", "golem-loot", "golem-cats", "golem-statue", "block-tools", "brushes", "signs", "scaffolding", "picks", "bundles", "piston-pushes", "portal-piglins", "spawner-gear", "death-bursts", "trial-spawners", "vaults", "trial-pair", "duel-sweep", "kill-blows", "hardcore", "guardian-squid", "douse", "comparator-place", "shulker-split", "ghast-reflect", "dragon-egg", "zombie-reinforce", "campfire-cook", "arrow-thorns", "bullet-hit", "dispense-rockets", "conduit", "hive-fire", "potent-sulfur", "dispense-meal", "cushions", "pot-break", "pick-data", "box-break", "place-more", "wither-skulls", "bee-sting", "leash-riders", "cushion-blocks", "allay-dupe", "dolphin-treasure", "adv-reach", "sponge-kelp", "guardian-axolotl", "dragon-quench", "explorer-claimed", "locate-saved", "loot-predicates", "loot-entity-predicates", "markers", "interactions", "displays", "display-slots", "broadcast-range", "thrown-blocks", "charge-blocks", "rocket-blocks", "projectile-adventure", "lectern-clicks", "shield-types", "weapon-types", "creative-drops", "omen-convert", "sulfur-stand", "limited-crafting", "place-edge", "crystal-riders", "mannequins", "mannequin-riders", "mannequin-back", "wait-long", "dragon-thorns", "enchant-inline", "wind-mob-thorns", "armadillo-roll", "axolotl-flowing", "boat-dry", "boat-goals", "bow-death", "brute-kill", "camel-mob-rider", "chest-discard", "command-place", "egg-boat", "egg-land", "egg-load", "falling-rider", "immune-falls", "item-empty", "menu-destroy", "mob-omen", "multiface-place", "parrot-egg", "pig-eat", "place-blocked", "player-steered-splash", "puffer-fearless", "ridden-break", "rider-break", "rider-look", "rule-screen-told", "salmon-wolf", "shulker-current", "skeleton-horse-hurt", "soul-sand-above", "squid-hoe", "steered-splash", "steered-swim", "strider-breed", "tick-order", "wolf-fox", "soul-sand-items", "boat-dry-player", "receivers", "tickers", "loot-copies", "kill-unliving", "enchant-inline-spawned"]
     for n in names {
         if scenario == String(n) {
