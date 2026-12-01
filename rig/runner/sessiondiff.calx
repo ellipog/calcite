@@ -456,6 +456,8 @@ pub struct Step {
     // Each entity's packets in the step, by its ID, but the bot's, in the order they came.
     entities: LinkedMap<i64, List<Entry>>
     clock: LinkedMap<String, Json>
+    // The game times of the step's `set_time`s.
+    times: List<i64>
     chunks: LinkedMap<String, Chunk>
     batches: i64
     batched: i64
@@ -465,7 +467,7 @@ pub struct Step {
 }
 
 fn new_step(name: own String) -> Step {
-    return Step { name: name, entries: List<Entry>(), entities: LinkedMap<i64, List<Entry>>(), clock: LinkedMap<String, Json>(), chunks: LinkedMap<String, Chunk>(), batches: 0, batched: 0, sent: 0, changes: List<Entry>() }
+    return Step { name: name, entries: List<Entry>(), entities: LinkedMap<i64, List<Entry>>(), clock: LinkedMap<String, Json>(), times: List<i64>(), chunks: LinkedMap<String, Chunk>(), batches: 0, batched: 0, sent: 0, changes: List<Entry>() }
 }
 
 /// The entity a packet of `ENTITY` is for, or none.
@@ -598,6 +600,12 @@ pub fn load(file: String) -> List<Step> {
         if among(kind.copy(), CLOCK) {
             if not step.clock.contains(kind.copy()) {
                 step.clock.insert(kind.copy(), without(value, CLOCK_TIMES.to_list()))
+            }
+            // Its game time, which `set_times_lined_up` goes by.
+            if kind == "play/set_time" {
+                if let t = g(value, "gameTime").as_i64() {
+                    step.times.push(t)
+                }
             }
             continue
         }
@@ -1913,6 +1921,50 @@ fn compare(vanilla_steps: List<Step>, calcite: own List<Step>, scenario: String,
     }
 }
 
+/// Whether each of `times` is among the `set_time` game times of the steps of `steps` next to
+/// the step named `name` of `order`, the one before it or the one after.
+fn times_next_door(times: List<i64>, order: List<Step>, name: String, steps: List<Step>) -> bool {
+    let names = by_name(steps)
+    for (i, s) in order.enumerate() {
+        if s.name != name {
+            continue
+        }
+        for j in [i64.wrap(i) - 1, i64.wrap(i) + 1] {
+            if j < 0 or j >= i64.wrap(order.len()) {
+                continue
+            }
+            let near = names.get(order[usize.wrap(j)].name.copy()) else continue
+            if times.all(|t| steps[near].times.contains(t)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Calcite's steps with a `set_time` one server sent in a step and the other in the step before
+/// or after, at the same game time, counted in both or neither, before they're compared: the bot
+/// ends a step after a second's quiet, and a tick's `set_time`, every 20 ticks, can come just
+/// before that or just after on either server (CAL-539).
+fn set_times_lined_up(vanilla_steps: List<Step>, calcite_steps: mut List<Step>) {
+    let kind = String("play/set_time")
+    let names = by_name(calcite_steps)
+    for va in vanilla_steps {
+        let c = names.get(va.name.copy()) else continue
+        let has_v = va.clock.contains(kind.copy())
+        let has_c = calcite_steps[c].clock.contains(kind.copy())
+        if has_v and not has_c {
+            if times_next_door(va.times, vanilla_steps, va.name.copy(), calcite_steps) {
+                calcite_steps[c].clock.insert(kind.copy(), va.clock[kind].copy())
+            }
+        } else if has_c and not has_v {
+            if times_next_door(calcite_steps[c].times, vanilla_steps, va.name.copy(), vanilla_steps) {
+                _ = calcite_steps[c].clock.remove(kind.copy())
+            }
+        }
+    }
+}
+
 /// What a comparison found: each finding, each suite's tally, whether the gated suites passed, and
 /// the lines it printed.
 pub struct Report {
@@ -1940,7 +1992,8 @@ pub fn run(sessions: String, configs: List<String>, scenarios: LinkedMap<String,
         for scenario in names {
             let folder = path.join(sessions.copy(), config.copy())
             let v = load(path.join(path.join(folder.copy(), "vanilla"), "{scenario}.jsonl"))
-            let c = load(path.join(path.join(folder.copy(), "calcite"), "{scenario}.jsonl"))
+            var c = load(path.join(path.join(folder.copy(), "calcite"), "{scenario}.jsonl"))
+            set_times_lined_up(v, mut c)
             let before_this = found.findings.len()
             compare(v, c, scenario.copy(), mut found)
             for k in before_this..found.findings.len() {
