@@ -943,6 +943,8 @@ The `kill-riders` configuration is `end`'s world, the bot summoning a pig a zomb
 
 The `damage-things` configuration is `end`'s world, the bot running `damage` on an armor stand, `generic`, which doesn't hurt it, then `player_attack` by itself twice, which shakes it and then breaks it; on an end crystal, which explodes (CAL-498).
 
+The `dispense-eggs` configuration is `end`'s world, four dispensers of spawn eggs around a redstone block placed at once, so they let go in the same tick, each mob's turn drawn in its dispenser's tick (CAL-603).
+
 The `dragon-kill-command` configuration is `fight-kill`'s world and saved fight, the fight's dragon summoned alive without AI by the podium and killed with `kill` (CAL-498): it's gone at once, the fight hears of it, its bar ends, its exit portal is made active, and the gateway and the egg are made. The podium's chunks, the two east of them and the gateway's are compared as saved.
 
 The `rule-values` configuration is `end`'s world, the bot setting `random_tick_speed` to 5 and then asking for the game rules' values as the game rules screen does, which come back in `game_rule_values` (CAL-498). Vanilla keeps them in a `HashMap` keyed by identity, so their order changes from run to run and the packet's compared unordered.
