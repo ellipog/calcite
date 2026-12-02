@@ -725,7 +725,6 @@ Where it differs from vanilla, for now:
 | A few answers that can't be read, such as a property without a name, throw an exception authlib doesn't catch, so the login waits until it takes too long | They mean the player didn't join | Always |
 | zlib names what's wrong with deflate data it can't read, such as `invalid distance too far back` | Names a broken header and block type as zlib does, and anything past them `invalid deflate data` | A later change |
 | Has no proxy support: a server behind one sees every player at the proxy's address, with the profile the proxy sends in its hello | Reads Velocity's modern forwarding, as Paper does, with Calcite's own messages and settings | Always |
-| `Done (...)` times loading the level | Times the whole start, since there's no level | Worlds (Phase 5) |
 | Sends its brand as `vanilla` | Sends `calcite` | Always |
 | Sends a client without `minecraft:core` the registries' contents | Disconnects it, saying it can't yet; no 26.3 client lacks it while the server's data is vanilla's alone (D134) | The world's data packs (`P5.8`) |
 | Puts the registries in `update_tags` in an order that changes from run to run, from a `HashMap` of their keys | Keeps theirs, the synchronized ones first, then the built-in ones; the tags in each are in vanilla's order | Always |

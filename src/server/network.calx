@@ -2694,6 +2694,11 @@ pub struct Network {
     // the spawn's found, it's to go, which the first tick waits for (CAL-507).
     bonus_chest: bool = false
     bonus_at: BlockPos? = none
+    // The chunks a trial of the bonus chest found it reads that weren't full, loaded for it
+    // (CAL-557).
+    bonus_loads: List<ChunkPos> = List<ChunkPos>()
+    // A new world's spawn's chunk, till it's full (CAL-557).
+    spawn_chunk: ChunkPos? = none
     // Whether the server runs the demo, `--demo`, each player's game mode a `DemoMode` (CAL-507).
     demo: bool = false
     players: PlayerFiles? = none
@@ -2880,6 +2885,14 @@ pub struct Network {
     traced_holders: List<JavaHashMap<i64, String>> = List<JavaHashMap<i64, String>>()
     // The chunks each level's saved tickets load, which the first tick waits for (D319).
     preparing: List<List<ChunkPos>> = List<List<ChunkPos>>()
+    // How many there are, `ChunkLoadCounter.totalChunks`; and whether the levels are prepared,
+    // false from `prepare_levels` till they are, which the server says it's done only after
+    // (CAL-556).
+    preparing_total: i32 = 0
+    levels_ready: bool = true
+    // Whether a new world's spawn is chosen as the server starts, `setInitialSpawn`, which the
+    // log says (CAL-556).
+    choosing_spawn: bool = false
     // The `sound_event` registry's IDs by name, which a sound's packet sends it by, made as the
     // first is sent (CAL-125).
     sound_ids: OpenHashMap<String, i32> = OpenHashMap<String, i32>()
@@ -3727,6 +3740,7 @@ impl Network {
         if self.world.dims[0].debug {
             self.setup_debug_level()
         }
+        self.choosing_spawn = true
         if self.levels[0].generates() and self.world.dims[0].flat_spawn == none {
             self.spawn_pending = true
             self.levels[0].ask_spawn()
@@ -3765,14 +3779,16 @@ impl Network {
     fn found_spawn(mut self, pos: BlockPos) {
         self.respawn = Spawn { dimension: overworld(), pos: pos, yaw: 0.0f32, pitch: 0.0f32 }
         self.spawn_pending = false
-        // Its bonus chest goes in the spawn's chunk, which the chunks about it are loaded for, as
-        // the spawn's search loads them in vanilla (CAL-507).
-        if self.bonus_chest and not self.levels.is_empty() {
-            self.bonus_at = some(pos)
-            for cx in (pos.x >> 4) - 1..(pos.x >> 4) + 2 {
-                for cz in (pos.z >> 4) - 1..(pos.z >> 4) + 2 {
-                    self.levels[0].load_now(ChunkPos { x: cx, z: cz })
-                }
+        // Its chunk's loaded full, as `getSpawnPosInChunk` reads it on the server's thread, with
+        // the entities made as it generated, and nothing ticks till it is; its bonus chest, where
+        // it gets one, goes in it (CAL-507, CAL-557). The debug world's spawn is only set, 80 over
+        // the origin, with no chunk read and no bonus chest, as `setInitialSpawn` sets it.
+        if not self.levels.is_empty() and not self.world.dims[0].debug {
+            let chunk = ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }
+            self.spawn_chunk = some(chunk)
+            self.levels[0].load_now(chunk)
+            if self.bonus_chest {
+                self.bonus_at = some(pos)
             }
         }
         if let kept = self.level_data.take() {
@@ -4653,10 +4669,51 @@ impl Network {
         for _ in 0..self.levels.len() {
             self.preparing.push(List<ChunkPos>())
         }
+        self.preparing_total = 0
         for d in self.all_levels() {
             self.preparing[d] = self.levels[d].activate_saved_tickets()
+            self.preparing_total += i32.wrap(self.preparing[d].len())
         }
+        self.levels_ready = false
         self.dispatch_all()
+    }
+
+    /// Whether the levels `prepare_levels` began preparing are prepared: a new world's spawn
+    /// chosen and its bonus chest placed, then the chunks the saved tickets load full with their
+    /// light and entities, as `loadLevel` has them before the server says it's done (CAL-556).
+    pub fn ready(self) -> bool {
+        return self.levels_ready
+    }
+
+    /// Whether a new world's spawn is being chosen as the server starts, `setInitialSpawn`
+    /// (CAL-556).
+    pub fn selects_spawn(self) -> bool {
+        return self.choosing_spawn
+    }
+
+    /// Whether the spawn's chosen and its bonus chest placed, where it gets one, which ends
+    /// `setInitialSpawn` (CAL-556).
+    pub fn spawn_chosen(self) -> bool {
+        return not self.spawn_pending and self.bonus_at == none
+    }
+
+    /// How many of the chunks the saved tickets load are full, and how many there are, as
+    /// `ChunkLoadCounter` counts them (CAL-556).
+    pub fn initial_chunks(self) -> (i32, i32) {
+        if self.levels_ready {
+            return (self.preparing_total, self.preparing_total)
+        }
+        var full = 0
+        for d in 0..self.preparing.len() {
+            if d < self.levels.len() {
+                for pos in self.preparing[d] {
+                    if self.levels[d].full(pos) {
+                        full += 1
+                    }
+                }
+            }
+        }
+        return (full, self.preparing_total)
     }
 
     // Whether the chunks the saved tickets load are all full, which the first tick waits for,
@@ -4666,7 +4723,13 @@ impl Network {
     // while it waits, `updateChunkStatus`; and the first tick waits for what they asked to be
     // read, which vanilla's IO has read by the first tick's end, so a forced chunk's entities come
     // in then and tick from the second tick, as vanilla's do (CAL-195).
+    // A new world's spawn is chosen first, as `setInitialSpawn` chooses it before the levels are
+    // prepared (CAL-556).
     fn prepared(mut self) -> bool {
+        if self.spawn_pending and not self.levels.is_empty() {
+            self.levels[0].pump()
+            return false
+        }
         if not self.bonus_placed() {
             return false
         }
@@ -4700,10 +4763,26 @@ impl Network {
 
     // Whether a new world's bonus chest is placed, where it gets one, which the first tick waits
     // for, as `setInitialSpawn` places it before the server's loop starts (CAL-507): once its
-    // spawn's found and the chunks about the spawn's are full, `MiscOverworldFeatures.BONUS_CHEST`
-    // is placed at the spawn from the Overworld's random.
+    // spawn's found and the spawn's chunk is full, `MiscOverworldFeatures.BONUS_CHEST` is placed
+    // at the spawn from the Overworld's random. Vanilla's reads the blocks beside each block it
+    // sets, the chest's sides as `canSurvive` tries a torch on each and as `setBlock` updates
+    // their shapes, and a torch's as its `setBlock` does, which loads each of their chunks full.
+    // So it's tried, from a copy of the random with what it did thrown away, till each chunk
+    // those are in is full, those that aren't loaded as it finds them, and only then placed
+    // (CAL-557). The spawn's chunk is full first, whether there's a bonus chest or not. Each
+    // wait is a pass of the Overworld's main-thread executor, `spawn_wait_pass`.
     fn bonus_placed(mut self) -> bool {
-        if not self.bonus_chest or self.levels.is_empty() {
+        if self.levels.is_empty() {
+            return true
+        }
+        if let chunk = self.spawn_chunk {
+            self.spawn_wait_pass()
+            if not self.levels[0].full(chunk) {
+                return false
+            }
+            self.spawn_chunk = none
+        }
+        if not self.bonus_chest {
             return true
         }
         if self.spawn_pending {
@@ -4713,18 +4792,32 @@ impl Network {
         let at = self.bonus_at else {
             return true
         }
-        self.levels[0].pump()
-        var around = List<ChunkPos>()
-        for cx in (at.x >> 4) - 1..(at.x >> 4) + 2 {
-            for cz in (at.z >> 4) - 1..(at.z >> 4) + 2 {
-                around.push(ChunkPos { x: cx, z: cz })
-            }
-        }
-        if not self.levels[0].all_full(around) {
+        self.spawn_wait_pass()
+        let home = ChunkPos { x: at.x >> 4, z: at.z >> 4 }
+        if not self.levels[0].full(home) {
             return false
         }
         // A placement reads the level's block facts, which its first tick gives it otherwise.
         self.give_env(0)
+        var missing = false
+        for p in self.levels[0].blocks_placed(Json.Str(String("minecraft:bonus_chest")), at.x, at.y, at.z) {
+            // `Direction.Plane.HORIZONTAL`'s order: north, east, south, west.
+            for (dx, dz) in [(0, 0), (0, -1), (1, 0), (0, 1), (-1, 0)] {
+                let chunk = ChunkPos { x: (p.x + dx) >> 4, z: (p.z + dz) >> 4 }
+                if self.levels[0].full(chunk) {
+                    continue
+                }
+                missing = true
+                if not self.bonus_loads.contains(chunk) {
+                    self.bonus_loads.push(chunk)
+                    self.levels[0].load_now(chunk)
+                }
+            }
+        }
+        if missing {
+            return false
+        }
+        self.bonus_loads.clear()
         var lines = List<Entry>()
         match self.levels[0].place_feature(Json.Str(String("minecraft:bonus_chest")), at.x, at.y, at.z, mut lines) {
             ok(placed) => {
@@ -4742,6 +4835,19 @@ impl Network {
         self.bonus_at = none
         self.bonus_chest = false
         return true
+    }
+
+    // A pass of the Overworld's main-thread executor while a new world's start-up waits on a
+    // chunk, as `getChunk` waits in `managedBlock`, whose `pollTask` hands light what it's been
+    // asked, `tryScheduleUpdate`, runs the distance manager's updates, and runs what the workers
+    // handed back, each chunk's promotion and its entities' coming in (CAL-557). Without it, light,
+    // which runs once it's handed 1,000 asks or woken (D1307), never lit a fresh chunk of a world
+    // whose spawn the generator found, as `flat-layers`' is, nor did its spawn step run, and the
+    // first tick waited for ever.
+    fn spawn_wait_pass(mut self) {
+        self.levels[0].wake_light()
+        self.levels[0].pump()
+        self.entity_visibility(0)
     }
 
     // Whether an entity chunk the level `d` asked for is still being read, not yet in its inbox
@@ -4837,7 +4943,12 @@ impl Network {
         self.services.tick(now, mut self.logs, mut self.link)
         self.authenticate()
         self.now = now
-        if not self.prepared() {
+        // The tick that finds them prepared is the last of the wait, as `prepareLevels` ends
+        // before the server says it's done and its first tick runs (CAL-556).
+        if not self.levels_ready {
+            if self.prepared() {
+                self.levels_ready = true
+            }
             // The spawn's chunks are decorated at the world's time as it was saved.
             self.gen_times_out()
             self.dispatch_all()
@@ -5835,9 +5946,10 @@ impl Network {
     /// The levels in the order vanilla's `getAllLevels` has them, `MinecraftServer.levels`, which
     /// ticking, saving, stopping and selectors go by (CAL-273): the overworld first, put first by
     /// `createLevels`, then the rest in the order of the `level_stem` registry's `entrySet`, which a
-    /// `HashMap` of `ResourceKey`s keyed by their identity hashes gives: the_end before the_nether
-    /// in every vanilla run seen, and a pack's dimensions after them, here in the order they were
-    /// made.
+    /// `HashMap` of `ResourceKey`s keyed by their identity hashes gives, `MappedRegistry.byKey`,
+    /// so it changes from run to run: the_end before the_nether in most vanilla runs seen, the
+    /// other way in some (CAL-557), and a pack's dimensions after them, here in the order they
+    /// were made.
     fn all_levels(self) -> List<usize> {
         var out = List<usize>()
         var rest = List<usize>()

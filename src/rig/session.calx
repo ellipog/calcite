@@ -173,6 +173,8 @@ import world.pos.{BlockPos}
 
 const TICK_NS: u64 = 50000000
 const MS: u64 = 1000000
+// How long the bot waits, once it's done, for its connections' closes to be done.
+const CLOSE_NS: u64 = 10000000000
 // How long the bot waits for the first chunk batch after it's gone into another level before it
 // answers the teleport anyway (CAL-436).
 const TRAVEL_ANSWER: u64 = 1000000000
@@ -740,7 +742,11 @@ impl Bot {
                         if self.timed.is_empty() and self.leave_at >= 0 and time >= self.leave_at {
                             self.left_at = time
                             self.step(String("leave"), now)
-                            self.ack(net)
+                            // Closed without the ack: both servers' gates let a closed connection
+                            // go, so the next tick waits till each has seen it close, and each
+                            // takes the player out in that tick's connections. An ack let the tick
+                            // go before the close was seen, and each saw it a tick or more later
+                            // as it was busy, so the empty server paused at other game times.
                             net.close(self.conn)
                             self.closed = true
                             self.done = true
@@ -753,7 +759,7 @@ impl Bot {
                         } else if time >= self.joined_at + WATCH {
                             self.left_at = time
                             self.step(String("leave"), now)
-                            self.ack(net)
+                            // Closed without the ack, as the leave above.
                             net.close(self.conn)
                             self.closed = true
                             self.done = true
@@ -1296,11 +1302,16 @@ impl Bot {
                 }
             },
             Phase.Walk => {
+                // A block east a tick, and the step's second without word from the server counts
+                // from the last, as a step's moves' does, so the server's answer to the one that
+                // takes the bot into the next chunk comes in the walk however long the bot took
+                // to send them (CAL-557).
                 if self.walked < WALK {
                     self.walked += 1
                     self.x += 1.0
                     let step = packet(ServerboundMovePlayerPos { x: self.x, y: self.y, z: self.z, flags: ON_GROUND }, State.Play)
                     self.send(net, step)
+                    self.heard_at = now
                 } else if settled {
                     self.phase = Phase.Chat
                     self.step(String("chat"), now)
@@ -25133,12 +25144,15 @@ fn main() {
     bots[0].start(net, port)
     var next_tick: u64 = TICK_NS
     var events = List<Event>()
+    // Each bot's connection that's reported closed, its own close done or the server's.
+    var ended: List<bool> = [false]
     while not all_done(bots) {
         // Mate joins once the bot's seen the game time it's to (CAL-162).
         if bots.len() == 1 and bots[0].mate_due {
             bots.push(new_bot(net, port, "{scenario}-mate", String("Mate")))
             bots[1].late_ns = late_ms * 1000000
             bots[1].start(net, port)
+            ended.push(false)
         }
         let now = unsafe { Instant.now() }.nanos_since(start)
         var due = next_tick
@@ -25166,6 +25180,7 @@ fn main() {
                     for k in 0..bots.len() {
                         if c == bots[k].conn {
                             closed[k] = true
+                            ended[k] = true
                         }
                     }
                 },
@@ -25193,6 +25208,25 @@ fn main() {
             }
             for k in 0..bots.len() {
                 bots[k].tick(net, after, view_chunks)
+            }
+        }
+    }
+    // The polls go on till each close is done, as a poll sends what a close queued and then
+    // closes, before what was recorded is written: a server sees the last bot go as it left, not
+    // once the bot's written its recordings and ended, which on a busy machine came seconds and
+    // so ticks later, and not by as many on each server, so each paused, empty, at another game
+    // time. A leave by the server's clock isn't acked, so each server's gate holds its next tick
+    // till it's seen the close (CAL-556).
+    let closing_from = unsafe { Instant.now() }.nanos_since(start)
+    while ended.contains(false) and unsafe { Instant.now() }.nanos_since(start) - closing_from < CLOSE_NS {
+        net.poll(100, mut events)
+        for e in events {
+            if let Event.Closed(c) = e {
+                for k in 0..bots.len() {
+                    if c == bots[k].conn {
+                        ended[k] = true
+                    }
+                }
             }
         }
     }

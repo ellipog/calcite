@@ -1783,6 +1783,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     say(mut out, Level.Info, "Starting minecraft server version {game_version()}", Look.Quiet)
     say(mut out, Level.Info, "Loading properties", Look.Quiet)
+    say(mut out, Level.Info, "Default game type: {props.gamemode.constant()}", Look.Quiet)
     let settings = LoginSettings {
         online_mode: props.online_mode,
         accepts_transfers: props.accepts_transfers,
@@ -1966,8 +1967,18 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         say(mut out, Level.Warn, "While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.", Look.Quiet)
         say(mut out, Level.Warn, "To change this, set \"online-mode\" to \"true\" in the server.properties file.", Look.Quiet)
     }
+    // Then the levels are prepared, as `loadLevel` prepares them, and only then is the server
+    // done, timed from here as `initServer` times it (CAL-556). A replay hands over what the
+    // recording had meanwhile.
+    say(mut out, Level.Info, "Preparing level \"{level_id}\"", Look.Quiet)
+    let level_from = unsafe { Instant.now() }.nanos_since(start)
+    if let n = net {
+        prepare_world(n, mut network, start, mut recorder, mut out)
+    } else {
+        replay_preparation(mut network, start, mut out)
+    }
     let took = unsafe { Instant.now() }.nanos_since(start)
-    say(mut out, Level.Info, "Done ({seconds(took)})! For help, type \"help\"", Look.Quiet)
+    say(mut out, Level.Info, "Done ({seconds(took - level_from)})! For help, type \"help\"", Look.Quiet)
     // Then the query and RCON listeners, as `initServer` starts them once it's done (CAL-508).
     // A replay has neither.
     var query: Query? = none
@@ -2106,6 +2117,130 @@ fn replay(network: mut Network, path: String, out: mut Log) ! String {
         fail "the replay of {path} went another way: {report.to_string()}"
     }
     info(mut out, "Replayed {path}: {report.to_string()}")
+}
+
+// Prepares the levels before the server says it's done, as `prepareLevels` waits for them
+// (CAL-556): the network's handed what comes, and a tick each tick's time, as `run` hands them,
+// the ticks doing nothing else till one finds them prepared, which is the last. What's typed
+// waits for the server's loop. What it logs as it goes is `LoadLog`'s.
+fn prepare_world(net: Net, network: mut Network, start: Instant, recorder: mut Sender<List<u8>>?, out: mut Log) {
+    var events = List<Event>()
+    let begin = unsafe { Instant.now() }.nanos_since(start)
+    var log = LoadLog.new(network, begin / 1000000, mut out)
+    var next = begin + network.tick_nanos()
+    while not network.ready() {
+        let before = unsafe { Instant.now() }.nanos_since(start)
+        let wait = if next > before { i64.wrap((next - before + 999999) / 1000000) } else { 0 }
+        net.poll(wait, mut events)
+        let now = unsafe { Instant.now() }.nanos_since(start)
+        network.set_clock(unsafe { Timestamp.now() })
+        for e in events {
+            _ = network.handle(e, now)
+        }
+        if now >= next {
+            next += network.tick_nanos()
+            network.tick(now)
+            network.sweep(now)
+            network.tick_took(unsafe { Instant.now() }.nanos_since(start) - now)
+        }
+        for e in network.take_logs() {
+            out.entry("Server thread", e)
+        }
+        record(mut network, mut recorder)
+        log.turn(network, now / 1000000, mut out)
+    }
+}
+
+// `prepare_world` in a replay: the recording's inputs handed over till the levels are prepared,
+// or it runs out.
+fn replay_preparation(network: mut Network, start: Instant, out: mut Log) {
+    var log = LoadLog.new(network, unsafe { Instant.now() }.nanos_since(start) / 1000000, mut out)
+    while not network.ready() {
+        if not network.replay_step() {
+            return
+        }
+        for e in network.take_logs() {
+            out.entry("Server thread", e)
+        }
+        log.turn(network, unsafe { Instant.now() }.nanos_since(start) / 1000000, mut out)
+    }
+}
+
+// What vanilla's `LoggingLevelLoadListener` logs as a dedicated server's levels are prepared
+// (CAL-556): `Selecting global world spawn...` as a new world's spawn starts to be chosen;
+// `Loading N persistent chunks...` once it is, N the chunks the saved tickets load; the progress,
+// `menu.preparingSpawn`'s words, each turn that finds more than 500 ms gone since the last, the
+// first counted from the first of these; and once the levels are prepared, the milliseconds
+// since the first.
+struct LoadLog {
+    started: u64? = none
+    next: u64 = 0
+    loading: bool = false
+    done: bool = false
+}
+
+impl LoadLog {
+    fn new(network: Network, now_ms: u64, out: mut Log) -> LoadLog {
+        var log = LoadLog {}
+        if network.selects_spawn() {
+            log.begin(now_ms)
+            say(mut out, Level.Info, "Selecting global world spawn...", Look.Quiet)
+        }
+        return log
+    }
+
+    fn begin(mut self, now_ms: u64) {
+        if self.started == none {
+            self.started = some(now_ms)
+            self.next = now_ms
+        }
+    }
+
+    // A turn of the wait at `now_ms`, as `prepareLevels`' loop updates the listener before each
+    // wait and finishes once nothing's pending.
+    fn turn(mut self, network: Network, now_ms: u64, out: mut Log) {
+        if self.done {
+            return
+        }
+        // The listener's updated as the chunks' stage starts, and again each turn while any is
+        // still pending; the light and entities Calcite waits for after them, which vanilla's
+        // loop doesn't, update nothing.
+        var update = false
+        if not self.loading {
+            if not network.spawn_chosen() {
+                return
+            }
+            self.loading = true
+            self.begin(now_ms)
+            let (_, total) = network.initial_chunks()
+            say(mut out, Level.Info, "Loading {total} persistent chunks...", Look.Quiet)
+            update = true
+        }
+        let (full, all) = network.initial_chunks()
+        if full < all {
+            update = true
+        }
+        if update and now_ms > self.next {
+            self.next += 500
+            let (ready, total) = network.initial_chunks()
+            say(mut out, Level.Info, "Preparing spawn area: {spawn_percent(ready, total)}%", Look.Quiet)
+        }
+        if network.ready() {
+            self.done = true
+            say(mut out, Level.Info, "Time elapsed: {now_ms - (self.started ?? now_ms)} ms", Look.Quiet)
+        }
+    }
+}
+
+// `LevelLoadProgressTracker`'s progress on a dedicated server while the saved tickets' chunks
+// load, in whole percent, as `Mth.floor` floors it: a weight of 10 for the server's preparing,
+// done, and 1 for each chunk, in `float` (CAL-556).
+fn spawn_percent(ready: i32, total: i32) -> i32 {
+    let fraction = if total == 0 { 0.0f32 } else { f32.nearest(ready) / f32.nearest(total) }
+    let progress = (10.0f32 + fraction * f32.nearest(total)) / f32.nearest(10 + total)
+    let v = progress * 100.0f32
+    let i = i32.saturate(v)
+    return if v < f32.nearest(i) { i - 1 } else { i }
 }
 
 // How long a stopping server waits for the players it told to go.
