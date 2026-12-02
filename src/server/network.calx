@@ -117,7 +117,7 @@ import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
 import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKING, VaultConfig, VaultServer, VaultShared}
 import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, names_entity}
 import world.currents.{InFluids, fluids_seen_in, push as current_push}
-import world.damage.{damage_tag_names, Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FIRE, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, resists}
+import world.damage.{damage_tag_names, Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FIRE, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
 import world.knot.{LeashKnot}
 import world.hanging.{FRAME, GLOW_FRAME, Hanging, PAINTING, data_2d, step as hanging_step}
@@ -23210,10 +23210,11 @@ impl Network {
     // A projectile's hit on the boat or minecart `id` of the level `d` by `amount` of `source`
     // (CAL-417), `onHitEntity` on a `VehicleEntity`: where it `burns`, the vehicle set alight
     // for 5 seconds, `igniteForSeconds`, its fire as it was where it's not hurt; a TNT minecart
-    // blown up by a burning `arrow`, `MinecartTNT.hurtServer`, by its speed squared `speed_sqr`, caused by what
-    // shot it, `owner`; then `VehicleEntity.hurtServer`, gone where that breaks it, what it held
-    // spilled and its item dropped, as an explosion's hurt has them, `blast_hurt`. The level's
-    // entities, and whether it was hurt.
+    // blown up by a burning `arrow`, `MinecartTNT.hurtServer`, by its speed squared `speed_sqr`,
+    // caused by what shot it, `owner`; then `VehicleEntity.hurtServer`, gone at once where a
+    // player in creative mode caused it (CAL-611), else where that breaks it, what it held spilled
+    // and its item dropped, as an explosion's hurt has them, `blast_hurt`. The level's entities,
+    // and whether it was hurt.
     fn shoot_vehicle(mut self, es: own LevelEntities, d: usize, id: i32, source: Damage, amount: f32, burns: bool, arrow: bool, owner: (i64, i64)?, speed_sqr: f64) -> (LevelEntities, bool) {
         var all = es
         let drops = self.world.entity_drops
@@ -23228,7 +23229,7 @@ impl Network {
             if burns and arrow {
                 cart.shot_burning(speed_sqr, owner)
             }
-            hurt = cart.hurt(lf.damage, source.kind, amount, false, drops, owner, 0)
+            hurt = cart.hurt(lf.damage, source.kind, amount, source.creative, drops, owner, 0)
             if not hurt {
                 cart.body.fire = fire
             }
@@ -23259,7 +23260,7 @@ impl Network {
             if burns and boat.body.fire < 100 {
                 boat.body.fire = 100
             }
-            hurt = boat.hurt(lf.damage, source.kind, amount, false, drops, 0)
+            hurt = boat.hurt(lf.damage, source.kind, amount, source.creative, drops, 0)
             if not hurt {
                 boat.body.fire = fire
             }
@@ -30407,7 +30408,7 @@ impl Network {
             var gone = false
             if let lf = self.living_facts {
                 if let items = self.items {
-                    _ = item.hurt(lf.damage, items, source.kind, amount, 0)
+                    _ = item.hurt(lf.damage, items, source.kind, amount, source.creative, 0)
                     gone = item.body.removed
                 }
             }
@@ -30461,7 +30462,7 @@ impl Network {
             var orb = all.list.lend_orb(id) else return all
             var gone = false
             if let lf = self.living_facts {
-                _ = orb.hurt(lf.damage, source.kind, amount)
+                _ = orb.hurt(lf.damage, source.kind, amount, source.creative)
                 gone = orb.body.removed
             }
             all.list.give_back_orb(orb)
@@ -38771,10 +38772,19 @@ impl Network {
     fn kill_hanging(mut self, es: own LevelEntities, d: usize, id: i32, creative: bool) -> LevelEntities {
         var all = es
         let h = all.list.lend_hanging(id) else return all
-        if h.body.removed or (h.is_frame() and h.fixed) or (h.body.invulnerable and not creative) {
-            all.list.give_back_hanging(h)
+        let refused = h.body.removed or (h.is_frame() and h.fixed) or (h.body.invulnerable and not creative)
+        all.list.give_back_hanging(h)
+        if refused {
             return all
         }
+        return self.hanging_killed(all, d, id, creative)
+    }
+
+    // The hanging entity `id` in the level `d` killed, whatever it is, its removal sent, and its
+    // drops, `dropItem`, nothing of it where `creative`, as `kill_hanging` has them (CAL-611).
+    fn hanging_killed(mut self, es: own LevelEntities, d: usize, id: i32, creative: bool) -> LevelEntities {
+        var all = es
+        let h = all.list.lend_hanging(id) else return all
         var gone = h.copy()
         let drops = self.world.entity_drops
         all.list.give_back_hanging(h)
@@ -67156,9 +67166,14 @@ impl Network {
         // Who's behind it as an armor stand asks, `ArmorStand.hurtServer` (CAL-498): a mob
         // without `mob_griefing`, a player who may not build.
         var stand_by = StandHurter()
+        // The player who caused it, as a cushion asks, `Cushion.isBreakingDeniedFor` (CAL-611).
+        var breaker: usize? = none
         if let dp = dealer {
             let cs = self.damage_party(td, causer ?? dp)
             stand_by = StandHurter { mob_without_griefing: cs.mob and not self.world.mob_griefing, player_without_building: cs.player != none and not cs.may_build }
+            if let Picked.Player(slot) = causer ?? dp {
+                breaker = some(slot)
+            }
         }
         // Its display name as it was hurt, `target.getDisplayName()`: vanilla's still holds an end
         // crystal or armor stand the hurt removed, where Calcite's would no longer find it.
@@ -67196,8 +67211,9 @@ impl Network {
                     self.put_entities(d, back)
                     hurt = h
                 } else {
-                    self.put_entities(d, es)
-                    fail Failure.alone(Component.literal("Calcite can't damage an entity that isn't living or an end crystal by a command yet"))
+                    let (back, h) = self.damage_unliving(es, d, id, dmg, amount, breaker)
+                    self.put_entities(d, back)
+                    hurt = h
                 }
             },
         }
@@ -67206,6 +67222,171 @@ impl Network {
         }
         self.success(source, Component.translatable_args("commands.damage.success", [Argument.Number(Tag.Float(amount)), Argument.Text(name)]), true)
         return 1
+    }
+
+    // `hurtServer` of the entity `id` of the level `d` that isn't living, an armor stand or an end
+    // crystal, by `amount` of `source`, as `damage` deals it (CAL-611), and whether it took it:
+    // - An item, not where a mob caused it without `mob_griefing`, `ItemEntity.hurtServer`, or an
+    //   orb, `ExperienceOrb.hurtServer`, gone where that leaves it no health.
+    // - A boat or a minecart, `VehicleEntity.hurtServer`, as a projectile's hit has it,
+    //   `shoot_vehicle`, a TNT minecart blown up first by a burning arrow.
+    // - A hanging entity or a leash knot, `damage_hanging`, a cushion asking of the player
+    //   `breaker` who caused it.
+    // - A shulker's bullet: its hurt heard, unless it's silent, 15 crits where it is, and it gone,
+    //   `ShulkerBullet.hurtServer`, as a player's attack has it, `attack_bullet`.
+    // An arrow, a thrown item and a falling block have their motion sent, `Projectile.hurtServer`
+    // and `FallingBlockEntity.hurtServer`, but none of them takes it, nor does anything else.
+    fn damage_unliving(mut self, es: own LevelEntities, d: usize, id: i32, source: Damage, amount: f32, breaker: usize?) -> (LevelEntities, bool) {
+        var all = es
+        if all.list.is_item(id) {
+            if source.living_cause and not self.world.mob_griefing {
+                return (all, false)
+            }
+            var item = all.list.lend(id) else return (all, false)
+            var hurt = false
+            if let lf = self.living_facts {
+                if let items = self.items {
+                    hurt = item.hurt(lf.damage, items, source.kind, amount, source.creative, 0)
+                }
+            }
+            let gone = item.body.removed
+            all.list.give_back(item)
+            return (if gone { self.gone_now(all, d, id) } else { all }, hurt)
+        }
+        if all.list.is_orb(id) {
+            var orb = all.list.lend_orb(id) else return (all, false)
+            var hurt = false
+            if let lf = self.living_facts {
+                hurt = orb.hurt(lf.damage, source.kind, amount, source.creative)
+            }
+            let gone = orb.body.removed
+            all.list.give_back_orb(orb)
+            return (if gone { self.gone_now(all, d, id) } else { all }, hurt)
+        }
+        if all.list.is_boat(id) or all.list.is_cart(id) {
+            // A TNT minecart blows up first where what dealt it is a burning arrow, by the arrow's
+            // speed squared, caused by what caused it, `MinecartTNT.hurtServer`: its blast goes
+            // off, then it's gone, and `VehicleEntity.hurtServer` of what's removed is done.
+            if source.direct >= 0 and all.list.is_arrow(source.direct) {
+                let a = all.list.arrow(source.direct)
+                if a.body.burning(false) {
+                    if let lent = all.list.lend_cart(id) {
+                        var cart = lent
+                        let by = if source.player != none { source.player } else if source.cause >= 0 { all.list.uuid_of(source.cause) } else { none }
+                        cart.shot_burning(a.body.vx * a.body.vx + a.body.vy * a.body.vy + a.body.vz * a.body.vz, by)
+                        let blasts = cart.blasts.copy()
+                        cart.blasts.clear()
+                        let gone = cart.body.removed
+                        all.list.give_back_cart(cart)
+                        if gone {
+                            for b in blasts {
+                                self.send_level_events(d)
+                                self.put_entities(d, all)
+                                self.tnt_explodes(d, id, b)
+                                all = self.take_entities(d)
+                            }
+                            return (self.gone_now(all, d, id), true)
+                        }
+                    }
+                }
+            }
+            return self.shoot_vehicle(all, d, id, source, amount, false, false, none, 0.0)
+        }
+        if all.list.is_hanging(id) or all.list.is_knot(id) {
+            return self.damage_hanging(all, d, id, source, breaker)
+        }
+        if all.list.is_fireball(id) and all.list.fireball_kind(id) == SHULKER_BULLET {
+            let ball = all.list.lend_fireball(id) else return (all, false)
+            let silent = ball.data.flag(SILENT)
+            let b = ball.body.copy()
+            let by = all.list.event_source(id)
+            all.list.give_back_fireball(ball)
+            if not silent {
+                self.levels[d].play_sound_from_source(String("entity.shulker_bullet.hurt"), b.x, b.y, b.z, HOSTILE_SOURCE, 1.0f32, 1.0f32)
+            }
+            self.levels[d].spread_particles(String("minecraft:crit"), b.x, b.y, b.z, 15, 0.2, 0.2, 0.2, 0.0)
+            all = self.gone_now(all, d, id)
+            self.put_entities(d, all)
+            self.post_by_entity(d, "minecraft:entity_damage", (b.x, b.y, b.z), by)
+            self.send_level_events(d)
+            return (self.take_entities(d), true)
+        }
+        if all.list.is_arrow(id) or all.list.is_thrown(id) or all.list.is_falling(id) {
+            all.list.projectile_hurt(id)
+        }
+        return (all, false)
+    }
+
+    // `hurtServer` of the hanging entity or leash knot `id` of the level `d` by `source`, as
+    // `damage` deals it (CAL-611), and whether it took it:
+    // - A cushion takes nothing where the player `breaker` who caused it may not build, or may not
+    //   interact where it is, `Cushion.hurtServer`.
+    // - A fixed frame takes only what bypasses invulnerability or a player in creative mode
+    //   caused, `canHurtWhenFixed`.
+    // - Nothing takes it where it's gone or invulnerable to it, `isInvulnerableToBase`.
+    // - A frame that isn't fixed and holds an item drops it, but not to an explosion,
+    //   `shouldDamageDropItem`, its remove sound after, and is otherwise left.
+    // - Nothing takes what a mob caused without `mob_griefing`.
+    // Else it's killed, its removal sent, and it drops what it drops, `dropItem`, nothing of it
+    // where a player in creative mode caused it.
+    fn damage_hanging(mut self, es: own LevelEntities, d: usize, id: i32, source: Damage, breaker: usize?) -> (LevelEntities, bool) {
+        var all = es
+        var bypasses = false
+        var explosion = false
+        if let lf = self.living_facts {
+            bypasses = lf.damage.is(source.kind, BYPASSES_INVULNERABILITY)
+            explosion = lf.damage.is(source.kind, IS_EXPLOSION)
+        }
+        let unstopped = bypasses or source.creative
+        let mob_refused = source.living_cause and not self.world.mob_griefing
+        if all.list.is_knot(id) {
+            let k = all.list.lend_knot(id) else return (all, false)
+            let refused = k.body.removed or (k.body.invulnerable and not unstopped) or mob_refused
+            all.list.give_back_knot(k)
+            if refused {
+                return (all, false)
+            }
+            // Its sound goes out as it's played, before what the command says, `playSound`.
+            let back = self.knot_gone(all, d, id)
+            self.send_level_events(d)
+            return (back, true)
+        }
+        var h = all.list.lend_hanging(id) else return (all, false)
+        if h.is_cushion() {
+            if let slot = breaker {
+                if let c = self.connections[slot].take() {
+                    let (cx, _, cz) = h.at
+                    let denied = not c.player.abilities.may_build or self.spawn_protected(c, d, cx, cz) or not self.world.dims[d].border.within(f64(cx), f64(cz))
+                    self.connections[slot] = some(c)
+                    if denied {
+                        all.list.give_back_hanging(h)
+                        return (all, false)
+                    }
+                }
+            }
+        }
+        let fixed = h.is_frame() and h.fixed
+        let invulnerable = h.body.removed or (h.body.invulnerable and not unstopped)
+        if (fixed and not unstopped) or invulnerable {
+            all.list.give_back_hanging(h)
+            return (all, false)
+        }
+        let drops = self.world.entity_drops
+        if not fixed and h.is_frame() and h.item != none and not explosion {
+            let remove_sound = h.sound(h.remove_item_sound())
+            self.put_entities(d, all)
+            let (_, made) = self.hanging_loot(mut h, source.creative, false, drops)
+            _ = self.hanging_dropped(d, h, made, remove_sound, false)
+            var back = self.take_entities(d)
+            back.list.give_back_hanging(h)
+            self.send_level_events(d)
+            return (back, true)
+        }
+        all.list.give_back_hanging(h)
+        if mob_refused {
+            return (all, false)
+        }
+        return (self.hanging_killed(all, d, id, source.creative), true)
     }
 
     // What `damage` names as dealing or causing its damage, `p`, as its own level finds it

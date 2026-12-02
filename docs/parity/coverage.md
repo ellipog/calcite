@@ -1480,7 +1480,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `effect give/clear` with durations, `infinite`, amplifiers, hidden particles | `entity-commands`, `loot-predicates`, many fight sessions (`blazes`, `piglins`) |
 | `attribute get/base set/reset/modifier add/remove/value get`, on players and mobs, scale changing size | `world-commands` |
 | `damage` with types, `at`, `by`, `from`, on mobs and the player | `entity-damage`, `world-commands`, `giants`, `illusioners` |
-| `damage` of an armor stand or a non-living entity | none |
+| `damage` of an armor stand or a non-living entity | `damage-things`, `damage-unliving` |
 | `spreadplayers` | `world-commands` (partly: one player, no teams, `under`) |
 | `spectate` an entity and stop | `world-commands` |
 | `gamemode` and `defaultgamemode` | `select`, `world-commands` |
