@@ -242,7 +242,7 @@ import world.scheduled.{Scheduled as ScheduledRun, saved_id as scheduled_id}
 import world.game_rule_map.{game_rules_id, rule_is_number, rule_range}
 import world.raids.{RaidView, LOSS, MAX_OMEN, ONGOING, PRE_RAID_TICKS, Raid, Raids, STOPPED, VICTORY, dist_sqr as raid_dist, raider_types, raid_name, raid_name_remaining, raid_over_name, raids_id}
 import world.stopwatches.{Watch, stopwatches_id}
-import world.scoreboard.{Change, Objective, RULE_ALWAYS, RULE_OTHER_TEAMS, RULE_OWN_TEAM, ScoreSent, Team, collision_name, color_name, color_rgb, format_on_wire, read_only, saved_id as scoreboard_id, slot_name, team_pushes, visibility_name}
+import world.scoreboard.{ALLY_TAME, Allegiance, Change, Objective, RULE_ALWAYS, RULE_OTHER_TEAMS, RULE_OWN_TEAM, ScoreSent, Team, collision_name, color_name, color_rgb, format_on_wire, read_only, saved_id as scoreboard_id, slot_name, team_pushes, visibility_name}
 import world.random_ticks.{TickPlace, Viewer}
 import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancements}
 import world.recipes.{RecipeBook, Recipes, Stonecutting}
@@ -486,6 +486,7 @@ struct Prepare {
     // The dimension the place is in, by its place in the world's: where they were saved, or the
     // Overworld (CAL-69).
     dim: usize = 0
+    uuid: (i64, i64)? = none
     // Whether a respawn's waiting on the chunks of the block its spawn was set by, and whether
     // that block's missing, which the player's told, their spawn forgotten (D576).
     block: bool = false
@@ -676,6 +677,7 @@ struct Player {
     // The dimension they're in, by its place in the world's (CAL-69), and when they came into
     // its level, which orders its players as `ServerLevel.players()` has them (D314).
     dim: usize = 0
+    uuid: (i64, i64)? = none
     entered: u64 = 0
     // The hotbar slot they hold, and the inventory menu's state, which goes up each time its
     // slots are sent, as `AbstractContainerMenu.incrementStateId` counts it.
@@ -1638,6 +1640,8 @@ struct MobMaking {
     seeds: i64 = 0
     now: u64 = 0
     blocking: List<Aabb>
+    // The boxes of what may be collided with, boats and living shulkers (CAL-489).
+    hard: List<Aabb> = List<Aabb>()
     made: List<Mob> = List<Mob>()
     riders: List<Mob> = List<Mob>()
     // The world's loot, which spawn equipment is enchanted from (D522).
@@ -1710,6 +1714,16 @@ impl MobMaker for MobMaking {
     fn unobstructed(self, b: Aabb) -> bool {
         for o in self.blocking {
             if o.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn no_entity_collision(self, b: Aabb) -> bool {
+        let e = 1.0e-7
+        for o in self.hard {
+            if o.intersects(b.min_x - e, b.min_y - e, b.min_z - e, b.max_x + e, b.max_y + e, b.max_z + e) {
                 return false
             }
         }
@@ -9695,6 +9709,7 @@ impl Network {
     fn mob_making(mut self, d: usize) -> MobMaking {
         let es = self.take_entities(d)
         var blocking = es.list.blocking()
+        let hard = es.list.hard_boxes()
         self.put_entities(d, es)
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
@@ -9707,7 +9722,7 @@ impl Network {
             kinds.push((self.entity_type(type_name(species)), species))
         }
         let loot = self.loot_of()
-        return MobMaking { kinds: kinds, base: self.entity_base, now: self.now, blocking: blocking, loot: loot, dimension: self.world.dims[d].id.to_string() }
+        return MobMaking { kinds: kinds, base: self.entity_base, now: self.now, blocking: blocking, hard: hard, loot: loot, dimension: self.world.dims[d].id.to_string() }
     }
 
     // `mob_making` for the level `d` where what it makes is in the level as it's made, natural
@@ -13919,6 +13934,137 @@ impl Network {
         return self.world.scoreboard.team_name(p.name.copy())
     }
 
+    // The serial of the team the player of `c` is in, which tells it apart, where they're in one,
+    // `getTeam` (CAL-517).
+    fn team_serial_of(self, c: Connection) -> i32? {
+        if self.world.scoreboard.teams.is_empty() {
+            return none
+        }
+        let p = c.profile else return none
+        return self.world.scoreboard.team_serial(p.name.copy())
+    }
+
+    // `ServerScoreboard.addPlayerToTeam` of the holder `holder`, an entity by its UUID, to the team
+    // `team` (CAL-517): out of the team it was on, every player told, then into this one, every
+    // player told, and its waypoint made again; the team's serial, where it's there.
+    fn put_on_team(mut self, holder: String, team: String) -> i32? {
+        if not self.world.scoreboard.teams.contains(team) {
+            return none
+        }
+        if let left = self.world.scoreboard.join_team(holder.copy(), team.copy()) {
+            self.broadcast(encode_play(ClientboundSetPlayerTeam { name: left, body: TeamBody { method: 4, players: [holder.copy()] } }))
+            self.remake_waypoint_of(holder.copy())
+        }
+        self.broadcast(encode_play(ClientboundSetPlayerTeam { name: team.copy(), body: TeamBody { method: 3, players: [holder.copy()] } }))
+        self.remake_waypoint_of(holder.copy())
+        return self.world.scoreboard.team_serial(holder)
+    }
+
+    // What the player of `c` is to alliances, `isAlliedTo` (CAL-517): their UUID and team.
+    fn player_side(self, c: Connection) -> Allegiance {
+        return Allegiance { uuid: match c.profile { some(p) => some((p.id.most, p.id.least)), none => none }, team: self.team_serial_of(c), player: true }
+    }
+
+    // The name of the team the entity of the UUID `u` is on, by its UUID, where it's on one,
+    // `getTeam` (CAL-517).
+    fn mob_team_name(self, u: (i64, i64)) -> String? {
+        if self.world.scoreboard.team_of.is_empty() {
+            return none
+        }
+        return self.world.scoreboard.team_name(Uuid.new(u.0, u.1).to_string())
+    }
+
+    // The team of the entity of the UUID `u` in the level `d` as it is now, `getTeam` (CAL-517):
+    // its own, by its UUID, else, a tame animal's whose owner is `owner`, its owner's where
+    // they're a player in its level, `TamableAnimal.getTeam`'s `getRootOwner`.
+    fn team_now(self, d: usize, u: (i64, i64), owner: (i64, i64)?) -> Team? {
+        if self.world.scoreboard.teams.is_empty() {
+            return none
+        }
+        if let t = self.world.scoreboard.team(Uuid.new(u.0, u.1).to_string()) {
+            return some(t)
+        }
+        let o = owner else return none
+        for slot in self.level_slots(d) {
+            let c = self.connections[slot] else continue
+            let p = c.profile else continue
+            if p.id.most == o.0 and p.id.least == o.1 {
+                return self.world.scoreboard.team(p.name.copy())
+            }
+        }
+        return none
+    }
+
+    // The display name `shown` of the entity of the UUID `u` in the level `d`, `getDisplayName`
+    // (CAL-517): in its team where it's on one, `team_now`, `formatNameForTeam`, with its hover
+    // and insertion on the whole.
+    fn shown_in_team(self, d: usize, shown: own Component, u: (i64, i64), owner: (i64, i64)?) -> Component {
+        let t = self.team_now(d, u, owner) else return shown
+        return team_wrapped(shown, t)
+    }
+
+    // `shown_in_team` of what's no tame animal, `shown` in the team of the UUID `u` where it's on
+    // one (CAL-517).
+    fn shown_in_own_team(self, shown: own Component, u: (i64, i64)) -> Component {
+        if self.world.scoreboard.team_of.is_empty() {
+            return shown
+        }
+        let t = self.world.scoreboard.team(Uuid.new(u.0, u.1).to_string()) else return shown
+        return team_wrapped(shown, t)
+    }
+
+    // The display name of the mob `mob` in the level `d`, `getDisplayName` (CAL-517): `shown`, its
+    // name, in its team where it's on one, a tame animal's owner's where it's on none.
+    fn mob_shown(self, d: usize, shown: own Component, mob: Mob) -> Component {
+        return self.shown_in_team(d, shown, mob.living.body.uuid, mob.tame_owner())
+    }
+
+    // The name of the team of the mob, armor stand or player `id` in `list`'s level, `getTeam`
+    // (CAL-517): a tame animal's its owner's where it's on none.
+    fn entity_team_name(self, list: Entities, id: i32) -> String? {
+        if let side = list.side_of(id) {
+            let serial = side.team else return none
+            for (name, t) in self.world.scoreboard.teams {
+                if t.serial == serial {
+                    return some(name.copy())
+                }
+            }
+            return none
+        }
+        for slot in 0..self.connections.len() {
+            let c = self.connections[slot] else continue
+            if c.player.entity_id == id and in_world(c) {
+                return self.team_name_of(c)
+            }
+        }
+        return none
+    }
+
+    // `ConversionType.convertCommon`'s team (CAL-517): where the mob of the UUID `from` was on
+    // `team` as its conversion began, `ConversionParams.team`, the mob of the UUID `to` made of it
+    // put on that team, `addPlayerToTeam`, then the one it was made of taken off it where it's on
+    // it still, `removePlayerFromTeam`, every player told of each. The team's serial, where it's
+    // on one.
+    fn convert_team(mut self, team: String?, from: (i64, i64), to: (i64, i64)) -> i32? {
+        let t = team else return none
+        let joined = self.put_on_team(Uuid.new(to.0, to.1).to_string(), t.copy())
+        let was = Uuid.new(from.0, from.1).to_string()
+        if self.world.scoreboard.team_name(was.copy()) == some(t.copy()) {
+            if let left = self.world.scoreboard.leave_team(was.copy()) {
+                self.broadcast(encode_play(ClientboundSetPlayerTeam { name: left, body: TeamBody { method: 4, players: [was.copy()] } }))
+                self.remake_waypoint_of(was)
+            }
+        }
+        return joined
+    }
+
+    // `convert_team` of a single conversion, `ConversionParams.single`, the team the mob of the
+    // UUID `from` is on now (CAL-517).
+    fn carry_team(mut self, from: (i64, i64), to: (i64, i64)) -> i32? {
+        let team = self.mob_team_name(from)
+        return self.convert_team(team, from, to)
+    }
+
     // Whether the team the player of `c` is in allows friendly fire, as one in none does.
     fn friendly_fire_of(self, c: Connection) -> bool {
         if self.world.scoreboard.teams.is_empty() {
@@ -13963,11 +14109,6 @@ impl Network {
         return self.world.scoreboard.allied(pa.name.copy(), pb.name.copy())
     }
 
-    // Whether a mob, in no team, may push the player of `c` as their team's collision rule has
-    // it, `pushableBy` (CAL-164).
-    fn mob_pushes(self, c: Connection) -> bool {
-        return team_pushes(RULE_ALWAYS, self.collision_rule_of(c), false)
-    }
 
     // `ServerLevel.EntityCallbacks.onDestroyed`'s `entityRemoved` of the living entities the
     // scoreboard had that were taken away, `es`'s `unscored`, that of `id` where it's given, else
@@ -16545,7 +16686,7 @@ impl Network {
             },
             Dropped.Darkness(x, y, z, radius) => {
                 // The player who made it, out of their slot, is darkened by `make_drops_for`.
-                self.darken_around(d, (x, y, z), radius)
+                self.darken_around(d, (x, y, z), radius, none)
                 return none
             },
             Dropped.Falling(x, y, z, state, hurts) => {
@@ -16759,7 +16900,7 @@ impl Network {
                 }
                 if let Dropped.Darkness(x, y, z, radius) = dropped {
                     if con.player.dim == d {
-                        self.darkens(mut con, (x, y, z), radius)
+                        self.darkens(mut con, (x, y, z), radius, none)
                     }
                 }
                 if let Dropped.HeartBroken(u, player) = dropped {
@@ -17985,7 +18126,7 @@ impl Network {
         let es = self.take_entities(d)
         var victim = Component.literal(String())
         if es.list.is_mob(id) {
-            victim = mob_display_name(es.list.mob(id))
+            victim = self.mob_shown(d, mob_display_name(es.list.mob(id)), es.list.mob(id))
         }
         var c = combat.copy()
         for i in 0..c.entries.len() {
@@ -18024,11 +18165,11 @@ impl Network {
             return none
         }
         if es.list.is_mob(id) {
-            return some(mob_display_name(es.list.mob(id)))
+            return some(self.mob_shown(d, mob_display_name(es.list.mob(id)), es.list.mob(id)))
         }
         if let (b, kind) = es.list.cart_body(id) {
             // A minecart's, as a TNT minecart's explosion names it (CAL-315).
-            return some(entity_display_name(kind, Uuid.new(b.uuid.0, b.uuid.1), custom_name_in(b)))
+            return some(self.shown_in_own_team(entity_display_name(kind, Uuid.new(b.uuid.0, b.uuid.1), custom_name_in(b)), b.uuid))
         }
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
@@ -18107,6 +18248,19 @@ impl Network {
                 es.list.move_intents.push((c.player.entity_id, move_intent(c.player.input_flags, c.player.y_rot)))
             }
         }
+        // The scoreboard's teams as its mobs read them, `getTeam`, and the players here with
+        // theirs, whom tame animals' owners are found among (CAL-517).
+        var here = List<((i64, i64), i32?)>()
+        for slot in self.level_slots(d) {
+            let c = self.connections[slot] else continue
+            let p = c.profile else continue
+            here.push(((p.id.most, p.id.least), self.team_serial_of(c)))
+        }
+        var rules = List<(i32, i32, bool)>()
+        for (_, t) in self.world.scoreboard.teams {
+            rules.push((t.serial, t.collision, t.friendly_fire))
+        }
+        es.list.read_teams(if self.world.scoreboard.team_of.is_empty() { List<((i64, i64), i32)>() } else { self.world.scoreboard.uuid_teams() }, rules, here)
         es.list.elsewhere = self.hurters_elsewhere(d, es.list.hurters_missing())
         es.list.peaceful = self.world.settings.difficulty == Difficulty.Peaceful
         es.list.cramming = self.world.cramming
@@ -18680,6 +18834,8 @@ impl Network {
                 // A parrot on a player's shoulder, which the next parrot to tick sees taken
                 // (CAL-314).
                 Shown.Shouldered(_) => attacked = true,
+                // Players a shulker opening pushed (CAL-489).
+                Shown.PeekPush(_) => attacked = true,
                 _ => {},
             }
         }
@@ -18938,7 +19094,7 @@ impl Network {
             none => return all,
         }
         let kind = if hurt.kind == 1 { types.id("falling_anvil") } else if hurt.kind == 2 { types.id("falling_stalactite") } else { types.id("falling_block") }
-        let shown = display_name_typed(String("minecraft:falling_block"), Uuid.new(uuid.0, uuid.1), custom, self.falling_type_name(d, state))
+        let shown = self.shown_in_own_team(display_name_typed(String("minecraft:falling_block"), Uuid.new(uuid.0, uuid.1), custom, self.falling_type_name(d, state)), uuid)
         let falling = LootEntity { kind: String("minecraft:falling_block"), at: some((fx, fy, fz)) }
         for target in all.list.find_living(b, -1) {
             if not all.list.is_mob(target) {
@@ -19184,10 +19340,12 @@ impl Network {
                 return self.take_entities(d)
             },
             Shown.Darkness(at) => {
-                // A warden's darkness, `applyDarknessAround` (CAL-207).
+                // A warden's darkness, `applyDarknessAround` (CAL-207), not on its allies
+                // (CAL-517).
                 self.send_level_events(d)
+                let side = es.list.side_of(id)
                 self.put_entities(d, es)
-                self.darken_around(d, at, 20.0)
+                self.darken_around(d, at, 20.0, side)
                 return self.take_entities(d)
             },
             Shown.SonicBoom(b) => {
@@ -19223,8 +19381,9 @@ impl Network {
             },
             Shown.Fatigue(at) => {
                 self.send_level_events(d)
+                let side = es.list.side_of(id)
                 self.put_entities(d, es)
-                self.elder_fatigue(d, at)
+                self.elder_fatigue(d, at, side)
                 return self.take_entities(d)
             },
             Shown.Breath(player) => {
@@ -19396,7 +19555,7 @@ impl Network {
                     var bar = had
                     bar.set_progress(progress, mut sent)
                     if let lent = all.list.lend_mob(id) {
-                        let named = if custom_name_of(lent.living) != none { some(mob_display_name(lent)) } else { none }
+                        let named = if custom_name_of(lent.living) != none { some(self.mob_shown(d, mob_display_name(lent), lent)) } else { none }
                         all.list.give_back_mob(lent)
                         if let name = named {
                             bar.set_name(name, mut sent)
@@ -20805,6 +20964,80 @@ impl Network {
                 }
                 return self.seat_in(all, d)
             },
+            Shown.PeekPush((b, by)) => {
+                // A shulker opening into `b`, `onPeekAmountChange` (CAL-489): the players in the
+                // way moved first, as a shulker box lid's are, `lid_push_players`, then its
+                // entities, `peek_push`, with the level's random lent for what lands on farmland,
+                // and their steps then sent with what they showed among them.
+                let shared = self.levels[d].shared_env() else return es
+                let Env { facts: f, .. } = shared.value
+                if not self.items_ready() or not self.living_ready(d) {
+                    return es
+                }
+                let m = self.movement.take() else return es
+                let t = self.item_facts.take() else {
+                    self.movement = some(m)
+                    return es
+                }
+                let lf = self.living_facts.take() else {
+                    self.movement = some(m)
+                    self.item_facts = some(t)
+                    return es
+                }
+                let fast = self.levels[d].fast_lava
+                let (dx, dy, dz) = by
+                var all = es
+                if self.lid_players_in(d, b) {
+                    self.put_entities(d, all)
+                    self.lid_push_players(d, f, lf, m, t, b, dx, dy, dz, fast)
+                    all = self.take_entities(d)
+                }
+                var sounds = List<EntitySound>()
+                all.list.level_random = some(self.levels[d].lend_random())
+                all.list.peek_push(lf, f, m, t, self.levels[d], id, b, dx, dy, dz, fast, mut sounds)
+                match all.list.level_random.take() {
+                    some(r) => self.levels[d].give_back_random(r),
+                    none => panic("the entities kept the level's random"),
+                }
+                self.movement = some(m)
+                self.item_facts = some(t)
+                self.living_facts = some(lf)
+                let shown_by = all.list.shown_by.copy()
+                let shown_after = all.list.shown_after.copy()
+                let shown = all.list.take_shown()
+                var k = 0usize
+                for n in 0..shown.len() {
+                    k = self.play_until(d, sounds, k, shown_after[n])
+                    all = self.show(all, d, shown_by[n], shown[n])
+                }
+                _ = self.play_until(d, sounds, k, sounds.len())
+                // What hangs and leash knots in the way broken, `BlockAttachedEntity.move`.
+                for (hung, knot) in all.list.peek_breaks(id, b) {
+                    all = if knot { self.knot_gone(all, d, hung) } else { self.moved_hanging(all, d, hung) }
+                }
+                return all
+            },
+            Shown.Unride(from) => {
+                // `unRide` of a teleporting shulker (CAL-489), as `unride` has it: what rode it
+                // off, last first, each with `ENTITY_DISMOUNT` made by it where the shulker was,
+                // `from`; then it off what it rode, with its own where that is.
+                var all = es
+                let by = all.list.event_source(id)
+                var was: (f64, f64, f64)? = none
+                if let v = all.list.vehicle_of(id) {
+                    if let b = all.list.bounds_of(v) {
+                        was = some(((b.min_x + b.max_x) / 2.0, b.min_y, (b.min_z + b.max_z) / 2.0))
+                    }
+                }
+                let riders = all.list.unride(id, from)
+                for r in riders {
+                    self.post_by_entity(d, "minecraft:entity_dismount", from, all.list.event_source(r))
+                }
+                if let at = was {
+                    self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+                }
+                return all
+            },
             Shown.Barter(b) => {
                 // A piglin's barter (CAL-200), `getBarterResponseItems`: `gameplay/piglin_bartering`
                 // rolled of it, `PIGLIN_BARTER`, from the table's random sequence; then each stack
@@ -21061,7 +21294,7 @@ impl Network {
         }
         let source = Damage { kind: kind, cause: id, direct: id, at: some((ax, ay, az)), living_cause: true, mob: some(mob.living.body.uuid), tamed_by: mob.tame_owner() }
         let this = mob.loot_entity()
-        let shown = living_display_name(mob.living, this.kind.copy())
+        let shown = self.mob_shown(d, living_display_name(mob.living, this.kind.copy()), mob)
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: weapon }
         let waiting = con.player.waiting_for_respawn
         self.lent_mob = some((id, this.copy()))
@@ -21198,7 +21431,7 @@ impl Network {
         }
         let source = Damage { kind: lf.damage.id("mob_attack"), cause: hoglin.living.body.id, direct: hoglin.living.body.id, at: some((ax, ay, az)), living_cause: true, mob: some(hoglin.living.body.uuid) }
         let this = hoglin.loot_entity()
-        let shown = living_display_name(hoglin.living, this.kind.copy())
+        let shown = self.mob_shown(d, living_display_name(hoglin.living, this.kind.copy()), hoglin)
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: none }
         let waiting = con.player.waiting_for_respawn
         self.lent_mob = some((hoglin.living.body.id, this.copy()))
@@ -21338,7 +21571,7 @@ impl Network {
             self.connections[slot] = some(con)
             return self.mob_back(d, mob)
         }
-        let shown = living_display_name(mob.living, this.kind.copy())
+        let shown = self.mob_shown(d, living_display_name(mob.living, this.kind.copy()), mob)
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: none }
         let waiting = con.player.waiting_for_respawn
         self.lent_mob = some((id, this.copy()))
@@ -21411,7 +21644,7 @@ impl Network {
             self.connections[slot] = some(con)
             return self.mob_back(d, mob)
         }
-        let shown = living_display_name(mob.living, this.kind.copy())
+        let shown = self.mob_shown(d, living_display_name(mob.living, this.kind.copy()), mob)
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: none }
         let waiting = con.player.waiting_for_respawn
         self.lent_mob = some((id, this.copy()))
@@ -21455,7 +21688,7 @@ impl Network {
         let damage = golem.golem_damage()
         let source = Damage { kind: lf.damage.id("mob_attack"), cause: golem.living.body.id, direct: golem.living.body.id, at: some((ax, ay, az)), living_cause: true, mob: some(golem.living.body.uuid) }
         let this = golem.loot_entity()
-        let shown = living_display_name(golem.living, this.kind.copy())
+        let shown = self.mob_shown(d, living_display_name(golem.living, this.kind.copy()), golem)
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: none }
         let waiting = con.player.waiting_for_respawn
         self.lent_mob = some((golem.living.body.id, this.copy()))
@@ -21607,7 +21840,7 @@ impl Network {
         let damage = f32.nearest(i32.saturate(bee.living.attributes.value(attribute_id(String("attack_damage")) ?? 0)))
         let source = Damage { kind: lf.damage.id("sting"), cause: bee.living.body.id, direct: bee.living.body.id, at: some((ax, ay, az)), living_cause: true, mob: some(bee.living.body.uuid) }
         let this = bee.loot_entity()
-        let shown = living_display_name(bee.living, this.kind.copy())
+        let shown = self.mob_shown(d, living_display_name(bee.living, this.kind.copy()), bee)
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: none }
         let waiting = con.player.waiting_for_respawn
         self.lent_mob = some((bee.living.body.id, this.copy()))
@@ -21828,7 +22061,7 @@ impl Network {
         let (rx, ry, rz) = (r.living.body.x, r.living.body.y, r.living.body.z)
         let b = r.living.body.bounding_box().inflate(4.0, 4.0, 4.0)
         let this = r.loot_entity()
-        let shown = living_display_name(r.living, this.kind.copy())
+        let shown = self.mob_shown(d, living_display_name(r.living, this.kind.copy()), r)
         let source_uuid = r.living.body.uuid
         let tamed = r.tame_owner()
         let kind = match self.living_facts {
@@ -22227,7 +22460,7 @@ impl Network {
         }
         let source = Damage { kind: kind, cause: id, direct: id, at: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), living_cause: true, mob: some(mob.living.body.uuid) }
         let this = mob.loot_entity()
-        let shown = living_display_name(mob.living, this.kind.copy())
+        let shown = self.mob_shown(d, living_display_name(mob.living, this.kind.copy()), mob)
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: weapon }
         var hurt = false
         if s.hurts {
@@ -22286,11 +22519,11 @@ impl Network {
 
     // An elder guardian's mining fatigue, `ElderGuardian.customServerAiStep` (CAL-200), as
     // `MobEffectUtil.addEffectToPlayersAround` gives it: the players of the level `d` in survival
-    // or adventure mode, as no team allies them with it, closer than 50 to where it is, without
-    // mining fatigue, or with it weaker than III or ending within 1,199 ticks, each given mining
-    // fatigue III for 6,000 ticks; then each sent the elder's game event, 10, at 1, or 0 where it's
-    // silent.
-    fn elder_fatigue(mut self, d: usize, at: (f64, f64, f64, bool)) {
+    // or adventure mode, not allied to it, `side`, `isAlliedTo` (CAL-517), closer than 50 to
+    // where it is, without mining fatigue, or with it weaker than III or ending within 1,199
+    // ticks, each given mining fatigue III for 6,000 ticks; then each sent the elder's game event,
+    // 10, at 1, or 0 where it's silent.
+    fn elder_fatigue(mut self, d: usize, at: (f64, f64, f64, bool), side: Allegiance?) {
         let (x, y, z, silent) = at
         var given = List<usize>()
         for slot in self.level_slots(d) {
@@ -22298,6 +22531,11 @@ impl Network {
             let p = held.player.copy()
             if p.mode != GameType.Survival and p.mode != GameType.Adventure {
                 continue
+            }
+            if let s = side {
+                if s.allied(self.player_side(held)) {
+                    continue
+                }
             }
             let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z)
             if dx * dx + dy * dy + dz * dz >= 2500.0 {
@@ -22393,7 +22631,7 @@ impl Network {
         let source_at = (fish.living.body.x, fish.living.body.y, fish.living.body.z)
         let uuid = fish.living.body.uuid
         let this = fish.loot_entity()
-        let shown = living_display_name(fish.living, this.kind.copy())
+        let shown = self.mob_shown(con.player.dim, living_display_name(fish.living, this.kind.copy()), fish)
         self.put_entities(d, es)
         if puff <= 0 {
             return
@@ -22457,7 +22695,7 @@ impl Network {
             self.connections[slot] = some(con)
             return self.mob_back(d, mob)
         }
-        let shown = living_display_name(mob.living, this.kind.copy())
+        let shown = self.mob_shown(d, living_display_name(mob.living, this.kind.copy()), mob)
         let blame = Blame { cause: some(shown.copy()), direct: some(shown) }
         let waiting = con.player.waiting_for_respawn
         self.lent_mob = some((id, this.copy()))
@@ -22511,7 +22749,7 @@ impl Network {
         }
         let source = Damage { kind: lf.damage.id("indirect_magic"), cause: id, direct: id, at: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), living_cause: true, mob: some(mob.living.body.uuid) }
         let this = mob.loot_entity()
-        let shown = living_display_name(mob.living, this.kind.copy())
+        let shown = self.mob_shown(d, living_display_name(mob.living, this.kind.copy()), mob)
         let blame = Blame { cause: some(shown.copy()), direct: some(shown) }
         let waiting = con.player.waiting_for_respawn
         self.lent_mob = some((id, this.copy()))
@@ -22731,7 +22969,7 @@ impl Network {
         }
         let source = Damage { kind: lf.damage.id("mob_attack"), cause: id, direct: id, at: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), living_cause: true, mob: some(mob.living.body.uuid) }
         let this = mob.loot_entity()
-        let shown = living_display_name(mob.living, this.kind.copy())
+        let shown = self.mob_shown(d, living_display_name(mob.living, this.kind.copy()), mob)
         let blame = Blame { cause: some(shown.copy()), direct: some(shown) }
         let waiting = con.player.waiting_for_respawn
         self.lent_mob = some((id, this.copy()))
@@ -22868,11 +23106,20 @@ impl Network {
         self.send_level_events_with(d, mut con)
         let around = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, tx, ty, tz).inflate(3.5, 3.5, 3.5)
         let them = con.player.entity_id
-        self.smash_players(d, none, mob.living.body.id, them, (tx, ty, tz), around, fell)
+        let side = mob.allegiance()
+        let hit = self.player_side(con)
+        self.smash_players(d, some(side), mob.living.body.id, them, (tx, ty, tz), around, fell)
         let lf = self.living_facts.take() else return
         var es = self.take_entities(d)
         let ids = es.list.find_living(around, them)
         for id in ids {
+            // None allied to the mob, `isAlliedTo`, nor a tame animal of the player it hit,
+            // `isOwnedBy`, `knockbackPredicate` (CAL-517).
+            if let other = es.list.side_of(id) {
+                if side.allied(other) {
+                    continue
+                }
+            }
             if es.list.is_stand(id) {
                 var a = es.list.lend_stand(id) ?? panic("an armor stand a smash pushed went missing")
                 if not a.marker() {
@@ -22881,7 +23128,13 @@ impl Network {
                 es.list.give_back_stand(a)
             } else if es.list.is_mob(id) {
                 var m = es.list.lend_mob(id) ?? panic("a mob a smash pushed went missing")
-                smash_push(mut m.living, lf, tx, ty, tz, fell)
+                let owned = match hit.uuid {
+                    some(u) => m.tamed_by(u),
+                    none => false,
+                }
+                if not owned {
+                    smash_push(mut m.living, lf, tx, ty, tz, fell)
+                }
                 es.list.give_back_mob(m)
             }
         }
@@ -23116,7 +23369,7 @@ impl Network {
                 err(_) => {},
             }
         }
-        let arrow_name = entity_display_name(String(a.type_name()), Uuid.new(a.body.uuid.0, a.body.uuid.1), custom)
+        let arrow_name = self.shown_in_own_team(entity_display_name(String(a.type_name()), Uuid.new(a.body.uuid.0, a.body.uuid.1), custom), a.body.uuid)
         var blame = Blame { cause: some(arrow_name.copy()), direct: some(arrow_name) }
         var attacker: LootEntity? = none
         if let o = by {
@@ -24101,7 +24354,7 @@ impl Network {
         let n = self.world.natural.take() else return none
         var random = self.levels[d].lend_random()
         let (sx, sy, sz) = spawner_place(entity, mut random, x, y, z, range)
-        if not spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz)) {
+        if not spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz)) or not self.no_hard_box(d, spawn_box(n, type_id, sx, sy, sz)) {
             self.levels[d].give_back_random(random)
             self.world.natural = some(n)
             return none
@@ -24737,7 +24990,7 @@ impl Network {
             self.levels[d].play_sound_from_source(String(replies[usize.wrap(warned - 1)]), f64(rx), f64(ry), f64(rz), HOSTILE_SOURCE, 5.0f32, 1.0f32)
             self.send_level_events(d)
         }
-        self.darken_around(d, (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5), 40.0)
+        self.darken_around(d, (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5), 40.0, none)
         self.send_level_events(d)
     }
 
@@ -25376,24 +25629,29 @@ impl Network {
         return out
     }
 
-    // `Warden.applyDarknessAround` from `at`, `radius` around, of no one (CAL-275),
-    // `MobEffectUtil.addEffectToPlayersAround`: darkness for 260 ticks, its particles and icon
-    // hidden, on each player of the level `d` in survival or adventure mode within `radius` who
-    // hasn't darkness, or has it weaker or ending within 199 ticks.
-    fn darken_around(mut self, d: usize, at: (f64, f64, f64), radius: f64) {
+    // `Warden.applyDarknessAround` from `at`, `radius` around, of the warden `source` or no one
+    // (CAL-275), `MobEffectUtil.addEffectToPlayersAround`: darkness for 260 ticks, its particles
+    // and icon hidden, on each player of the level `d` in survival or adventure mode, not allied to
+    // the source, `isAlliedTo` (CAL-517), within `radius` who hasn't darkness, or has it weaker or
+    // ending within 199 ticks.
+    fn darken_around(mut self, d: usize, at: (f64, f64, f64), radius: f64, source: Allegiance?) {
         for slot in self.level_slots(d) {
             var con = self.connections[slot].take() else continue
-            self.darkens(mut con, at, radius)
+            self.darkens(mut con, at, radius, source)
             self.connections[slot] = some(con)
         }
     }
 
     // `applyDarknessAround`'s darkness on the player of `con`, where it takes (CAL-296).
-    fn darkens(mut self, con: mut Connection, at: (f64, f64, f64), radius: f64) {
+    fn darkens(mut self, con: mut Connection, at: (f64, f64, f64), radius: f64, source: Allegiance?) {
         let (cx, cy, cz) = at
         let (dx, dy, dz) = (con.player.x - cx, con.player.y - cy, con.player.z - cz)
         let survives = con.player.mode == GameType.Survival or con.player.mode == GameType.Adventure
-        if survives and dx * dx + dy * dy + dz * dz < radius * radius {
+        let allied = match source {
+            some(s) => s.allied(self.player_side(con)),
+            none => false,
+        }
+        if survives and not allied and dx * dx + dy * dy + dz * dz < radius * radius {
             var takes = true
             if let i = con.player.effects.at(DARKNESS) {
                 let (amp, left) = (con.player.effects.list[i].amplifier(), con.player.effects.list[i].duration())
@@ -25778,7 +26036,7 @@ impl Network {
         let n = self.world.natural.take() else return SPAWN_MISSING
         var random = self.levels[d].lend_random()
         let (sx, sy, sz) = spawner_place(entity, mut random, x, y, z, spread)
-        if not spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz)) {
+        if not spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz)) or not self.no_hard_box(d, spawn_box(n, type_id, sx, sy, sz)) {
             self.levels[d].give_back_random(random)
             self.world.natural = some(n)
             return SPAWN_SKIPPED
@@ -25963,7 +26221,7 @@ impl Network {
         var random = self.levels[d].lend_random()
         let (sx, sy, sz) = spawner_place(entity, mut random, x, y, z, spread)
         self.levels[d].give_back_random(random)
-        var allowed = spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz))
+        var allowed = spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz)) and self.no_hard_box(d, spawn_box(n, type_id, sx, sy, sz))
         if allowed {
             if let (block, sky) = custom {
                 let players = self.level_players(d)
@@ -27187,9 +27445,10 @@ impl Network {
                                     continue
                                 }
                                 if p.affected == "victim" {
-                                    if let Attacked.Summon(kinds) = p.what.copy() {
+                                    if let Attacked.Summon(kinds, joins) = p.what.copy() {
+                                        let team = if joins { self.entity_team_name(all.list, h.target) } else { none }
                                         self.put_entities(d, all)
-                                        self.enchanted_summon(d, vx, vy, vz, kinds, cause)
+                                        self.enchanted_summon(d, vx, vy, vz, kinds, cause, team)
                                         all = self.take_entities(d)
                                         continue
                                     }
@@ -27555,9 +27814,10 @@ impl Network {
     // spawnable bounds, `isInSpawnableBounds`, one of the entity types `kinds` drawn from the
     // level's random, `getRandomElement`; a lightning bolt made at the block's bottom middle,
     // turned a draw of the level's random, `EntityType.spawn`, and added, its cause the player
-    // `cause`, who owns what was enchanted, where there's one; then put at x, y, z, `snapTo`. Another
-    // type, or a tag of them, is said to be missing.
-    fn enchanted_summon(mut self, d: usize, x: f64, y: f64, z: f64, kinds: Tag, cause: i32?) {
+    // `cause`, who owns what was enchanted, where there's one; put on the team `team`, that of what
+    // it was done to where it joins it, `join_team` (CAL-517); then put at x, y, z, `snapTo`.
+    // Another type, or a tag of them, is said to be missing.
+    fn enchanted_summon(mut self, d: usize, x: f64, y: f64, z: f64, kinds: Tag, cause: i32?, team: String?) {
         let (bx, by, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
         if by < -20000000 or by >= 20000000 or bx < -30000000 or bz < -30000000 or bx >= 30000000 or bz >= 30000000 {
             return
@@ -27594,7 +27854,11 @@ impl Network {
         var bolt = LightningBolt.made(id, seed, f64(bx) + 0.5, f64(by), f64(bz) + 0.5)
         bolt.body.y_rot = yaw
         bolt.cause = cause
+        let u = bolt.body.uuid
         self.add_bolt(d, bolt)
+        if let t = team {
+            _ = self.put_on_team(Uuid.new(u.0, u.1).to_string(), t.copy())
+        }
         var es = self.take_entities(d)
         es.list.snap_bolt(id, x, y, z, yaw)
         self.put_entities(d, es)
@@ -27665,9 +27929,14 @@ impl Network {
             self.levels[d].give_back_level_random(random)
             for p in done {
                 match p.what {
-                    Attacked.Summon(kinds) => {
+                    Attacked.Summon(kinds, joins) => {
+                        // The team of the arrow, what it's done to, by its UUID (CAL-517).
+                        var team: String? = none
+                        if joins and all.list.is_arrow(id) {
+                            team = self.mob_team_name(all.list.arrow(id).body.uuid)
+                        }
                         self.put_entities(d, all)
-                        self.enchanted_summon(d, ox, oy, oz, kinds, cause)
+                        self.enchanted_summon(d, ox, oy, oz, kinds, cause, team)
                         all = self.take_entities(d)
                     },
                     // Done to the arrow, there (CAL-493): its sound and particles drawn from its
@@ -28125,12 +28394,12 @@ impl Network {
         let id = list.id_with_uuid((most, least)) else return none
         if list.is_mob(id) {
             let m = list.mob(id)
-            let name = living_display_name(m.living, String(type_name(m.species)))
+            let name = self.mob_shown(d, living_display_name(m.living, String(type_name(m.species))), m)
             return some(Shooter { id: id, mob: true, species: m.species, living: some((most, least)), name: some(name), weapon: self.weapon_name(m.living.equipment[0].copy()), loot: some(m.loot_entity()) })
         }
         if list.is_stand(id) {
             let s = list.stand(id)
-            let name = living_display_name(s.living, String("minecraft:armor_stand"))
+            let name = self.shown_in_own_team(living_display_name(s.living, String("minecraft:armor_stand")), s.living.body.uuid)
             return some(Shooter { id: id, living: some((most, least)), name: some(name), weapon: self.weapon_name(s.living.equipment[0].copy()), loot: some(s.loot_entity()) })
         }
         return none
@@ -28216,7 +28485,10 @@ impl Network {
                 if let env = self.levels[d].shared_env() {
                     let Env { facts: f, .. } = env.value
                     mob.border = some(self.border_of(d))
+                    // The boats and shulkers about it, which it finds no room in (CAL-489).
+                    mob.living.body.others = all.list.hard_boxes_about(mob)
                     mob.hurt_teleport(lf, f, held, self.levels[d], mut sounds)
+                    mob.living.body.others.clear()
                 }
                 self.movement = some(held)
             }
@@ -28292,7 +28564,7 @@ impl Network {
                 if let shared = self.levels[d].shared_env() {
                     let Env { facts: f, .. } = shared.value
                     if let by = self.attacker_near(all, source.cause, i32.wrap(mob.living.kind), lf, f) {
-                        self.piglin_hurt(d, all, mut mob, by)
+                        self.piglin_hurt(d, all, mut mob, by, lf, items)
                     }
                 }
             }
@@ -28738,7 +29010,7 @@ impl Network {
                 err(_) => {},
             }
         }
-        var blame = Blame { direct: some(entity_display_name(String("minecraft:firework_rocket"), Uuid.new(b.uuid.0, b.uuid.1), custom)) }
+        var blame = Blame { direct: some(self.shown_in_own_team(entity_display_name(String("minecraft:firework_rocket"), Uuid.new(b.uuid.0, b.uuid.1), custom), b.uuid)) }
         var attacker: LootEntity? = none
         var stand_by = StandHurter {}
         if let o = by {
@@ -28803,7 +29075,7 @@ impl Network {
                 err(_) => {},
             }
         }
-        var blame = Blame { direct: some(entity_display_name(String("minecraft:wind_charge"), Uuid.new(s.uuid.0, s.uuid.1), custom)) }
+        var blame = Blame { direct: some(self.shown_in_own_team(entity_display_name(String("minecraft:wind_charge"), Uuid.new(s.uuid.0, s.uuid.1), custom), s.uuid)) }
         var attacker: LootEntity? = none
         var stand_by = StandHurter {}
         if let o = by {
@@ -29258,7 +29530,7 @@ impl Network {
                 err(_) => {},
             }
         }
-        var blame = if plain { Blame {} } else { Blame { direct: some(entity_display_name(String(name), Uuid.new(s.uuid.0, s.uuid.1), custom)) } }
+        var blame = if plain { Blame {} } else { Blame { direct: some(self.shown_in_own_team(entity_display_name(String(name), Uuid.new(s.uuid.0, s.uuid.1), custom), s.uuid)) } }
         var attacker: LootEntity? = none
         var stand_by = StandHurter {}
         if let o = by {
@@ -29650,6 +29922,10 @@ impl Network {
                 }
             }
         }
+        let owner_side = match owner {
+            some(o) => all.list.side_of(o.id),
+            none => none,
+        }
         self.put_entities(d, all)
         self.run_bursts(d)
         var bitten = List<usize>()
@@ -29661,6 +29937,12 @@ impl Network {
             if let o = owner {
                 if o.id == c.player.entity_id {
                     continue
+                }
+                // Not one their owner's allied to, `isAlliedTo` (CAL-517).
+                if let s = owner_side {
+                    if s.allied(self.player_side(c)) {
+                        continue
+                    }
                 }
             }
             let pb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
@@ -29725,7 +30007,7 @@ impl Network {
                 err(_) => {},
             }
         }
-        let potion_name = entity_display_name(s.kind.copy(), Uuid.new(s.uuid.0, s.uuid.1), custom)
+        let potion_name = self.shown_in_own_team(entity_display_name(s.kind.copy(), Uuid.new(s.uuid.0, s.uuid.1), custom), s.uuid)
         var blame = Blame { cause: some(potion_name.copy()), direct: some(potion_name) }
         var attacker: LootEntity? = none
         if let o = self.shooter_of(d, list, s.owner) {
@@ -30899,6 +31181,11 @@ impl Network {
             self.zombify(d, id, by)
             return
         }
+        // A charged creeper that killed it drops its skull from `charged_creeper/root`, once,
+        // `Creeper.killedEntity`, before its death's posted (CAL-489).
+        if death.cause >= 0 {
+            self.charged_skull(d, death.cause, death.copy())
+        }
         // Its `ENTITY_DIE` where it died, made by it, before its drops (CAL-275); a catalyst that
         // heard it takes in what experience it'd drop, `CatalystListener.handleGameEvent`, its
         // reward drawn now where it wasn't as it died, so that it drops none. Either is what its
@@ -31000,6 +31287,35 @@ impl Network {
     // `Villager.die` of the mob `id` of the level `d` where it's a villager: its witnesses told
     // of `murderer` where there's one, `tellWitnessesThatIWasMurdered` (CAL-348), then its
     // `releaseAllPois`, with the level's points of interest lent it (CAL-167).
+    fn charged_skull(mut self, d: usize, by: i32, death: Death) {
+        var es = self.take_entities(d)
+        let charged = es.list.is_mob(by) and es.list.mob(by).drops_skulls()
+        self.put_entities(d, es)
+        if not charged {
+            return
+        }
+        // `dropFromLootTable(level, source, false, CHARGED_CREEPER, ...)`: no player's luck, each
+        // where it died, `spawnAtLocation`, and the creeper's skull dropped once one is.
+        let params = LootParams { origin: some((death.x, death.y, death.z)), this_entity: true, this: death.this.copy(), damage_source: true, attacker: death.attacker.copy(), direct_attacker: death.direct_attacker.copy(), direct: death.direct }
+        var dropped = false
+        for s in self.roll_entity_loot(d, String("minecraft:charged_creeper/root"), params, 0) {
+            if let stack = s {
+                self.levels[d].add_dropped(death.x, death.y, death.z, stack.copy())
+                dropped = true
+            }
+        }
+        if not dropped {
+            return
+        }
+        es = self.take_entities(d)
+        if let lent = es.list.lend_mob(by) {
+            var creeper = lent
+            creeper.dropped_skulls = true
+            es.list.give_back_mob(creeper)
+        }
+        self.put_entities(d, es)
+    }
+
     fn villager_died(mut self, d: usize, id: i32, murderer: (i64, i64)?) {
         var es = self.take_entities(d)
         if not es.list.is_mob(id) or es.list.mob(id).species != VILLAGER {
@@ -31169,10 +31485,12 @@ impl Network {
         self.entity_seeds = maker.seeds
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
+        let from = villager.living.body.uuid
         var back = self.take_entities(d)
         back.list.give_back_mob(villager)
         self.put_entities(d, back)
-        let zv = made else return
+        var zv = made else return
+        zv.team = self.carry_team(from, zv.living.body.uuid)
         if let (hx, hy, hz) = heard_at {
             self.levels[d].level_event(1026, hx, hy, hz, 0)
             self.send_level_events(d)
@@ -31267,10 +31585,12 @@ impl Network {
         let silent = zv.living.silent()
         let starter = uuid_of(zv.kept, "ConversionPlayer")
         let zombie_seen = zv.loot_entity()
+        let from = zv.living.body.uuid
         var back = self.take_entities(d)
         back.list.give_back_mob(zv)
         self.put_entities(d, back)
         var v = made else return
+        v.team = self.carry_team(from, v.living.body.uuid)
         var curer: (i64, i64)? = none
         if let who = starter {
             if self.cured_by(d, who, zombie_seen, v.loot_entity()) {
@@ -31391,10 +31711,12 @@ impl Network {
         self.entity_seeds = maker.seeds
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
+        let from = old.living.body.uuid
         var back = self.take_entities(d)
         back.list.give_back_mob(old)
         self.put_entities(d, back)
-        let c = made else return
+        var c = made else return
+        c.team = self.carry_team(from, c.living.body.uuid)
         let new_id = c.living.body.id
         if event > 0 and not c.living.silent() {
             let (cx, cy, cz) = (i32.saturate(c.living.body.x.floor()), i32.saturate(c.living.body.y.floor()), i32.saturate(c.living.body.z.floor()))
@@ -31494,10 +31816,12 @@ impl Network {
         self.entity_seeds = maker.seeds
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
+        let from = old.living.body.uuid
         var back = self.take_entities(d)
         back.list.give_back_mob(old)
         self.put_entities(d, back)
         var c = made else return
+        c.team = self.carry_team(from, c.living.body.uuid)
         c.persistence_required = true
         let new_id = c.living.body.id
         self.add_mob(d, c)
@@ -31563,10 +31887,12 @@ impl Network {
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
         let silent = old.living.silent()
+        let from = old.living.body.uuid
         var back = self.take_entities(d)
         back.list.give_back_mob(old)
         self.put_entities(d, back)
         var c = made else return
+        c.team = self.carry_team(from, c.living.body.uuid)
         c.persistence_required = true
         if let shared = self.levels[d].shared_env() {
             let Env { facts: f, .. } = shared.value
@@ -32441,10 +32767,12 @@ impl Network {
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
         let params = LootParams { origin: some((x, y, z)), this_entity: true, this: some(old.loot_entity()), has_tool: true, tool: tool.copy() }
+        let from = old.living.body.uuid
         var back = self.take_entities(d)
         back.list.give_back_mob(old)
         self.put_entities(d, back)
-        let c = made else return none
+        var c = made else return none
+        c.team = self.carry_team(from, c.living.body.uuid)
         self.levels[d].send_particle(String("explosion"), x, y + h * 0.5, z)
         return some((c, params, x, y, z, h))
     }
@@ -32518,12 +32846,14 @@ impl Network {
     // The smaller cubes a slime splits into as it's taken out dying, in the level `d` (D430), as
     // `convertTo` makes each: of the next ID, made as a mob of its type is, `EntityType.create`,
     // with what `convertCommon` took from it; of half its size, its health full,
-    // `setSize(size, true)`; at its place, facing as it drew, `snapTo`; then added,
+    // `setSize(size, true)`; at its place, facing as it drew, `snapTo`; on the team the slime was
+    // on as it began, `getTeam`, taken off it as the first joins (CAL-517); then added,
     // `addFreshEntity`.
     fn split_cubes(mut self, d: usize, s: Split, lf: LivingFacts) {
         if not self.mob_facts_ready() {
             return
         }
+        let team = self.mob_team_name(s.uuid)
         for (x, y, z, yaw) in s.places {
             self.entity_ids += 1
             let id = self.entity_ids
@@ -32535,6 +32865,7 @@ impl Network {
             self.converted_heard(d, mut cube, true)
             cube.set_slime_size(s.size, true)
             cube.living.snap_to(x, y, z, yaw, 0.0f32)
+            cube.team = self.convert_team(team.copy(), s.uuid, cube.living.body.uuid)
             self.add_mob(d, cube)
         }
     }
@@ -32711,7 +33042,7 @@ impl Network {
             height: f32.nearest(f64(scaled_pose_size(pose, c.player.scale).1)),
             spectator: c.player.mode == GameType.Spectator,
             dead: c.player.entity_data.float(HEALTH) <= 0.0f32,
-            pushable: if self.mob_pushes(c) { self.player_pushable(c, lf, f) } else { none },
+            pushable: self.player_pushable(c, lf, f),
             collides: self.player_pushable(c, lf, f),
             riding: c.player.vehicle != none,
             discrete: c.player.shift,
@@ -32723,7 +33054,7 @@ impl Network {
             hurt_mob: c.player.hurt_mob,
             hurt_mob_stamp: c.player.hurt_mob_stamp,
             uuid: match c.profile { some(p) => some((p.id.most, p.id.least)), none => none },
-            team: self.team_name_of(c),
+            side: self.player_side(c),
             friendly_fire: self.friendly_fire_of(c),
             enemy: c.player.mode != GameType.Spectator and c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.abilities.invulnerable and self.world.settings.difficulty != Difficulty.Peaceful,
             creative: c.player.mode == GameType.Creative,
@@ -36036,7 +36367,8 @@ impl Network {
     // and added, `addFreshEntity`. The angles, `ProjectileWeaponItem.shoot`: the crossbow's spread
     // from 0, `processProjectileSpread`, multishot's 10, across the projectiles in even steps, the
     // first in the middle where they're odd, then each next the other side and further, in floats.
-    // A rocket is said missing.
+    // A firework rocket is shot so too, but made as `createProjectile` makes one, wearing the
+    // crossbow by 3 (CAL-489).
     fn mob_crossbow_fires(mut self, d: usize, s: CrossbowShot) {
         let pierce = self.piercing_count(d, s.weapon.copy())
         let difficulty = self.world.settings.difficulty.id()
@@ -36056,7 +36388,31 @@ impl Network {
             let angle = offset + direction * f32.nearest((i + 1) / 2) * step
             direction = -direction
             if held_name(some(p.copy())) == "minecraft:firework_rocket" {
-                self.levels[d].unimplemented(String("A mob's crossbow shooting a firework rocket"))
+                // A rocket, `CrossbowItem.createProjectile` (CAL-489): owned by the mob, 0.15
+                // below its eyes, shot at an angle, so not sped up as it flies; shot as an arrow
+                // is, the crossbow's shot heard; then added, a rocket having no weapon its
+                // enchantments would act from as it's spawned; the crossbow worn by 3,
+                // `getDurabilityUse`.
+                let (flight, explosions) = self.rocket_facts(p.copy())
+                self.entity_ids += 1
+                let id = self.entity_ids
+                let seed = self.entity_seed(id)
+                var r = ThrownItem.rocket_made(id, seed, s.x, s.eyes_y - f64(0.15f32), s.z, some(s.owner), whole_stack(p.copy()), flight, explosions)
+                r.at_angle = true
+                let xd = s.tx - s.x
+                let zd = s.tz - s.z
+                let across = (xd * xd + zd * zd).sqrt()
+                let yd = s.ty - r.body.y + across * f64(0.2f32)
+                let shot = shot_vector(Vec3f { x: f32.nearest(xd), y: f32.nearest(yd), z: f32.nearest(zd) }, angle, s.up)
+                r.shoot(f64(shot.x), f64(shot.y), f64(shot.z), s.power, f32.nearest(14 - difficulty * 4))
+                let pitch = if i == 0 { 1.0f32 } else { self.crossbow_pitch(d, s.owner, i & 1 == 1) }
+                self.levels[d].play_sound_from_source(String("item.crossbow.shoot"), s.x, s.y, s.z, s.source, 1.0f32, pitch)
+                self.send_level_events(d)
+                self.add_thrown(d, r)
+                match self.wear_crossbow(d, s.owner, s.hand, weapon.copy(), 3) {
+                    some(worn) => weapon = worn,
+                    none => break,
+                }
                 continue
             }
             let only_seen = own_component(some(p.copy()), "minecraft:intangible_projectile") != none
@@ -36090,7 +36446,7 @@ impl Network {
             self.send_level_events(d)
             self.add_arrow(d, a)
             self.projectile_spawned(d, id, item.copy(), some(weapon.copy()))
-            match self.wear_crossbow(d, s.owner, s.hand, weapon.copy()) {
+            match self.wear_crossbow(d, s.owner, s.hand, weapon.copy(), 1) {
                 some(worn) => weapon = worn,
                 none => break,
             }
@@ -36098,17 +36454,18 @@ impl Network {
     }
 
     // The crossbow `weapon` of the mob of the UUID `owner` in the level `d`, in its slot `hand`,
-    // worn by 1 for an arrow it's shot, `hurtAndBreak` in `ProjectileWeaponItem.shoot` (CAL-200),
-    // `wear_mob`: what it is after, which the next arrow is fired from; none once it's broken,
+    // worn by `by`, 1 for an arrow it's shot and 3 for a rocket (CAL-489), `hurtAndBreak` in
+    // `ProjectileWeaponItem.shoot` (CAL-200), `wear_mob`: what it is after, which the next arrow
+    // is fired from; none once it's broken,
     // `isEmpty`, which stops the shot. Where the mob isn't there, `weapon` as it was.
-    fn wear_crossbow(mut self, d: usize, owner: (i64, i64), hand: usize, weapon: Tag) -> Tag? {
+    fn wear_crossbow(mut self, d: usize, owner: (i64, i64), hand: usize, weapon: Tag, by: i32) -> Tag? {
         var es = self.take_entities(d)
         let found = es.list.id_with_uuid(owner)
         let items = self.items.take()
         var out: Tag? = some(weapon.copy())
         if let id = found {
             if let codecs = items {
-                es = self.wear_mob(es, d, id, hand, 1, codecs)
+                es = self.wear_mob(es, d, id, hand, by, codecs)
                 self.items = some(codecs)
             }
             if let m = es.list.lend_mob(id) {
@@ -36347,7 +36704,11 @@ impl Network {
                 body.sync_velocity = true
             },
             Attacked.Damage(_, low, high) => _ = body.random.next_float() * (high - low) + low,
-            Attacked.Summon(kinds) => self.enchanted_summon(d, x, y, z, kinds, cause),
+            Attacked.Summon(kinds, joins) => {
+                // Put on its team where it joins it, `join_team` (CAL-517).
+                let team = if joins { self.mob_team_name(body.uuid) } else { none }
+                self.enchanted_summon(d, x, y, z, kinds, cause, team)
+            },
             Attacked.Explode(b) => self.bursts.push(PendingBurst { b: b.copy(), id: body.id, at: place, silent: silent, uuid: body.uuid, living: false }),
             Attacked.Function(name) => self.bursts.push(PendingBurst { b: empty_burst(), id: body.id, at: place, silent: silent, uuid: body.uuid, living: false, function: some(name.copy()), rot: (body.x_rot, body.y_rot) }),
             Attacked.Disk(_) | Attacked.Block(_) | Attacked.Properties(_) => {
@@ -36662,12 +37023,13 @@ impl Network {
     // `EvokerSummonSpellGoal.performSpellCasting` (CAL-200): each made, `EntityTypes.VEX.create` for
     // `MOB_SUMMONED`, at its block's bottom middle, `snapTo`, finalized there as the level makes it,
     // `finalizeSpawn`, the evoker its owner, its block where it's bound and its life what the evoker
-    // drew, `setLimitedLife`, then added, `addFreshEntityWithPassengers`. Their places' game events
-    // nothing in Calcite hears; teams, which would take the evoker's, Calcite's mobs aren't on.
+    // drew, `setLimitedLife`, put on the evoker's team where it's on one (CAL-517), then added,
+    // `addFreshEntityWithPassengers`. Their places' game events nothing in Calcite hears.
     fn evoker_summons(mut self, d: usize, owner: (i64, i64), summoned: List<(i32, i32, i32, i32)>) {
         if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
             return
         }
+        let team = self.world.scoreboard.team_name(Uuid.new(owner.0, owner.1).to_string())
         let kind = u32.wrap(self.entity_type("minecraft:vex"))
         for (bx, by, bz, life) in summoned {
             let lf = self.living_facts.take() else return
@@ -36704,6 +37066,14 @@ impl Network {
             vex.vex_owner = some(owner)
             vex.vex_bound = some((bx, by, bz))
             vex.vex_life = some(life)
+            if let t = team {
+                vex.team = self.put_on_team(Uuid.new(vex.living.body.uuid.0, vex.living.body.uuid.1).to_string(), t.copy())
+            }
+            // Its root owner the evoker, here, an illager, on that team, as its level reads it
+            // from its next tick, `getRootOwner`.
+            vex.owner_here = true
+            vex.owner_team = vex.team
+            vex.owner_illager_friend = true
             for m in maker.made {
                 self.add_mob(d, m.copy())
             }
@@ -38129,6 +38499,31 @@ impl Network {
         return true
     }
 
+    // Whether nothing in the level `d` that may be collided with, a boat or a living shulker, has a
+    // box meeting `b` grown by 1.0E-7, `getEntityCollisions` with no entity asking, as
+    // `noCollision(box)` finds it (CAL-489).
+    fn no_hard_box(mut self, d: usize, b: Aabb) -> bool {
+        let es = self.take_entities(d)
+        let hard = es.list.hard_boxes()
+        self.put_entities(d, es)
+        let e = 1.0e-7
+        for o in hard {
+            if o.intersects(b.min_x - e, b.min_y - e, b.min_z - e, b.max_x + e, b.max_y + e, b.max_z + e) {
+                return false
+            }
+        }
+        return true
+    }
+
+    // `ShulkerBoxBlock.canOpen`'s `noCollision` of the room `room` a shut shulker box's lid needs
+    // in the level `d` (CAL-489): no block's collision shape meets it, nor a boat's or a living
+    // shulker's box, so a shulker sitting on the box keeps it shut.
+    fn lid_has_room(mut self, d: usize, room: Aabb) -> bool {
+        let shared = self.levels[d].shared_env() else return true
+        let Env { facts: f, .. } = shared.value
+        return self.clear_of_blocks(d, f, room) and self.no_hard_box(d, room)
+    }
+
     // Whether the box `b` in the level `d` meets no block, liquids passed through, as
     // `noBlockCollision` finds it for an entity that can't stand on them (CAL-354).
     fn clear_of_blocks(mut self, d: usize, f: Facts, b: Aabb) -> bool {
@@ -38382,6 +38777,31 @@ impl Network {
         all = self.gone_now(all, d, id)
         self.put_entities(d, all)
         let (sounds, made) = self.hanging_loot(mut gone, creative, true, drops)
+        for s in sounds {
+            self.play_item_sound(d, s)
+        }
+        self.cushion_particles(d, gone)
+        self.send_level_events(d)
+        _ = self.hanging_dropped(d, gone, made, none, true)
+        return self.take_entities(d)
+    }
+
+    // `BlockAttachedEntity.move` of the hanging entity `id` in the level `d` by a shulker opening
+    // into it (CAL-489): where it's there, not gone and not a fixed frame, `ItemFrame.move`,
+    // killed, invulnerable or not, its removal sent, and its drops, `dropItem` with none causing it.
+    fn moved_hanging(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+        var all = es
+        let h = all.list.lend_hanging(id) else return all
+        if h.body.removed or (h.is_frame() and h.fixed) {
+            all.list.give_back_hanging(h)
+            return all
+        }
+        var gone = h.copy()
+        let drops = self.world.entity_drops
+        all.list.give_back_hanging(h)
+        all = self.gone_now(all, d, id)
+        self.put_entities(d, all)
+        let (sounds, made) = self.hanging_loot(mut gone, false, true, drops)
         for s in sounds {
             self.play_item_sound(d, s)
         }
@@ -39644,14 +40064,10 @@ impl Network {
         var es = self.take_entities(d)
         let pushes = con.player.mode != GameType.Spectator
         let pushed = self.player_pushable(con, lf, f) != none
-        // No mob is in a team yet, so their collision rules are `always`.
-        let with_mobs = team_pushes(ours, RULE_ALWAYS, false)
-        var mobs = 0usize
-        var turns = List<(i32, bool, f64, f64)>()
-        if with_mobs {
-            mobs = es.list.pushed_by_player(me, con.player.x, con.player.z, b, pushes, pushed, lf, f, self.levels[d], other_ids.copy())
-            turns = es.list.push_turns.copy()
-        }
+        // The mobs, boats and minecarts their team's collision rule lets them push, with theirs
+        // (CAL-517).
+        let mobs = es.list.pushed_by_player(me, con.player.x, con.player.z, b, pushes, pushed, self.team_serial_of(con), lf, f, self.levels[d], other_ids.copy())
+        var turns = es.list.push_turns.copy()
         let free_mobs = if mobs > 0 { es.list.pushed_not_riding } else { 0 }
         // Their own pushes back are in the turns; any other's go to them.
         for (pid, xa, za) in es.list.take_player_pushes() {
@@ -39787,7 +40203,7 @@ impl Network {
         let at = (cube.living.body.x, cube.living.body.y, cube.living.body.z)
         let uuid = cube.living.body.uuid
         let this = cube.loot_entity()
-        let shown = living_display_name(cube.living, this.kind.copy())
+        let shown = self.mob_shown(con.player.dim, living_display_name(cube.living, this.kind.copy()), cube)
         es.list.give_back_mob(cube)
         self.put_entities(d, es)
         for s in sounds {
@@ -39803,10 +40219,11 @@ impl Network {
     }
 
     // `AbstractCubeMob.playerTouch` of the mob `id` (CAL-159): a slime that may hurt what it
-    // touches, `canDealDamage`, alive, with the player in its reach and in its sight,
-    // `dealDamage`, hurts them by its attack damage, `mobAttack`; hurting them, it plays its attack
-    // sound, its pitch drawn, and the post-attack effects of the enchanted things they wear are
-    // said missing. Other mobs do nothing touched.
+    // touches, `canDealDamage`, alive, its team letting it as theirs has it, `doTeamsAllowDamage`
+    // (CAL-517), with the player in its reach and in its sight, `dealDamage`, hurts them by its
+    // attack damage, `mobAttack`; hurting them, it plays its attack sound, its pitch drawn, and the
+    // post-attack effects of the enchanted things they wear are said missing. Other mobs do
+    // nothing touched.
     fn touch_mob(mut self, con: mut Connection, id: i32) {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return
@@ -39835,7 +40252,7 @@ impl Network {
             return
         }
         let pose = con.player.entity_data.number(POSE_ID)
-        let p = Follower { id: con.player.entity_id, x: con.player.x, y: con.player.y, z: con.player.z, eyes: f32.nearest(scaled_eye_height(pose, con.player.scale)), spectator: con.player.mode == GameType.Spectator, dead: con.player.entity_data.float(HEALTH) <= 0.0f32, bounds: some(scaled_pose_box(pose, con.player.scale, con.player.x, con.player.y, con.player.z)) }
+        let p = Follower { id: con.player.entity_id, x: con.player.x, y: con.player.y, z: con.player.z, eyes: f32.nearest(scaled_eye_height(pose, con.player.scale)), spectator: con.player.mode == GameType.Spectator, dead: con.player.entity_data.float(HEALTH) <= 0.0f32, bounds: some(scaled_pose_box(pose, con.player.scale, con.player.x, con.player.y, con.player.z)), side: self.player_side(con) }
         let reaches = mob.cube_hurts() and mob.cube_reaches(f, m, self.levels[d], p)
         self.movement = some(m)
         let lf = self.living_facts.take() else {
@@ -39852,7 +40269,7 @@ impl Network {
         let damage = mob.cube_damage()
         let source = Damage { kind: lf.damage.id("mob_attack"), cause: id, direct: id, at: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), living_cause: true, mob: some(mob.living.body.uuid) }
         let this = mob.loot_entity()
-        let shown = living_display_name(mob.living, this.kind.copy())
+        let shown = self.mob_shown(con.player.dim, living_display_name(mob.living, this.kind.copy()), mob)
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: none }
         es.list.give_back_mob(mob)
         self.put_entities(d, es)
@@ -43755,10 +44172,19 @@ impl Network {
     // `ItemUtils.createFilledResult` fills it; it changed; a stack put in their inventory; food
     // eaten; it worn, `hurtAndBreak`, once the rest's done; or a message shown over their hotbar
     // (CAL-182). What has no room in their inventory drops from them, as
-    // `drop(stack, false, PREDICTED)` drops it, once the rest's done.
+    // `drop(stack, false, PREDICTED)` drops it, once the rest's done. A shut shulker box whose lid
+    // has no room opens nothing and counts no stat, `ShulkerBoxBlock.canOpen` (CAL-489).
     fn hand_over(mut self, con: mut Connection, hand: i32, handed: List<Handed>) {
         if handed.is_empty() {
             return
+        }
+        var shut = false
+        for h in handed {
+            if let Handed.Open(o) = h {
+                if let room = o.room {
+                    shut = not self.lid_has_room(con.player.dim, room)
+                }
+            }
         }
         let items = self.items.take() else return
         let who = Clicker { infinite: con.player.abilities.instabuild, creative: con.player.mode == GameType.Creative, selected: con.player.selected, levels: con.player.status.xp_level }
@@ -43852,8 +44278,16 @@ impl Network {
                 Handed.Slot(slot, stack) => con.player.inventory.set_menu_slot(usize.wrap(36 + slot), stack.copy()),
                 Handed.Swing => self.server_swing = true,
                 Handed.Quiet => self.quiet_use = true,
-                Handed.Open(o) => opening_now = some(o.copy()),
-                Handed.Stat(kind, value) => con.player.stats.award(kind.copy(), value.copy(), 1),
+                Handed.Open(o) => {
+                    if not shut {
+                        opening_now = some(o.copy())
+                    }
+                },
+                Handed.Stat(kind, value) => {
+                    if not shut {
+                        con.player.stats.award(kind.copy(), value.copy(), 1)
+                    }
+                },
                 Handed.Bed(bx, by, bz) => bed = some((bx, by, bz)),
                 Handed.Anchor(ax, ay, az) => anchor = some((ax, ay, az)),
                 Handed.Worn(amount) => wear += amount,
@@ -51627,7 +52061,7 @@ impl Network {
         let lf = self.living_facts.take() else return
         let id = living.body.id
         let source = Damage { kind: lf.damage.id_named(name.copy()), cause: id, direct: id, at: some((living.body.x, living.body.y, living.body.z)), living_cause: true, mob: some(living.body.uuid) }
-        let shown = living_display_name(living, this.kind.copy())
+        let shown = self.shown_in_own_team(living_display_name(living, this.kind.copy()), living.body.uuid)
         let weapon = self.weapon_name(living.equipment[0].copy())
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: weapon }
         _ = self.hurt_player_by(mut con, lf, source, amount, blame)
@@ -51761,9 +52195,9 @@ impl Network {
     // what it hit is on the ground, their next landing to throw up a smash's dust and the smash's
     // sound, heavy past 5 blocks fallen, else a smash in the air's, where they are among the
     // players' sounds; then `knockback`: level event 2013 of 750 at the block it's on, `getOnPos`,
-    // and each living entity whose box meets its own 3.5 larger each way, but it, them and a marker
-    // armor stand, pushed away from it, `smash_push`, the players in reach first, `smash_players`
-    // (CAL-185); teams among mobs and tamed animals come with them.
+    // and each living entity whose box meets its own 3.5 larger each way, but it, them, a marker
+    // armor stand, their allies and the tame animals of what it hit (CAL-517), pushed away from
+    // it, `smash_push`, the players in reach first, `smash_players` (CAL-185).
     fn hurt_enemy(mut self, con: mut Connection, d: usize, target: Body) {
         if stack_item(weapon_of(con)) != "minecraft:mace" or not can_smash(con) {
             return
@@ -51797,11 +52231,19 @@ impl Network {
         self.levels[d].level_event(2013, ox, oy, oz, 750)
         self.send_level_events_with(d, mut con)
         let around = target.bounding_box().inflate(3.5, 3.5, 3.5)
-        self.smash_players(d, some(con.copy()), me, target.id, (target.x, target.y, target.z), around, fell)
+        let mine = self.player_side(con)
+        self.smash_players(d, some(mine), me, target.id, (target.x, target.y, target.z), around, fell)
         let lf = self.living_facts.take() else return
         var es = self.take_entities(d)
         let ids = es.list.find_living(around, target.id)
         for id in ids {
+            // None allied to them, `isAlliedTo`, nor a tame animal of what it hit, `isOwnedBy`,
+            // `knockbackPredicate` (CAL-517).
+            if let side = es.list.side_of(id) {
+                if mine.allied(side) {
+                    continue
+                }
+            }
             if es.list.is_stand(id) {
                 var a = es.list.lend_stand(id) ?? panic("an armor stand a smash pushed went missing")
                 if not a.marker() {
@@ -51810,7 +52252,9 @@ impl Network {
                 es.list.give_back_stand(a)
             } else if es.list.is_mob(id) {
                 var m = es.list.lend_mob(id) ?? panic("a mob a smash pushed went missing")
-                smash_push(mut m.living, lf, target.x, target.y, target.z, fell)
+                if not m.tamed_by(target.uuid) {
+                    smash_push(mut m.living, lf, target.x, target.y, target.z, fell)
+                }
                 es.list.give_back_mob(m)
             }
         }
@@ -51821,12 +52265,12 @@ impl Network {
     // `MaceItem.knockback` of the players about what a smash hit, the ID `target`, at `at`, in the
     // level `d` (CAL-185): each in it, playing, whose box meets `around`, its box 3.5 larger each
     // way, and who's within 3.5 of it, but what struck it, `attacker` its ID, and it, a
-    // spectator, one in creative mode flying, and one in a team with the striking player,
-    // `striker`, where a player struck, `isAlliedTo`; each pushed away from it, `push`, by 3.5 less
+    // spectator, one in creative mode flying, and one allied to what struck, `striker`,
+    // `isAlliedTo` (CAL-517); each pushed away from it, `push`, by 3.5 less
     // their distance, times 0.7 and twice that where what struck fell more than 5 blocks, less
     // their knockback resistance's share, and up 0.7, where that's more than 0, and their motion
     // sent them, `ClientboundSetEntityMotionPacket`.
-    fn smash_players(mut self, d: usize, striker: Connection?, attacker: i32, target: i32, at: (f64, f64, f64), around: Aabb, fell: f64) {
+    fn smash_players(mut self, d: usize, striker: Allegiance?, attacker: i32, target: i32, at: (f64, f64, f64), around: Aabb, fell: f64) {
         let (tx, ty, tz) = at
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
@@ -51841,7 +52285,7 @@ impl Network {
             reaches = reaches and b.intersects(around.min_x, around.min_y, around.min_z, around.max_x, around.max_y, around.max_z)
             if reaches {
                 if let s = striker {
-                    reaches = not self.allied(s, c)
+                    reaches = not s.allied(self.player_side(c))
                 }
             }
             if reaches {
@@ -52521,7 +52965,7 @@ impl Network {
             }
             self.unpack_vehicle_for(mut con, d, id)
         }
-        let title = entity_display_name(kind, uuid, custom)
+        let title = self.shown_in_own_team(entity_display_name(kind, uuid, custom), (uuid.most, uuid.least))
         if hopper {
             self.open_container(mut con, Opening { kind: HOPPER_MENU, menu_type: String("minecraft:hopper"), title: title, parts: List<Part>(), vehicle: some(id) })
             return
@@ -53131,7 +53575,11 @@ impl Network {
                     Attacked.Ignite(_) => {},
                     Attacked.Effect(_, _, _, _, _) => {},
                     Attacked.Exhaustion(_) => {},
-                    Attacked.Summon(kinds) => self.enchanted_summon(d, body.x, body.y, body.z, kinds, me),
+                    Attacked.Summon(kinds, joins) => {
+                        // Put on its team where it joins it, `join_team` (CAL-517).
+                        let team = if joins { self.mob_team_name(body.uuid) } else { none }
+                        self.enchanted_summon(d, body.x, body.y, body.z, kinds, me, team)
+                    },
                     Attacked.Sound(effect) => {
                         if not silent {
                             self.effect_sound(d, p.lv, effect, body.x, body.y, body.z, body.sound_source)
@@ -53318,7 +53766,7 @@ impl Network {
             let gid = mob.living.body.id
             let spiked = Damage { kind: lf.damage.id("thorns"), cause: gid, direct: gid, at: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), living_cause: true, mob: some(mob.living.body.uuid) }
             let this = mob.loot_entity()
-            let shown = living_display_name(mob.living, this.kind.copy())
+            let shown = self.mob_shown(d, living_display_name(mob.living, this.kind.copy()), mob)
             let blame = Blame { cause: some(shown.copy()), direct: some(shown) }
             self.lent_mob = some((gid, this.copy()))
             _ = self.hurt_player_by(mut con, lf, spiked, 2.0f32, blame)
@@ -53457,7 +53905,7 @@ impl Network {
             if let shared = self.levels[d].shared_env() {
                 let Env { facts: f, .. } = shared.value
                 let by = player_near(self.follower_of(con, lf, f), i32.wrap(mob.living.kind))
-                self.piglin_hurt(d, es, mut mob, by)
+                self.piglin_hurt(d, es, mut mob, by, lf, items)
             }
         }
         if nautilus_kind(mob.species) {
@@ -53515,7 +53963,7 @@ impl Network {
     fn attacker_near(self, es: LevelEntities, id: i32, kind: i32, lf: LivingFacts, f: Facts) -> Near? {
         if es.list.is_mob(id) {
             let o = es.list.mob(id)
-            return some(Near { id: id, uuid: o.living.body.uuid, species: o.species, x: o.living.body.x, y: o.living.body.y, z: o.living.body.z, eyes: o.living.body.eyes, bounds: o.living.body.bounding_box(), alive: o.living.alive() and not o.living.body.removed, baby: o.baby(), huntable: o.species == HOGLIN and not o.cannot_be_hunted, in_water: o.living.body.in_water })
+            return some(Near { id: id, uuid: o.living.body.uuid, species: o.species, x: o.living.body.x, y: o.living.body.y, z: o.living.body.z, eyes: o.living.body.eyes, bounds: o.living.body.bounding_box(), alive: o.living.alive() and not o.living.body.removed, baby: o.baby(), huntable: o.species == HOGLIN and not o.cannot_be_hunted, in_water: o.living.body.in_water, side: o.allegiance() })
         }
         let slot = self.slot_of_entity(id) else return none
         let c = self.connections[slot] else return none
@@ -53599,7 +54047,18 @@ impl Network {
     // target's place found among the level's entities and players, its draws from the level's
     // random; the piglins it tells of `by`, to be angry at them or to retreat from them, told once
     // the level's entities are back, `put_entities`.
-    fn piglin_hurt(mut self, d: usize, es: LevelEntities, mob: mut Mob, by: Near) {
+    fn piglin_hurt(mut self, d: usize, es: LevelEntities, mob: mut Mob, by: Near, lf: LivingFacts, items: ItemCodecs) {
+        // What it holds in its off hand given up first, by what isn't a piglin, its sounds heard
+        // then (CAL-489). Its callers have the level's facts and item codecs out, so they pass them.
+        var given_up = List<EntitySound>()
+        if by.species != PIGLIN {
+            if let shared = self.levels[d].shared_env() {
+                let Env { facts: f, .. } = shared.value
+                let min_y = self.levels[d].min_y()
+                mob.piglin_hurt_gives_up(lf, f, items, self.levels[d], min_y, mut given_up)
+            }
+        }
+        _ = self.play_until(d, given_up, 0, given_up.len())
         let targeted = match mob.brain_target() {
             some(id) => self.entity_place(es, id),
             none => none,
@@ -53672,6 +54131,7 @@ impl Network {
     // up and down, `getEntitiesOfClass(LivingEntity)`, but the target, in the order the sections
     // give them, the players among the rest (CAL-291): each mob or armor stand by its ID, to be
     // hurt in turn by `sweep_players` once the attacker's connection is back among the others,
+    // but those allied to the attacker, `isAlliedTo`, their own tame animals among them (CAL-517);
     // and each other player there, not a spectator, not an ally, within 3 of the attacker, by
     // their slot (CAL-162).
     fn sweep_attack(mut self, con: mut Connection, d: usize, b: Aabb, target: i32) -> List<Swept> {
@@ -53680,10 +54140,19 @@ impl Network {
         let around = b.inflate(1.0, 0.25, 1.0)
         let me = con.player.entity_id
         let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
+        let mine = self.player_side(con)
         let es = self.take_entities(d)
         var found = List<(i32, bool, (i64, i64)?)>()
         for id in es.list.find_living_and_players(around, target) {
-            found.push((id, es.list.is_player(id), es.list.tame_owner_of(id)))
+            let player = es.list.is_player(id)
+            if not player {
+                if let side = es.list.side_of(id) {
+                    if mine.allied(side) {
+                        continue
+                    }
+                }
+            }
+            found.push((id, player, es.list.tame_owner_of(id)))
         }
         self.put_entities(d, es)
         var out = List<Swept>()
@@ -54779,7 +55248,7 @@ impl Network {
         var trade: (Opening, List<Tag>, i32, i32, bool)? = none
         if done.trades {
             mob.start_trading(con.player.entity_id, (who.most, who.least), hero_of(con.player.effects))
-            let o = Opening { kind: MERCHANT_MENU, menu_type: String("minecraft:merchant"), title: mob_display_name(mob), parts: List<Part>(), trader: some(mob.living.body.id) }
+            let o = Opening { kind: MERCHANT_MENU, menu_type: String("minecraft:merchant"), title: self.shown_in_own_team(mob_display_name(mob), mob.living.body.uuid), parts: List<Part>(), trader: some(mob.living.body.id) }
             trade = some((o, mob.offers(), mob.villager_level(), mob.villager_xp, mob.villager_merchant()))
         }
         // A wolf's armor put on, or mended by an eighth of its most durability, rounded down,
@@ -54847,6 +55316,9 @@ impl Network {
         // then what it gives them, `addItem` (CAL-207).
         for (sound, volume, pitch) in done.except_sounds {
             self.levels[d].play_from_entity(sound.copy(), mob.living.body.id, mob.living.body.x, mob.living.body.y, mob.living.body.z, NEUTRAL_SOURCE, volume, pitch, con.player.entity_id)
+        }
+        for (sound, source, volume, pitch) in done.placed_except {
+            self.levels[d].play_sound_except(sound.copy(), mob.living.body.x, mob.living.body.y, mob.living.body.z, source, volume, pitch, con.player.entity_id)
         }
         if let given = done.added.take() {
             self.hand_over(mut con, hand, [Handed.Added(given)])
@@ -61504,10 +61976,14 @@ impl Network {
                 self.put_entities(d, es)
                 let e = seen else return none
                 let name = Uuid.new(e.uuid.0, e.uuid.1).to_string()
-                let shown = self.picked_display_name(d, id)
+                let (bare, u, owner) = self.picked_bare_name(d, id)
+                let shown = self.shown_in_team(d, bare.copy(), u, owner)
+                let hover = some(HoverEvent.ShowText(Box(Component.literal(name.copy()))))
                 var feedback = shown.copy()
-                feedback.style.hover_event = some(HoverEvent.ShowText(Box(Component.literal(name.copy()))))
-                return some(HolderFound { name: name, feedback: feedback, display: some(shown) })
+                feedback.style.hover_event = hover.copy()
+                var plain = bare
+                plain.style.hover_event = hover
+                return some(HolderFound { name: name, feedback: feedback, display: some(shown), plain: some(plain), dim: d, uuid: some(u), owner: owner })
             },
         }
     }
@@ -64357,15 +64833,15 @@ impl Network {
             }
         }
         // An entity's name in its team as it is now, `getDisplayName`'s `formatNameForTeam`
-        // (CAL-494). A holder that's only a name, `forNameOnly`, has no display name, and is
-        // told as its name alone, in a team or not.
+        // (CAL-494), a tame animal's its owner's where it's on none (CAL-517). A holder that's
+        // only a name, `forNameOnly`, has no display name, and is told as its name alone, in a
+        // team or not.
         if h.display == none {
             return h.feedback.copy()
         }
-        if let t = self.world.scoreboard.team(h.name.copy()) {
-            return team_wrapped(h.feedback.copy(), t)
-        }
-        return h.feedback.copy()
+        let plain = h.plain.copy() else return h.feedback.copy()
+        let u = h.uuid else return plain
+        return self.shown_in_team(h.dim, plain, u, h.owner)
     }
 
     // `TeamArgument.getTeam`: the team called `name`, else `team.notFound`.
@@ -65816,6 +66292,19 @@ impl Network {
         }
     }
 
+    // The name of the team of the entity `id` among `es`, of the UUID `holder`, as the selector's
+    // `team` option has it, `getTeam` (CAL-517): its own, else a tame animal's owner's.
+    fn selected_team(self, es: LevelEntities, id: i32, holder: String) -> String? {
+        if let mine = self.world.scoreboard.team_name(holder) {
+            return some(mine)
+        }
+        let side = es.list.side_of(id) else return none
+        if side.kind != ALLY_TAME {
+            return none
+        }
+        return self.entity_team_name(es.list, id)
+    }
+
     // Whether the entity `p`, among `es`, passes `s`'s tests, in the order its options gave
     // them, then meets its box from `x`, `y`, `z` and is as far from there as it says,
     // `getPredicate` (CAL-165): alive, `isAlive`; its name, `getName().getString()`; its team,
@@ -65838,7 +66327,7 @@ impl Network {
                 Test.Alive => p.alive,
                 Test.Name(n, inverted) => (self.plain_name_in(es, p) == n) != inverted,
                 Test.GameMode(_, _) => false,
-                Test.Team(n, inverted) => ((self.world.scoreboard.team_name(holder.copy()) ?? String()) == n) != inverted,
+                Test.Team(n, inverted) => ((self.selected_team(es, p.id, holder.copy()) ?? String()) == n) != inverted,
                 Test.Type(id, inverted) => (id.to_string() == p.kind) != inverted,
                 Test.TypeTag(id, inverted) => self.entity_type_in(id, p.kind.copy()) != inverted,
                 Test.EntityTag(tag, inverted) => if tag.is_empty() { p.tags.is_empty() != inverted } else { p.tags.contains(tag) != inverted },
@@ -65920,12 +66409,26 @@ impl Network {
     }
 
     // The display name of the entity `id` of the level `d`, `getDisplayName` (CAL-165): its name,
-    // with its type and UUID to show on hover and its UUID to insert.
+    // in its team where it's on one, `formatNameForTeam` (CAL-517), with its type and UUID to show
+    // on hover and its UUID to insert.
     fn picked_display_name(mut self, d: usize, id: i32) -> Component {
+        let (shown, u, owner) = self.picked_bare_name(d, id)
+        return self.shown_in_team(d, shown, u, owner)
+    }
+
+    // `picked_display_name` before its team (CAL-517): the name of the entity `id` of the level
+    // `d`, with its hover and insertion; its UUID; and a tame animal's owner, whose team it takes
+    // where it's on none.
+    fn picked_bare_name(mut self, d: usize, id: i32) -> (Component, (i64, i64), (i64, i64)?) {
         let es = self.take_entities(d)
         var shown = Component.empty()
+        var u = (0i64, 0i64)
+        var owner: (i64, i64)? = none
         if es.list.is_mob(id) {
-            shown = mob_display_name(es.list.mob(id))
+            let mob = es.list.mob(id)
+            shown = mob_display_name(mob)
+            u = mob.living.body.uuid
+            owner = mob.tame_owner()
         } else if let p = es.list.picking(id) ?? self.pending_of(id) {
             let custom = match p.name {
                 some(saved) => match Component.from_nbt(saved.copy()) {
@@ -65935,9 +66438,10 @@ impl Network {
                 none => none,
             }
             shown = display_name_typed(p.kind.copy(), Uuid.new(p.uuid.0, p.uuid.1), custom, self.type_name_in(es, p))
+            u = p.uuid
         }
         self.put_entities(d, es)
-        return shown
+        return (shown, u, owner)
     }
 
     // The display name of what was picked, `getDisplayName` (CAL-165).
@@ -66175,8 +66679,9 @@ impl Network {
 
     // `kill`, `KillCommand`: each named, or the one running it, killed in turn, `kill`: a player
     // or a mob, as `LivingEntity.kill` kills it, hurt by `generic_kill` as much as a float may
-    // be; an armor stand or another entity removed, `remove(KILLED)`. Then the source told, and
-    // the operators: of the one where there's one, by the name it had, else of how many, which it
+    // be; an armor stand or another entity removed, `remove(KILLED)`, what rode it put where it
+    // gets off then and there, as `setRemoved` has it stop riding (CAL-489). Then the source told,
+    // and the operators: of the one where there's one, by the name it had, else of how many, which it
     // gives (CAL-165).
     fn kill_command(mut self, source: Source, targets: own Selector?) -> i32 ! Failure {
         var victims = List<Picked>()
@@ -66333,6 +66838,7 @@ impl Network {
             let back = self.take_entities(d)
             let after = self.gone_now(back, d, id)
             self.put_entities(d, after)
+            self.seat_now(d)
             return
         }
         if es.list.is_cart(id) {
@@ -66349,6 +66855,7 @@ impl Network {
             let back = self.take_entities(d)
             let after = self.gone_now(back, d, id)
             self.put_entities(d, after)
+            self.seat_now(d)
             return
         }
         if es.list.is_boat(id) {
@@ -66382,10 +66889,12 @@ impl Network {
             let back = self.take_entities(d)
             let after = self.gone_now(back, d, id)
             self.put_entities(d, after)
+            self.seat_now(d)
             return
         }
         let all = self.gone_now(es, d, id)
         self.put_entities(d, all)
+        self.seat_now(d)
     }
 
     // `EnderDragon.kill` of the ender dragon `id` of the level `d`, in `es` (CAL-490): it's gone at
@@ -68221,7 +68730,7 @@ impl Network {
         } else {
             made.push(mob.copy())
         }
-        let shown = mob_display_name(mob)
+        let shown = self.mob_shown(d, mob_display_name(mob), mob)
         if not riders.is_empty() {
             return try self.summon_riding(source, d, ReadEntity.Mob(mob), shown, riders, px, py, pz, quiet)
         }
@@ -68394,7 +68903,7 @@ impl Network {
                 self.logs.push(Entry.warn("Tried to add entity minecraft:item but it was marked as removed already"))
                 let uuid = gone.body.uuid
                 let air = Component.translatable("block.minecraft.air", List<Component>())
-                let shown = display_name_typed(name.copy(), Uuid.new(uuid.0, uuid.1), custom_name_in(gone.body), air)
+                let shown = self.shown_in_own_team(display_name_typed(name.copy(), Uuid.new(uuid.0, uuid.1), custom_name_in(gone.body), air), uuid)
                 if not quiet {
                     self.success(source, Component.translatable("commands.summon.success", [shown]), true)
                 }
@@ -68463,6 +68972,8 @@ impl Network {
                 shown = entity_display_name(name.copy(), Uuid.new(uuid.0, uuid.1), custom)
             }
         }
+        // In its team, by its UUID, where it's on one, `getDisplayName` (CAL-517).
+        shown = self.shown_in_own_team(shown, uuid)
         if not riders.is_empty() {
             return try self.summon_riding(source, d, made, shown, riders, x, y, z, quiet)
         }
@@ -71836,7 +72347,7 @@ impl Network {
             if es.list.is_mob(id) {
                 let mob = es.list.mob(id)
                 con.player.hurt_by_mob = some((id, con.player.hurt_by_mob_stamp))
-                con.player.hurt_by_mob_name = some(living_display_name(mob.living, mob.loot_entity().kind))
+                con.player.hurt_by_mob_name = some(self.mob_shown(d, living_display_name(mob.living, mob.loot_entity().kind), mob))
             }
         }
         self.put_entities(d, es)
@@ -72746,7 +73257,11 @@ impl Network {
                 q.at = at
                 self.bursts.push(q)
             },
-            Attacked.Summon(kinds) => self.enchanted_summon(d, x, y, z, kinds, cause),
+            Attacked.Summon(kinds, joins) => {
+                // Put on their team where it joins it, `join_team` (CAL-517).
+                let team = if joins { self.team_name_of(con) } else { none }
+                self.enchanted_summon(d, x, y, z, kinds, cause, team)
+            },
             Attacked.Sound(effect) => self.enchanted_sound(mut con, at, lv, effect),
             Attacked.Particles(effect) => self.enchanted_particles(mut con, at, effect),
             Attacked.Impulse(direction, scale, magnitude) => self.enchanted_impulse(mut con, direction, scale, magnitude),
@@ -72813,7 +73328,7 @@ impl Network {
         let lf = self.living_facts.take() else return
         let id = mob.living.body.id
         let source = Damage { kind: lf.damage.id_named(name), cause: id, direct: id, at: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), living_cause: true, mob: some(mob.living.body.uuid), tamed_by: mob.tame_owner() }
-        let shown = living_display_name(mob.living, mob.loot_entity().kind)
+        let shown = self.mob_shown(con.player.dim, living_display_name(mob.living, mob.loot_entity().kind), mob)
         let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: self.weapon_name(mob.living.equipment[0].copy()) }
         _ = self.hurt_player_by(mut con, lf, source, amount, blame)
         self.living_facts = some(lf)
@@ -72835,7 +73350,11 @@ impl Network {
             },
             Attacked.Effect(n, low, high, weak, strong) => self.enchanted_effect(mut living, n, low, high, weak, strong, mut missing),
             Attacked.Explode(b) => self.bursts.push(living_burst(living, b.copy())),
-            Attacked.Summon(kinds) => self.enchanted_summon(d, x, y, z, kinds, cause),
+            Attacked.Summon(kinds, joins) => {
+                // Put on its team where it joins it, `join_team` (CAL-517).
+                let team = if joins { self.mob_team_name(living.body.uuid) } else { none }
+                self.enchanted_summon(d, x, y, z, kinds, cause, team)
+            },
             Attacked.Sound(effect) => self.living_sound(d, mut living, lv, effect),
             Attacked.Particles(effect) => self.living_particles(d, mut living, effect),
             Attacked.Impulse(direction, scale, magnitude) => {
@@ -77211,7 +77730,7 @@ impl Network {
                 err(_) => {},
             }
         }
-        let pearl_name = entity_display_name(String(kind_name), Uuid.new(h.uuid.0, h.uuid.1), custom)
+        let pearl_name = self.shown_in_own_team(entity_display_name(String(kind_name), Uuid.new(h.uuid.0, h.uuid.1), custom), h.uuid)
         var blame = Blame { direct: some(pearl_name) }
         var attacker: LootEntity? = none
         if let o = by {
@@ -82550,30 +83069,12 @@ fn splashed_duration(e: ActiveEffect, scale: f64, duration_scale: f32) -> Active
 }
 
 // Whether the owner `owner` of fangs, by ID in `list`, is allied to the mob `target`,
-// `isAlliedTo` (CAL-200): for an illager, `AbstractIllager.considersEntityAsAlly`, any illager,
-// `#illager_friends`, neither on a team, which mobs here aren't; for an evoker as well, a vex whose
-// owner, `getRootOwner`, is it or an illager. No other owner has allies but its team's.
+// `isAlliedTo` (CAL-200, CAL-517), as their teams, tame animals' owners, illagers and an
+// evoker's vexes have it, `Allegiance.allied`.
 fn fangs_ally(list: Entities, owner: i32, target: i32) -> bool {
-    if not list.is_mob(owner) or not list.is_mob(target) {
-        return false
-    }
-    let o = list.mob(owner)
-    if not illager_kind(o.species) {
-        return false
-    }
-    let t = list.mob(target)
-    if illager_kind(t.species) {
-        return true
-    }
-    if o.species != EVOKER or t.species != VEX {
-        return false
-    }
-    let root = t.vex_owner else return false
-    if root == o.living.body.uuid {
-        return true
-    }
-    let r = list.id_with_uuid(root) else return false
-    return list.is_mob(r) and illager_kind(list.mob(r).species)
+    let a = list.side_of(owner) else return false
+    let b = list.side_of(target) else return false
+    return a.allied(b)
 }
 
 // `AABB.distanceToSqr` of the box `b` from `a`: how far apart they are each way, none where they
@@ -83925,6 +84426,13 @@ struct HolderFound {
     name: String
     feedback: Component
     display: Component?
+    /// An entity's feedback before its team, which `feedback_now` puts in its team as it is then;
+    /// its level and UUID; and a tame animal's owner, whose team it takes where it's on none
+    /// (CAL-517).
+    plain: Component? = none
+    dim: usize = 0
+    uuid: (i64, i64)? = none
+    owner: (i64, i64)? = none
 }
 
 // A holder that's only a name, `ScoreHolder.forNameOnly`, told as that name.
@@ -84260,7 +84768,7 @@ fn after_death_from(species: i32, dies: bool, sounds: List<EntitySound>, end: us
 // The player `p` as a brain mob of the type `kind` reads them as what hurt it, `Near` (CAL-200).
 fn player_near(p: Follower, kind: i32) -> Near {
     let point = Aabb { min_x: p.x, min_y: p.y, min_z: p.z, max_x: p.x, max_y: p.y, max_z: p.z }
-    return Near { id: p.id, uuid: p.uuid ?? (0i64, 0i64), species: PLAYER, x: p.x, y: p.y, z: p.z, eyes: p.eyes, bounds: p.bounds ?? point, alive: not p.dead, visibility: p.visibility(kind), spectator: p.spectator, sprinting: p.sprinting, enemy: p.enemy, in_water: p.in_water }
+    return Near { id: p.id, uuid: p.uuid ?? (0i64, 0i64), species: PLAYER, x: p.x, y: p.y, z: p.z, eyes: p.eyes, bounds: p.bounds ?? point, alive: not p.dead, visibility: p.visibility(kind), spectator: p.spectator, sprinting: p.sprinting, enemy: p.enemy, in_water: p.in_water, side: p.side }
 }
 
 // The variant a parrot saved as `tag` shows on a player's shoulder, `extractParrotVariant`, by

@@ -66,6 +66,84 @@ pub fn team_pushes(ours: i32, theirs: i32, same: bool) -> bool {
     return (ours != RULE_OTHER_TEAMS and theirs != RULE_OTHER_TEAMS) or same
 }
 
+/// The kinds of entity whose alliances aren't only their team's, `considersEntityAsAlly`
+/// (CAL-517): a tame `TamableAnimal`, an `AbstractIllager`, an evoker, which is one too, and an
+/// allay.
+pub const ALLY_PLAIN: i32 = 0
+pub const ALLY_TAME: i32 = 1
+pub const ALLY_ILLAGER: i32 = 2
+pub const ALLY_EVOKER: i32 = 3
+pub const ALLY_ALLAY: i32 = 4
+
+/// What an entity's alliances are made of, as `Entity.isAlliedTo` asks (CAL-517): its UUID; its
+/// team, by its `serial`, `getTeam`, a tame animal's its own or else its owner's where that's here,
+/// `TamableAnimal.getTeam`; whether it's a player, a vex, and of `#illager_friends`; its kind,
+/// `ALLY_`; and the one it goes by, a tame animal's or a vex's root owner where they're in its
+/// level, `getRootOwner`, or the player an allay likes, `LIKED_PLAYER`, with that owner's team and
+/// whether they're of `#illager_friends`.
+pub struct Allegiance {
+    pub uuid: (i64, i64)? = none
+    pub team: i32? = none
+    pub player: bool = false
+    pub vex: bool = false
+    pub illager_friend: bool = false
+    pub kind: i32 = ALLY_PLAIN
+    pub owner: (i64, i64)? = none
+    pub owner_team: i32? = none
+    pub owner_illager_friend: bool = false
+}
+
+impl Allegiance {
+    /// `Entity.isAlliedTo(Entity)` (CAL-517): itself, or either considering the other its ally.
+    pub fn allied(self, other: Allegiance) -> bool {
+        return (self.uuid != none and self.uuid == other.uuid) or self.considers(other) or other.considers(self)
+    }
+
+    /// `considersEntityAsAlly` of `other` (CAL-517): `Entity`'s, its team that of the other,
+    /// `isAlliedTo(Team)`; a tame animal's, its root owner, or what that owner considers its ally
+    /// by their team, else `Entity`'s where its owner isn't here; an illager's, `Entity`'s, or one
+    /// of `#illager_friends` where neither's on a team, `AbstractIllager`; an evoker's, those, or a
+    /// vex whose root owner it is or it considers its ally so, `Evoker`; an allay's, the player
+    /// it likes, or `Entity`'s, `Allay`.
+    pub fn considers(self, other: Allegiance) -> bool {
+        if self.kind == ALLY_TAME {
+            if let o = self.owner {
+                if some(o) == other.uuid {
+                    return true
+                }
+                return same_team(self.owner_team, other.team)
+            }
+            return same_team(self.team, other.team)
+        }
+        if self.kind == ALLY_ALLAY and other.player and self.owner != none and self.owner == other.uuid {
+            return true
+        }
+        if self.illager_considers(other.team, other.illager_friend) {
+            return true
+        }
+        if self.kind == ALLY_EVOKER and other.vex {
+            if let root = other.owner {
+                return some(root) == self.uuid or self.illager_considers(other.owner_team, other.owner_illager_friend)
+            }
+        }
+        return false
+    }
+
+    // `AbstractIllager.considersEntityAsAlly`, `Entity`'s for what isn't one, of what's on the team
+    // `team` and of `#illager_friends` where `friend`.
+    fn illager_considers(self, team: i32?, friend: bool) -> bool {
+        if same_team(self.team, team) {
+            return true
+        }
+        return (self.kind == ALLY_ILLAGER or self.kind == ALLY_EVOKER) and friend and self.team == none and team == none
+    }
+}
+
+/// `Team.isAlliedTo(Team)` of the teams `a` and `b`, by their serials (CAL-517): both one team.
+pub fn same_team(a: i32?, b: i32?) -> bool {
+    return a != none and a == b
+}
+
 /// The name of the team color `id`, `TeamColor`, which is that of the chat formatting it colors
 /// with.
 pub fn color_name(id: i32) -> str {
@@ -212,6 +290,9 @@ pub struct Team {
     pub death_messages: i32 = 0
     pub collision: i32 = 0
     pub players: JavaHashSet<String> = JavaHashSet<String>()
+    /// Which team it is, counted up as teams are made, so one made again of the same name is
+    /// another, as vanilla's teams are told apart, `Team.isAlliedTo` (CAL-517).
+    pub serial: i32 = 0
 }
 
 impl Team {
@@ -252,6 +333,8 @@ pub struct Scoreboard {
     /// The teams by name, `teamsByName`, and each player's team, `teamsByPlayer`.
     pub teams: OpenHashMap<String, Team> = OpenHashMap<String, Team>(16, 0.75f32)
     pub team_of: OpenHashMap<String, String> = OpenHashMap<String, String>(16, 0.75f32)
+    /// How many teams have been made, by which each is told apart, its `serial` (CAL-517).
+    pub serials: i32 = 0
     // What the saved data holds, `ScoreboardSaveData.data`: what was read, in the file's order, or
     // what was last saved; none for a new one, which is saved as it is. Whether it's changed
     // since, `dirty`, as loading anything marks it, each of vanilla's `add` and `set` as it loads,
@@ -387,7 +470,10 @@ impl Scoreboard {
             kept.collision = given.collision
             self.teams.insert(name.copy(), kept)
         } else {
-            self.teams.insert(name.copy(), given.copy())
+            var made = given.copy()
+            self.serials += 1
+            made.serial = self.serials
+            self.teams.insert(name.copy(), made)
         }
         for p in players {
             self.join(p.copy(), name.copy())
@@ -541,6 +627,34 @@ impl Scoreboard {
         return out
     }
 
+    /// The team players that are UUIDs, with their teams' serials, as an entity that isn't a
+    /// player is on a team by its UUID, `getScoreboardName` (CAL-517).
+    pub fn uuid_teams(self) -> List<((i64, i64), i32)> {
+        var out = List<((i64, i64), i32)>()
+        for (name, team) in self.team_of {
+            if not self.teams.contains(team) {
+                continue
+            }
+            if let u = Uuid.parse(name.copy()) {
+                out.push(((u.most, u.least), self.teams[team].serial))
+            }
+        }
+        return out
+    }
+
+    /// The serial of the team the holder `name` is on, where they're on one, which tells it apart,
+    /// `getPlayersTeam` (CAL-517).
+    pub fn team_serial(self, name: String) -> i32? {
+        if not self.team_of.contains(name) {
+            return none
+        }
+        let t = self.team_of[name].copy()
+        if not self.teams.contains(t) {
+            return none
+        }
+        return some(self.teams[t].serial)
+    }
+
     /// `entityRemoved` of an entity that isn't a player, gone dead, by its name `name`
     /// (CAL-164): all its scores taken away, `resetAllPlayerScores`, which every player's told of
     /// where any objective's shown, `onPlayerRemoved`; then it out of its team,
@@ -612,7 +726,8 @@ impl Scoreboard {
     /// `addPlayerTeam` of a team called `name`, whose name isn't taken, every option its default,
     /// shown as its name (CAL-165).
     pub fn add_team(mut self, name: String) {
-        self.teams.insert(name.copy(), Team { name: name.copy(), display_name: Tag.Str(name.copy()), prefix: Tag.Str(String()), suffix: Tag.Str(String()) })
+        self.serials += 1
+        self.teams.insert(name.copy(), Team { name: name.copy(), display_name: Tag.Str(name.copy()), prefix: Tag.Str(String()), suffix: Tag.Str(String()), serial: self.serials })
         self.dirty = true
     }
 
