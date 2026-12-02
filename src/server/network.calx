@@ -56,7 +56,7 @@ import registry.load.{reload_registries}
 import registry.loot_tables.{LootCodecs}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
-import registry.tags.{build_tags}
+import registry.tags.{TagFiles, build_tags, tag_entries}
 import registry.streams.{Streams}
 import random.source.{RandomSource, shuffle}
 import random.taped.{TapedRandom}
@@ -3039,6 +3039,9 @@ pub fn key_ready(key: own RsaKey) -> Receiver<RsaKey> {
 /// `isDirect`. Not `known` where the kill came where Calcite doesn't keep its damage.
 struct Blow {
     known: bool = false
+    // Its damage type's ID in the registry `damage_type`, which its `tags` are tested of
+    // (CAL-497); -1 where it's not kept.
+    kind: i32 = -1
     tags: u32 = 0u32
     cause: LootEntity? = none
     direct: LootEntity? = none
@@ -13150,8 +13153,9 @@ impl Network {
 
     // What a criterion's predicates read of the entity `id` of the level `d` (CAL-164): of `con`'s
     // player where it's them, of another player, of what an explosion going off came from where
-    // it's gone, `blast_source`, or of a mob, an arrow, a fireball, primed TNT or an end crystal
-    // where the level's entities are in (D666); else nothing, as of one that isn't there.
+    // it's gone, `blast_source`, or of a mob, an arrow, a fireball, primed TNT, an end crystal or
+    // a hanging entity where the level's entities are in (D666, CAL-497); else nothing, as of one
+    // that isn't there.
     fn entity_looted(mut self, d: usize, id: i32, con: Connection) -> LootEntity? {
         if id < 0 {
             return none
@@ -13187,6 +13191,10 @@ impl Network {
             out = some(LootEntity { kind: String(a.type_name()), at: some((a.body.x, a.body.y, a.body.z)) })
         } else if let kind = es.list.blast_kind(id) {
             out = some(LootEntity { kind: kind, at: es.list.place(id) })
+        } else if let h = es.list.hanging_of(id) {
+            // An item frame, a painting or a cushion, its type and where it is, as
+            // `player_interacted_with_entity` reads what was used (CAL-497).
+            out = some(LootEntity { kind: String(h.type_name()), at: some((h.body.x, h.body.y, h.body.z)) })
         }
         self.put_entities(d, es)
         return out
@@ -13367,9 +13375,8 @@ impl Network {
         let adv = a.all[at].copy()
         self.give_experience(mut con, adv.rewards.experience)
         if let loot = adv.rewards.loot {
-            if let Tag.List(tables) = loot {
-                self.reward_loot(mut con, tables)
-            }
+            let tables = self.reward_tables(loot)
+            self.reward_loot(mut con, tables)
         }
         if not adv.rewards.recipes.is_empty() {
             self.award_recipes(mut con, adv.rewards.recipes)
@@ -13402,7 +13409,8 @@ impl Network {
     // at 0.2 and a pitch their own random draws, where vanilla says it went in, else what's left
     // of it dropped by them, the server's alone, `Prediction.SERVER_ONLY`, for them to pick up at
     // once, `setNoPickUpDelay` and `setTarget`; then, where any went in, their menu's changes
-    // sent, `broadcastChanges`. A table given in full in the advancement is said to be missing.
+    // sent, `broadcastChanges`. A table given in full is rolled as it is, `roll_inline_loot`
+    // (CAL-497).
     fn reward_loot(mut self, con: mut Connection, tables: List<Tag>) {
         if tables.is_empty() {
             return
@@ -13423,12 +13431,62 @@ impl Network {
                         }
                     }
                 },
-                _ => self.levels[d].unimplemented(String("Loot tables an advancement gives in full")),
+                Tag.Compound(_) => {
+                    for s in self.roll_inline_loot(d, t.copy(), params.copy()) {
+                        if let stack = s {
+                            if self.give_reward(mut con, stack) {
+                                changes = true
+                            }
+                        }
+                    }
+                },
+                _ => {},
             }
         }
         if changes {
             self.broadcast_menu(mut con)
         }
+    }
+
+    // The tables of an advancement's `loot`, `HolderSet<LootTable>` as `LIST_CODEC` reads it
+    // (CAL-497), in its order: one table, by its ID or given in full, a list of them, or `#` and a
+    // tag of the packs' loot tables, each of its tables by its ID. Each's an ID, whole, or a table
+    // given in full.
+    fn reward_tables(self, loot: Tag) -> List<Tag> {
+        var out = List<Tag>()
+        match loot {
+            Tag.Str(s) => {
+                if s.starts_with("#") {
+                    let name = match Identifier.parse(whole_id(s[1..])) {
+                        ok(n) => n,
+                        err(_) => return out,
+                    }
+                    if let entries = tag_entries(self.world.functions.loot_table_tags, name) {
+                        for e in entries {
+                            out.push(Tag.Str(e.to_string()))
+                        }
+                    }
+                } else {
+                    out.push(Tag.Str(whole_id(s.copy())))
+                }
+            },
+            Tag.Compound(_) => out.push(loot.copy()),
+            Tag.List(l) => {
+                for each in l {
+                    match each {
+                        Tag.Str(s) => {
+                            if not s.starts_with("#") {
+                                out.push(Tag.Str(whole_id(s.copy())))
+                            }
+                        },
+                        Tag.Compound(_) => out.push(each.copy()),
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        return out
     }
 
     // `addItem` of a stack an advancement's loot gave, `stack` (CAL-164): with `ITEM_PICKUP` heard
@@ -13833,38 +13891,18 @@ impl Network {
 
     // `CriteriaTriggers.RECIPE_UNLOCKED.trigger` for the player, the recipe of the whole ID `id`
     // added to their book (CAL-164): each criterion listening for that recipe whose player's
-    // condition holds, awarded. Its `recipes` are a holder set, one ID or a list of them, any of
-    // which is the recipe, `holder.is` (CAL-214); a tag of recipes is said missing.
+    // condition holds, awarded. Its `recipes` are a holder set, one ID, a list of them or a tag of
+    // the packs' recipes, any of which is the recipe, `holder.is` (CAL-214, CAL-497).
     fn recipe_unlocked(mut self, con: mut Connection, id: String) {
         let listening = con.player.advancements.listening(String("minecraft:recipe_unlocked"))
         if listening.is_empty() {
             return
         }
         var matched = List<Listener>()
-        var tagged = false
         for (key, conditions) in listening {
-            var named = false
-            match field_of(conditions, "recipes") {
-                Tag.Str(r) => {
-                    tagged = tagged or r.starts_with("#")
-                    named = r == id
-                },
-                Tag.List(rs) => {
-                    for t in rs {
-                        if let Tag.Str(r) = t {
-                            named = named or r == id
-                        }
-                    }
-                },
-                _ => {},
-            }
-            if named and self.player_holds(con, conditions) {
+            if held_in_set(field_of(conditions, "recipes"), id, self.world.functions.recipe_tags) and self.player_holds(con, conditions) {
                 matched.push(key.copy())
             }
-        }
-        if tagged {
-            let d = con.player.dim
-            self.levels[d].unimplemented(String("A recipe_unlocked criterion of a tag of recipes"))
         }
         self.award_all(mut con, matched)
     }
@@ -13908,38 +13946,18 @@ impl Network {
 
     // `CriteriaTriggers.GENERATE_LOOT.trigger` for the player, the loot table `table` made into
     // a container for them (CAL-295): each criterion listening whose `loot_tables` hold it, one
-    // ID or a list of them, `holder.is`, and whose player's condition holds, awarded. A tag of
-    // loot tables is said missing.
+    // ID, a list of them or a tag of the packs' loot tables, `holder.is` (CAL-497), and whose
+    // player's condition holds, awarded.
     fn generate_loot(mut self, con: mut Connection, table: String) {
         let listening = con.player.advancements.listening(String("minecraft:player_generates_container_loot"))
         if listening.is_empty() {
             return
         }
         var matched = List<Listener>()
-        var tagged = false
         for (key, conditions) in listening {
-            var named = false
-            match field_of(conditions, "loot_tables") {
-                Tag.Str(t) => {
-                    tagged = tagged or t.starts_with("#")
-                    named = whole_id(t.copy()) == table
-                },
-                Tag.List(ts) => {
-                    for each in ts {
-                        if let Tag.Str(t) = each {
-                            named = named or whole_id(t.copy()) == table
-                        }
-                    }
-                },
-                _ => {},
-            }
-            if named and self.player_holds(con, conditions) {
+            if held_in_set(field_of(conditions, "loot_tables"), table, self.world.functions.loot_table_tags) and self.player_holds(con, conditions) {
                 matched.push(key.copy())
             }
-        }
-        if tagged {
-            let d = con.player.dim
-            self.levels[d].unimplemented(String("A player_generates_container_loot criterion of a tag of loot tables"))
         }
         self.award_all(mut con, matched)
     }
@@ -30663,7 +30681,7 @@ impl Network {
                 if let lf = self.living_facts {
                     tags = lf.damage.tags_of(death.damage)
                 }
-                let blow = Blow { known: true, tags: tags, cause: death.attacker.copy(), direct: death.direct_attacker.copy(), is_direct: death.direct }
+                let blow = Blow { known: true, kind: death.damage, tags: tags, cause: death.attacker.copy(), direct: death.direct_attacker.copy(), is_direct: death.direct }
                 self.player_killed(d, who, victim, name, blow)
             }
         }
@@ -30689,7 +30707,13 @@ impl Network {
             let base = if death.reward_drawn { 0 } else { self.mob_experience(d, id) }
             let would = if death.reward_drawn { reward } else { self.killer_experience(d, id, death.murderer, base) }
             if death.experience_drops and would > 0 {
-                self.catalyst_cursors(d, cat, at, would, death.last_hurt_by, -1, death.this.copy())
+                // The blow that killed it, its last damage, `getLastDamageSource` (CAL-497).
+                var tags = 0u32
+                if let lf = self.living_facts {
+                    tags = lf.damage.tags_of(death.damage)
+                }
+                let blow = Blow { known: true, kind: death.damage, tags: tags, cause: death.attacker.copy(), direct: death.direct_attacker.copy(), is_direct: death.direct }
+                self.catalyst_cursors(d, cat, at, would, death.last_hurt_by, -1, death.this.copy(), blow)
             }
             reward = 0
         }
@@ -31468,6 +31492,43 @@ impl Network {
         self.killed_trigger(mut con, "minecraft:player_killed_entity", victim, blow)
     }
 
+    // Whether the damage type of ID `kind` is in `set`, a holder set of damage types as its codec
+    // writes it, an ID, a list of them or `#` and a tag, as the registry `damage_type` has them
+    // (CAL-497); none where the registries aren't there.
+    fn damage_type_in(self, set: Tag, kind: i32) -> bool? {
+        let r = self.world.registries else return none
+        let at = r.value.find(String("damage_type")) else return none
+        if kind < 0 or usize.wrap(kind) >= r.value.synced[at].entries.len() {
+            return none
+        }
+        let name = r.value.synced[at].entries[usize.wrap(kind)].to_string()
+        return match set {
+            Tag.Str(s) => {
+                if s.starts_with("#") {
+                    let tag = whole_id(s[1..])
+                    for each in r.value.synced[at].tags {
+                        if each.name.to_string() == tag {
+                            return some(each.values.contains(kind))
+                        }
+                    }
+                    some(false)
+                } else {
+                    some(whole_id(s.copy()) == name)
+                }
+            },
+            Tag.List(l) => {
+                var any = false
+                for each in l {
+                    if let Tag.Str(s) = each {
+                        any = any or whole_id(s.copy()) == name
+                    }
+                }
+                some(any)
+            },
+            _ => none,
+        }
+    }
+
     // `DamageSourcePredicate.matches` of `predicate` for the blow `blow`, as an advancement's
     // `killing_blow` tests it: each of its `tags`, the damage's type in it or not as `expected`
     // says; its `direct_entity` of what dealt it and its `source_entity` of what caused it, each an
@@ -31482,11 +31543,21 @@ impl Network {
         if let Tag.List(tags) = field_of(predicate, "tags") {
             let names = damage_tag_names()
             for t in tags {
-                let Tag.Str(id) = field_of(t, "id") else return false
                 let expected = match field_of(t, "expected") {
                     Tag.Byte(b) => b != 0i8,
                     _ => false,
                 }
+                // Its `id`, a holder set of damage types, tested of the blow's type where it's
+                // kept, `TagPredicate.matches` (CAL-497).
+                if blow.kind >= 0 {
+                    if let held = self.damage_type_in(field_of(t, "id"), blow.kind) {
+                        if held != expected {
+                            return false
+                        }
+                        continue
+                    }
+                }
+                let Tag.Str(id) = field_of(t, "id") else return false
                 var bit: u32? = none
                 for i in 0..names.len() {
                     if id == "#minecraft:{names[i]}" {
@@ -31626,7 +31697,7 @@ impl Network {
                 var matched = List<Listener>()
                 var missing = List<String>()
                 for (key, conditions) in listening {
-                    if not recipe_named(field_of(conditions, "recipes"), id) {
+                    if not held_in_set(field_of(conditions, "recipes"), id, self.world.functions.recipe_tags) {
                         continue
                     }
                     var left = grid.copy()
@@ -38410,7 +38481,9 @@ impl Network {
     // entity interaction range and 3 more, and they're not a spectator: a fixed frame or a
     // painting passes; an empty frame takes one of what they hold, its add sound, its comparators
     // told, and it's used up but with infinite materials; a full one turns an eighth, its rotate
-    // sound first. Either swings their arm.
+    // sound first. Either swings their arm, and is `BLOCK_CHANGE` where the frame is, made by them,
+    // and meets their `player_interacted_with_entity` with what their hand held, as
+    // `handleInteract` has a `SUCCESS` (CAL-497).
     fn use_hanging(mut self, con: mut Connection, d: usize, es: own LevelEntities, hanging: own Hanging, hand: i32) {
         var all = es
         var h = hanging
@@ -38421,9 +38494,12 @@ impl Network {
         if h.is_cushion() and self.world.dims[d].border.within(f64(hx), f64(hz)) and near and con.player.mode != GameType.Spectator {
             // `Cushion.interact` (CAL-469): sneaking, or with anything on it, it passes; else
             // they sit on it, `startRiding`, heard, `entity.cushion.sit`, and their arm swung.
+            // Where it doesn't pass, `SUCCESS_SERVER` or `CONSUME`, it meets their
+            // `player_interacted_with_entity` with what their hand held (CAL-497).
             let sit = not con.player.shift and h.body.passengers.is_empty()
             let (cid, uuid) = (h.body.id, h.body.uuid)
             let heard = h.sound("entity.cushion.sit")
+            let held = held_in(con, hand)
             all.list.give_back_hanging(h)
             self.put_entities(d, all)
             if sit and self.board_forced(d, mut con, uuid, cid, none, false) {
@@ -38431,6 +38507,11 @@ impl Network {
                     self.play_item_sound(d, s)
                 }
                 self.server_swing = true
+            }
+            if sit {
+                if let seen = self.entity_looted(d, cid, con) {
+                    self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
+                }
             }
             return
         }
@@ -38482,6 +38563,7 @@ impl Network {
             h.set_rotation(turned)
         }
         let at = h.at
+        let (fid, here) = (h.body.id, (h.body.x, h.body.y, h.body.z))
         self.levels[d].set_frame(h.body.id, at, h.dir, h.analog_output())
         all.list.give_back_hanging(h)
         self.put_entities(d, all)
@@ -38489,6 +38571,10 @@ impl Network {
             self.play_item_sound(d, s)
         }
         self.hanging_signal(d, at)
+        self.post_by_player_at(con, "minecraft:block_change", here)
+        if let seen = self.entity_looted(d, fid, con) {
+            self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
+        }
         self.server_swing = true
     }
 
@@ -49214,14 +49300,22 @@ impl Network {
             some(t) => t.number_int() ?? 0,
             none => 0,
         }
-        var worn = with_damage(stack, now + change, taken)
-        if broken(worn, taken) {
+        let most = match taken.component(stack, String("minecraft:max_damage")) {
+            some(t) => t.number_int() ?? 0,
+            none => 0,
+        }
+        // `ITEM_DURABILITY_CHANGED` for them first, as `applyDamage` triggers it (CAL-497).
+        self.items = some(taken)
+        self.durability_changed(mut con, stack.copy(), most - (now + change), -change)
+        let items = self.items.take() else return
+        var worn = with_damage(stack, now + change, items)
+        if broken(worn, items) {
             worn = emptied(worn)
             let me = con.player.entity_id
             self.send_seen_and_self(mut con, encode_play(ClientboundEntityEvent { entity_id: me, event: 47i8 }))
             con.player.stats.award(String("minecraft:broken"), stack_item(some(stack.copy())), 1)
         }
-        self.items = some(taken)
+        self.items = some(items)
         let id = drop else return
         var es = self.take_entities(d)
         if let lent = es.list.lend(id) {
@@ -53067,7 +53161,7 @@ impl Network {
         }
         if h.dies {
             let died_as = EventSource { id: id, uuid: some(mob.living.body.uuid) }
-            self.mob_dies(mut con, d, items, mut mob, lf.damage.tags_of(source.kind), died_as)
+            self.mob_dies(mut con, d, items, mut mob, source.kind, lf.damage.tags_of(source.kind), died_as)
         }
         if late < sounds.len() or (h.dies and not ink.is_empty()) {
             _ = self.play_until(d, sounds, late, sounds.len())
@@ -53613,10 +53707,10 @@ impl Network {
     // comes before its drops, and a catalyst that heard it takes in what experience it'd drop,
     // drawn then, so that it drops none (CAL-275). Either is what the player's enchantments make
     // of it, `getExperienceReward` (CAL-547).
-    fn mob_dies(mut self, con: mut Connection, d: usize, items: ItemCodecs, mob: mut Mob, tags: u32, by: EventSource) {
+    fn mob_dies(mut self, con: mut Connection, d: usize, items: ItemCodecs, mob: mut Mob, kind: i32, tags: u32, by: EventSource) {
         if mob.living.hurt_by_player_memory > 0 {
             let me = self.looted(con)
-            let blow = Blow { known: true, tags: tags, cause: me.copy(), direct: me, is_direct: true }
+            let blow = Blow { known: true, kind: kind, tags: tags, cause: me.copy(), direct: me, is_direct: true }
             self.killed_by_player(mut con, mob.loot_entity(), some(Uuid.new(mob.living.body.uuid.0, mob.living.body.uuid.1).to_string()), blow)
         }
         con.player.stats.award(String("minecraft:killed"), mob.loot_entity().kind, 1)
@@ -53638,11 +53732,13 @@ impl Network {
             if mob.experience_drops() and would > 0 {
                 if player_is(con, mob.living.hurt_by_mob, -1) {
                     // The player who dealt the blow, out of their slot, `tryAwardItSpreadsAdvancement`.
-                    self.catalyst_cursors(d, cat, at, would, none, -1, none)
+                    self.catalyst_cursors(d, cat, at, would, none, -1, none, Blow {})
                     let me = self.looted(con)
-                    self.killed_trigger(mut con, "minecraft:kill_mob_near_sculk_catalyst", mob.loot_entity(), Blow { known: true, tags: tags, cause: me.copy(), direct: me, is_direct: true })
+                    self.killed_trigger(mut con, "minecraft:kill_mob_near_sculk_catalyst", mob.loot_entity(), Blow { known: true, kind: kind, tags: tags, cause: me.copy(), direct: me, is_direct: true })
                 } else {
-                    self.catalyst_cursors(d, cat, at, would, mob.living.hurt_by_mob, -1, some(mob.loot_entity()))
+                    let me = self.looted(con)
+                    let blow = Blow { known: true, kind: kind, tags: tags, cause: me.copy(), direct: me, is_direct: true }
+                    self.catalyst_cursors(d, cat, at, would, mob.living.hurt_by_mob, -1, some(mob.loot_entity()), blow)
                 }
             }
         }
@@ -53739,6 +53835,48 @@ impl Network {
         let seen = if es.trackers.contains(id) { es.trackers[id].seen_by.copy() } else { List<i32>() }
         self.put_entities(d, es)
         self.send_to_seen_with(seen, encode_play(ClientboundEntityEvent { entity_id: id, event: 3i8 }), mut con)
+    }
+
+    // `getRandomItems` of the table `table` given in full, as `roll_entity_loot` rolls one of the
+    // world's (CAL-497): from its own `random_sequence` where it names one, else the level's
+    // random.
+    fn roll_inline_loot(mut self, d: usize, table: Tag, given_params: LootParams) -> List<Tag?> {
+        var out = List<Tag?>()
+        let shared = self.levels[d].world_loot() else return out
+        let env = self.levels[d].shared_env() else return out
+        let Env { facts: f, .. } = env.value
+        var params = given_params.copy()
+        let at = params.origin ?? (0.0, 0.0, 0.0)
+        self.give_world(d, shared.value, table.copy(), at, mut params)
+        var missing = List<String>()
+        var sequence: String? = none
+        if let Tag.Compound(m) = table {
+            if m.contains("random_sequence") {
+                if let Tag.Str(s) = m["random_sequence"] {
+                    sequence = some(s.copy())
+                }
+            }
+        }
+        match sequence {
+            some(name) => {
+                self.sequences_to(d)
+                var random = self.levels[d].lend_sequence(name.copy()) else {
+                    self.levels[d].unimplemented(String("Random sequences where a level hasn't them"))
+                    return out
+                }
+                out = roll_exploring(shared.value, f, mut self.levels[d], mut random, params, table.copy(), none, mut missing)
+                self.levels[d].give_back_sequence(name, random)
+            },
+            none => {
+                var random = self.levels[d].lend_level_random()
+                out = roll_exploring(shared.value, f, mut self.levels[d], mut random, params, table.copy(), none, mut missing)
+                self.levels[d].give_back_level_random(random)
+            },
+        }
+        for m in missing {
+            self.levels[d].unimplemented(m)
+        }
+        return out
     }
 
     // The stacks the loot table `table` gives with `params` in the level `d`, drawn from a random
@@ -70784,8 +70922,8 @@ impl Network {
     // level `d` (CAL-275): `would` of it in cursors where it died, `at`, half a block up,
     // `addCursors`; then `tryAwardItSpreadsAdvancement`: where what hurt it last,
     // `getLastHurtByMob`, is a player, by UUID, `who`, or by ID, `who_id`, their
-    // `KILL_MOB_NEAR_SCULK_CATALYST` of `victim`.
-    fn catalyst_cursors(mut self, d: usize, cat: (i32, i32, i32), at: (f64, f64, f64), would: i32, who: (i64, i64)?, who_id: i32, victim: LootEntity?) {
+    // `KILL_MOB_NEAR_SCULK_CATALYST` of `victim`, by its last damage, `blow` (CAL-497).
+    fn catalyst_cursors(mut self, d: usize, cat: (i32, i32, i32), at: (f64, f64, f64), would: i32, who: (i64, i64)?, who_id: i32, victim: LootEntity?, blow: Blow) {
         let (cx, cy, cz) = cat
         let (x, y, z) = at
         add_cursors(mut self.levels[d], cx, cy, cz, (mth_floor(x), mth_floor(y + 0.5), mth_floor(z)), would)
@@ -70800,7 +70938,7 @@ impl Network {
             var con = self.connections[slot].take() else continue
             let found = player_is(con, who, who_id)
             if found {
-                self.killed_trigger(mut con, "minecraft:kill_mob_near_sculk_catalyst", killed.copy(), Blow {})
+                self.killed_trigger(mut con, "minecraft:kill_mob_near_sculk_catalyst", killed.copy(), blow.copy())
             }
             self.connections[slot] = some(con)
             if found {
@@ -75565,19 +75703,21 @@ impl Network {
                 held_es.list.pull_entity(h, (con.player.x - p.body.x) * 0.1, (con.player.y - p.body.y) * 0.1, (con.player.z - p.body.z) * 0.1)
                 let seen = if held_es.trackers.contains(id) { held_es.trackers[id].seen_by.copy() } else { List<i32>() }
                 self.put_entities(d, held_es)
-                self.rod_hooked(mut con, rod.copy(), stacks)
+                let bobber = bobber_looted(p)
+                let hooked = self.entity_looted(d, h, con) ?? bobber
+                self.rod_hooked(mut con, rod.copy(), stacks, hooked)
                 self.send_to_seen_with(seen, encode_play(ClientboundEntityEvent { entity_id: id, event: 31i8 }), mut con)
                 wear = if item { 3 } else { 5 }
             } else if p.nibble > 0 {
                 let luck = f32.nearest(f64(p.luck)) + f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
-                let me = LootEntity { kind: String("minecraft:fishing_bobber"), open_water: some(p.open_water), at: some((p.body.x, p.body.y, p.body.z)), on_ground: p.body.on_ground, tick_count: p.body.tick_count }
+                let me = bobber_looted(p)
                 let params = LootParams { origin: some((p.body.x, p.body.y, p.body.z)), has_tool: true, tool: some(rod.copy()), this_entity: true, this: some(me), luck: luck }
                 for stack in self.roll_entity_loot(d, String("minecraft:gameplay/fishing"), params, 0) {
                     if let s = stack {
                         caught.push(s.copy())
                     }
                 }
-                self.rod_hooked(mut con, rod.copy(), caught)
+                self.rod_hooked(mut con, rod.copy(), caught, bobber_looted(p))
                 var fishes = List<String>()
                 if let r = self.world.registries {
                     fishes = item_tag_names(r.value, "fishes")
@@ -75640,9 +75780,10 @@ impl Network {
 
     // `CriteriaTriggers.FISHING_ROD_HOOKED.trigger` for the player, of the rod `rod` and what they
     // reeled in, `items` (CAL-214): each criterion listening whose `rod` holds of the rod, whose
-    // `item` holds of one of those, and whose player's condition holds, awarded; one asking of the
-    // hook or what it hooked, `entity`, said missing and passed over.
-    fn rod_hooked(mut self, con: mut Connection, rod: Tag, items: List<Tag>) {
+    // `entity` holds of what the hook hooked, else the hook, `hooked`, where the player is,
+    // `EntityPredicate.createContext` (CAL-497), whose `item` holds of one of those, and whose
+    // player's condition holds, awarded.
+    fn rod_hooked(mut self, con: mut Connection, rod: Tag, items: List<Tag>, hooked: LootEntity) {
         let listening = con.player.advancements.listening(String("minecraft:fishing_rod_hooked"))
         if listening.is_empty() {
             return
@@ -75656,8 +75797,8 @@ impl Network {
             if wanted_rod != Tag.End and not item_holds(shared.value, wanted_rod, some(rod.copy()), mut missing) {
                 continue
             }
-            if field_of(conditions, "entity") != Tag.End {
-                missing.push(String("The fishing_rod_hooked trigger's entity condition"))
+            let them = field_of(conditions, "entity")
+            if them != Tag.End and not self.entity_condition(con, them, hooked.copy()) {
                 continue
             }
             let wanted = field_of(conditions, "item")
@@ -78703,7 +78844,7 @@ impl Network {
         let e = con.player.combat.entries[n - 1].copy()
         let cause = if e.cause >= 0 { self.entity_looted(d, e.cause, con) } else { none }
         let direct = if e.direct >= 0 { self.entity_looted(d, e.direct, con) } else { none }
-        return Blow { known: true, tags: types.tags_of(e.kind), cause: cause, direct: direct, is_direct: e.cause == e.direct }
+        return Blow { known: true, kind: e.kind, tags: types.tags_of(e.kind), cause: cause, direct: direct, is_direct: e.cause == e.direct }
     }
 
     // `ServerPlayer.die` of the player, the damage types `types` (D427): their `ENTITY_DIE` first
@@ -78741,7 +78882,7 @@ impl Network {
             if would > 0 {
                 let (killer, _) = con.player.hurt_by_mob ?? (-1, 0)
                 let victim = self.looted(con)
-                self.catalyst_cursors(d, cat, at, would, none, killer, victim)
+                self.catalyst_cursors(d, cat, at, would, none, killer, victim, blow.copy())
             }
         }
         let me = con.player.entity_id
@@ -82341,14 +82482,30 @@ fn entity_properties(predicate: Tag) -> Tag {
     return Tag.Compound(m)
 }
 
-// Whether `set`, a `HolderSet` of recipes as its codec writes it, an ID or a list of them, holds
-// the recipe of the whole ID `id` (CAL-164).
-fn recipe_named(set: Tag, id: String) -> bool {
+// Whether `set`, a `HolderSet` of a registry's entries as its codec writes it, an ID, a list of
+// them or `#` and a tag of `tags`, holds the entry of the whole ID `id`, `holder.is` (CAL-164,
+// CAL-497). Its IDs are whole without `minecraft:`, `Identifier.parse`.
+fn held_in_set(set: Tag, id: String, tags: TagFiles) -> bool {
     match set {
-        Tag.Str(s) => return s == id,
+        Tag.Str(s) => {
+            if s.starts_with("#") {
+                let name = match Identifier.parse(whole_id(s[1..])) {
+                    ok(n) => n,
+                    err(_) => return false,
+                }
+                let entries = tag_entries(tags, name) else return false
+                for e in entries {
+                    if e.to_string() == id {
+                        return true
+                    }
+                }
+                return false
+            }
+            return whole_id(s.copy()) == id
+        },
         Tag.List(l) => {
             for each in l {
-                if recipe_named(each, id.copy()) {
+                if held_in_set(each, id.copy(), tags) {
                     return true
                 }
             }
@@ -82356,6 +82513,12 @@ fn recipe_named(set: Tag, id: String) -> bool {
         },
         _ => return false,
     }
+}
+
+// The fishing hook `p` as loot sees it, `THIS_ENTITY` (CAL-214, CAL-497): its type, whether it's
+// in open water, where it is, whether it's on the ground and its age.
+fn bobber_looted(p: ThrownItem) -> LootEntity {
+    return LootEntity { kind: String("minecraft:fishing_bobber"), open_water: some(p.open_water), at: some((p.body.x, p.body.y, p.body.z)), on_ground: p.body.on_ground, tick_count: p.body.tick_count }
 }
 
 // The player's hotbar, its 9 slots (CAL-143).

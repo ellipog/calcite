@@ -97,7 +97,7 @@ Which vanilla behaviour some rig session runs, area by area ([CAL-521](https://a
 | Server, protocol and world-wide systems | Game rules (systems.md) | 26 | 20 |
 | Server, protocol and world-wide systems | Raids (systems.md) | 9 | 6 |
 | Server, protocol and world-wide systems | Dragon fight and end credits (systems.md) | 12 | 4 |
-| Server, protocol and world-wide systems | Advancements (systems.md) | 8 | 4 |
+| Server, protocol and world-wide systems | Advancements (systems.md) | 10 | 2 |
 | Server, protocol and world-wide systems | Saving and loading (systems.md) | 11 | 4 |
 | Server, protocol and world-wide systems | Respawn and death (systems.md) | 11 | 5 |
 | Server, protocol and world-wide systems | Chunk sending and tracking (first audit: done) | 8 | 4 |
@@ -2396,8 +2396,8 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Recipes unlocked as items are picked up | `crafts`, `clicks` (partly) |
 | Advancement announced in chat | `dig_drops` (partly) |
 | Advancement selector argument | `select` |
-| Inline loot table in rewards | none |
-| Recipe tag and loot table tag criteria | none |
+| Inline loot table in rewards | `adv-tags` |
+| Recipe tag and loot table tag criteria | `adv-tags` |
 | Killing blow that isn't a mob's death, damage type tags | none |
 | Progress saved and loaded across a rejoin | none |
 
