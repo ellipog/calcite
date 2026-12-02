@@ -390,6 +390,9 @@ struct Connection {
     status_requested: bool
     // When the connection last sent something, in the caller's nanoseconds.
     last_read: u64
+    // How many connections the server accepted before it, as its place in
+    // `ServerConnectionListener`'s list (CAL-302).
+    accepted: u64 = 0
     // Whether the server has closed it, and waits for its `Closed` event.
     closing: bool
     // The address the connection is from, and as vanilla logs it, such as `/127.0.0.1:50412`,
@@ -2682,6 +2685,8 @@ pub struct Network {
     // The codec threads, and the connections with something to send since the last flush.
     sending: Sending
     to_flush: List<Conn>
+    // How many connections it's accepted.
+    accepts: u64 = 0
     // When each address last tried to log in, for `login-throttle`, by its IP.
     last_logins: Map<String, u64>
     // Who may join: the whitelist, ops and bans.
@@ -4625,7 +4630,9 @@ impl Network {
                 }
                 let peer = self.link.peer(c)
                 let address = if self.settings.log_ips { java_address(peer) } else { String("IP hidden") }
-                self.connections[slot] = some(Connection { conn: c, codec: Decoder.new(), out: Outbox.new(), listed: false, phase: Phase.Handshake, started: false, status_requested: false, last_read: now, closing: false, peer: peer, address: address, ban_ip: ban_ip(java_address(peer)), ip: addr_string(peer), login: LoginState.Hello, login_ticks: 0, transferred: false, challenge: List<u8>(), query_id: 0, name: none, profile: none, reason: none, tasks: List<Task>(), task: none, information: ClientInformation.default(), keep_alive_time: 0, keep_alive_pending: false, latency: 0, outbound: State.Login, player: Player() })
+                let accepted = self.accepts
+                self.accepts += 1
+                self.connections[slot] = some(Connection { conn: c, codec: Decoder.new(), out: Outbox.new(), listed: false, phase: Phase.Handshake, started: false, status_requested: false, last_read: now, accepted: accepted, closing: false, peer: peer, address: address, ban_ip: ban_ip(java_address(peer)), ip: addr_string(peer), login: LoginState.Hello, login_ticks: 0, transferred: false, challenge: List<u8>(), query_id: 0, name: none, profile: none, reason: none, tasks: List<Task>(), task: none, information: ClientInformation.default(), keep_alive_time: 0, keep_alive_pending: false, latency: 0, outbound: State.Login, player: Player() })
                 return true
             },
             Event.Received(c) => {
@@ -4976,8 +4983,9 @@ impl Network {
         // loop starts them before the tick (CAL-363).
         self.profilers_start()
         // The tick starts, where vanilla's main-thread executor doesn't run: a chunk that comes
-        // to a ticking level ticks from the pass after it (D447). What light's told waits for
-        // the main thread's next wake, as vanilla's light work waits for a `pollTask` (CAL-183).
+        // to a ticking level ticks from the pass after it (D447). What light's told in the tick
+        // waits for its end, as vanilla's light work waits for a `pollTask` (CAL-183), which the
+        // tick runs none of.
         self.set_in_tick(true)
         self.park_light(true)
         self.run_scheduled(now)
@@ -5000,6 +5008,7 @@ impl Network {
         if self.paused() {
             self.tick_connections(now)
             self.set_in_tick(false)
+            self.park_light(false)
             self.profilers_end()
             self.held_reads_in()
             self.fetches_in()
@@ -5040,7 +5049,11 @@ impl Network {
         // main-thread pass in which the chunks that came to tick in the tick come in (D447).
         // Before it, the server's own tasks, as its `pollTask` runs them first: the entity
         // chunks read while the tick held for a portal's way made into their entities (D579).
+        // Light's told at once till the next tick starts, as the rig's vanilla hands light what
+        // its workers queued before its thread parks, so their race with that is always theirs
+        // (CAL-312).
         self.set_in_tick(false)
+        self.park_light(false)
         self.profilers_end()
         self.held_reads_in()
         self.fetches_in()
@@ -10292,7 +10305,7 @@ impl Network {
     // session ID goes once there are no connections not handled; then what was typed into the
     // console runs (D432).
     fn tick_connections(mut self, now: u64) {
-        for i in 0..self.connections.len() {
+        for i in self.by_accepting() {
             var con = self.connections[i].take() else continue
             if con.gone {
                 self.lost(con)
@@ -10324,6 +10337,8 @@ impl Network {
                     none => continue,
                 }
             }
+            // `Connection.tick`'s flush, once its listener's ticked and before its `tickSecond`.
+            self.flush_one(mut con)
             if open {
                 self.tick_second(mut con)
             }
@@ -17421,14 +17436,15 @@ impl Network {
             }
         }
         let (d, x, y, z) = (con.player.dim, con.player.x, con.player.y, con.player.z)
-        self.levels[d].play_entity_sound(sound, x, y, z, PLAYERS)
-        // Its seed is a long of the player's own random (CAL-148), which the sound's packet
-        // carries, though Calcite's sounds take theirs from the level.
-        if let r = con.player.random {
-            var drawn = r
-            _ = drawn.next_long()
-            con.player.random = some(drawn)
-        }
+        // Its seed is a long of the player's own random, `playSeededSound` with
+        // `this.random.nextLong()`, which the sound's packet carries, and it's heard at once, as
+        // `playSeededSound` broadcasts it, before what the slot's change goes on to send, such
+        // as the recipes and advancements it unlocks (CAL-236).
+        var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
+        let seed = random.next_long()
+        con.player.random = some(random)
+        self.levels[d].play_seeded(sound, x, y, z, PLAYERS, 1.0f32, 1.0f32, seed)
+        self.send_level_events_with(d, mut con)
     }
 
     // Takes the player to `x`, `y`, `z` in the dimension at `to`, as `ServerPlayer.teleport` takes
@@ -81831,6 +81847,47 @@ impl Network {
             self.connections[c.slot()] = some(con)
         }
         self.to_flush.clear()
+        self.failed(problems)
+        self.keep_compressed()
+    }
+
+    // The slots of the connections, in the order they were accepted, as
+    // `ServerConnectionListener.tick` goes through its list, so a later connection in a slot an
+    // earlier one left is ticked, and flushed, after those before it (CAL-302).
+    fn by_accepting(self) -> List<usize> {
+        var order = List<(u64, usize)>()
+        for slot in 0..self.connections.len() {
+            if let c = self.connections[slot] {
+                order.push((c.accepted, slot))
+            }
+        }
+        order.sort()
+        var out = List<usize>()
+        for (_, slot) in order {
+            out.push(slot)
+        }
+        return out
+    }
+
+    // Sends what the connection `con` queued so far, to the system at once, as `Connection.tick`
+    // flushes its channel once its listener's ticked, the tick's flushing held or not: what the
+    // connections ticked after it send it, as a player's waypoint they're told of as that
+    // player's tick moves it, goes in a write of its own at the tick's end (CAL-302).
+    fn flush_one(mut self, con: mut Connection) {
+        if not con.listed {
+            return
+        }
+        con.listed = false
+        var rest = List<Conn>()
+        for c in self.to_flush {
+            if c != con.conn {
+                rest.push(c)
+            }
+        }
+        self.to_flush = rest
+        var problems = List<String>()
+        self.sending.dispatch(con.conn, mut con.out, mut problems, self.link)
+        self.link.flush()
         self.failed(problems)
         self.keep_compressed()
     }

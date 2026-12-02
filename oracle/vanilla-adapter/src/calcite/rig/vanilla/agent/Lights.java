@@ -336,7 +336,7 @@ public final class Lights {
     }
 
     // Whether the engine's dispatcher or its light thread has anything to do or is doing it.
-    private static boolean busy(Object engine) throws ReflectiveOperationException {
+    static boolean busy(Object engine) throws ReflectiveOperationException {
         if (dispatcherOf == null) {
             dispatcherOf = field(engine.getClass(), "taskDispatcher");
             executorOf = field(engine.getClass(), "consecutiveExecutor");
@@ -358,7 +358,7 @@ public final class Lights {
     }
 
     // Whether the consecutive executor `executor` is running a task; one closed isn't.
-    private static boolean executing(Object executor) throws ReflectiveOperationException {
+    static boolean executing(Object executor) throws ReflectiveOperationException {
         if (statusOf == null) {
             statusOf = field(consecutive(executor.getClass()), "status");
         }
@@ -388,7 +388,7 @@ public final class Lights {
         return at;
     }
 
-    private static Field field(Class<?> owner, String name) throws NoSuchFieldException {
+    static Field field(Class<?> owner, String name) throws NoSuchFieldException {
         Field f = owner.getDeclaredField(name);
         f.setAccessible(true);
         return f;

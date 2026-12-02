@@ -72,7 +72,10 @@ import java.security.ProtectionDomain;
  * before it fills its sky light sources, and {@code ProtoChunk.setBlockState} tells light of a
  * block where the chunk has its light engine as well as where its status is
  * {@code INITIALIZE_LIGHT} or later, so a block a neighbour's {@code FEATURES} step sets while the
- * step runs is lit, where vanilla's lights it as air (CAL-546).
+ * step runs is lit, where vanilla's lights it as air (CAL-546). Between ticks, before the server's
+ * thread parks and as its wait for the next tick ends, it waits till the levels' chunk work, their
+ * workers', light's, the ticket throttler's, main-thread tasks' and IO reads', is done,
+ * {@link #settleWorkers} and {@link #settled} (CAL-312, CAL-541).
  *
  * <p>This class names no game class, so loading it loads none: {@code ServerLevel} and
  * {@code LegacyRandomSource} must load after the transformer is in place to be changed.
@@ -99,6 +102,7 @@ public final class Agent {
     private static final String STEPS = "net/minecraft/world/level/chunk/status/ChunkStatusTasks";
     private static final String PROTO = "net/minecraft/world/level/chunk/ProtoChunk";
     private static final String ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/AttributeMap";
+    private static final String IO = "net/minecraft/world/level/chunk/storage/IOWorker";
 
     private Agent() {
     }
@@ -163,7 +167,7 @@ public final class Agent {
                     && !PROVIDER.equals(name) && !SHUFFLING.equals(name) && !INSIDE.equals(name) && !LONG_JUMP.equals(name) && !PILLARS.equals(name)
                     && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name) && !REGION.equals(name)
                     && !SERVER.equals(name) && !COMMON.equals(name) && !GAME.equals(name) && !LIGHT.equals(name)
-                    && !STEPS.equals(name) && !PROTO.equals(name) && !ATTRIBUTES.equals(name)) {
+                    && !STEPS.equals(name) && !PROTO.equals(name) && !ATTRIBUTES.equals(name) && !IO.equals(name)) {
                 return null;
             }
             try {
@@ -180,7 +184,7 @@ public final class Agent {
                         : COMMON.equals(name) ? common(cf, bytes) : GAME.equals(name) ? game(cf, bytes)
                         : LIGHT.equals(name) ? light(cf, bytes)
                         : STEPS.equals(name) ? steps(cf, bytes) : PROTO.equals(name) ? proto(cf, bytes)
-                        : ATTRIBUTES.equals(name) ? attributes(cf, bytes)
+                        : ATTRIBUTES.equals(name) ? attributes(cf, bytes) : IO.equals(name) ? io(cf, bytes)
                         : legacy(cf, bytes);
             } catch (Throwable t) {
                 // A transformer's exception is swallowed by the JVM, and the class loads unchanged,
@@ -609,17 +613,54 @@ public final class Agent {
     // With `gate`, waitUntilNextTick hands the server to Gate.await as it returns, which holds the
     // next tick till the players' clients have said they've read the time packets they were sent
     // (CAL-539).
+    //
+    // And before the server's thread parks as it waits for the next tick, waitForTasks, it waits
+    // for the levels' worldgen and light workers to have nothing left to run, while there's time,
+    // then polls again where light has work it hasn't been handed, settleWorkers (CAL-312): a
+    // chunk's LIGHT step, which a worldgen worker runs, queues light's work, which only a
+    // pollTask's tryScheduleUpdate hands over, so where the worker queued it after the thread's
+    // last pollTask it waited for the next tick, and where before, it was lit in the wait. The
+    // workers now always win that race, as on an idle machine. The wait goes on past the next
+    // tick's time till all the levels' chunk work is done, the player ticket throttler's, the
+    // main-thread tasks' and the IO reads' too, and, after the gate, waitUntilNextTick hands the
+    // server to Agent.settled as it returns, which waits for it as well, for a server behind its
+    // clock, which doesn't park (CAL-541).
     private static byte[] server(ClassFile cf, byte[] bytes) {
         ClassDesc owner = ClassDesc.ofInternalName(SERVER);
         MethodTypeDesc withOne = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object);
         int[] swapped = {0};
         int[] gated = {0};
+        int[] settled = {0};
+        MethodTypeDesc settle = MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object);
         ClassTransform each = (cb, ce) -> {
+            if (ce instanceof MethodModel w && w.methodName().equalsString("waitForTasks") && w.methodType().equalsString("()V")) {
+                CodeTransform first = new CodeTransform() {
+                    @Override
+                    public void atStart(CodeBuilder b) {
+                        java.lang.classfile.Label park = b.newLabel();
+                        b.aload(0);
+                        b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Agent"), "settleWorkers", settle);
+                        b.ifeq(park);
+                        b.return_();
+                        b.labelBinding(park);
+                        settled[0]++;
+                    }
+
+                    @Override
+                    public void accept(CodeBuilder b, CodeElement e) {
+                        b.with(e);
+                    }
+                };
+                cb.transformMethod(w, MethodTransform.transformingCode(first));
+                return;
+            }
             if (ce instanceof MethodModel m && m.methodName().equalsString("waitUntilNextTick") && m.methodType().equalsString("()V")) {
                 CodeTransform gate = (b, e) -> {
                     if (e instanceof ReturnInstruction) {
                         b.aload(0);
                         b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Gate"), "await", withOne);
+                        b.aload(0);
+                        b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Agent"), "settled", withOne);
                         gated[0]++;
                     }
                     b.with(e);
@@ -650,7 +691,189 @@ public final class Agent {
         if (gated[0] != 1) {
             throw new IllegalStateException("MinecraftServer's waitUntilNextTick returns in " + gated[0] + " places, not one");
         }
+        if (settled[0] != 1) {
+            throw new IllegalStateException("MinecraftServer has " + settled[0] + " waitForTasks, not one");
+        }
         return out;
+    }
+
+    // IOWorker's loadAsync and scanChunk hand the future each returns to Agent.reading (CAL-541),
+    // which counts the reads not yet done, as settle waits for them; its writes, which change
+    // nothing the server reads back but through its pending writes, aren't waited for.
+    private static byte[] io(ClassFile cf, byte[] bytes) {
+        ClassDesc future = ClassDesc.of("java.util.concurrent.CompletableFuture");
+        MethodTypeDesc hand = MethodTypeDesc.of(future, future);
+        int[] hooked = {0};
+        ClassTransform each = (cb, ce) -> {
+            if (!(ce instanceof MethodModel m) || !(m.methodName().equalsString("loadAsync") || m.methodName().equalsString("scanChunk"))) {
+                cb.with(ce);
+                return;
+            }
+            CodeTransform last = (b, e) -> {
+                if (e instanceof ReturnInstruction) {
+                    b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Agent"), "reading", hand);
+                    hooked[0]++;
+                }
+                b.with(e);
+            };
+            cb.transformMethod(m, MethodTransform.transformingCode(last));
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), each);
+        if (hooked[0] != 2) {
+            throw new IllegalStateException("IOWorker's loadAsync and scanChunk return " + hooked[0] + " times, not twice");
+        }
+        return out;
+    }
+
+    // The IO workers' reads not yet done (CAL-541).
+    private static final java.util.concurrent.atomic.AtomicInteger READS = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** Counts the IO read {@code future} till it's done (CAL-541), and hands it back. */
+    public static <T> java.util.concurrent.CompletableFuture<T> reading(java.util.concurrent.CompletableFuture<T> future) {
+        READS.incrementAndGet();
+        future.whenComplete((v, t) -> READS.decrementAndGet());
+        return future;
+    }
+
+    // How long the wait for the levels' chunk work to settle goes on at most, so a server whose
+    // work never ends still ticks (CAL-541); once a wait's reached it, the rest wait 50 ms at most,
+    // so a session doesn't take that long a tick.
+    private static final long SETTLE_CAP_NANOS = 5_000_000_000L;
+    private static final long SETTLE_CAPPED_NANOS = 50_000_000L;
+
+    // Whether a wait's reached the cap, which is told once.
+    private static boolean capped = false;
+
+    /**
+     * As the server's thread is about to park waiting for its next tick (CAL-312, CAL-541): it
+     * polls, as {@code pollTask} does, and waits for the levels' chunk work to settle, {@link #settle}.
+     * Outside that wait, where a tick's {@code managedBlock} waits, it does nothing. Whether the
+     * thread is to poll again rather than park, which once it's settled it isn't.
+     */
+    public static boolean settleWorkers(Object server) {
+        try {
+            Class<?> mc = Class.forName("net.minecraft.server.MinecraftServer", false, server.getClass().getClassLoader());
+            if (!(boolean) Lights.field(mc, "waitingForNextTick").get(server)) {
+                return false;
+            }
+            settle(server);
+            return false;
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("agent: settling the workers before the server waits", e);
+        }
+    }
+
+    /**
+     * As the wait for the next tick ends, after the gate (CAL-541): a server behind its clock never
+     * parks in its wait, so its chunk work settles here; one that parked settled it then, and this
+     * finds nothing left.
+     */
+    public static void settled(Object server) {
+        try {
+            settle(server);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("agent: settling the workers as the wait ends", e);
+        }
+    }
+
+    // Polls the server's tasks and its levels' chunk sources, and waits for their chunk work, till
+    // none is left, however long past the next tick's time that takes, or the cap's reached
+    // (CAL-541). The work is every level's worldgen dispatcher and the workers it hands its tasks
+    // to; its light engine, as Lights.busy waits for a batch, scheduled or with work
+    // tryScheduleUpdate hasn't handed over; its player ticket throttler, whose release goes from the
+    // main thread to its dispatcher on the shared workers and back; its chunk source's main-thread
+    // tasks; its entity deserializer; and every IO worker's reads, reading, not its writes, which
+    // would only slow the server's wall clock, which its keep-alives go by. Vanilla's own timing
+    // has a join's tickets come through the throttler a few a tick while the workers are busy
+    // loading the spawn ticket's holders, so its chunks came to tick 8 to 13 ticks after the join,
+    // a different tick each run; Calcite takes in all its chunk work before each tick, and so now
+    // does the rig's vanilla, as on a machine with time to spare. It doesn't change what vanilla
+    // does, only when its workers finish.
+    private static void settle(Object server) throws ReflectiveOperationException {
+        ClassLoader from = server.getClass().getClassLoader();
+        Class<?> mc = Class.forName("net.minecraft.server.MinecraftServer", false, from);
+        java.lang.reflect.Method poll = mc.getDeclaredMethod("pollTask");
+        poll.setAccessible(true);
+        java.util.List<Object> levels = new java.util.ArrayList<>();
+        for (Object level : (Iterable<?>) mc.getMethod("getAllLevels").invoke(server)) {
+            levels.add(level);
+        }
+        long start = System.nanoTime();
+        long cap = capped ? SETTLE_CAPPED_NANOS : SETTLE_CAP_NANOS;
+        while (true) {
+            boolean ran = (boolean) poll.invoke(server);
+            String left = ran ? "" : busy(levels, from);
+            if (left == null) {
+                return;
+            }
+            if (System.nanoTime() - start >= cap) {
+                if (!capped) {
+                    capped = true;
+                    System.err.println("agent: the levels' chunk work didn't settle in " + cap / 1_000_000L + " ms, " + left
+                            + " still busy; from now on the server waits " + SETTLE_CAPPED_NANOS / 1_000_000L + " ms for it at most");
+                }
+                return;
+            }
+            if (!ran) {
+                java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
+            }
+        }
+    }
+
+    // What chunk work any of the levels has left, as settle waits for it, or null where none (CAL-541).
+    private static String busy(java.util.List<Object> levels, ClassLoader from) throws ReflectiveOperationException {
+        Class<?> levelClass = Class.forName("net.minecraft.server.level.ServerLevel", false, from);
+        Class<?> sourceClass = Class.forName("net.minecraft.server.level.ServerChunkCache", false, from);
+        Class<?> chunkMapClass = Class.forName("net.minecraft.server.level.ChunkMap", false, from);
+        Class<?> distanceClass = Class.forName("net.minecraft.server.level.DistanceManager", false, from);
+        Class<?> dispatcherClass = Class.forName("net.minecraft.server.level.ChunkTaskDispatcher", false, from);
+        Class<?> engineClass = Class.forName("net.minecraft.server.level.ThreadedLevelLightEngine", false, from);
+        Class<?> loopClass = Class.forName("net.minecraft.util.thread.BlockableEventLoop", false, from);
+        Class<?> managerClass = Class.forName("net.minecraft.world.level.entity.PersistentEntitySectionManager", false, from);
+        Class<?> entityStorageClass = Class.forName("net.minecraft.world.level.chunk.storage.EntityStorage", false, from);
+        for (Object level : levels) {
+            Object source = level.getClass().getMethod("getChunkSource").invoke(level);
+            Object map = source.getClass().getField("chunkMap").get(source);
+            if (dispatching(dispatcherClass, Lights.field(chunkMapClass, "worldgenTaskDispatcher").get(map))) {
+                return "the worldgen dispatcher";
+            }
+            Object engine = Lights.field(chunkMapClass, "lightEngine").get(map);
+            if (Lights.busy(engine)
+                    || ((java.util.concurrent.atomic.AtomicBoolean) Lights.field(engineClass, "scheduled").get(engine)).get()
+                    || !((java.util.List<?>) Lights.field(engineClass, "lightTasks").get(engine)).isEmpty()
+                    || (boolean) engine.getClass().getMethod("hasLightWork").invoke(engine)) {
+                return "the light engine";
+            }
+            // The player ticket throttler hands its tasks to the main thread, not a consecutive
+            // executor of its own, so only its dispatcher's looked at.
+            Object throttler = Lights.field(distanceClass, "ticketDispatcher").get(Lights.field(chunkMapClass, "distanceManager").get(map));
+            if ((boolean) dispatcherClass.getMethod("hasWork").invoke(throttler)
+                    || Lights.executing(Lights.field(dispatcherClass, "dispatcher").get(throttler))) {
+                return "the player ticket throttler";
+            }
+            Object main = Lights.field(sourceClass, "mainThreadProcessor").get(source);
+            if ((int) loopClass.getMethod("getPendingTasksCount").invoke(main) > 0) {
+                return "the chunk source's main-thread tasks";
+            }
+            Object entityStorage = Lights.field(managerClass, "permanentStorage").get(Lights.field(levelClass, "entityManager").get(level));
+            if (entityStorageClass.isInstance(entityStorage)
+                    && Lights.executing(Lights.field(entityStorageClass, "entityDeserializerQueue").get(entityStorage))) {
+                return "the entity deserializer";
+            }
+        }
+        if (READS.get() > 0) {
+            return "an IO read";
+        }
+        return null;
+    }
+
+
+    // Whether the ChunkTaskDispatcher `d` has work, or its dispatcher or the executor it hands its
+    // tasks to is running.
+    private static boolean dispatching(Class<?> dispatcherClass, Object d) throws ReflectiveOperationException {
+        return (boolean) dispatcherClass.getMethod("hasWork").invoke(d)
+                || Lights.executing(Lights.field(dispatcherClass, "dispatcher").get(d))
+                || Lights.executing(Lights.field(dispatcherClass, "executor").get(d));
     }
 
     // ServerCommonPacketListenerImpl.send(Packet, ChannelFutureListener), which every packet a
