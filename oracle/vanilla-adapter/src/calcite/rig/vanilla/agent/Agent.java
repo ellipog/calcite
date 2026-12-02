@@ -26,7 +26,9 @@ import java.security.ProtectionDomain;
  * makes to a tape.
  *
  * <p>Started as
- * {@code -javaagent:agent.jar=seed=N[,tape=PATH][,reseed=T][,reseed:LEVEL=T]...[,ticks=S][,trace=PATH[,controls]][,mobtape=ID]...[,gate]}.
+ * {@code -javaagent:agent.jar=seed=N[,tape=PATH][,reseed=T][,reseed:LEVEL=T]...[,ticks=S][,trace=PATH[,controls]][,mobtape=ID]...[,gate][,lighttrace=PATH]}.
+ * With {@code lighttrace}, {@link Lights} writes the light engine's runs and chunk light steps to
+ * PATH (CAL-546).
  * With {@code gate}, the next tick waits for the players' clients to say they've read each time
  * packet they were sent, {@link Gate} (CAL-539).
  * Each {@code ServerLevel}'s constructor, once {@code Level}'s returns, calls {@link Levels#made},
@@ -61,6 +63,13 @@ import java.security.ProtectionDomain;
  * where vanilla's {@code HashMap} orders them by their holders' identity hashes (CAL-167), and
  * {@code ChunkMap} saves chunks by
  * {@link Levels#saveMillis}, the game time's clock, where vanilla's is the wall clock's (D673).
+ * The server's thread waits, as it hands the light engine what makes 1,000 tasks, for the light
+ * thread to run them, so that run reads the blocks as the server's thread left them,
+ * {@link Lights} (CAL-546). A chunk's {@code INITIALIZE_LIGHT} step hands it its light engine
+ * before it fills its sky light sources, and {@code ProtoChunk.setBlockState} tells light of a
+ * block where the chunk has its light engine as well as where its status is
+ * {@code INITIALIZE_LIGHT} or later, so a block a neighbour's {@code FEATURES} step sets while the
+ * step runs is lit, where vanilla's lights it as air (CAL-546).
  *
  * <p>This class names no game class, so loading it loads none: {@code ServerLevel} and
  * {@code LegacyRandomSource} must load after the transformer is in place to be changed.
@@ -83,6 +92,9 @@ public final class Agent {
     private static final String SERVER = "net/minecraft/server/MinecraftServer";
     private static final String COMMON = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
     private static final String GAME = "net/minecraft/server/network/ServerGamePacketListenerImpl";
+    private static final String LIGHT = "net/minecraft/server/level/ThreadedLevelLightEngine";
+    private static final String STEPS = "net/minecraft/world/level/chunk/status/ChunkStatusTasks";
+    private static final String PROTO = "net/minecraft/world/level/chunk/ProtoChunk";
 
     private Agent() {
     }
@@ -123,6 +135,7 @@ public final class Agent {
                 case "controls" -> controls = true;
                 case "gate" -> gate = true;
                 case "mobtape" -> Entities.tapeMob(Integer.parseInt(value));
+                case "lighttrace" -> Lights.traceTo(Path.of(value));
                 default -> throw new IllegalArgumentException("agent: unknown argument " + key);
             }
         }
@@ -145,7 +158,8 @@ public final class Agent {
             if (!LEVEL.equals(name) && !LEGACY.equals(name) && !ENTITY.equals(name) && !PLAYER.equals(name)
                     && !PROVIDER.equals(name) && !SHUFFLING.equals(name) && !INSIDE.equals(name) && !LONG_JUMP.equals(name) && !PILLARS.equals(name)
                     && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name) && !REGION.equals(name)
-                    && !SERVER.equals(name) && !COMMON.equals(name) && !GAME.equals(name)) {
+                    && !SERVER.equals(name) && !COMMON.equals(name) && !GAME.equals(name) && !LIGHT.equals(name)
+                    && !STEPS.equals(name) && !PROTO.equals(name)) {
                 return null;
             }
             try {
@@ -160,6 +174,8 @@ public final class Agent {
                         : RAID.equals(name) ? raid(cf, bytes) : LIVING.equals(name) ? living(cf, bytes)
                         : REGION.equals(name) ? region(cf, bytes) : SERVER.equals(name) ? server(cf, bytes)
                         : COMMON.equals(name) ? common(cf, bytes) : GAME.equals(name) ? game(cf, bytes)
+                        : LIGHT.equals(name) ? light(cf, bytes)
+                        : STEPS.equals(name) ? steps(cf, bytes) : PROTO.equals(name) ? proto(cf, bytes)
                         : legacy(cf, bytes);
             } catch (Throwable t) {
                 // A transformer's exception is swallowed by the JVM, and the class loads unchanged,
@@ -607,6 +623,153 @@ public final class Agent {
                 m -> m.methodName().equalsString(name) && m.methodType().equalsString(type), hand));
         if (hooked[0] != 1) {
             throw new IllegalStateException(what + " was found " + hooked[0] + " times, not once");
+        }
+        return out;
+    }
+
+    // ThreadedLevelLightEngine's addTask, the one every task it's handed goes through, hands the
+    // engine to Lights.handed as it returns, and runUpdate to Lights.running as it starts and to
+    // Lights.ran as it returns; initializeLight and lightChunk hand the engine, the chunk, whether
+    // it's lighted and their name to Lights.stepping as they start (CAL-546).
+    private static byte[] light(ClassFile cf, byte[] bytes) {
+        MethodTypeDesc withOne = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object);
+        MethodTypeDesc stepping = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object, ConstantDescs.CD_Object,
+                ConstantDescs.CD_boolean, ConstantDescs.CD_String);
+        ClassDesc lights = ClassDesc.of("calcite.rig.vanilla.agent.Lights");
+        String adding = "(IILjava/util/function/IntSupplier;Lnet/minecraft/server/level/ThreadedLevelLightEngine$TaskType;Ljava/lang/Runnable;)V";
+        String step = "(Lnet/minecraft/world/level/chunk/ChunkAccess;Z)Ljava/util/concurrent/CompletableFuture;";
+        int[] handed = {0};
+        int[] running = {0};
+        int[] ran = {0};
+        int[] stepped = {0};
+        ClassTransform each = (cb, ce) -> {
+            if (ce instanceof MethodModel m && (m.methodName().equalsString("initializeLight") || m.methodName().equalsString("lightChunk"))
+                    && m.methodType().equalsString(step)) {
+                String name = m.methodName().stringValue();
+                CodeTransform tell = new CodeTransform() {
+                    @Override
+                    public void atStart(CodeBuilder b) {
+                        b.aload(0);
+                        b.aload(1);
+                        b.iload(2);
+                        b.ldc(name);
+                        b.invokestatic(lights, "stepping", stepping);
+                        stepped[0]++;
+                    }
+
+                    @Override
+                    public void accept(CodeBuilder b, CodeElement e) {
+                        b.with(e);
+                    }
+                };
+                cb.transformMethod(m, MethodTransform.transformingCode(tell));
+                return;
+            }
+            if (ce instanceof MethodModel m && m.methodName().equalsString("addTask") && m.methodType().equalsString(adding)) {
+                CodeTransform hand = (b, e) -> {
+                    if (e instanceof ReturnInstruction) {
+                        b.aload(0);
+                        b.invokestatic(lights, "handed", withOne);
+                        handed[0]++;
+                    }
+                    b.with(e);
+                };
+                cb.transformMethod(m, MethodTransform.transformingCode(hand));
+                return;
+            }
+            if (ce instanceof MethodModel m && m.methodName().equalsString("runUpdate") && m.methodType().equalsString("()V")) {
+                CodeTransform run = new CodeTransform() {
+                    @Override
+                    public void atStart(CodeBuilder b) {
+                        b.aload(0);
+                        b.invokestatic(lights, "running", withOne);
+                        running[0]++;
+                    }
+
+                    @Override
+                    public void accept(CodeBuilder b, CodeElement e) {
+                        if (e instanceof ReturnInstruction) {
+                            b.aload(0);
+                            b.invokestatic(lights, "ran", withOne);
+                            ran[0]++;
+                        }
+                        b.with(e);
+                    }
+                };
+                cb.transformMethod(m, MethodTransform.transformingCode(run));
+                return;
+            }
+            cb.with(ce);
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), each);
+        if (handed[0] != 1 || running[0] != 1 || ran[0] != 1 || stepped[0] != 2) {
+            throw new IllegalStateException("ThreadedLevelLightEngine's addTask returns in " + handed[0] + " places, its runUpdate starts "
+                    + running[0] + " times and returns in " + ran[0] + ", not once each, and it has " + stepped[0]
+                    + " of initializeLight and lightChunk, not two");
+        }
+        return out;
+    }
+
+    // ChunkStatusTasks.initializeLight's chunk.initializeLightSources() is
+    // Lights.initializing(chunk, context) instead, which hands the chunk its light engine first and
+    // fills its sky light sources holding the chunk (CAL-546).
+    private static byte[] steps(ClassFile cf, byte[] bytes) {
+        ClassDesc access = ClassDesc.of("net.minecraft.world.level.chunk.ChunkAccess");
+        MethodTypeDesc withTwo = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object, ConstantDescs.CD_Object);
+        int[] hooked = {0};
+        CodeTransform swap = (b, e) -> {
+            if (e instanceof InvokeInstruction i && i.owner().asSymbol().equals(access) && i.name().equalsString("initializeLightSources")
+                    && i.typeSymbol().parameterCount() == 0) {
+                b.aload(0);
+                b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Lights"), "initializing", withTwo);
+                hooked[0]++;
+                return;
+            }
+            b.with(e);
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethodBodies(
+                m -> m.methodName().equalsString("initializeLight"), swap));
+        if (hooked[0] != 1) {
+            throw new IllegalStateException("ChunkStatusTasks.initializeLight calls initializeLightSources " + hooked[0] + " times, not once");
+        }
+        return out;
+    }
+
+    // ProtoChunk.setBlockState tells light of a block, and of a section that starts or stops being
+    // only air, where its status is INITIALIZE_LIGHT or later, or, by Lights.started, where it has
+    // its light engine, as the INITIALIZE_LIGHT step has started; and its sky light sources'
+    // update is Lights.update, which holds the chunk (CAL-546).
+    private static byte[] proto(ClassFile cf, byte[] bytes) {
+        ClassDesc proto = ClassDesc.ofInternalName(PROTO);
+        ClassDesc status = ClassDesc.of("net.minecraft.world.level.chunk.status.ChunkStatus");
+        ClassDesc sources = ClassDesc.of("net.minecraft.world.level.lighting.ChunkSkyLightSources");
+        ClassDesc engine = ClassDesc.of("net.minecraft.world.level.lighting.LevelLightEngine");
+        ClassDesc lights = ClassDesc.of("calcite.rig.vanilla.agent.Lights");
+        MethodTypeDesc started = MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_boolean, ConstantDescs.CD_Object);
+        MethodTypeDesc update = MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object, ConstantDescs.CD_Object,
+                ConstantDescs.CD_int, ConstantDescs.CD_int, ConstantDescs.CD_int);
+        int[] checked = {0};
+        int[] updated = {0};
+        CodeTransform swap = (b, e) -> {
+            if (e instanceof InvokeInstruction i && i.owner().asSymbol().equals(sources) && i.name().equalsString("update")) {
+                b.invokestatic(lights, "update", update);
+                updated[0]++;
+                return;
+            }
+            b.with(e);
+            if (e instanceof InvokeInstruction i && i.owner().asSymbol().equals(status) && i.name().equalsString("isOrAfter")) {
+                b.aload(0);
+                b.getfield(proto, "lightEngine", engine);
+                b.invokestatic(lights, "started", started);
+                checked[0]++;
+            }
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethodBodies(
+                m -> m.methodName().equalsString("setBlockState") && m.methodType().stringValue().startsWith("(Lnet/minecraft/core/BlockPos;"),
+                swap));
+        if (checked[0] != 1 || updated[0] != 1) {
+            throw new IllegalStateException("ProtoChunk.setBlockState asks its status isOrAfter " + checked[0] + " times and updates its sky light sources "
+                    + updated[0] + " times, not once each");
         }
         return out;
     }

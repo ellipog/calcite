@@ -33,6 +33,9 @@ pub const LIGHT_ASKS: usize = 4096
 /// for each chunk it lights: 64, so a chunk ready to light is handed back lit a few milliseconds
 /// later, as what loads next waits for it, at a little more work a chunk than 500 at once (D265).
 pub const LIGHT_STEP: usize = 64
+/// How many tasks vanilla's light thread takes before it runs, there and then, as the one that
+/// makes it this many is handed to it, `ThreadedLevelLightEngine.addTask` (CAL-546).
+pub const LIGHT_BATCH: i32 = 1000
 // How long light's thread goes without work before it lets go of what it kept of sections'
 // blocks, and gives the system back free memory, 5 s (D254).
 const QUIET_NANOS: u64 = 5000000000
@@ -199,6 +202,9 @@ pub struct LightService {
     sending: OpenHashSet<i64> = OpenHashSet<i64>()
     // How many asks it's taken.
     taken: u64 = 0
+    // How many tasks vanilla's light thread would have been handed since its last run, of those
+    // counted: a block set's, `block_set` (CAL-546).
+    tasks: i32 = 0
     // What a block set in a chunk's copy here is set with, its heightmaps and its sections'
     // counts, once the level's given it (D321).
     table: BlockStates? = none
@@ -236,7 +242,11 @@ impl LightService {
     }
 
     /// One step: the first `n` of `asks` taken, in order, then what can be initialized and lit
-    /// is. What it did, or `none` if it took nothing and did nothing.
+    /// is. What it did, or `none` if it took nothing and did nothing. Where the asks taken make
+    /// `LIGHT_BATCH` tasks, light runs as the last of them is taken, as vanilla's light thread
+    /// runs once it's been handed that many, so a run lights what a burst of blocks set left
+    /// part way through, a dragon's respawn's pillar taken down and not yet put back, and
+    /// those on the edge of their view are told of it (CAL-546).
     pub fn step(mut self, asks: mut Deque<LightAsk>, n: usize) -> LightDone? {
         var done = LightDone { covered: 0 }
         var worked = false
@@ -245,13 +255,14 @@ impl LightService {
             self.take(a, mut done)
             self.taken += 1
             worked = true
+            if self.tasks >= LIGHT_BATCH {
+                self.forget_moved()
+                _ = self.light.run(self.columns.flat.states, self.columns)
+                self.note(mut done)
+                self.tasks = 0
+            }
         }
-        // What came or went, light reads again (D254).
-        for k in self.moved {
-            let pos = unpacked(k)
-            self.light.forget_bytes(pos.x, pos.z)
-        }
-        self.moved.clear()
+        self.forget_moved()
         if not self.arrived.is_empty() and self.initialize(mut done) {
             worked = true
         }
@@ -263,6 +274,7 @@ impl LightService {
             self.note(mut done)
             worked = true
         }
+        self.tasks = 0
         for k in self.sending {
             if self.watched.contains(k) and self.initialized.contains(k) {
                 let pos = unpacked(k)
@@ -275,6 +287,15 @@ impl LightService {
         }
         done.covered = self.taken
         return some(done)
+    }
+
+    // What came or went, light reads again (D254).
+    fn forget_moved(mut self) {
+        for k in self.moved {
+            let pos = unpacked(k)
+            self.light.forget_bytes(pos.x, pos.z)
+        }
+        self.moved.clear()
     }
 
     // Takes an ask in.
@@ -369,7 +390,7 @@ impl LightService {
             if y >= chunk.min_y() and y < chunk.min_y() + i32.wrap(chunk.section_count()) * 16 {
                 let was_empty = chunk.section_only_air(usize.wrap((y - chunk.min_y()) >> 4))
                 if let old = chunk.set_block(t, x & 15, y, z & 15, state) {
-                    self.light.block_set(self.columns.flat.states, chunk, mut sources, pos.x, pos.z, x & 15, y, z & 15, old, state, was_empty)
+                    self.tasks += self.light.block_set(self.columns.flat.states, chunk, mut sources, pos.x, pos.z, x & 15, y, z & 15, old, state, was_empty)
                 }
             }
             self.table = some(t)
