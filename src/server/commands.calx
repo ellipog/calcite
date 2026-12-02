@@ -319,6 +319,9 @@ pub enum DataSource {
     From(DataTarget, NbtPath?)
     Text(DataTarget, NbtPath?, i32?, i32?)
     Value(Tag)
+    /// `compute ...` (CAL-498): where it's worked out, whether it's a float, and the provider,
+    /// as `Parsed.Compute` has them.
+    Compute(ComputeFrom, bool, Tag)
 }
 
 /// A number format as a command gives it (CAL-165): `blank`, `fixed` with the text, which is
@@ -787,9 +790,14 @@ pub enum Parsed {
     Data(DataAction)
     /// `execute ...`: its steps, then what it runs (CAL-165).
     Execute(List<ExecuteStep>, ExecuteEnd)
-    /// `random value <range>` or `random roll <range>`, which tells everyone: the range, and
-    /// whether it's a roll.
-    Random(Ints, bool)
+    /// `random value <range> [<sequence>]` or `random roll <range> [<sequence>]`, which tells
+    /// everyone: the range, whether it's a roll, and the random sequence drawn from, `none` for
+    /// the level's random (CAL-498).
+    Random(Ints, bool, Identifier?)
+    /// `random reset * | <sequence> [<seed> [<includeWorldSeed> [<includeSequenceId>]]]`
+    /// (CAL-498): the sequence, `none` for every one, and the salt and the two flags where a
+    /// seed's given.
+    RandomReset(Identifier?, (i32, bool, bool)?)
     /// `function <name> ...`: the function's ID, or a tag's where it's one, and what it's given
     /// (D567).
     Function(Identifier, bool, FunctionArgs)
@@ -2123,11 +2131,22 @@ fn command_of(t: Tree, c: Context) -> Parsed {
             return Parsed.Data(action)
         }
     }
-    if path == "random value range" or path == "random roll range" {
+    if path == "random value range" or path == "random roll range" or path == "random value range sequence" or path == "random roll range sequence" {
+        let sequence = if words.len() > 3 { some(id(c.argument("sequence"))) } else { none }
         match c.argument("range") {
-            some(Value.Range(r)) => return Parsed.Random(r, words[1] == "roll"),
+            some(Value.Range(r)) => return Parsed.Random(r, words[1] == "roll", sequence),
             _ => {},
         }
+    }
+    if first == "random" and words.len() > 2 and words[1] == "reset" {
+        // `random reset * | <sequence> [<seed> [<includeWorldSeed> [<includeSequenceId>]]]`
+        // (CAL-498): the flags `true` where they're not given.
+        let sequence: Identifier? = if words[2] == "*" { none } else { some(id(c.argument("sequence"))) }
+        let seeded = match int_of(c.argument("seed")) {
+            some(salt) => some((salt, flag_or_true(c.argument("includeWorldSeed")), flag_or_true(c.argument("includeSequenceId")))),
+            none => none,
+        }
+        return Parsed.RandomReset(sequence, seeded)
     }
     if first == "function" {
         // `function <name> [<arguments> | with <source> [<path>]]`, each data source's
@@ -2391,8 +2410,8 @@ fn pregen_of(words: List<String>, dimension: Value?, x: Value?, z: Value?, radiu
 }
 
 // What `data`'s nodes read, by the names of the nodes `words` (CAL-165), or none for a path that
-// isn't one of its commands, as `modify … compute`'s aren't yet. Each target or source is a
-// literal, `entity`, `block` or `storage`, then the argument after it, `target` or `source`.
+// isn't one of its commands. Each target or source is a literal, `entity`, `block` or
+// `storage`, then the argument after it, `target` or `source`.
 fn data_of(c: Context, words: List<String>) -> DataAction? {
     if words.len() < 4 {
         return none
@@ -2440,6 +2459,24 @@ fn data_of(c: Context, words: List<String>) -> DataAction? {
     }
     if at + 1 >= words.len() {
         return none
+    }
+    if kind == "compute" {
+        // `compute default|block <computePos>|entity <computeTarget> float|integer <provider>`,
+        // `LootContextSources.addContextSources` (CAL-498).
+        let provider = match c.argument("provider") {
+            some(Value.Loot(given)) => given.copy(),
+            _ => return none,
+        }
+        var from = ComputeFrom.Default
+        if words[at + 1] == "block" {
+            let p = place(c.argument("computePos")) else return none
+            from = ComputeFrom.Block(p)
+        } else if words[at + 1] == "entity" {
+            let who = entities(c.argument("computeTarget")) else return none
+            from = ComputeFrom.Entity(who)
+        }
+        let float = words[words.len() - 2] == "float"
+        return some(DataAction.Modify(target, to, how, DataSource.Compute(from, float, provider)))
     }
     let from = data_target(words[at + 1].copy(), c.argument("source")) else return none
     let from_path = path_of(c.argument("sourcePath"))
@@ -2810,6 +2847,14 @@ fn double_of(v: Value?) -> f64? {
 }
 
 // An argument's integer, where it was given.
+// A bool argument, `true` where it isn't given.
+fn flag_or_true(v: Value?) -> bool {
+    return match v {
+        some(Value.Bool(b)) => b,
+        _ => true,
+    }
+}
+
 fn int_of(v: Value?) -> i32? {
     return match v {
         some(Value.Int(i)) => some(i),

@@ -133,7 +133,7 @@ import world.cloud.{Dose, EffectCloud}
 import world.crystal.{EndCrystal}
 import world.explosion.{Calculator, Cause, Explosion, blow_block, blown_places, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, shuffle_places}
 import world.eye_of_ender.{EyeOfEnder}
-import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, wind_kind}
+import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, fireball_class, wind_kind}
 import world.thrown.{Doser, PearlHit, RocketBurst, Splash, ThrownItem, rocket_item, shoot_body, shoot_body_from, snowball_item}
 import world.falling_block.{FallingBlock}
 import world.boat.{Boat, is_boat_kind}
@@ -233,7 +233,7 @@ import world.pos.{BlockPos, ChunkPos}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, types as type_facts}
 import world.environment.{Environment, creaking_active, Kind as AttributeKind, Value as AttributeValue, find as find_attribute, kind_at as attribute_kind, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
 import world.natural.{spawn_creaking, MobMaker, SpawnPlace, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in}
-import world.random_sequences.{RandomSequences, saved_id as sequences_id}
+import world.random_sequences.{RandomSequences, SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
 import world.maps.{Carrier, MapData, MapLoan, decoration_name, filled_map, index_id, is_filled_map, map_id, map_of}
@@ -2568,10 +2568,6 @@ struct ProfileFetch {
 const FORKED: u8 = 1
 const RETURNING: u8 = 2
 
-// The most commands a queue runs, the `max_command_sequence_length` rule's default, which Calcite
-// doesn't read yet (D567).
-const COMMAND_LIMIT: i32 = 65536
-
 // The most entries a queue holds, `MAX_QUEUE_DEPTH` (D567).
 const QUEUE_LIMIT: usize = 10000000
 
@@ -2744,6 +2740,10 @@ pub struct Network {
     frames: List<QueueFrame> = List<QueueFrame>()
     queue_depth: i32 = 0
     quota: i32 = 0
+    // The top queue's limits, `ExecutionContext.commandLimit` and `forkLimit`, read from the game
+    // rules `max_command_sequence_length` and `max_command_forks` as it starts (CAL-498).
+    command_limit: i32 = 65536
+    fork_limit: i32 = 65536
     callbacks: List<Callback> = List<Callback>()
     // The spawner minecart, by its ID, whose spawner's ticking, for the spawner's functions to read
     // and keep its data and broadcast its events as its own (CAL-388).
@@ -2839,6 +2839,9 @@ pub struct Network {
     // ever, and server.properties as it was written, which a replay hasn't (CAL-356).
     idle_timeout: i32 = 0
     settings_file: Properties? = none
+    // The level functions and their macro lines are read at, `function-permission-level`,
+    // `ServerFunctionLibrary.functionCompilationPermissions` (CAL-498).
+    function_level: i32 = GAMEMASTERS
     // The regions the players are in (CAL-63, D283).
     layout: Layout = Layout()
     // Pausing when empty (CAL-105): `pause-when-empty-seconds`, 0 for never, as a test's network
@@ -3150,6 +3153,12 @@ impl Network {
 
     pub fn set_access(mut self, access: own Access) {
         self.access = access
+    }
+
+    /// Sets the level functions are read at, `function-permission-level`,
+    /// `DedicatedServer.getFunctionCompilationPermissions` (CAL-498).
+    pub fn set_function_level(mut self, level: i32) {
+        self.function_level = level
     }
 
     /// Sets the world's `level.dat` as it was read, or `none` for a world without one, and the
@@ -45518,6 +45527,59 @@ impl Network {
     // where that's the float, else rounded; what it threw, or a float that isn't finite, fails.
     // The scores and storages a provider reads are given it whole first.
     fn compute_command(mut self, source: Source, from: ComputeFrom, float: bool, provider: Tag, scale: f32) -> i32 ! Failure {
+        let (got, original, threw) = try self.computed(source, from, float, provider)
+        var result = got
+        var thrown = threw
+        let named = match provider {
+            Tag.Str(id) => some(id.copy()),
+            _ => none,
+        }
+        if float and thrown == none and (original != original or original == f32.INFINITY or original == -f32.INFINITY) {
+            // `Float.toString`.
+            thrown = some(if original != original { String("NaN") } else if original > 0.0f32 { String("Infinity") } else { String("-Infinity") })
+        }
+        if let message = thrown {
+            if let id = named {
+                fail Failure.alone(Component.translatable_args(String("command.compute.result.named.invalid"), [Argument.Text(Component.literal(id)), Argument.Text(Component.literal(message))]))
+            }
+            fail Failure.alone(Component.translatable_args(String("command.compute.result.unnamed.invalid"), [Argument.Text(Component.literal(message))]))
+        }
+        var exact = true
+        if float {
+            result = mth_floor(f64(original * scale))
+            exact = f32.nearest(result) == original
+        }
+        var args: List<Argument> = []
+        if let id = named.copy() {
+            args.push(Argument.Text(Component.literal(id)))
+        }
+        if not exact {
+            args.push(Argument.Number(Tag.Float(original)))
+        }
+        args.push(Argument.Number(Tag.Int(result)))
+        let key = "command.compute.result.{if named != none { "named" } else { "unnamed" }}.{if exact { "exact" } else { "rounded" }}"
+        self.success(source, Component.translatable_args(key, args), false)
+        return result
+    }
+
+    // `data modify ... compute ...`'s value, as `DataCommands.decorateModification`'s `compute`
+    // source works it out (CAL-498): in the context `compute_command`'s is, the provider's
+    // `getInt`, 0 where it throws, as an int tag, or its `getFloat`, 0 where it throws or isn't
+    // finite, as a float tag, unscaled.
+    fn computed_tag(mut self, source: Source, from: ComputeFrom, float: bool, provider: Tag) -> Tag ! Failure {
+        let (result, original, thrown) = try self.computed(source, from, float, provider)
+        if not float {
+            return Tag.Int(if thrown == none { result } else { 0 })
+        }
+        if thrown != none or original != original or original == f32.INFINITY or original == -f32.INFINITY {
+            return Tag.Float(0.0f32)
+        }
+        return Tag.Float(original)
+    }
+
+    // The provider worked out in the context `LootContextSources` makes for `from`, as
+    // `compute_command` describes it: the int, or the float, and what it threw, if anything.
+    fn computed(mut self, source: Source, from: ComputeFrom, float: bool, provider: Tag) -> (i32, f32, String?) ! Failure {
         let d = source.dim
         let shared = self.levels[d].world_loot() else fail Failure.alone(Component.literal("Calcite can't compute in a level without its loot"))
         let env = self.levels[d].shared_env() else fail Failure.alone(Component.literal("Calcite can't compute in a level without its blocks"))
@@ -45568,36 +45630,7 @@ impl Network {
         for m in missing {
             self.levels[d].unimplemented(m)
         }
-        let named = match provider {
-            Tag.Str(id) => some(id.copy()),
-            _ => none,
-        }
-        if float and thrown == none and (original != original or original == f32.INFINITY or original == -f32.INFINITY) {
-            // `Float.toString`.
-            thrown = some(if original != original { String("NaN") } else if original > 0.0f32 { String("Infinity") } else { String("-Infinity") })
-        }
-        if let message = thrown {
-            if let id = named {
-                fail Failure.alone(Component.translatable_args(String("command.compute.result.named.invalid"), [Argument.Text(Component.literal(id)), Argument.Text(Component.literal(message))]))
-            }
-            fail Failure.alone(Component.translatable_args(String("command.compute.result.unnamed.invalid"), [Argument.Text(Component.literal(message))]))
-        }
-        var exact = true
-        if float {
-            result = mth_floor(f64(original * scale))
-            exact = f32.nearest(result) == original
-        }
-        var args: List<Argument> = []
-        if let id = named.copy() {
-            args.push(Argument.Text(Component.literal(id)))
-        }
-        if not exact {
-            args.push(Argument.Number(Tag.Float(original)))
-        }
-        args.push(Argument.Number(Tag.Int(result)))
-        let key = "command.compute.result.{if named != none { "named" } else { "unnamed" }}.{if exact { "exact" } else { "rounded" }}"
-        self.success(source, Component.translatable_args(key, args), false)
-        return result
+        return (result, original, thrown)
     }
 
     // `Block.dropFromBlockInteractLootTable`'s context of the block at x, y, z in the state
@@ -55311,6 +55344,15 @@ impl Network {
         if path == "place template template" {
             b.suggest_resources(self.template_ids())
         }
+        // `test`'s tests, `TestCommand.suggestTestInstanceIds`: the test instances, in their
+        // registry's order, `minecraft:` left off (CAL-498).
+        if path == "test run tests" or path == "test runmultiple tests" or path == "test verify tests" or path == "test locate tests" {
+            if let r = self.world.registries {
+                if let at = r.value.find(String("test_instance")) {
+                    b.suggest_resources_short(r.value.synced[at].entries.copy())
+                }
+            }
+        }
         // `schedule clear`'s, `SUGGEST_SCHEDULE`: the names with events waiting (CAL-165).
         if path == "schedule clear function" {
             var names = List<Identifier>()
@@ -56065,12 +56107,13 @@ impl Network {
                     err(f) => done = some(f),
                 }
             },
-            Parsed.Random(range, roll) => {
-                match self.random_command(source, range, roll) {
+            Parsed.Random(range, roll, sequence) => {
+                match self.random_command(source, range, roll, sequence) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
             },
+            Parsed.RandomReset(sequence, salted) => result = self.random_reset_command(source, sequence, salted),
             Parsed.Summon(kind, at, nbt) => {
                 match self.summon_command(source, kind, at, nbt, false) {
                     ok(_) => result = 1,
@@ -56292,8 +56335,9 @@ impl Network {
     }
 
     // The world's functions read, at the first tick (D567), as `ServerFunctionLibrary.reload`
-    // reads them, against the commands at `GAMEMASTERS`, in the order of its `HashMap`; one that
-    // can't be is logged and left out, `Failed to load function`; then their tags built, and
+    // reads them, against the commands at `function-permission-level` (CAL-498), in the order of
+    // its `HashMap`; one that can't be is logged and left out, `Failed to load function`; then
+    // their tags built, and
     // those of `#minecraft:tick` kept to run each tick, with those of `#minecraft:load` to run
     // first, `postReload`.
     fn read_functions(mut self) {
@@ -56306,7 +56350,7 @@ impl Network {
         }
         var names = Registry.new(Identifier { namespace: String("minecraft"), path: String("function") }, false)
         for (id, text) in texts {
-            match read_function(id.copy(), text.copy(), set.tree, set.types, self.lang) {
+            match read_function(id.copy(), text.copy(), set.tree, set.types, self.function_level, self.lang) {
                 ok(f) => {
                     names.add(id.copy(), none)
                     self.functions.push(f)
@@ -57561,6 +57605,7 @@ impl Network {
         var out = List<Tag>()
         match from {
             DataSource.Value(t) => out.push(t.copy()),
+            DataSource.Compute(at, float, provider) => out.push(try self.computed_tag(source, at, float, provider)),
             DataSource.From(target, path) => out = try self.data_found(source, target, path),
             DataSource.Text(target, path, start, end) => {
                 let found = try self.data_found(source, target, path)
@@ -57696,7 +57741,11 @@ impl Network {
             return
         }
         self.queue_running = true
-        self.quota = COMMAND_LIMIT
+        // `Commands.executeCommandInContext` (CAL-498): at least one command, and the forks the
+        // rule lets there be.
+        self.command_limit = max(1, self.world.game_rules.value_of(String("max_command_sequence_length")) ?? 65536)
+        self.fork_limit = self.world.game_rules.value_of(String("max_command_forks")) ?? 65536
+        self.quota = self.command_limit
         self.frames.push(QueueFrame { depth: 0, back: back, discard_from: -1 })
         let at = self.frames.len() - 1
         self.queue_next(at, top)
@@ -58217,7 +58266,7 @@ impl Network {
         self.push_new()
         loop {
             if self.quota <= 0 {
-                self.logs.push(Entry.info("Command execution stopped due to limit (executed {COMMAND_LIMIT} commands)"))
+                self.logs.push(Entry.info("Command execution stopped due to limit (executed {self.command_limit} commands)"))
                 break
             }
             let e = self.queue.pop() else break
@@ -58407,8 +58456,8 @@ impl Network {
             for s in sources {
                 match self.execute_step(s, steps[i]) {
                     ok(made) => {
-                        if next.len() + made.len() >= FORK_LIMIT {
-                            let limit = Failure.alone(Component.translatable_args(String("command.forkLimit"), [Argument.Number(Tag.Int(i32.wrap(FORK_LIMIT)))]))
+                        if i64.wrap(next.len() + made.len()) >= i64(self.fork_limit) {
+                            let limit = Failure.alone(Component.translatable_args(String("command.forkLimit"), [Argument.Number(Tag.Int(self.fork_limit))]))
                             self.trace_error(limit)
                             if not forked {
                                 self.command_failed(original, limit)
@@ -58710,7 +58759,7 @@ impl Network {
             let set = self.commands.take() else return
             var made: Function? = none
             var why: Component? = none
-            match instantiate(self.functions[f], arguments, set.tree, set.types, self.lang) {
+            match instantiate(self.functions[f], arguments, set.tree, set.types, self.function_level, self.lang) {
                 ok(instance) => made = some(instance),
                 err(reason) => why = some(reason),
             }
@@ -58802,13 +58851,21 @@ impl Network {
                 self.send_boss(sent)
             },
             StoreTo.Data(a, path, kind, scale) => {
+                // `storeData`: what the path finds set, then the data loaded back, what fails
+                // caught. A block entity's is loaded as `data merge block` loads it,
+                // `BlockDataAccessor.setData` (CAL-498); one whose data Calcite can't load is
+                // reported, as vanilla's load wouldn't fail.
                 var data = self.data_read(a)
                 let tag = stored_tag(kind.copy(), f64(value) * scale)
                 match path.set(mut data, tag) {
                     ok(_) => {
                         match self.data_write(a, data) {
                             ok => {},
-                            err(_) => {},
+                            err(_) => {
+                                if let Accessor.Block(d, _, _, _) = a {
+                                    self.levels[d].unimplemented(String("Storing into block entity data Calcite can't load"))
+                                }
+                            },
                         }
                     },
                     err(_) => self.data_in_place(a, data),
@@ -58969,9 +59026,6 @@ impl Network {
                     },
                     StoreTarget.Data(t, path, kind, scale) => {
                         let a = try self.data_accessor(s, t)
-                        if let Accessor.Block(_, _, _, _) = a {
-                            fail Failure.alone(Component.literal("Calcite can't store into block entities' data yet"))
-                        }
                         StoreTo.Data(a, path.copy(), kind.copy(), scale)
                     },
                 }
@@ -59468,8 +59522,6 @@ impl Network {
                                     self.put_entities(ed, es)
                                     if has {
                                         refs.push(SlotRef { owner: 0, id: id, entity: some((ed, eid)) })
-                                    } else if id == 0 {
-                                        self.levels[ed].unimplemented(String("item on the slots of an item, an arrow or an item frame"))
                                     }
                                 },
                             }
@@ -59848,6 +59900,11 @@ impl Network {
         // A chest vehicle's loot unpacked first, with no player, `setChestVehicleItem` (CAL-386).
         self.fill_vehicle(d, id, none, 0.0f32)
         let f = self.block_facts(d) else return false
+        if r.id == 0 {
+            if let took = self.put_item_slot(d, id, stack.copy()) {
+                return took
+            }
+        }
         let items = self.items.take() else return false
         var es = self.take_entities(d)
         var sounds = List<EntitySound>()
@@ -59857,6 +59914,86 @@ impl Network {
         _ = self.play_until(d, sounds, 0, sounds.len())
         self.send_level_events(d)
         return took
+    }
+
+    // `getSlot(0).set(stack)` of the entity `id` of the level `d` where it's one whose slot 0 is
+    // its item (CAL-498), else none: an item's set, `ItemEntity.setItem`; an arrow's pickup
+    // item, its default for nothing, `setPickupItemStack`, a tipped arrow's colour with it; a
+    // small or large fireball's, one of it, or a fire charge for nothing, `Fireball.setItem`; an
+    // item frame's, one of it, its box made again, the item's sound heard where it's something,
+    // and its block's neighbours told, `ItemFrame.setItem`. Each takes it; an item display's is
+    // set above (CAL-515).
+    fn put_item_slot(mut self, d: usize, id: i32, stack: Tag?) -> bool? {
+        var es = self.take_entities(d)
+        if let lent = es.list.lend(id) {
+            var it = lent
+            it.stack = stack.copy() ?? Tag.Compound(JavaHashMap<String, Tag>())
+            it.stack_changed = true
+            es.list.give_back(it)
+            self.put_entities(d, es)
+            return some(true)
+        }
+        if let lent = es.list.lend_arrow(id) {
+            var a = lent
+            a.set_pickup_item(stack.copy())
+            es.list.give_back_arrow(a)
+            self.put_entities(d, es)
+            return some(true)
+        }
+        if let lent = es.list.lend_fireball(id) {
+            var b = lent
+            if not fireball_class(b.kind) {
+                es.list.give_back_fireball(b)
+                self.put_entities(d, es)
+                return none
+            }
+            // `getDefaultItem`, a fire charge, as `stack` gives it where none's set.
+            let made = match stack.copy() {
+                some(st) => with_count(st.copy(), 1) ?? st,
+                none => {
+                    b.item = none
+                    b.stack()
+                },
+            }
+            b.item = some(made)
+            b.item_dirty = true
+            es.list.give_back_fireball(b)
+            self.put_entities(d, es)
+            return some(true)
+        }
+        if let lent = es.list.lend_hanging(id) {
+            var h = lent
+            if not h.is_frame() {
+                es.list.give_back_hanging(h)
+                self.put_entities(d, es)
+                return none
+            }
+            let one = match stack.copy() {
+                some(st) => some(with_count(st.copy(), 1) ?? st),
+                none => none,
+            }
+            let sent = self.stack_sent(one.copy())
+            h.set_item(one.copy(), sent)
+            var sounds = List<EntitySound>()
+            if one != none {
+                if let s = h.sound(h.add_item_sound()) {
+                    sounds.push(s)
+                }
+            }
+            let at = h.at
+            self.levels[d].set_frame(h.body.id, at, h.dir, h.analog_output())
+            es.list.give_back_hanging(h)
+            self.put_entities(d, es)
+            for s in sounds {
+                self.play_item_sound(d, s)
+            }
+            self.hanging_signal(d, at)
+            // Its sound sent at once, before the command's answer, as `playSound` sends it.
+            self.send_level_events(d)
+            return some(true)
+        }
+        self.put_entities(d, es)
+        return none
     }
 
     // `Player.getSlot(id).get()` of the player in the connection `p` (D571), `none` for nothing:
@@ -60920,22 +61057,49 @@ impl Network {
 
     // `random value` and `random roll`, `RandomCommand.randomSample`: a number in the range, from
     // the random of the source's level, told the source, or, rolled, every player, and given
-    // (CAL-165).
-    fn random_command(mut self, source: Source, range: Ints, roll: bool) -> i32 ! Failure {
+    // (CAL-165); or, with a sequence, from the server's random sequence of that name,
+    // `MinecraftServer.getRandomSequence`, made from the world's seed where it isn't yet
+    // (CAL-498).
+    fn random_command(mut self, source: Source, range: Ints, roll: bool, sequence: Identifier?) -> i32 ! Failure {
+        let d = source.dim
+        // `getRandomSequence` is asked before the range is checked, so a sequence is made even
+        // where the range then fails.
+        let name = match sequence {
+            some(s) => s.to_string(),
+            none => String(),
+        }
+        var drawn: SequenceRandom? = none
+        if sequence != none {
+            self.sequences_to(d)
+            let lent = self.levels[d].lend_sequence(name.copy()) else {
+                self.levels[d].unimplemented(String("Random sequences where a level hasn't them"))
+                fail Failure.alone(Component.literal(String("Calcite can't draw from random sequences where a level hasn't them")))
+            }
+            drawn = some(lent)
+        }
         let least = range.min ?? i32.MIN
         let most = range.max ?? i32.MAX
         let span = i64(most) - i64(least)
-        if span == 0 {
-            fail Failure.alone(Component.translatable("commands.random.error.range_too_small", []))
-        }
-        if span >= 2147483647 {
+        if span == 0 or span >= 2147483647 {
+            if let r = drawn {
+                self.levels[d].give_back_sequence(name, r)
+            }
+            if span == 0 {
+                fail Failure.alone(Component.translatable("commands.random.error.range_too_small", []))
+            }
             fail Failure.alone(Component.translatable("commands.random.error.range_too_large", []))
         }
-        let d = source.dim
-        var r = self.levels[d].lend_random()
         // `Mth.randomBetweenInclusive`.
-        let value = r.next_int_below(most - least + 1) + least
-        self.levels[d].give_back_random(r)
+        var value = 0
+        if let lent = drawn {
+            var r = lent
+            value = r.next_int_below(most - least + 1) + least
+            self.levels[d].give_back_sequence(name, r)
+        } else {
+            var r = self.levels[d].lend_random()
+            value = r.next_int_below(most - least + 1) + least
+            self.levels[d].give_back_random(r)
+        }
         if roll {
             let message = Component.translatable_args(String("commands.random.roll"), [Argument.Text(self.source_name(source)), Argument.Number(Tag.Int(value)), Argument.Number(Tag.Int(least)), Argument.Number(Tag.Int(most))])
             self.broadcast_system(message, Look.Plain)
@@ -60943,6 +61107,42 @@ impl Network {
             self.success(source, Component.translatable_args(String("commands.random.sample.success"), [Argument.Number(Tag.Int(value))]), false)
         }
         return value
+    }
+
+    // `random reset`, `RandomCommand.resetSequence` and `resetAllSequences` (CAL-498): the
+    // sequence `name` made afresh from the world's seed, with the defaults or the salt and flags
+    // given, giving 1; or, `none`, every sequence forgotten, after the defaults are set to those
+    // given, giving how many there were.
+    fn random_reset_command(mut self, source: Source, name: Identifier?, salted: (i32, bool, bool)?) -> i32 {
+        let d = source.dim
+        self.sequences_to(d)
+        let world_seed = self.levels[d].world_seed
+        var s = self.levels[d].sequences.take() else {
+            self.levels[d].unimplemented(String("Random sequences where a level hasn't them"))
+            return 0
+        }
+        var result = 1
+        match name {
+            some(n) => {
+                match salted {
+                    some((salt, world, named)) => s.reset_with(n.to_string(), world_seed, salt, world, named),
+                    none => s.reset(n.to_string(), world_seed),
+                }
+            },
+            none => {
+                if let (salt, world, named) = salted {
+                    s.set_seed_defaults(salt, world, named)
+                }
+                result = s.clear()
+            },
+        }
+        self.levels[d].sequences = some(s)
+        let message = match name {
+            some(n) => Component.translatable_args(String("commands.random.reset.success"), [Argument.Text(Component.literal(n.to_string()))]),
+            none => Component.translatable_args(String("commands.random.reset.all.success"), [Argument.Number(Tag.Int(result))]),
+        }
+        self.success(source, message, false)
+        return result
     }
 
     // `gamemode`, as `GameModeCommand.setMode`: each player named, or the one running it, put in
@@ -62543,6 +62743,7 @@ impl Network {
                                 }
                             },
                             Picked.Entity(ed, eid) => {
+                                self.ready_inventory_of(ed, eid)
                                 let es = self.take_entities(ed)
                                 let (has, _) = es.list.entity_slot(eid, id)
                                 self.put_entities(ed, es)
@@ -65864,8 +66065,8 @@ impl Network {
     // causing)`, where the dealer is, each as an arrow's owner is, `damage_party`. Then the source
     // told, and the operators, `commands.damage.success`, of the amount and its display name; or,
     // where it wasn't hurt, `commands.damage.invulnerable`. It gives 1. An ender dragon's hurt through
-    // its body, `EnderDragon.hurtServer`. Calcite says it can't yet hurt so an armor stand or an
-    // entity that isn't living.
+    // its body, `EnderDragon.hurtServer`; an armor stand and an end crystal as what's shot hurts
+    // them (CAL-498). Calcite says it can't yet hurt so another entity that isn't living.
     fn damage_command(mut self, source: Source, target: own Selector, amount: f32, kind: own Identifier?, from: own DamageFrom) -> i32 ! Failure {
         let found = try self.entities_picked(source, target)
         if found.is_empty() {
@@ -65944,6 +66145,16 @@ impl Network {
             blame.weapon = cs.weapon.copy()
             attacker = cs.loot.copy()
         }
+        // Who's behind it as an armor stand asks, `ArmorStand.hurtServer` (CAL-498): a mob
+        // without `mob_griefing`, a player who may not build.
+        var stand_by = StandHurter()
+        if let dp = dealer {
+            let cs = self.damage_party(td, causer ?? dp)
+            stand_by = StandHurter { mob_without_griefing: cs.mob and not self.world.mob_griefing, player_without_building: cs.player != none and not cs.may_build }
+        }
+        // Its display name as it was hurt, `target.getDisplayName()`: vanilla's still holds an end
+        // crystal or armor stand the hurt removed, where Calcite's would no longer find it.
+        let name = self.picked_name(victim)
         var hurt = false
         match victim {
             Picked.Player(slot) => {
@@ -65962,19 +66173,29 @@ impl Network {
             },
             Picked.Entity(d, id) => {
                 let es = self.take_entities(d)
-                if not es.list.is_mob(id) {
+                if es.list.is_stand(id) {
+                    // An armor stand, `ArmorStand.hurtServer` (CAL-498), as what's shot hurts it.
+                    let (back, h) = self.shoot_stand(es, d, id, dmg, stand_by, false, false)
+                    self.put_entities(d, back)
+                    hurt = h
+                } else if es.list.is_crystal(id) {
+                    // An end crystal, `EndCrystal.hurtServer` (CAL-498).
+                    let (back, h) = self.shoot_crystal(es, d, id, dmg)
+                    self.put_entities(d, back)
+                    hurt = h
+                } else if es.list.is_mob(id) {
+                    let (back, h, _) = self.shoot_mob(es, d, id, dmg, amount, attacker, projectile, false, false, none)
+                    self.put_entities(d, back)
+                    hurt = h
+                } else {
                     self.put_entities(d, es)
-                    fail Failure.alone(Component.literal("Calcite can't damage an armor stand or an entity that isn't living by a command yet"))
+                    fail Failure.alone(Component.literal("Calcite can't damage an entity that isn't living or an end crystal by a command yet"))
                 }
-                let (back, h, _) = self.shoot_mob(es, d, id, dmg, amount, attacker, projectile, false, false, none)
-                self.put_entities(d, back)
-                hurt = h
             },
         }
         if not hurt {
             fail Failure.alone(Component.translatable("commands.damage.invulnerable", []))
         }
-        let name = self.picked_name(victim)
         self.success(source, Component.translatable_args("commands.damage.success", [Argument.Number(Tag.Float(amount)), Argument.Text(name)]), true)
         return 1
     }
@@ -83254,10 +83475,6 @@ fn joined_with(values: List<Component>, between: Component) -> Component {
     }
     return out
 }
-
-// The most sources `execute` may make, the `max_command_forks` rule's default, which Calcite
-// doesn't read yet.
-const FORK_LIMIT: usize = 65536
 
 // Whether an `execute` step forks, as brigadier's `fork` makes a node, rather than redirecting:
 // those that make a source for each entity, and every condition (CAL-165).
