@@ -134,29 +134,33 @@ impl RegionChunk {
     // `Heightmap.primeHeightmaps` for one kind: each column's highest block it counts. A section
     // with nothing but air is passed over whole, since no heightmap counts air.
     fn prime(mut self, facts: Facts, kind: i32) {
-        let min_y = self.filled.min_y
-        let height = self.filled.height
-        var heights: List<i32> = [min_y; 256]
-        let air_counts = facts.table.counts_in(kind, facts.ids.air_state)
+        var heights: List<i32> = [self.filled.min_y; 256]
         for column in 0..256 {
-            let x = column & 15
-            let z = column >> 4
-            var y = min_y + height - 1
-            while y >= min_y {
-                if not air_counts and self.non_air[usize.wrap((y - min_y) >> 4)] == 0 {
-                    // To the top of the section below.
-                    y = ((y - min_y) & ~15) + min_y - 1
-                    continue
-                }
-                if facts.table.counts_in(kind, self.read_for_height(facts, min_y, x, y, z)) {
-                    heights[usize.wrap(column)] = y + 1
-                    break
-                }
-                y -= 1
-            }
+            heights[usize.wrap(column)] = self.column_height(facts, kind, column & 15, column >> 4)
         }
         self.finals[usize.wrap(kind)] = heights
         self.primed[usize.wrap(kind)] = true
+    }
+
+    /// The heightmap `kind` of the column x, z across the chunk, one above its highest block it
+    /// counts, as `primeHeightmaps` finds it, without keeping it (CAL-622). Kept or not, a final
+    /// heightmap is that, as `Heightmap.update` keeps it so.
+    pub fn column_height(self, facts: Facts, kind: i32, x: i32, z: i32) -> i32 {
+        let min_y = self.filled.min_y
+        let air_counts = facts.table.counts_in(kind, facts.ids.air_state)
+        var y = min_y + self.filled.height - 1
+        while y >= min_y {
+            if not air_counts and self.non_air[usize.wrap((y - min_y) >> 4)] == 0 {
+                // To the top of the section below.
+                y = ((y - min_y) & ~15) + min_y - 1
+                continue
+            }
+            if facts.table.counts_in(kind, self.read_for_height(facts, min_y, x, y, z)) {
+                return y + 1
+            }
+            y -= 1
+        }
+        return min_y
     }
 
     /// `ProtoChunk.getBlockState` of the block across the chunk at `x`, `z`: void air outside the
@@ -794,8 +798,10 @@ impl Region {
         return self.chunks[c].finals[usize.wrap(kind)][column]
     }
 
-    /// `getHeight` of a `_WG` heightmap, as terrain left it, which reading doesn't change.
-    pub fn wg_height(self, kind: i32, x: i32, z: i32) -> i32 ! Thrown {
+    /// `getHeight` as a template's placing reads it, which doesn't change the region: a `_WG`
+    /// heightmap as terrain left it, or a final one as it's kept or, where it isn't yet, as it
+    /// would be made (CAL-622).
+    pub fn wg_height(self, facts: Facts, kind: i32, x: i32, z: i32) -> i32 ! Thrown {
         let c = self.chunk_at(x, z) else {
             try self.check_far(x, z)
             return self.min_y
@@ -807,7 +813,10 @@ impl Region {
         if kind == WORLD_SURFACE_WG {
             return self.chunks[c].filled.world_surface[column]
         }
-        fail Thrown { exception: "Unimplemented", message: "a final heightmap read as a template is placed" }
+        if self.chunks[c].primed[usize.wrap(kind)] {
+            return self.chunks[c].finals[usize.wrap(kind)][column]
+        }
+        return self.chunks[c].column_height(facts, kind, x & 15, z & 15)
     }
 
     /// The final heightmap `kind` of the chunk `c` of the nine, made if it wasn't.
@@ -1188,10 +1197,23 @@ impl BlockAccess for Region {
 
     /// `scheduleTick` of a block: once for each block at each position, and with no delay, as
     /// `ProtoChunkTicks` keeps it.
-    // A beehive emptied by fire as a placed feature or template sets it beside one, which a
-    // region can't let bees out of.
+    // `BeehiveBlock.updateShape` of a hive a placed feature or template sets fire beside,
+    // `emptyAllLivingFromHive` (CAL-628): nothing where it holds no bees; else its block entity,
+    // which a proto chunk's has no level, lets its first one out into none, `releaseOccupant`'s
+    // `level.environmentAttributes()`, a `NullPointerException`, which fails the chunk's
+    // decoration, `Feature placement`.
     fn hive_fire(mut self, facts: Facts, state: u32, x: i32, y: i32, z: i32) ! Thrown {
-        fail Thrown { exception: "Unimplemented", message: "a beehive emptied by fire" }
+        let c = self.chunk_at(x, z) else return
+        let i = self.find_block_entity(c, x, y, z) else return
+        let be = self.chunks[c].block_entities[i].copy()
+        if not be.real or not be.fields.contains("bees") {
+            return
+        }
+        let Tag.List(bees) = be.fields["bees"] else return
+        if bees.is_empty() {
+            return
+        }
+        fail Thrown { exception: "ReportedException", message: "Exception generating new chunk" }
     }
 
     fn schedule_block(mut self, block: u32, x: i32, y: i32, z: i32, delay: i32, priority: i32) {

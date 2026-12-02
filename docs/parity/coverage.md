@@ -854,7 +854,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Riptide spin in water | `riptide`, `riptide-hit` |
 | Fishing rod cast, hook settles, bite and reel in | `rod-casts`, `rod-hooks`, `hook-border` |
 | Fishing rod `ITEM_INTERACT_START/FINISH` vibrations | none |
-| Goat horn blown, cooldown, `INSTRUMENT_PLAY` game event | `horn-spyglass` (partly: no sculk listener) |
+| Goat horn blown, cooldown, `INSTRUMENT_PLAY` game event | `horn-spyglass`, `use-vibrations` |
 | Spyglass used and stopped | `horn-spyglass`, `adv-reach` |
 | Firework rocket while gliding boosts | `glide-boost` |
 | Firework boost drops held leads | none |

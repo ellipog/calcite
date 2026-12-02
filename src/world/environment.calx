@@ -30,12 +30,15 @@ import world.clocks.{Clocks}
 /// numbering, `activity_names`, each of which only overrides and steps from one keyframe to the
 /// next, as `ofNotInterpolated` has it (CAL-160); or a bed's rule, `BedRule`, the same, by its
 /// place among the rules the environment read, `rule_of` (D574).
+/// An ARGB colour is evaluated for its alpha alone, from 0 to 1, `Kind.Alpha`, as `isInClouds`
+/// reads `visual/cloud_color`'s (CAL-620).
 pub enum Kind {
     Float
     Boolean
     Phase
     Activity
     Rule
+    Alpha
 }
 
 /// An attribute's value, or what a modifier takes: a float, with the alpha that `alpha_blend`
@@ -51,6 +54,7 @@ pub struct Value {
 enum Op {
     Override
     AlphaBlend
+    BlendToGray
     Add
     Subtract
     Multiply
@@ -178,6 +182,8 @@ fn catalog() -> List<(String, Kind, f32, bool, f32, f32)> {
         ("minecraft:visual/cloud_fog_end_distance", f, 2048.0f32, true, 0.0f32, inf),
         ("minecraft:visual/water_fog_start_distance", f, -8.0f32, false, 0.0f32, 0.0f32),
         ("minecraft:visual/water_fog_end_distance", f, 96.0f32, true, 0.0f32, inf),
+        // Its alpha alone; the default, ARGB 0, has none (CAL-620).
+        ("minecraft:visual/cloud_color", Kind.Alpha, 0.0f32, false, 0.0f32, 0.0f32),
         ("minecraft:visual/cloud_height", f, 192.33f32, false, 0.0f32, 0.0f32),
         // An angle in degrees, whose keyframes and modifiers are a float's (CAL-130).
         ("minecraft:visual/sun_angle", f, 0.0f32, false, 0.0f32, 0.0f32),
@@ -278,6 +284,16 @@ pub fn cat_waking_up_gift_chance() -> usize {
 /// `minecraft:visual/sun_angle`'s place, which a daylight detector reads at its block (CAL-130).
 pub fn sun_angle() -> usize {
     return find(String("minecraft:visual/sun_angle")) ?? 0
+}
+
+/// `visual/cloud_color`'s place, its alpha, and `visual/cloud_height`'s, which `isInClouds`
+/// reads (CAL-620).
+pub fn cloud_alpha() -> usize {
+    return find(String("minecraft:visual/cloud_color")) ?? 0
+}
+
+pub fn cloud_height() -> usize {
+    return find(String("minecraft:visual/cloud_height")) ?? 0
 }
 
 /// `minecraft:gameplay/increased_fire_burnout`'s place, which fire's tick reads at its block
@@ -595,6 +611,9 @@ fn apply(kind: Kind, op: Op, v: Value, a: Value) -> Value {
     if kind == Kind.Phase or kind == Kind.Activity or kind == Kind.Rule {
         return a
     }
+    if kind == Kind.Alpha {
+        return Value { number: alpha_applied(op, v.number, a.number) }
+    }
     if kind == Kind.Boolean {
         let (x, y) = (v.flag, a.flag)
         return Value { flag: match op {
@@ -640,7 +659,7 @@ fn weathered(kind: Kind, v: Value, on_rain: Change?, on_thunder: Change?, rain: 
 
 // `AttributeType.stateChangeLerp`: `Mth.lerp` for a float, `ofStep(0)` for a boolean.
 fn state_lerp(kind: Kind, alpha: f32, from: Value, to: Value) -> Value {
-    if kind == Kind.Float {
+    if kind == Kind.Float or kind == Kind.Alpha {
         return Value { number: lerp(alpha, from.number, to.number) }
     }
     return if alpha >= 0.0f32 { to } else { from }
@@ -678,7 +697,7 @@ fn sample(track: Track, clocks: Clocks, kind: Kind, table: SinTable?) -> Value {
 // `alpha_blend`, and for a boolean or the moon's phase the value it's from until the easing
 // reaches 1, as `ofConstant`, the boolean type's `keyframeLerp` and `ofStep(1)` all are.
 fn keyframe_lerp(kind: Kind, op: Op, alpha: f32, from: Value, to: Value) -> Value {
-    if kind != Kind.Float {
+    if kind != Kind.Float and kind != Kind.Alpha {
         return if alpha >= 1.0f32 { to } else { from }
     }
     if op == Op.AlphaBlend {
@@ -768,6 +787,9 @@ fn argument_of(tag: Tag, kind: Kind, rules: mut List<Tag>) -> Value {
         }
         return Value { number: 1.0f32 }
     }
+    if kind == Kind.Alpha {
+        return Value { number: alpha_of(tag) }
+    }
     if kind == Kind.Boolean {
         return Value { flag: match tag {
             Tag.Byte(b) => b != 0i8,
@@ -792,9 +814,43 @@ fn number_of(tag: Tag) -> f32 {
     }
 }
 
+// The alpha of an ARGB colour as `ExtraCodecs.STRING_ARGB_VEC4_COLOR` reads it, `#AARRGGBB`,
+// or `#RRGGBB` with none given, opaque, or an int, from 0 to 1 as `ARGB.vector4fFromARGB32` gives
+// it (CAL-620).
+fn alpha_of(tag: Tag) -> f32 {
+    match tag {
+        Tag.Str(s) => {
+            if s.len() == 9 and s.starts_with("#") {
+                let a = i32.parse_radix(s[1..3], 16) ?? 0
+                return f32.nearest(a) / 255.0f32
+            }
+            return 1.0f32
+        },
+        Tag.Int(v) => return f32.nearest((v >> 24) & 255) / 255.0f32,
+        _ => return 0.0f32,
+    }
+}
+
+// What an ARGB modifier does to the alpha `x` with the argument's alpha `y`: `override`'s and
+// `multiply`'s, `ARGB.multiply`; `alpha_blend`'s, `ARGB.alphaBlend`; `add`, `subtract` and
+// `blend_to_gray` change the colour alone (CAL-620).
+fn alpha_applied(op: Op, x: f32, y: f32) -> f32 {
+    return match op {
+        Op.Multiply => x * y,
+        Op.AlphaBlend => if y == 1.0f32 { y } else if y == 0.0f32 { x } else { y + x * (1.0f32 - y) },
+        Op.Add => x,
+        Op.Subtract => x,
+        Op.BlendToGray => x,
+        _ => y,
+    }
+}
+
 fn op_named(name: String) -> Op {
     if name == "alpha_blend" {
         return Op.AlphaBlend
+    }
+    if name == "blend_to_gray" {
+        return Op.BlendToGray
     }
     if name == "add" {
         return Op.Add

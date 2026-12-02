@@ -7,12 +7,14 @@
 module worldgen.block_entities
 
 import chat.component.{Component}
+import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.components.{ItemCodecs}
 import resources.identifier.{Identifier}
 import world.states.{StateCodec}
 import world.uuids.{uuid_tag}
+import world.vibrations.{Carried, Vibration}
 
 /// The containers that keep a loot table and its seed in place of their items until opened:
 /// `RandomizableContainer`.
@@ -796,8 +798,45 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
         t.insert("powered", flag(bool_or(data, "powered", false)))
         return t
     }
-    if kind == "minecraft:test_instance_block" and data.contains("data") {
-        fail "a test instance block loaded with its data"
+    if kind == "minecraft:test_instance_block" {
+        // `TestInstanceBlockEntity.loadAdditional` (CAL-627): its data where `Data.CODEC` reads
+        // it, else a new one's; its error markers where `ErrorMarker.LIST_CODEC` reads them all,
+        // saved where there are any.
+        if data.contains("data") {
+            if let d = test_instance_data(data["data"], items) {
+                t.insert("data", d)
+            }
+        }
+        if data.contains("errors") {
+            if let Tag.List(markers) = data["errors"] {
+                var out = List<Tag>()
+                var whole = true
+                for one in markers {
+                    let Tag.Compound(m) = one else {
+                        whole = false
+                        break
+                    }
+                    let pos = if m.contains("pos") { block_pos(m["pos"]) } else { none }
+                    let text = if m.contains("text") { component_tag(m["text"], items) } else { none }
+                    match (pos, text) {
+                        (some(p), some(x)) => {
+                            var e = JavaHashMap<String, Tag>()
+                            e.insert("pos", p)
+                            e.insert("text", x)
+                            out.push(Tag.Compound(e))
+                        },
+                        _ => {
+                            whole = false
+                            break
+                        },
+                    }
+                }
+                if whole and not out.is_empty() {
+                    t.insert("errors", Tag.List(out))
+                }
+            }
+        }
+        return t
     }
     if kind == "minecraft:jigsaw" {
         // Its IDs where they read; its joint, which without one is its facing's,
@@ -892,7 +931,9 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
                     }
                     t.insert("config", Tag.Compound(config))
                 },
-                _ => fail "a vault loaded with a config that isn't a compound",
+                // A config that doesn't read is the default, `orElse(VaultConfig.DEFAULT)`, which a
+                // fresh one has (CAL-627).
+                _ => {},
             }
         }
         if data.contains("shared_data") {
@@ -974,8 +1015,15 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
         }
         return t
     }
-    if kind == "minecraft:creaking_heart" and data.contains("creaking") {
-        fail "a creaking heart loaded with its creaking"
+    if kind == "minecraft:creaking_heart" {
+        // Its creaking's UUID where `UUIDUtil.CODEC` reads it, four ints, else none,
+        // `clearCreakingInfo` (CAL-627).
+        if data.contains("creaking") {
+            if let u = block_uuid(data["creaking"]) {
+                t.insert("creaking", u)
+            }
+        }
+        return t
     }
     if kind == "minecraft:mob_spawner" {
         return spawner(data)
@@ -1019,7 +1067,10 @@ fn occupant(tag: Tag) -> Tag? ! String {
     // `CustomData.COMPOUND_TAG_CODEC`, which reads SNBT in a string too.
     var entity = match m["entity_data"] {
         Tag.Compound(d) => d.copy(),
-        Tag.Str(_) => fail "a bee whose data is SNBT in a string",
+        Tag.Str(text) => match parse_compound(text.copy()) {
+            ok(Tag.Compound(d)) => d.copy(),
+            _ => return none,
+        },
         _ => return none,
     }
     let given = string(entity, "id") else return none
@@ -1181,41 +1232,27 @@ fn page_count(book: Tag, items: Shared<ItemCodecs>?) -> i32 {
     return 0
 }
 
-// `VibrationSystem.Data.CODEC` of a listener, written back: its delay, and its selector, whose
-// tick is -1 without an event, as `VibrationSelector` keeps a tick only with one; a new
-// listener's where the data doesn't read.
+// `VibrationSystem.Data.CODEC` of a listener, written back (CAL-627): the vibration on its way
+// where `VibrationInfo.CODEC` reads it, leniently; its delay; and its selector, its event read as
+// leniently, whose tick is -1 without one, as `VibrationSelector` keeps a tick only with one. A
+// new listener's where the data doesn't read. A vibration's game event is one of the registry's.
 fn vibration_listener(data: JavaHashMap<String, Tag>) -> Tag ! String {
     if not data.contains("listener") {
         return default_listener()
     }
-    let Tag.Compound(m) = data["listener"] else return default_listener()
-    if m.contains("event") {
-        fail "a vibration listener with an event"
-    }
-    if not m.contains("selector") {
-        return default_listener()
-    }
-    let Tag.Compound(s) = m["selector"] else return default_listener()
-    if s.contains("event") {
-        fail "a vibration selector with an event"
-    }
-    if not s.contains("tick") or s["tick"].number_long() == none {
-        return default_listener()
-    }
-    var delay = 0
-    if m.contains("event_delay") {
-        let d = m["event_delay"].number_int() else return default_listener()
-        if d < 0 {
-            return default_listener()
-        }
-        delay = d
-    }
-    var selector = JavaHashMap<String, Tag>()
-    selector.insert("tick", Tag.Long(-1))
-    var t = JavaHashMap<String, Tag>()
-    t.insert("selector", Tag.Compound(selector))
-    t.insert("event_delay", Tag.Int(delay))
-    return Tag.Compound(t)
+    var c = Carried.from_tag(data["listener"].copy())
+    c.current = registered_vibration(c.current.copy())
+    c.selector.chosen = registered_vibration(c.selector.chosen.copy())
+    return c.to_tag()
+}
+
+// A vibration whose game event `GameEvent.CODEC` reads, a built-in one's ID, named in full; none
+// where it isn't one (CAL-627).
+fn registered_vibration(v: own Vibration?) -> Vibration? {
+    var heard = v else return none
+    let id = builtin_id("game_event", heard.event.copy()) else return none
+    heard.event = id
+    return some(heard)
 }
 
 // `SculkSpreader.ChargeCursor.CODEC` of `t`, written back, or `none` where it has no position:
@@ -1527,14 +1564,7 @@ fn custom_name(t: mut JavaHashMap<String, Tag>, data: JavaHashMap<String, Tag>, 
     if not data.contains(key) {
         return
     }
-    let name = match items {
-        some(c) => c.value.name_text(data[key]),
-        none => match Component.from_nbt(data[key]) {
-            ok(n) => some(n.to_nbt()),
-            err(_) => none,
-        },
-    }
-    if let n = name {
+    if let n = component_tag(data[key], items) {
         t.insert(String(key), n)
     }
 }
@@ -1655,4 +1685,63 @@ fn float_or(data: JavaHashMap<String, Tag>, key: str, default: f32) -> f32 {
         return default
     }
     return data[key].number_float() ?? default
+}
+
+// A text component as `ComponentSerialization.CODEC` reads it and writes it again, with `items`'
+// codecs where there are any, else as `Component` reads it; none where it doesn't read (CAL-627).
+fn component_tag(tag: Tag, items: Shared<ItemCodecs>?) -> Tag? {
+    return match items {
+        some(c) => c.value.name_text(tag),
+        none => match Component.from_nbt(tag) {
+            ok(n) => some(n.to_nbt()),
+            err(_) => none,
+        },
+    }
+}
+
+// `TestInstanceBlockEntity.Data.CODEC` of `tag` (CAL-627): its test, an ID where it's there; its
+// size, three ints; its rotation and status by their names; whether it ignores entities, a
+// boolean; and its error message, a text component where it's there. None where any of them
+// doesn't read, as the codec fails then.
+fn test_instance_data(tag: Tag, items: Shared<ItemCodecs>?) -> Tag? {
+    let Tag.Compound(m) = tag else return none
+    var d = JavaHashMap<String, Tag>()
+    if m.contains("test") {
+        let Tag.Str(s) = m["test"] else return none
+        let id = match Identifier.parse(s.copy()) {
+            ok(i) => i,
+            err(_) => return none,
+        }
+        d.insert("test", Tag.Str(id.to_string()))
+    }
+    if not m.contains("size") or not m.contains("rotation") or not m.contains("ignore_entities") or not m.contains("status") {
+        return none
+    }
+    let size = block_pos(m["size"]) else return none
+    d.insert("size", size)
+    let Tag.Str(rotation) = m["rotation"] else return none
+    if rotation != "none" and rotation != "clockwise_90" and rotation != "180" and rotation != "counterclockwise_90" {
+        return none
+    }
+    d.insert("rotation", Tag.Str(rotation.copy()))
+    let ignores = m["ignore_entities"].byte_value() else return none
+    d.insert("ignore_entities", flag(ignores != 0))
+    let Tag.Str(status) = m["status"] else return none
+    if status != "cleared" and status != "running" and status != "finished" {
+        return none
+    }
+    d.insert("status", Tag.Str(status.copy()))
+    if m.contains("error_message") {
+        let message = component_tag(m["error_message"], items) else return none
+        d.insert("error_message", message)
+    }
+    return some(Tag.Compound(d))
+}
+
+// A UUID as `UUIDUtil.CODEC` reads it, four ints, written back as an int array; none where it
+// isn't (CAL-627).
+fn block_uuid(tag: Tag) -> Tag? {
+    var error: String? = none
+    let ints = tag.fixed_ints(4, mut error) else return none
+    return some(Tag.IntArray(ints))
 }

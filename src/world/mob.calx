@@ -125,7 +125,7 @@ import java.text.{string_hash}
 import nbt.tag.{Tag}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource, shuffle}
-import world.digging.{value_effect}
+import world.digging.{java_int, value_effect}
 import random.taped.{TapedRandom}
 import registry.builtin.{builtin_entries}
 import resources.identifier.{Identifier}
@@ -15176,7 +15176,9 @@ impl Mob {
             for _ in 0..using {
                 if fill < 7 and k < lf.composts.len() {
                     if let compost = lf.composts[k].copy() {
-                        match compost_layers(compost, fill, mut random) {
+                        // `insertItem` with the composter as it is now (CAL-625).
+                        let now = match f.with_int(state, "level", fill) { ok(s) => s, err(_) => state }
+                        match compost_layers(lf.loot.copy(), f, compost, now, mut random) {
                             ok(layers) => fill = min_i32(fill + layers, 7),
                             err(thrown) => {
                                 self.living.show(Shown.Missing(thrown.message.copy()), sounds.len())
@@ -22198,7 +22200,7 @@ impl Mob {
 
     // `HappyGhast.continuousHeal`, after its `aiStep` (CAL-384): alive, not dying and hurt, healed
     // 1 each 20th tick where rain or snow falls on it, `precipitationAt` (CAL-488), else each
-    // 600th. Vanilla's clouds count too, `isInClouds`, which Calcite doesn't tell it yet.
+    // 600th, or in the clouds, `isInClouds` (CAL-620).
     fn happy_ghast_heal<B: Rain>(mut self, lf: LivingFacts, blocks: B) {
         if not self.living.alive() or self.living.death_time != 0 {
             return
@@ -22207,7 +22209,8 @@ impl Mob {
             return
         }
         let (bx, by, bz) = self.block_position()
-        let fast = blocks.precipitates_on(bx, by, bz)
+        let (y, height) = (self.living.body.y, self.living.body.height)
+        let fast = blocks.in_clouds(y, y + f64(height)) or blocks.precipitates_on(bx, by, bz)
         if self.living.body.tick_count % (if fast { 20 } else { 600 }) == 0 {
             self.living.heal(lf, 1.0f32)
         }
@@ -26912,8 +26915,7 @@ impl Mob {
                 sounds.push(EntitySound { sound: sound.copy(), x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, volume: 0.5f32, pitch: 1.0f32, source: PLAYERS_SOURCE })
             }
         }
-        if pct >= 1.0f32 and not crossbow_charged(stack.copy()) {
-            self.load_crossbow()
+        if pct >= 1.0f32 and not crossbow_charged(stack.copy()) and self.load_crossbow(lf, sounds) {
             if let sound = charging.end {
                 // Its pitch drawn from its level's random, which its level lends it.
                 var pitch = 1.0f32
@@ -26932,7 +26934,7 @@ impl Mob {
     // out of, `useAmmo` (CAL-489), else an arrow; one of it, then, for each more of multishot's
     // `projectile_count`, a copy that's only seen, `INTANGIBLE_PROJECTILE`; its crossbow, in the
     // hand it uses and its use, charged with them, `CHARGED_PROJECTILES`.
-    fn load_crossbow(mut self) {
+    fn load_crossbow(mut self, lf: LivingFacts, sounds: List<EntitySound>) -> bool {
         var item = stack_of(String("minecraft:arrow"))
         var from: usize? = none
         for k in [1usize, 0usize] {
@@ -26948,11 +26950,19 @@ impl Mob {
             }
         }
         let hand = self.used_hand_slot()
-        let weapon = self.living.equipment[hand].copy() else return
-        // Multishot's `projectile_count`, 2 more at its first level and 2 more each level on,
-        // `processProjectileCount` from 1.
-        let multishot = own_enchantment_level(some(weapon.copy()), "minecraft:multishot")
-        let count = if multishot > 0 { 1 + 2 * multishot } else { 1 }
+        let weapon = self.living.equipment[hand].copy() else return false
+        // What its enchantments' `projectile_count` make of 1, `processProjectileCount`, none
+        // below 0 (CAL-643); one that asks of the shooter, which none of vanilla's do, is said
+        // missing and left out.
+        var asks = false
+        let count = projectile_count(lf.loot.copy(), weapon.copy(), mut asks)
+        if asks {
+            self.living.show(Shown.Missing(String("An enchantment's minecraft:projectile_count that asks of the shooter, its requirements")), sounds.len())
+        }
+        if count < 1 {
+            // Vanilla loads none and leaves the crossbow uncharged where the count is 0.
+            return false
+        }
         // Each as `ItemStackTemplate` writes it, its count of 1 left out.
         var loaded = List<Tag>()
         loaded.push(uncounted(item.copy()))
@@ -26962,6 +26972,7 @@ impl Mob {
         let charged = with_component(weapon, "minecraft:charged_projectiles", Tag.List(loaded))
         self.living.equipment[hand] = some(charged.copy())
         self.living.use_item = some(charged)
+        return true
     }
 
     // The hand it uses, `getUsedItemHand`, as an equipment slot.
@@ -32784,8 +32795,8 @@ impl Mob {
     /// `applyComponentsFromItemStack` gives them (CAL-214): its custom name, `Entity`'s
     /// `applyImplicitComponents`; and what its type's own takes, `applyImplicitComponent`, a
     /// wolf's and a cat's variant, sound variant and collar, a fox's, parrot's, llama's and horse's
-    /// variant, `take_variant_component` (CAL-490), and a shulker's colour (CAL-489). Its custom
-    /// data, and the other components of a type's own, as `pig/variant`, are told of.
+    /// variant, `take_variant_component` (CAL-490), and a shulker's colour (CAL-489); and its custom
+    /// data (CAL-636). The other components of a type's own, as `pig/variant`, are told of.
     pub fn take_item_components(mut self, components: JavaHashMap<String, Tag>, missing: mut List<String>) {
         if self.species == MANNEQUIN and components.contains("minecraft:profile") {
             // A mannequin's profile first, `Mannequin.applyImplicitComponents` (CAL-485).
@@ -32811,7 +32822,7 @@ impl Mob {
             self.living.data.set(CUSTOM_NAME, Value.Name(name))
         }
         if components.contains("minecraft:custom_data") {
-            missing.push(String("A spawned mob's custom data from its item, Entity.customData"))
+            self.take_custom_data(components["minecraft:custom_data"].copy(), mut missing)
         }
         for (key, value) in components {
             if key.contains("/") and not (takes_variant and key == "minecraft:villager/variant") and not self.take_variant_component(key.copy(), value.copy()) {
@@ -32920,13 +32931,28 @@ impl Mob {
         return false
     }
 
+    /// Its custom data the item component `value`, `Entity.applyImplicitComponent`'s
+    /// `CUSTOM_DATA` (CAL-636), saved as `data` where it isn't empty. One given as text, which
+    /// Calcite doesn't read yet, is told of.
+    fn take_custom_data(mut self, value: Tag, missing: mut List<String>) {
+        match value {
+            Tag.Compound(m) => {
+                if m.is_empty() {
+                    _ = self.living.body.extras.remove("data")
+                } else {
+                    self.living.body.extras.insert(String("data"), Tag.Compound(m.copy()))
+                }
+            },
+            _ => missing.push(String("A spawned mob's custom data given as text, Entity.customData")),
+        }
+    }
+
     /// What the fish bucket `components` gives the fish it lets out, as `MobBucketItem.spawn` gives
     /// it after `finalizeSpawn` (CAL-214): its components, `applyComponentsFromItemStack`, its
-    /// custom name, a salmon's size and a tropical fish's pattern and colors, each set in turn,
+    /// custom name, its custom data (CAL-636), a salmon's size and a tropical fish's pattern and colors, each set in turn,
     /// `applyImplicitComponents`; then its `bucket_entity_data`, `loadFromBucketTag`, each of its
     /// having no AI, silence, no gravity, glowing and invulnerability that's there set, staying
-    /// where it's so, and its health, clamped; and it's from a bucket, `setFromBucket`. What it'd
-    /// take that Calcite doesn't yet, its custom data, is told of.
+    /// where it's so, and its health, clamped; and it's from a bucket, `setFromBucket`.
     pub fn let_out_of_bucket(mut self, lf: LivingFacts, components: JavaHashMap<String, Tag>, missing: mut List<String>) {
         if components.contains("minecraft:custom_name") {
             let name = components["minecraft:custom_name"].copy()
@@ -32934,7 +32960,7 @@ impl Mob {
             self.living.data.set(CUSTOM_NAME, Value.Name(name))
         }
         if components.contains("minecraft:custom_data") {
-            missing.push(String("A bucketed fish's custom data, Entity.customData"))
+            self.take_custom_data(components["minecraft:custom_data"].copy(), mut missing)
         }
         if self.species == SALMON {
             if let Tag.Str(size) = bucket_component(components, "minecraft:salmon/size") {
@@ -42304,6 +42330,38 @@ pub fn crossbow_charged(stack: Tag) -> bool {
 // it, `modifyCrossbowChargingTime` (CAL-547), each one's `crossbow_charge_time` in turn at its
 // level, its value effect drawing from the holder's random `random`, none below 0, in ticks,
 // floored. Without the world's loot, as a test's, nothing changes it.
+// `EnchantmentHelper.processProjectileCount` of a mob's `weapon` from 1 (CAL-643): each of its
+// enchantments' `projectile_count` effects in order at its level, none below 0. One with
+// `requirements` sets `asks` and is left out; its value effects draw from a random that's never
+// read, as the player's `weapon_value` does.
+pub fn projectile_count(loot: Shared<Loot>?, weapon: Tag, asks: mut bool) -> i32 {
+    var count = 1.0f32
+    let l = loot else return 1
+    var unasked = LegacyRandom.new(0)
+    for (_, lv, definition) in l.value.items.named_enchantments(weapon) {
+        if not definition.contains("effects") {
+            continue
+        }
+        let Tag.Compound(effects) = definition["effects"] else continue
+        if not effects.contains("minecraft:projectile_count") {
+            continue
+        }
+        let Tag.List(entries) = effects["minecraft:projectile_count"] else continue
+        for entry in entries {
+            let Tag.Compound(c) = entry else continue
+            if c.contains("requirements") {
+                asks = true
+                continue
+            }
+            if c.contains("effect") {
+                count = value_effect(c["effect"].copy(), lv, count, mut unasked)
+            }
+        }
+    }
+    let n = java_int(count)
+    return if n < 0 { 0 } else { n }
+}
+
 pub fn charge_duration<R: RandomSource>(loot: Shared<Loot>?, stack: Tag?, random: mut R) -> i32 {
     var seconds = 1.25f32
     if let l = loot {
