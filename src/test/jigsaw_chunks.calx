@@ -1,7 +1,8 @@
 /// Checks `worldgen.pool_pieces.template_chunks` (CAL-555): the chunks a jigsaw piece's template
 /// placed into the running level reads, in the order its blocks first reach them, each once,
-/// turned as the piece is, the structure blocks left out but for a legacy element's, then its
-/// entities' blocks.
+/// turned as the piece is, then its entities' blocks. A block a processor drops before any reads
+/// the level isn't read: a structure block, but a legacy element's where a processor before its
+/// last reads there, and a jigsaw whose final state is structure void (CAL-575).
 module test.jigsaw_chunks
 
 import nbt.tag.{Tag}
@@ -10,9 +11,9 @@ import registry.builtin.{builtin_entries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import world.chunk.{BlockStates}
-import worldgen.facts.{Facts}
+import worldgen.facts.{BlockSet, Facts}
 import worldgen.pool_pieces.{template_chunks}
-import worldgen.template.{BlockInfo, CLOCKWISE_90, EntityInfo, ROTATION_NONE, Template}
+import worldgen.template.{BlockInfo, CLOCKWISE_90, EntityInfo, Processor, ProcessorRule, ROTATION_NONE, Template}
 
 fn check(got: String, want: str, what: str) {
     if got != want {
@@ -60,34 +61,60 @@ fn shown(list: List<(i32, i32)>) -> String {
     return out
 }
 
-fn chunks(f: Facts, t: Template, legacy: bool, rotation: i32) -> String {
+fn chunks(f: Facts, t: Template, processors: List<Processor>, rotation: i32) -> String {
     var out = List<(i32, i32)>()
-    template_chunks(f, t, legacy, -20, 64, 10, rotation, mut out)
+    template_chunks(f, t, processors, -20, 64, 10, rotation, mut out)
     return shown(out)
+}
+
+fn block(f: Facts, name: str) -> i32 {
+    return match f.named_block(String(name)) {
+        ok(b) => i32.wrap(b),
+        err(_) => panic("no block {name}"),
+    }
 }
 
 fn main() {
     let f = facts()
     let stone = state(f, "stone")
     let structure = state(f, "structure_block")
+    let jigsaw = state(f, "jigsaw")
+    // A single element's processors, `getSettings`: structure blocks ignored, then jigsaws
+    // replaced; a legacy one's: jigsaws replaced, its own list's, air and structure blocks
+    // ignored last.
+    let single: List<Processor> = [Processor.Ignore(BlockSet.of([block(f, "structure_block")], f.block_count)), Processor.JigsawReplacement]
+    let last = Processor.Ignore(BlockSet.of([block(f, "air"), block(f, "structure_block")], f.block_count))
+    let legacy: List<Processor> = [Processor.JigsawReplacement, last.copy()]
+    let legacy_ruled: List<Processor> = [Processor.JigsawReplacement, Processor.Rules(List<ProcessorRule>()), last]
     // Stone at its corner, a structure block 20 along z, stone 17 along x, and stone again in the
-    // corner's chunk; a mob 40 along z.
+    // corner's chunk; a jigsaw becoming structure void 36 along z, and one becoming air 58 along
+    // it; a mob 40 along z.
+    var void_data = JavaHashMap<String, Tag>()
+    void_data.insert(String("final_state"), Tag.Str(String("minecraft:structure_void")))
+    var air_data = JavaHashMap<String, Tag>()
+    air_data.insert(String("final_state"), Tag.Str(String("minecraft:air")))
     let blocks: List<BlockInfo> = [
         BlockInfo { x: 0, y: 0, z: 0, state: stone, data: 0 },
         BlockInfo { x: 0, y: 0, z: 20, state: structure, data: 0 },
         BlockInfo { x: 17, y: 0, z: 0, state: stone, data: 0 },
         BlockInfo { x: 2, y: 0, z: 0, state: stone, data: 0 },
+        BlockInfo { x: 0, y: 0, z: 36, state: jigsaw, data: 1 },
+        BlockInfo { x: 0, y: 0, z: 58, state: jigsaw, data: 2 },
     ]
     let mob = EntityInfo { x: 0.5, y: 0.0, z: 40.5, bx: 0, by: 0, bz: 40, nbt: JavaHashMap<String, Tag>() }
-    let t = Template { size_x: 18, size_y: 1, size_z: 41, palettes: [blocks], datas: List<JavaHashMap<String, Tag>>(), entities: [mob], version: DATA_VERSION }
-    // Placed at -20, 64, 10: the corner's chunk, then the one 17 east, then the mob's.
-    check(chunks(f, t, false, ROTATION_NONE), "-2,0 -1,0 -2,3", "as it is")
-    // A legacy element's structure block is read too, in its place.
-    check(chunks(f, t, true, ROTATION_NONE), "-2,0 -2,1 -1,0 -2,3", "legacy")
+    let t = Template { size_x: 18, size_y: 1, size_z: 59, palettes: [blocks], datas: [void_data, air_data], entities: [mob], version: DATA_VERSION }
+    // Placed at -20, 64, 10: the corner's chunk, then the one 17 east, then the air jigsaw's, then
+    // the mob's; the structure block and the void jigsaw are dropped unread.
+    check(chunks(f, t, single, ROTATION_NONE), "-2,0 -1,0 -2,4 -2,3", "as it is")
+    // A legacy element's structure block and the jigsaw that becomes air are dropped last, unread
+    // with nothing before reading there.
+    check(chunks(f, t, legacy, ROTATION_NONE), "-2,0 -1,0 -2,3", "legacy")
+    // A rule before it reads every block as it comes to it, the structure block in its place.
+    check(chunks(f, t, legacy_ruled, ROTATION_NONE), "-2,0 -2,1 -1,0 -2,4 -2,3", "legacy with a rule")
     // Turned a quarter clockwise, x goes to z and z to -x.
-    check(chunks(f, t, false, CLOCKWISE_90), "-2,0 -2,1 -4,0", "turned")
+    check(chunks(f, t, single, CLOCKWISE_90), "-2,0 -2,1 -5,0 -4,0", "turned")
     // No palette, nothing.
     let empty = Template { size_x: 0, size_y: 0, size_z: 0, palettes: List<List<BlockInfo>>(), datas: List<JavaHashMap<String, Tag>>(), entities: List<EntityInfo>(), version: DATA_VERSION }
-    check(chunks(f, empty, false, ROTATION_NONE), "", "empty")
+    check(chunks(f, empty, single, ROTATION_NONE), "", "empty")
     println("ok")
 }

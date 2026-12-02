@@ -20,7 +20,7 @@ import worldgen.predicates.{Readers}
 import worldgen.region.{Region}
 import worldgen.structure_world.{StructureWorld}
 import worldgen.survive.{Env}
-import worldgen.template.{Bounds, MIRROR_NONE, Processor, Settings, Template, place_in_world, read_processor_list, transform}
+import worldgen.template.{Bounds, MIRROR_NONE, Processor, Settings, Template, parse_state, place_in_world, read_processor_list, transform}
 
 /// What the elements of the pieces to place need, loaded before decoration: each single
 /// element's template, each processor list by ID, and each feature element's placed feature in
@@ -133,31 +133,38 @@ fn element_chunks(f: Facts, w: StructureWorld, c: ElementCache, e: Element, x: i
     }
     let t = c.templates.get(e.location) else return
     let shared = w.templates.list[t].copy()
-    template_chunks(f, shared.value, e.kind == ElementKind.Legacy, x, y, z, rotation, mut out)
+    let processors = match element_processors(f, c, e) {
+        ok(list) => list,
+        err(_) => return,
+    }
+    template_chunks(f, shared.value, processors, x, y, z, rotation, mut out)
 }
 
 /// The chunks the template `t` placed from x, y, z turned by `rotation` as a pool element reads
 /// them, in order, each new one put in `out` (CAL-555): its blocks from the palette
 /// `getRandomPalette` picks with no random of the settings', from where it's placed, `x` then
-/// `y` then `z` within each of its lists, as the template keeps them, but, unless it's `legacy`,
-/// the structure blocks the first processor drops before any reads the level; then its entities'
-/// blocks, `placeEntities`.
-pub fn template_chunks(f: Facts, t: Template, legacy: bool, x: i32, y: i32, z: i32, rotation: i32, out: mut List<(i32, i32)>) {
+/// `y` then `z` within each of its lists, as the template keeps them, each run through the
+/// element's `processors` as `processBlockInfos` runs them (CAL-575): first those a processor
+/// reads the level at, as each comes to it; then, as they're set, those left that no processor
+/// dropped before one read there, `processed_read`; then its entities' blocks, `placeEntities`.
+pub fn template_chunks(f: Facts, t: Template, processors: List<Processor>, x: i32, y: i32, z: i32, rotation: i32, out: mut List<(i32, i32)>) {
     if t.palettes.is_empty() {
         return
     }
     var seeded = LegacyRandom.new(position_seed(x, y, z))
     let p = usize.wrap(seeded.next_int_below(i32.wrap(t.palettes.len())))
-    let structure_block: u32? = match f.named_block(String("structure_block")) {
-        ok(b) => some(b),
-        err(_) => none,
-    }
+    var set = List<(i32, i32)>()
     for info in t.palettes[p] {
-        if not legacy and some(f.block(info.state)) == structure_block {
-            continue
+        let (dx, dy, dz) = transform(info.x, info.y, info.z, MIRROR_NONE, rotation, 0, 0)
+        let (bx, by, bz) = (dx + x, dy + y, dz + z)
+        match processed_read(f, processors, info.state, t.data_of(info), bx, by, bz) {
+            BlockRead.Processed => add_chunk(mut out, bx >> 4, bz >> 4),
+            BlockRead.Set => set.push((bx >> 4, bz >> 4)),
+            BlockRead.Dropped => {},
         }
-        let (dx, _, dz) = transform(info.x, info.y, info.z, MIRROR_NONE, rotation, 0, 0)
-        add_chunk(mut out, (dx + x) >> 4, (dz + z) >> 4)
+    }
+    for (cx, cz) in set {
+        add_chunk(mut out, cx, cz)
     }
     for en in t.entities {
         let (dx, _, dz) = transform(en.bx, en.by, en.bz, MIRROR_NONE, rotation, 0, 0)
@@ -170,6 +177,77 @@ fn add_chunk(out: mut List<(i32, i32)>, cx: i32, cz: i32) {
     if not out.contains((cx, cz)) {
         out.push((cx, cz))
     }
+}
+
+/// How a template's block comes to read the level's chunk where it's placed (CAL-575).
+pub enum BlockRead {
+    /// A processor reads the level there as it comes to it.
+    Processed
+    /// It's read as it's set, no processor having read there.
+    Set
+    /// A processor drops it before any reads there, so it's never read.
+    Dropped
+}
+
+/// What the `processors` make of a template's block of the state `state` and data `data`
+/// placed at x, y, z, as `processBlockInfos` runs them in turn (CAL-575): `Processed` at the
+/// first that reads the level there, `getBlockState` for a `rule`, `protected_blocks` or
+/// `lava_submerged_block`, `getHeight` for `gravity`; `Dropped` where one drops it before that,
+/// `block_ignore` by its block, `JigsawReplacementProcessor` where its final state is structure
+/// void or doesn't parse, or `block_rot` by the chance its place seeds; else `Set`. A jigsaw
+/// goes on as its final state. `block_age` and `blackstone_replace` neither read nor drop, and
+/// `capped` runs its delegate only after them all, `finalizeProcessing`.
+pub fn processed_read(f: Facts, processors: List<Processor>, state: u32, data: JavaHashMap<String, Tag>?, x: i32, y: i32, z: i32) -> BlockRead {
+    var now = state
+    for p in processors {
+        match p {
+            Processor.Ignore(blocks) => {
+                if f.in_set(now, blocks) {
+                    return BlockRead.Dropped
+                }
+            },
+            Processor.JigsawReplacement => {
+                let jigsaw = match f.named_block(String("jigsaw")) {
+                    ok(b) => b,
+                    err(_) => continue,
+                }
+                if f.block(now) != jigsaw {
+                    continue
+                }
+                var text = String("minecraft:air")
+                if let m = data {
+                    if let Tag.Str(t) = m.find("final_state") {
+                        text = t.copy()
+                    }
+                }
+                let replaced = parse_state(f, text) else return BlockRead.Dropped
+                match f.named_block(String("structure_void")) {
+                    ok(void) => {
+                        if f.block(replaced) == void {
+                            return BlockRead.Dropped
+                        }
+                    },
+                    err(_) => {},
+                }
+                now = replaced
+            },
+            Processor.Rot { blocks, integrity } => {
+                var applies = true
+                if let set = blocks {
+                    applies = f.in_set(now, set)
+                }
+                if applies {
+                    var seeded = LegacyRandom.new(position_seed(x, y, z))
+                    if not (seeded.next_float() <= integrity) {
+                        return BlockRead.Dropped
+                    }
+                }
+            },
+            Processor.Rules(_) | Processor.Protected(_) | Processor.LavaSubmerged | Processor.Gravity { .. } => return BlockRead.Processed,
+            _ => {},
+        }
+    }
+    return BlockRead.Set
 }
 
 // `StructurePoolElement.place` of each kind.
@@ -194,6 +272,20 @@ fn place_element<T: RandomSource>(g: Gen, w: StructureWorld, c: ElementCache, r:
     }
     // A single element, or a legacy one, which ignores air too.
     let t = c.templates.get(e.location) else fail Thrown { exception: "IllegalStateException", message: "the template {e.location} wasn't loaded" }
+    let processors = try element_processors(f, c, e)
+    let waterlogging = if e.liquid >= 0 { e.liquid == 1 } else { not ignore_waterlogging }
+    let s = Settings { rotation: rotation, bounds: some(area), known_shape: true, waterlogging: waterlogging, processors: processors, finalize_entities: true }
+    // Data markers are run through the processors too, but a single element does nothing with
+    // them.
+    return try place_in_world(env, mut r, w.templates.list[t].value, x, y, z, ref_x, ref_y, ref_z, s, mut random, 18)
+}
+
+// The processors of the single or legacy element `e`, in the order `getSettings` adds them:
+// structure blocks ignored, unless it's legacy; jigsaws replaced by their final states,
+// `JigsawReplacementProcessor`; its own list's; gravity onto the surface where it isn't rigid,
+// its projection's; and, where it's legacy, air and structure blocks ignored last,
+// `STRUCTURE_AND_AIR`.
+fn element_processors(f: Facts, c: ElementCache, e: Element) -> List<Processor> ! Thrown {
     let structure_block = i32.wrap(try f.named_block(String("structure_block")))
     let legacy = e.kind == ElementKind.Legacy
     var processors = List<Processor>()
@@ -216,9 +308,5 @@ fn place_element<T: RandomSource>(g: Gen, w: StructureWorld, c: ElementCache, r:
     if legacy {
         processors.push(Processor.Ignore(BlockSet.of([i32.wrap(f.ids.air), structure_block], f.block_count)))
     }
-    let waterlogging = if e.liquid >= 0 { e.liquid == 1 } else { not ignore_waterlogging }
-    let s = Settings { rotation: rotation, bounds: some(area), known_shape: true, waterlogging: waterlogging, processors: processors, finalize_entities: true }
-    // Data markers are run through the processors too, but a single element does nothing with
-    // them.
-    return try place_in_world(env, mut r, w.templates.list[t].value, x, y, z, ref_x, ref_y, ref_z, s, mut random, 18)
+    return processors
 }
