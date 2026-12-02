@@ -1162,6 +1162,12 @@ pub struct Level {
     reported: Set<String> = Set<String>()
     /// Its debug views, `debugSynchronizers` (CAL-505).
     pub debug_views: DebugViews = DebugViews()
+    /// Whether the server's running a task, a packet or a command, `runningTask`, so a point of
+    /// interest a block's change takes out or adds waits for the task's end, `server.execute`;
+    /// and those waiting, each at its place with the old state's type and the new one's, -1 for
+    /// none (CAL-604).
+    pub in_task: bool = false
+    pub pois_due: List<(BlockPos, i32, i32)> = List<(BlockPos, i32, i32)>()
     events: List<Heard> = List<Heard>()
     // The block ticks running this tick, as `LevelTicks.tick` collects them, `toRunThisTick`, with
     // the next to run, and those still to run, `toRunThisTickSet`, which `willTickThisTick` makes
@@ -6482,14 +6488,23 @@ impl Level {
             return
         }
         for pos in updates {
-            var value: DebugValue? = none
-            if let held = self.pois {
-                if let r = held.record_at(pos) {
-                    value = some(poi_value(r))
-                }
-            }
-            self.debug_poi_sent(pos, value)
+            self.debug_poi_told(pos)
         }
+    }
+
+    /// The point of interest at `pos` as it is now sent the debug view `pois`, none where it's
+    /// gone, `onPoiTicketCountChanged`, while the debug views are awake (CAL-505, CAL-604).
+    pub fn debug_poi_told(mut self, pos: BlockPos) {
+        if not self.debug_views.awake {
+            return
+        }
+        var value: DebugValue? = none
+        if let held = self.pois {
+            if let r = held.record_at(pos) {
+                value = some(poi_value(r))
+            }
+        }
+        self.debug_poi_sent(pos, value)
     }
 
     /// What the dimension's `poi` folder's thread has done since this was last asked.
@@ -10032,28 +10047,17 @@ impl BlockLevel for Level {
             self.update_indirect_shapes(f, state, x, y, z, shape_flags, limit - 1)
         }
         // `updatePOIOnBlockStateChange`: a point of interest of the old state's type taken out,
-        // and one of the new state's added, where they differ (CAL-160).
+        // and one of the new state's added, where they differ (CAL-160), each through
+        // `server.execute`, which runs it at once but in a task, where it waits for the task's
+        // end (CAL-604).
         let was = f.poi(old)
         let is = f.poi(now)
         if was != is {
             let at = BlockPos { x: x, y: y, z: z }
-            var lines = List<Entry>()
-            if was >= 0 {
-                var pois = self.lend_pois()
-                pois.remove(at, mut lines)
-                self.give_back_pois(pois)
-                self.debug_poi_removed(at)
-            }
-            if is >= 0 {
-                var pois = self.lend_pois()
-                let added = pois.add(at, is, mut lines)
-                self.give_back_pois(pois)
-                if added {
-                    self.debug_poi_added(at)
-                }
-            }
-            for e in lines {
-                self.lines.push(e.copy())
+            if self.in_task {
+                self.pois_due.push((at, was, is))
+            } else {
+                self.poi_changed(at, was, is)
             }
         }
         return true
@@ -11211,6 +11215,29 @@ fn flag_of(tags: JavaHashMap<String, Tag>, name: str) -> bool {
 }
 
 impl Level {
+    /// The point of interest at `at` of the type `was` taken out, and one of the type `is` added,
+    /// where each is one, -1 none, `updatePOIOnBlockStateChange`'s tasks (CAL-160, CAL-604).
+    pub fn poi_changed(mut self, at: BlockPos, was: i32, is: i32) {
+        var lines = List<Entry>()
+        if was >= 0 {
+            var pois = self.lend_pois()
+            pois.remove(at, mut lines)
+            self.give_back_pois(pois)
+            self.debug_poi_removed(at)
+        }
+        if is >= 0 {
+            var pois = self.lend_pois()
+            let added = pois.add(at, is, mut lines)
+            self.give_back_pois(pois)
+            if added {
+                self.debug_poi_added(at)
+            }
+        }
+        for e in lines {
+            self.lines.push(e.copy())
+        }
+    }
+
     // `sendBlockUpdated`, with `UPDATE_CLIENTS`, in a chunk that ticks: the block kept for the
     // broadcast after the chunks tick, through `ChunkHolder.blockChanged` (D321).
     fn sent_block(mut self, pos: ChunkPos, x: i32, y: i32, z: i32, old: u32, now: u32, flags: i32) {

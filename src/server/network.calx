@@ -2190,6 +2190,10 @@ enum Queued {
     /// (CAL-165).
     Suggest(usize)
     Mode(usize, GameType)
+    /// A point of interest a block's change in a task took out or added, in the level, at its
+    /// place, of the old state's type and the new one's, -1 for none, `server.execute`'s
+    /// (CAL-604).
+    Poi(usize, BlockPos, i32, i32)
 }
 
 // Every command, and the entity types a selector may name (CAL-165).
@@ -5010,6 +5014,13 @@ impl Network {
             self.levels[d].debug_views.ready()
             self.levels[d].debug_views.server_enabled = on.copy()
         }
+        // What entities ask as the blocks they're inside act on them, `checkInsideBlocks`, which
+        // sends what they meet as they meet them (CAL-604).
+        if let lent = self.living_facts.take() {
+            var lf = lent
+            lf.inside_debug = on[usize.wrap(DEBUG_ENTITY_BLOCK_INTERSECTIONS)]
+            self.living_facts = some(lf)
+        }
     }
 
     // `LevelDebugSynchronizers.tick` of the level `d`, as its tick ends (CAL-505): whether its
@@ -5018,7 +5029,6 @@ impl Network {
     // to sleep, forgotten; then, awake, each synchronizer's tick.
     fn debug_level_tick(mut self, d: usize) {
         self.levels[d].debug_views.ready()
-        self.debug_intersections_sent(d)
         self.levels[d].debug_views.neighbors = self.levels[d].debug_views.on(DEBUG_NEIGHBOR_UPDATES)
         let enabled = self.levels[d].debug_views.server_enabled.copy()
         var any = false
@@ -5045,43 +5055,15 @@ impl Network {
         }
     }
 
-    // As the level `d`'s tick starts with the server's players asking for the debug view
-    // `entity_block_intersections` where they didn't as it last started, the moves its entities
-    // made before forgotten (CAL-505).
-    fn debug_intersections_primed(mut self, d: usize) {
-        self.levels[d].debug_views.ready()
-        let on = self.levels[d].debug_views.server_on(DEBUG_ENTITY_BLOCK_INTERSECTIONS)
-        if on and not self.levels[d].debug_views.intersections_primed {
-            var es = self.take_entities(d)
-            _ = es.list.fresh_moves(false)
-            self.put_entities(d, es)
-        }
-        self.levels[d].debug_views.intersections_primed = on
-    }
-
-    // What the level `d`'s entities met as the blocks they were inside acted on them this tick,
-    // in their order, while the server's players ask for `entity_block_intersections`,
-    // `checkInsideBlocks`: each block's to those who track its chunk and ask for it, where the
-    // level has any who do, `sendBlockValue` (CAL-505).
-    fn debug_intersections_sent(mut self, d: usize) {
-        if not self.levels[d].debug_views.server_on(DEBUG_ENTITY_BLOCK_INTERSECTIONS) {
-            return
-        }
-        var es = self.take_entities(d)
-        let moved = es.list.fresh_moves(true)
-        self.put_entities(d, es)
+    // `debugBlockIntersection` of each block met, `met`, in the level `d`, to those who track its
+    // chunk and ask for it, where the level has any who do, `sendBlockValue` (CAL-505): after
+    // what the level has to send of what came before, the sounds and game events of the tick
+    // they're met in (CAL-604).
+    fn debug_intersections_of(mut self, d: usize, met: List<(BlockPos, i32)>) {
         if not self.levels[d].debug_views.on(DEBUG_ENTITY_BLOCK_INTERSECTIONS) {
             return
         }
-        let f = self.block_facts(d) else return
-        for (moves, width, high, fall) in moved {
-            let met = intersections(f, self.levels[d], moves, width, high, fall)
-            self.debug_intersections_of(d, met)
-        }
-    }
-
-    // `debugBlockIntersection` of each block met, `met`, in the level `d` (CAL-505).
-    fn debug_intersections_of(mut self, d: usize, met: List<(BlockPos, i32)>) {
+        self.send_level_events(d)
         for (p, kind) in met {
             let packet = encode_play(ClientboundDebugBlockValue { pos: p, update: DebugUpdate { subscription: DEBUG_ENTITY_BLOCK_INTERSECTIONS, value: some(DebugValue.Intersection(kind)) } })
             self.debug_heard(d, DebugSent { chunk: p.chunk(), live: true, sync: usize.wrap(DEBUG_ENTITY_BLOCK_INTERSECTIONS), packet: packet })
@@ -5906,7 +5888,6 @@ impl Network {
     // ticks, raids, stale tickets' purge, chunks' own ticks, block events, empty time, dragon
     // fight, block entities, or entities but players and what carries one.
     fn tick_level(mut self, d: usize) {
-        self.debug_intersections_primed(d)
         let runs = self.tick_rate.runs
         // The clock, which seeds a structure block's randoms where its seed is 0, and the
         // templates the levels saved, which every level has (CAL-415).
@@ -20273,6 +20254,11 @@ impl Network {
                 return all
             },
             Shown.ReleasePoi((dimension, at, kinds)) => self.release_poi_in(dimension, at, kinds),
+            // What it met as the blocks it was inside acted on it, sent as it met them (CAL-604).
+            Shown.Intersected(met) => self.debug_intersections_of(d, met),
+            // A point of interest a behavior of its told the debug view `pois` of, `updatePoi`
+            // (CAL-604).
+            Shown.PoiTold(pos) => self.levels[d].debug_poi_told(pos),
             Shown.IronGolemGift(golem) => {
                 // The poppy an iron golem gave a copper golem, `OfferFlowerGoal.stop` (CAL-488):
                 // its equip sound heard at once, then its game event.
@@ -40784,7 +40770,7 @@ impl Network {
         let (lf, m, t) = lent
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
         let stepped = body.step_on_block(f, t, self.levels[d])
-        let moves = body.final_moves()
+        let moves = body.final_moves(0)
         body_back(mut con, body)
         self.living_facts = some(lf)
         self.movement = some(m)
@@ -55160,6 +55146,7 @@ impl Network {
             }
             self.sequences_to(con.player.dim)
             self.playing_slot = some(slot)
+            self.task_begun()
             var open = match s.packet {
                 Inbound.Configuration(p) => self.configuration_packet(mut con, p, now),
                 Inbound.Play(p) => self.play_packet(mut con, p, now),
@@ -55178,8 +55165,30 @@ impl Network {
             self.connections[slot] = some(con)
             self.attack_deferred()
             self.kill_deferred()
+            self.task_ended()
             self.run_queued()
             self.flush()
+        }
+    }
+
+    // A task of the server's begun, a packet handled or what one queued run, `runningTask`
+    // (CAL-604): what its levels' blocks' changes do to their points of interest waits.
+    fn task_begun(mut self) {
+        for d in 0..self.levels.len() {
+            self.levels[d].in_task = true
+        }
+    }
+
+    // The task ended: what waited of its levels' points of interest queued after what's queued
+    // already, as `server.execute` queues it (CAL-604).
+    fn task_ended(mut self) {
+        for d in 0..self.levels.len() {
+            self.levels[d].in_task = false
+            let due = self.levels[d].pois_due.copy()
+            self.levels[d].pois_due.clear()
+            for (at, old_kind, new_kind) in due {
+                self.queued.push_last(Queued.Poi(d, at, old_kind, new_kind))
+            }
         }
     }
 
@@ -55231,7 +55240,9 @@ impl Network {
             match q {
                 Queued.Command(slot, input, signed) => {
                     if let source = self.player_source(slot) {
+                        self.task_begun()
                         self.run_command(source, input, signed)
+                        self.task_ended()
                         commands = true
                     }
                 },
@@ -55241,10 +55252,18 @@ impl Network {
                     }
                 },
                 Queued.Mode(slot, mode) => {
+                    self.task_begun()
                     if self.change_mode(slot, mode) {
                         if let source = self.player_source(slot) {
                             self.log_mode_change(source, slot, mode)
                         }
+                    }
+                    self.task_ended()
+                },
+                Queued.Poi(d, at, old_kind, new_kind) => {
+                    if d < self.levels.len() {
+                        self.levels[d].poi_changed(at, old_kind, new_kind)
+                        self.send_level_events(d)
                     }
                 },
             }
