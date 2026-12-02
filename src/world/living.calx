@@ -369,6 +369,18 @@ pub enum Shown {
     /// The container block a hopper minecart pulls from, at its place, its level's to have it
     /// pull from, `suckInItems` (CAL-388).
     CartPull((i32, i32, i32))
+    /// A hopper minecart with a loot table about to take in an item entity, its level's to make its
+    /// loot and have it take them in, `suckInItems` (CAL-490).
+    CartLoot
+    /// An end crystal broken by cactus in its tick, its UUID, where it was and whether it's
+    /// silent, its level's to take it out, set off its explosion and tell its dragon fight,
+    /// `hurtServer` (CAL-490).
+    Shattered(((i64, i64), (f64, f64, f64), bool))
+    /// A living entity's waypoint as its tick ends, its level's locator bar's to look at again
+    /// (CAL-490): whether it moved, `setPosRaw`'s `updateWaypoint`, and whether its
+    /// `waypoint_transmit_range` changed, `onAttributeUpdated`'s `trackWaypoint` or
+    /// `untrackWaypoint`.
+    Waypoint((bool, bool))
     /// A command block minecart's command, its level's to run, `performCommand` (CAL-388).
     CartCommand
     /// A spawner minecart's spawner's tick, its level's to run, `BaseSpawner.serverTick` (CAL-388).
@@ -1241,6 +1253,8 @@ pub struct LivingFacts {
     /// The sulfur cube archetypes, `sulfur_cube_archetype`'s, in its order (CAL-402).
     pub archetypes: List<Archetype>
     pub tempt_range: u32
+    /// The attribute `waypoint_transmit_range`, which a living entity's tick end reads (CAL-490).
+    pub waypoint_transmit: u32
     /// The blocks `minecraft:climbable` and `minecraft:crystal_sound_blocks` hold, and those a
     /// player's steps sound of over what they stand on, `minecraft:inside_step_sound_blocks`, and
     /// with it, `minecraft:combination_step_sound_blocks` (D421).
@@ -1443,6 +1457,7 @@ impl LivingFacts {
             tempting: Temptations.vanilla(),
             archetypes: List<Archetype>(),
             tempt_range: attribute("tempt_range"),
+            waypoint_transmit: attribute("waypoint_transmit_range"),
             climbable: f.tag_or_empty(String("minecraft:climbable")),
             teleport_onto: f.tag_or_empty(String("minecraft:entities_can_teleport_to")),
             enderman_avoids: f.tag_or_empty(String("minecraft:enderman_does_not_teleport_to")),
@@ -1822,6 +1837,9 @@ pub struct Living {
     /// sounds of its tick it had played as it showed each, for the server to send among them.
     pub shown: List<Shown> = List<Shown>()
     pub shown_after: List<usize> = List<usize>()
+    /// How many of its tick's sounds it had played as its own move last put it somewhere else
+    /// this tick, where `setPosRaw` looks at its waypoint again (CAL-490).
+    pub moved_heard: usize? = none
 }
 
 impl Living {
@@ -3370,7 +3388,8 @@ impl Living {
             self.data.set(TICKS_FROZEN, Value.Number(0))
         } else if kind == FIRE_IGNITE {
             let immune = self.fire_immune
-            if self.body.fire_ignite(immune, added) {
+            let lit = self.burning(160)
+            if self.body.fire_ignite_for(immune, added, lit) {
                 self.data.set(TICKS_FROZEN, Value.Number(0))
             }
         } else if kind == LAVA_IGNITE {
@@ -3388,10 +3407,36 @@ impl Living {
         return self.body.player and not self.fire_immune and self.body.fire >= 0
     }
 
-    /// `igniteForTicks`: on fire for `ticks` where it has less left, its freezing let go.
+    /// Its waypoint as its tick ends, of the attributes its tick's end refreshed, `updated`,
+    /// after `heard` of its tick's sounds (CAL-490): where it transmits one, or its transmitting
+    /// range changed, `Shown.Waypoint`, for its level's locator bar, with whether it moved this
+    /// tick, from where it was as its tick began.
+    pub fn waypoint_at_end(mut self, lf: LivingFacts, updated: List<u32>, heard: usize) {
+        let moved_at = self.moved_heard.take()
+        let transmit = lf.waypoint_transmit
+        let changed = updated.contains(transmit)
+        if not changed and not (self.attributes.value(transmit) > 0.0) {
+            return
+        }
+        let went = self.body.x != self.body.xo or self.body.y != self.body.yo or self.body.z != self.body.zo
+        // Among its sounds where its own move last put it somewhere else, as `setPosRaw` looks
+        // at it then; where its range changed, or something else moved it, as its tick ends.
+        let at = if changed { heard } else { moved_at ?? heard }
+        self.show(Shown.Waypoint((went, changed)), at)
+    }
+
+    /// `igniteForTicks`: on fire for `ticks` where it has less left, as long as its burning time
+    /// makes them, `burning`, its freezing let go.
     pub fn ignite_for_ticks(mut self, ticks: i32) {
-        self.body.ignite_for(ticks)
+        let lit = self.burning(ticks)
+        self.body.ignite_for(lit)
         self.data.set(TICKS_FROZEN, Value.Number(0))
+    }
+
+    /// `LivingEntity.igniteForTicks`'s ticks of fire for `ticks`: as many times its
+    /// `burning_time`, rounded up, `Mth.ceil` (CAL-490), as fire protection shortens them.
+    pub fn burning(self, ticks: i32) -> i32 {
+        return i32.saturate((f64(ticks) * self.attributes.value(attribute("burning_time"))).ceil())
     }
 
     /// The end of `applyEffectsFromBlocks` (D434), `was` what `fire_before` kept, as its body's
@@ -3972,7 +4017,13 @@ impl Living {
         let (sx, sy, sz) = self.body.unstuck_move(dx, dy, dz)
         // Only its own moves and its player's are backed off an edge, not a piston's push (CAL-445).
         let (bx, bz) = if self.body.no_physics or self.body.noclip >= 0 { (sx, sz) } else { self.backed_off(f, m, blocks, sx, sy, sz) }
+        let (px, py, pz) = (self.body.x, self.body.y, self.body.z)
         let went = self.body.collide_move(f, m, t, blocks, bx, sy, bz) else return
+        if self.body.x != px or self.body.y != py or self.body.z != pz {
+            // Its waypoint's looked at as `move` sets where it is, `setPosRaw`, before its fall's
+            // and its steps' sounds (CAL-490).
+            self.moved_heard = some(sounds.len())
+        }
         if self.body.owned {
             self.fall_checks(lf, f, m, t, blocks, went, fast_lava, mut sounds)
         }
@@ -5282,6 +5333,8 @@ impl ArmorStand {
     /// its own, what it's inside, `inside`, then its freezing; its body turned as it's turned, and
     /// the turns kept near.
     pub fn tick<B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+        // A move before its tick counts among no sounds of this one (CAL-490).
+        self.living.moved_heard = none
         // `SwingState.tick`, first of `baseTick`: its swing's ticks counted, gone once past its
         // length (CAL-165).
         if self.swing_duration >= 0 {
@@ -5336,6 +5389,7 @@ impl ArmorStand {
         if not updated.is_empty() and updated.contains(attribute_id(String("scale")) ?? 0) {
             self.rescaled(f, m, blocks)
         }
+        self.living.waypoint_at_end(lf, updated, sounds.len())
         self.living.tick_end()
     }
 

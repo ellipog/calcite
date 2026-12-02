@@ -7440,6 +7440,28 @@ impl Network {
         if con.player.dim == d {
             out.push(beacon_of(con, self.waypoint_color(con)))
         }
+        // Each other living entity's whose waypoint's tracked there, where its entities are in
+        // place (CAL-490).
+        if let es = self.entities[d] {
+            for b in mob_beacons(es) {
+                out.push(b.copy())
+            }
+        }
+        return out
+    }
+
+    // What the locator bar asks of each player in the level `d`, and of each other living entity
+    // whose waypoint's tracked there, among its entities `es` (CAL-490).
+    fn level_beacons(self, d: usize, es: LevelEntities) -> List<Beacon> {
+        var out = List<Beacon>()
+        for slot in self.level_slots(d) {
+            if let c = self.connections[slot] {
+                out.push(beacon_of(c, self.waypoint_color(c)))
+            }
+        }
+        for b in mob_beacons(es) {
+            out.push(b.copy())
+        }
         return out
     }
 
@@ -7450,6 +7472,25 @@ impl Network {
             let packet = encode_play(ClientboundWaypoint { operation: t.operation, body: t.body.copy() })
             self.send_to_seen_with([t.receiver], packet, mut con)
         }
+    }
+
+    // Sends what the locator bar told each of its receivers, none taken out (CAL-490).
+    fn tell_waypoints_out(mut self, told: List<Told>) {
+        for t in told {
+            let packet = encode_play(ClientboundWaypoint { operation: t.operation, body: t.body.copy() })
+            self.send_to_seen([t.receiver], packet)
+        }
+    }
+
+    // `LivingEntity.onRemoval`'s `untrackWaypoint` of the entity `id`, not a player, as it's gone
+    // from the level whose entities are `es` (CAL-490): each receiver linked to it told it's gone.
+    fn waypoint_gone(mut self, es: mut LevelEntities, id: i32) {
+        if not es.waypoints.is_other(id) {
+            return
+        }
+        var out = List<Told>()
+        es.waypoints.untrack(id, mut out)
+        self.tell_waypoints_out(out)
     }
 
     // Takes the player of the entity ID `id` out of the sections of the level `d`'s entities, as
@@ -18673,8 +18714,10 @@ impl Network {
                 es.list.give_back_falling(p)
                 es = self.falling_gone(es, id)
                 self.on_land(d, e, block, (x, y, z), current, silent)
-                if data != none and f.has_block_entity(placed) {
-                    self.levels[d].unimplemented(String("A falling block's block entity data"))
+                if let Tag.Compound(tile) = data ?? Tag.End {
+                    if f.has_block_entity(placed) {
+                        self.falling_block_entity(d, x, y, z, tile)
+                    }
                 }
                 self.send_level_events(d)
                 return es
@@ -18694,6 +18737,27 @@ impl Network {
             es = self.falling_drop(es, d, block, at)
         }
         return es
+    }
+
+    // A landed falling block's `TileEntityData`, `given`, taken by the block entity it placed at x,
+    // y, z of the level `d`, where there's one (CAL-490): what it saves, `saveWithoutMetadata`,
+    // each of `given`'s keys put in over it, loaded, `loadWithComponents`, then changed,
+    // `setChanged` (a load that changes nothing leaves nothing to tell). Where Calcite can't load
+    // its type yet, it's said as missing.
+    fn falling_block_entity(mut self, d: usize, x: i32, y: i32, z: i32, given: JavaHashMap<String, Tag>) {
+        let Tag.Compound(saved) = self.levels[d].saved_block_entity(x, y, z) ?? Tag.End else return
+        var merged = saved.copy()
+        for (key, value) in given {
+            merged.insert(key.copy(), value.copy())
+        }
+        var items: Shared<ItemCodecs>? = none
+        if let set = self.commands {
+            items = set.tree.items.copy()
+        }
+        match self.levels[d].load_block_entity_input(x, y, z, merged, items, false) {
+            ok(_) => {},
+            err(what) => self.levels[d].unimplemented("A falling block's data loaded into {what}"),
+        }
     }
 
     // `discard` of the falling block `id` (CAL-243): gone from its level's entities, and, as its
@@ -19678,6 +19742,71 @@ impl Network {
                     }
                 }
                 self.send_level_events(d)
+                return all
+            },
+            Shown.CartLoot => {
+                // A hopper minecart with a loot table taking in an item entity (CAL-490): its loot
+                // made with no player, as `addItem` reads its first slot, `getItem`'s
+                // `unpackChestVehicleLootTable(null)`, then the item entities taken in, the one all
+                // taken in gone at once.
+                self.send_level_events(d)
+                self.put_entities(d, es)
+                self.fill_vehicle(d, id, none, 0.0f32)
+                var all = self.take_entities(d)
+                if let codecs = self.items.take() {
+                    let gone = all.list.cart_takes_near(id, codecs)
+                    self.items = some(codecs)
+                    if let g = gone {
+                        all = self.gone_now(all, d, g)
+                    }
+                }
+                self.send_level_events(d)
+                return all
+            },
+            Shown.Shattered((uuid, at, silent)) => {
+                // An end crystal cactus broke in its tick (CAL-490), `hurtServer`: gone,
+                // `remove(KILLED)`, its removal sent at once, then its explosion, cactus's damage
+                // having no one behind it, and its dragon fight told, `crystal_destroyed`.
+                self.send_level_events(d)
+                let lf = self.living_facts.take() else return es
+                let source = Damage.of(lf.damage, "cactus")
+                self.living_facts = some(lf)
+                let all = self.gone_now(es, d, id)
+                self.put_entities(d, all)
+                self.crystal_destroyed(d, CrystalGone { id: id, uuid: uuid, at: at, silent: silent, source: source, explodes: true })
+                self.send_level_events(d)
+                return self.take_entities(d)
+            },
+            Shown.Waypoint((moved, changed)) => {
+                // A living entity's waypoint as its tick ended (CAL-490). Where it transmits one
+                // and isn't tracked yet, it is, as its tracking started, `onTrackingStart`, with
+                // no links; then, where it moved, its links looked at again, `updateWaypoint`;
+                // then, where its range changed, it's tracked anew, `trackWaypoint`, or no more,
+                // `untrackWaypoint`, as `onAttributeUpdated` has it.
+                self.send_level_events(d)
+                var all = es
+                let (_, _, _, transmit, _) = all.list.waypoint_of(id) else return all
+                let sending = transmit > 0.0
+                if sending and not changed and not all.waypoints.is_source(id) {
+                    all.waypoints.add_source(id)
+                }
+                let bar = self.world.locator_bar
+                var out = List<Told>()
+                if moved and sending {
+                    let bs = self.level_beacons(d, all)
+                    all.waypoints.update_waypoint(id, bs, bar, mut out)
+                }
+                if changed {
+                    if sending {
+                        // Among the sources first, so it's among those looked at.
+                        all.waypoints.add_source(id)
+                        let bs = self.level_beacons(d, all)
+                        all.waypoints.track(id, bs, bar, mut out)
+                    } else {
+                        all.waypoints.untrack(id, mut out)
+                    }
+                }
+                self.tell_waypoints_out(out)
                 return all
             },
             Shown.Walls(boxes) => {
@@ -20791,8 +20920,9 @@ impl Network {
                     let ticks = 2 * i32.saturate(f64(difficulty).floor()) * 20
                     if let lit = self.connections[slot].take() {
                         var c = lit
-                        if c.player.fire < ticks {
-                            set_player_fire(mut c, ticks)
+                        let burning = player_burning(c, ticks)
+                        if c.player.fire < burning {
+                            set_player_fire(mut c, burning)
                         }
                         c.player.entity_data.set(TICKS_FROZEN, Value.Number(0))
                         self.connections[slot] = some(c)
@@ -22864,9 +22994,11 @@ impl Network {
                     if let lf = self.living_facts.take() {
                         let fire = con.player.fire
                         if burns {
-                            // `igniteForTicks`: the fire up to 5 seconds, and the freezing gone.
-                            if con.player.fire < 100 {
-                                set_player_fire(mut con, 100)
+                            // `igniteForTicks`: the fire up to 5 seconds, as their burning time
+                            // makes them, and the freezing gone.
+                            let burning = player_burning(con, 100)
+                            if con.player.fire < burning {
+                                set_player_fire(mut con, burning)
                             }
                             con.player.entity_data.set(TICKS_FROZEN, Value.Number(0))
                         }
@@ -28869,9 +29001,11 @@ impl Network {
                     tags = some(lf.damage.tags_of(source.kind))
                     let fire = con.player.fire
                     if burns {
-                        // `igniteForTicks`: the fire up to 5 seconds, and the freezing gone.
-                        if con.player.fire < 100 {
-                            set_player_fire(mut con, 100)
+                        // `igniteForTicks`: the fire up to 5 seconds, as their burning time makes
+                        // them, and the freezing gone.
+                        let burning = player_burning(con, 100)
+                        if con.player.fire < burning {
+                            set_player_fire(mut con, burning)
                         }
                         con.player.entity_data.set(TICKS_FROZEN, Value.Number(0))
                     }
@@ -29405,6 +29539,8 @@ impl Network {
         self.send_level_events(d)
         self.bar_gone(seen, bar)
         self.send_to_seen(seen, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+        // Then its waypoint, `onRemoval` (CAL-490).
+        self.waypoint_gone(mut all, id)
         return all
     }
 
@@ -32287,9 +32423,12 @@ impl Network {
     // An item gone, `ChunkMap.removeEntity`: its tracker goes, and those who saw it are told.
     fn item_gone(mut self, es: mut LevelEntities, id: i32) {
         _ = es.tracked.remove(id)
-        let tr = es.trackers.remove(id) else return
-        self.bar_gone(tr.seen_by, tr.bar)
-        self.send_to_seen(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+        if let tr = es.trackers.remove(id) {
+            self.bar_gone(tr.seen_by, tr.bar)
+            self.send_to_seen(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+        }
+        // Then its waypoint, `onRemoval` (CAL-490).
+        self.waypoint_gone(mut es, id)
     }
 
     // `ChunkMap.removeEntity` of the player `id` from the level `d`: they go from each tracker
@@ -34485,25 +34624,7 @@ impl Network {
             // A hanging entity (CAL-354), its item and variant read as its chunk reads them.
             var t = lent
             let uuid = t.body.uuid
-            var item: Tag? = t.item.copy()
-            if m.contains("Item") {
-                item = none
-                if let codecs = self.items {
-                    if let stack = codecs.stack(m["Item"], true) {
-                        if count_of(stack.copy()) > 0 and stack_item(some(stack.copy())) != "minecraft:air" {
-                            item = some(stack)
-                        }
-                    }
-                }
-            }
-            var variant: (i32, String, i32, i32)? = none
-            if m.contains("variant") {
-                if let Tag.Str(name) = m["variant"] {
-                    variant = self.painting_variant_named(name.copy())
-                }
-            }
-            let sent = self.stack_sent(item.copy())
-            _ = t.load_onto(m, item, sent, variant, mut lines)
+            self.hanging_load(mut t, m, mut lines)
             t.body.uuid = uuid
             es.list.give_back_hanging(t)
         } else if let lent = es.list.lend_knot(id) {
@@ -34553,6 +34674,48 @@ impl Network {
         } else {
             self.put_entities(d, es)
         }
+        for e in lines {
+            self.logs.push(e.copy())
+        }
+    }
+
+    // `Entity.load` of the tag `m` onto the hanging entity `t` (CAL-354): its item and variant read
+    // as its chunk reads them, its item kept where `m` has none.
+    fn hanging_load(mut self, t: mut Hanging, m: JavaHashMap<String, Tag>, lines: mut List<Entry>) {
+        var item: Tag? = t.item.copy()
+        if m.contains("Item") {
+            item = none
+            if let codecs = self.items {
+                if let stack = codecs.stack(m["Item"], true) {
+                    if count_of(stack.copy()) > 0 and stack_item(some(stack.copy())) != "minecraft:air" {
+                        item = some(stack)
+                    }
+                }
+            }
+        }
+        var variant: (i32, String, i32, i32)? = none
+        if m.contains("variant") {
+            if let Tag.Str(name) = m["variant"] {
+                variant = self.painting_variant_named(name.copy())
+            }
+        }
+        let sent = self.stack_sent(item.copy())
+        _ = t.load_onto(m, item, sent, variant, mut lines)
+    }
+
+    // `TypedEntityData.loadInto` of `data` onto the hanging entity `h` (CAL-490): what it saves
+    // without its ID, `data` merged in, its stacks read, loaded onto it, `hanging_load`, its UUID
+    // kept.
+    fn hanging_takes_data(mut self, h: mut Hanging, data: JavaHashMap<String, Tag>) {
+        h.body.without_id = true
+        let saved = h.saved()
+        h.body.without_id = false
+        let Tag.Compound(whole) = merged_tag(saved, Tag.Compound(data.copy())) else return
+        let loaded = if self.items_ready() { self.stacks_read(whole) } else { whole }
+        let uuid = h.body.uuid
+        var lines = List<Entry>()
+        self.hanging_load(mut h, loaded, mut lines)
+        h.body.uuid = uuid
         for e in lines {
             self.logs.push(e.copy())
         }
@@ -35767,7 +35930,9 @@ impl Network {
     // A cloud's own particle that isn't a dragon's breath (CAL-366): its `custom_particle` read as
     // `ParticleTypes.CODEC` reads it, by the world's codecs, and shown with its options as its
     // type's stream codec writes them, `particle_bytes`, and kept as the codec writes it back.
-    // One that doesn't read stays unshown.
+    // One that doesn't read is none, `orElse(null)` (CAL-490), so the cloud shows its contents'
+    // colour and doesn't save it; one the stream codec can't write, a vibration's to an entity
+    // known only by its UUID, which vanilla's throws on, stays unshown.
     fn read_cloud_particle(mut self, cloud: mut EffectCloud) {
         if not cloud.particle_missing() {
             return
@@ -35781,13 +35946,19 @@ impl Network {
         let codecs = shared else return
         let parsed = match codecs.value.read(String("minecraft:particle"), given) {
             ok(v) => v,
-            err(_) => return,
+            err(_) => {
+                cloud.custom_particle = none
+                return
+            },
         }
-        let Tag.Compound(m) = parsed.copy() else return
-        if not m.contains("type") {
+        let Tag.Compound(m) = parsed.copy() else {
+            cloud.custom_particle = none
             return
         }
-        let Tag.Str(name) = m["type"].copy() else return
+        let Tag.Str(name) = (if m.contains("type") { m["type"].copy() } else { Tag.End }) else {
+            cloud.custom_particle = none
+            return
+        }
         let options = match self.particle_bytes(name.copy(), parsed) {
             ok(b) => b,
             err(_) => return,
@@ -35805,7 +35976,7 @@ impl Network {
         cloud.body.entered = self.entries
         self.read_cloud_particle(mut cloud)
         if cloud.particle_missing() {
-            self.levels[d].unimplemented(String("An area effect cloud's own particle, custom_particle"))
+            self.levels[d].unimplemented(String("An area effect cloud's own particle the stream codec can't write, custom_particle"))
         }
         let id = cloud.body.id
         var tr = Tracker.of_cloud(cloud.body, cloud.data.pack_non_default())
@@ -37014,7 +37185,8 @@ impl Network {
             let lit = con.player.fire + 1
             set_player_fire(mut con, lit)
             if con.player.fire == 0 {
-                set_player_fire(mut con, 160)
+                let burning = player_burning(con, 160)
+                set_player_fire(mut con, burning)
             }
             if let lf = self.living_facts.take() {
                 _ = self.hurt_player(mut con, lf, source, 5.0f32)
@@ -37731,8 +37903,7 @@ impl Network {
 
     // `Cushion.thunderHit` of the cushion `id` in the level `d` (CAL-469): where it's there and not
     // gone, killed, invulnerable or not, its removal sent, and its drops, `dropItem` caused by
-    // lightning, whose items would be unhurt for 20 ticks, `setInvulnerableTime`, which Calcite's
-    // items don't have, and which is said to be missing.
+    // lightning, its item unhurt for 20 ticks once it's added, `setInvulnerableTime` (CAL-490).
     fn kill_hanging_by_bolt(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
         var all = es
         let h = all.list.lend_hanging(id) else return all
@@ -37752,10 +37923,15 @@ impl Network {
         self.cushion_particles(d, gone)
         self.send_level_events(d)
         let dropped = self.hanging_dropped(d, gone, made, none, true)
-        if not dropped.is_empty() {
-            self.levels[d].unimplemented(String("An item a lightning bolt's cushion dropped unhurt for 20 ticks, setInvulnerableTime"))
+        var all_back = self.take_entities(d)
+        for item in dropped {
+            if let lent = all_back.list.lend(item) {
+                var e = lent
+                e.body.extras.insert(String("invulnerable_time"), Tag.Int(20))
+                all_back.list.give_back(e)
+            }
         }
-        return self.take_entities(d)
+        return all_back
     }
 
     // `Cushion.wouldSurviveAt` of a cushion's box `b` in the level `d` (CAL-469): something under
@@ -38007,9 +38183,6 @@ impl Network {
         if taken {
             return false
         }
-        if self.stack_component(held.copy(), String("minecraft:entity_data")) != none {
-            self.levels[d].unimplemented(String("A cushion's entity data from its stack, updateCustomEntityTag"))
-        }
         self.entity_ids += 1
         let id = self.entity_ids
         let seed = self.entity_seed(id)
@@ -38024,6 +38197,10 @@ impl Network {
         if let n = component_of(some(held.copy()), "minecraft:custom_name") {
             h.body.extras.insert(String("CustomName"), n.copy())
             h.data.set(CUSTOM_NAME, Value.Name(n.copy()))
+        }
+        // Then its entity data where it's a cushion's, `updateCustomEntityTag` (CAL-490).
+        if let data = typed_entity_data(held.copy(), "minecraft:cushion") {
+            self.hanging_takes_data(mut h, data)
         }
         let facing = f32.nearest((i32.saturate((f64(c.y_rot) / 90.0 + 0.5).floor()) & 3) * 90)
         h.body.x = px
@@ -38213,8 +38390,17 @@ impl Network {
                 }
             }
         }
-        if component_of(some(held.copy()), "minecraft:entity_data") != none {
-            self.levels[d].unimplemented(String("A hanging entity's item's entity data, updateCustomEntityTag"))
+        // Its entity data where it's of its type, `updateCustomEntityTag` (CAL-490). A frame's
+        // item read from it is put in by `setItem(item, false)`, which plays its add sound then,
+        // `ItemFrame.readAdditionalSaveData`, before it's known to survive.
+        if let data = typed_entity_data(held.copy(), h.type_name()) {
+            let gives_item = data.contains("Item")
+            self.hanging_takes_data(mut h, data)
+            if gives_item and h.item != none {
+                if let s = h.sound(h.add_item_sound()) {
+                    self.play_item_sound(d, s)
+                }
+            }
         }
         if not self.hanging_survives(d, es.list, h) {
             self.put_entities(d, es)
@@ -41568,21 +41754,50 @@ impl Network {
                 }
                 self.add_fangs(to, it)
             },
-            ReadEntity.Knot(_) => {
-                self.levels[d].unimplemented(String("An entity taken to another dimension that can't be read again there"))
-                return (false, none)
+            ReadEntity.Knot(k) => {
+                // Put there, then on the block the place is in, `reapplyPosition`'s
+                // `BlockAttachedEntity.setPos`, and there last tick, `setOldPosAndRot` (CAL-490).
+                var it = k
+                _ = portal_set(mut it.body, exit, way)
+                if portal {
+                    it.body.portal_process = some(way.portal)
+                }
+                it.snap()
+                it.body.xo = it.body.x
+                it.body.yo = it.body.y
+                it.body.zo = it.body.z
+                self.add_knot(to, it)
             },
-            ReadEntity.Hanging(_) => {
-                self.levels[d].unimplemented(String("An entity taken to another dimension that can't be read again there"))
-                return (false, none)
+            ReadEntity.Hanging(h) => {
+                // An item frame, a painting or a cushion, as a knot is, its box made again where
+                // it's put (CAL-490).
+                var it = h
+                _ = portal_set(mut it.body, exit, way)
+                if portal {
+                    it.body.portal_process = some(way.portal)
+                }
+                it.snap()
+                it.body.xo = it.body.x
+                it.body.yo = it.body.y
+                it.body.zo = it.body.z
+                self.add_hanging(to, it)
             },
-            ReadEntity.Bolt(_) => {
-                self.levels[d].unimplemented(String("An entity taken to another dimension that can't be read again there"))
-                return (false, none)
+            ReadEntity.Bolt(b) => {
+                // Made afresh there, as it saves nothing of its own (CAL-490).
+                var it = b
+                _ = portal_set(mut it.body, exit, way)
+                if portal {
+                    it.body.portal_process = some(way.portal)
+                }
+                self.add_bolt(to, it)
             },
-            ReadEntity.Omen(_) => {
-                self.levels[d].unimplemented(String("An entity taken to another dimension that can't be read again there"))
-                return (false, none)
+            ReadEntity.Omen(o) => {
+                var it = o
+                _ = portal_set(mut it.body, exit, way)
+                if portal {
+                    it.body.portal_process = some(way.portal)
+                }
+                self.add_omen(to, it)
             },
             ReadEntity.Prop(p) => {
                 // A marker, an interaction or a display (CAL-484).
@@ -45925,9 +46140,6 @@ impl Network {
         if blocked or taken or mine or self.player_meets(d, room) {
             return false
         }
-        if self.stack_component(held.copy(), String("minecraft:entity_data")) != none {
-            self.levels[d].unimplemented(String("An armor stand's entity data from its stack, updateCustomEntityTag"))
-        }
         self.entity_ids += 1
         let id = self.entity_ids
         let seed = self.entity_seed(id)
@@ -45949,7 +46161,25 @@ impl Network {
             a.living.body.extras.insert(String("CustomName"), n.copy())
             a.living.data.set(CUSTOM_NAME, Value.Name(n.copy()))
         }
-        let away = f32.nearest(i32.saturate(f64((wrap_degrees(c.y_rot - 180.0f32) + 22.5f32) / 45.0f32).floor())) * 45.0f32
+        // Then its entity data where it's an armor stand's, `updateCustomEntityTag`,
+        // `TypedEntityData.loadInto`: what it saves without its ID, the data merged in, its stacks
+        // read, loaded onto it, its UUID kept (CAL-490).
+        if let data = typed_entity_data(held.copy(), "minecraft:armor_stand") {
+            a.living.body.without_id = true
+            let saved = a.saved()
+            a.living.body.without_id = false
+            if let Tag.Compound(whole) = merged_tag(saved, Tag.Compound(data)) {
+                let loaded = if self.items_ready() { self.stacks_read(whole) } else { whole }
+                let uuid = a.living.body.uuid
+                var lines = List<Entry>()
+                _ = a.load_onto(lf, loaded, mut lines)
+                a.living.body.uuid = uuid
+                for e in lines {
+                    self.logs.push(e.copy())
+                }
+            }
+        }
+        let away =f32.nearest(i32.saturate(f64((wrap_degrees(c.y_rot - 180.0f32) + 22.5f32) / 45.0f32).floor())) * 45.0f32
         let (sx, sy, sz) = (a.living.body.x, a.living.body.y, a.living.body.z)
         a.living.snap_to(sx, sy, sz, away, 0.0f32)
         self.add_stand(d, a)
@@ -50738,7 +50968,7 @@ impl Network {
     // its sound; a sweep where it's whole, on the ground, not a knockback attack, their known
     // movement across within 2.5 times their speed, and their main hand's in `#swords`,
     // `isSweepAttack` (D417). At full strength, falling, off the ground, not on what's climbable,
-    // in water or sprinting, a critical hit, half again as much, which doesn't sweep,
+    // in water, blind, riding or sprinting, a critical hit, half again as much, which doesn't sweep,
     // `canCriticalAttack` (D418). Their weapon's enchantments add their damage to it,
     // `getEnchantedDamage`, at the attack's strength, past the damage it scales, which hurts with
     // it, a magic boost, where there's any to do (D438). A mace's smash, where they can smash,
@@ -50821,7 +51051,9 @@ impl Network {
         if smash {
             base = base + self.smash_bonus(d, con, held.copy(), enchanted, mut body, this)
         }
-        let crit = living and full and con.player.fall > 0.0 and not con.player.on_ground and not self.player_climbing(con, lf) and not con.player.in_water and not sprinting
+        // Not blind, `isMobilityRestricted`, nor riding, `isPassenger` (CAL-490).
+        let restricted = con.player.effects.has(BLINDNESS) or con.player.vehicle != none
+        let crit = living and full and con.player.fall > 0.0 and not con.player.on_ground and not self.player_climbing(con, lf) and not con.player.in_water and not restricted and not sprinting
         if crit {
             base = base * 1.5f32
         }
@@ -58972,13 +59204,14 @@ impl Network {
                                     }
                                 },
                                 Owner.Of(Picked.Entity(ed, eid)) => {
+                                    self.ready_inventory_of(ed, eid)
                                     let es = self.take_entities(ed)
                                     let (has, _) = es.list.entity_slot(eid, id)
                                     self.put_entities(ed, es)
                                     if has {
                                         refs.push(SlotRef { owner: 0, id: id, entity: some((ed, eid)) })
-                                    } else if id == 0 or id >= 300 {
-                                        self.levels[ed].unimplemented(String("item on the slots of an item, an arrow, an item frame, a villager's, piglin's or pillager's inventory, or a horse's"))
+                                    } else if id == 0 {
+                                        self.levels[ed].unimplemented(String("item on the slots of an item, an arrow or an item frame"))
                                     }
                                 },
                             }
@@ -59297,10 +59530,27 @@ impl Network {
         let (d, id) = r.entity else return self.player_slot_stack(r.owner, r.id)
         // A chest vehicle's loot unpacked first, with no player, `getChestVehicleItem` (CAL-386).
         self.fill_vehicle(d, id, none, 0.0f32)
+        self.ready_inventory_of(d, id)
         let es = self.take_entities(d)
         let (_, held) = es.list.entity_slot(id, r.id)
         self.put_entities(d, es)
         return held
+    }
+
+    // The inventory of the mob `id` of the level `d` read from what it saved, where it has one
+    // that's still to read, `ready_inventory`, as vanilla's is read as it's loaded, before `item`
+    // or a predicate reaches its slots (CAL-490).
+    fn ready_inventory_of(mut self, d: usize, id: i32) {
+        let f = self.block_facts(d) else return
+        var es = self.take_entities(d)
+        if let lent = es.list.lend_mob(id) {
+            var m = lent
+            if m.own_slot(300) != none {
+                m.ready_inventory(f)
+            }
+            es.list.give_back_mob(m)
+        }
+        self.put_entities(d, es)
     }
 
     // `getSlot(id).set(stack)` of the slot `r`: a player's, `put_player_slot`, or another
@@ -59339,10 +59589,11 @@ impl Network {
         }
         // A chest vehicle's loot unpacked first, with no player, `setChestVehicleItem` (CAL-386).
         self.fill_vehicle(d, id, none, 0.0f32)
+        let f = self.block_facts(d) else return false
         let items = self.items.take() else return false
         var es = self.take_entities(d)
         var sounds = List<EntitySound>()
-        let took = es.list.put_entity_slot(id, r.id, stack, items, mut sounds)
+        let took = es.list.put_entity_slot(f, id, r.id, stack, items, mut sounds)
         self.items = some(items)
         self.put_entities(d, es)
         _ = self.play_until(d, sounds, 0, sounds.len())
@@ -62153,6 +62404,10 @@ impl Network {
                     return none
                 }
                 let players = if asks.related { self.players_looted(d, asks) } else { List<(i32, LootEntity)>() }
+                // Its inventory read where its slots are asked (CAL-490).
+                if not asks.slots.is_empty() {
+                    self.ready_inventory_of(d, id)
+                }
                 let es = self.take_entities(d)
                 let e = es.list.loot_entity_asked(id, asks, 2, players)
                 self.put_entities(d, es)
@@ -62769,9 +63024,8 @@ impl Network {
     // clicked to teleport there and pointed at to say so; or `modify` of one entity's icon, its
     // style or its color, the entity a living one, else `argument.waypoint.invalid`, and its
     // waypoint untracked in the source's level and tracked again, `mutateIcon`, so each
-    // receiver there is linked to it anew as it is now; the source alone told. Only players'
-    // waypoints are tracked here: another living entity's icon is set and saved, but where
-    // vanilla tracks it, which a spectator would see and `list` would name, it isn't (D934).
+    // receiver there is linked to it anew as it is now; the source alone told. Another living
+    // entity's waypoint is tracked as a player's is (D934, CAL-490).
     fn waypoint_command(mut self, source: Source, action: own WaypointAction) -> i32 ! Failure {
         let d = source.dim
         let dimension = self.world.dims[d].id.to_string()
@@ -62792,7 +63046,22 @@ impl Network {
                 }
                 var names = List<Component>()
                 for id in ids {
-                    let slot = self.slot_of(id) else continue
+                    let slot = self.slot_of(id) else {
+                        // Another living entity's, its feedback name, as `getFeedbackDisplayName`
+                        // gives it, the same way (CAL-490).
+                        var found: ((i64, i64), (f64, f64, f64), bool, f64, Tag?)? = none
+                        if let es = self.entities[d] {
+                            found = es.list.waypoint_of(id)
+                        }
+                        let (_, (x, y, z), _, _, icon) = found else continue
+                        let (_, own_color) = icon_in(icon)
+                        var shown = self.picked_display_name(d, id)
+                        shown.style.click_event = some(ClickEvent.SuggestCommand("/execute in {dimension} run tp @s {mth_floor(x)} {mth_floor(y)} {mth_floor(z)}"))
+                        shown.style.hover_event = some(HoverEvent.ShowText(Box(Component.translatable("chat.coordinates.tooltip", []))))
+                        shown.style.color = some(TextColor.from_rgb(own_color ?? -1))
+                        names.push(shown)
+                        continue
+                    }
                     let held = self.player_holder(slot) else continue
                     let c = self.connections[slot] else continue
                     let (_, own_color) = icon_of(c)
@@ -62877,6 +63146,16 @@ impl Network {
                 if not living {
                     fail Failure.alone(Component.translatable("argument.waypoint.invalid", []))
                 }
+                // Its waypoint untracked in the source's level and tracked again, as a player's
+                // is, whether it transmits one or not (CAL-490).
+                var es = self.take_entities(d)
+                var out = List<Told>()
+                es.waypoints.untrack(id, mut out)
+                es.waypoints.add_source(id)
+                let bs = self.level_beacons(d, es)
+                es.waypoints.track(id, bs, self.world.locator_bar, mut out)
+                self.put_entities(d, es)
+                self.tell_waypoints_out(out)
             },
         }
         self.success(source, said, false)
@@ -65049,14 +65328,13 @@ impl Network {
     // `Entity.kill` and an armor stand's do, `remove(KILLED)`; an end crystal removed once its dragon
     // fight's told, `EndCrystal.kill`; a leash knot removed, `BlockAttachedEntity.kill`, its
     // leash's sound not heard, as only `dropItem` plays it, the mobs tied to it letting go as they
-    // tick. An ender dragon, which does more as it's killed, is said to be missing. A removal is
-    // sent at once, `gone_now`.
+    // tick; an ender dragon as `dragon_killed_by_command` has it. A removal is sent at once,
+    // `gone_now`.
     fn kill_entity(mut self, d: usize, id: i32) {
         let es = self.take_entities(d)
         if es.list.is_mob(id) {
             if es.list.mob(id).species == ENDER_DRAGON {
-                self.put_entities(d, es)
-                self.levels[d].unimplemented(String("An ender dragon killed by a command"))
+                self.dragon_killed_by_command(es, d, id)
                 return
             }
             let lf = self.living_facts.take() else {
@@ -65154,6 +65432,64 @@ impl Network {
         }
         let all = self.gone_now(es, d, id)
         self.put_entities(d, all)
+    }
+
+    // `EnderDragon.kill` of the ender dragon `id` of the level `d`, in `es` (CAL-490): it's gone at
+    // once, `remove(KILLED)`, with no death's ticks, drops or experience; then its `ENTITY_DIE`
+    // where it was, made by it; then, where it has a dragon fight and is that fight's dragon,
+    // `dragonUUID`, the fight told of it, `updateDragon`, its bar's progress its health over its
+    // most and its name where it's given one, then told it was killed, `setDragonKilled`, as at
+    // the end of its death's ticks, the items what its portal broke drops made.
+    fn dragon_killed_by_command(mut self, es: own LevelEntities, d: usize, id: i32) {
+        var all = es
+        let by = all.list.event_source(id)
+        var at = (0.0, 0.0, 0.0)
+        var told = false
+        var progress = 0.0f32
+        var named: Component? = none
+        if let lent = all.list.lend_mob(id) {
+            at = (lent.living.body.x, lent.living.body.y, lent.living.body.z)
+            let fought = match lent.dragon {
+                some(dr) => dr.fight,
+                none => false,
+            }
+            let (most, least) = lent.living.body.uuid
+            told = fought and match self.world.dims[d].fight {
+                some(f) => f.dragon == some(Uuid.new(most, least)),
+                none => false,
+            }
+            if let lf = self.living_facts {
+                progress = lent.living.health() / lent.living.max_health(lf)
+            }
+            if custom_name_of(lent.living) != none {
+                named = some(mob_display_name(lent))
+            }
+            all.list.give_back_mob(lent)
+        }
+        let after = self.gone_now(all, d, id)
+        self.put_entities(d, after)
+        self.post_by_entity(d, "minecraft:entity_die", at, by)
+        if not told {
+            return
+        }
+        if let had = self.world.dims[d].fight.take() {
+            var fight = had
+            fight.since_seen = 0
+            var sent = List<BossSent>()
+            if let shown = fight.bar.take() {
+                var bar = shown
+                bar.set_progress(progress, mut sent)
+                if let name = named {
+                    bar.set_name(name, mut sent)
+                }
+                fight.bar = some(bar)
+            }
+            self.world.dims[d].fight = some(fight)
+            self.send_boss(sent)
+        }
+        self.dragon_killed(d)
+        self.send_level_events(d)
+        self.make_drops(d)
     }
 
     // `ride`, `RideCommand` (CAL-165), of the one entity named. To mount the one vehicle named:
@@ -79897,6 +80233,13 @@ fn set_player_fire(con: mut Connection, ticks: i32) {
     con.player.fire = if con.player.abilities.invulnerable { ticks.min(1) } else { ticks }
 }
 
+// `LivingEntity.igniteForTicks`'s ticks of fire for the player for `ticks`: as many times their
+// `burning_time`, rounded up (CAL-490).
+fn player_burning(con: Connection, ticks: i32) -> i32 {
+    let at = attribute_id(String("minecraft:burning_time")) ?? 0
+    return i32.saturate((f64(ticks) * con.player.attributes.value(at)).ceil())
+}
+
 // What the server's move of the player's body `l` came to (D419): where it went, their motion,
 // whether they're on the ground and what they hit, the block they stand on and their fall, and
 // what's left of their random (D421); their fire, `set_player_fire`; the body kept for the next.
@@ -82430,6 +82773,25 @@ fn place_of(ids: List<String>, id: String) -> usize {
 }
 
 // The compound `base` with `nbt`, a compound, merged into it, `CompoundTag.merge`.
+// The stack `held`'s `entity_data` where it's of the type `kind`, without its `id`, as
+// `updateCustomEntityTag` takes it, `entity.getType() == entityData.type()` (CAL-490); none where
+// it has none or it's another type's. Only falling blocks and command block and spawner minecarts
+// need an operator, `onlyOpCanSetNbt`, which no item that calls this makes.
+fn typed_entity_data(held: own Tag, kind: str) -> JavaHashMap<String, Tag>? {
+    let Tag.Compound(given) = component_of(some(held), "minecraft:entity_data") ?? Tag.End else return none
+    if not given.contains("id") {
+        return none
+    }
+    let Tag.Str(id) = given["id"] else return none
+    let named = if id.contains(":") { id.copy() } else { "minecraft:{id}" }
+    if named != kind {
+        return none
+    }
+    var data = given.copy()
+    _ = data.remove("id")
+    return some(data)
+}
+
 fn merged_tag(base: own Tag, nbt: Tag) -> Tag {
     var m = match base {
         Tag.Compound(x) => x.copy(),
@@ -82722,27 +83084,45 @@ fn team_shown(t: Team) -> Component {
 // A player's waypoint icon, `locatorBarIcon`, as their saved data keeps it, `locator_bar_icon`:
 // its style, the default where it has none, and its color, where it has one (CAL-174).
 fn icon_of(con: Connection) -> (String, i32?) {
-    var style = String("minecraft:default")
-    var color: i32? = none
     if let data = con.player.data {
         if data.contains("locator_bar_icon") {
-            match data["locator_bar_icon"] {
-                Tag.Compound(m) => {
-                    if m.contains("style") {
-                        match m["style"] {
-                            Tag.Str(s) => style = s.copy(),
-                            _ => {},
-                        }
-                    }
-                    if m.contains("color") {
-                        color = m["color"].number_int()
-                    }
-                },
+            return icon_in(some(data["locator_bar_icon"].copy()))
+        }
+    }
+    return icon_in(none)
+}
+
+// A waypoint icon as it's kept, `locator_bar_icon`, where there's one: its style, the default
+// where it has none, and its color, where it has one (CAL-174, CAL-490).
+fn icon_in(icon: Tag?) -> (String, i32?) {
+    var style = String("minecraft:default")
+    var color: i32? = none
+    if let Tag.Compound(m) = icon.copy() ?? Tag.End {
+        if m.contains("style") {
+            match m["style"] {
+                Tag.Str(s) => style = s.copy(),
                 _ => {},
             }
         }
+        if m.contains("color") {
+            color = m["color"].number_int()
+        }
     }
     return (style, color)
+}
+
+// What the locator bar asks of each living entity but a player whose waypoint's tracked among
+// the entities `es` (CAL-490): it receives none, as only a player does, `isReceivingWaypoints`,
+// so it has no view; its icon its own, its color none where it has none, as mobs are on no team
+// here.
+fn mob_beacons(es: LevelEntities) -> List<Beacon> {
+    var out = List<Beacon>()
+    for id in es.waypoints.transmitters() {
+        let (uuid, (x, y, z), first, transmit, icon) = es.list.waypoint_of(id) else continue
+        let (style, color) = icon_in(icon)
+        out.push(Beacon { id: id, uuid: uuid, x: x, y: y, z: z, center_x: 0, center_z: 0, view: -1, spectator: false, first_tick: first, transmit: transmit, receive: 0.0, style: style, color: color })
+    }
+    return out
 }
 
 // The waypoint icon kept in `data`, `locator_bar_icon`, given the style `style` and the color

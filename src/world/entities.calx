@@ -33,7 +33,7 @@ import nbt.tag.{Tag}
 import random.taped.{TapedRandom}
 import registry.components.{ItemCodecs}
 import world.arrow.{Arrow, BlockStruck, OwnerView, Target}
-import world.attributes.{Attributes, Wearing, slot_names}
+import world.attributes.{Attributes, Wearing, attribute_id, slot_names}
 import world.body.{Body, BodyFacts, EntitySound, push_between}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource}
@@ -1846,6 +1846,22 @@ impl Entities {
         return raider_kind(m.species) and m.can_join_raid and m.raid == none and m.living.alive() and m.no_action_time <= 2400
     }
 
+    /// What the locator bar reads of the living entity `id`, a mob or an armor stand (CAL-490):
+    /// its UUID, where it is, whether it's on its first tick, how far it transmits a waypoint,
+    /// `waypoint_transmit_range`, and its icon as it keeps it, `locator_bar_icon`; none where it
+    /// isn't one here.
+    pub fn waypoint_of(self, id: i32) -> ((i64, i64), (f64, f64, f64), bool, f64, Tag?)? {
+        if not self.at.contains(id) {
+            return none
+        }
+        let slot = self.all[self.at[id]] else return none
+        return match slot {
+            Entity.Mob(m) => some(living_waypoint(m.living)),
+            Entity.Stand(a) => some(living_waypoint(a.living)),
+            _ => none,
+        }
+    }
+
     /// The mob `id`, which must be here and a mob.
     pub fn mob(self, id: i32) -> Mob {
         let slot = self.all[self.at[id]] else panic("no entity {id}")
@@ -2237,8 +2253,14 @@ impl Entities {
         }
         let i = self.at[id]
         let e = self.all[i].take() else return
+        // A living entity's 8 seconds as its burning time makes them (CAL-490).
+        let lit = match e {
+            Entity.Stand(a) => a.living.burning(160),
+            Entity.Mob(m) => m.living.burning(160),
+            _ => 160,
+        }
         var b = body_of(e)
-        thunder_fire(mut b)
+        thunder_fire(mut b, lit)
         self.all[i] = some(with_body(e, b))
     }
 
@@ -4928,9 +4950,10 @@ impl Entities {
 
     /// Whether the entity `id`, not a player, has the slot `slot` as `item` reaches it, and what's
     /// in it, `getSlot(slot).get()` (CAL-165): a chest or hopper minecart's or a chest boat's own
-    /// slots from 0, `getChestVehicleSlot` (CAL-386); a mob's or an armor stand's equipment,
-    /// `worn_index`. Its other slots, an item's, an arrow's, an inventory's or a horse's,
-    /// Calcite doesn't reach yet, which the caller says.
+    /// slots from 0, `getChestVehicleSlot` (CAL-386); a mob's own past its equipment, an
+    /// inventory's or a horse's, `Mob.own_slot` (CAL-490); a mob's or an armor stand's equipment,
+    /// `worn_index`. Its other slots, an item's, an arrow's or an item frame's, Calcite doesn't
+    /// reach yet, which the caller says.
     pub fn entity_slot(self, id: i32, slot: i32) -> (bool, Tag?) {
         if not self.at.contains(id) {
             return (false, none)
@@ -4946,6 +4969,11 @@ impl Entities {
                 return (true, p.item.copy())
             }
             return (false, none)
+        }
+        if let Entity.Mob(m) = e {
+            if let mine = m.own_slot(slot) {
+                return (true, m.own_slot_stack(mine))
+            }
         }
         let k = worn_index(slot) else return (false, none)
         return match e {
@@ -4975,10 +5003,28 @@ impl Entities {
     /// `createEquipmentSlotAccess`: the feet's, legs', chest's, body's and saddle's take only what's
     /// empty or equips there, `getEquipmentSlotForItem`, its equippable's slot where it may use it,
     /// `canUseSlot`, else the main hand's; then it's worn, `setItemSlot`, heard as `onEquipItem`
-    /// has it, with `items`' codecs. Whether it took it.
-    pub fn put_entity_slot<W: Wearing>(mut self, id: i32, slot: i32, stack: Tag?, items: W, sounds: mut List<EntitySound>) -> bool {
+    /// has it, with `items`' codecs. A mob's own slot past its equipment as `Mob.put_own_slot` sets
+    /// it, `f` its stacks' sizes (CAL-490). Whether it took it.
+    pub fn put_entity_slot<W: Wearing>(mut self, f: Facts, id: i32, slot: i32, stack: Tag?, items: W, sounds: mut List<EntitySound>) -> bool {
         if not self.at.contains(id) {
             return false
+        }
+        let place = self.at[id]
+        if let e = self.all[place].take() {
+            var took: bool? = none
+            self.all[place] = some(match e {
+                Entity.Mob(m) => {
+                    var t = m
+                    if let mine = t.own_slot(slot) {
+                        took = some(t.put_own_slot(f, mine, stack.copy()))
+                    }
+                    Entity.Mob(t)
+                },
+                other => other,
+            })
+            if let done = took {
+                return done
+            }
         }
         let (vehicle, _) = self.vehicle_slot(id, slot)
         if vehicle {
@@ -7043,10 +7089,11 @@ impl Entities {
     // `MinecartHopper.tryConsumeItems` of the minecart `id` after its tick (CAL-388): where it's a
     // hopper minecart, alive and enabled, `suckInItems`. With a container block where it pulls
     // from, the block 1.5 above it, `getBlockContainer`, or an entity container in the block's box
-    // about that place, `getEntityContainer`, its level's to have it pull from that; with a loot
-    // table of its own, that's said to be missing. Else the item entities in
-    // its suck box, 11 to 32 sixteenths above it, `getItemsAtAndAbove`, then those its box meets,
-    // a quarter wider across, each taken in till one's all taken in, `addItem`.
+    // about that place, `getEntityContainer`, its level's to have it pull from that. Else the item
+    // entities taken in, `cart_takes_near`; but with a loot table of its own, where one of them
+    // would be put in, alive with something in it, its level's to make its loot first, as its
+    // first slot's read, `getItem`'s `unpackChestVehicleLootTable(null)`, then take them in
+    // (CAL-490).
     fn hopper_cart_takes<B: CollisionBlocks, S: StackSizes>(mut self, id: i32, f: Facts, blocks: B, codecs: S) {
         let c = self.lend_cart(id) else return
         let takes = c.is_hopper() and c.enabled and not c.body.removed
@@ -7072,10 +7119,8 @@ impl Entities {
             self.keep_acted(id, bb, [Acted.CartPull((ax, ay, az))], [heard])
             return
         }
-        let suck = Aabb { min_x: x - 0.5, min_y: y + 0.6875, min_z: z - 0.5, max_x: x + 0.5, max_y: y + 2.0, max_z: z + 0.5 }
-        // Its own loot made as an item entity's first put in, which waits on its level's loot
-        // tables here (CAL-388).
         if looted {
+            let suck = Aabb { min_x: x - 0.5, min_y: y + 0.6875, min_z: z - 0.5, max_x: x + 0.5, max_y: y + 2.0, max_z: z + 0.5 }
             var near = false
             for item in self.find(suck, -1) {
                 near = near or self.item_alive(item)
@@ -7085,20 +7130,34 @@ impl Entities {
             }
             if near {
                 let heard = self.heard
-                self.keep_acted(id, bb, [Acted.Missing(String("A hopper minecart's loot table filled as it takes in an item entity"))], [heard])
+                self.keep_acted(id, bb, [Acted.CartLoot], [heard])
             }
             return
         }
+        _ = self.cart_takes_near(id, codecs)
+    }
+
+    /// The item entities the hopper minecart `id` takes in, `suckInItems` (CAL-388): those in its
+    /// suck box, 11 to 32 sixteenths above it, `getItemsAtAndAbove`, then those its box meets, a
+    /// quarter wider across, each taken in till one's all taken in, `addItem`. The one all taken
+    /// in, gone, where one was.
+    pub fn cart_takes_near<S: StackSizes>(mut self, id: i32, codecs: S) -> i32? {
+        let c = self.lend_cart(id) else return none
+        let (x, y, z) = (c.body.x, c.body.y, c.body.z)
+        let bb = c.body.bounding_box()
+        self.give_back_cart(c)
+        let suck = Aabb { min_x: x - 0.5, min_y: y + 0.6875, min_z: z - 0.5, max_x: x + 0.5, max_y: y + 2.0, max_z: z + 0.5 }
         for item in self.find(suck, -1) {
             if self.cart_takes_item(id, item, codecs) {
-                return
+                return some(item)
             }
         }
         for item in self.find(bb.inflate(0.25, 0.0, 0.25), -1) {
             if self.cart_takes_item(id, item, codecs) {
-                return
+                return some(item)
             }
         }
+        return none
     }
 
     /// How many mobs of the kind `species` have boxes meeting `b`, `getEntities` of their class
@@ -7476,9 +7535,37 @@ impl Entities {
             self.player_pushes.push((other, xa / 4.0, za / 4.0))
             return
         }
+        // An armor stand's as `Entity.push` has it (CAL-490).
+        if let lent = self.lend_stand(other) {
+            var s = lent
+            s.living.body.push(xa / 4.0, 0.0, za / 4.0)
+            self.give_back_stand(s)
+            return
+        }
         var o = self.lend_mob(other) else return
         o.living.body.push(xa / 4.0, 0.0, za / 4.0)
         self.give_back_mob(o)
+    }
+
+    // `ArmorStand.pushEntities` of the armor stand `id` (CAL-490), which ends its `aiStep`: the
+    // ridable minecarts its box meets, `RIDABLE_MINECARTS`, in the order `found` finds them, each
+    // within 0.2 of it squared, `distanceToSqr`, pushing it, `AbstractMinecart.push`, as
+    // `cart_pushed` has it, the stand pushed a quarter as far the other way. Nothing pushes it, as
+    // it isn't pushable, `isPushable`.
+    fn stand_pushes(mut self, id: i32) {
+        let b = self.body_at(id) else return
+        if b.removed {
+            return
+        }
+        for other in self.found(b.bounding_box(), id, CARTS) {
+            let c = self.lend_cart(other) else continue
+            let ridable = c.rideable() and not c.body.removed
+            let (dx, dy, dz) = (b.x - c.body.x, b.y - c.body.y, b.z - c.body.z)
+            self.give_back_cart(c)
+            if ridable and dx * dx + dy * dy + dz * dz <= 0.2 {
+                self.cart_pushed(other, id, b.x, b.z, false)
+            }
+        }
     }
 
     // `AbstractMinecart.push` of the minecart `cart` by the minecart `me` (CAL-315), as the old
@@ -9732,12 +9819,23 @@ impl Entities {
     // What the ender dragon `a` reads of its level's dragon fight as it ticks (D626), told before
     // its tick begins, as its death's tick, `tickDeath`, comes before its `aiStep`, which takes the
     // fight as its own where it's the fight's dragon: whether it is now, `dragonUUID`, the
-    // crystals the fight counts alive and whether a dragon was killed in it before.
+    // crystals the fight counts alive and whether a dragon was killed in it before. And the
+    // player it strafes where they're in another level now, the same object, as its strafe reads
+    // them where they are, `attackTarget` (CAL-490).
     fn fight_for(self, a: mut Mob) {
         var dr = a.dragon.take() else return
         dr.ours = self.fight and self.fight_dragon == some(a.living.body.uuid)
         dr.crystals = self.fight_crystals
         dr.killed_before = self.fight_killed_before
+        if let kept = dr.strafe_target.take() {
+            var p = kept
+            for each in self.away {
+                if each.id == p.id and each.object == p.object {
+                    p = each.copy()
+                }
+            }
+            dr.strafe_target = some(p)
+        }
         a.dragon = some(dr)
     }
 
@@ -11707,6 +11805,8 @@ impl Entities {
                 Acted.Leashed(holder) => Shown.Leashed(holder),
                 Acted.Hopper(at) => Shown.Hopper(at),
                 Acted.CartPull(at) => Shown.CartPull(at),
+                Acted.CartLoot => Shown.CartLoot,
+                Acted.Shattered(s) => Shown.Shattered(s),
                 Acted.CartCommand => Shown.CartCommand,
                 Acted.CartSpawner => Shown.CartSpawner,
                 Acted.KnotLeft(knot) => Shown.KnotLeft(knot),
@@ -11777,6 +11877,9 @@ impl Entities {
         if removed {
             self.remove(id)
         } else {
+            // Its push of the minecarts it meets, which ends its `aiStep`, here as nothing after
+            // it in its tick reads its motion or theirs (CAL-490).
+            self.stand_pushes(id)
             self.move_section(id, key)
             if self.tracing {
                 self.trace_mob(i)
@@ -13796,6 +13899,13 @@ pub const BOATS: i32 = 131072
 
 // The kind `Entities.found` gives a mob lent out of the level by, as it ticks (CAL-201).
 const LENT: i32 = 16384
+
+// `waypoint_of` of the living entity `l` (CAL-490).
+fn living_waypoint(l: Living) -> ((i64, i64), (f64, f64, f64), bool, f64, Tag?) {
+    let transmit = l.attributes.value(attribute_id(String("minecraft:waypoint_transmit_range")) ?? 0)
+    let icon: Tag? = if l.kept.contains("locator_bar_icon") { some(l.kept["locator_bar_icon"].copy()) } else { none }
+    return (l.body.uuid, (l.body.x, l.body.y, l.body.z), l.body.first_tick, transmit, icon)
+}
 
 // The section of the block at x, y, z, `SectionPos.asLong`.
 fn section_key(x: f64, y: f64, z: f64) -> i64 {

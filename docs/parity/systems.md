@@ -33,7 +33,6 @@ Checked against `oracle/decompiled/26.3/net/minecraft/` and Calcite's `src/` at 
 | `Raid.spawnGroup` / `findRandomSpawnPos` (`getHeight` loads the chunk) | When a wave's spot is in a chunk that isn't loaded, Calcite reports it instead of loading the chunk (CAL-167). | src/server/network.calx:24439 | s |
 | `Raid.spawnGroup` | A wave whose mob facts aren't loaded is reported and not spawned (CAL-167). | src/server/network.calx:24110 | xs |
 | **Dragon fight and end credits** | | | |
-| `EnderDragon.kill` (`/kill` of the dragon, `EnderDragonFight.setDragonKilled`) | Killing the ender dragon with a command is reported as unimplemented. | src/server/network.calx:60635 | s |
 | `EnderDragonFight.createNewDragon` | A respawned dragon whose mob facts aren't loaded is reported and not made. | src/server/network.calx:5228 | xs |
 | `ThrownEnderpearl` through the End's exit portal (`ServerPlayer.seenCredits`) | A pearl whose owner hasn't seen the credits, which vanilla keeps in the End, is reported as unimplemented. | src/server/network.calx:38586 | xs |
 | **Advancements** | | | |

@@ -8189,6 +8189,9 @@ impl Mob {
     /// vanilla's explosion and conversions come before `super.tick()`, the effects its new self
     /// takes not yet ticked (CAL-182, CAL-280).
     pub fn tick_start<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, sounds: mut List<EntitySound>) -> bool {
+        // Where a move before its tick put it, by a piston, say, counts among no sounds of this
+        // one (CAL-490).
+        self.living.moved_heard = none
         if self.species == VEX {
             // `Vex.tick`'s, before the rest: no physics for its tick, through blocks (CAL-200).
             self.living.body.no_physics = true
@@ -9629,6 +9632,7 @@ impl Mob {
         if not updated.is_empty() and updated.contains(attribute("scale")) {
             self.rescaled(f, m, blocks)
         }
+        self.living.waypoint_at_end(lf, updated, sounds.len())
         self.living.tick_end()
         if self.living.body.tick_count % 5 == 0 {
             // `Mob.tick`'s `updateControlFlags` (D710): its goals that move, jump and look off
@@ -20967,7 +20971,7 @@ impl Mob {
             return self.inventory.copy()
         }
         var slots = List<Tag?>()
-        for _ in 0..(if self.species == ALLAY { 1 } else { 8 }) {
+        for _ in 0..self.inventory_size() {
             slots.push(none)
         }
         for t in self.stacks() {
@@ -20976,15 +20980,105 @@ impl Mob {
         return slots
     }
 
-    // A villager's inventory read from what it saved, where it's still to read, as `fromItemList`
-    // reads it.
-    fn ready_inventory(mut self, f: Facts) {
+    // The size of its inventory's `SimpleContainer`: an allay's 1, a pillager's 5 (CAL-490), a
+    // villager's, a wandering trader's and a piglin's 8.
+    fn inventory_size(self) -> usize {
+        return if self.species == ALLAY { 1 } else if self.species == PILLAGER { 5 } else { 8 }
+    }
+
+    /// A villager's inventory read from what it saved, where it's still to read, as `fromItemList`
+    /// reads it.
+    pub fn ready_inventory(mut self, f: Facts) {
         if self.inventory_read {
             return
         }
         self.inventory = self.inventory_slots(f)
         _ = self.kept.remove("Inventory")
         self.inventory_read = true
+    }
+
+    /// Where `slot` is one of its own slots past its equipment, as `getSlot` reaches it (CAL-490),
+    /// which: a villager's, wandering trader's, piglin's or pillager's inventory's from 300,
+    /// `AbstractVillager.getSlot`, `Piglin`'s and `Pillager`'s, `Slot.Inventory`; a horse's
+    /// chest's slots from 500, as many as its columns make, `AbstractHorse.getSlot`,
+    /// `Slot.Chest`; and a donkey's, mule's or llama's chest itself at 499,
+    /// `AbstractChestedHorse.getSlot`, `Slot.Chested`.
+    pub fn own_slot(self, slot: i32) -> OwnSlot? {
+        let s = self.species
+        if s == VILLAGER or s == WANDERING_TRADER or s == PIGLIN or s == PILLAGER {
+            let k = slot - 300
+            if k >= 0 and usize.wrap(k) < self.inventory_size() {
+                return some(OwnSlot.Inventory(usize.wrap(k)))
+            }
+            return none
+        }
+        if s == HORSE or s == DONKEY or s == MULE or s == ZOMBIE_HORSE or s == SKELETON_HORSE or s == CAMEL or s == CAMEL_HUSK or llama_kind(s) {
+            let k = slot - 500
+            if k >= 0 and usize.wrap(k) < self.chest_items.len() {
+                return some(OwnSlot.Chest(usize.wrap(k)))
+            }
+            if slot == 499 and self.chested() {
+                return some(OwnSlot.Chested)
+            }
+        }
+        return none
+    }
+
+    /// What's in its own slot `at`, `SlotAccess.get` (CAL-490): its inventory's, read where it's
+    /// read, else what it saved in order, as `ready_inventory` would have it unless stacks it
+    /// saved merge; its chest's; or a chest where it carries one, `hasChest`, else nothing.
+    pub fn own_slot_stack(self, at: OwnSlot) -> Tag? {
+        return match at {
+            OwnSlot.Inventory(k) => {
+                if self.inventory_read {
+                    if k < self.inventory.len() { self.inventory[k].copy() } else { none }
+                } else {
+                    let saved = self.stacks()
+                    if k < saved.len() { some(saved[k].copy()) } else { none }
+                }
+            },
+            OwnSlot.Chest(k) => self.chest_items[k].copy(),
+            OwnSlot.Chested => if self.living.data.flag(OWN + 1) { some(stack_of(String("minecraft:chest"))) } else { none },
+        }
+    }
+
+    /// `SlotAccess.set` of its own slot `at` to `stack` (CAL-490), whether it took it: its
+    /// inventory's or its chest's, `SimpleContainer.setItem`, read first, the stack no more than
+    /// its most or 99, `limitSize`; its chest taken off where it's given nothing, put on where it's
+    /// given a chest, its slots made again either way where it changed, `setChest` and
+    /// `createInventory`, nothing heard, and refused for anything else.
+    pub fn put_own_slot(mut self, f: Facts, at: OwnSlot, stack: Tag?) -> bool {
+        match at {
+            OwnSlot.Inventory(k) => {
+                self.ready_inventory(f)
+                while self.inventory.len() < self.inventory_size() {
+                    self.inventory.push(none)
+                }
+                self.inventory[k] = limited(f, stack)
+                return true
+            },
+            OwnSlot.Chest(k) => {
+                self.chest_items[k] = limited(f, stack)
+                return true
+            },
+            OwnSlot.Chested => {
+                let given = stack else {
+                    if self.living.data.flag(OWN + 1) {
+                        self.living.data.set(OWN + 1, Value.Bool(false))
+                        self.create_inventory()
+                    }
+                    return true
+                }
+                if held_name(some(given.copy())) != "minecraft:chest" {
+                    return false
+                }
+                if not self.living.data.flag(OWN + 1) {
+                    self.living.data.set(OWN + 1, Value.Bool(true))
+                    self.create_inventory()
+                }
+                return true
+            },
+        }
     }
 
     /// Whether a villager wants `stack`, `Villager.wantsToPickUp` (CAL-160): an item in
@@ -32253,8 +32347,10 @@ impl Mob {
 
     /// What the item `components`, a spawn egg's, give the mob it spawns, as
     /// `applyComponentsFromItemStack` gives them (CAL-214): its custom name, `Entity`'s
-    /// `applyImplicitComponents`. Its custom data, and what a type's own takes, a component of
-    /// the type's own, as `wolf/variant`, are told of.
+    /// `applyImplicitComponents`; and what its type's own takes, `applyImplicitComponent`, a
+    /// wolf's and a cat's variant, sound variant and collar, a fox's, parrot's, llama's and horse's
+    /// variant, `take_variant_component` (CAL-490). Its custom data, and the other components of a
+    /// type's own, as `pig/variant`, are told of.
     pub fn take_item_components(mut self, components: JavaHashMap<String, Tag>, missing: mut List<String>) {
         if self.species == MANNEQUIN and components.contains("minecraft:profile") {
             // A mannequin's profile first, `Mannequin.applyImplicitComponents` (CAL-485).
@@ -32281,11 +32377,104 @@ impl Mob {
         if components.contains("minecraft:custom_data") {
             missing.push(String("A spawned mob's custom data from its item, Entity.customData"))
         }
-        for (key, _) in components {
-            if key.contains("/") and not (takes_variant and key == "minecraft:villager/variant") {
+        for (key, value) in components {
+            if key.contains("/") and not (takes_variant and key == "minecraft:villager/variant") and not self.take_variant_component(key.copy(), value.copy()) {
                 missing.push("A spawned mob's {key} from its item, applyImplicitComponents")
             }
         }
+    }
+
+    // Its components of its type's own but its variant, `get(DataComponentType)`, as entity
+    // predicates read them (CAL-490): a wolf's and a cat's sound variant and collar, `Wolf.get`
+    // and `Cat.get`, and a fox's, parrot's, llama's and horse's variant, each by its name.
+    fn type_components(self) -> List<(String, String)> {
+        var out = List<(String, String)>()
+        let s = self.species
+        if s == WOLF or s == CAT {
+            let stem = if s == WOLF { "minecraft:wolf" } else { "minecraft:cat" }
+            if let sounds = self.sounds {
+                if self.sound_variant >= 0 and usize.wrap(self.sound_variant) < sounds.names.len() {
+                    out.push(("{stem}/sound_variant", sounds.names[usize.wrap(self.sound_variant)].copy()))
+                }
+            }
+            out.push(("{stem}/collar", String(dye_name(self.living.data.number(if s == WOLF { OWN + 3 } else { OWN + 5 })))))
+        } else if s == FOX {
+            out.push((String("minecraft:fox/variant"), named_at(fox_variant_names(), self.living.data.number(OWN))))
+        } else if s == PARROT {
+            out.push((String("minecraft:parrot/variant"), named_at(parrot_variant_names(), self.living.data.number(OWN + 2))))
+        } else if llama_kind(s) {
+            out.push((String("minecraft:llama/variant"), named_at(llama_variant_names(), self.living.data.number(OWN + 3))))
+        } else if s == HORSE {
+            out.push((String("minecraft:horse/variant"), named_at(horse_color_names(), self.living.data.number(OWN + 1) & 255)))
+        }
+        return out
+    }
+
+    // `applyImplicitComponent` of the component `key`, `value`, of its type's own (CAL-490):
+    // `Wolf`'s and `Cat`'s `setVariant`, `setSoundVariant` and `setCollarColor`, of their
+    // registries' entries, a holder's name with its namespace or without, and of a dye's name;
+    // `Fox`'s, `Parrot`'s and `Llama`'s `setVariant`, by their variants' names; and `Horse`'s,
+    // its color by name, `setVariantAndMarkings` keeping its markings. One its type doesn't take is
+    // left to say; one whose value isn't of its kind sets nothing, as its codec wouldn't have read
+    // it. Whether it's one its type takes.
+    fn take_variant_component(mut self, key: String, value: Tag) -> bool {
+        let s = self.species
+        let named = match value {
+            Tag.Str(v) => v.copy(),
+            _ => String(),
+        }
+        if s == WOLF or s == CAT {
+            let stem = if s == WOLF { "minecraft:wolf" } else { "minecraft:cat" }
+            if key == "{stem}/variant" {
+                if let at = index_of(self.variant_names, holder_named(named)) {
+                    self.set_variant(at)
+                }
+                return true
+            }
+            if key == "{stem}/sound_variant" {
+                var found: i32? = none
+                if let sounds = self.sounds {
+                    found = sounds.id_of(holder_named(named))
+                }
+                if let at = found {
+                    self.set_sound_variant(at)
+                }
+                return true
+            }
+            if key == "{stem}/collar" {
+                if let color = dye_id(named) {
+                    self.living.data.set(if s == WOLF { OWN + 3 } else { OWN + 5 }, Value.Number(color))
+                }
+                return true
+            }
+            return false
+        }
+        if s == FOX and key == "minecraft:fox/variant" {
+            if let at = index_of(fox_variant_names(), named) {
+                self.living.data.set(OWN, Value.Number(at))
+            }
+            return true
+        }
+        if s == PARROT and key == "minecraft:parrot/variant" {
+            if let at = index_of(parrot_variant_names(), named) {
+                self.living.data.set(OWN + 2, Value.Number(at))
+            }
+            return true
+        }
+        if llama_kind(s) and key == "minecraft:llama/variant" {
+            if let at = index_of(llama_variant_names(), named) {
+                self.living.data.set(OWN + 3, Value.Number(at))
+            }
+            return true
+        }
+        if s == HORSE and key == "minecraft:horse/variant" {
+            if let at = index_of(horse_color_names(), named) {
+                let markings = self.living.data.number(OWN + 1) & 65280
+                self.living.data.set(OWN + 1, Value.Number((at & 255) | markings))
+            }
+            return true
+        }
+        return false
     }
 
     /// What the fish bucket `components` gives the fish it lets out, as `MobBucketItem.spawn` gives
@@ -35420,7 +35609,7 @@ impl Mob {
             if let p = player {
                 if p.enemy {
                     self.dragon_phase_to(mut dr, STRAFE_PLAYER)
-                    self.strafe_set_target(mut dr, blocks, min_y, p.id, p.x, p.y, p.z)
+                    self.strafe_set_target(mut dr, blocks, min_y, p.copy())
                 }
             }
         }
@@ -35534,7 +35723,7 @@ impl Mob {
         self.living.y_body_rot = self.living.body.y_rot
         let (x, y, z) = (self.living.body.x, self.living.body.y, self.living.body.z)
         dr.place_parts(x, y, z, self.living.body.y_rot, self.living.hurt_time <= 0)
-        let (hit, breaks) = self.dragon_walls(lf, f, blocks, dr, heard)
+        let (hit, breaks) = self.dragon_walls(lf, f, blocks, dr)
         dr.in_wall = hit
         dr.walls_due = breaks
         dr.seen_due = dr.fight and dr.ours
@@ -35706,7 +35895,7 @@ impl Mob {
                 return
             }
             if let near = nearest_to_egg(players, egg_y) {
-                let (id, px, py, pz) = near
+                let (px, py, pz) = (near.x, near.y, near.z)
                 let cx = 0.5 - px
                 let cy = f64(egg_y) + 0.5 - py
                 let cz = 0.5 - pz
@@ -35714,7 +35903,7 @@ impl Mob {
                 let bound = i32.saturate((from_middle + 2.0).floor())
                 if self.living.body.random.next_int_below(bound) == 0 or self.living.body.random.next_int_below(crystals + 2) == 0 {
                     self.dragon_phase_to(mut dr, STRAFE_PLAYER)
-                    self.strafe_set_target(mut dr, blocks, min_y, id, px, py, pz)
+                    self.strafe_set_target(mut dr, blocks, min_y, near)
                     return
                 }
             }
@@ -35749,7 +35938,7 @@ impl Mob {
             let egg_y = blocks.column_height(MOTION_BLOCKING_NO_LEAVES, 0, 0) ?? min_y
             var target: usize = 0
             if let near = nearest_to_egg(players, egg_y) {
-                let (_, px, _, pz) = near
+                let (px, pz) = (near.x, near.z)
                 let length = (px * px + 0.0 * 0.0 + pz * pz).sqrt()
                 let (ax, az) = if length < f64(1.0e-5f32) { (0.0, 0.0) } else { (px / length, pz / length) }
                 target = dr.closest_node(-ax * 40.0, 105.0, -az * 40.0, dr.first_node())
@@ -35783,12 +35972,14 @@ impl Mob {
         }
     }
 
-    // `DragonStrafePlayerPhase.setTarget` of the player `id` at px, py, pz, on its state `dr`
-    // (D619): its path from the node nearest it to the node nearest them, `findClosestNode`,
-    // ending above their block, 0.4 in floats more than an 80th of how far across that is from
-    // it, less 1, up to 10; then, past the node it starts at, its next, `navigateToNextPathNode`.
-    fn strafe_set_target<B: NavLevel>(mut self, dr: mut Dragon, blocks: B, min_y: i32, id: i32, px: f64, py: f64, pz: f64) {
-        dr.strafe_target = some(id)
+    // `DragonStrafePlayerPhase.setTarget` of the player `p`, on its state `dr` (D619): its path
+    // from the node nearest it to the node nearest them, `findClosestNode`, ending above their
+    // block, 0.4 in floats more than an 80th of how far across that is from it, less 1, up to 10;
+    // then, past the node it starts at, its next, `navigateToNextPathNode`. They're kept as they
+    // are, `attackTarget`, the player object they are, wherever they go (CAL-490).
+    fn strafe_set_target<B: NavLevel>(mut self, dr: mut Dragon, blocks: B, min_y: i32, p: own Follower) {
+        let (px, py, pz) = (p.x, p.y, p.z)
+        dr.strafe_target = some(p)
         let current = self.dragon_closest_node(mut dr, blocks, min_y)
         let target = dr.closest_node(px, py, pz, dr.first_node())
         let (bx, bz) = (i32.saturate(px.floor()), i32.saturate(pz.floor()))
@@ -35812,23 +36003,24 @@ impl Mob {
     // `strafe_new_target`; then, where they're within 64 and in its sight, `hasLineOfSight`, its
     // charge toward its fireball one more, and where that's 5 and it faces within 10 degrees of
     // them across, a half added in floats, its shot, `strafe_shoot`; out of sight or out of
-    // reach, its charge one less where it's any. A player it strafes who's gone from its level,
-    // whom vanilla's strafes still, is said missing.
+    // reach, its charge one less where it's any. A player it strafes who's gone from its level is
+    // strafed still, as vanilla holds their object (CAL-490): where they are in another level, as
+    // its level told it, `away`, else where they were last, as they left or died out of it; never
+    // in its sight, `hasLineOfSight` being false across levels, so its charge one less.
     fn dragon_strafe<B: CollisionBlocks + NavLevel>(mut self, dr: mut Dragon, m: MovementStates, f: Facts, blocks: B, players: List<Follower>, min_y: i32, heard: usize) {
-        let id = dr.strafe_target else {
+        let kept = dr.strafe_target.take() else {
             self.dragon_phase_to(mut dr, HOLDING_PATTERN)
             return
         }
-        var found: Follower? = none
-        for p in players {
-            if p.id == id {
-                found = some(p.copy())
+        var p = kept
+        var here = false
+        for each in players {
+            if each.id == p.id and each.object == p.object {
+                p = each.copy()
+                here = true
             }
         }
-        let p = found else {
-            self.living.show(Shown.Missing(String("An ender dragon's strafe of a player gone from its level")), heard)
-            return
-        }
+        dr.strafe_target = some(p.copy())
         let (x, y, z) = (self.living.body.x, self.living.body.y, self.living.body.z)
         if dr.path != none and dr.path_done() {
             let (dx, dz) = (p.x - x, p.z - z)
@@ -35846,7 +36038,7 @@ impl Mob {
         }
         let (ex, ey, ez) = (p.x - x, p.y - y, p.z - z)
         let who = self.looker()
-        if not (ex * ex + ey * ey + ez * ez < 4096.0) or not sees(m, f, blocks, who.mover, who.x, who.eye_y, who.z, p.x, p.y + f64(p.eyes), p.z) {
+        if not here or not (ex * ex + ey * ey + ez * ez < 4096.0) or not sees(m, f, blocks, who.mover, who.x, who.eye_y, who.z, p.x, p.y + f64(p.eyes), p.z) {
             if dr.fireball_charge > 0 {
                 dr.fireball_charge -= 1
             }
@@ -36049,12 +36241,14 @@ impl Mob {
     // on and it isn't `#dragon_immune`; else it's a wall it's in, which slows it. Where it would
     // break one, its level checks them in turn as it has them then, breaking each, as a break may
     // change what's later in its boxes, `Shown.Walls` (D614), once its strikes are dealt (D615);
-    // else whether it's in a wall is known here. A block whose chunk isn't loaded, which
-    // vanilla's would load, is said missing. Whether it's in a wall, and whether it would break.
-    fn dragon_walls<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, blocks: B, dr: Dragon, heard: usize) -> (bool, bool) {
+    // else whether it's in a wall is known here. Vanilla's `getBlockState` would load a chunk that
+    // isn't, but none is reached (CAL-490): it ticks only in a chunk that ticks its entities,
+    // whose chunks two around are all loaded, `ChunkMap.prepareEntityTickingChunk`, and its parts'
+    // boxes lie within 11 blocks of it, so a block not to be read is one there's nothing in.
+    // Whether it's in a wall, and whether it would break.
+    fn dragon_walls<B: CollisionBlocks>(self, lf: LivingFacts, f: Facts, blocks: B, dr: Dragon) -> (bool, bool) {
         var hit = false
         var breaks = false
-        var unloaded = false
         for k in [HEAD, NECK, BODY] {
             let b = dr.boxed(k)
             let (x0, y0, z0) = (i32.saturate(b.min_x.floor()), i32.saturate(b.min_y.floor()), i32.saturate(b.min_z.floor()))
@@ -36062,10 +36256,7 @@ impl Mob {
             for x in x0..=x1 {
                 for y in y0..=y1 {
                     for z in z0..=z1 {
-                        let state = blocks.collision_state(x, y, z) else {
-                            unloaded = true
-                            continue
-                        }
+                        let state = blocks.collision_state(x, y, z) else continue
                         if f.is_air(state) or f.in_set(state, lf.dragon_transparent) {
                             continue
                         }
@@ -36078,9 +36269,6 @@ impl Mob {
                 }
             }
         }
-        if unloaded {
-            self.living.show(Shown.Missing(String("An ender dragon's flight into a chunk not loaded")), heard)
-        }
         return (hit, breaks)
     }
 
@@ -36089,8 +36277,9 @@ impl Mob {
     // past its head the way its head is from it across, `normalize`, at its head's middle's
     // height, or, where that's air, `isEmptyBlock`, as far down as there's air, but where that
     // falls below 0, not the level's bottom, at its head's middle's height after all; then a
-    // block above the block it's in. Its level makes it, `Shown.Breathed`. A block whose chunk
-    // isn't loaded, which vanilla's would load, ends the search, said missing.
+    // block above the block it's in. Its level makes it, `Shown.Breathed`. Its column is 13 blocks
+    // at most from the dragon, so its chunk is loaded as `dragon_walls` has it (CAL-490); a block
+    // not to be read ends the search as one that isn't air.
     fn dragon_breath<B: CollisionBlocks>(mut self, dr: Dragon, f: Facts, blocks: B, heard: usize) {
         let (hx, hy, hz) = dr.parts[HEAD]
         let (lx, _, lz) = normalized_of(hx - self.living.body.x, 0.0, hz - self.living.body.z)
@@ -36100,10 +36289,7 @@ impl Mob {
         var y = initial
         let (bx, bz) = (i32.saturate(x.floor()), i32.saturate(z.floor()))
         loop {
-            let state = blocks.collision_state(bx, i32.saturate(y.floor()), bz) else {
-                self.living.show(Shown.Missing(String("An ender dragon's breath over a chunk not loaded")), heard)
-                break
-            }
+            let state = blocks.collision_state(bx, i32.saturate(y.floor()), bz) else break
             if not f.is_air(state) {
                 break
             }
@@ -36567,6 +36753,7 @@ impl Mob {
             let kind = if self.living.data.number(MOOSHROOM_TYPE) == 1 { "brown" } else { "red" }
             e.variant = some((String("minecraft:mooshroom/variant"), String(kind)))
         }
+        e.type_components = self.type_components()
         // What it rides, `getVehicle`, its type where it's a mob, a husk's on a camel husk
         // (CAL-207).
         e.has_vehicle = self.living.body.vehicle != none
@@ -38642,8 +38829,9 @@ impl Mob {
             // A vindicator named Johnny, `isJohnny`, saved only where it is (CAL-200).
             self.put_kept(mut t, "Johnny")
             if self.species == PILLAGER {
-                // A pillager's inventory, `writeInventoryToTag`, as it was read, else empty.
-                t.insert(String("Inventory"), if self.kept.contains("Inventory") { self.kept["Inventory"].copy() } else { Tag.List([]) })
+                // A pillager's inventory, `writeInventoryToTag`, as a villager's is written, its
+                // slots now that `item` reaches them (CAL-490).
+                t.insert(String("Inventory"), Tag.List(self.stacks()))
             }
             if self.species == RAVAGER {
                 // `Ravager.addAdditionalSaveData` (CAL-200).
@@ -40416,6 +40604,39 @@ fn index_of(names: List<String>, name: String) -> i32? {
     return none
 }
 
+// A registry entry's name as a holder's codec reads it, `minecraft` its namespace where it has
+// none (CAL-490).
+fn holder_named(name: String) -> String {
+    return if name.contains(":") { name.copy() } else { "minecraft:{name}" }
+}
+
+// The names of the variants of `Fox.Variant`, `Parrot.Variant`, `Llama.Variant` and a horse's
+// colors, `Variant`, by their IDs (CAL-490).
+fn fox_variant_names() -> List<String> {
+    return [String("red"), String("snow")]
+}
+
+fn parrot_variant_names() -> List<String> {
+    return [String("red_blue"), String("blue"), String("green"), String("yellow_blue"), String("gray")]
+}
+
+fn llama_variant_names() -> List<String> {
+    return [String("creamy"), String("white"), String("brown"), String("gray")]
+}
+
+// The name of the variant `id` of `names`, the nearest's where it's out of range, which what's
+// read keeps it from being (CAL-490).
+fn named_at(names: List<String>, id: i32) -> String {
+    if id < 0 or usize.wrap(id) >= names.len() {
+        return if id < 0 { names[0].copy() } else { names[names.len() - 1].copy() }
+    }
+    return names[usize.wrap(id)].copy()
+}
+
+fn horse_color_names() -> List<String> {
+    return [String("white"), String("creamy"), String("chestnut"), String("brown"), String("black"), String("gray"), String("dark_brown")]
+}
+
 // `SheepColorSpawnRules.getSheepColor` in the `climate`, 0 temperate, 1 warm and 2 cold: of 100,
 // three colors 5 each and one 3, the rest the climate's own, which is pink 1 in 500.
 fn sheep_color<R: RandomSource>(climate: i32, r: mut R) -> i32 {
@@ -40685,7 +40906,7 @@ fn frog_lands_anyway<B: CollisionBlocks>(x: i32, y: i32, z: i32, lf: LivingFacts
 }
 
 fn nav_facts<B: NavLevel>(lf: LivingFacts, blocks: B, min_y: i32) -> NavFacts {
-    return NavFacts { min_y: min_y, top_y: blocks.top_y(), time: blocks.level_time(), floatable: lf.paths.floatable, sea_level: blocks.sea_level(), capture: blocks.capture_paths() }
+    return NavFacts { min_y: min_y, top_y: blocks.top_y(), time: blocks.level_time(), floatable: lf.paths.floatable, sea_level: blocks.sea_level(), capture: blocks.capture_paths(), border: blocks.border_edges() }
 }
 
 // What a goal is asked by its selector.
@@ -40862,6 +41083,25 @@ pub struct TradeReward {
 // and components, from the first slot, as far as each holds, the least of 99 and its most,
 // `getMaxStackSize`, then the rest, all of it, in the first empty slot; what's left, none where it
 // all went in.
+/// A mob's own slot past its equipment that `getSlot` reaches, `Mob.own_slot` (CAL-490): its
+/// inventory's, its chest's, and its chest itself.
+pub enum OwnSlot {
+    Inventory(usize)
+    Chest(usize)
+    Chested
+}
+
+// `stack` as `SimpleContainer.setItem` keeps it, `limitSize`: no more than its most or 99
+// (CAL-490).
+fn limited(f: Facts, stack: Tag?) -> Tag? {
+    let s = stack else return none
+    let most = min_i32(99, stack_limit(f, s.copy()))
+    if count_of(some(s.copy())) > most {
+        return some(stack_of_count(s, most))
+    }
+    return some(s.copy())
+}
+
 fn add_to(slots: mut List<Tag?>, stack: Tag, f: Facts) -> Tag? {
     var left = count_of(some(stack.copy()))
     if left <= 0 {
@@ -41576,12 +41816,12 @@ fn direction_from_rotation(x_rot: f32, y_rot: f32) -> (f64, f64, f64) {
     return (f64(y_sin * x_cos), f64(x_sin), f64(y_cos * x_cos))
 }
 
-// The player nearest the egg's place, 0, `egg_y`, 0, an ender dragon may see as an enemy, by
-// their entity ID and place, `NEW_TARGET_TARGETING` and `NEAR_EGG_TARGETING`, which see through
+// The player nearest the egg's place, 0, `egg_y`, 0, an ender dragon may see as an enemy, as
+// they're found, `NEW_TARGET_TARGETING` and `NEAR_EGG_TARGETING`, which see through
 // walls: seen by anyone, alive and seen as an enemy, the first of the nearest (D613).
-fn nearest_to_egg(players: List<Follower>, egg_y: i32) -> (i32, f64, f64, f64)? {
+fn nearest_to_egg(players: List<Follower>, egg_y: i32) -> Follower? {
     var best = -1.0
-    var found: (i32, f64, f64, f64)? = none
+    var found: Follower? = none
     for p in players {
         if p.spectator or p.dead or not p.enemy {
             continue
@@ -41592,7 +41832,7 @@ fn nearest_to_egg(players: List<Follower>, egg_y: i32) -> (i32, f64, f64, f64)? 
         let d = dx * dx + dy * dy + dz * dz
         if best == -1.0 or d < best {
             best = d
-            found = some((p.id, p.x, p.y, p.z))
+            found = some(p.copy())
         }
     }
     return found
