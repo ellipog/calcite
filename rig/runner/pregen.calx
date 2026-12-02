@@ -1,0 +1,144 @@
+module rig.runner.pregen
+
+// Worlds vanilla generates for a session before it runs (CAL-499): a new world of a session's
+// own properties and data packs, of a preset or a pack's dimension, whose chunks about where the
+// bot will be vanilla generates and saves, so both servers load the same chunks, as the `saved`
+// session's world is, and nothing the bot sees is generated as it joins. A session's copy leaves
+// out its mobs and starts at game time 0 (`Config.pregenerated`, `sessions.prepare`, CAL-500). Where neighbouring
+// chunks' features meet, what's left depends on the order the chunks were decorated in, which
+// vanilla doesn't fix (rig/runner/terragen.calx), and a new world's spawn chunks generate in no
+// fixed order, so a session on a world each server made itself can't line up.
+//
+// Vanilla's server makes the world in build/rig/pregen/NAME/, force loads each of the
+// configuration's areas, waits until each area's corners tick, which takes their neighbours two
+// out full, lets them go, saves and stops. build/rig/pregen/NAME/world is then the configuration's
+// world. A world already made from the same properties, packs and areas is kept.
+
+import std.bytes.{hex}
+import std.fs.{exists, is_file, make_dir_all, read_text, remove_dir_all}
+import std.hash.{sha256}
+import std.path
+import std.time.{Instant}
+import rig.runner.servers.{Server, adapter, base_props, free_port, merged, properties, put, set, vanilla_argv}
+import rig.runner.session_configs.{Config}
+import tools.repo.{die, under}
+
+/// Where the world of configuration `name` is made.
+pub fn folder_of(name: String) -> String {
+    return under("build/rig/pregen/{name}")
+}
+
+/// The properties the world's made with: the rig's, the configuration's, and its own.
+fn props_of(c: Config) -> List<(String, String)> {
+    var props = merged(base_props(), c.props.copy())
+    set(mut props, String("spawn-protection"), String("0"))
+    set(mut props, String("pause-when-empty-seconds"), String("0"))
+    return props
+}
+
+/// The SHA-256 of what the world's made from, in hex: its properties, its packs' files and its
+/// areas.
+fn digest(c: Config) -> String {
+    var text = properties(props_of(c.copy()))
+    for (pack, files) in c.datapacks {
+        for (name, body) in files {
+            text = "{text}\n{pack}/{name}\n{body}"
+        }
+    }
+    for (dim, area) in c.pregen {
+        text = "{text}\n{dim} {area}"
+    }
+    return hex(sha256(text.to_bytes()))
+}
+
+fn made(name: String, c: Config) -> bool {
+    let folder = folder_of(name)
+    let stamp = path.join(folder.copy(), "made.sha256")
+    if not is_file(path.join(folder, "world/level.dat")) or not is_file(stamp.copy()) {
+        return false
+    }
+    let text = match read_text(stamp) {
+        ok(t) => t ?? String(""),
+        err(_) => String(""),
+    }
+    return text.trim() == digest(c)
+}
+
+fn ask(server: mut Server, text: String, reply: String, at: usize) -> usize {
+    server.send(text)
+    return server.wait_for(reply, at, 60)
+}
+
+/// Waits until the block at `x`, `z` in `dim`, which may be relative to the spawn, ticks.
+fn ticking(server: mut Server, dim: String, x: String, z: String, after: usize) -> usize {
+    let began = unsafe { Instant.now() }
+    var at = after
+    loop {
+        server.send("execute in {dim} if loaded {x} 0 {z}")
+        at = server.wait_for(String("Test "), at, 60)
+        if server.lines[at - 1].contains("Test passed") {
+            return at
+        }
+        if unsafe { Instant.now() }.secs_since(began) > 600.0 {
+            server.abort("pregen: {dim} never loaded {x}, {z}")
+        }
+        _ = server.pump(500)
+    }
+}
+
+/// Makes configuration `name`'s world, unless it's made from the same properties, packs and
+/// areas.
+pub fn make(name: String, c: Config) {
+    if made(name.copy(), c.copy()) {
+        return
+    }
+    let folder = folder_of(name.copy())
+    if exists(folder.copy()) {
+        match remove_dir_all(folder.copy()) {
+            ok => {},
+            err(e) => die("pregen: {folder}: {e}"),
+        }
+    }
+    match make_dir_all(folder.copy()) {
+        ok => {},
+        err(e) => die("pregen: {folder}: {e}"),
+    }
+    var props = props_of(c.copy())
+    set(mut props, String("server-port"), "{free_port()}")
+    put(path.join(folder.copy(), "server.properties"), properties(props))
+    // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42).
+    put(path.join(folder.copy(), "eula.txt"), String("eula=true\n"))
+    for (pack, files) in c.datapacks {
+        for (file, body) in files {
+            let at = path.join(folder.copy(), "world/datapacks/{pack}/{file}")
+            let into = path.parent_dir(at.copy()) ?? folder.copy()
+            match make_dir_all(into.copy()) {
+                ok => {},
+                err(e) => die("pregen: {into}: {e}"),
+            }
+            put(at, body.copy())
+        }
+    }
+    let began = unsafe { Instant.now() }
+    var server = Server.start(vanilla_argv(adapter(), false, false), folder.copy(), "vanilla making {name}")
+    var at = server.wait_for(String("Done ("), 0, 300)
+    for (dim, area) in c.pregen {
+        at = ask(mut server, "execute in {dim} run forceload add {area}", String("to be force loaded"), at)
+    }
+    for (dim, area) in c.pregen {
+        let corners = area.split_whitespace()
+        if corners.len() != 4 {
+            die("pregen: {name}: {area} isn't an area's corners")
+        }
+        for (x, z) in [(0usize, 1usize), (2, 3), (0, 3), (2, 1)] {
+            at = ticking(mut server, dim.copy(), corners[x].copy(), corners[z].copy(), at)
+        }
+    }
+    for (dim, _) in c.pregen {
+        at = ask(mut server, "execute in {dim} run forceload remove all", String("Unmarked all force loaded chunks"), at)
+    }
+    _ = ask(mut server, String("save-all flush"), String("Saved the game"), at)
+    server.stop()
+    put(path.join(folder, "made.sha256"), "{digest(c)}\n")
+    println("  {name}: vanilla made its world in {unsafe { Instant.now() }.secs_since(began):.1}s")
+}

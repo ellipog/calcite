@@ -49,12 +49,15 @@ import java.number.{parse_long}
 import java.properties.{Properties}
 import java.text.{split_trimmed}
 import json.strict.{parse_strict}
+import json.tree.{Json, get}
+import worldgen.density.{data_json}
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.repository.{Setup, discover, fingerprint}
 import pack.vanilla.{data_path, vanilla_data, vanilla_language}
 import protocol.ids.{game_version}
 import registry.load.{load_registries}
+import registry.registries.{Registries}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
 import server.access.{Access}
@@ -69,6 +72,7 @@ import server.log.{Accounts, Card, Entry, Level, Log, Look, Style}
 import server.management.{Job, Management, ToManagement, origins_of, valid_secret}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.functions.{FunctionFiles}
+import server.flat_settings.{FlatSettings}
 import server.play.{World, WorldState, level_random_seed, noise_settings_of, parse_seed, random_seed}
 import server.pregen.{Task as PregenTask, saved_id as pregen_id, saved_tasks}
 import server.properties.{ServerProperties, load, new_secret, settled}
@@ -585,7 +589,7 @@ fn baked_stems(stems: JavaHashMap<String, Tag>, data: Shared<Data>?) -> JavaHash
 // and its world. Then the text filter, `ServerTextFilter.createFromConfig` (CAL-506), the
 // server's links and its code of conduct, which vanilla's `DedicatedServer` makes and reads as
 // it's made, the resource pack it offers, from server.properties.
-fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<String, Tag>, offer: own ResourcePack?, boot: own Boot, language: mut Language, world: mut World?, text_filter: mut TextFilter?, out: mut Log) -> Configuration? {
+fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<String, Tag>, data: Shared<Data>?, offer: own ResourcePack?, boot: own Boot, language: mut Language, world: mut World?, text_filter: mut TextFilter?, out: mut Log) -> Configuration? {
     language = boot.language
     // Shared, not copied, so the generators read items against them too (D367).
     let registries = Shared(boot.registries)
@@ -619,7 +623,7 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
         }
     }
     let features = feature_ids(boot.features)
-    match World.load(props, seed, registries.copy(), boot.chat_types, stems) {
+    match World.load(props, seed, registries.copy(), boot.chat_types, stems, data) {
         ok(w) => {
             // With the advancements, as `ServerAdvancementManager` puts them in their tree, and
             // the recipes, as `finalizeRecipeLoading` finishes them as the server is made.
@@ -643,6 +647,18 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
     return some(configuration)
 }
 
+// Errors as DFU joins them into one message, with "; " between.
+fn join_errors(errors: List<String>) -> String {
+    var out = String()
+    for i in 0..errors.len() {
+        if i > 0 {
+            out.push_str("; ")
+        }
+        out.push_str(errors[i])
+    }
+    return out
+}
+
 // A duration as Java's `String.format("%.3fs", seconds)` writes it.
 fn seconds(ns: u64) -> String {
     let ms = (ns + 500000) / 1000000
@@ -654,12 +670,58 @@ fn seconds(ns: u64) -> String {
 // `respawn_radius` as the world's game rules have it, `minecraft:respawn_radius` in their saved
 // data, or its default, 10, if they don't have it, or it's not a number from 0 up, which
 // vanilla's codec doesn't read. Replaying, it's what the recording read.
+// The world preset `level-type` names, by its full ID, and whether the registry has it, as
+// `WorldDimensionData.create` looks it up (CAL-499): its ID, or, only where it isn't one, the
+// legacy name `default` or `largebiomes`; the normal preset where the registry hasn't that, or
+// else the first it has. As `default` and `largebiomes` are IDs too, they're looked up as
+// `minecraft:default` and `minecraft:largebiomes`, and aren't found.
+fn preset_of(level_type: String, registries: Registries) -> (String, bool) {
+    var names = List<String>()
+    if let r = registries.find_world(String("worldgen/world_preset")) {
+        for e in registries.world[r].entries {
+            names.push(e.to_string())
+        }
+    }
+    let wanted = match Identifier.parse(level_type.copy()) {
+        ok(id) => some(id.to_string()),
+        err(_) => if level_type == "default" { some(String("minecraft:normal")) } else if level_type == "largebiomes" { some(String("minecraft:large_biomes")) } else { none },
+    }
+    if names.is_empty() {
+        // No registry to look in, as a test's: vanilla's presets are taken as they're named.
+        return match wanted {
+            some(w) => (w, true),
+            none => (String("minecraft:normal"), false),
+        }
+    }
+    if let w = wanted {
+        if names.contains(w.copy()) {
+            return (w, true)
+        }
+    }
+    if names.contains(String("minecraft:normal")) {
+        return (String("minecraft:normal"), false)
+    }
+    return (names[0].copy(), false)
+}
+
+// The dimensions of the world preset `id` as the world's packs write them,
+// `data/<namespace>/worldgen/world_preset/<path>.json`, or none where they don't have it.
+fn preset_dimensions(data: Shared<Data>?, id: String) -> Json? {
+    let d = data else return none
+    let value = match data_json(d.value, id, String("world_preset")) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let Json.Object(members) = value else return none
+    return get(members, String("dimensions"))
+}
+
 // The world gen settings of a world that has a `level.dat`, as `readExistingSavedData` reads
 // them from `data/minecraft/world_gen_settings.dat`, or, where an older world has none, as it kept
 // them in `level.dat`, `older`, with `generate_features` as `generate_structures`, as the upgrade
 // to 26.3 moves them. Settings that can't be read or parsed are logged as vanilla logs them, and
 // the world gets a new random seed and the normal preset's dimensions, as vanilla's fall back.
-fn world_gen_of(folder: WorldFolder?, older: own JavaHashMap<String, Tag>?, link: mut Link, out: mut Log) -> WorldGenSettings {
+fn world_gen_of(folder: WorldFolder?, older: own JavaHashMap<String, Tag>?, registries: Registries, link: mut Link, out: mut Log) -> WorldGenSettings {
     let falling_back = "Unable to read or access the world gen settings file! Falling back to the default settings with a random world seed."
     var lines = List<Entry>()
     var found = FileRead.Absent
@@ -696,7 +758,28 @@ fn world_gen_of(folder: WorldFolder?, older: own JavaHashMap<String, Tag>?, link
                 }
             }
             match WorldGenSettings.parse(data) {
-                ok(s) => return s,
+                ok(s) => {
+                    // Each flat generator's settings read as `FlatLevelGeneratorSettings.CODEC`
+                    // reads them, which logs a biome it doesn't know; one that doesn't read is
+                    // the whole file's error (CAL-500). Those that read are kept as the codec
+                    // decoded them, to be written back so.
+                    var failed: String? = none
+                    var decoded = s
+                    for (name, settings) in decoded.flat_settings() {
+                        let flat_read = FlatSettings.read_in(settings.to_json(), registries)
+                        if flat_read.unknown_biome and flat_read.settings != none {
+                            out.entry("Worker-Main-1", Entry.error(String("Unknown biome, defaulting to plains")))
+                        }
+                        if failed == none and (flat_read.settings == none or not flat_read.errors.is_empty()) {
+                            failed = some(join_errors(flat_read.errors))
+                        }
+                        if let f = flat_read.settings {
+                            decoded = decoded.with_flat_in(name, f.copy().decoded_in(registries).tag())
+                        }
+                    }
+                    let e = failed else return decoded
+                    out.entry("Worker-Main-1", Entry.error("{falling_back} {e}"))
+                },
                 err(e) => out.entry("Worker-Main-1", Entry.error("{falling_back} {e}")),
             }
         },
@@ -1545,9 +1628,39 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         props.generate_structures = true
     }
     var gen_settings = WorldGenSettings.new_world(seed, props.generate_structures, props.level_type)
+    if level_data == none {
+        // The world preset `level-type` names, as `WorldDimensionData.create` finds it in the
+        // registry, a pack's too, or the normal one, which it warns of (CAL-499).
+        let (preset, known_preset) = preset_of(props.level_type, boot.registries)
+        if not known_preset {
+            out.entry("Worker-Main-1", Entry.warn("Failed to parse level-type {props.level_type}, defaulting to {preset}"))
+        }
+        gen_settings = WorldGenSettings.new_world(seed, props.generate_structures, preset.copy())
+        if not WorldGenSettings.builds(preset.copy()) {
+            if let dimensions = preset_dimensions(world_data, preset.copy()) {
+                gen_settings = WorldGenSettings.of_preset(seed, props.generate_structures, dimensions)
+            }
+        }
+        props.level_type = preset
+    }
+    if level_data == none and props.level_type == "minecraft:flat" {
+        // A new flat world's Overworld has the settings `generator-settings` reads as, even in
+        // part, its errors logged, as `WorldDimensionData.create` has `resultOrPartial` log them;
+        // the preset's where they don't read at all (CAL-500).
+        let flat_read = FlatSettings.read_in(props.generator_settings, boot.registries)
+        if not flat_read.errors.is_empty() {
+            out.entry("Worker-Main-1", Entry.error(join_errors(flat_read.errors)))
+        }
+        if flat_read.unknown_biome and flat_read.settings != none {
+            out.entry("Worker-Main-1", Entry.error(String("Unknown biome, defaulting to plains")))
+        }
+        if let s = flat_read.settings {
+            gen_settings = gen_settings.with_flat(s.copy().decoded_in(boot.registries).tag())
+        }
+    }
     gen_settings.bonus_chest = demo or options.has("bonusChest")
     if level_data != none {
-        gen_settings = world_gen_of(folder, older_gen, mut link, mut out)
+        gen_settings = world_gen_of(folder, older_gen, boot.registries, mut link, mut out)
         seed = gen_settings.seed
         props.level_type = gen_settings.overworld_type()
     }
@@ -1591,7 +1704,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var language = Language.empty()
     var loaded_world: World? = none
     var text_filter: TextFilter? = none
-    let configuration = load_configuration(props, seed, baked_stems(gen_settings.dimensions, world_data), pack, boot, mut language, mut loaded_world, mut text_filter, mut out) else return
+    let configuration = load_configuration(props, seed, baked_stems(gen_settings.dimensions, world_data), world_data.copy(), pack, boot, mut language, mut loaded_world, mut text_filter, mut out) else return
     var world = loaded_world else return
     if let d = world_data {
         world.set_data(d)

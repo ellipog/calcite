@@ -12,7 +12,8 @@ import chat.chat_type.{Decoration}
 import chat.component.{Component, ClickEvent, HoverEvent, EntityTooltip}
 import java.text.{java_trim, string_hash}
 import java.number.{parse_long}
-import json.tree.{Json, Member}
+import json.tree.{Json, Member, as_i32, get}
+import worldgen.density.{data_json}
 import nbt.tag.{Accounter, Tag, read_any}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
@@ -20,6 +21,7 @@ import resources.identifier.{Identifier}
 import world.attributes.{Modifier, attribute_id, operation_names}
 import world.sulfur.{Archetype, ArchetypeExplosion, ArchetypeModifier, ContactDamage}
 import server.chunk_jobs.{ChunkContext}
+import server.flat_settings.{FlatSettings}
 import server.functions.{FunctionFiles}
 import server.properties.{ServerProperties}
 import storage.chunk.{ChunkFormat}
@@ -52,11 +54,16 @@ import world.recipes.{Recipes}
 import world.tickets.{TicketStorage}
 import world.variants.{MobFacts, Selector, SoundSet, SoundVariant, Sounds, Variants, villager_type_of}
 import world.spawners.{SpawnRules, Spawners, TraderData}
+import world.spawn.{spawn_in}
+import world.pos.{BlockPos}
+import world.collision.{CollisionStates}
 import world.stopwatches.{Stopwatches}
 import world.weather.{Weather, WeatherLevels}
 import worldgen.biome_manager.{obfuscate_seed}
 import worldgen.facts.{Facts}
+import worldgen.flat_gen.{FlatGen, spawn_height}
 import worldgen.generator.{GenSetup}
+import worldgen.structure_world.{DEBUG_GEN_SEA_LEVEL}
 import worldgen.providers.{IntProvider}
 import worldgen.temperature.{Temperatures}
 
@@ -147,12 +154,6 @@ impl PlaySettings {
     }
 }
 
-/// The world's dimensions, in the order vanilla makes their levels: the Overworld, the Nether
-/// and the End.
-pub fn dimension_names() -> List<String> {
-    return [String("minecraft:overworld"), String("minecraft:the_nether"), String("minecraft:the_end")]
-}
-
 /// One of the world's dimensions, as its `LevelStem` in `level.dat` and its dimension type have
 /// it (CAL-69).
 pub struct Dimension {
@@ -212,6 +213,13 @@ pub struct Dimension {
     /// data has it, or a new one, `computeIfAbsent` (D586).
     pub dragon_fight: bool = false
     pub fight: DragonFight? = none
+    /// Where a new world's spawn is, where this is its flat Overworld and its chunks are all the
+    /// same, as `setInitialSpawn` finds it from the origin: the first column of the chunk there
+    /// a player can stand on, or `getSpawnHeight` in its middle where none can (CAL-500).
+    pub flat_spawn: BlockPos? = none
+    /// Whether its generator is the debug world's, `DebugLevelSource` (CAL-499); the debug
+    /// world's spawn is 80 over the origin, in `flat_spawn`, which isn't searched for.
+    pub debug: bool = false
     /// Its raids, as its saved data has them, or fresh, `computeIfAbsent` (CAL-170).
     pub raids: Raids = Raids()
     /// The name of the block tag of what fire burns on forever there, its type's `infiniburn`,
@@ -370,7 +378,7 @@ pub const FLAT_SEA_LEVEL: i32 = -63
 
 /// The world: its dimensions, its settings, how chat is shown, and its age in ticks.
 pub struct World {
-    /// Its dimensions, in `dimension_names`' order: only the Overworld, flat, for a world made
+    /// Its dimensions, in `dimension_order`'s order: only the Overworld, flat, for a world made
     /// without the registries, as a test's.
     pub dims: List<Dimension>
     pub settings: PlaySettings
@@ -525,7 +533,7 @@ impl World {
     /// The world, with what server.properties sets, its seed, the IDs from `registries`, which its
     /// generators read items against too, the chat types' decorations in their order, and its
     /// dimensions as `stems`, `level.dat`'s, have them.
-    pub fn load(props: ServerProperties, seed: i64, registries: Shared<Registries>, chat_types: own List<Decoration>, stems: JavaHashMap<String, Tag>) -> World ! String {
+    pub fn load(props: ServerProperties, seed: i64, registries: Shared<Registries>, chat_types: own List<Decoration>, stems: JavaHashMap<String, Tag>, data: Shared<Data>?) -> World ! String {
         let blocks = try flat_blocks(registries.value)
         let table = try block_states(registries.value)
         let format = try ChunkFormat.new(registries.value)
@@ -547,13 +555,14 @@ impl World {
         world.natural_source = try natural_source(registries.value, table)
         var flat = world.dims.pop()
         world.dims.clear()
-        for name in dimension_names() {
+        let known_noise = noise_ids(registries.value)
+        for name in dimension_order(stems) {
             let id = try Identifier.parse(name.copy())
-            let (type_path, generator) = stem_of(stems, name)
-            let type_id = try synced_id(registries.value, "dimension_type", type_path)
+            let (type_name, generator) = stem_of(stems, name.copy(), known_noise)
+            let type_id = try synced_id_named(registries.value, "dimension_type", type_name)
             let t = try type_data(registries.value, type_id)
             let (min_y, height, sky_light) = (t.min_y, t.height, t.sky)
-            let fixer_generator = if generator == none and name == "minecraft:overworld" { String("minecraft:flat") } else { String("minecraft:noise") }
+            let fixer_generator = match generator { StemGen.Flat(_) => String("minecraft:flat"), _ => String("minecraft:noise") }
             let context = ChunkContext { format: format.copy(), table: table.copy(), min_section: min_y >> 4, sections: height >> 4, sky_light: sky_light, compression: compression, dimension: some(name.copy()), generator: some(fixer_generator) }
             var ground = FlatWorld.empty(table.copy(), min_y, height >> 4, blocks.biome)
             if name == "minecraft:overworld" {
@@ -565,42 +574,55 @@ impl World {
             let environment = try environment_of(registries.value, type_id, weathered)
             var dim = Dimension { id: id, type_id: type_id, context: some(context), ground: ground, min_y: min_y, height: height, logical_height: t.logical_height, ceiling: t.ceiling, scale: t.scale, weathered: weathered, environment: environment, fixed_time: t.fixed_time, sky_light: sky_light, default_clock: t.default_clock, dragon_fight: t.dragon_fight }
             try spawning_of_type(registries.value, type_id, mut dim)
-            if let g = generator {
-                let (noise, source) = g
-                var gen = try gen_setup(registries.value, table.copy(), noise.copy(), seed)
-                gen.source = some(source.copy())
-                gen.min_y = min_y
-                gen.height = height
-                gen.sky_light = sky_light
-                gen.registries = some(registries.copy())
-                // What structures' mobs are made with and finalized at (CAL-87).
-                gen.mob_facts = some(try mob_facts_of(registries.value))
-                gen.difficulty = world.settings.difficulty
-                gen.dimension = name.copy()
-                dim.gen = some(gen)
-                dim.sea_level = sea_level_of(noise)
-                dim.flat = false
-            } else if name != "minecraft:overworld" {
-                fail "Calcite makes {name} only with a noise generator"
-            } else {
-                // A flat Overworld places with the Overworld's noise settings and its own biome,
-                // plains, everywhere (CAL-372).
-                var gen = try gen_setup(registries.value, table.copy(), String("minecraft:overworld"), seed)
-                gen.source = some(Json.Object([Member { key: String("type"), value: Json.Str(String("minecraft:fixed")) }, Member { key: String("biome"), value: Json.Str(String("minecraft:plains")) }]))
-                gen.min_y = min_y
-                gen.height = height
-                gen.sky_light = sky_light
-                gen.registries = some(registries.copy())
-                gen.mob_facts = some(try mob_facts_of(registries.value))
-                gen.difficulty = world.settings.difficulty
-                gen.dimension = name.copy()
-                // Its layers, which structures' base columns and heights are (CAL-385).
-                gen.flat_layers = some([blocks.bedrock, blocks.dirt, blocks.dirt, blocks.grass_block])
-                dim.place_gen = some(gen)
+            match generator {
+                StemGen.Flat(written) => try flat_dimension(registries, table, blocks.biome, world.settings.difficulty, seed, name, written, mut dim),
+                StemGen.Debug => try debug_dimension(registries, table, seed, name, mut dim),
+                StemGen.Noise(noise, source, inline) => {
+                    var gen = try gen_setup(registries.value, table.copy(), noise.copy(), seed)
+                    gen.source = some(source.copy())
+                    gen.inline_settings = inline.copy()
+                    gen.min_y = min_y
+                    gen.height = height
+                    gen.sky_light = sky_light
+                    gen.registries = some(registries.copy())
+                    // What structures' mobs are made with and finalized at (CAL-87).
+                    gen.mob_facts = some(try mob_facts_of(registries.value))
+                    gen.difficulty = world.settings.difficulty
+                    gen.dimension = name.copy()
+                    dim.gen = some(gen)
+                    dim.sea_level = noise_sea_level(data, noise, inline)
+                    dim.flat = false
+                },
             }
             world.dims.push(dim)
         }
         return world
+    }
+
+    /// Has each flat level whose chunks aren't all the same, as the world's `generate_structures`,
+    /// `structures`, and its settings say, generate them with its placer's setup, as vanilla's
+    /// `FlatLevelSource` makes each from its layers, structures and features (CAL-500). The others
+    /// keep their ground, which is what that would make of every chunk.
+    pub fn generate_flat(mut self, structures: bool) {
+        for d in 0..self.dims.len() {
+            if self.dims[d].gen != none {
+                continue
+            }
+            let setup = self.dims[d].place_gen.copy() else continue
+            let f = setup.flat.copy() else continue
+            var biome_is_void = false
+            if let Json.Object(members) = setup.source {
+                for m in members {
+                    if m.key == "biome" {
+                        biome_is_void = m.value == Json.Str(String("minecraft:the_void"))
+                    }
+                }
+            }
+            if f.varies(setup.table, structures, biome_is_void) {
+                self.dims[d].gen = some(setup)
+                self.dims[d].flat_spawn = none
+            }
+        }
     }
 
     /// Whether natural spawning has what it reads, which it's made into the first time it's
@@ -717,41 +739,206 @@ impl World {
     }
 }
 
-// The dimension type's path a stem names, and its generator's noise settings and biome source,
-// or `none` for a flat one: `level.dat`'s, or vanilla's `normal` preset's where it has none or
-// one Calcite can't make, as a preset Calcite can't generate is `minecraft:normal`'s.
-fn stem_of(stems: JavaHashMap<String, Tag>, name: String) -> (String, (String, Json)?) {
-    let fallback_type = if name == "minecraft:the_nether" { "the_nether" } else if name == "minecraft:the_end" { "the_end" } else { "overworld" }
-    let fallback_noise = if name == "minecraft:the_nether" { "minecraft:nether" } else if name == "minecraft:the_end" { "minecraft:end" } else { "minecraft:overworld" }
-    let fallback_source = if name == "minecraft:the_end" { source_json("minecraft:the_end", none) } else if name == "minecraft:the_nether" { source_json("minecraft:multi_noise", some("minecraft:nether")) } else { source_json("minecraft:multi_noise", some("minecraft:overworld")) }
-    let fallback = (String(fallback_type), some((String(fallback_noise), fallback_source.copy())))
-    let Tag.Compound(fields) = field(stems, "{name}") else return fallback
-    var type_path = String(fallback_type)
-    if let Tag.Str(t) = field(fields, "type") {
-        if t.starts_with("minecraft:") {
-            type_path = t[10..]
+// A stem's generator as Calcite makes it: a noise one, its noise settings, its biome source and
+// its noise settings written out, where they are; a flat one, its settings as they're written
+// (CAL-500); or the debug world's, `DebugLevelSource` (CAL-499).
+enum StemGen {
+    Noise(String, Json, Json?)
+    Flat(Json)
+    Debug
+}
+
+// Makes `dim`, of the stem `name`, a flat level, `FlatLevelSource` with the settings `written`
+// (CAL-500): it places with the Overworld's noise settings and its one biome everywhere
+// (CAL-372), and makes its terrain of its layers. Its sea level is `getSeaLevel`'s. The
+// Overworld's chunks are all the same, its ground of its layers, unless the world's settings
+// make them vary (`World.generate_flat`); the others', which keep no ground of their own, are
+// generated. Settings that don't read are the codec's error, which stops the server.
+fn flat_dimension(registries: Shared<Registries>, table: BlockStates, plains: u32, difficulty: Difficulty, seed: i64, name: String, written: Json, dim: mut Dimension) ! String {
+    let block = try block_registry(registries.value)
+    let biome_registry = registries.value.find(String("worldgen/biome")) else fail String("there's no biome registry")
+    let read = FlatSettings.read(written, registries.value.builtin[block], registries.value.synced[biome_registry])
+    let settings = read.settings else fail "{name}'s flat generator doesn't read: {read.errors[0]}"
+    if not read.errors.is_empty() {
+        fail "{name}'s flat generator doesn't read: {read.errors[0]}"
+    }
+    let biome = registries.value.synced[biome_registry].id_named(settings.biome) ?? i32.wrap(plains)
+    var gen = try gen_setup(registries.value, table.copy(), String("minecraft:overworld"), seed)
+    gen.source = some(Json.Object([Member { key: String("type"), value: Json.Str(String("minecraft:fixed")) }, Member { key: String("biome"), value: Json.Str(settings.biome.copy()) }]))
+    gen.min_y = dim.min_y
+    gen.height = dim.height
+    gen.sky_light = dim.sky_light
+    gen.registries = some(registries.copy())
+    gen.mob_facts = some(try mob_facts_of(registries.value))
+    gen.difficulty = difficulty
+    gen.dimension = name.copy()
+    let flat_gen = FlatGen { layers: settings.states(registries.value.builtin[block]), overrides: settings.overrides.copy(), features: settings.features, lakes: settings.lakes }
+    dim.sea_level = FLAT_SEA_LEVEL
+    dim.flat = true
+    if name == "minecraft:overworld" {
+        dim.ground = FlatWorld.layered(flat_gen.adjusted(table), u32.wrap(biome), table.copy(), dim.min_y, dim.height >> 4)
+        if let chunk = dim.ground.blocks() {
+            let at = spawn_in(CollisionStates.new(), chunk, 0, 0) ?? BlockPos { x: 8, y: spawn_height(i32.wrap(flat_gen.layers.len()), dim.min_y, dim.height), z: 8 }
+            dim.flat_spawn = some(at)
+        }
+        gen.flat = some(flat_gen)
+        dim.place_gen = some(gen)
+    } else {
+        gen.flat = some(flat_gen)
+        dim.gen = some(gen)
+    }
+}
+
+// Makes `dim`, of the stem `name`, the debug world's level, `DebugLevelSource` (CAL-499): plains
+// everywhere, no terrain, and each chunk's part of the grid of every block state over its
+// barriers as it's decorated. Its sea level is `getSeaLevel`'s, 63, and a new world's spawn is
+// `setInitialSpawn`'s for a debug world, 80 over the origin.
+fn debug_dimension(registries: Shared<Registries>, table: BlockStates, seed: i64, name: String, dim: mut Dimension) ! String {
+    var gen = try gen_setup(registries.value, table.copy(), String("minecraft:overworld"), seed)
+    gen.source = some(Json.Object([Member { key: String("type"), value: Json.Str(String("minecraft:fixed")) }, Member { key: String("biome"), value: Json.Str(String("minecraft:plains")) }]))
+    gen.min_y = dim.min_y
+    gen.height = dim.height
+    gen.sky_light = dim.sky_light
+    gen.registries = some(registries.copy())
+    gen.dimension = name.copy()
+    gen.debug = true
+    dim.sea_level = DEBUG_GEN_SEA_LEVEL
+    dim.flat = false
+    dim.debug = true
+    if name == "minecraft:overworld" {
+        dim.flat_spawn = some(BlockPos { x: 0, y: 80, z: 0 })
+    }
+    dim.gen = some(gen)
+}
+
+/// The dimensions of `stems` the world makes levels of, by their IDs, in the order
+/// `WorldDimensions.keysInOrder` bakes them: the Overworld, which a world always has, the Nether
+/// and the End where it has them, then the rest, a pack's own, by their IDs (CAL-499). Vanilla's
+/// `createLevels` makes those after the Overworld in its registry's hash order, which follows
+/// `ResourceKey`s' identity hash codes, so it isn't the same from run to run.
+pub fn dimension_order(stems: JavaHashMap<String, Tag>) -> List<String> {
+    var out: List<String> = [String("minecraft:overworld")]
+    var rest = List<String>()
+    for (key, _) in stems {
+        let id = match Identifier.parse(key.copy()) {
+            ok(i) => i.to_string(),
+            err(_) => continue,
+        }
+        if id == "minecraft:overworld" or out.contains(id.copy()) or rest.contains(id.copy()) {
+            continue
+        }
+        if id == "minecraft:the_nether" or id == "minecraft:the_end" {
+            continue
+        }
+        rest.push(id)
+    }
+    for builtin in ["minecraft:the_nether", "minecraft:the_end"] {
+        if stem_named(stems, String(builtin)) != Tag.End {
+            out.push(String(builtin))
         }
     }
-    let Tag.Compound(generator) = field(fields, "generator") else return (type_path, some((String(fallback_noise), fallback_source)))
+    rest.sort()
+    out.extend(rest)
+    return out
+}
+
+// The stem of the dimension `id`, written with or without `minecraft:`, or `Tag.End`.
+fn stem_named(stems: JavaHashMap<String, Tag>, id: String) -> Tag {
+    for (key, value) in stems {
+        match Identifier.parse(key.copy()) {
+            ok(k) => {
+                if k.to_string() == id {
+                    return value.copy()
+                }
+            },
+            err(_) => {},
+        }
+    }
+    return Tag.End
+}
+
+// The dimension type a stem names, by its full ID, and its generator: `level.dat`'s or a pack's,
+// or vanilla's `normal` preset's where it has none or one Calcite can't make, as a preset Calcite
+// can't generate is `minecraft:normal`'s. A noise generator's settings are those it names, where
+// the world's noise settings have them, vanilla's or a pack's (CAL-499), or those written out in
+// it.
+fn stem_of(stems: JavaHashMap<String, Tag>, name: String, known: List<String>) -> (String, StemGen) {
+    let fallback_type = if name == "minecraft:the_nether" { "minecraft:the_nether" } else if name == "minecraft:the_end" { "minecraft:the_end" } else { "minecraft:overworld" }
+    let fallback_noise = if name == "minecraft:the_nether" { "minecraft:nether" } else if name == "minecraft:the_end" { "minecraft:end" } else { "minecraft:overworld" }
+    let fallback_source = if name == "minecraft:the_end" { source_json("minecraft:the_end", none) } else if name == "minecraft:the_nether" { source_json("minecraft:multi_noise", some("minecraft:nether")) } else { source_json("minecraft:multi_noise", some("minecraft:overworld")) }
+    let fallback = (String(fallback_type), StemGen.Noise(String(fallback_noise), fallback_source.copy(), none))
+    let Tag.Compound(fields) = stem_named(stems, name.copy()) else return fallback
+    var type_id = String(fallback_type)
+    if let Tag.Str(t) = field(fields, "type") {
+        match Identifier.parse(t) {
+            ok(i) => type_id = i.to_string(),
+            err(_) => {},
+        }
+    }
+    let Tag.Compound(generator) = field(fields, "generator") else return (type_id, StemGen.Noise(String(fallback_noise), fallback_source, none))
     let kind = match field(generator, "type") {
-        Tag.Str(k) => k,
+        Tag.Str(k) => match Identifier.parse(k) {
+            ok(i) => i.to_string(),
+            err(_) => String(),
+        },
         _ => String(),
     }
-    if kind == "minecraft:flat" and name == "minecraft:overworld" {
-        return (type_path, none)
+    if kind == "minecraft:flat" {
+        // Its settings as they're written, which the codec reads (CAL-500).
+        return (type_id, StemGen.Flat(field(generator, "settings").to_json()))
+    }
+    if kind == "minecraft:debug" {
+        return (type_id, StemGen.Debug)
     }
     if kind != "minecraft:noise" {
-        return (type_path, some((String(fallback_noise), fallback_source)))
+        return (type_id, StemGen.Noise(String(fallback_noise), fallback_source, none))
     }
-    let noise = match field(generator, "settings") {
-        Tag.Str(s) => s,
-        _ => String(fallback_noise),
+    let source = if generator.contains("biome_source") { generator["biome_source"].to_json() } else { fallback_source.copy() }
+    return match field(generator, "settings") {
+        Tag.Str(s) => {
+            let id = match Identifier.parse(s) {
+                ok(i) => i.to_string(),
+                err(_) => String(),
+            }
+            if known.contains(id.copy()) {
+                (type_id, StemGen.Noise(id, source, none))
+            } else {
+                (type_id, StemGen.Noise(String(fallback_noise), fallback_source, none))
+            }
+        },
+        Tag.Compound(inline) => (type_id, StemGen.Noise(String(fallback_noise), source, some(with_booleans(Tag.Compound(inline).to_json())))),
+        _ => (type_id, StemGen.Noise(String(fallback_noise), fallback_source, none)),
     }
-    if not known_noise(noise) {
-        return (type_path, some((String(fallback_noise), fallback_source)))
+}
+
+// Noise settings written out in a stem, as JSON, their flags booleans again where NBT kept them as
+// bytes, as `Codec.BOOL` reads a number: those of `NoiseGeneratorSettings` and of the surface
+// rules' `stone_depth` and `y_above` conditions.
+fn with_booleans(value: Json) -> Json {
+    let flags: List<String> = ["legacy_random_source", "aquifers_enabled", "ore_veins_enabled", "disable_mob_generation", "add_surface_depth", "add_stone_depth"]
+    return match value {
+        Json.Object(members) => {
+            var out = List<Member>()
+            for m in members {
+                var v = with_booleans(m.value.copy())
+                if flags.contains(m.key.copy()) {
+                    if let Json.Number(n) = v.copy() {
+                        v = Json.Bool(n != "0")
+                    }
+                }
+                out.push(Member { key: m.key.copy(), value: v })
+            }
+            Json.Object(out)
+        },
+        Json.Array(items) => {
+            var out = List<Json>()
+            for item in items {
+                out.push(with_booleans(item))
+            }
+            Json.Array(out)
+        },
+        other => other.copy(),
     }
-    let source = if generator.contains("biome_source") { generator["biome_source"].to_json() } else { fallback_source }
-    return (type_path, some((noise, source)))
 }
 
 // The field `key` of a compound, or `Tag.End` where it has none.
@@ -762,14 +949,46 @@ fn field(fields: JavaHashMap<String, Tag>, key: String) -> Tag {
     return Tag.End
 }
 
-// Whether Calcite generates with the noise settings `noise`: vanilla's.
-fn known_noise(noise: String) -> bool {
-    for known in ["minecraft:overworld", "minecraft:large_biomes", "minecraft:amplified", "minecraft:caves", "minecraft:floating_islands", "minecraft:nether", "minecraft:end"] {
-        if noise == String(known) {
-            return true
+// The IDs of the noise settings the world has, vanilla's and its packs' (CAL-499): the world
+// registry's, or vanilla's seven where the registries haven't it, as a test's.
+fn noise_ids(registries: Registries) -> List<String> {
+    var out = List<String>()
+    match registries.find_world(String("worldgen/noise_settings")) {
+        some(r) => {
+            for e in registries.world[r].entries {
+                out.push(e.to_string())
+            }
+        },
+        none => {
+            for known in ["minecraft:overworld", "minecraft:large_biomes", "minecraft:amplified", "minecraft:caves", "minecraft:floating_islands", "minecraft:nether", "minecraft:end"] {
+                out.push(String(known))
+            }
+        },
+    }
+    return out
+}
+
+// The sea level of the noise settings `noise`, or of those written out, `inline`: as the world's
+// data has them where it has packs of its own, else vanilla's (CAL-499).
+fn noise_sea_level(data: Shared<Data>?, noise: String, inline: Json?) -> i32 {
+    let value = match inline {
+        some(j) => some(j.copy()),
+        none => match data {
+            some(d) => match data_json(d.value, noise.copy(), String("noise_settings")) {
+                ok(j) => some(j),
+                err(_) => none,
+            },
+            none => none,
+        },
+    }
+    if let Json.Object(members) = value ?? Json.Null {
+        if let v = get(members, String("sea_level")) {
+            if let level = as_i32(v) {
+                return level
+            }
         }
     }
-    return false
+    return sea_level_of(noise)
 }
 
 // A biome source of `kind`, with `preset` if it's given.
@@ -1792,6 +2011,19 @@ pub fn synced_id(registries: Registries, registry: String, entry: String) -> i32
         fail "there's no {entry} in {registry}"
     }
     return id
+}
+
+/// The ID of the entry `entry`, by its full ID, of the synchronized registry `registry`, as a
+/// pack's entry is named in its own namespace (CAL-499).
+pub fn synced_id_named(registries: Registries, registry: String, entry: String) -> i32 ! String {
+    let r = registries.find(registry) else {
+        fail "there's no registry {registry}"
+    }
+    let id = try Identifier.parse(entry.copy())
+    let found = registries.synced[r].id(id) else {
+        fail "there's no {entry} in {registry}"
+    }
+    return found
 }
 
 /// The IDs of every entry in the synchronized registry `registry`, in ID order.

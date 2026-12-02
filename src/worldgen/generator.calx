@@ -55,6 +55,7 @@ import worldgen.carver.{Carvers, Corners, carve_chunk, retrogen_terrain}
 import worldgen.climate.{Parameter, quantize}
 import worldgen.density.{Functions, data_json}
 import worldgen.facts.{BlockSet, Facts}
+import worldgen.flat_gen.{FlatGen, flat_terrain, spawn_height}
 import worldgen.features.{Catalog, Decoration, Gen, place_feature, place_placed}
 import worldgen.interval.{Thrown}
 import worldgen.jigsaw.{Alias, JigsawConfig, Pools, jigsaw_from}
@@ -68,7 +69,8 @@ import worldgen.predicates.{Readers}
 import worldgen.references.{Refs, StartMap, chunk_key, registry_order}
 import worldgen.region.{Placing, Region, RegionChunk, packed_heights}
 import worldgen.sampler.{Context, CornerFaces, sample}
-import worldgen.structure_world.{FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LEVEL, StructureWorld}
+import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LEVEL, StructureWorld}
+import worldgen.debug_gen.{place_debug}
 import worldgen.structures.{RingSearch, Rings, StructureState, Structures, create_structures, generate, ring_search}
 import worldgen.survive.{Env}
 import worldgen.template.{Bounds, Processor, Settings, Template, TemplateAsk, TemplateService, Templates, place_in_world}
@@ -101,6 +103,9 @@ pub fn rank_of(x: i32, z: i32) -> i32 {
 /// thread.
 pub struct GenSetup {
     pub settings: String
+    /// The noise settings where a stem writes them out rather than naming them, as
+    /// `NoiseGeneratorSettings.CODEC` takes them either way (CAL-499).
+    pub inline_settings: Json? = none
     pub blocks: Registry
     pub fluids: Registry
     pub biomes: Registry
@@ -125,13 +130,16 @@ pub struct GenSetup {
     /// The level's dimension, which a structure's mob is made in, as a piglin brute's home
     /// remembers it (CAL-318).
     pub dimension: String = String()
-    /// A flat level's layers, from the bottom up, where it places with these noise settings but
-    /// its generator is `FlatLevelSource` (CAL-385).
-    pub flat_layers: List<u32>? = none
+    /// A flat level's settings, where its generator is `FlatLevelSource`, which places with these
+    /// noise settings but makes its terrain of its layers (CAL-385, CAL-500).
+    pub flat: FlatGen? = none
     /// Whether the world generates structures, its `generate_structures` (CAL-309): where it
     /// doesn't, no chunk starts one, as `ChunkStatus.STRUCTURE_STARTS` runs `createStructures` only
     /// where `generateStructures` says to.
     pub structures: bool = true
+    /// Whether it's the debug world's generator, `DebugLevelSource` (CAL-499), which makes no terrain
+    /// and decorates each chunk with its part of the grid of every block state.
+    pub debug: bool = false
 }
 
 /// What `setup` generates from: the world's packs' data, or vanilla's, read from the data the
@@ -143,9 +151,14 @@ pub fn setup_data(setup: GenSetup, lines: mut List<Entry>) -> Data ! String {
     return Data.of_zip(try vanilla_data(data_path(), mut lines))
 }
 
-// The noise settings' fields, and whether they use the legacy random source.
-fn noise_settings(zip: Data, id: String) -> (List<Member>, bool) ! String {
-    let json = try data_json(zip, id.copy(), String("noise_settings"))
+// The noise settings' fields, and whether they use the legacy random source: those `setup`
+// has written inline, or those its ID names (CAL-499).
+fn noise_settings(zip: Data, setup: GenSetup) -> (List<Member>, bool) ! String {
+    let id = setup.settings.copy()
+    let json = match setup.inline_settings {
+        some(j) => j.copy(),
+        none => try data_json(zip, id.copy(), String("noise_settings")),
+    }
     let members = match json {
         Json.Object(m) => m,
         _ => fail "the noise settings {id} aren't an object",
@@ -170,6 +183,28 @@ pub fn source_of(zip: Data, setup: GenSetup) -> BiomeSource ! String {
     return try read_source(zip, setup.biomes, value)
 }
 
+/// `createState`: the structure sets whose structures the biome source may give, `possible`, of
+/// those a flat level's settings allow, with its strongholds' rings drawn from a seed of 0, as
+/// `createForFlat` makes it (CAL-500); none where the world doesn't generate structures.
+pub fn structure_state(zip: Data, structures: Structures, possible: List<i32>, setup: GenSetup) -> StructureState {
+    var state = StructureState.new(structures, possible, setup.seed)
+    if let f = setup.flat {
+        let allowed = f.sets(zip, structures)
+        var kept = List<usize>()
+        for i in state.possible {
+            if allowed.contains(i) {
+                kept.push(i)
+            }
+        }
+        state.possible = kept
+        state.ring_seed = 0
+    }
+    if not setup.structures {
+        state.possible.clear()
+    }
+    return state
+}
+
 /// A chunk whose terrain is to be made: where, the beardifier of the structures it references,
 /// gathered without its kernel, and the biomes of the chunk and the eight around it, from the
 /// lower corner, `x` fastest; or, where a save left it part-way, what was saved, which is read
@@ -187,6 +222,9 @@ pub struct TerrainJob {
     /// whether it's to be made so to `minecraft:spawn` or past it (CAL-74).
     pub retro: ChunkData? = none
     pub upgrading: bool = false
+    /// Whether a flat level's layers were adjusted as the job went out, which they are once a
+    /// chunk's been decorated (CAL-500).
+    pub adjusted: bool = false
 }
 
 /// A chunk to decorate: the nine around it with their terrain, from the lower corner, `x`
@@ -329,8 +367,8 @@ pub enum Job {
     /// One of the searches that place the strongholds' rings.
     Ring(RingSearch)
     /// The starts of the chunks of the block, by blocks `1 << BLOCK_SHIFT` chunks across, with
-    /// the rings.
-    Starts(i32, i32, Rings)
+    /// the rings, and whether a flat level's layers were adjusted as the job went out (CAL-500).
+    Starts(i32, i32, Rings, bool)
     /// The biomes of the chunks of the block, with each chunk's blender where it isn't empty, `z`
     /// outer, `x` inner, or none for none of them (CAL-502).
     Biomes(i32, i32, List<Blender?>)
@@ -394,7 +432,7 @@ impl Terrain {
     /// What makes terrain as `setup` says, from vanilla's data in `zip`.
     pub fn new(zip: Data, setup: GenSetup) -> Terrain ! String {
         let facts = try Facts.new(setup.blocks, setup.fluids, setup.table.copy())
-        let (members, legacy) = try noise_settings(zip, setup.settings)
+        let (members, legacy) = try noise_settings(zip, setup)
         let source = try source_of(zip, setup)
         var functions = Functions.new(legacy, setup.seed)
         let rule_value = get(members, "material_rule") else fail "the noise settings {setup.settings} have no `material_rule`"
@@ -518,18 +556,33 @@ pub struct Worker {
     pub legacy: bool
     // What makes the mobs its structures spawn (CAL-87).
     mobs: WorldgenMobs
+    // A flat level's layers as its terrain is first made, and as `adjustGenerationSettings` leaves
+    // them once the first chunk's decorated, which its structures' starts and terrain read from
+    // then on (CAL-500); none for a level that isn't flat.
+    flat_layers: List<u32>? = none
+    flat_adjusted: List<u32>? = none
+    // Whether it's the debug world's generator (CAL-499).
+    debug: bool = false
 }
 
 impl Worker {
     /// The worker `setup` says, from vanilla's data in `zip`.
     pub fn new(zip: own Data, setup: GenSetup) -> Worker ! String {
         let terrain = try Terrain.new(zip, setup)
-        let (members, legacy) = try noise_settings(zip, setup.settings)
+        let (members, legacy) = try noise_settings(zip, setup)
         let source = try source_of(zip, setup)
         let facts = try Facts.new(setup.blocks, setup.fluids, setup.table.copy())
         let rd = Readers { blocks: setup.blocks.copy(), fluids: setup.fluids.copy(), biomes: setup.biomes.copy() }
         var catalog = Catalog.new()
-        let decoration = try Decoration.of_biomes(mut catalog, zip, facts, rd, source.possible())
+        // A flat level's biome has its features adjusted (CAL-500).
+        var biome_is_void = false
+        for b in source.possible() {
+            biome_is_void = rd.biomes.entries[usize.wrap(b)].to_string() == "minecraft:the_void"
+        }
+        let decoration = match setup.flat {
+            some(f) => try Decoration.of_flat(mut catalog, zip, facts, rd, source.possible(), f.lakes, f.decorates(biome_is_void), f.fill_layers(facts.table)),
+            none => try Decoration.of_biomes(mut catalog, zip, facts, rd, source.possible()),
+        }
         // Structures sample the noise through functions of their own, as terrain does through
         // its own, so neither's caches are the other's.
         var functions = Functions.new(legacy, setup.seed)
@@ -556,10 +609,7 @@ impl Worker {
             }
         }
         let structures = try Structures.read(zip, setup.biomes)
-        var state = StructureState.new(structures, source.possible(), setup.seed)
-        if not setup.structures {
-            state.possible.clear()
-        }
+        let state = structure_state(zip, structures, source.possible(), setup)
         let order = registry_order(structures)
         let blocking = try holder_set(setup.biomes, Json.Str(String("#minecraft:mineshaft_blocking")))
         let placer = Placer { structures: structures, pools: Pools.new(), order: order, elements: ElementCache.new(), mineshaft_blocking: blocking }
@@ -571,14 +621,23 @@ impl Worker {
         }
         // A flat level's features resolve their heights by `FlatLevelSource`'s bottom, depth and
         // sea level (CAL-385).
-        let ctx = if setup.flat_layers != none { GenContext.new(FLAT_GEN_MIN_Y, FLAT_GEN_DEPTH, FLAT_GEN_SEA_LEVEL, setup.min_y, setup.height) } else { terrain.mat.gen }
+        // A flat level's layers, before and after they're adjusted.
+        var flat_layers: List<u32>? = none
+        var flat_adjusted: List<u32>? = none
+        if let f = setup.flat {
+            flat_layers = some(f.layers.copy())
+            flat_adjusted = some(f.adjusted(facts.table))
+        }
+        let ctx = if setup.flat != none { GenContext.new(FLAT_GEN_MIN_Y, FLAT_GEN_DEPTH, FLAT_GEN_SEA_LEVEL, setup.min_y, setup.height) } else if setup.debug { GenContext.new(DEBUG_GEN_MIN_Y, DEBUG_GEN_DEPTH, DEBUG_GEN_SEA_LEVEL, setup.min_y, setup.height) } else { terrain.mat.gen }
         let env = Env { facts: facts, ctx: ctx, sky_light: setup.sky_light, gen_depth: shape.height, items: items }
         let g = Gen.new(env, catalog, decoration, terrain.mat.temps.copy())
-        let w = StructureWorld { functions: functions, shape: shape, facts: world_facts, biomes: SourceBiomes.new(source, climate, setup.seed), templates: Templates.new(), temps: terrain.mat.temps.copy(), level_min: setup.min_y, level_height: setup.height, seed: setup.seed, flat: setup.flat_layers.copy() }
+        let w = StructureWorld { functions: functions, shape: shape, facts: world_facts, biomes: SourceBiomes.new(source, climate, setup.seed), templates: Templates.new(), temps: terrain.mat.temps.copy(), level_min: setup.min_y, level_height: setup.height, seed: setup.seed, flat: flat_layers.copy(), debug: setup.debug }
         let mob_generation = match get(members, "disable_mob_generation") {
             some(Json.Bool(b)) => not b,
             _ => fail "the noise settings {setup.settings} have no `disable_mob_generation`",
         }
+        // `FlatLevelSource.spawnOriginalMobs` spawns none.
+        let spawns_mobs = mob_generation and setup.flat == none and not setup.debug
         // Structures' mobs, finalized as a new chunk's are in a world no older than 3 days.
         let occasion = Occasion { local: LocalDifficulty.new(setup.difficulty, 0, 0, 0.0f32), natural: false, structure: true }
         let mob_facts = match setup.mob_facts {
@@ -587,7 +646,7 @@ impl Worker {
         }
         var mobs = WorldgenMobs.new(LivingFacts.new(w.facts), with_structure_tags(mob_facts, zip, placer.structures), occasion)
         mobs.dimension = setup.dimension.copy()
-        return Worker { zip: Shared(zip), rd: rd, g: g, w: w, placer: placer, state: state, terrain: terrain, kernel: beard_kernel(), seed: setup.seed, targets: targets, mob_generation: mob_generation, legacy: legacy, mobs: mobs }
+        return Worker { zip: Shared(zip), rd: rd, g: g, w: w, placer: placer, state: state, terrain: terrain, kernel: beard_kernel(), seed: setup.seed, targets: targets, mob_generation: spawns_mobs, legacy: legacy, mobs: mobs, flat_layers: flat_layers, flat_adjusted: flat_adjusted, debug: setup.debug }
     }
 
     /// Starts the service, on a thread of its own, that sees each structure template is loaded
@@ -600,6 +659,22 @@ impl Worker {
         self.w.templates.service = some(asks.sender())
         _ = unsafe { Thread.spawn(TemplateService { asks: asks }) }
         return link
+    }
+
+    // Has a flat level's structures read its layers as they were before `adjustGenerationSettings`
+    // first ran, or after, `adjusted` (CAL-500).
+    fn flat_as(mut self, adjusted: bool) {
+        let chosen = if adjusted { self.flat_adjusted.copy() } else { self.flat_layers.copy() }
+        if chosen != none {
+            self.w.flat = chosen
+        }
+    }
+
+    /// `ChunkGenerator.getSpawnHeight`: a flat level's bottom plus its layers, and 64 for the
+    /// others (CAL-500).
+    pub fn spawn_height(self) -> i32 {
+        let layers = self.flat_layers else return 64
+        return spawn_height(i32.wrap(layers.len()), self.w.level_min, self.w.level_height)
     }
 
     /// The world's bottom and height.
@@ -643,7 +718,8 @@ impl Worker {
     /// `NoiseSpawnFinder` finds it, where the settings' spawn target fits best near the origin.
     /// The chunk at the origin if there's no target.
     pub fn origin(self) -> (i32, i32) ! Thrown {
-        if self.targets.is_empty() {
+        // `FlatLevelSource` keeps `ChunkGenerator.getOrigin`'s, the origin.
+        if self.targets.is_empty() or self.flat_layers != none or self.debug {
             return (0, 0)
         }
         var ctx = Context.new(true)
@@ -714,14 +790,18 @@ impl Worker {
                     err(t) => Made.Ring(set, index, 0, 0, ["Couldn't place a stronghold ring position: {t.exception}: {t.message}"]),
                 }
             },
-            Job.Starts(bx, bz, rings) => {
+            Job.Starts(bx, bz, rings, adjusted) => {
                 // The positions found so far, which hold every one the block's chunks can meet.
                 self.state.set_rings(rings)
+                self.flat_as(adjusted)
                 self.starts(bx, bz)
             },
             Job.Biomes(bx, bz, blenders) => self.biomes(bx, bz, blenders),
             Job.Terrain(t) => self.make_terrain(t),
-            Job.Decorate(d) => self.decorate(d),
+            Job.Decorate(d) => {
+                self.flat_as(true)
+                self.decorate(d)
+            },
             Job.Finish(f) => {
                 let FinishJob { x: x, z: z, made: made, biomes: biomes, refs: refs, starts: starts, blending: blending } = f
                 var rest = rest_of(self.g.env.facts, self.placer.structures, made, refs, starts)
@@ -738,6 +818,7 @@ impl Worker {
     /// what went wrong, none then. Or the nearest of some biomes, Calcite's search (D601).
     pub fn locate(mut self, rings: own Rings, wanted: own Wanted, x: i32, y: i32, z: i32, reach: Reach) -> Nearest {
         self.state.set_rings(rings)
+        self.flat_as(true)
         if let Wanted.Biomes(ask) = wanted {
             return match nearest_biome(mut self.w.biomes, self.w.functions.program, ask, x, y, z) {
                 ok(found) => found,
@@ -845,6 +926,15 @@ impl Worker {
         if let saved = j.saved.take() {
             return Made.Terrain(x, z, RegionChunk.saved(self.g.env.facts, saved, self.w.level_min, self.w.level_height), List<String>())
         }
+        // The debug world's is air (CAL-499).
+        if self.debug {
+            return Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height)), List<String>())
+        }
+        // A flat level's is its layers, as they are when the job went out (CAL-500).
+        if let full = self.flat_layers {
+            let layers = if j.adjusted { self.flat_adjusted.copy() ?? full.copy() } else { full.copy() }
+            return Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, flat_terrain(layers, self.g.env.facts.table, self.w.level_min, self.w.level_height)), List<String>())
+        }
         if let b = j.beard.take() {
             var beard = b
             beard.set_kernel(self.kernel.copy())
@@ -895,7 +985,12 @@ impl Worker {
             mobs.moon = t.moon
         }
         r.mobs = some(mobs)
-        if problems.is_empty() {
+        if problems.is_empty() and self.debug {
+            match place_debug(self.g.env.facts, mut r, x * 16, z * 16) {
+                ok => {},
+                err(t) => problems.push("Couldn't decorate chunk [{x}, {z}]: {t.exception}: {t.message}"),
+            }
+        } else if problems.is_empty() {
             match decorate_structured(self.g, self.w, self.placer, mut starts, refs, mut r, self.seed) {
                 ok => {},
                 err(t) => problems.push("Couldn't decorate chunk [{x}, {z}]: {t.exception}: {t.message}"),
@@ -923,6 +1018,8 @@ impl Worker {
     pub fn place(mut self, job: own PlaceJob) -> PlaceBack {
         let PlaceJob { what: what, x: x, y: y, z: z, cx: cx, cz: cz, reach: reach, chunks: chunks, biomes: biomes, random: given, live: live } = job
         var random = given
+        // A running level's chunks are decorated, so a flat one's layers are adjusted (CAL-500).
+        self.flat_as(true)
         // What's only made first, to know where it goes, not placed.
         match what {
             Placement.Bounds(tp) => {

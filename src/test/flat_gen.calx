@@ -1,0 +1,219 @@
+/// Checks flat worlds as vanilla's `FlatLevelSource` makes them (CAL-500): their settings read as
+/// `FlatLevelGeneratorSettings.CODEC` reads them, and written back; the layers
+/// `adjustGenerationSettings` takes out to fill with `fill_layer`; and chunks generated from
+/// them, with vanilla's data: a snowy world's snow on its grass, filled in every chunk, and its
+/// heightmaps; the void's start platform about the origin; a desert's features; and a classic
+/// world's structures, of the sets its settings allow, with its strongholds' rings drawn from a
+/// seed of 0.
+module test.flat_gen
+
+import json.tree.{Json, parse}
+import nbt.tag.{Tag}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import rig.registries.{load_vanilla}
+import server.flat_settings.{FlatSettings}
+import server.play.{block_states}
+import storage.world_gen.{WorldGenSettings}
+import registry.registry.{Registry}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{AIR_STATE, Chunk, MOTION_BLOCKING, WORLD_SURFACE}
+import random.taped.{TapedRandom}
+import worldgen.facts.{Facts}
+import worldgen.flat_gen.{FlatGen, flat_terrain}
+import worldgen.generator.{GenSetup, PlaceJob, Placement, structure_state}
+import worldgen.region.{Placing, RegionChunk}
+import worldgen.scheduler.{Generator}
+import worldgen.structures.{Structures}
+
+const SEED: i64 = 548373029
+
+fn json(text: str) -> Json {
+    return parse(String(text)) ?? panic("not JSON: {text}")
+}
+
+fn check(got: bool, what: String) {
+    if not got {
+        panic("{what}")
+    }
+}
+
+// The default state of the block `name`.
+fn state(blocks: Registry, name: str) -> u32 {
+    let id = usize.wrap(blocks.id_named(String(name)) ?? panic("no block {name}"))
+    return first_states()[id] + default_offsets()[id]
+}
+
+// The state the chunk has at the block x, y, z of the world.
+fn at(c: Chunk, x: i32, y: i32, z: i32) -> u32 {
+    return c.block(x & 15, y, z & 15)
+}
+
+fn main() {
+    let loaded = load_vanilla()!
+    let zip = Data.of_zip(vanilla_jar(String("oracle/jars/server-26.3.jar"))!)
+    let b = loaded.registries.find_builtin(String("block")) ?? panic("no block registry")
+    let f = loaded.registries.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let bi = loaded.registries.find(String("worldgen/biome")) ?? panic("no biome registry")
+    let blocks = loaded.registries.builtin[b].copy()
+    let biomes = loaded.registries.synced[bi].copy()
+    let table = block_states(loaded.registries)!
+
+    // The codec: vanilla's `desert` preset, all of it.
+    let desert = FlatSettings.read(json("\{\"biome\":\"minecraft:desert\",\"features\":true,\"lakes\":false,\"layers\":[\{\"block\":\"minecraft:bedrock\",\"height\":1\},\{\"block\":\"minecraft:stone\",\"height\":3\},\{\"block\":\"minecraft:sandstone\",\"height\":52\},\{\"block\":\"minecraft:sand\",\"height\":8\}],\"structure_overrides\":[\"minecraft:villages\",\"minecraft:desert_pyramids\",\"minecraft:mineshafts\",\"minecraft:strongholds\"]\}"), blocks, biomes)
+    check(desert.errors.is_empty() and not desert.unknown_biome, "the desert preset reads")
+    let ds = desert.settings ?? panic("the desert preset has no settings")
+    check(ds.biome == "minecraft:desert" and ds.features and not ds.lakes and ds.total_height() == 64, "the desert preset's fields")
+    check(ds.states(blocks).len() == 64, "the desert preset's layers, a state a block")
+    // `{}`, server.properties' default, has no layers, so no settings.
+    let empty = FlatSettings.read(json("\{\}"), blocks, biomes)
+    check(empty.settings == none and empty.errors[0].starts_with("No key layers"), "`\{\}` has no settings")
+    // A layer of a block there's none of is left out, the rest kept; a biome there's none of is
+    // plains; and a layer too tall is an error, the settings kept.
+    let partial = FlatSettings.read(json("\{\"biome\":\"minecraft:nope\",\"layers\":[\{\"block\":\"minecraft:nope\",\"height\":1\},\{\"block\":\"stone\",\"height\":2\}]\}"), blocks, biomes)
+    let ps = partial.settings ?? panic("the partial settings have none")
+    check(partial.errors.len() == 1 and partial.unknown_biome and ps.biome == "minecraft:plains", "an unknown block and biome")
+    check(ps.layers.len() == 1 and ps.layers[0].0 == "minecraft:stone" and ps.layers[0].1 == 2, "the layer that reads")
+    let tall = FlatSettings.read(json("\{\"layers\":[\{\"block\":\"stone\",\"height\":4000\},\{\"block\":\"dirt\",\"height\":100\}]\}"), blocks, biomes)
+    check(tall.settings != none and tall.errors.len() == 1 and tall.errors[0].starts_with("Sum of layer heights"), "layers too tall")
+    // `flat_all_dimensions`: three flat generators, each of settings that read.
+    let all_flat = WorldGenSettings.new_world(SEED, true, String("flat_all_dimensions")).flat_settings()
+    check(all_flat.len() == 3, "flat_all_dimensions has three flat dimensions")
+    for (name, written_settings) in all_flat {
+        let r = FlatSettings.read(written_settings.to_json(), blocks, biomes)
+        check(r.settings != none and r.errors.is_empty() and not r.unknown_biome, "{name}'s flat settings read")
+    }
+    // Written back: one structure set alone, as a string; flags always.
+    let one = FlatSettings.read(json("\{\"layers\":[],\"structure_overrides\":[\"minecraft:villages\"]\}"), blocks, biomes).settings ?? panic("no settings")
+    let Tag.Compound(written) = one.tag() else panic("the settings aren't a compound")
+    check(written["structure_overrides"] == Tag.Str(String("minecraft:villages")), "one set is written alone")
+    check(written["lakes"] == Tag.Byte(0) and written["features"] == Tag.Byte(0), "the flags are written")
+    // Written back as decoded: sets by their full IDs, a tag as it is, none where they don't
+    // resolve, and an unknown biome as plains.
+    check(loaded.registries.find_world(String("worldgen/structure_set")) != none, "there's a structure set registry")
+    let short_ids = FlatSettings.read(json("\{\"layers\":[],\"biome\":\"nope\",\"structure_overrides\":[\"villages\",\"strongholds\"]\}"), blocks, biomes).settings ?? panic("no settings")
+    let Tag.Compound(short_written) = short_ids.decoded_in(loaded.registries).tag() else panic("not a compound")
+    check(short_written["structure_overrides"] == Tag.from_json(json("[\"minecraft:villages\",\"minecraft:strongholds\"]")), "sets are written by their full IDs")
+    check(short_written["biome"] == Tag.Str(String("minecraft:plains")), "an unknown biome is written as plains")
+    for bad in ["\"minecraft:nope\"", "[\"minecraft:villages\",\"minecraft:nope\"]", "\"#minecraft:nope\"", "3"] {
+        let s = FlatSettings.read(parse("\{\"layers\":[],\"structure_overrides\":{bad}\}") ?? panic("not JSON"), blocks, biomes).settings ?? panic("no settings")
+        let Tag.Compound(w) = s.decoded_in(loaded.registries).tag() else panic("not a compound")
+        check(not w.contains("structure_overrides"), "structure_overrides {bad} are left out")
+    }
+    let tagged = FlatSettings.read(json("\{\"layers\":[],\"structure_overrides\":\"#minecraft:nope\"\}"), blocks, biomes).settings ?? panic("no settings")
+    check(tagged.overrides != none, "what's read is kept for the generator")
+
+    // A snowy world: snow on grass, which doesn't block motion, so it's filled at the top layer
+    // step; no structures, nor features.
+    let snowy = FlatSettings.read(json("\{\"biome\":\"minecraft:snowy_plains\",\"layers\":[\{\"block\":\"minecraft:bedrock\",\"height\":1\},\{\"block\":\"minecraft:stone\",\"height\":59\},\{\"block\":\"minecraft:dirt\",\"height\":3\},\{\"block\":\"minecraft:grass_block\",\"height\":1\},\{\"block\":\"minecraft:snow\",\"height\":1\}],\"structure_overrides\":[]\}"), blocks, biomes).settings ?? panic("no snowy settings")
+    let snowy_gen = FlatGen { layers: snowy.states(blocks), overrides: snowy.overrides.copy() }
+    let fills = snowy_gen.fill_layers(table)
+    check(fills.len() == 1 and fills[0].0 == 64, "snow is filled")
+    check(snowy_gen.adjusted(table)[64] == AIR_STATE, "snow is taken out of the layers")
+    check(snowy_gen.varies(table, true, false), "a snowy world's chunks vary")
+    let classic = FlatSettings.classic()
+    let classic_gen = FlatGen { layers: classic.states(blocks), overrides: classic.overrides.copy() }
+    check(not classic_gen.varies(table, false, false), "a classic world without structures is the same everywhere")
+    check(classic_gen.varies(table, true, false), "a classic world with structures varies")
+
+    let base = GenSetup { settings: String("minecraft:overworld"), blocks: blocks.copy(), fluids: loaded.registries.builtin[f].copy(), biomes: biomes.copy(), table: table.copy(), uncarvable: List<i32>(), seed: SEED }
+    let snow = state(blocks, "snow")
+    let grass = state(blocks, "grass_block")
+    var setup = base.copy()
+    setup.source = some(json("\{\"type\":\"minecraft:fixed\",\"biome\":\"minecraft:snowy_plains\"\}"))
+    setup.flat = some(snowy_gen)
+    var g = Generator.new(zip.copy(), setup)!
+    for (cx, cz) in [(0, 0), (7, -3), (40, 40)] {
+        let (c, _) = g.full(cx, cz)!
+        let x = cx * 16 + 3
+        let z = cz * 16 + 5
+        check(at(c, x, -1, z) == grass, "grass in chunk {cx}, {cz}")
+        check(at(c, x, 0, z) == snow, "snow in chunk {cx}, {cz}")
+        check(c.height(MOTION_BLOCKING, 3, 5) == 0 and c.height(WORLD_SURFACE, 3, 5) == 1, "chunk {cx}, {cz}'s heightmaps")
+    }
+
+    // The void: its start platform about the origin, at the bottom plus 3, stone with cobblestone
+    // at 8, 8; nothing further out.
+    var void_setup = base.copy()
+    void_setup.source = some(json("\{\"type\":\"minecraft:fixed\",\"biome\":\"minecraft:the_void\"\}"))
+    let void_settings = FlatSettings.read(json("\{\"biome\":\"minecraft:the_void\",\"features\":true,\"layers\":[\{\"block\":\"minecraft:air\",\"height\":1\}],\"structure_overrides\":[]\}"), blocks, biomes).settings ?? panic("no void settings")
+    void_setup.flat = some(FlatGen { layers: void_settings.states(blocks), overrides: void_settings.overrides.copy(), features: true })
+    var vg = Generator.new(zip.copy(), void_setup)!
+    let (origin, _) = vg.full(0, 0)!
+    check(at(origin, 8, -61, 8) == state(blocks, "cobblestone"), "the platform's middle")
+    check(at(origin, 0, -61, 0) == state(blocks, "stone"), "the platform's stone")
+    let (far, _) = vg.full(5, 5)!
+    check(far.height(WORLD_SURFACE, 0, 0) == -64, "no platform far out")
+
+    // A desert with its features: something above the sand somewhere about the origin.
+    var desert_setup = base.copy()
+    desert_setup.source = some(json("\{\"type\":\"minecraft:fixed\",\"biome\":\"minecraft:desert\"\}"))
+    desert_setup.flat = some(FlatGen { layers: ds.states(blocks), overrides: ds.overrides.copy(), features: true })
+    desert_setup.structures = false
+    var dg = Generator.new(zip.copy(), desert_setup)!
+    var decorated = false
+    for cx in 0..3 {
+        let (c, _) = dg.full(cx, 0)!
+        for x in 0..16 {
+            for z in 0..16 {
+                if c.height(WORLD_SURFACE, x, z) > 0 {
+                    decorated = true
+                }
+            }
+        }
+    }
+    check(decorated, "the desert's features")
+
+    // Structures: a classic world's are villages and strongholds, its rings from a seed of 0.
+    var classic_setup = base.copy()
+    classic_setup.source = some(json("\{\"type\":\"minecraft:fixed\",\"biome\":\"minecraft:plains\"\}"))
+    classic_setup.flat = some(classic_gen.copy())
+    let structures = Structures.read(zip, biomes)!
+    let made = structure_state(zip, structures, [biomes.id_named(String("minecraft:plains")) ?? 0], classic_setup)
+    check(made.ring_seed == 0 and made.seed == SEED, "the rings' seed")
+    var names = List<String>()
+    for s in made.possible {
+        names.push(structures.sets[s].id.copy())
+    }
+    check(names == [String("minecraft:strongholds"), String("minecraft:villages")], "the classic world's sets: {names.join(String(", "))}")
+    // Sets that don't read are every set the biome has, as the field is lenient.
+    var lenient = classic_setup.copy()
+    lenient.flat = some(FlatGen { layers: classic_gen.layers.copy(), overrides: some(json("[\"minecraft:nope\"]")) })
+    check(structure_state(zip, structures, [biomes.id_named(String("minecraft:plains")) ?? 0], lenient).possible.len() > 2, "sets that don't read are all")
+
+    // `replace_single_block` and `fill_layer` placed as `place feature` places them, in classic
+    // chunks: grass at the block given replaced by the first target it meets, stone not, and air
+    // filled at a layer's height, but not what isn't air.
+    let facts = Facts.new(blocks.copy(), loaded.registries.builtin[f].copy(), table.copy())!
+    let replace = "\{\"type\":\"minecraft:replace_single_block\",\"targets\":[\{\"target\":\{\"predicate_type\":\"minecraft:block_match\",\"block\":\"minecraft:stone\"\},\"state\":\"minecraft:gold_block\"\},\{\"target\":\{\"predicate_type\":\"minecraft:block_match\",\"block\":\"minecraft:grass_block\"\},\"state\":\"minecraft:diamond_block\"\},\{\"target\":\{\"predicate_type\":\"minecraft:always_true\"\},\"state\":\"minecraft:iron_block\"\}]\}"
+    let replaced = placed(mut g, facts, classic.states(blocks), json(replace), 3, -61, 4)
+    check(replaced == [(3, -61, 4, state(blocks, "diamond_block"))], "replace_single_block sets the first target's state")
+    let fill = "\{\"type\":\"minecraft:fill_layer\",\"height\":3,\"state\":\"minecraft:oak_planks\"\}"
+    let filled = placed(mut g, facts, classic.states(blocks), json(fill), 0, 0, 0)
+    check(filled.is_empty(), "fill_layer leaves grass")
+    let high = "\{\"type\":\"minecraft:fill_layer\",\"height\":10,\"state\":\"minecraft:oak_planks\"\}"
+    let planks = placed(mut g, facts, classic.states(blocks), json(high), 16, 0, 32)
+    check(planks.len() == 256 and planks[0] == (16, -54, 32, state(blocks, "oak_planks")), "fill_layer fills air at its height across the chunk")
+    println("ok")
+}
+
+// What placing the feature `feature` at x, y, z sets, in a region of the nine chunks about it,
+// each of `layers`: each block's place and state, in order.
+fn placed(g: mut Generator, facts: Facts, layers: List<u32>, feature: Json, x: i32, y: i32, z: i32) -> List<(i32, i32, i32, u32)> {
+    var chunks = List<RegionChunk>()
+    var around = List<List<i32>>()
+    for _ in 0..9 {
+        chunks.push(RegionChunk.of(facts, flat_terrain(layers.copy(), facts.table, -64, 384)))
+        around.push([0; 1536])
+    }
+    let job = PlaceJob { what: Placement.Feature(feature.copy()), x: x, y: y, z: z, cx: x >> 4, cz: z >> 4, reach: 1, chunks: chunks, biomes: around, random: TapedRandom.new(0) }
+    let back = g.place(job)
+    check(back.placed and back.unread == none and back.problems.is_empty(), "the feature placed: {back.unread} {back.problems.join(String("; "))}")
+    var out = List<(i32, i32, i32, u32)>()
+    for p in back.done {
+        if let Placing.Set(px, py, pz, s, _) = p {
+            out.push((px, py, pz, s))
+        }
+    }
+    return out
+}

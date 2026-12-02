@@ -52,7 +52,7 @@ module rig.runner.terragen
 // run's vanilla ones. --no-packs does it all without the packs, in build/rig/terragen/plain/.
 
 import std.cli.{cli}
-import std.fs.{copy, exists, is_dir, is_file, make_dir_all, remove_dir_all}
+import std.fs.{copy, exists, is_dir, is_file, make_dir_all, read_text, remove_dir_all}
 import std.json.{Json}
 import std.nbt.{Tag}
 import std.nbt.region.{RegionFile}
@@ -79,18 +79,44 @@ fn all_areas() -> List<(i64, i64)> {
     return [(0, 0), (1000000, 1000000), (-20000, 35000), (300000, -500000), (-123456, -654321), (777777, 4096)]
 }
 
-/// Where a run keeps its worlds, and whether they have the packs.
+/// Where a run keeps its worlds, whether they have the packs, and what else server.properties
+/// says, a flat world's `level-type` and `generator-settings` (CAL-500).
 struct Run {
     root: String
     packs: bool
+    props: String = String()
+    /// The dimension whose chunks are made and compared, its path, such as `the_nether`, or the
+    /// Overworld where it's empty.
+    dim: String = String()
+    /// A data pack of its own, a zip copied into each world's `datapacks`, or none where it's
+    /// empty (CAL-499).
+    datapack: String = String()
+}
+
+// A command run in the run's dimension, as the console runs it.
+fn in_dim(run: Run, command: String) -> String {
+    return "execute in {dim_of(run)} run {command}"
+}
+
+// The run's dimension's ID, `minecraft:` where it names none (CAL-499).
+fn dim_of(run: Run) -> String {
+    let d = if run.dim.is_empty() { String("overworld") } else { run.dim.copy() }
+    return if d.contains(":") { d } else { "minecraft:{d}" }
+}
+
+// The run's dimension's folder in the world, `dimensions/<namespace>/<path>`.
+fn dim_folder(run: Run) -> String {
+    let id = dim_of(run)
+    let colon = id.find(":") ?? 0
+    return "dimensions/{id[..colon]}/{id[colon + 1..]}"
 }
 
 fn region_dir(run: Run, world: str) -> String {
-    return path.join(path.join(run.root.copy(), world), "world/dimensions/minecraft/overworld/region")
+    return path.join(path.join(run.root.copy(), world), "world/{dim_folder(run)}/region")
 }
 
 fn entities_dir(run: Run, world: str) -> String {
-    return path.join(path.join(run.root.copy(), world), "world/dimensions/minecraft/overworld/entities")
+    return path.join(path.join(run.root.copy(), world), "world/{dim_folder(run)}/entities")
 }
 
 /// The chunks compared: the area's edge, 2 out from those force-loaded.
@@ -143,6 +169,13 @@ fn prepare(run: Run, folder: String, port: i64) {
     }
     let packs = path.join(folder.copy(), "world/datapacks")
     made_dir(packs.copy())
+    if not run.datapack.is_empty() {
+        let name = path.file_name(run.datapack.copy()) ?? String("pack.zip")
+        match copy(run.datapack.copy(), path.join(packs.copy(), name.copy())) {
+            ok => {},
+            err(e) => die("terragen: copying {run.datapack}: {e}"),
+        }
+    }
     if run.packs {
         for pin in pins() {
             match copy(path.join(packs_dir(), pin.file), path.join(packs.copy(), pin.file)) {
@@ -151,7 +184,7 @@ fn prepare(run: Run, folder: String, port: i64) {
             }
         }
     }
-    put(path.join(folder.copy(), "server.properties"), "online-mode=false\nserver-ip=127.0.0.1\nserver-port={port}\nlevel-seed={SEED}\nview-distance=2\nsimulation-distance=2\nspawn-protection=0\n")
+    put(path.join(folder.copy(), "server.properties"), "online-mode=false\nserver-ip=127.0.0.1\nserver-port={port}\nlevel-seed={SEED}\nview-distance=2\nsimulation-distance=2\nspawn-protection=0\n{run.props}")
     // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42), Calcite's too (CAL-507).
     put(path.join(folder, "eula.txt"), String("eula=true\n"))
 }
@@ -169,7 +202,7 @@ fn vanilla(run: Run, areas: List<(i64, i64)>, name: str, one_by_one: bool) {
             let bx = ((area.0 >> 4) + INSET) * 16
             let bz = ((area.1 >> 4) + INSET) * 16
             let span = (SIDE - 2 * INSET) * 16 - 1
-            server.send("forceload add {bx} {bz} {bx + span} {bz + span}")
+            server.send(in_dim(run, "forceload add {bx} {bz} {bx + span} {bz + span}"))
             at = server.wait_for(String("to be force loaded"), at, 180)
         }
     }
@@ -180,12 +213,12 @@ fn vanilla(run: Run, areas: List<(i64, i64)>, name: str, one_by_one: bool) {
         }
         for (cx, cz) in forced {
             if one_by_one {
-                server.send("forceload add {cx * 16} {cz * 16}")
+                server.send(in_dim(run, "forceload add {cx * 16} {cz * 16}"))
                 at = server.wait_for(String("force loaded"), at, 180)
             }
             let start = unsafe { Instant.now() }
             loop {
-                server.send("execute if loaded {cx * 16} 0 {cz * 16}")
+                server.send(in_dim(run, "execute if loaded {cx * 16} 0 {cz * 16}"))
                 at = server.wait_for(String("Test "), at, 60)
                 if server.lines[at - 1].contains("Test passed") {
                     break
@@ -218,6 +251,7 @@ fn calcite(run: Run, areas: List<(i64, i64)>, part_way: bool) {
         var server = Server.start([exe_path.copy()], folder.copy(), String("calcite"))
         var at = server.wait_for(String("Done ("), 0, 600)
         for area in areas {
+            server.send("pregen dimension {dim_of(run)}")
             server.send("pregen center {(area.0 >> 4) * 16 + half} {(area.1 >> 4) * 16 + half}")
             server.send("pregen radius {radius}")
             server.send(String("pregen start"))
@@ -412,9 +446,11 @@ fn dumped(v: Json) -> String {
 const PLACED_FLAGS: [str; 14] = ["hps", "Witch", "Cat", "placedMainChest", "placedHiddenChest", "placedTrap1", "placedTrap2",
     "hasPlacedChest0", "hasPlacedChest1", "hasPlacedChest2", "hasPlacedChest3", "HPos", "Chest", "Mob"]
 
-/// A start without the flags its pieces set as they're placed, nor the height of a shipwreck
-/// that's adjusted it, `height_adjusted`, which `ShipwreckPiece.postProcess` works out from the
-/// heights around it the first time it's placed, so the order decides it too.
+/// A start without the flags its pieces set as they're placed, nor the height of a piece that
+/// settles where it's first placed: a shipwreck that's adjusted it, `height_adjusted`, which
+/// `ShipwreckPiece.postProcess` works out from the heights around it, or a scattered feature
+/// with `HPos`, which moves by the first draw of the chunk it's first placed in, so the order
+/// decides them too.
 fn unplaced(start: Tag) -> Json {
     var out = start.copy()
     let Tag.List(children) = member(start, "Children") ?? Tag.End else {
@@ -423,18 +459,22 @@ fn unplaced(start: Tag) -> Json {
     var pieces: List<Tag> = []
     for c in children {
         var piece = c.copy()
+        var settles = member(piece.copy(), "HPos") != none
         for flag in PLACED_FLAGS {
             _ = piece.remove(String(flag))
         }
         if let h = member(piece.copy(), "height_adjusted") {
             if h.as_bool() ?? true {
                 _ = piece.remove(String("TPY"))
-                if let bb = member(piece.copy(), "BB") {
-                    let xs = elements(bb) ?? List<Tag>()
-                    if xs.len() == 6 {
-                        let kept: List<Tag> = [xs[0].copy(), xs[2].copy(), xs[3].copy(), xs[5].copy()]
-                        _ = piece.insert(String("BB"), Tag.List(kept))
-                    }
+                settles = true
+            }
+        }
+        if settles {
+            if let bb = member(piece.copy(), "BB") {
+                let xs = elements(bb) ?? List<Tag>()
+                if xs.len() == 6 {
+                    let kept: List<Tag> = [xs[0].copy(), xs[2].copy(), xs[3].copy(), xs[5].copy()]
+                    _ = piece.insert(String("BB"), Tag.List(kept))
                 }
             }
         }
@@ -1120,12 +1160,43 @@ struct Args {
     orders: bool
     /// Have Calcite make each area's middle first, stop and carry on.
     part_way: bool
+    /// A flat world's `generator-settings`, as a JSON file, such as one of vanilla's flat presets'
+    /// `settings`, made without the packs in build/rig/terragen/flat-NAME/, NAME the file's stem
+    /// (CAL-500).
+    flat: String = String()
+    /// With --flat, `generate-structures=false`.
+    no_structures: bool
+    /// A world preset for `level-type`, such as `flat_all_dimensions`, made without the packs in
+    /// build/rig/terragen/PRESET-DIMENSION/ (CAL-500).
+    level_type: String = String()
+    /// With --level-type or --datapack, the dimension made and compared, such as `the_nether`
+    /// or a pack's `mypack:sky`.
+    dimension: String = String()
+    /// A data pack, a zip, put in both worlds, made without the other packs in
+    /// build/rig/terragen/PRESET-DIMENSION/ (CAL-499).
+    datapack: String = String()
 }
 
 pub fn main() {
     let args = Args.parse()
     let base = under("build/rig/terragen")
-    let run = if args.no_packs { Run { root: path.join(base, "plain"), packs: false } } else { Run { root: base, packs: true } }
+    var run = if args.no_packs { Run { root: path.join(base.copy(), "plain"), packs: false } } else { Run { root: base.copy(), packs: true } }
+    if not args.flat.is_empty() {
+        let text = match read_text(args.flat.copy()) {
+            ok(t) => t ?? die("terragen: {args.flat} is empty"),
+            err(e) => die("terragen: {args.flat}: {e}"),
+        }
+        // On one line, as server.properties has it.
+        let settings = text.replace("\r", "").replace("\n", " ")
+        let stem = path.file_stem(args.flat.copy()) ?? String("settings")
+        let structures = if args.no_structures { "false" } else { "true" }
+        run = Run { root: path.join(base.copy(), "flat-{stem}"), packs: false, props: "level-type=minecraft\\:flat\ngenerator-settings={settings}\ngenerate-structures={structures}\n" }
+    } else if not args.level_type.is_empty() or not args.datapack.is_empty() {
+        let dim = if args.dimension.is_empty() { String("overworld") } else { args.dimension.copy() }
+        let preset = if args.level_type.is_empty() { String("normal") } else { args.level_type.copy() }
+        let pack = if args.datapack.is_empty() { String() } else { String("pack-") }
+        run = Run { root: path.join(base, "{pack}{preset}-{dim.replace(":", "_")}"), packs: false, props: "level-type=minecraft\\:{preset}\n", dim: dim, datapack: args.datapack.copy() }
+    }
     var areas = all_areas()
     let wanted = if args.areas < 0 { 0usize } else { usize.wrap(args.areas) }
     if wanted < areas.len() {

@@ -1,0 +1,112 @@
+/// Checks the world presets and dimensions Calcite makes as vanilla does (CAL-499): the order the
+/// stems' levels are made in, a pack's after vanilla's three; the dimensions of the
+/// `single_biome_surface` and `debug_all_block_states` presets, and of a pack's preset as its JSON
+/// writes them; and the debug world's chunks, `DebugLevelSource`'s grid of every block state over
+/// barriers.
+module test.world_presets
+
+import json.tree.{Json, parse}
+import nbt.tag.{Tag}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import rig.registries.{load_vanilla}
+import server.play.{block_states, dimension_order}
+import storage.world_gen.{WorldGenSettings}
+import world.chunk.{AIR_STATE, WORLD_SURFACE}
+import worldgen.debug_gen.{debug_state}
+import worldgen.generator.{GenSetup}
+import worldgen.scheduler.{Generator}
+
+const SEED: i64 = 548373029
+
+fn check(got: bool, what: String) {
+    if not got {
+        panic("{what}")
+    }
+}
+
+// The generator of the dimension `id` of `settings`, as it's written.
+fn generator_of(settings: WorldGenSettings, id: str) -> Tag {
+    let Tag.Compound(stem) = settings.dimensions[String(id)] else panic("{id} isn't a compound")
+    return stem[String("generator")].copy()
+}
+
+fn main() {
+    // A pack's dimensions are made after the Overworld, the Nether and the End, by their IDs.
+    var stems = JavaHashMap<String, Tag>()
+    for id in ["mypack:b", "minecraft:the_end", "mypack:a", "minecraft:overworld", "minecraft:the_nether"] {
+        stems.insert(String(id), Tag.Compound(JavaHashMap<String, Tag>()))
+    }
+    let order = dimension_order(stems)
+    check(order == [String("minecraft:overworld"), String("minecraft:the_nether"), String("minecraft:the_end"), String("mypack:a"), String("mypack:b")], "the levels' order")
+    // Only those there are, the Overworld always.
+    var alone = JavaHashMap<String, Tag>()
+    alone.insert(String("mypack:only"), Tag.Compound(JavaHashMap<String, Tag>()))
+    check(dimension_order(alone) == [String("minecraft:overworld"), String("mypack:only")], "a world of a pack's dimension alone")
+
+    // The presets vanilla's server.properties can name.
+    let single = WorldGenSettings.new_world(SEED, true, String("minecraft:single_biome_surface"))
+    let Tag.Compound(sg) = generator_of(single, "minecraft:overworld") else panic("not a compound")
+    check(sg[String("settings")] == Tag.Str(String("minecraft:overworld")), "single_biome_surface's noise")
+    let Tag.Compound(source) = sg[String("biome_source")].copy() else panic("no biome source")
+    check(source[String("type")] == Tag.Str(String("minecraft:fixed")) and source[String("biome")] == Tag.Str(String("minecraft:plains")), "single_biome_surface's plains")
+    check(single.dimensions.len() == 3, "single_biome_surface's three dimensions")
+    let debug = WorldGenSettings.new_world(SEED, true, String("debug_all_block_states"))
+    let Tag.Compound(dg) = generator_of(debug, "minecraft:overworld") else panic("not a compound")
+    check(dg[String("type")] == Tag.Str(String("minecraft:debug")), "the debug world's generator")
+    check(WorldGenSettings.builds(String("minecraft:debug_all_block_states")) and not WorldGenSettings.builds(String("mypack:islands")), "the presets Calcite builds")
+
+    // A pack's preset, as its JSON writes it.
+    let preset = parse(String("\{\"minecraft:overworld\":\{\"type\":\"minecraft:overworld\",\"generator\":\{\"type\":\"minecraft:noise\",\"settings\":\"minecraft:amplified\",\"biome_source\":\{\"type\":\"minecraft:fixed\",\"biome\":\"minecraft:desert\"\}\}\},\"mypack:extra\":\{\"type\":\"minecraft:the_nether\",\"generator\":\{\"type\":\"minecraft:debug\"\}\}\}")) ?? panic("not JSON")
+    let packed = WorldGenSettings.of_preset(SEED, false, preset)
+    check(packed.dimensions.len() == 2 and not packed.structures, "a pack's preset's dimensions")
+    let Tag.Compound(pg) = generator_of(packed, "minecraft:overworld") else panic("not a compound")
+    check(pg[String("settings")] == Tag.Str(String("minecraft:amplified")), "a pack's preset's noise")
+
+    // The debug world's grid: every block state, on odd columns from the origin.
+    let loaded = load_vanilla()!
+    let table = block_states(loaded.registries)!
+    let count = table.len()
+    check(debug_state(count, 1, 1) == AIR_STATE, "the grid's first state, air")
+    check(debug_state(count, 1, 3) == 1, "the grid's second state")
+    check(debug_state(count, 2, 3) == AIR_STATE and debug_state(count, 0, 3) == AIR_STATE and debug_state(count, -1, 3) == AIR_STATE, "air between and before")
+    var width: u32 = 0
+    while width * width < count {
+        width += 1
+    }
+    check(debug_state(count, 3, 1) == width, "the grid's second row")
+    var last = 0
+    for x in 0..2000 {
+        for z in 0..2000 {
+            if debug_state(count, x, z) == count - 1 {
+                last += 1
+            }
+        }
+    }
+    check(last == 1, "the last state once")
+
+    // Its chunks: barriers at 60 and the grid at 70, nothing else.
+    let zip = Data.of_zip(vanilla_jar(String("oracle/jars/server-26.3.jar"))!)
+    let b = loaded.registries.find_builtin(String("block")) ?? panic("no block registry")
+    let f = loaded.registries.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let bi = loaded.registries.find(String("worldgen/biome")) ?? panic("no biome registry")
+    var setup = GenSetup { settings: String("minecraft:overworld"), blocks: loaded.registries.builtin[b].copy(), fluids: loaded.registries.builtin[f].copy(), biomes: loaded.registries.synced[bi].copy(), table: table.copy(), uncarvable: List<i32>(), seed: SEED }
+    setup.source = some(parse(String("\{\"type\":\"minecraft:fixed\",\"biome\":\"minecraft:plains\"\}")) ?? Json.Null)
+    setup.debug = true
+    var g = Generator.new(zip, setup)!
+    let barrier = loaded.registries.builtin[b].id_named(String("minecraft:barrier")) ?? panic("no barrier")
+    for (cx, cz) in [(0, 0), (3, 7), (-2, 1)] {
+        let (c, _) = g.full(cx, cz)!
+        for x in 0..16 {
+            for z in 0..16 {
+                let wx = cx * 16 + x
+                let wz = cz * 16 + z
+                check(table.block_of(c.block(x, 60, z)) == u32.wrap(barrier), "a barrier at {wx}, 60, {wz}")
+                check(c.block(x, 70, z) == debug_state(count, wx, wz), "the grid at {wx}, 70, {wz}")
+                check(c.block(x, 0, z) == AIR_STATE and c.block(x, 65, z) == AIR_STATE, "air at {wx}, {wz}")
+            }
+        }
+        check(c.height(WORLD_SURFACE, 0, 0) == 61, "chunk {cx}, {cz}'s surface over its barriers")
+    }
+    println("ok")
+}

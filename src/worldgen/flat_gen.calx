@@ -1,0 +1,198 @@
+/// A flat level's generator, vanilla's `FlatLevelSource` with its `FlatLevelGeneratorSettings`
+/// (CAL-500): its layers, the structure sets it allows, and whether it adds the biome's features
+/// and lava lakes. Its terrain is its layers, from the bottom of the world up; its biome source
+/// is fixed, its one biome everywhere; its structures are those of the sets its overrides name,
+/// with the strongholds' rings drawn from a seed of 0; and its decoration is its biome's as
+/// `adjustGenerationSettings` adjusts it, which also takes each layer that doesn't block motion
+/// out of the layers, to fill it at `TOP_LAYER_MODIFICATION` instead.
+module worldgen.flat_gen
+
+import json.tree.{Json, as_string, parse}
+import pack.data.{Data}
+import resources.identifier.{Identifier}
+import world.chunk.{AIR_STATE, BlockStates, MOTION_BLOCKING, OCEAN_FLOOR_WG, WORLD_SURFACE_WG}
+import worldgen.codec.{field, map_of}
+import worldgen.predicates.{list_of}
+import worldgen.structures.{Structures}
+import worldgen.terrain.{Filled, air_filled, update}
+
+/// What a flat level generates with: a block state for each layer, from the bottom of the world
+/// up, as `getLayers` has them; the structure sets it allows, `structure_overrides` as it's
+/// written, or none for every set; and its `features` and `lakes`.
+pub struct FlatGen {
+    pub layers: List<u32>
+    pub overrides: Json? = none
+    pub features: bool = false
+    pub lakes: bool = false
+}
+
+impl FlatGen {
+    /// Whether every layer is air, `voidGen`.
+    pub fn void_gen(self) -> bool {
+        for s in self.layers {
+            if s != AIR_STATE {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Whether the biome's features are added, as `adjustGenerationSettings` adds them: with
+    /// `features`, where the layers aren't all air or the biome is `minecraft:the_void`.
+    pub fn decorates(self, biome_is_void: bool) -> bool {
+        return self.features and (not self.void_gen() or biome_is_void)
+    }
+
+    /// The layers that don't block motion, each with its place from the bottom: those
+    /// `adjustGenerationSettings` takes out of the layers and fills with `fill_layer` instead.
+    pub fn fill_layers(self, table: BlockStates) -> List<(i32, u32)> {
+        var out = List<(i32, u32)>()
+        for i in 0..self.layers.len() {
+            if not table.counts_in(MOTION_BLOCKING, self.layers[i]) {
+                out.push((i32.wrap(i), self.layers[i]))
+            }
+        }
+        return out
+    }
+
+    /// The layers once `adjustGenerationSettings` has run, those that don't block motion taken
+    /// out: air where they were, as `buildTerrain` skips them, `getBaseColumn` has them air, and
+    /// `getBaseHeight` passes over them.
+    pub fn adjusted(self, table: BlockStates) -> List<u32> {
+        var out = List<u32>()
+        for s in self.layers {
+            out.push(if table.counts_in(MOTION_BLOCKING, s) { s } else { AIR_STATE })
+        }
+        return out
+    }
+
+    /// Whether its chunks aren't all the same, as a flat level of the classic preset's are: where
+    /// a structure may start, as one may unless the world doesn't generate them or its overrides
+    /// name no set, or where it's decorated, with its biome's features, its lakes, or a layer
+    /// filled that isn't air.
+    pub fn varies(self, table: BlockStates, structures: bool, biome_is_void: bool) -> bool {
+        if structures and not self.names_no_set() {
+            return true
+        }
+        if self.lakes or self.decorates(biome_is_void) {
+            return true
+        }
+        for (_, s) in self.fill_layers(table) {
+            if s != AIR_STATE {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Whether the overrides are written as an empty list.
+    fn names_no_set(self) -> bool {
+        let o = self.overrides else return false
+        return match o {
+            Json.Array(items) => items.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// The structure sets it allows, by their places in `s`, as `createState` streams them: those
+    /// the overrides name, read as `RegistryCodecs.holderSet` reads them, a tag, one set or a list
+    /// of them; or every set in the registry where there are none, or they don't read, as the
+    /// field is lenient. `createForFlat` then keeps those with a structure the biome source may
+    /// give, as a normal level's are kept.
+    pub fn sets(self, zip: Data, s: Structures) -> List<usize> {
+        var all = List<usize>()
+        for i in 0..s.registered {
+            all.push(i)
+        }
+        let o = self.overrides else return all
+        let ids = match set_ids(zip, o) {
+            ok(list) => list,
+            err(_) => return all,
+        }
+        var out = List<usize>()
+        for id in ids {
+            var found: usize? = none
+            for i in 0..s.registered {
+                if s.sets[i].id == id {
+                    found = some(i)
+                }
+            }
+            let i = found else return all
+            if not out.contains(i) {
+                out.push(i)
+            }
+        }
+        out.sort()
+        return out
+    }
+}
+
+/// The chunk's terrain, `FlatLevelSource.buildTerrain`: each of `layers` that's there, as many
+/// as the world is tall, set across the chunk at its height, from the bottom up, and the
+/// `_WG` heightmaps updated as each is set.
+pub fn flat_terrain(layers: List<u32>, table: BlockStates, min_y: i32, height: i32) -> Filled {
+    var out = air_filled(min_y, height)
+    let n = (i32.wrap(layers.len())).min(height)
+    for i in 0..n {
+        let state = layers[usize.wrap(i)]
+        if state == AIR_STATE {
+            continue
+        }
+        let y = min_y + i
+        for z in 0..16 {
+            for x in 0..16 {
+                out.states[usize.wrap((i << 8) | (z << 4) | x)] = u16.wrap(state)
+                let column = usize.wrap(x + z * 16)
+                update(mut out.ocean_floor, out.states, table, OCEAN_FLOOR_WG, column, x, z, y, state, min_y)
+                update(mut out.world_surface, out.states, table, WORLD_SURFACE_WG, column, x, z, y, state, min_y)
+            }
+        }
+    }
+    return out
+}
+
+/// `FlatLevelSource.getSpawnHeight`: the world's bottom plus as many layers as it has, no more
+/// than it's tall.
+pub fn spawn_height(layer_count: i32, min_y: i32, height: i32) -> i32 {
+    return min_y + height.min(layer_count)
+}
+
+// The IDs of the structure sets a holder set names: `#` and a tag, an ID, or a list of IDs.
+fn set_ids(zip: Data, value: Json) -> List<String> ! String {
+    if let text = as_string(value) {
+        if text.starts_with("#") {
+            return try set_tag(zip, (try Identifier.read_codec(text[1..])).to_string())
+        }
+        return [(try Identifier.read_codec(text)).to_string()]
+    }
+    var out = List<String>()
+    for item in try list_of(value) {
+        let text = as_string(item) else fail "Not a string: {item}"
+        out.push((try Identifier.read_codec(text)).to_string())
+    }
+    return out
+}
+
+// The structure sets in the tag `id`, those of the tags it names in it too.
+fn set_tag(zip: Data, id: String) -> List<String> ! String {
+    let colon = id.find(":") else fail "`{id}` isn't an identifier"
+    let path = "data/{id[..colon]}/tags/worldgen/structure_set/{id[colon + 1..]}.json"
+    if zip.find(path) == none {
+        fail "Missing tag: '{id}' in 'minecraft:worldgen/structure_set'"
+    }
+    let bytes = try zip.read_named(path)
+    let text = String.from_utf8(bytes) else fail "{path} isn't UTF-8"
+    let value = parse(text) else fail "{path} isn't JSON"
+    let m = try map_of(value)
+    let values = field(m, "values") else fail "{path} has no `values`"
+    var ids = List<String>()
+    for v in try list_of(values) {
+        let named = as_string(v) else fail "{path}: a value isn't a string"
+        if named.starts_with("#") {
+            ids.extend(try set_tag(zip, (try Identifier.read_codec(named[1..])).to_string()))
+        } else {
+            ids.push((try Identifier.read_codec(named)).to_string())
+        }
+    }
+    return ids
+}

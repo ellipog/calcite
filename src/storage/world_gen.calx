@@ -6,6 +6,7 @@
 /// way they're saved at the server's first save, as `MinecraftServer` marks them to be (D238).
 module storage.world_gen
 
+import json.tree.{Json}
 import nbt.tag.{Accounter, Tag}
 import resources.identifier.{Identifier}
 import std.fs.{read}
@@ -44,6 +45,17 @@ impl WorldGenSettings {
         var dimensions = JavaHashMap<String, Tag>()
         let overworld = if id == "minecraft:flat" {
             flat_generator()
+        } else if id == "minecraft:single_biome_surface" {
+            // `WorldPresets.SINGLE_BIOME_SURFACE`: the Overworld's noise in plains (CAL-499).
+            var fixed = JavaHashMap<String, Tag>()
+            fixed.insert("type", Tag.Str("minecraft:fixed"))
+            fixed.insert("biome", Tag.Str("minecraft:plains"))
+            noise_generator("minecraft:overworld", Tag.Compound(fixed))
+        } else if id == "minecraft:debug_all_block_states" {
+            // `WorldPresets.DEBUG`: `DebugLevelSource` (CAL-499).
+            var debug = JavaHashMap<String, Tag>()
+            debug.insert("type", Tag.Str("minecraft:debug"))
+            Tag.Compound(debug)
         } else if id == "minecraft:large_biomes" {
             noise_generator("minecraft:large_biomes", multi_noise("minecraft:overworld"))
         } else if id == "minecraft:amplified" {
@@ -51,12 +63,47 @@ impl WorldGenSettings {
         } else {
             noise_generator("minecraft:overworld", multi_noise("minecraft:overworld"))
         }
+        if id == "minecraft:flat_all_dimensions" {
+            // `WorldPresets.FLAT_ALL_DIMENSIONS`' three flat generators, each with every structure
+            // set (CAL-500).
+            dimensions.insert("minecraft:overworld", stem("minecraft:overworld", flat_of([("minecraft:bedrock", 1), ("minecraft:sandstone", 67)], "minecraft:desert", none)))
+            dimensions.insert("minecraft:the_nether", stem("minecraft:the_nether", flat_of([("minecraft:bedrock", 1), ("minecraft:basalt", 3)], "minecraft:basalt_deltas", none)))
+            dimensions.insert("minecraft:the_end", stem("minecraft:the_end", flat_of([("minecraft:bedrock", 1), ("minecraft:end_stone", 3)], "minecraft:the_end", none)))
+            return WorldGenSettings { seed: seed, structures: structures, bonus_chest: false, legacy: none, dimensions: dimensions }
+        }
         dimensions.insert("minecraft:overworld", stem("minecraft:overworld", overworld))
         dimensions.insert("minecraft:the_nether", stem("minecraft:the_nether", noise_generator("minecraft:nether", multi_noise("minecraft:nether"))))
         var end_source = JavaHashMap<String, Tag>()
         end_source.insert("type", Tag.Str("minecraft:the_end"))
         dimensions.insert("minecraft:the_end", stem("minecraft:the_end", noise_generator("minecraft:end", Tag.Compound(end_source))))
         return WorldGenSettings { seed: seed, structures: structures, bonus_chest: false, legacy: none, dimensions: dimensions }
+    }
+
+    /// Whether `new_world` makes the dimensions of the world preset `id` itself: vanilla's seven.
+    /// A pack's are read from its data (`of_preset`).
+    pub fn builds(id: String) -> bool {
+        for known in ["minecraft:normal", "minecraft:flat", "minecraft:large_biomes", "minecraft:amplified", "minecraft:single_biome_surface", "minecraft:debug_all_block_states", "minecraft:flat_all_dimensions"] {
+            if id == String(known) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// A new world's of a pack's world preset (CAL-499): `seed`, structures if `structures`, no
+    /// bonus chest, and the dimensions its JSON `dimensions` writes, each as NBT.
+    pub fn of_preset(seed: i64, structures: bool, dimensions: Json) -> WorldGenSettings {
+        var out = JavaHashMap<String, Tag>()
+        if let Json.Object(members) = dimensions {
+            for m in members {
+                let key = match Identifier.parse(m.key.copy()) {
+                    ok(i) => i.to_string(),
+                    err(_) => m.key.copy(),
+                }
+                out.insert(key, Tag.from_json(m.value.copy()))
+            }
+        }
+        return WorldGenSettings { seed: seed, structures: structures, bonus_chest: false, legacy: none, dimensions: out }
     }
 
     /// The settings `data` holds, the `data` of the file, as `WorldGenSettings.CODEC` reads
@@ -96,6 +143,56 @@ impl WorldGenSettings {
             }
         }
         return WorldGenSettings { seed: seed, structures: structures, bonus_chest: bonus_chest, legacy: legacy, dimensions: dimensions }
+    }
+
+    /// The settings with the Overworld's flat generator given `settings`, as
+    /// `replaceOverworldGenerator` gives a new flat world those `generator-settings` reads as
+    /// (CAL-500); as they are where the Overworld isn't flat.
+    pub fn with_flat(own self, settings: own Tag) -> WorldGenSettings {
+        return self.with_flat_in(String("minecraft:overworld"), settings)
+    }
+
+    /// The settings with the flat generator of the dimension `id` given `settings`, as they're
+    /// in place of what's written; as they are where that dimension isn't flat.
+    pub fn with_flat_in(own self, id: String, settings: own Tag) -> WorldGenSettings {
+        var out = self
+        if not out.dimensions.contains(id) {
+            return out
+        }
+        let held = out.dimensions[id].copy()
+        let Tag.Compound(fields) = held else return out
+        if not fields.contains("generator") {
+            return out
+        }
+        let Tag.Compound(generator) = fields["generator"] else return out
+        if string_of(generator, "type") != some(String("minecraft:flat")) {
+            return out
+        }
+        var g = generator.copy()
+        g.insert("settings", settings)
+        var held_stem = fields.copy()
+        held_stem.insert("generator", Tag.Compound(g))
+        out.dimensions.insert(id.copy(), Tag.Compound(held_stem))
+        return out
+    }
+
+    /// Each dimension with a flat generator, by its ID, with the generator's settings as they're
+    /// written, or `Tag.End` where it has none (CAL-500).
+    pub fn flat_settings(self) -> List<(String, Tag)> {
+        var out = List<(String, Tag)>()
+        for (key, value) in self.dimensions {
+            let Tag.Compound(fields) = value else continue
+            if not fields.contains("generator") {
+                continue
+            }
+            let Tag.Compound(generator) = fields["generator"] else continue
+            if string_of(generator, "type") != some(String("minecraft:flat")) {
+                continue
+            }
+            let settings = if generator.contains("settings") { generator["settings"].copy() } else { Tag.End }
+            out.push((key.copy(), settings))
+        }
+        return out
     }
 
     /// The `data` of the file, as `WorldGenSettings.CODEC` writes it: both flags always.
@@ -220,8 +317,14 @@ fn multi_noise(preset: String) -> Tag {
 // a block of bedrock, two of dirt and one of grass, in plains, with strongholds and villages, and
 // no lakes or features.
 fn flat_generator() -> Tag {
+    return flat_of([("minecraft:bedrock", 1), ("minecraft:dirt", 2), ("minecraft:grass_block", 1)], "minecraft:plains", some(Tag.List([Tag.Str("minecraft:strongholds"), Tag.Str("minecraft:villages")])))
+}
+
+// A flat generator of `layers`, each a block and its height, in `biome`, with the structure sets
+// `overrides`, or every set where there are none, and no lakes or features (CAL-500).
+fn flat_of(given: List<(str, i32)>, biome: str, overrides: own Tag?) -> Tag {
     var layers = List<Tag>()
-    for (block, height) in [("minecraft:bedrock", 1), ("minecraft:dirt", 2), ("minecraft:grass_block", 1)] {
+    for (block, height) in given {
         var layer = JavaHashMap<String, Tag>()
         layer.insert("block", Tag.Str(String(block)))
         layer.insert("height", Tag.Int(height))
@@ -229,8 +332,10 @@ fn flat_generator() -> Tag {
     }
     var settings = JavaHashMap<String, Tag>()
     settings.insert("layers", Tag.List(layers))
-    settings.insert("biome", Tag.Str("minecraft:plains"))
-    settings.insert("structure_overrides", Tag.List([Tag.Str("minecraft:strongholds"), Tag.Str("minecraft:villages")]))
+    settings.insert("biome", Tag.Str(String(biome)))
+    if let o = overrides {
+        settings.insert("structure_overrides", o)
+    }
     settings.insert("lakes", flag(false))
     settings.insert("features", flag(false))
     var tag = JavaHashMap<String, Tag>()

@@ -43,4 +43,3 @@ Checked against `oracle/decompiled/26.3` and Calcite at `0061b505`. Every execut
 | `minecraft:fill_player_head` where the player's profile isn't in the context | Reported missing | `src/world/loot.calx:2843` | xs |
 | Advancement reward `loot` given as an inline table (`AdvancementRewards.loot` holder that isn't an ID) | Reported missing, nothing given (tables by ID work) | `src/server/network.calx:11946` | xs |
 | **Data packs, `/reload`, `/datapack`, registries** | | | |
-| Data-pack dimensions (`LevelStem` entries beyond the three vanilla ones, `WorldDimensions`) | The world only ever has `minecraft:overworld`, `minecraft:the_nether` and `minecraft:the_end`; a pack's extra `dimension/*.json` stems are never made into levels, so `execute in`, `tp` etc. can't reach them | `src/server/play.calx:132-134`, `:529-532` | xl |

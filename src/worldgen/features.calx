@@ -135,6 +135,10 @@ pub enum Feature {
     /// `multiface_growth`: its block, search range, faces, chance of spreading and the blocks it
     /// grows on.
     MultifaceGrowth { block: u32, search: i32, on_floor: bool, ceiling: bool, wall: bool, chance: f32, on: BlockSet }
+    /// `fill_layer`: the layer, its height above the world's bottom, and its state.
+    FillLayer { height: i32, state: u32 }
+    /// `replace_single_block`: the replacements, the first whose rule the block meets taken.
+    ReplaceBlock(List<Replacement>)
     /// A feature of a type that isn't placed yet, by the type's ID.
     Unsupported(String)
 }
@@ -172,6 +176,17 @@ pub struct Roots {
     water: i32
     allowed: Pred
 }
+
+/// `GenerationStep.Decoration`'s steps a flat level's decoration changes: `LAKES`,
+/// `UNDERGROUND_STRUCTURES`, `SURFACE_STRUCTURES` and `TOP_LAYER_MODIFICATION` (CAL-500).
+pub const LAKES_STEP: usize = 1
+pub const UNDERGROUND_STRUCTURES_STEP: usize = 3
+pub const SURFACE_STRUCTURES_STEP: usize = 4
+pub const TOP_LAYER_STEP: usize = 10
+
+/// The placed features a flat level's `lakes` adds, `MiscOverworldPlacements.LAKE_LAVA_UNDERGROUND`
+/// and `LAKE_LAVA_SURFACE`, in their order.
+pub const LAKE_FEATURES: [str; 2] = ["minecraft:lake_lava_underground", "minecraft:lake_lava_surface"]
 
 /// A placed feature: its feature, by index, and its placement.
 pub struct Placed {
@@ -649,6 +664,22 @@ impl Catalog {
             }
             return Feature.ScatteredOre { targets: targets, size: size, discard: discard }
         }
+        if kind == "minecraft:fill_layer" {
+            let height = try int_range_field(m, "height", 0, 4064)
+            let sv = field(m, "state") else fail "No key state in MapLike"
+            return Feature.FillLayer { height: height, state: try read_state(facts, sv) }
+        }
+        if kind == "minecraft:replace_single_block" {
+            let t = field(m, "targets") else fail "No key targets in MapLike"
+            var targets = List<Replacement>()
+            for item in try list_of(t) {
+                let tm = try map_of(item)
+                let rule_value = field(tm, "target") else fail "No key target in MapLike"
+                let state_value = field(tm, "state") else fail "No key state in MapLike"
+                targets.push(Replacement { rule: try read_rule(facts, rule_value), state: try read_state(facts, state_value) })
+            }
+            return Feature.ReplaceBlock(targets)
+        }
         if kind == "minecraft:simple_block" {
             let v = field(m, "to_place") else fail no_key("to_place", m)
             let provider = try self.providers.read(zip, facts, rd, v)
@@ -968,6 +999,60 @@ impl Decoration {
         return d
     }
 
+    /// The features of a flat level's biome, `possible`'s one, as
+    /// `FlatLevelGeneratorSettings.adjustGenerationSettings` adjusts them (CAL-500): with `lakes`,
+    /// the two lava lakes in `LAKES`; with `decorates`, the biome's features of each step but its
+    /// structures' steps, and `LAKES` where the lakes took it; and in `TOP_LAYER_MODIFICATION` a
+    /// `fill_layer` of each of `fill`, a layer by its place from the bottom and its state, placed
+    /// as it is. Bone meal still has the biome's own, as `getBoneMealFeatures` reads the biome's.
+    pub fn of_flat(catalog: mut Catalog, zip: Data, facts: Facts, rd: Readers, possible: List<i32>, lakes: bool, decorates: bool, fill: List<(i32, u32)>) -> Decoration ! String {
+        var d = try Decoration.of_biomes(mut catalog, zip, facts, rd, possible)
+        var lake_features = List<usize>()
+        if lakes {
+            for id in LAKE_FEATURES {
+                lake_features.push(try catalog.read_placed(zip, facts, rd, Json.Str(String(id))))
+            }
+        }
+        var fills = List<usize>()
+        for (height, state) in fill {
+            catalog.features.push(Feature.FillLayer { height: height, state: state })
+            catalog.placed.push(Placed { feature: catalog.features.len() - 1, placement: List<Modifier>() })
+            fills.push(catalog.placed.len() - 1)
+        }
+        for b in possible {
+            let at = usize.wrap(b)
+            let own_steps = d.by_biome[at].copy()
+            var steps = List<List<usize>>()
+            for p in lake_features {
+                add_to_step(mut steps, LAKES_STEP, p)
+            }
+            if decorates {
+                for i in 0..own_steps.len() {
+                    if i != UNDERGROUND_STRUCTURES_STEP and i != SURFACE_STRUCTURES_STEP and (not lakes or i != LAKES_STEP) {
+                        for p in own_steps[i] {
+                            add_to_step(mut steps, i, p)
+                        }
+                    }
+                }
+            }
+            for p in fills {
+                add_to_step(mut steps, TOP_LAYER_STEP, p)
+            }
+            var set = Set<usize>()
+            for step in steps {
+                for p in step {
+                    set.insert(p)
+                }
+            }
+            d.by_biome[at] = steps
+            d.in_biome[at] = set
+        }
+        d.steps.clear()
+        d.index.clear()
+        d.sort()
+        return d
+    }
+
     // `FeatureSorter.buildFeaturesPerStep`: each feature of each step a node, keyed by its step
     // and the order it was first seen in, with an edge to the feature after it in each biome's
     // list of all its steps' features; the nodes in reverse of the order a depth-first search
@@ -1046,6 +1131,14 @@ impl Decoration {
             self.index.push(index)
         }
     }
+}
+
+// `PlainBuilder.addFeature`: the feature added to the step, the steps before it made first.
+fn add_to_step(steps: mut List<List<usize>>, step: usize, p: usize) {
+    while steps.len() <= step {
+        steps.push(List<usize>())
+    }
+    steps[step].push(p)
 }
 
 // `Graph.depthFirstSearch`: true if it found a cycle.
@@ -1517,6 +1610,8 @@ pub fn place_feature<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, fi: us
         Feature.UnderwaterMagma { search, radius, chance } => return try place_underwater_magma(g.env.facts, mut r, mut rand, search, radius, chance, x, y, z),
         Feature.Template(tf) => return try place_template_feature(g.env, mut r, g.catalog.templates, mut rand, tf, x, y, z),
         Feature.Fossil(fossil) => return try place_fossil(g.env, mut r, g.catalog.templates, mut rand, fossil, x, y, z),
+        Feature.FillLayer { height, state } => return try place_fill_layer(g.env.facts, mut r, height, state, x, z),
+        Feature.ReplaceBlock(targets) => return try place_replace_block(g.env.facts, mut r, mut rand, targets, x, y, z),
         Feature.Unsupported(kind) => fail unimplemented("the feature type `{kind}`"),
     }
 }
@@ -2357,6 +2452,32 @@ fn place_freeze_top_layer(g: Gen, r: mut Region, x: i32, z: i32) -> bool ! Throw
                     _ = r.set_block(f, px, y - 1, pz, try f.with_bool(below, "snowy", true), 2)
                 }
             }
+        }
+    }
+    return true
+}
+
+// `FillLayerFeature.place`: the layer `height` above the world's bottom, over the 16 by 16 from
+// the origin, set to `state` where it's air, with flags 2.
+fn place_fill_layer(f: Facts, r: mut Region, height: i32, state: u32, x: i32, z: i32) -> bool ! Thrown {
+    let y = r.min_y + height
+    for dx in 0..16 {
+        for dz in 0..16 {
+            if f.is_air(try r.state(f, x + dx, y, z + dz)) {
+                _ = r.set_block(f, x + dx, y, z + dz, state, 2)
+            }
+        }
+    }
+    return true
+}
+
+// `ReplaceBlockFeature.place`: the block at the origin set, with flags 2, to the state of the
+// first replacement whose rule it meets.
+fn place_replace_block<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, targets: List<Replacement>, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    for t in targets {
+        if test_rule(f, t.rule, try r.state(f, x, y, z), y, mut rand) {
+            _ = r.set_block(f, x, y, z, t.state, 2)
+            break
         }
     }
     return true

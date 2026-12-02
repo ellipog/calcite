@@ -1,0 +1,244 @@
+/// A flat level's settings as vanilla's `FlatLevelGeneratorSettings.CODEC` reads and writes them
+/// (CAL-500): from a world's saved `world_gen_settings.dat`, where a flat generator keeps them
+/// under `settings`, or from `generator-settings` in server.properties for a new flat world. Its
+/// layers, each a block and a height; its biome, plains where it names none the registry has; the
+/// structure sets it allows, kept as they're written, as the generator reads them; and whether it
+/// adds lava lakes and its biome's features.
+module server.flat_settings
+
+import json.tree.{Json, as_string}
+import nbt.tag.{Tag}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import world.blocks.{default_offsets, first_states}
+import worldgen.codec.{bool_of, field, int_of, map_of}
+import worldgen.predicates.{list_of}
+
+/// `DimensionType.Y_SIZE`: the most a layer, and all of them, may be tall.
+pub const Y_SIZE: i32 = 4064
+
+/// A flat level's settings: its layers, each a block's ID and how many blocks tall, from the
+/// bottom up; its biome's ID; the structure sets it allows as they're written, or none for every
+/// set; and its `lakes` and `features`.
+pub struct FlatSettings {
+    pub layers: List<(String, i32)>
+    pub biome: String
+    pub overrides: Json? = none
+    pub lakes: bool = false
+    pub features: bool = false
+}
+
+/// What reading a flat level's settings came to: the settings, where they read even in part, as
+/// DFU's partial result has them; what was wrong, each as the codec says it; and whether the
+/// biome was one the registry doesn't have, which isn't the codec's error, as the field is
+/// lenient, but `getBiome` logs "Unknown biome, defaulting to plains".
+pub struct FlatRead {
+    pub settings: FlatSettings?
+    pub errors: List<String>
+    pub unknown_biome: bool = false
+}
+
+impl FlatSettings {
+    /// `FlatLevelGeneratorSettings.getDefault`'s: a block of bedrock, two of dirt and one of
+    /// grass, in plains, with strongholds and villages, and no lakes or features.
+    pub fn classic() -> FlatSettings {
+        return FlatSettings {
+            layers: [(String("minecraft:bedrock"), 1), (String("minecraft:dirt"), 2), (String("minecraft:grass_block"), 1)],
+            biome: String("minecraft:plains"),
+            overrides: some(Json.Array([Json.Str(String("minecraft:strongholds")), Json.Str(String("minecraft:villages"))])),
+        }
+    }
+
+    /// The settings `value` holds, as the codec reads them with the blocks and biomes of
+    /// `blocks` and `biomes`. A layer that doesn't read is left out, and the rest kept, as DFU's
+    /// list codec keeps them; a sum of layers' heights over `Y_SIZE` is an error, the settings
+    /// kept all the same; a biome the registry doesn't have, or one that isn't a string, is
+    /// plains, which `getBiome` logs; and the structure sets aren't checked, as the field is
+    /// lenient and the generator reads them. Without `layers` there are no settings.
+    pub fn read(value: Json, blocks: Registry, biomes: Registry) -> FlatRead {
+        var errors = List<String>()
+        let m = match map_of(value) {
+            ok(m) => m,
+            err(e) => return FlatRead { settings: none, errors: [e] },
+        }
+        let lv = field(m, "layers") else return FlatRead { settings: none, errors: ["No key layers in MapLike[{value}]"] }
+        let items = match list_of(lv) {
+            ok(items) => items,
+            err(e) => return FlatRead { settings: none, errors: [e] },
+        }
+        var layers = List<(String, i32)>()
+        for item in items {
+            match read_layer(item, blocks) {
+                ok(layer) => layers.push(layer),
+                err(e) => errors.push(e),
+            }
+        }
+        var lakes = false
+        if let v = field(m, "lakes") {
+            match bool_of(v) {
+                ok(b) => lakes = b,
+                err(e) => errors.push(e),
+            }
+        }
+        var features = false
+        if let v = field(m, "features") {
+            match bool_of(v) {
+                ok(b) => features = b,
+                err(e) => errors.push(e),
+            }
+        }
+        var biome: String? = none
+        if let v = field(m, "biome") {
+            if let text = as_string(v) {
+                match Identifier.parse(text) {
+                    ok(id) => {
+                        if biomes.id(id) != none {
+                            biome = some(id.to_string())
+                        }
+                    },
+                    err(_) => {},
+                }
+            }
+        }
+        let unknown_biome = biome == none
+        let settings = FlatSettings { layers: layers, biome: biome ?? String("minecraft:plains"), overrides: field(m, "structure_overrides"), lakes: lakes, features: features }
+        if settings.total_height() > Y_SIZE {
+            errors.push("Sum of layer heights is > {Y_SIZE}")
+        }
+        return FlatRead { settings: some(settings), errors: errors, unknown_biome: unknown_biome }
+    }
+
+    /// `read` with the blocks and biomes `registries` has.
+    pub fn read_in(value: Json, registries: Registries) -> FlatRead {
+        var blocks: Registry? = none
+        for r in registries.builtin {
+            if r.name.path == "block" {
+                blocks = some(r.copy())
+            }
+        }
+        let b = blocks else return FlatRead { settings: none, errors: [String("there's no block registry")] }
+        let biomes = registries.find(String("worldgen/biome")) else return FlatRead { settings: none, errors: [String("there's no biome registry")] }
+        return FlatSettings.read(value, b, registries.synced[biomes])
+    }
+
+    /// The settings as the codec decoded them, to be written back: the structure sets resolved
+    /// against `sets`, the structure set registry with its tags, each ID with its namespace, and
+    /// none where they don't resolve, as the lenient field leaves them out then.
+    pub fn decoded(own self, sets: Registry) -> FlatSettings {
+        var out = self
+        if let o = out.overrides.copy() {
+            out.overrides = resolved(o, sets)
+        }
+        return out
+    }
+
+    /// `decoded` with the structure sets `registries` has.
+    pub fn decoded_in(own self, registries: Registries) -> FlatSettings {
+        let i = registries.find_world(String("worldgen/structure_set")) else return self
+        return self.decoded(registries.world[i])
+    }
+
+    /// How tall its layers are, all together.
+    pub fn total_height(self) -> i32 {
+        var total = 0
+        for (_, h) in self.layers {
+            total += h
+        }
+        return total
+    }
+
+    /// Its layers as `getLayers` has them: a block state for each block from the bottom, the
+    /// block's default state, by its ID in `blocks`.
+    pub fn states(self, blocks: Registry) -> List<u32> {
+        var out = List<u32>()
+        for (block, height) in self.layers {
+            let id = blocks.id_named(block) ?? 0
+            let state = first_states()[usize.wrap(id)] + default_offsets()[usize.wrap(id)]
+            for _ in 0..height {
+                out.push(state)
+            }
+        }
+        return out
+    }
+
+    /// The settings as the codec writes them, under `settings` in a flat generator: the structure
+    /// sets where there are any, a list of one written as that one alone; the layers, each its
+    /// height and block; `lakes` and `features` always; and the biome.
+    pub fn tag(self) -> Tag {
+        var tag = JavaHashMap<String, Tag>()
+        if let o = self.overrides {
+            let written = match o {
+                Json.Array(items) => if items.len() == 1 { items[0].copy() } else { o.copy() },
+                _ => o.copy(),
+            }
+            tag.insert("structure_overrides", Tag.from_json(written))
+        }
+        var layers = List<Tag>()
+        for (block, height) in self.layers {
+            var layer = JavaHashMap<String, Tag>()
+            layer.insert("height", Tag.Int(height))
+            layer.insert("block", Tag.Str(block.copy()))
+            layers.push(Tag.Compound(layer))
+        }
+        tag.insert("layers", Tag.List(layers))
+        tag.insert("lakes", Tag.Byte(if self.lakes { 1 } else { 0 }))
+        tag.insert("features", Tag.Byte(if self.features { 1 } else { 0 }))
+        tag.insert("biome", Tag.Str(self.biome.copy()))
+        return Tag.Compound(tag)
+    }
+
+    /// The settings as JSON, `tag` written out.
+    pub fn json(self) -> Json {
+        return self.tag().to_json()
+    }
+}
+
+// A holder set of structure sets as `RegistryCodecs.holderSet` reads and writes it back: `#` and
+// a tag the registry has, or a list of IDs it has, each with its namespace; none where it doesn't
+// read.
+fn resolved(value: Json, sets: Registry) -> Json? {
+    if let text = as_string(value) {
+        if text.starts_with("#") {
+            let id = match Identifier.parse(text[1..]) { ok(i) => i, err(_) => return none }
+            if not sets.has_tag(id) {
+                return none
+            }
+            return some(Json.Str("#{id.to_string()}"))
+        }
+    }
+    let items = match as_string(value) {
+        some(_) => [value.copy()].to_list(),
+        none => match list_of(value) {
+            ok(items) => items,
+            err(_) => return none,
+        },
+    }
+    var out = List<Json>()
+    for item in items {
+        let text = as_string(item) else return none
+        let id = match Identifier.parse(text) { ok(i) => i, err(_) => return none }
+        if sets.id(id) == none {
+            return none
+        }
+        out.push(Json.Str(id.to_string()))
+    }
+    return some(Json.Array(out))
+}
+
+// A layer, `FlatLayerInfo.CODEC`: its height, 0 to `Y_SIZE`, and its block, by its name.
+fn read_layer(value: Json, blocks: Registry) -> (String, i32) ! String {
+    let m = try map_of(value)
+    let hv = field(m, "height") else fail "No key height in MapLike[{value}]"
+    let height = try int_of(hv)
+    if height < 0 or height > Y_SIZE {
+        fail "Value {height} outside of range [0:{Y_SIZE}]"
+    }
+    let bv = field(m, "block") else fail "No key block in MapLike[{value}]"
+    let text = as_string(bv) else fail "Not a string: {bv}"
+    let id = (try Identifier.read_codec(text)).to_string()
+    if blocks.id_named(id) == none {
+        fail "Unknown registry key in ResourceKey[minecraft:root / minecraft:block]: {id}"
+    }
+    return (id, height)
+}

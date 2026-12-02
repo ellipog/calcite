@@ -3094,6 +3094,8 @@ impl Network {
             level.entities_load = true
             level.the_end = given.dims[d].id.namespace == "minecraft" and given.dims[d].id.path == String("the_end")
             level.sea = given.dims[d].sea_level
+            // Every level of the debug world is, as its Overworld's generator makes it (CAL-499).
+            level.debug = given.dims[0].debug
             if let flat = given.dims[d].ground.take_chunk() {
                 level.ground(flat)
             }
@@ -3521,6 +3523,8 @@ impl Network {
     pub fn set_world_gen(mut self, data: own Tag, structures: bool) {
         self.world_gen = some(data)
         self.structures_on = structures
+        // A flat level whose chunks vary is generated (CAL-500).
+        self.world.generate_flat(structures)
         // Each dimension's chunks start structures only where the world generates them (CAL-309).
         for d in 0..self.world.dims.len() {
             if let g = self.world.dims[d].gen.take() {
@@ -3672,12 +3676,39 @@ impl Network {
         if chosen {
             return
         }
-        if self.levels[0].generates() {
+        if self.world.dims[0].debug {
+            self.setup_debug_level()
+        }
+        if self.levels[0].generates() and self.world.dims[0].flat_spawn == none {
             self.spawn_pending = true
             self.levels[0].ask_spawn()
         } else {
-            let pos = self.respawn.pos
+            // A flat Overworld's, found in its ground (CAL-500), or the debug world's (CAL-499).
+            let pos = self.world.dims[0].flat_spawn ?? self.respawn.pos
             self.found_spawn(pos)
+        }
+    }
+
+    // `setupDebugLevel`, as a new debug world is made (CAL-499): peaceful, its difficulty locked,
+    // no weather, the Overworld's clock at noon, and players in spectator.
+    fn setup_debug_level(mut self) {
+        if let kept = self.level_data.take() {
+            var data = kept
+            data.difficulty.difficulty = Difficulty.Peaceful
+            data.difficulty.locked = true
+            data.game_type = GameType.Spectator
+            self.level_data = some(data)
+        }
+        self.world.settings.difficulty = Difficulty.Peaceful
+        self.world.settings.game_type = GameType.Spectator
+        self.world.game_rules.set(String("advance_weather"), 0)
+        self.world.advance_weather = false
+        if let r = self.world.registries.copy() {
+            if let c = r.value.find(String("world_clock")) {
+                if let id = r.value.synced[c].id(Identifier { namespace: "minecraft", path: "overworld" }) {
+                    _ = self.move_to_marker(id, Identifier { namespace: "minecraft", path: "noon" })
+                }
+            }
         }
     }
 
@@ -5294,7 +5325,9 @@ impl Network {
         // time's moved on (D322): each block's tick as its class has it (D335), and water and
         // lava flow (D328).
         // The item codecs lent for what a crafter crafts (CAL-338).
-        if runs {
+        // None in the debug world, `isDebug` (CAL-499).
+        let debug = self.world.dims[0].debug
+        if runs and not debug {
             self.levels[d].items = self.items.take()
             let shared = if let set = self.commands { set.tree.items.copy() } else { none }
             self.levels[d].shared_items = shared
@@ -5331,15 +5364,17 @@ impl Network {
             }
             self.items = self.levels[d].items.take()
             self.levels[d].run_fluid_ticks()
+        }
+        if runs {
             // Then its raids (CAL-170, CAL-167).
             self.tick_raids(d)
         }
         self.make_drops(d)
         self.send_level_events(d)
-        // The chunk source's tick: its tickets, then `tickChunks`, with the blocks set as the
-        // chunks ticked broadcast after (D321), then what unloads.
+        // The chunk source's tick: its tickets, then `tickChunks`, none in the debug world, with
+        // the blocks set as the chunks ticked broadcast after (D321), then what unloads.
         self.levels[d].tick_tickets_with(runs)
-        if runs {
+        if runs and not debug {
             self.tick_chunks(d)
         }
         self.levels[d].set_random_site(String("entities"))
@@ -59700,6 +59735,10 @@ impl Network {
         if not self.chunks_loaded(fd, min_x, min_z, max_x, max_z) or not self.chunks_loaded(td, dx, dz, to_x, to_z) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
+        // Nothing's set in the debug world (CAL-499).
+        if self.levels[td].debug {
+            fail Failure.alone(Component.translatable("commands.clone.failed", []))
+        }
         let shared = self.levels[td].shared_env() else fail Failure.alone(Component.literal("Calcite can't set blocks in a level without its blocks"))
         let Env { facts: f, .. } = shared.value
         let air = f.ids.air_state
@@ -63053,7 +63092,7 @@ impl Network {
             some(o) => self.world.dims[o].flat,
             none => false,
         }
-        return SpawnInfo { dimension_type: self.world.dims[dim].type_id, dimension: d, seed: self.world.settings.hashed_seed, game_type: mode, previous_game_type: PreviousGameType { mode: previous }, is_debug: false, is_flat: flat, last_death_location: died, portal_cooldown: cooldown, sea_level: self.world.dims[dim].sea_level }
+        return SpawnInfo { dimension_type: self.world.dims[dim].type_id, dimension: d, seed: self.world.settings.hashed_seed, game_type: mode, previous_game_type: PreviousGameType { mode: previous }, is_debug: self.world.dims[0].debug, is_flat: flat, last_death_location: died, portal_cooldown: cooldown, sea_level: self.world.dims[dim].sea_level }
     }
 
     // `isInRangeOfGround`, for a player at `x`, `y`, `z` of dimension `dim`: their box meets no
@@ -64944,7 +64983,7 @@ impl Network {
     // missing and what went wrong logged; no such structure or tag,
     // `commands.locate.structure.invalid`; none placed in that dimension, the next not searched
     // made the one, about the block its coordinates' scale puts the source's at, and none given;
-    // none placed in any, said so; none found, how far it looked said, or, where it couldn't
+    // none placed in any, `.not_found`; none found, how far it looked said, or, where it couldn't
     // search, `.not_found`; else shown, a biome's with its height, with the dimension where it
     // isn't the source's, and how far it is given.
     fn located(mut self, ask: mut Locating, found: own Nearest) -> i32? ! Failure {
@@ -64971,10 +65010,8 @@ impl Network {
                 ask.z = mth_floor(ask.source.z * scale)
                 return none
             }
-            if ask.poi {
-                fail Failure.alone(Component.translatable("commands.locate.poi.not_found", [Component.literal(shown)]))
-            }
-            fail Failure.alone(Component.literal("{shown} doesn't generate in any of this world's dimensions"))
+            // As vanilla's says of one its dimension doesn't place (CAL-500).
+            fail Failure.alone(Component.translatable("commands.locate.{kind}.not_found", [Component.literal(shown)]))
         }
         let (fx, fy, fz) = found.at else {
             if let far = found.stopped_at {
@@ -65634,6 +65671,10 @@ impl Network {
 
     fn setblock_command(mut self, source: Source, at: own Coordinates, input: own BlockInput, mode: own String) -> i32 ! Failure {
         let (x, y, z, d) = try self.loaded_pos(source, at)
+        // Nothing's set in the debug world (CAL-499).
+        if self.levels[d].debug {
+            fail Failure.alone(Component.translatable("commands.setblock.failed", []))
+        }
         let shared = self.levels[d].shared_env() else fail Failure.alone(Component.literal("Calcite can't set blocks in a level without its blocks"))
         let Env { facts: f, .. } = shared.value
         let here = self.block_at(d, f, x, y, z) ?? f.ids.air_state
@@ -66171,6 +66212,10 @@ impl Network {
         let limit = self.world.max_block_modifications
         if area > i64(limit) {
             fail Failure.alone(Component.translatable_args("commands.fill.toobig", [Argument.Number(Tag.Int(limit)), Argument.Number(Tag.Long(area))]))
+        }
+        // Nothing's set in the debug world (CAL-499).
+        if self.levels[d].debug {
+            fail Failure.alone(Component.translatable("commands.fill.failed", []))
         }
         let shared = self.levels[d].shared_env() else fail Failure.alone(Component.literal("Calcite can't set blocks in a level without its blocks"))
         let Env { facts: f, .. } = shared.value
