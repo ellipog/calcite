@@ -265,14 +265,14 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `end-portal-riders` | A minecart carrying a pig and a boat carrying a chicken through the end portal, riders kept |
 | `bastion-placed` | `place structure` of a bastion remnant over 256 forced chunks of the plain world, its blocks and piglins |
 | `trial-placed` | `place structure` of trial chambers over 256 forced chunks of the plain world, its blocks, spawners and vaults |
-| `pack-enchantments` | A data pack's sword enchantment (added damage, after-hit damage, slowness, sound) and damage type, tagged to bypass armor, with its death message |
+| `pack-enchantments` | A data pack's sword enchantment (added damage, after-hit damage, slowness, sound) and damage type, tagged to bypass armor and break armor stands, with its death message; its after-hit damage on an armor stand, a chestplate's on what wears it, a stand and a husk, and a zombie's own sword's on the bot and on itself |
 | `weather-cycle` | Clear, rain and thunder each ending on its own with drawn durations, the rain fading; `advance_weather` off and on |
 | `thunder` | A two-minute thunderstorm over 256 forced chunks: natural strikes, drawn to a lightning rod |
 | `chunk-spawns` | The animals new chunks bring as they're made, 600 blocks from the plain world's saved chunks |
 | `fox-food` | Foxes eating a golden apple, a chorus fruit and a honey bottle, their effects and the bottle left |
 | `wolf-foxes` | A wild wolf hunting a fox |
 | `sweep-pets` | A sweep sparing the bot's wolf and cat and hurting a pig; pets on their owner's team |
-| `adventure-checks` | `can_break` with blocks and states, `can_place_on`, and flint and steel on TNT in adventure mode |
+| `adventure-checks` | `can_break` with blocks, states and a block entity's `nbt`, the predicate's kept test, `can_place_on` with `nbt`, and flint and steel on TNT in adventure mode |
 | `locked` | A chest, a barrel and a beacon with `lock` predicates, refused and opened |
 | `shield-arrows` | A raised shield hit by an arrow in front, one behind and a snowball |
 | `piglin-drops` | Hurt piglins letting go of a gold ingot and a golden apple in their off hands |

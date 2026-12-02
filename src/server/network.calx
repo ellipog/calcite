@@ -196,7 +196,7 @@ import worldgen.predicates.{Readers}
 import world.sculk_spread.{add_cursors}
 import world.event_source.{EventSource}
 import world.warden_tracker.{MOST_WARNINGS, WardenTracker, try_warn}
-import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, break_block, can_destroy, destroy_progress, durability_change, entity_in_reach, eye_in_water, game_master, has_correct_tool, in_reach, java_int, within_range, adventure_allows, may_break_in_adventure, may_use_in_adventure, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, mends_in, value_effect}
+import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureCache, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, break_block, can_destroy, destroy_progress, durability_change, entity_in_reach, eye_in_water, game_master, has_correct_tool, in_reach, java_int, within_range, adventure_allows, may_break_in_adventure, may_use_in_adventure, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, mends_in, value_effect}
 import world.block_level.{BeaconPulse, Breaker, PistonPush, Released, SOUND_BLOCKS, brush_stage, destroy_block as level_destroy_block, remove_block, update_output_signal}
 import world.block_entity_ticks.{HeartState, heart_signal, EMERGENCY, empty_hive, trigger_cooldown, TRIAL_SPAWNER_TICKER, VAULT_TICKER}
 import world.beds.{BedRule}
@@ -696,6 +696,10 @@ struct Player {
     on_ground: bool = false
     eye_in_water: bool = false
     digging: Digging = Digging()
+    // What their stacks' `can_break` and `can_place_on` last tested, as each
+    // `AdventureModePredicate` keeps it (CAL-597).
+    can_break_tested: AdventureCache = AdventureCache {}
+    can_place_tested: AdventureCache = AdventureCache {}
     ack: i32 = -1
     // Whether they hold shift, as their last input said, `isShiftKeyDown` (CAL-139).
     shift: bool = false
@@ -3042,7 +3046,8 @@ struct Blow {
 /// caller can give back what it lent while the effect goes off; and at the weapon's
 /// `damage_entity` on what it hurt, `hurt`, its type and amount, for its caller to hurt it with,
 /// the weapon's effects after it kept, `pending`, and whether the weapon's are done once they are
-/// (CAL-584).
+/// (CAL-584); and at a `damage_entity` of what it wears on itself, `hurt` with `hurt_self`, caused
+/// by itself, the slot's effects after it kept, `worn_pending` (CAL-598).
 struct PostCursor {
     slot: usize = 0
     worn: EffectCursor = EffectCursor {}
@@ -3050,7 +3055,9 @@ struct PostCursor {
     held: EffectCursor = EffectCursor {}
     done: bool = false
     hurt: (String, f32)? = none
+    hurt_self: bool = false
     pending: List<PostAttack> = List<PostAttack>()
+    worn_pending: List<PostAttack> = List<PostAttack>()
     held_done: bool = false
 }
 
@@ -26177,11 +26184,18 @@ impl Network {
                 let found = post_attack_until(shared.value, f, self.levels[d], mut random, worn.copy(), at, "victim", params.copy(), mut cursor, mut missing)
                 self.levels[d].give_back_level_random(random)
                 for p in found {
+                    if not here {
+                        break
+                    }
                     if p.affected == "victim" {
-                        // Done to itself, whose gear it is (CAL-493).
+                        // Done to itself, whose gear it is (CAL-493), `damage_entity` caused by
+                        // itself (CAL-598).
                         match p.what {
                             Attacked.ItemDamage(by) => self.wear_lent(d, mut mob.living, at, truncated(by)),
-                            Attacked.Damage(_, low, high) => mob_self_damage(mut mob, low, high, mut missing),
+                            Attacked.Damage(name, low, high) => {
+                                let amount = mob.living.body.random.next_float() * (high - low) + low
+                                here = self.self_hurt_lent(d, mut mob, name, amount)
+                            },
                             other => self.effect_on_living(d, mut mob.living, p.lv, other, none, mut missing),
                         }
                         continue
@@ -26206,7 +26220,9 @@ impl Network {
                 }
                 // An `explode` or `run_function` goes off where the iteration comes to it, the mob
                 // back among the others while it does (CAL-547).
-                here = self.mob_bursts(d, mut mob)
+                if here {
+                    here = self.mob_bursts(d, mut mob)
+                }
             }
         }
         for m in missing {
@@ -26681,7 +26697,7 @@ impl Network {
                     }
                 }
             }
-            if adventure and not self.adventure_breaks(d, f, s.item.copy(), s.state, true) {
+            if adventure and not self.adventure_breaks(d, f, s.item.copy(), s.state, x, y, z, true) {
                 return all
             }
             let owner = if by != none { s.owner } else { none }
@@ -26840,7 +26856,7 @@ impl Network {
             return true
         }
         let env = self.levels[d].shared_env() else return false
-        return self.adventure_breaks(d, env.value.facts, s.can_break.copy(), s.state, false)
+        return self.adventure_breaks(d, env.value.facts, s.can_break.copy(), s.state, s.x, s.y, s.z, false)
     }
 
     // Whether the projectile of the type `kind` is one of `#impact_projectiles`, which may break
@@ -26856,25 +26872,20 @@ impl Network {
 
     // Whether `given` lets the block state `state` be broken in adventure mode in the level `d`
     // (CAL-491): a stack's `can_break`, `ItemStack.canBreakBlockInAdventureMode`, where `stack`,
-    // else a projectile's own, `Projectile.canBreak`; none never does. What it can't test is said
-    // to be missing.
-    fn adventure_breaks(mut self, d: usize, f: Facts, given: Tag?, state: u32, stack: bool) -> bool {
+    // else a projectile's own, `Projectile.canBreak`; none never does. The block's at `x`, `y`,
+    // `z`, whose block entity a predicate's `nbt` reads (CAL-597).
+    fn adventure_breaks(mut self, d: usize, f: Facts, given: Tag?, state: u32, x: i32, y: i32, z: i32, stack: bool) -> bool {
         if given == none or not self.items_ready() {
             return false
         }
-        var missing = List<String>()
-        var may = false
-        if let items = self.items {
-            if stack {
-                may = may_break_in_adventure(given, f, state, items, mut missing)
-            } else if let g = given {
-                may = adventure_allows(g, f, state, items, mut missing)
-            }
+        let entity = self.levels[d].saved_block_entity(x, y, z)
+        let items = self.items else return false
+        if stack {
+            var fresh = AdventureCache {}
+            return may_break_in_adventure(given, f, state, entity, items, mut fresh)
         }
-        for m in missing {
-            self.levels[d].unimplemented(m)
-        }
-        return may
+        let g = given else return false
+        return adventure_allows(g, f, state, entity, items)
     }
 
     // The guardian `guardian`'s spikes on the mob `by` that hurt it, in the level `d`
@@ -38390,7 +38401,7 @@ impl Network {
     // `effect_player` (D514); `explode` and `run_function`, about either, go off where the
     // iteration comes to them, `con_mob_bursts` (CAL-547). The rest as `effect_on_player` and
     // `effect_on_living` do them (CAL-493), to the player or to the mob, its wielder and the
-    // hit's dealer: `damage_entity` caused by the mob, `mob_damage_player` or `mob_self_damage`,
+    // hit's dealer: `damage_entity` caused by the mob, `mob_damage_player` or `self_hurt_mob`,
     // and `change_item_damage` wearing its main hand, `wear_living`.
     fn weapon_post_attack(mut self, con: mut Connection, d: usize, mob: mut Mob, held: Tag) {
         let shared = self.levels[d].world_loot() else return
@@ -38405,13 +38416,19 @@ impl Network {
             let done = post_attack_until(shared.value, f, self.levels[d], mut random, held.copy(), 0, "attacker", params.copy(), mut cursor, mut missing)
             self.levels[d].give_back_level_random(random)
             for p in done {
+                if not here {
+                    break
+                }
                 if let Attacked.ItemDamage(by) = p.what.copy() {
                     self.wear_lent(d, mut mob.living, 0, truncated(by))
                     continue
                 }
                 if p.affected != "victim" {
-                    if let Attacked.Damage(_, low, high) = p.what.copy() {
-                        mob_self_damage(mut mob, low, high, mut missing)
+                    if let Attacked.Damage(name, low, high) = p.what.copy() {
+                        // `DamageEntity.apply` on the mob, its owner: drawn from its random,
+                        // `Mth.randomBetween`, then hurt, caused by itself (CAL-598).
+                        let amount = mob.living.body.random.next_float() * (high - low) + low
+                        here = self.self_hurt_mob(mut con, d, mut mob, name, amount)
                     } else {
                         self.effect_on_living(d, mut mob.living, p.lv, p.what, none, mut missing)
                     }
@@ -38425,7 +38442,9 @@ impl Network {
             }
             // An `explode` or `run_function` goes off where the iteration comes to it, the mob
             // and the player back among the others while it does (CAL-547).
-            here = self.con_mob_bursts(mut con, d, mut mob)
+            if here {
+                here = self.con_mob_bursts(mut con, d, mut mob)
+            }
         }
         for m in missing {
             self.levels[d].unimplemented(m)
@@ -45294,15 +45313,7 @@ impl Network {
         let item = stack_item(some(held.copy()))
         if not con.player.abilities.may_build {
             let clicked = self.block_at(d, f, c.clicked_x, c.clicked_y, c.clicked_z) else return false
-            var missing = List<String>()
-            var may = false
-            if let items = self.items {
-                may = may_use_in_adventure(some(held.copy()), f, clicked, items, "minecraft:can_place_on", mut missing)
-            }
-            for m in missing {
-                self.levels[d].unimplemented(m)
-            }
-            if not may {
+            if not self.may_place_on(mut con, d, f, held, clicked, c.clicked_x, c.clicked_y, c.clicked_z) {
                 return false
             }
         }
@@ -47078,7 +47089,7 @@ impl Network {
                 return
             }
             let state = self.block_at(d, f, x, y, z) else return
-            if self.restricted(con, f, state) {
+            if self.restricted(mut con, f, state, x, y, z) {
                 self.send_block(mut con, f, x, y, z)
                 return
             }
@@ -47201,8 +47212,9 @@ impl Network {
     }
 
     // `Player.blockActionRestricted` (D376): a spectator may not dig, nor a player in adventure
-    // mode, who may not build, unless what they hold may break the block `state`, `can_break`.
-    fn restricted(mut self, con: Connection, f: Facts, state: u32) -> bool {
+    // mode, who may not build, unless what they hold may break the block `state` at `x`, `y`, `z`,
+    // `can_break`, its `nbt` read from the block entity there (CAL-597).
+    fn restricted(mut self, con: mut Connection, f: Facts, state: u32, x: i32, y: i32, z: i32) -> bool {
         if con.player.mode == GameType.Spectator {
             return true
         }
@@ -47213,15 +47225,18 @@ impl Network {
             return true
         }
         let held = con.player.inventory.selected(con.player.selected)
-        var missing = List<String>()
-        var may = false
-        if let items = self.items {
-            may = may_break_in_adventure(held, f, state, items, mut missing)
-        }
-        for m in missing {
-            self.levels[con.player.dim].unimplemented(m)
-        }
-        return not may
+        let entity = self.levels[con.player.dim].saved_block_entity(x, y, z)
+        let items = self.items else return true
+        return not may_break_in_adventure(held, f, state, entity, items, mut con.player.can_break_tested)
+    }
+
+    // `ItemStack.canPlaceOnBlockInAdventureMode` (CAL-139): whether `held`'s `can_place_on` has
+    // the block state `state` at `x`, `y`, `z` in the level `d`, its `nbt` read from the block
+    // entity there (CAL-597).
+    fn may_place_on(self, con: mut Connection, d: usize, f: Facts, held: Tag, state: u32, x: i32, y: i32, z: i32) -> bool {
+        let entity = self.levels[d].saved_block_entity(x, y, z)
+        let items = self.items else return false
+        return may_use_in_adventure(some(held.copy()), f, state, entity, items, "minecraft:can_place_on", mut con.player.can_place_tested)
     }
 
     // A block the player starts to dig hit (D376): their main hand's enchantments' `hit_block`
@@ -47534,7 +47549,7 @@ impl Network {
             self.levels[d].block_updated(x, y, z)
             return false
         }
-        if self.restricted(con, f, state) {
+        if self.restricted(mut con, f, state, x, y, z) {
             return false
         }
         // `ShulkerBoxBlock.playerWillDestroy`: one that isn't dropped whole, as one that holds
@@ -49427,7 +49442,9 @@ impl Network {
     // entities, which are given back while this runs, as the player may die of it and drop what
     // they carry: first those of what it wears and holds, each for its slot, whose post-attack
     // effects for the victim have their requirements tested, drawing from the level's random,
-    // and are done in turn, `worn_post_attack`, before the next slot's are tested, thorns' (D442);
+    // and are done in turn, `worn_post_attack`, before the next slot's are tested, thorns' (D442),
+    // stopping at a `damage_entity` on what wears it, `at.hurt` and `at.hurt_self`, for the
+    // caller to hurt it, caused by itself (CAL-598);
     // then those of the player's weapon as it was before, each of their post-attack effects for
     // the attacker whose requirements hold of the damage, in order, done to it or to the player,
     // who wields it and dealt the hit, as `effect_on_living` and `effect_on_player` do them
@@ -49459,17 +49476,44 @@ impl Network {
         var stopped = false
         while not stopped and at.slot < living.equipment.len() {
             let slot = at.slot
-            let worn = living.equipment[slot].copy() else {
-                at.slot += 1
-                continue
+            var found = List<PostAttack>()
+            if not at.worn_pending.is_empty() {
+                // What came after its `damage_entity` on itself (CAL-598).
+                found = at.worn_pending.copy()
+                at.worn_pending = List<PostAttack>()
+            } else {
+                let worn = living.equipment[slot].copy() else {
+                    at.slot += 1
+                    continue
+                }
+                var random = self.levels[d].lend_level_random()
+                found = post_attack_until(shared.value, f, self.levels[d], mut random, worn, slot, "victim", params.copy(), mut at.worn, mut missing)
+                self.levels[d].give_back_level_random(random)
             }
-            var random = self.levels[d].lend_level_random()
-            let found = post_attack_until(shared.value, f, self.levels[d], mut random, worn, slot, "victim", params.copy(), mut at.worn, mut missing)
-            self.levels[d].give_back_level_random(random)
+            var hurt_self = false
             for p in found {
+                if hurt_self {
+                    at.worn_pending.push(p.copy())
+                    continue
+                }
+                if p.affected == "victim" {
+                    if let Attacked.Damage(name, low, high) = p.what.copy() {
+                        // `DamageEntity.apply` on what wears it, its owner: its damage drawn from
+                        // its random, `Mth.randomBetween`, then `hurtServer` of `new
+                        // DamageSource(type, owner)`, caused by itself, which the caller does with
+                        // what it lent, the slot's effects after it kept till it has (CAL-598).
+                        let amount = living.body.random.next_float() * (high - low) + low
+                        at.hurt = some((name, amount))
+                        at.hurt_self = true
+                        hurt_self = true
+                        continue
+                    }
+                }
                 self.worn_post_attack(mut con, d, mut living, this, slot, p, mut missing)
             }
-            if at.worn.done {
+            if hurt_self {
+                stopped = true
+            } else if at.worn.done {
                 at.slot += 1
                 at.worn = EffectCursor {}
             } else {
@@ -49549,10 +49593,19 @@ impl Network {
         while here and not at.done {
             self.post_attack(mut con, d, mut mob.living, it.copy(), mut at)
             if let (name, amount) = at.hurt.take() {
-                var missing = List<String>()
-                mob = self.thorns_on(mut con, d, mob.copy(), name, amount, mut missing)
-                for m in missing {
-                    self.levels[d].unimplemented(m)
+                if at.hurt_self {
+                    // What it wears on itself, caused by itself (CAL-598).
+                    at.hurt_self = false
+                    here = self.self_hurt_mob(mut con, d, mut mob, name, amount)
+                    if not here {
+                        break
+                    }
+                } else {
+                    var missing = List<String>()
+                    mob = self.thorns_on(mut con, d, mob.copy(), name, amount, mut missing)
+                    for m in missing {
+                        self.levels[d].unimplemented(m)
+                    }
                 }
             }
             here = self.con_mob_bursts(mut con, d, mut mob)
@@ -49560,18 +49613,128 @@ impl Network {
         return here
     }
 
+    // `DamageEntity.apply` of what the mob `mob`, lent out of the level `d`'s entities, owns, on
+    // itself (CAL-598): `amount` of the damage type `name`, drawn already, caused and dealt by it
+    // from where it is, `new DamageSource(type, owner)`, as `mob_damaged_by` hurts a mob, given
+    // back to its level's entities while it's hurt, `shoot_mob`, the player `con`, whose
+    // connection's out of its slot, back in theirs. Whether it's still there to lend again, else it
+    // stays given back. A type Calcite doesn't know hurts nothing.
+    fn self_hurt_mob(mut self, con: mut Connection, d: usize, mob: mut Mob, name: String, amount: f32) -> bool {
+        let slot = con.conn.slot()
+        let back_in = slot < self.connections.len() and self.connections[slot] == none
+        if back_in {
+            self.connections[slot] = some(con.copy())
+        }
+        let here = self.self_hurt_lent(d, mut mob, name, amount)
+        if back_in {
+            if let c = self.connections[slot].take() {
+                con = c
+            }
+        }
+        return here
+    }
+
+    // `self_hurt_mob` with every player in their slot.
+    fn self_hurt_lent(mut self, d: usize, mob: mut Mob, name: String, amount: f32) -> bool {
+        var kind = -1
+        if let lf = self.living_facts {
+            kind = lf.damage.id_named(name)
+        }
+        if kind < 0 {
+            return true
+        }
+        let id = mob.living.body.id
+        let source = Damage { kind: kind, cause: id, direct: id, at: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), living_cause: true, mob: some(mob.living.body.uuid), tamed_by: mob.tame_owner() }
+        let this = mob.loot_entity()
+        let was_lent = self.lent_mob.take()
+        let back = self.mob_back(d, mob.copy())
+        let (all, _, _) = self.shoot_mob(back, d, id, source, amount, some(this), none, false, false, none)
+        self.put_entities(d, all)
+        self.lent_mob = was_lent
+        var again = self.take_entities(d)
+        let lent = again.list.lend_mob(id)
+        self.put_entities(d, again)
+        let m = lent else return false
+        mob = m
+        return true
+    }
+
+    // `self_hurt_mob` of the armor stand `stand`, lent out of the level `d`'s entities, which are
+    // in (CAL-598): hurt as an arrow hurts it, `shoot_stand`, by nothing that's a mob or a player.
+    // Whether it's still there to lend again, else it's gone.
+    fn self_hurt_stand(mut self, con: mut Connection, d: usize, stand: mut ArmorStand, name: String) -> bool {
+        var kind = -1
+        if let lf = self.living_facts {
+            kind = lf.damage.id_named(name)
+        }
+        if kind < 0 {
+            return true
+        }
+        let id = stand.living.body.id
+        let source = Damage { kind: kind, cause: id, direct: id, at: some((stand.living.body.x, stand.living.body.y, stand.living.body.z)), living_cause: true }
+        let slot = con.conn.slot()
+        let back_in = slot < self.connections.len() and self.connections[slot] == none
+        if back_in {
+            self.connections[slot] = some(con.copy())
+        }
+        let was_lent = self.lent_mob.take()
+        var all = self.take_entities(d)
+        all.list.give_back_stand(stand.copy())
+        let (back, _) = self.shoot_stand(all, d, id, source, StandHurter {}, false, false)
+        self.put_entities(d, back)
+        self.lent_mob = was_lent
+        var again = self.take_entities(d)
+        let lent = again.list.lend_stand(id)
+        self.put_entities(d, again)
+        if back_in {
+            if let c = self.connections[slot].take() {
+                con = c
+            }
+        }
+        let s = lent else return false
+        stand = s
+        return true
+    }
+
     // `post_attack` of the armor stand `stand`, lent out of the level `d`'s entities, which are
     // in, or `gone`, not among them any more, hurt by the player `con`, whose connection's out of
     // its slot (CAL-547): given back with them, or them alone where it's gone, as each `explode`
-    // and `run_function` goes off, `con_stand_bursts`. Whether it's still there to give back.
-    fn post_attack_stand(mut self, con: mut Connection, d: usize, stand: mut ArmorStand, gone: bool) -> bool {
+    // and `run_function` goes off, `con_stand_bursts`. A `damage_entity` on it hurts it where it's
+    // not gone, `ArmorStand.hurtServer` answering nothing of a removed one: the weapon's caused by
+    // the player, as their hit does, `hurt_stand`; what it wears, by itself, `self_hurt_stand`
+    // (CAL-598); either may break it, after which it's gone. Whether it's still there to give
+    // back.
+    fn post_attack_stand(mut self, con: mut Connection, d: usize, stand: mut ArmorStand, was_gone: bool) -> bool {
         let it = stand.loot_entity()
         var at = PostCursor { weapon: weapon_of(con) }
         var here = true
+        var gone = was_gone
         while here and not at.done {
             self.post_attack(mut con, d, mut stand.living, it.copy(), mut at)
-            if at.hurt.take() != none {
-                self.levels[d].unimplemented(String("An enchantment's damage_entity on an armor stand a player's weapon hurt"))
+            if let (name, _) = at.hurt.take() {
+                let by_itself = at.hurt_self
+                at.hurt_self = false
+                if not gone {
+                    if by_itself {
+                        if not self.self_hurt_stand(mut con, d, mut stand, name) {
+                            gone = true
+                        }
+                    } else {
+                        var kind = -1
+                        if let lf = self.living_facts {
+                            kind = lf.damage.id_named(name)
+                        }
+                        let who = player_id(con)
+                        let me = con.player.entity_id
+                        let source = Damage { kind: kind, cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.abilities.instabuild }
+                        if kind >= 0 {
+                            let (_, broke) = self.hurt_stand(mut con, d, mut stand, source)
+                            if broke {
+                                gone = true
+                            }
+                        }
+                    }
+                }
             }
             if gone {
                 self.stab_bursts(mut con, d)
@@ -49579,7 +49742,7 @@ impl Network {
                 here = self.con_stand_bursts(mut con, d, mut stand)
             }
         }
-        return here
+        return here and not gone
     }
 
     // `mob_bursts` of the armor stand `stand`, with the player `con`, whose connection's out of
@@ -49644,18 +49807,13 @@ impl Network {
     // by its amount, its fraction dropped, as `hurtAndBreak` does with no player, `wear_lent`,
     // whoever it's done to. The rest is done to the player, or to the living entity itself, as
     // `effect_on_player` and `effect_on_living` do it (CAL-493); `damage_entity` on the living
-    // entity itself, lent out, is said to be missing.
+    // entity itself, lent out, `post_attack` stops at for its caller to do (CAL-598).
     fn worn_post_attack(mut self, con: mut Connection, d: usize, living: mut Living, this: LootEntity, slot: usize, p: PostAttack, missing: mut List<String>) {
         if let Attacked.ItemDamage(by) = p.what.copy() {
             self.wear_lent(d, mut living, slot, truncated(by))
             return
         }
         if p.affected == "victim" {
-            if let Attacked.Damage(_, low, high) = p.what.copy() {
-                _ = living.body.random.next_float() * (high - low) + low
-                missing.push(String("An enchantment's damage_entity on what wears it, hurt by a player"))
-                return
-            }
             self.effect_on_living(d, mut living, p.lv, p.what, none, mut missing)
             return
         }
@@ -51872,8 +52030,21 @@ impl Network {
         self.connections[slot] = some(con)
         self.run_bursts(d)
         var after = self.connections[slot].take() else return
-        self.attack_after(mut after, d, s, dealt, at)
+        // What it took counted as its health is once what's done after the attack has hurt it
+        // too, as `damageStatsAndHearts` reads `getHealth` then (CAL-598).
+        let taken = self.taken_since(d, s.target, s.old_health) ?? dealt
+        self.attack_after(mut after, d, s, taken, at)
         self.connections[slot] = some(after)
+    }
+
+    // What the mob `id` of the level `d` has lost of `old`, its health before an attack, now, where
+    // it's still among the level's mobs.
+    fn taken_since(mut self, d: usize, id: i32, old: f32) -> f32? {
+        let es = self.take_entities(d)
+        let now = if es.list.is_mob(id) { some(es.list.mob(id).living.health()) } else { none }
+        self.put_entities(d, es)
+        let h = now else return none
+        return some(old - h)
     }
 
     // `follow_through`'s, of the mob hurt, `s`, in the level `d`, up to its explosions: the
@@ -73059,15 +73230,7 @@ impl Network {
         }
         let clicked = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         if not con.player.abilities.may_build {
-            var missing = List<String>()
-            var may = false
-            if let items = self.items {
-                may = may_use_in_adventure(some(held.copy()), f, clicked, items, "minecraft:can_place_on", mut missing)
-            }
-            for missed in missing {
-                self.levels[d].unimplemented(missed)
-            }
-            if not may {
+            if not self.may_place_on(mut con, d, f, held, clicked, x, y, z) {
                 return
             }
         }
@@ -73341,15 +73504,7 @@ impl Network {
             return
         }
         if not con.player.abilities.may_build {
-            var missing = List<String>()
-            var may = false
-            if let items = self.items {
-                may = may_use_in_adventure(some(held.copy()), f, state, items, "minecraft:can_place_on", mut missing)
-            }
-            for missed in missing {
-                self.levels[d].unimplemented(missed)
-            }
-            if not may {
+            if not self.may_place_on(mut con, d, f, held, state, hit.bx, hit.by, hit.bz) {
                 return
             }
         }
@@ -75203,7 +75358,9 @@ impl Network {
         self.stab_bursts(mut con, d)
         self.follow_looks(mut con, d, st)
         self.stab_bursts(mut con, d)
-        self.attack_after(mut con, d, st, dealt, at)
+        // What it took as its health is after what's done after the attack (CAL-598).
+        let taken = self.taken_since(d, s.target, st.old_health) ?? dealt
+        self.attack_after(mut con, d, st, taken, at)
         return true
     }
 
@@ -80817,14 +80974,6 @@ fn next_spawned(at: mut SpawnedCursor) {
 fn truncated(v: f32) -> i32 {
     let x = f64(v)
     return i32.saturate(if x < 0.0 { x.ceil() } else { x.floor() })
-}
-
-// `DamageEntity.apply` to the mob `mob` of what it owns itself, lent out of its level's entities
-// (CAL-493): its damage drawn from its own random; the hurt itself, of a mob that's lent out, is
-// said to be missing.
-fn mob_self_damage(mob: mut Mob, low: f32, high: f32, missing: mut List<String>) {
-    _ = mob.living.body.random.next_float() * (high - low) + low
-    missing.push(String("An enchantment's damage_entity on the mob that wields it"))
 }
 
 // A `Burst` that does nothing, for a queued `run_function`, which `run_bursts` doesn't explode
