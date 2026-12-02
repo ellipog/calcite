@@ -60,7 +60,10 @@ import java.security.ProtectionDomain;
  * from the game time, where vanilla's is unseeded (D672), each {@code Raid}'s random is
  * {@link Levels#raid}'s, seeded by how many raids came before it, where vanilla's is unseeded
  * (CAL-167), a living entity's effects are kept in the order they came, {@link #linked},
- * where vanilla's {@code HashMap} orders them by their holders' identity hashes (CAL-167), and
+ * where vanilla's {@code HashMap} orders them by their holders' identity hashes (CAL-167),
+ * {@code AttributeMap} keeps its instances, and those to sync and to update, in the order they
+ * came, in fastutil's linked map and sets, where its open hash ones go by identity hashes
+ * (CAL-602), and
  * {@code ChunkMap} saves chunks by
  * {@link Levels#saveMillis}, the game time's clock, where vanilla's is the wall clock's (D673).
  * The server's thread waits, as it hands the light engine what makes 1,000 tasks, for the light
@@ -95,6 +98,7 @@ public final class Agent {
     private static final String LIGHT = "net/minecraft/server/level/ThreadedLevelLightEngine";
     private static final String STEPS = "net/minecraft/world/level/chunk/status/ChunkStatusTasks";
     private static final String PROTO = "net/minecraft/world/level/chunk/ProtoChunk";
+    private static final String ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/AttributeMap";
 
     private Agent() {
     }
@@ -159,7 +163,7 @@ public final class Agent {
                     && !PROVIDER.equals(name) && !SHUFFLING.equals(name) && !INSIDE.equals(name) && !LONG_JUMP.equals(name) && !PILLARS.equals(name)
                     && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name) && !REGION.equals(name)
                     && !SERVER.equals(name) && !COMMON.equals(name) && !GAME.equals(name) && !LIGHT.equals(name)
-                    && !STEPS.equals(name) && !PROTO.equals(name)) {
+                    && !STEPS.equals(name) && !PROTO.equals(name) && !ATTRIBUTES.equals(name)) {
                 return null;
             }
             try {
@@ -176,6 +180,7 @@ public final class Agent {
                         : COMMON.equals(name) ? common(cf, bytes) : GAME.equals(name) ? game(cf, bytes)
                         : LIGHT.equals(name) ? light(cf, bytes)
                         : STEPS.equals(name) ? steps(cf, bytes) : PROTO.equals(name) ? proto(cf, bytes)
+                        : ATTRIBUTES.equals(name) ? attributes(cf, bytes)
                         : legacy(cf, bytes);
             } catch (Throwable t) {
                 // A transformer's exception is swallowed by the JVM, and the class loads unchanged,
@@ -432,6 +437,43 @@ public final class Agent {
                 m -> m.methodName().equalsString("<init>"), swap));
         if (hooked[0] != 1) {
             throw new IllegalStateException("LivingEntity's constructors set activeEffects " + hooked[0] + " times, not once");
+        }
+        return out;
+    }
+
+    // AttributeMap's map of instances, a fastutil Object2ObjectOpenHashMap keyed by holders, and
+    // its two sets of instances, to sync and to update, ObjectOpenHashSets, all hash by identity,
+    // so they're saved, listed by /data, sent and looked at in an order that differs from run to
+    // run (CAL-602). Its constructor makes them as fastutil's linked kinds instead, which keep the
+    // order they came: the instances in the order they were made, and each set's in the order
+    // each first changed since it was cleared, as Calcite keeps them. The classes are named in
+    // AttributeMap's own code, so the game's loader finds them.
+    private static byte[] attributes(ClassFile cf, byte[] bytes) {
+        java.util.Map<String, String> linked = java.util.Map.of(
+                "it/unimi/dsi/fastutil/objects/Object2ObjectOpenHashMap", "it/unimi/dsi/fastutil/objects/Object2ObjectLinkedOpenHashMap",
+                "it/unimi/dsi/fastutil/objects/ObjectOpenHashSet", "it/unimi/dsi/fastutil/objects/ObjectLinkedOpenHashSet");
+        int[] made = {0};
+        int[] built = {0};
+        CodeTransform swap = (b, e) -> {
+            if (e instanceof java.lang.classfile.instruction.NewObjectInstruction n
+                    && linked.containsKey(n.className().asInternalName())) {
+                b.new_(ClassDesc.ofInternalName(linked.get(n.className().asInternalName())));
+                made[0]++;
+                return;
+            }
+            if (e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESPECIAL && i.name().equalsString("<init>")
+                    && linked.containsKey(i.owner().asInternalName())) {
+                b.invokespecial(ClassDesc.ofInternalName(linked.get(i.owner().asInternalName())), "<init>", i.typeSymbol());
+                built[0]++;
+                return;
+            }
+            b.with(e);
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethodBodies(
+                m -> m.methodName().equalsString("<init>"), swap));
+        if (made[0] != 3 || built[0] != 3) {
+            throw new IllegalStateException("AttributeMap's constructor makes " + made[0] + " open hash collections and builds "
+                    + built[0] + ", not 3");
         }
         return out;
     }
