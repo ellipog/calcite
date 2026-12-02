@@ -135,6 +135,7 @@ import world.natural.{SpawnLevel, StartAt, raw_brightness}
 import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{respawn_pos, standing_y}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
+import world.chunk_reads.{ChunkReads, READ_BIOMES, READ_FULL, READ_STRUCTURES}
 import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick}
 import world.tnt.{DEFAULT_FUSE, short_fuse}
 import worldgen.signals.{best_neighbour_signal, is_source, weak_of}
@@ -786,6 +787,9 @@ pub struct Primed {
 pub struct Level {
     /// The tickets and players, and the chunks' holders.
     pub dm: DistanceManager
+    /// The chunks the server's thread last asked for, `lastChunkPos`, and the `UNKNOWN` tickets
+    /// its block reads added that wait for the distance manager (CAL-525).
+    asked_chunks: ChunkReads
     /// Whether it's not to save, `noSave`, as `save-off` sets it (CAL-165): its chunks don't
     /// unload, nor save but when they're made to.
     pub no_save: bool = false
@@ -1319,7 +1323,7 @@ impl Level {
         dm.set_most_in_execution(PLAYER_LOADS)
         dm.update_player_tickets(view)
         dm.update_simulation_distance(simulation)
-        return Level { dm: dm, random: some(TapedRandom.new(0)) }
+        return Level { dm: dm, asked_chunks: ChunkReads.new(), random: some(TapedRandom.new(0)) }
     }
 
     /// Gives the level `random` as its own, as the server seeds it.
@@ -1972,9 +1976,10 @@ impl Level {
 
     /// Adds `UNKNOWN`'s ticket at `chunk` alone, as reading a block there on the server's thread
     /// adds it, `getChunkFutureMainThread`, and settles what it comes to, so the chunk's read once
-    /// it's `full` (D576).
+    /// it's `full` (D576); none where the server's thread last asked for it among its 4 and it
+    /// was there, as `getChunk` finds it in its cache (CAL-525).
     pub fn load_now(mut self, chunk: ChunkPos) {
-        _ = self.dm.add_ticket(chunk.pack(), Ticket.with_radius(TicketType.Unknown, 0))
+        _ = self.asked_chunks.get(chunk.pack(), READ_FULL, self.full(chunk), true)
         self.pump()
     }
 
@@ -1987,6 +1992,27 @@ impl Level {
         _ = self.dm.add_ticket(k, Ticket.new(TicketType.Unknown, REFERENCES_LEVEL))
         if self.dm.chunk_level(k, false) > REFERENCES_LEVEL {
             self.pump()
+        }
+    }
+
+    /// `getBlockState`'s `getChunk(x, z, FULL, true)` for the block at x, y, z on the server's
+    /// thread, in the world's bounds, `isInValidBounds`, and not while a placement reads its
+    /// region: where its chunk isn't one of the 4 the thread last asked for, `UNKNOWN`'s ticket
+    /// at it waits for the distance manager, full or not (CAL-525).
+    fn read_block_chunk(self, x: i32, y: i32, z: i32) {
+        if self.sections == 0 or self.region != none {
+            return
+        }
+        if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 {
+            return
+        }
+        if x < -30000000 or x >= 30000000 or z < -30000000 or z >= 30000000 {
+            return
+        }
+        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+        let k = pos.pack()
+        if not self.asked_chunks.hit(k, READ_FULL, true) {
+            self.asked_chunks.miss(k, READ_FULL, self.full(pos), true)
         }
     }
 
@@ -5473,6 +5499,7 @@ impl Level {
     /// `tick_tickets`, the stale tickets purged only where `purge`, as a frozen game's aren't,
     /// `runsNormally` (CAL-360).
     pub fn tick_tickets_with(mut self, purge: bool) {
+        self.take_reads()
         if purge {
             self.dm.purge_stale(self.reading)
         }
@@ -5506,9 +5533,17 @@ impl Level {
     /// neither has any; then, with light run here as a test has it, light's steps; then each
     /// holder waiting for its chunk to tick its entities, whose 5×5 is full, is let go; as long
     /// as any of those does something. What light's to be told goes to its thread then.
+    /// The cache of chunks the server's thread last asked for is cleared where the distance
+    /// manager's updates changed a holder's level, as `runDistanceManagerUpdates` clears it,
+    /// and the tickets its reads added go to the distance manager first (CAL-525).
     pub fn pump(mut self) {
+        self.take_reads()
+        var updated = false
         loop {
             var any = self.dm.run_all_updates()
+            if any {
+                updated = true
+            }
             for k in self.dm.take_changed() {
                 self.changed(k)
             }
@@ -5526,9 +5561,83 @@ impl Level {
                 self.come_to_list()
                 self.check_ticks()
                 self.flush_light()
+                if updated {
+                    self.asked_chunks.clear()
+                }
                 return
             }
         }
+    }
+
+    /// The `UNKNOWN` tickets the server's thread's block reads added since this was last run,
+    /// given to the distance manager in the order they were added, `getChunkFutureMainThread`'s
+    /// `addTicket` (CAL-525). Vanilla adds each as it reads; they wait until the distance
+    /// manager next runs, purges, or has its tickets traced, which is all that could tell.
+    pub fn take_reads(mut self) {
+        let n = self.asked_chunks.pending()
+        if n == 0 {
+            return
+        }
+        for i in 0..n {
+            let (k, level) = self.asked_chunks.pending_at(i)
+            _ = self.dm.add_ticket(k, Ticket.new(TicketType.Unknown, level))
+        }
+        self.asked_chunks.taken()
+    }
+
+    /// `clearCache` at the end of the chunk source's tick, `ServerChunkCache.tick` (CAL-525).
+    pub fn clear_reads(self) {
+        self.asked_chunks.clear()
+    }
+
+    /// `getChunk(x, z, FULL, false)` on the server's thread at the chunk `pos`, as collisions
+    /// and an entity's fluids read it, `getChunkForCollisions` and `hasFluidAndLoaded`: it's
+    /// remembered without a ticket (CAL-525). Whether it's full.
+    pub fn peek_chunk(self, pos: ChunkPos) -> bool {
+        let full = self.full(pos)
+        if self.region == none {
+            let k = pos.pack()
+            if not self.asked_chunks.hit(k, READ_FULL, false) {
+                self.asked_chunks.miss(k, READ_FULL, full, false)
+            }
+        }
+        return full
+    }
+
+    /// `peek_chunk` of the block at x, y, z's chunk, without asking whether it's full where
+    /// it's one of the 4 (CAL-525).
+    fn peek_block_chunk(self, x: i32, z: i32) {
+        if self.region != none {
+            return
+        }
+        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+        let k = pos.pack()
+        if not self.asked_chunks.hit(k, READ_FULL, false) {
+            self.asked_chunks.miss(k, READ_FULL, self.full(pos), false)
+        }
+    }
+
+    /// `Level.getNoiseBiome`'s ask of the server's chunk cache for the chunk of the quart at
+    /// `qx`, `qz`, for `BIOMES` and never loading it, `getChunk(x, z, BIOMES, false)`, which
+    /// remembers it so, as `getBiome` reads a biome (CAL-525).
+    fn ask_biomes(self, qx: i32, qz: i32) {
+        if self.region != none {
+            return
+        }
+        let k = ChunkPos { x: qx >> 2, z: qz >> 2 }.pack()
+        if not self.asked_chunks.hit(k, READ_BIOMES, false) {
+            self.asked_chunks.miss(k, READ_BIOMES, false, false)
+        }
+    }
+
+    /// `getChunkNow` on the server's thread at the chunk `pos`: a full one's remembered for
+    /// `FULL` (CAL-525). Whether it's full.
+    pub fn chunk_now(self, pos: ChunkPos) -> bool {
+        let full = self.full(pos)
+        if self.region == none {
+            self.asked_chunks.now(pos.pack(), full)
+        }
+        return full
     }
 
     /// The next step light's thread has done, which the network records, then hands to
@@ -9010,6 +9119,7 @@ impl SpawnLevel for Level {
 
     fn biome(mut self, x: i32, y: i32, z: i32) -> i32 {
         let (qx, qy, qz) = corner(self.zoom_seed, x, y, z)
+        self.ask_biomes(qx, qz)
         return self.noise_biome(qx, qy, qz)
     }
 
@@ -10932,14 +11042,22 @@ impl BlockLevel for Level {
 
     fn biome_at(self, x: i32, y: i32, z: i32) -> i32 {
         let (qx, qy, qz) = corner(self.zoom_seed, x, y, z)
+        self.ask_biomes(qx, qz)
         return self.noise_biome(qx, qy, qz)
     }
 
     // The structures the chunk there references, each with the start a chunk it names holds, as
     // their rests saved them; a flat chunk, the same as every other, has none.
+    // `StructureManager`'s references read from the block's chunk asked for on the server's
+    // thread for `STRUCTURE_REFERENCES`, `getChunk`, which tickets it at 36 where it isn't among
+    // the 4 last asked for (CAL-525).
     fn structures_with_piece_at(self, x: i32, y: i32, z: i32) -> List<String>? {
         var out = List<String>()
-        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+        let k = pos.pack()
+        if self.region == none and not self.asked_chunks.hit(k, READ_STRUCTURES, true) {
+            self.asked_chunks.miss(k, READ_STRUCTURES, self.full(pos), true)
+        }
         let here = self.columns.rests.structures(k) else {
             if self.columns.slots.contains(k) {
                 match self.columns.slots[k] {
@@ -11493,7 +11611,7 @@ impl CollisionBlocks for Level {
         }
         let shared = self.env.copy() else return none
         let Env { facts: f, .. } = shared.value
-        let state = self.collision_state(x, y, z) else return none
+        let state = self.state_here(x, y, z) else return none
         if not f.is_a(f.block(state), String("ShulkerBoxBlock")) {
             return none
         }
@@ -11502,7 +11620,57 @@ impl CollisionBlocks for Level {
         return some(Aabb { min_x: r.min_x + fx, min_y: r.min_y + fy, min_z: r.min_z + fz, max_x: r.max_x + fx, max_y: r.max_y + fy, max_z: r.max_z + fz })
     }
 
+    // `getBlockState` on the server's thread: its chunk asked for as `getChunk` asks, which
+    // tickets it where it isn't among the 4 last asked for (CAL-525), and the block read.
     fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        self.read_block_chunk(x, y, z)
+        return self.state_here(x, y, z)
+    }
+
+    // A collision's read, `BlockCollisions`, of a chunk asked for by `getChunkForCollisions`,
+    // which remembers it without a ticket (CAL-525).
+    fn swept_state(self, x: i32, y: i32, z: i32) -> u32? {
+        self.peek_block_chunk(x, z)
+        return self.state_here(x, y, z)
+    }
+
+    // `hasChunkAt`, which asks the chunk's holder alone (CAL-525).
+    fn loaded_at(self, x: i32, y: i32, z: i32) -> bool {
+        return self.state_here(x, y, z) != none
+    }
+
+    // `getChunkNow`, which remembers a full chunk (CAL-525).
+    fn now_at(self, x: i32, y: i32, z: i32) -> bool {
+        _ = self.chunk_now(ChunkPos { x: x >> 4, z: z >> 4 })
+        return self.state_here(x, y, z) != none
+    }
+
+    // `hasFluidAndLoaded`'s `getChunk(x, z, FULL, false)`, which remembers it without a ticket
+    // (CAL-525).
+    fn peek_loaded(self, cx: i32, cz: i32, y: i32) -> bool {
+        _ = self.peek_chunk(ChunkPos { x: cx, z: cz })
+        return self.state_here(cx * 16, y, cz * 16) != none
+    }
+
+    // `PathNavigationRegion`'s `getChunkNow` of each chunk, x then z (CAL-525).
+    fn open_region(self, x0: i32, z0: i32, x1: i32, z1: i32) {
+        for cx in (x0 >> 4)..=(x1 >> 4) {
+            for cz in (z0 >> 4)..=(z1 >> 4) {
+                _ = self.chunk_now(ChunkPos { x: cx, z: cz })
+            }
+        }
+        self.asked_chunks.set_aside(true)
+    }
+
+    fn close_region(self) {
+        self.asked_chunks.set_aside(false)
+    }
+}
+
+impl Level {
+    /// The block at x, y, z where its chunk is full, or in the region a placement reads, as the
+    /// chunk holds it, with nothing asked of the chunk cache (CAL-525).
+    pub fn state_here(self, x: i32, y: i32, z: i32) -> u32? {
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
         if not self.full(pos) and not self.in_region(pos) {
             return none

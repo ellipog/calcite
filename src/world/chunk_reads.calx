@@ -1,0 +1,208 @@
+/// The server's thread's chunk cache, as vanilla's `ServerChunkCache` keeps it for `getChunk`
+/// and `getChunkNow` (CAL-525): the last 4 chunks asked for, each with the status it was asked
+/// for, `lastChunkPos`, `lastChunkStatus` and `lastChunk`, newest first. A `getChunk` that may
+/// load and finds none of them adds `UNKNOWN`'s ticket at the chunk at the status's level,
+/// `getChunkFutureMainThread`, full or not, so the block reads of a tick keep the chunks they
+/// read loaded a tick or two after; one that may not load only remembers the chunk, and so does
+/// `getChunkNow` where it's full. `clearCache` forgets them all.
+///
+/// The level's reads read it through `self` alone, as vanilla's do through a `final` field, so
+/// it keeps its slots in a buffer of its own that it writes through a pointer, and the tickets
+/// it adds wait there, `pending`, until the level next settles its distance manager, `take`,
+/// which vanilla's would before they could change anything. Nothing allocates after `new`.
+module world.chunk_reads
+
+/// `getChunk` for `FULL`, as a block's read for.
+pub const READ_FULL: i64 = 0
+/// `getChunk` for `BIOMES`, as `getNoiseBiome` reads it, never loading.
+pub const READ_BIOMES: i64 = 1
+/// `getChunk` for `STRUCTURE_REFERENCES`, as the structures at a block are read for.
+pub const READ_STRUCTURES: i64 = 2
+
+/// The level of `UNKNOWN`'s ticket a read for `status` adds, `ChunkLevel.byStatus`: a full
+/// chunk's, 33, or 36 for `STRUCTURE_REFERENCES`, three steps of generation short of it.
+pub fn read_level(status: i64) -> i32 {
+    if status == READ_STRUCTURES {
+        return 36
+    }
+    return 33
+}
+
+// The buffer's layout: 4 chunks' packed positions, their statuses, whether each was there,
+// then how many tickets wait, whether a path's search has the cache aside, and the waiting
+// tickets, each a position and a level.
+const SLOTS: usize = 4
+const STATUS_AT: usize = 4
+const THERE_AT: usize = 8
+const COUNT_AT: usize = 12
+const ASIDE_AT: usize = 13
+const PENDING_AT: usize = 16
+/// The tickets that can wait at once: more chunks than any level reads in a tick. One past
+/// them is dropped where its chunk already waits, and otherwise lost, which none's been.
+pub const PENDING_MAX: usize = 4096
+// No chunk's packed position, `ChunkPos.INVALID_CHUNK_POS`, 1875066 both ways.
+const NO_CHUNK: i64 = 8053347149716602
+const EMPTY: i64 = -1
+
+/// A level's cache of the chunks its thread last asked for.
+@handle
+pub struct ChunkReads {
+    buf: List<i64>
+    p: *i64
+}
+
+impl ChunkReads {
+    /// An empty cache, `clearCache`, with no tickets waiting.
+    pub fn new() -> ChunkReads {
+        var buf = List<i64>()
+        buf.reserve(PENDING_AT + 2 * PENDING_MAX)
+        for _ in 0..(PENDING_AT + 2 * PENDING_MAX) {
+            buf.push(0)
+        }
+        let out = unsafe { ChunkReads { p: buf.as_mut_ptr(), buf: buf } }
+        out.clear()
+        return out
+    }
+
+    /// `clearCache`: every slot forgotten. The tickets waiting still wait.
+    pub fn clear(self) {
+        unsafe {
+            for i in 0..SLOTS {
+                self.p.add(i).write(NO_CHUNK)
+                self.p.add(STATUS_AT + i).write(EMPTY)
+                self.p.add(THERE_AT + i).write(0)
+            }
+        }
+    }
+
+    /// `getChunk(x, z, status, load)` on the server's thread for the chunk packed in `k`,
+    /// `there` whether it's there at that status: where it's one of the 4 with that status,
+    /// there or not wanted loaded, nothing; else, where `load`, `UNKNOWN`'s ticket at it waits,
+    /// and either way it's remembered first, `storeInCache`. Whether it missed.
+    pub fn get(self, k: i64, status: i64, there: bool, load: bool) -> bool {
+        if self.hit(k, status, load) {
+            return false
+        }
+        self.miss(k, status, there, load)
+        return true
+    }
+
+    /// Whether `getChunk(x, z, status, load)` for the chunk packed in `k` finds it among the 4,
+    /// with that status, and there or not wanted loaded; or the cache is `aside`, so nothing's
+    /// asked of it.
+    pub fn hit(self, k: i64, status: i64, load: bool) -> bool {
+        unsafe {
+            if self.p.add(ASIDE_AT).read() != 0 {
+                return true
+            }
+            for i in 0..SLOTS {
+                if self.p.add(i).read() == k and self.p.add(STATUS_AT + i).read() == status {
+                    if self.p.add(THERE_AT + i).read() != 0 or not load {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /// What `getChunk` does where it doesn't `hit`: where `load`, `UNKNOWN`'s ticket at the
+    /// chunk waits; then it's remembered first, `there` or not.
+    pub fn miss(self, k: i64, status: i64, there: bool, load: bool) {
+        if load {
+            self.wait(k, read_level(status))
+        }
+        self.store(k, status, there)
+    }
+
+    /// Sets the cache aside, or takes it back, as a path's search reads its own copies of the
+    /// chunks, `PathNavigationRegion`, which asks nothing of it while it's aside: no read
+    /// misses, and none's remembered.
+    pub fn set_aside(self, aside: bool) {
+        unsafe {
+            self.p.add(ASIDE_AT).write(if aside { 1 } else { 0 })
+        }
+    }
+
+    /// `getChunkNow` for the chunk packed in `k`, `full` whether it's full: where it's one of the
+    /// 4 asked for `FULL`, nothing; else, where it's full, it's remembered as asked for `FULL`.
+    pub fn now(self, k: i64, full: bool) {
+        unsafe {
+            if self.p.add(ASIDE_AT).read() != 0 {
+                return
+            }
+            for i in 0..SLOTS {
+                if self.p.add(i).read() == k and self.p.add(STATUS_AT + i).read() == READ_FULL {
+                    return
+                }
+            }
+        }
+        if full {
+            self.store(k, READ_FULL, true)
+        }
+    }
+
+    // `storeInCache`: the others moved down a slot, the last forgotten, and `k` first.
+    fn store(self, k: i64, status: i64, there: bool) {
+        unsafe {
+            var i = SLOTS - 1
+            while i > 0 {
+                self.p.add(i).write(self.p.add(i - 1).read())
+                self.p.add(STATUS_AT + i).write(self.p.add(STATUS_AT + i - 1).read())
+                self.p.add(THERE_AT + i).write(self.p.add(THERE_AT + i - 1).read())
+                i -= 1
+            }
+            self.p.write(k)
+            self.p.add(STATUS_AT).write(status)
+            self.p.add(THERE_AT).write(if there { 1 } else { 0 })
+        }
+    }
+
+    // `UNKNOWN`'s ticket of `level` at `k` waits for `take`. Where it's the last to wait
+    // already, it isn't kept twice, as adding it again would only start it over.
+    fn wait(self, k: i64, level: i32) {
+        unsafe {
+            let n = usize.wrap(self.p.add(COUNT_AT).read())
+            if n > 0 {
+                let at = PENDING_AT + 2 * (n - 1)
+                if self.p.add(at).read() == k and self.p.add(at + 1).read() == i64(level) {
+                    return
+                }
+            }
+            if n == PENDING_MAX {
+                return
+            }
+            let at = PENDING_AT + 2 * n
+            self.p.add(at).write(k)
+            self.p.add(at + 1).write(i64(level))
+            self.p.add(COUNT_AT).write(i64.wrap(n + 1))
+        }
+    }
+
+    /// How many tickets wait.
+    pub fn pending(self) -> usize {
+        return unsafe { usize.wrap(self.p.add(COUNT_AT).read()) }
+    }
+
+    /// The `i`th ticket waiting: its chunk's packed position and its level.
+    pub fn pending_at(self, i: usize) -> (i64, i32) {
+        let at = PENDING_AT + 2 * i
+        return unsafe { (self.p.add(at).read(), i32.wrap(self.p.add(at + 1).read())) }
+    }
+
+    /// None wait any more, once the level's added them.
+    pub fn taken(self) {
+        unsafe {
+            self.p.add(COUNT_AT).write(0)
+        }
+    }
+
+    /// The chunk packed in the `i`th slot, newest first, and its status; none where it's empty.
+    pub fn slot(self, i: usize) -> (i64, i64)? {
+        let (k, status) = unsafe { (self.p.add(i).read(), self.p.add(STATUS_AT + i).read()) }
+        if status == EMPTY {
+            return none
+        }
+        return some((k, status))
+    }
+}
