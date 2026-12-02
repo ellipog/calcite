@@ -961,6 +961,8 @@ The `damage-things` configuration is `end`'s world, the bot running `damage` on 
 The `dispense-eggs` configuration is `end`'s world, four dispensers of spawn eggs around a redstone block placed at once, so they let go in the same tick, each mob's turn drawn in its dispenser's tick (CAL-603).
 
 The `damage-unliving` configuration is `end`'s world, the bot running `damage` on what isn't living: an item, twice, the second time destroying it; an experience orb; a boat, twice, the second time breaking it; a minecart, in creative mode; an item frame holding an apple, which drops it and then breaks; a fixed frame, which only `out_of_world` breaks; a leash knot; an arrow, a falling block and a marker, which take nothing; a shulker bullet, which is destroyed; and, with `mob_griefing` off, an item a husk hurts; and a TNT minecart dealt it by a burning arrow, which blows up (CAL-611).
+The `spectator-chunks` configuration is `end`'s world, the bot in spectator mode with `spectators_generate_chunks` off teleporting 300 and then 340 blocks east, where nothing loads, then turning creative, where it does, and spectator again (CAL-614).
+The `forgive-death` configuration is `end`'s world, a wolf and a zombified piglin without AI angry at the bot, which a lit creeper then kills in survival mode, so both forget it as it dies in the creeper's tick (CAL-614).
 
 The `dragon-kill-command` configuration is `fight-kill`'s world and saved fight, the fight's dragon summoned alive without AI by the podium and killed with `kill` (CAL-498): it's gone at once, the fight hears of it, its bar ends, its exit portal is made active, and the gateway and the egg are made. The podium's chunks, the two east of them and the gateway's are compared as saved.
 

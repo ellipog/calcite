@@ -17775,6 +17775,9 @@ impl Network {
     // what that sets off sent at once; their menu's changes sent, `broadcastChanges` (D374); the
     // tick trigger (CAL-164); the attributes their mode and pose give them,
     // `updatePlayerAttributes` (D375, CAL-141); and their advancements' changes sent (CAL-164).
+    // A player is always in the tick list, `isAlwaysTicking`, from the time it's added to the
+    // level, and ticks wherever it is, `entity instanceof ServerPlayer`, whether its chunk ticks
+    // entities or not (CAL-672).
     fn tick_players(mut self, d: usize) {
         var order = List<(u64, usize)>()
         for slot in 0..self.connections.len() {
@@ -30618,8 +30621,9 @@ impl Network {
     fn blast_player(mut self, slot: usize, e: Explosion, source: Damage, b: Blasted) -> (i32, f64, f64, f64)? {
         var con = self.connections[slot].take() else return none
         if damages(e) {
+            let blame = self.blast_blame(con, source)
             if let lf = self.living_facts.take() {
-                _ = self.hurt_player(mut con, lf, source, damage_amount(e, b.dist_sqr, b.exposure))
+                _ = self.hurt_player_by(mut con, lf, source, damage_amount(e, b.dist_sqr, b.exposure), blame)
                 self.living_facts = some(lf)
             }
         }
@@ -30652,6 +30656,32 @@ impl Network {
             return none
         }
         return some((id, kx, ky, kz))
+    }
+
+    // What caused the blast `source` that reaches the player `con` and what dealt it, named as its
+    // death message names them, `getDisplayName` (CAL-614): each a mob, a minecart or a player of
+    // their level, the player themselves too, as `entity_name_in` finds them; none for one that
+    // isn't there, as a hurt by nothing has. A mob that caused it names what it holds where that
+    // has a custom name, the message's `.item`.
+    fn blast_blame(mut self, con: Connection, source: Damage) -> Blame {
+        let d = con.player.dim
+        let es = self.take_entities(d)
+        var cause = self.entity_name_in(es, d, source.cause)
+        var direct = self.entity_name_in(es, d, source.direct)
+        var weapon: Component? = none
+        if source.cause >= 0 and es.list.is_mob(source.cause) {
+            weapon = self.weapon_name(es.list.mob(source.cause).living.equipment[0].copy())
+        }
+        self.put_entities(d, es)
+        if let p = con.profile {
+            if source.cause >= 0 and source.cause == con.player.entity_id {
+                cause = some(self.player_name(p))
+            }
+            if source.direct >= 0 and source.direct == con.player.entity_id {
+                direct = some(self.player_name(p))
+            }
+        }
+        return Blame { cause: cause, direct: direct, weapon: weapon }
     }
 
     // What follows an end crystal's breaking in the level `d` once it's gone, `g`, `hurtServer`
@@ -41180,7 +41210,7 @@ impl Network {
     // (D419). Dead, their death's ticked, `tickDeath`; every 20 of their ticks their hurts are
     // looked at again, `recheckStatus`; and out of their level `aiStep` is passed over, as
     // `LivingEntity.tick` passes it over for an entity that's removed (D427).
-    fn do_tick(mut self, con: mut Connection) {
+    fn player_own_tick(mut self, con: mut Connection) {
         // Where the tick began, `firstGoodX`, `firstGoodY` and `firstGoodZ`; and, as `Player.tick`
         // begins, a spectator (D419) or a rider (CAL-179) off the ground, `setOnGround(false)`.
         let (gx, gy, gz) = (con.player.x, con.player.y, con.player.z)
@@ -41394,6 +41424,26 @@ impl Network {
         }
         if con.player.stats.has_scored() {
             self.stat_scores(mut con)
+        }
+    }
+
+    // Whether the chunks about the player are all loaded, as `touchingUnloadedChunk` asks
+    // `hasChunksAt` (CAL-614): those their box meets, grown by a block each way, from the floor of
+    // its least to the ceiling of its most.
+    fn chunks_about_loaded(self, con: Connection) -> bool {
+        let b = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
+        let about = Aabb { min_x: (b.min_x - 1.0).floor(), min_y: b.min_y - 1.0, min_z: (b.min_z - 1.0).floor(), max_x: (b.max_x + 1.0).ceil(), max_y: b.max_y + 1.0, max_z: (b.max_z + 1.0).ceil() }
+        return self.chunks_around(con.player.dim, about)
+    }
+
+    // `doTick`: the player's own tick, `player_own_tick`, but for a spectator touching a chunk
+    // that isn't loaded, `touchingUnloadedChunk` (CAL-614); then what of the maps they carry
+    // changed, their health, food and experience sent where they changed, the criteria, and
+    // back where the tick began.
+    fn do_tick(mut self, con: mut Connection) {
+        let (gx, gy, gz) = (con.player.x, con.player.y, con.player.z)
+        if con.player.mode != GameType.Spectator or self.chunks_about_loaded(con) {
+            self.player_own_tick(mut con)
         }
         // `synchronizeSpecialItemUpdates`: what of the maps they carry has changed (CAL-167).
         self.map_updates(mut con)
@@ -72430,8 +72480,8 @@ impl Network {
 
     // `forceSendPlayerSupportBlocks` (D419): at most once in 200 ticks, the blocks under the
     // corners of the player's box, just below its foot, each once, in the order vanilla takes
-    // them, sent them again, as vanilla logs. A block entity's own update there waits for block
-    // entities to be sent as they change.
+    // them, each one's chunk read where it isn't full (CAL-614), sent them again, as vanilla
+    // logs. A block entity's own update there waits for block entities to be sent as they change.
     fn send_support(mut self, con: mut Connection, f: Facts) {
         if con.player.tick_count < con.player.support_sent + 200 {
             return
@@ -72453,6 +72503,14 @@ impl Network {
             }
             if not again {
                 sent.push((x, z))
+                // Its chunk read there and then where it isn't full, as `getBlockState` reads it
+                // on the server's thread, `getChunk` for `FULL`, so a spectator holding no
+                // tickets out where nothing's loaded has it loaded for this (CAL-614).
+                let d = con.player.dim
+                let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+                if not self.levels[d].full(pos) {
+                    _ = self.read_now(d, pos)
+                }
                 self.send_block(mut con, f, x, y, z)
             }
         }
