@@ -1,0 +1,411 @@
+module rig.runner.cleanup
+
+// Keeps the rig from filling the disk (CAL-668):
+//
+//     calx rig/runner/cleanup.calx --scratch DIR [--keep-days 2] [--keep FILE] [--min-free-gb 40]
+//                                  [--wait] [--dry-run]
+//
+// - Each worktree under the scratch folder whose work is on origin/main, with nothing changed or
+//   added in it and nothing written there for an hour, goes, its build folder with it, and its
+//   branch where that's on main too. Any other is kept, and said why.
+// - Batch output in the scratch folder (done, sess, agent, check and checkall files) older than
+//   --keep-days goes, but a batch listed in the --keep file, one number a line, which is where a
+//   card that links a batch puts it.
+// - Session folders under build/rig/sessions, in the checkout and in each worktree kept, older
+//   than --keep-days go.
+// - The vanilla cache is kept under its cap (rig/runner/vanilla_cache.calx).
+// - With --min-free-gb, it then checks the disk: below that it says so and exits with 2, or with
+//   --wait waits, checking each 5 minutes, till there's room.
+//
+// It prints what went, what that freed, and the free space after. --dry-run only says what would.
+
+import std.cli.{cli}
+import std.fs.{Kind, disk_usage, is_dir, is_file, list, metadata, read_text, remove_dir_all, remove_file, walk}
+import std.path
+import std.process.{Command, exit}
+import std.thread
+import std.time.{Timestamp}
+import rig.runner.vanilla_cache.{cache_dir, cap_bytes, evict}
+import tools.repo
+
+const HOUR_MS: i64 = 60 * 60 * 1000
+const DAY_MS: i64 = 24 * HOUR_MS
+const GIB: u64 = 1024 * 1024 * 1024
+
+/// The kinds of a batch's output files, as the batch scripts name them: `done714.txt`,
+/// `sess714-maps.txt` and the rest.
+const BATCH_KINDS: [str; 5] = ["checkall", "check", "agent", "done", "sess"]
+
+/// What cleaning up needs to know of a worktree.
+pub struct Tree {
+    pub path: String
+    pub branch: String?
+    /// Whether its HEAD is on origin/main.
+    pub landed: bool
+    /// Whether it has changes, staged or not, or new files git doesn't ignore.
+    pub changed: bool
+    /// When anything in it was last written: its HEAD moved, a build, a session.
+    pub last_ms: i64
+    pub locked: bool
+}
+
+/// Why `t` stays, or none where it goes: it has to be under `scratch`, unlocked, landed, with
+/// nothing changed, and quiet for `quiet_ms` before `now_ms`.
+pub fn keep_reason(t: Tree, scratch: String, now_ms: i64, quiet_ms: i64) -> String? {
+    let p = norm(t.path.copy())
+    let s = norm(scratch)
+    if not p.starts_with("{s}/") {
+        return some(String("not under the scratch folder"))
+    }
+    if t.locked {
+        return some(String("locked"))
+    }
+    if not t.landed {
+        return some(String("its HEAD isn't on origin/main"))
+    }
+    if t.changed {
+        return some(String("it has changes"))
+    }
+    if now_ms - t.last_ms < quiet_ms {
+        return some(String("written to in the last hour"))
+    }
+    return none
+}
+
+fn norm(p: String) -> String {
+    var out = path.normalize(p).replace("\\", "/")
+    while out.ends_with("/") {
+        out = out[..out.len() - 1].copy()
+    }
+    return out.to_lower_root()
+}
+
+/// The batch a batch output file's name is of, `714` of `sess714-maps.txt`, or none.
+pub fn batch_of(name: String) -> i64? {
+    if not name.ends_with(".txt") {
+        return none
+    }
+    for kind in BATCH_KINDS {
+        if name.starts_with(kind) {
+            let rest = name[kind.len()..name.len() - 4]
+            var cut = 0usize
+            while cut < rest.len() and "0123456789".contains(rest[cut..cut + 1]) {
+                cut += 1
+            }
+            if cut == 0 {
+                return none
+            }
+            if cut < rest.len() and not rest[cut..].starts_with("-") {
+                return none
+            }
+            if kind == "sess" and cut == rest.len() {
+                return none
+            }
+            return i64.parse(rest[..cut])
+        }
+    }
+    return none
+}
+
+/// The batch output files among `files`, each a name and when it was last written, older than
+/// `max_age_ms` before `now_ms` and of no batch in `keep`.
+pub fn old_batch_files(files: List<(String, i64)>, keep: List<i64>, now_ms: i64, max_age_ms: i64) -> List<String> {
+    var out: List<String> = []
+    for (name, at) in files {
+        if let b = batch_of(name.copy()) {
+            if not keep.contains(b) and now_ms - at > max_age_ms {
+                out.push(name.copy())
+            }
+        }
+    }
+    return out
+}
+
+/// The worktrees of the checkout at `root`, from `git worktree list --porcelain`'s `text`: each
+/// one's place, branch and whether it's locked, the checkout itself left out.
+pub fn parse_worktrees(text: String) -> List<(String, String?, bool)> {
+    var out: List<(String, String?, bool)> = []
+    var at = String()
+    var branch: String? = none
+    var locked = false
+    var first = true
+    for line in text.lines() {
+        if line.starts_with("worktree ") {
+            if not at.is_empty() and not first {
+                out.push((at.copy(), branch.copy(), locked))
+            }
+            if not at.is_empty() {
+                first = false
+            }
+            at = line["worktree ".len()..].copy()
+            branch = none
+            locked = false
+        } else if line.starts_with("branch refs/heads/") {
+            branch = some(line["branch refs/heads/".len()..].copy())
+        } else if line.starts_with("locked") {
+            locked = true
+        }
+    }
+    if not at.is_empty() and not first {
+        out.push((at, branch, locked))
+    }
+    return out
+}
+
+fn git(dir: String, args: List<String>) -> String? {
+    return match Command.new(String("git")).args(args).dir(dir).read() {
+        ok(t) => some(t),
+        err(_) => none,
+    }
+}
+
+fn git_ok(dir: String, args: List<String>) -> bool {
+    return match Command.new(String("git")).args(args).dir(dir).status() {
+        ok(s) => s.code == some(0i32),
+        err(_) => false,
+    }
+}
+
+fn modified_ms(p: String) -> i64 {
+    return match metadata(p) {
+        ok(m) => m.modified.unix_ms,
+        err(_) => 0,
+    }
+}
+
+/// When anything in the worktree at `wt` was last written, without asking git anything that
+/// writes: its HEAD, its builds, and its sessions' folders and consoles. Its HEAD's log isn't one,
+/// since git's upkeep rewrites every worktree's.
+fn last_written(wt: String) -> i64 {
+    var last = 0i64
+    let dot_git = path.join(wt.copy(), ".git")
+    let gitdir = match read_text(dot_git.copy()) {
+        ok(t) => (t ?? String()).trim().replace("gitdir: ", ""),
+        err(_) => String(),
+    }
+    for p in [path.join(gitdir.copy(), "HEAD"), dot_git] {
+        last = last.max(modified_ms(p))
+    }
+    for dir in [path.join(wt.copy(), "build/rig/windows"), path.join(wt.copy(), "build/rig/sessions")] {
+        last = last.max(modified_ms(dir.copy()))
+        let names = match list(dir.copy()) {
+            ok(n) => n,
+            err(_) => List<String>(),
+        }
+        for n in names {
+            let child = path.join(dir.copy(), n.copy())
+            last = last.max(modified_ms(child.copy()))
+            for side in ["vanilla", "calcite"] {
+                last = last.max(modified_ms(path.join(child.copy(), "{side}/console.txt")))
+            }
+        }
+    }
+    return last
+}
+
+/// The bytes in the files under `dir`.
+fn size_of(dir: String) -> u64 {
+    var total = 0u64
+    let found = match walk(dir) {
+        ok(es) => es,
+        err(_) => return 0,
+    }
+    for e in found {
+        if e.kind == Kind.File {
+            match metadata(e.path.copy()) {
+                ok(m) => total += m.size,
+                err(_) => {},
+            }
+        }
+    }
+    return total
+}
+
+fn gib(bytes: u64) -> String {
+    return "{f64.nearest(bytes) / f64.nearest(GIB):.1} GiB"
+}
+
+fn free_bytes(at: String) -> u64 {
+    return match unsafe { disk_usage(at) } {
+        ok(d) => d.available,
+        err(_) => 0,
+    }
+}
+
+fn read_keep(file: String) -> List<i64> {
+    var out: List<i64> = []
+    if file.is_empty() or not is_file(file.copy()) {
+        return out
+    }
+    let text = match read_text(file) {
+        ok(t) => t ?? String(),
+        err(_) => String(),
+    }
+    for line in text.lines() {
+        if let n = i64.parse(line.trim()) {
+            out.push(n)
+        }
+    }
+    return out
+}
+
+/// Removes the session folders under `sessions` last written more than `max_age_ms` ago.
+fn old_sessions(sessions: String, now_ms: i64, max_age_ms: i64, dry: bool) -> u64 {
+    var freed = 0u64
+    let names = match list(sessions.copy()) {
+        ok(n) => n,
+        err(_) => return 0,
+    }
+    for n in names {
+        let dir = path.join(sessions.copy(), n.copy())
+        if not is_dir(dir.copy()) {
+            continue
+        }
+        var last = modified_ms(dir.copy())
+        for side in ["vanilla", "calcite"] {
+            last = last.max(modified_ms(path.join(dir.copy(), "{side}/console.txt")))
+        }
+        if now_ms - last <= max_age_ms {
+            continue
+        }
+        let size = size_of(dir.copy())
+        if not dry {
+            match remove_dir_all(dir.copy()) {
+                ok => {},
+                err(e) => {
+                    println("  could not remove {dir}: {e}")
+                    continue
+                },
+            }
+        }
+        freed += size
+    }
+    return freed
+}
+
+@cli(name: "cleanup")
+struct Args {
+    /// The folder the rig's worktrees and batch output are in, build/scratch/d533/t175 if not given.
+    scratch: String?
+    /// Batch output and session folders newer than this many days stay.
+    keep_days: i64 = 2
+    /// A file of batch numbers, one a line, whose output stays.
+    keep: String?
+    /// With it, wait or fail below this many GiB free.
+    min_free_gb: i64 = 0
+    /// Below --min-free-gb after cleaning, wait for room rather than exit with 2.
+    wait: bool
+    /// Only say what would go.
+    dry_run: bool
+}
+
+pub fn main() {
+    let args = Args.parse()
+    // The checkout whose worktrees these are, git's common folder's parent, which a relative
+    // --scratch is under, whichever worktree this runs from.
+    let common = git(repo.root(), [String("rev-parse"), String("--path-format=absolute"), String("--git-common-dir")]) ?? String()
+    let main_checkout = path.parent_dir(common.trim().copy()) ?? repo.root()
+    let here = main_checkout.copy()
+    let given = args.scratch ?? String("build/scratch/d533/t175")
+    let scratch = if path.is_absolute(given.copy()) { given } else { path.join(here.copy(), given) }
+    let now = unsafe { Timestamp.now() }.unix_ms
+    let max_age = args.keep_days * DAY_MS
+    let dry = args.dry_run
+    let before = free_bytes(here.copy())
+    let verb = if dry { "would free" } else { "freed" }
+    println("cleanup: {gib(before)} free{if dry { " (dry run)" } else { "" }}")
+    // Worktrees.
+    var tree_bytes = 0u64
+    var kept_trees: List<String> = []
+    let listed = git(main_checkout.copy(), [String("worktree"), String("list"), String("--porcelain")]) ?? String()
+    for (wt, branch, locked) in parse_worktrees(listed) {
+        if not norm(wt.copy()).starts_with("{norm(scratch.copy())}/") {
+            continue
+        }
+        if not is_dir(wt.copy()) {
+            continue
+        }
+        // When it was last written, before git's status touches its index.
+        let last = last_written(wt.copy())
+        let landed = git_ok(wt.copy(), [String("merge-base"), String("--is-ancestor"), String("HEAD"), String("origin/main")])
+        let status = git(wt.copy(), [String("status"), String("--porcelain")]) ?? String("?")
+        let t = Tree { path: wt.copy(), branch: branch.copy(), landed: landed, changed: not status.trim().is_empty(), last_ms: last, locked: locked }
+        if let why = keep_reason(t, scratch.copy(), now, HOUR_MS) {
+            println("  kept {path.file_name(wt.copy()) ?? wt.copy()}: {why}")
+            kept_trees.push(wt.copy())
+            continue
+        }
+        let size = size_of(wt.copy())
+        tree_bytes += size
+        println("  worktree {path.file_name(wt.copy()) ?? wt.copy()}: {gib(size)}{if let b = branch { ", branch {b}" } else { "" }}")
+        if not dry {
+            if not git_ok(main_checkout.copy(), [String("worktree"), String("remove"), String("--force"), wt.copy()]) {
+                println("    could not remove it")
+                continue
+            }
+            if let b = branch {
+                if git_ok(main_checkout.copy(), [String("merge-base"), String("--is-ancestor"), b.copy(), String("origin/main")]) {
+                    _ = git_ok(main_checkout.copy(), [String("branch"), String("-D"), b.copy()])
+                }
+            }
+        }
+    }
+    if not dry {
+        _ = git_ok(main_checkout.copy(), [String("worktree"), String("prune")])
+    }
+    println("worktrees: {verb} {gib(tree_bytes)}")
+    // Batch output.
+    var files: List<(String, i64)> = []
+    let names = match list(scratch.copy()) {
+        ok(n) => n,
+        err(_) => List<String>(),
+    }
+    for n in names {
+        let p = path.join(scratch.copy(), n.copy())
+        if is_file(p.copy()) {
+            files.push((n.copy(), modified_ms(p)))
+        }
+    }
+    var batch_bytes = 0u64
+    let gone = old_batch_files(files, read_keep(args.keep ?? String()), now, max_age)
+    for n in gone {
+        let p = path.join(scratch.copy(), n)
+        batch_bytes += match metadata(p.copy()) {
+            ok(m) => m.size,
+            err(_) => 0,
+        }
+        if not dry {
+            match remove_file(p) {
+                ok => {},
+                err(_) => {},
+            }
+        }
+    }
+    println("batch output: {verb} {gib(batch_bytes)} in {gone.len()} files")
+    // Old session folders, in the checkout and the worktrees kept.
+    var session_bytes = old_sessions(path.join(here.copy(), "build/rig/sessions"), now, max_age, dry)
+    for wt in kept_trees {
+        session_bytes += old_sessions(path.join(wt, "build/rig/sessions"), now, max_age, dry)
+    }
+    println("old session folders: {verb} {gib(session_bytes)}")
+    // The vanilla cache.
+    if not dry {
+        let freed = evict(cache_dir(), cap_bytes())
+        println("vanilla cache: freed {gib(freed)}")
+    }
+    let after = free_bytes(here.copy())
+    println("cleanup: {gib(after)} free")
+    if args.min_free_gb > 0 {
+        let floor = u64.wrap(args.min_free_gb) * GIB
+        var room = free_bytes(here.copy())
+        while room < floor {
+            if not args.wait {
+                println("cleanup: {gib(room)} free, under the {args.min_free_gb} GiB a batch needs")
+                exit(2)
+            }
+            println("cleanup: {gib(room)} free, under the {args.min_free_gb} GiB a batch needs; waiting")
+            unsafe { thread.sleep(5 * 60 * 1000000000) }
+            room = free_bytes(here.copy())
+        }
+    }
+}
