@@ -45,6 +45,7 @@ import std.path
 import std.env
 import std.process.{Command, Stdio, current_exe, exit}
 import std.text.python.{repr_str}
+import std.thread.{Task}
 import std.time.{Instant}
 import rig.runner.fixtures
 import rig.runner.pregen
@@ -397,27 +398,113 @@ pub fn bot_argv(bot: String, c: Config, port: i64, scenario: String, folder: Str
 /// Records `config`'s scenarios on one side: its server started in a fresh folder, set up and
 /// paused, the bot run once for each, and the server stopped.
 pub fn record(config: String, c: Config, side: str, argv: List<String>, bot: String, scenarios: List<String>) {
-    let folder = session(config.copy(), side)
-    let port = free_port()
+    if let err(message) = prepared(config, c, side, argv, bot, scenarios, 0).record() {
+        die(message)
+    }
+}
+
+/// One side of a session, its folder prepared, to be recorded (CAL-670).
+struct Side {
+    c: Config
+    side: String
+    argv: List<String>
+    bot: String
+    scenarios: List<String>
+    folder: String
+    port: i64
+}
+
+/// `config`'s `side`, its folder prepared for a server on a free port other than `taken`.
+fn prepared(config: String, c: Config, side: str, argv: List<String>, bot: String, scenarios: List<String>, taken: i64) -> Side {
+    let folder = session(config, side)
+    var port = free_port()
+    while port == taken {
+        port = free_port()
+    }
     prepare(folder.copy(), c.copy(), port, side == "vanilla")
-    record_prepared(c, side, argv, bot, scenarios, folder, port)
+    return Side { c: c.copy(), side: String(side), argv: argv.copy(), bot: bot.copy(), scenarios: scenarios.copy(), folder: folder, port: port }
+}
+
+impl Side {
+    /// Records its scenarios: its server started, set up and paused, the bot run once for each,
+    /// and the server stopped. Fails with what went wrong, the server stopped then too, so the
+    /// runner can stop the other side's before it stops.
+    fn record(own self) ! String {
+        var server = try Server.try_start(self.argv.copy(), self.folder.copy(), self.side.copy())
+        let failed: String? = match self.scenarios_on(mut server) {
+            ok => none,
+            err(message) => some(message),
+        }
+        server.stop()
+        if let message = failed {
+            fail message
+        }
+    }
+
+    fn scenarios_on(self, server: mut Server) ! String {
+        let began = unsafe { Instant.now() }
+        var at = try server.until(String("Done ("), 0, 180)
+        if self.side == "vanilla" {
+            // Vanilla's spawn search spreads the player about the spawn by its random; Calcite's
+            // is set to the spawn by its game_rules.dat.
+            var commands: List<(String, String)> = [(String("gamerule respawn_radius 0"), String("respawn_radius"))]
+            commands.extend(self.c.commands)
+            for (command, reply) in commands {
+                try server.try_send(command.copy())
+                at = try server.until(reply.copy(), at, 180)
+            }
+        }
+        at = try server.until("Server empty for {PAUSE} seconds, pausing", at, 180)
+        println("  {self.side}: up in {unsafe { Instant.now() }.secs_since(began):.1}s on port {self.port}, paused")
+        for scenario in self.scenarios {
+            let got = try server.try_beside(bot_argv(self.bot.copy(), self.c.copy(), self.port, scenario.copy(), self.folder.copy()), BOT_SECONDS)
+            if got.code != some(0i32) {
+                let why = if got.timed_out { " (it ran out of time)" } else { "" }
+                fail "sessions: the bot failed {scenario} against {self.side}{why}:\n{got.stdout}{got.stderr}"
+            }
+            println("  {self.side}: {scenario}: {got.stdout.trim()}")
+            // Where the bot left by the server's clock, at the same game time on both servers,
+            // the server runs PAUSE seconds empty, by its own ticks, once the players who joined
+            // have left, and pauses: what it does after the scenario and what it saves are then
+            // the same on both, not however long the stop took to come by the wall clock (D506).
+            // A bot that left by the wall clock left at other game times on each anyway.
+            if got.stdout.contains(" left at game time ") and server.said(String("joined the game"), at) {
+                at = try server.until("Server empty for {PAUSE} seconds, pausing", at, 180)
+            }
+        }
+    }
+}
+
+/// Vanilla's side recorded on a thread of its own while the runner records Calcite's, what went
+/// wrong sent back once it's done (CAL-670).
+struct SideTask {
+    side: Side
+    done: Sender<String?>
+}
+
+impl Task for SideTask {
+    fn run(own self) {
+        var done = self.done
+        match self.side.record() {
+            ok => done.send(none),
+            err(message) => done.send(some(message)),
+        }
+    }
 }
 
 /// What a cached recording's line says, which the runner looks for in its first pass's output
 /// (CAL-667).
 const FROM_CACHE: str = "recorded before, from the cache"
 
-/// Records `config`'s scenarios on vanilla, or where vanilla's runs of it don't vary and the
-/// cache has a recording made from all the same inputs, puts that in its folder; a new recording
-/// is kept in the cache (CAL-667). `fresh` records it whatever the cache has.
-fn record_vanilla(config: String, c: Config, argv: List<String>, bot: String, scenarios: List<String>, fresh: bool) {
-    if varies(config.copy()) {
-        record(config, c, "vanilla", argv, bot, scenarios)
-        return
+/// `config`'s vanilla side, its folder prepared, and the key its recording is to be kept in the
+/// cache under, none where vanilla's runs of it vary; or none at all where the cache had a
+/// recording made from all the same inputs, now in the folder (CAL-667). `fresh` gives the side
+/// whatever the cache has.
+fn vanilla_side(config: String, c: Config, argv: List<String>, bot: String, scenarios: List<String>, fresh: bool) -> (Side, String?)? {
+    let side = prepared(config.copy(), c.copy(), "vanilla", argv.copy(), bot, scenarios.copy(), 0)
+    if varies(config) {
+        return some((side, none))
     }
-    let folder = session(config.copy(), "vanilla")
-    let port = free_port()
-    prepare(folder.copy(), c.copy(), port, true)
     var bot_args: List<String> = []
     for s in scenarios {
         bot_args.extend(bot_argv(String("bot"), c.copy(), 0, s.copy(), String("<folder>")))
@@ -427,52 +514,67 @@ fn record_vanilla(config: String, c: Config, argv: List<String>, bot: String, sc
         commands.push("{command} => {reply}")
     }
     let inputs = RunInputs { argv: argv.copy(), bot_args: bot_args, commands: commands, scenarios: scenarios.copy() }
-    let key = run_key(folder.copy(), inputs, repo.root())
-    let dir = cache_dir()
-    if not fresh and restore(dir.copy(), key.copy(), folder.copy()) {
+    let key = run_key(side.folder.copy(), inputs, repo.root())
+    if not fresh and restore(cache_dir(), key.copy(), side.folder.copy()) {
         println("  vanilla: {FROM_CACHE} {key[..12]}")
-        return
+        return none
     }
-    record_prepared(c, "vanilla", argv, bot, scenarios, folder.copy(), port)
-    store(dir.copy(), key, folder)
-    _ = evict(dir, cap_bytes())
+    return some((side, some(key)))
 }
 
-/// Records scenarios on one side in its prepared `folder`: its server started, paused, the bot
-/// run once for each, and the server stopped.
-fn record_prepared(c: Config, side: str, argv: List<String>, bot: String, scenarios: List<String>, folder: String, port: i64) {
-    let began = unsafe { Instant.now() }
-    var server = Server.start(argv, folder.copy(), String(side))
-    var at = server.wait_for(String("Done ("), 0, 180)
-    if side == "vanilla" {
-        // Vanilla's spawn search spreads the player about the spawn by its random; Calcite's is
-        // set to the spawn by its game_rules.dat.
-        var commands: List<(String, String)> = [(String("gamerule respawn_radius 0"), String("respawn_radius"))]
-        commands.extend(c.commands)
-        for (command, reply) in commands {
-            server.send(command.copy())
-            at = server.wait_for(reply.copy(), at, 180)
-        }
+/// Keeps vanilla's new recording in `folder` in the cache under `key`, where it has one, and
+/// evicts the least recently used past the cache's cap (CAL-667).
+fn keep_vanilla(key: String?, folder: String) {
+    if let k = key {
+        let dir = cache_dir()
+        store(dir.copy(), k.copy(), folder)
+        _ = evict(dir, cap_bytes())
     }
-    at = server.wait_for("Server empty for {PAUSE} seconds, pausing", at, 180)
-    println("  {side}: up in {unsafe { Instant.now() }.secs_since(began):.1}s on port {port}, paused")
-    for scenario in scenarios {
-        let got = server.beside(bot_argv(bot.copy(), c.copy(), port, scenario.copy(), folder.copy()), BOT_SECONDS)
-        if got.code != some(0i32) {
-            let why = if got.timed_out { " (it ran out of time)" } else { "" }
-            server.abort("sessions: the bot failed {scenario} against {side}{why}:\n{got.stdout}{got.stderr}")
-        }
-        println("  {side}: {scenario}: {got.stdout.trim()}")
-        // Where the bot left by the server's clock, at the same game time on both servers, the
-        // server runs PAUSE seconds empty, by its own ticks, once the players who joined have
-        // left, and pauses: what it does after the scenario and what it saves are then the same
-        // on both, not however long the stop took to come by the wall clock (D506). A bot that
-        // left by the wall clock left at other game times on each anyway.
-        if got.stdout.contains(" left at game time ") and server.said(String("joined the game"), at) {
-            at = server.wait_for("Server empty for {PAUSE} seconds, pausing", at, 180)
-        }
+}
+
+/// Records `config`'s vanilla side, from the cache where it can be, and then Calcite's; or both at
+/// once where vanilla's is recorded and `at_once` (CAL-670). Each side gets its own server, port,
+/// folder and bot, and each server's ticks wait on its bot (CAL-539), so neither's recording
+/// depends on the other's. Configurations whose vanilla runs vary go one side at a time, as
+/// they're recorded with the most room. A side that fails stops its own server, and the runner
+/// waits for the other side to end before it stops.
+fn record_sides(config: String, c: Config, vanilla_argv: List<String>, calcite_argv: List<String>, bot: String, scenarios: List<String>, fresh: bool, at_once: bool) {
+    let planned = vanilla_side(config.copy(), c.copy(), vanilla_argv, bot.copy(), scenarios.copy(), fresh)
+    let (vanilla, key) = planned else {
+        record(config, c, "calcite", calcite_argv, bot, scenarios)
+        return
     }
-    server.stop()
+    if not at_once or varies(config.copy()) {
+        let folder = vanilla.folder.copy()
+        if let err(message) = vanilla.record() {
+            die(message)
+        }
+        keep_vanilla(key, folder)
+        record(config, c, "calcite", calcite_argv, bot, scenarios)
+        return
+    }
+    let calcite = prepared(config, c, "calcite", calcite_argv, bot, scenarios, vanilla.port)
+    let folder = vanilla.folder.copy()
+    var done = Receiver<String?>()
+    let thread = unsafe { Thread.spawn(SideTask { side: vanilla, done: done.sender() }) }
+    let calcite_failed: String? = match calcite.record() {
+        ok => none,
+        err(message) => some(message),
+    }
+    let vanilla_ran = done.wait()
+    thread.join()
+    var failed: List<String> = []
+    match vanilla_ran {
+        some(none) => keep_vanilla(key, folder),
+        some(some(message)) => failed.push(message),
+        none => failed.push(String("sessions: vanilla's side ended without saying how")),
+    }
+    if let message = calcite_failed {
+        failed.push(message)
+    }
+    if not failed.is_empty() {
+        die(failed.join(String("\n")))
+    }
 }
 
 // ---- Tags compared with their kinds ----
@@ -1778,6 +1880,8 @@ struct Args {
     fresh_vanilla: bool
     /// The run the runner starts itself, whose output it reads before it shows it (CAL-667).
     first_pass: bool
+    /// Record vanilla's side, then Calcite's, not both at once (CAL-670).
+    one_side_at_a_time: bool
 }
 
 /// Runs this run once as its first pass and shows what it printed, unless it differs where
@@ -1922,7 +2026,6 @@ pub fn main() {
             if cfg.light_trace {
                 vanilla_argv = with_light_trace(vanilla_argv)
             }
-            record_vanilla(c.copy(), run.copy(), vanilla_argv, bot.copy(), mine.copy(), args.fresh_vanilla)
             var calcite_argv: List<String> = [server.copy()]
             if taped {
                 var reseed = "{RESEED}"
@@ -1940,7 +2043,7 @@ pub fn main() {
                     calcite_argv.push(String("--entity-controls"))
                 }
             }
-            record(c.copy(), run, "calcite", calcite_argv, bot.copy(), mine)
+            record_sides(c.copy(), run, vanilla_argv, calcite_argv, bot.copy(), mine, args.fresh_vanilla, not args.one_side_at_a_time)
             if taped {
                 println("{c}: the levels' draws, vanilla's against Calcite's (D312):")
                 _ = tapediff.compare(tapediff.read(path.join(session(c.copy(), "vanilla"), "tape.txt")),
