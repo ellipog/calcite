@@ -634,6 +634,9 @@ struct Player {
     section_x: i32 = 0
     section_y: i32 = 0
     section_z: i32 = 0
+    // Whether the player holds no tickets, a spectator where `spectators_generate_chunks` is off,
+    // as they were when their tickets were last put, `PlayerMap.ignored` (CAL-510).
+    ticketless: bool = false
     sender: ChunkSender = ChunkSender()
     // The view distance the client last asked for that was logged, for `force-view-distance`.
     asked: i32 = -1
@@ -1523,29 +1526,6 @@ fn stood(e: own ReadEntity) -> ReadEntity {
         },
         other => other,
     }
-}
-
-// What `linked` made of a group, with those of the IDs `off` left out (CAL-492): none of the rest
-// has them among what rides it or what rides with it.
-fn without_riders(group: own List<ReadEntity>, off: List<i32>) -> List<ReadEntity> {
-    if off.is_empty() {
-        return group
-    }
-    var out = List<ReadEntity>()
-    for e in group {
-        let b = read_body(e) else {
-            out.push(e.copy())
-            continue
-        }
-        if off.contains(b.id) {
-            continue
-        }
-        var nb = b
-        nb.passengers = nb.passengers.filter(|p| not off.contains(p))
-        nb.riding_with = nb.riding_with.filter(|p| not off.contains(p))
-        out.push(read_with_body(e.copy(), nb))
-    }
-    return out
 }
 
 // The ID of what was read, none for what's kept as it was (D708).
@@ -2930,6 +2910,14 @@ pub struct Network {
     // The hoglins to tell of what hurt one of them, `broadcastAttackTarget`, once its level's
     // entities are back, `put_entities` (CAL-200).
     hoglin_alerts: List<HoglinAlert> = List<HoglinAlert>()
+    // The players who died where `forgive_dead_players` says so while their level's entities were
+    // out, by their level, the block they died at and their UUID, whom its neutral mobs are told
+    // of once they're back, `put_entities`, as `tellNeutralMobsThatIDied` tells them then and
+    // there (CAL-510).
+    forgiven: List<(usize, (i32, i32, i32), (i64, i64))> = List<(usize, (i32, i32, i32), (i64, i64))>()
+    // While a joining player's saved vehicle is read, the UUIDs of its entities read so far, each
+    // added as it's read, `addWithUUID`, `spawn_saved_vehicle`; none otherwise (CAL-510).
+    vehicle_seen: List<(i64, i64)>? = none
     // The piglins to tell of what hurt one of them, `broadcastAngerTarget` and
     // `broadcastUniversalAnger`, once its level's entities are back, `put_entities` (CAL-200).
     piglin_alerts: List<PiglinAlert> = List<PiglinAlert>()
@@ -11063,6 +11051,10 @@ impl Network {
             saved = saved_position(data)
             con.prepare.data = some(data)
         }
+        // What the codec couldn't read of it, logged (CAL-510).
+        if let line = saved.logged() {
+            self.logs.push(line)
+        }
         if let id = saved.dimension {
             con.prepare.dim = self.world.dimension_of(id) ?? 0
         }
@@ -11774,10 +11766,11 @@ impl Network {
 
     // `loadAndSpawnParentVehicle` of the joining player `con` (CAL-328): what their data saved
     // they rode, `RootVehicle`'s `Entity`, read in their level with what rides it,
-    // `loadEntityRecursive`, and added where none of its UUIDs is loaded, `addWithUUID`; then they
-    // sit on the one of its `Attach` UUID, forced and without the trigger, `startRiding(force,
-    // false)`, else it and what rides it are let go, `discard`, as vanilla logs it. A vehicle
-    // Calcite keeps but doesn't run is added and reported, as they can't sit on it here.
+    // `loadEntityRecursive`, each added as it's read where its UUID isn't loaded, `addWithUUID`,
+    // else left out, with what rides it, which isn't read (CAL-492, CAL-510); then they sit on
+    // the one of its `Attach` UUID, forced and without the trigger, `startRiding(force, false)`,
+    // else it and what rides it are let go, `discard`, as vanilla logs it. A vehicle Calcite
+    // keeps but doesn't run is added and reported, as they can't sit on it here.
     fn spawn_saved_vehicle(mut self, con: mut Connection) {
         let data = con.player.data.copy() else return
         if not data.contains("RootVehicle") {
@@ -11795,37 +11788,15 @@ impl Network {
             }
         }
         var lines = List<Entry>()
-        var group = self.entities_with_riders(d, entity, mut lines)
+        self.vehicle_seen = some(List<(i64, i64)>())
+        let group = self.entities_with_riders(d, entity, mut lines)
+        self.vehicle_seen = none
         for e in lines {
             self.logs.push(e.copy())
         }
         if group.is_empty() {
             return
         }
-        // Where the bottom one's UUID is loaded, none is added, `loadEntityRecursive` stopping
-        // at it; a passenger's, or one already among those added before it, leaves that one off
-        // with what rides it, `addWithUUID` failing as `loadPassengersRecursive` reads it
-        // (CAL-492).
-        if let b = read_body(group[0]) {
-            if self.uuid_loaded(d, b.uuid) {
-                return
-            }
-        }
-        var off = List<i32>()
-        var added = List<(i64, i64)>()
-        for k in 0..group.len() {
-            let b = read_body(group[k]) else continue
-            let under_off = match b.vehicle {
-                some(v) => off.contains(v),
-                none => false,
-            }
-            if k > 0 and (under_off or added.contains(b.uuid) or self.uuid_loaded(d, b.uuid)) {
-                off.push(b.id)
-                continue
-            }
-            added.push(b.uuid)
-        }
-        group = without_riders(group.copy(), off)
         if read_id(group[0]) == none {
             for e in group {
                 self.add_read(d, e.copy())
@@ -11978,7 +11949,12 @@ impl Network {
             self.player_seen(mut tr, con, mut viewer)
             self.connections[slot] = some(viewer)
         }
-        self.levels[d].add_player(chunk, con.player.entity_id)
+        // Their tickets, but a spectator's where the rule says they generate none, `skipPlayer`
+        // (CAL-510).
+        con.player.ticketless = self.skips_player(con)
+        if not con.player.ticketless {
+            self.levels[d].add_player(chunk, con.player.entity_id)
+        }
         self.entries += 1
         con.player.entered = self.entries
         self.track(mut con, true)
@@ -17141,7 +17117,9 @@ impl Network {
         // Their view's then empty, `ChunkTrackingView.EMPTY`, till they're in the new level, so
         // the waypoints their move there links them to go by chunk (D577).
         con.player.view = -1
-        self.levels[from].remove_player(ChunkPos { x: con.player.section_x, z: con.player.section_z }, con.player.entity_id)
+        if not con.player.ticketless {
+            self.levels[from].remove_player(ChunkPos { x: con.player.section_x, z: con.player.section_z }, con.player.entity_id)
+        }
         self.levels[from].forget_player(con.player.entity_id)
         // Their tracker's path, their interpolation tracker's, the entity's own, kept for their
         // tracker in the new level (D577).
@@ -18061,6 +18039,9 @@ impl Network {
                 }
             }
         }
+        // The players whose ender pearls they keep, out of the End into the Overworld, who
+        // haven't seen the credits, `ThrownEnderpearl.canTeleport` (CAL-510).
+        es.list.pearls_kept = if self.dim_is(d, "the_end") and end_target != none and self.dim_is(end_target ?? 0, "overworld") { self.credits_unseen_by() } else { List<(i64, i64)>() }
         // Whether it has a dragon fight, in which end crystals set the air they're in alight
         // (D589).
         es.list.fight = self.world.dims[d].fight != none
@@ -26515,7 +26496,8 @@ impl Network {
     // the seconds left of its cooldown take it, `0.22 * s - 0.24` of 32 blocks, with two draws of
     // up to twice that again, on the top of its column, `WORLD_SURFACE`, within 96 of the
     // center's height; out of the village unless 7 seconds or fewer are left; its chunks within
-    // 10 loaded, ticking its entities, and a ravager's place, `ON_GROUND`, or air over snow.
+    // 10 loaded, ticking its entities, and a ravager's place, `ON_GROUND`, or air over snow. A
+    // column whose chunk isn't loaded is the level's bottom, as `getHeight` has it.
     fn raid_spawn_pos(mut self, d: usize, raid: mut Raid, tries: i32) -> (i32, i32, i32)? {
         let seconds = raid.cooldown / 20
         let far = 0.22f32 * f32.nearest(seconds) - 0.24f32
@@ -26526,9 +26508,12 @@ impl Network {
             let angle = start + 3.1415927f32 * f32.nearest(i) / 8.0f32
             let x = cx + mth_floor(f64(table_cos(f64(angle)) * 32.0f32 * far)) + raid.random.next_int_below(3) * mth_floor(f64(far))
             let z = cz + mth_floor(f64(table_sin(f64(angle)) * 32.0f32 * far)) + raid.random.next_int_below(3) * mth_floor(f64(far))
-            let y = self.levels[d].height_at(WORLD_SURFACE, x, z) else {
-                self.levels[d].unimplemented(String("A raid's wave spot in a chunk that isn't loaded, which vanilla's getHeight loads (CAL-167)"))
-                continue
+            // `getHeight`: where the chunk isn't loaded, the level's bottom, and outside the world
+            // its sea level and one, as vanilla's loads nothing (CAL-510).
+            let y = if x < -30000000 or z < -30000000 or x >= 30000000 or z >= 30000000 {
+                self.world.dims[d].sea_level + 1
+            } else {
+                self.levels[d].height_at(WORLD_SURFACE, x, z) ?? self.world.dims[d].min_y
             }
             if (y - cy).abs() > 96 {
                 continue
@@ -33524,6 +33509,15 @@ impl Network {
             }
         }
         self.piglin_alerts = piglins_left
+        var forgiven_left = List<(usize, (i32, i32, i32), (i64, i64))>()
+        for (dim, (bx, by, bz), uuid) in self.forgiven.copy() {
+            if dim == d {
+                all.list.tell_player_died(bx, by, bz, uuid)
+            } else {
+                forgiven_left.push((dim, (bx, by, bz), uuid))
+            }
+        }
+        self.forgiven = forgiven_left
         self.entities[d] = some(all)
     }
 
@@ -33907,6 +33901,22 @@ impl Network {
             _ = bare.remove("Passengers")
         }
         let root = self.entity_from(d, bare, mut lines) else return out
+        // Where a joining player's saved vehicle is read, one whose UUID is loaded already, or
+        // was read before it there, isn't added, `addWithUUID`, so what rides it isn't read,
+        // `loadEntityRecursive` (CAL-510).
+        if self.vehicle_seen != none {
+            if let b = read_body(root) {
+                var seen = self.vehicle_seen.take() ?? List<(i64, i64)>()
+                let clash = seen.contains(b.uuid) or self.uuid_loaded(d, b.uuid)
+                if not clash {
+                    seen.push(b.uuid)
+                }
+                self.vehicle_seen = some(seen)
+                if clash {
+                    return out
+                }
+            }
+        }
         if read_id(root) == none {
             // Kept as it was, its passengers in it, and the IDs they'd take taken.
             var taken = 0
@@ -41632,22 +41642,21 @@ impl Network {
         return some(PortalExit { to: to, x: f64(sx) + 0.5, y: f64(h), z: f64(sz) + 0.5, y_rot: self.respawn.yaw, found: none, x_rot: self.respawn.pitch })
     }
 
-    // Whether the player of the UUID `uuid` is here and hasn't seen the credits, which keeps an
-    // ender pearl of theirs from going out of the End into the Overworld,
-    // `ThrownEnderpearl.canTeleport` (D587).
-    fn credits_unseen(self, uuid: (i64, i64)) -> bool {
+    // The UUIDs of the players in the world who haven't seen the credits, `seenCredits`, whose
+    // ender pearls are kept from going out of the End into the Overworld,
+    // `ThrownEnderpearl.canTeleport` (D587, CAL-510).
+    fn credits_unseen_by(self) -> List<(i64, i64)> {
+        var out = List<(i64, i64)>()
         for s in 0..self.connections.len() {
             let c = self.connections[s] else continue
-            if not in_world(c) or c.player.removed {
+            if not in_world(c) or c.player.removed or c.player.seen_credits {
                 continue
             }
             if let p = c.profile {
-                if p.id.most == uuid.0 and p.id.least == uuid.1 {
-                    return not c.player.seen_credits
-                }
+                out.push((p.id.most, p.id.least))
             }
         }
-        return false
+        return out
     }
 
     // The player through the end portal they're in, `EndPortalBlock.getPortalDestination`
@@ -41753,7 +41762,7 @@ impl Network {
             return
         }
         let made_id = read_id(made) ?? -1
-        let (arrived, pearl_at) = self.entity_arrive(d, made, exit, way, true, t.end)
+        let (arrived, pearl_at) = self.entity_arrive(d, made, exit, way, true)
         if not arrived {
             return
         }
@@ -41773,9 +41782,9 @@ impl Network {
 
     // The entity `made`, read again where `exit` leads from the level `d`, put there as `way` came
     // and the exit turns it, `portal_set`, its portal kept where it came through one, `portal`,
-    // the end's way where `end`; then added there, `addDuringTeleport`, an item merged with those
-    // about it. Whether it came there, and where an ender pearl came, whose ticket's to be put.
-    fn entity_arrive(mut self, d: usize, made: own ReadEntity, exit: PortalExit, way: PortalWay, portal: bool, end: bool) -> (bool, (i32, i32)?) {
+    // then added there, `addDuringTeleport`, an item merged with those about it. Whether it came
+    // there, and where an ender pearl came, whose ticket's to be put.
+    fn entity_arrive(mut self, d: usize, made: own ReadEntity, exit: PortalExit, way: PortalWay, portal: bool) -> (bool, (i32, i32)?) {
         let to = exit.to
         var pearl_at: (i32, i32)? = none
         match made {
@@ -41833,14 +41842,6 @@ impl Network {
             },
             ReadEntity.Thrown(p) => {
                 var it = p
-                if it.pearl and end and self.dim_is(d, "the_end") and self.dim_is(to, "overworld") {
-                    if let o = it.owner {
-                        if self.credits_unseen(o) {
-                            self.levels[d].unimplemented(String("An ender pearl an end portal would take out of the End whose owner hasn't seen the credits, which vanilla keeps"))
-                            return (false, none)
-                        }
-                    }
-                }
                 _ = portal_set(mut it.body, exit, way)
                 if portal {
                     it.body.portal_process = some(way.portal)
@@ -42056,7 +42057,7 @@ impl Network {
         }
         let made_id = read_id(made) ?? -1
         let (way, exit) = crossing_way(c, from, motion)
-        let (arrived, pearl_at) = self.entity_arrive(ed, made, exit, way, false, c.end)
+        let (arrived, pearl_at) = self.entity_arrive(ed, made, exit, way, false)
         if not arrived {
             return none
         }
@@ -78707,7 +78708,7 @@ impl Network {
                     es.list.tell_player_died(bx, by, bz, (p.id.most, p.id.least))
                     self.put_entities(d, es)
                 } else {
-                    self.levels[d].unimplemented(String("Neutral mobs forgiving a player who died while their level's entities were busy"))
+                    self.forgiven.push((d, (bx, by, bz), (p.id.most, p.id.least)))
                 }
             }
         }
@@ -79606,7 +79607,9 @@ impl Network {
         // (D586).
         con.player.removed = true
         self.drop_view(mut con)
-        self.levels[d].remove_player(ChunkPos { x: con.player.section_x, z: con.player.section_z }, con.player.entity_id)
+        if not con.player.ticketless {
+            self.levels[d].remove_player(ChunkPos { x: con.player.section_x, z: con.player.section_z }, con.player.entity_id)
+        }
         self.levels[d].forget_player(con.player.entity_id)
         for gone in self.untrack_player(d, con.player.entity_id) {
             self.send(mut con, ClientboundRemoveEntities { entity_ids: [gone] }, State.Play)
@@ -79647,14 +79650,28 @@ impl Network {
     // `ChunkMap.move` of the player where they are: each tracker looks whether they see its
     // entity now (CAL-148), and theirs at who sees them, then their waypoints' links (CAL-174).
     // In another section, their tickets move with them, then their view, and what that comes to
-    // loads.
+    // loads; and so where they've come to hold tickets or stopped, a spectator where
+    // `spectators_generate_chunks` is off holding none, `skipPlayer` (CAL-510).
     fn chunk_move(mut self, con: mut Connection) {
         self.items_see(mut con, true)
         self.waypoints_seek(mut con)
         let chunk = ChunkPos.containing(con.player.x, con.player.z)
         let height = section(con.player.y)
-        if chunk.x != con.player.section_x or height != con.player.section_y or chunk.z != con.player.section_z {
-            self.levels[con.player.dim].move_player(ChunkPos { x: con.player.section_x, z: con.player.section_z }, chunk, con.player.entity_id)
+        let was = con.player.ticketless
+        let skipped = self.skips_player(con)
+        if chunk.x != con.player.section_x or height != con.player.section_y or chunk.z != con.player.section_z or was != skipped {
+            let from = ChunkPos { x: con.player.section_x, z: con.player.section_z }
+            if not was and not skipped {
+                self.levels[con.player.dim].move_player(from, chunk, con.player.entity_id)
+            } else {
+                if not was {
+                    self.levels[con.player.dim].remove_player(from, con.player.entity_id)
+                }
+                if not skipped {
+                    self.levels[con.player.dim].add_player(chunk, con.player.entity_id)
+                }
+            }
+            con.player.ticketless = skipped
             con.player.section_x = chunk.x
             con.player.section_y = height
             con.player.section_z = chunk.z
@@ -79663,6 +79680,12 @@ impl Network {
             return
         }
         self.track(mut con, false)
+    }
+
+    // `ChunkMap.skipPlayer`: whether the player holds no chunk tickets, a spectator where
+    // `spectators_generate_chunks` is off (CAL-510).
+    fn skips_player(self, con: Connection) -> bool {
+        return con.player.mode == GameType.Spectator and not self.world.game_rules.flag("spectators_generate_chunks")
     }
 
     // Tells each level whether the server's in its tick, where vanilla's main-thread executor
@@ -80006,7 +80029,9 @@ impl Network {
         let d = con.player.dim
         // A dead player out of their level is already (D427).
         if not con.player.removed {
-            self.levels[d].remove_player(ChunkPos { x: con.player.section_x, z: con.player.section_z }, con.player.entity_id)
+            if not con.player.ticketless {
+                self.levels[d].remove_player(ChunkPos { x: con.player.section_x, z: con.player.section_z }, con.player.entity_id)
+            }
             self.levels[d].forget_player(con.player.entity_id)
         }
         // `Player.remove`: the inventory menu's `removed`, what its cursor carried and its

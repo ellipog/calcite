@@ -13,12 +13,13 @@ import std.time.{DateTime}
 import datafix.fixes.{fix_player}
 import protocol.ids.{DATA_VERSION}
 import storage.level.{data_version_or, not_upgraded}
+import storage.problems.{Problems, Step}
 import storage.world.{WorldFolder, file_date, join, read_compressed, safe_replace, write_temp}
 
 /// Where a player was in the world when they were saved, as `ServerPlayer.SavedPosition`'s
 /// `MAP_CODEC` reads it from their data as they join: each of its fields that's there and can be
-/// read. One that can't counts as missing, as the codec's partial result has it, which vanilla
-/// reports as a problem it logs once the player's read, and Calcite doesn't yet.
+/// read. One that can't counts as missing, as the codec's partial result has it, and what the
+/// codec says of it is reported, `TagValueInput.read` (CAL-510).
 pub struct SavedPosition {
     /// `Dimension`, the ID of the dimension they were in.
     pub dimension: Identifier?
@@ -27,43 +28,102 @@ pub struct SavedPosition {
     pub pos: List<f64>?
     /// `Rotation`, their yaw then pitch, the first 2 numbers, as `Vec2.CODEC` reads them.
     pub rotation: List<f32>?
+    /// What the codec says of the fields it couldn't read, `DataResult`'s message, which
+    /// `PrepareSpawnTask` logs as a problem, `DecodeFromMapFailedProblem`; none where it read
+    /// them all.
+    pub problem: String? = none
 }
 
-/// Where the player whose data is `data` was saved.
+impl SavedPosition {
+    /// What `PrepareSpawnTask.start`'s `ScopedCollector` logs as it closes, where the codec
+    /// couldn't read a field: its message, at the root (CAL-510).
+    pub fn logged(self) -> Entry? {
+        let message = self.problem else return none
+        var problems = Problems.new(Step.Empty)
+        problems.report(0, "Failed to decode from map: {message}")
+        return problems.close(String("net.minecraft.server.network.config.PrepareSpawnTask"))
+    }
+}
+
+/// Where the player whose data is `data` was saved, and what the codec says of each field it
+/// can't read, in the order `RecordCodecBuilder`'s `ap3` puts them, the last field's first,
+/// joined with `; ` as `DataResult.appendMessages` joins them (CAL-510).
 pub fn saved_position(data: JavaHashMap<String, Tag>) -> SavedPosition {
+    var problems = List<String>()
     var dimension: Identifier? = none
     if data.contains("Dimension") {
+        // `Level.RESOURCE_KEY_CODEC`, an identifier, `Identifier.read`, from a string,
+        // `NbtOps.getStringValue`.
         match data["Dimension"] {
             Tag.Str(s) => {
-                match Identifier.parse(s) {
+                match Identifier.read_codec(s) {
                     ok(id) => dimension = some(id),
-                    err(_) => {},
+                    err(e) => problems.push(e),
                 }
             },
-            _ => {},
+            _ => problems.push(String("Not a string")),
         }
     }
     var pos: List<f64>? = none
     if data.contains("Pos") {
-        if let numbers = data["Pos"].doubles() {
-            if numbers.len() >= 3 {
-                var first = numbers
-                first.truncate(3)
-                pos = some(first)
-            }
+        let (numbers, said) = numbers_read(data["Pos"], 3)
+        pos = numbers
+        if let s = said {
+            problems.insert(0, s)
         }
     }
     var rotation: List<f32>? = none
     if data.contains("Rotation") {
-        if let numbers = data["Rotation"].floats() {
-            if numbers.len() >= 2 {
-                var first = numbers
-                first.truncate(2)
-                rotation = some(first)
+        let (numbers, said) = numbers_read(data["Rotation"], 2)
+        if let n = numbers {
+            var floats = List<f32>()
+            for v in n {
+                floats.push(f32.nearest(v))
             }
+            rotation = some(floats)
+        }
+        if let s = said {
+            problems.insert(0, s)
         }
     }
-    return SavedPosition { dimension: dimension, pos: pos, rotation: rotation }
+    let problem: String? = if problems.is_empty() { none } else { some(problems.join("; ")) }
+    return SavedPosition { dimension: dimension, pos: pos, rotation: rotation, problem: problem }
+}
+
+// `tag` as `Codec.DOUBLE.listOf()` then `Util.fixedSize(size)` read it, for `Vec3.CODEC` and
+// `Vec2.CODEC`: its numbers, the first `size` where there are at least as many, as the partial
+// result has them, and what's said of it: `Not a list` and the tag where it isn't a list or an
+// array, `NbtOps.getList`; `Not a number` for each element that isn't one, as `ListCodec`'s
+// `DecoderState` joins them; then where there aren't `size` numbers, `fixedSize`'s message.
+// A float list's numbers are read as doubles here and narrowed after, which gives the same.
+fn numbers_read(tag: Tag, size: usize) -> (List<f64>?, String?) {
+    var said = List<String>()
+    var numbers = List<f64>()
+    match tag {
+        Tag.List(items) => {
+            for t in items {
+                match t.number_double() {
+                    some(n) => numbers.push(n),
+                    none => said.push(String("Not a number")),
+                }
+            }
+        },
+        Tag.ByteArray(_) | Tag.IntArray(_) | Tag.LongArray(_) => {
+            numbers = tag.doubles() ?? List<f64>()
+        },
+        _ => return (none, some("Not a list: {tag.to_snbt()}")),
+    }
+    var out: List<f64>? = none
+    if numbers.len() != size {
+        said.push("Input is not a list of {size} elements")
+    }
+    if numbers.len() >= size {
+        var first = numbers
+        first.truncate(size)
+        out = some(first)
+    }
+    let message: String? = if said.is_empty() { none } else { some(said.join("; ")) }
+    return (out, message)
 }
 
 /// A world's `players/data`, vanilla's `PlayerDataStorage`.
