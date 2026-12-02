@@ -1,0 +1,425 @@
+module rig.runner.vanilla_cache
+
+// Vanilla's side of a configuration, recorded once and kept (CAL-667). What vanilla does in a
+// session doesn't change with Calcite's code, so each worktree of the checkout shares one cache,
+// under the main checkout's build/rig/vanilla-cache, an entry a folder named by the key of all
+// that reaches vanilla's run:
+//
+// - the folder the configuration prepares for it, world, properties, players, packs and rules,
+//   but the port it's given;
+// - its command line, with the agent's options, the repository's place in it taken out;
+// - the agent's sources, the vanilla version and the JDK;
+// - the bot's own modules, the scenarios it runs, and the configuration's commands;
+// - the runner's code that records, and the calx.
+//
+// A configuration vanilla doesn't run the same way twice is never cached (`VARIES`). The runner
+// records vanilla again where a session differs against a cached recording, so a cached run
+// only stands where it matched. The cache is kept under a size, the entries used longest ago
+// going first.
+
+import std.bytes.{hex}
+import std.env.{variable}
+import std.fs.{Kind, copy_dir_all, exists, is_dir, is_file, list, make_dir_all, metadata, read, read_text, remove_dir_all, rename, set_modified, walk, write_text}
+import std.hash.{Algorithm, Digest}
+import std.path
+import std.process.{Command}
+import std.random.{Random}
+import std.time.{Timestamp}
+import rig.runner.inputs.{compiler_stamp, program_key}
+import tools.repo.{find_calx, native, root, under}
+
+/// The configurations vanilla doesn't run the same way twice, which are recorded fresh each
+/// time: their chunks start ticking at another tick after the join (CAL-541), they leave by the
+/// wall clock and save the bot a tick apart (CAL-591), their random ticks aren't taped
+/// (CAL-564), or they have a flake of their own (CAL-305, CAL-553).
+pub const VARIES: [str; 17] = ["death-bursts", "world-commands", "requeue", "select", "spill", "use-books",
+    "zoglins", "trees", "hero-discount", "leaves-decay", "farmland-dry", "ride-clash", "ride-clash-back", "ride-save",
+    "death", "watched-uses", "fuzz"]
+
+/// The cache's size, past which the entries used longest ago go: 20 GiB, or the
+/// CALCITE_VANILLA_CACHE_GB environment variable's.
+pub const CAP_BYTES: u64 = 20 * 1024 * 1024 * 1024
+
+/// An entry used in the last 10 minutes stays, whatever the size, since a run may be copying it.
+pub const KEEP_MS: i64 = 10 * 60 * 1000
+
+/// The file in an entry that says it's whole, written last.
+const WHOLE: str = "whole"
+/// The file in an entry whose modified time is when it was last used.
+const USED: str = "used"
+/// The file in an entry that holds its size in bytes.
+const SIZE: str = "size"
+/// The folder in an entry that holds vanilla's folder.
+const FOLDER: str = "vanilla"
+
+/// Whether vanilla's runs of `config` vary, so it's never cached: one of `VARIES`, or a seeded
+/// random play scenario's (CAL-530).
+pub fn varies(config: String) -> bool {
+    for v in VARIES {
+        if config == v or config.starts_with("{v}-") {
+            return true
+        }
+    }
+    return false
+}
+
+/// Where the cache is: the CALCITE_VANILLA_CACHE environment variable, else
+/// build/rig/vanilla-cache in the checkout whose worktree this is, which git's common folder
+/// gives, else in this one.
+pub fn cache_dir() -> String {
+    if let given = variable("CALCITE_VANILLA_CACHE") {
+        if not given.is_empty() {
+            return given
+        }
+    }
+    let common = match Command.new(String("git")).args([String("rev-parse"), String("--path-format=absolute"), String("--git-common-dir")]).dir(root()).read() {
+        ok(t) => t.trim().copy(),
+        err(_) => String(),
+    }
+    if common.ends_with(".git") {
+        if let main_checkout = path.parent_dir(common.copy()) {
+            return path.join(main_checkout, "build/rig/vanilla-cache")
+        }
+    }
+    return under(String("build/rig/vanilla-cache"))
+}
+
+/// The cap in bytes: CALCITE_VANILLA_CACHE_GB's gibibytes where it's set, else `CAP_BYTES`.
+pub fn cap_bytes() -> u64 {
+    if let given = variable("CALCITE_VANILLA_CACHE_GB") {
+        if let gb = u64.parse(given.trim()) {
+            return gb * 1024 * 1024 * 1024
+        }
+    }
+    return CAP_BYTES
+}
+
+/// `text` with the repository's place taken out, written either way, so two worktrees' command
+/// lines are the same.
+pub fn without_root(text: String, repo: String) -> String {
+    var out = text.replace(native(repo.copy()), "<root>")
+    out = out.replace(repo.replace("\\", "/"), "<root>")
+    return out
+}
+
+/// What's in a prepared folder, each file's place and bytes, but the `server-port` line of its
+/// server.properties, which is the free port it was given.
+pub fn folder_digest(folder: String) -> String {
+    var d = Digest.new(Algorithm.Sha256)
+    let found = match walk(folder.copy()) {
+        ok(es) => es,
+        err(e) => return "unreadable {folder}: {e}",
+    }
+    var files: List<String> = []
+    for e in found {
+        if e.kind == Kind.File {
+            files.push(e.path.copy())
+        }
+    }
+    files.sort()
+    for f in files {
+        let rel = f[folder.len() + 1..].replace("\\", "/")
+        var bytes = match read(f.copy()) {
+            ok(b) => b,
+            err(_) => List<u8>(),
+        }
+        if rel == "server.properties" {
+            var kept: List<String> = []
+            let props = match read_text(f.copy()) {
+                ok(t) => t ?? String(),
+                err(_) => String(),
+            }
+            for line in props.lines() {
+                if not line.starts_with("server-port=") {
+                    kept.push(line.copy())
+                }
+            }
+            bytes = kept.join(String("\n")).to_bytes()
+        }
+        d.add_text("file {rel} {bytes.len()}\n")
+        d.add(bytes)
+    }
+    return hex(d.finish())
+}
+
+/// The sessions runner's source without its list of scenarios, which each new scenario changes
+/// and vanilla's runs don't read.
+pub fn runner_text(text: String) -> String {
+    var kept: List<String> = []
+    var in_list = false
+    for line in text.lines() {
+        if line.trim().starts_with("for s in [\"watch\", ") {
+            in_list = true
+        }
+        if in_list {
+            if line.trim_end().ends_with("] \{") {
+                in_list = false
+            }
+            continue
+        }
+        kept.push(line.copy())
+    }
+    return kept.join(String("\n"))
+}
+
+fn add_file(d: mut Digest, rel: String, repo: String) {
+    let bytes = match read(path.join(repo, rel.copy())) {
+        ok(b) => b,
+        err(_) => List<u8>(),
+    }
+    d.add_text("file {rel} {bytes.len()}\n")
+    d.add(bytes)
+}
+
+fn add_tree(d: mut Digest, rel: String, repo: String) {
+    let at = path.join(repo.copy(), rel.copy())
+    let found = match walk(at.copy()) {
+        ok(es) => es,
+        err(_) => return,
+    }
+    var files: List<String> = []
+    for e in found {
+        if e.kind == Kind.File {
+            files.push(e.path[repo.len() + 1..].replace("\\", "/"))
+        }
+    }
+    files.sort()
+    for f in files {
+        add_file(mut d, f, repo.copy())
+    }
+}
+
+/// What the cache key reads beside the prepared folder: the vanilla command line, the bot's
+/// command lines but their ports and folders, and the configuration's console commands.
+pub struct RunInputs {
+    pub argv: List<String>
+    pub bot_args: List<String>
+    pub commands: List<String>
+    pub scenarios: List<String>
+}
+
+/// The key of a vanilla run with the prepared folder `folder` and `inputs`, in the repository
+/// at `repo`.
+pub fn run_key(folder: String, inputs: RunInputs, repo: String) -> String {
+    let calx = find_calx()
+    var d = Digest.new(Algorithm.Sha256)
+    d.add_text("cal-667 1\n")
+    d.add_text("folder {folder_digest(folder)}\n")
+    for a in inputs.argv {
+        d.add_text("argv {without_root(a.copy(), repo.copy())}\n")
+    }
+    // The JDK, by its java's file.
+    if not inputs.argv.is_empty() {
+        d.add_text("java {compiler_stamp(inputs.argv[0].copy())}\n")
+    }
+    for a in inputs.bot_args {
+        d.add_text("bot arg {a}\n")
+    }
+    for c in inputs.commands {
+        d.add_text("command {c}\n")
+    }
+    for s in inputs.scenarios {
+        d.add_text("scenario {s}\n")
+    }
+    d.add_text("bot {program_key(path.join(repo.copy(), "src/rig/session.calx"), calx.copy(), [String("build"), String("--release")])}\n")
+    d.add_text("calx {compiler_stamp(calx)}\n")
+    // The agent and vanilla.
+    add_tree(mut d, String("oracle/vanilla-adapter/src"), repo.copy())
+    add_file(mut d, String("oracle/vanilla-adapter/log4j2.xml"), repo.copy())
+    add_file(mut d, String("oracle/adapter.calx"), repo.copy())
+    add_file(mut d, String("oracle/versions.json"), repo.copy())
+    // The runner's code that prepares and records.
+    add_file(mut d, String("rig/runner/servers.calx"), repo.copy())
+    let runner = match read_text(path.join(repo.copy(), "rig/runner/sessions.calx")) {
+        ok(t) => t ?? String(),
+        err(_) => String(),
+    }
+    d.add_text("runner {runner_text(runner)}\n")
+    return hex(d.finish())
+}
+
+/// The entry of `key` in the cache at `dir`.
+pub fn entry(dir: String, key: String) -> String {
+    return path.join(dir, key)
+}
+
+/// Whether the cache at `dir` has a whole entry for `key`.
+pub fn has(dir: String, key: String) -> bool {
+    return is_file(path.join(entry(dir, key), WHOLE))
+}
+
+/// Puts the cached vanilla folder of `key` at `folder`, in place of what's there, and marks the
+/// entry used now. Whether it could.
+pub fn restore(dir: String, key: String, folder: String) -> bool {
+    let e = entry(dir.copy(), key.copy())
+    if not has(dir, key) {
+        return false
+    }
+    if exists(folder.copy()) {
+        match remove_dir_all(folder.copy()) {
+            ok => {},
+            err(_) => return false,
+        }
+    }
+    match copy_dir_all(path.join(e.copy(), FOLDER), folder.copy()) {
+        ok => {},
+        err(_) => {
+            remove_quietly(folder)
+            return false
+        },
+    }
+    mark_used(e)
+    return true
+}
+
+fn mark_used(e: String) {
+    let at = path.join(e, USED)
+    match write_text(at.copy(), String("")) {
+        ok => {},
+        err(_) => {},
+    }
+    match set_modified(at, unsafe { Timestamp.now() }) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+/// The bytes in the files under `dir`.
+pub fn tree_size(dir: String) -> u64 {
+    var total = 0u64
+    let found = match walk(dir) {
+        ok(es) => es,
+        err(_) => return 0,
+    }
+    for e in found {
+        if e.kind == Kind.File {
+            match metadata(e.path.copy()) {
+                ok(m) => total += m.size,
+                err(_) => {},
+            }
+        }
+    }
+    return total
+}
+
+/// Keeps a copy of the vanilla folder `folder` as `key`'s entry, replacing one there: copied
+/// aside first and moved into place whole, so a run beside this one never finds half of it.
+pub fn store(dir: String, key: String, folder: String) {
+    match make_dir_all(dir.copy()) {
+        ok => {},
+        err(_) => return,
+    }
+    var r = Random.system()
+    let aside = path.join(dir.copy(), ".{key}-{r.next_u32()}")
+    match copy_dir_all(folder.copy(), path.join(aside.copy(), FOLDER)) {
+        ok => {},
+        err(_) => {
+            remove_quietly(aside)
+            return
+        },
+    }
+    let size = tree_size(path.join(aside.copy(), FOLDER))
+    match write_text(path.join(aside.copy(), SIZE), "{size}") {
+        ok => {},
+        err(_) => {},
+    }
+    mark_used(aside.copy())
+    match write_text(path.join(aside.copy(), WHOLE), String("")) {
+        ok => {},
+        err(_) => {},
+    }
+    let e = entry(dir, key)
+    if exists(e.copy()) {
+        remove_quietly(e.copy())
+    }
+    match rename(aside.copy(), e) {
+        ok => {},
+        err(_) => {
+            remove_quietly(aside)
+        },
+    }
+}
+
+/// An entry as eviction sees it.
+pub struct Entry {
+    pub name: String
+    pub used_ms: i64
+    pub size: u64
+}
+
+/// The entries of the cache at `dir`, whole or not, with when each was last used and its size;
+/// a copy left aside by a run that stopped counts as used when it was made.
+pub fn entries(dir: String) -> List<Entry> {
+    var out = List<Entry>()
+    let names = match list(dir.copy()) {
+        ok(n) => n,
+        err(_) => return out,
+    }
+    for name in names {
+        let e = path.join(dir.copy(), name.copy())
+        if not is_dir(e.copy()) {
+            continue
+        }
+        let used_at = path.join(e.copy(), USED)
+        let used_ms = match metadata(if is_file(used_at.copy()) { used_at } else { e.copy() }) {
+            ok(m) => m.modified.unix_ms,
+            err(_) => 0,
+        }
+        let size = match read_text(path.join(e.copy(), SIZE)) {
+            ok(t) => u64.parse((t ?? String()).trim()) ?? tree_size(e.copy()),
+            err(_) => tree_size(e.copy()),
+        }
+        out.push(Entry { name: name.copy(), used_ms: used_ms, size: size })
+    }
+    return out
+}
+
+/// The entries to remove so the cache is at most `cap` bytes, those used longest ago first,
+/// none used within `keep_ms` of `now_ms`.
+pub fn to_evict(all: List<Entry>, cap: u64, now_ms: i64, keep_ms: i64) -> List<String> {
+    var total = 0u64
+    for e in all {
+        total += e.size
+    }
+    var sorted = all.copy()
+    sorted.sort_by(|a, b| a.used_ms.cmp(b.used_ms))
+    var out: List<String> = []
+    for e in sorted {
+        if total <= cap {
+            break
+        }
+        if now_ms - e.used_ms < keep_ms {
+            continue
+        }
+        out.push(e.name.copy())
+        total -= e.size
+    }
+    return out
+}
+
+/// Removes what `to_evict` says, and gives how many bytes went.
+pub fn evict(dir: String, cap: u64) -> u64 {
+    let all = entries(dir.copy())
+    let now = unsafe { Timestamp.now() }.unix_ms
+    var freed = 0u64
+    let gone = to_evict(all.copy(), cap, now, KEEP_MS)
+    for name in gone {
+        for e in all {
+            if e.name == name {
+                freed += e.size
+            }
+        }
+        match remove_dir_all(path.join(dir.copy(), name)) {
+            ok => {},
+            err(_) => {},
+        }
+    }
+    return freed
+}
+
+fn remove_quietly(dir: String) {
+    match remove_dir_all(dir) {
+        ok => {},
+        err(_) => {},
+    }
+}

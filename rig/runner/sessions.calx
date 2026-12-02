@@ -42,7 +42,8 @@ import std.json.{Json}
 import std.nbt.{NbtFile, Tag}
 import std.nbt.region.{RegionFile, region_file_name, region_of}
 import std.path
-import std.process.{Command, exit}
+import std.env
+import std.process.{Command, Stdio, current_exe, exit}
 import std.text.python.{repr_str}
 import std.time.{Instant}
 import rig.runner.fixtures
@@ -53,8 +54,10 @@ import rig.runner.session_configs.{Config, FORTRESS_WORLD, PLAIN_WORLD, SCENARIO
 import rig.runner.sessiondiff
 import rig.runner.servers.{BOT, DATA_VERSION, MATE, PAUSE, RESEED, Server, adapter, adapter_argv, adapter_cwd, base_props, build, free_port, merged, offline_uuid, players_json, properties, put, sessions_dir, set, vanilla_argv_traced}
 import rig.runner.tapediff
+import rig.runner.vanilla_cache.{RunInputs, cache_dir, cap_bytes, evict, restore, run_key, store, varies}
 import tools.pyjson
 import tools.pynbt.{cut, elements, py_str_or_none, same_or_none}
+import tools.repo
 import tools.repo.{die, native, under}
 
 /// How long a scenario's bot may run, in seconds, by the wall clock: `select` runs near nine
@@ -397,6 +400,47 @@ pub fn record(config: String, c: Config, side: str, argv: List<String>, bot: Str
     let folder = session(config.copy(), side)
     let port = free_port()
     prepare(folder.copy(), c.copy(), port, side == "vanilla")
+    record_prepared(c, side, argv, bot, scenarios, folder, port)
+}
+
+/// What a cached recording's line says, which the runner looks for in its first pass's output
+/// (CAL-667).
+const FROM_CACHE: str = "recorded before, from the cache"
+
+/// Records `config`'s scenarios on vanilla, or where vanilla's runs of it don't vary and the
+/// cache has a recording made from all the same inputs, puts that in its folder; a new recording
+/// is kept in the cache (CAL-667). `fresh` records it whatever the cache has.
+fn record_vanilla(config: String, c: Config, argv: List<String>, bot: String, scenarios: List<String>, fresh: bool) {
+    if varies(config.copy()) {
+        record(config, c, "vanilla", argv, bot, scenarios)
+        return
+    }
+    let folder = session(config.copy(), "vanilla")
+    let port = free_port()
+    prepare(folder.copy(), c.copy(), port, true)
+    var bot_args: List<String> = []
+    for s in scenarios {
+        bot_args.extend(bot_argv(String("bot"), c.copy(), 0, s.copy(), String("<folder>")))
+    }
+    var commands: List<String> = []
+    for (command, reply) in c.commands {
+        commands.push("{command} => {reply}")
+    }
+    let inputs = RunInputs { argv: argv.copy(), bot_args: bot_args, commands: commands, scenarios: scenarios.copy() }
+    let key = run_key(folder.copy(), inputs, repo.root())
+    let dir = cache_dir()
+    if not fresh and restore(dir.copy(), key.copy(), folder.copy()) {
+        println("  vanilla: {FROM_CACHE} {key[..12]}")
+        return
+    }
+    record_prepared(c, "vanilla", argv, bot, scenarios, folder.copy(), port)
+    store(dir.copy(), key, folder)
+    _ = evict(dir, cap_bytes())
+}
+
+/// Records scenarios on one side in its prepared `folder`: its server started, paused, the bot
+/// run once for each, and the server stopped.
+fn record_prepared(c: Config, side: str, argv: List<String>, bot: String, scenarios: List<String>, folder: String, port: i64) {
     let began = unsafe { Instant.now() }
     var server = Server.start(argv, folder.copy(), String(side))
     var at = server.wait_for(String("Done ("), 0, 180)
@@ -1730,6 +1774,43 @@ struct Args {
     /// Also tape the own random of the mob vanilla makes with this ID, its lines' level
     /// `entity:ID` in vanilla's tape.txt (CAL-422).
     tape_mob: List<i64>
+    /// Record vanilla even where the cache has its recording, and keep the new one (CAL-667).
+    fresh_vanilla: bool
+    /// The run the runner starts itself, whose output it reads before it shows it (CAL-667).
+    first_pass: bool
+}
+
+/// Runs this run once as its first pass and shows what it printed, unless it differs where
+/// vanilla came from the cache: then it's run again with vanilla recorded fresh, and that's
+/// what's shown, the first pass's output kept in build/rig/sessions/first-pass.txt (CAL-667). A
+/// cached recording is vanilla's from all the same inputs, so it stands only where it matched.
+fn run_in_passes() -> never {
+    let given = env.args()
+    var first = given.copy()
+    first.push(String("--first-pass"))
+    let got = match Command.new(current_exe()).args(first).dir(repo.root()).stderr(Stdio.Inherit).output() {
+        ok(o) => o,
+        err(e) => die("sessions: running the first pass: {e}"),
+    }
+    let shown = got.text()
+    if got.status.code == some(0i32) {
+        print(shown)
+        exit(0)
+    }
+    if not shown.contains(FROM_CACHE) {
+        print(shown)
+        exit(1)
+    }
+    let first_out = path.join(sessions_dir(), "first-pass.txt")
+    put(first_out.copy(), shown)
+    println("sessions: a session differs where vanilla's recording came from the cache, so it's recorded again (the first pass is in {first_out})")
+    var again = given
+    again.push(String("--fresh-vanilla"))
+    let ended = match Command.new(current_exe()).args(again).dir(repo.root()).status() {
+        ok(s) => s,
+        err(e) => die("sessions: running again: {e}"),
+    }
+    exit(if ended.code == some(0i32) { 0u8 } else { 1u8 })
 }
 
 fn choose(what: str, given: List<String>, choices: List<String>) {
@@ -1747,6 +1828,9 @@ fn choose(what: str, given: List<String>, choices: List<String>) {
 
 pub fn main() {
     let args = Args.parse()
+    if not args.compare_only and not args.fresh_vanilla and not args.first_pass {
+        run_in_passes()
+    }
     var all = configs()
     // A seeded random play scenario named as a configuration is one, running only itself, its
     // folder its own (CAL-530).
@@ -1838,7 +1922,7 @@ pub fn main() {
             if cfg.light_trace {
                 vanilla_argv = with_light_trace(vanilla_argv)
             }
-            record(c.copy(), run.copy(), "vanilla", vanilla_argv, bot.copy(), mine.copy())
+            record_vanilla(c.copy(), run.copy(), vanilla_argv, bot.copy(), mine.copy(), args.fresh_vanilla)
             var calcite_argv: List<String> = [server.copy()]
             if taped {
                 var reseed = "{RESEED}"

@@ -1,0 +1,163 @@
+module rig.runner.tests.test_vanilla_cache
+
+// Tests for the cache of vanilla's recordings (rig/runner/vanilla_cache.calx, CAL-667): which
+// configurations are never cached, what the key reads from a prepared folder and the runner, and
+// how entries are kept, put back and evicted:
+//
+//     calx test rig/runner/tests/test_vanilla_cache.calx
+
+import std.fs.{exists, is_file, make_dir_all, read_text, remove_dir_all, set_modified, temp_dir, write_text}
+import std.path
+import std.time.{Timestamp}
+import rig.runner.vanilla_cache.{Entry, entries, evict, folder_digest, has, restore, runner_text, store, to_evict, varies, without_root}
+import tools.repo.{root_from}
+
+fn put(file: String, body: String) {
+    make_dir_all(path.parent_dir(file.copy()) ?? String("."))!
+    write_text(file, body)!
+}
+
+fn read_back(file: String) -> String {
+    return read_text(file)! ?? String()
+}
+
+fn fresh(name: str) -> String {
+    let dir = path.join(temp_dir()!, name)
+    if exists(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    return dir
+}
+
+// A prepared folder: its properties with `port`, and a world file holding `world`.
+fn prepared(dir: String, port: i64, world: str) {
+    put(path.join(dir.copy(), "server.properties"), "motd=rig\nserver-port={port}\nview-distance=4\n")
+    put(path.join(dir.copy(), "world/level.dat"), String(world))
+}
+
+@test
+fn varying_configurations_are_never_cached() {
+    assert(varies(String("select")))
+    assert(varies(String("zoglins")))
+    assert(varies(String("fuzz-7-40")))
+    assert(not varies(String("maps")))
+    assert(not varies(String("selectors")))
+}
+
+@test
+fn the_repository_is_taken_out_of_command_lines() {
+    let repo = String("C:/work/wt1")
+    assert(without_root(String("-cp C:\\work\\wt1\\oracle\\x.jar"), repo.copy()) == "-cp <root>\\oracle\\x.jar")
+    assert(without_root(String("-javaagent:C:/work/wt1/agent.jar=seed=1"), repo) == "-javaagent:<root>/agent.jar=seed=1")
+}
+
+@test
+fn a_prepared_folder_is_keyed_without_its_port() {
+    let a = fresh("calcite-vc-a")
+    let b = fresh("calcite-vc-b")
+    prepared(a.copy(), 50001, "world one")
+    prepared(b.copy(), 61234, "world one")
+    // The same files elsewhere, with another port: the same.
+    assert(folder_digest(a.copy()) == folder_digest(b.copy()))
+    // Another world: not.
+    put(path.join(b.copy(), "world/level.dat"), String("world two"))
+    assert(folder_digest(a.copy()) != folder_digest(b.copy()))
+    // Another property: not.
+    prepared(b.copy(), 61234, "world one")
+    put(path.join(b.copy(), "server.properties"), "motd=rig\nserver-port=61234\nview-distance=5\n")
+    assert(folder_digest(a.copy()) != folder_digest(b.copy()))
+    remove_dir_all(a)!
+    remove_dir_all(b)!
+}
+
+@test
+fn the_runner_is_keyed_without_its_scenario_list() {
+    let before = String("fn x() \{\n    for s in [\"watch\", \"a\",\n        \"b\"] \{\n        go(s)\n    \}\n\}\n")
+    let added = String("fn x() \{\n    for s in [\"watch\", \"a\",\n        \"b\", \"c\"] \{\n        go(s)\n    \}\n\}\n")
+    let changed = String("fn x() \{\n    for s in [\"watch\", \"a\",\n        \"b\"] \{\n        go_on(s)\n    \}\n\}\n")
+    assert(runner_text(before.copy()) == runner_text(added))
+    assert(runner_text(before) != runner_text(changed))
+}
+
+@test
+fn an_entry_is_kept_and_put_back_whole() {
+    let dir = fresh("calcite-vc-cache")
+    let folder = fresh("calcite-vc-folder")
+    let back = fresh("calcite-vc-back")
+    prepared(folder.copy(), 50001, "recorded")
+    put(path.join(folder.copy(), "maps.bin"), String("packets"))
+    assert(not has(dir.copy(), String("k1")))
+    assert(not restore(dir.copy(), String("k1"), back.copy()))
+    store(dir.copy(), String("k1"), folder.copy())
+    assert(has(dir.copy(), String("k1")))
+    // What was in the folder before is replaced.
+    put(path.join(back.copy(), "stale.txt"), String("old"))
+    assert(restore(dir.copy(), String("k1"), back.copy()))
+    assert(read_back(path.join(back.copy(), "maps.bin")) == "packets")
+    assert(read_back(path.join(back.copy(), "world/level.dat")) == "recorded")
+    assert(not is_file(path.join(back.copy(), "stale.txt")))
+    // Storing again replaces the entry.
+    put(path.join(folder.copy(), "maps.bin"), String("packets again"))
+    store(dir.copy(), String("k1"), folder.copy())
+    assert(restore(dir.copy(), String("k1"), back.copy()))
+    assert(read_back(path.join(back.copy(), "maps.bin")) == "packets again")
+    assert(entries(dir.copy()).len() == 1)
+    remove_dir_all(dir)!
+    remove_dir_all(folder)!
+    remove_dir_all(back)!
+}
+
+@test
+fn eviction_takes_the_least_recently_used_past_the_cap() {
+    let minute = 60 * 1000i64
+    let now = 1000 * minute
+    let all: List<Entry> = [
+        Entry { name: String("old"), used_ms: now - 300 * minute, size: 40 },
+        Entry { name: String("mid"), used_ms: now - 200 * minute, size: 40 },
+        Entry { name: String("new"), used_ms: now - 100 * minute, size: 40 },
+        Entry { name: String("busy"), used_ms: now - 1 * minute, size: 40 },
+    ]
+    // 160 bytes against a cap of 100: the two used longest ago go.
+    assert(to_evict(all.copy(), 100, now, 10 * minute) == [String("old"), String("mid")])
+    // Under the cap, nothing.
+    assert(to_evict(all.copy(), 200, now, 10 * minute).is_empty())
+    // One used within the keep window stays even past the cap.
+    assert(to_evict(all, 0, now, 10 * minute) == [String("old"), String("mid"), String("new")])
+}
+
+@test
+fn eviction_on_disk_frees_what_it_removes() {
+    let dir = fresh("calcite-vc-evict")
+    let folder = fresh("calcite-vc-evict-folder")
+    prepared(folder.copy(), 50001, "0123456789")
+    store(dir.copy(), String("a"), folder.copy())
+    store(dir.copy(), String("b"), folder.copy())
+    // `a` was used a day ago, `b` an hour ago.
+    let now = unsafe { Timestamp.now() }.unix_ms
+    set_modified(path.join(dir.copy(), "a/used"), Timestamp { unix_ms: now - 24 * 3600 * 1000 })!
+    set_modified(path.join(dir.copy(), "b/used"), Timestamp { unix_ms: now - 3600 * 1000 })!
+    let one = entries(dir.copy())[0].size
+    let freed = evict(dir.copy(), one)
+    assert(freed == one)
+    assert(not has(dir.copy(), String("a")))
+    assert(has(dir.copy(), String("b")))
+    remove_dir_all(dir)!
+    remove_dir_all(folder)!
+}
+
+// The runner's passes are its built program, started in the worktree without `calx run`, so the
+// root is found from the current folder: the worktree's own, not that of the checkout it's kept
+// in (CAL-667).
+@test
+fn a_worktree_in_a_checkout_is_its_own_root() {
+    let outer = fresh("calcite-root-test")
+    let worktree = path.join(outer.copy(), "build/scratch/wt")
+    put(path.join(outer.copy(), "oracle/versions.json"), String("[]"))
+    put(path.join(worktree.copy(), "oracle/versions.json"), String("[]"))
+    put(path.join(worktree.copy(), "rig/runner/sessions.calx"), String(""))
+    assert(root_from(worktree.copy()) == some(worktree.copy()))
+    assert(root_from(path.join(worktree.copy(), "rig/runner/sessions.calx")) == some(worktree.copy()))
+    assert(root_from(path.join(outer.copy(), "build/scratch")) == some(outer.copy()))
+    assert(root_from(temp_dir()!) == none)
+    remove_dir_all(outer)!
+}
