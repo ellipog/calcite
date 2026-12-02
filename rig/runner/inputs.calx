@@ -1,0 +1,148 @@
+module rig.runner.inputs
+
+// What a program the rig builds, or a run it records, is made from, as one hash (CAL-666,
+// CAL-667): a Calx program's own modules, which it imports from its main file on, each file's
+// place under the source root and its bytes, and the calx that builds it. Two worktrees with the
+// same modules give the same key, wherever they are.
+
+import std.bytes.{hex}
+import std.fs.{is_file, metadata, read, read_text}
+import std.hash.{Algorithm, Digest}
+import std.path
+
+/// The source root of the program whose main file is `main`: the folder that holds its first
+/// module's folder where it starts with a `module` line, as `module rig.session` in
+/// src/rig/session.calx puts it at src; else the main file's own folder.
+pub fn source_root(main: String) -> String {
+    let dir = path.parent_dir(main.copy()) ?? String(".")
+    let text = text_of(main.copy())
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() or t.starts_with("//") {
+            continue
+        }
+        if t.starts_with("module ") {
+            let name = t["module ".len()..].trim()
+            var up = dir.copy()
+            for _ in 1..name.split(".").len() {
+                up = path.parent_dir(up.copy()) ?? up.copy()
+            }
+            return up
+        }
+        break
+    }
+    return dir
+}
+
+/// The module an `import` line names, `a.b` of `import a.b.{c, d}` and `a.b.c` of `import a.b.c`,
+/// or none for another line.
+pub fn imported(line: String) -> String? {
+    let t = line.trim()
+    if not t.starts_with("import ") {
+        return none
+    }
+    var name = t["import ".len()..].trim().copy()
+    if let brace = name.find(".\{") {
+        name = name[..brace].copy()
+    }
+    if let space = name.find(" ") {
+        name = name[..space].copy()
+    }
+    if name.is_empty() {
+        return none
+    }
+    return some(name)
+}
+
+/// The file under `root` the module `name` is, or where it's an item's module, `import a.b.c`
+/// for the item `c` of `a.b`, that module's; none for the standard library's and for one that
+/// isn't there.
+pub fn module_file(root: String, name: String) -> String? {
+    if name == "std" or name.starts_with("std.") {
+        return none
+    }
+    let whole = path.join(root.copy(), "{name.replace(".", "/")}.calx")
+    if is_file(whole.copy()) {
+        return some(whole)
+    }
+    if let dot = name.find_last(".") {
+        let outer = path.join(root, "{name[..dot].replace(".", "/")}.calx")
+        if is_file(outer.copy()) {
+            return some(outer)
+        }
+    }
+    return none
+}
+
+/// The program's own files, its main file and every module it imports, directly or not, each
+/// as its place under the source root, sorted.
+pub fn closure(main: String) -> List<String> {
+    let root = source_root(main.copy())
+    var seen = Set<String>()
+    var todo: List<String> = [main.copy()]
+    var out: List<String> = []
+    while let file = todo.pop() {
+        let rel = relative(root.copy(), file.copy())
+        if seen.contains(rel.copy()) {
+            continue
+        }
+        seen.insert(rel.copy())
+        out.push(rel)
+        let text = text_of(file.copy())
+        for line in text.lines() {
+            if let name = imported(line.copy()) {
+                if let f = module_file(root.copy(), name) {
+                    todo.push(f)
+                }
+            }
+        }
+    }
+    out.sort()
+    return out
+}
+
+fn relative(root: String, file: String) -> String {
+    let r = path.normalize(root).replace("\\", "/")
+    let f = path.normalize(file).replace("\\", "/")
+    if f.starts_with(r.copy()) and f.len() > r.len() {
+        return f[r.len() + 1..].copy()
+    }
+    return f
+}
+
+/// What says which calx this is: its file's size and when it last changed, which a build or an
+/// update of calx changes.
+pub fn compiler_stamp(calx: String) -> String {
+    return match metadata(calx.copy()) {
+        ok(m) => "{m.size} {m.modified.unix_ms}",
+        err(_) => "no calx at {calx}",
+    }
+}
+
+/// The key of the program whose main file is `main`, built with the calx `calx` and the
+/// options `options`: a SHA-256 over each of its files' place and bytes, the calx's stamp and
+/// the options, as hex.
+pub fn program_key(main: String, calx: String, options: List<String>) -> String {
+    let root = source_root(main.copy())
+    var d = Digest.new(Algorithm.Sha256)
+    d.add_text("calx {compiler_stamp(calx)}\n")
+    for o in options {
+        d.add_text("option {o}\n")
+    }
+    for rel in closure(main) {
+        let bytes = match read(path.join(root.copy(), rel.copy())) {
+            ok(b) => b,
+            err(_) => List<u8>(),
+        }
+        d.add_text("file {rel} {bytes.len()}\n")
+        d.add(bytes)
+    }
+    return hex(d.finish())
+}
+
+fn text_of(file: String) -> String {
+    return match read_text(file) {
+        ok(t) => t ?? String(),
+        err(_) => String(),
+    }
+}
