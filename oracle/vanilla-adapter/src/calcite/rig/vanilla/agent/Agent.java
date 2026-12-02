@@ -197,7 +197,9 @@ public final class Agent {
     // bar's UUID from the level's random as it's made, as Calcite's does from the seeded one
     // (D623). Its tick hands it to Levels.ticking as it starts, tickNonPassenger hands it and
     // the entity to Trace.ticked as the entity's tick() returns, and tickPassenger it and the
-    // rider as the rider's rideTick() returns (CAL-419).
+    // rider as the rider's rideTick() returns (CAL-419). Its getNextEntityId, asked off the
+    // server's thread, as a worker generating a chunk makes an entity, gives Levels.offThreadId
+    // in place of ENTITY_COUNTER's next (CAL-558).
     private static byte[] level(ClassFile cf, byte[] bytes) {
         MethodTypeDesc withLevel = MethodTypeDesc.of(ConstantDescs.CD_void, ClassDesc.ofInternalName(LEVEL));
         ClassDesc levels = ClassDesc.of("calcite.rig.vanilla.agent.Levels");
@@ -240,9 +242,30 @@ public final class Agent {
                 b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Trace"), "ticked", withTwo);
             }
         };
+        int[] ids = {0};
+        CodeTransform offThread = new CodeTransform() {
+            @Override
+            public void atStart(CodeBuilder b) {
+                java.lang.classfile.Label own = b.newLabel();
+                b.aload(0);
+                b.invokestatic(levels, "offThread", MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object));
+                b.ifeq(own);
+                b.invokestatic(levels, "offThreadId", MethodTypeDesc.of(ConstantDescs.CD_int));
+                b.ireturn();
+                b.labelBinding(own);
+                ids[0]++;
+            }
+
+            @Override
+            public void accept(CodeBuilder b, CodeElement e) {
+                b.with(e);
+            }
+        };
         ClassTransform both = (cb, ce) -> {
             if (ce instanceof MethodModel m && m.methodName().equalsString("<init>")) {
                 cb.transformMethod(m, MethodTransform.transformingCode(made));
+            } else if (ce instanceof MethodModel m && m.methodName().equalsString("getNextEntityId") && m.methodType().equalsString("()I")) {
+                cb.transformMethod(m, MethodTransform.transformingCode(offThread));
             } else if (ce instanceof MethodModel m && m.methodName().equalsString("tickNonPassenger")) {
                 cb.transformMethod(m, MethodTransform.transformingCode(ticked));
             } else if (ce instanceof MethodModel m && m.methodName().equalsString("tickPassenger")) {
@@ -257,6 +280,9 @@ public final class Agent {
         byte[] out = cf.transformClass(cf.parse(bytes), both);
         if (hooked[0] != 1) {
             throw new IllegalStateException("ServerLevel's constructors call Level's " + hooked[0] + " times, not once");
+        }
+        if (ids[0] != 1) {
+            throw new IllegalStateException("ServerLevel has " + ids[0] + " getNextEntityId methods, not 1");
         }
         return out;
     }

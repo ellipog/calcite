@@ -36,8 +36,9 @@ import net.minecraft.world.level.levelgen.RandomSupport;
  * <p>And an end crystal a chunk's generation adds, as {@code EndSpikeFeature.placeSpike} adds a
  * spike's, {@code WorldGenRegion.addFreshEntity}, has its UUID drawn again, from
  * {@code mixStafford13(seed ^ ChunkPos.pack(x, z))} of the block it stands in, where its ID
- * comes from the global count in the order the worker threads generate, as Calcite draws a
- * generated crystal's (CAL-260).
+ * comes from the count of IDs given off the server's thread in the order the worker threads
+ * generate, {@link Levels#offThreadId} (CAL-558), as Calcite draws a generated crystal's
+ * (CAL-260).
  */
 public final class Entities {
     private static final ThreadLocal<Entity> BRAINING = new ThreadLocal<>();

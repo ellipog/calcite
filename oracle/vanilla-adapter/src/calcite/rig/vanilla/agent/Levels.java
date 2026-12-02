@@ -27,6 +27,8 @@ public final class Levels {
     private static int ticksAfter = -1;
     // ChunkMap's level, which saveMillis reads the game time of.
     private static Field chunkLevel;
+    // The IDs of the entities made off the server's thread, a chunk's generation's (CAL-558).
+    private static final AtomicInteger OFF_THREAD = new AtomicInteger();
 
     private Levels() {
     }
@@ -53,6 +55,7 @@ public final class Levels {
         String name = level.dimension().identifier().toString();
         if (level.dimension() == Level.OVERWORLD) {
             counter().set(0);
+            OFF_THREAD.set(0);
         }
         seed(level, name);
         Tape.watch(level.getRandom(), name, level::getGameTime);
@@ -138,6 +141,27 @@ public final class Levels {
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException("agent: ChunkMap has no level", e);
         }
+    }
+
+    /**
+     * Whether {@code level}'s {@code getNextEntityId} is asked off the server's thread, as a
+     * worker generating a chunk makes an entity, {@code EndSpikeFeature.placeSpike}'s crystal or a
+     * structure's or a spawn's mob, which its {@code ProtoChunk} keeps as a tag and drops
+     * (CAL-558).
+     */
+    public static boolean offThread(Object level) {
+        return !((ServerLevel) level).getServer().isSameThread();
+    }
+
+    /**
+     * The ID of an entity made off the server's thread, from a count of its own, where vanilla's
+     * comes from {@code ENTITY_COUNTER}, so the IDs the server's thread gives depend on how far
+     * the workers had got, one off from run to run (CAL-558). Nothing but the count saw the ID:
+     * the chunk keeps the entity as a tag, and it's made again with an ID of the server's thread
+     * as the chunk comes to be full.
+     */
+    public static int offThreadId() {
+        return OFF_THREAD.incrementAndGet();
     }
 
     private static AtomicInteger counter() {

@@ -73,6 +73,14 @@ const WALL_CLOCK: [str; 2] = ["play/keep_alive", "configuration/keep_alive"]
 const ENTITY: [str; 10] = ["play/add_entity", "play/set_entity_data", "play/set_entity_motion", "play/move_entity_pos", "play/move_entity_pos_rot", "play/move_entity_rot", "play/rotate_head", "play/entity_position_sync", "play/remove_entities", "play/take_item_entity"]
 const ENTITY_IDS: [str; 3] = ["entityId", "id", "itemId"]
 const STATE: [str; 4] = ["play/add_entity", "play/set_entity_data", "play/remove_entities", "play/take_item_entity"]
+// A chunk's generation makes its end crystals on vanilla's workers, and each takes its ID on the
+// server's thread as its chunk's promoted to full, `postLoadProtoChunk`, in the order the workers
+// finished the chunks, which changes from run to run: `end`'s crystal on the spike at 42, 0 came
+// in as 14 where `fight-bar`, the same steps, had it 15 (CAL-558). Its UUID is drawn from where
+// it stands on both servers (D1128), so Calcite's crystal is taken under vanilla's ID where their
+// UUIDs match, each time it's added, and their packets' bytes, which hold the IDs, aren't
+// compared. Nothing but an end crystal is lined up so: any other entity's ID is compared as it is.
+const CRYSTAL: str = "#minecraft:entity_type/minecraft:end_crystal"
 const HEAD: [str; 1] = ["play/rotate_head"]
 // How many more moves one side's entity may be sent before it goes, or the bot leaves: three of
 // an item's tracker's runs, each its motion and where it is.
@@ -1915,7 +1923,146 @@ fn by_name(steps: List<Step>) -> Map<String, usize> {
     return out
 }
 
-fn compare(vanilla_steps: List<Step>, calcite_steps: List<Step>, scenario: String, found: mut Found) {
+/// The IDs each end crystal of `steps` was added with, by its UUID, each once, in the order they
+/// came.
+fn crystal_ids(steps: List<Step>) -> LinkedMap<String, List<i64>> {
+    var out = LinkedMap<String, List<i64>>()
+    for s in steps {
+        for (who, es) in s.entities {
+            for e in es {
+                if e.kind != "play/add_entity" {
+                    continue
+                }
+                let Json.Str(t) = g(e.value, "type") else continue
+                if t != CRYSTAL {
+                    continue
+                }
+                let Json.Str(u) = g(e.value, "uuid") else continue
+                if let ids = mut out.find(u.copy()) {
+                    if not ids.contains(who) {
+                        ids.push(who)
+                    }
+                } else {
+                    out.insert(u.copy(), [who])
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// Vanilla's ID for each of Calcite's end crystals that came in under another, as `CRYSTAL` says:
+/// a UUID's IDs paired in the order each side added it. A pair is left out where Calcite's
+/// session has another entity of vanilla's ID.
+fn crystal_renames(vanilla_steps: List<Step>, calcite_steps: List<Step>) -> Map<i64, i64> {
+    let va = crystal_ids(vanilla_steps)
+    let ca = crystal_ids(calcite_steps)
+    var pairs = Map<i64, i64>()
+    for (uuid, cs) in ca {
+        if not va.contains(uuid.copy()) {
+            continue
+        }
+        let vs = va[uuid.copy()].copy()
+        var k = 0usize
+        while k < cs.len() and k < vs.len() {
+            if cs[k] != vs[k] {
+                pairs.insert(cs[k], vs[k])
+            }
+            k += 1
+        }
+    }
+    var kept = Set<i64>()
+    for s in calcite_steps {
+        for (who, _) in s.entities {
+            if not pairs.contains(who) {
+                kept.insert(who)
+            }
+        }
+    }
+    var out = Map<i64, i64>()
+    for (c, v) in pairs {
+        if not kept.contains(v) {
+            out.insert(c, v)
+        }
+    }
+    return out
+}
+
+/// An entity packet's `value` with each ID `ids` has renamed, and whether it named any of `named`.
+fn ids_renamed(kind: String, value: own Json, ids: Map<i64, i64>, named: Set<i64>) -> (Json, bool) {
+    if not is_dict(value) {
+        return (value, false)
+    }
+    if kind == "play/remove_entities" {
+        let Json.Array(xs) = g(value, "entityIds") else return (value, false)
+        var out: List<Json> = []
+        var any = false
+        for x in xs {
+            if let Json.Int(i) = x {
+                any = any or named.contains(i)
+                out.push(Json.Int(ids.get(i) ?? i))
+            } else {
+                out.push(x.copy())
+            }
+        }
+        return (set_key(value, "entityIds", Json.Array(out)), any)
+    }
+    if not among(kind.copy(), ENTITY) {
+        return (value, false)
+    }
+    for name in ENTITY_IDS {
+        if let Json.Int(i) = g(value, name) {
+            return (set_key(value, name, Json.Int(ids.get(i) ?? i)), named.contains(i))
+        }
+    }
+    return (value, false)
+}
+
+/// `steps` with each ID `ids` has renamed, and the bytes of each packet naming one of `named` not
+/// compared, as the IDs in them differ.
+fn steps_renamed(steps: own List<Step>, ids: Map<i64, i64>, named: Set<i64>) -> List<Step> {
+    var out: List<Step> = []
+    for s in steps {
+        var kept = s.copy()
+        var entities = LinkedMap<i64, List<Entry>>()
+        for (who, es) in s.entities {
+            var renamed: List<Entry> = []
+            for e in es {
+                let (value, any) = ids_renamed(e.kind.copy(), e.value.copy(), ids, named)
+                renamed.push(entry(e.kind.copy(), value, if any { String("") } else { e.sha.copy() }, e.error.copy()))
+            }
+            entities.insert(ids.get(who) ?? who, renamed)
+        }
+        kept.entities = entities
+        var entries: List<Entry> = []
+        for e in s.entries {
+            let (value, any) = ids_renamed(e.kind.copy(), e.value.copy(), ids, named)
+            entries.push(entry(e.kind.copy(), value, if any { String("") } else { e.sha.copy() }, e.error.copy()))
+        }
+        kept.entries = entries
+        out.push(kept)
+    }
+    return out
+}
+
+/// Both sides' steps with Calcite's end crystals under vanilla's IDs, `CRYSTAL` (CAL-558).
+fn crystals_lined_up(vanilla_steps: List<Step>, calcite_steps: own List<Step>) -> (List<Step>, List<Step>) {
+    let ids = crystal_renames(vanilla_steps, calcite_steps)
+    if ids.len() == 0 {
+        return (vanilla_steps.copy(), calcite_steps)
+    }
+    var calcite_named = Set<i64>()
+    var vanilla_named = Set<i64>()
+    for (c, v) in ids {
+        calcite_named.insert(c)
+        vanilla_named.insert(v)
+    }
+    let none_renamed = Map<i64, i64>()
+    return (steps_renamed(vanilla_steps.copy(), none_renamed, vanilla_named), steps_renamed(calcite_steps, ids, calcite_named))
+}
+
+fn compare(vanilla_given: List<Step>, calcite: own List<Step>, scenario: String, found: mut Found) {
+    let (vanilla_steps, calcite_steps) = crystals_lined_up(vanilla_given, calcite)
     compare_entities(vanilla_steps, calcite_steps, scenario.copy(), mut found)
     let names = by_name(calcite_steps)
     for va in vanilla_steps {
