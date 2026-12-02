@@ -7,7 +7,8 @@ module worldgen.pool_pieces
 
 import json.tree.{Json}
 import pack.data.{Data}
-import random.source.{RandomSource}
+import random.legacy.{LegacyRandom}
+import random.source.{RandomSource, position_seed}
 import nbt.tag.{Tag}
 import world.chunk.{WORLD_SURFACE_WG}
 import worldgen.facts.{BlockSet, Facts}
@@ -19,7 +20,7 @@ import worldgen.predicates.{Readers}
 import worldgen.region.{Region}
 import worldgen.structure_world.{StructureWorld}
 import worldgen.survive.{Env}
-import worldgen.template.{Bounds, Processor, Settings, place_in_world, read_processor_list}
+import worldgen.template.{Bounds, MIRROR_NONE, Processor, Settings, Template, place_in_world, read_processor_list, transform}
 
 /// What the elements of the pieces to place need, loaded before decoration: each single
 /// element's template, each processor list by ID, and each feature element's placed feature in
@@ -93,6 +94,82 @@ fn processors_key(t: Tag) -> String {
 /// as the piece is, with the chunk's area as its bounds.
 pub fn place_jigsaw<T: RandomSource>(g: Gen, w: StructureWorld, c: ElementCache, pools: Pools, r: mut Region, random: mut T, j: JigsawPiece, area: Bounds, ref_x: i32, ref_y: i32, ref_z: i32) ! Thrown {
     _ = try place_element(g, w, c, mut r, mut random, pools.list[j.pool].elements[j.index], j.x, j.y, j.z, ref_x, ref_y, ref_z, j.rotation, area, j.ignore_waterlogging)
+}
+
+/// The chunks a jigsaw piece placed into the running level reads, in the order its blocks first
+/// reach them (CAL-555): a single element's template from the palette placing picks, `x`, `y`,
+/// `z`'s, each block turned as the piece is, but the structure blocks the first processor drops
+/// before any reads the level, then its entities, `placeEntities`; each of a list element's in
+/// turn; a feature element's from the chunk it's placed at, then the rest of the piece's box,
+/// `bb`, `x` fastest, as what it sets isn't known before it's placed; nothing for an empty one.
+/// Each once, as `getChunk` reads one the first time something of the piece is set or read in it.
+pub fn jigsaw_chunks(f: Facts, w: StructureWorld, c: ElementCache, pools: Pools, j: JigsawPiece, bb: Bounds) -> List<(i32, i32)> {
+    var out = List<(i32, i32)>()
+    element_chunks(f, w, c, pools.list[j.pool].elements[j.index], j.x, j.y, j.z, j.rotation, bb, mut out)
+    return out
+}
+
+// `jigsaw_chunks` of the element `e` placed from x, y, z turned by `rotation`, each new chunk put
+// in `out`.
+fn element_chunks(f: Facts, w: StructureWorld, c: ElementCache, e: Element, x: i32, y: i32, z: i32, rotation: i32, bb: Bounds, out: mut List<(i32, i32)>) {
+    match e.kind {
+        ElementKind.Empty => return,
+        ElementKind.Feature => {
+            add_chunk(mut out, x >> 4, z >> 4)
+            for cz in (bb.min_z >> 4)..(bb.max_z >> 4) + 1 {
+                for cx in (bb.min_x >> 4)..(bb.max_x >> 4) + 1 {
+                    add_chunk(mut out, cx, cz)
+                }
+            }
+            return
+        },
+        ElementKind.List => {
+            for child in e.children {
+                element_chunks(f, w, c, child, x, y, z, rotation, bb, mut out)
+            }
+            return
+        },
+        _ => {},
+    }
+    let t = c.templates.get(e.location) else return
+    let shared = w.templates.list[t].copy()
+    template_chunks(f, shared.value, e.kind == ElementKind.Legacy, x, y, z, rotation, mut out)
+}
+
+/// The chunks the template `t` placed from x, y, z turned by `rotation` as a pool element reads
+/// them, in order, each new one put in `out` (CAL-555): its blocks from the palette
+/// `getRandomPalette` picks with no random of the settings', from where it's placed, `x` then
+/// `y` then `z` within each of its lists, as the template keeps them, but, unless it's `legacy`,
+/// the structure blocks the first processor drops before any reads the level; then its entities'
+/// blocks, `placeEntities`.
+pub fn template_chunks(f: Facts, t: Template, legacy: bool, x: i32, y: i32, z: i32, rotation: i32, out: mut List<(i32, i32)>) {
+    if t.palettes.is_empty() {
+        return
+    }
+    var seeded = LegacyRandom.new(position_seed(x, y, z))
+    let p = usize.wrap(seeded.next_int_below(i32.wrap(t.palettes.len())))
+    let structure_block: u32? = match f.named_block(String("structure_block")) {
+        ok(b) => some(b),
+        err(_) => none,
+    }
+    for info in t.palettes[p] {
+        if not legacy and some(f.block(info.state)) == structure_block {
+            continue
+        }
+        let (dx, _, dz) = transform(info.x, info.y, info.z, MIRROR_NONE, rotation, 0, 0)
+        add_chunk(mut out, (dx + x) >> 4, (dz + z) >> 4)
+    }
+    for en in t.entities {
+        let (dx, _, dz) = transform(en.bx, en.by, en.bz, MIRROR_NONE, rotation, 0, 0)
+        add_chunk(mut out, (dx + x) >> 4, (dz + z) >> 4)
+    }
+}
+
+// The chunk at cx, cz put at the end of `out`, where it isn't in it yet.
+fn add_chunk(out: mut List<(i32, i32)>, cx: i32, cz: i32) {
+    if not out.contains((cx, cz)) {
+        out.push((cx, cz))
+    }
 }
 
 // `StructurePoolElement.place` of each kind.

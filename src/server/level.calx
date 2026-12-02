@@ -133,7 +133,7 @@ import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.natural.{SpawnLevel, StartAt, raw_brightness}
 import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{respawn_pos, standing_y}
-import world.tickets.{FULL_LEVEL, Holders, Ticket, TicketStorage, TicketType}
+import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
 import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick}
 import world.tnt.{DEFAULT_FUSE, short_fuse}
 import worldgen.signals.{best_neighbour_signal, is_source, weak_of}
@@ -863,9 +863,9 @@ pub struct Level {
     light_eager: bool = false
     light_sent: u64 = 0
     light_covered: u64 = 0
-    // The waits for light the sender made, each its steps, by the asks each had taken, and whether
-    // it got the light, for the network to record; replaying, the recording's, to make again
-    // here, and whether one went another way (CAL-240).
+    // The waits for light the sender and the broadcast made (CAL-555), each its steps, by the asks
+    // each had taken, and whether it got the light, for the network to record; replaying, the
+    // recording's, to make again here, and whether one went another way (CAL-240).
     light_waited: List<(List<u64>, bool)> = List<(List<u64>, bool)>()
     pub light_to_wait: List<(List<u64>, bool)> = List<(List<u64>, bool)>()
     light_wait_lost: bool = false
@@ -1964,6 +1964,18 @@ impl Level {
         self.pump()
     }
 
+    /// Adds `UNKNOWN`'s ticket at `chunk` alone at `STRUCTURE_REFERENCES`' level, as reading the
+    /// structures referenced there on the server's thread adds it, `StructureManager`'s
+    /// `getChunk`, `getChunkFutureMainThread` (CAL-555), settling what it comes to where the chunk
+    /// has no holder at that level yet, `runDistanceManagerUpdates`.
+    pub fn read_references_now(mut self, chunk: ChunkPos) {
+        let k = chunk.pack()
+        _ = self.dm.add_ticket(k, Ticket.new(TicketType.Unknown, REFERENCES_LEVEL))
+        if self.dm.chunk_level(k, false) > REFERENCES_LEVEL {
+            self.pump()
+        }
+    }
+
     /// Whether the chunk at `pos` has a holder at a level it's full at, as `hasChunk` asks,
     /// loaded or not yet (D577).
     pub fn has_chunk(self, pos: ChunkPos) -> bool {
@@ -2427,9 +2439,17 @@ impl Level {
     /// `broadcastChanges` sends it before the chunk's blocks, in the order the chunks first had
     /// some (D342): the sections' light as the chunk's light is now, `LightUpdatePacketData` of
     /// the sections marked, each with its light, or none known to be dark, or left out where
-    /// there's none. Light's thread gives a chunk's light for its packet and lets it go once it's
-    /// sent, unless it's kept, so a chunk whose light isn't here has it asked for again and keeps
-    /// its marks until it comes. A flat chunk among flat ones gives none.
+    /// there's none. A flat chunk among flat ones gives none.
+    ///
+    /// Vanilla's packet reads its light engine as it is, `ClientboundLightUpdatePacket`'s
+    /// `getDataLayerData`. Light's thread gives a chunk's light for its packet and lets it go once
+    /// it's sent, unless it's kept, so a chunk whose light isn't here is waited for now, as the
+    /// sender waits for it (CAL-240): its light with what light's been handed, as vanilla's
+    /// engine has it with the updates scheduled at the last `pollTask` (CAL-555). Its marks are
+    /// those made before the wait; what the steps taken in while it waits mark goes with the next
+    /// broadcast, as `onLightUpdate`'s main-thread tasks run only at the next `pollTask`. One
+    /// whose light still isn't here, as light's thread stopped, keeps its marks till it comes.
+    /// The waits are kept for the network to record, `take_light_waited`.
     pub fn take_light_changes(mut self) -> List<LightChanges> {
         var out = List<LightChanges>()
         if self.light_order.is_empty() {
@@ -2440,29 +2460,60 @@ impl Level {
             chunks.push(k)
         }
         self.light_order.clear()
-        var waiting = List<i64>()
+        var marked = List<(i64, LightBits)>()
         for k in chunks {
             let pos = unpacked(k)
             if not self.sendable(pos) or not self.lighting or self.flat_around(pos) {
                 _ = self.light_bits.remove(k)
                 continue
             }
-            if not self.light_data.contains(k) {
-                // Asked for again unless it's been asked for since light last gave it.
-                let asked = self.watching.get(k) ?? 0u64
-                if not self.watching.contains(k) or asked <= self.light_covered {
-                    self.watch(k)
-                }
-                waiting.push(k)
+            let bits = self.light_bits.remove(k) else continue
+            marked.push((k, bits))
+        }
+        for (k, bits) in marked {
+            let pos = unpacked(k)
+            if not self.light_data.contains(k) and not self.broadcast_light(pos) {
+                self.mark_again(k, bits)
                 continue
             }
-            let bits = self.light_bits.remove(k) else continue
             out.push(LightChanges { chunk: pos, light: light_part(self.light_data[k], bits) })
         }
-        for k in waiting {
-            self.light_order.insert(k)
-        }
         return out
+    }
+
+    // Waits for the light of the chunk at `pos`, whose light changed and isn't here, for the
+    // broadcast (CAL-555): asked for again unless it's been asked for since light last gave it,
+    // then waited for as the sender waits, `waited_light`; a test's level, whose light steps
+    // here, steps it now, as `light_for` does. Whether it's here.
+    fn broadcast_light(mut self, pos: ChunkPos) -> bool {
+        let k = pos.pack()
+        let asked = self.watching.get(k) ?? 0u64
+        if not self.watching.contains(k) or asked <= self.light_covered {
+            self.watch(k)
+        }
+        if self.light_eager {
+            _ = self.step_here()
+            return self.light_data.contains(k)
+        }
+        return self.waited_light(pos)
+    }
+
+    // Puts the marks `bits` of the chunk at `k` back, with any it's had since, for the next
+    // broadcast.
+    fn mark_again(mut self, k: i64, bits: LightBits) {
+        if not self.light_bits.contains(k) {
+            self.light_bits.insert(k, LightBits {})
+        }
+        let most = i32.wrap(8 * bits.sky.len().max(bits.block.len()))
+        for i in 0..most {
+            if mask_has(bits.sky, i) {
+                mask_set(mut self.light_bits[k].sky, i)
+            }
+            if mask_has(bits.block, i) {
+                mask_set(mut self.light_bits[k].block, i)
+            }
+        }
+        self.light_order.insert(k)
     }
 
     /// Schedules a tick of the block `kind` at `x`, `y`, `z`, due in `delay` ticks with
@@ -8138,9 +8189,9 @@ impl Level {
         self.light_to = some(to_light)
     }
 
-    /// The waits for light the sender made since this was last asked, each its steps, by the
-    /// asks each had taken, and whether it got the light (CAL-240), for the network to record;
-    /// and, replaying, whether one went another way than the recording's.
+    /// The waits for light the sender and the broadcast made since this was last asked, each its
+    /// steps, by the asks each had taken, and whether it got the light (CAL-240, CAL-555), for the
+    /// network to record; and, replaying, whether one went another way than the recording's.
     pub fn take_light_waited(mut self) -> (List<(List<u64>, bool)>, bool) {
         let out = self.light_waited.copy()
         self.light_waited.clear()

@@ -69,7 +69,7 @@ import server.chunks.{ChunkSender, Spiral, chunks_held, column}
 import server.commands.{ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.layout.{Layout, Placed}
-import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, Heard, Level, LevelEvent, LevelParticles, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, VERSION_SHIFT, Vehicle, region_about, section_key}
+import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, Heard, Level, LevelEvent, LightChanges, LevelParticles, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, VERSION_SHIFT, Vehicle, region_about, section_key}
 import server.link.{FileRead, InPass, Input, Link, Report}
 import server.functions.{Function, FunctionFiles, instantiate, read_function}
 import server.gate.{GATE_GIVE_UP_NS, gate_ack, packet_is}
@@ -207,7 +207,7 @@ import world.block_updates.{after_removal, chain_next, command_block_automatic, 
 import world.states.{Prop, StateCodec}
 import worldgen.shapes.{concrete_of, mossy_topper, touches_liquid, update_from_neighbours}
 import worldgen.generator.{JigsawPlacement, Placement as GenPlacement, StructurePlacement, TemplatePlacement}
-import worldgen.template.{CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, EntityInfo, Template, template_tag}
+import worldgen.template.{Bounds, CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, EntityInfo, Template, template_tag}
 import worldgen.block_entities.{light_limit}
 import world.containers.{Opening, Part, items_of, opening, put_items, start_open, stop_open}
 import world.container_loot.{vehicle_loot, loot_table_of, trade_exploring, unpack_loot, whole_id}
@@ -1811,6 +1811,10 @@ const LOCATE_WAIT_NANOS: u64 = 25000000
 // chunk before it gives up on it (CAL-478), in nanoseconds.
 const PASS_PARK_NANOS: u64 = 100000
 const PASS_GIVES_UP_NANOS: u64 = 60000000000
+
+// Who the broadcast's waits for light are recorded as, where a player's sender's are by their
+// entity ID, which is never below 0 (CAL-555).
+const BROADCAST_WAITS: i32 = -1
 
 // A main-thread pass inside the tick (CAL-478), `pass_open`: the level whose chunk source it
 // waits in, or none for the server's; each level's `in_tick` and light parking as they were;
@@ -8118,7 +8122,7 @@ impl Network {
     // `ClientboundLightUpdatePacket`, to the players with it on the edge of their view (D342).
     // Block entities' data comes with CAL-106.
     fn broadcast_changes(mut self, d: usize) {
-        for c in self.levels[d].take_light_changes() {
+        for c in self.broadcast_light(d) {
             let packet = encode_play(ClientboundLightUpdate { x: c.chunk.x, z: c.chunk.z, light: c.light.copy() })
             for i in 0..self.connections.len() {
                 if not self.playing(i) {
@@ -47981,6 +47985,28 @@ impl Network {
         self.items = some(items)
     }
 
+    // The light that changed in the level `d`'s chunks, for `broadcast_changes` (CAL-555): a
+    // chunk's light that isn't here is waited for, as vanilla's packet reads its light engine as
+    // it is. As `send_chunks` waits: its steps come with the random sequences; replaying, the
+    // waits it made as it was recorded, recorded after it as the broadcast's, `BROADCAST_WAITS`;
+    // and what the steps logged, and the spawns their light lets happen, follow.
+    fn broadcast_light(mut self, d: usize) -> List<LightChanges> {
+        self.sequences_to(d)
+        self.levels[d].light_to_wait = self.link.waited_light(d, BROADCAST_WAITS)
+        let changes = self.levels[d].take_light_changes()
+        let (waited, lost) = self.levels[d].take_light_waited()
+        if lost or not self.levels[d].light_to_wait.is_empty() {
+            self.link.diverged("the server waited for light in dimension {d} for its broadcast otherwise than as it was recorded")
+        }
+        if not waited.is_empty() {
+            self.link.light_waited(d, BROADCAST_WAITS, waited)
+            self.level_lines()
+            self.generation_spawns(d)
+            self.levels[d].dispatch()
+        }
+        return changes
+    }
+
     // Sends the player the chunks due this tick that are ready, as `sendNextChunks` does, in as
     // many batches as the sender says, nearest first (D270). A chunk another player is still to
     // be sent is kept, so it's encoded once for them all.
@@ -65804,9 +65830,13 @@ impl Network {
     // `place jigsaw` as `PlaceCommand.placeJigsaw` runs it (CAL-362): the pool, else
     // `commands.place.jigsaw.invalid`; at the loaded block given, else the source's; its chunk
     // full, else `argument.pos.unloaded`, `checkLoaded`; then `generateJigsaw`: the pieces made,
-    // else `commands.place.jigsaw.failed`, then placed. Vanilla sets a block in a chunk that isn't
-    // loaded by loading it there and then, as Calcite reads each chunk the pieces cover,
-    // `read_area_now` (CAL-478). The source and the operators are told. It gives 1.
+    // else `commands.place.jigsaw.failed`, then placed one after another, each from the level's
+    // random as the last left it and reading what those before it set. Vanilla sets a block in a
+    // chunk that isn't full by loading it there and then, `getChunk`, in a `managedBlock` whose
+    // `pollTask` lights what the pieces before have set; so each piece's chunks, in the order its
+    // blocks reach them, are read just before it is placed, `read_now` (CAL-478, CAL-555), and the
+    // mobs it placed are added before the next, as `placeEntities` adds them. The source and the
+    // operators are told. It gives 1.
     fn place_jigsaw_command(mut self, source: Source, pool: own Identifier, target: own Identifier, depth: i32, at: own Coordinates?) -> i32 ! Failure {
         let d = source.dim
         var (px, py, pz) = (source.x, source.y, source.z)
@@ -65838,20 +65868,47 @@ impl Network {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
         let start = back.start else fail Failure.alone(Component.translatable("commands.place.jigsaw.failed", []))
-        let b = back.bounds else fail Failure.alone(Component.translatable("commands.place.jigsaw.failed", []))
-        // The chunks its pieces cover, read as their blocks are set, which waits for those that
-        // aren't full (CAL-478).
-        if not self.read_area_now(d, b.min_x, b.min_z, b.max_x, b.max_z) {
+        match back.bounds {
+            some(_) => {},
+            none => fail Failure.alone(Component.translatable("commands.place.jigsaw.failed", [])),
+        }
+        jp.start = some(start.copy())
+        var unloaded = false
+        for i in 0..start.pieces.len() {
+            let bb = start.pieces[i].bb
+            // Its chunks, in the order its blocks reach them, else those of its box, `x` fastest,
+            // read as they're first set or read, which waits for those that aren't full.
+            var chunks = if i < back.piece_chunks.len() { back.piece_chunks[i].copy() } else { List<(i32, i32)>() }
+            if i >= back.piece_chunks.len() {
+                for cz in (bb.min_z >> 4)..(bb.max_z >> 4) + 1 {
+                    for cx in (bb.min_x >> 4)..(bb.max_x >> 4) + 1 {
+                        chunks.push((cx, cz))
+                    }
+                }
+            }
+            var covered = bb
+            for (cx, cz) in chunks {
+                if not self.read_now(d, ChunkPos { x: cx, z: cz }) {
+                    unloaded = true
+                }
+                covered = Bounds { min_x: covered.min_x.min(cx << 4), min_y: covered.min_y, min_z: covered.min_z.min(cz << 4), max_x: covered.max_x.max((cx << 4) + 15), max_y: covered.max_y, max_z: covered.max_z.max((cz << 4) + 15) }
+            }
+            if unloaded {
+                break
+            }
+            let (cx, cz, reach) = region_about(covered)
+            jp.piece = some(i)
+            _ = self.levels[d].placed(GenPlacement.Jigsaw(jp.copy()), x, y, z, cx, cz, reach, mut lines)
+            for e in lines {
+                self.logs.push(e.copy())
+            }
+            lines.clear()
+            self.add_placed_entities(d)
+        }
+        self.heard_now(d)
+        if unloaded {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
-        let (cx, cz, reach) = region_about(b)
-        jp.start = some(start.copy())
-        _ = self.levels[d].placed(GenPlacement.Jigsaw(jp), x, y, z, cx, cz, reach, mut lines)
-        for e in lines {
-            self.logs.push(e.copy())
-        }
-        self.add_placed_entities(d)
-        self.heard_now(d)
         let args: List<Argument> = [Argument.Number(Tag.Int(x)), Argument.Number(Tag.Int(y)), Argument.Number(Tag.Int(z))]
         self.success(source, Component.translatable_args("commands.place.jigsaw.success", args), true)
         return 1
@@ -66168,6 +66225,12 @@ impl Network {
             var made = List<Mob>()
             if finalize {
                 let (bx, by, bz) = (mth_floor(mob.living.body.x), mth_floor(mob.living.body.y), mth_floor(mob.living.body.z))
+                // A cat's variant reads the structures referenced at its chunk, its all-black
+                // one's `minecraft:structure` condition first as the highest priority,
+                // `getStructureWithPieceAt`, here on the server's thread (CAL-555).
+                if species == CAT {
+                    self.levels[d].read_references_now(ChunkPos { x: bx >> 4, z: bz >> 4 })
+                }
                 let biome = self.levels[d].biome(bx, by, bz)
                 let local = self.difficulty_at(d, bx, bz)
                 let today = self.clock.date_time(unsafe { self.clock.local_offset() })
