@@ -18158,6 +18158,7 @@ impl Network {
         es.list.forgive_dead_players = self.world.forgive_dead_players
         es.list.border = some(self.border_of(d))
         es.list.max_y = self.world.dims[d].min_y + self.world.dims[d].height - 1
+        es.list.logical_top = some(self.world.dims[d].min_y + self.world.dims[d].logical_height - 1)
         es.list.pvp = self.world.pvp
         // Whether its nether portals may take what's in them where they lead,
         // `isAllowedToEnterPortal`: into the Nether only where
@@ -20597,6 +20598,20 @@ impl Network {
                 self.items = some(items)
                 return worn
             },
+            Shown.ArmorWore((slot, amount, kind)) => {
+                // A wolf's or a horse's armor worn by a hurt, `hurtArmor` (CAL-487).
+                self.send_level_events(d)
+                let items = self.items.take() else return es
+                var all = es
+                if let lent = all.list.lend_mob(id) {
+                    var mob = lent
+                    let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
+                    self.armor_wear(seen, d, mut mob.living, slot, amount, kind, items)
+                    all.list.give_back_mob(mob)
+                }
+                self.items = some(items)
+                return all
+            },
             Shown.StandBroken(b) => {
                 self.send_level_events(d)
                 let items = self.items.take() else return es
@@ -20768,6 +20783,27 @@ impl Network {
                     self.post_by_entity(d, "minecraft:entity_dismount", at, by)
                 }
                 return all
+            },
+            Shown.Ejected => {
+                // `ejectPassengers` of the mob (CAL-487), last first: each off it, `stopRiding`,
+                // with `ENTITY_DISMOUNT` where it is, made by the rider, and put where it gets
+                // off then and there, `dismountVehicle`, the mob taken as still there.
+                var all = es
+                var was: (f64, f64, f64)? = none
+                if let b = all.list.bounds_of(id) {
+                    was = some(((b.min_x + b.max_x) / 2.0, b.min_y, (b.min_z + b.max_z) / 2.0))
+                }
+                let riders = all.list.passengers_of(id)
+                var k = riders.len()
+                while k > 0 {
+                    k -= 1
+                    let by = all.list.event_source(riders[k])
+                    all.list.leave_present(riders[k])
+                    if let at = was {
+                        self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+                    }
+                }
+                return self.seat_in(all, d)
             },
             Shown.Barter(b) => {
                 // A piglin's barter (CAL-200), `getBarterResponseItems`: `gameplay/piglin_bartering`
@@ -30730,16 +30766,45 @@ impl Network {
 
     // `Wolf.actuallyHurt`'s wear of its armor by the hurts the mob `mob` of the level `d` took,
     // `hurtAndBreak`, shown as they were taken, worn now, before its damage event, as vanilla wears
-    // it in `actuallyHurt`, its cracks heard and its break sent those who see it, `seen` (CAL-201).
+    // it in `actuallyHurt`, its cracks heard and its break sent those who see it, `seen` (CAL-201);
+    // and a wolf's or a horse's armor worn by what it took, `hurtArmor`, as `armor_wear` has it
+    // (CAL-487).
     fn wear_body_now(mut self, d: usize, seen: List<i32>, mob: mut Mob, items: ItemCodecs) {
-        while let n = mob.living.take_body_wear() {
-            self.wear_living(seen.copy(), d, mut mob.living, BODY_SLOT, n, items)
+        while let (n, kind) = mob.living.take_body_wear() {
+            if let k = kind {
+                self.armor_wear(seen.copy(), d, mut mob.living, BODY_SLOT, n, k, items)
+            } else {
+                self.wear_living(seen.copy(), d, mut mob.living, BODY_SLOT, n, items)
+            }
+        }
+    }
+
+    // `doHurtEquipment`'s wear of what the living entity `living` of the level `d` wears in the
+    // slot `slot` by `amount` as a hurt of the damage type `kind` took it (CAL-487): where it's
+    // worn by hurts, `Equippable.damageOnHurt`, and not resistant to the type, `canBeHurtBy`, as
+    // `wear_living` wears it, but with no wolf armor's cracks heard, as only `Wolf.actuallyHurt`
+    // hears them.
+    fn armor_wear(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, amount: i32, kind: i32, items: ItemCodecs) {
+        let stack = living.equipment[slot].copy() else return
+        let Tag.Compound(e) = items.component(stack.copy(), String("minecraft:equippable")) ?? Tag.End else return
+        let on_hurt = if e.contains("damage_on_hurt") { (e["damage_on_hurt"].number_int() ?? 1) != 0 } else { true }
+        var resistant = false
+        if let lf = self.living_facts {
+            resistant = resists(items.component(stack, String("minecraft:damage_resistant")), lf.damage, kind)
+        }
+        if on_hurt and not resistant {
+            self.wear_living_as(seen, d, mut living, slot, amount, items, false)
         }
     }
 
     // `wear_mob`'s wear of what the living entity `living` of the level `d` wears in the slot
     // `slot`, lent out of its entities, its break event sent those who see it, `seen` (D442).
     fn wear_living(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, amount: i32, items: ItemCodecs) {
+        self.wear_living_as(seen, d, mut living, slot, amount, items, true)
+    }
+
+    // `wear_living`, a wolf's armor's cracks heard where `cracks` (CAL-487).
+    fn wear_living_as(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, amount: i32, items: ItemCodecs, cracks: bool) {
         let id = living.body.id
         let stack = living.equipment[slot].copy() else return
         let change = durability_change(stack.copy(), amount, items, false, mut self.levels[d])
@@ -30774,7 +30839,7 @@ impl Network {
         }
         // `Wolf.actuallyHurt`'s last: its armor's cracks changed, broken or not, heard where it
         // isn't silent, and 20 armadillo scute item particles a block up (CAL-201).
-        if wolf_armor and cracks_before != cracks_after {
+        if cracks and wolf_armor and cracks_before != cracks_after {
             let (x, y, z) = (living.body.x, living.body.y, living.body.z)
             if not living.silent() {
                 self.levels[d].play_sound_from_source(String("item.wolf_armor.crack"), x, y, z, living.body.sound_source, 1.0f32, 1.0f32)
@@ -32695,6 +32760,7 @@ impl Network {
             flying: c.player.abilities.flying,
             on_ground: c.player.on_ground,
             shoulder_free: c.player.shoulder_left == none or c.player.shoulder_right == none,
+            shoulders_free: (if c.player.shoulder_left == none { 1 } else { 0 }) + (if c.player.shoulder_right == none { 1 } else { 0 }),
             in_powder_snow: in_powder_snow(c),
             steers_pigs: stack_item(held_in(c, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:carrot_on_a_stick",
             steers_striders: stack_item(held_in(c, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:warped_fungus_on_a_stick",
@@ -40097,8 +40163,8 @@ impl Network {
     }
 
     // `ServerPlayer.respawnEntityOnShoulder` (CAL-201): what sat on the player `con`'s shoulder
-    // made from `tag`, `EntityType.create`, theirs where it's a tame animal, `setOwner`, put 0.7
-    // above their feet and added, `addWithUUID`.
+    // made from `tag`, `EntityType.create`, a mob or anything else (CAL-487), theirs where it's a
+    // tame animal, `setOwner`, put 0.7 above their feet and added, `addWithUUID`.
     fn shoulder_respawn(mut self, d: usize, tag: Tag, con: mut Connection) {
         let Tag.Compound(c) = tag else return
         if not c.contains("id") {
@@ -40106,7 +40172,26 @@ impl Network {
         }
         let Tag.Str(kind) = c["id"].copy() else return
         let species = species_named(kind) else {
-            self.levels[d].unimplemented(String("Something but a mob on a shoulder"))
+            // What isn't a mob, read as a chunk reads it at 0.7 above their feet, `setPos`, and
+            // added where its UUID isn't loaded, `addWithUUID`, and seen by them too (CAL-487).
+            var placed = c.copy()
+            placed.insert(String("Pos"), Tag.List([Tag.Double(con.player.x), Tag.Double(con.player.y + f64(0.7f32)), Tag.Double(con.player.z)]))
+            var lines = List<Entry>()
+            let got = self.entity_from(d, placed, mut lines)
+            for e in lines {
+                self.logs.push(e.copy())
+            }
+            let made = got else return
+            if let b = read_body(made) {
+                if self.uuid_loaded(d, b.uuid) {
+                    return
+                }
+            }
+            let id = read_id(made)
+            self.add_read(d, made)
+            if let seen = id {
+                self.item_sees(d, seen, mut con)
+            }
             return
         }
         var lines = List<Entry>()
@@ -53565,14 +53650,31 @@ impl Network {
         let me = con.player.entity_id
         let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
         let es = self.take_entities(d)
-        var found = List<(i32, bool)>()
+        var found = List<(i32, bool, (i64, i64)?)>()
         for id in es.list.find_living_and_players(around, target) {
-            found.push((id, es.list.is_player(id)))
+            found.push((id, es.list.is_player(id), es.list.tame_owner_of(id)))
         }
         self.put_entities(d, es)
         var out = List<Swept>()
-        for (id, player) in found {
+        for (id, player, owner) in found {
             if not player {
+                // Not a pet of theirs or of a player of their team here, `isAlliedTo`, as
+                // `TamableAnimal.considersEntityAsAlly` and its owner's team, `getTeam`, have it
+                // (CAL-487).
+                if let u = owner {
+                    if let p = con.profile {
+                        if p.id.most == u.0 and p.id.least == u.1 {
+                            continue
+                        }
+                    }
+                    if let s = self.slot_of_uuid(d, u) {
+                        if let oc = self.connections[s] {
+                            if self.allied(con, oc) {
+                                continue
+                            }
+                        }
+                    }
+                }
                 out.push(Swept.Living(id))
                 continue
             }
@@ -54487,6 +54589,24 @@ impl Network {
                 }
             }
             copper_done = mob.copper_interact(item.copy(), axe, shearable, (con.player.x, con.player.y, con.player.z))
+        }
+        // A wolf's or a cat's collar dye, `#wolf_collar_dyes` or `#cat_collar_dyes`, and the colour
+        // of its `dye` component, `DataComponents.DYE` (CAL-487).
+        mob.held_collar_dye = -2
+        if mob.species == WOLF or mob.species == CAT {
+            if let s = held {
+                if let items = self.items {
+                    let dyes = if mob.species == WOLF { "#minecraft:wolf_collar_dyes" } else { "#minecraft:cat_collar_dyes" }
+                    if let id = items.builtin_id("item", held_name(some(s.copy()))) {
+                        if items.holder_set_has("item", Tag.Str(String(dyes)), id) {
+                            mob.held_collar_dye = match items.component(s.copy(), String("minecraft:dye")) {
+                                some(Tag.Str(color)) => dye_id(color.trim_prefix("minecraft:")) ?? -1,
+                                _ => -1,
+                            }
+                        }
+                    }
+                }
+            }
         }
         var done = if let name = tag_name { mob.named_by(name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary) }
         // A copper golem's waxing's level event, before its sound (CAL-317).

@@ -49,7 +49,7 @@ import world.cloud.{Dose}
 import world.collision.{Aabb, CollisionBlocks}
 import world.combat.{CombatEntry, CombatTracker, WATER_FALL}
 import world.consume_effects.{ConsumeEffect, death_effects}
-import world.digging.{shrunk, value_effect}
+import world.digging.{java_int, shrunk, value_effect}
 import registry.builtin.{builtin_entries}
 import world.effects.{ABSORBS, ABSORPTION, ActiveEffect, CONDUIT_POWER, HASTE, MINING_FATIGUE, DOLPHINS_GRACE, EffectFacts, GLOWING, HARMS_NOW, HEALS, HEALS_NOW, INFESTED, INVISIBILITY, JUMP_BOOST, LEVITATION, MAGIC_HURT, NO_HURT, OOZING, POISON, POISONS, REGENERATION, RESISTANCE, SLOW_FALLING, WEAKNESS, WEAVING, WIND_CHARGED, WITHER, WITHERS, WITHER_HURT, effect_facts, effect_names, jump_boost_power}
 import world.damage.{ALWAYS_KILLS_ARMOR_STANDS, BURNS_ARMOR_STANDS, BYPASSES_ARMOR, BYPASSES_WOLF_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, CAN_BREAK_ARMOR_STAND, Damage, DamageTypes, IGNITES_ARMOR_STANDS, IS_EXPLOSION, IS_FALL, IS_FIRE, IS_FREEZING, NO_ANGER, NO_IMPACT, NO_KNOCKBACK, WITCH_RESISTANT_TO}
@@ -401,6 +401,10 @@ pub enum Shown {
     /// What it wears in a slot worn by so much, which its level does with its random,
     /// `hurtAndBreak`, as the sun wears an undead mob's helmet (D437).
     Wore((usize, i32))
+    /// What it wears in a slot worn by so much as a hurt of the damage type took it, its armor's,
+    /// `doHurtEquipment`, which its level does where it's worn by hurts, `damageOnHurt`, and not
+    /// resistant to the type, `canBeHurtBy` (CAL-487).
+    ArmorWore((usize, i32, i32))
     /// An armor stand's breaking, what its level does of it, `StandBreak` (D441).
     StandBroken(StandBreak)
     /// A mob's swing of a hand, by `InteractionHand`'s ID, with its `SwingAnimation`, its type's ID
@@ -618,6 +622,9 @@ pub enum Shown {
     Mount(i32)
     /// A mob getting off the entity it rides, `stopRiding` (CAL-200).
     Dismount(i32)
+    /// What rides a mob off it, `ejectPassengers`, last first, though it's marked gone since, as
+    /// a bee's going into its hive has it (CAL-487).
+    Ejected
     Composted((i32, i32, i32, u32, bool))
     /// An arrow's hits on the entities its way met this step, the nearest first, which its level
     /// deals before its tick goes on (CAL-159).
@@ -1239,6 +1246,9 @@ pub struct LivingFacts {
     /// would walk to and a sheep eats; what a sheep eats where it stands, `#edible_for_sheep`;
     /// and what an enderman may take, `#enderman_holdable` (CAL-159).
     pub grass_block: u32
+    /// Mycelium, by its ID, which a mooshroom would walk to, `MushroomCow.getWalkTargetValue`
+    /// (CAL-487).
+    pub mycelium: u32
     pub sheep_food: BlockSet
     pub enderman_holdable: BlockSet
     /// What speeds a zombie villager's cure, `#speeds_up_zombie_villager_curing` (CAL-175).
@@ -1460,6 +1470,7 @@ impl LivingFacts {
             follow_range: attribute("follow_range"),
             step_height: attribute("step_height"),
             grass_block: f.block_named(String("minecraft:grass_block")) ?? u32.MAX,
+            mycelium: f.block_named(String("minecraft:mycelium")) ?? u32.MAX,
             sheep_food: f.tag_or_empty(String("minecraft:edible_for_sheep")),
             enderman_holdable: f.tag_or_empty(String("minecraft:enderman_holdable")),
             curing: f.tag_or_empty(String("minecraft:speeds_up_zombie_villager_curing")),
@@ -1659,6 +1670,8 @@ pub struct Living {
     /// A horse's or donkey's landing sound, a foal's its own, kept by its tick, where it falls as
     /// `AbstractHorse.causeFallDamage` has it (CAL-179).
     pub horse_land: String? = none
+    /// Whether it falls as a llama, `Llama.causeFallDamage` (CAL-487).
+    pub llama_fall: bool = false
     /// A breeze's landing sound, played before the rest of a fall past 3 blocks,
     /// `Breeze.causeFallDamage` (CAL-207).
     pub fall_land: String? = none
@@ -1732,6 +1745,9 @@ pub struct Living {
     /// Whether it's a witch, which takes none of its own damage and 15% of magic's and thorns',
     /// `Witch.getDamageAfterMagicAbsorb` (CAL-159).
     pub magic_resistant: bool = false
+    /// Whether what its armor takes wears what it wears in its body slot, `hurtArmor`: a wolf's
+    /// and a horse's (CAL-487).
+    pub body_armor_hurts: bool = false
     /// Whether its kind never freezes, `canFreeze`: a skeleton's own, `Skeleton`'s, and those in
     /// `#freeze_immune_entity_types`, of which Calcite makes the stray (CAL-175).
     pub cold_proof: bool = false
@@ -2327,6 +2343,12 @@ impl Living {
         var resisted = 0.0f32
         var damage = amount
         if not types.is(d.kind, BYPASSES_ARMOR) {
+            // A wolf's and a horse's body armor worn first, `hurtArmor`'s `doHurtEquipment`, by
+            // `(int) max(1, damage / 4)` where it's hurt by any, which its level does where it's
+            // worn by hurts and not resistant to the type, `ArmorWore` (CAL-487).
+            if self.body_armor_hurts and damage > 0.0f32 and BODY_SLOT < self.equipment.len() and self.equipment[BODY_SLOT] != none {
+                self.show(Shown.ArmorWore((BODY_SLOT, java_int((damage / 4.0f32).max(1.0f32)), d.kind)), heard)
+            }
             let armor = f32.nearest(f64(floor(self.attributes.value(lf.armor))))
             let toughness = f32.nearest(self.attributes.value(lf.armor_toughness))
             if ward.armor.is_empty() {
@@ -2387,18 +2409,28 @@ impl Living {
         return (resisted, original - damage)
     }
 
-    /// The wear of its body armor a hurt it took showed, `Shown.Wore`, taken out of what it shows,
-    /// for its level to wear it before its damage event; none where there's none (CAL-201).
-    pub fn take_body_wear(mut self) -> i32? {
+    /// The wear of its body armor a hurt it took showed, `Shown.Wore`, or `Shown.ArmorWore` with
+    /// the hurt's damage type (CAL-487), taken out of what it shows, for its level to wear it
+    /// before its damage event; none where there's none (CAL-201).
+    pub fn take_body_wear(mut self) -> (i32, i32?)? {
         for i in 0..self.shown.len() {
+            var found: (i32, i32?)? = none
             if let Shown.Wore((slot, n)) = self.shown[i] {
                 if slot == BODY_SLOT {
-                    _ = self.shown.remove(i)
-                    if i < self.shown_after.len() {
-                        _ = self.shown_after.remove(i)
-                    }
-                    return some(n)
+                    found = some((n, none))
                 }
+            }
+            if let Shown.ArmorWore((slot, n, kind)) = self.shown[i] {
+                if slot == BODY_SLOT {
+                    found = some((n, some(kind)))
+                }
+            }
+            if found != none {
+                _ = self.shown.remove(i)
+                if i < self.shown_after.len() {
+                    _ = self.shown_after.remove(i)
+                }
+                return found
             }
         }
         return none
@@ -4294,6 +4326,9 @@ impl Living {
         if let land = self.horse_land.copy() {
             return self.horse_fall(lf, f, blocks, land, fell, modifier, stalagmite, mut sounds)
         }
+        if self.llama_fall {
+            return self.llama_fall_damage(lf, f, blocks, fell, modifier, stalagmite, mut sounds)
+        }
         var effective = fell
         if let at = self.impulse_at {
             let (_, iy, _) = at
@@ -4357,6 +4392,29 @@ impl Living {
             Wings.Vex => ticks % 4 == 0,
             Wings.Phantom => (self.body.id * 3 + ticks) % 25 == 0,
         }
+    }
+
+    // `Llama.causeFallDamage` (CAL-487): how much it's hurt, `calculateFallDamage`, with no
+    // impulse's grace and no landing or fall sound of its own; where it's any, from 6 blocks its
+    // hurt, kept for it to deal as its move ends, and its riders' share of the fall,
+    // `propagateFallToPassengers`; then, from any height, the block's fall sound below it,
+    // `playBlockFallSound`. Whether any hurt was worked out, from any height, as a honey block
+    // asks.
+    fn llama_fall_damage<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, blocks: B, fell: f64, modifier: f32, stalagmite: bool, sounds: mut List<EntitySound>) -> bool {
+        let damage = if self.fall_immune { 0 } else { floor(self.fall_power(lf, fell) * f64(modifier) * self.attributes.value(lf.fall_multiplier)) }
+        if damage <= 0 {
+            return false
+        }
+        if fell >= 6.0 {
+            self.fall_hurt = some(FallHurt { stalagmite: stalagmite, amount: f32.nearest(f64(damage)), fell: fell, heard: sounds.len(), shown: self.shown.len() })
+            self.show(Shown.PassedFall((fell, modifier, stalagmite)), sounds.len())
+        }
+        let below = blocks.collision_state(floor(self.body.x), floor(self.body.y - f64(0.2f32)), floor(self.body.z)) ?? 0
+        if not self.silent() and not f.is_air(below) {
+            let (name, volume, pitch) = lf.fall_sound(below)
+            self.play(mut sounds, name, volume * 0.5f32, pitch * 0.75f32)
+        }
+        return true
     }
 
     // `applyMovementEmissionAndPlaySound`: how far it's gone, up and down too on what's climbable;
