@@ -18014,7 +18014,7 @@ impl Network {
                 continue
             }
             let (tx, tz) = (m.living.body.x, m.living.body.z)
-            let source = Damage { kind: kind, cause: id, direct: id, at: some((fx, fy, fz)), knock: some((tx - fx, tz - fz)) }
+            let source = Damage { kind: kind, cause: id, direct: id, at: some((fx, fy, fz)), knock: some((tx - fx, tz - fz)), cause_uuid: some(uuid) }
             let (back, _, _) = self.shoot_mob(all, d, target, source, hurt.damage, some(falling.copy()), some(falling.copy()), false, false, none)
             all = back
         }
@@ -19394,6 +19394,22 @@ impl Network {
                         s.set_color(RED_WOOL)
                     }
                     all.list.give_back_mob(s)
+                }
+                return all
+            },
+            Shown.ReleasePoi((dimension, at, kinds)) => self.release_poi_in(dimension, at, kinds),
+            Shown.IronGolemGift(golem) => {
+                // The poppy an iron golem gave a copper golem, `OfferFlowerGoal.stop` (CAL-488):
+                // its equip sound heard at once, then its game event.
+                self.send_level_events(d)
+                let items = self.items.take() else return es
+                var all = es
+                var sounds = List<EntitySound>()
+                let after = all.list.golem_gift(golem, items, mut sounds)
+                self.items = some(items)
+                _ = self.play_until(d, sounds, 0, sounds.len())
+                for s in after {
+                    all = self.show_one(all, d, golem, s)
                 }
                 return all
             },
@@ -29765,13 +29781,53 @@ impl Network {
         }
         self.put_entities(d, es)
         villager.pois = some(self.levels[d].lend_pois())
+        let had = villager.living.shown.len()
         villager.release_all_pois()
         if let pois = villager.pois.take() {
             self.levels[d].give_back_pois(pois)
         }
+        // Those in other dimensions given back by their levels, as it releases them (CAL-488).
+        var kept = List<Shown>()
+        var kept_after = List<usize>()
+        for k in 0..villager.living.shown.len() {
+            if k >= had {
+                if let Shown.ReleasePoi((dimension, at, kinds)) = villager.living.shown[k] {
+                    self.release_poi_in(dimension.copy(), at, kinds)
+                    continue
+                }
+            }
+            kept.push(villager.living.shown[k].copy())
+            kept_after.push(villager.living.shown_after[k])
+        }
+        villager.living.shown = kept
+        villager.living.shown_after = kept_after
         var back = self.take_entities(d)
         back.list.give_back_mob(villager)
         self.put_entities(d, back)
+    }
+
+    // `Villager.releasePoi` of a point of interest in another dimension (CAL-488): where that
+    // dimension's level is, its point of interest at `at` of one of the types `kinds` holds, as
+    // `world.poi`'s bits, given a ticket back, `release`. One whose chunk's points of interest
+    // aren't read yet, which vanilla reads then, is said to be missing.
+    fn release_poi_in(mut self, dimension: String, at: (i32, i32, i32), kinds: u32) {
+        for d in 0..self.world.dims.len() {
+            if self.world.dims[d].id.to_string() != dimension or d >= self.levels.len() {
+                continue
+            }
+            let (x, y, z) = at
+            let pos = BlockPos { x: x, y: y, z: z }
+            var pois = self.levels[d].lend_pois()
+            let known = pois.knows(pos.chunk())
+            if known and pois.exists(pos, types_of(kinds)) {
+                _ = pois.release(pos)
+            }
+            self.levels[d].give_back_pois(pois)
+            if not known {
+                self.levels[d].unimplemented(String("A villager's giving back a point of interest's ticket in another dimension where its chunk's points of interest aren't read, releasePoi"))
+            }
+            return
+        }
     }
 
     // `Villager.tellWitnessesThatIWasMurdered(who)` of the dying villager `villager` of the level
@@ -30860,8 +30916,11 @@ impl Network {
     // lamb of its parent's colour mixed with itself; a baby, `setBaby`, a zombie's its own way; at
     // its parent's place facing south and level, `snapTo`; named as the egg is, where it is,
     // `applyComponentsFromItemStack`; and added, `addFreshEntityWithPassengers`, seen by the player
-    // `con` too. Then a kit trusts them, `Fox.onOffspringSpawnedFromEgg` (CAL-311).
-    fn egg_baby(mut self, d: usize, b: Bred, name: Tag?, loot: bool, con: mut Connection) {
+    // `con` too. Then a kit trusts them, `Fox.onOffspringSpawnedFromEgg` (CAL-311). A villager's
+    // of the type its parent drew, the biome's at its block where it drew that, with no
+    // profession and its data final, `Villager.getBreedOffspring`, then of the egg's type where
+    // it has one, `villager_variant` (CAL-488).
+    fn egg_baby(mut self, d: usize, b: Bred, name: Tag?, villager_variant: Tag?, loot: bool, con: mut Connection) {
         if not self.mob_facts_ready() {
             return
         }
@@ -30877,12 +30936,27 @@ impl Network {
             self.living_facts = some(lf)
             return
         }
+        var villager_type = b.variant
+        if villager_type < 0 {
+            if let (bx, by, bz) = b.block {
+                villager_type = facts.villager_type(self.levels[d].biome(bx, by, bz))
+            }
+        }
         var baby = Mob.made(lf, facts, b.species, b.kind, id, seed, b.x, b.y, b.z)
         self.mob_facts = some(facts)
         self.living_facts = some(lf)
         if zombie_kind(b.species) {
             baby.set_zombie_baby(true)
             baby.can_pick_up_loot = loot
+        } else if b.species == VILLAGER {
+            baby.born_villager(villager_type)
+            if let v = villager_variant {
+                var parts = JavaHashMap<String, Tag>()
+                parts.insert(String("minecraft:villager/variant"), v.copy())
+                var unheard = List<String>()
+                baby.take_item_components(parts, mut unheard)
+            }
+            baby.set_age(-24000)
         } else if let bases = b.foal_bases {
             // A foal's attributes and coat, or a llama's strength and variant, a trader llama's
             // kept, `makeNewLlama` (CAL-319).
@@ -53087,10 +53161,12 @@ impl Network {
         }
         if let born = hatched {
             var egg_name: Tag? = none
+            var egg_variant: Tag? = none
             if let s = held {
                 egg_name = self.stack_component(s.copy(), String("minecraft:custom_name"))
+                egg_variant = self.stack_component(s.copy(), String("minecraft:villager/variant"))
             }
-            self.egg_baby(d, born, egg_name, hatch_loot, mut con)
+            self.egg_baby(d, born, egg_name, egg_variant, hatch_loot, mut con)
         }
         if mooshroom_shorn {
             self.shear_mooshroom(d, id, held.copy(), mut con)
