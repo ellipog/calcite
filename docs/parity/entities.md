@@ -6,35 +6,25 @@ Every row was checked in Calcite's code. Entity types Calcite runs in full are l
 |---|---|---|---|
 | **Markers, interactions and displays** | | | |
 | **Tameables** | | | |
-| `Consumable.onConsume` for a fox (instant potion effects, riding) | A fox eating something whose `potion_contents` has an instant effect (healing, harming, saturation) reports `Shown.Missing` for it, as mobs take no instant effects yet. A fox riding something as it eats chorus fruit reports `Shown.Missing` instead of getting off and teleporting. | src/world/mob.calx:27550 (`fox_eats`), :27625 (`fox_teleport`) | s |
-| `CatRelaxOnOwnerGoal.giveMorningGift` (holder in another level) | A cat whose leash holder is in another dimension teleports about its own block instead of its holder's, and reports `Shown.Missing`. | src/world/mob.calx:30644 (`cat_gift`) | xs |
+| `TeleportRandomlyConsumeEffect.apply` for a fox riding something | A fox riding something as it eats chorus fruit reports `Shown.Missing` instead of getting off and teleporting. Vanilla's `stopRiding` puts it where it gets off, `dismountVehicle`, partway through its tick, and its tries start from there; Calcite works out where a mob gets off only as the next entity's tick begins. | src/world/mob.calx (`fox_teleport`) | s |
 | **Golems and helpers** | | | |
-| `HappyGhast.continuousHeal` (`isInClouds`) | The clouds are read as the dimension's layers give them, `visual/cloud_color`'s alpha and `visual/cloud_height` (CAL-620), not spatially interpolated over the biomes about it; no vanilla biome sets either, so only a pack's biome that does is missed | src/world/mob.calx:21732 (`happy_ghast_heal`); src/world/environment.calx | s |
 | **Villagers and traders** | | | |
-| `AssignProfessionFromJobSite` with a job site in another dimension; `Villager.releasePoi` and `GoToPotentialJobSite.stop` where that dimension's POI chunk isn't read | A villager with no profession within 2 of a potential job site whose memory is in another dimension doesn't take that site's profession: the brain tick would need the other level's POI type and a `refreshBrain` mid-tick (`Shown.Missing`). A ticket given back in another dimension (`ReleasePoi`) is dropped with a `Missing` notice when that level hasn't read the chunk's POIs, which vanilla reads then. | src/world/mob.calx:15416; src/server/network.calx:28416 (`release_poi_in`) | xs |
+| `AssignProfessionFromJobSite`, `Villager.releasePoi` and `GoToPotentialJobSite.stop` where another dimension's POI chunk isn't read | A villager taking a profession at a job site in another dimension gets no profession, and a ticket given back there (`ReleasePoi`) is dropped, each with a `Missing` notice, when that level hasn't read the chunk's POIs, which vanilla reads then. | src/server/network.calx (`poi_type_in`, `release_poi_in`) | xs |
 | **Raids** | | | |
 | **Monsters: undead and common** | | | |
 | **Monsters: special** | | | |
 | **Nether mobs** | | | |
-| `Shulker.onPeekAmountChange` (push) of a player riding with it | A player riding the same vehicle as an opening shulker is pushed; `isPassengerOfSameVehicle` should leave them, as `peek_push` leaves entities. | src/server/network.calx (`Shown.PeekPush`) | xs |
 | **Illagers** | | | |
 | **Bosses** | | | |
-| `EnderDragon` phase without its tick | An unknown phase reports `Shown.Missing("An ender dragon's phase {phase}, its tick and its flight")` (only reachable from a bad saved phase). | src/world/mob.calx:35009 | xs |
-| `WitherBoss.aiStep` powered particles (`level.random`) | With no level random lent, its 1-in-4 particle draw uses a throwaway random and reports `Shown.Missing` (RNG parity only). | src/world/mob.calx:8659-8670 | xs |
 | **Shared mob mechanics** | | | |
-| `Brain` tick without the level's random | Any brain mob ticked with no level random lent reports `Shown.Missing("A brain's tick without its level's random")` (RNG parity only). | src/world/mob.calx:12281 | xs |
 | **Non-mob entities** | | | |
-| `AbstractBoat` leash (`Leashable.restoreLeashFromSave`) | A boat whose saved leash points at a knot position doesn't make the knot there, and a boat leashed while it rides something doesn't get off. Both reported. | src/world/boat.calx:474-480 | xs |
-| `ArmorStand` hurt and effects | Reported as missing: post-attack enchantment effects of its equipment when an arrow or an ender dragon's wing or head strike hits it, and an enchanted spear's effects when a mob stabs it. | src/server/network.calx:25073, :20928, :72106 | xs |
-| `ThrownTrident` riptide (`Player.checkAutoSpinAttack`, `TridentItem.releaseUsing`) | A spin's trident moved out of the hand it was used from during the spin isn't worn by its hit; reported. Vanilla wears the same stack wherever it went. | src/server/network.calx (`attack_after`) | xs |
-| `ThrownEnderpearl.onHit` across dimensions | A pearl whose owner isn't a player doesn't bring that owner from another dimension, and an End portal doesn't keep a pearl whose owner hasn't seen the credits. Both reported. | src/server/network.calx:69877, :38586 | xs |
-| `FallingBlockEntity` `TileEntityData` on landing | Merged into the block entity it places and loaded, but where Calcite can't load that block entity's type yet, it's reported. | src/server/network.calx:17131 | xs |
+| `ArmorStand` hurt and effects | Reported as missing: post-attack enchantment effects of its equipment when an arrow a player shot or no one shot hits it, and their effects on the arrow of a mob's that hit it, `DAMAGING_ENTITY`; and an enchanted spear's effects when a mob stabs it. A mob's arrow and an ender dragon's wing or head strike do them, `stand_worn_on_mob`. | src/server/network.calx (`arrow_post_attack`'s stand branch, `mob_stab_stand`, `stand_worn_on_mob`) | xs |
+| `ThrownTrident` riptide (`Player.checkAutoSpinAttack`, `TridentItem.releaseUsing`) | A spin's trident is followed through hotbar changes and hand swaps, but one a click or a drop took out of its slot during the spin is reported. Vanilla wears the same stack: nothing where the click or drop split it off, `ItemStack.split`, and the stack itself where a swap click moved it whole. | src/server/network.calx (`attack_after`) | xs |
 | `AreaEffectCloud` `custom_particle` of a vibration toward an entity | A vibration particle whose destination is an entity, read back as only its UUID, can't be written to the client; Calcite reports it and keeps the cloud's own color. Vanilla's stream codec throws on it. | src/server/network.calx:33472, :33515 | xs |
-| `Entity.teleport` (`/tp`) to another dimension of kept types | A mannequin or another type Calcite keeps but doesn't run can't be read again in the target dimension, so the teleport fails and reports. | src/server/network.calx:39246 | xs |
 | **Riding and vehicles** | | | |
 | **Spawning** | | | |
 | **Attributes** | | | |
-| `Entity.setPosRaw` → `updateWaypoint` for mobs and armor stands | A mob's or armor stand's waypoint is looked at again once, as its tick ends, not at each `setPosRaw`. Its update packets come after its tick's sounds, and one moved outside its tick (`/tp`, an enderman's teleport) isn't updated till its next tick. A non-player whose icon `/waypoint modify` changed from another dimension isn't tracked in the source's. | src/world/living.calx:3318; src/server/network.calx:18153 | xs |
+| `Entity.setPosRaw` → `updateWaypoint` for mobs and armor stands | A mob's or armor stand's waypoint is looked at again once, as its tick ends, not at each `setPosRaw`. Its update packets come after its tick's sounds, and one moved outside its tick other than by `/tp` (an enderman's teleport as it's hurt) isn't updated till its next tick. A non-player whose icon `/waypoint modify` changed from another dimension isn't tracked in the source's. | src/world/living.calx (`waypoint_at_end`); src/server/network.calx (`Shown.Waypoint`, `waypoint_moved`) | xs |
 
 ## Stale gap comments (not gaps)
 

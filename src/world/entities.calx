@@ -37,7 +37,7 @@ import world.attributes.{Attributes, Wearing, attribute_id, slot_names}
 import world.body.{Body, BodyFacts, EntitySound, push_between}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource}
-import world.brain.{Behavior, Deed, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
+import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
 import world.clip.{clip_collider, clip_including_border, widest_border}
 import world.collision.{Aabb, CollisionBlocks}
 import world.rails.{detector_box}
@@ -554,6 +554,13 @@ pub struct Entities {
     // The fishing hook whose tick stopped at the block it struck, its place in `all`, which the
     // next `tick_next` goes on with once its level's dealt what the block does of it (CAL-491).
     paused_hook: usize? = none
+    // The boat whose tick stopped before it began for the knot its leash was saved tied to, its
+    // place in `all`, which the next `tick_next` goes on with once its level's got or made the
+    // knot (CAL-676).
+    paused_boat: usize? = none
+    /// The villagers stopped for the type of the point of interest at their job site in another
+    /// dimension, and where it is, for the level to answer, `answer_job_type` (CAL-676).
+    pub job_type_asks: List<(i32, GlobalPos)> = List<(i32, GlobalPos)>()
     /// The game rule `pvp`, without which a player's arrow doesn't hit players, `canHarmPlayer`
     /// (CAL-159).
     pub pvp: bool = true
@@ -3707,6 +3714,19 @@ impl Entities {
         return self.root_vehicle(id)
     }
 
+    /// Of the players `players`, by their entity IDs, those riding with the entity `id`, their
+    /// root vehicle its own, `isPassengerOfSameVehicle` (CAL-676).
+    pub fn riding_with(self, id: i32, players: List<i32>) -> List<i32> {
+        let root = self.root_vehicle(id)
+        var out = List<i32>()
+        for p in players {
+            if self.root_of(p) == root {
+                out.push(p)
+            }
+        }
+        return out
+    }
+
     // A copy of the body of the entity `id`, where it's here and not lent.
     /// The UUID of the entity `id`, where it's here.
     pub fn uuid_of(self, id: i32) -> (i64, i64)? {
@@ -5012,6 +5032,61 @@ impl Entities {
         let e = self.all[self.at[vehicle]] else return true
         let b = body_of(e)
         return not b.removed and b.passengers.contains(rider)
+    }
+
+    /// The villager `id`'s answer to `job_type_asks`, the type `kind` of the point of interest at
+    /// its job site in another dimension, `world.poi`'s, or -1 for none, for its brain to go on
+    /// with (CAL-676).
+    pub fn answer_job_type(mut self, id: i32, kind: i32) {
+        var m = self.lend_mob(id) else return
+        m.job_type_answer = some(kind)
+        self.give_back_mob(m)
+    }
+
+    /// The yaw and pitch of the entity `id`, where portals may take it whatever it rides,
+    /// `canUsePortal(true)`, as an ender pearl in another dimension asks of what owns it,
+    /// `isAllowedToTeleportOwner` (CAL-676): not gone, and a living one alive and not asleep,
+    /// `LivingEntity`'s; never a wither, an ender dragon, a creaking bound to a heart or a fishing
+    /// hook, their own. None where it isn't here or may not go.
+    pub fn pearl_crossing(self, id: i32) -> (f32, f32)? {
+        if not self.at.contains(id) {
+            return none
+        }
+        let e = self.all[self.at[id]] else return none
+        let b = body_of(e)
+        if b.removed {
+            return none
+        }
+        let usable = match e {
+            Entity.Mob(m) => m.living.alive() and m.living.sleeping == none and m.species != WITHER_BOSS and m.species != ENDER_DRAGON and not m.creaking_bound(),
+            Entity.Stand(a) => a.living.alive(),
+            Entity.Thrown(p) => not p.bobber,
+            _ => true,
+        }
+        if not usable {
+            return none
+        }
+        return some((b.y_rot, b.x_rot))
+    }
+
+    /// What an ender pearl brought from another dimension, the entity `id` here now, as `onHit`
+    /// goes on (CAL-676): nothing fallen, `resetFallDistance`, and a living entity's impulse
+    /// forgotten, `resetCurrentImpulseContext`.
+    pub fn pearl_crossed(mut self, id: i32) {
+        var b = self.body_at(id) else return
+        b.fall = 0.0
+        self.put_body(id, b)
+        if self.is_mob(id) {
+            var m = self.lend_mob(id) else return
+            m.living.impulse_grace = 0
+            m.living.impulse_at = none
+            self.give_back_mob(m)
+        } else if self.is_stand(id) {
+            var s = self.lend_stand(id) else return
+            s.living.impulse_grace = 0
+            s.living.impulse_at = none
+            self.give_back_stand(s)
+        }
     }
 
     /// `Entity.teleport` of the entity `id`, not a player, to x, y, z by an ender pearl of its own
@@ -6359,7 +6434,14 @@ impl Entities {
     pub fn tick<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
         self.begin_tick()
         let nobody = List<Follower>()
-        while self.tick_next(u64.MAX, f, m, t, lf, codecs, blocks, min_y, fast_lava, nobody, mut sounds) {}
+        while self.tick_next(u64.MAX, f, m, t, lf, codecs, blocks, min_y, fast_lava, nobody, mut sounds) {
+            // No level here to ask another dimension's points of interest of: none there
+            // (CAL-676).
+            for (asker, _) in self.job_type_asks.copy() {
+                self.answer_job_type(asker, -1)
+            }
+            self.job_type_asks.clear()
+        }
         self.end_tick()
     }
 
@@ -6652,6 +6734,15 @@ impl Entities {
                 other => self.all[hooked_at] = some(other),
             }
             self.show_met_at(hooked_at, lf.inside_debug, f, blocks)
+            return true
+        }
+        if let knotted_at = self.paused_boat.take() {
+            self.heard = 0
+            let held = self.all[knotted_at].take() else return true
+            match held {
+                Entity.Boat(b) => self.tick_boat(knotted_at, b, f, m, t, lf, blocks, min_y, fast_lava, players, mut sounds),
+                other => self.all[knotted_at] = some(other),
+            }
             return true
         }
         // The tick that went on done, what rides it ticks next, `tickPassenger` (D708).
@@ -7400,6 +7491,22 @@ impl Entities {
         // What holds its leash, and how it's known to move, for its leash's tick (CAL-315).
         b.known = boat_known(b, players)
         b.holding = if b.tether != none { self.holding_of(b.tether.copy(), players) } else { none }
+        // Its leash saved tied to a knot that isn't there, the knot asked of its level by its
+        // fence's place before its tick, `getOrCreateKnot`, which `restoreLeashFromSave` gets or
+        // makes as its leash ticks, for it to be tied to then (CAL-676), as a mob's is; asked once.
+        if b.holding == none and not b.knot_asked {
+            if let at = b.saved_knot() {
+                b.knot_asked = true
+                let id = b.body.id
+                self.shown.push(Shown.Knotted(at))
+                self.shown_by.push(id)
+                self.shown_after.push(sounds.len())
+                self.all[i] = some(Entity.Boat(b))
+                self.heard = sounds.len()
+                self.paused_boat = some(i)
+                return
+            }
+        }
         let eject = b.tick(f, m, t, lf.damage, blocks, min_y, fast_lava, self.entity_drops, steerer, mut sounds)
         b.body.others.clear()
         // The happy ghast holding its leash by four points told, `notifyLeashHolder` (CAL-488).
@@ -9769,7 +9876,9 @@ impl Entities {
                 }
                 for p in self.away {
                     if p.id == h.id and p.object == h.object {
-                        return some(Holding { held: h, here: false, interacts: not p.dead and not p.spectator })
+                        // Where they are in their own level, which a cat's morning gift goes
+                        // about, `getLeashHolder().blockPosition()` (CAL-676).
+                        return some(Holding { held: h, here: false, interacts: not p.dead and not p.spectator, x: p.x, y: p.y, z: p.z })
                     }
                 }
                 return some(Holding { held: h, here: false, interacts: false })
@@ -10530,6 +10639,11 @@ impl Entities {
                     self.give_back_mob(other)
                 }
                 a.reaches.push((of, reached))
+            }
+            if let asked = a.job_type_asked.take() {
+                // `AssignProfessionFromJobSite`'s job site in another dimension, whose point's type
+                // its level asks that dimension's for, `answer_job_type` (CAL-676).
+                self.job_type_asks.push((id, asked))
             }
             let bred = self.keep_shown(id, mut a) or bred_before
             self.all[i] = some(Entity.Mob(a))
@@ -12202,7 +12316,7 @@ impl Entities {
     /// The ID of the entity whose tick `tick_next` begins next, of those that came into the level
     /// before `before`, none where it goes on with one it stopped or there's none (D595).
     pub fn next_up(self, before: u64) -> i32? {
-        if self.paused != none or self.paused_start != none or self.paused_use != none or self.paused_arrow != none or self.paused_hook != none {
+        if self.paused != none or self.paused_start != none or self.paused_use != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none {
             return none
         }
         var place = self.cursor
@@ -12370,6 +12484,7 @@ impl Entities {
                 Acted.CartCommand => Shown.CartCommand,
                 Acted.CartSpawner => Shown.CartSpawner,
                 Acted.KnotLeft(knot) => Shown.KnotLeft(knot),
+                Acted.Dismount(v) => Shown.Dismount(v),
                 Acted.Check => Shown.Check,
                 Acted.Redirected(r) => Shown.Redirected(r),
                 Acted.Destroyed(d) => Shown.Destroyed(d),

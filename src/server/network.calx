@@ -796,8 +796,10 @@ struct Player {
     spin_ticks: i32 = 0
     spin_damage: f32 = 0.0f32
     spin_item: Tag? = none
-    // The hand it's in, as `postHurtEnemy` wears it there (CAL-214).
-    spin_hand: i32 = 0
+    // The menu slot it's in, where `postHurtEnemy` wears it: the one it was used from, which a
+    // change of the hotbar's selection leaves it in and a swap of hands takes it from, as
+    // vanilla's is the same stack wherever it's gone (CAL-214, CAL-676).
+    spin_slot: usize = 0
     vertical_below: bool = false
     body: Living? = none
     damage_cooldown: i32 = 0
@@ -7644,6 +7646,26 @@ impl Network {
         }
     }
 
+    // `setPosRaw`'s `updateWaypoint` of the mob or armor stand `id` of the level `d`, among its
+    // entities `es`, as a command moved it outside its tick (CAL-676): past its first tick, where
+    // it transmits one, tracked where it isn't yet, as the end of its tick has it, then its links
+    // looked at again.
+    fn waypoint_moved(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+        var all = es
+        let (_, _, first, transmit, _) = all.list.waypoint_of(id) else return all
+        if first or not (transmit > 0.0) {
+            return all
+        }
+        if not all.waypoints.is_source(id) {
+            all.waypoints.add_source(id)
+        }
+        let bs = self.level_beacons(d, all)
+        var out = List<Told>()
+        all.waypoints.update_waypoint(id, bs, self.world.locator_bar, mut out)
+        self.tell_waypoints_out(out)
+        return all
+    }
+
     // `LivingEntity.onRemoval`'s `untrackWaypoint` of the entity `id`, not a player, as it's gone
     // from the level whose entities are `es` (CAL-490): each receiver linked to it told it's gone.
     fn waypoint_gone(mut self, es: mut LevelEntities, id: i32) {
@@ -10060,6 +10082,19 @@ impl Network {
                 }
             }
         }
+        // The clouds' alpha and height in each biome that sets either, which `isInClouds` reads at
+        // an entity's noise biome, `getValue(attribute, position)` with no interpolator (CAL-676).
+        var cloud_biomes = List<(i32, f32, f32)>()
+        if d < self.world.mobs.len() {
+            for b in 0..self.world.mobs[d].attributes.len() {
+                let biome = self.world.mobs[d].attributes[b].copy()
+                if self.world.dims[d].environment.sets(cloud_alpha(), biome.copy()) or self.world.dims[d].environment.sets(cloud_height(), biome.copy()) {
+                    let alpha = self.world.dims[d].environment.value_at(cloud_alpha(), biome.copy(), self.world.clocks, rain, thunder).number
+                    let height = self.world.dims[d].environment.value_at(cloud_height(), biome, self.world.clocks, rain, thunder).number
+                    cloud_biomes.push((i32.wrap(b), alpha, height))
+                }
+            }
+        }
         let sun = sun_angle()
         let sun_degrees = self.world.dims[d].environment.number(sun, self.world.clocks, rain, thunder)
         var sun_biomes = List<(i32, f32)>()
@@ -10110,6 +10145,7 @@ impl Network {
             bees_stay_in_hive: self.world.dims[d].environment.flag(bees_stay_in_hive(), self.world.clocks, rain, thunder),
             cloud_alpha: self.world.dims[d].environment.number(cloud_alpha(), self.world.clocks, rain, thunder),
             cloud_height: self.world.dims[d].environment.number(cloud_height(), self.world.clocks, rain, thunder),
+            cloud_biomes: cloud_biomes,
             eyeblossom_open: if not self.world.dims[d].environment.layered(eyeblossom_open()) { 0 } else if self.world.dims[d].environment.flag(eyeblossom_open(), self.world.clocks, rain, thunder) { 1 } else { 2 },
             monsters: self.world.spawn_rules.enemies(),
             piglins: piglins,
@@ -18649,13 +18685,13 @@ impl Network {
 
     // Whether a player of the level `d` but a spectator has a box meeting `b`, a shulker box's
     // lid's sweep, `getEntities(null, box)` with `getPistonPushReaction` (D705).
-    fn lid_players_in(self, d: usize, b: Aabb) -> bool {
+    fn lid_players_in(self, d: usize, b: Aabb, skip: List<i32>) -> bool {
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
                 continue
             }
             let c = self.connections[slot] else continue
-            if c.player.dim == d and c.player.mode != GameType.Spectator {
+            if c.player.dim == d and c.player.mode != GameType.Spectator and not skip.contains(c.player.entity_id) {
                 let pb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
                 if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                     return true
@@ -18665,18 +18701,34 @@ impl Network {
         return false
     }
 
+    // The players of the level `d` riding with its entity `id`, as `list` has them ride,
+    // `isPassengerOfSameVehicle`, which a shulker's opening doesn't push (CAL-676).
+    fn riding_with(self, d: usize, list: Entities, id: i32) -> List<i32> {
+        var ids = List<i32>()
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            let c = self.connections[slot] else continue
+            if c.player.dim == d {
+                ids.push(c.player.entity_id)
+            }
+        }
+        return list.riding_with(id, ids)
+    }
+
     // `moveCollidedEntities`' players (D705): each of the level `d`'s but spectators, whose
     // `getPistonPushReaction` is `IGNORE`, with a box meeting the lid's sweep `b`, moved by dx, dy,
     // dz on the server as `Entity.move(MoverType.SHULKER_BOX)` moves them, stopped by what they
     // hit, their steps heard and their waypoint following, as `client_move` moves them.
-    fn lid_push_players(mut self, d: usize, f: Facts, lf: LivingFacts, m: MovementStates, t: BodyFacts, b: Aabb, dx: f64, dy: f64, dz: f64, fast: bool) {
+    fn lid_push_players(mut self, d: usize, f: Facts, lf: LivingFacts, m: MovementStates, t: BodyFacts, b: Aabb, dx: f64, dy: f64, dz: f64, fast: bool, skip: List<i32>) {
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
                 continue
             }
             var con = self.connections[slot].take() else continue
             let pb = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
-            if con.player.dim == d and con.player.mode != GameType.Spectator and pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+            if con.player.dim == d and con.player.mode != GameType.Spectator and not skip.contains(con.player.entity_id) and pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                 let was = (con.player.x, con.player.y, con.player.z)
                 var body = body_of(mut con, lf, self.world.portal_delay == 0)
                 var sounds = List<EntitySound>()
@@ -18735,7 +18787,7 @@ impl Network {
             var boxes = List<Aabb>()
             var top = -f64.MAX
             if let (b, _) = lid {
-                players = self.lid_players_in(d, b)
+                players = self.lid_players_in(d, b, List<i32>())
             }
             if let p = pushed {
                 let empty = Mover { y: 0.0, fall: 0.0 }
@@ -18754,7 +18806,7 @@ impl Network {
                 }
                 self.put_entities(d, es)
                 if let (b, (dx, dy, dz)) = lid {
-                    self.lid_push_players(d, f, lf, m, t, b, dx, dy, dz, fast)
+                    self.lid_push_players(d, f, lf, m, t, b, dx, dy, dz, fast, List<i32>())
                 }
                 if let p = pushed {
                     self.piston_push_players(d, f, lf, m, t, p, boxes.copy(), top, now, fast)
@@ -18884,6 +18936,13 @@ impl Network {
         for c in wanted {
             _ = self.levels[d].pois_known(c, 0)
         }
+        // A villager stopped for the type of the point at its job site in another dimension,
+        // answered by that dimension's level before its brain goes on (CAL-676).
+        for (asker, g) in es.list.job_type_asks.copy() {
+            let kind = self.poi_type_in(g.dimension.copy(), g.pos)
+            es.list.answer_job_type(asker, kind)
+        }
+        es.list.job_type_asks.clear()
         if self.tracing {
             self.trace.push_str(es.list.trace)
             es.list.trace = String()
@@ -19134,8 +19193,8 @@ impl Network {
     // A landed falling block's `TileEntityData`, `given`, taken by the block entity it placed at x,
     // y, z of the level `d`, where there's one (CAL-490): what it saves, `saveWithoutMetadata`,
     // each of `given`'s keys put in over it, loaded, `loadWithComponents`, then changed,
-    // `setChanged` (a load that changes nothing leaves nothing to tell). Where Calcite can't load
-    // its type yet, it's said as missing.
+    // `setChanged` (a load that changes nothing leaves nothing to tell). Every vanilla type loads;
+    // only a server without its registries can't read the items in it, said as missing (CAL-676).
     fn falling_block_entity(mut self, d: usize, x: i32, y: i32, z: i32, given: JavaHashMap<String, Tag>) {
         let Tag.Compound(saved) = self.levels[d].saved_block_entity(x, y, z) ?? Tag.End else return
         var merged = saved.copy()
@@ -21062,9 +21121,10 @@ impl Network {
             },
             Shown.PeekPush((b, by)) => {
                 // A shulker opening into `b`, `onPeekAmountChange` (CAL-489): the players in the
-                // way moved first, as a shulker box lid's are, `lid_push_players`, then its
-                // entities, `peek_push`, with the level's random lent for what lands on farmland,
-                // and their steps then sent with what they showed among them.
+                // way moved first, as a shulker box lid's are, `lid_push_players`, but those riding
+                // with it, `isPassengerOfSameVehicle` (CAL-676), then its entities, `peek_push`,
+                // with the level's random lent for what lands on farmland, and their steps then
+                // sent with what they showed among them.
                 let shared = self.levels[d].shared_env() else return es
                 let Env { facts: f, .. } = shared.value
                 if not self.items_ready() or not self.living_ready(d) {
@@ -21083,9 +21143,10 @@ impl Network {
                 let fast = self.levels[d].fast_lava
                 let (dx, dy, dz) = by
                 var all = es
-                if self.lid_players_in(d, b) {
+                let riding_with = self.riding_with(d, all.list, id)
+                if self.lid_players_in(d, b, riding_with.copy()) {
                     self.put_entities(d, all)
-                    self.lid_push_players(d, f, lf, m, t, b, dx, dy, dz, fast)
+                    self.lid_push_players(d, f, lf, m, t, b, dx, dy, dz, fast, riding_with)
                     all = self.take_entities(d)
                 }
                 var sounds = List<EntitySound>()
@@ -23140,13 +23201,10 @@ impl Network {
             // main hand holds nothing.
             return self.mob_worn_on_mob(back, d, id, target)
         }
-        let worn = all.list.stand(target).living.equipment.copy()
         let stand_by = StandHurter { mob_without_griefing: not self.world.mob_griefing }
         let (back, _) = self.shoot_stand(all, d, target, source, stand_by, false, false)
-        if self.any_enchanted(worn) {
-            self.levels[d].unimplemented(String("Post-attack effects of what an armor stand wears against an ender dragon's strike"))
-        }
-        return back
+        // `doPostAttackEffects`, hurt or not: what the stand wears, against the dragon (CAL-676).
+        return self.stand_worn_on_mob(back, d, id, target, none)
     }
 
     // `MaceItem.getAttackDamageBonus` of the mob `mob`'s smash on the player `con` in the level
@@ -27486,7 +27544,17 @@ impl Network {
             }
         } else if all.list.is_stand(h.target) {
             if self.any_enchanted(all.list.stand(h.target).living.equipment.copy()) {
-                self.levels[d].unimplemented(String("Post-attack effects of what an armor stand wears against arrows"))
+                // A mob's arrow, `stand_worn_on_mob` of its owner, with the hit's context
+                // (CAL-676).
+                let mob_owner = match by {
+                    some(o) => if o.mob { some(o.id) } else { none },
+                    none => none,
+                }
+                if let owner = mob_owner {
+                    all = self.stand_worn_on_mob(all, d, owner, h.target, some(context.copy()))
+                } else {
+                    self.levels[d].unimplemented(String("Post-attack effects of what an armor stand wears against arrows no mob shot"))
+                }
             }
         }
         return self.item_source_post_attack(all, d, h, by, weapon, context, "an arrow was shot from")
@@ -31548,6 +31616,28 @@ impl Network {
         }
     }
 
+    // The type of the point of interest at `pos` in the dimension `dimension`, as `world.poi` has
+    // it, or -1 for none, `getLevel(dimension).getPoiManager().getType`, for a villager's job site
+    // there (CAL-676): none where there's no such level. One whose chunk's points of interest that
+    // level hasn't read, which vanilla reads then, is said to be missing, and none.
+    fn poi_type_in(mut self, dimension: String, pos: BlockPos) -> i32 {
+        for d in 0..self.world.dims.len() {
+            if self.world.dims[d].id.to_string() != dimension or d >= self.levels.len() {
+                continue
+            }
+            let pois = self.levels[d].lend_pois()
+            let known = pois.knows(pos.chunk())
+            let at = pois.type_at(pos)
+            self.levels[d].give_back_pois(pois)
+            if not known {
+                self.levels[d].unimplemented(String("A villager's taking a profession at a job site in another dimension where its chunk's points of interest aren't read, AssignProfessionFromJobSite"))
+                return -1
+            }
+            return at ?? -1
+        }
+        return -1
+    }
+
     // `Villager.tellWitnessesThatIWasMurdered(who)` of the dying villager `villager` of the level
     // `d`, lent out of `es` (CAL-348): each villager among its brain's visible living entities, as
     // its line of sight test finds it, `findAll(ReputationEventHandler)`, hears 25 major negative
@@ -33762,10 +33852,12 @@ impl Network {
 
     // `addPairing` of a thrown potion (D527): its `add_entity` from its tracker, with its owner's
     // entity ID, `owner`, as its data, then its values as they were last sent, its stack among
-    // them, `trackedDataValues`.
+    // them, `trackedDataValues`. A fishing hook with no owner found has its own ID as its data,
+    // `FishingHook.getAddEntityPacket` (CAL-676).
     fn pair_thrown(mut self, con: mut Connection, tr: Tracker, p: ThrownItem, owner: i32) {
         let kind = self.entity_type(p.type_name())
-        let body = tr.add_entity_with(p.body, kind, owner)
+        let data = if p.bobber and owner == 0 { p.body.id } else { owner }
+        let body = tr.add_entity_with(p.body, kind, data)
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
         self.send(mut con, ClientboundAddEntity { entity_id: p.body.id, body: body }, State.Play)
         if let values = tr.values {
@@ -35095,6 +35187,18 @@ impl Network {
             let seed = self.entity_seed(id)
             if let spit = ThrownItem.loaded_spit(id, seed, tag, mut lines) {
                 return some(ReadEntity.Thrown(spit))
+            }
+            return none
+        }
+        if type_id == "minecraft:fishing_bobber" {
+            // A fishing hook, as a spawner's data or a teleport across dimensions has one, with no
+            // stack, which its tick takes away where its owner's no player that fishes with it
+            // (CAL-676).
+            self.entity_ids += 1
+            let id = self.entity_ids
+            let seed = self.entity_seed(id)
+            if let hook = ThrownItem.loaded_hook(id, seed, tag, mut lines) {
+                return some(ReadEntity.Thrown(hook))
             }
             return none
         }
@@ -49374,6 +49478,10 @@ impl Network {
         self.equip_sound(mut con, String("offhand"), off.copy(), main.copy())
         con.player.inventory.set_menu_slot(slot, off.copy())
         self.equip_sound(mut con, String("mainhand"), main, off)
+        // A riptide spin's trident goes with the swap, the same stack (CAL-676).
+        if con.player.spin_item != none {
+            con.player.spin_slot = spin_slot_swapped(con.player.spin_slot, con.player.selected)
+        }
     }
 
     // `ServerPlayer.drop(all)`: one of what the player holds taken, or all of it, and the menu's
@@ -50284,6 +50392,12 @@ impl Network {
     // its damage is set, `applyDamage`'s `ITEM_DURABILITY_CHANGED` of it as it was (CAL-164).
     fn wear_worn(mut self, con: mut Connection, worn: usize, amount: i32) {
         let slot = if worn == 0 { usize.wrap(36 + con.player.selected) } else if worn == 1 { 45usize } else { 10usize - worn }
+        self.wear_at(mut con, slot, worn, amount)
+    }
+
+    // `wear_worn` of what's in the menu slot `slot`, its break told and its modifiers taken off as
+    // the equipment slot `worn`'s, as `hurtAndBreak` has whatever slot it's given (CAL-676).
+    fn wear_at(mut self, con: mut Connection, slot: usize, worn: usize, amount: i32) {
         let held = con.player.inventory.menu_slot(slot)
         let stack = held.copy() else return
         let d = con.player.dim
@@ -54633,13 +54747,14 @@ impl Network {
             if let t = taken {
                 self.wear_taken(mut con, d, t, drop, n)
             } else if (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none {
-                // A spin's trident, worn where it was used, as vanilla's is the same stack,
-                // wherever it's gone since (CAL-214).
-                let hand = con.player.spin_hand
-                if stack_item(held_in(con, hand)) == stack_item(con.player.spin_item.copy()) {
-                    self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, n)
+                // A spin's trident, worn in the slot it's in, as vanilla's is the same stack,
+                // wherever it's gone since, `getWeaponItem`'s `autoSpinAttackItemStack`, and its
+                // break told as the main hand's, `hurtAndBreak(.., MAINHAND)` (CAL-214, CAL-676).
+                let spun = con.player.spin_slot
+                if stack_item(con.player.inventory.menu_slot(spun)) == stack_item(con.player.spin_item.copy()) {
+                    self.wear_at(mut con, spun, 0usize, n)
                 } else {
-                    self.levels[d].unimplemented(String("A riptide spin's trident worn out of the hand it was used from"))
+                    self.levels[d].unimplemented(String("A riptide spin's trident taken out of its slot by a click or a drop"))
                 }
             } else {
                 self.damage_held(mut con, n)
@@ -69978,6 +70093,10 @@ impl Network {
             none => {},
         }
         var all = self.take_entities(ed)
+        let was = match all.list.waypoint_of(id) {
+            some((_, place, _, _, _)) => some(place),
+            none => none,
+        }
         if let t = all.list.command_take(id, cx, cy, cz, relatives, c_y_rot, c_x_rot, at) {
             let taken = all.list.riders_taken.copy()
             all.list.riders_taken.clear()
@@ -69987,12 +70106,16 @@ impl Network {
                     riding.push(r)
                 }
             }
+            let moved = was != none and was != some((t.x, t.y, t.z))
             if not riding.is_empty() {
                 self.put_entities(ed, all)
                 for rt in taken {
                     self.rider_teleported(rt, relatives)
                 }
                 all = self.take_entities(ed)
+                if moved {
+                    all = self.waypoint_moved(all, ed, id)
+                }
                 for r in riding {
                     let slot = self.slot_of_entity(r) else continue
                     var con = self.connections[slot].take() else continue
@@ -70006,6 +70129,8 @@ impl Network {
                     self.send(mut con, packet, State.Play)
                     self.connections[slot] = some(con)
                 }
+            } else if moved {
+                all = self.waypoint_moved(all, ed, id)
             }
             if t.told and all.trackers.contains(id) {
                 var seen_by = List<i32>()
@@ -75807,7 +75932,7 @@ impl Network {
         con.player.spin_ticks = 20
         con.player.spin_damage = 8.0f32
         con.player.spin_item = some(stack)
-        con.player.spin_hand = used_hand(con)
+        con.player.spin_slot = if used_hand(con) == 1 { 45usize } else { usize.wrap(36 + con.player.selected) }
         self.shoulders_off(mut con)
         con.player.entity_data.set_flag(LIVING_FLAGS, 4, true)
         if con.player.on_ground {
@@ -77742,8 +77867,8 @@ impl Network {
     // `ChunkMap.move`; their fall forgotten, `resetFallDistance`, and their impulse,
     // `resetCurrentImpulseContext`; hurt 5 by `ender_pearl`, which hurts even one changing
     // dimension; and its teleport heard there, `PLAYER_TELEPORT` of the players' source. An owner
-    // that isn't a player, which it'd teleport turned as it is, is said missing. The pearl's gone
-    // as its tick ends.
+    // that isn't a player is taken turned as it is, from its own level or another, `pearl_takes`
+    // (D585, CAL-676). The pearl's gone as its tick ends.
     fn pearl_landed(mut self, d: usize, h: PearlHit) {
         let owner = h.owner else return
         var slot: usize? = none
@@ -77797,8 +77922,8 @@ impl Network {
     // the pearl's first, `getEntityInAnyDimension`; in the pearl's, taken where they may go,
     // `pearl_take`, and where those that see them are told at once, told where they are now,
     // still, at their own yaw and pitch, nothing relative, `ClientboundTeleportEntityPacket`;
-    // then the teleport's heard where they are, `playSound`. In another level, vanilla takes them
-    // into the pearl's, `teleportCrossDimension`, which Calcite says it doesn't yet.
+    // then the teleport's heard where they are, `playSound`. In another level, taken into the
+    // pearl's, `pearl_crosses`.
     fn pearl_takes(mut self, d: usize, owner: (i64, i64), at: (f64, f64, f64)) {
         var found: (usize, i32)? = none
         for n in 0..self.entities.len() {
@@ -77813,7 +77938,7 @@ impl Network {
         }
         let (od, id) = found else return
         if od != d {
-            self.levels[d].unimplemented(String("An ender pearl that takes what owns it that isn't a player from another dimension"))
+            self.pearl_crosses(od, id, d, at)
             return
         }
         let (ax, ay, az) = at
@@ -77829,6 +77954,33 @@ impl Network {
             self.levels[d].play_sound_from_source(String("entity.player.teleport"), ax, ay, az, PLAYERS_SOURCE, 1.0f32, 1.0f32)
             self.send_level_events(d)
         }
+    }
+
+    // `onHit`'s `teleport` of what owns an ender pearl, not a player, the entity `id` of the level
+    // `od`, into the pearl's, `d`, where the pearl was the tick before, `at` (CAL-676): where
+    // portals may take it, whatever it rides, `isAllowedToTeleportOwner`'s `canUsePortal(true)`,
+    // `pearl_crossing`, it's taken across as `cross_entity` takes it, `teleportCrossDimension`,
+    // at its own yaw and pitch, still, nothing relative, `TeleportTransition(level, pos,
+    // Vec3.ZERO, yRot, xRot, DO_NOTHING)`; then, where it came, nothing fallen and its impulse
+    // forgotten, `pearl_crossed`; and the teleport's heard where the pearl was, `playSound`, even
+    // where it didn't come.
+    fn pearl_crosses(mut self, od: usize, id: i32, d: usize, at: (f64, f64, f64)) {
+        let turn = match self.entities[od] {
+            some(es) => es.list.pearl_crossing(id),
+            none => none,
+        }
+        let (y_rot, x_rot) = turn else return
+        let (ax, ay, az) = at
+        let c = Crossing { to: d, x: ax, y: ay, z: az, y_rot: y_rot, x_rot: x_rot, relatives: 0 }
+        if let made = self.cross_entity(od, id, c, false) {
+            var es = self.take_entities(d)
+            es.list.pearl_crossed(made)
+            self.put_entities(d, es)
+        }
+        self.level_lines()
+        self.levels[d].dispatch()
+        self.levels[d].play_sound_from_source(String("entity.player.teleport"), ax, ay, az, PLAYERS_SOURCE, 1.0f32, 1.0f32)
+        self.send_level_events(d)
     }
 
     // The endermite an ender pearl makes in its level `d` where its owner `con` is, as `onHit`
@@ -77869,6 +78021,9 @@ impl Network {
         if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
             return none
         }
+        if not bee.bee {
+            return self.release_inhabitor(d, tag.copy())
+        }
         var lines = List<Entry>()
         let loaded = self.loaded_mob(BEE, tag, mut lines)
         for e in lines {
@@ -77882,6 +78037,32 @@ impl Network {
         mob.living.snap_to(bee.x, bee.y, bee.z, turn, pitch)
         let id = mob.living.body.id
         self.add_mob(d, mob)
+        return some(id)
+    }
+
+    // A hive's occupant that isn't a bee, as a pack's `#beehive_inhabitors` lets out of the level
+    // `d` (CAL-676): read from `tag`, `loadEntityRecursive` in `Occupant.createEntity`, then
+    // added alone, `addFreshEntity`, where no entity of its UUID is loaded.
+    fn release_inhabitor(mut self, d: usize, tag: own JavaHashMap<String, Tag>) -> i32? {
+        var lines = List<Entry>()
+        let placed = self.entities_placed(d, tag, mut lines)
+        for e in lines {
+            self.logs.push(e.copy())
+        }
+        if placed.is_empty() {
+            return none
+        }
+        let (first, _) = placed[0].copy()
+        let id = read_id(first.copy()) else {
+            self.levels[d].unimplemented(String("A hive's occupant Calcite keeps but doesn't run"))
+            return none
+        }
+        if let body = read_body(first.copy()) {
+            if self.uuid_loaded(d, body.uuid) {
+                return none
+            }
+        }
+        self.add_read(d, first)
         return some(id)
     }
 
@@ -78966,6 +79147,119 @@ impl Network {
             self.levels[d].unimplemented(m)
         }
         return all
+    }
+
+    // `mob_worn_on_mob_with` of the armor stand `id` the mob `attacker` hurt, or an arrow of its
+    // dealt, `shot` the hit's context then (CAL-676): for each slot in turn, its post-attack
+    // effects for the victim, `doPostAttackEffectsWithItemSource`'s `VICTIM`, their requirements
+    // tested with the level's random, in the stand's context, then done. `change_item_damage`
+    // wears what's in that slot, `wear_living`; done to the stand, `damage_entity` is caused by
+    // itself, `stand_damaged_by_itself`, and the rest is `effect_on_stand`; done to the mob,
+    // `damage_entity` is caused and dealt by the stand, `new DamageSource(type, owner)`,
+    // `mob_damaged_by_stand`, and the rest is `effect_on_mob`. What's done to an arrow that dealt
+    // it, `DAMAGING_ENTITY`, is said to be missing.
+    fn stand_worn_on_mob(mut self, es: own LevelEntities, d: usize, attacker: i32, id: i32, shot: LootParams?) -> LevelEntities {
+        var all = es
+        if not all.list.is_mob(attacker) or not all.list.is_stand(id) {
+            return all
+        }
+        if not self.any_enchanted(all.list.stand(id).living.equipment.copy()) {
+            return all
+        }
+        let shared = self.levels[d].world_loot() else return all
+        let env = self.levels[d].shared_env() else return all
+        let Env { facts: f, .. } = env.value
+        var missing = List<String>()
+        let slots = all.list.stand(id).living.equipment.len()
+        for k in 0..slots {
+            if not all.list.is_mob(attacker) or not all.list.is_stand(id) {
+                break
+            }
+            let each = all.list.stand(id).living.equipment[k].copy() else continue
+            let them = all.list.mob(attacker).loot_entity()
+            let wearer = all.list.stand(id)
+            let this = wearer.loot_entity()
+            let origin = some((wearer.living.body.x, wearer.living.body.y, wearer.living.body.z))
+            var params = LootParams { origin: origin, this_entity: true, this: some(this.copy()), damage_source: true, attacker: some(them.copy()), direct_attacker: some(them), direct: true }
+            if let c = shot {
+                params = c.copy()
+                params.this_entity = true
+                params.this = some(this)
+                params.origin = origin
+            }
+            var cursor = EffectCursor {}
+            while not cursor.done and all.list.is_mob(attacker) and all.list.is_stand(id) {
+                var random = self.levels[d].lend_level_random()
+                let found = post_attack_until(shared.value, f, self.levels[d], mut random, each.copy(), k, "victim", params.copy(), mut cursor, mut missing)
+                self.levels[d].give_back_level_random(random)
+                for p in found {
+                    if not all.list.is_mob(attacker) or not all.list.is_stand(id) {
+                        break
+                    }
+                    if let Attacked.ItemDamage(by) = p.what.copy() {
+                        let items = self.items.take() else continue
+                        let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
+                        if let lent = all.list.lend_stand(id) {
+                            var t = lent
+                            self.wear_living(seen, d, mut t.living, k, truncated(by), items)
+                            all.list.give_back_stand(t)
+                        }
+                        self.items = some(items)
+                        continue
+                    }
+                    if p.affected == "damaging_entity" and shot != none {
+                        missing.push(String("Post-attack effects of what an armor stand wears on the arrow that hurt it"))
+                        continue
+                    }
+                    if p.affected == "victim" {
+                        match p.what {
+                            Attacked.Damage(name, low, high) => all = self.stand_damaged_by_itself(all, d, id, name, low, high),
+                            other => all = self.effect_on_stand(all, d, id, p.lv, other),
+                        }
+                    } else {
+                        match p.what {
+                            Attacked.Damage(name, low, high) => all = self.mob_damaged_by_stand(all, d, attacker, id, name, low, high),
+                            other => all = self.effect_on_mob(all, d, attacker, p.lv, other, none, mut missing),
+                        }
+                    }
+                }
+                all = self.bursts_now(all, d)
+            }
+        }
+        for m in missing {
+            self.levels[d].unimplemented(m)
+        }
+        return all
+    }
+
+    // `DamageEntity.apply` to the mob `id` of the level `d`, of `es`, of what the armor stand
+    // `stand` wears (CAL-676), as `mob_damaged_by` has a mob's: its damage drawn from the mob's own
+    // random, `Mth.randomBetween`, its type `name` caused and dealt by the stand, from where it is,
+    // `new DamageSource(type, owner)`, `shoot_mob`. A type Calcite doesn't know hurts nothing.
+    fn mob_damaged_by_stand(mut self, es: own LevelEntities, d: usize, id: i32, stand: i32, name: String, low: f32, high: f32) -> LevelEntities {
+        var all = es
+        if not all.list.is_mob(id) or not all.list.is_stand(stand) {
+            return all
+        }
+        var kind = -1
+        if let lf = self.living_facts {
+            kind = lf.damage.id_named(name)
+        }
+        if kind < 0 {
+            return all
+        }
+        var amount = low
+        if let lent = all.list.lend_mob(id) {
+            var a = lent
+            amount = a.living.body.random.next_float() * (high - low) + low
+            all.list.give_back_mob(a)
+        }
+        let by = all.list.stand(stand)
+        let at = (by.living.body.x, by.living.body.y, by.living.body.z)
+        let source = Damage { kind: kind, cause: stand, direct: stand, at: some(at), living_cause: true }
+        let this = by.loot_entity()
+        let (back, _, _) = self.shoot_mob(all, d, id, source, amount, some(this), none, false, false, none)
+        return back
     }
 
     // `amount` as the enchantments on the mob `id`'s weapon `held` change it with their effects of
@@ -83753,6 +84047,14 @@ fn face_step(face: i32) -> (i32, i32, i32) {
 // second bit's on, else the main, 0 (D519).
 fn used_hand(con: Connection) -> i32 {
     return if i32(con.player.entity_data.byte(LIVING_FLAGS)) & 2 > 0 { 1 } else { 0 }
+}
+
+/// The menu slot a riptide spin's trident in `slot` is in once its player, with the hotbar slot
+/// `selected`, swaps hands, `SWAP_ITEM_WITH_OFFHAND` (CAL-676): the main hand's in the offhand,
+/// 45, the offhand's in the main hand, and one in neither where it was.
+pub fn spin_slot_swapped(slot: usize, selected: i32) -> usize {
+    let main = usize.wrap(36 + selected)
+    return if slot == 45 { main } else if slot == main { 45usize } else { slot }
 }
 
 // The fish a fish bucket `item` holds, its entity type, `MobBucketItem`'s, a tadpole among them
