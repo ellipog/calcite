@@ -18,7 +18,19 @@ A nightly has passed Calcite's tests and nothing more, so back up a world before
 
 The download page can also [set the server up first](https://calcitemc.com/download#setup). Pick a preset, such as survival with friends or a flat creative world, change what you like, list the players who may join, and the archive comes with `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` and a `server-icon.png` in it, unpacking to a folder named after the server. It's put together in your browser.
 
-On Linux the build needs a glibc at least as new as the one the release notes name.
+On Linux the build needs:
+
+- a glibc at least as new as the one the release notes name;
+- libcurl (`libcurl.so.4`) and the system's CA certificates. Calcite makes its HTTPS requests through libcurl: the first start's download of vanilla's data, and Mojang's session servers in online mode. Without it, the first start fails with "there's no HTTP client on this system for the request; on Linux, install libcurl".
+
+| System | Install |
+| --- | --- |
+| Ubuntu 24.04 and later, Debian 13 | `apt install libcurl4t64 ca-certificates` |
+| Ubuntu 22.04, Debian 12 | `apt install libcurl4 ca-certificates` |
+| Fedora, RHEL, Rocky, Alma | `dnf install libcurl ca-certificates` |
+| Arch | `pacman -S curl ca-certificates` |
+
+Desktop installs and most server images have both already. Minimal container images such as `ubuntu` and `debian` don't: see [Docker](#docker).
 
 ## What you need to build it
 
@@ -98,7 +110,30 @@ The lists are read as the server starts, so restart it after changing one. Opera
 
 In Minecraft 26.3, open Multiplayer, Add Server, and give it `localhost`, or the machine's address from another one. Calcite listens on 25565 unless `server-port` says otherwise.
 
-To stop the server, type `stop` in its console, or press Ctrl+C.
+To stop the server, type `stop` in its console, or press Ctrl+C. SIGTERM, which `docker stop`, `systemctl stop` and `kill` send, SIGINT and SIGHUP stop it the same way: it saves the world and its players, and exits with status 0. Another signal while it's stopping changes nothing, so the saves always finish.
+
+## Docker
+
+A minimal image needs libcurl and the CA certificates added. This `Dockerfile` runs the nightly with its files in `/data`:
+
+```dockerfile
+FROM ubuntu:26.04
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates libcurl4t64 \
+ && rm -rf /var/lib/apt/lists/*
+ADD https://github.com/ellipog/calcite/releases/download/nightly/calcite-linux-x64.tar.gz /tmp/calcite.tar.gz
+RUN tar -xzf /tmp/calcite.tar.gz -C /opt && rm /tmp/calcite.tar.gz
+WORKDIR /data
+EXPOSE 25565
+CMD ["/opt/calcite/calcite"]
+```
+
+```sh
+docker build -t calcite .
+docker run -d --name calcite -p 25565:25565 -v "$PWD/data:/data" --stop-timeout 60 calcite
+```
+
+The first start stops at the EULA, as on any system: set `eula=true` in `data/eula.txt` and start the container again. `docker stop` sends SIGTERM and waits 10 seconds by default before it kills the server. A large world can take longer than that to save, so `--stop-timeout` gives it a minute.
 
 ## Next
 

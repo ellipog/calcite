@@ -1,0 +1,273 @@
+module rig.signals
+
+// The stop signals' check (CAL-571): SIGTERM, as `docker stop` and systemd send it, and SIGINT,
+// Ctrl+C's, stop the server as `stop` does, saving the world, and it ends with status 0. A
+// second signal while it's stopping changes nothing.
+//
+//     calx rig/signals.calx [--server EXE]
+//
+// The server is Calcite's release build, in a new flat world in build/signals/<platform>/. For
+// each way of stopping it, it's started, a block is set and the world border moved, and it's sent
+// the signal. It must end with status 0, having said it saved, and once it's started again the
+// block and the border must be as they were set. On Windows, `Child.stop` sends Ctrl+Break, which
+// the server hears as SIGTERM; Windows has no SIGINT to send another program.
+
+import std.cli.{cli}
+import std.env.{os}
+import std.fs.{absolute, exists, make_dir_all, remove_dir_all, write_text}
+import std.path
+import std.process.{Child, Command, Stdio}
+import std.thread.{sleep}
+import std.time.{Instant}
+import tools.repo.{die, exe, find_calx, platform, root, under}
+
+const PORT: i64 = 25644
+
+// How long the server has to say it's ready, to answer a command, and to stop once told to.
+const WAIT_MS: u64 = 120000
+
+const SIGINT: i32 = 2
+
+fn build_dir() -> String {
+    return under("build/signals/{platform()}")
+}
+
+fn put(file: String, text: String) {
+    if let err(e) = write_text(file, text) {
+        die("signals: writing {file}: {e}")
+    }
+}
+
+/// A new world folder, with the server's settings in it.
+fn prepare(world: String) {
+    if exists(world) {
+        if let err(e) = remove_dir_all(world) {
+            die("signals: removing {world}: {e}")
+        }
+    }
+    if let err(e) = make_dir_all(world) {
+        die("signals: making {world}: {e}")
+    }
+    // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42), which Calcite reads
+    // as vanilla does (CAL-507).
+    put(path.join(world, "eula.txt"), String("eula=true\n"))
+    put(path.join(world, "server.properties"), "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={PORT}\nview-distance=4\nsimulation-distance=4\nlevel-type=minecraft:flat\nmotd=Calcite signals check\n")
+    put(path.join(world, "calcite.properties"), String("console-dashboard=off\n"))
+}
+
+/// The last `n` of `lines`, joined with line breaks.
+fn last(lines: List<String>, n: usize) -> String {
+    let from = if lines.len() > n { lines.len() - n } else { 0 }
+    return lines[from..].join("\n")
+}
+
+/// A running server and the lines it's written.
+struct Server {
+    child: Child
+    lines: List<String> = []
+    // Whether `finish` has waited for it, after which the child can't be asked about.
+    waited: bool = false
+}
+
+impl Server {
+    fn start(program: String, world: String) -> Server {
+        let c = match Command.new(program).dir(world).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+            ok(c) => c,
+            err(e) => die("signals: starting the server: {e}"),
+        }
+        var s = Server { child: c }
+        s.expect("Done (")
+        return s
+    }
+
+    /// Reads its lines until one holds `text`, failing if none does in WAIT_MS.
+    fn expect(mut self, text: str) {
+        _ = self.expect_any([text])
+    }
+
+    /// Reads its lines until one holds one of `texts`, and gives which, failing if none does in
+    /// WAIT_MS.
+    fn expect_any(mut self, texts: List<str>) -> usize {
+        let start = unsafe { Instant.now() }
+        loop {
+            let spent = unsafe { Instant.now() }.nanos_since(start) / 1000000
+            if spent >= WAIT_MS or self.child.ended() {
+                self.abort("never said {texts[0]}")
+            }
+            let line = self.child.read_line(WAIT_MS - spent) else continue
+            var found: usize? = none
+            for i in 0..texts.len() {
+                if found == none and line.contains(texts[i]) {
+                    found = some(i)
+                }
+            }
+            self.lines.push(line)
+            if let i = found {
+                return i
+            }
+        }
+    }
+
+    /// Types `command`.
+    fn enter(self, command: str) {
+        if let err(e) = self.child.write_text("{command}\n") {
+            self.abort("took no `{command}`: {e}")
+        }
+    }
+
+    /// Types `command`, and waits for the line its answer holds, `answer`.
+    fn run(mut self, command: str, answer: str) {
+        self.enter(command)
+        self.expect(answer)
+    }
+
+    /// Types `command` until its answer holds `answer`, as long as it says the block isn't loaded
+    /// yet, the chunk loading as the server starts.
+    fn run_loaded(mut self, command: str, answer: str) {
+        for _ in 0..100 {
+            self.enter(command)
+            if self.expect_any([answer, "That position is not loaded"]) == 0 {
+                return
+            }
+            unsafe { sleep(100000000) }
+        }
+        self.abort("never loaded the block `{command}` reads")
+    }
+
+    /// Reads its lines until it ends, and gives whether it ended with status 0 in WAIT_MS.
+    fn finish(mut self) -> bool {
+        let start = unsafe { Instant.now() }
+        loop {
+            let spent = unsafe { Instant.now() }.nanos_since(start) / 1000000
+            if self.child.ended() or spent >= WAIT_MS {
+                break
+            }
+            if let line = self.child.read_line(WAIT_MS - spent) {
+                self.lines.push(line)
+            }
+        }
+        if not self.child.ended() {
+            self.child.kill()
+            self.abort("didn't stop")
+        }
+        let ended = self.child.wait()
+        self.waited = true
+        for line in ended.text().trim().lines() {
+            if not line.is_empty() {
+                self.lines.push(line.copy())
+            }
+        }
+        if not ended.status.success() {
+            println("the server {ended.status}")
+            return false
+        }
+        return true
+    }
+
+    fn said(self, text: str) -> bool {
+        for line in self.lines {
+            if line.contains(text) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn abort(self, why: String) -> never {
+        if not self.waited and not self.child.ended() {
+            self.child.kill()
+        }
+        die("signals: the server {why}:\n{last(self.lines, 30)}")
+    }
+}
+
+/// How a case stops the server.
+enum Way {
+    Terminate
+    Interrupt
+    // SIGTERM, then another once it says it's stopping.
+    Twice
+}
+
+fn send(s: Server, way: Way) {
+    match way {
+        Way.Interrupt => {
+            if let err(e) = s.child.signal(SIGINT) {
+                s.abort("couldn't be sent SIGINT: {e}")
+            }
+        },
+        _ => s.child.stop(),
+    }
+}
+
+/// Starts the server in a new world, changes it, stops it the case's way, and checks that it
+/// ended cleanly and kept what was changed.
+fn check(program: String, name: str, way: Way) {
+    let world = path.join(build_dir(), name)
+    prepare(world.copy())
+    var s = Server.start(program.copy(), world.copy())
+    // With no one on, no chunk is loaded: a forced one is, and its ticket is saved too.
+    s.run("forceload add 0 0", "Marked chunk")
+    s.run_loaded("setblock 5 -55 5 minecraft:gold_block", "Changed the block")
+    s.run("worldborder set 1234", "Set the world border")
+    send(s, way)
+    if let Way.Twice = way {
+        s.expect("Stopping server")
+        send(s, way)
+    }
+    if not s.finish() {
+        s.abort("ended with an error after {name}")
+    }
+    for text in ["Stopping server", "Saving worlds"] {
+        if not s.said(text) {
+            s.abort("never said {text} after {name}")
+        }
+    }
+    var again = Server.start(program, world)
+    again.run_loaded("execute if block 5 -55 5 minecraft:gold_block", "Test passed")
+    again.run("worldborder get", "1234 block")
+    again.run("stop", "Stopping server")
+    if not again.finish() {
+        again.abort("ended with an error after a stop")
+    }
+    println("{name}: saved and ended with status 0")
+}
+
+/// A program given on the command line, made absolute, since the server runs in the world folder.
+fn given(p: String) -> String {
+    return match absolute(p) {
+        ok(a) => a,
+        err(e) => die("signals: {e}"),
+    }
+}
+
+/// Checks that the stop signals save the world and end the server cleanly.
+@cli(name: "signals")
+struct Args {
+    /// A server already built, instead of building one.
+    server: String?
+}
+
+pub fn main() {
+    let args = Args.parse()
+    var server = String()
+    if let s = args.server {
+        server = given(s.copy())
+    } else {
+        let dir = build_dir()
+        if let err(e) = make_dir_all(dir) {
+            die("signals: making {dir}: {e}")
+        }
+        server = path.join(dir, "calcite{exe()}")
+        match Command.new(find_calx()).args(["build", "--release", "src/calcite.calx", "-o", server.copy()]).dir(root()).run() {
+            ok => {},
+            err(e) => die("signals: building the server: {e}"),
+        }
+    }
+    check(server.copy(), "sigterm", Way.Terminate)
+    if os() != "windows" {
+        check(server.copy(), "sigint", Way.Interrupt)
+    }
+    check(server, "twice", Way.Twice)
+    println("same: a stop signal saves the world as `stop` does")
+}

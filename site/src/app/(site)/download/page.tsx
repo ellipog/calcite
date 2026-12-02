@@ -50,7 +50,7 @@ const BUILDS = [
 	{
 		system: 'Linux',
 		file: 'calcite-linux-x64.tar.gz',
-		needs: (n: Nightly | null) => (n?.glibc ? `Linux on x86-64, with glibc ${n.glibc} or later.` : 'Linux on x86-64.'),
+		needs: (n: Nightly | null) => `Linux on x86-64, with ${n?.glibc ? `glibc ${n.glibc} or later, ` : ''}libcurl and CA certificates.`,
 		lang: 'sh',
 		start: 'tar -xzf calcite-linux-x64.tar.gz\ncd calcite\n./calcite',
 	},
