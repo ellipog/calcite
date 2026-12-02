@@ -7,7 +7,7 @@ module world.digging
 
 import nbt.path.{compare_nbt}
 import nbt.snbt.{parse_compound}
-import nbt.tag.{Tag}
+import nbt.tag.{HIDDEN, Tag}
 import random.source.{RandomSource}
 import std.java.math.{pow}
 import registry.components.{ItemCodecs}
@@ -137,10 +137,10 @@ pub fn eye_in_water<L: BlockAccess>(f: Facts, level: L, pose: i32, x: f64, y: f6
 }
 
 /// What an `AdventureModePredicate` keeps of the block it last tested, `lastCheckedBlock`
-/// (CAL-597): its component `given`, as Calcite tells one stack's predicate from another's, by
-/// its value; the block's state; its block entity as it saved, `saveWithId`, where it had one;
-/// whether the predicate that held reads its data, `checksBlockEntity`; and what it answered,
-/// `lastResult`. None tested yet where it isn't `set`.
+/// (CAL-597): the predicate's value as it tested it, `given`; the block's state; its block
+/// entity as it saved, `saveWithId`, where it had one; whether the predicate that held reads its
+/// data, `checksBlockEntity`; and what it answered, `lastResult`. None tested yet where it isn't
+/// `set`.
 pub struct AdventureCache {
     pub set: bool = false
     pub given: Tag? = none
@@ -150,26 +150,165 @@ pub struct AdventureCache {
     pub result: bool = false
 }
 
+/// The components whose `AdventureModePredicate` keeps what it last tested.
+pub const CAN_BREAK: str = "minecraft:can_break"
+pub const CAN_PLACE_ON: str = "minecraft:can_place_on"
+
+// The most predicates `AdventureKept` keeps a test of; past it, it forgets them all.
+const KEPT_MOST: usize = 16384
+
+/// What each `AdventureModePredicate` last tested, by the predicate (CAL-599). Vanilla keeps it
+/// on the predicate object, which a stack's copies share, `ItemStack.copy` keeping its component
+/// values, and each decode makes anew: a command's item, a creative client's slot, a load. A
+/// stack Calcite keeps one for holds its predicates' number under `HIDDEN`, which its copies
+/// keep and its saves, packets and comparisons leave out, so a stack read again has none, and
+/// `marked` gives one where it's wanted. A projectile's own `can_break`,
+/// `Projectile.canBreak`, is its own, taken from the stack it's made from where it's an arrow's,
+/// `projectile_kept` otherwise. Only predicates that read a block entity, `nbt`, keep one: for
+/// the rest the test kept answers as a new one would. Past `KEPT_MOST` it starts again.
+pub struct AdventureKept {
+    tests: Map<i64, AdventureCache> = Map<i64, AdventureCache>()
+    next: i64 = 1
+}
+
+impl AdventureKept {
+    /// `stack` with predicates of its own, a number not given before, where its `can_break` or
+    /// `can_place_on` reads a block entity and it has none yet, as a stack decoded has none.
+    pub fn marked(mut self, stack: own Tag?) -> Tag? {
+        if not wants_mark(stack) {
+            return stack
+        }
+        let Tag.Compound(m) = stack.copy() ?? Tag.End else return stack
+        var out = m.copy()
+        out.insert(String(HIDDEN), Tag.Long(self.next))
+        self.next += 1
+        return some(Tag.Compound(out))
+    }
+
+    /// What the predicate `id`'s `component`, of the value `given`, last tested, as it starts
+    /// where it hasn't, or where its value isn't `given`, as a component set again is a new
+    /// predicate; taken out till `put` puts it back.
+    pub fn take(mut self, id: i64?, component: str, given: Tag) -> AdventureCache {
+        let n = id else return AdventureCache {}
+        if let tested = self.tests.remove(kept_key(n, component)) {
+            if tested.given == some(given.copy()) {
+                return tested
+            }
+        }
+        return AdventureCache {}
+    }
+
+    /// The predicate `id`'s `component` having last tested `tested`, kept where it reads a block
+    /// entity.
+    pub fn put(mut self, id: i64?, component: str, tested: own AdventureCache) {
+        let n = id else return
+        let given = tested.given.copy() ?? Tag.End
+        if not predicates_read_entity(given) {
+            return
+        }
+        if self.tests.len() >= KEPT_MOST {
+            self.tests.clear()
+        }
+        self.tests.insert(kept_key(n, component), tested)
+    }
+
+    /// `AdventureModePredicate.test` of the predicate `id`'s `component`, of the value `given`,
+    /// at the block state `state`, its block entity as saved `entity`, as `adventure_test` has
+    /// it with what the predicate last tested. A predicate without a number keeps nothing.
+    pub fn test(mut self, id: i64?, component: str, given: Tag, f: Facts, state: u32, entity: Tag?, items: ItemCodecs) -> bool {
+        var tested = self.take(id, component, given.copy())
+        let result = adventure_test(given, f, state, entity, items, mut tested)
+        self.put(id, component, tested)
+        return result
+    }
+}
+
+/// Whether `AdventureKept.marked` would give `stack` a number: it has none, and its `can_break`
+/// or `can_place_on` reads a block entity.
+pub fn wants_mark(stack: Tag?) -> bool {
+    let s = stack else return false
+    let Tag.Compound(m) = s else return false
+    if m.contains(HIDDEN) or not m.contains("components") {
+        return false
+    }
+    let Tag.Compound(patch) = m["components"] else return false
+    return reads_entity(patch, CAN_BREAK) or reads_entity(patch, CAN_PLACE_ON)
+}
+
+/// The number of the predicates of `stack`, which `AdventureKept.marked` gave it, if any.
+pub fn kept_id(stack: Tag?) -> i64? {
+    let Tag.Compound(m) = stack.copy() ?? Tag.End else return none
+    if not m.contains(HIDDEN) {
+        return none
+    }
+    let Tag.Long(n) = m[HIDDEN] else return none
+    return some(n)
+}
+
+/// The number of a projectile's own `can_break`, or, where `pickup`, of the stack it's picked up
+/// as, where it was made with none: for its life as the entity of the ID `entity`, as a
+/// projectile loaded is a new one (CAL-599); none for an entity without an ID. Never a stack's,
+/// which are from 1.
+pub fn projectile_kept(entity: i32, pickup: bool) -> i64? {
+    if entity < 0 {
+        return none
+    }
+    return some(-(i64(entity) * 2 + (if pickup { 2 } else { 1 })))
+}
+
+// The key `AdventureKept` keeps the predicate `id`'s `component` by.
+fn kept_key(id: i64, component: str) -> i64 {
+    return id * 2 + (if component == CAN_PLACE_ON { 1 } else { 0 })
+}
+
+// Whether a stack's component `component` in its patch `patch`, as no item has one by default, has
+// a predicate that reads a block entity, `requiresNbt`.
+fn reads_entity(patch: JavaHashMap<String, Tag>, component: str) -> bool {
+    if not patch.contains(component) {
+        return false
+    }
+    return predicates_read_entity(patch[component])
+}
+
+// Whether one of `given`'s block predicates, one or a list of them, has `nbt`.
+fn predicates_read_entity(given: Tag) -> bool {
+    match given {
+        Tag.List(list) => {
+            for p in list {
+                if let Tag.Compound(m) = p {
+                    if m.contains("nbt") {
+                        return true
+                    }
+                }
+            }
+            return false
+        },
+        Tag.Compound(m) => return m.contains("nbt"),
+        _ => return false,
+    }
+}
+
 /// `ItemStack.canBreakBlockInAdventureMode`: whether the held stack's `can_break`, one block
 /// predicate or a list of them, has one that holds of the block state `state`, its block entity
-/// as saved `entity`, as `adventure_test` tests it, `tested` what the predicate last tested.
-pub fn may_break_in_adventure(held: Tag?, f: Facts, state: u32, entity: Tag?, items: ItemCodecs, tested: mut AdventureCache) -> bool {
-    return may_use_in_adventure(held, f, state, entity, items, "minecraft:can_break", mut tested)
+/// as saved `entity`, as `adventure_test` tests it with what the stack's predicate last tested,
+/// in `kept` (CAL-599).
+pub fn may_break_in_adventure(held: Tag?, f: Facts, state: u32, entity: Tag?, items: ItemCodecs, kept: mut AdventureKept) -> bool {
+    return may_use_in_adventure(held, f, state, entity, items, CAN_BREAK, mut kept)
 }
 
 /// `may_break_in_adventure` for the component `component`: `can_break`, or `can_place_on`, which
 /// `canPlaceOnBlockInAdventureMode` reads (CAL-139).
-pub fn may_use_in_adventure(held: Tag?, f: Facts, state: u32, entity: Tag?, items: ItemCodecs, component: str, tested: mut AdventureCache) -> bool {
+pub fn may_use_in_adventure(held: Tag?, f: Facts, state: u32, entity: Tag?, items: ItemCodecs, component: str, kept: mut AdventureKept) -> bool {
     let stack = held.copy() else return false
     let given = items.component(stack, String(component)) else return false
-    return adventure_test(given, f, state, entity, items, mut tested)
+    return kept.test(kept_id(held), component, given, f, state, entity, items)
 }
 
 /// `AdventureModePredicate.test` of `given` at the block state `state`, its block entity as saved
 /// `entity` (CAL-597): what it answered last, `tested`, where that was of the same predicate and
 /// `areSameBlocks`: the same state, and, where the predicate that held read the block entity's
 /// data, a block entity here saving as that one did, `saveWithId`, its place aside. Else as
-/// `adventure_allows` has it, kept in `tested`. A test that found none holding doesn't read the
+/// `adventure_matches` has it, kept in `tested`. A test that found none holding doesn't read the
 /// block entity next time, so a block of the same state answers the same whatever its data.
 pub fn adventure_test(given: Tag, f: Facts, state: u32, entity: Tag?, items: ItemCodecs, tested: mut AdventureCache) -> bool {
     let here = saved_with_id(entity.copy())
@@ -198,19 +337,13 @@ fn saved_with_id(entity: Tag?) -> Tag? {
     return some(Tag.Compound(out))
 }
 
-/// `AdventureModePredicate.test` of `given`, one block predicate or a list of them, at the block
-/// state `state`, without what it keeps, as a projectile's own `can_break`,
-/// `Projectile.canBreakBlockInAdventureMode`, reads it (CAL-491): whether one holds,
-/// `BlockPredicate.matches(BlockInWorld)`, its `blocks` having the block, its `state`'s
-/// properties the state's, `StatePropertiesPredicate.matches` (CAL-521), and its `nbt` held by
-/// the block's entity, `entity`, as it saves with its full metadata, `NbtPredicate.matches`,
-/// none holding where there's no block entity (CAL-597). Its `components` aren't read there.
-pub fn adventure_allows(given: Tag, f: Facts, state: u32, entity: Tag?, items: ItemCodecs) -> bool {
-    let (result, _) = adventure_matches(given, f, state, entity, items)
-    return result
-}
-
-/// `adventure_allows`, and whether the predicate that held has `nbt`, `requiresNbt`.
+// `AdventureModePredicate.test` of `given`, one block predicate or a list of them, at the block
+// state `state`, without what it keeps (CAL-491): whether one holds,
+// `BlockPredicate.matches(BlockInWorld)`, its `blocks` having the block, its `state`'s properties
+// the state's, `StatePropertiesPredicate.matches` (CAL-521), and its `nbt` held by the block's
+// entity, `entity`, as it saves with its full metadata, `NbtPredicate.matches`, none holding where
+// there's no block entity (CAL-597), its `components` not read there; and whether the predicate
+// that held has `nbt`, `requiresNbt`.
 fn adventure_matches(given: Tag, f: Facts, state: u32, entity: Tag?, items: ItemCodecs) -> (bool, bool) {
     var predicates = List<Tag>()
     match given {

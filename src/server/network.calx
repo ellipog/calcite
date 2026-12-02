@@ -198,7 +198,7 @@ import worldgen.predicates.{Readers}
 import world.sculk_spread.{add_cursors}
 import world.event_source.{EventSource}
 import world.warden_tracker.{MOST_WARNINGS, WardenTracker, try_warn}
-import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureCache, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, break_block, can_destroy, destroy_progress, durability_change, entity_in_reach, eye_in_water, game_master, has_correct_tool, in_reach, java_int, within_range, adventure_allows, may_break_in_adventure, may_use_in_adventure, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, mends_in, value_effect}
+import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureKept, CAN_PLACE_ON, CAN_BREAK, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, break_block, can_destroy, destroy_progress, durability_change, entity_in_reach, eye_in_water, game_master, has_correct_tool, in_reach, java_int, within_range, kept_id, may_break_in_adventure, may_use_in_adventure, projectile_kept, wants_mark, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, mends_in, value_effect}
 import world.block_level.{BeaconPulse, Breaker, PistonPush, Released, SOUND_BLOCKS, brush_stage, destroy_block as level_destroy_block, remove_block, update_output_signal}
 import world.block_entity_ticks.{HeartState, heart_signal, EMERGENCY, empty_hive, trigger_cooldown, TRIAL_SPAWNER_TICKER, VAULT_TICKER}
 import world.beds.{BedRule}
@@ -704,10 +704,6 @@ struct Player {
     on_ground: bool = false
     eye_in_water: bool = false
     digging: Digging = Digging()
-    // What their stacks' `can_break` and `can_place_on` last tested, as each
-    // `AdventureModePredicate` keeps it (CAL-597).
-    can_break_tested: AdventureCache = AdventureCache {}
-    can_place_tested: AdventureCache = AdventureCache {}
     ack: i32 = -1
     // Whether they hold shift, as their last input said, `isShiftKeyDown` (CAL-139).
     shift: bool = false
@@ -2863,6 +2859,9 @@ pub struct Network {
     // The codecs players' items are read and written with, and their streams, made as the first
     // player joins, once the world has its registries (D372).
     items: ItemCodecs? = none
+    // What each stack's and projectile's `AdventureModePredicate` last tested, `lastCheckedBlock`,
+    // by the predicate (CAL-597, CAL-599).
+    adventure_kept: AdventureKept = AdventureKept {}
     // The world's loot, made the first time a level's given its block facts, once the world has
     // its registries, and which level has the random sequences, lent to it as it runs, or none
     // where the world has them (CAL-153).
@@ -16755,7 +16754,8 @@ impl Network {
                 return false
             },
             CreativeStack.Read(t, valid) => {
-                stack = t
+                // A stack decoded, its predicates new (CAL-599).
+                stack = self.adventure_kept.marked(t)
                 valid_data = valid
             },
         }
@@ -27710,7 +27710,7 @@ impl Network {
                     }
                 }
             }
-            if adventure and not self.adventure_breaks(d, f, s.item.copy(), s.state, x, y, z, true) {
+            if adventure and not self.adventure_breaks(d, f, s.item.copy(), s.state, x, y, z, kept_id(s.item.copy()) ?? projectile_kept(s.by.id, true), true) {
                 return all
             }
             let owner = if by != none { s.owner } else { none }
@@ -27869,7 +27869,7 @@ impl Network {
             return true
         }
         let env = self.levels[d].shared_env() else return false
-        return self.adventure_breaks(d, env.value.facts, s.can_break.copy(), s.state, s.x, s.y, s.z, false)
+        return self.adventure_breaks(d, env.value.facts, s.can_break.copy(), s.state, s.x, s.y, s.z, s.own_kept ?? projectile_kept(s.by.id, false), false)
     }
 
     // Whether the projectile of the type `kind` is one of `#impact_projectiles`, which may break
@@ -27886,19 +27886,27 @@ impl Network {
     // Whether `given` lets the block state `state` be broken in adventure mode in the level `d`
     // (CAL-491): a stack's `can_break`, `ItemStack.canBreakBlockInAdventureMode`, where `stack`,
     // else a projectile's own, `Projectile.canBreak`; none never does. The block's at `x`, `y`,
-    // `z`, whose block entity a predicate's `nbt` reads (CAL-597).
-    fn adventure_breaks(mut self, d: usize, f: Facts, given: Tag?, state: u32, x: i32, y: i32, z: i32, stack: bool) -> bool {
+    // `z`, whose block entity a predicate's `nbt` reads (CAL-597), and the predicate, `id`, keeps
+    // what it tests, `AdventureKept` (CAL-599).
+    fn adventure_breaks(mut self, d: usize, f: Facts, given: Tag?, state: u32, x: i32, y: i32, z: i32, id: i64?, stack: bool) -> bool {
         if given == none or not self.items_ready() {
             return false
         }
         let entity = self.levels[d].saved_block_entity(x, y, z)
-        let items = self.items else return false
+        let items = self.items.take() else return false
+        var g = given.copy() ?? Tag.End
         if stack {
-            var fresh = AdventureCache {}
-            return may_break_in_adventure(given, f, state, entity, items, mut fresh)
+            match items.component(g.copy(), String(CAN_BREAK)) {
+                some(c) => g = c,
+                none => {
+                    self.items = some(items)
+                    return false
+                },
+            }
         }
-        let g = given else return false
-        return adventure_allows(g, f, state, entity, items)
+        let breaks = self.adventure_kept.test(id, CAN_BREAK, g, f, state, entity, items)
+        self.items = some(items)
+        return breaks
     }
 
     // The guardian `guardian`'s spikes on the mob `by` that hurt it, in the level `d`
@@ -43321,7 +43329,7 @@ impl Network {
     fn block_used(mut self, con: mut Connection, d: usize, f: Facts, p: PlaceFacts, state: u32, x: i32, y: i32, z: i32, who: User, handed: mut List<Handed>) -> i32 {
         let items = self.items.take() else return 0
         var missing = List<String>()
-        let used = match use_item_on(f, p, items, mut self.levels[d], state, x, y, z, who, mut handed, mut missing) {
+        let used = match use_item_on(f, p, items, mut self.levels[d], state, x, y, z, who, mut handed, mut missing, mut self.adventure_kept) {
             ok(u) => u,
             err(thrown) => {
                 missing.push(thrown.message)
@@ -46636,7 +46644,7 @@ impl Network {
         let item = stack_item(some(held.copy()))
         if not con.player.abilities.may_build {
             let clicked = self.block_at(d, f, c.clicked_x, c.clicked_y, c.clicked_z) else return false
-            if not self.may_place_on(mut con, d, f, held, clicked, c.clicked_x, c.clicked_y, c.clicked_z) {
+            if not self.may_place_on(d, f, held, clicked, c.clicked_x, c.clicked_y, c.clicked_z) {
                 return false
             }
         }
@@ -48442,7 +48450,7 @@ impl Network {
                 return
             }
             let state = self.block_at(d, f, x, y, z) else return
-            if self.restricted(mut con, f, state, x, y, z) {
+            if self.restricted(con, f, state, x, y, z) {
                 self.send_block(mut con, f, x, y, z)
                 return
             }
@@ -48564,10 +48572,27 @@ impl Network {
         return dist <= radius
     }
 
+    // Each stack the player carries given predicates of its own where it wants them and has none,
+    // `AdventureKept.marked`, as one loaded has none (CAL-599): before they use, dig with or shoot
+    // what they carry, so the copies that makes share its predicates, as vanilla's do.
+    fn mark_carried(mut self, con: mut Connection) {
+        for i in 0..con.player.inventory.items.len() {
+            if wants_mark(con.player.inventory.items[i]) {
+                con.player.inventory.items[i] = self.adventure_kept.marked(con.player.inventory.items[i].copy())
+            }
+        }
+        for i in 0..con.player.inventory.equipment.len() {
+            if wants_mark(con.player.inventory.equipment[i]) {
+                con.player.inventory.equipment[i] = self.adventure_kept.marked(con.player.inventory.equipment[i].copy())
+            }
+        }
+    }
+
     // `Player.blockActionRestricted` (D376): a spectator may not dig, nor a player in adventure
     // mode, who may not build, unless what they hold may break the block `state` at `x`, `y`, `z`,
-    // `can_break`, its `nbt` read from the block entity there (CAL-597).
-    fn restricted(mut self, con: mut Connection, f: Facts, state: u32, x: i32, y: i32, z: i32) -> bool {
+    // `can_break`, its `nbt` read from the block entity there (CAL-597), as what its predicate
+    // last tested has it (CAL-599).
+    fn restricted(mut self, con: Connection, f: Facts, state: u32, x: i32, y: i32, z: i32) -> bool {
         if con.player.mode == GameType.Spectator {
             return true
         }
@@ -48579,17 +48604,21 @@ impl Network {
         }
         let held = con.player.inventory.selected(con.player.selected)
         let entity = self.levels[con.player.dim].saved_block_entity(x, y, z)
-        let items = self.items else return true
-        return not may_break_in_adventure(held, f, state, entity, items, mut con.player.can_break_tested)
+        let items = self.items.take() else return true
+        let breaks = may_break_in_adventure(held, f, state, entity, items, mut self.adventure_kept)
+        self.items = some(items)
+        return not breaks
     }
 
     // `ItemStack.canPlaceOnBlockInAdventureMode` (CAL-139): whether `held`'s `can_place_on` has
     // the block state `state` at `x`, `y`, `z` in the level `d`, its `nbt` read from the block
     // entity there (CAL-597).
-    fn may_place_on(self, con: mut Connection, d: usize, f: Facts, held: Tag, state: u32, x: i32, y: i32, z: i32) -> bool {
+    fn may_place_on(mut self, d: usize, f: Facts, held: Tag, state: u32, x: i32, y: i32, z: i32) -> bool {
         let entity = self.levels[d].saved_block_entity(x, y, z)
-        let items = self.items else return false
-        return may_use_in_adventure(some(held.copy()), f, state, entity, items, "minecraft:can_place_on", mut con.player.can_place_tested)
+        let items = self.items.take() else return false
+        let may = may_use_in_adventure(some(held.copy()), f, state, entity, items, CAN_PLACE_ON, mut self.adventure_kept)
+        self.items = some(items)
+        return may
     }
 
     // A block the player starts to dig hit (D376): their main hand's enchantments' `hit_block`
@@ -48902,7 +48931,7 @@ impl Network {
             self.levels[d].block_updated(x, y, z)
             return false
         }
-        if self.restricted(mut con, f, state, x, y, z) {
+        if self.restricted(con, f, state, x, y, z) {
             return false
         }
         // `ShulkerBoxBlock.playerWillDestroy`: one that isn't dropped whole, as one that holds
@@ -49786,6 +49815,7 @@ impl Network {
                     return true
                 }
                 self.acted(mut con)
+                self.mark_carried(mut con)
                 return self.player_action(mut con, a)
             },
             PlayIn.SpectatorAction(a) => {
@@ -49821,12 +49851,14 @@ impl Network {
                 if not client_loaded(con) {
                     return true
                 }
+                self.mark_carried(mut con)
                 return self.use_item_on(mut con, u)
             },
             PlayIn.UseItem(u) => {
                 if not client_loaded(con) {
                     return true
                 }
+                self.mark_carried(mut con)
                 return self.use_item(mut con, u)
             },
             PlayIn.Interact(i) => {
@@ -59308,7 +59340,8 @@ impl Network {
     fn item_with(mut self, input: own ItemInput, count: i32) -> Tag? ! Failure {
         let items = self.items.take() else fail Failure.alone(Component.literal("Calcite can't make items without the world's registries"))
         let made = match made_stack(items, input) {
-            ok(st) => st,
+            // A stack decoded, its predicates new, which the stacks made of it share (CAL-599).
+            ok(st) => self.adventure_kept.marked(st),
             err(why) => {
                 self.items = some(items)
                 fail Failure.alone(Component.translatable("arguments.item.malformed", [Component.literal(why)]))
@@ -68228,7 +68261,8 @@ impl Network {
         }
         let items = self.items.take() else fail Failure.alone(Component.literal("Calcite can't make items without the world's registries"))
         let made = match made_stack(items, input) {
-            ok(s) => s,
+            // A stack decoded, its predicates new, which the stacks made of it share (CAL-599).
+            ok(s) => self.adventure_kept.marked(s),
             err(why) => {
                 self.items = some(items)
                 fail Failure.alone(Component.translatable("arguments.item.malformed", [Component.literal(why)]))
@@ -74991,7 +75025,7 @@ impl Network {
         }
         let clicked = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         if not con.player.abilities.may_build {
-            if not self.may_place_on(mut con, d, f, held, clicked, x, y, z) {
+            if not self.may_place_on(d, f, held, clicked, x, y, z) {
                 return
             }
         }
@@ -75270,7 +75304,7 @@ impl Network {
             return
         }
         if not con.player.abilities.may_build {
-            if not self.may_place_on(mut con, d, f, held, state, hit.bx, hit.by, hit.bz) {
+            if not self.may_place_on(d, f, held, state, hit.bx, hit.by, hit.bz) {
                 return
             }
         }

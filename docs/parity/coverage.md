@@ -272,7 +272,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `fox-food` | Foxes eating a golden apple, a chorus fruit and a honey bottle, their effects and the bottle left |
 | `wolf-foxes` | A wild wolf hunting a fox |
 | `sweep-pets` | A sweep sparing the bot's wolf and cat and hurting a pig; pets on their owner's team |
-| `adventure-checks` | `can_break` with blocks, states and a block entity's `nbt`, the predicate's kept test, `can_place_on` with `nbt`, and flint and steel on TNT in adventure mode |
+| `adventure-checks` | `can_break` with blocks, states and a block entity's `nbt`, the predicate's kept test, each stack's own and its copies', a stack given again starting anew, TNT keeping it, and an arrow's own and its pickup stack's, `can_place_on` with `nbt`, and flint and steel on TNT in adventure mode |
 | `locked` | A chest, a barrel and a beacon with `lock` predicates, refused and opened |
 | `shield-arrows` | A raised shield hit by an arrow in front, one behind and a snowball |
 | `piglin-drops` | Hurt piglins letting go of a gold ingot and a golden apple in their off hands |
