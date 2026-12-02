@@ -131,7 +131,7 @@ import world.arrow.{ALLOWED, Arrow, ArrowHit, BlockStruck, CREATIVE_ONLY, triden
 import math.joml.{Quatf, Vec3f}
 import world.cloud.{Dose, EffectCloud}
 import world.crystal.{EndCrystal}
-import world.explosion.{Calculator, Cause, Explosion, blow_blocks, blown_places, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, seen_percent, set_fires}
+import world.explosion.{Calculator, Cause, Explosion, blow_block, blown_places, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, shuffle_places}
 import world.eye_of_ender.{EyeOfEnder}
 import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, wind_kind}
 import world.thrown.{Doser, PearlHit, RocketBurst, Splash, ThrownItem, rocket_item, shoot_body, shoot_body_from, snowball_item}
@@ -177,7 +177,7 @@ import worldgen.locate.{BiomeAsk, Nearest, Reach, Wanted as Sought}
 import worldgen.signals.{signal}
 import worldgen.survive.{Env, can_survive, facing_of, scaffolding_distance, sturdy_at}
 import worldgen.portal_shape.{find_any_shape}
-import world.block_use.{Handed, Used, User, douse_fire, douse_places, item_stack, proper_bell_hit, sign_editable, sign_lines_of, styled_line, use_item_on, use_without_item, water_bottle, water_potion}
+import world.block_use.{Handed, Used, User, douse_fire, douse_places, item_stack, proper_bell_hit, resolves_text, sign_editable, sign_lines_of, styled_line, use_item_on, use_without_item, water_bottle, water_potion}
 import world.level_writer.{UPDATE_LIMIT}
 import world.pistons.{base_push, honey_carries, check_if_extend, push_area, push_by, push_step, stuck_area}
 import world.placing.{PlaceFacts, Placement, bucket_stack, can_be_replaced, component_of, has_components, placement_state, stack_item}
@@ -7028,7 +7028,7 @@ impl Network {
         nausea.now.ambient = true
         var all = self.take_entities(d)
         let found = all.list.in_box_order(b)
-        var mobs = List<(i32, (f64, f64, f64))>()
+        var mobs = List<(i32, (f64, f64, f64), bool)>()
         var near = List<(usize, (f64, f64, f64))>()
         for id in found {
             if let slot = self.slot_of_entity(id) {
@@ -7046,19 +7046,30 @@ impl Network {
                 let m = all.list.mob(id)
                 if m.living.alive() {
                     let eyes = (m.living.body.x, m.living.body.y + f64(m.living.body.eyes), m.living.body.z)
-                    mobs.push((id, eyes))
+                    mobs.push((id, eyes, false))
                 }
             } else if all.list.is_stand(id) {
-                // An armor stand takes it too, as `addEffect` doesn't ask `isAffectedByPotions`
-                // (CAL-496).
+                // An armor stand takes it too, `addEffect` asking only `canBeAffected` (CAL-503).
                 let a = all.list.stand(id)
                 if a.living.alive() {
-                    mobs.push((id, (a.living.body.x, a.living.body.y + f64(a.living.body.eyes), a.living.body.z)))
+                    let eyes = (a.living.body.x, a.living.body.y + f64(a.living.body.eyes), a.living.body.z)
+                    mobs.push((id, eyes, true))
                 }
             }
         }
-        for (id, eyes) in mobs {
+        for (id, eyes, stand) in mobs {
             if not self.gas_reaches(d, f, p.x, p.top, p.z, eyes) {
+                continue
+            }
+            if stand {
+                if let lent = all.list.lend_stand(id) {
+                    var s = lent
+                    if let lf = self.living_facts {
+                        var unheard = List<EntitySound>()
+                        _ = s.living.add_effect(lf, nausea.copy(), mut unheard)
+                    }
+                    all.list.give_back_stand(s)
+                }
                 continue
             }
             if let lent = all.list.lend_mob(id) {
@@ -7068,13 +7079,6 @@ impl Network {
                     _ = t.add_effect(lf, nausea.copy(), mut unheard)
                 }
                 all.list.give_back_mob(t)
-            } else if let lent = all.list.lend_stand(id) {
-                var a = lent
-                if let lf = self.living_facts {
-                    var unheard = List<EntitySound>()
-                    _ = a.living.add_effect(lf, nausea.copy(), mut unheard)
-                }
-                all.list.give_back_stand(a)
             }
         }
         self.put_entities(d, all)
@@ -18942,6 +18946,19 @@ impl Network {
     // What `show` does of `what`, before the bursts it queued go off.
     fn show_one(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
         match what {
+            Shown.Shrieked((at, by)) => {
+                // A sculk shrieker it stepped on shrieking for the player steering it or who threw
+                // it, where they're in its level, `tryGetPlayer` (CAL-503).
+                self.put_entities(d, es)
+                if let slot = self.slot_of_uuid(d, by) {
+                    if let taken = self.connections[slot].take() {
+                        var con = taken
+                        self.try_shriek(d, at, mut con)
+                        self.connections[slot] = some(con)
+                    }
+                }
+                return self.take_entities(d)
+            },
             Shown.SensorStep((at, from, source)) => {
                 // A sculk sensor it stepped on hearing it, `SculkSensorBlock.stepOn` (CAL-275).
                 let (sx, sy, sz) = at
@@ -20287,6 +20304,18 @@ impl Network {
                     self.send_level_events(d)
                     self.make_drops(d)
                 }
+                return self.take_entities(d)
+            },
+            Shown.Destroyed(((x, y, z), drop, by_it)) => {
+                // A block an entity went into broken, `destroyBlock`, with its drops where `drop`,
+                // by it where `by_it`: a lily pad by a boat, frogspawn by a falling block, a crop by
+                // a ravager (CAL-503).
+                self.send_level_events(d)
+                let by: EventSource? = if by_it { some(es.list.event_source(id)) } else { none }
+                self.put_entities(d, es)
+                _ = self.levels[d].destroy_with(x, y, z, drop, by)
+                self.send_level_events(d)
+                self.make_drops(d)
                 return self.take_entities(d)
             },
             Shown.WitherBroke((x, y, z, width, height)) => {
@@ -23867,19 +23896,25 @@ impl Network {
     // put on; and added with its passengers where none's UUID is loaded,
     // `tryAddFreshEntityWithPassengers`. Then level events 3011 at the spawner and 3012 at its
     // block, with 1 where it's ominous, else 0, and its `entity_place`. Its UUID, where one came.
-    // An entity that isn't a mob is said to be missing.
+    // An entity that isn't a mob is `trial_spawn_entity`'s (CAL-503), and each passenger is turned
+    // by a draw of its own.
     fn trial_spawn_mob(mut self, d: usize, f: Facts, x: i32, y: i32, z: i32, spawn: JavaHashMap<String, Tag>, range: i32, ominous: bool) -> (i64, i64)? {
         let Tag.Compound(entity) = entity_of(spawn) else return none
         if not entity.contains("id") {
             return none
         }
-        let name = match entity["id"] {
+        let given = match entity["id"] {
             Tag.Str(n) => n.copy(),
             _ => return none,
         }
-        let species = species_named(name.copy()) else {
-            self.levels[d].unimplemented("A trial spawner's {name}")
+        // An ID without a namespace is in `minecraft`'s, and one that names no type spawns
+        // nothing, `EntityType.by` (CAL-503).
+        let name = if given.contains(":") { given } else { "minecraft:{given}" }
+        if not self.entity_type_known(name.copy()) {
             return none
+        }
+        let species = species_named(name.copy()) else {
+            return self.trial_spawn_entity(d, f, x, y, z, spawn, entity, name, range, ominous)
         }
         if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
             return none
@@ -23888,20 +23923,7 @@ impl Network {
         let type_id = self.entity_type_of(name.copy())
         let n = self.world.natural.take() else return none
         var random = self.levels[d].lend_random()
-        var sx = 0.0
-        var sy = 0.0
-        var sz = 0.0
-        if let (px, py, pz) = trial_pos(entity) {
-            sx = px
-            sy = py
-            sz = pz
-        } else {
-            let (a, b) = (random.next_double(), random.next_double())
-            sx = f64(x) + (a - b) * f64(range) + 0.5
-            sy = f64(y + random.next_int_below(3) - 1)
-            let (c, e) = (random.next_double(), random.next_double())
-            sz = f64(z) + (c - e) * f64(range) + 0.5
-        }
+        let (sx, sy, sz) = spawner_place(entity, mut random, x, y, z, range)
         if not spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz)) {
             self.levels[d].give_back_random(random)
             self.world.natural = some(n)
@@ -23988,6 +24010,17 @@ impl Network {
             var mob = fresh
             let yaw = random.next_float() * 360.0f32
             mob.living.snap_to(sx, sy, sz, yaw, 0.0f32)
+            // Each passenger's turned by a draw of its own as it's read after it, `snapTo` (CAL-503).
+            for k in 1..group.len() {
+                let (rider, under) = group[k].copy()
+                let turn = random.next_float() * 360.0f32
+                if let rb = read_body(rider) {
+                    var nb = rb
+                    nb.y_rot = turn
+                    nb.x_rot = 0.0f32
+                    group[k] = (read_with_body(rider.copy(), nb), under)
+                }
+            }
             if spawner_mob_ok(n, place, self.levels[d], maker, mob, false) {
                 let (mx, my, mz) = (mth_floor(mob.living.body.x), mth_floor(mob.living.body.y), mth_floor(mob.living.body.z))
                 let biome = self.levels[d].biome(mx, my, mz)
@@ -24062,6 +24095,102 @@ impl Network {
         es = self.show_one(es, d, id, Shown.GameEvent((String("minecraft:entity_place"), (f64(bx) + 0.5, f64(by) + 0.5, f64(bz) + 0.5), none, by_mob)))
         self.put_entities(d, es)
         return some(main.living.body.uuid)
+    }
+
+    // `TrialSpawner.spawnMob` of a spawn whose entity of the type `name` isn't a mob (CAL-503), as
+    // `trial_spawn_mob` makes a mob: its place from its `Pos` or drawn, its box free, the spawner
+    // seen from it, and its custom spawn rules' light ranges where it has them, as a type with no
+    // spawn placement has no rules of its own; then read with its passengers, each put there and
+    // turned by a draw, `loadEntityRecursive` and `snapTo`; added with its passengers where none's
+    // UUID is loaded, `tryAddFreshEntityWithPassengers`; level events 3011 and 3012 and its
+    // `entity_place`. A player's type makes nothing. One Calcite keeps but doesn't run is said to
+    // be missing.
+    fn trial_spawn_entity(mut self, d: usize, f: Facts, x: i32, y: i32, z: i32, spawn: JavaHashMap<String, Tag>, entity: JavaHashMap<String, Tag>, name: String, range: i32, ominous: bool) -> (i64, i64)? {
+        if not self.items_ready() or not self.living_ready(d) {
+            return none
+        }
+        let custom = custom_rules_of(spawn)
+        let type_id = self.entity_type_of(name.copy())
+        let n = self.world.natural.take() else return none
+        var random = self.levels[d].lend_random()
+        let (sx, sy, sz) = spawner_place(entity, mut random, x, y, z, range)
+        self.levels[d].give_back_random(random)
+        var allowed = spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz))
+        if allowed {
+            if self.movement == none {
+                self.movement = some(MovementStates.new(f))
+            }
+            if let m = self.movement.take() {
+                let hit = clip_visual(f, m, self.levels[d], Mover { y: f64.MAX, fall: 0.0 }, (sx, sy, sz), (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5))
+                self.movement = some(m)
+                allowed = hit.missed or (hit.bx == x and hit.by == y and hit.bz == z)
+            }
+        }
+        let (bx, by, bz) = (mth_floor(sx), mth_floor(sy), mth_floor(sz))
+        if allowed {
+            if let (block, sky) = custom {
+                let players = self.level_players(d)
+                let place = self.spawn_place(d, players, List<i32>())
+                allowed = custom_spawn_ok(n, place, self.levels[d], type_id, block, sky, bx, by, bz)
+            }
+        }
+        self.world.natural = some(n)
+        if not allowed {
+            return none
+        }
+        if name == "minecraft:player" {
+            self.logs.push(Entry.warn("Skipping Entity with id {name}"))
+            return none
+        }
+        var lines = List<Entry>()
+        let placed = self.entities_placed(d, entity.copy(), mut lines)
+        for l in lines {
+            self.logs.push(l.copy())
+        }
+        if placed.is_empty() {
+            return none
+        }
+        let (first, _) = placed[0].copy()
+        if read_id(first) == none {
+            self.levels[d].unimplemented("A trial spawner's {name}")
+            return none
+        }
+        var group = List<(ReadEntity, usize?)>()
+        for (one, under) in placed {
+            let turn = self.levels[d].next_float() * 360.0f32
+            if let body = read_body(one) {
+                var nb = body
+                snap_body(mut nb, sx, sy, sz)
+                nb.y_rot = turn
+                nb.x_rot = 0.0f32
+                group.push((read_with_body(one.copy(), nb), under))
+            } else {
+                group.push((one.copy(), under))
+            }
+        }
+        let all = linked(group)
+        for one in all {
+            if let body = read_body(one) {
+                if self.uuid_loaded(d, body.uuid) {
+                    return none
+                }
+            }
+        }
+        for one in all {
+            if read_id(one) != none {
+                self.add_read(d, one.copy())
+            }
+        }
+        let flame = if ominous { 1 } else { 0 }
+        self.levels[d].mob_level_event(3011, x, y, z, flame)
+        self.levels[d].mob_level_event(3012, bx, by, bz, flame)
+        self.send_level_events(d)
+        let root = read_body(all[0]) else return none
+        let by_it = EventSource { id: root.id, uuid: some(root.uuid), dampens: root.dampens }
+        var es = self.take_entities(d)
+        es = self.show_one(es, d, root.id, Shown.GameEvent((String("minecraft:entity_place"), (f64(bx) + 0.5, f64(by) + 0.5, f64(bz) + 0.5), none, by_it)))
+        self.put_entities(d, es)
+        return some(root.uuid)
     }
 
     // `TrialSpawner.ejectReward` of the loot table `table` by the trial spawner at x, y, z
@@ -25451,9 +25580,15 @@ impl Network {
                 entity = e.copy()
             }
         }
-        let name = match if entity.contains("id") { entity["id"].copy() } else { Tag.End } {
+        let given = match if entity.contains("id") { entity["id"].copy() } else { Tag.End } {
             Tag.Str(n) => n.copy(),
             _ => return SPAWN_STOPPED,
+        }
+        // An ID without a namespace is in `minecraft`'s, and one that names no type puts the spawn
+        // off, `EntityType.by` (CAL-503).
+        let name = if given.contains(":") { given } else { "minecraft:{given}" }
+        if not self.entity_type_known(name.copy()) {
+            return SPAWN_STOPPED
         }
         let species = species_named(name.copy()) else {
             return self.spawner_try_entity(d, x, y, z, next, entity, name, spread, most)
@@ -25465,11 +25600,7 @@ impl Network {
         let type_id = self.entity_type_of(name.copy())
         let n = self.world.natural.take() else return SPAWN_MISSING
         var random = self.levels[d].lend_random()
-        let (a, b) = (random.next_double(), random.next_double())
-        let sx = f64(x) + (a - b) * f64(spread) + 0.5
-        let sy = f64(y + random.next_int_below(3) - 1)
-        let (c, e) = (random.next_double(), random.next_double())
-        let sz = f64(z) + (c - e) * f64(spread) + 0.5
+        let (sx, sy, sz) = spawner_place(entity, mut random, x, y, z, spread)
         if not spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz)) {
             self.levels[d].give_back_random(random)
             self.world.natural = some(n)
@@ -25638,7 +25769,7 @@ impl Network {
     }
 
     // One of a spawner's tries of an entity of the type `name` that isn't a mob (CAL-413), as
-    // `spawner_try` makes a mob: its place drawn, its box free, `noCollision`, and its data's
+    // `spawner_try` makes a mob: its place from its `Pos` or drawn, its box free, `noCollision`, and its data's
     // custom spawn rules' light ranges where it has them, as a type with no spawn placement has no
     // rules of its own; then read with its passengers, `loadEntityRecursive`, each put there; put
     // off where `most` of its type are about the spawner; else turned by a draw, `snapTo`, added
@@ -25653,11 +25784,7 @@ impl Network {
         let type_id = self.entity_type_of(name.copy())
         let n = self.world.natural.take() else return SPAWN_MISSING
         var random = self.levels[d].lend_random()
-        let (a, b) = (random.next_double(), random.next_double())
-        let sx = f64(x) + (a - b) * f64(spread) + 0.5
-        let sy = f64(y + random.next_int_below(3) - 1)
-        let (c, e) = (random.next_double(), random.next_double())
-        let sz = f64(z) + (c - e) * f64(spread) + 0.5
+        let (sx, sy, sz) = spawner_place(entity, mut random, x, y, z, spread)
         self.levels[d].give_back_random(random)
         var allowed = spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz))
         if allowed {
@@ -25670,6 +25797,11 @@ impl Network {
         self.world.natural = some(n)
         if not allowed {
             return SPAWN_SKIPPED
+        }
+        // A player's type makes nothing, `createNothing`, so the spawn's put off (CAL-503).
+        if name == "minecraft:player" {
+            self.logs.push(Entry.warn("Skipping Entity with id {name}"))
+            return SPAWN_STOPPED
         }
         var lines = List<Entry>()
         let placed = self.entities_placed(d, entity.copy(), mut lines)
@@ -29574,7 +29706,20 @@ impl Network {
             self.sequences_to(d)
             // What a creaking heart's creaking dies of (CAL-412).
             self.levels[d].blast_damage = some(source)
-            blow_blocks(f, mut self.levels[d], e, mut places)
+            // `interactWithBlocks`, each block in turn; a beehive's bees let out made as they
+            // come, `addFreshEntity`, and the bees about it angered, `angerNearbyBees`, before the
+            // next (CAL-503).
+            var blasted = e.copy()
+            blasted.frees_bees = self.blast_frees_bees(d, e)
+            shuffle_places(mut self.levels[d], mut places)
+            var b = none_blown()
+            for p in places {
+                if blow_block(f, mut self.levels[d], blasted, p, mut b) {
+                    self.make_drops(d)
+                    self.anger_bees_about(d, p.x, p.y, p.z, none)
+                }
+            }
+            pop_blown(mut self.levels[d], b)
             self.levels[d].blast_damage = none
         }
         if e.fire {
@@ -40724,6 +40869,8 @@ impl Network {
                 Touched.Tripwire(at) => self.player_trip(mut con, d, at),
                 Touched.Dripleaf(at) => self.player_tilt(mut con, d, at),
                 Touched.Rail(at) => self.player_rail(mut con, d, at),
+                // Crops, lily pads, frogspawn and eyeblossoms do nothing to a player (CAL-503).
+                Touched.Crop(_) | Touched.LilyPad(_) | Touched.Frogspawn(_) | Touched.Eyeblossom(_) => {},
                 Touched.Nothing => {},
             }
             // `onInsideBlock`: `ENTER_BLOCK` of the block, after what it did at once (CAL-164).
@@ -43185,6 +43332,54 @@ impl Network {
         return done
     }
 
+    // `SignBlockEntity.executeClickCommandsIfPresent` of the sign at `at` with op features, for the
+    // player of `con` (CAL-503): each click event in turn, a command run from the sign's middle,
+    // unturned, in the player's level, as the player at the game masters' level with nothing
+    // said, `CommandSource.NULL`, its leading slash dropped, `performPrefixedCommand`; a dialog
+    // shown them, `openDialog`; a custom action, which the server only logs, nothing.
+    fn sign_clicked(mut self, con: mut Connection, at: (i32, i32, i32), events: List<Tag>) {
+        let (x, y, z) = at
+        let d = con.player.dim
+        for e in events {
+            let Tag.Compound(event) = e else continue
+            let action = if let Tag.Str(a) = event.find("action") { a.copy() } else { String() }
+            if action == "run_command" {
+                var command = String()
+                if let Tag.Str(c) = event.find("command") {
+                    command = c.copy()
+                } else {
+                    continue
+                }
+                let slot = self.playing_slot else continue
+                // The player among the others while it runs, as a stab lends them, then taken out
+                // again.
+                var lent = false
+                if self.connections[slot] == none {
+                    self.connections[slot] = some(con.copy())
+                    lent = true
+                }
+                let source = Source { output: Output.Player(slot), entity: some(slot), x: f64(x) + 0.5, y: f64(y) + 0.5, z: f64(z) + 0.5, x_rot: 0.0f32, y_rot: 0.0f32, dim: d, level: GAMEMASTERS, silent: true }
+                let input = if command.starts_with("/") { command[1..command.len()] } else { command.copy() }
+                self.run_command(source, input, List<(String, ChatMessage)>())
+                if lent {
+                    if let back = self.connections[slot].take() {
+                        con = back
+                    }
+                }
+            } else if action == "show_dialog" {
+                var holder = DialogHolder {}
+                if let Tag.Str(id) = event.find("dialog") {
+                    holder.id = self.dialog_id(id.copy()) + 1
+                } else if let other = event.find("dialog") {
+                    holder.inline = some(other.copy())
+                } else {
+                    continue
+                }
+                self.send(mut con, ClientboundShowDialog { dialog: holder }, State.Play)
+            }
+        }
+    }
+
     // What a block's use did to the player (CAL-142), `world.block_use`'s `Handed`, to the hand
     // `hand`: one of what it holds spent, unless they've infinite materials; it filled, as
     // `ItemUtils.createFilledResult` fills it; it changed; a stack put in their inventory; food
@@ -43253,11 +43448,23 @@ impl Network {
                 Handed.Berries(bx, by, bz) => self.pick_berries(mut con, bx, by, bz),
                 Handed.SignEdit(sx, sy, sz, front) => self.open_sign_editor(mut con, sx, sy, sz, front),
                 Handed.ClickDisabled => self.send(mut con, ClientboundSystemChat { content: Component.translatable("sign.click_actions_disabled", []).colored("red"), overlay: true }, State.Play),
+                Handed.SignClicks(at, events) => {
+                    // Run as they come, with the items back for the commands (CAL-503).
+                    self.items = some(items.copy())
+                    self.sign_clicked(mut con, at, events)
+                    _ = self.items.take()
+                },
                 Handed.Revived(sx, sy, sz) => {
                     let rd = con.player.dim
                     self.revive_statue(rd, sx, sy, sz, mut con)
                 },
                 Handed.Vault(vx, vy, vz) => vault = some((vx, vy, vz)),
+                Handed.CommandBlock(cx, cy, cz) => {
+                    // `ServerPlayer.openCommandBlock` (CAL-503): its data, `saveCustomOnly`.
+                    if let packet = self.levels[con.player.dim].custom_only_packet(cx, cy, cz) {
+                        self.send(mut con, packet, State.Play)
+                    }
+                },
                 Handed.Changed(s) => set_held(mut con, hand, some(s.copy())),
                 Handed.Added(s) => {
                     if let rest = add_item(mut con.player.inventory, s, items, who) {
@@ -46463,8 +46670,8 @@ impl Network {
     }
 
     // `EnderEyeItem.useOn` (D596): an eye of ender used on an end portal frame without one gives
-    // it one. What's in the way of the eye is pushed up first, `pushEntitiesUp`, a player among
-    // them said to be missing; then the frame's set, its comparators told and its level event
+    // it one. What's in the way of the eye is pushed up first, `pushEntitiesUp`, the players among
+    // them too (CAL-503); then the frame's set, its comparators told and its level event
     // sent, and where the ring's whole the portal opens, `fill_frame`. A player without infinite
     // materials uses the eye up, as `useItemOn` keeps the count of one with them, and the use
     // counts, `ITEM_USED`. On anything else it passes, and the client throws it, `use_item`.
@@ -46490,11 +46697,11 @@ impl Network {
         var es = self.take_entities(d)
         es.list.push_up(eye)
         self.put_entities(d, es)
-        let me = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
-        let mine = con.player.mode != GameType.Spectator and me.intersects(eye.min_x, eye.min_y, eye.min_z, eye.max_x, eye.max_y, eye.max_z)
-        if mine or self.player_meets(d, eye) {
-            self.levels[d].unimplemented(String("Players pushed up as an eye of ender fills the frame under them"))
+        // The players in it lifted onto it too, as farmland's lift them (CAL-503).
+        if player_in(con, d, eye) {
+            self.lift_player(mut con, eye.max_y)
         }
+        self.push_players_up(d, eye)
         match fill_frame(shared.value, mut self.levels[d], eyed, x, y, z) {
             ok(_) => {},
             err(thrown) => self.levels[d].unimplemented(thrown.message),
@@ -47137,6 +47344,10 @@ impl Network {
             // opened for the player to edit, `openTextEdit`.
             if p.placed_by_class(f.block(placed)) == "SignBlock" {
                 self.open_placed_sign(mut con, c.x, c.y, c.z)
+            }
+            // `StructureBlock.setPlacedBy` (CAL-503): its author the player's name, `createdBy`.
+            if p.placed_by_class(f.block(placed)) == "StructureBlock" and self.levels[d].block_entity_tag(c.x, c.y, c.z) != none {
+                self.levels[d].keep_block_entity_value(c.x, c.y, c.z, "author", Tag.Str(player_name(con)))
             }
             // `PLACED_BLOCK`, of the stack as it was (CAL-164).
             self.location_trigger(mut con, "minecraft:placed_block", c.x, c.y, c.z, true, some(held.copy()))
@@ -47976,9 +48187,9 @@ impl Network {
             self.levels[d].play_sound(x, y, z, String(sound), 1.0f32, 1.0f32)
             return
         }
-        if kind == "SignBlock" {
+        if kind == "SignBlock" or kind == "StructureBlock" {
             // Its editor opened for the player who placed it, which `place_block_item` does
-            // (CAL-443).
+            // (CAL-443); a structure block's author theirs, which it sets too (CAL-503).
             return
         }
         if kind == "CommandBlock" {
@@ -48816,6 +49027,40 @@ impl Network {
     // spectators, in the order they came in, the one breaking it among them; each bee without a
     // target targets one of them, drawn from the level's random, `Util.getRandom`.
     fn anger_nearby_bees(mut self, d: usize, x: i32, y: i32, z: i32, con: Connection) {
+        self.anger_bees_about(d, x, y, z, some(con.copy()))
+    }
+
+    // Whether what the explosion `e` in the level `d` came from, `getDirectSourceEntity`, lets a
+    // beehive's bees out as it blows it up, `BeehiveBlock.getDrops`'s `THIS_ENTITY` (CAL-503):
+    // primed TNT, a creeper, a wither skull, the wither or a TNT minecart, here or gone as it went
+    // off, `blast_source`.
+    fn blast_frees_bees(mut self, d: usize, e: Explosion) -> bool {
+        let id = e.source ?? -1
+        if id < 0 {
+            return false
+        }
+        var kind = String()
+        if let (gone, seen) = self.blast_source {
+            if gone == id {
+                kind = seen.kind.copy()
+            }
+        }
+        if kind.is_empty() and d < self.entities.len() and self.entities[d] != none {
+            let es = self.take_entities(d)
+            kind = es.list.blast_kind(id) ?? (es.list.ridden_kind(id) ?? String())
+            self.put_entities(d, es)
+        }
+        for k in ["minecraft:tnt", "minecraft:creeper", "minecraft:wither_skull", "minecraft:wither", "minecraft:tnt_minecart"] {
+            if kind == k {
+                return true
+            }
+        }
+        return false
+    }
+
+    // `angerNearbyBees` of the beehive at x, y, z of the level `d`, `con` a player out of the
+    // level's connections who's among those there (CAL-177, CAL-503).
+    fn anger_bees_about(mut self, d: usize, x: i32, y: i32, z: i32, taken: Connection?) {
         let (x0, y0, z0) = (f64(x) - 8.0, f64(y) - 6.0, f64(z) - 8.0)
         let (x1, y1, z1) = (f64(x) + 9.0, f64(y) + 7.0, f64(z) + 9.0)
         var es = self.take_entities(d)
@@ -48833,8 +49078,10 @@ impl Network {
                     near.push((c.player.entered, c.player.entity_id))
                 }
             }
-            if con.player.dim == d and con.player.mode != GameType.Spectator and scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z).intersects(x0, y0, z0, x1, y1, z1) {
-                near.push((con.player.entered, con.player.entity_id))
+            if let con = taken {
+                if con.player.dim == d and con.player.mode != GameType.Spectator and scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z).intersects(x0, y0, z0, x1, y1, z1) {
+                    near.push((con.player.entered, con.player.entity_id))
+                }
             }
             near.sort()
         }
@@ -74795,7 +75042,8 @@ impl Network {
     // (CAL-214): its mob spawned, `spawn_egg_spawns`, in the block clicked where that has no
     // collision, else beside the face clicked, moved down, and up where it went above the block,
     // `movedUp`; where it was, it's their `ITEM_USED`, as `ItemStack.useOn` counts it. On a
-    // spawner it sets the spawner's type, `egg_on_spawner`; a trial spawner's is said missing.
+    // spawner it sets the spawner's type, `egg_on_spawner`, and on a trial spawner its mob,
+    // `egg_on_trial_spawner` (CAL-503).
     fn spawn_egg_on(mut self, con: mut Connection, hand: i32, held: Tag, c: Placement) -> bool {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return false
@@ -74807,8 +75055,7 @@ impl Network {
             return self.egg_on_spawner(mut con, hand, held, x, y, z)
         }
         if name == "minecraft:trial_spawner" {
-            self.levels[d].unimplemented(String("A spawn egg setting a trial spawner's type"))
-            return false
+            return self.egg_on_trial_spawner(mut con, hand, held, f, state, x, y, z)
         }
         let empty = f.collision_empty(state)
         let (sx, sy, sz) = if empty { (x, y, z) } else { (x + step_x(c.face), y + step_y(c.face), z + step_z(c.face)) }
@@ -75219,6 +75466,51 @@ impl Network {
         }
         next.insert(String("entity"), Tag.Compound(entity))
         self.spawner_set_next(d, x, y, z, next)
+        self.post_by_player_at(con, "minecraft:block_change", (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5))
+        if not con.player.abilities.instabuild {
+            set_held(mut con, hand, shrunk(held.copy(), 1))
+        }
+        con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
+        return true
+    }
+
+    // `SpawnEggItem.useOn` of the spawn egg `held` in the player's hand `hand` on the trial spawner
+    // at x, y, z, `state` (CAL-503), as on a spawner, `egg_on_spawner`, but setting its mob,
+    // `overrideEntityToSpawn`: what it keeps reset, `TrialSpawnerStateData.reset`; its normal and
+    // ominous configs each the same but spawning only the egg's type, or, for an operator, its
+    // entity data, `withSpawning`, saved in full; its state inactive, `setBlockAndUpdate`; the
+    // block sent again; then the player's `BLOCK_CHANGE` there and the egg used.
+    fn egg_on_trial_spawner(mut self, con: mut Connection, hand: i32, held: Tag, f: Facts, state: u32, x: i32, y: i32, z: i32) -> bool {
+        let d = con.player.dim
+        let Tag.Compound(data) = self.stack_component(held.copy(), String("minecraft:entity_data")) ?? Tag.End else return false
+        if not data.contains("id") {
+            return false
+        }
+        if not self.world.game_rules.flag("spawner_blocks_work") {
+            self.send(mut con, ClientboundSystemChat { content: Component.translatable("advMode.notEnabled.spawner", []), overlay: false }, State.Play)
+            return false
+        }
+        let saved = self.spawner_data(d, x, y, z) else return false
+        var entity = JavaHashMap<String, Tag>()
+        entity.insert(String("id"), data["id"].copy())
+        if con.player.level > 0 {
+            var rest = data.copy()
+            _ = rest.remove("id")
+            merge_compound(mut entity, rest)
+        }
+        let (normal, omened) = self.trial_configs(d, saved)
+        var kept = TrialData.of(saved)
+        kept.reset()
+        var values = kept.saved()
+        values.push(("normal_config", some(normal.with_spawning(entity).encoded())))
+        values.push(("ominous_config", some(omened.with_spawning(entity).encoded())))
+        self.levels[d].lead_block_entity_values(x, y, z, values)
+        self.levels[d].block_entity_changed(x, y, z)
+        match f.with_name(state, String("trial_spawner_state"), String(INACTIVE)) {
+            ok(changed) => _ = self.levels[d].set_block_limited(x, y, z, changed, 3, UPDATE_LIMIT),
+            err(_) => {},
+        }
+        self.levels[d].send_block_updated(x, y, z)
         self.post_by_player_at(con, "minecraft:block_change", (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5))
         if not con.player.abilities.instabuild {
             set_held(mut con, hand, shrunk(held.copy(), 1))
@@ -80750,6 +81042,19 @@ fn trial_pos(entity: JavaHashMap<String, Tag>) -> (f64, f64, f64)? {
     return some((at[0], at[1], at[2]))
 }
 
+// Where a spawner at x, y, z spreading `spread` puts its spawn `entity`, `BaseSpawner.serverTick`
+// (CAL-503): its data's `Pos`, else a draw within `spread` across and 1 up or down by `random`.
+fn spawner_place(entity: JavaHashMap<String, Tag>, random: mut TapedRandom, x: i32, y: i32, z: i32, spread: i32) -> (f64, f64, f64) {
+    if let at = trial_pos(entity) {
+        return at
+    }
+    let (a, b) = (random.next_double(), random.next_double())
+    let sx = f64(x) + (a - b) * f64(spread) + 0.5
+    let sy = f64(y + random.next_int_below(3) - 1)
+    let (c, e) = (random.next_double(), random.next_double())
+    return (sx, sy, f64(z) + (c - e) * f64(spread) + 0.5)
+}
+
 // A spawn's custom spawn rules, `SpawnData.CustomSpawnRules` (CAL-413): its block light's and sky
 // light's least and most, each a number for both or `min_inclusive` and `max_inclusive`, 0 to 15
 // where it's missing or out of that, `lenientOptionalFieldOf`; none where it has none.
@@ -81613,32 +81918,6 @@ fn tool_items_match(r: Tag, item: String) -> bool? {
 // Whether the item `item` is of a kind whose own `use` overrides `Item.use`, as a crossbow, a
 // map or a boat, which Calcite can't use yet (D519); a consumable, as milk or a honey bottle, is
 // an `Item`'s.
-// Whether the text components `t` hold what `ComponentUtils.resolve` changes (CAL-214): a
-// selector, a score or NBT anywhere in them, as a written book's pages may.
-fn resolves_text(t: Tag) -> bool {
-    match t {
-        Tag.Compound(m) => {
-            if m.contains("selector") or m.contains("score") or m.contains("nbt") {
-                return true
-            }
-            for (_, v) in m {
-                if resolves_text(v.copy()) {
-                    return true
-                }
-            }
-            return false
-        },
-        Tag.List(items) => {
-            for v in items {
-                if resolves_text(v.copy()) {
-                    return true
-                }
-            }
-            return false
-        },
-        _ => return false,
-    }
-}
 
 // The values `values` of a thrown item, ended, with a firework rocket's own after its stack, as
 // they're packed then (CAL-214): what it's stuck to, `DATA_ATTACHED_TO_TARGET`, where it's stuck
