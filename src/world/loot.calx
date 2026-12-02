@@ -634,7 +634,12 @@ pub fn weapon_effects<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, 
     for (lv, definition) in loot.items.enchantments(stack) {
         for m in effects_of(definition, name) {
             if m.contains("requirements") {
-                if not test(loot, f, level, mut random, params, mut r, m["requirements"].copy()) {
+                // Tested with the enchantment's level, `ENCHANTMENT_LEVEL`, as `damageContext`
+                // gives it (CAL-674).
+                r.enchanted_at = some(lv)
+                let met = test(loot, f, level, mut random, params, mut r, m["requirements"].copy())
+                r.enchanted_at = none
+                if not met {
                     continue
                 }
             }
@@ -677,7 +682,7 @@ pub fn worn_immune<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: 
     var immune = false
     for slot in 0..worn.len() {
         let stack = worn[slot].copy() else continue
-        for (_, definition) in loot.items.enchantments(stack) {
+        for (lv, definition) in loot.items.enchantments(stack) {
             if immune or not in_slot(definition, slot) {
                 continue
             }
@@ -687,8 +692,11 @@ pub fn worn_immune<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: 
                 }
                 if not m.contains("requirements") {
                     immune = true
-                } else if test(loot, f, level, mut random, params, mut r, m["requirements"].copy()) {
-                    immune = true
+                } else {
+                    // With the enchantment's level, `damageContext`'s (CAL-674).
+                    r.enchanted_at = some(lv)
+                    immune = test(loot, f, level, mut random, params, mut r, m["requirements"].copy())
+                    r.enchanted_at = none
                 }
             }
         }
@@ -713,7 +721,11 @@ fn stack_amount<R: RandomSource, V: RandomSource, B: BlockAccess + BlockLevel>(l
         }
         for m in effects_of(definition, name) {
             if m.contains("requirements") {
-                if not test(loot, f, level, mut random, params, mut r, m["requirements"].copy()) {
+                // With the enchantment's level, `damageContext`'s (CAL-674).
+                r.enchanted_at = some(lv)
+                let met = test(loot, f, level, mut random, params, mut r, m["requirements"].copy())
+                r.enchanted_at = none
+                if not met {
                     continue
                 }
             }
@@ -4315,6 +4327,11 @@ fn entity_matches<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r
         } else if key == "minecraft:flags" {
             let Tag.Compound(flags) = value else return false
             for (flag, wanted) in flags {
+                // `is_baby` and `is_fall_flying` are only tested of what's living, `instanceof
+                // LivingEntity` (CAL-674).
+                if (flag == "is_baby" or flag == "is_fall_flying") and not e.living {
+                    continue
+                }
                 if flag == "is_on_fire" or flag == "is_baby" or flag == "is_on_ground" or flag == "is_flying" {
                     let has = if flag == "is_baby" { e.baby } else if flag == "is_on_ground" { e.on_ground } else if flag == "is_flying" { e.flying } else { e.on_fire }
                     if (wanted.number_bool() ?? false) != has {
@@ -4394,13 +4411,26 @@ fn entity_matches<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r
                     }
                     continue
                 }
-                if name != "minecraft:sheep/color" {
-                    roll.miss("The entity component {name} in loot")
+                if name == "minecraft:sheep/color" and e.sheep_color != none {
+                    let color = e.sheep_color.copy() ?? String()
+                    let Tag.Str(c) = v else return false
+                    if c != color {
+                        return false
+                    }
+                    continue
+                }
+                // Any other, `DataComponentExactPredicate`: its component, `Entity.get`, there and
+                // equal to what's given, where its components were asked for (CAL-674). One loot
+                // reads of each mob that has it, not read above, it hasn't.
+                let have = e.components.copy() else {
+                    if component_read(name.copy()) {
+                        return false
+                    }
+                    roll.miss(String("An entity's components, in loot, where they aren't asked for"))
                     return false
                 }
-                let color = e.sheep_color.copy() else return false
-                let Tag.Str(c) = v else return false
-                if c != color {
+                let found = have.find(name.copy()) else return false
+                if not component_equals(name.copy(), v.copy(), found.copy()) {
                     return false
                 }
             }
@@ -4419,13 +4449,39 @@ fn entity_matches<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r
             // villager's type, `minecraft:villager/variant`, a set of types, is here (CAL-160).
             let Tag.Compound(wanted) = value else return false
             for (name, v) in wanted {
-                if name != "minecraft:villager/variant" {
+                if name == "minecraft:villager/variant" and e.villager_type != none {
+                    let kind = e.villager_type.copy() ?? String()
+                    let n = loot.items.builtin_id("villager_type", kind) ?? -1
+                    if not loot.items.holder_set_has("villager_type", v.copy(), n) {
+                        return false
+                    }
+                    continue
+                }
+                // Any other, `DataComponentPredicate.matches` of its components, `Entity`'s
+                // `DataComponentGetter`, as an item's are tested, where they were asked for
+                // (CAL-674).
+                let have = e.components.copy() else {
+                    if component_read(name.copy()) {
+                        return false
+                    }
+                    roll.miss(String("An entity's components, in loot, where they aren't asked for"))
+                    return false
+                }
+                if name == "minecraft:villager/variant" {
+                    let found = have.find(name.copy()) else return false
+                    let Tag.Str(kind) = found.copy() else return false
+                    let n = loot.items.builtin_id("villager_type", whole_name(kind.copy())) ?? -1
+                    if not loot.items.holder_set_has("villager_type", v.copy(), n) {
+                        return false
+                    }
+                    continue
+                }
+                let held = Stack { id: String(), count: 1, patch: have }
+                let holds = component_predicate(loot, mut roll, name.copy(), v.copy(), held) else {
                     roll.miss("The entity component predicate {name} in loot")
                     return false
                 }
-                let kind = e.villager_type.copy() else return false
-                let n = loot.items.builtin_id("villager_type", kind) ?? -1
-                if not loot.items.holder_set_has("villager_type", v.copy(), n) {
+                if not holds {
                     return false
                 }
             }
@@ -4838,6 +4894,47 @@ fn entity_matches<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r
         }
     }
     return true
+}
+
+// Whether the entity component `name` is one loot reads of a mob without its components being
+// asked for, `LootEntity`'s `variant`, `type_components`, `sheep_color` and `villager_type`
+// (CAL-674).
+fn component_read(name: String) -> bool {
+    let read: List<str> = [
+        "minecraft:cow/variant", "minecraft:pig/variant", "minecraft:chicken/variant", "minecraft:wolf/variant", "minecraft:cat/variant",
+        "minecraft:frog/variant", "minecraft:axolotl/variant", "minecraft:mooshroom/variant", "minecraft:sheep/color", "minecraft:villager/variant",
+        "minecraft:wolf/sound_variant", "minecraft:wolf/collar", "minecraft:cat/collar", "minecraft:fox/variant", "minecraft:parrot/variant",
+        "minecraft:llama/variant", "minecraft:horse/variant",
+    ]
+    for r in read {
+        if name == String(r) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether an entity's component `name`, `have`, equals `wanted`, as `DataComponentExactPredicate`
+// compares the typed values (CAL-674): text as `ComponentSerialization` reads it; an ID or a name,
+// with its namespace or without; anything else as its codec writes it.
+fn component_equals(name: String, wanted: Tag, have: Tag) -> bool {
+    if name == "minecraft:custom_name" {
+        let a = match Component.from_nbt(wanted) {
+            ok(c) => c.to_nbt(),
+            err(_) => return false,
+        }
+        let b = match Component.from_nbt(have) {
+            ok(c) => c.to_nbt(),
+            err(_) => return false,
+        }
+        return a == b
+    }
+    if let Tag.Str(w) = wanted {
+        if let Tag.Str(h) = have {
+            return whole_name(w.copy()) == whole_name(h.copy())
+        }
+    }
+    return wanted == have
 }
 
 /// A living entity's effects as `LootEntity.effects` has them, `getActiveEffectsMap` (CAL-494):
@@ -5809,10 +5906,9 @@ fn float_unsafe<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fac
                 return some(0.0f32)
             }
             if kind == "minecraft:enchantment_level" {
-                let lv = roll.enchanted_at else {
-                    roll.miss(String("The number provider minecraft:enchantment_level outside an enchantment"))
-                    return some(0.0f32)
-                }
+                // `EnchantmentLevelProvider`: its `amount` at the context's `ENCHANTMENT_LEVEL`, or
+                // at 0 where there's none, as outside an enchantment's effects (CAL-674).
+                let lv = roll.enchanted_at ?? 0
                 return some(if m.contains("amount") { level_based(mut roll, m["amount"].copy(), lv) } else { 0.0f32 })
             }
             if kind == "minecraft:number_dispatcher" {
@@ -7308,6 +7404,8 @@ pub struct Asks {
     pub related: bool = false
     /// Whether it copies the components of an entity, `copy_components` from one (CAL-519).
     pub components: bool = false
+    /// Whether a player predicate asks what the player looks at, `looking_at` (CAL-674).
+    pub looking: bool = false
 }
 
 /// The `Asks` of `t`, a table, a condition, a modifier or a provider (CAL-494).
@@ -7325,7 +7423,8 @@ fn asks_in(loot: Loot, t: Tag, asks: mut Asks, seen: mut List<String>) {
                 return
             }
             seen.push(id.copy())
-            for kind in [PREDICATES, MODIFIERS, TABLES, INTS, FLOATS, SLOT_SOURCES] {
+            // A trade set and its trades too, as a merchant's offers roll them (CAL-674).
+            for kind in [PREDICATES, MODIFIERS, TABLES, INTS, FLOATS, SLOT_SOURCES, TRADE_SETS, TRADES] {
                 if let named = loot.entry(kind, id.copy()) {
                     asks_in(loot, named, mut asks, mut seen)
                 }
@@ -7356,6 +7455,17 @@ fn asks_in(loot: Loot, t: Tag, asks: mut Asks, seen: mut List<String>) {
             for (k, v) in m {
                 if k == "minecraft:nbt" {
                     asks.data = true
+                } else if k == "minecraft:components" or k == "minecraft:predicates" {
+                    // An entity's components, `Entity.get`, of an entity predicate's exact or
+                    // partial component predicates, but those loot reads of a mob anyway, its
+                    // variants, colours and the like (CAL-674).
+                    if let Tag.Compound(named) = v {
+                        for (name, _) in named {
+                            if not component_read(name.copy()) {
+                                asks.components = true
+                            }
+                        }
+                    }
                 } else if k == "minecraft:passenger" or k == "minecraft:targeted_entity" or k == "minecraft:vehicle" {
                     asks.related = true
                 } else if k == "minecraft:slots" {
@@ -7407,6 +7517,10 @@ fn player_asks(p: Tag, asks: mut Asks) {
                 asks.advancements.push(id.copy())
             }
         }
+    }
+    // What the player looks at, `lookingAt`'s (CAL-674).
+    if m.contains("looking_at") {
+        asks.looking = true
     }
 }
 

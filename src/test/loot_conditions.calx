@@ -12,10 +12,13 @@ module test.loot_conditions
 
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
+import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
 import rig.registries.{load_vanilla}
 import server.level.{Level}
+import world.body.{Body}
 import world.chunk.{BlockStates}
+import world.entities.{body_looted}
 import world.loot.{Loot, LootEntity, LootParams, asks_of, condition_holds, modify_stack, roll_given}
 import worldgen.facts.{Facts}
 
@@ -65,6 +68,9 @@ fn numbers(f: Facts, level: Level, loot: Loot) {
     expect(f, level, loot, p, "\{type:\"minecraft:int_value_check\",value:\{type:\"minecraft:add\",inputs:[2,3]\},test:5\}", true)
     expect(f, level, loot, p, "\{type:\"minecraft:float_value_check\",value:0.5f,test:\{min:0.25f\}\}", true)
     expect(f, level, loot, p, "\{type:\"minecraft:float_value_check\",value:0.5f,test:\{max:0.25f\}\}", false)
+    // `enchantment_level` outside an enchantment's effects: its amount at level 0, the linear
+    // 2 + 3 × (0 − 1) (CAL-674).
+    expect(f, level, loot, p, "\{type:\"minecraft:float_value_check\",value:\{type:\"minecraft:enchantment_level\",amount:\{type:\"minecraft:linear\",base:2.0f,per_level_above_first:3.0f\}\},test:-1.0f\}", true)
 }
 
 fn clocks(f: Facts, level: mut Level, loot: Loot) {
@@ -237,6 +243,107 @@ fn slot_entries(f: Facts, level: Level, loot: Loot) {
     }
 }
 
+// An arrow, which isn't living, as loot reads it from its body (CAL-674): its flags known, in water
+// and on the ground but none crouching; `is_baby` and `is_fall_flying` not tested of it, as only
+// a `LivingEntity`'s are; where it is; and the block it stands on, `getOnPos()`, its supporting
+// block where it has one, else the block just under its feet.
+fn unliving(f: Facts, level: Level, loot: Loot) {
+    var b = Body { id: 7, uuid: (1i64, 2i64), x: 3.5, y: 64.0, z: -2.5, width: 0.5f32, height: 0.5f32, eyes: 0.13f32, gravity: 0.05, random: LegacyRandom.new(0i64) }
+    b.in_water = true
+    b.on_ground = true
+    let arrow = with_this(body_looted(String("minecraft:arrow"), b.copy()))
+    expect_is(f, level, loot, arrow, this_is("\{\"minecraft:flags\":\{is_in_water:true,is_on_ground:true,is_sneaking:false,is_swimming:false,is_sprinting:false\}\}"), true)
+    expect_is(f, level, loot, arrow, this_is("\{\"minecraft:flags\":\{is_baby:true,is_fall_flying:true\}\}"), true)
+    expect_is(f, level, loot, arrow, this_is("\{\"minecraft:flags\":\{is_flying:true\}\}"), false)
+    expect_is(f, level, loot, arrow, this_is("\{\"minecraft:equipment\":\{mainhand:\{\}\}\}"), false)
+    expect_is(f, level, loot, arrow, this_is("\{\"minecraft:location\":\{position:\{x:\{min:3.0d,max:4.0d\},y:64.0d\}\}\}"), true)
+    expect_is(f, level, loot, arrow, this_is("\{\"minecraft:stepping_on\":\{position:\{y:63.5d\}\}\}"), true)
+    // Its custom name, `getCustomName`, as `copy_name` copies it of any entity.
+    var named = b.copy()
+    named.extras.insert(String("CustomName"), Tag.Str(String("Fletch")))
+    var random = TapedRandom.new(0)
+    var missing = List<String>()
+    let md = parse(String("\{type:\"minecraft:copy_name\",source:\"this\"\}"))!
+    let got = modify_stack(loot, f, level, mut random, with_this(body_looted(String("minecraft:arrow"), named)), md, stack("\{id:\"minecraft:stick\",count:1\}"), mut missing)
+    for m in missing {
+        panic("copy_name of an arrow: missing {m}")
+    }
+    let text = match got {
+        some(t) => t.to_snbt(),
+        none => String("empty"),
+    }
+    let want = "\{components:\{\"minecraft:custom_name\":\"Fletch\"\},count:1,id:\"minecraft:stick\"\}"
+    if text != want {
+        panic("copy_name of an arrow: {text}, want {want}")
+    }
+    b.support = some((3, 60, -3))
+    let held = with_this(body_looted(String("minecraft:arrow"), b))
+    expect_is(f, level, loot, held, this_is("\{\"minecraft:stepping_on\":\{position:\{y:60.5d\}\}\}"), true)
+}
+
+// An entity's components, `Entity.get`, as its exact and partial component predicates read them
+// where they're asked (CAL-674): a rabbit's variant, a name, `ComponentSerialization`'s either
+// way it's written, and its custom data partly; asked only of what loot doesn't read of a mob
+// anyway, so a pig tested for a cow's variant hasn't it, with nothing missing.
+fn components(f: Facts, level: Level, loot: Loot) {
+    var have = JavaHashMap<String, Tag>()
+    have.insert(String("minecraft:rabbit/variant"), Tag.Str(String("gold")))
+    have.insert(String("minecraft:custom_name"), parse(String("\{text:\"Bob\"\}"))!)
+    have.insert(String("minecraft:custom_data"), parse(String("\{a:1,b:2\}"))!)
+    let rabbit = with_this(LootEntity { kind: String("minecraft:rabbit"), components: some(have) })
+    expect_is(f, level, loot, rabbit, this_is("\{\"minecraft:components\":\{\"minecraft:rabbit/variant\":\"gold\"\}\}"), true)
+    expect_is(f, level, loot, rabbit, this_is("\{\"minecraft:components\":\{\"minecraft:rabbit/variant\":\"white\"\}\}"), false)
+    expect_is(f, level, loot, rabbit, this_is("\{\"minecraft:components\":\{\"minecraft:custom_name\":\"Bob\"\}\}"), true)
+    expect_is(f, level, loot, rabbit, this_is("\{\"minecraft:components\":\{\"minecraft:salmon/size\":\"small\"\}\}"), false)
+    expect_is(f, level, loot, rabbit, this_is("\{\"minecraft:predicates\":\{\"minecraft:custom_data\":\"\{a:1\}\"\}\}"), true)
+    expect_is(f, level, loot, rabbit, this_is("\{\"minecraft:predicates\":\{\"minecraft:custom_data\":\"\{a:2\}\"\}\}"), false)
+    let pig = with_this(LootEntity { kind: String("minecraft:pig"), variant: some((String("minecraft:pig/variant"), String("minecraft:temperate"))) })
+    expect_is(f, level, loot, pig, this_is("\{\"minecraft:components\":\{\"minecraft:cow/variant\":\"minecraft:temperate\"\}\}"), false)
+    let asked = asks_of(loot, parse(this_is("\{\"minecraft:components\":\{\"minecraft:rabbit/variant\":\"gold\"\}\}"))!)
+    let read = asks_of(loot, parse(this_is("\{\"minecraft:components\":\{\"minecraft:sheep/color\":\"white\"\}\}"))!)
+    if not asked.components or read.components {
+        panic("components asked: {asked.components} for a rabbit's variant, {read.components} for a sheep's colour")
+    }
+}
+
+// An archaeology table's entries weighed with the brushing player's luck, `withLuck(getLuck())`
+// (CAL-674): a weight of 1 for each with none, and 1 + 10 × 1 for the one of quality 10 with a luck
+// of 1, so a draw of 1 of 2 that picks the stick picks the diamond of 12.
+fn lucky(f: Facts, level: Level, loot: Loot) {
+    let table = parse(String("\{pools:[\{rolls:1,entries:[\{type:\"minecraft:item\",name:\"minecraft:stick\"\},\{type:\"minecraft:item\",name:\"minecraft:diamond\",quality:10\}]\}]\}"))!
+    for n in 0i64..64 {
+        let seed = n * 2654435761
+        if picked(f, level, loot, table.copy(), seed, 0.0f32) != "minecraft:stick" {
+            continue
+        }
+        var draw = TapedRandom.new(seed)
+        if draw.next_int_below(12) == 0 {
+            continue
+        }
+        let got = picked(f, level, loot, table.copy(), seed, 1.0f32)
+        if got != "minecraft:diamond" {
+            panic("luck 1 from seed {seed}: {got}")
+        }
+        return
+    }
+    panic("luck: no seed picks the stick")
+}
+
+// The item `table` gives rolled from the seed `seed` with `luck`.
+fn picked(f: Facts, level: Level, loot: Loot, table: Tag, seed: i64, luck: f32) -> String {
+    var random = TapedRandom.new(seed)
+    var missing = List<String>()
+    let params = LootParams { origin: some((0.5, 0.5, 0.5)), luck: luck }
+    for st in roll_given(loot, f, level, mut random, params, table, none, mut missing) {
+        if let Tag.Compound(m) = st.copy() ?? Tag.End {
+            if let Tag.Str(id) = m["id"] {
+                return id.copy()
+            }
+        }
+    }
+    return String()
+}
+
 fn asks(loot: Loot) {
     let a = asks_of(loot, parse(this_is("\{\"minecraft:slots\":\{\"armor.head\":\{\}\},\"minecraft:nbt\":\"\{\}\",\"minecraft:passenger\":\{\},\"minecraft:type_specific/player\":\{recipes:\{\"minecraft:stick\":true\},advancements:\{\"minecraft:story/root\":true\},stats:[\{type:\"minecraft:custom\",stat:\"minecraft:jump\"\}]\}\}"))!)
     if not a.data or not a.related or a.scores {
@@ -273,6 +380,9 @@ fn main() {
     potions(f, level, loot)
     storages(f, level, loot)
     slot_entries(f, level, loot)
+    unliving(f, level, loot)
+    components(f, level, loot)
+    lucky(f, level, loot)
     asks(loot)
     println("ok")
 }
