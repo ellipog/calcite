@@ -31,11 +31,15 @@ module rig.runner.roundtrip
 // chunks loaded and saved, and nothing put in it, no player's data and nothing the console sets,
 // which the `throws` session loads, as the sand and water step 1 puts in fall and flow at its
 // start, where Calcite's sand doesn't fall yet (D599). rig/runner/sessions.calx has it made the
-// first time that session runs. It was roundtrip.py (CAL-253).
+// first time that session runs. It was roundtrip.py (CAL-253). `make_fortress` has vanilla make
+// the fortress world in `fortress-settled/`, a copy of the plain world with the Nether's chunks
+// about a fortress full, their lava let flow till it's still, and saved, which `fortress-spawns`
+// loads (CAL-545).
 
 import std.cli.{cli}
 import std.fs.{copy_dir_all, exists, is_dir, make_dir_all, remove_dir_all}
 import std.json.{Json}
+import std.nbt.{NbtFile, Tag}
 import std.path
 import std.process.{Command, exit}
 import std.regex.{Regex}
@@ -234,6 +238,86 @@ pub fn make_plain() {
     _ = command(mut server, String("save-all flush"), String("Saved the game"), at)
     server.stop()
     println("  vanilla made the plain world in {unsafe { Instant.now() }.secs_since(began):.1}s")
+}
+
+/// The Nether's chunks from -13 to -3 on x and -16 to -6 on z, by their blocks, about the
+/// fortress `fortress-spawns` watches from chunk (-8, -11): those its bot's view of 4 is sent and
+/// those beside them (CAL-545).
+const FORTRESS_AREA: (i64, i64, i64, i64) = (-208, -256, -33, -81)
+
+/// How many ticks the fortress world's chunks run once they're full, so their lava settles: in
+/// the session, vanilla's Nether had no lava left to flow within 1,000 ticks of the bot's chunks
+/// ticking (CAL-545).
+const SETTLE: i64 = 2400
+
+/// The fortress world: the plain world with vanilla's Nether about the fortress `FORTRESS_AREA`
+/// made full, run till its lava's still, and saved, then let go, so it isn't forced (CAL-545).
+/// Where features from neighbouring chunks meet, the blocks depend on the order vanilla's workers
+/// decorated them in, which differs from run to run and from Calcite's (D29, D214), so both
+/// servers load these chunks rather than each making its own. A chunk's waiting fluid ticks are
+/// put on the level's schedule as it starts ticking, `startTickingChunk`, which vanilla's chunks
+/// a player comes to do as their futures finish, a tick or two apart from run to run, so lava
+/// left flowing falls on ticks of its own on each server, and the sections it reaches start their
+/// random ticks apart, parting the levels' draws. So the chunks run `SETTLE` ticks first, by
+/// `tick sprint`, with the day and the weather held, and the world's game time is put back to
+/// what it was before, so the session's steps and its reseed fall where they did. The plain world
+/// is made first if it isn't there.
+pub fn make_fortress() {
+    let plain = path.join(folder_of("plain"), "world")
+    if not exists(path.join(plain.copy(), "level.dat")) {
+        make_plain()
+    }
+    let folder = folder_of("fortress-settled")
+    prepare(folder.copy(), free_port(), some(plain))
+    let began = unsafe { Instant.now() }
+    var server = Server.start(vanilla_argv(adapter(), false, false), folder, String("vanilla"))
+    var at = server.wait_for(String("Done ("), 0, 180)
+    let (x0, z0, x1, z1) = FORTRESS_AREA
+    let dim = "minecraft:the_nether"
+    at = command(mut server, "execute in {dim} run forceload add {x0} {z0} {x1} {z1}", String("to be force loaded"), at)
+    // Every chunk of it, not only its corners, so none is saved part-way.
+    var x = x0
+    while x <= x1 {
+        var z = z0
+        while z <= z1 {
+            at = loaded(mut server, dim, x, z, at)
+            z += 16
+        }
+        x += 16
+    }
+    at = command(mut server, String("time query gametime"), String("The game time is "), at)
+    let said = server.lines[at - 1].copy()
+    var digits = Regex.new(String("The game time is ([0-9]+)"))!
+    let found = digits.captures(said.copy()) else die("roundtrip: no game time in {said}")
+    let time = i64.parse(found.get(1) ?? String("")) ?? die("roundtrip: no game time in {said}")
+    for rule in ["advance_time", "advance_weather"] {
+        at = command(mut server, "gamerule {rule} false", String("is now set to"), at)
+    }
+    server.send("tick sprint {SETTLE}")
+    at = server.wait_for(String("Sprint completed"), at, 600)
+    for rule in ["advance_time", "advance_weather"] {
+        at = command(mut server, "gamerule {rule} true", String("is now set to"), at)
+    }
+    at = command(mut server, "execute in {dim} run forceload remove {x0} {z0} {x1} {z1}", String("for force loading"), at)
+    _ = command(mut server, String("save-all flush"), String("Saved the game"), at)
+    server.stop()
+    set_game_time(path.join(path.join(folder, "world"), "level.dat"), time)
+    println("  vanilla made the fortress world in {unsafe { Instant.now() }.secs_since(began):.1}s")
+}
+
+/// Puts the game time in the world's `level.dat` back to `time`, `Data.Time`.
+fn set_game_time(file: String, time: i64) {
+    var level = match NbtFile.open(file.copy()) {
+        ok(f) => f,
+        err(e) => die("roundtrip: {file}: {e}"),
+    }
+    var data = level.root.get("Data") ?? die("roundtrip: {file} has no Data")
+    _ = data.insert(String("Time"), Tag.Long(time))
+    _ = level.root.insert(String("Data"), data)
+    match level.save(file.copy()) {
+        ok => {},
+        err(e) => die("roundtrip: writing {file}: {e}"),
+    }
 }
 
 /// Step 1: vanilla's world.
