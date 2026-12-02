@@ -1,0 +1,498 @@
+/// A mob's brain as the debug view `brains` shows it, vanilla's `DebugBrainDump.takeBrainDump`
+/// (CAL-505): its name, `DebugEntityNameGenerator.getEntityName`, a custom name's text or two
+/// words its UUID's hash picks; a villager's profession, by its registered name, and experience;
+/// its health and its most; what a villager, an allay or a piglin carries, `SimpleContainer`'s
+/// `toString`; whether a villager wants an iron golem; a warden's anger as its client sees it;
+/// its activities on, in their `HashSet`'s order of their names' hashes; its behaviors running,
+/// each its `debugString`; every memory it has registered, `Brain.forEach`, as
+/// `getMemoryDescription` writes it, each cut to 255 UTF-16 units and the lot sorted as Java
+/// sorts strings; a villager's gossip, its targets in a new `HashMap`'s order; and the blocks of
+/// its job site, home and meeting point, and of the job site it's found, each in a `HashSet`'s
+/// order of `BlockPos.hashCode`.
+///
+/// Where a memory holds an entity, its name is what its level's entities give, `Names`: a
+/// player's name, an entity's custom name's text, or the words its UUID picks; an entity its level
+/// no longer has is `-`, as vanilla's `getEntity` of a UUID it can't find is. A behavior is its
+/// class's simple name, `Behavior.debugString`, an anonymous class's empty, as an armadillo's walk,
+/// a sniffer's panic, love and temptation and a creaking's swim are; a gate, `GateBehavior` or `RunOne`, is that and
+/// the simple names of those of its behaviors that run, in a `HashSet`'s order. A one-shot,
+/// `OneShot`, a builder's or a `TriggerGate`, is stopped as soon as it's ticked, so none ever
+/// runs as the dump's taken. A memory that ticks down shows the game time, not the ticks it has
+/// left, `(ttl: <now>)`, as vanilla's does.
+module world.brain_dump
+
+import java.text.{compare_to}
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import protocol.play.{DebugBrain}
+import random.legacy.{LegacyRandom}
+import registry.builtin.{builtin_entries}
+import world.brain.{Behavior, Brain, Deed, MEMORIES, MEMORY_HEARD_BELL_TIME, MEMORY_HOME, MEMORY_JOB_SITE, MEMORY_MEETING_POINT, MEMORY_POTENTIAL_JOB_SITE, MEMORY_SPEAR_STATUS, Memo, SAVED_UNIT, SPEAR_APPROACH, SPEAR_CHARGING, Tracker, activity_name, memory_name, saved_as}
+import world.damage.{DamageTypes}
+import world.gossip.{Gossips, Heard, gossip_name}
+import world.gossip.{Uuid as GossipUuid}
+import world.living.{LivingFacts}
+import world.mob.{ALLAY, ARMADILLO, BREEZE, CAMEL, CAMEL_HUSK, CREAKING, FROG, MONSTER_OWN, Mob, OWN, PIGLIN, SNIFFER, VILLAGER, WANDERING_TRADER, WARDEN}
+import world.pos.{BlockPos}
+
+/// `DebugEntityNameGenerator`'s words: the first of a name, then the second.
+const FIRST_PART: [str; 33] = ["Slim", "Far", "River", "Silly", "Fat", "Thin", "Fish", "Bat", "Dark", "Oak", "Sly", "Bush", "Zen", "Bark", "Cry", "Slack", "Soup", "Grim", "Hook", "Dirt", "Mud", "Sad", "Hard", "Crook", "Sneak", "Stink", "Weird", "Fire", "Soot", "Soft", "Rough", "Cling", "Scar"]
+const SECOND_PART: [str; 30] = ["Fox", "Tail", "Jaw", "Whisper", "Twig", "Root", "Finder", "Nose", "Brow", "Blade", "Fry", "Seek", "Wart", "Tooth", "Foot", "Leaf", "Stone", "Fall", "Face", "Tongue", "Voice", "Lip", "Mouth", "Snail", "Toe", "Ear", "Hair", "Beard", "Shirt", "Fist"]
+
+/// The longest a memory's line is sent, in UTF-16 units, `truncateStringIfNecessary`'s.
+const MEMORY_LIMIT: usize = 255
+
+/// `DebugEntityNameGenerator.getEntityName(UUID)`: a word of each part, drawn from a
+/// `SingleThreadedRandomSource` seeded with the UUID's hash shifted 2 right, `Util.getRandom`'s
+/// `nextInt` of each part's length.
+pub fn uuid_name(uuid: (i64, i64)) -> String {
+    let (most, least) = uuid
+    let hash = Uuid.new(most, least).java_hash()
+    var random = LegacyRandom.new(i64(hash >> 2))
+    let first = FIRST_PART[usize.wrap(random.next_int_below(33))]
+    let second = SECOND_PART[usize.wrap(random.next_int_below(30))]
+    return "{first}{second}"
+}
+
+/// The names of a level's entities as the dump shows them, by ID and by UUID: a player's name,
+/// `getPlainTextName`, an entity's custom name's text, `getString`, or else the words its UUID
+/// picks. The level adds each of its entities, players among them, before it takes its mobs'
+/// dumps.
+pub struct Names {
+    by_id: Map<i32, String> = Map<i32, String>()
+    by_uuid: Map<(i64, i64), String> = Map<(i64, i64), String>()
+}
+
+impl Names {
+    /// The entity `id` of the UUID, shown as `shown` where it's a player, the player's name, or
+    /// has a custom name, its text; none for the words its UUID picks.
+    pub fn add(mut self, id: i32, uuid: (i64, i64), shown: String?) {
+        let name = match shown {
+            some(s) => s.copy(),
+            none => uuid_name(uuid),
+        }
+        self.by_id.insert(id, name.copy())
+        self.by_uuid.insert(uuid, name)
+    }
+
+    /// The name of the entity `id`, `-` where the level has none of that ID.
+    pub fn of_id(self, id: i32) -> String {
+        if let n = self.by_id.find(id) {
+            return n.copy()
+        }
+        return String("-")
+    }
+
+    /// The name of the entity of the UUID, `-` where the level has none, `level.getEntity`'s null.
+    pub fn of_uuid(self, uuid: (i64, i64)) -> String {
+        if let n = self.by_uuid.find(uuid) {
+            return n.copy()
+        }
+        return String("-")
+    }
+}
+
+/// `DebugBrainDump.takeBrainDump` of the mob `mob` at the game time `now`, its entities named by
+/// `names`, its hurts' types by `types`, its most health by `lf`'s attribute; none for a mob
+/// whose brain is dead, `isBrainDead`, as a mob with goals has, which vanilla sends nothing of.
+pub fn brain_dump(mob: Mob, lf: LivingFacts, types: DamageTypes, names: Names, now: i64) -> DebugBrain? {
+    let brain = mob.brain else return none
+    if not brain.alive() {
+        return none
+    }
+    let villager = mob.species == VILLAGER
+    var profession = String()
+    if villager {
+        let (_, p, _) = mob.living.data.villager(OWN + 1)
+        let professions = builtin_entries(24)
+        if p >= 0 and usize.wrap(p) < professions.len() {
+            profession = "minecraft:{professions[usize.wrap(p)]}"
+        }
+    }
+    var activities = List<String>()
+    var on = JavaHashSet<String>()
+    for a in brain.active {
+        on.insert(String(activity_name(a)))
+    }
+    for a in on {
+        activities.push(a.copy())
+    }
+    var behaviors = List<String>()
+    for r in brain.runs {
+        if r.deed.running {
+            if let s = debug_string(r.deed, mob.species) {
+                behaviors.push(s)
+            }
+        }
+    }
+    return some(DebugBrain {
+        name: names_own(mob, names),
+        profession: profession,
+        xp: if villager { mob.villager_xp } else { 0 },
+        health: mob.living.health(),
+        max_health: mob.living.max_health(lf),
+        inventory: inventory_string(mob),
+        wants_golem: villager and mob.wants_golem_at(now),
+        anger: if mob.species == WARDEN { mob.living.data.number(MONSTER_OWN) } else { -1 },
+        activities: activities,
+        behaviors: behaviors,
+        memories: memory_descriptions(mob, brain, types, names, now),
+        gossips: if villager { gossip_lines(mob.gossips) } else { List<String>() },
+        pois: known_blocks(brain, [MEMORY_JOB_SITE, MEMORY_HOME, MEMORY_MEETING_POINT]),
+        potential_pois: known_blocks(brain, [MEMORY_POTENTIAL_JOB_SITE]),
+    })
+}
+
+// The mob's own name: as `names` has it, where its level added it, else its UUID's words.
+fn names_own(mob: Mob, names: Names) -> String {
+    if let n = names.by_id.find(mob.living.body.id) {
+        return n.copy()
+    }
+    return uuid_name(mob.living.body.uuid)
+}
+
+/// `BlockPos.toString`, `Vec3i`'s: `BlockPos{x=1, y=2, z=3}`.
+pub fn block_pos_string(x: i32, y: i32, z: i32) -> String {
+    return "BlockPos\{x={x}, y={y}, z={z}\}"
+}
+
+// `getKnownBlockPositions`: the blocks of those of `memories` it holds, in that order, into a
+// `HashSet`, `Collectors.toSet`, given in its order.
+fn known_blocks(brain: Brain, memories: List<i32>) -> List<BlockPos> {
+    var set = JavaHashSet<BlockPos>()
+    for m in memories {
+        if brain.has(m) {
+            if let g = brain.place(m) {
+                set.insert(g.pos)
+            }
+        }
+    }
+    var out = List<BlockPos>()
+    for p in set {
+        out.push(p)
+    }
+    return out
+}
+
+// What a villager, an allay or a piglin carries, `InventoryCarrier.getInventory`, as
+// `SimpleContainer.toString` writes it: its stacks that aren't empty, each `ItemStack.toString`,
+// its count and its item's name; nothing where it has none, `isEmpty`, or carries nothing. Where
+// its inventory's still to be read from what it saved, it's what it saved, `Inventory`.
+fn inventory_string(mob: Mob) -> String {
+    if mob.species != VILLAGER and mob.species != WANDERING_TRADER and mob.species != ALLAY and mob.species != PIGLIN {
+        return String()
+    }
+    var stacks = List<Tag>()
+    if mob.inventory.is_empty() {
+        if let t = mob.kept.find("Inventory") {
+            if let Tag.List(items) = t {
+                for i in items {
+                    stacks.push(i.copy())
+                }
+            }
+        }
+    } else {
+        for s in mob.inventory {
+            if let t = s {
+                stacks.push(t.copy())
+            }
+        }
+    }
+    var shown = List<String>()
+    for t in stacks {
+        if let s = stack_string(t) {
+            shown.push(s)
+        }
+    }
+    if shown.is_empty() {
+        return String()
+    }
+    return "[{shown.join(", ")}]"
+}
+
+// `ItemStack.toString` of a stack as `ItemStack.CODEC` writes it, `3 minecraft:bread`; none for
+// an empty one.
+fn stack_string(stack: Tag) -> String? {
+    let Tag.Compound(c) = stack else return none
+    let id_tag = c.find("id") else return none
+    let Tag.Str(id) = id_tag else return none
+    var count = 1
+    if let n = c.find("count") {
+        count = match n {
+            Tag.Int(v) => v,
+            Tag.Byte(v) => i32(v),
+            Tag.Short(v) => i32(v),
+            _ => 1,
+        }
+    }
+    let name = if id.contains(":") { id.copy() } else { "minecraft:{id}" }
+    if count <= 0 or name == "minecraft:air" {
+        return none
+    }
+    return some("{count} {name}")
+}
+
+// The simple name of the class of a behavior of the kind `kind` a mob of the kind `species` has,
+// `getClass().getSimpleName()`, empty for an anonymous class; none for a one-shot or a gate,
+// whose names are `debug_string`'s.
+fn class_name(kind: Behavior, species: i32) -> str? {
+    return match kind {
+        // A creaking's is an anonymous `Swim`.
+        Behavior.Swim(_) => some(if species == CREAKING { "" } else { "Swim" }),
+        // An armadillo's and a camel's panics are their own; a sniffer's an anonymous one.
+        Behavior.Panic(_) => some(if species == ARMADILLO { "ArmadilloPanic" } else if species == CAMEL or species == CAMEL_HUSK { "CamelPanic" } else if species == SNIFFER { "" } else { "AnimalPanic" }),
+        Behavior.LookAtTarget(_) => some("LookAtTargetSink"),
+        // An armadillo's is an anonymous `MoveToTargetSink`, a breeze's its `SlideToTargetSink`.
+        Behavior.MoveToTarget(armadillo) => some(if armadillo { "" } else if species == BREEZE { "SlideToTargetSink" } else { "MoveToTargetSink" }),
+        Behavior.CountDown(_) => some("CountDownCooldownTicks"),
+        // A sniffer's are anonymous.
+        Behavior.MakeLove(_) => some(if species == SNIFFER { "" } else { "AnimalMakeLove" }),
+        Behavior.Tempted(_) => some(if species == SNIFFER { "" } else { "FollowTemptation" }),
+        Behavior.LookAround(_) => some("RandomLookAround"),
+        Behavior.Idle(_) => some("DoNothing"),
+        Behavior.BallUp(_) => some("ArmadilloBallUp"),
+        Behavior.Sit(_) => some("RandomSitting"),
+        Behavior.VillagerPanic(_) => some("VillagerPanicTrigger"),
+        Behavior.Sleep(_) => some("SleepInBed"),
+        Behavior.RaidCelebrate(_) => some("CelebrateVillagersSurvivedRaid"),
+        Behavior.FollowTrader(_) => some("LookAndFollowTradingPlayerSink"),
+        Behavior.GoToJobSite(_) => some("GoToPotentialJobSite"),
+        Behavior.JumpOnBed(_) => some("JumpOnBed"),
+        Behavior.HeroGift(_) => some("GiveGiftToHero"),
+        Behavior.ShowTrades(_) => some("ShowTradesToPlayer"),
+        Behavior.TradeWithVillager(_) => some("TradeWithVillager"),
+        Behavior.VillagerLove(_) => some("VillagerMakeLove"),
+        Behavior.WorkAtPoi(composter) => some(if composter { "WorkAtComposter" } else { "WorkAtPoi" }),
+        Behavior.Harvest(_) => some("HarvestFarmland"),
+        Behavior.Bonemeal(_) => some("UseBonemeal"),
+        Behavior.ChargeAttack(_) => some("ChargeAttack"),
+        Behavior.MidJump(_) => some("LongJumpMidJump"),
+        // A frog's long jump is to the blocks it likes.
+        Behavior.LongJump(_) => some(if species == FROG { "LongJumpToPreferredBlock" } else { "LongJumpToRandomPos" }),
+        Behavior.Ram(_) => some("RamTarget"),
+        Behavior.PrepareRam(_) => some("PrepareRamNearestTarget"),
+        Behavior.CrossbowAttack(_) => some("CrossbowAttack"),
+        Behavior.SpearApproach(_) => some("SpearApproach"),
+        Behavior.SpearAttack(_) => some("SpearAttack"),
+        Behavior.SpearRetreat(_) => some("SpearRetreat"),
+        Behavior.Scent(_) => some("Scenting"),
+        Behavior.Sniff(_) => some("Sniffing"),
+        Behavior.Search(_) => some("Searching"),
+        Behavior.Dig(_) => some("Digging"),
+        Behavior.DigDone(_) => some("FinishedDigging"),
+        Behavior.Happy(_) => some("FeelingHappy"),
+        Behavior.Croak(_) => some("Croak"),
+        Behavior.Tongue(_) => some("ShootTongue"),
+        Behavior.PlayDead(_) => some("PlayDead"),
+        Behavior.GiveItems(_) => some("GoAndGiveItemsToTarget"),
+        Behavior.BreezeShoot(_) => some("Shoot"),
+        Behavior.BreezeJump(_) => some("LongJump"),
+        Behavior.BreezeStuck(_) => some("ShootWhenStuck"),
+        Behavior.BreezeSlide(_) => some("Slide"),
+        Behavior.Emerging(_) => some("Emerging"),
+        Behavior.Digging(_) => some("Digging"),
+        Behavior.Roar(_) => some("Roar"),
+        Behavior.Sniffing(_) => some("Sniffing"),
+        Behavior.SonicBoom(_) => some("SonicBoom"),
+        Behavior.ForceUnmount(_) => some("ForceUnmount"),
+        Behavior.TransportItems(_) => some("TransportItemsBetweenContainers"),
+        _ => none,
+    }
+}
+
+// The simple name of the class of the behavior `d`, as a gate's `debugString` names those it
+// runs: a gate's `GateBehavior` or `RunOne`, a one-shot's anonymous class's empty.
+fn simple_name(d: Deed, species: i32) -> String {
+    if let g = d.gate {
+        if g.trigger {
+            return String()
+        }
+        return String(if g.ordered or g.try_all { "GateBehavior" } else { "RunOne" })
+    }
+    if let n = class_name(d.kind, species) {
+        return String(n)
+    }
+    return String()
+}
+
+/// `BehaviorControl.debugString` of the running behavior `d` of a mob of the kind `species`: its
+/// class's simple name, a gate's with the simple names of those of its behaviors that run, in a
+/// `HashSet`'s order, `RunOne: [DoNothing]`; none for a one-shot, which never runs as the dump's
+/// taken.
+pub fn debug_string(d: Deed, species: i32) -> String? {
+    if let g = d.gate {
+        if g.trigger {
+            return none
+        }
+        var running = JavaHashSet<String>()
+        for e in g.entries {
+            if e.deed.running {
+                running.insert(simple_name(e.deed, species))
+            }
+        }
+        var parts = List<String>()
+        for s in running {
+            parts.push(s.copy())
+        }
+        return some("{simple_name(d, species)}: [{parts.join(", ")}]")
+    }
+    let n = class_name(d.kind, species) else return none
+    return some(String(n))
+}
+
+// `getMemoryDescriptions`: each memory it has registered, as `getMemoryDescription` writes it,
+// cut to 255 units, then sorted.
+fn memory_descriptions(mob: Mob, brain: Brain, types: DamageTypes, names: Names, now: i64) -> List<String> {
+    var out = List<String>()
+    for m in 0..MEMORIES {
+        if not brain.registered(m) {
+            continue
+        }
+        let ttl = brain.slots[usize.wrap(m)].ttl
+        var description = String("-")
+        if let v = brain.slots[usize.wrap(m)].value {
+            if m == MEMORY_HEARD_BELL_TIME {
+                let at = match v {
+                    Memo.Long(t) => t,
+                    _ => 0,
+                }
+                description = "{now - at} ticks ago"
+            } else if ttl != i64.MAX {
+                description = "{short_description(mob, m, v, types, names)} (ttl: {now})"
+            } else {
+                description = short_description(mob, m, v, types, names)
+            }
+        }
+        let full = memory_name(m)
+        let path = if full.starts_with("minecraft:") { full[10..] } else { full }
+        out.push(truncated("{path}: {description}"))
+    }
+    out.sort_by(|a, b| compare_to(a, b))
+    return out
+}
+
+// `getShortDescription` of what the memory `m` holds, `v`: an entity by its name, a walk or look
+// target by what it tracks, a place by its block, a hurt by the entity behind it, a list by each
+// of its own; else the value's `toString`.
+fn short_description(mob: Mob, m: i32, v: Memo, types: DamageTypes, names: Names) -> String {
+    return match v {
+        // A `Unit`'s `INSTANCE`, else a `Boolean`.
+        Memo.Flag(b) => if saved_as(m) == SAVED_UNIT { String("INSTANCE") } else if b { String("true") } else { String("false") },
+        Memo.Int(i) => if m == MEMORY_SPEAR_STATUS { String(spear_status(i)) } else { "{i}" },
+        Memo.Long(l) => "{l}",
+        Memo.Entity(id) => names.of_id(id),
+        Memo.Entities(ids) => listed_names(ids, names),
+        // `NearestVisibleLivingEntities.nearbyEntities`.
+        Memo.Visible(seen) => listed_names(seen.ids, names),
+        Memo.Look(t) => tracker_description(t, names),
+        Memo.Walk(w) => tracker_description(w.target, names),
+        Memo.Path(id) => path_description(mob, id),
+        // `DamageSource.getEntity`'s name, else `DamageSource (<msgId>)`.
+        Memo.Hurt(h) => match h.by {
+            some(id) => names.of_id(id),
+            none => "DamageSource ({types.msg_id(h.kind)})",
+        },
+        Memo.Place(g) => block_pos_string(g.pos.x, g.pos.y, g.pos.z),
+        Memo.Places(list) => {
+            var parts = List<String>()
+            for g in list {
+                parts.push(block_pos_string(g.pos.x, g.pos.y, g.pos.z))
+            }
+            "[{parts.join(", ")}]"
+        },
+        Memo.Block(p) => block_pos_string(p.x, p.y, p.z),
+        Memo.Uuid(u) => names.of_uuid(u),
+        // `Vec3.toString`.
+        Memo.Point(p) => {
+            let (x, y, z) = p
+            "({x}, {y}, {z})"
+        },
+    }
+}
+
+// `SpearAttack.SpearStatus`'s names.
+fn spear_status(s: i32) -> str {
+    if s == SPEAR_APPROACH {
+        return "APPROACH"
+    }
+    if s == SPEAR_CHARGING {
+        return "CHARGING"
+    }
+    return "RETREAT"
+}
+
+// A collection's `[a, b]`, each entity by its name.
+fn listed_names(ids: List<i32>, names: Names) -> String {
+    var parts = List<String>()
+    for id in ids {
+        parts.push(names.of_id(id))
+    }
+    return "[{parts.join(", ")}]"
+}
+
+// A `PositionTracker`: a `BlockPosTracker`'s block, `currentBlockPosition`, or an
+// `EntityTracker`'s entity's name.
+fn tracker_description(t: Tracker, names: Names) -> String {
+    return match t {
+        Tracker.Block(s) => block_pos_string(s.x, s.y, s.z),
+        Tracker.Entity(f) => names.of_id(f.id),
+    }
+}
+
+// `Path.toString`, `Path(length=<nodes>)`, of the path numbered `id`: its navigation's, where
+// that's still the one; one it let go keeps no nodes, so it's 0.
+fn path_description(mob: Mob, id: i64) -> String {
+    if let p = mob.navigation.path {
+        if p.id == id {
+            return "Path(length={p.nodes.len()})"
+        }
+    }
+    return String("Path(length=0)")
+}
+
+// `StringUtil.truncateStringIfNecessary(s, 255, true)`: past 255 UTF-16 units, the first 252
+// and `...`. A pair cut in half leaves its high half, which is written as `?`, as Netty writes a
+// lone surrogate.
+fn truncated(s: own String) -> String {
+    if s.utf16_len() <= MEMORY_LIMIT {
+        return s
+    }
+    let keep = MEMORY_LIMIT - 3
+    var out = String()
+    var units: usize = 0
+    var i: usize = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        let size: usize = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+        let width: usize = if size == 4 { 2 } else { 1 }
+        if units + width > keep {
+            if units < keep {
+                out.push_str("?")
+            }
+            break
+        }
+        out.push_str(s[i..i + size])
+        units += width
+        i += size
+    }
+    out.push_str("...")
+    return out
+}
+
+// `getVillagerGossips`: each entity it's heard of, in the order of a new `HashMap` they're put
+// into in its own's, `getGossipEntries`, by the words its UUID picks, then each type heard of it,
+// `<name>: <TYPE>: <value>`.
+fn gossip_lines(g: Gossips) -> List<String> {
+    var copied = JavaHashMap<GossipUuid, List<Heard>>()
+    for (k, v) in g.of {
+        copied.insert(GossipUuid { most: k.most, least: k.least }, v.copy())
+    }
+    var out = List<String>()
+    for (k, v) in copied {
+        let name = uuid_name((k.most, k.least))
+        for h in v {
+            out.push("{name}: {gossip_name(h.kind).to_upper_root()}: {h.value}")
+        }
+    }
+    return out
+}

@@ -54,7 +54,7 @@ module server.level
 import world.hopper_reach.{HopperWorld, Shearable, Wearer}
 import json.tree.{Json}
 import nbt.tag.{Accounter, Tag}
-import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundLevelChunkWithLight, LightData}
+import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundDebugBlockValue, ClientboundDebugEvent, ClientboundLevelChunkWithLight, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENTS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_VILLAGE_SECTIONS, DebugGameEvent, DebugUpdate, DebugValue, LightData}
 import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
 import random.legacy.{LegacyRandom}
@@ -65,6 +65,7 @@ import random.xoroshiro.{mix_stafford13}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, SavedChunk, Whole, gen_thread, generated, lit_as_saved, prepare, saved_of}
 import server.chunks.{Chunks, Next}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightService, LightThread}
+import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.log.{Entry}
 import server.pregen.{Holds}
 import server.entity_io.{EntityDone, EntityJobs}
@@ -74,7 +75,7 @@ import std.fs.{is_file, read as read_file}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
 import storage.region.{unpack}
 import storage.regions.{ChunkRead, read_root, region_of}
-import world.poi.{LOCATE_RANGE, Pois, scan}
+import world.poi.{LOCATE_RANGE, Occupancy, POI_TYPES, Pois, scan}
 import world.structure_mobs.{LiveMobs}
 import world.portal.{PortalLevel}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, WORLD_SURFACE}
@@ -565,6 +566,8 @@ pub enum Heard {
     Block(BlockEvent)
     Particles(LevelParticles)
     Pulse(BeaconPulse)
+    /// A debug view's packet, for the players who track its chunk (CAL-505).
+    Debug(DebugSent)
 }
 
 /// Particles sent, `ServerLevel.sendParticles` (CAL-143), to the players whose block's middle is
@@ -1150,6 +1153,8 @@ pub struct Level {
     /// `max-chained-neighbor-updates`: how many updates a chain may run, or no end if below 0.
     pub max_chained: i32 = 1000000
     reported: Set<String> = Set<String>()
+    /// Its debug views, `debugSynchronizers` (CAL-505).
+    pub debug_views: DebugViews = DebugViews()
     events: List<Heard> = List<Heard>()
     // The block ticks running this tick, as `LevelTicks.tick` collects them, `toRunThisTick`, with
     // the next to run, and those still to run, `toRunThisTickSet`, which `willTickThisTick` makes
@@ -4994,6 +4999,7 @@ impl Level {
             if (f.block_entity_kind(f.block(state)) ?? String()) != kind {
                 continue
             }
+            self.debug_listener_came(pos, kind.copy())
             let ticker = ticker_of(f, sky, kind, state)
             if ticker == NO_TICKER {
                 continue
@@ -5180,6 +5186,10 @@ impl Level {
             }
             self.update_added.clear()
             let top = self.update_stack.len() - 1
+            if self.debug_views.neighbors {
+                let peeked = self.update_stack[top]
+                self.debug_neighbors_of(peeked)
+            }
             while self.update_added.is_empty() {
                 let u = self.update_stack[top]
                 if not self.run_next(top, u) {
@@ -5191,6 +5201,36 @@ impl Level {
         self.update_stack.clear()
         self.update_added.clear()
         self.update_count = 0
+    }
+
+    // The places the update `u` at the top of the stack tells, as it's come to again, its debug
+    // listener's, `forEachUpdatedPos`, each an event of the debug view `neighbor_updates` to those
+    // who track its chunk and ask for it, `broadcastEventToTracking` (CAL-505): a multiple
+    // update's every neighbour but the one it skips, in `UPDATE_ORDER`, those it's told already
+    // too.
+    fn debug_neighbors_of(mut self, u: Update) {
+        var places = List<BlockPos>()
+        match u {
+            Update.Shape { x, y, z, .. } => places.push(BlockPos { x: x, y: y, z: z }),
+            Update.Simple { x, y, z, .. } => places.push(BlockPos { x: x, y: y, z: z }),
+            Update.Full { x, y, z, .. } => places.push(BlockPos { x: x, y: y, z: z }),
+            Update.Multi { x, y, z, skip, .. } => {
+                for i in 0..6 {
+                    let d = update_order(i)
+                    if d != skip {
+                        places.push(BlockPos { x: x + step_x(d), y: y + step_y(d), z: z + step_z(d) })
+                    }
+                }
+            },
+        }
+        if not self.debug_views.on(DEBUG_NEIGHBOR_UPDATES) {
+            return
+        }
+        for p in places {
+            var w = Writer.new()
+            write_packet(ClientboundDebugEvent { event: DebugValue.Neighbor(p) }, State.Play, mut w)
+            self.debug_send(p.chunk(), -1, true, usize.wrap(DEBUG_NEIGHBOR_UPDATES), w.into_bytes())
+        }
     }
 
     // `runNext` of the update `u`, at `top` of the stack: whether it has more to run.
@@ -5772,6 +5812,8 @@ impl Level {
             }
         }
         let removed = kind_of(self.columns.block_entities[k][pos]) ?? String()
+        // Its debug views' source, `dropBlockEntity`, before it's `setRemoved` (CAL-505).
+        self.debug_block_gone(pos)
         // `BeaconBlockEntity.setRemoved`: its deactivation heard, on or not (D520).
         if removed == "minecraft:beacon" {
             self.play_sound_at(f64(pos.x) + 0.5, f64(pos.y) + 0.5, f64(pos.z) + 0.5, String("block.beacon.deactivate"), 1.0f32, 1.0f32)
@@ -6015,13 +6057,174 @@ impl Level {
         self.columns.reloaded.insert(pos.pack())
         self.columns.block_entities[k].insert(pos, made_block_entity(kind, made, pos))
         self.block_entity_came(pos.pack())
+        self.debug_listener_came(pos, kind.copy())
+        // A beehive's debug view's source, `onBlockEntityAdded` (CAL-505).
+        if kind == "minecraft:beehive" {
+            self.debug_views.register_hive(pos)
+        }
         self.update_ticker(f, k, pos, state)
+    }
+
+    // A block entity of the type `kind` at `pos` registered, its listener for game events with it
+    // where it has one, `addGameEventListener`: those who track its chunk and ask for the debug
+    // view `game_event_listeners` sent its radius, `sendDebugInfo` (CAL-505).
+    fn debug_listener_came(mut self, pos: BlockPos, kind: String) {
+        if not self.debug_views.on(DEBUG_GAME_EVENT_LISTENERS) {
+            return
+        }
+        let radius = if kind == "minecraft:calibrated_sculk_sensor" { 16 } else if kind == "minecraft:sculk_sensor" or kind == "minecraft:sculk_shrieker" or kind == "minecraft:sculk_catalyst" { 8 } else { 0 }
+        if radius == 0 {
+            return
+        }
+        var w = Writer.new()
+        write_packet(ClientboundDebugBlockValue { pos: pos, update: DebugUpdate { subscription: DEBUG_GAME_EVENT_LISTENERS, value: some(DebugValue.Listener(radius)) } }, State.Play, mut w)
+        self.debug_send(pos.chunk(), -1, true, usize.wrap(DEBUG_GAME_EVENT_LISTENERS), w.into_bytes())
     }
 
     // A new block entity at the place packed as `p`, numbered (CAL-430).
     fn block_entity_came(mut self, p: i64) {
         self.block_entities_made += 1
         self.block_entity_made.insert(p, self.block_entities_made)
+    }
+
+    // The chunk at `k`, ready to send, given its debug views' sources, `registerChunk` (CAL-505):
+    // its own, then its block entities', a beehive's, `registerBlockEntity`.
+    fn debug_chunk_ready(mut self, k: i64) {
+        if not self.debug_views.awake {
+            return
+        }
+        self.debug_views.register_chunk(unpacked(k), self.has_starts(k))
+        for (pos, t) in self.block_entities_of(k) {
+            if (kind_of(t) ?? String()) == "minecraft:beehive" {
+                self.debug_views.register_hive(pos)
+            }
+        }
+    }
+
+    /// Whether the chunk at `k` holds a structure's start, `getAllStarts` not empty; a start
+    /// saved as `INVALID` isn't one.
+    pub fn has_starts(self, k: i64) -> bool {
+        return not self.starts_in(k).is_empty()
+    }
+
+    /// The starts the chunk at `k` holds, each with its structure's ID, as its saved
+    /// `structures` has them; none where it isn't held.
+    pub fn starts_in(self, k: i64) -> List<(String, Tag)> {
+        var out = List<(String, Tag)>()
+        let Tag.Compound(m) = self.columns.rests.structures(k) ?? Tag.End else return out
+        if not m.contains("starts") {
+            return out
+        }
+        let Tag.Compound(starts) = m["starts"] else return out
+        for (id, start) in starts {
+            let Tag.Compound(s) = start else continue
+            if s.contains("id") and s["id"] == Tag.Str(String("INVALID")) {
+                continue
+            }
+            out.push((id.copy(), start.copy()))
+        }
+        return out
+    }
+
+    // A debug view's packet for the players who track the chunk `chunk`, or see the entity
+    // `entity` where it's one: those who ask for it now where `live`, else those the
+    // synchronizer `sync` has (CAL-505).
+    fn debug_send(mut self, chunk: ChunkPos, entity: i32, live: bool, sync: usize, packet: own List<u8>) {
+        self.events.push(Heard.Debug(DebugSent { chunk: chunk, entity: entity, live: live, sync: sync, packet: packet }))
+    }
+
+    /// The level's debug views woken, `wakeUp` (CAL-505): each chunk ready to send given its
+    /// sources, `forEachReadyToSendChunk`, in the order of the holders' linked map, as they were
+    /// made, which orders the chunks a hash puts together in the sources' map. Its entities' are
+    /// the network's.
+    pub fn debug_wake_chunks(mut self) {
+        for k in self.dm.holder_chunks() {
+            if self.ticking.contains(k) {
+                self.debug_chunk_ready(k)
+            }
+        }
+    }
+
+    /// The points of interest in the chunk at `pos`, of any type, taken or not, `getInChunk`.
+    pub fn pois_in_chunk(mut self, pos: ChunkPos) -> List<PoiRecord> {
+        let pois = self.lend_pois()
+        var all = List<bool>()
+        for _ in 0..POI_TYPES {
+            all.push(true)
+        }
+        let out = pois.in_chunk(all, pos, Occupancy.Any)
+        self.give_back_pois(pois)
+        return out
+    }
+
+    /// The middles of the 27 sections about the one holding `pos`, z, then x, then y, each with
+    /// whether it's a village's, `isVillage`, as `forEachVillageSectionUpdate` goes over them.
+    pub fn village_sections_about(mut self, pos: BlockPos) -> List<(BlockPos, bool)> {
+        var out = List<(BlockPos, bool)>()
+        var pois = self.lend_pois()
+        for dz in -1..2 {
+            for dx in -1..2 {
+                for dy in -1..2 {
+                    let center = BlockPos { x: ((pos.x >> 4) + dx) * 16 + 8, y: ((pos.y >> 4) + dy) * 16 + 8, z: ((pos.z >> 4) + dz) * 16 + 8 }
+                    out.push((center, pois.close_to_village(center, 1)))
+                }
+            }
+        }
+        self.give_back_pois(pois)
+        return out
+    }
+
+    // The block entity at `pos` removed: where it was a debug view's source, it's forgotten, and
+    // those its synchronizer has who track its chunk are told it's gone, `dropBlockEntity`
+    // (CAL-505).
+    fn debug_block_gone(mut self, pos: BlockPos) {
+        for sub in self.debug_views.drop_block(pos) {
+            var w = Writer.new()
+            write_packet(ClientboundDebugBlockValue { pos: pos, update: DebugUpdate { subscription: sub, value: none } }, State.Play, mut w)
+            self.debug_send(pos.chunk(), -1, false, usize.wrap(sub), w.into_bytes())
+        }
+    }
+
+    // The debug view `pois`'s value of the point at `pos`, `value`, none where it's gone, to those
+    // its synchronizer has who track its chunk (CAL-505).
+    fn debug_poi_sent(mut self, pos: BlockPos, value: own DebugValue?) {
+        var w = Writer.new()
+        write_packet(ClientboundDebugBlockValue { pos: pos, update: DebugUpdate { subscription: DEBUG_POIS, value: value } }, State.Play, mut w)
+        self.debug_send(pos.chunk(), -1, false, POI_SYNC, w.into_bytes())
+    }
+
+    // The 27 sections about the one holding `pos`, each a village's or not, to those the villages'
+    // sections' synchronizer has who track its middle's chunk, `sendVillageSectionsPacket`
+    // (CAL-505).
+    fn debug_village_sent(mut self, pos: BlockPos) {
+        for (center, village) in self.village_sections_about(pos) {
+            let value: DebugValue? = if village { some(DebugValue.VillageSection) } else { none }
+            var w = Writer.new()
+            write_packet(ClientboundDebugBlockValue { pos: center, update: DebugUpdate { subscription: DEBUG_VILLAGE_SECTIONS, value: value } }, State.Play, mut w)
+            self.debug_send(center.chunk(), -1, false, VILLAGE_SYNC, w.into_bytes())
+        }
+    }
+
+    // The point of interest at `pos` added, `registerPoi`, or taken out, `dropPoi`, while the
+    // debug views are awake (CAL-505): its value or its going, then the sections about it.
+    fn debug_poi_added(mut self, pos: BlockPos) {
+        if not self.debug_views.awake {
+            return
+        }
+        let pois = self.lend_pois()
+        let r = pois.record_at(pos)
+        self.give_back_pois(pois)
+        let record = r else return
+        self.debug_poi_sent(pos, some(poi_value(record)))
+        self.debug_village_sent(pos)
+    }
+
+    fn debug_poi_removed(mut self, pos: BlockPos) {
+        if not self.debug_views.awake {
+            return
+        }
+        self.debug_poi_sent(pos, none)
+        self.debug_village_sent(pos)
     }
 
     /// Keeps the frame's body a player's encoder compressed a kept packet to, with `threshold`,
@@ -6116,9 +6319,26 @@ impl Level {
         return self.pois.take() ?? Pois.new(self.min_section, self.sections)
     }
 
+    /// What its mobs' behaviors did to the points' tickets is sent the debug view `pois` as it's
+    /// given back, `updatePoi`, while the debug views are awake (CAL-505).
     pub fn give_back_pois(mut self, pois: own Pois) {
-        self.pois = some(pois)
+        var given = pois
+        let updates = given.debug_updates.copy()
+        given.debug_updates.clear()
+        self.pois = some(given)
         self.pois_lent = false
+        if not self.debug_views.awake {
+            return
+        }
+        for pos in updates {
+            var value: DebugValue? = none
+            if let held = self.pois {
+                if let r = held.record_at(pos) {
+                    value = some(poi_value(r))
+                }
+            }
+            self.debug_poi_sent(pos, value)
+        }
     }
 
     /// What the dimension's `poi` folder's thread has done since this was last asked.
@@ -7464,6 +7684,8 @@ impl Level {
         self.stop_waiting(k)
         let ticks = self.drop_ticks(k)
         self.drop_tickers(k)
+        // Its debug views' sources, `ServerLevel.unload`'s `dropChunk` (CAL-505).
+        self.debug_views.drop_chunk(unpacked(k))
         self.reading.unlit.remove(k)
         if self.opened {
             self.tell_full(k, false)
@@ -8634,6 +8856,7 @@ impl Level {
                 self.to_tick.remove(k)
                 self.ticking.insert(k)
                 self.ticks_to_check.insert(k)
+                self.debug_chunk_ready(k)
                 if self.lighting and not self.light_data.contains(k) and not self.watching.contains(k) and not self.flat_around(unpacked(k)) {
                     self.watch(k)
                 }
@@ -9362,6 +9585,10 @@ impl NavLevel for Level {
         return self.sea
     }
 
+    fn capture_paths(self) -> bool {
+        return self.debug_views.server_on(DEBUG_ENTITY_PATHS)
+    }
+
     fn sent_first(self) -> u64 {
         return self.sent.first()
     }
@@ -9652,14 +9879,20 @@ impl BlockLevel for Level {
         if was != is {
             let at = BlockPos { x: x, y: y, z: z }
             var lines = List<Entry>()
-            var pois = self.lend_pois()
             if was >= 0 {
+                var pois = self.lend_pois()
                 pois.remove(at, mut lines)
+                self.give_back_pois(pois)
+                self.debug_poi_removed(at)
             }
             if is >= 0 {
-                _ = pois.add(at, is, mut lines)
+                var pois = self.lend_pois()
+                let added = pois.add(at, is, mut lines)
+                self.give_back_pois(pois)
+                if added {
+                    self.debug_poi_added(at)
+                }
             }
-            self.give_back_pois(pois)
             for e in lines {
                 self.lines.push(e.copy())
             }
@@ -10086,6 +10319,19 @@ impl BlockLevel for Level {
             return none
         }
         return some(self.columns.listeners_of(pos.pack()))
+    }
+
+    // `broadcastEventToTracking` of the game event `event` at x, y, z, `DebugGameEventInfo`, to
+    // those who track the chunk of its block and ask for `game_events` (CAL-505).
+    fn game_event_posted(mut self, event: String, x: f64, y: f64, z: f64) {
+        if not self.debug_views.on(DEBUG_GAME_EVENTS) {
+            return
+        }
+        let id = game_event_id(event) else return
+        let at = BlockPos { x: i32.saturate(x.floor()), y: i32.saturate(y.floor()), z: i32.saturate(z.floor()) }
+        var w = Writer.new()
+        write_packet(ClientboundDebugEvent { event: DebugValue.GameEvent(DebugGameEvent { event: id, x: x, y: y, z: z }) }, State.Play, mut w)
+        self.debug_send(at.chunk(), -1, true, usize.wrap(DEBUG_GAME_EVENTS), w.into_bytes())
     }
 
     // `sendParticles` of a vibration, one, sent to the players within 32 of it.

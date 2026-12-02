@@ -1,0 +1,254 @@
+/// A level's debug views, vanilla's `LevelDebugSynchronizers` and its `TrackingDebugSynchronizer`s
+/// (CAL-505): what an op's client asked to be sent, `ServerboundDebugSubscriptionRequestPacket`,
+/// of the chunks, block entities and entities that give a value, and the points of interest and
+/// the villages' sections.
+///
+/// The level sleeps while no player on the server asks for any, and keeps nothing; it wakes as
+/// one does, its ready chunks and the entities a player sees given their sources, `wakeUp`. Each
+/// synchronizer keeps the players subscribed to it, by UUID, as the level's tick last saw them; a
+/// player who comes to be subscribed is sent the values last sent of what they track,
+/// `addSubscriber`. Each tick, each source's value is worked out again, and where it isn't the one
+/// last sent, it's sent to the subscribed players who track its chunk or see its entity,
+/// `pollAndSendUpdates`. The synchronizers go in the subscriptions' order, as vanilla's map of
+/// them, keyed by identity, has none of its own.
+///
+/// The values, and who's sent what, are the network's, which has the players; this keeps the
+/// state, and what the level itself sends, `DebugSent`, which the network sends as it sends what
+/// players heard.
+module server.debug_views
+
+import java.uuid.{Uuid}
+import protocol.play.{DEBUG_BEE_HIVES, DEBUG_RAIDS, DEBUG_STRUCTURES, DEBUG_SUBSCRIPTION_COUNT, DebugPoi, DebugValue}
+import registry.builtin.{builtin_entries, builtin_names}
+import storage.poi.{PoiRecord}
+import world.pos.{BlockPos, ChunkPos}
+
+/// The synchronizers past the subscriptions' own: the points of interest's, `PoiSynchronizer`, and
+/// the villages' sections', `VillageSectionSynchronizer`.
+pub const POI_SYNC: usize = 16
+pub const VILLAGE_SYNC: usize = 17
+pub const SYNC_COUNT: usize = 18
+
+/// A chunk as `ChunkPos.hashCode` hashes it, which orders a synchronizer's chunks.
+pub struct ChunkKey {
+    pub x: i32
+    pub z: i32
+}
+
+impl JavaHash for ChunkKey {
+    fn java_hash(self) -> i32 {
+        let x = self.x.wrapping_mul(1664525).wrapping_add(1013904223)
+        let z = (self.z ^ -559038737).wrapping_mul(1664525).wrapping_add(1013904223)
+        return x ^ z
+    }
+}
+
+impl ChunkKey {
+    pub fn of(pos: ChunkPos) -> ChunkKey {
+        return ChunkKey { x: pos.x, z: pos.z }
+    }
+
+    pub fn pos(self) -> ChunkPos {
+        return ChunkPos { x: self.x, z: self.z }
+    }
+}
+
+/// A source's value as it was last sent, `ValueSource.lastSyncedValue`, none at first.
+pub struct ValueSource {
+    pub last: DebugValue? = none
+}
+
+/// An entity's source: the entity's ID, and its value as it was last sent; for a path, the
+/// number its navigation gave it, which tells two paths alike apart, as vanilla's `==` of their
+/// debug data does, 0 for none.
+pub struct EntitySource {
+    pub id: i32
+    pub last: DebugValue? = none
+    pub path: i64 = 0
+}
+
+/// A packet the level sends of its own, as `broadcastToTracking` and `sendToPlayersTrackingChunk`
+/// send it: to the players who track the chunk, or see the entity where it's one; of them, those
+/// who ask for the subscription now where it's `live`, else those the synchronizer `sync` has.
+pub struct DebugSent {
+    pub chunk: ChunkPos
+    pub entity: i32 = -1
+    pub live: bool
+    pub sync: usize
+    pub packet: List<u8>
+}
+
+/// A level's debug views.
+pub struct DebugViews {
+    /// Whether it's awake, not `sleeping`.
+    pub awake: bool = false
+    /// The subscriptions the server had a player for as the level last ticked them,
+    /// `enabledSubscriptions`, which the level's own sends ask, `hasAnySubscriberFor`; and those it
+    /// has as it last worked them out, `ServerDebugSubscribers`, which a mob's path's search and an
+    /// entity's moving through blocks ask.
+    pub enabled: List<bool> = List<bool>()
+    pub server_enabled: List<bool> = List<bool>()
+    /// Whether its neighbors' updates are sent as they happen, `setDebugListener`, as it last
+    /// asked at its tick's end, before it took up the server's subscriptions.
+    pub neighbors: bool = false
+    /// The players each synchronizer has, by UUID, `subscribedPlayers`.
+    pub subscribed: List<List<Uuid>> = List<List<Uuid>>()
+    /// The sources of each subscription: the chunks', the block entities' and the entities',
+    /// by UUID.
+    pub chunks: List<JavaHashMap<ChunkKey, ValueSource>> = List<JavaHashMap<ChunkKey, ValueSource>>()
+    pub blocks: List<JavaHashMap<BlockPos, ValueSource>> = List<JavaHashMap<BlockPos, ValueSource>>()
+    pub entities: List<JavaHashMap<Uuid, EntitySource>> = List<JavaHashMap<Uuid, EntitySource>>()
+    /// The section each of its entities' listeners is registered in, by the entity's ID,
+    /// `DynamicGameEventListener.lastSection`, kept asleep too.
+    pub listener_sections: Map<i32, (i32, i32, i32)> = Map<i32, (i32, i32, i32)>()
+    /// Whether the server's players asked for `entity_block_intersections` as its last tick
+    /// started, its entities' moves from before then forgotten.
+    pub intersections_primed: bool = false
+}
+
+impl DebugViews {
+    /// Its lists made, a place for each subscription and synchronizer, once; a level's starts
+    /// with none, asleep.
+    pub fn ready(mut self) {
+        if not self.subscribed.is_empty() {
+            return
+        }
+        for _ in 0..DEBUG_SUBSCRIPTION_COUNT {
+            self.enabled.push(false)
+            self.server_enabled.push(false)
+            self.chunks.push(JavaHashMap<ChunkKey, ValueSource>())
+            self.blocks.push(JavaHashMap<BlockPos, ValueSource>())
+            self.entities.push(JavaHashMap<Uuid, EntitySource>())
+        }
+        for _ in 0..SYNC_COUNT {
+            self.subscribed.push(List<Uuid>())
+        }
+    }
+
+    /// Whether the level sends `sub`'s values and events, `hasAnySubscriberFor`.
+    pub fn on(self, sub: i32) -> bool {
+        let i = usize.wrap(sub)
+        return self.awake and i < self.enabled.len() and self.enabled[i]
+    }
+
+    /// Whether the server has a player asking for `sub`, as it last worked them out.
+    pub fn server_on(self, sub: i32) -> bool {
+        let i = usize.wrap(sub)
+        return i < self.server_enabled.len() and self.server_enabled[i]
+    }
+
+    /// Its sources forgotten as it goes to sleep, `clear`. Its synchronizers keep their players.
+    pub fn clear(mut self) {
+        for i in 0..self.chunks.len() {
+            self.chunks[i].clear()
+            self.blocks[i].clear()
+            self.entities[i].clear()
+        }
+    }
+
+    /// The chunk at `pos`, ready to send, given its sources, `registerChunk`: its raids, and its
+    /// structures where it has starts, `LevelChunk.registerDebugValues`, each with nothing sent
+    /// yet. Its block entities are the caller's to give theirs after.
+    pub fn register_chunk(mut self, pos: ChunkPos, has_starts: bool) {
+        if not self.awake {
+            return
+        }
+        if has_starts {
+            self.chunks[usize.wrap(DEBUG_STRUCTURES)].insert(ChunkKey.of(pos), ValueSource())
+        }
+        self.chunks[usize.wrap(DEBUG_RAIDS)].insert(ChunkKey.of(pos), ValueSource())
+    }
+
+    /// The chunk at `pos` unloaded: its sources and its block entities' forgotten, `dropChunk`.
+    pub fn drop_chunk(mut self, pos: ChunkPos) {
+        if not self.awake {
+            return
+        }
+        let key = ChunkKey.of(pos)
+        for i in 0..self.chunks.len() {
+            _ = self.chunks[i].remove(key)
+            var gone = List<BlockPos>()
+            for (p, _) in self.blocks[i] {
+                if p.x >> 4 == pos.x and p.z >> 4 == pos.z {
+                    gone.push(p)
+                }
+            }
+            for p in gone {
+                _ = self.blocks[i].remove(p)
+            }
+        }
+    }
+
+    /// The beehive at `pos` given its source, `BeehiveBlockEntity.registerDebugValues`.
+    pub fn register_hive(mut self, pos: BlockPos) {
+        if self.awake {
+            self.blocks[usize.wrap(DEBUG_BEE_HIVES)].insert(pos, ValueSource())
+        }
+    }
+
+    /// The block entity at `pos` removed: the subscriptions whose source it was, its source
+    /// forgotten, `dropBlockEntity`, for the caller to tell those who track its chunk it's gone.
+    pub fn drop_block(mut self, pos: BlockPos) -> List<i32> {
+        var out = List<i32>()
+        if not self.awake {
+            return out
+        }
+        for i in 0..self.blocks.len() {
+            if self.blocks[i].remove(pos) != none {
+                out.push(i32.wrap(i))
+            }
+        }
+        return out
+    }
+
+    /// The entity of `uuid` given a source of `sub`, with nothing sent yet, `registerEntity`.
+    pub fn register_entity(mut self, sub: i32, uuid: Uuid, id: i32) {
+        if self.awake {
+            self.entities[usize.wrap(sub)].insert(uuid, EntitySource { id: id })
+        }
+    }
+
+    /// The entity of `uuid`'s sources forgotten, `dropEntity`: no player sees it, or it's gone.
+    pub fn drop_entity(mut self, uuid: Uuid) {
+        if not self.awake {
+            return
+        }
+        for i in 0..self.entities.len() {
+            _ = self.entities[i].remove(uuid)
+        }
+    }
+
+    /// Whether the entity of `uuid` has any source.
+    pub fn has_entity(self, uuid: Uuid) -> bool {
+        for m in self.entities {
+            if m.contains(uuid) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// The ID of the game event `name`, `minecraft:` and its path, in the built-in `game_event`
+/// registry; none where it has none.
+pub fn game_event_id(name: String) -> i32? {
+    let path = if name.starts_with("minecraft:") { name["minecraft:".len()..] } else { name.copy() }
+    let names = builtin_names()
+    for i in 0..names.len() {
+        if names[i] == "game_event" {
+            let events = builtin_entries(i)
+            for e in 0..events.len() {
+                if events[e] == path {
+                    return some(i32.wrap(e))
+                }
+            }
+        }
+    }
+    return none
+}
+
+/// A point of interest as the debug view `pois` shows it, `DebugPoiInfo`: its place, its type and
+/// its tickets free.
+pub fn poi_value(r: PoiRecord) -> DebugValue {
+    return DebugValue.Poi(DebugPoi { pos: r.pos, kind: i32.wrap(r.kind), free_tickets: r.free_tickets })
+}

@@ -1,0 +1,317 @@
+/// Checks what a level sends of its own to the debug views (CAL-505), on a flat level whose chunks
+/// tick: asleep, nothing; awake, a bell placed sends its point of interest to `pois`'s players,
+/// `registerPoi`, then the 27 sections about it to `village_sections`'s, `onPoiAdded`, and taken
+/// out, its going and the sections again, `dropPoi`; a beehive is given a source of `bee_hives`
+/// as it's made, and taken out, it's forgotten and its going sent, `dropBlockEntity`.
+module test.debug_level
+
+import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugEvent, DEBUG_BEE_HIVES, DEBUG_GAME_EVENTS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_VILLAGE_SECTIONS, DebugGameEvent, DebugPoi, DebugUpdate, DebugValue}
+import protocol.state.{State}
+import protocol.wire.{Writer, write_packet}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.debug_views.{DebugSent, POI_SYNC, VILLAGE_SYNC, game_event_id}
+import server.level.{Heard, Level, SPAWN_RADIUS}
+import storage.chunk.{ChunkFormat}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.event_source.{EventSource}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.game_events.{post}
+import world.inside.{Movement, inside_blocks, intersections}
+import world.level_writer.{UPDATE_ALL}
+import world.pos.{BlockPos, ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+fn check(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn facts() -> Facts {
+    return match Facts.new(registry(4, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn flat_level(f: Facts) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), "a spawn chunk wasn't asked for")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "the spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => f.default_state(b),
+        err(_) => panic("no block {name}"),
+    }
+}
+
+fn set(level: mut Level, x: i32, y: i32, z: i32, state: u32, what: str) {
+    check(level.set_block(x, y, z, state, UPDATE_ALL), what)
+}
+
+// What the level sent the debug views since it was last asked.
+fn sent(level: mut Level) -> List<DebugSent> {
+    var out = List<DebugSent>()
+    for h in level.take_heard() {
+        if let Heard.Debug(s) = h {
+            out.push(s.copy())
+        }
+    }
+    return out
+}
+
+fn block_value(pos: BlockPos, sub: i32, value: own DebugValue?) -> List<u8> {
+    var w = Writer.new()
+    write_packet(ClientboundDebugBlockValue { pos: pos, update: DebugUpdate { subscription: sub, value: value } }, State.Play, mut w)
+    return w.into_bytes()
+}
+
+// The 27 sections about the bell's, z then x then y, none a village's: on a flat level with no
+// villagers there's no point taken, and so no village.
+fn check_sections(got: List<DebugSent>, from: usize, pos: BlockPos, what: str) {
+    var i = from
+    for dz in -1..2 {
+        for dx in -1..2 {
+            for dy in -1..2 {
+                let center = BlockPos { x: ((pos.x >> 4) + dx) * 16 + 8, y: ((pos.y >> 4) + dy) * 16 + 8, z: ((pos.z >> 4) + dz) * 16 + 8 }
+                let s = got[i].copy()
+                check(s.sync == VILLAGE_SYNC and not s.live and s.entity == -1, "{what}: section {i} isn't the village sections' synchronizer's")
+                check(s.chunk == center.chunk(), "{what}: section {i}'s chunk")
+                check(s.packet == block_value(center, DEBUG_VILLAGE_SECTIONS, none), "{what}: section {i}'s packet")
+                i += 1
+            }
+        }
+    }
+}
+
+fn bell() {
+    let f = facts()
+    var level = flat_level(f)
+    let at = BlockPos { x: 4, y: -60, z: 20 }
+    set(mut level, at.x, at.y, at.z, named(f, "bell"), "the bell wasn't set")
+    check(sent(mut level).is_empty(), "asleep, a bell placed sent something")
+    set(mut level, at.x, at.y, at.z, AIR_STATE, "the bell wasn't taken out")
+    _ = level.take_heard()
+    level.debug_views.ready()
+    level.debug_views.awake = true
+    set(mut level, at.x, at.y, at.z, named(f, "bell"), "the bell wasn't set again")
+    let added = sent(mut level)
+    check(added.len() == 28, "a bell placed sent {added.len()}, not 28")
+    check(added[0].sync == POI_SYNC and not added[0].live and added[0].chunk == at.chunk(), "the bell's point isn't the points' synchronizer's")
+    var types: usize = 0
+    let names = builtin_names()
+    for i in 0..names.len() {
+        if names[i] == "point_of_interest_type" {
+            types = i
+        }
+    }
+    let meeting = builtin_entries(types)
+    var kind = -1
+    for i in 0..meeting.len() {
+        if meeting[i] == "meeting" {
+            kind = i32.wrap(i)
+        }
+    }
+    check(kind >= 0, "no meeting point of interest type")
+    check(added[0].packet == block_value(at, DEBUG_POIS, some(DebugValue.Poi(DebugPoi { pos: at, kind: kind, free_tickets: 32 }))), "the bell's point's packet")
+    check_sections(added, 1, at, "placed")
+    set(mut level, at.x, at.y, at.z, AIR_STATE, "the bell wasn't taken out again")
+    let gone = sent(mut level)
+    check(gone.len() == 28, "a bell taken out sent {gone.len()}, not 28")
+    check(gone[0].sync == POI_SYNC and gone[0].packet == block_value(at, DEBUG_POIS, none), "the bell's point's going")
+    check_sections(gone, 1, at, "taken out")
+    println("ok bell")
+}
+
+fn hive() {
+    let f = facts()
+    var level = flat_level(f)
+    level.debug_views.ready()
+    level.debug_views.awake = true
+    let at = BlockPos { x: 6, y: -60, z: 6 }
+    set(mut level, at.x, at.y, at.z, named(f, "beehive"), "the hive wasn't set")
+    check(level.debug_views.blocks[usize.wrap(DEBUG_BEE_HIVES)].contains(at), "the hive has no source")
+    let placed = sent(mut level)
+    check(placed.len() == 28, "a hive placed sent {placed.len()}, not 28, its point and the sections")
+    set(mut level, at.x, at.y, at.z, AIR_STATE, "the hive wasn't taken out")
+    check(not level.debug_views.blocks[usize.wrap(DEBUG_BEE_HIVES)].contains(at), "the hive's source is kept")
+    let gone = sent(mut level)
+    check(gone.len() == 29, "a hive taken out sent {gone.len()}, not 29")
+    check(gone[0].sync == usize.wrap(DEBUG_BEE_HIVES) and gone[0].packet == block_value(at, DEBUG_BEE_HIVES, none), "the hive's going")
+    check(gone[1].sync == POI_SYNC and gone[1].packet == block_value(at, DEBUG_POIS, none), "the hive's point's going")
+    println("ok hive")
+}
+
+fn awake_for(level: mut Level, sub: i32) {
+    level.debug_views.ready()
+    level.debug_views.awake = true
+    level.debug_views.enabled[usize.wrap(sub)] = true
+}
+
+fn event(value: own DebugValue) -> List<u8> {
+    var w = Writer.new()
+    write_packet(ClientboundDebugEvent { event: value }, State.Play, mut w)
+    return w.into_bytes()
+}
+
+// A block placed tells its six neighbours, west, east, down, up, north, south, each an event of
+// `neighbor_updates`, live, as the multiple update first comes to the top; with the listener off,
+// none.
+fn neighbors() {
+    let f = facts()
+    var level = flat_level(f)
+    awake_for(mut level, DEBUG_NEIGHBOR_UPDATES)
+    set(mut level, 8, -60, 8, named(f, "stone"), "the stone wasn't set")
+    check(sent(mut level).is_empty(), "without the listener, a stone placed sent neighbors' updates")
+    level.debug_views.neighbors = true
+    set(mut level, 8, -59, 8, named(f, "stone"), "the second stone wasn't set")
+    let got = sent(mut level)
+    check(got.len() >= 6, "a stone placed sent {got.len()} neighbors' updates")
+    let around: List<(i32, i32, i32)> = [(7, -59, 8), (9, -59, 8), (8, -60, 8), (8, -58, 8), (8, -59, 7), (8, -59, 9)]
+    for i in 0..around.len() {
+        let (x, y, z) = around[i]
+        let p = BlockPos { x: x, y: y, z: z }
+        check(got[i].live and got[i].sync == usize.wrap(DEBUG_NEIGHBOR_UPDATES) and got[i].chunk == p.chunk(), "neighbor update {i}'s sending")
+        check(got[i].packet == event(DebugValue.Neighbor(p)), "neighbor update {i}'s packet")
+    }
+    for s in got {
+        check(s.sync == usize.wrap(DEBUG_NEIGHBOR_UPDATES), "a stone placed sent something else")
+    }
+    level.debug_views.enabled[usize.wrap(DEBUG_NEIGHBOR_UPDATES)] = false
+    set(mut level, 8, -58, 8, named(f, "stone"), "the third stone wasn't set")
+    check(sent(mut level).is_empty(), "with no one asking, a stone placed sent neighbors' updates")
+    println("ok neighbors")
+}
+
+// A sculk sensor made sends its listener's radius, 8, to `game_event_listeners`; a game event
+// within its reach is sent to `game_events`, live, one beyond every listener's isn't.
+fn listeners_and_events() {
+    let f = facts()
+    var level = flat_level(f)
+    awake_for(mut level, DEBUG_GAME_EVENT_LISTENERS)
+    level.debug_views.enabled[usize.wrap(DEBUG_GAME_EVENTS)] = true
+    let at = BlockPos { x: 2, y: -60, z: 2 }
+    set(mut level, at.x, at.y, at.z, named(f, "sculk_sensor"), "the sensor wasn't set")
+    var radius = List<DebugSent>()
+    for s in sent(mut level) {
+        if s.sync == usize.wrap(DEBUG_GAME_EVENT_LISTENERS) {
+            radius.push(s.copy())
+        }
+    }
+    check(radius.len() == 1 and radius[0].live and radius[0].packet == block_value(at, DEBUG_GAME_EVENT_LISTENERS, some(DebugValue.Listener(8))), "the sensor's radius")
+    match post(f, mut level, String("minecraft:block_change"), 4.5, -59.5, 3.5, EventSource {}, none) {
+        ok => {},
+        err(t) => panic("the event threw: {t.message}"),
+    }
+    let id = game_event_id(String("minecraft:block_change")) ?? -1
+    check(id >= 0, "no block_change game event")
+    var events = List<DebugSent>()
+    for s in sent(mut level) {
+        if s.sync == usize.wrap(DEBUG_GAME_EVENTS) {
+            events.push(s.copy())
+        }
+    }
+    check(events.len() == 1 and events[0].live and events[0].chunk == ChunkPos { x: 0, z: 0 }, "the event in reach wasn't sent once")
+    check(events[0].packet == event(DebugValue.GameEvent(DebugGameEvent { event: id, x: 4.5, y: -59.5, z: 3.5 })), "the event's packet")
+    match post(f, mut level, String("minecraft:block_change"), 40.5, -59.5, 40.5, EventSource {}, none) {
+        ok => {},
+        err(t) => panic("the far event threw: {t.message}"),
+    }
+    for s in sent(mut level) {
+        check(s.sync != usize.wrap(DEBUG_GAME_EVENTS), "an event no listener reached was sent")
+    }
+    println("ok listeners and events")
+}
+
+// An entity's move through a cobweb meets its blocks of air, `IN_AIR`, 2, and the cobweb once,
+// `IN_BLOCK`, 0, as `inside_blocks` goes into it.
+fn intersected() {
+    let f = facts()
+    var level = flat_level(f)
+    set(mut level, 8, -60, 8, named(f, "cobweb"), "the cobweb wasn't set")
+    let moves: List<Movement> = [Movement { from: (8.5, -60.0, 7.2), to: (8.5, -60.0, 8.4) }]
+    let met = intersections(f, level, moves.copy(), 0.6f32, 1.8f32, 0.0)
+    let inside = inside_blocks(f, level, moves, 0.6f32, 1.8f32, 0.0)
+    check(inside.len() == 1 and inside[0].x == 8 and inside[0].y == -60 and inside[0].z == 8, "the cobweb isn't the one block gone into")
+    var webs = 0
+    var air = 0
+    for (p, kind) in met {
+        if kind == 0 {
+            check(p == BlockPos { x: 8, y: -60, z: 8 }, "a block gone into that isn't the cobweb")
+            webs += 1
+        } else {
+            check(kind == 2, "an intersection that's neither air nor a block")
+            check(p != BlockPos { x: 8, y: -60, z: 8 }, "the cobweb met as air")
+            air += 1
+        }
+    }
+    check(webs == 1 and air > 0, "the move met {webs} cobwebs and {air} air")
+    println("ok intersected")
+}
+
+fn main() {
+    bell()
+    hive()
+    neighbors()
+    listeners_and_events()
+    intersected()
+    println("ok")
+}

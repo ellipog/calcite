@@ -1,0 +1,96 @@
+/// Checks the debug views' packets against bytes worked out from vanilla's codecs
+/// (CAL-505): `ClientboundDebugBlockValuePacket`, `ClientboundDebugChunkValuePacket`,
+/// `ClientboundDebugEntityValuePacket` and `ClientboundDebugEventPacket`, each subscription's
+/// value as its stream codec writes it, an update taken away, and each read back.
+module test.debug_values
+
+import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugChunkValue, ClientboundDebugEntityValue, ClientboundDebugEvent, DEBUG_BEES, DEBUG_BEE_HIVES, DEBUG_BRAINS, DEBUG_BREEZES, DEBUG_ENTITY_PATHS, DEBUG_GOAL_SELECTORS, DEBUG_POIS, DEBUG_RAIDS, DEBUG_STRUCTURES, DEBUG_VILLAGE_SECTIONS, DebugBee, DebugBox, DebugBrain, DebugGameEvent, DebugGoal, DebugHive, DebugNode, DebugPath, DebugPiece, DebugPoi, DebugStructure, DebugUpdate, DebugValue}
+import protocol.wire.{Reader, Writer, Wire}
+import world.pos.{BlockPos, ChunkPos}
+
+fn hex(bytes: List<u8>) -> String {
+    let digits: [rune; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    var out = String()
+    for b in bytes {
+        out.push(digits[usize(b / 16)])
+        out.push(digits[usize(b % 16)])
+    }
+    return out
+}
+
+fn check(got: String, want: String, what: str) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn fields<T: Wire>(p: T) -> List<u8> {
+    var w = Writer.new()
+    p.write(mut w)
+    return w.into_bytes()
+}
+
+fn at(x: i32, y: i32, z: i32) -> BlockPos {
+    return BlockPos { x: x, y: y, z: z }
+}
+
+// The update's bytes, and that they read back as it.
+fn update_bytes(u: DebugUpdate) -> String {
+    let bytes = fields(u.copy())
+    var r = Reader.new(bytes.copy())
+    let back = DebugUpdate.read(mut r)!
+    if back != u or r.left() != 0 {
+        panic("{hex(bytes)} read back as {back}")
+    }
+    return hex(bytes)
+}
+
+fn main() {
+    // A hive at 1, 2, 3: the place as `BlockPos.asLong` packs it, `bee_hives`, 7, present, the
+    // block's ID, 2 bees, honey 3, sedated.
+    let hive = ClientboundDebugBlockValue { pos: at(1, 2, 3), update: DebugUpdate { subscription: DEBUG_BEE_HIVES, value: some(DebugValue.Hive(DebugHive { block: 5, occupants: 2, honey: 3, sedated: true })) } }
+    check(hex(fields(hive.copy())), "0000004000003002070105020301", "a hive's value")
+    var r = Reader.new(fields(hive.copy()))
+    check("{ClientboundDebugBlockValue.read(mut r)! == hive}", "true", "a hive's value read back")
+    // Taken away: no value.
+    check(hex(fields(ClientboundDebugBlockValue { pos: at(1, 2, 3), update: DebugUpdate { subscription: DEBUG_POIS, value: none } })), "00000040000030020800", "a point of interest taken away")
+    // A village's section, `Unit`, which writes nothing.
+    check(update_bytes(DebugUpdate { subscription: DEBUG_VILLAGE_SECTIONS, value: some(DebugValue.VillageSection) }), "0a01", "a village section")
+    // A chunk's raids, none: the chunk as `ChunkPos.pack`, z in the high half.
+    check(hex(fields(ClientboundDebugChunkValue { pos: ChunkPos { x: 1, z: -1 }, update: DebugUpdate { subscription: DEBUG_RAIDS, value: some(DebugValue.Raids([])) } })), "ffffffff000000010b0100", "a chunk with no raid")
+    check(update_bytes(DebugUpdate { subscription: DEBUG_RAIDS, value: some(DebugValue.Raids([at(0, 64, 0)])) }), "0b01010000000000000040", "a chunk's raid")
+    // An entity's, by its ID as a VarInt.
+    check(hex(fields(ClientboundDebugEntityValue { entity_id: 300, update: DebugUpdate { subscription: DEBUG_BREEZES, value: some(DebugValue.Breeze(some(7), none)) } })), "ac020301010700", "a breeze's value")
+    // A bee: its hive, no flower, 20 ticks, a hive it gave up on.
+    check(update_bytes(DebugUpdate { subscription: DEBUG_BEES, value: some(DebugValue.Bee(DebugBee { hive: some(at(0, 1, 0)), flower: none, travel: 20, blacklist: [at(0, 2, 0)] })) }), "01010100000000000000010014010000000000000002", "a bee")
+    // Goals: priority, running and the class's name.
+    check(update_bytes(DebugUpdate { subscription: DEBUG_GOAL_SELECTORS, value: some(DebugValue.Goals([DebugGoal { priority: 1, running: true, name: String("FloatGoal") }])) }), "040101010109466c6f6174476f616c", "goals")
+    // A point of interest: where, its type and its free tickets.
+    check(update_bytes(DebugUpdate { subscription: DEBUG_POIS, value: some(DebugValue.Poi(DebugPoi { pos: at(0, 0, 0), kind: 16, free_tickets: 1 })) }), "080100000000000000001001", "a point of interest")
+    // A brain: strings, the xp and anger as ints, health as floats, lists and sets.
+    let brain = DebugBrain { name: String("a"), profession: String(""), xp: 1, health: 1.0f32, max_health: 2.0f32, inventory: String(""), wants_golem: false, anger: -1, activities: [String("idle")], behaviors: [], memories: [], gossips: [], pois: [], potential_pois: [] }
+    check(update_bytes(DebugUpdate { subscription: DEBUG_BRAINS, value: some(DebugValue.Brain(brain)) }), "0201016100000000013f800000400000000000ffffffff010469646c650000000000", "a brain")
+    // A path: reached, its next node as an int, its target, its nodes, then the search's.
+    let node = DebugNode { x: 1, y: 2, z: 3, walked: 0.0f32, malus: 0.0f32, closed: true, kind: 2, f: 1.0f32 }
+    let path = DebugPath { reached: true, next: 1, target: at(1, 2, 3), nodes: [node], open: [], closed: [node], targets: [], max_node_distance: 0.5f32 }
+    let node_hex = "000000010000000200000003000000000000000001023f800000"
+    check(update_bytes(DebugUpdate { subscription: DEBUG_ENTITY_PATHS, value: some(DebugValue.Path(path)) }), "05010100000001000000400000300201{node_hex}0001{node_hex}003f000000", "a path")
+    // A structure: its box, then its pieces', the first its start.
+    let b = DebugBox { min: at(0, 0, 0), max: at(1, 1, 1) }
+    check(update_bytes(DebugUpdate { subscription: DEBUG_STRUCTURES, value: some(DebugValue.Structures([DebugStructure { bounds: b, pieces: [DebugPiece { bounds: b, start: true }] }])) }), "0c010100000000000000000000004000001001010000000000000000000000400000100101", "a structure")
+    // Events: the subscription's ID then the value, no flag.
+    check(hex(fields(ClientboundDebugEvent { event: DebugValue.Neighbor(at(1, 2, 3)) })), "0e0000004000003002", "a neighbor update")
+    let event = ClientboundDebugEvent { event: DebugValue.GameEvent(DebugGameEvent { event: 3, x: 0.5, y: 1.0, z: -2.0 }) }
+    check(hex(fields(event.copy())), "0f033fe00000000000003ff0000000000000c000000000000000", "a game event")
+    var re = Reader.new(fields(event.copy()))
+    check("{ClientboundDebugEvent.read(mut re)! == event}", "true", "a game event read back")
+    // The tick time's subscription has no value, so no update of it reads.
+    var bad = Reader.new([0u8, 0u8])
+    let failed = match DebugUpdate.read(mut bad) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    check("{failed}", "true", "an update of the tick time")
+    check("{DEBUG_BRAINS} {DEBUG_STRUCTURES}", "2 12", "the subscriptions' IDs")
+    println("ok")
+}
