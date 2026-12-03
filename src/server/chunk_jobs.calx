@@ -278,6 +278,115 @@ pub enum Done {
     /// The `blending_data` the generator worked out for the old chunk, with its heights, which the
     /// server saves with the chunk where it holds it (CAL-502).
     Blended(ChunkPos, Blending)
+    /// The chunk read for a status before `FULL`, as `Proto` has it, with what the IO thread
+    /// logged and read, and what the worker logged reading it (CAL-526).
+    Proto(ChunkPos, List<Entry>, ChunkRead, List<Entry>, Proto)
+}
+
+/// A chunk read for `STRUCTURE_STARTS` or `EMPTY`, as vanilla's `ProtoChunk` is read from its
+/// region file, or made empty and its starts generated (CAL-526).
+pub struct Proto {
+    /// Its blocks, where it was saved with its terrain, which its points of interest are checked
+    /// against as it's read, `checkConsistencyWithBlocks`.
+    pub chunk: Shared<Chunk>? = none
+    /// Its starts, its `structures.starts`, as saved, or as the generator made them.
+    pub starts: Tag? = none
+    /// Whether it's at `STRUCTURE_STARTS` or past it.
+    pub started: bool = false
+}
+
+/// What the chunk at `pos`, read as `read`, comes to as a `Proto` (CAL-526), with what reading it
+/// logs added to `lines`, as `prepare` logs it.
+pub fn proto_of(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: LightStates, lines: mut List<Entry>) -> Proto {
+    var p = Proto()
+    match prepare(pos, read, context, light, mut lines) {
+        Loaded.Saved(s) => p.chunk = some(s.chunk.copy()),
+        Loaded.Lit(s) => p.chunk = some(s.chunk.copy()),
+        Loaded.Generate => {},
+    }
+    p.started = p.chunk != none
+    match read {
+        ChunkRead.Stored(stored) => {
+            let (saved, starts, _) = saved_of(context, pos, stored)
+            if starts != none {
+                p.started = true
+            }
+            match saved {
+                Saved.Nothing => {},
+                _ => p.started = true,
+            }
+            p.starts = starts
+            // Saved part-way and not lit: its blocks as saved, which `prepare` doesn't make a chunk
+            // of, for its points of interest to be checked against, as `SerializableChunkData.read`
+            // checks each section it reads.
+            if p.chunk == none {
+                let (blocks, past) = saved_part(context, pos, stored)
+                p.chunk = blocks
+                if past {
+                    p.started = true
+                }
+            }
+        },
+        _ => {},
+    }
+    return p
+}
+
+// The blocks of the chunk at `pos` as `stored` saves it part-way, none where it can't be read,
+// was saved at another position or has no sections, and whether it was saved at
+// `minecraft:structure_starts` or after it (CAL-526).
+fn saved_part(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Shared<Chunk>?, bool) {
+    var io = List<Entry>()
+    let unpacked: List<u8>? = match unpack(pos, stored, mut io) {
+        ok(b) => b,
+        err(_) => return (none, false),
+    }
+    let bytes = unpacked else return (none, false)
+    let fields = match read_root(bytes) {
+        ok(Tag.Compound(f)) => f,
+        _ => return (none, false),
+    }
+    var lines = List<Entry>()
+    let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut lines) {
+        ok(d) => d,
+        err(_) => return (none, false),
+    }
+    let data = parsed else return (none, false)
+    if data.pos.x != pos.x or data.pos.z != pos.z {
+        return (none, false)
+    }
+    let past = context.format.has_starts(data.status)
+    if data.sections.is_empty() {
+        return (none, past)
+    }
+    return (some(blocks_of(context, data).into_shared()), past)
+}
+
+// The blocks of `data`, a chunk saved part-way, as a chunk, each section as `prepare` places it,
+// the last saved at a height kept (CAL-526).
+fn blocks_of(context: ChunkContext, data: own ChunkData) -> Chunk {
+    let count = usize.wrap(context.sections)
+    var placed = List<Section?>()
+    for _ in 0..count {
+        placed.push(none)
+    }
+    var d = data
+    while let popped = d.sections.pop() {
+        var section = popped
+        let i = section.y - context.min_section
+        if i >= 0 and usize.wrap(i) < count and placed[usize.wrap(i)] == none {
+            if let states = section.blocks.take() {
+                if let biomes = section.biomes.take() {
+                    placed[usize.wrap(i)] = some(Section.from(context.table, states, biomes))
+                }
+            }
+        }
+    }
+    var sections = List<Section>()
+    for i in 0..count {
+        sections.push(placed[i].take() ?? Section.new(context.table, context.format.plains))
+    }
+    return Chunk.of(context.min_section * 16, sections)
 }
 
 /// A chunk the generator finished, with the rest of what it saves, as the server takes it: its
@@ -663,6 +772,9 @@ enum Ask {
     /// What's saved of a chunk's structure starts, for the server's thread, which waits for it
     /// (CAL-451).
     Starts(ChunkPos, Sender<Tag?>)
+    /// A chunk read for a status before `FULL`, with its starts made where it's to have them and
+    /// hasn't (CAL-526).
+    Proto(ChunkPos, bool)
 }
 
 // What a chunk worker is handed: a chunk the IO thread read, with what it logged, or a chunk to
@@ -675,6 +787,7 @@ enum Work {
     Peek(ChunkPos, Stored)
     Park(ChunkPos, Parked)
     ParkStarts(ChunkPos, Tag)
+    Proto(ChunkPos, List<Entry>, ChunkRead, bool)
 }
 
 // The IO thread: it owns the region files, and reads and writes what it's asked, in the order
@@ -711,6 +824,7 @@ struct IoState {
     // for them, in the order they were asked.
     encoding: Map<i64, u32> = Map<i64, u32>()
     held: List<ChunkPos> = List<ChunkPos>()
+    held_protos: List<(ChunkPos, bool)> = List<(ChunkPos, bool)>()
     // The chunks whose last save is of one the generator let go of part-way, until it's written,
     // and the generator's looks that wait for such a one's bytes, in the order they were asked
     // (CAL-114).
@@ -813,6 +927,13 @@ impl Task for IoThread {
                     var reply = to
                     reply.send(s.saved_structures(pos))
                 },
+                Ask.Proto(pos, starts) => {
+                    if s.encoding.contains(chunk_key(pos.x, pos.z)) {
+                        s.held_protos.push((pos, starts))
+                    } else {
+                        s.read_proto(pos, starts)
+                    }
+                },
             }
         }
     }
@@ -880,6 +1001,19 @@ impl IoState {
         self.work.send(Work.Read(pos, lines, read))
     }
 
+    // Reads the chunk at `pos` for a status before `FULL`, as `read` reads it, for a worker to
+    // make a `Proto` of, its starts made where `starts` and it hasn't them (CAL-526).
+    fn read_proto(mut self, pos: ChunkPos, starts: bool) {
+        if self.pending.contains(chunk_key(pos.x, pos.z)) {
+            self.write_out()
+        }
+        var logged = List<Entry>()
+        let read = self.storage.read_chunk(pos, mut logged)
+        var lines = List<Entry>()
+        on(logged, io_thread(), mut lines)
+        self.work.send(Work.Proto(pos, lines, read, starts))
+    }
+
     // Looks at what's saved of the chunk at `pos` for the generator's thread (D334): one about to
     // be written is full, as the server saves only a full chunk, but one the generator let go of
     // part-way, which is looked at once it's written (CAL-114); one not saved, or whose file can't
@@ -922,6 +1056,21 @@ impl IoState {
             self.held_peeks = waiting
             for pos in now {
                 self.peek(pos)
+            }
+        }
+        if not self.held_protos.is_empty() {
+            var later = List<(ChunkPos, bool)>()
+            var ready = List<(ChunkPos, bool)>()
+            for (pos, starts) in self.held_protos {
+                if chunk_key(pos.x, pos.z) == key {
+                    ready.push((pos, starts))
+                } else {
+                    later.push((pos, starts))
+                }
+            }
+            self.held_protos = later
+            for (pos, starts) in ready {
+                self.read_proto(pos, starts)
             }
         }
         if self.held.is_empty() {
@@ -1014,6 +1163,24 @@ impl Task for ChunkWorker {
                 Work.Save(pos, whole, light) => to_io.send(Ask.Saved(pos, saved_bytes(self.context, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.last_update, whole.inhabited, whole.spawn_due))),
                 Work.Park(pos, parked) => to_io.send(Ask.Saved(pos, encoded(self.context, parked_data(self.context.format, self.context.table, parked)))),
                 Work.ParkStarts(pos, structures) => to_io.send(Ask.Saved(pos, encoded(self.context, started_data(self.context.format, self.context.table, pos.x, pos.z, self.context.min_section, self.context.sections, structures)))),
+                Work.Proto(pos, io, read, starts) => {
+                    var lines = List<Entry>()
+                    let made = states.take() ?? LightStates.new()
+                    var p = proto_of(pos, read, self.context, made, mut lines)
+                    states = some(made)
+                    // Its starts, where it's to have them and has none saved, the generator's.
+                    if starts and not p.started {
+                        if let held = generate.take() {
+                            var g = held
+                            g.send(GenIn.Proto(ProtoWork { pos: pos, io: io, read: read, made: lines, proto: p }))
+                            generate = some(g)
+                            continue
+                        }
+                        p.started = true
+                    }
+                    done.send(Done.Proto(pos, io, read, lines, p))
+                    self.waker.wake()
+                },
                 Work.Peek(pos, stored) => {
                     if let held = generate.take() {
                         var g = held
@@ -1211,6 +1378,19 @@ enum GenIn {
     // The server stops: once no chunk's out, what the scheduler keeps part-way is saved, and the
     // IO thread closes the region files after it (CAL-114).
     Close
+    // A chunk read for `STRUCTURE_STARTS` with no starts saved, whose starts the scheduler makes
+    // (CAL-526).
+    Proto(ProtoWork)
+}
+
+// A chunk read for `STRUCTURE_STARTS` whose starts are to be made, with what the IO thread logged
+// and read, what the worker logged, and what it made of the read (CAL-526).
+struct ProtoWork {
+    pos: ChunkPos
+    io: List<Entry>
+    read: ChunkRead
+    made: List<Entry>
+    proto: Proto
 }
 
 // A chunk to generate, with what the IO thread logged and read, and what the worker logged.
@@ -1458,6 +1638,8 @@ struct GenState {
     dropped: Map<i64, bool> = Map<i64, bool>()
     // The searches for the nearest structure waiting for the rings to be whole (D599).
     locates: List<LocateAsk> = List<LocateAsk>()
+    // The chunks read for `STRUCTURE_STARTS` waiting for their starts (CAL-526).
+    protos: List<ProtoWork> = List<ProtoWork>()
     // Whether a new world's spawn is to be found, and its search, once its origin's found.
     spawn_wanted: bool = false
     spawn: SpawnFind? = none
@@ -1759,6 +1941,14 @@ impl GenOut {
                 self.finished(mut s, epoch, x, z, saved)
             },
             GenIn.Close => s.closing = true,
+            GenIn.Proto(w) => {
+                if let g = s.sched.take() {
+                    var sched = g
+                    sched.want_starts(w.pos.x, w.pos.z)
+                    s.sched = some(sched)
+                }
+                s.protos.push(w)
+            },
             GenIn.Written(keys, lines) => {
                 for e in lines {
                     s.lines.push(e.copy())
@@ -1852,6 +2042,13 @@ impl GenOut {
                 }
                 any = true
             }
+            // Nothing makes starts, so a chunk read for them has none (CAL-526).
+            while not s.protos.is_empty() {
+                var w = s.protos.remove(0)
+                w.proto.started = true
+                self.hand_back_proto(mut s, w)
+                any = true
+            }
             if s.spawn_wanted {
                 var x = 0
                 var z = 0
@@ -1906,6 +2103,24 @@ impl GenOut {
                 s.to_tasks = some(tasks)
                 progressed = true
             }
+        }
+        // The chunks read for `STRUCTURE_STARTS` whose starts are made go back, each kept to be
+        // saved at `minecraft:structure_starts` as the scheduler lets go of it (CAL-526).
+        if not s.protos.is_empty() {
+            var waiting = List<ProtoWork>()
+            while not s.protos.is_empty() {
+                var w = s.protos.remove(0)
+                match sched.starts_tag(w.pos.x, w.pos.z, true) {
+                    some(t) => {
+                        w.proto.starts = some(t)
+                        w.proto.started = true
+                        self.hand_back_proto(mut s, w)
+                        progressed = true
+                    },
+                    none => waiting.push(w),
+                }
+            }
+            s.protos = waiting
         }
         // The looks at what's saved the scheduler asks for go first, as what they find makes
         // jobs ready (D334).
@@ -2126,6 +2341,19 @@ impl GenOut {
         self.waker.wake()
     }
 
+    // Hands back the chunk `w` read for `STRUCTURE_STARTS`, with what was logged since the last
+    // (CAL-526).
+    fn hand_back_proto(mut self, s: mut GenState, w: own ProtoWork) {
+        let ProtoWork { pos: pos, io: io, read: read, made: worker_made, proto: proto } = w
+        var made = worker_made
+        for e in s.lines {
+            made.push(e.copy())
+        }
+        s.lines.clear()
+        self.done.send(Done.Proto(pos, io, read, made, proto))
+        self.waker.wake()
+    }
+
     // Hands back where the spawn is, with what was logged since the last, and lets go of the
     // chunks written while it was looked for.
     fn spawn_found(mut self, s: mut GenState, pos: BlockPos) {
@@ -2184,6 +2412,10 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
             fresh.want(find.x + ox, find.z + oz)
         }
     }
+    // The starts still waited for (CAL-526).
+    for w in s.protos {
+        fresh.want_starts(w.pos.x, w.pos.z)
+    }
     return fresh
 }
 
@@ -2193,7 +2425,7 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
 // busy while freed goes back to the system: what's free now, and the next time what's been freed
 // since, as the workers let go of their copies (CLX-114, D226).
 fn settle(s: mut GenState) {
-    if not s.asked.is_empty() or s.spawn != none or s.spawn_wanted {
+    if not s.asked.is_empty() or s.spawn != none or s.spawn_wanted or not s.protos.is_empty() {
         return
     }
     if let g = s.sched.take() {
@@ -2505,6 +2737,17 @@ impl ChunkJobs {
         return got
     }
 
+    /// Asks for the chunk at `pos` read for a status before `FULL`, as a `Proto`, with its starts
+    /// made where `starts` and none are saved (CAL-526): it comes back as `Done.Proto`.
+    pub fn ask_proto(mut self, pos: ChunkPos, starts: bool) {
+        self.start()
+        if self.chunks_away >= self.started and self.started < self.most {
+            self.add_worker()
+        }
+        self.to_asks.send(Ask.Proto(pos, starts))
+        self.chunks_away += 1
+    }
+
     /// Asks for the chunk at `pos`, starting another worker if each started has a chunk.
     pub fn ask_chunk(mut self, pos: ChunkPos) {
         self.start()
@@ -2570,6 +2813,7 @@ impl ChunkJobs {
                 Done.Closed(_) => self.closing_away -= 1,
                 Done.Look(_, _) => {},
                 Done.Blended(_, _) => {},
+                Done.Proto(_, _, _, _, _) => self.chunks_away -= 1,
             }
             back.push_last(d)
         }

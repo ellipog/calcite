@@ -62,7 +62,7 @@ import random.source.{RandomSource}
 import random.taped.{TapedRandom}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, SavedChunk, Whole, gen_thread, generated, lit_as_saved, prepare, saved_of}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, Proto, SavedChunk, Whole, gen_thread, generated, lit_as_saved, prepare, proto_of, saved_of}
 import server.chunks.{Chunks, Next}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightService, LightThread}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
@@ -186,6 +186,9 @@ const ENTITY_TICKING: i32 = 31
 // The level at and below which a holder of a world that reads loads its chunk, for light, that
 // of `initialize_light`.
 const LIGHT_BORDER: i32 = 34
+// The level of `STRUCTURE_STARTS` and `EMPTY`, `ChunkLevel.byStatus`, past which a holder holds
+// no chunk (CAL-526).
+const PROTO_LEVEL: i32 = 44
 // The most block or fluid ticks a level runs in a tick, as `ServerLevel.tick` has its
 // `LevelTicks` run.
 const MOST_TICKS: usize = 65536
@@ -515,6 +518,8 @@ enum Ask {
     Region(ChunkPos)
     Chunk(ChunkPos)
     Drop(ChunkPos)
+    // A chunk read for a status before `FULL`, its starts made where it's to have them (CAL-526).
+    Proto(ChunkPos, bool)
 }
 
 // The chunks being read for their holders, and those full but not yet lit, which aren't ready
@@ -1009,6 +1014,21 @@ pub struct Level {
     /// The world's maps, lent while the network has its loot rolled, so its exploration maps are
     /// made (CAL-167).
     pub map_loan: MapLoan? = none
+    // The chunks its exploration maps' searches read at `STRUCTURE_STARTS`, in order, for the
+    // network to read on the server's thread once the loot's rolled (CAL-526).
+    structure_reads: List<ChunkPos> = List<ChunkPos>()
+    // The chunks read for `STRUCTURE_STARTS` or `EMPTY` and held while their holders' levels
+    // reach them, as vanilla's `ProtoChunk`s, and of those being read, whether for their starts
+    // (CAL-526).
+    protos: Map<i64, Proto> = Map<i64, Proto>()
+    proto_asked: Map<i64, bool> = Map<i64, bool>()
+    // Those back before their points of interest, held till they're read too (CAL-526).
+    proto_held: Map<i64, (List<Entry>, Proto, List<Entry>)> = Map<i64, (List<Entry>, Proto, List<Entry>)>()
+    // Those being read for `EMPTY` that are wanted for their starts too, read again once back.
+    proto_again: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The chunks come to `STRUCTURE_STARTS` this run, whose starts `StructureCheck` knows,
+    // `loadedChunks` (CAL-526).
+    known_starts: OpenHashSet<i64> = OpenHashSet<i64>()
     // The player whose sender asks next, for their far chunks.
     serving: i32 = 0
     // The packets kept for chunks another player is still to be sent, by packed position, and
@@ -1193,6 +1213,9 @@ pub struct Level {
     starts_answers: Deque<(ChunkPos, Tag?)> = Deque<(ChunkPos, Tag?)>()
     starts_from_log: bool = false
     starts_read: List<(ChunkPos, Tag?)> = List<(ChunkPos, Tag?)>()
+    // The chunks whose region files were found to save no starts, `chunksWithoutStartsInStorage`
+    // (CAL-526).
+    no_starts_stored: OpenHashSet<i64> = OpenHashSet<i64>()
     // The same of the chunks saved with points of interest, for `locate poi` (CAL-450).
     pois_answers: Deque<List<(ChunkPos, Tag)>> = Deque<List<(ChunkPos, Tag)>>()
     saved_pois_read: List<List<(ChunkPos, Tag)>> = List<List<(ChunkPos, Tag)>>()
@@ -2111,6 +2134,242 @@ impl Level {
         if not self.asked_chunks.hit(k, READ_FULL, true) {
             self.asked_chunks.miss(k, READ_FULL, self.full(pos), true)
         }
+    }
+
+    /// `UNKNOWN`'s ticket at `chunk` alone at the level `level`, a status's, as reading the chunk
+    /// on the server's thread for that status adds it, `getChunkFutureMainThread`, and settles
+    /// what it comes to (CAL-526).
+    pub fn load_at(mut self, chunk: ChunkPos, level: i32) {
+        _ = self.dm.add_ticket(chunk.pack(), Ticket.new(TicketType.Unknown, level))
+        self.pump()
+    }
+
+    /// Whether the chunk at `pos` is at the status whose level is `level` or past it (CAL-526):
+    /// full, for `FULL`'s; else loaded, for a status the level loads chunks at, 34 or less; else,
+    /// for `STRUCTURE_STARTS`, `starts`, or `EMPTY`, loaded, or read for it and held,
+    /// `load_proto`. A level that doesn't read its chunks has it with a holder at that level.
+    pub fn reached(self, pos: ChunkPos, level: i32, starts: bool) -> bool {
+        if level <= FULL {
+            return self.full(pos)
+        }
+        let k = pos.pack()
+        if self.columns.live.contains(k) {
+            return true
+        }
+        if self.columns.slots.contains(k) {
+            match self.columns.slots[k] {
+                Body.Loading => {},
+                _ => return true,
+            }
+        }
+        if level <= LIGHT_BORDER {
+            return false
+        }
+        if not self.opened {
+            return self.dm.chunk_level(k, false) <= level
+        }
+        if self.protos.contains(k) {
+            return self.protos[k].started or not starts
+        }
+        return false
+    }
+
+    /// The chunk at `pos` read on the server's thread for `STRUCTURE_STARTS`, `starts`, or `EMPTY`,
+    /// whose level is `level`, as `getChunkFutureMainThread` reads it (CAL-526): `UNKNOWN`'s
+    /// ticket there, `load_at`, and where it isn't `reached`, its read, from its region file
+    /// with its points of interest, or made empty with its starts generated, `Ask.Proto`. The
+    /// ticket runs out a tick on, whether it's back or not, `CAN_EXPIRE_IF_UNLOADED`, so one back
+    /// after isn't held, as vanilla's wait never lets a tick by. A holder at that level
+    /// before the ticket, of a chunk come to `STRUCTURE_STARTS` this run, `starts_known`, has it
+    /// already, as vanilla's has where the chunks about it were generated, which brought it
+    /// there out to 11 chunks from each.
+    pub fn load_proto(mut self, pos: ChunkPos, level: i32, starts: bool) {
+        let k = pos.pack()
+        let had = self.dm.chunk_level(k, false) <= level
+        self.load_at(pos, level)
+        if not self.opened or self.reached(pos, level, starts) {
+            return
+        }
+        if had and self.known_starts.contains(k) and not self.protos.contains(k) and not self.proto_asked.contains(k) {
+            self.protos.insert(k, Proto { started: true })
+            return
+        }
+        // Being read for `EMPTY` and wanted for its starts too: read again once it's back, as the
+        // generator makes them; read already for `EMPTY`, read again now.
+        if let asked = self.proto_asked.get(k) {
+            if starts and not asked {
+                self.proto_again.insert(k)
+            }
+            return
+        }
+        self.ask_proto(k, starts)
+    }
+
+    // Asks for the chunk at `k` read for `STRUCTURE_STARTS`, `starts`, or `EMPTY`, with its points
+    // of interest (CAL-526).
+    fn ask_proto(mut self, k: i64, starts: bool) {
+        let pos = unpacked(k)
+        self.ask_pois(k)
+        self.proto_asked.insert(k, starts)
+        self.asks.push(Ask.Proto(pos, starts))
+    }
+
+    /// What a read of the chunk at `pos` for `STRUCTURE_STARTS` or `EMPTY` came to, `proto`, with
+    /// what the IO thread logged, `io`, and the workers or the generator, `made` (CAL-526):
+    /// held while its holder's level reaches it and nothing's loaded there, as a `ProtoChunk`;
+    /// where it was read from its region file with its blocks, its points of interest checked
+    /// against them, `checkConsistencyWithBlocks`, once they're read too, as `scheduleChunkLoad`
+    /// combines the two reads. `false` if no such read was asked for, which only a replay that's
+    /// gone another way hands over.
+    pub fn proto_read(mut self, pos: ChunkPos, io: List<Entry>, proto: own Proto, made: List<Entry>) -> bool {
+        let k = pos.pack()
+        if not self.proto_asked.contains(k) {
+            return false
+        }
+        if self.poi_asked.contains(k) {
+            self.proto_held.insert(k, (io.copy(), proto, made.copy()))
+            return true
+        }
+        _ = self.proto_asked.remove(k)
+        for e in io {
+            self.lines.push(e.copy())
+        }
+        for e in made {
+            self.lines.push(e.copy())
+        }
+        if let chunk = proto.chunk {
+            self.check_pois(k, chunk.copy(), false)
+        }
+        let again = self.proto_again.contains(k)
+        self.proto_again.remove(k)
+        if self.dm.chunk_level(k, false) > PROTO_LEVEL or self.columns.slots.contains(k) {
+            return true
+        }
+        let started = proto.started
+        if started {
+            self.starts_came(k, false)
+        }
+        self.protos.insert(k, proto)
+        if again and not started {
+            self.ask_proto(k, true)
+        }
+        return true
+    }
+
+    /// What `read` of the chunk at `pos` comes to for `STRUCTURE_STARTS`, `starts`, or `EMPTY`,
+    /// made on this thread as a worker and the generator make it, with what that logs added to
+    /// `lines`, for a replay (CAL-526).
+    pub fn make_proto(mut self, pos: ChunkPos, read: ChunkRead, lines: mut List<Entry>) -> Proto {
+        var p = Proto()
+        if let context = self.context {
+            if let f = self.columns.flat {
+                p = proto_of(pos, read, context, f.states, mut lines)
+            }
+        }
+        let starts = self.proto_asked.get(pos.pack()) ?? false
+        if p.started or not starts {
+            return p
+        }
+        self.make_generator(mut lines)
+        var g = self.generator.take() else {
+            p.started = true
+            return p
+        }
+        p.starts = g.starts_at(pos.x, pos.z)
+        for e in g.problems {
+            lines.push(e.copy().on(gen_thread()))
+        }
+        g.problems.clear()
+        self.generator = some(g)
+        p.started = true
+        return p
+    }
+
+    // The chunk at `k` came to `STRUCTURE_STARTS`, `onStructureStartsAvailable`, so `StructureCheck`
+    // knows its starts from now on (CAL-526); one the generator made, `made`, with each chunk
+    // within 11 of it, which its generation brought to `STRUCTURE_STARTS` too.
+    fn starts_came(mut self, k: i64, made: bool) {
+        if not made {
+            self.known_starts.insert(k)
+            return
+        }
+        let pos = unpacked(k)
+        for x in pos.x - 11..pos.x + 12 {
+            for z in pos.z - 11..pos.z + 12 {
+                self.known_starts.insert(ChunkPos { x: x, z: z }.pack())
+            }
+        }
+    }
+
+    /// Whether `StructureCheck` knows the starts of the chunk at `pos` (CAL-526): it's come to
+    /// `STRUCTURE_STARTS` this run, `onStructureStartsAvailable`, so a search that takes no
+    /// reference, an eye of ender's or a dolphin's, finds its start `START_PRESENT` and doesn't
+    /// read the chunk.
+    pub fn starts_known(self, pos: ChunkPos) -> bool {
+        return self.known_starts.contains(pos.pack())
+    }
+
+    /// Whether the region file of the chunk at `pos`, whose starts aren't known, saves its
+    /// starts, as `StructureCheck.tryLoadFromStorage` reads its `structures.starts` on the
+    /// server's thread (CAL-526): where it does, they're known from now on, `storeFullResults`,
+    /// and a search finds its start there present or not without reading the chunk; where it
+    /// doesn't, that's kept, `chunksWithoutStartsInStorage`, up to 131072 chunks, and it's not
+    /// read again.
+    pub fn starts_stored(mut self, pos: ChunkPos) -> bool {
+        let k = pos.pack()
+        if self.no_starts_stored.contains(k) {
+            return false
+        }
+        var found = false
+        if let Tag.Compound(m) = self.saved_structures(pos) ?? Tag.End {
+            if let starts = m.find("starts") {
+                if let Tag.Compound(_) = starts {
+                    found = true
+                }
+            }
+        }
+        if found {
+            self.known_starts.insert(k)
+            return true
+        }
+        if self.no_starts_stored.len() >= 131072 {
+            self.no_starts_stored.clear()
+        }
+        self.no_starts_stored.insert(k)
+        return false
+    }
+
+    // The chunk at `k`, read for `STRUCTURE_STARTS` or `EMPTY`, let go of: its holder's gone past
+    // that level, or its chunk's loaded (CAL-526). One the generator made is saved at
+    // `minecraft:structure_starts` as the generator lets go of what it keeps, with the
+    // references maps claimed on it, `Scheduler.starts_tag`.
+    fn drop_proto(mut self, k: i64) {
+        _ = self.protos.remove(k)
+    }
+
+    /// Whether `ensureLoadedAndValid` reads the chunk at `pos` at `EMPTY` now, its points of
+    /// interest not all valid, `Pois.empty_read_due` (CAL-526).
+    pub fn poi_empty_due(mut self, pos: ChunkPos) -> bool {
+        var pois = self.lend_pois()
+        let due = pois.empty_read_due(pos)
+        self.give_back_pois(pois)
+        return due
+    }
+
+    // Notes the chunks a map search read at `STRUCTURE_STARTS`, `reads`, after those noted
+    // before (CAL-526).
+    fn note_structure_reads(mut self, reads: List<(i32, i32)>) {
+        for (x, z) in reads {
+            self.structure_reads.push(ChunkPos { x: x, z: z })
+        }
+    }
+
+    /// The chunks the level's map searches read at `STRUCTURE_STARTS` since this was last asked,
+    /// in order, then forgotten (CAL-526).
+    pub fn take_structure_reads(mut self) -> List<ChunkPos> {
+        let out = self.structure_reads.copy()
+        self.structure_reads.clear()
+        return out
     }
 
     /// Whether the chunk at `pos` has a holder at a level it's full at, as `hasChunk` asks,
@@ -6907,6 +7166,10 @@ impl Level {
                 _ = self.read_chunk(h.pos, h.io, h.loaded.copy(), h.made)
             }
         }
+        if let held = self.proto_held.remove(k) {
+            let (io_held, proto, made) = held
+            _ = self.proto_read(pos, io_held, proto, made)
+        }
         return true
     }
 
@@ -7006,6 +7269,7 @@ impl Level {
                 Ask.Region(r) => jobs.ask_region(r),
                 Ask.Chunk(p) => jobs.ask_chunk(p),
                 Ask.Drop(p) => jobs.drop_chunk(p),
+                Ask.Proto(p, starts) => jobs.ask_proto(p, starts),
             }
         }
         self.jobs = some(jobs)
@@ -8047,6 +8311,11 @@ impl Level {
             self.to_entity_list.remove(k)
         }
         let reach = if self.opened { LIGHT_BORDER } else { FULL }
+        // What it held for a status before `FULL` goes once its level's past them, or its chunk
+        // loads (CAL-526).
+        if level > PROTO_LEVEL or level <= reach {
+            self.drop_proto(k)
+        }
         if level <= reach and not self.columns.slots.contains(k) {
             self.stale(k)
             if self.opened {
@@ -8252,6 +8521,7 @@ impl Level {
     fn unloaded(mut self, k: i64) {
         // Read again, it primes its `_WG` heightmaps anew (CAL-472).
         _ = self.wg_kept.remove(k)
+        self.drop_proto(k)
         self.full_maybe.push(k)
         self.stop_waiting(k)
         let ticks = self.drop_ticks(k)
@@ -8717,6 +8987,7 @@ impl Level {
             Loaded.Lit(s) => self.accept(k, Loaded.Saved(s)),
             Loaded.Saved(s) => {
                 var saved = s
+                self.starts_came(k, saved.fresh)
                 // As the generator made it, or as it was saved lit, waiting for its mobs (D584).
                 if (saved.fresh or saved.lit_only) and saved.spawn_due {
                     self.spawn_due.insert(k, saved.legacy)
@@ -10336,6 +10607,7 @@ impl DropLevel for Level {
         var skip = self.referenced_starts()
         let reach = if ask.skip { Reach.Unclaimed(ask.radius, skip.copy()) } else { Reach.Sectors(ask.radius) }
         var found = self.locate(wanted.copy(), ask.x, ask.y, ask.z, reach, mut lines)
+        self.note_structure_reads(found.reads)
         // A start found in a chunk this run knows nothing of, whose saved start a map claimed in
         // an earlier run, is passed over as `tryLoadFromStorage` finds it, and the search goes on
         // past it (CAL-451).
@@ -10348,6 +10620,7 @@ impl DropLevel for Level {
             skip.push((cx, cz, found.structure.copy()))
             var again = List<Entry>()
             found = self.locate(wanted.copy(), ask.x, ask.y, ask.z, Reach.Unclaimed(ask.radius, skip.copy()), mut again)
+            self.note_structure_reads(found.reads)
             tries += 1
         }
         if ask.skip {
@@ -12334,6 +12607,14 @@ impl PortalLevel for Level {
 
     fn motion_height(self, x: i32, z: i32) -> i32 {
         return self.height_at(MOTION_BLOCKING, x, z) ?? (self.min_section * 16)
+    }
+
+    // None where the chunk isn't full, which the server's thread would load first (CAL-527).
+    fn portal_read(self, x: i32, y: i32, z: i32) -> u32? {
+        if not self.full(ChunkPos { x: x >> 4, z: z >> 4 }) {
+            return none
+        }
+        return some(self.portal_state(x, y, z))
     }
 }
 

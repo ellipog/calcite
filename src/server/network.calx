@@ -229,7 +229,7 @@ import world.menu.{BookPlaced, PICKUP, QUICK_MOVE, SWAP, QUICK_CRAFT, same_compo
 import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots}
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, types_of, village_types}
-import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, portal_site, relative_position}
+import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, largest_rectangle_reading, portal_site, portal_site_reading, relative_position}
 import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, types as type_facts}
@@ -1008,22 +1008,33 @@ struct Crossing {
     end: bool = false
 }
 
-// The chunks about where a nether portal aims that were kept as the entity `id` of the level at
-// `d` began its way through it, as `portal_ready_for` finds them for `createPortal` (D578).
+// The chunks about where a nether portal aims that were kept as the way of the entity `id` of
+// the level at `d` through it began to be read, as `nether_read_now` finds them for
+// `createPortal` (D578).
 struct PortalKnown {
     d: usize
     id: i32
     known: (usize, Set<i64>)
 }
 
-// An entity chunk of the level at `d` read at `pos` while the tick held for a nether portal's
-// way, with what its read logged, `io`, and what it got, to be made into its entities once the
-// tick's done (D579).
-struct HeldRead {
-    d: usize
-    pos: ChunkPos
-    io: List<Entry>
-    got: ChunkRead
+// The columns `createPortal`'s building at `site` sets blocks in, along `x` where `along_x` and
+// `z` else, in the order it sets them, `build_portal`'s (D577): its floor's where it's made one,
+// then its frame's, then its inside's (CAL-527).
+fn build_columns(site: PortalSite, along_x: bool) -> List<(i32, i32)> {
+    let (sx, sz) = if along_x { (1, 0) } else { (0, 1) }
+    let (cx, cz) = if along_x { (0, 1) } else { (-1, 0) }
+    var out = List<(i32, i32)>()
+    if site.platform {
+        for across in -1..2 {
+            for width in 0..2 {
+                out.push((site.x + width * sx + across * cx, site.z + width * sz + across * cz))
+            }
+        }
+    }
+    for width in -1..3 {
+        out.push((site.x + width * sx, site.z + width * sz))
+    }
+    return out
 }
 
 // Where a player respawns, `ServerPlayer.RespawnConfig` (D574): the place, `RespawnData`, and
@@ -1878,11 +1889,20 @@ const PASS_GIVES_UP_NANOS: u64 = 60000000000
 // entity ID, which is never below 0 (CAL-555).
 const BROADCAST_WAITS: i32 = -1
 
+// The levels of the statuses the server's thread reads chunks at, `ChunkLevel.byStatus`
+// (CAL-526): `FULL`'s 33; `STRUCTURE_STARTS`' and `EMPTY`'s 44, `FULL`'s generation reaching 11
+// chunks out to them.
+const FULL_STATUS_LEVEL: i32 = 33
+const STARTS_STATUS_LEVEL: i32 = 44
+const EMPTY_STATUS_LEVEL: i32 = 44
+
 // A main-thread pass inside the tick (CAL-478), `pass_open`: the level whose chunk source it
-// waits in, or none for the server's; each level's `in_tick` and light parking as they were;
-// when it began, and how many steps it's taken.
+// waits in, or none for the server's; whether it's a join on that level's points of interest'
+// IO, which runs no tasks as it waits (CAL-527); each level's `in_tick` and light parking as
+// they were; when it began, and how many steps it's taken.
 struct Pass {
     level: usize?
+    join: bool
     ticking: List<bool>
     parked: List<bool>
     start: Instant
@@ -3072,19 +3092,10 @@ pub struct Network {
     // what entities' randoms are seeded from, `level-random-seed`, or else the server's own
     // seeds (CAL-148).
     entities: List<LevelEntities?> = List<LevelEntities?>()
-    // The chunks each entity's nether portal way kept as it began, this tick's (D578).
+    // The chunks kept as the way of the nether portal of the entity about to step began to be
+    // read, just before its step, `portal_ways_read`, for its travel in that step,
+    // `entity_travel` (D578, CAL-527).
     portal_known_of: List<PortalKnown> = List<PortalKnown>()
-    // Whether the tick's holding for what a nether portal's way reads, and the entity chunks
-    // read while it held, made into their entities once the tick's done (D579).
-    portal_held: bool = false
-    reads_held: List<HeldRead> = List<HeldRead>()
-    // The entities this tick's to take through end gateways with no exit in the End, by level and
-    // ID, with the gateway and where each is, whose exits are made as their ticks begin (D595).
-    gateway_makes: List<(usize, i32, (i32, i32, i32), (f64, f64))> = List<(usize, i32, (i32, i32, i32), (f64, f64))>()
-    // The entities this tick's to take through nether portals, by level and ID, with what their
-    // portals read of them, whose ways out are looked for as their ticks begin, `way_out_for`
-    // (CAL-687).
-    nether_ways: List<(usize, i32, Traveller)> = List<(usize, i32, Traveller)>()
     movement: MovementStates? = none
     item_facts: BodyFacts? = none
     living_facts: LivingFacts? = none
@@ -4107,6 +4118,20 @@ impl Network {
                     return
                 }
                 self.levels[d].looked(pos, got)
+            },
+            Input.Proto(d, pos, io, got) => {
+                if d >= self.levels.len() {
+                    self.link.diverged("the IO thread read chunk {pos.x}, {pos.z} of dimension {d} for a status before full, which the server hasn't")
+                    return
+                }
+                // What the workers and the generator made of it is made again here (CAL-526).
+                var made = List<Entry>()
+                let proto = self.levels[d].make_proto(pos, got, mut made)
+                if not self.levels[d].proto_read(pos, io, proto, made) {
+                    self.link.diverged("the IO thread read chunk {pos.x}, {pos.z} of dimension {d} for a status before full, which the server didn't ask for")
+                }
+                self.level_lines()
+                self.levels[d].dispatch()
             },
             Input.Pois(d, pos, io, got) => {
                 if d >= self.levels.len() or not self.levels[d].pois_read(pos, io, got) {
@@ -5141,11 +5166,11 @@ impl Network {
         self.kill_deferred()
         self.locates_in()
         // A respawn no pass in the tick could wait for, `respawn_pass`, holds the tick, as
-        // vanilla's thread waits on its search (D428, CAL-478). And a portal waiting on what its
-        // way reads, as vanilla's waits in the player's tick (D577); a dragon fight's scan waits
-        // in the tick, `read_arena` (CAL-478). Its `managedBlock` polls as it waits, so light's
-        // told at once till the tick runs.
-        if self.respawns_wait() or self.portals_wait() {
+        // vanilla's thread waits on its search (D428, CAL-478). A portal's way waits in its
+        // traveller's tick, `portal_ready_now` (CAL-527), and a dragon fight's scan in the End's,
+        // `read_arena` (CAL-478). Its `managedBlock` polls as it waits, so light's told at once
+        // till the tick runs.
+        if self.respawns_wait() {
             self.set_in_tick(false)
             self.park_light(false)
             self.dispatch_all()
@@ -5157,7 +5182,6 @@ impl Network {
             self.set_in_tick(false)
             self.park_light(false)
             self.profilers_end()
-            self.held_reads_in()
             self.fetches_in()
             self.filters_in()
             self.settle_between()
@@ -5192,15 +5216,12 @@ impl Network {
         // `runDistanceManagerUpdates` while it has time: a dead player taken out of their level
         // drops their chunks now, before a respawn in the next tick raises them (D446). It's the
         // main-thread pass in which the chunks that came to tick in the tick come in (D447).
-        // Before it, the server's own tasks, as its `pollTask` runs them first: the entity
-        // chunks read while the tick held for a portal's way made into their entities (D579).
-        // Light's told at once till the next tick starts, as the rig's vanilla hands light what
-        // its workers queued before its thread parks, so their race with that is always theirs
-        // (CAL-312).
+        // Before it, the server's own tasks, as its `pollTask` runs them first. Light's told at
+        // once till the next tick starts, as the rig's vanilla hands light what its workers
+        // queued before its thread parks, so their race with that is always theirs (CAL-312).
         self.set_in_tick(false)
         self.park_light(false)
         self.profilers_end()
-        self.held_reads_in()
         self.fetches_in()
         self.filters_in()
         self.settle_between()
@@ -6090,27 +6111,6 @@ impl Network {
                 self.success(source, Component.translatable(if frozen { "commands.tick.status.frozen" } else { "commands.tick.status.running" }, []), true)
                 return if frozen { 1 } else { 0 }
             },
-        }
-    }
-
-    // The entity chunks read while the tick held for what a nether portal's way reads, made into
-    // their entities now, in the order they were read (D579): vanilla's thread, waiting on a
-    // chunk in an entity's tick, runs its chunk source's tasks alone, `managedBlock`, and makes
-    // what was read into entities, with their IDs, among its own tasks between ticks, so after
-    // what the portal took has its new ID.
-    fn held_reads_in(mut self) {
-        self.portal_held = false
-        if self.reads_held.is_empty() {
-            return
-        }
-        let held = self.reads_held.copy()
-        self.reads_held.clear()
-        for r in held {
-            self.link.entities_read(r.d, r.pos, r.io, r.got)
-            _ = self.entity_chunk_read(r.d, r.pos, r.io, r.got)
-            if self.halted {
-                self.stop_entities(r.d)
-            }
         }
     }
 
@@ -14738,11 +14738,14 @@ impl Network {
         self.levels[d].map_loan = some(MapLoan { maps: maps, dimension: self.world.dims[d].id.to_string(), watery: watery })
     }
 
-    // The maps `lend_maps` lent the level `d`, back with those it made.
+    // The maps `lend_maps` lent the level `d`, back with those it made; then the chunks its
+    // searches read at `STRUCTURE_STARTS` read on the server's thread, `structure_reads_in`
+    // (CAL-526).
     fn take_back_maps(mut self, d: usize) {
         if let loan = self.levels[d].map_loan.take() {
             self.world.maps = loan.maps
         }
+        self.structure_reads_in(d)
     }
 
     // `CriteriaTriggers.GENERATE_LOOT.trigger` for the player, the loot table `table` made into
@@ -19244,6 +19247,9 @@ impl Network {
                 for e in lines {
                     self.logs.push(e.copy())
                 }
+                // The chunks its search read at `STRUCTURE_STARTS`, read on the server's thread
+                // (CAL-526).
+                self.starts_read(d, result.reads)
                 for missing in result.missing {
                     self.levels[d].unimplemented(missing.copy())
                 }
@@ -19708,13 +19714,13 @@ impl Network {
             }
         }
         self.put_entities(d, coming)
-        // An end gateway with no exit in the End makes one as the entity it takes ticks (D595),
-        // what its search reads read on the server's thread there and then, with the level's
-        // entities in, so a main-thread pass may wait for them (CAL-686).
+        // Its way through a portal read before its step, on the server's thread there and then,
+        // with the level's entities in, so a main-thread pass may wait for what it reads
+        // (CAL-527, CAL-686): an end gateway's, an exit made where it has none in the End (D595);
+        // an end portal's within the End (CAL-687); a nether portal's, which leaves it be where
+        // it leads nowhere (CAL-687).
         if let id = ticking {
-            self.gateway_make_for(d, id)
-            // And a nether portal it's to go through leads somewhere, or leaves it be (CAL-687).
-            self.way_out_for(d, id)
+            self.portal_ways_read(d, id)
         }
         let m = self.movement.take() else return (false, false)
         let t = self.item_facts.take() else {
@@ -36679,11 +36685,6 @@ impl Network {
             while let x = done.pop_first() {
                 match x {
                     EntityDone.Read(pos, io, got) => {
-                        // Held while the tick holds for a portal's way, till it's done (D579).
-                        if self.portal_held {
-                            self.reads_held.push(HeldRead { d: d, pos: pos, io: io, got: got })
-                            continue
-                        }
                         self.link.entities_read(d, pos, io, got)
                         _ = self.entity_chunk_read(d, pos, io, got)
                         if self.halted {
@@ -44645,8 +44646,8 @@ impl Network {
     // more of it, and where it had been as long as their wait, `portal_delay_of`, they go: their
     // cooldown set, 10, `setPortalCooldown`, then, where it takes them, `portal_exit`, they're
     // taken, `portal_travel`. A portal not gone through is let go once it's had none of them,
-    // `hasExpired`. Where what its way reads isn't loaded, as the tick didn't hold for it,
-    // `portals_wait`, it waits a tick, said to be missing.
+    // `hasExpired`. What its way reads is waited for there and then, `portal_ready_now`
+    // (CAL-527); where no pass could wait for it, it waits a tick, said to be missing.
     fn handle_portal(mut self, con: mut Connection) {
         if not con.player.changing_dimension and con.player.portal_cooldown > 0 {
             con.player.portal_cooldown -= 1
@@ -44673,7 +44674,7 @@ impl Network {
             return
         }
         con.player.portal = some(p)
-        if not self.portal_ready(mut con) {
+        if not self.portal_ready_now(mut con) {
             if let held = con.player.portal.take() {
                 var back = held
                 back.time -= 1
@@ -44708,79 +44709,109 @@ impl Network {
         return rule.max(0)
     }
 
-    // Whether the player's nether portal takes them in this tick's `handle_portal` (D577): in it
-    // last tick, able to go through it, and in it as long as their wait.
-    fn portal_due(self, con: Connection) -> bool {
-        if not in_world(con) or con.closing {
-            return false
+    // The way through a portal of the entity `id` of the level `d`, which isn't a player, read as
+    // its step's about to run, as vanilla's thread reads it in the entity's `handlePortal`
+    // (CAL-527): one in a portal as its tick begins, `portals_due`; a thrown item or arrow its
+    // step would take into one, `portals_coming`; or a fireball whose move takes it into an end
+    // gateway before its base tick, `gateway_coming` (CAL-686). Its step finds a way within its
+    // level among the level's blocks, where no pass can wait, and a nether portal's is to be known
+    // to lead somewhere before it, so what each reads is waited for here, in a main-thread pass in
+    // the level's chunk source, `read_now`. Nothing before `handlePortal` in its step reads a
+    // chunk, so the tickets keep vanilla's order. Only where it's to tick, its chunk listed and
+    // its entities ticking. An end gateway with no exit in the End makes one, `gateway_build`
+    // (D595, CAL-686); else each way's read, `portal_ready_now_for`: a nether portal's, the chunks
+    // kept as it began kept for its travel in the step, `portal_known_of`, its portal leaving it
+    // be where it leads nowhere, `way_out_for` (CAL-687).
+    fn portal_ways_read(mut self, d: usize, id: i32) {
+        self.portal_known_of.clear()
+        let here = match self.entities[d] {
+            some(es) => es.list.place(id),
+            none => none,
         }
-        let p = con.player.portal else return false
-        return p.inside and can_use_portal(con) and p.time >= self.portal_wait(con, p)
-    }
-
-    // Whether a player's nether portal takes them this tick and what its way reads isn't loaded,
-    // which holds the server's tick, as vanilla's thread waits on the chunks it reads in the
-    // player's tick, `managedBlock` (D577): each such way's chunks are asked for,
-    // `portal_ready`, and, where any's waiting, the levels settle, as the main-thread tasks run
-    // while it waits. So for each entity a nether portal's to take, `portals_due`, the chunks it
-    // kept as it began kept for its way, `portal_known_of` (D578).
-    fn portals_wait(mut self) -> bool {
-        var waiting = false
-        for slot in 0..self.connections.len() {
-            var con = self.connections[slot].take() else continue
-            if self.portal_due(con) and not self.portal_ready(mut con) {
-                waiting = true
-            }
-            self.connections[slot] = some(con)
+        let (x, _, z) = here else return
+        let (cx, cz) = (i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
+        if not self.levels[d].listed(cx, cz) or not self.levels[d].ticks_entities(cx, cz) {
+            return
         }
-        let was = self.portal_known_of.copy()
-        var kept = List<PortalKnown>()
-        self.gateway_makes.clear()
-        self.nether_ways.clear()
-        for d in 0..self.entities.len() {
-            var due = match self.entities[d] {
-                some(es) => es.list.portals_due(),
-                none => List<PortalDue>(),
+        var due = match self.entities[d] {
+            some(es) => es.list.portals_due(id),
+            none => List<PortalDue>(),
+        }
+        for p in self.portals_coming(d, id) {
+            due.push(p)
+        }
+        var gateway = false
+        for p in due {
+            if p.portal.gateway {
+                gateway = true
             }
-            for p in self.portals_coming(d) {
-                due.push(p)
+        }
+        if not gateway {
+            if let at = self.fireball_gateway(d, id) {
+                self.gateway_way_read(d, at)
             }
-            for p in due {
-                var known: (usize, Set<i64>)? = none
-                for k in was {
-                    if k.d == d and k.id == p.id {
-                        known = some(k.known.copy())
-                    }
-                }
-                let t = Traveller { from: d, x: p.x, y: p.y, z: p.z, width: p.width, height: p.height, fall: p.fall, descending: false, spectator: false, entry: (p.portal.x, p.portal.y, p.portal.z), end: p.portal.end, gateway: p.portal.gateway }
-                if not p.portal.end and not p.portal.gateway {
-                    self.nether_ways.push((d, p.id, t))
-                }
-                if not self.portal_ready_for(t, mut known) {
-                    waiting = true
-                } else if p.portal.gateway and self.levels[d].exit_needs(p.portal.x, p.portal.y, p.portal.z) != none {
-                    self.gateway_makes.push((d, p.id, (p.portal.x, p.portal.y, p.portal.z), (p.x, p.z)))
-                }
+        }
+        for p in due {
+            if p.portal.gateway {
+                self.gateway_way_read(d, (p.portal.x, p.portal.y, p.portal.z))
+                continue
+            }
+            let t = Traveller { from: d, x: p.x, y: p.y, z: p.z, width: p.width, height: p.height, fall: p.fall, descending: false, spectator: false, entry: (p.portal.x, p.portal.y, p.portal.z), end: p.portal.end, gateway: false }
+            let kind = if t.end { "an end" } else { "a nether" }
+            var known: (usize, Set<i64>)? = none
+            if not self.portal_ready_now_for(t, mut known) {
+                self.levels[d].unimplemented("An entity's {kind} portal way read before its chunks were loaded")
+                continue
+            }
+            if not t.end {
                 if let k = known {
-                    kept.push(PortalKnown { d: d, id: p.id, known: k })
+                    self.portal_known_of.push(PortalKnown { d: d, id: id, known: k.copy() })
                 }
+                self.way_out_for(d, id, t, known)
             }
         }
-        self.portal_known_of = kept
-        // The entity chunks read while it holds are held too, `held_reads_in` (D579).
-        self.portal_held = waiting
-        if waiting {
-            self.set_in_tick(false)
-            self.settle_between()
-            self.set_in_tick(true)
-        }
-        return waiting
     }
 
-    // The thrown items and arrows of the level at `d` whose nether portals would take them in
-    // their own steps this tick, `portals_coming` (D579), run ahead among its blocks as the tick
-    // begins.
-    fn portals_coming(mut self, d: usize) -> List<PortalDue> {
+    // The way through the end gateway at `at` in the level `d` of an entity about to step, read
+    // (CAL-527): where it has no exit in the End, one made, `gateway_build` (D595, CAL-686); else
+    // what it reads, `gateway_read_now`.
+    fn gateway_way_read(mut self, d: usize, at: (i32, i32, i32)) {
+        let (x, y, z) = at
+        if self.levels[d].exit_needs(x, y, z) != none {
+            _ = self.gateway_build(d, x, y, z)
+        } else if not self.gateway_read_now(d, at) {
+            self.levels[d].unimplemented(String("An entity's end gateway way read before its chunks were loaded"))
+        }
+    }
+
+    // The end gateway the entity `id` of the level `d`, the End, goes into in its step this tick,
+    // where it's a fireball flying into one, which takes it in the step it comes to it, as its
+    // move comes before its base tick (CAL-686), `gateway_coming`.
+    fn fireball_gateway(mut self, d: usize, id: i32) -> (i32, i32, i32)? {
+        if not self.levels[d].the_end {
+            return none
+        }
+        let fireball = match self.entities[d] {
+            some(es) => es.list.is_fireball(id),
+            none => false,
+        }
+        if not fireball {
+            return none
+        }
+        let shared = self.levels[d].shared_env() else return none
+        let Env { facts: f, .. } = shared.value
+        let m = self.movement.take() else return none
+        var at: (i32, i32, i32)? = none
+        if let es = self.entities[d] {
+            at = es.list.gateway_coming(id, f, m, self.levels[d])
+        }
+        self.movement = some(m)
+        return at
+    }
+
+    // `portals_coming` of the entity `id` of the level at `d`, a thrown item or an arrow (D579),
+    // run ahead among its blocks as its step's about to run (CAL-527).
+    fn portals_coming(mut self, d: usize, id: i32) -> List<PortalDue> {
         let shared = self.levels[d].shared_env() else return List<PortalDue>()
         let Env { facts: f, .. } = shared.value
         let m = self.movement.take() else return List<PortalDue>()
@@ -44791,7 +44822,7 @@ impl Network {
         let min_y = self.world.dims[d].min_y
         let fast = self.levels[d].fast_lava
         let out = match self.entities[d] {
-            some(es) => es.list.portals_coming(f, m, t, self.levels[d], min_y, fast),
+            some(es) => es.list.portals_coming(id, f, m, t, self.levels[d], min_y, fast),
             none => List<PortalDue>(),
         }
         self.movement = some(m)
@@ -44865,46 +44896,128 @@ impl Network {
         return best
     }
 
-    // Whether what the player's nether portal's way reads is loaded (D577), each chunk that isn't
-    // asked for as reading it on the server's thread would load it: about the portal they're in,
-    // 21 each way; the points of interest of the chunks within its search a chunk more,
-    // `ensureLoadedAndValid` and `getInSquare`, those whose chunks hold none known never read as
-    // vanilla reads them, at `EMPTY`, which Calcite doesn't load to; the chunk of each nether
-    // portal block it knows of; then about the nearest still there, 21 each way along it and 3
-    // across, else about where it's aimed, 21 each way, where one's to be built. As it begins,
-    // the chunks about where it's aimed at a level that's full are kept, as `createPortal`'s
-    // `getHeight` asks after them, `hasChunk`.
-    fn portal_ready(mut self, con: mut Connection) -> bool {
-        if let p = con.player.portal {
-            if p.end {
-                return self.end_portal_ready(mut con)
-            }
-            if p.gateway {
-                return self.gateway_ready(con, p)
-            }
+    // The player's portal's way read in their tick (CAL-527), as vanilla's reads it in
+    // `handlePortal`, each chunk it reads that isn't full read on the server's thread there and
+    // then, `read_now`, in the order vanilla's reads them: a nether portal's, `nether_read_now`;
+    // an end gateway's, `gateway_read_now`; an end portal's into the End, `end_read_now`. Out of
+    // the End, where they'd respawn is searched for in a pass in the server's `managedBlock`,
+    // `adjustSpawnLocation`, the search going on at each step, `end_portal_ready`. Whether it's
+    // all loaded; not where no pass could run, or one ended with what it waited on still not in.
+    fn portal_ready_now(mut self, con: mut Connection) -> bool {
+        let portal = con.player.portal else return true
+        if portal.gateway {
+            return self.gateway_read_now(con.player.dim, (portal.x, portal.y, portal.z))
         }
-        let t = traveller_of(con) else return true
-        var known = con.player.portal_known.take()
-        let ready = self.portal_ready_for(t, mut known)
-        con.player.portal_known = known
+        if portal.end and not self.dim_is(con.player.dim, "the_end") {
+            return self.end_read_now(con.player.dim)
+        }
+        if not portal.end {
+            let t = traveller_of(con) else return true
+            var known = con.player.portal_known.take()
+            let ready = self.nether_read_now(t, mut known)
+            con.player.portal_known = known
+            return ready
+        }
+        var ready = self.end_portal_ready(mut con)
+        if ready {
+            return true
+        }
+        let opened = self.pass_open(none, false) else return false
+        var p = opened
+        loop {
+            if not self.pass_more(mut p, ready) {
+                break
+            }
+            self.pass_settle(p)
+            ready = self.end_portal_ready(mut con)
+        }
+        self.pass_close(p)
         return ready
     }
 
-    // `portal_ready` for what the portal takes, `t`, whatever it is (D578), the chunks kept as it
-    // begins in `known`; an end portal's, `end_ready_for` (D587); an end gateway's,
-    // `gateway_ready_at` (D594).
-    fn portal_ready_for(mut self, t: Traveller, known: mut (usize, Set<i64>)?) -> bool {
-        if t.end {
-            return self.end_ready_for(t.from)
-        }
+    // `portal_ready_now` for what isn't a player, `t` (D578, CAL-527), as vanilla's reads its way
+    // in its `handlePortal`, the chunks kept as it begins in `known`: an end gateway's,
+    // `gateway_read_now`; an end portal's, `end_read_now`; a nether portal's, `nether_read_now`.
+    fn portal_ready_now_for(mut self, t: Traveller, known: mut (usize, Set<i64>)?) -> bool {
         if t.gateway {
-            return self.gateway_ready_at(t.from, t.entry)
+            return self.gateway_read_now(t.from, t.entry)
         }
-        let (px, _, pz) = t.entry
-        let from = t.from
-        let to = self.portal_target(from) else return true
-        let shared = self.levels[to].shared_env() else return true
-        let Env { facts: f, .. } = shared.value
+        if t.end {
+            return self.end_read_now(t.from)
+        }
+        return self.nether_read_now(t, mut known)
+    }
+
+    // What an end portal of the level at `from` reads on its way, read on the server's thread
+    // (D587, CAL-527): into the End, the chunks of its platform, `createEndPlatform`, as its walk
+    // over them, `betweenClosed`, comes to them, x fastest then z; out of it, for what isn't a
+    // player, the chunk of the world's spawn, moved inside the border, `getRespawnData` (CAL-705),
+    // whose height it reads, `adjustSpawnLocation`, in the End too where the spawn's in it
+    // (CAL-687). Where the world has no such dimension, nothing's read. Whether they're all full.
+    fn end_read_now(mut self, from: usize) -> bool {
+        if not self.dim_is(from, "the_end") {
+            let to = self.the_end() else return true
+            return self.missing_read_now(to, END_SPAWN_X - 2, END_SPAWN_Z - 2, END_SPAWN_X + 2, END_SPAWN_Z + 2)
+        }
+        let to = self.respawn_level() else return true
+        let (sx, sz) = (self.effective_respawn.pos.x, self.effective_respawn.pos.z)
+        return self.missing_read_now(to, sx, sz, sx, sz)
+    }
+
+    // What the end gateway at `at` in the level `d` reads where it takes what goes into it, read
+    // on the server's thread a chunk at a time, `read_now`, in the order it reads them (D593,
+    // D594, D595, CAL-527): each next chunk `gateway_next_read` finds that isn't full, till
+    // there's none. Whether there's none.
+    fn gateway_read_now(mut self, d: usize, at: (i32, i32, i32)) -> bool {
+        var last: i64? = none
+        loop {
+            let c = self.gateway_next_read(d, at) else return true
+            if last == some(c.pack()) {
+                return false
+            }
+            last = some(c.pack())
+            if not self.read_now(d, c) {
+                return false
+            }
+        }
+    }
+
+    // The next chunk the end gateway at `at` in the level `d` reads on its way that isn't full
+    // (D593, D594, D595): where it has no exit in the End, the first of those its search for one
+    // reads next, `exit_needs`, its line's chunks one by one, then the island it'd place and the
+    // tallest block about where it stands, x then z; else, where its exit isn't exact, those of
+    // the columns 5 each way of it, `gateway_reads`, which `findExitPosition`'s
+    // `findTallestBlock` reads x then z. None where it reads none that isn't full.
+    fn gateway_next_read(mut self, d: usize, at: (i32, i32, i32)) -> ChunkPos? {
+        let (x, y, z) = at
+        if let needs = self.levels[d].exit_needs(x, y, z) {
+            if needs.is_empty() {
+                return none
+            }
+            return some(needs[0])
+        }
+        let (x0, z0, x1, z1) = self.levels[d].gateway_reads(x, y, z) else return none
+        for cx in (x0 >> 4)..((x1 >> 4) + 1) {
+            for cz in (z0 >> 4)..((z1 >> 4) + 1) {
+                let c = ChunkPos { x: cx, z: cz }
+                if not self.levels[d].full(c) {
+                    return some(c)
+                }
+            }
+        }
+        return none
+    }
+
+    // What the way of the nether portal that takes `t` reads, read on the server's thread in the
+    // order vanilla's reads it (D577, CAL-527): first the points of interest of the chunks within
+    // its search a chunk more, `findClosestPortalPosition`'s `ensureLoadedAndValid`, joined on
+    // their IO, `pois_join`, those whose chunks hold none known never read as vanilla reads them,
+    // at `EMPTY`, which Calcite doesn't load to; then each chunk its way reads that isn't full,
+    // as `nether_next_read` finds the next, read with `read_now`, till there's none. As it begins,
+    // the chunks about where it's aimed at a level that's full are kept in `known`, as
+    // `createPortal`'s `getHeight` asks after them, `hasChunk`. Whether it's all loaded.
+    fn nether_read_now(mut self, t: Traveller, known: mut (usize, Set<i64>)?) -> bool {
+        let to = self.portal_target(t.from) else return true
         let aim = self.portal_aim(t, to)
         let radius = self.portal_radius(to)
         if known == none {
@@ -44919,28 +45032,147 @@ impl Network {
             }
             known = some((to, kept))
         }
-        let here = self.area_full(from, px - 21, pz - 21, px + 21, pz + 21)
-        let points = self.levels[to].pois_known(aim.chunk(), radius.floor_div(16) + 1)
-        if not here or not points {
-            self.levels[to].dispatch()
+        if not self.pois_join(to, aim.chunk(), radius.floor_div(16) + 1) {
             return false
         }
-        var all = true
-        for pos in self.portal_points(to, aim, radius) {
-            if not self.area_full(to, pos.x, pos.z, pos.x, pos.z) {
-                all = false
+        if not self.poi_empty_reads(to, aim.chunk(), radius.floor_div(16)) {
+            return false
+        }
+        var last: (usize, i64)? = none
+        loop {
+            let (d, c) = self.nether_next_read(t, known) else return true
+            if last == some((d, c.pack())) {
+                return false
+            }
+            last = some((d, c.pack()))
+            if not self.read_now(d, c) {
+                return false
             }
         }
-        if not all {
-            return false
+    }
+
+    // The first chunk the way of the nether portal that takes `t` reads that isn't full, with its
+    // level, walking it as `getPortalDestination` does with what's loaded now (D577, CAL-527):
+    // the block of each nether portal point of interest the level at `to` knows of, in their
+    // order, `findClosestPortalPosition`; then about the nearest still a portal, its largest
+    // rectangle, `getLargestRectangleAround`, which reads only the portal's own blocks and one
+    // past each run; else, but for a spectator, the block the traveller went in by, then where
+    // `createPortal` would build, its spiral's columns' blocks as it reads them, `hasChunk`'s
+    // columns from their top and the rest from the bottom, `portal_site_reading`, then the blocks
+    // it sets; then the largest rectangle of the portal it went in by, in its own level; then the
+    // exit's least corner, `createDimensionTransition`. None where all it reads is full.
+    fn nether_next_read(mut self, t: Traveller, known: (usize, Set<i64>)?) -> (usize, ChunkPos)? {
+        let (px, py, pz) = t.entry
+        let from = t.from
+        let to = self.portal_target(from) else return none
+        let shared = self.levels[to].shared_env() else return none
+        let Env { facts: f, .. } = shared.value
+        let aim = self.portal_aim(t, to)
+        let radius = self.portal_radius(to)
+        let points = self.portal_points(to, aim, radius)
+        for pos in points {
+            let c = ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }
+            if not self.levels[to].full(c) {
+                return some((to, c))
+            }
         }
+        let went_in = ChunkPos { x: px >> 4, z: pz >> 4 }
+        var missing: (i32, i32)? = none
+        var rect = Rect { x: 0, y: 0, z: 0, width: 0, height: 0 }
         if let (at, state) = self.closest_portal(to, f, aim, radius) {
-            if portal_along_x(f, state) {
-                return self.area_full(to, at.x - 21, at.z - 3, at.x + 21, at.z + 3)
+            rect = largest_rectangle_reading(self.levels[to], at.x, at.y, at.z, portal_along_x(f, state), 21, 21, state, mut missing)
+            if let (mx, mz) = missing {
+                return some((to, ChunkPos { x: mx >> 4, z: mz >> 4 }))
             }
-            return self.area_full(to, at.x - 3, at.z - 21, at.x + 3, at.z + 21)
+        } else {
+            if t.spectator {
+                return none
+            }
+            if not self.levels[from].full(went_in) {
+                return some((from, went_in))
+            }
+            let went = self.block_at(from, f, px, py, pz) ?? f.ids.air_state
+            let along_x = if f.is_a(f.block(went), String("NetherPortalBlock")) { portal_along_x(f, went) } else { true }
+            var loaded = Set<i64>()
+            if let (d, kept) = known {
+                if d == to {
+                    loaded = kept.copy()
+                }
+            }
+            for pos in points {
+                loaded.insert(ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }.pack())
+            }
+            let heights = Heights { min_y: self.world.dims[to].min_y, height: self.world.dims[to].height, logical: self.world.dims[to].logical_height }
+            let site = portal_site_reading(f, self.levels[to], mut loaded, (aim.x, aim.y, aim.z), along_x, self.border_of(to), heights, mut missing)
+            if let (mx, mz) = missing {
+                return some((to, ChunkPos { x: mx >> 4, z: mz >> 4 }))
+            }
+            let s = site else return none
+            for (bx, bz) in build_columns(s, along_x) {
+                let c = ChunkPos { x: bx >> 4, z: bz >> 4 }
+                if not self.levels[to].full(c) {
+                    return some((to, c))
+                }
+            }
+            rect = Rect { x: s.x, y: s.y, z: s.z, width: 2, height: 3 }
         }
-        return self.area_full(to, aim.x - 21, aim.z - 21, aim.x + 21, aim.z + 21)
+        if not self.levels[from].full(went_in) {
+            return some((from, went_in))
+        }
+        let went = self.block_at(from, f, px, py, pz) ?? f.ids.air_state
+        if f.is_a(f.block(went), String("NetherPortalBlock")) {
+            _ = largest_rectangle_reading(self.levels[from], px, py, pz, portal_along_x(f, went), 21, 21, went, mut missing)
+            if let (mx, mz) = missing {
+                return some((from, ChunkPos { x: mx >> 4, z: mz >> 4 }))
+            }
+        }
+        let corner = ChunkPos { x: rect.x >> 4, z: rect.z >> 4 }
+        if not self.levels[to].full(corner) {
+            return some((to, corner))
+        }
+        return none
+    }
+
+    // The chunks of the blocks from x0, z0 to x1, z1 in the level `d` that aren't full read on the
+    // server's thread one after the other, `x` fastest, `read_now`, each waited for before the
+    // next's asked for (CAL-527); those that are full are read as they are, with no ticket.
+    // Whether they're all full.
+    fn missing_read_now(mut self, d: usize, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        for cz in (z0 >> 4)..((z1 >> 4) + 1) {
+            for cx in (x0 >> 4)..((x1 >> 4) + 1) {
+                let c = ChunkPos { x: cx, z: cz }
+                if not self.levels[d].full(c) and not self.read_now(d, c) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    // The points of interest of the chunks within `r` of `center` in the level `d` read on the
+    // server's thread, `getOrLoad`, which joins its IO for each it doesn't have (CAL-527): those
+    // it doesn't know asked for, `pois_known`, and where any's still to come, a join, a pass that
+    // runs no tasks, takes in what that IO hands back till they're known. Whether they are.
+    fn pois_join(mut self, d: usize, center: ChunkPos, r: i32) -> bool {
+        var known = self.levels[d].pois_known(center, r)
+        if known {
+            return true
+        }
+        self.levels[d].dispatch()
+        let opened = self.pass_open(some(d), true) else return false
+        var p = opened
+        loop {
+            if not self.pass_more(mut p, known) {
+                break
+            }
+            self.pass_settle(p)
+            known = self.levels[d].pois_known(center, r)
+            if not known {
+                self.levels[d].dispatch()
+            }
+        }
+        self.pass_close(p)
+        return known
     }
 
     // Where the nether portal the player's in takes them, `getPortalDestination` (D577): the
@@ -45000,35 +45232,22 @@ impl Network {
         return self.build_site(to, f, aim, radius, along_x, known) != none
     }
 
-    // Whether the entity of the ID `id` of the level `d`, a nether portal's to take in its tick
-    // this tick, `nether_ways`, has a way out, `nether_way_out`, as its tick begins, so its
-    // portal leaves it in its level where it has none, as vanilla's `handlePortal` leaves it where
+    // Whether the entity of the ID `id` of the level `d`, which the nether portal `t` is to take
+    // in its step, has a way out, `nether_way_out`, its way read just before the step,
+    // `portal_ways_read`, the chunks kept as it began in `known`, so its portal leaves it in its
+    // level where it has none, as vanilla's `handlePortal` leaves it where
     // `getPortalDestination` gives none (CAL-687): its entities told which it is, `stuck`. The
-    // levels are only peeked at, `peeking`, as the way's read for itself in the entity's tick,
+    // levels are only peeked at, `peeking`, as the way's read for itself in the entity's step,
     // `entity_travel`, which asks the server's thread's cache for its chunks as vanilla does.
-    fn way_out_for(mut self, d: usize, id: i32) {
-        if self.nether_ways.is_empty() {
-            return
+    fn way_out_for(mut self, d: usize, id: i32, t: Traveller, known: (usize, Set<i64>)?) {
+        for l in 0..self.levels.len() {
+            self.levels[l].peeking = true
         }
-        var stuck = false
-        for (wd, wid, t) in self.nether_ways.copy() {
-            if wd == d and wid == id {
-                var known: (usize, Set<i64>)? = none
-                for k in self.portal_known_of {
-                    if k.d == d and k.id == id {
-                        known = some(k.known.copy())
-                    }
-                }
-                for l in 0..self.levels.len() {
-                    self.levels[l].peeking = true
-                }
-                stuck = not self.nether_way_out(t, known)
-                for l in 0..self.levels.len() {
-                    self.levels[l].peeking = false
-                }
-            }
+        let out = self.nether_way_out(t, known)
+        for l in 0..self.levels.len() {
+            self.levels[l].peeking = false
         }
-        if not stuck {
+        if out {
             return
         }
         var es = self.take_entities(d)
@@ -45220,57 +45439,6 @@ impl Network {
         }
     }
 
-    // The exit made for the end gateway at `at` in the level `d` with none in the End, as the
-    // tick of the entity of the ID `id` it's to take begins, as vanilla makes it in that entity's
-    // `handlePortal`, `gateway_build`: where it's among this tick's `gateway_makes` (D595); or
-    // where it's a fireball flying into one, which takes it in the step it comes to it, as its
-    // move comes before its base tick, which the tick's hold didn't foresee, `gateway_coming`
-    // (CAL-686). Nothing before `handlePortal` in its step reads a chunk, so reading them just
-    // before it keeps vanilla's order. Only where it's to tick, its chunk listed and its entities
-    // ticking.
-    fn gateway_make_for(mut self, d: usize, id: i32) {
-        if not self.levels[d].the_end {
-            return
-        }
-        var at: (i32, i32, i32)? = none
-        var place: (f64, f64)? = none
-        for (md, mid, gate, p) in self.gateway_makes {
-            if md == d and mid == id {
-                at = some(gate)
-                place = some(p)
-            }
-        }
-        if at == none {
-            let fireball = match self.entities[d] {
-                some(es) => es.list.is_fireball(id),
-                none => false,
-            }
-            if not fireball {
-                return
-            }
-            let shared = self.levels[d].shared_env() else return
-            let Env { facts: f, .. } = shared.value
-            let m = self.movement.take() else return
-            if let es = self.entities[d] {
-                at = es.list.gateway_coming(id, f, m, self.levels[d])
-                if let (x, _, z) = es.list.place(id) {
-                    place = some((x, z))
-                }
-            }
-            self.movement = some(m)
-        }
-        let (x, y, z) = at else return
-        let (ex, ez) = place else return
-        let (cx, cz) = (i32.saturate(ex.floor()) >> 4, i32.saturate(ez.floor()) >> 4)
-        if not self.levels[d].listed(cx, cz) or not self.levels[d].ticks_entities(cx, cz) {
-            return
-        }
-        if self.levels[d].exit_needs(x, y, z) == none {
-            return
-        }
-        _ = self.gateway_build(d, x, y, z)
-    }
-
     // `findOrCreateValidTeleportPos` of the end gateway at x, y, z of the level `d`, with no exit
     // in the End, as `handlePortal` runs it on the server's thread (D595, CAL-686): each chunk its
     // search reads next that isn't full, `exit_needs`, read there and then, `read_now`, `UNKNOWN`'s
@@ -45293,34 +45461,6 @@ impl Network {
             last = some(next)
         }
         return self.levels[d].make_gateway_exit(x, y, z)
-    }
-
-    // Whether what the end gateway the player's in, `p`, reads on its way is loaded, as
-    // `portal_ready` asks (D593), `gateway_ready_at`.
-    fn gateway_ready(mut self, con: Connection, p: PortalProcess) -> bool {
-        return self.gateway_ready_at(con.player.dim, (p.x, p.y, p.z))
-    }
-
-    // Whether what the end gateway at `at` in the level `d` reads where it takes what goes into
-    // it is loaded (D593, D594): the chunks of the columns about its exit where it isn't exact,
-    // `gateway_reads`, which `findExitPosition` reads; or, where it has none in the End, those its
-    // search for one reads, as far as it's got, `exit_needs` (D595), each that isn't loaded as
-    // reading it on the server's thread would load it.
-    fn gateway_ready_at(mut self, d: usize, at: (i32, i32, i32)) -> bool {
-        let (x, y, z) = at
-        if let needs = self.levels[d].exit_needs(x, y, z) {
-            if needs.is_empty() {
-                return true
-            }
-            for c in needs {
-                self.levels[d].load_now(c)
-            }
-            self.level_lines()
-            self.levels[d].dispatch()
-            return false
-        }
-        let (x0, z0, x1, z1) = self.levels[d].gateway_reads(x, y, z) else return true
-        return self.area_full(d, x0, z0, x1, z1)
     }
 
     // `EndGatewayBlock.getPortalDestination` of the end gateway the player's in, `p`, and their
@@ -45362,15 +45502,11 @@ impl Network {
         return self.world.dimension_of(Identifier { namespace: "minecraft", path: String("the_end") })
     }
 
-    // Whether what the end portal the player's in reads on its way is loaded, as `portal_ready`
-    // asks (D586): into the End, the chunks of the platform it makes where they come out,
-    // `createEndPlatform`; out of it, where they'd respawn, found as a respawn finds it, the
-    // block their spawn's set by kept as it is, `findRespawnPositionAndUseSpawnBlock(false)`,
-    // which goes on as its chunks load. Where the world has no End, nothing's read.
+    // Whether where the player an end portal takes out of the End would respawn is found (D586),
+    // found as a respawn finds it, the block their spawn's set by kept as it is,
+    // `findRespawnPositionAndUseSpawnBlock(false)`, which goes on as its chunks load, a step each
+    // time it's asked (CAL-527).
     fn end_portal_ready(mut self, con: mut Connection) -> bool {
-        if not self.dim_is(con.player.dim, "the_end") {
-            return self.end_ready_for(con.player.dim)
-        }
         if not con.prepare.portal {
             con.prepare = Prepare()
             con.prepare.portal = true
@@ -45449,21 +45585,6 @@ impl Network {
     fn end_within_told(mut self, d: usize) {
         let s = self.effective_respawn.copy()
         self.levels[d].end_within = if self.dim_is(d, "the_end") and self.world.dimension_of(s.dimension.copy()) == some(d) { some((s.pos.x, s.pos.y, s.pos.z, s.yaw, s.pitch)) } else { none }
-    }
-
-    // Whether what an end portal of the level at `from` reads on its way is loaded (D587), each
-    // chunk that isn't asked for as reading it on the server's thread would load it: into the
-    // End, the chunks of its platform, `createEndPlatform`; out of it, for what isn't a player,
-    // the chunk of the world's spawn, whose height it reads, `adjustSpawnLocation`.
-    fn end_ready_for(mut self, from: usize) -> bool {
-        if not self.dim_is(from, "the_end") {
-            let to = self.the_end() else return true
-            return self.area_full(to, END_SPAWN_X - 2, END_SPAWN_Z - 2, END_SPAWN_X + 2, END_SPAWN_Z + 2)
-        }
-        let to = self.respawn_level() else return true
-        // The spawn moved inside the border, `getRespawnData` (CAL-705).
-        let (sx, sz) = (self.effective_respawn.pos.x, self.effective_respawn.pos.z)
-        return self.area_full(to, sx, sz, sx, sz)
     }
 
     // Where an end portal of the level at `from` takes what isn't a player,
@@ -45547,20 +45668,22 @@ impl Network {
     }
 
     // What isn't a player, the entity `id` of the level at `d`, through a nether portal, `way`,
-    // `teleportCrossDimension` (D578): where it leads, `portal_exit_for`, with the chunks kept
-    // as its way began, `portal_known_of`, the portal built there where none's found, even where
-    // it can't go, `isAllowedToEnterPortal`, which vanilla asks after; where it goes, made again
-    // with the next ID from what it saved, `restoreFrom`, its portal kept, put where it comes
-    // out, `portal_set`, then added there, `addDuringTeleport`, an item merged with those about
-    // it, `mergeWithNeighbours`, what that takes away gone then; its new level's empty time
-    // none, `resetEmptyTime` (D621); then a portal ticket's put 3 about the chunk of the portal
-    // it found, or of where it came out of one built,
-    // `PLACE_PORTAL_TICKET`. Where it has no way out, vanilla keeps it where it was: its tick
-    // found that out as it began, `way_out_for`, and the portal didn't take it, so it's here only
-    // to read the way and log that no portal could be made (CAL-687); one the tick's start didn't
-    // foresee, already taken away, is said to be missing. An end portal leads within the End only
-    // for what the End's level foresaw going there, `end_within` (CAL-687). What rode it goes
-    // with it, taken there first and boarding it again there (CAL-492).
+    // `teleportCrossDimension` (D578): what its way reads waited for there and then, in its
+    // tick, `portal_ready_now_for`, as it was just before its step, `portal_ways_read`
+    // (CAL-527); where it leads, `portal_exit_for`, with the chunks kept as its way began then,
+    // `portal_known_of`, the portal built there where none's found, even where it can't go,
+    // `isAllowedToEnterPortal`, which vanilla asks after; where it goes, made again with the next
+    // ID from what it saved, `restoreFrom`, its portal kept, put where it comes out, `portal_set`,
+    // then added there, `addDuringTeleport`, an item merged with those about it,
+    // `mergeWithNeighbours`, what that takes away gone then; its new level's empty time none,
+    // `resetEmptyTime` (D621); then a portal ticket's put 3 about the chunk of the portal it
+    // found, or of where it came out of one built, `PLACE_PORTAL_TICKET`. Where it has no way
+    // out, vanilla keeps it where it was: that was found just before its step, `way_out_for`,
+    // and the portal didn't take it, so it's here only to read the way and log that no portal
+    // could be made (CAL-687); one that wasn't foreseen then, already taken away, is said to be
+    // missing. An end portal leads within the End only for what the End's level foresaw going
+    // there, `end_within` (CAL-687). What rode it goes with it, taken there first and boarding it
+    // again there (CAL-492).
     fn entity_travel(mut self, d: usize, id: i32, way: PortalWay) {
         var known: (usize, Set<i64>)? = none
         var rest = List<PortalKnown>()
@@ -45574,12 +45697,12 @@ impl Network {
         self.portal_known_of = rest
         let t = traveller_of_way(d, way)
         let kind = if t.end { "an end" } else { "a nether" }
-        if not self.portal_ready_for(t, mut known) {
+        if not self.portal_ready_now_for(t, mut known) {
             self.levels[d].unimplemented("An entity's {kind} portal way read before its chunks were loaded")
         }
         let exit = self.portal_exit_for(t, mut known) else {
             if way.goes {
-                self.levels[d].unimplemented("An entity {kind} portal has no way out for, which its tick didn't foresee and vanilla keeps where it is")
+                self.levels[d].unimplemented("An entity {kind} portal has no way out for, which wasn't foreseen before its step and vanilla keeps where it is")
             }
             return
         }
@@ -79484,6 +79607,9 @@ impl Network {
             for e in lines {
                 self.logs.push(e.copy())
             }
+            // The chunks its search read at `STRUCTURE_STARTS`, read on the server's thread
+            // (CAL-526).
+            self.starts_read(d, found.reads)
             for missing in found.missing {
                 self.levels[d].unimplemented(missing.copy())
             }
@@ -85169,7 +85295,7 @@ impl Network {
         if not con.player.respawning or con.closing {
             return
         }
-        let opened = self.pass_open(none) else return
+        let opened = self.pass_open(none, false) else return
         var p = opened
         loop {
             let done = not con.player.respawning
@@ -85364,36 +85490,98 @@ impl Network {
         return all
     }
 
-    // The chunk at `pos` of the level `d` read on the server's thread, as vanilla's main-thread
-    // `ServerChunkCache.getChunk` reads it for `FULL` (CAL-478): `UNKNOWN`'s ticket added at the
-    // chunk alone, `getChunkFutureMainThread`, and the distance manager run where that's left it
-    // without a holder, `runDistanceManagerUpdates`; then, where the chunk isn't full, the
-    // server's thread waits for it in a main-thread pass, `main_pass`. Whether it's full.
+    // The chunk at `pos` of the level `d` read on the server's thread for `FULL`, `read_at`'s
+    // (CAL-478). Whether it's full.
     fn read_now(mut self, d: usize, pos: ChunkPos) -> bool {
-        self.levels[d].load_now(pos)
+        return self.read_at(d, pos, FULL_STATUS_LEVEL, false)
+    }
+
+    // The chunk at `pos` of the level `d` read on the server's thread for the status whose level
+    // is `level`, `STRUCTURE_STARTS` where it's past 34 and `starts`, else `EMPTY`, as vanilla's
+    // main-thread `ServerChunkCache.getChunk` reads it (CAL-478, CAL-526): `UNKNOWN`'s ticket
+    // added at the chunk alone at that level, for `FULL` as `load_now` adds it,
+    // `getChunkFutureMainThread`, and the distance manager run where that's left it without a
+    // holder, `runDistanceManagerUpdates`; for a status before `FULL`, its read asked for where
+    // it isn't held, `load_proto`. Then, where the chunk isn't at that status yet, `reached`, the
+    // server's thread waits for it in a main-thread pass, `main_pass`. Whether it's there.
+    fn read_at(mut self, d: usize, pos: ChunkPos, level: i32, starts: bool) -> bool {
+        if level == FULL_STATUS_LEVEL {
+            self.levels[d].load_now(pos)
+        } else {
+            self.levels[d].load_proto(pos, level, starts)
+        }
         self.level_lines()
         self.levels[d].dispatch()
-        if self.levels[d].full(pos) {
+        if self.levels[d].reached(pos, level, starts) {
             return true
         }
-        return self.main_pass(d, pos)
+        return self.main_pass(d, pos, level, starts)
     }
 
     // A main-thread pass inside the tick while the server's thread waits for the chunk at `pos`
-    // of the level `d` to be full, as vanilla's `getChunk` waits in its chunk source's
-    // `managedBlock` (CAL-478), `pass_open`'s for that level alone. Whether it's full.
-    fn main_pass(mut self, d: usize, pos: ChunkPos) -> bool {
-        let opened = self.pass_open(some(d)) else return false
+    // of the level `d` to be at the status whose level is `level`, with its starts where
+    // `starts`, as vanilla's `getChunk` waits in its chunk source's `managedBlock` (CAL-478),
+    // `pass_open`'s for that level alone. Whether it's there.
+    fn main_pass(mut self, d: usize, pos: ChunkPos, level: i32, starts: bool) -> bool {
+        let opened = self.pass_open(some(d), false) else return false
         var p = opened
         loop {
-            let full = self.levels[d].full(pos)
-            if not self.pass_more(mut p, full) {
+            let there = self.levels[d].reached(pos, level, starts)
+            if not self.pass_more(mut p, there) {
                 break
             }
             self.pass_settle(p)
         }
         self.pass_close(p)
-        return self.levels[d].full(pos)
+        return self.levels[d].reached(pos, level, starts)
+    }
+
+    // `ensureLoadedAndValid`'s reads at `EMPTY` about the chunk `center` of the level `d`, `r`
+    // each way (CAL-526): as `aroundChunk`'s sections come, x fastest, then up, then z, each chunk
+    // with one whose points of interest aren't valid, and that it hasn't read so before,
+    // `poi_empty_due`, read on the server's thread at `EMPTY`'s level, `read_at`. Whether each
+    // got there.
+    fn poi_empty_reads(mut self, d: usize, center: ChunkPos, r: i32) -> bool {
+        for cz in center.z - r..center.z + r + 1 {
+            for cx in center.x - r..center.x + r + 1 {
+                let c = ChunkPos { x: cx, z: cz }
+                if self.levels[d].poi_empty_due(c) and not self.read_at(d, c, EMPTY_STATUS_LEVEL, false) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    // The chunks the level `d`'s map searches read at `STRUCTURE_STARTS` while its loot was
+    // rolled, read on the server's thread in their order, `read_at` (CAL-526), as
+    // `getStructureGeneratingAt` reads each where `checkStart` doesn't rule it out. The search
+    // runs inside the roll, on the level, which runs no pass, so they're read once the roll's
+    // done, where vanilla waits for each among the search's steps. That comes to the same: the
+    // roll after it draws from the table's own random sequence, or a villager's, which no wait
+    // draws from, takes a map ID, which no wait takes, and reads biomes, which a wait brings no
+    // chunk to; a table with no `random_sequence`, rolled with the level's random, which a chunk
+    // coming to tick in a wait draws from, has its reads after as no pass can run then. Where
+    // one still can't, each has its ticket alone.
+    fn structure_reads_in(mut self, d: usize) {
+        for c in self.levels[d].take_structure_reads() {
+            _ = self.read_at(d, c, STARTS_STATUS_LEVEL, true)
+        }
+    }
+
+    // The chunks `reads` a search in the level `d` read at `STRUCTURE_STARTS`, an eye of ender's
+    // or a dolphin's, `findNearestMapStructure`'s `getStructureGeneratingAt`, read on the
+    // server's thread in their order, `read_at` (CAL-526). Those searches take no reference, so
+    // a start `StructureCheck` knows already, its chunk come to `STRUCTURE_STARTS` this run,
+    // `starts_known`, or its region file saving its starts, read as `tryLoadFromStorage` reads
+    // them, `starts_stored`, is `START_PRESENT`, taken without a read.
+    fn starts_read(mut self, d: usize, reads: List<(i32, i32)>) {
+        for (x, z) in reads {
+            let c = ChunkPos { x: x, z: z }
+            if not self.levels[d].starts_known(c) and not self.levels[d].starts_stored(c) {
+                _ = self.read_at(d, c, STARTS_STATUS_LEVEL, true)
+            }
+        }
     }
 
     // Opens a main-thread pass inside the tick (CAL-478): the server's thread waits in a
@@ -85410,12 +85598,19 @@ impl Network {
     // what else the server's own tasks run between ticks, the chat commands, Calcite runs as
     // they're read. Those levels are out of their tick while it runs, `set_in_tick`, and what
     // their light's told goes to it at once. None where the levels' entities, or a level's points
-    // of interest or random, are out for their tick, as what it takes in would need them.
-    fn pass_open(mut self, level: usize?) -> Pass? {
+    // of interest or random, are out for their tick, as what it takes in would need them. A join,
+    // `join`, on the level `level`'s points of interest's IO, as `getOrLoad` joins it (CAL-527),
+    // runs no tasks: it takes in only what that thread hands back, the levels left in their tick.
+    fn pass_open(mut self, level: usize?, join: bool) -> Pass? {
         if not self.pass_allowed() {
             return none
         }
-        var p = Pass { level: level, ticking: List<bool>(), parked: List<bool>(), start: unsafe { Instant.now() }, steps: 0 }
+        // What the levels read of chunks' saved starts on the server's thread before it, recorded
+        // ahead of the pass, where a replay finds them as it takes what it was handed (CAL-526).
+        if not self.link.replaying() {
+            self.record_starts()
+        }
+        var p = Pass { level: level, join: join, ticking: List<bool>(), parked: List<bool>(), start: unsafe { Instant.now() }, steps: 0 }
         for i in 0..self.levels.len() {
             p.ticking.push(self.levels[i].ticking_now())
             p.parked.push(self.levels[i].light_waits())
@@ -85425,10 +85620,10 @@ impl Network {
     }
 
     // The levels the pass `p` waits in out of their tick, what their light's told going to it at
-    // once (CAL-478).
+    // once (CAL-478); none for a join, which leaves them in their tick (CAL-527).
     fn pass_suspend(mut self, p: Pass) {
         for i in 0..self.levels.len() {
-            if p.takes(i) {
+            if p.takes(i) and not p.join {
                 self.levels[i].set_in_tick(false)
                 self.levels[i].park_light(false)
             }
@@ -85488,8 +85683,10 @@ impl Network {
             for i in 0..self.levels.len() {
                 if p.takes(i) {
                     self.pois_read_in(i)
-                    self.dimension_read(i)
-                    self.light_done_in(i)
+                    if not p.join {
+                        self.dimension_read(i)
+                        self.light_done_in(i)
+                    }
                 }
             }
         }
@@ -85498,8 +85695,12 @@ impl Network {
         return true
     }
 
-    // A step of the pass `p` (CAL-478): its level's chunk source polled, or every level's.
+    // A step of the pass `p` (CAL-478): its level's chunk source polled, or every level's; none
+    // in a join (CAL-527).
     fn pass_settle(mut self, p: Pass) {
+        if p.join {
+            return
+        }
         let d = p.level else {
             self.settle_between()
             return
@@ -85517,6 +85718,11 @@ impl Network {
     // Closes the pass `p` (CAL-478): its levels back in their tick as they were.
     fn pass_close(mut self, p: own Pass) {
         self.pass_resume(p)
+        // Replaying, the reads of saved starts recorded after it, up to the next pass or what's
+        // handed over next, for what the server reads after it (CAL-526).
+        if self.link.replaying() {
+            self.replay_starts()
+        }
     }
 
     // Whether a main-thread pass may run now: not while a level's entities, points of interest or
@@ -85542,7 +85748,7 @@ impl Network {
     // way.
     fn pass_given(mut self, input: own Input) {
         match input {
-            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.Spawn(_) | Input.Saved(_) => self.given(input),
+            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Proto(_, _, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.Spawn(_) | Input.Saved(_) => self.given(input),
             _ => self.link.diverged(String("the server was handed something its loop hands it in a main-thread pass in its tick")),
         }
     }
@@ -86137,6 +86343,10 @@ impl Network {
                 // Not recorded: it changes only what an old chunk's next save writes, which a
                 // replay's chunks don't read back different (CAL-502).
                 Done.Blended(pos, blending) => self.levels[dim].blended(pos, blending.copy()),
+                Done.Proto(pos, io, got, made, proto) => {
+                    self.link.proto_read(dim, pos, io, got)
+                    _ = self.levels[dim].proto_read(pos, io, proto, made)
+                },
                 Done.Spawn(pos, lines) => {
                     // What finding it logged isn't recorded: a replay doesn't search again.
                     for e in lines {

@@ -17,7 +17,7 @@ import protocol.compression.{compress}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import nbt.tag.{Tag}
-import server.chunk_jobs.{ChunkContext, Loaded, SavedChunk, saved_bytes}
+import server.chunk_jobs.{ChunkContext, Loaded, Proto, SavedChunk, saved_bytes}
 import server.chunks.{Next}
 import server.level.{ChunkPacket, Level, MOST_FAR_LOADS, SPAWN_RADIUS, light_value}
 import server.light_service.{LIGHT_STEP, LightAsk, LightBody, LightService}
@@ -1264,6 +1264,67 @@ fn withdrawn() {
     println("ok withdrawn")
 }
 
+// A chunk read on the server's thread for `STRUCTURE_STARTS` or `EMPTY` (CAL-526): it's asked for
+// once with its `UNKNOWN` ticket at 44, held as it comes back while that ticket holds it, and
+// let go once the ticket's run out. One read for `EMPTY` and then wanted for its starts is asked
+// for again. One back after its ticket ran out isn't held.
+fn protos() {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let away = at(100, -100)
+    level.load_proto(away, 44, true)
+    check(not level.reached(away, 44, true), "a chunk no one read was there for its starts")
+    check(level.proto_read(away, [], Proto { started: true }, []), "the chunk read for its starts wasn't asked for")
+    check(not level.proto_read(away, [], Proto { started: true }, []), "a chunk read for its starts was taken twice")
+    check(level.reached(away, 44, true) and level.reached(away, 44, false), "the chunk read for its starts wasn't there")
+    check(level.starts_known(away), "a chunk read for its starts isn't known to have them")
+    for _ in 0..5 {
+        level.tick()
+    }
+    check(not level.reached(away, 44, true), "a chunk read for its starts was kept once its ticket ran out")
+
+    let empty = at(-100, 100)
+    level.load_proto(empty, 44, false)
+    level.load_proto(empty, 44, true)
+    check(level.proto_read(empty, [], Proto(), []), "the chunk read for EMPTY wasn't asked for")
+    check(level.reached(empty, 44, false), "the chunk read for EMPTY wasn't there")
+    check(not level.reached(empty, 44, true), "the chunk read for EMPTY had its starts")
+    check(level.proto_read(empty, [], Proto { started: true }, []), "the chunk wanted for its starts while it was read wasn't asked for again")
+    check(level.reached(empty, 44, true), "the chunk read again for its starts wasn't there")
+
+    // One back once its `unknown` ticket's run out, which runs out whether it's back or not, as
+    // `CAN_EXPIRE_IF_UNLOADED` has it, isn't held.
+    let late = at(60, 60)
+    level.load_proto(late, 44, true)
+    for _ in 0..5 {
+        level.tick()
+    }
+    check(level.proto_read(late, [], Proto { started: true }, []), "the chunk read late wasn't asked for")
+    check(not level.reached(late, 44, true), "a chunk read after its ticket ran out was held")
+
+    // One saved with its terrain and not lit comes with its blocks, for its points of interest
+    // to be checked against.
+    let noise = "\{DataVersion: {DATA_VERSION}, Status: \"minecraft:terrain\", xPos: 2, zPos: 1, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}\}]\}"
+    let root = parse_compound(noise)!
+    var lines = List<Entry>()
+    let proto = level.make_proto(at(2, 1), ChunkRead.Stored(Stored { sectors: encode_tag(root, Compression.Deflate), length: 4096, external: External.None }), mut lines)
+    let blocks = proto.chunk else panic("a chunk saved with its terrain came without its blocks")
+    check(proto.started, "a chunk saved with its terrain isn't past its starts")
+    check(blocks.value.block(0, 5, 0) != AIR_STATE, "a chunk saved with its terrain hasn't its blocks")
+
+    // A search's read of saved starts, `tryLoadFromStorage`: a chunk whose file saves none is
+    // read once, `chunksWithoutStartsInStorage`; one whose file saves them, as a replay hands
+    // the read, is known from then on.
+    let unsaved = at(300, 300)
+    check(not level.starts_stored(unsaved) and not level.starts_stored(unsaved), "a chunk with no starts saved has them")
+    check_int(i64.wrap(level.take_starts_read().len()), 1, "reads of a chunk with no starts saved")
+    let stored = at(-300, 300)
+    level.give_starts_answers([(stored, some(parse_compound("\{starts: \{\}, References: \{\}\}")!))])
+    check(level.starts_stored(stored) and level.starts_known(stored), "a chunk with its starts saved isn't known to have them")
+    println("ok protos")
+}
+
 // The light natural spawning reads, `light_value`, from a chunk's light as its packet has it,
 // in a world of two sections from 0, so four with the ones below and above: the sky's from the
 // section's layer, or the bottom row of the first layer above, or 0 in a section sent empty, or
@@ -1746,6 +1807,7 @@ fn main() {
     reads()
     promoting_tickets()
     withdrawn()
+    protos()
     let_go()
     steps()
     light_steps()
