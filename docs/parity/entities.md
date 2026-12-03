@@ -24,7 +24,7 @@ Every row was checked in Calcite's code. Entity types Calcite runs in full are l
 | **Riding and vehicles** | | | |
 | **Spawning** | | | |
 | **Attributes** | | | |
-| `Entity.setPosRaw` → `updateWaypoint` for mobs and armor stands | A mob's or armor stand's waypoint is looked at again once, as its tick ends, not at each `setPosRaw`. Its update packets come after its tick's sounds, and one moved outside its tick other than by `/tp` (an enderman's teleport as it's hurt) isn't updated till its next tick. A non-player whose icon `/waypoint modify` changed from another dimension isn't tracked in the source's. | src/world/living.calx (`waypoint_at_end`); src/server/network.calx (`Shown.Waypoint`, `waypoint_moved`) | xs |
+| `Entity.setPosRaw` → `updateWaypoint` for mobs and armor stands | A mob's or armor stand's waypoint is looked at again once a tick, not at each `setPosRaw`: where its last own move in the tick put it (CAL-683), so a tick where it moves itself twice, or something else moves it after, sends one update for where it is as its tick ends, among its sounds where that last move was, or after them where only something else moved it. One moved outside its tick other than by `/tp` (an enderman's teleport as it's hurt) isn't updated till its next tick. A non-player whose icon `/waypoint modify` changed from another dimension isn't tracked in the source's. | src/world/living.calx (`waypoint_at_end`); src/server/network.calx (`Shown.Waypoint`, `waypoint_moved`) | xs |
 
 ## Stale gap comments (not gaps)
 
