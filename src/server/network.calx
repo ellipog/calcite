@@ -142,7 +142,7 @@ import world.rails.{is_rail, rail_shape}
 import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
 import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name}
-import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, FREEZE, GatewayExit, inside_blocks, intersections, Movement, PortalProcess, Touched, Travel as PortalWay}
+import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, FREEZE, GatewayExit, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
 import world.drops.{award_experience, clone_with_block_entity, get_drops_at, holds_items, roll_exploring, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
 import world.beacon.{beacon_data, beacon_effect, valid_effects}
@@ -218,7 +218,7 @@ import world.container_loot.{vehicle_loot, loot_table_of, trade_exploring, unpac
 import world.inventory.{EnderChest, Inventory, MENU_SLOTS, equipment_names}
 import world.slots.{Pick, Provider, SlotRef, SlotSet, range_slots}
 import world.crafting.{Input as CraftInput, result as crafted}
-import world.brain_dump.{Names, brain_dump}
+import world.brain_dump.{Names, brain_dump, held_ids}
 import world.goal_names.{debug_goals}
 import world.goals.{Bred, sees as line_of_sight}
 import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_offers, table_picks}
@@ -4153,7 +4153,13 @@ impl Network {
         self.rcon_heard.clear()
         let input = if line.starts_with("/") { line[1..] } else { line.copy() }
         let source = self.rcon_source()
+        // A task of the server's, as `executeBlocking` hands it over from RCON's thread: what it
+        // changes of its levels' points of interest waits for its end, then runs after what's
+        // queued already, `server.execute` (CAL-613).
+        self.task_begun()
         self.run_command(source, input, [])
+        self.task_ended()
+        self.run_queued()
         // Then the chunk sources polled, as after a player's command between ticks (CAL-478).
         if not self.in_tick_now() and self.pass_allowed() {
             self.settle_between()
@@ -5314,13 +5320,6 @@ impl Network {
             self.levels[d].debug_views.ready()
             self.levels[d].debug_views.server_enabled = on.copy()
         }
-        // What entities ask as the blocks they're inside act on them, `checkInsideBlocks`, which
-        // sends what they meet as they meet them (CAL-604).
-        if let lent = self.living_facts.take() {
-            var lf = lent
-            lf.inside_debug = on[usize.wrap(DEBUG_ENTITY_BLOCK_INTERSECTIONS)]
-            self.living_facts = some(lf)
-        }
     }
 
     // `LevelDebugSynchronizers.tick` of the level `d`, as its tick ends (CAL-505): whether its
@@ -5367,6 +5366,18 @@ impl Network {
         for (p, kind) in met {
             let packet = encode_play(ClientboundDebugBlockValue { pos: p, update: DebugUpdate { subscription: DEBUG_ENTITY_BLOCK_INTERSECTIONS, value: some(DebugValue.Intersection(kind)) } })
             self.debug_heard(d, DebugSent { chunk: p.chunk(), live: true, sync: usize.wrap(DEBUG_ENTITY_BLOCK_INTERSECTIONS), packet: packet })
+        }
+    }
+
+    // `debug_intersections_of` the player `con`'s walk met, `met`, while they're taken out of the
+    // connections, `Told`'s (CAL-613).
+    fn debug_intersections_with(mut self, d: usize, met: List<(BlockPos, i32)>, con: mut Connection) {
+        if met.is_empty() or not self.levels[d].debug_views.on(DEBUG_ENTITY_BLOCK_INTERSECTIONS) {
+            return
+        }
+        for (p, kind) in met {
+            let packet = encode_play(ClientboundDebugBlockValue { pos: p, update: DebugUpdate { subscription: DEBUG_ENTITY_BLOCK_INTERSECTIONS, value: some(DebugValue.Intersection(kind)) } })
+            self.debug_heard_with(d, DebugSent { chunk: p.chunk(), live: true, sync: usize.wrap(DEBUG_ENTITY_BLOCK_INTERSECTIONS), packet: packet }, mut con)
         }
     }
 
@@ -5605,7 +5616,13 @@ impl Network {
         for (u, s) in self.levels[d].debug_views.entities[sync] {
             entities.push((u, s.id))
         }
-        let names = if sub == DEBUG_BRAINS and not entities.is_empty() { self.debug_names(d) } else { Names() }
+        var brains = List<i32>()
+        if sub == DEBUG_BRAINS {
+            for (_, id) in entities {
+                brains.push(id)
+            }
+        }
+        let names = if sub == DEBUG_BRAINS and not entities.is_empty() { self.debug_names(d, brains) } else { Names() }
         for (u, id) in entities {
             let value = self.debug_entity_value(d, sub, id, names)
             var path: i64 = 0
@@ -5740,15 +5757,18 @@ impl Network {
     }
 
     // The names `DebugBrainDump` gives the entities of the level `d` (CAL-505): its players', by
-    // their names, then each entity's, a custom name's text or else its UUID's words.
-    fn debug_names(mut self, d: usize) -> Names {
+    // their names, then each entity's, a custom name's text or else its UUID's words; then those
+    // gone since it last named them that a memory of one of the mobs `brains` holds, as it named
+    // them then, since vanilla's memory holds the entity itself. What it names is kept for next
+    // time.
+    fn debug_names(mut self, d: usize, brains: List<i32>) -> Names {
         var names = Names()
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
             let p = c.profile else continue
             names.add(c.player.entity_id, (p.id.most, p.id.least), some(p.name.copy()))
         }
-        let es = self.take_entities(d)
+        var es = self.take_entities(d)
         for id in es.list.ids() {
             let p = es.list.picking(id) else continue
             var shown: String? = none
@@ -5759,7 +5779,22 @@ impl Network {
             }
             names.add(id, p.uuid, shown)
         }
+        var held = Set<i32>()
+        for id in brains {
+            let lent = es.list.lend_mob(id) else continue
+            let m = lent
+            for h in held_ids(m) {
+                held.insert(h)
+            }
+            es.list.give_back_mob(m)
+        }
         self.put_entities(d, es)
+        for (id, name) in self.levels[d].debug_views.names_seen {
+            if held.contains(id) and not names.has(id) {
+                names.add_gone(id, name.copy())
+            }
+        }
+        self.levels[d].debug_views.names_seen = names.seen()
         return names
     }
 
@@ -6529,34 +6564,52 @@ impl Network {
         self.debug_listeners_moved(d)
     }
 
-    // The listeners of the level `d`'s entities that moved to another section since its last
-    // tick, `DynamicGameEventListener.move`, registered again there, each sending its radius to
-    // those who see its entity and ask for the debug view `game_event_listeners`, `sendDebugInfo`
-    // (CAL-505): an allay's vibrations' 16 then its jukebox's 10, a warden's 16. One first seen
-    // is registered as it's added, which no one sees yet.
+    // The listeners of the level `d`'s entities whose feet something other than their own move
+    // put in another section through its tick, as riding something does, `positionRider`, moved
+    // as its tick ends, `DynamicGameEventListener.move` (CAL-613): each registered again where
+    // its source is in another section, its radii sent, `debug_listener_radii`. Each one's own
+    // move moves them as it goes, `Living.show_listener_moved`.
     fn debug_listeners_moved(mut self, d: usize) {
-        var now = Map<i32, (i32, i32, i32)>()
-        var moved = List<(i32, bool)>()
+        var moved = List<(i32, List<i32>)>()
+        var es = self.take_entities(d)
         for l in self.levels[d].listening {
-            let at_section = (i32.saturate(l.x.floor()) >> 4, i32.saturate(l.y.floor()) >> 4, i32.saturate(l.z.floor()) >> 4)
-            if let was = self.levels[d].debug_views.listener_sections.find(l.id) {
-                if was != at_section {
-                    moved.push((l.id, l.warden))
+            let lent = es.list.lend_mob(l.id) else continue
+            var mob = lent
+            if mob.living.listener_moved() {
+                if let ls = mob.living.listening {
+                    moved.push((l.id, ls.radii.copy()))
                 }
             }
-            now.insert(l.id, at_section)
+            es.list.give_back_mob(mob)
         }
-        self.levels[d].debug_views.listener_sections = now
+        self.put_entities(d, es)
+        for (id, radii) in moved {
+            self.debug_listener_radii(d, id, radii)
+        }
+    }
+
+    // The radius of each listener of the entity `id` of the level `d`, `radii`, registered again,
+    // `EuclideanGameEventListenerRegistry.register`, to those who see it and ask for the debug
+    // view `game_event_listeners`, where any in the level do, `sendDebugInfo`'s `sendEntityValue`
+    // (CAL-505, CAL-613): an allay's vibrations' 16 then its jukebox's 10, a warden's 16.
+    fn debug_listener_radii(mut self, d: usize, id: i32, radii: List<i32>) {
         if not self.levels[d].debug_views.on(DEBUG_GAME_EVENT_LISTENERS) {
             return
         }
-        let at = ChunkPos { x: 0, z: 0 }
-        for (id, warden) in moved {
-            let radii: List<i32> = if warden { [16] } else { [16, 10] }
-            for r in radii {
-                let packet = encode_play(ClientboundDebugEntityValue { entity_id: id, update: DebugUpdate { subscription: DEBUG_GAME_EVENT_LISTENERS, value: some(DebugValue.Listener(r)) } })
-                self.debug_heard(d, DebugSent { chunk: at, entity: id, live: true, sync: usize.wrap(DEBUG_GAME_EVENT_LISTENERS), packet: packet })
-            }
+        for r in radii {
+            let packet = encode_play(ClientboundDebugEntityValue { entity_id: id, update: DebugUpdate { subscription: DEBUG_GAME_EVENT_LISTENERS, value: some(DebugValue.Listener(r)) } })
+            self.debug_heard(d, DebugSent { chunk: ChunkPos { x: 0, z: 0 }, entity: id, live: true, sync: usize.wrap(DEBUG_GAME_EVENT_LISTENERS), packet: packet })
+        }
+    }
+
+    // `debug_listener_radii` while the player `con` is taken out of the connections.
+    fn debug_listener_radii_with(mut self, d: usize, id: i32, radii: List<i32>, con: mut Connection) {
+        if not self.levels[d].debug_views.on(DEBUG_GAME_EVENT_LISTENERS) {
+            return
+        }
+        for r in radii {
+            let packet = encode_play(ClientboundDebugEntityValue { entity_id: id, update: DebugUpdate { subscription: DEBUG_GAME_EVENT_LISTENERS, value: some(DebugValue.Listener(r)) } })
+            self.debug_heard_with(d, DebugSent { chunk: ChunkPos { x: 0, z: 0 }, entity: id, live: true, sync: usize.wrap(DEBUG_GAME_EVENT_LISTENERS), packet: packet }, mut con)
         }
     }
 
@@ -21424,6 +21477,14 @@ impl Network {
             Shown.ReleasePoi((dimension, at, kinds)) => self.release_poi_in(dimension, at, kinds),
             // What it met as the blocks it was inside acted on it, sent as it met them (CAL-604).
             Shown.Intersected(met) => self.debug_intersections_of(d, met),
+            // Its listeners registered again as its move put it in another section, after what
+            // came before, `DynamicGameEventListener.move` (CAL-613).
+            Shown.Listening(radii) => {
+                self.send_level_events(d)
+                self.put_entities(d, es)
+                self.debug_listener_radii(d, id, radii.copy())
+                return self.take_entities(d)
+            },
             // A point of interest a behavior of its told the debug view `pois` of, `updatePoi`
             // (CAL-604).
             Shown.PoiTold(pos) => self.levels[d].debug_poi_told(pos),
@@ -42342,6 +42403,14 @@ impl Network {
             self.living_seen(mut tr, mb.living, mut con)
             self.connections[slot] = some(con)
         }
+        // Its listeners registered where it is, `onTrackingStart`'s last, after those who see
+        // it now do, `DynamicGameEventListener.add` (CAL-613).
+        mb.living.listening = mb.listeners_made()
+        let listens = mb.living.listener_added()
+        let radii = match mb.living.listening.copy() {
+            some(l) => l.radii,
+            none => List<i32>(),
+        }
         var es = self.take_entities(d)
         es.tracked.insert(id, false)
         es.trackers.insert(id, tr)
@@ -42349,6 +42418,9 @@ impl Network {
         self.put_entities(d, es)
         if let raid = back_in {
             self.raider_back(d, id, raid)
+        }
+        if listens {
+            self.debug_listener_radii(d, id, radii)
         }
         if spawn_sound == 2 {
             self.spawn_heard(d, spawn_spot)
@@ -42398,11 +42470,21 @@ impl Network {
         if con.player.dim == d {
             self.living_seen(mut tr, mb.living, mut con)
         }
+        // Its listeners registered where it is, as `add_mob` has them (CAL-613).
+        mb.living.listening = mb.listeners_made()
+        let listens = mb.living.listener_added()
+        let radii = match mb.living.listening.copy() {
+            some(l) => l.radii,
+            none => List<i32>(),
+        }
         var es = self.take_entities(d)
         es.tracked.insert(id, false)
         es.trackers.insert(id, tr)
         es.list.add_mob(mb)
         self.put_entities(d, es)
+        if listens {
+            self.debug_listener_radii_with(d, id, radii, mut con)
+        }
     }
 
     // `Zombie.hurtServer`'s reinforcements for the zombie `id` of the level `d`, hurt on hard by a
@@ -44120,7 +44202,7 @@ impl Network {
         let (lf, m, t) = lent
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
         let stepped = body.step_on_block(f, t, self.levels[d])
-        let moves = body.final_moves(0)
+        let moves = body.final_moves()
         body_back(mut con, body)
         self.living_facts = some(lf)
         self.movement = some(m)
@@ -44192,7 +44274,7 @@ impl Network {
     }
 
     // What the player's inside along `moves`, their client's and the server's this tick, and what
-    // that does to them, `checkInsideBlocks` (D434): the blocks gone into, `inside_blocks`, and
+    // that does to them, `checkInsideBlocks` (D434): the blocks gone into, `inside_told`, and
     // what each does as they go in, gathered on their body; then, while they're alive, a campfire's
     // and a cactus's hurts at once; then the effects in their order, fire lighting them, where its
     // wait is over, 1 or 2 ticks more drawn from their level, fire's and lava's hurts, lava's
@@ -44204,21 +44286,17 @@ impl Network {
         let body = body_of(mut con, walking, self.world.portal_delay == 0)
         self.living_facts = some(walking)
         let was = body.fire_before()
-        // What it met, for the debug view `entity_block_intersections`, `debugBlockIntersection`
-        // (CAL-505).
-        if self.levels[d].debug_views.server_on(DEBUG_ENTITY_BLOCK_INTERSECTIONS) and self.levels[d].debug_views.on(DEBUG_ENTITY_BLOCK_INTERSECTIONS) {
-            for (p, kind) in intersections(f, self.levels[d], moves, body.body.width, body.body.height, body.body.fall) {
-                let packet = encode_play(ClientboundDebugBlockValue { pos: p, update: DebugUpdate { subscription: DEBUG_ENTITY_BLOCK_INTERSECTIONS, value: some(DebugValue.Intersection(kind)) } })
-                self.debug_heard_with(d, DebugSent { chunk: p.chunk(), live: true, sync: usize.wrap(DEBUG_ENTITY_BLOCK_INTERSECTIONS), packet: packet }, mut con)
-            }
-        }
+        // What it met, for the debug view `entity_block_intersections`, where the server's players
+        // ask for it, told as each block it goes into acts on it, `debugBlockIntersection` (CAL-613).
+        let asked = self.levels[d].debug_views.server_on(DEBUG_ENTITY_BLOCK_INTERSECTIONS)
+        let (inside, said) = inside_told(f, self.levels[d], moves, body.body.width, body.body.height, body.body.fall, asked)
         var c = Collector()
-        var touched = List<(Touched, u32)>()
-        for i in inside_blocks(f, self.levels[d], moves, body.body.width, body.body.height, body.body.fall) {
+        var touched = List<(Touched, u32, Inside)>()
+        for i in inside {
             if i.block {
                 c.advance(i.step)
                 let entered = i.state
-                touched.push((body.touch(f, i, mut c), entered))
+                touched.push((body.touch(f, i, mut c), entered, i))
             }
             if i.fluid {
                 c.advance(i.step)
@@ -44226,10 +44304,13 @@ impl Network {
             }
         }
         body_back(mut con, body)
-        for (at_once, entered) in touched {
+        var told = said
+        for (at_once, entered, i) in touched {
+            self.debug_intersections_with(d, told.done(), mut con)
             if not player_alive(con) {
                 break
             }
+            self.debug_intersections_with(d, told.before(i), mut con)
             match at_once {
                 Touched.Campfire(amount) => self.player_hurt_by(mut con, "campfire", amount),
                 Touched.Cactus => self.player_hurt_by(mut con, "cactus", 1.0f32),
@@ -44258,6 +44339,10 @@ impl Network {
             }
             // `onInsideBlock`: `ENTER_BLOCK` of the block, after what it did at once (CAL-164).
             self.entered_block(mut con, f, entered)
+        }
+        self.debug_intersections_with(d, told.done(), mut con)
+        if player_alive(con) {
+            self.debug_intersections_with(d, told.rest(), mut con)
         }
         for e in c.finish() {
             if not player_alive(con) {
@@ -59261,7 +59346,8 @@ impl Network {
             }
             self.sequences_to(con.player.dim)
             self.playing_slot = some(slot)
-            self.task_begun()
+            // No task of the server's, as `processQueuedPackets` handles it outside one, so what
+            // it changes of its levels' points of interest changes at once (CAL-613).
             var open = match s.packet {
                 Inbound.Configuration(p) => self.configuration_packet(mut con, p, now),
                 Inbound.Play(p) => self.play_packet(mut con, p, now),
@@ -59280,14 +59366,14 @@ impl Network {
             self.connections[slot] = some(con)
             self.attack_deferred()
             self.kill_deferred()
-            self.task_ended()
             self.run_queued()
             self.flush()
         }
     }
 
-    // A task of the server's begun, a packet handled or what one queued run, `runningTask`
-    // (CAL-604): what its levels' blocks' changes do to their points of interest waits.
+    // A task of the server's begun, a command a player sent or RCON's, each of which vanilla runs
+    // as a task, `runningTask` (CAL-604, CAL-613): what its levels' blocks' changes do to their
+    // points of interest waits. A packet handled isn't one in 26.3, `processQueuedPackets`.
     fn task_begun(mut self) {
         for d in 0..self.levels.len() {
             self.levels[d].in_task = true
@@ -59366,14 +59452,14 @@ impl Network {
                         self.try_suggest(slot)
                     }
                 },
+                // Of a packet, `handleChangeGameMode`, which `processQueuedPackets` handles
+                // outside a task (CAL-613).
                 Queued.Mode(slot, mode) => {
-                    self.task_begun()
                     if self.change_mode(slot, mode) {
                         if let source = self.player_source(slot) {
                             self.log_mode_change(source, slot, mode)
                         }
                     }
-                    self.task_ended()
                 },
                 Queued.Poi(d, at, old_kind, new_kind) => {
                     if d < self.levels.len() {

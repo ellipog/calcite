@@ -11,8 +11,19 @@
 /// order of `BlockPos.hashCode`.
 ///
 /// Where a memory holds an entity, its name is what its level's entities give, `Names`: a
-/// player's name, an entity's custom name's text, or the words its UUID picks; an entity its level
-/// no longer has is `-`, as vanilla's `getEntity` of a UUID it can't find is. A behavior is its
+/// player's name, an entity's custom name's text, or the words its UUID picks; one gone from its
+/// level is named as its level last named it, as vanilla's memory holds the entity itself
+/// (CAL-505). A memory that holds a UUID names one its level no longer has `-`, as vanilla's
+/// `getEntity` of a UUID it can't find is.
+///
+/// Two orders vanilla doesn't keep from run to run, so Calcite keeps its own: a gossip target's
+/// types, `EntityGossips.entries`, an `Object2IntOpenHashMap` keyed by the enum `GossipType`,
+/// whose `hashCode` is `Enum`'s, final and by identity; and a memory that's a `HashSet` of
+/// `GlobalPos`, `DOORS_TO_CLOSE`, `VISITED_BLOCK_POSITIONS` and
+/// `UNREACHABLE_TRANSPORT_BLOCK_POSITIONS`, a record whose hash takes its dimension's
+/// `ResourceKey`'s, which doesn't override `hashCode` either (CAL-505).
+///
+/// A behavior is its
 /// class's simple name, `Behavior.debugString`, an anonymous class's empty, as an armadillo's walk,
 /// a sniffer's panic, love and temptation and a creaking's swim are; a gate, `GateBehavior` or `RunOne`, is that and
 /// the simple names of those of its behaviors that run, in a `HashSet`'s order. A one-shot,
@@ -57,10 +68,13 @@ pub fn uuid_name(uuid: (i64, i64)) -> String {
 /// The names of a level's entities as the dump shows them, by ID and by UUID: a player's name,
 /// `getPlainTextName`, an entity's custom name's text, `getString`, or else the words its UUID
 /// picks. The level adds each of its entities, players among them, before it takes its mobs'
-/// dumps.
+/// dumps; and those gone since it last did that a mob's memory still holds, as it named them then,
+/// since vanilla's memory holds the entity itself, which `getEntityName` names whether its level
+/// has it or not (CAL-505).
 pub struct Names {
     by_id: Map<i32, String> = Map<i32, String>()
     by_uuid: Map<(i64, i64), String> = Map<(i64, i64), String>()
+    gone: Map<i32, String> = Map<i32, String>()
 }
 
 impl Names {
@@ -75,12 +89,40 @@ impl Names {
         self.by_uuid.insert(uuid, name)
     }
 
-    /// The name of the entity `id`, `-` where the level has none of that ID.
-    pub fn of_id(self, id: i32) -> String {
-        if let n = self.by_id.find(id) {
-            return n.copy()
+    /// The entity `id`, gone from the level, named `name` as it was last named (CAL-505).
+    pub fn add_gone(mut self, id: i32, name: own String) {
+        self.gone.insert(id, name)
+    }
+
+    /// Whether the level has the entity `id`.
+    pub fn has(self, id: i32) -> bool {
+        return self.by_id.contains(id)
+    }
+
+    /// Every name it has by ID, the level's entities' and those gone, for the level to name those
+    /// next time once they're gone (CAL-505).
+    pub fn seen(self) -> Map<i32, String> {
+        var out = self.gone.copy()
+        for (id, name) in self.by_id {
+            out.insert(id, name.copy())
         }
-        return String("-")
+        return out
+    }
+
+    /// The name of the entity `id`, `-` where the level has none of that ID and named none gone.
+    pub fn of_id(self, id: i32) -> String {
+        return self.named(id) ?? String("-")
+    }
+
+    /// The name of the entity `id`, here or gone, if it has one.
+    pub fn named(self, id: i32) -> String? {
+        if let n = self.by_id.find(id) {
+            return some(n.copy())
+        }
+        if let n = self.gone.find(id) {
+            return some(n.copy())
+        }
+        return none
     }
 
     /// The name of the entity of the UUID, `-` where the level has none, `level.getEntity`'s null.
@@ -141,6 +183,50 @@ pub fn brain_dump(mob: Mob, lf: LivingFacts, types: DamageTypes, names: Names, n
         pois: known_blocks(brain, [MEMORY_JOB_SITE, MEMORY_HOME, MEMORY_MEETING_POINT]),
         potential_pois: known_blocks(brain, [MEMORY_POTENTIAL_JOB_SITE]),
     })
+}
+
+/// The entities the memories of `mob`'s brain hold, by ID, as `getShortDescription` names them:
+/// one held, a list's, those it may see, a walk or look target's, and what a hurt was by; for its
+/// level to name those gone, `Names.add_gone` (CAL-505).
+pub fn held_ids(mob: Mob) -> List<i32> {
+    var out = List<i32>()
+    let brain = mob.brain else return out
+    for m in 0..MEMORIES {
+        if not brain.registered(m) {
+            continue
+        }
+        let v = brain.slots[usize.wrap(m)].value else continue
+        match v {
+            Memo.Entity(id) => out.push(id),
+            Memo.Entities(ids) => {
+                for id in ids {
+                    out.push(id)
+                }
+            },
+            Memo.Visible(seen) => {
+                for id in seen.ids {
+                    out.push(id)
+                }
+            },
+            Memo.Look(t) => {
+                if let Tracker.Entity(f) = t {
+                    out.push(f.id)
+                }
+            },
+            Memo.Walk(w) => {
+                if let Tracker.Entity(f) = w.target {
+                    out.push(f.id)
+                }
+            },
+            Memo.Hurt(h) => {
+                if let id = h.by {
+                    out.push(id)
+                }
+            },
+            _ => {},
+        }
+    }
+    return out
 }
 
 // The mob's own name: as `names` has it, where its level added it, else its UUID's words.
@@ -386,10 +472,11 @@ fn short_description(mob: Mob, m: i32, v: Memo, types: DamageTypes, names: Names
         Memo.Visible(seen) => listed_names(seen.ids, names),
         Memo.Look(t) => tracker_description(t, names),
         Memo.Walk(w) => tracker_description(w.target, names),
-        Memo.Path(id) => path_description(mob, id),
-        // `DamageSource.getEntity`'s name, else `DamageSource (<msgId>)`.
+        Memo.Path((id, nodes)) => path_description(mob, id, nodes),
+        // `DamageSource.getEntity`'s name, living or not (CAL-505), the words of its UUID where
+        // it's gone and the level never named it; else `DamageSource (<msgId>)`.
         Memo.Hurt(h) => match h.by {
-            some(id) => names.of_id(id),
+            some(id) => hurt_by_name(names, id, h.by_uuid),
             none => "DamageSource ({types.msg_id(h.kind)})",
         },
         Memo.Place(g) => block_pos_string(g.pos.x, g.pos.y, g.pos.z),
@@ -408,6 +495,18 @@ fn short_description(mob: Mob, m: i32, v: Memo, types: DamageTypes, names: Names
             "({x}, {y}, {z})"
         },
     }
+}
+
+// The name of what a hurt was by, the entity `id` of the UUID `uuid`: as `names` has it, here or
+// gone, else its UUID's words, else `-` (CAL-505).
+fn hurt_by_name(names: Names, id: i32, uuid: (i64, i64)?) -> String {
+    if let n = names.named(id) {
+        return n
+    }
+    if let u = uuid {
+        return uuid_name(u)
+    }
+    return String("-")
 }
 
 // `SpearAttack.SpearStatus`'s names.
@@ -440,14 +539,16 @@ fn tracker_description(t: Tracker, names: Names) -> String {
 }
 
 // `Path.toString`, `Path(length=<nodes>)`, of the path numbered `id`: its navigation's, where
-// that's still the one; one it let go keeps no nodes, so it's 0.
-fn path_description(mob: Mob, id: i64) -> String {
+// that's still the one; else the `nodes` it had as the memory was given it, as vanilla's memory
+// holds the path itself, which keeps its nodes once its navigation's let it go or never took it
+// (CAL-505).
+fn path_description(mob: Mob, id: i64, nodes: usize) -> String {
     if let p = mob.navigation.path {
         if p.id == id {
             return "Path(length={p.nodes.len()})"
         }
     }
-    return String("Path(length=0)")
+    return "Path(length={nodes})"
 }
 
 // `StringUtil.truncateStringIfNecessary(s, 255, true)`: past 255 UTF-16 units, the first 252
