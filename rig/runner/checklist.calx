@@ -1,0 +1,1969 @@
+module rig.runner.checklist
+
+// Writes docs/parity/checklist.md and the tables in docs/parity/checklist/ (CAL-529): every entry
+// of vanilla 26.3's reports, registries, built-in data pack and decompiled mob AI, the rig sessions
+// that name it, whether coverage.md names it, and how often Calcite's hand-written source does.
+// coverage.md was written from the audits, so it has only what someone thought of; this list is
+// whole because vanilla's own data makes it.
+//
+//     calx run --release rig/runner/checklist.calx -- [--datagen <dir>] [--decompiled <dir>]
+//
+// The data generator's output is what `calx oracle/datagen/datagen.calx` writes, and the
+// decompiled server what the oracle's `decompiled/26.3` holds.
+//
+// A session names an entry when the entry's ID is a word of its steps (each step's command, with
+// the steps of the functions its step function calls), its steps function's comment, or the lines
+// of rig/runner/session_configs.calx that build its configuration. Prose counts: "oak door" names
+// `oak_door`, and "cows" names `cow`. Some categories count other words, as `how` says: a command
+// path counts when a step's command parses through it, a mob goal when an entity that uses it is
+// named, a recipe when its result is named beside its station.
+
+import std.cli.{cli}
+import std.fs.{is_dir, make_dir_all, read_text, walk, write_text}
+import std.json.{Json, parse}
+import std.process.{exit}
+import std.regex.{Regex}
+import tools.repo.{under}
+
+/// One thing vanilla has, and who names it.
+struct Entry {
+    id: String
+    detail: String
+    /// Words any of which, named by a session, counts.
+    keys: List<String>
+    /// When not empty, the session must name one of these too.
+    also: List<String>
+    /// What coverage.md and Calcite's source are searched for.
+    names: List<String>
+    /// What else Calcite's source is searched for: the class vanilla makes it as, or its type.
+    code: List<String>
+    /// The keys are looked up among the data components a session's steps set or test.
+    components: bool
+    /// A block or item vanilla makes as the plain class, with nothing of its own to differ in.
+    plain: bool
+    /// The class vanilla makes a block, item or entity as, which its behaviour follows.
+    class_name: String
+    /// The loot functions, conditions and entry types a loot table uses, or what kind a trade is.
+    uses: List<String>
+    sessions: List<usize>
+    mapped: bool
+    named: i32
+    differs: String
+    seen: String
+}
+
+fn entry(id: own String, detail: own String, keys: own List<String>, names: own List<String>) -> Entry {
+    return Entry { id: id, detail: detail, keys: keys, also: [], names: names, code: [], components: false, plain: false, class_name: String(), uses: [], sessions: [], mapped: false, named: 0, differs: String(), seen: String() }
+}
+
+fn unique(xs: List<usize>) -> List<usize> {
+    var sorted = xs.copy()
+    sorted.sort()
+    var out: List<usize> = []
+    for s in sorted {
+        if out.is_empty() or out[out.len() - 1] != s {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+/// One entry per class the entries are made as, with the sessions of all its members: a class is
+/// covered when any of its members is, as Calcite runs the same code for each.
+fn by_class(entries: List<Entry>, what: str) -> List<Entry> {
+    var order: List<String> = []
+    var members = Map<String, List<usize>>()
+    var i: usize = 0
+    while i < entries.len() {
+        let c = entries[i].class_name.copy()
+        if let l = mut members.find(c) {
+            l.push(i)
+        } else {
+            members.insert(c.copy(), [i])
+            order.push(c.copy())
+        }
+        i += 1
+    }
+    order.sort()
+    var out: List<Entry> = []
+    for c in order {
+        let idx = members[c].copy()
+        var ids: List<String> = []
+        var found: List<usize> = []
+        var mapped = false
+        var all_low = true
+        for k in idx {
+            ids.push(entries[k].id.copy())
+            for s in entries[k].sessions {
+                found.push(s)
+            }
+            if entries[k].mapped {
+                mapped = true
+            }
+            if entries[k].seen != "L" {
+                all_low = false
+            }
+        }
+        var e = entry(c.copy(), "{ids.len()} {what}: {summary_of(ids.copy(), 6)}", [], [c.copy()])
+        e.sessions = unique(found)
+        e.mapped = mapped
+        e.plain = c == "Block" or c == "Item" or c == "BlockItem"
+        if all_low {
+            e.seen = String("L")
+        }
+        out.push(e)
+    }
+    return out
+}
+
+/// One entry per ID of a registry, with the sessions of every entry that uses it: a loot function
+/// is covered when a loot table that uses it is.
+fn used_by(ids: List<String>, entries: List<Entry>, what: str) -> List<Entry> {
+    var out: List<Entry> = []
+    for id in ids {
+        var found: List<usize> = []
+        var n = 0
+        for e in entries {
+            if e.uses.contains(id.copy()) {
+                n += 1
+                for s in e.sessions {
+                    found.push(s)
+                }
+            }
+        }
+        let detail = if n == 0 { "no {what}" } else { "{n} {what}" }
+        var u = entry(id.copy(), detail, [], [id.copy()])
+        u.sessions = unique(found)
+        out.push(u)
+    }
+    return out
+}
+
+struct Category {
+    slug: String
+    title: String
+    /// The detail column's heading, or empty for none.
+    detail: String
+    /// When a session counts.
+    how: String
+    /// Entries only data defines, which Calcite runs through one engine, so its source not
+    /// naming one isn't a sign it differs.
+    data: bool
+    seen: String
+    entries: List<Entry>
+}
+
+fn category(slug: str, title: str, detail: str, how: str, data: bool, seen: str, entries: own List<Entry>) -> Category {
+    return Category { slug: String(slug), title: String(title), detail: String(detail), how: String(how), data: data, seen: String(seen), entries: entries }
+}
+
+/// Writes the checklist of vanilla 26.3 against the rig's sessions.
+@cli(name: "checklist")
+struct Args {
+    /// The data generator's output, instead of generated/26.3/datagen.
+    datagen: String?
+    /// The decompiled server, instead of oracle/decompiled/26.3.
+    decompiled: String?
+}
+
+// ---- The sessions
+
+struct Sessions {
+    names: List<String>
+    texts: List<String>
+    commands: List<List<String>>
+}
+
+struct Steps {
+    comment: String
+    cmds: List<String>
+    calls: List<String>
+}
+
+fn unescape(s: String) -> String {
+    return s.replace("\\\{", "\{").replace("\\\}", "\}").replace("\\\"", "\"").replace("\\\\", "\\")
+}
+
+/// Each scenario's steps, from src/rig/session.calx, with the steps of the functions its steps
+/// function calls, and the lines of rig/runner/session_configs.calx that build its configuration.
+fn read_sessions(session_text: String, config_text: String) -> Sessions ! Error {
+    let lines = session_text.lines()
+    var scen_re = Regex.new(#"scenario == "([a-z0-9-]+)""#)!
+    var call_re = Regex.new(#"([a-z_][a-z0-9_]*)\("#)!
+    var fn_re = Regex.new(#"^(?:pub )?fn ([a-z_][a-z0-9_]*)\("#)!
+    var tuple_re = Regex.new(#"^\s*\("((?:[^"\\]|\\.)*)""#)!
+    var lit_re = Regex.new(#""((?:[^"\\]|\\.)*)""#)!
+
+    var order: List<String> = []
+    var mapping = Map<String, String>()
+    var i: usize = 0
+    while i < lines.len() {
+        let line = lines[i].trim().copy()
+        if line.starts_with("if scenario ==") and line.ends_with("\{") {
+            var scen: List<String> = []
+            for c in scen_re.captures_all(line) {
+                scen.push(c.get(1) ?? String())
+            }
+            var j = i + 1
+            while j < lines.len() and j < i + 4 {
+                let next = lines[j].trim().copy()
+                if next.starts_with("return ") {
+                    var target = String()
+                    for c in call_re.captures_all(next) {
+                        let n = c.get(1) ?? String()
+                        if n != "talks" and n != "String" and n != "some" {
+                            target = n
+                        }
+                    }
+                    for n in scen {
+                        if not mapping.contains(n) {
+                            mapping.insert(n.copy(), target.copy())
+                            order.push(n.copy())
+                        }
+                    }
+                    break
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+
+    var funcs = Map<String, Steps>()
+    var comment: List<String> = []
+    var k: usize = 0
+    while k < lines.len() {
+        let raw = lines[k].copy()
+        if raw.starts_with("//") {
+            comment.push(raw.trim_prefix("//").trim().copy())
+            k += 1
+            continue
+        }
+        if let c = fn_re.captures(raw) {
+            let name = c.get(1) ?? String()
+            var cmds: List<String> = []
+            var calls: List<String> = []
+            var m = k + 1
+            while m < lines.len() and lines[m] != "\}" {
+                let body = lines[m].copy()
+                if let t = tuple_re.captures(body) {
+                    cmds.push(unescape(t.get(1) ?? String()))
+                } else {
+                    for l in lit_re.captures_all(body) {
+                        let s = l.get(1) ?? String()
+                        if s.len() > 2 {
+                            cmds.push(unescape(s))
+                        }
+                    }
+                }
+                for z in call_re.captures_all(body) {
+                    let zn = z.get(1) ?? String()
+                    if zn != name and not calls.contains(zn.copy()) {
+                        calls.push(zn.copy())
+                    }
+                }
+                m += 1
+            }
+            funcs.insert(name.copy(), Steps { comment: comment.join(" "), cmds: cmds, calls: calls })
+            comment = []
+            k = m + 1
+            continue
+        }
+        comment = []
+        k += 1
+    }
+
+    // A configuration's lines are those since the last configuration added, without the names of
+    // the sessions a loop adds, which would name each other's words.
+    var conf = Map<String, String>()
+    var block: List<String> = []
+    for raw in config_text.lines() {
+        block.push(raw.trim().copy())
+        if not raw.contains("out.insert(") {
+            continue
+        }
+        var text = block.join("\n")
+        var named: List<String> = []
+        for l in lit_re.captures_all(text) {
+            let s = l.get(1) ?? String()
+            if mapping.contains(s) and not named.contains(s.copy()) {
+                named.push(s.copy())
+            }
+        }
+        for n in named {
+            text = text.replace("\"{n}\"", "\"\"")
+        }
+        for n in named {
+            conf.insert(n.copy(), text.copy())
+        }
+        block = []
+    }
+
+    var out = Sessions { names: [], texts: [], commands: [] }
+    for s in order {
+        let f = if let mf = mapping.find(s) { mf.copy() } else { String() }
+        var text = String()
+        var cmds: List<String> = []
+        if let fx = funcs.find(f) {
+            text.push_str(fx.comment)
+            text.push_str("\n")
+            for c in fx.cmds {
+                cmds.push(c.copy())
+            }
+            for callee in fx.calls {
+                if let g = funcs.find(callee) {
+                    for c in g.cmds {
+                        cmds.push(c.copy())
+                    }
+                }
+            }
+        }
+        for c in cmds {
+            text.push_str(c)
+            text.push_str("\n")
+        }
+        if let cc = conf.find(s) {
+            text.push_str(cc)
+        }
+        out.names.push(s.copy())
+        out.texts.push(text)
+        out.commands.push(cmds)
+    }
+    return out
+}
+
+// ---- Words
+
+fn is_word(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'/'
+}
+
+/// The text's words, lowercased: runs of letters, digits, `_` and `/`, without a `/` at either end.
+fn words(text: String) -> List<String> {
+    var out: List<String> = []
+    var start: usize = 0
+    var inside = false
+    var i: usize = 0
+    while i <= text.len() {
+        let w = i < text.len() and is_word(text.byte_at(i))
+        if w and not inside {
+            start = i
+            inside = true
+        } else if not w and inside {
+            let low = text[start..i].to_lower_root()
+            let t = low.trim_prefix("/").trim_suffix("/").copy()
+            if not t.is_empty() {
+                out.push(t)
+            }
+            inside = false
+        }
+        i += 1
+    }
+    return out
+}
+
+/// What a text's words count as: each word, each part of a path, the word less a plural ending,
+/// and each run of two or three words joined with `_`, as prose names `oak_door` "oak door".
+fn forms(ws: List<String>) -> List<String> {
+    var out: List<String> = []
+    var k: usize = 0
+    while k < ws.len() {
+        let w = ws[k].copy()
+        out.push(w.copy())
+        if w.contains("/") {
+            for p in w.split("/") {
+                if not p.is_empty() {
+                    out.push(p.copy())
+                }
+            }
+        }
+        if w.len() > 3 and w.ends_with("s") {
+            out.push(w[..w.len() - 1].copy())
+            if w.ends_with("es") {
+                out.push(w[..w.len() - 2].copy())
+            }
+            if w.ends_with("ies") {
+                var y = w[..w.len() - 3].copy()
+                y.push_str("y")
+                out.push(y)
+            }
+        }
+        if k + 1 < ws.len() {
+            out.push("{w}_{ws[k + 1]}")
+            if k + 2 < ws.len() {
+                out.push("{w}_{ws[k + 1]}_{ws[k + 2]}")
+            }
+        }
+        k += 1
+    }
+    return out
+}
+
+fn add_to(index: mut Map<String, List<usize>>, key: String, at: usize) {
+    if let l = mut index.find(key) {
+        if l[l.len() - 1] != at {
+            l.push(at)
+        }
+    } else {
+        index.insert(key.copy(), [at])
+    }
+}
+
+fn is_ident(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'.' or b == b'/'
+}
+
+/// Counts the identifiers in source text as written, each dotted name whole and in parts, as a
+/// sound event `entity.fox.eat` is named.
+fn count_idents(text: String, counts: mut Map<String, i32>) {
+    var start: usize = 0
+    var inside = false
+    var i: usize = 0
+    while i <= text.len() {
+        let w = i < text.len() and is_ident(text.byte_at(i))
+        if w and not inside {
+            start = i
+            inside = true
+        } else if not w and inside {
+            let run = text[start..i].trim_prefix(".").trim_suffix(".").trim_prefix("/").trim_suffix("/").replace("/", ".")
+            var parts: List<String> = []
+            if run.contains(".") {
+                parts = run.split(".")
+                if parts.len() >= 2 and not parts.any(|p| p.is_empty()) {
+                    bump(mut counts, run.copy())
+                }
+            } else {
+                parts.push(run.copy())
+            }
+            for p in parts {
+                if not p.is_empty() {
+                    bump(mut counts, p.copy())
+                }
+            }
+            inside = false
+        }
+        i += 1
+    }
+}
+
+fn bump(counts: mut Map<String, i32>, key: String) {
+    if let n = mut counts.find(key) {
+        n += 1
+    } else {
+        counts.insert(key.copy(), 1)
+    }
+}
+
+// ---- Reading vanilla's data
+
+fn read_json(p: String) -> Json {
+    let text = match read_text(p) {
+        ok(t) => t ?? String(),
+        err(_) => String(),
+    }
+    return match parse(text) {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+}
+
+fn str_at(j: Json, key: str) -> String {
+    if let Json.Object(m) = j {
+        if let v = m.find(key) {
+            return v.as_str() ?? String()
+        }
+    }
+    return String()
+}
+
+fn bare(s: String) -> String {
+    return s.trim_prefix("minecraft:").copy()
+}
+
+/// A built-in registry's entries, from reports/registries.json, without `minecraft:`.
+fn registry(regs: Json, name: str) -> List<String> {
+    var out: List<String> = []
+    if let Json.Object(all) = regs {
+        if let reg = all.find(name) {
+            if let Json.Object(r) = reg {
+                if let e = r.find("entries") {
+                    if let Json.Object(entries) = e {
+                        for (k, _) in entries {
+                            out.push(bare(k))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// The JSON files under a folder, as paths from it without `.json`, sorted.
+fn data_files(dir: String) -> List<String> {
+    let base = dir.replace("\\", "/")
+    var out: List<String> = []
+    match walk(base) {
+        ok(es) => {
+            for e in es {
+                let p = e.path.replace("\\", "/")
+                if p.ends_with(".json") and p.len() > base.len() + 6 {
+                    out.push(p[base.len() + 1..p.len() - 5].copy())
+                }
+            }
+        },
+        err(_) => {},
+    }
+    out.sort()
+    return out
+}
+
+fn last_part(path: String, sep: str) -> String {
+    let parts = path.split(sep)
+    return parts[parts.len() - 1].copy()
+}
+
+/// The word a block or item's family goes by, which Calcite's code may name instead of it:
+/// `door` for `oak_door`.
+fn family(id: String) -> List<String> {
+    var out: List<String> = [id.copy()]
+    let last = last_part(id, "_")
+    if last != id and last.len() > 2 and last != "block" {
+        out.push(last)
+    }
+    return out
+}
+
+fn among(xs: List<str>, s: String) -> bool {
+    for x in xs {
+        if s == x {
+            return true
+        }
+    }
+    return false
+}
+
+fn operator_only(id: String) -> bool {
+    let ops: List<str> = ["command_block", "chain_command_block", "repeating_command_block", "command_block_minecart", "structure_block", "structure_void", "jigsaw", "barrier", "light", "debug_stick", "test_block", "test_instance_block", "knowledge_book"]
+    return among(ops, id)
+}
+
+fn summary_of(names: List<String>, most: usize) -> String {
+    if names.len() <= most {
+        return names.join(", ")
+    }
+    var head: List<String> = []
+    var i: usize = 0
+    while i < most {
+        head.push(names[i].copy())
+        i += 1
+    }
+    return "{head.join(", ")} +{names.len() - most}"
+}
+
+// ---- Blocks, items, entities and the registries read the same way
+
+/// The class each block or item is made as, from vanilla's `Blocks` or `Items`, by its ID: empty
+/// where it's the plain `Block`, `Item` or `BlockItem`, which do nothing of their own.
+fn classes_of(text: String, decl: str) -> Map<String, String> ! Error {
+    var out = Map<String, String>()
+    var made_re = Regex.new(#"(\w+)::new|new (\w+)\("#)!
+    let parts = text.split("public static final ")
+    var i: usize = 1
+    while i < parts.len() {
+        let p = parts[i].copy()
+        // A colour or copper collection registers a block or item for each colour or stage, which
+        // `class_for` finds by the collection's name, kept with a `*`.
+        var key = String()
+        if p.starts_with("{decl} ") {
+            key = p.split(" ")[1].to_lower_root()
+        } else if p.starts_with("ColorCollection<{decl}> ") or p.starts_with("WeatheringCopperCollection<{decl}> ") {
+            key = "*{p.split(" ")[1].to_lower_root()}"
+        }
+        if not key.is_empty() {
+            var cls = String()
+            if let c = made_re.captures(p) {
+                cls = c.get(1) ?? (c.get(2) ?? String())
+            }
+            if cls == "Block" or cls == "Item" or cls == "BlockItem" {
+                cls = String()
+            }
+            out.insert(key, cls)
+        }
+        i += 1
+    }
+    return out
+}
+
+/// The class a block or item ID is made as: its own registration's, or that of the longest-named
+/// colour or copper collection whose name it ends with; empty for the plain class.
+fn class_for(id: String, classes: Map<String, String>) -> String {
+    if let c = classes.find(id) {
+        return c.copy()
+    }
+    var best = String()
+    var best_len: usize = 0
+    for (k, v) in classes {
+        if not k.starts_with("*") {
+            continue
+        }
+        let name = k.trim_prefix("*").copy()
+        let short = name.trim_prefix("dyed_").copy()
+        for s in [name, short] {
+            if (id == s or id.ends_with("_{s}")) and s.len() > best_len {
+                best = v.copy()
+                best_len = s.len()
+            }
+        }
+    }
+    return best
+}
+
+fn blocks(datagen: String, set_props: Map<String, List<String>>, classes: Map<String, String>) -> List<Entry> {
+    let j = read_json("{datagen}/reports/blocks.json")
+    var es: List<Entry> = []
+    if let Json.Object(all) = j {
+        for (k, v) in all {
+            let id = bare(k)
+            var parts: List<String> = []
+            var props: List<String> = []
+            var states: usize = 0
+            if let Json.Object(b) = v {
+                if let p = b.find("properties") {
+                    if let Json.Object(ps) = p {
+                        for (pn, pv) in ps {
+                            parts.push("{pn} {pv.len()}")
+                            props.push(pn.copy())
+                        }
+                    }
+                }
+                if let s = b.find("states") {
+                    states = s.len()
+                }
+            }
+            let cls = class_for(id, classes)
+            var detail = if cls.is_empty() { String("Block") } else { cls.copy() }
+            if parts.is_empty() {
+                detail.push_str("; 1 state")
+            } else {
+                detail.push_str("; {parts.join(", ")}; {states} states")
+            }
+            if let set = set_props.find(id) {
+                var named: List<String> = []
+                for p in set {
+                    if props.contains(p.copy()) {
+                        named.push(p.copy())
+                    }
+                }
+                if not named.is_empty() {
+                    detail.push_str("; sessions set {named.join(", ")}")
+                }
+            }
+            let names = family(id)
+            var code: List<String> = []
+            if not cls.is_empty() {
+                code.push(cls.copy())
+            }
+            var e = entry(id.copy(), detail, [id.copy()], names)
+            e.code = code
+            e.plain = cls.is_empty()
+            e.class_name = if cls.is_empty() { String("Block") } else { cls.copy() }
+            if operator_only(id) {
+                e.seen = String("L")
+            }
+            es.push(e)
+        }
+    }
+    return es
+}
+
+fn plain(ids: List<String>) -> List<Entry> {
+    var es: List<Entry> = []
+    for id in ids {
+        es.push(entry(id.copy(), String(), [id.copy()], [id.copy()]))
+    }
+    return es
+}
+
+fn items(ids: List<String>, classes: Map<String, String>, block_ids: Set<String>) -> List<Entry> {
+    var es: List<Entry> = []
+    for id in ids {
+        let cls = class_for(id, classes)
+        let names = family(id)
+        var code: List<String> = []
+        if not cls.is_empty() {
+            code.push(cls.copy())
+        }
+        let made = if not cls.is_empty() { cls.copy() } else if block_ids.contains(id) { String("BlockItem") } else { String("Item") }
+        var e = entry(id.copy(), made.copy(), [id.copy()], names)
+        e.code = code
+        e.plain = cls.is_empty()
+        e.class_name = made
+        if operator_only(id) {
+            e.seen = String("L")
+        }
+        es.push(e)
+    }
+    return es
+}
+
+// ---- Commands
+
+struct Node {
+    name: String
+    label: String
+    literal: bool
+    parser: String
+    greedy: bool
+    executable: bool
+    redirect: String
+    to_root: bool
+    target: usize
+    children: List<usize>
+}
+
+fn add_node(nodes: mut List<Node>, name: String, prefix: String, j: Json) -> usize {
+    let idx = nodes.len()
+    let kind = str_at(j, "type")
+    let literal = kind == "literal"
+    let shown = if literal or name.is_empty() { name.copy() } else { "<{name}>" }
+    let label = if prefix.is_empty() { shown.copy() } else { "{prefix} {shown}" }
+    var n = Node { name: name.copy(), label: label.copy(), literal: literal, parser: str_at(j, "parser"), greedy: false, executable: false, redirect: String(), to_root: false, target: 0, children: [] }
+    var has_children = false
+    if let Json.Object(m) = j {
+        if let x = m.find("executable") {
+            n.executable = x.as_bool() ?? false
+        }
+        if let r = m.find("redirect") {
+            var parts: List<String> = []
+            if let Json.Array(rs) = r {
+                for p in rs {
+                    parts.push(p.as_str() ?? String())
+                }
+            }
+            n.redirect = parts.join(" ")
+        }
+        if let p = m.find("properties") {
+            if str_at(p, "type") == "greedy" {
+                n.greedy = true
+            }
+        }
+        has_children = m.contains("children")
+    }
+    if n.parser == "minecraft:message" {
+        n.greedy = true
+    }
+    n.to_root = literal and not has_children and not n.executable and n.redirect.is_empty()
+    nodes.push(n)
+    if let Json.Object(m) = j {
+        if let c = m.find("children") {
+            if let Json.Object(kids) = c {
+                for (k, v) in kids {
+                    let child = add_node(mut nodes, k.copy(), label.copy(), v)
+                    nodes[idx].children.push(child)
+                }
+            }
+        }
+    }
+    return idx
+}
+
+/// How many of the tokens from `i` an argument takes, or 0 if too few are left.
+fn width(n: Node, left: usize) -> usize {
+    if n.greedy {
+        return left
+    }
+    var k: usize = 1
+    if n.parser == "minecraft:block_pos" or n.parser == "minecraft:vec3" {
+        k = 3
+    } else if n.parser == "minecraft:vec2" or n.parser == "minecraft:rotation" or n.parser == "minecraft:column_pos" {
+        k = 2
+    }
+    return if k > left { 0 } else { k }
+}
+
+/// Parses the tokens from `i` through node `at`'s children. On a parse that ends at an executable
+/// node, the nodes it passed whose paths the checklist lists are in `hits`.
+fn walk_from(nodes: List<Node>, at: usize, toks: List<String>, i: usize, hits: mut List<usize>, depth: i32) -> bool {
+    if depth > 40 {
+        return false
+    }
+    for c in nodes[at].children {
+        var used: usize = 0
+        if nodes[c].literal {
+            if i < toks.len() and toks[i] == nodes[c].name {
+                used = 1
+            }
+        } else if i < toks.len() {
+            used = width(nodes[c], toks.len() - i)
+        }
+        if used == 0 {
+            continue
+        }
+        let j = i + used
+        let mark = hits.len()
+        if j == toks.len() and nodes[c].executable {
+            hits.push(c)
+            return true
+        }
+        if not nodes[c].redirect.is_empty() or nodes[c].to_root {
+            if j < toks.len() {
+                hits.push(c)
+                if walk_from(nodes, nodes[c].target, toks, j, mut hits, depth + 1) {
+                    return true
+                }
+            }
+        } else if j < toks.len() {
+            if walk_from(nodes, c, toks, j, mut hits, depth + 1) {
+                return true
+            }
+        }
+        while hits.len() > mark {
+            _ = hits.pop()
+        }
+    }
+    return false
+}
+
+/// A command's arguments, split at spaces outside quotes and brackets.
+fn command_tokens(cmd: String) -> List<String> {
+    var out: List<String> = []
+    var depth = 0
+    var quote: u8 = 0
+    var start: usize = 0
+    var inside = false
+    var i: usize = 0
+    while i < cmd.len() {
+        let b = cmd.byte_at(i)
+        if quote != 0 {
+            if b == b'\\' {
+                i += 2
+                continue
+            }
+            if b == quote {
+                quote = 0
+            }
+        } else if b == b' ' and depth == 0 {
+            if inside {
+                out.push(cmd[start..i].copy())
+                inside = false
+            }
+        } else {
+            if not inside {
+                start = i
+                inside = true
+            }
+            if b == b'"' or b == b'\'' {
+                quote = b
+            } else if b == b'[' or b == b'\{' or b == b'(' {
+                depth += 1
+            } else if (b == b']' or b == b'\}' or b == b')') and depth > 0 {
+                depth -= 1
+            }
+        }
+        i += 1
+    }
+    if inside and start < cmd.len() {
+        out.push(cmd[start..].copy())
+    }
+    return out
+}
+
+struct Commands {
+    entries: List<Entry>
+    parsed: usize
+    unparsed: usize
+}
+
+fn commands(datagen: String, sessions: Sessions, dedicated: Json) -> Commands {
+    let j = read_json("{datagen}/reports/commands.json")
+    var nodes: List<Node> = []
+    _ = add_node(mut nodes, String(), String(), j)
+    // Redirects name a path from the root; `run` goes back to the root.
+    var k: usize = 0
+    while k < nodes.len() {
+        if not nodes[k].redirect.is_empty() {
+            var at: usize = 0
+            for part in nodes[k].redirect.split(" ") {
+                for c in nodes[at].children {
+                    if nodes[c].name == part {
+                        at = c
+                    }
+                }
+            }
+            nodes[k].target = at
+        }
+        k += 1
+    }
+    // The data generator's tree has the commands only an integrated server has, `publish` too;
+    // the dedicated server's, which oracle/datagen/command_tree.calx writes, has the ones it runs.
+    var roots = Set<String>()
+    if let Json.Object(m) = dedicated {
+        if let ns = m.find("nodes") {
+            if let Json.Array(arr) = ns {
+                if let Json.Object(root) = arr[0] {
+                    if let kids = root.find("children") {
+                        if let Json.Array(ks) = kids {
+                            for kid in ks {
+                                let at = kid.as_u64() ?? 0
+                                roots.insert(str_at(arr[usize.wrap(at)], "name"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var by_node = Map<usize, List<usize>>()
+    var parsed: usize = 0
+    var unparsed: usize = 0
+    var si: usize = 0
+    while si < sessions.names.len() {
+        // `#all` runs several commands in one tick, split at `;`.
+        var each: List<String> = []
+        for whole in sessions.commands[si] {
+            if whole.starts_with("#all ") {
+                for part in whole.trim_prefix("#all ").split(";") {
+                    each.push(part.copy())
+                }
+            } else {
+                each.push(whole.copy())
+            }
+        }
+        for cmd in each {
+            let toks = command_tokens(cmd.trim_prefix("/").trim().copy())
+            if toks.is_empty() or not roots.contains(toks[0]) {
+                continue
+            }
+            var hits: List<usize> = []
+            if walk_from(nodes, 0, toks, 0, mut hits, 0) {
+                parsed += 1
+                for h in hits {
+                    if let l = mut by_node.find(h) {
+                        if l[l.len() - 1] != si {
+                            l.push(si)
+                        }
+                    } else {
+                        by_node.insert(h, [si])
+                    }
+                }
+            } else {
+                unparsed += 1
+            }
+        }
+        si += 1
+    }
+    var es: List<Entry> = []
+    var n: usize = 1
+    while n < nodes.len() {
+        let node = nodes[n].copy()
+        var id = String()
+        if not node.redirect.is_empty() {
+            id = "{node.label} → {node.redirect}"
+        } else if node.to_root {
+            id = "{node.label} → a command"
+        } else if node.executable {
+            id = node.label.copy()
+        }
+        // A game rule's literal with `minecraft:` is the same rule as the one without.
+        let words_of = node.label.split(" ")
+        if not id.is_empty() and roots.contains(words_of[0]) and not node.label.contains(" minecraft:") {
+            var lits: List<String> = []
+            for w in words_of {
+                if not w.starts_with("<") {
+                    lits.push(w.copy())
+                }
+            }
+            var last = lits[0].copy()
+            for w in lits {
+                if w.byte_at(0) >= b'a' and w.byte_at(0) <= b'z' {
+                    last = w.copy()
+                }
+            }
+            var e = entry(id, String(), [], [last])
+            if let l = by_node.find(n) {
+                e.sessions = l.copy()
+            }
+            es.push(e)
+        }
+        n += 1
+    }
+    return Commands { entries: es, parsed: parsed, unparsed: unparsed }
+}
+
+// ---- Loot tables, advancements, recipes, enchantments and trades
+
+fn loot_tables(data: String) -> List<Entry> ! Error {
+    var uses_re = Regex.new(#"\"(?:function|condition|type)\": \"minecraft:([a-z_]+)\""#)!
+    var es: List<Entry> = []
+    let whose: List<str> = ["blocks", "entities", "shearing", "brush", "carve", "harvest", "till", "charged_creeper"]
+    for p in data_files("{data}/loot_table") {
+        let segs = p.split("/")
+        var keys: List<String> = [p.copy()]
+        if segs.len() >= 2 and among(whose, segs[0]) {
+            keys.push(segs[1].copy())
+        } else {
+            keys.push(segs[segs.len() - 1].copy())
+        }
+        var e = entry(p.copy(), String(), keys, [p.copy()])
+        let text = read_text("{data}/loot_table/{p}.json")! ?? String()
+        for c in uses_re.captures_all(text) {
+            let u = c.get(1) ?? String()
+            if not e.uses.contains(u.copy()) {
+                e.uses.push(u)
+            }
+        }
+        if segs[0] == "archaeology" or segs[0] == "brush" {
+            e.also = [String("brush")]
+        } else if segs[0] == "shearing" or segs[0] == "carve" {
+            e.also = [String("shears")]
+        }
+        es.push(e)
+    }
+    return es
+}
+
+struct Advancements {
+    entries: List<Entry>
+    by_trigger: Map<String, List<String>>
+}
+
+fn advancements(data: String) -> Advancements {
+    var es: List<Entry> = []
+    var by_trigger = Map<String, List<String>>()
+    for p in data_files("{data}/advancement") {
+        if p.starts_with("recipes/") {
+            continue
+        }
+        let j = read_json("{data}/advancement/{p}.json")
+        var triggers: List<String> = []
+        if let Json.Object(m) = j {
+            if let c = m.find("criteria") {
+                if let Json.Object(cs) = c {
+                    for (_, v) in cs {
+                        let t = bare(str_at(v, "trigger"))
+                        if not t.is_empty() and not triggers.contains(t.copy()) {
+                            triggers.push(t.copy())
+                        }
+                    }
+                }
+            }
+        }
+        for t in triggers {
+            if let l = mut by_trigger.find(t) {
+                l.push(p.copy())
+            } else {
+                by_trigger.insert(t.copy(), [p.copy()])
+            }
+        }
+        es.push(entry(p.copy(), triggers.join(", "), [p.copy()], [p.copy(), last_part(p, "/")]))
+    }
+    return Advancements { entries: es, by_trigger: by_trigger }
+}
+
+fn stations(kind: String) -> List<String> {
+    if kind.starts_with("crafting") {
+        return ["crafting_table", "crafter", "crafting", "craft"]
+    }
+    if kind == "smelting" {
+        return ["furnace"]
+    }
+    if kind == "blasting" {
+        return ["blast_furnace"]
+    }
+    if kind == "smoking" {
+        return ["smoker"]
+    }
+    if kind == "campfire_cooking" {
+        return ["campfire", "soul_campfire"]
+    }
+    if kind == "stonecutting" {
+        return ["stonecutter"]
+    }
+    if kind.starts_with("smithing") {
+        return ["smithing_table", "smithing"]
+    }
+    return []
+}
+
+struct Recipes {
+    entries: List<Entry>
+    types: List<Entry>
+}
+
+fn recipes(data: String, serializers: List<String>) -> Recipes {
+    var es: List<Entry> = []
+    var results_by_type = Map<String, List<String>>()
+    var counts = Map<String, i32>()
+    for p in data_files("{data}/recipe") {
+        let j = read_json("{data}/recipe/{p}.json")
+        let kind = bare(str_at(j, "type"))
+        var result = String()
+        if let Json.Object(m) = j {
+            if let r = m.find("result") {
+                result = bare(r.as_str() ?? str_at(r, "id"))
+            }
+        }
+        let shown = if result.is_empty() { kind.copy() } else { "{kind} → {result}" }
+        let key = if result.is_empty() { p.copy() } else { result.copy() }
+        var e = entry(p.copy(), shown, [key.copy()], [p.copy()])
+        e.also = stations(kind)
+        es.push(e)
+        bump(mut counts, kind.copy())
+        if let l = mut results_by_type.find(kind) {
+            if not l.contains(key.copy()) {
+                l.push(key.copy())
+            }
+        } else {
+            results_by_type.insert(kind.copy(), [key.copy()])
+        }
+    }
+    var types: List<Entry> = []
+    for s in serializers {
+        let n = counts.get(s) ?? 0
+        var keys: List<String> = [s.copy()]
+        if let l = results_by_type.find(s) {
+            for r in l {
+                keys.push(r.copy())
+            }
+        }
+        var e = entry(s.copy(), "{n} recipes", keys, [s.copy()])
+        e.also = stations(s)
+        types.push(e)
+    }
+    return Recipes { entries: es, types: types }
+}
+
+struct Enchantments {
+    entries: List<Entry>
+    components: List<Entry>
+}
+
+fn enchantments(data: String, component_ids: List<String>) -> Enchantments {
+    var es: List<Entry> = []
+    var users = Map<String, List<String>>()
+    for p in data_files("{data}/enchantment") {
+        let j = read_json("{data}/enchantment/{p}.json")
+        var effects: List<String> = []
+        if let Json.Object(m) = j {
+            if let fx = m.find("effects") {
+                effects = fx.keys()
+            }
+        }
+        var shown: List<String> = []
+        for f in effects {
+            let b = bare(f)
+            shown.push(b.copy())
+            if let l = mut users.find(b) {
+                l.push(p.copy())
+            } else {
+                users.insert(b.copy(), [p.copy()])
+            }
+        }
+        es.push(entry(p.copy(), shown.join(", "), [p.copy()], [p.copy()]))
+    }
+    var comps: List<Entry> = []
+    for c in component_ids {
+        var keys: List<String> = [c.copy()]
+        var detail = String("no enchantment uses it")
+        if let l = users.find(c) {
+            for u in l {
+                keys.push(u.copy())
+            }
+            detail = summary_of(l.copy(), 6)
+        }
+        comps.push(entry(c.copy(), detail, keys, [c.copy()]))
+    }
+    return Enchantments { entries: es, components: comps }
+}
+
+fn trade_sets(data: String) -> List<Entry> {
+    var es: List<Entry> = []
+    for p in data_files("{data}/trade_set") {
+        let j = read_json("{data}/trade_set/{p}.json")
+        let prof = p.split("/")[0].copy()
+        var amount = String()
+        if let Json.Object(m) = j {
+            if let a = m.find("amount") {
+                amount = "{a} trades"
+            }
+        }
+        es.push(entry(p.copy(), amount, [prof.copy()], [p.copy()]))
+    }
+    return es
+}
+
+fn trades(data: String, functions: List<String>) -> List<Entry> ! Error {
+    var type_re = Regex.new(#"\"(?:type|function)\": \"minecraft:([a-z_]+)\""#)!
+    var es: List<Entry> = []
+    for p in data_files("{data}/villager_trade") {
+        let j = read_json("{data}/villager_trade/{p}.json")
+        let prof = p.split("/")[0].copy()
+        var gives = String()
+        var wants = String()
+        if let Json.Object(m) = j {
+            if let g = m.find("gives") {
+                gives = bare(str_at(g, "id"))
+            }
+            if let w = m.find("wants") {
+                wants = bare(str_at(w, "id"))
+            }
+        }
+        let key = if gives.is_empty() { prof.copy() } else { gives.copy() }
+        var e = entry(p.copy(), "{wants} → {gives}", [key], [p.copy()])
+        e.also = [prof]
+        // What kind of trade it is: the loot functions that make what it gives, and what else it
+        // asks or checks.
+        let text = read_text("{data}/villager_trade/{p}.json")! ?? String()
+        for c in type_re.captures_all(text) {
+            let t = c.get(1) ?? String()
+            if functions.contains(t.copy()) and not e.uses.contains(t.copy()) {
+                e.uses.push(t)
+            }
+        }
+        for k in ["additional_wants", "merchant_predicate", "double_trade_price_enchantments"] {
+            if text.contains("\"{k}\"") {
+                e.uses.push(String(k))
+            }
+        }
+        if e.uses.is_empty() {
+            e.uses.push(String("plain"))
+        }
+        es.push(e)
+    }
+    return es
+}
+
+/// One entry per kind of trade, covered when a session names a profession that has one.
+fn trade_kinds(all: List<Entry>) -> List<Entry> {
+    var kinds: List<String> = []
+    for t in all {
+        for u in t.uses {
+            if not kinds.contains(u.copy()) {
+                kinds.push(u.copy())
+            }
+        }
+    }
+    kinds.sort()
+    var out: List<Entry> = []
+    for k in kinds {
+        var profs: List<String> = []
+        var n = 0
+        for t in all {
+            if t.uses.contains(k.copy()) {
+                n += 1
+                if not profs.contains(t.also[0].copy()) {
+                    profs.push(t.also[0].copy())
+                }
+            }
+        }
+        out.push(entry(k.copy(), "{n} trades: {summary_of(profs.copy(), 6)}", profs, [k.copy()]))
+    }
+    return out
+}
+
+fn with_detail(data: String, folder: str, field: str) -> List<Entry> {
+    var es: List<Entry> = []
+    for p in data_files("{data}/{folder}") {
+        let j = read_json("{data}/{folder}/{p}.json")
+        let d = bare(str_at(j, field))
+        var keys: List<String> = [p.copy()]
+        if field == "feature" and not d.is_empty() {
+            keys.push(d.copy())
+        }
+        var e = entry(p.copy(), d.copy(), keys, [p.copy()])
+        e.code = [d]
+        es.push(e)
+    }
+    return es
+}
+
+/// The particles the server sends, as far as the decompiled source shows: those named within
+/// three lines after a `sendParticles` call starts, or in an enchantment's effects. The others
+/// only a client spawns, from an entity or level event or as it draws a block.
+fn sent_particles(decompiled: String, data: String) -> Set<String> ! Error {
+    var out = Set<String>()
+    var type_re = Regex.new(#"ParticleTypes\.([A-Z0-9_]+)"#)!
+    match walk("{decompiled}/net/minecraft") {
+        ok(es) => {
+            for e in es {
+                let p = e.path.replace("\\", "/")
+                if not p.ends_with(".java") {
+                    continue
+                }
+                let text = read_text(p)! ?? String()
+                if not text.contains("sendParticles") {
+                    continue
+                }
+                let lines = text.lines()
+                var after: usize = 99
+                for line in lines {
+                    if line.contains("sendParticles") {
+                        after = 0
+                    }
+                    if after <= 3 {
+                        for c in type_re.captures_all(line) {
+                            out.insert((c.get(1) ?? String()).to_lower_root())
+                        }
+                    }
+                    after += 1
+                }
+            }
+        },
+        err(_) => {},
+    }
+    var id_re = Regex.new(#""minecraft:([a-z0-9_]+)""#)!
+    for p in data_files("{data}/enchantment") {
+        let text = read_text("{data}/enchantment/{p}.json")! ?? String()
+        if text.contains("spawn_particles") {
+            for c in id_re.captures_all(text) {
+                out.insert(c.get(1) ?? String())
+            }
+        }
+    }
+    return out
+}
+
+// ---- Mob AI, from the decompiled server
+
+struct Ai {
+    goals: List<Entry>
+    behaviours: List<Entry>
+    /// Each entity type's class, by its ID.
+    entity_class: Map<String, String>
+}
+
+fn ancestry(name: String, parent: Map<String, String>) -> List<String> {
+    var out: List<String> = [name.copy()]
+    var cur = name.copy()
+    var n = 0
+    while n < 40 {
+        let next = if let p = parent.find(cur) { p.copy() } else { String() }
+        if next.is_empty() or out.contains(next.copy()) {
+            break
+        }
+        out.push(next.copy())
+        cur = next
+        n += 1
+    }
+    return out
+}
+
+fn add_ids(m: mut Map<String, List<String>>, key: String, ids: List<String>) {
+    if let l = mut m.find(key) {
+        for id in ids {
+            if not l.contains(id.copy()) {
+                l.push(id.copy())
+            }
+        }
+    } else {
+        m.insert(key.copy(), ids.copy())
+    }
+}
+
+fn ai(decompiled: String) -> Ai ! Error {
+    let base = "{decompiled}/net/minecraft/world/entity".replace("\\", "/")
+    var rels: List<String> = []
+    var texts: List<String> = []
+    match walk(base) {
+        ok(es) => {
+            for e in es {
+                let p = e.path.replace("\\", "/")
+                if p.ends_with(".java") {
+                    rels.push(p[base.len() + 1..].copy())
+                    texts.push(read_text(p)! ?? String())
+                }
+            }
+        },
+        err(_) => {},
+    }
+    var class_re = Regex.new(#"\b(?:class|interface)\s+([A-Z]\w*)(?:<.*?>)?\s+extends\s+([A-Z]\w*)"#)!
+    var name_re = Regex.new(#"\b(?:class|interface)\s+([A-Z]\w*)"#)!
+    var parent = Map<String, String>()
+    var implements_control = Set<String>()
+    var factories: List<String> = []
+    var i: usize = 0
+    while i < rels.len() {
+        let stem = last_part(rels[i], "/").trim_suffix(".java").copy()
+        for line in texts[i].lines() {
+            if not line.contains("class ") and not line.contains("interface ") {
+                continue
+            }
+            if let c = class_re.captures(line) {
+                parent.insert(c.get(1) ?? String(), c.get(2) ?? String())
+            }
+            if line.contains("implements") and line.contains("BehaviorControl") {
+                if let c = name_re.captures(line) {
+                    implements_control.insert(c.get(1) ?? String())
+                }
+            }
+        }
+        let skip = stem.ends_with("Ai") or stem.ends_with("GoalPackages") or stem.ends_with("Sensor") or stem.ends_with("Utils") or rels[i].contains("ai/behavior/declarative/") or rels[i].contains("ai/goal/")
+        if not skip and texts[i].contains("static") and (texts[i].contains("BehaviorControl<") or texts[i].contains("OneShot<")) and texts[i].contains("create(") {
+            factories.push(stem.copy())
+        }
+        i += 1
+    }
+
+    // Each entity type's class and the IDs registered with it.
+    var consts = Map<String, String>()
+    var types_text = String()
+    var t: usize = 0
+    while t < rels.len() {
+        if rels[t] == "EntityTypeIds.java" {
+            var create_re = Regex.new(#"(\w+) = create\("([a-z0-9_]+)"\)"#)!
+            for c in create_re.captures_all(texts[t]) {
+                consts.insert(c.get(1) ?? String(), c.get(2) ?? String())
+            }
+        }
+        if rels[t] == "EntityTypes.java" {
+            types_text = texts[t].copy()
+        }
+        t += 1
+    }
+    var reg_re = Regex.new(#"EntityType<(\w+)> (\w+) = register\("#)!
+    var owner_ids = Map<String, List<String>>()
+    var entity_class = Map<String, String>()
+    for c in reg_re.captures_all(types_text) {
+        let cls = c.get(1) ?? String()
+        let constant = c.get(2) ?? String()
+        let id = if let x = consts.find(constant) { x.copy() } else { constant.to_lower_root() }
+        entity_class.insert(id.copy(), cls.copy())
+        for a in ancestry(cls, parent) {
+            add_ids(mut owner_ids, a, [id.copy()])
+        }
+    }
+
+    // The goals and the brain's behaviours.
+    let skip_names: List<str> = ["Goal", "Behavior", "BehaviorControl", "OneShot", "GateBehavior", "RunOne", "DoNothing", "WrappedGoal"]
+    var is_goal = Set<String>()
+    var is_behaviour = Set<String>()
+    for (name, _) in parent {
+        if among(skip_names, name) {
+            continue
+        }
+        let anc = ancestry(name, parent)
+        if anc.contains(String("Goal")) {
+            is_goal.insert(name.copy())
+        } else if anc.contains(String("Behavior")) {
+            is_behaviour.insert(name.copy())
+        }
+    }
+    for name in implements_control {
+        if not among(skip_names, name) and not is_goal.contains(name) {
+            is_behaviour.insert(name.copy())
+        }
+    }
+    for name in factories {
+        if not among(skip_names, name) and not is_goal.contains(name) {
+            is_behaviour.insert(name.copy())
+        }
+    }
+
+    // Who uses each: the entities whose class is, or extends, the class of the file that names it,
+    // `PiglinAi` and `VillagerGoalPackages` counting as `Piglin` and `Villager`.
+    var users = Map<String, List<String>>()
+    var u: usize = 0
+    while u < rels.len() {
+        if rels[u].starts_with("ai/") and not rels[u].ends_with("GoalPackages.java") {
+            u += 1
+            continue
+        }
+        let stem = last_part(rels[u], "/").trim_suffix(".java").copy()
+        let owner = stem.trim_suffix("GoalPackages").trim_suffix("Ai").copy()
+        if let ids = owner_ids.find(owner) {
+            var seen_here = Map<String, i32>()
+            count_idents(texts[u], mut seen_here)
+            for (word, _) in seen_here {
+                if is_goal.contains(word) or is_behaviour.contains(word) {
+                    add_ids(mut users, word.copy(), ids.copy())
+                }
+            }
+        }
+        u += 1
+    }
+    // A goal used through a subclass is used.
+    var all_ai: List<String> = []
+    for g in is_goal {
+        all_ai.push(g.copy())
+    }
+    for b in is_behaviour {
+        all_ai.push(b.copy())
+    }
+    all_ai.sort()
+    for name in all_ai {
+        let mine = if let l = users.find(name) { l.copy() } else { List<String>() }
+        if mine.is_empty() {
+            continue
+        }
+        for a in ancestry(name, parent) {
+            if a != name and (is_goal.contains(a) or is_behaviour.contains(a)) {
+                add_ids(mut users, a.copy(), mine.copy())
+            }
+        }
+    }
+    var goals: List<Entry> = []
+    var behaviours: List<Entry> = []
+    for name in all_ai {
+        var ids = if let l = users.find(name) { l.copy() } else { List<String>() }
+        ids.sort()
+        let detail = if ids.is_empty() { String("no entity found") } else { summary_of(ids.copy(), 8) }
+        let e = entry(name.copy(), detail, ids, [name.copy()])
+        if is_goal.contains(name) {
+            goals.push(e)
+        } else {
+            behaviours.push(e)
+        }
+    }
+    return Ai { goals: goals, behaviours: behaviours, entity_class: entity_class }
+}
+
+// ---- Writing
+
+fn sessions_cell(e: Entry, names: List<String>) -> String {
+    if e.sessions.is_empty() {
+        return String("none")
+    }
+    var shown: List<String> = []
+    var i: usize = 0
+    while i < e.sessions.len() and i < 3 {
+        shown.push("`{names[e.sessions[i]]}`")
+        i += 1
+    }
+    var out = shown.join(", ")
+    if e.sessions.len() > 3 {
+        out.push_str(" +{e.sessions.len() - 3}")
+    }
+    return out
+}
+
+fn cell(s: String) -> String {
+    return s.replace("|", "\\|")
+}
+
+fn level(x: String) -> i32 {
+    return if x == "H" { 3 } else if x == "M" { 2 } else { 1 }
+}
+
+fn main() ! Error {
+    let args = Args.parse()
+    let datagen = (args.datagen ?? under("generated/26.3/datagen")).replace("\\", "/")
+    let decompiled = (args.decompiled ?? under("oracle/decompiled/26.3")).replace("\\", "/")
+    if not is_dir("{datagen}/reports") or not is_dir("{decompiled}/net") {
+        eprintln("no data generator output at {datagen} or decompiled server at {decompiled}: run calx oracle/datagen/datagen.calx, or pass --datagen and --decompiled")
+        exit(2)
+    }
+    let data = "{datagen}/data/minecraft"
+
+    let sessions = read_sessions(read_text(under("src/rig/session.calx"))! ?? String(), read_text(under("rig/runner/session_configs.calx"))! ?? String())!
+    var index = Map<String, List<usize>>()
+    var comp_index = Map<String, List<usize>>()
+    var set_props = Map<String, List<String>>()
+    var comp_re = Regex.new(#"(?:[\[,!]\s*|"|\{)(?:minecraft:)?([a-z_/]+)"?\s*[=~:\]]"#)!
+    var state_re = Regex.new(#"([a-z0-9_]+)\[([a-z_]+=[^\]]*)\]"#)!
+    var si: usize = 0
+    while si < sessions.names.len() {
+        for f in forms(words(sessions.texts[si])) {
+            add_to(mut index, f, si)
+        }
+        for c in comp_re.captures_all(sessions.texts[si]) {
+            add_to(mut comp_index, c.get(1) ?? String(), si)
+        }
+        for c in state_re.captures_all(sessions.texts[si]) {
+            let block = c.get(1) ?? String()
+            for kv in (c.get(2) ?? String()).split(",") {
+                let prop = kv.split("=")[0].trim().copy()
+                if let l = mut set_props.find(block) {
+                    if not l.contains(prop.copy()) {
+                        l.push(prop.copy())
+                    }
+                } else {
+                    set_props.insert(block.copy(), [prop.copy()])
+                }
+            }
+        }
+        si += 1
+    }
+
+    // What coverage.md names, and how often Calcite's hand-written source names each word: not
+    // the rig, the tests, or the modules a tool writes, which say "don't edit it".
+    let coverage = read_text(under("docs/parity/coverage.md"))! ?? String()
+    var cov_words = Set<String>()
+    for f in forms(words(coverage)) {
+        cov_words.insert(f.copy())
+    }
+    var cov_idents = Map<String, i32>()
+    count_idents(coverage, mut cov_idents)
+    var src_counts = Map<String, i32>()
+    let src = under("src").replace("\\", "/")
+    match walk(src) {
+        ok(es) => {
+            for e in es {
+                let p = e.path.replace("\\", "/")
+                if not p.ends_with(".calx") or p.contains("/src/rig/") or p.contains("/src/test/") {
+                    continue
+                }
+                let text = read_text(p)! ?? String()
+                var head: List<String> = []
+                for line in text.lines() {
+                    head.push(line.copy())
+                    if head.len() >= 6 {
+                        break
+                    }
+                }
+                if head.join(" ").contains("don't edit it") {
+                    continue
+                }
+                count_idents(text, mut src_counts)
+            }
+        },
+        err(_) => {},
+    }
+
+    let regs = read_json("{datagen}/reports/registries.json")
+    let cmds = commands(datagen, sessions, read_json("{datagen}/../command_tree.json"))
+    let adv = advancements(data)
+    var trigger_entries: List<Entry> = []
+    for t in registry(regs, "minecraft:trigger_type") {
+        var keys: List<String> = [t.copy()]
+        var detail = String("no advancement uses it")
+        if let l = adv.by_trigger.find(t) {
+            for a in l {
+                keys.push(a.copy())
+            }
+            detail = "{l.len()} advancements"
+        }
+        trigger_entries.push(entry(t.copy(), detail, keys, [t.copy()]))
+    }
+    let rec = recipes(data, registry(regs, "minecraft:recipe_serializer"))
+    let ench = enchantments(data, registry(regs, "minecraft:enchantment_effect_component_type"))
+    let mobai = ai(decompiled)!
+    var block_ids: List<String> = []
+    let world = "{decompiled}/net/minecraft/world"
+    let block_classes = classes_of(read_text("{world}/level/block/Blocks.java")! ?? String(), "Block")!
+    let item_classes = classes_of(read_text("{world}/item/Items.java")! ?? String(), "Item")!
+    let block_entries = blocks(datagen, set_props, block_classes)
+    for b in block_entries {
+        block_ids.push(b.id.copy())
+    }
+    var be_entries: List<Entry> = []
+    for be in registry(regs, "minecraft:block_entity_type") {
+        var keys: List<String> = [be.copy()]
+        var holders: List<String> = []
+        for b in block_ids {
+            if b == be or b.ends_with("_{be}") {
+                keys.push(b.copy())
+                holders.push(b.copy())
+            }
+        }
+        be_entries.push(entry(be.copy(), summary_of(holders, 4), keys, [be.copy()]))
+    }
+    var sound_entries: List<Entry> = []
+    for s in registry(regs, "minecraft:sound_event") {
+        let parts = s.split(".")
+        let subject = if parts.len() >= 3 and (parts[0] == "entity" or parts[0] == "block" or parts[0] == "item") { parts[1].copy() } else { parts[0].copy() }
+        sound_entries.push(entry(s.copy(), subject.copy(), [subject.copy()], [s.copy()]))
+    }
+    var component_entries = plain(registry(regs, "minecraft:data_component_type"))
+    for e in mut component_entries {
+        e.components = true
+    }
+    var block_set = Set<String>()
+    for b in block_ids {
+        block_set.insert(b.copy())
+    }
+    var entity_entries = plain(registry(regs, "minecraft:entity_type"))
+    for e in mut entity_entries {
+        e.class_name = if let c = mobai.entity_class.find(e.id) { c.copy() } else { String("?") }
+    }
+    let loot_functions = registry(regs, "minecraft:loot_function_type")
+    let trade_entries = trades(data, loot_functions.copy())!
+
+    var cats: List<Category> = []
+    cats.push(category("blocks", "Blocks", "Properties", "its ID is named", false, "H", block_entries))
+    cats.push(category("items", "Items", "Class", "its ID is named", false, "H", items(registry(regs, "minecraft:item"), item_classes, block_set)))
+    cats.push(category("entities", "Entities", "", "its ID is named", false, "H", entity_entries))
+    cats.push(category("commands", "Commands", "", "a step's command parses through it", false, "M", cmds.entries.copy()))
+    cats.push(category("game-rules", "Game rules", "", "its ID is named", false, "M", plain(registry(regs, "minecraft:game_rule"))))
+    cats.push(category("loot-tables", "Loot tables", "", "its path, or its block or entity, is named", true, "M", loot_tables(data)!))
+    cats.push(category("advancements", "Advancements", "Triggers", "its ID is named", true, "M", adv.entries.copy()))
+    cats.push(category("triggers", "Advancement triggers", "Used by", "its ID, or an advancement that uses it, is named", false, "M", trigger_entries))
+    cats.push(category("recipes", "Recipes", "Type and result", "its result is named beside its station", true, "M", rec.entries.copy()))
+    cats.push(category("recipe-types", "Recipe types", "Recipes", "its ID, or a recipe's result beside its station, is named", false, "M", rec.types.copy()))
+    cats.push(category("enchantments", "Enchantments", "Effect components", "its ID is named", false, "H", ench.entries.copy()))
+    cats.push(category("enchantment-effects", "Enchantment effect components", "Used by", "its ID, or an enchantment that uses it, is named", false, "M", ench.components.copy()))
+    cats.push(category("mob-effects", "Mob effects", "", "its ID is named", false, "H", plain(registry(regs, "minecraft:mob_effect"))))
+    cats.push(category("damage-types", "Damage types", "", "its ID is named", false, "M", plain(data_files("{data}/damage_type"))))
+    cats.push(category("goals", "Mob goals", "Entities that use it", "an entity that uses it is named", false, "H", mobai.goals.copy()))
+    cats.push(category("behaviours", "Brain behaviours", "Entities that use it", "an entity that uses it is named", false, "H", mobai.behaviours.copy()))
+    cats.push(category("block-entities", "Block entity types", "Blocks", "its ID, or a block that has one, is named", false, "M", be_entries))
+    let sent = sent_particles(decompiled, data)!
+    var particle_entries: List<Entry> = []
+    for p in registry(regs, "minecraft:particle_type") {
+        var e = entry(p.copy(), if sent.contains(p) { String("sent") } else { String("client only") }, [p.copy()], [p.copy()])
+        if not sent.contains(p) {
+            e.seen = String("L")
+        }
+        particle_entries.push(e)
+    }
+    cats.push(category("particles", "Particles", "Server", "its ID is named", false, "M", particle_entries))
+    cats.push(category("sounds", "Sound events", "Subject", "its subject (the entity, block or item) is named", false, "L", sound_entries))
+    cats.push(category("components", "Data components", "", "a step sets, removes or tests it", false, "M", component_entries))
+    cats.push(category("professions", "Villager professions", "", "its ID is named", false, "H", plain(registry(regs, "minecraft:villager_profession"))))
+    cats.push(category("trade-sets", "Trade sets", "Trades drawn", "its profession is named", true, "M", trade_sets(data)))
+    cats.push(category("trades", "Villager trades", "Wants and gives", "its item is named beside its profession", true, "M", trade_entries.copy()))
+    cats.push(category("trade-kinds", "Trade kinds", "Trades", "a profession that has one is named", false, "M", trade_kinds(trade_entries)))
+    cats.push(category("structures", "Structures", "Type", "its ID is named", false, "H", with_detail(data, "worldgen/structure", "type")))
+    cats.push(category("features", "Configured features", "Type", "its ID is named", false, "L", with_detail(data, "worldgen/feature", "type")))
+    cats.push(category("placed-features", "Placed features", "Feature", "its ID or its feature's is named", false, "L", with_detail(data, "worldgen/placed_feature", "feature")))
+
+    // Who names each entry, and its risk.
+    for cat in mut cats {
+        for e in mut cat.entries {
+            if cat.slug != "commands" {
+                var found: List<usize> = []
+                for key in e.keys {
+                    if e.components {
+                        if let l = comp_index.find(key) {
+                            for s in l {
+                                found.push(s)
+                            }
+                        }
+                    } else if let l = index.find(key) {
+                        for s in l {
+                            found.push(s)
+                        }
+                    }
+                }
+                var once = unique(found)
+                if not e.also.is_empty() {
+                    var with: List<usize> = []
+                    for s in once {
+                        var hit = false
+                        for a in e.also {
+                            if let l = index.find(a) {
+                                if l.contains(s) {
+                                    hit = true
+                                }
+                            }
+                        }
+                        if hit {
+                            with.push(s)
+                        }
+                    }
+                    once = with
+                }
+                e.sessions = once
+            }
+            var named = 0
+            for n in e.names {
+                named += src_counts.get(n.replace("/", ".")) ?? 0
+                if cov_words.contains(n.to_lower_root()) or cov_idents.contains(n) {
+                    e.mapped = true
+                }
+            }
+            for c in e.code {
+                named += src_counts.get(c.replace("/", ".")) ?? 0
+            }
+            e.named = named
+            e.differs = if cat.data or e.plain { String("L") } else if named == 0 { String("H") } else if named <= 2 { String("M") } else { String("L") }
+            if e.seen.is_empty() {
+                e.seen = cat.seen.copy()
+            }
+        }
+    }
+
+    // The classes: blocks, items and entities by the class vanilla makes them as, and loot tables
+    // by the functions, conditions and entry types they use.
+    var class_cats: List<Category> = []
+    for cat in cats {
+        if cat.slug == "blocks" {
+            class_cats.push(category("block-classes", "Block classes", "Blocks", "a block of the class is named", false, "H", by_class(cat.entries, "blocks")))
+        } else if cat.slug == "items" {
+            class_cats.push(category("item-classes", "Item classes", "Items", "an item of the class is named", false, "H", by_class(cat.entries, "items")))
+        } else if cat.slug == "entities" {
+            class_cats.push(category("entity-classes", "Entity classes", "Entities", "an entity of the class is named", false, "H", by_class(cat.entries, "entities")))
+        } else if cat.slug == "loot-tables" {
+            class_cats.push(category("loot-functions", "Loot functions", "Loot tables", "a step runs it, or a loot table that uses it is named", false, "M", used_by(loot_functions.copy(), cat.entries, "loot tables")))
+            class_cats.push(category("loot-conditions", "Loot conditions", "Loot tables", "a step tests it, or a loot table that uses it is named", false, "M", used_by(registry(regs, "minecraft:loot_condition_type"), cat.entries, "loot tables")))
+            class_cats.push(category("loot-entries", "Loot entry types", "Loot tables", "a loot table that uses it is named", false, "M", used_by(registry(regs, "minecraft:loot_pool_entry_type"), cat.entries, "loot tables")))
+        }
+    }
+    for cat in mut class_cats {
+        for e in mut cat.entries {
+            // A loot function or condition a step runs itself, as `item modify` or `execute if
+            // predicate` does, counts too.
+            if cat.slug.starts_with("loot-") {
+                if let l = index.find(e.id) {
+                    var both = e.sessions.copy()
+                    for s in l {
+                        both.push(s)
+                    }
+                    e.sessions = unique(both)
+                }
+            }
+            var named = 0
+            for n in e.names {
+                named += src_counts.get(n) ?? 0
+                if cov_words.contains(n.to_lower_root()) or cov_idents.contains(n) {
+                    e.mapped = true
+                }
+            }
+            e.named = named
+            e.differs = if e.plain { String("L") } else if named == 0 { String("H") } else if named <= 2 { String("M") } else { String("L") }
+            if e.seen.is_empty() {
+                e.seen = cat.seen.copy()
+            }
+        }
+    }
+    let class_slugs: List<str> = ["block-classes", "item-classes", "entity-classes", "recipe-types", "loot-functions", "loot-conditions", "loot-entries", "trade-kinds"]
+    for cat in class_cats {
+        cats.push(cat.copy())
+    }
+
+    // The tables.
+    let out_dir = under("docs/parity/checklist")
+    make_dir_all(out_dir)!
+    var summary: List<String> = []
+    var class_summary: List<String> = []
+    var total: usize = 0
+    var total_named = 0
+    var total_none = 0
+    var total_left = 0
+    for cat in cats {
+        var lines: List<String> = []
+        lines.push("# {cat.title}")
+        lines.push(String())
+        lines.push(String("[Checklist](../checklist.md)"))
+        lines.push(String())
+        let first = if cat.title.ends_with("ies") { "{cat.title.trim_suffix("ies")}y" } else { cat.title.trim_suffix("s").copy() }
+        if cat.detail.is_empty() {
+            lines.push("| {first} | Sessions | coverage.md | Calcite | Differs | Seen |")
+            lines.push(String("|---|---|---|---|---|---|"))
+        } else {
+            lines.push("| {first} | {cat.detail} | Sessions | coverage.md | Calcite | Differs | Seen |")
+            lines.push(String("|---|---|---|---|---|---|---|"))
+        }
+        var named_n = 0
+        var none_n = 0
+        var left_n = 0
+        for e in cat.entries {
+            let mapped = if e.mapped { "yes" } else { "no" }
+            let cells = if cat.detail.is_empty() { String() } else { " {cell(e.detail)} |" }
+            lines.push("| `{e.id}` |{cells} {sessions_cell(e, sessions.names)} | {mapped} | {e.named} | {e.differs} | {e.seen} |")
+            if e.sessions.is_empty() {
+                none_n += 1
+                if not e.mapped {
+                    left_n += 1
+                }
+            } else {
+                named_n += 1
+            }
+        }
+        var doc = lines.join("\n")
+        doc.push_str("\n")
+        write_text("{out_dir}/{cat.slug}.md", doc)!
+        println("{cat.title}: {cat.entries.len()} entries, {named_n} named, {none_n} none, {left_n} left out")
+        if among(class_slugs, cat.slug) {
+            class_summary.push("| [{cat.title}](checklist/{cat.slug}.md) | {cat.entries.len()} | {named_n} | {none_n} | {left_n} | {cat.how} |")
+            if cat.slug != "recipe-types" {
+                continue
+            }
+        }
+        summary.push("| [{cat.title}](checklist/{cat.slug}.md) | {cat.entries.len()} | {named_n} | {none_n} | {left_n} | {cat.how} |")
+        total += cat.entries.len()
+        total_named += named_n
+        total_none += none_n
+        total_left += left_n
+    }
+
+    var top: List<String> = []
+    top.push(String("# Vanilla 26.3 checklist"))
+    top.push(String())
+    top.push(String("Every entry of vanilla 26.3's reports, registries, built-in data pack and decompiled mob AI, against the rig's sessions and [coverage.md](coverage.md) ([CAL-529](https://acta.aaenz.no/aaen-studios/calcite#CAL-529)). Written by `calx run --release rig/runner/checklist.calx`: don't edit it."))
+    top.push(String())
+    top.push(String("## Classes"))
+    top.push(String())
+    top.push(String("Calcite runs one class's code for every block, item or entity vanilla makes as it, and one loot function's for every table that uses it, so a class counts as covered when a session names any of its members."))
+    top.push(String())
+    top.push(String("| Category | Classes | Named by a session | None | None, and not in coverage.md | A session counts when |"))
+    top.push(String("|---|---|---|---|---|---|"))
+    for s in class_summary {
+        top.push(s.copy())
+    }
+    top.push(String())
+    top.push(String("### No session reaches, by risk"))
+    top.push(String())
+    top.push(String("Differs: H where Calcite's hand-written source never names the class or function, M where it does once or twice, L otherwise and for the plain `Block`, `Item` and `BlockItem`. Seen: H for blocks, items and entities, L where every member is operator-only, M otherwise. Rows rated L on either are only in the category tables."))
+    top.push(String())
+    var class_rows: List<String> = []
+    var class_rank = 0
+    for (d, s) in [(3, 3), (3, 2), (2, 3), (2, 2)] {
+        for cat in cats {
+            if not among(class_slugs, cat.slug) {
+                continue
+            }
+            for e in cat.entries {
+                if e.sessions.is_empty() and level(e.differs) == d and level(e.seen) == s {
+                    class_rank += 1
+                    let mapped = if e.mapped { "yes" } else { "no" }
+                    class_rows.push("| {class_rank} | `{e.id}` | {cat.title} | {cell(e.detail)} | {mapped} | {e.differs} | {e.seen} |")
+                }
+            }
+        }
+    }
+    // An empty ranking is said in a word, not as a table with no rows.
+    if class_rows.is_empty() {
+        top.push(String("None."))
+    } else {
+        top.push(String("| # | Class | Category | Members | coverage.md | Differs | Seen |"))
+        top.push(String("|---|---|---|---|---|---|---|"))
+        for r in class_rows {
+            top.push(r.copy())
+        }
+    }
+    top.push(String())
+    top.push(String("## Summary"))
+    top.push(String())
+    top.push(String("| Category | Entries | Named by a session | None | None, and not in coverage.md | A session counts when |"))
+    top.push(String("|---|---|---|---|---|---|"))
+    for s in summary {
+        top.push(s.copy())
+    }
+    top.push("| All | {total} | {total_named} | {total_none} | {total_left} | |")
+    top.push(String())
+    top.push("Of the sessions' {cmds.parsed + cmds.unparsed} commands, {cmds.unparsed} don't parse against vanilla's tree: pieces of commands the steps build, and commands sent to be refused.")
+    top.push(String())
+    top.push(String("## Left out of coverage.md, by risk"))
+    top.push(String())
+    top.push(String("Entries no session names and coverage.md doesn't either. Differs: H where Calcite's hand-written source never names it (its ID, or the class or type vanilla makes it as), M where it does once or twice, L otherwise, for blocks and items vanilla makes as the plain class, and for entries only data defines. Seen: by category, L for operator-only blocks and items and for particles only a client spawns. Rows rated L on either are only in the category tables."))
+    top.push(String())
+    var rows: List<String> = []
+    var rank = 0
+    for (d, s) in [(3, 3), (3, 2), (2, 3), (2, 2)] {
+        for cat in cats {
+            if among(class_slugs, cat.slug) {
+                continue
+            }
+            for e in cat.entries {
+                if e.sessions.is_empty() and not e.mapped and level(e.differs) == d and level(e.seen) == s {
+                    rank += 1
+                    rows.push("| {rank} | `{e.id}` | {cat.title} | {cell(e.detail)} | {e.differs} | {e.seen} |")
+                }
+            }
+        }
+    }
+    if rows.is_empty() {
+        top.push(String("None."))
+    } else {
+        top.push(String("| # | Entry | Category | Detail | Differs | Seen |"))
+        top.push(String("|---|---|---|---|---|---|"))
+        for r in rows {
+            top.push(r.copy())
+        }
+    }
+    var doc = top.join("\n")
+    doc.push_str("\n")
+    write_text(under("docs/parity/checklist.md"), doc)!
+    println("{total} entries, {total_named} named by a session, {total_none} none, {total_left} left out of coverage.md, {rank} ranked; commands {cmds.parsed} parsed, {cmds.unparsed} not")
+}

@@ -2,106 +2,108 @@
 
 Which vanilla behaviour some rig session runs, area by area ([CAL-521](https://acta.aaenz.no/aaen-studios/calcite#CAL-521), G6.5 in [D1161](../decisions.md)). Sessions are the configurations `rig/runner/sessions.calx --config` takes, judged by their steps, not their names.
 
+This map has what the audits thought of. [checklist.md](checklist.md) has every entry of vanilla's own registries, data and mob AI against the sessions, and what this map leaves out ([CAL-529](https://acta.aaenz.no/aaen-studios/calcite#CAL-529)).
+
 ## Summary
 
 | Group | Area | Covered | None |
 |---|---|---|---|
-| Entities | Kept-as-NBT types, markers, interactions and displays (entities.md) | 10 | 4 |
-| Entities | Passive animals (entities.md) | 37 | 7 |
-| Entities | Tameables (entities.md) | 24 | 5 |
-| Entities | Equines (entities.md) | 12 | 6 |
-| Entities | Golems and helpers (entities.md) | 13 | 6 |
-| Entities | Water and ambient (entities.md) | 14 | 4 |
-| Entities | Villagers and traders (entities.md) | 23 | 5 |
-| Entities | Monsters: undead and common (entities.md) | 27 | 7 |
-| Entities | Monsters: special (entities.md) | 14 | 6 |
-| Entities | Nether mobs (entities.md) | 17 | 4 |
-| Entities | Illagers (entities.md) | 6 | 3 |
-| Entities | Bosses (entities.md) | 12 | 4 |
-| Entities | Shared mob mechanics (entities.md) | 15 | 5 |
-| Entities | Non-mob entities (entities.md) | 27 | 7 |
-| Entities | Riding and vehicles (entities.md) | 15 | 4 |
-| Entities | Spawning (entities.md) | 16 | 11 |
-| Entities | Pathfinding (entities.md) | 11 | 1 |
-| Entities | Mob effects (entities.md) | 15 | 3 |
-| Entities | Attributes (entities.md) | 9 | 3 |
-| Items, combat, loot, advancements and menus | Items: entities placed or spawned from items (items.md) | 13 | 4 |
-| Items, combat, loot, advancements and menus | Items: used on blocks (items.md) | 17 | 4 |
+| Entities | Kept-as-NBT types, markers, interactions and displays (entities.md) | 14 | 0 |
+| Entities | Passive animals (entities.md) | 42 | 3 |
+| Entities | Tameables (entities.md) | 26 | 3 |
+| Entities | Equines (entities.md) | 18 | 1 |
+| Entities | Golems and helpers (entities.md) | 18 | 2 |
+| Entities | Water and ambient (entities.md) | 16 | 3 |
+| Entities | Villagers and traders (entities.md) | 27 | 2 |
+| Entities | Monsters: undead and common (entities.md) | 31 | 3 |
+| Entities | Monsters: special (entities.md) | 21 | 1 |
+| Entities | Nether mobs (entities.md) | 18 | 3 |
+| Entities | Illagers (entities.md) | 9 | 0 |
+| Entities | Bosses (entities.md) | 13 | 3 |
+| Entities | Shared mob mechanics (entities.md) | 19 | 2 |
+| Entities | Non-mob entities (entities.md) | 37 | 0 |
+| Entities | Riding and vehicles (entities.md) | 22 | 3 |
+| Entities | Spawning (entities.md) | 17 | 10 |
+| Entities | Pathfinding (entities.md) | 12 | 0 |
+| Entities | Mob effects (entities.md) | 17 | 2 |
+| Entities | Attributes (entities.md) | 10 | 2 |
+| Items, combat, loot, advancements and menus | Items: entities placed or spawned from items (items.md) | 17 | 0 |
+| Items, combat, loot, advancements and menus | Items: used on blocks (items.md) | 18 | 3 |
 | Items, combat, loot, advancements and menus | Items: used in the air or over time (items.md) | 24 | 4 |
 | Items, combat, loot, advancements and menus | Items: hooks run for mobs (items.md) | 13 | 1 |
-| Items, combat, loot, advancements and menus | Crafting and crafting hooks (items.md, first audit: done) | 13 | 8 |
-| Items, combat, loot, advancements and menus | Data components (items.md) | 25 | 5 |
-| Items, combat, loot, advancements and menus | Dispensers (items.md) | 22 | 6 |
-| Items, combat, loot, advancements and menus | Enchantments: effects and enchantments (items.md) | 22 | 7 |
+| Items, combat, loot, advancements and menus | Crafting and crafting hooks (items.md, first audit: done) | 15 | 7 |
+| Items, combat, loot, advancements and menus | Data components (items.md) | 26 | 5 |
+| Items, combat, loot, advancements and menus | Dispensers (items.md) | 23 | 5 |
+| Items, combat, loot, advancements and menus | Enchantments: effects and enchantments (items.md) | 24 | 5 |
 | Items, combat, loot, advancements and menus | Enchantments: providers (items.md) | 6 | 0 |
-| Items, combat, loot, advancements and menus | Loot: conditions and predicates (items.md) | 13 | 3 |
-| Items, combat, loot, advancements and menus | Loot: providers, entries and functions (items.md) | 11 | 2 |
-| Items, combat, loot, advancements and menus | Loot: where tables are rolled (items.md) | 19 | 1 |
+| Items, combat, loot, advancements and menus | Loot: conditions and predicates (items.md) | 14 | 2 |
+| Items, combat, loot, advancements and menus | Loot: providers, entries and functions (items.md) | 13 | 0 |
+| Items, combat, loot, advancements and menus | Loot: where tables are rolled (items.md) | 20 | 0 |
 | Items, combat, loot, advancements and menus | Advancements: criterion triggers (items.md) | 41 | 7 |
 | Items, combat, loot, advancements and menus | Advancements: rewards (items.md) | 5 | 1 |
-| Items, combat, loot, advancements and menus | Recipe book (items.md) | 4 | 1 |
-| Items, combat, loot, advancements and menus | Menus: click types and packet handling (items.md) | 10 | 4 |
+| Items, combat, loot, advancements and menus | Recipe book (items.md) | 5 | 0 |
+| Items, combat, loot, advancements and menus | Menus: click types and packet handling (items.md) | 11 | 3 |
 | Items, combat, loot, advancements and menus | Menus: opening and validity (items.md) | 7 | 1 |
 | Items, combat, loot, advancements and menus | Menus: each kind (first audit: done) | 19 | 3 |
-| Items, combat, loot, advancements and menus | Menus: merchant (items.md) | 8 | 2 |
-| Items, combat, loot, advancements and menus | Combat: damage types and sources (items.md) | 19 | 3 |
-| Items, combat, loot, advancements and menus | Combat: attacks, weapons and blocking (items.md) | 19 | 4 |
+| Items, combat, loot, advancements and menus | Menus: merchant (items.md) | 9 | 1 |
+| Items, combat, loot, advancements and menus | Combat: damage types and sources (items.md) | 20 | 2 |
+| Items, combat, loot, advancements and menus | Combat: attacks, weapons and blocking (items.md) | 21 | 2 |
 | Items, combat, loot, advancements and menus | Combat: armor, toughness and protection (first audit: done) | 7 | 1 |
-| Items, combat, loot, advancements and menus | Combat: mob effects (items.md) | 7 | 4 |
+| Items, combat, loot, advancements and menus | Combat: mob effects (items.md) | 9 | 2 |
 | Items, combat, loot, advancements and menus | Food, hunger and exhaustion (first audit: done) | 7 | 2 |
 | Items, combat, loot, advancements and menus | Experience from items, enchanting and repair (first audit: done) | 12 | 0 |
-| Commands and data packs | Execute (commands.md: Execute) | 19 | 3 |
-| Commands and data packs | Data and NBT paths (commands.md: forms that parse but don't run; forms that run only partly) | 10 | 3 |
-| Commands and data packs | Items, loot, give and clear (commands.md) | 15 | 3 |
+| Commands and data packs | Execute (commands.md: Execute) | 21 | 1 |
+| Commands and data packs | Data and NBT paths (commands.md: forms that parse but don't run; forms that run only partly) | 12 | 1 |
+| Commands and data packs | Items, loot, give and clear (commands.md) | 16 | 2 |
 | Commands and data packs | Scoreboard, teams, tags and triggers (commands.md) | 13 | 1 |
 | Commands and data packs | Blocks and world editing (commands.md) | 9 | 1 |
-| Commands and data packs | Entities: summon, kill, teleport and the rest (commands.md) | 14 | 4 |
-| Commands and data packs | Functions, macros, schedule and return (commands.md) | 9 | 3 |
-| Commands and data packs | World state commands (commands.md) | 10 | 2 |
+| Commands and data packs | Entities: summon, kill, teleport and the rest (commands.md) | 18 | 0 |
+| Commands and data packs | Functions, macros, schedule and return (commands.md) | 11 | 1 |
+| Commands and data packs | World state commands (commands.md) | 11 | 1 |
 | Commands and data packs | Chat, text and display commands (commands.md) | 9 | 0 |
 | Commands and data packs | Server administration commands (commands.md) | 11 | 2 |
 | Commands and data packs | Command blocks (commands.md) | 6 | 1 |
 | Commands and data packs | Selectors (commands.md) | 9 | 0 |
-| Commands and data packs | Parsing, suggestions, permissions and feedback (commands.md) | 6 | 5 |
-| Commands and data packs | Predicates and number providers through commands (commands.md: Loot conditions; Entity predicates; Item, block and location predicates; Number providers) | 11 | 3 |
+| Commands and data packs | Parsing, suggestions, permissions and feedback (commands.md) | 9 | 2 |
+| Commands and data packs | Predicates and number providers through commands (commands.md: Loot conditions; Entity predicates; Item, block and location predicates; Number providers) | 13 | 1 |
 | Commands and data packs | Item modifiers through `/item modify` (commands.md: Loot entries and item modifiers) | 6 | 1 |
-| Commands and data packs | Data packs, `/reload`, `/datapack`, registries (commands.md) | 13 | 5 |
+| Commands and data packs | Data packs, `/reload`, `/datapack`, registries (commands.md) | 15 | 3 |
 | World generation and storage | Features (worldgen.md: Features) | 9 | 5 |
 | World generation and storage | Structures (worldgen.md: Structures) | 11 | 16 |
-| World generation and storage | Density functions, noise, aquifers, carvers and surface (worldgen.md: Density functions and noise router) | 8 | 3 |
+| World generation and storage | Density functions, noise, aquifers, carvers and surface (worldgen.md: Density functions and noise router) | 9 | 2 |
 | World generation and storage | Biomes and their placement (worldgen.md: Density functions and noise router; first audit: done) | 8 | 1 |
-| World generation and storage | Dimension generators and presets (worldgen.md: Dimension generators and presets) | 4 | 10 |
+| World generation and storage | Dimension generators and presets (worldgen.md: Dimension generators and presets) | 11 | 3 |
 | World generation and storage | Generation pipeline (worldgen.md: Generation pipeline) | 7 | 1 |
 | World generation and storage | Structure placement and `/locate` (worldgen.md: Structures; first audit: done) | 11 | 2 |
 | World generation and storage | Chunk storage and region files (worldgen.md: Chunk storage and upgrading old worlds) | 9 | 2 |
 | World generation and storage | Level, player and saved data (worldgen.md: Chunk storage and upgrading old worlds) | 9 | 1 |
 | World generation and storage | Upgrading old worlds (worldgen.md: Chunk storage and upgrading old worlds) | 0 | 6 |
 | Blocks and block entities | Redstone (blocks.md) | 28 | 7 |
-| Blocks and block entities | Plants (blocks.md) | 27 | 9 |
-| Blocks and block entities | Containers (blocks.md) | 28 | 4 |
-| Blocks and block entities | Fire and explosives (blocks.md) | 11 | 4 |
-| Blocks and block entities | Sculk (blocks.md) | 6 | 2 |
-| Blocks and block entities | Spawners, trial spawners and vaults (blocks.md) | 7 | 2 |
+| Blocks and block entities | Plants (blocks.md) | 33 | 8 |
+| Blocks and block entities | Containers (blocks.md) | 31 | 1 |
+| Blocks and block entities | Fire and explosives (blocks.md) | 12 | 3 |
+| Blocks and block entities | Sculk (blocks.md) | 9 | 0 |
+| Blocks and block entities | Spawners, trial spawners and vaults (blocks.md) | 9 | 0 |
 | Blocks and block entities | Portals (blocks.md) | 6 | 5 |
-| Blocks and block entities | Technical blocks (blocks.md) | 7 | 4 |
-| Blocks and block entities | Falling blocks (blocks.md) | 8 | 2 |
+| Blocks and block entities | Technical blocks (blocks.md) | 9 | 2 |
+| Blocks and block entities | Falling blocks (blocks.md) | 9 | 1 |
 | Blocks and block entities | Fluids, snow and ice (blocks.md) | 11 | 1 |
-| Blocks and block entities | Other blocks (blocks.md) | 23 | 8 |
-| Blocks and block entities | Block placement, breaking, updates and shapes (blocks.md) | 14 | 0 |
-| Server, protocol and world-wide systems | Protocol: serverbound packets (systems.md) | 45 | 19 |
-| Server, protocol and world-wide systems | Protocol: clientbound packets never sent (systems.md) | 0 | 5 |
+| Blocks and block entities | Other blocks (blocks.md) | 29 | 5 |
+| Blocks and block entities | Block placement, breaking, updates and shapes (blocks.md) | 15 | 0 |
+| Server, protocol and world-wide systems | Protocol: serverbound packets (systems.md) | 48 | 16 |
+| Server, protocol and world-wide systems | Protocol: clientbound packets never sent (systems.md) | 3 | 2 |
 | Server, protocol and world-wide systems | Login, status, configuration and the player list (systems.md) | 12 | 9 |
-| Server, protocol and world-wide systems | server.properties (systems.md) | 11 | 19 |
+| Server, protocol and world-wide systems | server.properties (systems.md) | 14 | 16 |
 | Server, protocol and world-wide systems | Chat (systems.md) | 13 | 5 |
 | Server, protocol and world-wide systems | Server lifecycle (systems.md) | 6 | 8 |
-| Server, protocol and world-wide systems | Game rules (systems.md) | 26 | 20 |
+| Server, protocol and world-wide systems | Game rules (systems.md) | 30 | 16 |
 | Server, protocol and world-wide systems | Raids (systems.md) | 9 | 6 |
-| Server, protocol and world-wide systems | Dragon fight and end credits (systems.md) | 12 | 4 |
+| Server, protocol and world-wide systems | Dragon fight and end credits (systems.md) | 14 | 2 |
 | Server, protocol and world-wide systems | Advancements (systems.md) | 10 | 2 |
-| Server, protocol and world-wide systems | Saving and loading (systems.md) | 11 | 4 |
+| Server, protocol and world-wide systems | Saving and loading (systems.md) | 13 | 4 |
 | Server, protocol and world-wide systems | Respawn and death (systems.md) | 11 | 5 |
-| Server, protocol and world-wide systems | Chunk sending and tracking (first audit: done) | 8 | 4 |
-| Server, protocol and world-wide systems | Ticking (first audit: done) | 5 | 2 |
+| Server, protocol and world-wide systems | Chunk sending and tracking (first audit: done) | 10 | 2 |
+| Server, protocol and world-wide systems | Ticking (first audit: done) | 6 | 2 |
 | Server, protocol and world-wide systems | Difficulty (first audit: done) | 6 | 1 |
 | Server, protocol and world-wide systems | Weather and the day cycle (first audit: done) | 10 | 0 |
 | Server, protocol and world-wide systems | World border (first audit: done) | 5 | 2 |
@@ -109,13 +111,13 @@ Which vanilla behaviour some rig session runs, area by area ([CAL-521](https://a
 | Server, protocol and world-wide systems | Whitelist, bans and ops (first audit: done) | 6 | 4 |
 | Server, protocol and world-wide systems | RCON and query (first audit: done) | 0 | 3 |
 | Areas the first audit called done | Scoreboard (first audit: done) | 25 | 3 |
-| Areas the first audit called done | Teams (first audit: done) | 12 | 2 |
+| Areas the first audit called done | Teams (first audit: done) | 13 | 1 |
 | Areas the first audit called done | Raids (first audit: done) | 14 | 7 |
 | Areas the first audit called done | Statistics (first audit: done) | 17 | 3 |
 | Areas the first audit called done | Player survival basics (first audit: done) | 28 | 8 |
 | Areas the first audit called done | Sleeping and beds (first audit: done) | 10 | 5 |
 | Areas the first audit called done | Weather and time (first audit: done) | 12 | 4 |
-| Areas the first audit called done | World border (first audit: done) | 6 | 4 |
+| Areas the first audit called done | World border (first audit: done) | 7 | 3 |
 | Areas the first audit called done | Fluids (first audit: done) | 16 | 2 |
 | Areas the first audit called done | Fire (first audit: done) | 14 | 3 |
 | Areas the first audit called done | Explosions (first audit: done) | 19 | 4 |
@@ -123,7 +125,7 @@ Which vanilla behaviour some rig session runs, area by area ([CAL-521](https://a
 | Areas the first audit called done | Random ticks and growth (first audit: done) | 8 | 2 |
 | Areas the first audit called done | Villages (first audit: done) | 12 | 1 |
 | Areas the first audit called done | Natural spawning (first audit: done) | 10 | 7 |
-| All | | 1524 | 490 |
+| All | | 1693 | 354 |
 
 ## Uncovered, by risk
 
@@ -131,119 +133,77 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 
 | # | Behaviour | Area | Differs | Seen |
 |---|---|---|---|---|
-| 1 | Pack dimensions and dimension types | Data packs, `/reload`, `/datapack`, registries | H | H |
-| 2 | Old chunks blended into new terrain (`blend_alpha`, `blend_offset`, `blend_density`, biome blending) | Density functions, noise, aquifers, carvers and surface | H | H |
-| 3 | Flat presets other than classic (`tunnelers_dream`, `water_world`, `snowy_kingdom`, `the_void`...) loaded from `world_gen_settings.dat` | Dimension generators and presets | H | H |
-| 4 | Flat worlds with structures (villages, strongholds) | Dimension generators and presets | H | H |
-| 5 | Chunks, entity chunks and POI chunks older than 26.3 upgraded as they load | Upgrading old worlds | H | H |
-| 6 | `level.dat`, player data, advancements, stats and saved data from older versions upgraded | Upgrading old worlds | H | H |
-| 7 | Player through a nether portal: delay, search for or build the far portal | Portals | H | H |
-| 8 | ChatCommandSigned, ChatSessionUpdate, ChatAck | Serverbound packets | H | H |
-| 9 | Server list with players on: count, sample names, hidden or anonymous players | Login, status, configuration and the player list | H | H |
-| 10 | Mannequin summoned, ticked, hurt and killed like a living entity | Kept-as-NBT types, markers, interactions and displays | H | M |
-| 11 | Mannequin's profile resolved for its skin, fetchprofile's summon click | Kept-as-NBT types, markers, interactions and displays | H | M |
-| 12 | Mannequin's pose, hidden layers, main hand, immovable, description | Kept-as-NBT types, markers, interactions and displays | H | M |
-| 13 | Rabbits and foxes walking on / climbing out of powder snow | Passive animals | H | M |
-| 14 | Happy ghast holding leashes (quad pull), its own leash distances | Golems and helpers | H | M |
-| 15 | Still happy ghast solid to other entities | Golems and helpers | H | M |
-| 16 | Leashing happy ghasts, allays, iron, snow and copper golems | Golems and helpers | H | M |
-| 17 | Zombie family and illagers targeting wandering traders | Monsters: undead and common | H | M |
-| 18 | Drowned hunting axolotls; ignoring other drowned when hurt by them | Monsters: undead and common | H | M |
-| 19 | Shulker opening pushes non-player entities | Monsters: special | H | M |
-| 20 | Baby sulfur cube growing to size 2; sulfur cube split count | Monsters: special | H | M |
-| 21 | Zombified piglins forgetting anger together when it resets | Nether mobs | H | M |
-| 22 | Illagers avoid creakings | Illagers | H | M |
-| 23 | Pillager crossbow loaded with a firework rocket | Illagers | H | M |
-| 24 | Dragon /kill via command | Bosses | H | M |
-| 25 | Spawn egg variant components (wolf, cat, fox, parrot, llama, horse) and predicates on them | Shared mob mechanics | H | M |
-| 26 | Non-arrow projectiles hitting blocks (bells, targets, pots, chorus, dripleaf) | Non-mob entities | H | M |
-| 27 | Item entity_data applied to placed armor stands, frames, paintings | Non-mob entities | H | M |
-| 28 | Happy ghast, ravager and strider dismounting underwater; players on such mobs | Riding and vehicles | H | M |
-| 29 | /tp to another dimension of an entity with passengers | Riding and vehicles | H | M |
-| 30 | Frogs, camels, axolotls, turtles, bees spawning naturally | Spawning | H | M |
-| 31 | Husk camel-husk jockey | Spawning | H | M |
-| 32 | Burning time (fire protection shortening burns) | Attributes | H | M |
-| 33 | Spawn egg used on a trial spawner overrides its mob | Items: entities placed or spawned from items | H | M |
-| 34 | Spawn egg used on a mob of its own type makes a baby | Items: entities placed or spawned from items | H | M |
-| 35 | Crafter crafting a map-extending recipe (post-process skipped) | Crafting and crafting hooks | H | M |
-| 36 | `use_remainder` / `use_cooldown` on non-consumable uses, bows, tridents | Data components | H | M |
-| 37 | `note_block_sound` on a head over a note block | Data components | H | M |
-| 38 | Harness on happy ghast, saddle/armor on nautilus | Dispensers | H | M |
-| 39 | `damage_source_properties` (e.g. turtle `#is_lightning`) | Loot: conditions and predicates | H | M |
-| 40 | Loot reward given as one ID string or a tag | Advancements: rewards | H | M |
-| 41 | `limited_crafting` game rule blocks unknown recipes | Recipe book | H | M |
-| 42 | Creative drop out of the inventory (slot -1) and its throttle | Menus: click types and packet handling | H | M |
-| 43 | Critical hit while blind or riding | Combat: attacks, weapons and blocking | H | M |
-| 44 | Mob mace smash on another mob | Combat: attacks, weapons and blocking | H | M |
-| 45 | Riptide spin hits a player or armor stand, sweeps | Combat: attacks, weapons and blocking | H | M |
-| 46 | `execute store ... block <pos> <path>` | Execute | H | M |
-| 47 | `data modify ... compute <source> <provider>` | Data and NBT paths | H | M |
-| 48 | `item` on villager, piglin, pillager, horse/llama inventory, item entity, item frame and arrow slots | Items, loot, give and clear | H | M |
-| 49 | `damage` of an armor stand or a non-living entity | Entities: summon, kill, teleport and the rest | H | M |
-| 50 | End gateway exit search through chunks that aren't full yet | Features | H | M |
-| 51 | Ancient cities | Structures | H | M |
-| 52 | Jigsaw pools, fallbacks, feature elements and processors written inline in a pack | Structures | H | M |
-| 53 | Templates saved by older versions upgraded as they load | Structures | H | M |
-| 54 | A pack's own noise settings ID named by a dimension stem | Density functions, noise, aquifers, carvers and surface | H | M |
-| 55 | Flat worlds with `features`/`lakes` | Dimension generators and presets | H | M |
-| 56 | `generator-settings` JSON for a new flat world | Dimension generators and presets | H | M |
-| 57 | Single biome world (`single_biome_surface`) | Dimension generators and presets | H | M |
-| 58 | Structure mobs of types Calcite can't make yet (chest minecarts, villagers' kin, shulkers) | Generation pipeline | H | M |
-| 59 | Pre-1.18 chunks generated down to the new bottom (below-zero retrogen) | Upgrading old worlds | H | M |
-| 60 | Piston powered by quasi-connectivity (a block above powered), budded by a later update | Redstone | H | M |
-| 61 | Target block hit by a snowball, egg, potion, wind charge or other non-arrow projectile | Redstone | H | M |
-| 62 | Calibrated sculk sensor filtering vibrations by its input power | Redstone | H | M |
-| 63 | Ravager walking through crops breaks them | Plants | H | M |
-| 64 | Boat breaks a lily pad it hits | Plants | H | M |
-| 65 | Decorated pot broken by a non-arrow projectile | Containers | H | M |
-| 66 | Written book on a lectern resolves its selectors, scores and NBT | Containers | H | M |
-| 67 | Beehive blown up lets its bees out angry | Fire and explosives | H | M |
-| 68 | Mob, item or cart through a nether portal; far chunks not loaded | Portals | H | M |
-| 69 | Amethyst or bell hit by a non-arrow projectile | Other blocks | H | M |
-| 70 | ClientCommand REQUEST_GAMERULE_VALUES | Serverbound packets | H | M |
-| 71 | ClientInformation in play | Serverbound packets | H | M |
-| 72 | ResourcePack response in play | Serverbound packets | H | M |
-| 73 | Second login with the same UUID kicks the first | Login, status, configuration and the player list | H | M |
-| 74 | Hat layer toggled, broadcast to others | Login, status, configuration and the player list | H | M |
-| 75 | op-permission-level, function-permission-level | server.properties | H | M |
-| 76 | entity-broadcast-range-percentage | server.properties | H | M |
-| 77 | Management server keys | server.properties | H | M |
-| 78 | Bonus chest on a new world | Server lifecycle | H | M |
-| 79 | fire_spread_radius_around_player | Game rules | H | M |
-| 80 | Raid lost: all villagers dead or time out, raiders celebrate | Raids | H | M |
-| 81 | Mobs on teams: `team join` of entities, allies not targeted, pets in the owner's team, shulker team defense, vexes joining the evoker's team | Teams | H | M |
-| 82 | Patrol raiders joining a nearby raid; raiders not despawning in a raid | Raids | H | M |
-| 83 | Vindicators opening doors, witches healing raiders, ravagers keeping goals under a raider | Raids | H | M |
-| 84 | Players colliding with the border and pushed in as it shrinks | World border | H | M |
-| 85 | Villager levels up after enough trade experience | Villagers and traders | M | H |
-| 86 | Witch drinks potions (fire resistance, water breathing, healing, speed) | Monsters: undead and common | M | H |
-| 87 | Warden sonic boom at unreachable target; digs down when calm | Monsters: special | M | H |
-| 88 | Wither shoots skulls at players and non-undead mobs, blue skulls | Bosses | M | H |
-| 89 | Wither at half health: armor, arrow immunity, descent | Bosses | M | H |
-| 90 | Natural spawning in other Nether biomes (hoglins, striders, ghasts, magma cubes) | Spawning | M | H |
-| 91 | Natural water creature and fish spawning | Spawning | M | H |
-| 92 | Natural patrol spawning | Spawning | M | H |
-| 93 | Natural wandering trader spawning | Spawning | M | H |
-| 94 | Pack recipes | Data packs, `/reload`, `/datapack`, registries | M | H |
-| 95 | Strongholds' pieces, portal room and library | Structures | M | H |
-| 96 | End cities and their ships (elytra frame, shulkers) | Structures | M | H |
-| 97 | A new noise world: its spawn found and spawn chunks made | Dimension generators and presets | M | H |
-| 98 | Sugar cane grows by water and breaks without it | Plants | M | H |
-| 99 | Grass and mycelium spread onto dirt in light | Plants | M | H |
-| 100 | Bed explodes when used in the Nether or End | Fire and explosives | M | H |
-| 101 | Online-mode encryption and session authentication | Login, status, configuration and the player list | M | H |
-| 102 | online-mode, prevent-proxy-connections, enforce-secure-profile | server.properties | M | H |
-| 103 | keep_inventory on at death | Game rules | M | H |
-| 104 | immediate_respawn on at death | Game rules | M | H |
-| 105 | Respawn at a respawn anchor (charge used) | Respawn and death | M | H |
-| 106 | Death in the Nether or End, respawn in the Overworld | Respawn and death | M | H |
-| 107 | Switching to peaceful removes monsters | Difficulty | M | H |
-| 108 | Banned or IP-banned player refused at login | Whitelist, bans and ops | M | H |
-| 109 | Ban of an online player kicks them | Whitelist, bans and ops | M | H |
-| 110 | Player in lava or fire blocks | Player survival basics | M | H |
-| 111 | `players_sleeping_percentage` below 100 | Sleeping and beds | M | H |
-| 112 | Flowing water pushing entities and items | Fluids | M | H |
-| 113 | Creeper swelling and exploding by a player | Explosions | M | H |
+| 1 | Old chunks blended into new terrain (`blend_alpha`, `blend_offset`, `blend_density`, biome blending) | Density functions, noise, aquifers, carvers and surface | H | H |
+| 2 | Chunks, entity chunks and POI chunks older than 26.3 upgraded as they load | Upgrading old worlds | H | H |
+| 3 | `level.dat`, player data, advancements, stats and saved data from older versions upgraded | Upgrading old worlds | H | H |
+| 4 | Player through a nether portal: delay, search for or build the far portal | Portals | H | H |
+| 5 | ChatCommandSigned, ChatSessionUpdate, ChatAck | Serverbound packets | H | H |
+| 6 | Server list with players on: count, sample names, hidden or anonymous players | Login, status, configuration and the player list | H | H |
+| 7 | Zombified piglins forgetting anger together when it resets | Nether mobs | H | M |
+| 8 | Happy ghast, ravager and strider dismounting underwater; players on such mobs | Riding and vehicles | H | M |
+| 9 | Frogs, camels, axolotls, turtles, bees spawning naturally | Spawning | H | M |
+| 10 | Husk camel-husk jockey | Spawning | H | M |
+| 11 | Burning time (fire protection shortening burns) | Attributes | H | M |
+| 12 | Crafter crafting a map-extending recipe (post-process skipped) | Crafting and crafting hooks | H | M |
+| 13 | `use_remainder` / `use_cooldown` on non-consumable uses, bows, tridents | Data components | H | M |
+| 14 | `note_block_sound` on a head over a note block | Data components | H | M |
+| 15 | `damage_source_properties` (e.g. turtle `#is_lightning`) | Loot: conditions and predicates | H | M |
+| 16 | Loot reward given as one ID string or a tag | Advancements: rewards | H | M |
+| 17 | Critical hit while blind or riding | Combat: attacks, weapons and blocking | H | M |
+| 18 | Riptide spin hits a player or armor stand, sweeps | Combat: attacks, weapons and blocking | H | M |
+| 19 | End gateway exit search through chunks that aren't full yet | Features | H | M |
+| 20 | Ancient cities | Structures | H | M |
+| 21 | Jigsaw pools, fallbacks, feature elements and processors written inline in a pack | Structures | H | M |
+| 22 | Templates saved by older versions upgraded as they load | Structures | H | M |
+| 23 | Structure mobs of types Calcite can't make yet (chest minecarts, villagers' kin, shulkers) | Generation pipeline | H | M |
+| 24 | Pre-1.18 chunks generated down to the new bottom (below-zero retrogen) | Upgrading old worlds | H | M |
+| 25 | Piston powered by quasi-connectivity (a block above powered), budded by a later update | Redstone | H | M |
+| 26 | Target block hit by a snowball, egg, potion, wind charge or other non-arrow projectile | Redstone | H | M |
+| 27 | Calibrated sculk sensor filtering vibrations by its input power | Redstone | H | M |
+| 28 | Ravager walking through crops breaks them | Plants | H | M |
+| 29 | Boat breaks a lily pad it hits | Plants | H | M |
+| 30 | Written book on a lectern resolves its selectors, scores and NBT | Containers | H | M |
+| 31 | Beehive blown up lets its bees out angry | Fire and explosives | H | M |
+| 32 | Mob, item or cart through a nether portal; far chunks not loaded | Portals | H | M |
+| 33 | ClientInformation in play | Serverbound packets | H | M |
+| 34 | ResourcePack response in play | Serverbound packets | H | M |
+| 35 | Second login with the same UUID kicks the first | Login, status, configuration and the player list | H | M |
+| 36 | Hat layer toggled, broadcast to others | Login, status, configuration and the player list | H | M |
+| 37 | Management server keys | server.properties | H | M |
+| 38 | Bonus chest on a new world | Server lifecycle | H | M |
+| 39 | fire_spread_radius_around_player | Game rules | H | M |
+| 40 | Raid lost: all villagers dead or time out, raiders celebrate | Raids | H | M |
+| 41 | Patrol raiders joining a nearby raid; raiders not despawning in a raid | Raids | H | M |
+| 42 | Vindicators opening doors, witches healing raiders, ravagers keeping goals under a raider | Raids | H | M |
+| 43 | Players colliding with the border and pushed in as it shrinks | World border | H | M |
+| 44 | Villager levels up after enough trade experience | Villagers and traders | M | H |
+| 45 | Witch drinks potions (fire resistance, water breathing, healing, speed) | Monsters: undead and common | M | H |
+| 46 | Warden sonic boom at unreachable target; digs down when calm | Monsters: special | M | H |
+| 47 | Wither shoots skulls at players and non-undead mobs, blue skulls | Bosses | M | H |
+| 48 | Wither at half health: armor, arrow immunity, descent | Bosses | M | H |
+| 49 | Natural spawning in other Nether biomes (hoglins, striders, ghasts, magma cubes) | Spawning | M | H |
+| 50 | Natural water creature and fish spawning | Spawning | M | H |
+| 51 | Natural patrol spawning | Spawning | M | H |
+| 52 | Natural wandering trader spawning | Spawning | M | H |
+| 53 | Pack recipes | Data packs, `/reload`, `/datapack`, registries | M | H |
+| 54 | Strongholds' pieces, portal room and library | Structures | M | H |
+| 55 | End cities and their ships (elytra frame, shulkers) | Structures | M | H |
+| 56 | A new noise world: its spawn found and spawn chunks made | Dimension generators and presets | M | H |
+| 57 | Sugar cane grows by water and breaks without it | Plants | M | H |
+| 58 | Bed explodes when used in the Nether or End | Fire and explosives | M | H |
+| 59 | Online-mode encryption and session authentication | Login, status, configuration and the player list | M | H |
+| 60 | online-mode, prevent-proxy-connections, enforce-secure-profile | server.properties | M | H |
+| 61 | keep_inventory on at death | Game rules | M | H |
+| 62 | immediate_respawn on at death | Game rules | M | H |
+| 63 | Respawn at a respawn anchor (charge used) | Respawn and death | M | H |
+| 64 | Death in the Nether or End, respawn in the Overworld | Respawn and death | M | H |
+| 65 | Switching to peaceful removes monsters | Difficulty | M | H |
+| 66 | Banned or IP-banned player refused at login | Whitelist, bans and ops | M | H |
+| 67 | Ban of an online player kicks them | Whitelist, bans and ops | M | H |
+| 68 | Player in lava or fire blocks | Player survival basics | M | H |
+| 69 | `players_sleeping_percentage` below 100 | Sleeping and beds | M | H |
+| 70 | Flowing water pushing entities and items | Fluids | M | H |
+| 71 | Creeper swelling and exploding by a player | Explosions | M | H |
 
 ## Sessions added for this map
 
@@ -281,16 +241,49 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `freeze-damage` | A blaze, a strider and a zombie frozen in powder snow, the first two hurt five times as much |
 | `wither-roses` | A wither's kills leaving a wither rose on grass and dropping one on stone |
 
+## Sessions added for the checklist
+
+| Session | What it runs |
+|---|---|
+| `score-compare` | Two scores compared by each of `execute if score`'s and `unless score`'s operators and `matches`; a comparison's success stored |
+| `random-reset` | A named random sequence drawn from, then reset by name and all at once, with a seed, with and without the world's seed and its name mixed in |
+| `pillar-axis` | A bone block, a bamboo block and hyphae placed on each axis; the bamboo and hyphae stripped, keeping it |
+| `mushroom-blocks` | Brown and red mushroom blocks and a stem placed against each other, faces hidden where they meet; the top one broken |
+| `tall-flowers` | A lilac and a peony placed, bone meal dropping a copy of each, each broken from one half |
+| `sprouts-blossoms` | Nether sprouts on nylium and grass, a red shrub and a spore blossom; the blossom falling, the sprouts on the nylium dropping as it goes, the rest sheared |
+| `boat-woods` | A boat and a chest boat of each wood no other session uses, and a bamboo chest raft, ridden, opened and broken |
+| `water-effects` | Pigs swimming with and without dolphin's grace; the bot's air under water with breath of the nautilus and after it ends |
+| `trade-levels` | The trades of each profession no other session trades with, at levels 1 to 5 |
+| `variant-eggs` | Spawn eggs carrying variant, collar and sound components for twelve mobs |
+| `fishing-luck` | Fishing with a rod of luck of the sea III and lure III |
+| `item-functions` | The loot functions no vanilla loot table uses, run by `item modify`; `tooltip_style`, `creative_slot_lock`, `weather_check` and `provides_pottery_pattern` |
+| `bossbar-styles` | A boss bar set to each notched style and back |
+| `corals` | Coral plants, fans and wall fans dying out of water and a waterlogged one living; dead corals placed |
+| `wall-heads` | Each kind of head on a wall; the dragon's and the piglin's opening their mouths by power |
+| `nether-vines` | Twisting and weeping vines grown by bone meal; the twisting vines' root broken, the rest falling |
+| `snowy-soils` | Podzol and mycelium turned snowy and back; mycelium spreading onto dirt and dying under stone |
+| `stem-fruit` | Ripe melon and pumpkin stems setting fruit, and turning back when it's taken |
+| `dry-plants` | A dead bush, short dry grass grown tall, a firefly bush, nether roots, waterlogged mangrove roots, a cactus flower and a sulfur spike placed |
+| `pane-grates` | Stained glass panes joining tinted glass; a copper grate and a heavy core waterlogged; chains; crying obsidian |
+| `glazed-pistons` | Glazed terracotta pushed and left by a sticky piston, not dragged by slime, and placed facing the bot |
+| `leaf-kinds` | Azalea, cherry, flowering azalea, pale oak, spruce and poplar leaves decaying away from logs; placed leaves staying |
+| `growth-particles` | The particles only these send: a baby fed, its growth paused and reset, a decorated pot filled, a pig hit and one killed by a sculk catalyst |
+| `nether-water` | A water bucket emptied on the Nether's roof, boiling away |
+| `hot-cube` | A sulfur cube wearing a magma block hurting the bot on contact |
+| `crafter-specials` | Crafters making music disc 5 from fragments and a decorated pot from sherds |
+| `lingering-throw` | A lingering potion of poison thrown at the ground by a pig, its cloud poisoning it |
+| `cartographer-maps` | Cartographers' trades at levels 2 and 3, with their explorer maps |
+
 ## Entities
 
 ### Kept-as-NBT types, markers, interactions and displays (entities.md)
 
 | Behaviour | Sessions |
 |---|---|
-| Mannequin summoned, ticked, hurt and killed like a living entity (physics, equipment, effects) | none |
-| Mannequin's profile resolved for its skin, `fetchprofile`'s summon click | none |
-| Mannequin's pose, hidden layers, main hand, immovable, description | none |
-| Kept-NBT entities seen by selectors, `/data`, `/kill`, `/tp`, collisions and explosions | none |
+| Mannequin summoned, ticked, hurt and killed like a living entity (physics, equipment, effects) | `mannequins` |
+| Mannequin's profile resolved for its skin, `fetchprofile`'s summon click | `mannequins` |
+| Mannequin's pose, hidden layers, main hand, immovable, description | `mannequins` |
+| Kept-NBT entities seen by selectors, `/data`, `/kill`, `/tp`, collisions and explosions | `mannequins` (partly: mannequins by selectors, `/data` and `/kill`) |
 | Marker summoned with data, merged and read, never sent to clients | `markers`, `lids` |
 | Marker found by selectors, `execute as/at`, teleported, killed | `markers` |
 | Marker riding a pig; a pig refusing to carry a marker | `markers` |
@@ -300,7 +293,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Block display state, transformation (quaternions, axis-angle, matrices), interpolation, teleport duration | `displays`, `display-slots` |
 | Item display item, context, shadow, `contents` slot set and cleared | `displays`, `display-slots` |
 | Text display styled text, flags, selectors resolved in its text | `displays`, `display-slots` |
-| Display riding a pig, displays teleported and killed | `displays` |
+| Display riding a pig, displays teleported and killed | `displays`, `mannequin-riders` |
 
 ### Passive animals (entities.md)
 
@@ -313,9 +306,10 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Cow milked with a bucket | `shearing`, `goats` |
 | Mooshroom stew and suspicious stew, flower fed, sheared into a cow | `shearing`, `flowered`, `dispense-entities` |
 | Mooshroom variant swapped by lightning | `lightning` |
-| Mooshroom strolls scored over mycelium | `mooshrooms` |
+| Mooshroom strolls scored over mycelium | `mooshrooms`, `mooshroom-mycelium` |
 | Mooshroom breeding (brown calf chance) | none |
 | Pig saddled, shorn of saddle, ridden with carrot on a stick | `saddles`, `steered`, `mounted` |
+| Pig fed a carrot plays its sound variant's eating sound | `pig-eat` |
 | Pig struck by lightning becomes a zombified piglin | `lightning` |
 | Chicken lays eggs on its timer | `farm`, `crops` |
 | Thrown eggs hatch chicks, cold/warm egg variants | `egg-throws` |
@@ -328,9 +322,9 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Fox strolls, perches, sleeps sheltered by day, kept awake | `foxes`, `fox-sleep`, `fox-stand` |
 | Fox stalks and pounces on chickens | `fox-hunt` |
 | Fox picks sweet berries, picks up and spits items, eats from its mouth | `fox-berries`, `fox-items`, `fox-eat` |
-| Fox eating food with effects (golden apple, chorus) or a use remainder | `fox-food` |
+| Fox eating food with effects (golden apple, chorus) or a use remainder | `fox-food`, `fox-eats` |
 | Fox flees untrusted players; bred kit trusts the breeder; spawn-egg kit | `fox-flee`, `fox-breed`, `fox-kit` |
-| Rabbits and foxes walking on / climbing out of powder snow | none |
+| Rabbits and foxes walking on / climbing out of powder snow | `snow-walkers`, `mob-seats` |
 | Panda genes (lazy, playful, aggressive, brown), eating, sneezing, rolling | `pandas`, `panda-eat`, `panda-babies` |
 | Panda breeding needs bamboo nearby; aggressive pandas retaliate | `panda-breed`, `panda-hurt` |
 | Panda worried in thunderstorms | none |
@@ -341,15 +335,15 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Turtle eggs crack and hatch, trampled by mobs | `turtle-eggs`, `zombie-eggs`, `eggs`, `eggs-kept` |
 | Frog strolls, croaks, long jumps, swims; tongue eats slimes and magma cubes (froglight) | `frogs`, `frog-tongue` |
 | Frog breeding and frogspawn; tadpoles fed, grow, bucketed | `frog-breed`, `tadpoles` |
-| Armadillo rolls up when scared or hit, unrolls, brushed for scutes, breeds | `armadillo`, `brush`, `armadillo-love`, `spider-armadillo` |
-| Armadillo leashed or riding still rolling up | none |
+| Armadillo rolls up when scared or hit, unrolls, brushed for scutes, breeds | `armadillo`, `brush`, `armadillo-love`, `spider-armadillo`, `armadillo-roll` |
+| Armadillo leashed or riding still rolling up | `armadillo-leashed` (partly: leashed, not riding) |
 | Sniffer sniffs, digs seeds; breeding, egg hatching | `sniffers`, `sniffer-breed` |
 | Camel sits and stands, breeds, is ridden and dashes | `camels`, `camel-breed`, `camel-ride` |
 | Bee wanders, finds flowers, pollinates and grows crops, enters and leaves hives | `beeflight`, `beehome`, `hives`, `hive-fire` |
 | Bee anger: hive broken, hit bee alerts others, sting poisons and the bee dies | `hivebreak`, `beealert`, `bee-sting` |
 | Bee nectar drips, fall, leashed bee's home | `bees`, `beetied` |
-| Bee riding, ridden or leashed going into its hive | none |
-| Chicken jockey's chicken despawning far away and dropping 10 XP | none |
+| Bee riding, ridden or leashed going into its hive | `bee-hive-riders` |
+| Chicken jockey's chicken despawning far away and dropping 10 XP | `chicken-jockey` (partly: the 10 XP, not the despawning) |
 
 ### Tameables (entities.md)
 
@@ -358,32 +352,32 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Wolf tamed with bones, sits and stands on use | `wolf-tame` |
 | Wolf begs for a bone | `wolf-beg` |
 | Wild wolves hunt sheep and rabbits; skeletons flee wolves | `wolves`, `rabbit-wolf` |
-| Wild wolves hunt foxes | `wolf-foxes` |
+| Wild wolves hunt foxes | `wolf-foxes`, `wolf-fox` |
 | Wolves angered by a hit alert the pack | `wolf-anger` |
 | Tame wolf defends owner, attacks owner's target, follows and teleports to owner | `wolf-defend`, `wolf-tame` |
 | Wolf breeding, collar colours mixed, sound variant drawn | `wolf-breed` |
-| Wolf collar dyed | `wolf-tame`, `wolf-breed` |
+| Wolf collar dyed | `wolf-tame`, `wolf-breed`, `collar-dyes` |
 | Wolf armor put on, worn by hits, repaired with scute, sheared off | `wolf-armor` |
 | Wolf shakes itself dry | `wolf-shake` |
 | Wolf avoids llamas, llama spits at wolf | `llama-wolf` |
 | Wolf variant by biome | `wolves` (partly: one biome) |
 | Cat tempted, crouches, begs, flees moving player | `cats` |
-| Cat tamed with fish, collar dyed, healed | `cat-tame` |
+| Cat tamed with fish, collar dyed, healed | `cat-tame`, `collar-dyes` |
 | Cat sits on beds, furnaces, chests; lies on beds | `cat-blocks`, `cat-lie` |
 | Cat sleeps with owner, morning gift | `cat-relax` |
 | Cat breeding | `cat-breed` |
 | Cats scare creepers and phantoms | `creeper-cats`, `phantom-cats` |
 | Ocelot tempted, flees, trusts, hunts chickens | `ocelots`, `ocelot-trust` |
-| Parrot flies, wanders to leaves, follows and imitates mobs | `parrots` |
+| Parrot flies, wanders to leaves, follows and imitates mobs | `parrots`, `parrot-egg` |
 | Parrot tamed with seeds, sits; cookie kills it | `parrot-tame` |
 | Parrot lands on shoulder, leaves in water or powder snow, shoulder race | `parrot-shoulder`, `parrot-snow`, `parrot-race` |
 | Parrot dances to a jukebox | none |
 | Llama strolls, spits when hit, caravans, chest, fed hay | `llamas`, `llama-spit`, `llama-caravan`, `llama-chest` |
 | Llama tamed by riding | none |
 | Trader llamas: spawned with a wandering trader, defend it, despawn with it | none |
-| Llama breeding with a trader llama | none |
-| Llama fall damage and passing it to riders | none |
-| Player's sweep attack sparing own pets; pets on the owner's team | `sweep-pets` |
+| Llama breeding with a trader llama | `llama-trader-breed` |
+| Llama fall damage and passing it to riders | `llama-fall` (partly: no riders) |
+| Player's sweep attack sparing own pets; pets on the owner's team | `sweep-pets`, `sweep-wild-wolf`, `wolf-team` |
 
 ### Equines (entities.md)
 
@@ -400,12 +394,13 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Unsteered riders thrown off by horses | `bucking` |
 | Zombie horse fed, ridden, carrying a zombie | `horsefeed`, `steering`, `bucking`, `nightmares-normal` |
 | Skeleton horse in water; skeleton trap springs horsemen | `skeleton-trap` |
-| Skeleton horse put on a lead | none |
-| Foal follows its parent | none |
-| Four-point (quad) leash on horses held by a happy ghast | none |
+| Skeleton horse's own hurt and death sounds | `skeleton-horse-hurt` |
+| Skeleton horse put on a lead | `undead-horses` |
+| Foal follows its parent | `foal-mommy` |
+| Four-point (quad) leash on horses held by a happy ghast | `happy-ghast-leash` |
 | Horse eating sends the `eat` game event | none |
-| Horse body armor wear | none |
-| Zombie horse body armor shielding it from the sun | none |
+| Horse body armor wear | `body-armor-wear` |
+| Zombie horse body armor shielding it from the sun | `undead-horses` |
 | Camel husk fed, kept, refusing leads while ridden by a husk | `camel-husks` |
 
 ### Golems and helpers (entities.md)
@@ -420,17 +415,18 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Snow golem throws snowballs, leaves snow trail | `snow-golems` |
 | Snow golem sheared of its pumpkin | `snow-golem-shear`, `dispense-entities` |
 | Snow golem melting in warm biomes and rain | none |
-| Copper golem built, carries items between copper chest and chests | `copper-golems` |
+| Copper golem built, carries items between copper chest and chests | `copper-golems`, `golem-cats` |
 | Copper golem antenna poppy sheared; statue, weathering, waxing | `copper-golem-shear`, `golem-statue`, `golem-loot` |
 | Allay likes a player, fetches matching items, hears note blocks, dances | `allays`, `allay-notes` |
 | Allay duplicated with amethyst shard, cooldown | `allay-dupe` |
 | Happy ghast tempted, floats near home | `happy-ghasts` |
+| Happy ghast healing in the clouds | `ghast-clouds` |
 | Happy ghast in harness ridden and steered, goggles | `happy-ghast-ride` |
 | Ghastling tempted, follows, grows; dried ghast hydrates | `ghastlings`, `douse`, `growth` |
-| Happy ghast holding leashes (quad pull), its own leash distances | none |
-| Still happy ghast solid to other entities | none |
-| Leashing happy ghasts, allays, iron, snow and copper golems | none |
-| Dispenser putting a harness on a happy ghast | none |
+| Happy ghast holding leashes (quad pull), its own leash distances | `happy-ghast-leash` |
+| Still happy ghast solid to other entities | `happy-ghast-solid` |
+| Leashing happy ghasts, allays, iron, snow and copper golems | `golem-leads`, `happy-ghast-leash` |
+| Dispenser putting a harness on a happy ghast | `dispense-harness` |
 
 ### Water and ambient (entities.md)
 
@@ -439,13 +435,14 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Cod swim, flee players, school, flop on land and drown | `cod` |
 | Salmon sizes, schooling cap, bucketed | `salmon`, `fishing` |
 | Tropical fish variants, schooling, bucketed with pattern | `tropical-fish`, `fish-buckets` |
-| Pufferfish puffs up and stings players and mobs | `pufferfish` |
-| Squid swims, inks and flees; glow squid ink and darkening | `squid`, `guardian-squid` |
+| Pufferfish puffs up and stings players and mobs | `pufferfish`, `puffer-fearless` |
+| Squid swims, inks and flees; glow squid ink and darkening | `squid`, `guardian-squid`, `squid-hoe` |
 | Dolphin fed fish seeks treasure, baby grows, retaliates, dries out on land | `dolphin`, `dolphin-treasure` |
 | Dolphin follows a ridden boat or nautilus | `dolphin-boats`, `dolphin-nautilus` |
 | Dolphin gives dolphin's grace to a swimming player | none |
 | Dolphin plays with dropped items | none |
 | Axolotl plays dead, hunts fish, dries out; variants | `axolotls` |
+| Axolotl walking only to source water | `axolotl-flowing` |
 | Axolotl bred with tropical fish bucket, baby bucketed | `axolotl-breed` |
 | Axolotl hunts guardians, hurt by spikes | `guardian-axolotl` |
 | Axolotl gives regeneration to a player after a kill | none |
@@ -453,7 +450,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Nautilus swims, tempted, tamed with pufferfish, charges when hit | `nautiluses`, `nautilus-fight` |
 | Zombie nautilus burns in sun, armor shields it | `zombie-nautiluses` |
 | Nautilus saddled, armored, ridden, dash; bred tame | `nautilus-ride`, `nautilus-breed` |
-| Dolphin, squid and glow squid spawn egg on own kind makes a baby | none |
+| Dolphin, squid and glow squid spawn egg on own kind makes a baby | `egg-babies-488` |
 
 ### Villagers and traders (entities.md)
 
@@ -471,20 +468,21 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Bell rung makes villagers hide | `bell` |
 | Villagers breed with food and free beds | `breed` |
 | Villager panics at zombies and illagers | `villager-panic`, `vindicated`, `pillaged`, `golem-call` |
-| Gossip: hurt by player, spread between villagers, witnesses of a murder | `villager`, `hearsay`, `witnesses` |
+| Gossip: hurt by player, spread between villagers, witnesses of a murder | `villager`, `hearsay`, `witnesses`, `anvil-witnesses` |
 | Unhappy head shake for no trades or babies | `villager` |
 | Trading in merchant menu, offers made, prices updated on hit | `villager`, `shows` |
 | Trade sets with enchanted, dyed, random-effect items | `enchanted`, `dyed` |
+| Each profession's offers at levels 1 to 5 | `trade-levels`, `cartographer-maps` |
 | Villager levels up after enough trade experience | none |
 | Villager holds up trades for the held item | `shows` |
 | Cured zombie villager's discount on trades | `cure` (partly: gossip only, no trades opened) |
 | Hero of the village gifts | `hero-gifts` |
-| Hero of the village trade discount | `hero-discount` |
+| Hero of the village trade discount | `hero-discount`, `villager-hero` |
 | Villager struck by lightning becomes a witch | `lightning` |
 | Villager killed by zombie or drowned may become a zombie villager, keeping trades | `zombie-convert`, `zombie-convert-hard`, `drowned-villager` |
-| Villager spawn egg on a villager makes a baby; `villager/variant` component | none |
-| Cartographer's exploration map trade | none |
-| Villager gives a trade-updated sound when its trader hurts it | none |
+| Villager spawn egg on a villager makes a baby; `villager/variant` component | `egg-babies-488` |
+| Cartographer's exploration map trade | `cartographer-maps` |
+| Villager gives a trade-updated sound when its trader hurts it | `villager-hero`, `trader-hurt` |
 | Wandering trader offers, drinks invisibility at night and milk at day, flees | `wandering-trader` |
 | Wandering trader despawn timer | none |
 
@@ -499,24 +497,24 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Zombie hunts villagers, stomps turtle eggs, moves through village | `mob-targets`, `zombie-eggs`, `village-zombie` |
 | Zombies burn in daylight; helmets shield and wear; water and shade protect | `daylight`, `skeleton-sun` |
 | Zombie drowns into a drowned; husk into a zombie | `drowned`, `husks` |
-| Zombies, husks, drowned breaking doors on hard | `zombie-doors` (partly: zombies only) |
-| Zombie family and illagers targeting wandering traders | none |
+| Zombies, husks, drowned breaking doors on hard | `zombie-doors` (partly: zombies only), `zombie-doors-489` |
+| Zombie family and illagers targeting wandering traders | `drowned-axolotls` (partly: a zombie, not illagers) |
 | Baby zombie and chicken jockeys | `jockeys`, `steering`, `riding` |
 | Husk hunger on hit | `husks` |
 | Drowned swims, seeks beach, throws trident, kills villager | `drowned`, `tridents`, `drowned-villager`, `conduit` |
-| Drowned hunting axolotls; ignoring other drowned when hurt by them | none |
+| Drowned hunting axolotls; ignoring other drowned when hurt by them | `drowned-axolotls` |
 | Zombie villager idles, cure with golden apple and weakness, gear kept | `zombie-villager`, `cure`, `cure-kept`, `igloo` |
-| Baby zombie villager voice pitch | none |
-| Skeleton draws, shoots, strafes; enchanted bow | `skeleton`, `skeleton-bow`, `night` |
+| Baby zombie villager voice pitch | `drowned-axolotls` |
+| Skeleton draws, shoots, strafes; enchanted bow | `skeleton`, `skeleton-bow`, `night`, `bow-death` |
 | Skeleton freezes into a stray in powder snow | `freezing` |
 | Bogged and parched shoot effect arrows; bogged sheared | `bogged`, `bogshear` |
 | Wither skeleton melee wither, flaming bow; fights piglins | `withered`, `withered-piglins` |
 | Creeper chases, swells, explodes (charged, with effects) | `creeper`, `blasts`, `lightning` |
-| Creeper ignited with flint and steel or a fire charge | `creeper-heads` |
-| Charged creeper kill drops the victim's head | `creeper-heads` |
-| Creeper swell from falling; creeper refusing goats as targets | none |
+| Creeper ignited with flint and steel or a fire charge | `creeper-heads`, `creeper-lit` |
+| Charged creeper kill drops the victim's head | `creeper-heads`, `creeper-lit` |
+| Creeper swell from falling; creeper refusing goats as targets | `creeper-lit` (partly: goats, not the fall) |
 | Spider climbs walls, bites; bane slows it | `spider`, `bane`, `webs` |
-| Spider jockey and rider seating | `riding`, `steering`, `spawner-gear` |
+| Spider jockey and rider seating | `riding`, `steering`, `spawner-gear`, `mob-seats` |
 | Cave spider poisons | `caves` |
 | Witch strolls and throws harmful potions | `witch`, `witch-throw` |
 | Witch drinks potions (fire resistance, water breathing, healing, speed) | none |
@@ -535,13 +533,14 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Enderman dodges arrows, burning hurts teleport it | `ender-arrows`, `douse` |
 | Enderman takes and places blocks; drops carried block | `enderman`, `night`, `enderman-drop` |
 | Enderman hunts endermites | `mob-targets` |
-| Enderman riding a boat hit by projectiles | none |
+| Enderman riding a boat hit by projectiles | `mob-seats` |
 | Shulker peeks, finds attachment, teleports when hurt | `shulkers` |
+| Shulker not moved by flowing water | `shulker-current` |
 | Shulker bullets home and levitate; shulker hit by bullet splits | `shulkerbullets`, `shulker-split`, `bullet-hit` |
 | Shulker scaled by attribute | `shulker-scale` |
-| Shulker opening pushes non-player entities | none |
-| Shulker riding or dismounting; teleport while riding | none |
-| Shulker spawn egg colour | none |
+| Shulker opening pushes non-player entities | `shulker-rides` |
+| Shulker riding or dismounting; teleport while riding | `shulker-rides` |
+| Shulker spawn egg colour | `shulker-rides`, `variant-eggs` |
 | Guardian beams and bites players and squid; elder gives mining fatigue | `guardians`, `elders`, `guardian-squid` |
 | Breeze slides, shoots wind charges, long jumps; deflects projectiles | `breezes`, `breeze-deflect` |
 | Warden hears vibrations, sniffs, roars, attacks, darkness | `wardens` |
@@ -549,7 +548,8 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Warden sonic boom at unreachable target; digs down when calm | none |
 | Creaking freezes when watched, heart spawns and protects it | `creakings`, `creaking-heart`, `creaking-hits` |
 | Sulfur cube tempted, swallows items, sheared, fused TNT | `sulfur-cubes`, `sulfur-swallow`, `sulfur-fuse`, `sulfur-dispense` |
-| Baby sulfur cube growing to size 2; sulfur cube split count | none |
+| Sulfur cube wearing a block takes its archetype (a magma block's hurts on contact) | `hot-cube` |
+| Baby sulfur cube growing to size 2; sulfur cube split count | `sulfur-grow` |
 | Vex flies through blocks, charges; bound vex starves | `vexes`, `vexbound` |
 
 ### Nether mobs (entities.md)
@@ -564,7 +564,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Piglins angered by opened chests and broken gold | `piglin-guard` |
 | Piglin hurt dropping its off-hand item; full inventory throwing items | `piglin-drops` (partly: off hand, not a full inventory) |
 | Piglins avoid soul fire, zombified piglins and repellents | none |
-| Piglin brute attacks and shares anger | `brutes` |
+| Piglin brute attacks and shares anger | `brutes`, `brute-kill` |
 | Piglins and brutes zombify outside the Nether | `piglins`, `brutes` |
 | Zombified piglins angered, alert others, despawn | `zpiglins` |
 | Zombified piglins forgetting anger together when it resets | none |
@@ -573,7 +573,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Hoglin bred with crimson fungus; avoids warped fungus | none |
 | Zoglin attacks anything; shield blocks its throw | `zoglins`, `zoglin-shield` |
 | Strider on lava, cold on land, jockey, ridden with fungus on a stick | `striders`, `strider-ride` |
-| Strider breeding | none |
+| Strider breeding | `strider-breed` |
 | Ghast floats, shoots fireballs; reflected fireball kills it | `ghasts`, `ghast-reflect` |
 | Blaze volleys of small fireballs; hurt by snowballs and water | `blazes`, `snowballs`, `douse` |
 | Magma cube hops, splits | `magmacubes`, `frog-tongue` |
@@ -583,12 +583,12 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Behaviour | Sessions |
 |---|---|
 | Vindicator axes players, targets grown villagers | `vindicators`, `vindicated` |
-| Johnny vindicator attacks everything; named "Johnny" | none |
-| Illagers avoid creakings | none |
+| Johnny vindicator attacks everything; named "Johnny" | `johnny` |
+| Illagers avoid creakings | `johnny` |
 | Pillager charges and shoots crossbow (piercing, multishot) | `pillagers`, `piercing`, `multishot`, `pillaged` |
-| Pillager crossbow loaded with a firework rocket | none |
+| Pillager crossbow loaded with a firework rocket | `pillager-rockets` |
 | Patrol leader with ominous banner; patrol walking and holding ground | `leaders`, `patrol` |
-| Evoker summons vexes, casts fangs, wololo sheep | `evokers`, `evoked` |
+| Evoker summons vexes, casts fangs, wololo sheep | `evokers`, `evoked`, `evoker-vexes` |
 | Ravager charges, roars, breaks leaves; stunned by shield | `ravagers`, `ravaged`, `ravager-shield`, `ravager-stand` |
 | Illusioner invisibility, blindness, mirror images, bow | `illusioners` |
 
@@ -604,13 +604,13 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Ender dragon parts hit, damage split, knockback, takes off at a quarter | `dragon`, `dragon-parts`, `dragon-quench` |
 | Dragon healed by end crystals | `dragon`, `fight-crystal` |
 | Dragon flight path, landing, scanning, taking off | `dragon-flight`, `dragon-griefing` |
-| Dragon wing and head strikes on mobs and players | `dragon-strikes`, `dragon-charge` |
+| Dragon wing and head strikes on mobs and players | `dragon-strikes`, `dragon-charge`, `dragon-thorns` |
 | Dragon breath on the podium, charge, strafe with fireballs | `dragon-breath`, `dragon-charge`, `dragon-strafe`, `dragon-fireball` |
 | Dragon breaks blocks it flies through | `dragon-griefing` |
 | Dragon death: rise, XP, end of fight | `dragon-death`, `fight-kill` |
 | Dragon fight: arena scan, exit portal, boss bar, new dragon | `fight`, `fight-bar`, `fight-kill` |
 | Crystal destroyed hurts dragon; respawn with crystals; respawn aborted | `fight-crystal`, `fight-respawn`, `fight-abort` |
-| Dragon `/kill` via command | none |
+| Dragon `/kill` via command | `dragon-command-kill`, `dragon-kill-command` |
 | Dragon flying into unloaded chunks; strafe target gone | none |
 
 ### Shared mob mechanics (entities.md)
@@ -621,20 +621,21 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Equipment drop chances on death | `cure-kept`, `spawner-gear`, `leaders`, `vexbound` |
 | Equipment and enchantments by difficulty on spawn | `night`, `night_hard` |
 | Name tags; named spawn egg | `naming`, `stand-use` |
-| Spawn egg on its own kind makes a baby | `naming`, `fox-kit`, `horse-breed` |
+| Spawn egg on its own kind makes a baby | `naming`, `fox-kit`, `horse-breed`, `egg-babies-488` |
 | Leads: leashing, walking, breaking, knots, tying mobs to mobs | `leads`, `knots`, `leashwalk`, `boat-leads` |
-| Golden dandelion age lock | `agelock` |
+| Golden dandelion age lock | `agelock`, `growth-particles` |
 | Hurt, knockback, panic, death loot and XP | `attack`, `sweep`, `enchant`, `seeded` |
+| Fall damage immunity of `#fall_damage_immune` mobs | `immune-falls` |
 | Drowning, suffocating, cramming, pushing | `drown`, `walls`, `cram`, `huddle` |
 | Burning in fire, lava, soul fire, campfire; water puts out | `burning`, `stepped`, `douse` |
 | Conversions (drowned, husk, stray, zoglin, zombified piglin, witch) | `drowned`, `husks`, `freezing`, `zoglins` |
 | Mobs in cobweb, berry bush, honey, bubble columns, powder snow | `webs`, `bushes`, `honey`, `bubbles` |
 | Hurt-by target and alerting others | `zpiglins`, `wolf-anger`, `beealert`, `panda-hurt` |
-| Thorns on mobs hitting each other | `villager-thorns`, `golem-thorns`, `spear-thorns`, `arrow-thorns` |
+| Thorns on mobs hitting each other | `villager-thorns`, `golem-thorns`, `spear-thorns`, `arrow-thorns`, `dragon-thorns`, `wind-mob-thorns` |
 | Wolf armor worn by hurts it doesn't absorb (magic, thorns, wither) | none |
-| `/item` and `/loot` on villager, piglin, pillager and horse inventories | none |
-| Spawn egg variant components (wolf, cat, fox, parrot, llama, horse) and predicates on them | none |
-| Conversion with an omen effect | none |
+| `/item` and `/loot` on villager, piglin, pillager and horse inventories | `mob-slots`, `item-entity-slots` |
+| Spawn egg variant components (wolf, cat, fox, parrot, llama, horse) and predicates on them | `egg-variants`, `variant-eggs` |
+| Conversion with an omen effect | `omen-convert` |
 | Mob despawning at random far from players | `zpiglins` |
 | Instant despawn beyond 128 blocks | none |
 
@@ -643,19 +644,22 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Behaviour | Sessions |
 |---|---|
 | Items dropped, thrown, sliding, floating, merging, picked up | `items`, `items_saved`, `dig_drops` |
+| Item summoned without a stack discarded | `item-empty` |
+| Soul sand slowing mobs, items and orbs by the block below their feet | `soul-sand-above`, `soul-sand-items` |
 | Item despawning on age | `riding` (partly: one stick) |
 | Items taken by hoppers and hopper minecarts | `hopper-entities`, `hopper-minecarts` |
 | Items burning in fire and lava cauldrons | `cauldrons`, `cart-spill` |
 | XP orbs split, follow, mend, merge | `orbs`, `xp-bottles`, `feed` |
 | Arrows: fly, stick, pick up, pierce, hit entities and blocks | `arrows`, `arrow-blocks`, `arrow-targets`, `arbalistic` |
+| Arrows hitting boats, minecarts and TNT minecarts | `arrow-vehicles` |
 | Arrows off the world border | `arrow-border` |
 | Tipped and spectral arrows | `tipped`, `spectral-arrows`, `dosed` |
 | Bow and crossbow shots by players | `bow-shots`, `crossbow-shots`, `kill-blows` |
 | Snowballs, eggs, bottles o' enchanting hit entities and ground | `snowballs`, `egg-throws`, `xp-bottles` |
-| Splash and lingering potions; area effect clouds | `splash`, `linger`, `bottle-fill` |
-| Non-arrow projectiles hitting blocks (bells, targets, pots, chorus, dripleaf) | none |
-| Fireworks hitting blocks running the block's inside effects | none |
-| Projectile enchantment spawn and hit-block effects | none |
+| Splash and lingering potions; area effect clouds | `splash`, `linger`, `bottle-fill`, `lingering-throw` |
+| Non-arrow projectiles hitting blocks (bells, targets, pots, chorus, dripleaf) | `thrown-blocks`, `charge-blocks` |
+| Fireworks hitting blocks running the block's inside effects | `rocket-blocks` |
+| Projectile enchantment spawn and hit-block effects | `enchant-inline`, `enchant-inline-spawned`, `enchant-spawned-blocked` |
 | Tridents thrown, loyalty, dropped, riptide, channeling | `trident-throws`, `trident-loyalty`, `riptide`, `channeling` |
 | Ender pearls teleport, endermite chance | `select`, `mites` |
 | Eyes of ender fly and drop | `eyes`, `eye-throws` |
@@ -663,41 +667,47 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Fireworks launched, boost gliding, explode | `rocket-launches`, `rocket-bursts`, `crossbow-rockets`, `glide-boost` |
 | Wind charges burst; projectiles redirect wind charges and fireballs | `wind-deflect`, `wind-redirect`, `blasts`, `mace-wind` |
 | Falling blocks land, break, harden, anvils hurt, dripstone falls | `falling` |
-| Falling block with `TileEntityData` | none |
+| Falling block with `TileEntityData` | `landing-data` |
 | TNT primed by redstone, chain, fire arrows; explodes | `tnt`, `honey` |
 | End crystals: invulnerable, broken, explode | `crystals`, `sculk-lids` |
 | Armor stands fall, slide, pose, burn, break, items swapped | `stands`, `stand-hits`, `stand-use` |
-| Armor stand pushing minecarts | none |
-| Item `entity_data` applied to placed armor stands, frames, paintings | none |
+| Armor stand pushing minecarts | `cart-stand-loot` |
+| Item `entity_data` applied to placed armor stands, frames, paintings | `entity-data-items` (partly: armor stands and an item frame) |
 | Paintings placed (variant drawn), item frames and glow frames, rotation, popping | `hanging`, `framed-maps` |
 | Lightning: fire, rods, copper scraping, strikes mobs | `lightning`, `channeling` |
 | Leash knots | `knots`, `world-commands` |
 | Ominous item spawner drops | `trial-pair` |
 | Evoker fangs, llama spit, shulker bullets, wither skulls | `evokers`, `llama-spit`, `bullet-hit`, `wither-skulls` |
 | Cushions placed, sat on, broken, burnt | `cushions`, `cushion-blocks` |
-| `/tp` of knots, frames, paintings, lightning to another dimension | none |
+| `/tp` of knots, frames, paintings, lightning to another dimension | `tp-dimension-hanging` |
 
 ### Riding and vehicles (entities.md)
 
 | Behaviour | Sessions |
 |---|---|
-| Mob riders steering their mount (skeleton on spider, zombie on chicken) | `steering`, `riding` |
+| Mob riders steering their mount (skeleton on spider, zombie on chicken) | `steering`, `riding`, `salmon-wolf`, `camel-mob-rider` |
 | Riders that don't steer; mounts throwing them off | `riding`, `bucking` |
-| Riders seated at their attachment points | `riding`, `camel-ride`, `camel-husks` |
+| Riders seated at their attachment points | `riding`, `camel-ride`, `camel-husks`, `mob-seats` |
 | Mounts dismounting riders underwater | `bucking` |
 | Happy ghast, ravager and strider dismounting underwater; players on such mobs | none |
-| `/ride` mount and dismount and its refusals | `ride-save`, `spear-ride`, `arrow-riders`, `markers` |
-| Player's vehicle saved with it and restored on join | `ride-save`, `ride-back` |
+| `/ride` mount and dismount and its refusals | `ride-save`, `spear-ride`, `arrow-riders`, `markers`, `mannequin-riders` |
+| Player's vehicle saved with it and restored on join | `ride-save`, `ride-back`, `mannequin-back`, `ride-clash-back` |
 | Player steering saddled mobs | `steered`, `strider-ride`, `camel-ride`, `nautilus-ride` |
-| Boats: placed, ridden, paddled, dismount spot, broken | `boats`, `poplar-boats` |
+| Boats: placed, ridden, paddled, dismount spot, broken | `boats`, `poplar-boats`, `boat-woods` |
+| Passengers of boats in water only above the boat (burning, not put out) | `boat-dry`, `boat-dry-player` |
+| Mobs in boats with their jumping goals off | `boat-goals` |
+| Chest boats, chest and hopper minecarts broken, spilling what they hold | `chest-discard`, `cart-spill` |
 | Boat picking up mobs it touches; mobs kept off boats | none |
 | Minecarts: ridden, powered rails, taking mobs in, collisions, new behaviour | `minecarts`, `new-minecarts`, `furnace-minecarts` |
 | Leashing riders makes them get off | `leash-riders` |
+| Riders let off where they sat when what they ride, or what rides them, is broken or killed | `ridden-break`, `rider-break`, `crystal-riders`, `kill-riders`, `falling-rider` |
+| A mob never looking at its own passenger | `rider-look` |
+| Splash and swim sounds as loud as the one steering moves | `player-steered-splash`, `steered-splash`, `steered-swim` |
 | Riders knocked off by spear charge | `spear-dismount`, `spear-unseat` |
 | Splitting slime ejects rider | `split-rider` |
-| `/tp` of a ridden entity in the same dimension | `entity-tp` (partly: mob rider, not a player) |
+| `/tp` of a ridden entity in the same dimension | `entity-tp`, `tp-riders` |
 | Vehicle with passengers through a nether or end portal | `portal-riders`, `end-portal-riders` |
-| `/tp` to another dimension of an entity with passengers | none |
+| `/tp` to another dimension of an entity with passengers | `tp-riders` |
 | Vehicle through end portal without riders | `portal-carts` |
 | Wardens, dragons, lightning, ominous item spawners refusing to ride | none |
 
@@ -714,13 +724,13 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Ambient spawning (bats) | none |
 | Chunk-generation spawning of creatures | none |
 | Frogs, camels, axolotls, turtles, bees spawning naturally | none |
-| Monster spawner ticking, spawn rules, custom rules, equipment, passengers | `spawners`, `spawner-kinds`, `spawner-rules`, `spawner-gear` |
+| Monster spawner ticking, spawn rules, custom rules, equipment, passengers | `spawners`, `spawner-kinds`, `spawner-rules`, `spawner-gear`, `spawn-boats` |
 | Spawner in water (guardians) | `spawner-guardians` |
 | Spawner minecart | `spawner-cart` |
 | Trial spawners, rewards, cooldown, two players, ominous | `trial-spawners`, `trial-pair`, `trial-pair-mate` |
 | Spawn egg on a spawner | `spawn-eggs` |
-| Spawn egg on a trial spawner | none |
-| Spawn eggs placing mobs, all kinds; bosses | `spawn-eggs`, `spawn-egg-kinds`, `spawn-egg-bosses` |
+| Spawn egg on a trial spawner | `odd-spawns` |
+| Spawn eggs placing mobs, all kinds; bosses | `spawn-eggs`, `spawn-egg-kinds`, `spawn-egg-bosses`, `egg-land`, `egg-load` |
 | Mob buckets let out (fish, axolotl, tadpole, sulfur cube) | `fish-buckets`, `spawn-egg-kinds`, `sulfur-dispense` |
 | Phantoms spawning over sleepless players | `nightmares`, `nightmares-normal` |
 | Cats spawning in villages | `village-cats` |
@@ -748,7 +758,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Village-guided paths, job site reach | `village-zombie`, `yield` |
 | Random stroll target picks | `villagers`, `foxes`, `camels`, `polar-bears` |
 | Danger costs (fire, berry bushes, powder snow) avoided | `fox-berries` (partly: berry bushes) |
-| Paths stopping at the world border | none |
+| Paths stopping at the world border | `border-paths` |
 
 ### Mob effects (entities.md)
 
@@ -756,7 +766,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 |---|---|
 | Effects ticking on players: regeneration, poison, wither, ending | `dosed`, `caves`, `withered` |
 | Instant health and damage on living and undead | `splash`, `linger`, `arrow-thorns` |
-| Levitation, slow falling, jump boost, dolphin's grace movement | `lifted`, `shulkerbullets` |
+| Levitation, slow falling, jump boost, dolphin's grace movement | `lifted`, `shulkerbullets`, `water-effects` |
 | Absorption, health boost, totem effects | `undying`, `eaten`, `wither-skulls` |
 | Effects from tipped arrows, potions, stew, milk clearing | `tipped`, `eaten`, `splash` |
 | Beacon and conduit effects | `beacons`, `conduit` |
@@ -764,12 +774,13 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Hunger from husks, mining fatigue from elders | `husks`, `elders` |
 | Darkness from wardens and shriekers | `wardens`, `sculk-shriek`, `warden-summon` |
 | Invisibility, blindness | `wandering-trader`, `illusioners` |
-| Nausea | `zoglins`, `potent-sulfur` |
+| Nausea | `zoglins`, `potent-sulfur`, `sulfur-stand` |
 | Glowing | `spectral-arrows`, `entity-commands` |
 | Weaving, oozing, wind charged, infested on hurt or death | `death-bursts`, `blasts`, `webs`, `infested` |
 | Bad omen turning to trial omen | `trial-pair` |
+| Bad and trial omen given to a mob, their sound | `mob-omen`, `omen-convert` |
 | Weakness and strength on attacks | `bogged`, `cure` |
-| Water breathing, turtle helmet | none |
+| Water breathing, turtle helmet | `water-effects` (partly: breath of the nautilus) |
 | Blindness preventing critical hits | none |
 | Saturation effect | none |
 
@@ -786,7 +797,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Horse jump strength and speed inheritance | `leaps`, `horse-breed` |
 | Luck modifiers | `world-commands` |
 | Burning time (fire protection shortening burns) | none |
-| Waypoint transmit range on mobs | none |
+| Waypoint transmit range on mobs | `mob-waypoints` |
 | Gravity, step height, safe fall distance, movement efficiency set on mobs | none |
 | Knockback and explosion knockback resistance | `ravagers` (partly: ravager's own) |
 
@@ -796,18 +807,18 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 
 | Behaviour | Sessions |
 |---|---|
-| Spawn egg used on a block spawns the mob on top (moved up out of the block) | `spawn-eggs`, `spawn-egg-kinds`, `spawn-egg-bosses` |
+| Spawn egg used on a block spawns the mob on top (moved up out of the block) | `spawn-eggs`, `spawn-egg-kinds`, `spawn-egg-bosses`, `egg-boat` |
 | Spawn egg used in the air at water spawns in the water; at a non-liquid does nothing | `spawn-eggs` |
 | Spawn egg used on a spawner sets its next spawn | `spawn-eggs` |
-| Spawn egg used on a trial spawner overrides its mob | none |
-| Spawn egg used on a mob of its own type makes a baby | none |
+| Spawn egg used on a trial spawner overrides its mob | `odd-spawns` |
+| Spawn egg used on a mob of its own type makes a baby | `egg-babies-488` |
 | Named spawn egg gives the mob its name; creative keeps the egg | `spawn-eggs` |
-| Spawn egg carrying variant components (`wolf/variant` etc.) or `entity_data` | none |
+| Spawn egg carrying variant components (`wolf/variant` etc.) or `entity_data` | `egg-variants`, `variant-eggs`, `egg-load`, `egg-data` |
 | Fish, axolotl and tadpole buckets let the mob out with its bucket data | `fish-buckets`, `spawn-egg-kinds` |
 | Boat and chest boat placed on water / ground from the hand | `boats`, `poplar-boats`, `dolphin-boats` |
 | Minecarts placed on rails from the hand | `minecarts`, `new-minecarts`, `chest-minecarts`, `hopper-cart-menu` |
 | Armor stand placed from the hand | `block-tools` |
-| Armor stand, item frame, painting or boat item with `entity_data` | none |
+| Armor stand, item frame, painting or boat item with `entity_data` | `entity-data-items` (partly: armor stands, an item frame and a cushion) |
 | Item frame, glow item frame and painting hung on a wall | `hanging`, `framed-maps` |
 | End crystal placed on obsidian / bedrock | `crystals`, `fight-respawn`, `fight-abort` |
 | Lead tied to a fence makes a knot | `knots`, `leads` |
@@ -818,7 +829,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 
 | Behaviour | Sessions |
 |---|---|
-| Axe strips logs, scrapes copper, removes wax | `block-tools` |
+| Axe strips logs, scrapes copper, removes wax | `block-tools`, `pillar-axis` |
 | Shovel makes paths and puts out campfires | `block-tools`, `campfire-cook`, `path-placed` |
 | Hoe tills dirt, rooted dirt (roots drop), coarse dirt | `block-tools` |
 | Honeycomb waxes copper, statues and signs | `block-tools`, `copper-chests`, `signs` |
@@ -837,7 +848,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Water bottle / splash water on dirt makes mud | `bottle-fill`, `dispensers` |
 | Record into a jukebox, book onto a lectern or shelf | `use_books`, `allay-dupe`, `lectern-menu` |
 | Glass bottle filled from a full hive | `placed-components` (partly: dispenser only) |
-| Placed command block / structure block set up from the placer | none |
+| Placed command block / structure block set up from the placer | `command-place`, `op-blocks` |
 | Placed block items take their components (`block_entity_data`, `block_state`, name) | `placed-components`, `place_creative` |
 
 ### Items: used in the air or over time (items.md)
@@ -847,12 +858,12 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Snowball, egg and bottle o' enchanting thrown, hits and breaks | `snowballs`, `egg-throws`, `xp-bottles` |
 | Ender pearl thrown, teleports and its fall damage | `select`, `mites` |
 | Wind charge thrown by a player | `wind-deflect`, `blasts` |
-| Splash and lingering potions thrown | `splash`, `linger` |
+| Splash and lingering potions thrown | `splash`, `linger`, `lingering-throw` |
 | Bow drawn and released, infinity, multishot, breaking at end of durability | `bow-shots` |
 | Crossbow charged, loaded, shot, quick charge, multishot, firework | `crossbow-shots`, `crossbow-rockets` |
 | Trident thrown, loyalty returning, dropped if owner can't take it | `trident-throws`, `trident-loyalty`, `trident-drop` |
 | Riptide spin in water | `riptide`, `riptide-hit` |
-| Fishing rod cast, hook settles, bite and reel in | `rod-casts`, `rod-hooks`, `hook-border` |
+| Fishing rod cast, hook settles, bite and reel in | `rod-casts`, `rod-hooks`, `hook-border`, `fishing-luck` |
 | Fishing rod `ITEM_INTERACT_START/FINISH` vibrations | none |
 | Goat horn blown, cooldown, `INSTRUMENT_PLAY` game event | `horn-spyglass`, `use-vibrations` |
 | Spyglass used and stopped | `horn-spyglass`, `adv-reach` |
@@ -878,7 +889,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Behaviour | Sessions |
 |---|---|
 | Animals fed their food, love mode and breeding | `feed`, `horse-breed`, `goat-breed`, `wolf-breed` |
-| Babies fed grow faster | `feed`, `agelock` |
+| Babies fed grow faster | `feed`, `agelock`, `growth-particles` |
 | Taming with an item (wolf bone, cat fish, parrot seeds) | `wolf-tame`, `cat-tame`, `parrot-tame`, `ocelot-trust` |
 | Name tag on a mob | `naming`, `stand-use` |
 | Saddle, harness, horse and wolf armor put on | `saddles`, `horse-gear`, `wolf-armor`, `happy-ghast-ride` |
@@ -886,7 +897,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Bucket on a cow / goat milks it | `shearing` (partly), `goats` |
 | Golden apple on a weakened zombie villager starts its cure | `cure` |
 | Iron ingot repairs an iron golem | `golem-repair` |
-| Fox eats what it holds; its consume effects and remainder | `fox-eat` (partly: no consume effects or remainder) |
+| Fox eats what it holds; its consume effects and remainder | `fox-eat`, `fox-eats` |
 | Gold given to a piglin to barter | `barter`, `piglin-shiny` |
 | Item given to an allay | `allay-dupe`, `allays` |
 | Fed item's `use_remainder` (data-driven food) given back | none |
@@ -907,7 +918,8 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Firework star and star fade | none |
 | Tipped arrows (`ImbueRecipe`) | none |
 | Repair two damaged tools in the grid (`RepairItemRecipe`) | none |
-| Decorated pot from sherds | none |
+| Decorated pot from sherds | `crafter-specials` |
+| Music disc 5 from disc fragments | `crafter-specials` |
 | Transmute (dyeing shulker box / bundle) | none |
 | Smelting in a furnace, blast furnace, smoker; fuel burn time | `furnaces`, `furnace-menu`, `hoppers` |
 | Campfire cooking | `campfire-cook` |
@@ -926,18 +938,18 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `consume_effects`: apply effects, remove effects (honey), clear all (milk) | `eaten` |
 | `consume_effects`: `teleport_randomly` (chorus fruit) | `chorus` |
 | `remove_effects` given a mob effect tag | none |
-| `use_remainder` after eating (honey bottle, stew bowl) | `eaten` |
+| `use_remainder` after eating (honey bottle, stew bowl) | `eaten`, `fox-eats` |
 | `use_remainder` / `use_cooldown` on non-consumable uses, bows, tridents | none |
 | `use_cooldown` on consumables and instruments (chorus, goat horn, pearl) | `chorus`, `horn-spyglass`, `select` |
 | `death_protection` (totem) | `undying` |
 | `villager_food` counted from the stack | `breed`, `pickup` (partly: built-in foods only) |
-| `compostable` layers | `use_items`, `compost`, `composter-hoppers` |
-| `equippable` swap, dispenser equip, `damage_on_hurt` | `armor-swap`, `dispense-entities`, `wolf-armor` |
+| `compostable` layers | `use_items`, `compost`, `composter-hoppers`, `book-compost` |
+| `equippable` swap, dispenser equip, `damage_on_hurt` | `armor-swap`, `dispense-entities`, `wolf-armor`, `body-armor-wear` |
 | `weapon` / `tool` wear and mining speed | `attack`, `dig`, `thorns-sword` |
 | `blocks_attacks` (shield) | `shields`, `ravager-shield`, `zoglin-shield` |
 | `kinetic_weapon` / `piercing_weapon` / `damage_type` (spear) | `spear-charge`, `spear-jab`, `spear-duel` |
 | Inline sound events in weapon components | none |
-| `can_break` / `can_place_on` in adventure mode | `adventure-checks` |
+| `can_break` / `can_place_on` in adventure mode | `adventure-checks`, `projectile-adventure`, `op-blocks` |
 | `bucket_entity_data`, `salmon/size`, tropical fish pattern | `fish-buckets` |
 | `block_entity_data`, `container`, `custom_name`, `block_state` placed | `placed-components` |
 | `block_transformer` (inline or random state) | none |
@@ -951,6 +963,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `charged_projectiles`, `fireworks`, `potion_contents` | `crossbow-shots`, `rocket-launches`, `splash` |
 | `trim`, `repair_cost`, `enchantments`, `stored_enchantments` | `smithing`, `anvil`, `grindstone` |
 | `intangible_projectile` (creative arrow) | `bow-shots` |
+| `tooltip_style`, `creative_slot_lock`, `provides_pottery_pattern` | `item-functions`, `crafter-specials` |
 | Component predicates (`execute if items`, `clear`) | `component-predicates`, `clear` |
 
 ### Dispensers (items.md)
@@ -979,9 +992,9 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Shears on a copper golem | none |
 | Brush on an armadillo | `dispense-entities` |
 | Armor and saddles equipped on mobs, stands and players | `dispense-entities` |
-| Harness on happy ghast, saddle/armor on nautilus | none |
+| Harness on happy ghast, saddle/armor on nautilus | `dispense-harness` |
 | Chest put on a donkey | `dispense-entities` |
-| Spawn eggs dispensed | `dispense-entities` |
+| Spawn eggs dispensed | `dispense-entities`, `dispense-eggs` |
 | Spawn egg kept when nothing spawns (peaceful) | none |
 | Boats and minecarts placed, armor stand placed | `dispense-vehicles` |
 | Dispenser game events (vibrations) | none |
@@ -1014,11 +1027,11 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Multishot, quick charge, piercing | `crossbow-shots`, `multishot`, `piercing`, `arbalistic` |
 | Loyalty, riptide, channeling | `trident-loyalty`, `riptide`, `channeling` |
 | Impaling | none |
-| Lure | `rod-casts` |
-| Luck of the sea | none |
+| Lure | `rod-casts`, `fishing-luck` |
+| Luck of the sea | `fishing-luck` |
 | Density, breach, wind burst (mace) | `mace`, `mace-wind`, `smashes`, `mob-burst` |
-| Lunge (`post_piercing_attack`) | `spear-lunge` |
-| Data-pack enchantments with other effect types (`replace_block`, `run_function`, `summon_entity` non-lightning) | none |
+| Lunge (`post_piercing_attack`) | `spear-lunge`, `mob-lunge`, `sword-lunge` |
+| Data-pack enchantments with other effect types (`replace_block`, `run_function`, `summon_entity` non-lightning) | `enchant-effects`, `enchant-inline`, `enchant-inline-spawned`, `enchant-spawned-blocked` (partly: `replace_block` and `run_function`, not `summon_entity`) |
 
 ### Enchantments: providers (items.md)
 
@@ -1050,7 +1063,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Entity predicates in non-command rolls (mob deaths, block drops) | none |
 | `inverted`, `any_of`, `all_of`, `reference` | `select` |
 | Item predicates and component predicates | `component-predicates`, `clear` |
-| Block predicates with `components` / `predicates` | none |
+| Block predicates with `components` / `predicates` | `loot-copies` |
 
 ### Loot: providers, entries and functions (items.md)
 
@@ -1065,8 +1078,8 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `exploration_map` | `explorer-maps`, `explorer-claimed` |
 | `furnace_smelt` | `enchant`, `burning` |
 | `copy_components` from block entity | `pot-break`, `box-break` |
-| `set_name` / `set_lore` with entity-resolved text | none |
-| `copy_components` from an entity source | none |
+| `set_name` / `set_lore` with entity-resolved text | `loot-copies` |
+| `copy_components` from an entity source | `loot-copies` |
 | `enchanted_count_increase` (looting) | `looting` |
 | `apply_bonus` (fortune formulas) | `fortune` |
 
@@ -1079,10 +1092,10 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Chest / barrel opened with a loot table | `container-loot`, `loot-unpack` |
 | Container broken with a loot table | `container-loot` |
 | Chest minecart opened, broken, pulled by hopper | `cart-loot`, `cart-spill` |
-| Hopper minecart that still has a loot table taking an item | none |
+| Hopper minecart that still has a loot table taking an item | `cart-stand-loot` |
 | Decorated pot loot | `loot-unpack` |
 | Structure placement loot seeds | `template-loot` |
-| Fishing | `rod-casts` |
+| Fishing | `rod-casts`, `fishing-luck` |
 | Piglin bartering | `barter` |
 | Archaeology brushing | `brushes` |
 | Shearing and brushing tables (`shearing/*`, `brush/armadillo`) | `shearing`, `bogshear`, `brush` |
@@ -1106,7 +1119,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `kill_mob_near_sculk_catalyst` | `sculk-catalyst` |
 | `killed_by_arrow` | `arbalistic` |
 | `player_hurt_entity`, `entity_hurt_player` | `attack`, `zombie` |
-| `target_hit` | `bullseye` |
+| `target_hit` | `bullseye`, `thrown-blocks` |
 | `shot_crossbow` | `crossbow-shots` |
 | `spear_mobs` | none |
 | `channeled_lightning`, `lightning_strike` | `channeling`, `lightning` |
@@ -1167,7 +1180,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Ghost recipe when too little | `recipe-book` |
 | Book tabs opened, filtered, closed | `picks` |
 | `/recipe give` / `take` | `world-commands` |
-| `limited_crafting` game rule blocks unknown recipes | none |
+| `limited_crafting` game rule blocks unknown recipes | `limited-crafting` |
 
 ### Menus: click types and packet handling (items.md)
 
@@ -1183,7 +1196,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | PICKUP_ALL (double click) | `stonecutter` |
 | Clicks outside the window drop the cursor | `items` |
 | Creative set slot | `inventory` |
-| Creative drop out of the inventory (slot -1) and its throttle | none |
+| Creative drop out of the inventory (slot -1) and its throttle | `creative-drops` |
 | Dead or dying player's click is refused | none |
 | Bundle select / take out via clicks | `bundles` |
 | Container closed returns grid / inputs | `crafts`, `stonecutter`, `anvil` |
@@ -1194,7 +1207,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 |---|---|
 | Chest, large chest, trapped chest, barrel, ender chest, shulker box open and close | `use_containers` |
 | Blocked chest doesn't open | `use_containers` |
-| Menu closed when the block is broken or replaced | `stonecutter`, `enchanting`, `anvil`, `crafter-menu` |
+| Menu closed when the block is broken or replaced | `stonecutter`, `enchanting`, `anvil`, `crafter-menu`, `menu-destroy` |
 | Interact statistics (`INTERACT_WITH_*`) | `stonecutter`, `loom`, `smithing` |
 | Spectator opens a menu read-only | `lectern-menu` |
 | Menu closed when the player walks out of range | none |
@@ -1226,21 +1239,21 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Llama inventory (carpet, chest) | none |
 | Nautilus / happy ghast inventory | none |
 | Lectern menu: page buttons, take book button | `lectern-menu`, `use_books` |
-| Lectern menu book slot clicked | `lectern-take` |
+| Lectern menu book slot clicked | `lectern-take`, `lectern-clicks` |
 
 ### Menus: merchant (items.md)
 
 | Behaviour | Sessions |
 |---|---|
-| Offers made on first open from trade sets | `villager`, `enchanted`, `dyed`, `wandering-trader` |
+| Offers made on first open from trade sets | `villager`, `enchanted`, `dyed`, `wandering-trader`, `trade-levels`, `cartographer-maps` |
 | Select trade moves payment in | `villager` |
 | Take result trades, xp orb | `villager` |
 | Shift-click trades till out of payment | `villager` |
-| Hurting the villager reprices offers | `villager` |
-| Reprice yes/no sound after hurt | none |
+| Hurting the villager reprices offers | `villager`, `villager-hero`, `trader-hurt` |
+| Reprice yes/no sound after hurt | `villager-hero`, `trader-hurt` |
 | Villager levels up after trades | none |
 | Restock at job site | `work` |
-| Gossip-driven price changes, hero discount | `villager` (partly: gossip only) |
+| Gossip-driven price changes, hero discount | `villager`, `hero-discount`, `villager-hero` |
 | Trading with a baby / no-profession villager refused | `villager` |
 
 ### Combat: damage types and sources (items.md)
@@ -1249,7 +1262,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 |---|---|
 | Player attack, mob attack | `attack`, `zombie` |
 | Arrow, trident, thrown (snowball/egg) | `arrows`, `channeling`, `snowballs` |
-| Fall damage and its reductions | `fall`, `fall-armored` |
+| Fall damage and its reductions | `fall`, `fall-armored`, `immune-falls`, `llama-fall` |
 | Fire, lava, soul fire, campfire, burning | `burning`, `zombie-fire`, `stand-hits` |
 | Hot floor (magma) | `magma`, `magma-frost` |
 | Drowning, suffocation, starving, cramming | `drown`, `choke`, `buried`, `cram` |
@@ -1265,7 +1278,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Mace smash, spear damage | `mace`, `spear-jab` |
 | Dragon breath | `dragon-breath` |
 | `/damage` with types and sources | `entity-damage`, `infested` |
-| Item's own `damage_type` in player melee | none |
+| Item's own `damage_type` in player melee | `weapon-types` |
 | Death messages name killer and item | `thorns`, `zombie`, `death` |
 | Wither kill leaves a wither rose | `wither-roses` |
 | Damage-type tags from a data pack (`is_lightning`, `mace_smash`) | none |
@@ -1283,16 +1296,16 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Knockback direction and strength | `sweep`, `zombie-fall` |
 | Armor stands shaken and broken | `stand-hits`, `spear-stand` |
 | Mace smash heavy / light, knockback area | `mace`, `smashes`, `zombie-mace` |
-| Mob mace smash on another mob | none |
-| Spear jab, charge, lunge, dismount, offhand, riding speed | `spear-jab`, `spear-charge`, `spear-dismount`, `spear-ride` |
-| Mob spear stabs | `zombie-spear`, `spear-villager`, `spear-unseat` |
+| Mob mace smash on another mob | `weapon-types` |
+| Spear jab, charge, lunge, dismount, offhand, riding speed | `spear-jab`, `spear-charge`, `spear-dismount`, `spear-ride`, `spear-offhand` |
+| Mob spear stabs | `zombie-spear`, `spear-villager`, `spear-unseat`, `mob-lunge`, `spear-kill` |
 | Riptide spin hits a mob | `riptide-hit` |
 | Riptide spin hits a player or armor stand, sweeps | none |
-| Shield blocks melee, not from behind, not fire | `shields` |
+| Shield blocks melee, not from behind, not fire | `shields`, `shield-types` |
 | Axe disables shield | `shields` |
 | Shield blocks arrows and other projectiles | `shield-arrows` |
 | Ravager / zoglin vs shield | `ravager-shield`, `zoglin-shield` |
-| Mob crossbow with a firework rocket | none |
+| Mob crossbow with a firework rocket | `pillager-rockets` |
 | Mob bows, crossbows, tridents | `skeleton`, `piercing`, `drowned-villager` |
 | Player bow arrows hit and stick | `bow-shots`, `spectral-arrows`, `arbalistic` |
 | Guardian thorns | `guardians` |
@@ -1304,7 +1317,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 |---|---|
 | Armor points reduce damage | `protect`, `slime`, `zombie-sword` |
 | Armor toughness (diamond, netherite) | `zombie-sword` (partly: diamond only) |
-| Armor wears when hurt | `slime`, `zombie-thorns` |
+| Armor wears when hurt | `slime`, `zombie-thorns`, `body-armor-wear` |
 | Breach lowers armor effectiveness | `smashes` |
 | Knockback resistance (netherite) | none |
 | Wolf armor absorbs and wears | `wolf-armor` |
@@ -1319,13 +1332,13 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Wither effect | `wither-skulls` |
 | Strength and weakness change melee damage | none |
 | Slowness and speed modifiers | `bane`, `dosed`, `tipped` |
-| Levitation, slow falling, jump boost, dolphin's grace | `lifted` |
+| Levitation, slow falling, jump boost, dolphin's grace | `lifted`, `water-effects` |
 | Glowing from spectral arrows | `spectral-arrows` |
 | Hunger effect drains food | none |
 | Haste | `box-break`, `piglin-guard` |
 | Wind charged, oozing, weaving, infested on death / hurt | `death-bursts`, `infested` |
-| Omens carried over on conversion | none |
-| Nausea from potent sulfur on armor stands | none |
+| Omens carried over on conversion | `omen-convert` |
+| Nausea from potent sulfur on armor stands | `sulfur-stand` |
 
 ### Food, hunger and exhaustion (first audit: done)
 
@@ -1368,7 +1381,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `execute in <dimension>`, and an unknown dimension failing | `select`, `tp-dimension`, `forceload`, `locate` |
 | `execute positioned over <heightmap>` | `structure-piece`, `select` (partly: `world_surface` only) |
 | `execute if/unless entity`, a condition with no `run` answering "Test passed" with a count | `select`, `selectors`, `entity-nbt`, `entity-predicate` |
-| `execute if score` comparisons and `matches` ranges, unknown objective or holder failing | `select` (partly: `<`, `=` and `matches`; not `>`, `<=`, `>=`) |
+| `execute if score` comparisons and `matches` ranges, unknown objective or holder failing | `select`, `score-compare` |
 | `execute if block` with states, tags and NBT; `if blocks` all/masked and too large | `select` |
 | `execute if data storage` | `select` |
 | `execute if data block` / `if data entity` | none |
@@ -1383,8 +1396,8 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `execute store ... storage <path> byte/short/int/long/float/double <scale>` | `select` |
 | `execute store ... bossbar value/max` | `bossbars`, `select` |
 | `execute store ... entity <path>` (player refused, mob data) | `select` |
-| `execute store ... block <pos> <path>` | none |
-| Fork limit from game rule `max_command_forks` | none |
+| `execute store ... block <pos> <path>` | `store-block` |
+| Fork limit from game rule `max_command_forks` | `command-limits` |
 | `execute run` forking over many entities, each running in turn | `selectors`, `select`, `entity-commands` |
 
 ### Data and NBT paths (commands.md: forms that parse but don't run; forms that run only partly)
@@ -1395,12 +1408,12 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `data merge storage` and `data modify ... set/merge/append/prepend/insert value` | `select` |
 | `data modify ... set from storage/entity` | `select`, `world-commands` (partly: no `from block`) |
 | `data modify ... set string` with start and end indexes | `select` |
-| `data modify ... compute <source> <provider>` | none |
+| `data modify ... compute <source> <provider>` | `data-compute` |
 | `data remove` of storage, entity and block paths | `select`, `entity-data`, `world-commands` |
 | NBT paths: child keys, indexes, `[]` all elements, `[{...}]` filters, parents made on set | `select` (partly: no negative index, no root `{}` filter) |
 | `data merge/modify entity` on mobs, stands, items, projectiles, TNT, clouds, fangs, knots, crystals, slime size | `entity-data`, `world-commands` |
 | `data merge entity` on a player refused | `select` |
-| `data merge entity` on mannequins and other kept-not-run entities | none |
+| `data merge entity` on mannequins and other kept-not-run entities | `mannequins` (partly: mannequins) |
 | `data merge/modify block` on chests, signs, furnaces; bad data refused | `world-commands`, `command-blocks` |
 | `data merge block` with a `lock`, test instance data, a creaking heart's creaking, bee SNBT, a vibration in flight | none |
 | Command storage saved to `command_storage.dat` and read back | `select`, `roundtrip` |
@@ -1418,7 +1431,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `item modify` with pack modifiers and inline ones | `select`, `item-modifiers`, `entity-items` |
 | Slot sources: `slot_range`, `limit_slots`, `filtered`, `group`, `contents` of containers, bundles and crossbows | `select`, `world-commands` |
 | Slot source `contents` nested in another `contents` | none |
-| `item` on villager, piglin, pillager, horse/llama inventory, item entity, item frame and arrow slots | none |
+| `item` on villager, piglin, pillager, horse/llama inventory, item entity, item frame and arrow slots | `mob-slots`, `item-entity-slots` |
 | `loot give/spawn/insert/replace` from a loot table or inline table | `world-commands`, `explorer-maps`, `loot-predicates` |
 | `loot ... kill <entity>` | `world-commands`, `loot-entity-predicates` |
 | `loot ... mine <pos>` with a tool or a hand | `world-commands` |
@@ -1457,7 +1470,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `clone` replace/masked/filtered with normal/force/move, overlap refused, too large, unloaded, `from <dimension>` | `world-commands` |
 | `clone ... to <dimension>` across dimensions | none |
 | `fillbiome` with replace filters, too large, unloaded | `world-commands` |
-| `place feature/template/jigsaw/structure`, with rotation, mirror, integrity, unknown ids and unloaded targets | `place-commands`, `world-commands`, `template-loot` |
+| `place feature/template/jigsaw/structure`, with rotation, mirror, integrity, unknown ids and unloaded targets | `place-commands`, `world-commands`, `template-loot`, `place-edge` |
 | `forceload add/remove/query`, `remove all`, too many, in another dimension | `forceload`, `fight`, `tp-dimension` |
 | `locate structure/biome/poi` | `locate`, `locate-saved`, `dolphin-treasure` |
 | `setworldspawn` and `spawnpoint` (angles, out of world, unknown player) | `world-commands`, `select` |
@@ -1468,13 +1481,13 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 |---|---|
 | `summon` with NBT, passengers, fixed UUIDs, duplicate UUIDs, player, out of world | `select`, `entity-tp`, `selectors` |
 | `summon` of giants, illusioners and poplar boats | `giants`, `illusioners`, `poplar-boats` |
-| `summon` of a mannequin | none |
+| `summon` of a mannequin | `mannequins` |
 | `kill` of players, mobs, items, selectors with none matched | `select`, `selectors`, `entity-commands` |
-| `kill` of an ender dragon | none |
+| `kill` of an ender dragon | `dragon-command-kill`, `dragon-kill-command` |
 | `tp`/`teleport` to positions, entities, local and relative coordinates, `facing`, out of world | `select`, `entity-tp`, `entity-commands` |
 | `tp` of an entity carrying passengers in its dimension | `entity-tp` |
 | `tp` across dimensions of players, mobs and items | `tp-dimension` |
-| `tp` of a mob with passengers into another dimension, or of an entity a player rides | none |
+| `tp` of a mob with passengers into another dimension, or of an entity a player rides | `tp-riders` |
 | `rotate` to angles, relative, facing a point or an entity | `world-commands` |
 | `ride mount/dismount`, refused cases | `world-commands`, `markers`, `arrow-riders`, `leaps` |
 | `effect give/clear` with durations, `infinite`, amplifiers, hidden particles | `entity-commands`, `loot-predicates`, many fight sessions (`blazes`, `piglins`) |
@@ -1493,14 +1506,14 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Functions with lines that fail to parse are left out at load | `select` |
 | Return values: `return <n>`, `return fail`, `return run`, stored by `execute store` | `select` |
 | Recursion and a function calling itself till the command limit | `select` |
-| Command limit from game rule `max_command_sequence_length` | none |
+| Command limit from game rule `max_command_sequence_length` | `command-limits` |
 | Macros from inline compounds, `with storage`, a storage path; numbers, strings, lists and compounds formatted | `select` |
 | Macros `with block` / `with entity` | none |
 | `#minecraft:load` on start and reload, `#minecraft:tick` each tick | `select` |
 | `schedule function/tag` with append/replace, `clear`, zero delay refused | `select` |
 | Scheduled functions saved to `scheduled_events.dat` | `select` |
 | `debug function` trace | `select` |
-| `function-permission-level` server property | none |
+| `function-permission-level` server property | `function-permission` |
 
 ### World state commands (commands.md)
 
@@ -1511,11 +1524,11 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `gamerule` query and set, rules sent to players as they change | `gamerules` |
 | `difficulty` query and set | `world-commands` |
 | `worldborder set/add/center/damage/warning/get`, growing over time | `world-commands` |
-| `bossbar add/remove/list/get/set` and saved boss bars | `bossbars` |
+| `bossbar add/remove/list/get/set` and saved boss bars | `bossbars`, `bossbar-styles` |
 | `tick rate/step/freeze/unfreeze/sprint stop` | `world-commands` |
 | `tick query` and `tick sprint <time>` | none |
 | `random value/roll` | `talk`, `select`, `bossbars` |
-| `random value/roll` with a named sequence; `random reset` | none |
+| `random value/roll` with a named sequence; `random reset` | `random-sequences`, `random-reset` |
 | `stopwatch create/restart/query/remove` | `world-commands` |
 | `seed` | `world-commands` |
 
@@ -1530,7 +1543,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `particle` with options, `force`, viewers | `world-commands` |
 | `dialog show/clear` | `world-commands` |
 | `posteffect add/remove/list/clear` | `world-commands` |
-| `waypoint list/modify` colour and style | `world-commands` |
+| `waypoint list/modify` colour and style | `world-commands`, `mob-waypoints` |
 | `swing` of players and mobs | `world-commands` |
 
 ### Server administration commands (commands.md)
@@ -1584,14 +1597,14 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Command tree sent to a player, filtered by its permission | `compressed`, `talk`, `select` |
 | Parse errors with their marker and context | `select`, `talk`, `clear`, `world-commands` |
 | Server-side tab completion (players, objectives, teams, storages, functions, tags, boss bars, stopwatches, packs, attribute modifiers, criteria, item components, block states, templates) | `select`, `talk`, `world-commands`, `bossbars` |
-| Tab completion for `test` resource selectors | none |
+| Tab completion for `test` resource selectors | `test-suggestions` |
 | Commands a non-op may not use refused as unknown | `talk` |
 | Ops from `ops.json` at level 4; spawn protection for non-ops | `select`, `dig` |
 | `op-permission-level` server property | none |
 | Command feedback to the source (success and failure texts) | `select`, `world-commands`, `talk` |
 | Admin commands broadcast to other online ops (`log_admin_commands`) | none |
-| `send_command_feedback` game rule off | none |
-| Game rules screen's query answered with `ClientboundGameRuleValuesPacket` | none |
+| `send_command_feedback` game rule off | `rule-screen` |
+| Game rules screen's query answered with `ClientboundGameRuleValuesPacket` | `rule-screen`, `rule-values` |
 
 ### Predicates and number providers through commands (commands.md: Loot conditions; Entity predicates; Item, block and location predicates; Number providers)
 
@@ -1605,9 +1618,9 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `entity_properties`: type, team, effects, slots, player level/recipes/advancements/input | `loot-predicates`, `entity-predicate` |
 | `entity_properties`: entity tags, `nbt`, passenger, vehicle, targeted entity, flags, raider | `loot-entity-predicates` |
 | `location_check`: dimension, structures, smokey, fluid | `select`, `structure-piece`, `honey-smoke` |
-| `location_check`: biome, block, light, position, can see sky | none |
+| `location_check`: biome, block, light, position, can see sky | `loot-copies` (partly: a block by its components) |
 | `match_block` with block entity NBT via `compute block` | `compute-env` |
-| `weather_check`, `all_of`/`any_of`, `reference` conditions | none |
+| `weather_check`, `all_of`/`any_of`, `reference` conditions | `item-functions` (partly: `weather_check`) |
 | Item predicates and component predicates in `execute if items` and `clear` | `component-predicates`, `clear`, `loot-predicates` |
 | `compute` with constant, add, mul, div, pow, storage, score, conditional providers | `select`, `compute-env` |
 | Number providers `binomial`, `enchantment_level`, `sum` and the rest | none |
@@ -1616,8 +1629,8 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 
 | Behaviour | Sessions |
 |---|---|
-| `set_count`, `set_name`, `set_lore`, `set_damage`, `set_custom_data`, `set_components`, `set_enchantments`, `toggle_tooltips`, `set_item` | `item-modifiers`, `select` |
-| Ominous bottle, loot table, book cover/pages, banner, custom model data, instrument, firework modifiers | `item-modifiers` |
+| `set_count`, `set_name`, `set_lore`, `set_damage`, `set_custom_data`, `set_components`, `set_enchantments`, `toggle_tooltips`, `set_item` | `item-modifiers`, `select`, `item-functions` |
+| Ominous bottle, loot table, book cover/pages, banner, custom model data, instrument, firework modifiers | `item-modifiers`, `item-functions` |
 | `copy_name`, `copy_custom_data` from the entity and from storage, `fill_player_head` | `item-modifiers`, `loot-predicates` |
 | `set_attributes` with drawn amounts | `item-modifiers` |
 | `set_contents`, `modify_contents` | `item-modifiers` |
@@ -1641,9 +1654,9 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Pack structure templates saved by structure blocks and placed | `structure-blocks`, `place-commands` |
 | Pack worldgen (biomes, noise, density functions, features, structures) | `terragen` |
 | Pack recipes | none |
-| Pack block, item and entity type tags | none |
-| Pack enchantments and damage types | `pack-enchantments` |
-| Pack dimensions and dimension types | none |
+| Pack block, item and entity type tags | `sculk-pack` (partly: a block tag) |
+| Pack enchantments and damage types | `pack-enchantments`, `enchant-effects` |
+| Pack dimensions and dimension types | `pack-dimension` |
 | Pack registries synced to clients (variants, chat types, trims, banner patterns) | none (`probe:registries`, `probe:packs` check them alone) |
 | Registries and known packs sent in configuration | `compressed`, `uncompressed` |
 
@@ -1714,7 +1727,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Noise and density functions replaced by a pack (Terralith, Terratonic) | `terragen` |
 | Amplified, large biomes, caves and floating islands noise settings | none (`probe:terrain`, `probe:density` check them alone) |
 | Old chunks blended into new terrain (`blend_alpha`, `blend_offset`, `blend_density`, biome blending) | none |
-| A pack's own noise settings ID named by a dimension stem | none |
+| A pack's own noise settings ID named by a dimension stem | `pack-dimension` |
 
 ### Biomes and their placement (worldgen.md: Density functions and noise router; first audit: done)
 
@@ -1738,16 +1751,16 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Flat chunks made around a loaded fixture | `redstone`, `dig`, `items` |
 | Noise Nether and End beside a flat Overworld | `select`, `end`, `tp-dimension` |
 | A saved noise world (seed `calcite`) loaded | `saved`, `terrain`, `locate`, `eye-throws` |
-| Flat presets other than classic (`tunnelers_dream`, `water_world`, `snowy_kingdom`, `the_void`...) loaded from `world_gen_settings.dat` | none |
-| Flat worlds with structures (villages, strongholds) | none |
-| Flat worlds with `features`/`lakes` | none |
-| `generator-settings` JSON for a new flat world | none |
+| Flat presets other than classic (`tunnelers_dream`, `water_world`, `snowy_kingdom`, `the_void`...) loaded from `world_gen_settings.dat` | `flat-preset` (partly: `desert`) |
+| Flat worlds with structures (villages, strongholds) | `flat-structures`, `flat-preset` |
+| Flat worlds with `features`/`lakes` | `flat-features`, `flat-preset` |
+| `generator-settings` JSON for a new flat world | `flat-layers`, `flat-structures` |
 | Flat Nether and End (`flat_all_dimensions`) | none |
-| Debug world (`debug_all_block_states`) | none |
-| Single biome world (`single_biome_surface`) | none |
+| Debug world (`debug_all_block_states`) | `preset-debug` |
+| Single biome world (`single_biome_surface`) | `preset-single-biome` |
 | New amplified and large-biomes worlds from `level-type`, legacy names like `largebiomes` | none |
 | A new noise world: its spawn found and spawn chunks made | none |
-| Dimensions a pack adds | none |
+| Dimensions a pack adds | `pack-dimension` |
 
 ### Generation pipeline (worldgen.md: Generation pipeline)
 
@@ -1837,7 +1850,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Comparator compare and subtract modes with side inputs; mode toggled by use | `comparators`, `use` |
 | Comparator or repeater placed with a signal into it already | `comparator-place` |
 | Observer pulses on a change in front; two observers as a clock | `redstone`, `receivers`, `sources`, `pistons` |
-| Piston and sticky piston push and pull, slime and honey drag, obsidian won't move, 12-block limit | `pistons`, `piston-pushes` |
+| Piston and sticky piston push and pull, slime and honey drag, obsidian won't move, 12-block limit | `pistons`, `piston-pushes`, `glazed-pistons` |
 | Pistons push, bounce and carry entities | `piston-pushes` |
 | Piston powered by quasi-connectivity (a block above powered), budded by a later update | none |
 | Dispenser and dropper fire on a rising edge only | `receivers`, `dispensers`, `dispense-rockets`, `crafter-craft` |
@@ -1875,25 +1888,30 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Sapling grows into a tree by random ticks | `growth` (partly: oak) |
 | Bone meal on saplings: oak, birch by flowers (bee nest chance), 2x2 spruce | `bone-meal` |
 | Other trees and big plants: jungle and dark oak 2x2, acacia, cherry, pale oak, mangrove propagule, azalea, huge fungus from nylium | `trees` |
-| Pumpkin and melon stems grow and set fruit on free ground | `growth`, `bone-meal` |
+| Pumpkin and melon stems grow and set fruit on free ground | `growth`, `bone-meal`, `stem-fruit` |
 | Sugar cane grows by water and breaks without it | none |
 | Cactus grows by random ticks | `growth` |
 | Cactus breaks beside a block and hurts entities touching it | none |
 | Bamboo shoot grows into a stalk; placed on a shoot | `growth`, `place-more`, `bone-meal` |
 | Kelp, seagrass and sea pickles grow; bone meal and dispensed bone meal under water | `growth`, `bone-meal`, `dispense-meal`, `sponge-kelp` |
 | Vines spread over walls and down | `growth` (partly: one vine for 10 s) |
-| Twisting and weeping vines grow; shears stop them | `growth`, `bone-meal`, `block-tools` |
+| Twisting and weeping vines grow; shears stop them | `growth`, `bone-meal`, `block-tools`, `nether-vines` |
 | Cave vines grow and fruit; glow berries picked by use | `growth`, `bone-meal`, `hive-shear` |
 | Sweet berry bushes grow, picked by use, slow and hurt mobs | `growth`, `hive-shear`, `bushes`, `fox-berries` |
 | Chorus flower grows on end stone; arrow breaks it | `growth`, `arrow-blocks` |
 | Chorus plant breaks in a chain when its support goes | none |
 | Nether wart grows on soul sand; cocoa grows on jungle logs | `growth`, `bone-meal` |
 | Mushrooms spread in the dark, pop in light, grow huge by bone meal | none |
-| Grass dies to dirt under a block | `growth`, `crops` |
-| Grass and mycelium spread onto dirt in light | none |
+| Grass dies to dirt under a block | `growth`, `crops`, `snowy-soils` |
+| Grass and mycelium spread onto dirt in light | `snowy-soils` (partly: mycelium) |
 | Nylium spread by bone meal; nylium dies under a block | `bone-meal`, `growth` |
-| Leaves decay away from logs (non-persistent leaves) | `leaves-decay` |
+| Leaves decay away from logs (non-persistent leaves) | `leaves-decay`, `leaf-kinds` |
 | Bone meal on flowers, grass, ferns, sunflowers, pink petals, glow lichen, pale moss carpet; fails on stone | `bone-meal` |
+| Tall flowers placed and broken in both halves; bone meal dropping a copy | `tall-flowers` |
+| Nether sprouts and spore blossoms dropping as their support goes; sprouts taken only by shears | `sprouts-blossoms` |
+| Dead bushes, short dry grass grown tall, firefly bushes, nether roots, mangrove roots, cactus flowers and sulfur spikes placed | `dry-plants` |
+| Corals and coral fans dying out of water; dead corals placed | `corals` |
+| Podzol and mycelium snowy under snow, and back | `snowy-soils` |
 | Bone meal on moss block, rooted dirt, small and big dripleaf, hanging roots | none |
 | Pitcher crop grows over two blocks | `growth`, `bone-meal` |
 | Eyeblossoms shut by day and open by night | `growth` (partly: shutting by day) |
@@ -1914,7 +1932,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Trapped chest powers while open | `use_containers`, `sources` |
 | Ender chest opened | `use_containers` |
 | Barrel opened, holds and drops its stack | `use_containers`, `spill`, `hoppers` |
-| Shulker box lid pushes entities; box keeps contents when broken | `lids`, `lid-ceiling`, `box-break`, `use_containers` |
+| Shulker box lid pushes entities; box keeps contents when broken | `lids`, `lid-ceiling`, `box-break`, `use_containers`, `lid-riders` |
 | Hopper pushes into and pulls from containers, sides and tops, with cooldown | `hoppers`, `tickers`, `crafter-into` |
 | Hopper picks up items and reaches minecarts and chest boats | `hopper-entities`, `hopper-minecarts` |
 | Hopper locked by redstone | `receivers` |
@@ -1922,24 +1940,24 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Dropper drops an item or puts one into a container in front | `dispensers` |
 | Dispenser behaviours: projectiles, buckets, bottles, glowstone, flint and steel, TNT, pumpkin, honeycomb, fire and wind charges | `dispensers`, `dispense-rockets`, `dispense-meal` |
 | Dispenser equips, saddles, shears, spawns from eggs, places boats, carts, skulls and shulker boxes | `dispense-entities`, `dispense-vehicles`, `dispense-shears-skulls`, `placed-components` |
-| Dispensed projectile takes its item's enchantment effects | none |
+| Dispensed projectile takes its item's enchantment effects | `enchant-inline-spawned` |
 | Brewing stand brews, takes fuel and bottles from hoppers | `brewing`, `hoppers`, `tickers` |
 | Furnace, blast furnace and smoker smelt and burn fuel; experience when broken | `furnaces`, `furnace-menu`, `spill` |
 | Chiseled bookshelf takes and gives books by the slot hit | `use_books`, `bookshelf-hoppers`, `comparators` |
 | Shelves swap stacks with the hotbar, powered shelves join | `use_books`, `shelf-hoppers`, `receivers` |
-| Decorated pot takes items, wobbles, cracks when broken | `use_books`, `pot-break`, `arrow-blocks`, `pot-hoppers` |
-| Decorated pot broken by a non-arrow projectile | none |
+| Decorated pot takes items, wobbles, cracks when broken | `use_books`, `pot-break`, `arrow-blocks`, `pot-hoppers`, `growth-particles` |
+| Decorated pot broken by a non-arrow projectile | `thrown-blocks`, `charge-blocks`, `rocket-blocks` |
 | Crafter crafts on a pulse, slots toggled, result ejected into containers | `crafter-craft`, `crafter-menu`, `crafter-into`, `crafter-hoppers` |
 | Copper chests join by oxidation, wax both halves | `copper-chests`, `copper-golems` |
 | Jukebox plays, stops at the song's end, powers by signal | `use_books`, `tickers`, `jukebox-hoppers`, `spill` |
-| Lectern holds a book, pages turned, comparator pulse, book taken | `use_books`, `lectern-menu`, `spill` |
+| Lectern holds a book, pages turned, comparator pulse, book taken | `use_books`, `lectern-menu`, `spill`, `lectern-clicks` |
 | Written book on a lectern resolves its selectors, scores and NBT | none |
 | Campfire cooks food, put out by shovel and water, lit by flint | `campfire-cook`, `douse`, `block-tools`, `burning` |
 | Composter fills by chance and gives bone meal | `use_items`, `compost`, `composter-hoppers`, `sculk-uses` |
-| Composter for a datapack item with an inline layer count | none |
-| Loot table containers filled on open, break and comparator read | `container-loot`, `loot-unpack`, `box-break` |
-| Container with a `lock` component opened with and without the key | `locked` |
-| Contents spilled when a container is broken | `spill`, `furnaces` |
+| Composter for a datapack item with an inline layer count | `book-compost` |
+| Loot table containers filled on open, break and comparator read | `container-loot`, `loot-unpack`, `box-break`, `loot-hoppers` |
+| Container with a `lock` component opened with and without the key | `locked`, `locks-vines` |
+| Contents spilled when a container is broken | `spill`, `furnaces`, `menu-destroy` |
 | Block entities take an item's components when placed | `placed-components` |
 
 ### Fire and explosives (blocks.md)
@@ -1959,7 +1977,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Respawn anchor explodes outside the Nether | `blasts` |
 | Bed explodes when used in the Nether or End | none |
 | Beehive blown up lets its bees out angry | none |
-| TNT broken by an adventure-mode `can_break` item or arrow | none |
+| TNT broken by an adventure-mode `can_break` item or arrow | `projectile-adventure`, `op-blocks` |
 | Candles and candle cakes lit and put out | `block-tools`, `douse`, `use_items`, `dispensers` |
 
 ### Sculk (blocks.md)
@@ -1969,24 +1987,25 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Sensor hears steps, placing, breaking, landing, uses and items; goes active and cools | `sculk`, `sculk-steps`, `sculk-blocks`, `sculk-uses` |
 | Wool blocks vibrations; sneaking makes none | `sculk`, `sculk-blocks` |
 | Sensor hears eating and drinking, bounces and lids | `sculk-eaten`, `sculk-bounce`, `sculk-lids` |
+| Sensor hears non-living entities killed by `/kill` | `kill-unliving` |
 | Shrieker shrieks, warns, gives darkness, calls a warden | `sculk-shriek`, `sculk-removed`, `warden-summon` |
-| Shrieker stepped on by a mob a player rides, or by a thrown item | none |
-| Catalyst blooms on a death nearby and spreads sculk and veins | `sculk-catalyst`, `orbs` |
-| Sculk charge replacing a block pushes entities up | none |
+| Shrieker stepped on by a mob a player rides, or by a thrown item | `boat-shrieker` (partly: a boat the bot steers) |
+| Catalyst blooms on a death nearby and spreads sculk and veins | `sculk-catalyst`, `orbs`, `sculk-pack`, `growth-particles` |
+| Sculk charge replacing a block pushes entities up | `sculk-pack` |
 | Breaking sculk drops experience | `orbs` |
 
 ### Spawners, trial spawners and vaults (blocks.md)
 
 | Behaviour | Sessions |
 |---|---|
-| Mob spawner spawns near a player by its delay, range and count | `spawners`, `spawner-rules` |
+| Mob spawner spawns near a player by its delay, range and count | `spawners`, `spawner-rules`, `spawn-boats` |
 | Spawner checks each mob's spawn rules (guardians in water, light) | `spawner-kinds`, `spawner-guardians` |
 | Spawner spawns equipped from a loot table | `spawner-gear` |
 | Spawner minecart | `spawner-cart` |
 | Spawn egg used on a spawner sets its mob | `spawn-eggs` |
-| Spawner with a mob Calcite doesn't read (e.g. mannequin) | none |
+| Spawner with a mob Calcite doesn't read (e.g. mannequin) | `odd-spawns` (partly: an unknown type and players) |
 | Trial spawner detects players, spawns waves, ejects its reward, cools down; ominous with bad omen | `trial-spawners`, `trial-pair`, `trial-pair-mate` |
-| Spawn egg used on a trial spawner | none |
+| Spawn egg used on a trial spawner | `odd-spawns` |
 | Vault finds a player, shows its items, unlocks with a key, goes inactive | `vaults` |
 
 ### Portals (blocks.md)
@@ -2011,9 +2030,9 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 |---|---|
 | Impulse, chain, conditional and repeating command blocks run | `command-blocks`, `receivers`, `comparators` |
 | Command block screen edits | `command-edit` |
-| Command block placed by a player (auto, tracking output, power) | none |
+| Command block placed by a player (auto, tracking output, power) | `command-place`, `op-blocks` |
 | Structure block save, load, rotate, integrity, corner detect | `structure-blocks` |
-| Structure block placed by a player records its author | none |
+| Structure block placed by a player records its author | `op-blocks` |
 | Jigsaw block saved and sent with its chunk | `block_entities` |
 | Jigsaw block edit screen and Generate button | none |
 | `place jigsaw` from a pool | `place-commands` |
@@ -2032,7 +2051,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Pointed dripstone falls, hurts, breaks; stalagmite without support breaks | `falling` |
 | Landing on a stalagmite hurts more | none |
 | Dripstone drips water and lava into cauldrons; mud dries to clay | `growth` |
-| Falling block carrying block entity data places it | none |
+| Falling block carrying block entity data places it | `landing-data` |
 | Suspicious sand and gravel brushed and falling | `brushes` |
 | Dragon egg teleports when hit or used | `dragon-egg` |
 
@@ -2043,7 +2062,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Water flows, makes sources, is taken by buckets | `water_blocks`, `bucket-use`, `dispensers` |
 | Lava flows (slower, 4 out in the Overworld) | `dispensers`, `bucket-use` (partly: a short flow) |
 | Lava meeting water makes stone, cobblestone or obsidian; basalt over soul soil by blue ice | `fluid-mixing` |
-| Waterlogging slabs and other blocks | `bucket-use` |
+| Waterlogging slabs and other blocks | `bucket-use`, `pane-grates` |
 | Bubble columns over soul sand and magma | `bubbles` |
 | Cauldrons filled and emptied by buckets and bottles; dyed armor and banners washed | `use_items`, `cauldrons` |
 | Cauldron filled by rain or snow | `snow-ice` (partly: snow, not rain) |
@@ -2062,7 +2081,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Beacon pyramid levels, effects, beam blocked, menu payment | `beacons`, `beacon_menu`, `tickers` |
 | Conduit frame, effects and hunting | `conduit` |
 | Signs written, dyed, glowing, waxed, clicked; hanging signs | `signs`, `place-more`, `block_entities` |
-| Sign click event whose command needs op permission | none |
+| Sign click event whose command needs op permission | `op-blocks` |
 | Banners placed with patterns, washed, looms | `use_items`, `loom`, `placed-components`, `pick-data` |
 | Beehives release bees, honey levels, smoked harvest, shears | `hives`, `beehome`, `hive-shear`, `honey-smoke` |
 | Beehive holding a non-bee entity | none |
@@ -2078,7 +2097,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Falling block destroys frogspawn | none |
 | Creaking heart spawns, ties and loses its creaking, comparator | `creaking-heart`, `creaking-hits` |
 | Amethyst chimes when hit by an arrow | `arrow-blocks` |
-| Amethyst or bell hit by a non-arrow projectile | none |
+| Amethyst or bell hit by a non-arrow projectile | `thrown-blocks`, `rocket-blocks` |
 | Budding amethyst grows buds and clusters | none |
 | Cake eaten by bites; candles on cake | `use_items`, `sculk-uses`, `comparators` |
 | Flower pots take and give plants | `use_items`, `sculk-uses` |
@@ -2087,22 +2106,26 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Iron golem, snow golem and wither built from blocks | `golem-build`, `wither` |
 | Potent sulfur gas and geysers | `potent-sulfur` |
 | Copper golem statue posed by use, revived by axe | `golem-statue` |
-| Firework rocket landing in a block with an effect inside (fire, plates, cactus, portals, and others) | none |
+| Huge mushroom blocks' faces hidden where they meet their kind | `mushroom-blocks` |
+| Heads on walls, each kind; the dragon's and piglin's mouths opened by power | `wall-heads` |
+| Copper grates and heavy cores waterlogged, chains on their axis, tinted glass, crying obsidian | `pane-grates` |
+| Firework rocket landing in a block with an effect inside (fire, plates, cactus, portals, and others) | `rocket-blocks` (partly: a cactus) |
 
 ### Block placement, breaking, updates and shapes (blocks.md)
 
 | Behaviour | Sessions |
 |---|---|
-| Placement orientation: stairs, slabs, double slabs, logs, doors, beds, torches, fences, furnaces | `place`, `place_creative` |
+| Placement orientation: stairs, slabs, double slabs, logs, doors, beds, torches, fences, furnaces | `place`, `place_creative`, `pillar-axis`, `glazed-pistons` |
 | Placing into replaceable blocks; offhand; out of reach and far hits rejected | `place` |
+| Placing refused where an entity is in the way | `place-blocked` |
 | Hanging signs, bamboo, dripstone, pale moss carpet and tripwire hooks placed | `place-more` |
-| Vine, glow lichen, sculk vein and resin clump items placed | `multiface-faces` |
+| Vine, glow lichen, sculk vein and resin clump items placed | `multiface-faces`, `multiface-place`, `locks-vines` |
 | Dirt path placed where it can't stay becomes dirt | `path-placed` |
 | Survival breaking: time by tool, enchantment and haste; drops; tool wear | `dig`, `dig_drops`, `pot-break`, `box-break` |
 | Creative breaking; double blocks broken together | `dig_creative` |
 | Spawn protection stops a non-op | `dig`, `dig_drops` |
-| Tools on blocks: strip, path, till, scrape, wax, debug stick | `block-tools` |
-| Shape updates: fences, panes, walls and chests joining | `place_creative` |
+| Tools on blocks: strip, path, till, scrape, wax, debug stick | `block-tools`, `pillar-axis` |
+| Shape updates: fences, panes, walls and chests joining | `place_creative`, `pane-grates` |
 | Blocks that can no longer survive break (torch without support, path under a slab) | `place_creative`, `path-dirt`, `falling` |
 | Pick block with and without data | `picks`, `pick-data` |
 | Scheduled block ticks saved and resumed after a load | `redstone`, `comparators` |
@@ -2131,7 +2154,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `CommandSuggestion` | `talk`, `select`, `world-commands` |
 | `ClientCommand` PERFORM_RESPAWN | `death`, `duel`, `hardcore`, `end` |
 | `ClientCommand` REQUEST_STATS (statistics screen) | none |
-| `ClientCommand` REQUEST_GAMERULE_VALUES | none |
+| `ClientCommand` REQUEST_GAMERULE_VALUES | `rule-values`, `rule-screen` |
 | `ClientInformation` in play (settings or skin layers changed) | none |
 | `Attack` | `attack`, `sweep`, `duel`, `enchant` |
 | `Interact` (use and interact-at on entities) | `villager`, `wolf-tame`, `leads`, `boats` |
@@ -2158,7 +2181,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `PickItemFromBlock`, `PickItemFromEntity` | `picks`, `pick-data` |
 | `BlockEntityTagQuery`, `EntityTagQuery` | `picks` |
 | `ChangeDifficulty`, `LockDifficulty` | `picks` |
-| `SetGameRule` | `picks` |
+| `SetGameRule` | `picks`, `rule-screen-told` |
 | `SeenAdvancements` | `picks` |
 | `PlayerCommand` sprint, glide, leave bed, ride jump, open vehicle inventory | `sweep`, `glide`, `select`, `leaps`, `horseinv` |
 | `PlayerInput` (sneak, steering keys) | `minecarts`, `camel-ride`, `strider-ride`, `scaffolding` |
@@ -2172,8 +2195,8 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `TestInstanceBlockAction` | `place-commands` |
 | `SetTestBlock` | none |
 | `SetJigsawBlock`, `JigsawGenerate` | none |
-| `DebugSubscriptionRequest` | none |
-| `PingRequest` in play (answered with pong) | none |
+| `DebugSubscriptionRequest` | `debug-views` |
+| `PingRequest` in play (answered with pong) | `rule-screen` |
 | `ConfigurationAcknowledged` in play (disconnect) | none |
 | `ResourcePack` response in play | none |
 | `CustomClickAction` (dialog button) | none |
@@ -2183,11 +2206,11 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 
 | Behaviour | Sessions |
 |---|---|
-| Game rules screen gets values (`GameRuleValues`) | none |
-| Debug values and events for an op's debug renderers | none |
+| Game rules screen gets values (`GameRuleValues`) | `rule-values`, `rule-screen` |
+| Debug values and events for an op's debug renderers | `debug-views` |
 | Low disk space warning to admins | none |
 | View or simulation distance changed while running (`SetChunkCacheRadius`, `SetSimulationDistance`) | none |
-| Pong answer to a play ping request | none |
+| Pong answer to a play ping request | `rule-screen` |
 
 ### Login, status, configuration and the player list (systems.md)
 
@@ -2235,8 +2258,8 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `online-mode`, `prevent-proxy-connections`, `enforce-secure-profile` | none |
 | `allow-flight` | `checks` (partly: default off, kicked for floating) |
 | `player-idle-timeout` | none |
-| `op-permission-level`, `function-permission-level` | none |
-| `entity-broadcast-range-percentage` | none |
+| `op-permission-level`, `function-permission-level` | `function-permission` (partly: `function-permission-level`) |
+| `entity-broadcast-range-percentage` | `broadcast-range` |
 | `max-world-size` | none |
 | `max-chained-neighbor-updates` | none |
 | `rate-limit`, chat and command spam thresholds | none |
@@ -2245,7 +2268,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `region-file-compression`, `sync-chunk-writes` | none |
 | `accepts-transfers` | `world-commands` (partly: `transfer` to no one) |
 | `broadcast-console-to-ops`, `log-ips` | none |
-| `generator-settings`, other `level-type` presets | none |
+| `generator-settings`, other `level-type` presets | `flat-layers`, `preset-debug`, `preset-single-biome`, `pack-preset` |
 | `max-tick-time` watchdog | none |
 | Management server keys | none |
 | `text-filtering-config` | none |
@@ -2297,7 +2320,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Behaviour | Sessions |
 |---|---|
 | `/gamerule` query and set, fails when unchanged | `gamerules`, `picks` |
-| Rules sent to players on change (`reduced_debug_info`, `immediate_respawn`, `limited_crafting`, `locator_bar`) | `gamerules` |
+| Rules sent to players on change (`reduced_debug_info`, `immediate_respawn`, `limited_crafting`, `locator_bar`) | `gamerules`, `rule-screen-told` |
 | `advance_time` off and on | `gamerules` |
 | `advance_weather` off | none |
 | `allow_entering_nether_using_portals` off | none |
@@ -2310,15 +2333,15 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `ender_pearls_vanish_on_death` | none |
 | `entity_drops` off | none |
 | `fire_spread_radius_around_player` | none |
-| `forgive_dead_players` on and off | `ender-forgive`, `ender-grudge` |
+| `forgive_dead_players` on and off | `ender-forgive`, `ender-grudge`, `forgive-death` |
 | `global_sound_events` | `wither`, `fight-kill` (partly: default) |
 | `keep_inventory` on at death | none |
 | `immediate_respawn` on at death | none |
 | `lava_source_conversion`, `water_source_conversion` | `fluid-mixing` |
-| `limited_crafting` stopping a locked recipe | none |
-| `log_admin_commands`, `send_command_feedback` off | none |
-| `max_block_modifications`, `max_command_sequence_length` | `select` (partly: limits hit by a big fill) |
-| `max_command_forks` | none |
+| `limited_crafting` stopping a locked recipe | `limited-crafting` |
+| `log_admin_commands`, `send_command_feedback` off | `rule-screen` (partly: `send_command_feedback`) |
+| `max_block_modifications`, `max_command_sequence_length` | `select` (partly: limits hit by a big fill), `command-limits` |
+| `max_command_forks` | `command-limits` |
 | `max_entity_cramming` | `cram`, `picks` |
 | `max_minecart_speed` | `new-minecarts` |
 | `max_snow_accumulation_height` | none |
@@ -2338,7 +2361,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `spawn_phantoms`, `spawn_patrols`, `spawn_wandering_traders` | `nightmares`, `siege` |
 | `spawn_wardens` | `warden-summon` (partly: default) |
 | `spawner_blocks_work` off | none |
-| `spectators_generate_chunks` off | none |
+| `spectators_generate_chunks` off | `spectator-chunks` |
 | `spread_vines` off | none |
 | `tnt_explodes` off | none |
 | `universal_anger` | `ender-hit` |
@@ -2376,12 +2399,12 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Dragon phases: hold, charge, strafe, landing, breath | `dragon-flight`, `dragon-charge`, `dragon-strafe`, `dragon-breath` |
 | Dragon healed by crystals, dying, experience | `dragon`, `dragon-death` |
 | Dragon breaking blocks with mob griefing | `dragon-griefing` |
-| Dragon killed by `/kill` | none |
+| Dragon killed by `/kill` | `dragon-command-kill`, `dragon-kill-command` |
 | Later kill: no egg, less experience | none |
 | All 20 gateways used up over several kills | none |
 | Credits on the first exit, respawn keeping inventory | `end` |
 | Second exit without credits | `end` |
-| Pearl through the exit portal when its owner hasn't seen the credits | none |
+| Pearl through the exit portal when its owner hasn't seen the credits | `end-pearl` |
 | Entities through end portals and gateways | `end`, `gateways` |
 
 ### Advancements (systems.md)
@@ -2409,7 +2432,9 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Scheduled ticks waiting in the save | `redstone`, `comparators` |
 | Entities saved with chunks and read back | `items_saved`, `linger`, `asleep` |
 | Player data read on join and saved on leave | `inventory`, `dosed`, `death` |
-| Player saved riding, restored on rejoin | `ride-save` |
+| Player saved riding, restored on rejoin | `ride-save`, `mannequin-back`, `ride-clash-back` |
+| A vehicle's rider left out on rejoin as its UUID is taken | `ride-clash`, `ride-clash-back` |
+| A player's saved place that reads only in part, logged | `saved-place` |
 | Last attacker saved | `hurt-save` |
 | Scoreboard, boss bars and stats saved data read | `scores`, `teammates`, `bossbars`, `nightmares` |
 | Saved POIs and claimed structure starts read | `locate-saved`, `explorer-claimed` |
@@ -2439,7 +2464,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Respawn spread with `respawn_radius` above 0 | none |
 | Death in the Nether or End, respawn in the Overworld | none |
 | Totem saves from death | `undying` |
-| Neutral mobs forgive the dead player | `ender-forgive`, `ender-grudge` |
+| Neutral mobs forgive the dead player | `ender-forgive`, `ender-grudge`, `forgive-death` |
 | Curse of vanishing removed on death | `death` |
 
 ### Chunk sending and tracking (first audit: done)
@@ -2450,14 +2475,14 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Chunks sent and forgotten as the player crosses chunks | `requeue`, `striders` |
 | Chunks sent after a teleport or dimension change | `tp-dimension`, `end`, `striders` |
 | Entities added and removed as they come in and out of range | `requeue`, `kill-blows` (partly) |
-| Tracking range per entity type | `kill-blows` (partly) |
-| `entity-broadcast-range-percentage` scaling | none |
+| Tracking range per entity type | `kill-blows` (partly), `broadcast-range` |
+| `entity-broadcast-range-percentage` scaling | `broadcast-range` |
 | Block and block entity updates sent to watching players | `redstone`, `block_entities`, `watched-uses` |
 | A player's moves and animations seen by another | `duel`, `watched-uses`, `glide` |
 | Forced chunks (`forceload`) | `forceload`, `forced` |
 | Simulation distance below view distance | none |
 | Client view distance below the server's | none |
-| Spectator chunk loading | none |
+| Spectator chunk loading | `spectator-chunks` |
 
 ### Ticking (first audit: done)
 
@@ -2469,6 +2494,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `/tick query` | none |
 | Frozen world with a player moving in it | `world-commands` (partly) |
 | Entity tick order as chunks start and stop ticking | `requeue` |
+| A player's tick: item cooldowns ending before health is sent; a level-up sound before the slot | `tick-order` |
 | Scheduled and random block ticks | `redstone`, `crops`, `growth` |
 
 ### Difficulty (first audit: done)
@@ -2578,7 +2604,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | health/food/air/armor/xp/level scores following live changes (hurt, eating, levelling) | `select` (partly: health score after `kill` respawns, not displayed) |
 | `minecraft.custom:...` stat criteria counting | `scores` (partly: leave_game on leaving), `select` (partly: jump objective added) |
 | `minecraft.mined/used/crafted/broken/picked_up/dropped/killed/killed_by:...` criteria | none |
-| `execute if score`, `store result/success score` | `select`, `command-blocks` |
+| `execute if score`, `store result/success score` | `select`, `command-blocks`, `score-compare` |
 | `@a[scores={...}]` selector filter | `select` |
 | Score and team conditions in loot predicates | `loot-predicates`, `loot-entity-predicates` |
 | Score packets only for displayed objectives (start/stop tracking as slots change) | `select` (partly) |
@@ -2599,7 +2625,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `teammsg` to the sender's team | `talk` |
 | `@a[team=...]` selector filter | `select` |
 | Waypoints (locator bar) take the team's colour | `rivals` |
-| Mobs on teams: `team join` of entities, allies not targeted, pets in the owner's team, shulker team defense, vexes joining the evoker's team | none |
+| Mobs on teams: `team join` of entities, allies not targeted, pets in the owner's team, shulker team defense, vexes joining the evoker's team | `team-allies`, `wolf-team`, `shulker-team`, `evoker-vexes` |
 | Team in loot and entity predicates | `loot-predicates`, `loot-entity-predicates` |
 
 ### Raids (first audit: done)
@@ -2626,7 +2652,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Patrol captain killed outside a raid drops an ominous bottle | none |
 | Patrol captains and patrols marching, holding ground | `patrol`, `leaders` |
 | Hero of the village gifts thrown by villagers | `hero-gifts` |
-| Hero of the village trade discount | `hero-discount` |
+| Hero of the village trade discount | `hero-discount`, `villager-hero` |
 
 ### Statistics (first audit: done)
 
@@ -2747,7 +2773,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Block placing, breaking and use outside the border refused | `border-hurt` (partly: placing) |
 | Teleports, pearls, chorus fruit kept inside the border | none |
 | Players colliding with the border and pushed in as it shrinks | none |
-| Mob paths stopping at the border | none |
+| Mob paths stopping at the border | `border-paths` |
 | Small fireball hitting the border | none |
 
 ### Fluids (first audit: done)
@@ -2761,7 +2787,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Lava flowing in the Nether | none |
 | Lava and water making cobblestone, stone, obsidian | `fluid-mixing` |
 | Basalt from lava over soul soil by blue ice | `fluid-mixing` |
-| Water evaporating in the Nether | `compute-env` (partly: attribute check only) |
+| Water evaporating in the Nether | `nether-water`, `compute-env` |
 | Buckets taking and placing water, lava, powder snow | `bucket-use`, `dispensers` |
 | Waterlogging slabs, waterlogged blocks' fluid | `bucket-use`, `honey-smoke` |
 | Fluid ticks saved and run after load | `water_blocks` |
@@ -2846,12 +2872,12 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | `random_tick_speed` set and queried | `gamerules`, `growth`, `farmland-dry` |
 | Random ticks picked per section in ticking chunks | `terrain`, `crops` |
 | Crops growing, farmland wetting and drying | `crops`, `growth`, `farmland-dry` |
-| Saplings, stems, cactus, kelp, vines, bamboo, chorus growing | `growth` |
+| Saplings, stems, cactus, kelp, vines, bamboo, chorus growing | `growth`, `stem-fruit`, `nether-vines` |
 | Turtle eggs hatching, portal blocks spawning zombified piglins | `turtle-eggs`, `portal-piglins` |
-| Grass spreading to dirt and dying under blocks | `terrain` (partly) |
+| Grass spreading to dirt and dying under blocks | `terrain` (partly), `snowy-soils` (partly: mycelium) |
 | Ice melting by light | none |
 | Copper blocks oxidizing | none |
-| Leaves decaying | `leaves-decay` |
+| Leaves decaying | `leaves-decay`, `leaf-kinds` |
 | Snow and ice forming from precipitation ticks | `snow-ice` |
 
 ### Villages (first audit: done)
@@ -2866,7 +2892,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Village siege at midnight | `siege` |
 | Iron golem summoned by panicking villagers | `golem-call` |
 | Iron golem summoned by villagers gossiping at the meeting point | none |
-| Gossip: hits, trades, cures, murder witnesses, spreading | `villager`, `hearsay`, `witnesses`, `cure` |
+| Gossip: hits, trades, cures, murder witnesses, spreading | `villager`, `hearsay`, `witnesses`, `cure`, `anvil-witnesses` |
 | Reputation changing trade prices | `villager`, `cure` |
 | Cats spawning in villages | `village-cats` |
 | Zombies walking through villages, villagers panicking | `village-zombie`, `villager-panic` |
