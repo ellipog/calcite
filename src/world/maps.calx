@@ -150,6 +150,13 @@ struct Holding {
     hidden: bool = false
 }
 
+// Where a map's drawing stopped for the chunks its next column reads (CAL-606): that column,
+// and whether it's drawn because the one before it changed.
+struct Drawing {
+    img_x: i32
+    consecutive: bool
+}
+
 /// A map's saved data, `MapItemSavedData`.
 pub struct MapData {
     pub dimension: String
@@ -170,6 +177,8 @@ pub struct MapData {
     decorations: List<(String, Decoration)> = List<(String, Decoration)>()
     carried: List<Holding> = List<Holding>()
     tracked: i32 = 0
+    // Where a drawing stopped for chunks to be read, `update`'s.
+    drawing: Drawing? = none
 }
 
 impl MapData {
@@ -426,11 +435,16 @@ impl MapData {
     /// `step`'s, and the next where one changes, drawn from the blocks the level shows from
     /// above, `state_map_colors`' colors shaded by how the land slopes from the row above, or
     /// water by its depth; a ceiling's levels drawn as dirt and stone, noise. Those outside its
-    /// radius aren't, nor those on its edge every other. Any its columns read that aren't loaded,
-    /// which vanilla loads, said missing, those pixels left.
-    pub fn update<L: BlockAccess + BlockLevel>(mut self, f: Facts, level: L, colors: List<u32>, p: Carrier, ceiling: bool) ! Thrown {
+    /// radius aren't, nor those on its edge every other. Vanilla's `getChunk` loads each column's
+    /// chunk as it reads it (CAL-606): where the next column to draw reads chunks that aren't
+    /// loaded, the drawing stops before it and gives them, x, z, in the order it reads them,
+    /// for the caller to read and call again, which carries on from that column; none once it's
+    /// drawn. `stuck` where they couldn't be read: their pixels left, said missing.
+    pub fn update<L: BlockAccess + BlockLevel>(mut self, f: Facts, level: L, colors: List<u32>, p: Carrier, ceiling: bool, stuck: bool) -> List<(i32, i32)> ! Thrown {
+        let resumed = self.drawing
+        self.drawing = none
         if p.dimension != self.dimension {
-            return
+            return List<(i32, i32)>()
         }
         let scale = 1 << self.scale
         let cx = self.center_x
@@ -441,18 +455,43 @@ impl MapData {
         if ceiling {
             radius /= 2
         }
+        var first = px - radius + 1
+        var consecutive = false
         let h = self.holding(p)
-        self.carried[h].step += 1
+        match resumed {
+            some(r) => {
+                first = r.img_x
+                consecutive = r.consecutive
+            },
+            none => self.carried[h].step += 1,
+        }
         let step = self.carried[h].step
         let min_y = level.min_y()
         let dirt = colors[usize(f.default_state(f.ids.dirt))]
         let stone = colors[usize(f.default_state(f.ids.stone))]
         let bedrock = f.default_state(f.ids.bedrock)
-        var consecutive = false
         var missing = false
-        for img_x in (px - radius + 1)..(px + radius) {
+        for img_x in first..(px + radius) {
             if (img_x & 15) != (step & 15) and not consecutive {
                 continue
+            }
+            if not stuck {
+                var needed = List<(i32, i32)>()
+                for img_y in (py - radius - 1)..(py + radius) {
+                    if img_x < 0 or img_y < -1 or img_x >= 128 or img_y >= 128 {
+                        continue
+                    }
+                    let ax = (cx / scale + img_x - 64) * scale
+                    let az = (cz / scale + img_y - 64) * scale
+                    let chunk = (ax >> 4, az >> 4)
+                    if not level.is_loaded(ax, min_y, az) and not needed.contains(chunk) {
+                        needed.push(chunk)
+                    }
+                }
+                if not needed.is_empty() {
+                    self.drawing = some(Drawing { img_x: img_x, consecutive: consecutive })
+                    return needed
+                }
             }
             consecutive = false
             var previous = 0.0
@@ -550,6 +589,7 @@ impl MapData {
         if missing {
             fail Thrown { exception: "Unimplemented", message: "A map drawing where the level isn't loaded" }
         }
+        return List<(i32, i32)>()
     }
 
     /// `getUpdatePacket` for the player `entity`'s life `serial`: none where they don't carry it;
