@@ -19756,10 +19756,14 @@ impl Network {
         var es = given
         // The placement tables, which `can_be_replaced` and the drop read, made the first time.
         _ = self.place_ready()
+        // It as what makes a game event as it's broken, `onBrokenAfterFall`'s (CAL-698): itself,
+        // as it was, where it went into the End or out of it as it landed (CAL-707).
+        var by = es.list.event_source(id)
         let p = match es.list.lend_falling(id) {
             some(lent) => lent,
             none => {
                 let left = es.list.fell_away_of(id) else return es
+                by = EventSource { id: id, uuid: some(left.body.uuid) }
                 self.item_gone(mut es, id)
                 left
             },
@@ -19795,7 +19799,7 @@ impl Network {
         if p.cancel_drop {
             es.list.give_back_falling(p)
             es = self.falling_gone(es, id)
-            self.broken_after_fall(d, f, block, state, (x, y, z), box_center, silent)
+            self.broken_after_fall(d, f, block, state, (x, y, z), box_center, silent, by)
             return es
         }
         let concrete = f.is_a(block, String("ConcretePowderBlock"))
@@ -19835,7 +19839,7 @@ impl Network {
             es.list.give_back_falling(p)
             es = self.falling_gone(es, id)
             if drops {
-                self.broken_after_fall(d, f, block, state, (x, y, z), box_center, silent)
+                self.broken_after_fall(d, f, block, state, (x, y, z), box_center, silent, by)
                 es = self.falling_drop(es, d, block, at)
             }
             return es
@@ -19843,7 +19847,7 @@ impl Network {
         es.list.give_back_falling(p)
         es = self.falling_gone(es, id)
         if drops {
-            self.broken_after_fall(d, f, block, state, (x, y, z), box_center, silent)
+            self.broken_after_fall(d, f, block, state, (x, y, z), box_center, silent, by)
             es = self.falling_drop(es, d, block, at)
         }
         return es
@@ -20004,8 +20008,9 @@ impl Network {
 
     // `Fallable.onBrokenAfterFall` of `block`, as `state`, broken at `at` (CAL-243): an anvil's
     // sound, level event 1029, and a speleothem's landing, where it isn't silent; a brushable
-    // block's breaking, level event 2001 of its state, at the block of its box's middle, `center`.
-    fn broken_after_fall(mut self, d: usize, f: Facts, block: u32, state: u32, at: (i32, i32, i32), center: (f64, f64, f64), silent: bool) {
+    // block's breaking, level event 2001 of its state, at the block of its box's middle, `center`,
+    // then `BLOCK_DESTROY` there made by the falling block, `by`, with no state (CAL-698).
+    fn broken_after_fall(mut self, d: usize, f: Facts, block: u32, state: u32, at: (i32, i32, i32), center: (f64, f64, f64), silent: bool, by: EventSource) {
         let (x, y, z) = at
         if f.is_a(block, String("AnvilBlock")) {
             if not silent {
@@ -20014,6 +20019,10 @@ impl Network {
         } else if f.is_a(block, String("BrushableBlock")) {
             let (cx, cy, cz) = center
             self.levels[d].level_event(2001, i32.saturate(cx.floor()), i32.saturate(cy.floor()), i32.saturate(cz.floor()), i32.wrap(state))
+            match post(f, mut self.levels[d], String("minecraft:block_destroy"), cx, cy, cz, by, none) {
+                ok => {},
+                err(thrown) => self.levels[d].unimplemented(thrown.message),
+            }
         } else if f.is_a(block, String("SpeleothemBlock")) and not silent {
             // `getStalactiteLandingSound`: pointed dripstone's 1045, a sulfur spike's 1052.
             let sound = if f.is_a(block, String("SulfurSpikeBlock")) { 1052 } else { 1045 }
@@ -21336,10 +21345,16 @@ impl Network {
                 self.send_level_events(d)
             },
             Shown.Hived((at, bee)) => {
-                // A bee gone into its hive (CAL-177), which keeps it.
+                // A bee gone into its hive (CAL-177), which keeps it, its game event made by the
+                // bee, which has left the level's entities by now: its ID and the UUID it saved
+                // with (CAL-698).
                 self.send_level_events(d)
                 let (x, y, z) = at
-                self.levels[d].add_bee(x, y, z, bee.copy())
+                var by = EventSource { id: id }
+                if let Tag.Compound(saved) = bee.copy() {
+                    by.uuid = uuid_of(saved, "UUID")
+                }
+                self.levels[d].add_bee(x, y, z, bee.copy(), by)
                 self.send_level_events(d)
             },
             Shown.Fanged(b) => {
@@ -21654,10 +21669,12 @@ impl Network {
                 return self.take_entities(d)
             },
             Shown.FoxBerries((x, y, z, count)) => {
-                // A fox's berries picked (CAL-201), what drops joining the level.
+                // A fox's berries picked (CAL-201), what drops joining the level, its game event
+                // made by the fox (CAL-698, CAL-703).
                 self.send_level_events(d)
+                let by = es.list.event_source(id)
                 self.put_entities(d, es)
-                self.levels[d].fox_berries(x, y, z, count)
+                self.levels[d].fox_berries(x, y, z, count, by)
                 self.make_drops(d)
                 self.send_level_events(d)
                 return self.take_entities(d)
@@ -39434,7 +39451,7 @@ impl Network {
     // a place drawn in it, `getBlockRandomPos`, and the bolt's place about that,
     // `lightning_target`. Where it's raining there, `isRainingAt`, a skeleton trap horse where
     // `spawn_mobs` is on, a draw under a hundredth of the effective difficulty there comes up and
-    // the block under isn't a lightning rod, which Calcite hasn't yet; then a bolt at the block's
+    // the block under isn't a lightning rod, `rod_at`; then a bolt at the block's
     // bottom middle, only for show where there's a trap, `setVisualOnly`.
     fn thunder_strike(mut self, d: usize, pos: ChunkPos) {
         let (rx, ry, rz) = self.world.dims[d].block_random.next_pos(pos.x * 16, 0, pos.z * 16, 15)
@@ -49142,7 +49159,7 @@ impl Network {
         for stack in self.roll_entity_loot(d, table, params, 0) {
             pop_resource(mut self.levels[d], x, y, z, stack.copy())
         }
-        self.levels[d].picked_berries(x, y, z, sweet)
+        self.levels[d].picked_berries(x, y, z, sweet, event_source_of(con))
         self.make_drops_for(mut con)
     }
 
@@ -81395,9 +81412,10 @@ impl Network {
     // who see it, entity event 20, `spawnAnim`. Its ID, none where the mobs' facts aren't there.
     // A bee its hive let out (CAL-177): made from its tag as `loadEntityRecursive` makes one, what
     // that logs logged, then as its hive lets it out, `released`, put where it comes out with the
-    // turn it loaded with, `snapTo`, and added, `addFreshEntity`, where no entity of its UUID is
-    // loaded. Its ID, or none where it can't be read or added, when it's put back in its hive
-    // where it was, `bee_back`, as `releaseOccupant` returns false then and keeps it (CAL-680).
+    // turn it loaded with, `snapTo`, its hive's `BLOCK_CHANGE` made by it, `hive_changed`
+    // (CAL-698), and added, `addFreshEntity`, where no entity of its UUID is loaded. Its ID, or
+    // none where it can't be read or added, when it's put back in its hive where it was,
+    // `bee_back`, as `releaseOccupant` returns false then and keeps it (CAL-680).
     fn release_bee(mut self, d: usize, bee: own Released) -> i32? {
         let (made, stays) = self.released_made(d, bee.copy())
         if stays {
@@ -81416,7 +81434,7 @@ impl Network {
             return (none, true)
         }
         if not bee.bee {
-            return self.release_inhabitor(d, tag.copy())
+            return self.release_inhabitor(d, tag.copy(), bee.hive, bee.hive_state)
         }
         var lines = List<Entry>()
         let loaded = self.loaded_mob(BEE, tag, mut lines)
@@ -81430,6 +81448,8 @@ impl Network {
         let pitch = mob.living.body.x_rot
         mob.living.snap_to(bee.x, bee.y, bee.z, turn, pitch)
         let id = mob.living.body.id
+        // The hive's `BLOCK_CHANGE` before `addFreshEntity`, whether or not that adds it.
+        self.hive_changed(d, bee.hive, bee.hive_state, EventSource { id: id, uuid: some(mob.living.body.uuid), dampens: mob.living.body.dampens })
         if self.uuid_loaded(d, mob.living.body.uuid) {
             return (none, true)
         }
@@ -81437,11 +81457,24 @@ impl Network {
         return (some(id), false)
     }
 
+    // `releaseOccupant`'s `BLOCK_CHANGE` at the middle of the hive at `hive` in the level `d`, of
+    // the hive as it let it out, `state`, made by what it let out, `by`, which is made but not yet
+    // added, `Context.of(entity, level.getBlockState(blockPos))` (CAL-698).
+    fn hive_changed(mut self, d: usize, hive: (i32, i32, i32), state: u32?, by: EventSource) {
+        let f = self.block_facts(d) else return
+        let (x, y, z) = hive
+        match post(f, mut self.levels[d], String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, by, state) {
+            ok => {},
+            err(thrown) => self.levels[d].unimplemented(thrown.message),
+        }
+    }
+
     // A hive's occupant that isn't a bee, as a pack's `#beehive_inhabitors` lets out of the level
-    // `d` (CAL-676): read from `tag`, `loadEntityRecursive` in `Occupant.createEntity`, then
-    // added alone, `addFreshEntity`, where no entity of its UUID is loaded. Its ID, and whether
-    // it stays in its hive, as `released_made` has it (CAL-680).
-    fn release_inhabitor(mut self, d: usize, tag: own JavaHashMap<String, Tag>) -> (i32?, bool) {
+    // `d` (CAL-676): read from `tag`, `loadEntityRecursive` in `Occupant.createEntity`, its hive's
+    // `BLOCK_CHANGE` made by it, `hive_changed` (CAL-698), then added alone, `addFreshEntity`,
+    // where no entity of its UUID is loaded. Its ID, and whether it stays in its hive, as
+    // `released_made` has it (CAL-680).
+    fn release_inhabitor(mut self, d: usize, tag: own JavaHashMap<String, Tag>, hive: (i32, i32, i32), hive_state: u32?) -> (i32?, bool) {
         var lines = List<Entry>()
         let placed = self.entities_placed(d, tag, mut lines)
         for e in lines {
@@ -81455,8 +81488,15 @@ impl Network {
             self.levels[d].unimplemented(String("A hive's occupant Calcite keeps but doesn't run"))
             return (none, false)
         }
-        if let body = read_body(first.copy()) {
-            if self.uuid_loaded(d, body.uuid) {
+        let body = read_body(first.copy())
+        var by = EventSource { id: id }
+        if let b = body {
+            by.uuid = some(b.uuid)
+            by.dampens = b.dampens
+        }
+        self.hive_changed(d, hive, hive_state, by)
+        if let b = body {
+            if self.uuid_loaded(d, b.uuid) {
                 return (none, true)
             }
         }

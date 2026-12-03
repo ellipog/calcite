@@ -7,14 +7,23 @@
 /// comparators around told as it goes; and a chain past
 /// `max-chained-neighbor-updates` cut short, with vanilla's error. And what blocks do as a player
 /// breaks them, `playerDestroy` (CAL-156): a turtle egg one fewer, ice melting, and a beehive's
-/// bees let out, the one near the player breaking it angry at them (CAL-177).
+/// bees let out, the one near the player breaking it angry at them (CAL-177). And the game
+/// events of berries picked and a tripwire cut with shears, and the error for a tick scheduled
+/// where nothing's loaded (CAL-698, CAL-703).
 module test.block_updates
 
 import nbt.snbt.{parse}
+import nbt.tag.{Tag as NbtTag}
+import protocol.play.{ClientboundDebugEvent, DEBUG_GAME_EVENTS, DebugGameEvent, DebugValue}
+import protocol.state.{State}
+import protocol.wire.{Writer, write_packet}
 import random.taped.{TapedRandom}
+import server.debug_views.{game_event_id}
 import server.level.{Dropped, Heard}
 import world.block_level.{Breaker}
-import world.digging.{player_destroy}
+import world.digging.{break_block, player_destroy}
+import world.event_source.{EventSource}
+import world.vibrations.{Carried}
 
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
@@ -303,11 +312,133 @@ fn nobody() -> Breaker {
     return Breaker { id: -1, x: 1.0e6, y: 0.0, z: 0.0, sedated: false }
 }
 
+// A player, as a game event's source.
+fn player() -> EventSource {
+    return EventSource { id: 7, uuid: some((1i64, 2i64)), player: true, responsible: some((1i64, 2i64)) }
+}
+
+// The game event the sculk sensor at x, y, z heard, the one on its way or else the one its
+// selector keeps, and whether something made it: "event by nothing", "event by something", or
+// "-" where it heard none (CAL-698).
+fn vibration(level: Level, x: i32, y: i32, z: i32) -> String {
+    let NbtTag.Compound(tags) = level.block_entity_tag(x, y, z) ?? NbtTag.End else return String("-")
+    if not tags.contains("listener") {
+        return String("-")
+    }
+    let carried = Carried.from_tag(tags["listener"].copy())
+    var taken = carried.selector.chosen
+    if carried.current != none {
+        taken = carried.current
+    }
+    let v = taken else return String("-")
+    return if v.source == none { "{v.event} by nothing" } else { "{v.event} by something" }
+}
+
+// Berries picked: a sweet berry bush by a player, age 1 after, `useWithoutItem`, and cave vines
+// by a fox, no berries after, `CaveVines.use`, each with `BLOCK_CHANGE` made by who picked them;
+// and a bush by a fox, `pickSweetBerries`, the same (CAL-698, CAL-703).
+fn berries() {
+    let f = facts()
+    var level = flat_level(f)
+    let bush = match f.with_int(named(f, "sweet_berry_bush"), String("age"), 3) {
+        ok(s) => s,
+        err(_) => panic("a sweet berry bush has no age"),
+    }
+    check(level.set_block(2, -60, 12, bush, UPDATE_ALL) and level.set_block(2, -60, 14, named(f, "sculk_sensor"), UPDATE_ALL), "the bush and its sensor weren't set")
+    level.picked_berries(2, -60, 12, true, player())
+    check(f.get_int(level.spawn_state(2, -60, 12), String("age")) == some(1), "the picked bush isn't age 1")
+    let picked = vibration(level, 2, -60, 14)
+    if picked != "minecraft:block_change by something" {
+        panic("the bush picked was heard as {picked}")
+    }
+    let vines = match f.with_bool(named(f, "cave_vines"), String("berries"), true) {
+        ok(s) => s,
+        err(_) => panic("cave vines have no berries"),
+    }
+    check(level.set_block(20, -58, 12, named(f, "stone"), UPDATE_ALL) and level.set_block(20, -59, 12, vines, UPDATE_ALL) and level.set_block(20, -60, 14, named(f, "sculk_sensor"), UPDATE_ALL), "the vines and their sensor weren't set")
+    level.fox_berries(20, -59, 12, -1, EventSource { id: 9, uuid: some((3i64, 4i64)) })
+    check(not f.get_bool(level.spawn_state(20, -59, 12), "berries"), "the vines a fox picked still have berries")
+    let eaten = vibration(level, 20, -60, 14)
+    if eaten != "minecraft:block_change by something" {
+        panic("the vines a fox picked were heard as {eaten}")
+    }
+    check(level.set_block(-20, -60, 12, bush, UPDATE_ALL) and level.set_block(-20, -60, 14, named(f, "sculk_sensor"), UPDATE_ALL), "the second bush and its sensor weren't set")
+    level.fox_berries(-20, -60, 12, 2, EventSource { id: 9, uuid: some((3i64, 4i64)) })
+    let fox_bush = vibration(level, -20, -60, 14)
+    if fox_bush != "minecraft:block_change by something" {
+        panic("the bush a fox picked was heard as {fox_bush}")
+    }
+    println("ok berries")
+}
+
+// The `game_events` debug event of `event` at x, y, z, as it's sent.
+fn debug_event(event: str, x: f64, y: f64, z: f64) -> List<u8> {
+    let id = game_event_id(String(event)) ?? panic("no game event {event}")
+    var w = Writer.new()
+    write_packet(ClientboundDebugEvent { event: DebugValue.GameEvent(DebugGameEvent { event: id, x: x, y: y, z: z }) }, State.Play, mut w)
+    return w.into_bytes()
+}
+
+// A tripwire broken by a player holding shears is disarmed, then `SHEAR` made by them,
+// `TripWireBlock.playerWillDestroy`, before the `BLOCK_DESTROY` every block's break makes
+// (CAL-703); a sensor beside it hears the louder second.
+fn sheared() {
+    let f = facts()
+    var level = flat_level(f)
+    let e = Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 }
+    level.debug_views.ready()
+    level.debug_views.awake = true
+    level.debug_views.enabled[usize.wrap(DEBUG_GAME_EVENTS)] = true
+    let wire = named(f, "tripwire")
+    check(level.set_block(6, -60, 12, wire, UPDATE_ALL) and level.set_block(6, -60, 14, named(f, "sculk_sensor"), UPDATE_ALL), "the tripwire and its sensor weren't set")
+    _ = level.take_heard()
+    let shears = parse(String("\{id:\"minecraft:shears\",count:1\}"))!
+    match break_block(e, mut level, wire, 6, -60, 12, player(), some(shears), false, true) {
+        ok(_) => {},
+        err(t) => panic("the tripwire: {t.message}"),
+    }
+    var sent = List<List<u8>>()
+    for h in level.take_heard() {
+        if let Heard.Debug(s) = h {
+            if s.sync == usize.wrap(DEBUG_GAME_EVENTS) {
+                sent.push(s.packet.copy())
+            }
+        }
+    }
+    check(sent.len() == 2, "a tripwire cut didn't make two game events")
+    check(sent[0] == debug_event("minecraft:shear", 6.5, -59.5, 12.5) and sent[1] == debug_event("minecraft:block_destroy", 6.5, -59.5, 12.5), "a tripwire cut's game events aren't its shear, then its break")
+    let heard = vibration(level, 6, -60, 14)
+    if heard != "minecraft:block_destroy by something" {
+        panic("the tripwire cut was heard as {heard}")
+    }
+    println("ok sheared")
+}
+
+// A tick scheduled where no chunk is loaded is dropped, with vanilla's error, `LevelTicks.schedule`
+// (CAL-703); one where it is isn't.
+fn unloaded_tick() {
+    let f = facts()
+    var level = flat_level(f)
+    let stone = f.block(named(f, "stone"))
+    level.schedule_block_tick(stone, 1000, -60, 1000, 1, 0)
+    check(has_line(mut level, "Trying to schedule tick in not loaded position BlockPos\{x=1000, y=-60, z=1000\}"), "no error for a block tick where nothing's loaded")
+    level.schedule_fluid_tick(WATER_FLUID, -1000, -61, 7, 1, 0)
+    check(has_line(mut level, "Trying to schedule tick in not loaded position BlockPos\{x=-1000, y=-61, z=7\}"), "no error for a fluid tick where nothing's loaded")
+    level.schedule_block_tick(stone, 4, -60, 4, 1, 0)
+    check(not has_line(mut level, "Trying to schedule tick"), "an error for a tick where it's loaded")
+    let (blocks, fluids) = level.tick_count()
+    check(blocks == 1 and fluids == 0, "the ticks where nothing's loaded weren't dropped")
+    println("ok unloaded_tick")
+}
+
 fn main() {
     lava_meets_water()
     poppy_broken()
     chest_quiet()
     chain_cut_short()
     destroyed()
+    berries()
+    sheared()
+    unloaded_tick()
     println("ok")
 }

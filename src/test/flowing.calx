@@ -7,9 +7,11 @@
 /// last classes `updateShape` took, D332's. And each block's scheduled tick, as the class that
 /// declares its `tick` has it (D335), and random ticks, by the class that declares `randomTick`
 /// (D338). And fire, set by lava, ticking, burning and lighting a portal (D339). And
-/// precipitation: water freezing, snow laid and cauldrons filling (D340).
+/// precipitation: water freezing, snow laid and cauldrons filling (D340), and a cauldron filling
+/// from dripstone, each with its game event (CAL-698).
 module test.flowing
 
+import nbt.tag.{Tag as NbtTag}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
@@ -25,6 +27,7 @@ import world.upgrade_data.{upgrade_chunk}
 import world.precipitation.{Precipitation}
 import world.random_ticks.{RandomTicks, TickPlace}
 import world.pos.{ChunkPos}
+import world.vibrations.{Carried}
 import worldgen.facts.{Facts}
 import worldgen.providers.{GenContext}
 import worldgen.survive.{Env}
@@ -98,8 +101,8 @@ fn registry(index: usize, name: str) -> Registry {
 // The block facts, from the built-in block and fluid registries (4 and 2), with the fluid tags
 // water and lava, the airs and the poppy washed away by fluids, the snow tag, the blocks and
 // fluid of bubble columns, obsidian as a portal's frame, farmland under crops, the oak log
-// keeping leaves from decaying, the fires, and netherrack burning forever in the Overworld, as
-// vanilla's data has them.
+// keeping leaves from decaying, the fires, netherrack burning forever in the Overworld, and
+// pointed dripstone among the speleothems, as vanilla's data has them.
 fn facts() -> Facts {
     let plain = match Facts.new(registry(4, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
         ok(f) => f,
@@ -127,6 +130,7 @@ fn facts() -> Facts {
     }
     blocks.tags.push(Tag { name: full("fire"), values: fires })
     blocks.tags.push(Tag { name: full("infiniburn_overworld"), values: [i32.wrap(plain.block(named(plain, "netherrack")))] })
+    blocks.tags.push(Tag { name: full("speleothems"), values: [i32.wrap(plain.block(named(plain, "pointed_dripstone")))] })
     var fluids = registry(2, "fluid")
     fluids.tags.push(Tag { name: full("water"), values: [1, 2] })
     fluids.tags.push(Tag { name: full("lava"), values: [3, 4] })
@@ -183,6 +187,23 @@ fn run(level: mut Level, ticks: i32) {
         level.run_block_ticks()
         level.run_fluid_ticks()
     }
+}
+
+// The game event the sculk sensor at x, y, z heard, the one on its way or else the one its
+// selector keeps, and whether something made it: "event by nothing", "event by something", or
+// "-" where it heard none (CAL-698).
+fn vibration(level: Level, x: i32, y: i32, z: i32) -> String {
+    let NbtTag.Compound(tags) = level.block_entity_tag(x, y, z) ?? NbtTag.End else return String("-")
+    if not tags.contains("listener") {
+        return String("-")
+    }
+    let carried = Carried.from_tag(tags["listener"].copy())
+    var taken = carried.selector.chosen
+    if carried.current != none {
+        taken = carried.current
+    }
+    let v = taken else return String("-")
+    return if v.source == none { "{v.event} by nothing" } else { "{v.event} by something" }
 }
 
 // What the level reported, one line each.
@@ -347,7 +368,8 @@ fn leaves_at(f: Facts, distance: i32) -> u32 {
 // set by take 1 as their distance on the tick their shape update gave them, and the leaves past
 // them 2 a tick on; water over soul sand makes a bubble column pushing up through the water over
 // it as its tick comes, 20 on; a cactus with stone set by it breaks; a coral block out of water,
-// and a coral fan, die; and a path and farmland under stone turn to dirt.
+// and a coral fan, die; and a path and farmland under stone turn to dirt, `BLOCK_CHANGE` made by
+// nothing, which a sculk sensor by them hears (CAL-698, CAL-703).
 fn block_ticks() {
     let f = facts()
     var level = flat_level(f)
@@ -392,9 +414,11 @@ fn block_ticks() {
     }
     check(level.spawn_state(18, -60, 18) == dead_fan, "the coral fan out of water didn't die facing as it did")
     check(level.set_block(2, -61, 14, named(f, "dirt_path"), quiet) and level.set_block(4, -61, 14, named(f, "farmland"), quiet), "the path and farmland weren't set")
+    check(level.set_block(3, -60, 17, named(f, "sculk_sensor"), UPDATE_ALL), "the sensor by the path and farmland wasn't set")
     check(level.set_block(2, -60, 14, stone, UPDATE_ALL) and level.set_block(4, -60, 14, stone, UPDATE_ALL), "the stone over them wasn't set")
     run(mut level, 1)
     check(level.spawn_state(2, -61, 14) == named(f, "dirt") and level.spawn_state(4, -61, 14) == named(f, "dirt"), "the path and farmland under stone didn't turn to dirt")
+    check(vibration(level, 3, -60, 17) == "minecraft:block_change by nothing", "the path's and farmland's game event")
     let lines = reported(mut level)
     if lines.contains("tick of") or lines.contains("Place of") or lines.contains("Changed of") {
         panic("the block ticks reported {lines}")
@@ -471,6 +495,13 @@ fn random_ticks_by_class() {
     if lines.contains("onPlace of") or lines.contains("Fire") {
         panic("the fire lava set reported {lines}")
     }
+    // Dry farmland with no water near and nothing on it is dirt, `BLOCK_CHANGE` made by nothing
+    // (CAL-698).
+    check(level.set_block(34, -61, 34, named(f, "farmland"), quiet), "the dry farmland wasn't set")
+    check(level.set_block(34, -60, 37, named(f, "sculk_sensor"), UPDATE_ALL), "the farmland's sensor wasn't set")
+    level.random_tick(ticks, 34, -61, 34)
+    check(level.spawn_state(34, -61, 34) == named(f, "dirt"), "the dry farmland isn't dirt")
+    check(vibration(level, 34, -60, 37) == "minecraft:block_change by nothing", "the dry farmland's game event")
     println("ok random_ticks_by_class")
 }
 
@@ -568,8 +599,9 @@ fn fire_burns() {
 // water on all four sides doesn't; while it rains, snow's laid on the grass, which goes snowy, a
 // layer more each time to the game rule's 3 and no more, and none where the rule's 0 or while it
 // isn't raining; an empty cauldron fills with powder snow and a level more each time it comes up
-// to full, and one of water gets no more. Made warm, it rains: an empty cauldron fills with water,
-// to full; and none of it reports anything left out but the cauldrons' points of interest.
+// to full, `BLOCK_CHANGE` made by nothing, and one of water gets no more. Made warm, it rains: an
+// empty cauldron fills with water, to full; and none of it reports anything left out but the
+// cauldrons' points of interest.
 fn precipitation() {
     let f = facts()
     var level = flat_level(f)
@@ -608,12 +640,15 @@ fn precipitation() {
     let cauldron = named(f, "cauldron")
     let water_cauldron = named(f, "water_cauldron")
     check(level.set_block(12, -60, 12, cauldron, quiet) and level.set_block(14, -60, 12, water_cauldron, quiet), "the cauldrons weren't set")
+    check(level.set_block(12, -60, 15, named(f, "sculk_sensor"), UPDATE_ALL), "the cauldrons' sensor wasn't set")
     for _ in 0..1000 {
         level.precipitate(p, 12, 12)
         level.precipitate(p, 14, 12)
     }
     check(level.spawn_state(12, -60, 12) == aged_by(f, named(f, "powder_snow_cauldron"), "level", 3), "the cauldron in the snow isn't full of powder snow")
     check(level.spawn_state(14, -60, 12) == water_cauldron, "the water cauldron in the snow changed")
+    // Its `BLOCK_CHANGE` as it first filled, made by nothing (CAL-698).
+    check(vibration(level, 12, -60, 15) == "minecraft:block_change by nothing", "the cauldron's game event")
     level.climate = some(Shared(Temperatures.of([0.8f32], [false], [true])))
     check(level.set_block(16, -60, 12, cauldron, quiet), "the cauldron in the rain wasn't set")
     for _ in 0..1000 {
@@ -625,6 +660,27 @@ fn precipitation() {
         panic("precipitation reported {lines}")
     }
     println("ok precipitation")
+}
+
+// A cauldron under a dripstone tip hanging from stone with water over it, `receiveStalactiteDrip`
+// as its tick runs: a water cauldron of one level, `BLOCK_CHANGE` made by nothing, which a sculk
+// sensor by it hears (CAL-698).
+fn drip() {
+    let f = facts()
+    var level = flat_level(f)
+    let quiet = UPDATE_KNOWN_SHAPE | UPDATE_SKIP_ON_PLACE
+    // Its default thickness is a tip's.
+    let tip = with(f, "pointed_dripstone", "vertical_direction", "down")
+    check(level.set_block(40, -56, 40, f.ids.water_state, quiet) and level.set_block(40, -57, 40, named(f, "stone"), quiet), "the water and stone weren't set")
+    check(level.set_block(40, -58, 40, tip, quiet), "the dripstone wasn't set")
+    let cauldron = named(f, "cauldron")
+    check(level.set_block(40, -60, 40, cauldron, quiet), "the cauldron wasn't set")
+    check(level.set_block(40, -60, 43, named(f, "sculk_sensor"), UPDATE_ALL), "the sensor wasn't set")
+    level.schedule_block_tick(f.block(cauldron), 40, -60, 40, 1, 0)
+    run(mut level, 1)
+    check(level.spawn_state(40, -60, 40) == aged_by(f, named(f, "water_cauldron"), "level", 1), "the cauldron didn't take the drip")
+    check(vibration(level, 40, -60, 43) == "minecraft:block_change by nothing", "the cauldron's game event")
+    println("ok drip")
 }
 
 // The state `state` with its integer property `prop` at `value`.
@@ -767,5 +823,6 @@ fn main() {
     random_ticks_by_class()
     fire_burns()
     precipitation()
+    drip()
     println("ok")
 }

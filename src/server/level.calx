@@ -2674,18 +2674,29 @@ impl Level {
     }
 
     /// Schedules a tick of the block `kind` at `x`, `y`, `z`, due in `delay` ticks with
-    /// `priority`, as `scheduleTick` does: dropped if its chunk isn't full, or if the block has
-    /// one of its kind already (D322).
+    /// `priority`, as `scheduleTick` does: dropped if its chunk isn't full, with vanilla's error,
+    /// `unloaded_tick`, or if the block has one of its kind already (D322).
     pub fn schedule_block_tick(mut self, kind: u32, x: i32, y: i32, z: i32, delay: i32, priority: i32) {
         let tick = self.new_tick(kind, x, y, z, delay, priority)
-        _ = self.block_ticks.schedule(tick)
+        if not self.block_ticks.schedule(tick) {
+            self.unloaded_tick(x, y, z)
+        }
     }
 
     /// Schedules a tick of the fluid `kind` at `x`, `y`, `z`, as `schedule_block_tick` does a
     /// block's.
     pub fn schedule_fluid_tick(mut self, kind: u32, x: i32, y: i32, z: i32, delay: i32, priority: i32) {
         let tick = self.new_tick(kind, x, y, z, delay, priority)
-        _ = self.fluid_ticks.schedule(tick)
+        if not self.fluid_ticks.schedule(tick) {
+            self.unloaded_tick(x, y, z)
+        }
+    }
+
+    // `LevelTicks.schedule` of a tick at x, y, z in a chunk with no ticks of its own, which it
+    // drops: `Util.logAndPauseIfInIde`'s error, the place as `BlockPos.toString` writes it
+    // (CAL-703).
+    fn unloaded_tick(mut self, x: i32, y: i32, z: i32) {
+        self.lines.push(Entry.error("Trying to schedule tick in not loaded position BlockPos\{x={x}, y={y}, z={z}\}"))
     }
 
     /// Whether the block at `x`, `y`, `z` has a tick of the fluid `kind` scheduled.
@@ -3581,12 +3592,13 @@ impl Level {
     }
 
     /// A bee gone into the hive at x, y, z with its tag `bee` as it saved, `addOccupant`
-    /// (CAL-177); one the hive has no room for, which its goal doesn't start for, is reported.
-    pub fn add_bee(mut self, x: i32, y: i32, z: i32, bee: own Tag) {
+    /// (CAL-177), its game event made by the bee, `by` (CAL-698); one the hive has no room for,
+    /// which its goal doesn't start for, is reported.
+    pub fn add_bee(mut self, x: i32, y: i32, z: i32, bee: own Tag, by: EventSource) {
         let shared = self.env.copy() else return
         let Env { facts: f, .. } = shared.value
         let Tag.Compound(tags) = bee else return
-        match add_occupant(f, mut self, x, y, z, tags) {
+        match add_occupant(f, mut self, x, y, z, tags, by) {
             ok(went) => {
                 if not went {
                     self.report(String("A bee going into a full hive"))
@@ -3818,8 +3830,10 @@ impl Level {
     /// the bush aged 1 with flags 2, `pickSweetBerries`, the fox playing the sound; or, the count
     /// -1, cave vines' glow berries, `CaveVines.use`: where they have them, one popped out, the
     /// sound of their pick at a pitch drawn between 0.8 and 1.2, `randomBetween`, and none left,
-    /// with flags 2. Its game event comes with game events.
-    pub fn fox_berries(mut self, x: i32, y: i32, z: i32, count: i32) {
+    /// with flags 2. Then `BLOCK_CHANGE` made by the fox, `by`: of no state from the bush,
+    /// `Context.of(fox)` (CAL-703), and of the vines as they're left, `Context.of(fox, newState)`
+    /// (CAL-698).
+    pub fn fox_berries(mut self, x: i32, y: i32, z: i32, count: i32, by: EventSource) {
         let shared = self.env.copy() else return
         let Env { facts: f, .. } = shared.value
         let state = match self.state(f, x, y, z) {
@@ -3842,6 +3856,7 @@ impl Level {
             match f.with_int(state, String("age"), 1) {
                 ok(picked) => {
                     _ = self.set_block_limited(x, y, z, picked, 2, UPDATE_LIMIT)
+                    self.post_block_by(f, "block_change", x, y, z, by, none)
                 },
                 err(thrown) => self.report(thrown.message),
             }
@@ -3859,15 +3874,27 @@ impl Level {
         match f.with_bool(state, String("berries"), false) {
             ok(picked) => {
                 _ = self.set_block_limited(x, y, z, picked, 2, UPDATE_LIMIT)
+                self.post_block_by(f, "block_change", x, y, z, by, some(picked))
             },
+            err(thrown) => self.report(thrown.message),
+        }
+    }
+
+    // `event` at the middle of the block at x, y, z, made by `by`, of `state` where there's one,
+    // `gameEvent(event, pos, Context.of(by, state))` (CAL-698).
+    fn post_block_by(mut self, f: Facts, event: str, x: i32, y: i32, z: i32, by: EventSource, state: u32?) {
+        match post(f, mut self, "minecraft:{event}", f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, by, state) {
+            ok => {},
             err(thrown) => self.report(thrown.message),
         }
     }
 
     /// The rest of a player's picking of the berries at x, y, z, once they've dropped (CAL-310):
     /// a sweet berry bush's, `sweet`, its sound at a pitch of 0.8 + `nextFloat` × 0.4, then age 1;
-    /// cave vines', theirs at `randomBetween(0.8, 1.2)`, then no berries; each set with flags 2.
-    pub fn picked_berries(mut self, x: i32, y: i32, z: i32, sweet: bool) {
+    /// cave vines', theirs at `randomBetween(0.8, 1.2)`, then no berries; each set with flags 2,
+    /// then `BLOCK_CHANGE` made by the player, `by`, of what it's left, `Context.of(player,
+    /// newState)` (CAL-698, CAL-703).
+    pub fn picked_berries(mut self, x: i32, y: i32, z: i32, sweet: bool, by: EventSource) {
         let shared = self.env.copy() else return
         let Env { facts: f, .. } = shared.value
         let state = match self.state(f, x, y, z) {
@@ -3895,13 +3922,14 @@ impl Level {
         }
         if picked != state {
             _ = self.set_block_limited(x, y, z, picked, 2, UPDATE_LIMIT)
+            self.post_block_by(f, "block_change", x, y, z, by, some(picked))
         }
     }
 
     /// A villager's door at x, y, z opened or shut, `open`, `DoorBlock.setOpen` (CAL-160): where
     /// it's still a door that isn't so, set with flags 10, its other half following as its shape
-    /// updates, as a player's use sets it; the villager plays its sound. Its game event comes with
-    /// game events.
+    /// updates, as a player's use sets it; the villager plays its sound and posts its
+    /// `BLOCK_OPEN` or `BLOCK_CLOSE`, `Mob.swing_door` (CAL-275).
     pub fn swing_door(mut self, x: i32, y: i32, z: i32, open: bool) {
         let shared = self.env.copy() else return
         let Env { facts: f, .. } = shared.value
