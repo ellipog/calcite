@@ -52,12 +52,12 @@ import world.living.{Hurt, LivingFacts, Removal, Shown, Wake, Ward, Warding, kin
 import world.loot.{LootParams}
 import world.modes.{Difficulty}
 import world.goals.{Goal, GoalSelector}
-import world.mob.{BABY_START_AGE, CAMEL, CAT, FOX, CHICKEN, COW, CREEPER, DONKEY, DROWNED, ENDER_DRAGON, HAPPY_GHAST, RAVAGER, STRIDER, WARDEN, SHULKER, ZOMBIE_NAUTILUS, ENDERMAN, HORSE, MONSTER_OWN, Making, Mob, MobLight, OWN, Occasion, PIG, SHEEP, SKELETON, SLIME, SPIDER, SpawnGroup, Unmade, WITCH, VILLAGER, ZOMBIE, ZOMBIE_HORSE, ZOMBIE_VILLAGER, type_name, BLAZE, MAGMA_CUBE, ALLAY, BAT, BEE, PHANTOM, VEX, PILLAGER, OwnSlot, WOLF}
+import world.mob.{BABY_START_AGE, ZOGLIN, PIGLIN_BRUTE, CAMEL, CAT, FOX, CHICKEN, COW, CREEPER, DONKEY, DROWNED, ENDER_DRAGON, HAPPY_GHAST, RAVAGER, STRIDER, WARDEN, SHULKER, ZOMBIE_NAUTILUS, ENDERMAN, HORSE, MONSTER_OWN, Making, Mob, MobLight, OWN, Occasion, PIG, SHEEP, SKELETON, SLIME, SPIDER, SpawnGroup, Unmade, WITCH, VILLAGER, ZOMBIE, ZOMBIE_HORSE, ZOMBIE_VILLAGER, type_name, BLAZE, MAGMA_CUBE, ALLAY, BAT, BEE, PHANTOM, VEX, PILLAGER, OwnSlot, WOLF}
 import world.leash.{Held, Leash}
 import world.boat.{Boat}
 import world.knot.{LeashKnot}
 import world.thrown.{ThrownItem}
-import world.brain.{GlobalPos, MEMORY_JOB_SITE, MEMORY_POTENTIAL_JOB_SITE, Memo}
+import world.brain.{ACTIVITY_PLAY, ACTIVITY_REST, GlobalPos, MEMORY_JOB_SITE, MEMORY_NEAREST_HOSTILE, MEMORY_POTENTIAL_JOB_SITE, Memo}
 import world.poi.{ARMORER as POI_ARMORER}
 import world.pos.{BlockPos}
 import world.villager_brain.{profession_at}
@@ -115,6 +115,8 @@ struct World {
     water: u32? = none
     head: u32? = none
     open: bool = false
+    // The villager schedules' activities its one biome sets, none where it sets neither (CAL-697).
+    activities: (i32, i32)? = none
 }
 
 impl CollisionBlocks for World {
@@ -198,6 +200,11 @@ impl MobLight for World {
     fn sees_sky(self, x: i32, y: i32, z: i32) -> bool {
         _ = x + y + z
         return true
+    }
+
+    fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? {
+        _ = x + y + z
+        return self.activities
     }
 }
 
@@ -2805,6 +2812,10 @@ fn main() {
     wolf_credit(s)
     named_death(s)
     hurt_awake(s)
+    fears_zoglins(s)
+    search_budgets(s)
+    shared_sensor_range(s)
+    schedule_where_it_stands(s)
     println("ok")
 }
 
@@ -2882,6 +2893,118 @@ fn named_death(s: Setup) {
     }
     check(told == "true 5 true; false 0 true; ", "a named zombie's death has no combat tracker")
     println("named death: its tracker kept")
+}
+
+// A villager fears a zoglin 9 off, within its 10 of `VillagerHostilesSensor`'s distances, its
+// nearest hostile once its sensors have scanned (CAL-697).
+fn fears_zoglins(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    var store = Entities.new()
+    var v = animal(s, VILLAGER, "villager", 31, 190)
+    v.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    store.add_mob(v)
+    var z = animal(s, ZOGLIN, "zoglin", 32, 191)
+    z.living.snap_to(9.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    z.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true)
+    store.add_mob(z)
+    var feared = -1
+    for t in 0..45 {
+        tick_once(s, mut store, w, List<Follower>())
+        let brain = store.mob(31).brain ?? panic("the villager lost its brain")
+        if feared < 0 and brain.entity(MEMORY_NEAREST_HOSTILE) == some(32) {
+            feared = t
+        }
+    }
+    check(feared >= 0, "a villager never feared a zoglin 9 off")
+    println("zoglins: a villager feared one 9 off at tick {feared}")
+}
+
+// The nodes a mob's path searches may visit (CAL-697): a villager's 16 times the least its paths
+// need, 48, from when it's made, `setRequiredPathLength`; a mooshroom's 16 times its follow
+// range's base, 16, till its first tick after finalizing, then 16 times its follow range with its
+// random spawn bonus, `Mob.onAttributeUpdated`'s `updatePathfinderMaxVisitedNodes`.
+fn search_budgets(s: Setup) {
+    let v = animal(s, VILLAGER, "villager", 31, 190)
+    check(v.navigation.max_visited_nodes() == 768, "a villager's searches aren't 768 nodes")
+    // The first seed from 400 whose bonus is more than none, `triangle` of its first two doubles.
+    var seed: i64 = 400
+    loop {
+        var probe = LegacyRandom.new(seed)
+        if probe.next_double() > probe.next_double() {
+            break
+        }
+        seed += 1
+    }
+    var nobody = Unmade {}
+    var r = LegacyRandom.new(seed)
+    var mb = mooshroom(s, 7, 155)
+    check(mb.navigation.max_visited_nodes() == 256, "a mooshroom's searches aren't 256 nodes as it's made")
+    _ = mb.finalize_spawn(none, Occasion.plain(), mut nobody, mut r)
+    check(mb.navigation.max_visited_nodes() == 256, "a mooshroom's searches changed before its tick")
+    let follow = attribute_id("minecraft:follow_range") ?? panic("no follow range")
+    let range = mb.living.attributes.value(follow)
+    let want = i32.saturate(f64(f32.nearest(range) * 16.0f32).floor())
+    mb.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    var store = Entities.new()
+    store.add_mob(mb)
+    tick_once(s, mut store, World { stone: f_state(s.f, "minecraft:stone") }, List<Follower>())
+    let got = store.mob(7).navigation.max_visited_nodes()
+    check(want > 256 and got == want, "a finalized mooshroom's searches after its tick")
+    println("search budgets: a villager's 768, a finalized mooshroom's {got} after its tick (seed {seed})")
+}
+
+// The range brains' sight tests use, `Sensor`'s `static` targeting conditions' (CAL-697): 16 till a
+// sensor scans, then the follow range of whichever mob's sensor last did, a piglin brute's 12, kept
+// by its level and handed to any mob it lends, a pig among them.
+fn shared_sensor_range(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    var store = Entities.new()
+    var brute = animal(s, PIGLIN_BRUTE, "piglin_brute", 41, 192)
+    brute.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    store.add_mob(brute)
+    var pig = animal(s, PIG, "pig", 42, 193)
+    pig.living.snap_to(4.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    pig.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true)
+    store.add_mob(pig)
+    check(store.sensor_range == 16.0, "the sensors' range isn't 16 before any scans")
+    var set = -1
+    for t in 0..25 {
+        tick_once(s, mut store, w, List<Follower>())
+        if set < 0 and store.sensor_range == 12.0 {
+            set = t
+        }
+    }
+    check(set >= 0, "a piglin brute's sensors never set the range to its follow range")
+    let lent = store.lend_mob(42) ?? panic("no pig")
+    check(lent.sensor_range == 12.0, "a lent pig doesn't test at the range the brute's sensors set")
+    store.give_back_mob(lent)
+    println("sensor range: 16, then a piglin brute's 12 from tick {set}, which a lent pig tests at")
+}
+
+// A villager's schedule read where it stands, `getValue(schedule, position())` (CAL-697): in a
+// biome that has its schedule rest while its level's idles, it rests by its schedule's next update.
+fn schedule_where_it_stands(s: Setup) {
+    let level = rests_by_schedule(s, World { stone: f_state(s.f, "minecraft:stone") })
+    check(not level, "a villager rested where its level and biome have it idle")
+    let biome = rests_by_schedule(s, World { stone: f_state(s.f, "minecraft:stone"), activities: some((ACTIVITY_REST, ACTIVITY_PLAY)) })
+    check(biome, "a villager didn't rest where its biome has it rest and its level idle")
+    println("schedules: a villager rests where its biome has it rest, its level idle")
+}
+
+// Whether a villager rests within 45 ticks from the game time 100 in the world `w`, its level's
+// schedules idle.
+fn rests_by_schedule(s: Setup, w: World) -> bool {
+    var store = Entities.new()
+    store.game_time = 100
+    var v = animal(s, VILLAGER, "villager", 31, 190)
+    v.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    store.add_mob(v)
+    for _ in 0..45 {
+        store.game_time += 1
+        tick_once(s, mut store, w, List<Follower>())
+    }
+    let brain = store.mob(31).brain ?? panic("the villager lost its brain")
+    return brain.is_active(ACTIVITY_REST)
 }
 
 // A drowned spawned naturally holding a trident, grown (CAL-316): one time in two, by the level's
