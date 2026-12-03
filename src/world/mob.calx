@@ -136,7 +136,7 @@ import world.brain.{OTHER, breeze_sensors, breeze_activities, MEMORY_BREEZE_SHOO
 import world.collision.{Aabb, CollisionBlocks}
 import world.consumable.{CONSUME_LISTENERS, Consumable, bad_omen, listener_order, read_consumable, stew_effects, template_stack}
 import world.consume_effects.{ConsumeEffect}
-import world.combat.{CombatTracker}
+import world.combat.{CombatTracker, entity_display_name}
 import world.chunk.{MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES}
 import world.damage.{ALWAYS_TRIGGERS_SILVERFISH, BYPASSES_INVULNERABILITY, WITHER_IMMUNE_TO, SULFUR_CUBE_WITH_BLOCK_IMMUNE_TO, NO_KNOCKBACK, Damage, DamageTypes, IS_EXPLOSION, IS_FIRE, IS_PROJECTILE, PANIC_CAUSES, PANIC_ENVIRONMENTAL_CAUSES}
 import world.crafting.{firework_color_of}
@@ -161,6 +161,7 @@ import world.event_source.{EventSource}
 import world.living.{WornLocated, CubeKnock, infested_silverfish, BODY_SLOT, Spread, drawn_block, Hunt, Barter, FireballFired, Common, CrossbowShot, equip_sound, Creep, Death, Fired, Flung, Hurled, Hurt, Kinetic, Laid, Living, LivingFacts, Wings, Reach, Removed, Sent, Shown, Spilled, Split, StabDue, Stepped, Tossed, Ward, Warding, kinetic_of, random_teleport_spot, reach_of, view_vector}
 import world.loot.{Loot, LootEntity, LootParams, effect_list, provider_enchanted, spawn_enchanted}
 import java.uuid.{Uuid as JavaUuid}
+import chat.component.{Component}
 import world.menu.{count_of, same_components, same_stack, with_count}
 import world.modes.{Difficulty}
 import world.clip.{box_within_border, clip_collider, clip_outline, clip_visual, widest_border}
@@ -1510,6 +1511,9 @@ pub struct Mob {
     /// A raider's raid, by its ID among its level's, `getCurrentRaid` (CAL-167), and the times
     /// its raid's found it idle out of the village, `ticksOutsideRaid`.
     pub raid: i32? = none
+    /// The raid it was in as it was read, `RaidId`, for its level to put it back in, where that
+    /// raid's still there, `Raider.readAdditionalSaveData` (CAL-694).
+    pub saved_raid: i32? = none
     pub ticks_outside_raid: i32 = 0
     /// What it sees of its raid as it ticks, lent it by its level, none out of one; and, for a
     /// villager, of each of its level's raids, as `getRaidAt` looks among them.
@@ -2086,6 +2090,8 @@ impl Mob {
                 // `xpReward`.
                 mb.wither.bar = insecure_uuid(mut mb.living.body.random)
                 mb.living.body.bar = some(mb.wither.bar)
+                // Its bar named as it is as it's made, `getDisplayName` (CAL-694).
+                mb.living.body.bar_name = some(entity_display_name(String("minecraft:wither"), JavaUuid.new(mb.living.body.uuid.0, mb.living.body.uuid.1), none))
             }
             if species == PIGLIN {
                 // `AbstractPiglin`'s constructor (CAL-200): it may pick up loot; its brain, as a
@@ -8833,9 +8839,11 @@ impl Mob {
         }
         if self.species == WITCH {
             self.witch_step(lf, players, mut sounds)
+            self.raid_step(players, sounds.len())
             // `Raider.updateNoActionTime`, in any light.
             self.no_action_time += 2
         } else if raider_kind(self.species) {
+            self.raid_step(players, sounds.len())
             self.no_action_time += 2
         } else if self.monster and self.magic_light(blocks) > 0.5f32 {
             // `Monster.updateNoActionTime`, in light.
@@ -26278,7 +26286,7 @@ impl Mob {
     // `NeutralMob.isAngryAt` of the player `p` (CAL-159): one it may attack, and, where the game
     // rule `universal_anger`'s on and it's angry at no one in particular, at all players,
     // `isAngryAtAllPlayers`, unless they're in creative; else the one it's angry at, by UUID.
-    fn angry_at(self, p: Follower) -> bool {
+    pub fn angry_at(self, p: Follower) -> bool {
         if not p.enemy or self.difficulty == 0 {
             return false
         }
@@ -33500,8 +33508,35 @@ impl Mob {
         self.johnny_named(name.copy())
         self.living.body.extras.insert(String("CustomName"), name.copy())
         self.living.data.set(CUSTOM_NAME, Value.Name(name.copy()))
+        // A wither's bar named so too, `WitherBoss.setCustomName` (CAL-694).
+        _ = self.bar_named()
         self.persistence_required = true
         return Interaction { result: INTERACT_SUCCESS, used: true }
+    }
+
+    /// `bossEvent.setName(getDisplayName())` of a wither with a bar, as `setCustomName` and
+    /// `readAdditionalSaveData` with a name do (CAL-694): its bar named as it's now called, with
+    /// its UUID; whether that changed its name, which `ServerBossEvent.setName` sends those shown
+    /// the bar only then, `createUpdateNamePacket`.
+    pub fn bar_named(mut self) -> bool {
+        if self.species != WITHER_BOSS or self.living.body.bar == none {
+            return false
+        }
+        var custom: Component? = none
+        if self.living.body.extras.contains("CustomName") {
+            custom = match Component.from_nbt(self.living.body.extras["CustomName"].copy()) {
+                ok(c) => some(c),
+                err(_) => none,
+            }
+        }
+        let name = entity_display_name(String("minecraft:wither"), JavaUuid.new(self.living.body.uuid.0, self.living.body.uuid.1), custom)
+        if let held = self.living.body.bar_name {
+            if held == name {
+                return false
+            }
+        }
+        self.living.body.bar_name = some(name)
+        return true
     }
 
     /// A player's use of it with the item `item`, as `minecraft:wheat`, in hand, `Mob.interact`, the
@@ -34636,6 +34671,36 @@ impl Mob {
         }
     }
 
+    // `Raider.aiStep` (CAL-694), before its `updateNoActionTime`, of one alive that may join
+    // raids. In none, every 20 ticks, it looks for one where it is, `getRaidAt` among the raids
+    // its level lent it, and where `Raids.canJoinRaid` lets it, idle no more than 2400 ticks,
+    // joins it, `joinRaid` with `exists`, in the wave that came last; its level counts it in the
+    // raid, its health on the total, `Shown.RaidJoin`, after what was heard by then, `heard`. In
+    // a raid, one whose target's a player or an iron golem isn't idle, its `noActionTime` none.
+    fn raid_step(mut self, players: List<Follower>, heard: usize) {
+        if not self.can_join_raid or self.living.dead_or_dying() {
+            return
+        }
+        if self.raid == none {
+            if self.game_time % 20 == 0 and self.no_action_time <= 2400 {
+                if let r = raid_at(self.raids_near, self.block_position()) {
+                    self.join_raid(r.id, r.groups_spawned, false)
+                    let health = self.living.health()
+                    self.living.show(Shown.RaidJoin((r.id, r.groups_spawned, health)), heard)
+                }
+            }
+            return
+        }
+        let id = self.target else return
+        if player_at(players, id) != none {
+            self.no_action_time = 0
+        } else if let at = player_at(self.prey, id) {
+            if self.prey[at].species == IRON_GOLEM {
+                self.no_action_time = 0
+            }
+        }
+    }
+
     // The player or mob `id` among `players` and its prey (CAL-244).
     fn followed(self, players: List<Follower>, id: i32) -> Follower? {
         if let at = player_at(players, id) {
@@ -35539,7 +35604,8 @@ impl Mob {
         if size <= 1 or not self.living.dead_or_dying() {
             return
         }
-        let spacing = self.width / 2.0f32
+        // Half its width as `getDimensions` has it, the `scale` attribute with its size (CAL-694).
+        let spacing = self.width * self.scale() / 2.0f32
         // A sulfur cube's 2, drawing nothing, or none primed, `SulfurCube.getSplitCount` (CAL-489).
         let count = if self.species == SULFUR_CUBE { if self.sulfur.fuse >= 0 { 0 } else { 2 } } else { 2 + self.living.body.random.next_int_below(3) }
         var places = List<(f64, f64, f64, f32)>()
@@ -35929,20 +35995,24 @@ impl Mob {
                             self.living.show(Shown.Gateway((at, cursor)), sounds.len())
                         }
                     },
-                    // `Spider.makeStuckInBlock`: a spider isn't held by a cobweb (D696).
-                    Touched.Web => if not self.spider_kind() { self.living.web() },
+                    // `Spider.makeStuckInBlock`: a spider isn't held by a cobweb (D696). A wither's
+                    // `makeStuckInBlock` does nothing, so no block holds it (CAL-694).
+                    Touched.Web => if not self.spider_kind() and self.species != WITHER_BOSS { self.living.web() },
                     Touched.Honey((hx, hy, hz)) => self.living.honey(hx, hy, hz, sounds.len()),
                     Touched.Bubble((drag, at)) => self.living.bubble(f, blocks, drag, at, sounds.len()),
                     Touched.PowderSnow((_, sy, _)) => {
-                        if self.living.in_snow(lf, f, blocks) {
+                        if self.living.in_snow(lf, f, blocks, self.species != WITHER_BOSS) {
                             let at = (self.living.body.x, f64(sy + 1), self.living.body.z)
                             self.living.show(Shown.Snow((at, none)), sounds.len())
                         }
                     },
-                    // Neither a fox nor a bee, `SweetBerryBushBlock.entityInside` (CAL-201).
+                    // Neither a fox nor a bee, `SweetBerryBushBlock.entityInside` (CAL-201); a
+                    // wither isn't held, but is hurt (CAL-694).
                     Touched.Berry(age) => {
                         if self.species != FOX and self.species != BEE {
-                            self.living.berry_bush()
+                            if self.species != WITHER_BOSS {
+                                self.living.berry_bush()
+                            }
                             if age != 0 and self.living.body.moved_across() {
                                 self.hurt_self(lf, blocks, items, "sweet_berry_bush", 1.0f32, mut sounds)
                             }
@@ -36447,7 +36517,8 @@ impl Mob {
             return Hurt()
         }
         var damage = amount
-        let shot = d.kind == types.id("arrow") or d.kind == types.id("trident") or d.kind == types.id("wind_charge")
+        // Dealt by an arrow or a player's wind charge, `AbstractDragonSittingPhase.onHurt` (CAL-694).
+        let shot = d.arrow
         if sits(dr.phase) and dr.phase != HOVERING and shot {
             var spurned = Hurt()
             spurned.kindled = true
@@ -38370,6 +38441,19 @@ impl Mob {
         self.ticks_outside_raid = 0
     }
 
+    /// `Raider.readAdditionalSaveData`'s part of it once its level finds the raid it was read
+    /// with, `saved_raid`, before it's placed (CAL-694): in that raid again, and, where it leads a
+    /// patrol, its wave's leader, `setLeader`, the ominous banner on its head, sure to drop.
+    pub fn back_in_raid(mut self) {
+        let raid = self.saved_raid else return
+        self.saved_raid = none
+        self.raid = some(raid)
+        if self.patrol_leader {
+            self.living.equipment[5] = some(ominous_banner())
+            self.guarantee_drop(5)
+        }
+    }
+
     /// `applyRaidBuffs` of a raider of the wave `wave` of a raid whose enchant odds are `odds`
     /// (CAL-167), drawn from its own random, `special` its place's difficulty: a pillager's
     /// crossbow made anew where it's enchanted after the third wave, quick charge I, or after the
@@ -39061,6 +39145,10 @@ impl Mob {
             self.patrolling = bool_or(tag, "Patrolling")
             self.wave = int_or(tag, "Wave", 0)
             self.can_join_raid = bool_or(tag, "CanJoinRaid")
+            // Its raid, for its level to put it back in (CAL-694).
+            if tag.contains("RaidId") {
+                self.saved_raid = tag["RaidId"].int_value()
+            }
             if species == EVOKER or species == ILLUSIONER {
                 // `SpellcasterIllager.readAdditionalSaveData` (CAL-200).
                 self.spell_ticks = int_or(tag, "SpellTicks", 0)
@@ -39453,6 +39541,10 @@ impl Mob {
             self.refresh_size()
             self.refresh_sounds()
         }
+        // A wither read with a name, its bar named so, `readAdditionalSaveData` (CAL-694).
+        if self.living.body.extras.contains("CustomName") {
+            _ = self.bar_named()
+        }
         return true
     }
 
@@ -39739,11 +39831,11 @@ impl Mob {
                 // `SpellcasterIllager.addAdditionalSaveData` (CAL-200).
                 t.insert(String("SpellTicks"), Tag.Int(self.spell_ticks))
             }
-            // Its raid's ID, where it's in one (CAL-167), else as it was read.
-            if let id = self.raid {
+            // Its raid's ID, where it's in one (CAL-167), or the one it was read with while its
+            // level hasn't yet put it back; none where that raid wasn't there, as `getRaids().get`
+            // found none (CAL-694).
+            if let id = self.raid ?? self.saved_raid {
                 t.insert(String("RaidId"), Tag.Int(id))
-            } else {
-                self.put_kept(mut t, "RaidId")
             }
             // A vindicator named Johnny, `isJohnny`, saved only where it is (CAL-200).
             self.put_kept(mut t, "Johnny")

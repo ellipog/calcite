@@ -21140,6 +21140,11 @@ impl Network {
                 let sent = self.raider_hurt_bar(d, es, id, health)
                 self.send_boss(sent)
             },
+            Shown.RaidJoin((raid, wave, health)) => {
+                self.put_entities(d, es)
+                self.raid_counts_in(d, raid, wave, id, health)
+                return self.take_entities(d)
+            },
             Shown.RaidLeader((raid, wave)) => {
                 // `Raid.setLeader` (CAL-396): the raider its wave's leader.
                 for k in 0..self.world.dims[d].raids.raids.len() {
@@ -26863,33 +26868,74 @@ impl Network {
         if self.world.dims[d].raids.ticks % 200 == 0 {
             self.world.dims[d].raids.dirty = true
         }
-        if self.levels[d].game_time % 20 == 0 and not self.world.dims[d].raids.raids.is_empty() {
-            self.raiders_join(d)
+        // What's kept of raiders gone from the level that no raid holds any longer let go of
+        // (CAL-694). Only a level whose entities are there already, and without `put_entities`'
+        // work: making them here, or telling hoglins and piglins now, would move when that's done.
+        if d >= self.entities.len() {
+            return
         }
+        var es = self.entities[d].take() else return
+        if not es.list.raiders_left.is_empty() {
+            var stale = List<i32>()
+            for (id, _) in es.list.raiders_left {
+                var held = false
+                for r in self.world.dims[d].raids.raids {
+                    held = held or r.wave_of(id) != none
+                }
+                if not held {
+                    stale.push(id)
+                }
+            }
+            for id in stale {
+                _ = es.list.raiders_left.remove(id)
+            }
+        }
+        self.entities[d] = some(es)
     }
 
-    // `Raider.aiStep`'s look for a raid every 20 ticks, of each raider of the level `d` in their
-    // order, as their ticks begin after the raids' (CAL-167): one alive that may join a raid and
-    // is in none, idle no more than 2400 ticks, `Raids.canJoinRaid`, joins the raid where it is,
-    // `getRaidAt`, in the wave that came last, `joinRaid` with `exists`: among its raiders, its
-    // health on the total, the bar's progress again, the raids marked.
-    fn raiders_join(mut self, d: usize) {
-        let es = self.take_entities(d)
-        let ids = es.list.ids()
-        self.put_entities(d, es)
-        for id in ids {
-            let es2 = self.take_entities(d)
-            if not es2.list.may_join_raid(id) {
-                self.put_entities(d, es2)
-                continue
+    // `Raider.readAdditionalSaveData`'s part of the raider `id` of the level `d`, read with the
+    // raid `raid_id` (CAL-694): where the level still has that raid, `getRaids().get`, it's in it
+    // again, `addWaveMob` without its health on the total, in its saved wave, put in the place of
+    // one of that wave with its UUID that's gone from the level, as the set holds one per UUID;
+    // its wave's leader where it leads a patrol, `setLeader`; the bar's progress again and the
+    // raids marked. Where the raid isn't there, it's in none.
+    fn raider_back(mut self, d: usize, id: i32, raid_id: i32) {
+        let k = self.world.dims[d].raids.index_of(raid_id) else return
+        var raid = self.world.dims[d].raids.raids.remove(k)
+        var es = self.take_entities(d)
+        var wave = 0
+        var leads = false
+        if let lent = es.list.lend_mob(id) {
+            var m = lent
+            m.raid = some(raid_id)
+            wave = m.wave
+            leads = m.patrol_leader
+            let uuid = m.living.body.uuid
+            es.list.give_back_mob(m)
+            for j in 0..raid.raiders.len() {
+                let (w, r) = raid.raiders[j]
+                if w != wave {
+                    continue
+                }
+                let (_, _, gone) = es.list.raiders_left.get(r) ?? (0.0f32, false, (0i64, 0i64))
+                if es.list.raiders_left.contains(r) and gone == uuid {
+                    _ = raid.raiders.remove(j)
+                    _ = es.list.raiders_left.remove(r)
+                    break
+                }
             }
-            let m = es2.list.mob(id)
-            self.put_entities(d, es2)
-            let at = (mth_floor(m.living.body.x), mth_floor(m.living.body.y), mth_floor(m.living.body.z))
-            let k = self.world.dims[d].raids.nearby(at, 9216.0) else continue
-            let raid_id = self.world.dims[d].raids.raids[k].id
-            self.join_raid_exists(d, raid_id, id)
         }
+        self.put_entities(d, es)
+        raid.raiders.push((wave, id))
+        if leads {
+            raid.drop_leader(wave)
+            raid.leaders.push((wave, id))
+        }
+        var sent = List<BossSent>()
+        self.update_raid_bar(d, mut raid, mut sent)
+        self.world.dims[d].raids.dirty = true
+        self.world.dims[d].raids.raids.insert(k, raid)
+        self.send_boss(sent)
     }
 
     // `Raid.joinRaid` with `exists` of the raider `id` of the level `d` into the raid `raid_id`
@@ -26897,17 +26943,25 @@ impl Network {
     // bar's progress again, the raids marked.
     fn join_raid_exists(mut self, d: usize, raid_id: i32, id: i32) {
         let k = self.world.dims[d].raids.index_of(raid_id) else return
-        var raid = self.world.dims[d].raids.raids.remove(k)
-        let wave = raid.groups_spawned
+        let wave = self.world.dims[d].raids.raids[k].groups_spawned
         var es = self.take_entities(d)
         var health = 0.0f32
         if let lent = es.list.lend_mob(id) {
             var joined = lent
-            joined.join_raid(raid.id, wave, false)
+            joined.join_raid(raid_id, wave, false)
             health = joined.living.health()
             es.list.give_back_mob(joined)
         }
         self.put_entities(d, es)
+        self.raid_counts_in(d, raid_id, wave, id, health)
+    }
+
+    // `Raid.addWaveMob` of the raider `id` of the level `d`, which joined the raid `raid_id` in
+    // the wave `wave` with `health` (CAL-167, CAL-694): among its raiders, its health on the
+    // total, the bar's progress again, the raids marked.
+    fn raid_counts_in(mut self, d: usize, raid_id: i32, wave: i32, id: i32, health: f32) {
+        let k = self.world.dims[d].raids.index_of(raid_id) else return
+        var raid = self.world.dims[d].raids.raids.remove(k)
         raid.raiders.push((wave, id))
         raid.total_health += health
         var sent = List<BossSent>()
@@ -27236,8 +27290,10 @@ impl Network {
         for (wave, id) in raid.raiders.copy() {
             var es = self.take_entities(d)
             let lent = es.list.lend_mob(id) else {
+                // Gone from the level: its health and whether it led as it went (CAL-694).
+                let (health, led, _) = es.list.raiders_left.remove(id) ?? (0.0f32, false, (0i64, 0i64))
                 self.put_entities(d, es)
-                out.push((wave, id, 0.0f32, false))
+                out.push((wave, id, health, led))
                 continue
             }
             var m = lent
@@ -30009,7 +30065,9 @@ impl Network {
         if kind < 0 {
             return all
         }
-        var source = Damage { kind: kind, direct: s.id, at: some((s.x, s.y, s.z)), knock: some((s.motion.0, s.motion.2)), arrow: true }
+        // A player's wind charge, `WindCharge`, is one a powered wither and a sitting dragon spurn;
+        // a breeze's isn't (CAL-694).
+        var source = Damage { kind: kind, direct: s.id, at: some((s.x, s.y, s.z)), knock: some((s.motion.0, s.motion.2)), arrow: s.kind == WIND_CHARGE }
         var custom: Component? = none
         if let tag = s.name {
             match Component.from_nbt(tag.copy()) {
@@ -34939,10 +34997,14 @@ impl Network {
         }
         self.send_riding(mut con, l.body)
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
-        // A wither's bar shown them, `startSeenByPlayer`'s `addPlayer` (CAL-401): named as it was
-        // as it was made, purple, of notches none, darkening the screen.
+        // A wither's bar shown them, `startSeenByPlayer`'s `addPlayer` (CAL-401): with the name
+        // it holds, its display name as it was made, named or read (CAL-694), purple, of notches
+        // none, darkening the screen.
         if let bar = l.body.bar {
-            let name = living_display_name(l, String("minecraft:wither"))
+            let name = match l.body.bar_name {
+                some(n) => n.copy(),
+                none => living_display_name(l, String("minecraft:wither")),
+            }
             let shown = BossShown { name: name, progress: l.body.bar_progress, color: 5, overlay: 0, flags: 1u8 }
             self.send(mut con, ClientboundBossEvent { bar: Uuid.new(bar.0, bar.1), operation: BossOperation.Add(shown) }, State.Play)
         }
@@ -36419,11 +36481,21 @@ impl Network {
         if let lent = es.list.lend_mob(id) {
             var t = lent
             let uuid = t.living.body.uuid
+            let bar_before = t.living.body.bar_name.copy()
             if let lf = self.living_facts.take() {
                 _ = t.load_onto(lf, m, mut lines)
                 self.living_facts = some(lf)
             }
             t.living.body.uuid = uuid
+            // A wither read with a name, its bar's name sent at once to those shown it where that
+            // changed it, `readAdditionalSaveData`'s `setName` (CAL-694).
+            if t.living.body.bar_name != bar_before {
+                if let op = bar_rename(t.living.body) {
+                    if es.trackers.contains(id) {
+                        self.send_to_seen(es.trackers[id].seen_by.copy(), encode_play(op))
+                    }
+                }
+            }
             self.mob_after_load(mut t)
             // The splash sent at once, before the command's feedback, as `playSound` sends it.
             let heard = t.splashed.copy()
@@ -37490,9 +37562,11 @@ impl Network {
         a.base_from_mob(s.power, difficulty)
         // A stray's slows what it hits for 30 seconds, `Stray.getArrow` (CAL-175); a bogged's
         // poisons it for 5 and a parched's weakens it for 30, `Bogged.getArrow` and
-        // `Parched.getArrow` (CAL-200).
-        if let (effect, ticks) = s.effect {
-            a.add_effect(ActiveEffect.new(effect, ticks, 0).saved(effect_names()))
+        // `Parched.getArrow` (CAL-200). Only an `Arrow` takes it, not a spectral arrow (CAL-694).
+        if not a.spectral {
+            if let (effect, ticks) = s.effect {
+                a.add_effect(ActiveEffect.new(effect, ticks, 0).saved(effect_names()))
+            }
         }
         // A wither skeleton's is alight for 100 seconds, `WitherSkeleton.getArrow` (CAL-200).
         if s.burning and a.body.fire < 2000 {
@@ -41250,6 +41324,17 @@ impl Network {
             self.spawn_heard(d, spawn_spot)
         }
         let id = mb.living.body.id
+        // A raider read with a raid its level still has, back in it before it's seen, as
+        // `readAdditionalSaveData` puts it there as it's read (CAL-694).
+        var back_in: i32? = none
+        if let raid = mb.saved_raid {
+            mb.saved_raid = none
+            if self.world.dims[d].raids.index_of(raid) != none {
+                mb.saved_raid = some(raid)
+                mb.back_in_raid()
+                back_in = some(raid)
+            }
+        }
         var tr = Tracker.of_stand(mb.living.body, mb.living.y_head_rot, mb.living.data.pack_non_default())
         tr.range = mb.tracking_range()
         tr.interval = mb.update_interval()
@@ -41268,6 +41353,9 @@ impl Network {
         es.trackers.insert(id, tr)
         es.list.add_mob(mb)
         self.put_entities(d, es)
+        if let raid = back_in {
+            self.raider_back(d, id, raid)
+        }
         if spawn_sound == 2 {
             self.spawn_heard(d, spawn_spot)
         }
@@ -44818,7 +44906,7 @@ impl Network {
             }
             return
         }
-        if con.player.mode != GameType.Creative and self.monster_near_bed(d, x, y, z) {
+        if con.player.mode != GameType.Creative and self.monster_near_bed(d, f, con, x, y, z) {
             self.send(mut con, ClientboundSystemChat { content: Component.translatable("block.minecraft.bed.not_safe", []), overlay: true }, State.Play)
             return
         }
@@ -44880,15 +44968,22 @@ impl Network {
         return not f.suffocating(state, lf.suffocation)
     }
 
-    // Whether a monster's within 8 across and 5 up or down of the floor's middle of the block
-    // at x, y, z, as `startSleepInBed` looks (D574).
-    fn monster_near_bed(mut self, d: usize, x: i32, y: i32, z: i32) -> bool {
+    // Whether a monster that keeps the player of `c` awake, `isPreventingPlayerRest`, is within 8
+    // across and 5 up or down of the floor's middle of the block at x, y, z, as `startSleepInBed`
+    // looks (D574). A zombified piglin does only where it's angry at them, `isAngryAt` (CAL-694).
+    fn monster_near_bed(mut self, d: usize, f: Facts, c: Connection, x: i32, y: i32, z: i32) -> bool {
+        let p = match self.living_facts { some(lf) => some(self.follower_of(c, lf, f)), none => none }
         let (cx, cy, cz) = (f64(x) + 0.5, f64(y), f64(z) + 0.5)
         let b = Aabb { min_x: cx - 8.0, min_y: cy - 5.0, min_z: cz - 8.0, max_x: cx + 8.0, max_y: cy + 5.0, max_z: cz + 8.0 }
         let es = self.take_entities(d)
         var near = false
         for id in es.list.find_living(b, -1) {
             if es.list.is_mob(id) and es.list.mob(id).monster {
+                let mob = es.list.mob(id)
+                if mob.species == ZOMBIFIED_PIGLIN {
+                    let who = p else continue
+                    if not mob.angry_at(who) { continue }
+                }
                 near = true
                 break
             }
@@ -56956,6 +57051,7 @@ impl Network {
                 }
             }
         }
+        let bar_before = mob.living.body.bar_name.copy()
         var done = if let name = tag_name { mob.named_by(name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary) }
         // A copper golem's waxing's level event, before its sound (CAL-317).
         if let (event, at) = done.level_event {
@@ -57222,9 +57318,16 @@ impl Network {
         }
         mob.living.shown.clear()
         mob.living.shown_after.clear()
+        // A wither's bar named again by a name tag, `setCustomName` (CAL-694).
+        let renamed = if mob.living.body.bar_name != bar_before { bar_rename(mob.living.body) } else { none }
         es.list.give_back_mob(mob)
         let seen_events = if es.trackers.contains(id) { some(es.trackers[id].seen_by.copy()) } else { none }
         self.put_entities(d, es)
+        if let op = renamed {
+            if let seen = seen_events {
+                self.send_to_seen(seen, encode_play(op))
+            }
+        }
         // An allay's copy added before its event 18's broadcast, as `duplicateAllay` comes first
         // (CAL-465).
         if done.duplicates {
@@ -87222,6 +87325,14 @@ fn named_weapon(held: Tag?, items: ItemCodecs) -> Component? {
         _ => {},
     }
     return some(item_display_name(stack, name, rarity, enchanted))
+}
+
+// The packet a wither's bar sends those shown it as its name changes, `createUpdateNamePacket`,
+// with the name `body` holds now (CAL-694); none where it has no bar or name.
+fn bar_rename(body: Body) -> ClientboundBossEvent? {
+    let bar = body.bar else return none
+    let name = body.bar_name else return none
+    return some(ClientboundBossEvent { bar: Uuid.new(bar.0, bar.1), operation: BossOperation.Name(name.copy()) })
 }
 
 fn living_display_name(living: Living, kind: String) -> Component {
