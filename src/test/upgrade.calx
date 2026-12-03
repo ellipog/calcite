@@ -10,7 +10,9 @@ import nbt.snbt
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import server.log.{Entry, Log}
+import std.bytes.{hex}
 import std.fs.{is_dir, list, read, remove_dir_all, temp_dir}
+import std.hash.{sha256}
 import std.time.{Timestamp}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
@@ -117,8 +119,8 @@ fn erases_cache() {
     has(text, "[World Upgrader #1/INFO]: Upgrading blocks\n")
     has(text, "[World Upgrader #1/WARN]: Chunk [32, 0] has invalid position [33, 0]\n")
     finished(text)
-    if text.contains("older version") {
-        panic("the log says a chunk was too old:\n{text}")
+    if text.contains("data fixes don't upgrade") {
+        panic("the log says a chunk wasn't upgraded:\n{text}")
     }
     remove_dir_all(dir)!
 }
@@ -207,9 +209,75 @@ fn upgrades_older() {
     remove_dir_all(dir)!
 }
 
+// 1.12's chunk at 0, 0, saved at `version`, none for -1: a layer of stone at the bottom of its one
+// section, a chest on it with red wool in it, and a zombie pigman, by the IDs `chest` and `pigman`.
+fn old_chunk(version: i32, chest: str, pigman: str) -> Tag {
+    var blocks = String("[B;")
+    var data = String("[B;")
+    for i in 0..4096 {
+        if i > 0 {
+            blocks.push_str(",")
+        }
+        if i < 256 {
+            blocks.push_str("1b")
+        } else if i == 256 {
+            blocks.push_str("54b")
+        } else {
+            blocks.push_str("0b")
+        }
+        if i < 2048 {
+            if i > 0 {
+                data.push_str(",")
+            }
+            data.push_str("0b")
+        }
+    }
+    let section = "\{Y:0b,Blocks:{blocks}],Data:{data}]\}"
+    let v = if version < 0 { String() } else { "DataVersion:{version}," }
+    return tag("\{{v}Level:\{xPos:0,zPos:0,LastUpdate:5L,TerrainPopulated:1b,LightPopulated:1b,InhabitedTime:0L,Sections:[{section}],Entities:[\{id:'{pigman}',Pos:[1.5d,1.0d,1.5d],Motion:[0.0d,0.0d,0.0d],Rotation:[0.0f,0.0f],UUIDMost:1L,UUIDLeast:2L\}],TileEntities:[\{id:'{chest}',x:0,y:1,z:0,Items:[\{Slot:0b,id:'minecraft:wool',Damage:14s,Count:3b\}]\}]\}\}")
+}
+
+// Block chunks from before the flattening, 1.12's (1139) and one with no version, as 1.8 saved
+// them, are upgraded from 1.9's first schema as vanilla's fixer upgrades them and written with
+// 26.3's version, with no line of Calcite's own (CAL-688): their blocks flattened, the chest's
+// wool made red wool and the zombie pigman a zombified piglin. Each comes out as vanilla's
+// `upgradeChunkTag` gives it, whose `CompoundTag.toString` has this SHA-256.
+fn upgrades_pre_flattening() {
+    let dir = temp_dir()!
+    let a = ChunkPos { x: 0, z: 0 }
+    var lines: List<Entry> = []
+    let old: List<(str, i32, str, str)> = [("world", 1139, "minecraft:chest", "minecraft:zombie_pigman"), ("world_none", -1, "Chest", "PigZombie")]
+    var dims = List<UpgradeDimension>()
+    for (name, version, chest, pigman) in old {
+        let world = "{dir}/{name}"
+        var blocks = RegionStorage.new("{world}/region", true)
+        let chunks: List<(ChunkPos, List<u8>?)> = [(a, some(encode_tag(old_chunk(version, chest, pigman), Compression.Deflate)))]
+        blocks.write(chunks, 1000, mut lines)!
+        blocks.close()!
+        dims.push(UpgradeDimension { folder: world, dimension: some(String("minecraft:overworld")), generator: some(String("minecraft:noise")) })
+    }
+    var log = unsafe { Log.open("{dir}/logs", Timestamp.now()) }
+    force_upgrade(dims, false, false, Compression.Deflate, Language.empty(), mut log)
+    log.close()
+    for (name, _, _, _) in old {
+        var after = RegionStorage.new("{dir}/{name}/region", true)
+        let upgraded = read_chunk(mut after, a)
+        after.close()!
+        check("{version_of(upgraded)}", "{DATA_VERSION}", "a chunk from before the flattening's version")
+        check(hex(sha256(upgraded.to_snbt().to_bytes())), String("652ade2225929d39127044f11477b155106400faf4ca7efd6eeaa466e8d465f4"), "a chunk from before the flattening")
+    }
+    let text = logged(dir)
+    if text.contains("WARN") or text.contains("ERROR") {
+        panic("the log has a warning or an error:\n{text}")
+    }
+    finished(text)
+    remove_dir_all(dir)!
+}
+
 fn main() {
     erases_cache()
     recreates_files()
     upgrades_older()
+    upgrades_pre_flattening()
     println("ok")
 }
