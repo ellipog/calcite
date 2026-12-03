@@ -214,26 +214,36 @@ pub fn tick_block_entity<L: BlockAccess + FeatureAccess + BlockLevel + PushUps +
             return
         }
         let flower: Tag? = if tags.contains("flower_pos") { some(tags["flower_pos"].copy()) } else { none }
+        // Each as it's kept, a tick longer in, for one let out to know those after it (CAL-680).
+        var nows = List<Tag>()
+        for occupant in stored {
+            if let Tag.Compound(o) = occupant {
+                var now = o.copy()
+                now.insert(String("ticks_in_hive"), Tag.Int((int_at(o, "ticks_in_hive") ?? 0) + 1))
+                nows.push(Tag.Compound(now))
+            } else {
+                nows.push(occupant.copy())
+            }
+        }
         var kept = List<Tag>()
         var changed = false
-        for occupant in stored {
-            let Tag.Compound(o) = occupant else {
-                kept.push(occupant.copy())
+        for j in 0..stored.len() {
+            let Tag.Compound(o) = stored[j] else {
+                kept.push(stored[j].copy())
                 continue
             }
+            let Tag.Compound(now) = nows[j] else continue
             let ticks = int_at(o, "ticks_in_hive") ?? 0
             let least = int_at(o, "min_ticks_in_hive") ?? 0
-            var now = o.copy()
-            now.insert(String("ticks_in_hive"), Tag.Int(ticks + 1))
             if ticks > least {
                 let data = compound_at(o, "entity_data")
                 let nectar = flag_at(data, "HasNectar")
-                if try release_occupant(f, mut level, state, x, y, z, now.copy(), if nectar { HONEY_DELIVERED } else { BEE_RELEASED }, flower.copy(), none) {
+                if try release_occupant(f, mut level, state, x, y, z, now.copy(), if nectar { HONEY_DELIVERED } else { BEE_RELEASED }, flower.copy(), none, kept.len(), nows[j + 1..].copy()) {
                     changed = true
                     continue
                 }
             }
-            kept.push(Tag.Compound(now))
+            kept.push(Tag.Compound(now.copy()))
         }
         let left = not kept.is_empty()
         level.keep_block_entity_value(x, y, z, "bees", Tag.List(kept))
@@ -555,8 +565,11 @@ pub fn add_occupant<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level:
 /// but one a pack makes `#beehive_inhabitors`, which comes out not falling at 0, 0, 0, as its place
 /// is among what it loses (CAL-676). Let out by a player breaking the hive,
 /// `breaker`, within 4 blocks of them, `distanceToSqr`, it targets them, or, the hive smoked,
-/// stays out of hives 400 ticks, `emptyAllLivingFromHive`.
-fn release_occupant<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, occupant: own JavaHashMap<String, Tag>, status: i32, flower: Tag?, breaker: Breaker?) -> bool ! Thrown {
+/// stays out of hives 400 ticks, `emptyAllLivingFromHive`. Where it's let out, `occupant` as the
+/// hive keeps it, the `before` occupants before it it kept and those `after` it go with it, for
+/// the network to put it back in its place where it can't add it, `addFreshEntity` false, as
+/// vanilla's then stays (CAL-680).
+fn release_occupant<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, occupant: own JavaHashMap<String, Tag>, status: i32, flower: Tag?, breaker: Breaker?, before: usize, after: own List<Tag>) -> bool ! Thrown {
     if status != EMERGENCY and level.bees_stay_in_hive(x, y, z) {
         return false
     }
@@ -590,7 +603,7 @@ fn release_occupant<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level:
         // UUID its own; the hive's `beehive.exit`, then it's made, `addFreshEntity`.
         data.insert(String("NoGravity"), Tag.Byte(1i8))
         level.play_sound(x, y, z, String("block.beehive.exit"), 1.0f32, 1.0f32)
-        return level.release_bee(Released { x: 0.0, y: 0.0, z: 0.0, tag: Tag.Compound(data), hive: (x, y, z), ticks: 0, flower: none, delivered: false, bee: false })
+        return level.release_bee(Released { x: 0.0, y: 0.0, z: 0.0, tag: Tag.Compound(data), hive: (x, y, z), ticks: 0, flower: none, delivered: false, bee: false, kept: some(Tag.Compound(occupant)), before: before, after: after })
     }
     let ticks = int_at(occupant, "ticks_in_hive") ?? 0
     // How old it comes out, for its size: its age as much nearer 0 as it was in, unless locked.
@@ -638,7 +651,7 @@ fn release_occupant<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level:
             }
         }
     }
-    return level.release_bee(Released { x: sx, y: sy, z: sz, tag: Tag.Compound(data), hive: (x, y, z), ticks: ticks, flower: passed, delivered: status == HONEY_DELIVERED, target: target, stay_out: stay_out })
+    return level.release_bee(Released { x: sx, y: sy, z: sz, tag: Tag.Compound(data), hive: (x, y, z), ticks: ticks, flower: passed, delivered: status == HONEY_DELIVERED, target: target, stay_out: stay_out, kept: some(Tag.Compound(occupant)), before: before, after: after })
 }
 
 /// `BeehiveBlockEntity.emptyAllLivingFromHive` of the hive at x, y, z, which stays, its block
@@ -651,12 +664,14 @@ pub fn empty_hive<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: m
     let flower: Tag? = if tags.contains("flower_pos") { some(tags["flower_pos"].copy()) } else { none }
     var kept = List<Tag>()
     var released = false
-    for occupant in list_at(tags, "bees") {
+    let stored = list_at(tags, "bees")
+    for j in 0..stored.len() {
+        let occupant = stored[j].copy()
         let Tag.Compound(o) = occupant else {
             kept.push(occupant.copy())
             continue
         }
-        if try release_occupant(f, mut level, state, x, y, z, o.copy(), status, flower.copy(), who) {
+        if try release_occupant(f, mut level, state, x, y, z, o.copy(), status, flower.copy(), who, kept.len(), stored[j + 1..].copy()) {
             released = true
         } else {
             kept.push(occupant.copy())
@@ -675,9 +690,10 @@ pub fn empty_hive<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: m
 /// the player angry at them or kept out.
 pub fn release_all<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, tags: JavaHashMap<String, Tag>, breaker: Breaker) ! Thrown {
     let flower: Tag? = if tags.contains("flower_pos") { some(tags["flower_pos"].copy()) } else { none }
-    for occupant in list_at(tags, "bees") {
-        let Tag.Compound(o) = occupant else continue
-        _ = try release_occupant(f, mut level, state, x, y, z, o.copy(), EMERGENCY, flower.copy(), some(breaker))
+    let stored = list_at(tags, "bees")
+    for j in 0..stored.len() {
+        let Tag.Compound(o) = stored[j] else continue
+        _ = try release_occupant(f, mut level, state, x, y, z, o.copy(), EMERGENCY, flower.copy(), some(breaker), j, stored[j + 1..].copy())
     }
 }
 

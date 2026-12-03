@@ -20,6 +20,7 @@ import auth.services.{KeySet, Services}
 import chat.component.{ClickEvent, Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
+import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Accounter, Tag}
 import pack.resources.{KnownPack}
 import protocol.chat.{ArgumentSignature, ChatSession, ChatTypeBound, ClientboundPlayerChat, FilterMask, LastSeenUpdate, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatAck, ServerboundChatCommand, ServerboundChatCommandSigned, ServerboundChatSessionUpdate, SignedBody}
@@ -32,6 +33,7 @@ import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
 import protocol.play.{Abilities, ServerboundDebugSubscriptionRequest, ClientboundGameEvent, ClientboundLogin, ClientboundPlayerAbilities, ClientboundRespawn, ClientboundSetHeldSlot, KEEP_ALL_DATA, ServerboundSetCarriedItem, ClientboundPlayerInfoUpdate, ClientboundSystemChat, INITIALIZE_CHAT, PlayerEntry, PlayerInfo, ServerboundAcceptTeleportation, ServerboundChangeGameMode, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAbilities, ServerboundPlayerLoaded, ON_GROUND, UPDATE_GAME_MODE}
 import server.access.{Access}
 import server.commands.{tree}
+import world.inventory.{Inventory}
 import world.modes.{GameType}
 import protocol.state.{State, Bound}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
@@ -44,7 +46,7 @@ import server.link.{Link}
 import server.log.{Entry}
 import server.management.{Job}
 import server.rpc.{read_text}
-import server.network.{LoginSettings, Network, StatusInfo, key_ready, spin_slot_swapped}
+import server.network.{LoginSettings, Network, StatusInfo, key_ready, spin_after_click, spin_after_close, spin_after_drop, spin_after_pick, spin_slot_swapped}
 import server.play.{World, WorldState, display_name}
 import world.clocks.{Clocks}
 import world.weather.{Weather}
@@ -1893,6 +1895,77 @@ fn spin_swaps() {
     check("{spin_slot_swapped(spin_slot_swapped(40, 4), 4)}", "40")
 }
 
+fn snbt_stack(text: str) -> Tag? {
+    return match parse_snbt(String(text)) {
+        ok(t) => some(t),
+        err(e) => panic("the SNBT: {e}"),
+    }
+}
+
+// The inventory with each of `places`' stacks in its inventory menu slot.
+fn holding(places: List<(usize, Tag?)>) -> Inventory {
+    var inv = Inventory.empty()
+    for (n, stack) in places {
+        inv.set_menu_slot(n, stack.copy())
+    }
+    return inv
+}
+
+// Where a riptide spin's trident, `autoSpinAttackItemStack`, is after what moves stacks, 46 the
+// cursor, 47 nowhere and 48 away (CAL-680): a pickup's exchange with the cursor moves it whole,
+// a pickup of it into an empty cursor or onto an empty slot splits it, emptied; a throw of all
+// the cursor carries takes it away, of one empties it; a swap with the hotbar or offhand moves it
+// whole, into a container's own slot away; a quick move splits it; a drag over two slots sets the
+// cursor to a copy; a drop of what's held empties it; a pick moves it whole; and a menu's closing
+// puts the cursor's and the crafting grid's back a split at a time, or drops them whole.
+fn spin_follows() {
+    let t = snbt_stack("\{id:\"minecraft:trident\",count:1,components:\{\"minecraft:damage\":3\}\}")
+    let s = snbt_stack("\{id:\"minecraft:stone\",count:1\}")
+    let held = holding([(36usize, t.copy())])
+    let empty = holding(List<(usize, Tag?)>())
+    // A pickup into the empty cursor, then with stone in the cursor.
+    check("{spin_after_click(36, 0, 0, 36, some(36usize), held, empty, (t.copy(), none), (none, t.copy()), 0)}", "47")
+    check("{spin_after_click(36, 0, 0, 36, some(36usize), held, holding([(36usize, s.copy())]), (t.copy(), s.copy()), (s.copy(), t.copy()), 0)}", "46")
+    // The cursor's onto stone, onto nothing, and a container's own slot's stone.
+    let stone = holding([(20usize, s.copy())])
+    check("{spin_after_click(46, 0, 0, 20, some(20usize), stone, holding([(20usize, t.copy())]), (s.copy(), t.copy()), (t.copy(), s.copy()), 0)}", "20")
+    check("{spin_after_click(46, 0, 0, 20, some(20usize), empty, holding([(20usize, t.copy())]), (none, t.copy()), (t.copy(), none), 0)}", "47")
+    check("{spin_after_click(46, 0, 1, 3, none, empty, empty, (s.copy(), t.copy()), (t.copy(), s.copy()), 0)}", "48")
+    // The cursor's thrown out, all of it, then one.
+    check("{spin_after_click(46, 0, 0, -999, none, empty, empty, (none, none), (t.copy(), none), 0)}", "48")
+    check("{spin_after_click(46, 0, 1, -999, none, empty, empty, (none, none), (t.copy(), none), 0)}", "47")
+    // A drag's end over two slots, and over one, which picks it up there.
+    check("{spin_after_click(46, 5, 2, -999, none, empty, empty, (none, none), (t.copy(), none), 2)}", "48")
+    check("{spin_after_click(46, 5, 2, -999, none, empty, holding([(20usize, t.copy())]), (none, none), (t.copy(), none), 1)}", "47")
+    // A swap from the hotbar's first slot into slot 20, into a container's own slot, from slot
+    // 20 to the hotbar's fourth, and from the offhand with slot 10's stone.
+    check("{spin_after_click(36, 2, 0, 20, some(20usize), held, holding([(20usize, t.copy())]), (none, t.copy()), (none, none), 0)}", "20")
+    check("{spin_after_click(36, 2, 0, 4, none, held, empty, (none, t.copy()), (none, none), 0)}", "48")
+    check("{spin_after_click(20, 2, 3, 20, some(20usize), holding([(20usize, t.copy())]), holding([(39usize, t.copy())]), (t.copy(), none), (none, none), 0)}", "39")
+    check("{spin_after_click(45, 2, 40, 10, some(10usize), holding([(45usize, t.copy()), (10usize, s.copy())]), holding([(45usize, s.copy()), (10usize, t.copy())]), (s.copy(), t.copy()), (none, none), 0)}", "10")
+    // A quick move, and a click elsewhere.
+    check("{spin_after_click(36, 1, 0, 36, some(36usize), held, holding([(9usize, t.copy())]), (t.copy(), none), (none, none), 0)}", "47")
+    check("{spin_after_click(36, 0, 0, 20, some(20usize), holding([(36usize, t.copy()), (20usize, s.copy())]), held, (s.copy(), none), (none, s.copy()), 0)}", "36")
+    check("{spin_after_click(47, 0, 0, 36, some(36usize), held, empty, (t.copy(), none), (none, t.copy()), 0)}", "47")
+    // Drops of what's held.
+    check("{spin_after_drop(36, 0, none)}", "47")
+    check("{spin_after_drop(37, 0, none)}", "37")
+    check("{spin_after_drop(36, 0, t.copy())}", "36")
+    // Picks: a swap into the hotbar, then what was held moved to a free slot, or nowhere.
+    check("{spin_after_pick(36, 0, 20, -1)}", "20")
+    check("{spin_after_pick(20, 0, 20, -1)}", "36")
+    check("{spin_after_pick(36, 0, -1, 5)}", "41")
+    check("{spin_after_pick(36, 0, -1, 12)}", "12")
+    check("{spin_after_pick(36, 0, -1, -1)}", "48")
+    check("{spin_after_pick(37, 0, -1, 5)}", "37")
+    // Menus closed.
+    check("{spin_after_close(46, false, false)}", "47")
+    check("{spin_after_close(46, false, true)}", "48")
+    check("{spin_after_close(2, true, false)}", "47")
+    check("{spin_after_close(2, false, false)}", "2")
+    check("{spin_after_close(36, true, false)}", "36")
+}
+
 fn main() {
     make_dir_all("build/packets")!
     write(capture_path(), [])!
@@ -1924,6 +1997,7 @@ fn main() {
     management_jobs()
     debug_views()
     spin_swaps()
+    spin_follows()
     println("ok")
 }
 
