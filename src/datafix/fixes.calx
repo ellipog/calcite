@@ -14,7 +14,7 @@ import datafix.early.{early_block_entity, early_entity, early_item, item_name, n
 import datafix.flattening.{flatten_block_entity, flatten_block_name, flatten_entity, flatten_item, flatten_item_tag, flatten_level}
 import datafix.legacy.{legacy_renames}
 import datafix.legacy_tables.{nameable_block_entities_values}
-import datafix.names.{add_names_at, name_read_items}
+import datafix.names.{add_names_at, name_read_items, name_read_items_in}
 import datafix.older.{attribute_names, block_entity_uuids, cat_split, cat_type, dimension_name, entity_uuids, furnace_recipes, golem_gossip, gossip_uuids, item_uuids, jigsaw_properties, level_uuids, memory_expiry, modifier_names, ominous_name, player_uuids, projectile_owner, shulker_rotation, strider_gravity, villager_data, villager_follow_range, villager_rebuild, weaponsmith_chest, zombie_villager_xp}
 import datafix.particle.{unflatten_particle}
 import datafix.text.{empty_component, fix_text, hover_typed, legacy_hovers, reads_whole, strictly_valid, text_json, translate_json, translation_of, unflatten}
@@ -56,6 +56,10 @@ pub struct Run {
     /// What vanilla throws where `throws`, as `toString` gives it: the exception's class and its
     /// message (CAL-726).
     pub thrown: String = String()
+    /// What vanilla's fixer logs at ERROR just before it throws `thrown`, where it logs anything:
+    /// the error writing the data met, which `DataFix.writeFixAndRead` logs with
+    /// `resultOrPartial(LOGGER::error)` before it throws that it couldn't write it (CAL-739).
+    pub said: String? = none
     pub fails: bool = false
     /// The messages of the errors writing the data meets where `fails`, in the order
     /// DataFixerUpper joins them: each entity that can't be written, as `Not a map: ` and the
@@ -73,6 +77,12 @@ pub struct Run {
     pub first: bool = false
     /// Whether this fix marked an entity or a block entity the schema didn't read (`UNREAD`).
     pub marked: bool = false
+    /// What vanilla logs at WARN as this fix reads the data again, in its order: the item stack
+    /// hook's `Unable to resolve BlockEntity for ItemStack` (CAL-737).
+    pub warnings: List<String> = List<String>()
+    /// What it logs as the data is first read, which `Type.readAndWrite` does whole before any fix
+    /// runs, so before `warnings` (CAL-737).
+    pub read_warnings: List<String> = List<String>()
 }
 
 /// The mark on an entity or a block entity whose ID the schema of its data's version hasn't, so
@@ -142,6 +152,13 @@ pub fn strip_unread(t: own Tag) -> Tag {
 }
 
 impl Run {
+    /// What vanilla logs at WARN in this run, in its order (CAL-737).
+    pub fn logged(self) -> List<String> {
+        var out = self.read_warnings.copy()
+        out.extend(self.warnings.copy())
+        return out
+    }
+
     pub fn unported(mut self, what: own String) {
         if not self.problems.contains(what) {
             self.problems.push(what)
@@ -155,6 +172,14 @@ impl Run {
             self.thrown = what
         }
     }
+
+    /// Vanilla's fixer logs `error` at ERROR and throws `what` here, as `threw` has it (CAL-739).
+    pub fn threw_after(mut self, error: own String, what: own String) {
+        if not self.throws {
+            self.said = some(error)
+            self.threw(what)
+        }
+    }
 }
 
 /// What vanilla's data fixer makes of data it upgrades (CAL-726).
@@ -164,8 +189,9 @@ pub enum Upgrade {
     /// The data couldn't be written: `DataFixerUpper.update` logs the error's message and gives
     /// back what the error holds in part, or the data as it was given where it holds none.
     Logged(String, Tag)
-    /// A fix threw, as `toString` gives the exception.
-    Threw(String)
+    /// A fix threw, as `toString` gives the exception, after logging at ERROR what the first
+    /// holds, where it logged anything (CAL-739).
+    Threw(String?, String)
 }
 
 impl Upgrade {
@@ -178,6 +204,13 @@ impl Upgrade {
             _ => none,
         }
     }
+}
+
+/// What Java throws casting `t`, which isn't a `CompoundTag`, to one, as `DataFixTypes.update`
+/// casts what the fixer gives back: the `ClassCastException`, as `toString` gives it (CAL-739).
+pub fn cast_error(t: Tag) -> String {
+    let class = t.class_name()
+    return "java.lang.ClassCastException: class net.minecraft.nbt.{class} cannot be cast to class net.minecraft.nbt.CompoundTag (net.minecraft.nbt.{class} and net.minecraft.nbt.CompoundTag are in unnamed module of loader 'app')"
 }
 
 /// A world's `level.dat` data, its `Data`, saved at data version `from`, upgraded as
@@ -259,7 +292,7 @@ pub fn upgrade_level_to(given: own JavaHashMap<String, Tag>, from: i32, to: i32)
         }
         level_rule(key, mut c)
         if r.throws {
-            return Upgrade.Threw(r.thrown)
+            return Upgrade.Threw(r.said, r.thrown)
         }
         if not r.problems.is_empty() {
             fail "Unimplemented: {r.problems[0]}, which vanilla's data fixer upgrades from data version {from}"
@@ -653,12 +686,14 @@ pub fn fix_player(given: own JavaHashMap<String, Tag>, from: i32) -> JavaHashMap
 /// A player's data saved at data version `from`, upgraded as `DataFixTypes.PLAYER.update` upgrades
 /// it to data version `to`, as the file fixer upgrades the player it takes out of level.dat.
 pub fn fix_player_to(given: own JavaHashMap<String, Tag>, version: i32, to: i32) -> JavaHashMap<String, Tag>? ! String {
-    return (try upgrade_player_to(given, version, to)).compound()
+    var warned = List<String>()
+    return (try upgrade_player_to(given, version, to, mut warned)).compound()
 }
 
 /// A player's data upgraded as `fix_player_to` upgrades it, with what vanilla's fixer logs where
-/// the data can't be written, or what it throws (CAL-726).
-pub fn upgrade_player_to(given: own JavaHashMap<String, Tag>, version: i32, to: i32) -> Upgrade ! String {
+/// the data can't be written, or what it throws (CAL-726). What it logs at WARN as it reads the
+/// data is added to `warned`, those before a fix that throws too (CAL-737).
+pub fn upgrade_player_to(given: own JavaHashMap<String, Tag>, version: i32, to: i32, warned: mut List<String>) -> Upgrade ! String {
     if version >= to {
         return Upgrade.Fixed(given)
     }
@@ -687,9 +722,10 @@ pub fn upgrade_player_to(given: own JavaHashMap<String, Tag>, version: i32, to: 
         first = false
         let written = player_parts(mut r, mut c)
         player_rule(mut r, mut c)
+        warned.extend(r.logged())
         marked = marked or r.marked
         if r.throws {
-            return Upgrade.Threw(r.thrown)
+            return Upgrade.Threw(r.said, r.thrown)
         }
         if r.fails or r.icon != none {
             return unwritable(r, written, original.copy())
@@ -778,24 +814,24 @@ fn first_unwritable(r: mut Run, groups: List<List<String>>) -> usize {
 }
 
 // The parts of a player's data the schema types: `V99`'s items, `V135`'s vehicle and ender
-// pearls, and `V1022`'s shoulder entities and recipes. How many of its fields vanilla's write gets
-// through, as `first_unwritable` gives it.
+// pearls, and `V1022`'s shoulder entities and recipes, in the order the type reads them, `V135`'s
+// before `V99`'s, which is the order the item stack hook logs in (CAL-737). How many of its fields
+// vanilla's write gets through, as `first_unwritable` gives it.
 fn player_parts(r: mut Run, c: mut JavaHashMap<String, Tag>) -> usize {
     var groups = List<List<String>>()
     for _ in 0..PLAYER_FIELDS {
         groups.push(List<String>())
     }
+    if r.key > 1350 {
+        inner(mut r, mut c, "RootVehicle", "Entity", entity_tree)
+        part_errors(mut r, mut groups, 6)
+        each(mut r, mut c, "ender_pearls", entity_tree)
+        part_errors(mut r, mut groups, 5)
+    }
     each_item(mut r, mut c, "Inventory")
     part_errors(mut r, mut groups, 4)
     each_item(mut r, mut c, "EnderItems")
     part_errors(mut r, mut groups, 3)
-    if r.key <= 1350 {
-        return first_unwritable(mut r, groups)
-    }
-    inner(mut r, mut c, "RootVehicle", "Entity", entity_tree)
-    part_errors(mut r, mut groups, 6)
-    each(mut r, mut c, "ender_pearls", entity_tree)
-    part_errors(mut r, mut groups, 5)
     if r.key <= 10220 {
         return first_unwritable(mut r, groups)
     }
@@ -996,6 +1032,13 @@ fn player_reread(r: mut Run, c: mut JavaHashMap<String, Tag>, schema: i32) {
             other => other,
         })
     }
+    // Its items, the names the schema's item stack type gives as it's read, after the entities
+    // and before its shoulders, as the type reads them (CAL-737).
+    for key in ["Inventory", "EnderItems"] {
+        if let v = c.remove(key) {
+            c.insert(String(key), name_read_items_in(v, schema, mut r.warnings))
+        }
+    }
     if schema >= 1022 {
         for side in ["ShoulderEntityLeft", "ShoulderEntityRight"] {
             if let e = c.remove(side) {
@@ -1003,14 +1046,13 @@ fn player_reread(r: mut Run, c: mut JavaHashMap<String, Tag>, schema: i32) {
             }
         }
     }
-    // Its items, the names the schema's item stack type gives as it's read.
-    name_read_items(mut c, schema, false)
 }
 
 /// An entity tree read again in the schema of data version `schema`, as a fix that writes data
 /// and reads it again reads it: each entity in it is in the type where that schema has its ID and
 /// out of it where it hasn't (`UNREAD`), and what it was last read as is forgotten. Its riders
-/// are `Riding` before 135's schema and `Passengers` from it.
+/// are `Riding` before 135's schema and `Passengers` from it, read before the entity, as
+/// `ENTITY_TREE` reads them (CAL-737).
 fn reread_tree(r: mut Run, t: own Tag, schema: i32) -> Tag {
     match t {
         Tag.Compound(m) => {
@@ -1025,27 +1067,32 @@ fn reread_tree(r: mut Run, t: own Tag, schema: i32) -> Tag {
                 r.marked = true
                 return Tag.Compound(c)
             }
-            name_read_items(mut c, schema, false)
-            if schema < 135 {
-                if let v = c.remove("Riding") {
-                    c.insert(String("Riding"), reread_tree(mut r, v, schema))
-                }
-            } else if let v = c.remove("Passengers") {
-                c.insert(String("Passengers"), match v {
-                    Tag.List(items) => {
-                        var out = List<Tag>()
-                        var left = reversed(items)
-                        while let e = left.pop() {
-                            out.push(reread_tree(mut r, e, schema))
-                        }
-                        Tag.List(out)
-                    },
-                    other => other,
-                })
-            }
+            reread_riders(mut r, mut c, schema)
+            name_read_items(mut c, schema, false, mut r.warnings)
             return Tag.Compound(c)
         },
         _ => return t,
+    }
+}
+
+// The riders of the entity `c` read again as `reread_tree` reads them.
+fn reread_riders(r: mut Run, c: mut JavaHashMap<String, Tag>, schema: i32) {
+    if schema < 135 {
+        if let v = c.remove("Riding") {
+            c.insert(String("Riding"), reread_tree(mut r, v, schema))
+        }
+    } else if let v = c.remove("Passengers") {
+        c.insert(String("Passengers"), match v {
+            Tag.List(items) => {
+                var out = List<Tag>()
+                var left = reversed(items)
+                while let e = left.pop() {
+                    out.push(reread_tree(mut r, e, schema))
+                }
+                Tag.List(out)
+            },
+            other => other,
+        })
     }
 }
 
@@ -1134,6 +1181,42 @@ fn player_equipment(c: mut JavaHashMap<String, Tag>) {
 pub fn forget_marks(c: mut JavaHashMap<String, Tag>) {
     for mark in ["calcite:remainder", "calcite:particle", "calcite:untyped_particle", "calcite:untyped_custom_particle"] {
         _ = c.remove(mark)
+    }
+}
+
+/// `t` with every mark of Calcite's own in it taken out, `UNREAD` and those `forget_marks`
+/// forgets, as data upgraded short of the fixes that use them is written, where the entities'
+/// remainders and particles are still kept beside them (CAL-740).
+pub fn strip_marks(t: own Tag) -> Tag {
+    match t {
+        Tag.Compound(m) => {
+            var c = m
+            _ = c.remove(UNREAD)
+            forget_marks(mut c)
+            var keys = List<String>()
+            for (k, v) in c {
+                match v {
+                    Tag.Compound(_) => keys.push(k.copy()),
+                    Tag.List(_) => keys.push(k.copy()),
+                    _ => {},
+                }
+            }
+            for k in keys {
+                // Put in place of the value, so the compound's order stays.
+                let v = c[k.copy()].copy()
+                c.insert(k.copy(), strip_marks(v))
+            }
+            return Tag.Compound(c)
+        },
+        Tag.List(items) => {
+            var out = List<Tag>()
+            var left = reversed(items)
+            while let e = left.pop() {
+                out.push(strip_marks(e))
+            }
+            return Tag.List(out)
+        },
+        other => return other,
     }
 }
 
@@ -1713,7 +1796,7 @@ pub fn block_entity(r: mut Run, t: own Tag) -> Tag {
                     each(mut r, mut c, "errors", test_error)
                 }
             }
-            be_rule(r, id, mut c)
+            be_rule(mut r, id, mut c)
             return Tag.Compound(c)
         },
         _ => return t,
@@ -2385,6 +2468,7 @@ pub fn item_part(r: mut Run, t: own Tag) -> Tag {
     match t {
         Tag.Compound(m) => {
             var c = m
+            let read_id = string_at(c, "id")
             if let id = string_at(c, "id") {
                 c.insert(String("id"), Tag.Str(rename_item(r.key, namespaced(id))))
             } else if r.key == 1020 and c.contains("id") {
@@ -2397,27 +2481,31 @@ pub fn item_part(r: mut Run, t: own Tag) -> Tag {
             // The names the item stack's type gives its tag as it's first read, in the schema of
             // the data's version: `Type.readAndWrite` reads the data once, and runs the type's
             // hook only then, and where a fix writes what holds the item and reads it again
-            // (`name_read_items`).
+            // (`name_read_items`). The hook meets the ID as it was read, before the fix renames
+            // it; one that isn't a string is air to it (CAL-737).
             if r.key <= 38185 and r.first {
-                if let v = c.remove("tag") {
-                    c.insert(String("tag"), match v {
-                        Tag.Compound(tg) => {
-                            var tc = tg
-                            add_names_at(mut tc, id.copy(), r.from)
-                            Tag.Compound(tc)
-                        },
-                        other => other,
-                    })
+                if let read = read_id {
+                    if let v = c.remove("tag") {
+                        c.insert(String("tag"), match v {
+                            Tag.Compound(tg) => {
+                                var tc = tg
+                                add_names_at(mut tc, namespaced(read), r.from, mut r.read_warnings)
+                                Tag.Compound(tc)
+                            },
+                            other => other,
+                        })
+                    }
                 }
             }
             if r.key <= 38185 {
-                // Before componentization, what's in its tag.
+                // Before componentization, what's in its tag, in the order `V99.itemStackTag`
+                // reads it.
                 if let v = c.remove("tag") {
                     c.insert(String("tag"), match v {
                         Tag.Compound(tg) => {
                             var tc = tg
-                            field(mut r, mut tc, "BlockEntityTag", typed_block_entity)
                             field(mut r, mut tc, "EntityTag", typed_entity)
+                            field(mut r, mut tc, "BlockEntityTag", typed_block_entity)
                             // `V99.itemStackTag` types both lists on every item, until 3818.5.
                             each_item(mut r, mut tc, "Items")
                             each_item(mut r, mut tc, "ChargedProjectiles")
@@ -2443,7 +2531,7 @@ pub fn item_part(r: mut Run, t: own Tag) -> Tag {
                     })
                 }
                 if r.key < 14510 {
-                    if let thrown = early_item(r.key, mut c) {
+                    if let thrown = early_item(r.key, mut c, mut r.warnings) {
                         r.threw(thrown)
                     }
                 } else if r.key < 15190 {
@@ -2599,13 +2687,18 @@ fn typed_entity(r: mut Run, t: own Tag) -> Tag {
     if has_string_id(t) {
         // An entity in an item that can't be written can't be written by 4996's
         // `PotDecorationsComponentUnflatteningFix` either, whose `writeFixAndRead` writes the
-        // item's components, logs that and throws; before 4996 the error is the write's, as an
-        // entity's elsewhere is (CAL-726).
+        // item's components, logs the errors that write met, the entity's, and throws; before
+        // 4996 the error is the write's, as an entity's elsewhere is (CAL-726, CAL-739).
         let failed_before = r.fails
+        let errors_before = r.errors.len()
         let fixed = entity_tree(mut r, t)
         if r.fails and not failed_before and r.to >= 4996 {
             r.fails = false
-            r.threw(String("java.lang.RuntimeException: Could not write the object in Pot decoration structure fix"))
+            var met = List<String>()
+            for i in errors_before..r.errors.len() {
+                met.push(r.errors[i].copy())
+            }
+            r.threw_after(met.join("; "), String("java.lang.RuntimeException: Could not write the object in Pot decoration structure fix"))
         }
         return fixed
     }
@@ -2716,7 +2809,7 @@ fn older_be_rule(k: i32, id: String, c: mut JavaHashMap<String, Tag>) {
     }
 }
 
-fn be_rule(r: Run, id: String, c: mut JavaHashMap<String, Tag>) {
+fn be_rule(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
     let k = r.key
     let sign = id == "minecraft:sign"
     let hanging = id == "minecraft:hanging_sign"
@@ -2726,7 +2819,7 @@ fn be_rule(r: Run, id: String, c: mut JavaHashMap<String, Tag>) {
         let reread = k == 14580 and (id.is_empty() or nameable_block_entities_values().contains(id))
         older_be_rule(k, id, mut c)
         if reread {
-            name_read_items(mut c, 1458, false)
+            name_read_items(mut c, 1458, false, mut r.warnings)
         }
         return
     }
@@ -3369,7 +3462,7 @@ fn entity_rule(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
     let reread = entity_rereads(r.key, id.copy(), c)
     entity_fix(mut r, id, mut c)
     if reread and not r.throws {
-        name_read_items(mut c, r.key / 10, false)
+        name_read_items(mut c, r.key / 10, false, mut r.warnings)
         if r.key == 14580 and holds_nameable_be(Tag.Compound(c.copy())) {
             r.threw(String("java.lang.ClassCastException: class com.mojang.datafixers.util.Pair cannot be cast to class com.mojang.serialization.Dynamic (com.mojang.datafixers.util.Pair and com.mojang.serialization.Dynamic are in unnamed module of loader 'app')"))
         }

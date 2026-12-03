@@ -2,6 +2,7 @@
 module java.uuid
 
 import hash.md5.{md5}
+import java.categories.{DECIMAL_DIGIT_NUMBER, category}
 import std.crypto.{random_bytes}
 
 /// A UUID, as Java's `UUID` holds it: the most and least significant 64 bits.
@@ -78,29 +79,20 @@ impl Uuid {
     /// The UUID `text` names, as Java's `UUID.fromString` reads it, or `none` where it throws:
     /// five groups of hex digits joined by `-`, each read as a `long`, so a group may be shorter
     /// than its place, as in `1-2-3-4-5`, and its bits past that place are dropped. At most 36
-    /// characters in all.
+    /// UTF-16 units in all. A digit is what `Character.digit` reads in hex, so `１-2-3-4-5`,
+    /// fullwidth, is a UUID too (CAL-741).
     pub fn parse(text: String) -> Uuid? {
-        if text.len() > 36 {
+        if text.utf16_len() > 36 {
+            return none
+        }
+        let groups = text.split("-")
+        if groups.len() != 5 {
             return none
         }
         var parts: [i64; 5] = [0; 5]
-        var part: usize = 0
-        var start: usize = 0
-        let n = text.len()
-        for i in 0..n + 1 {
-            if i < n and text.byte_at(i) != 45 {
-                continue
-            }
-            if part == 5 {
-                return none
-            }
-            let v = java_long(text[start..i]) else return none
+        for (part, g) in groups.enumerate() {
+            let v = java_long(g.copy()) else return none
             parts[part] = v
-            part += 1
-            start = i + 1
-        }
-        if part != 5 {
-            return none
         }
         let most = ((parts[0] & 0xFFFFFFFF) << 32) | ((parts[1] & 0xFFFF) << 16) | (parts[2] & 0xFFFF)
         let least = ((parts[3] & 0xFFFF) << 48) | (parts[4] & 0xFFFFFFFFFFFF)
@@ -154,8 +146,12 @@ fn hex(out: mut String, v: i64, digits: i32) {
     }
 }
 
-// A hex digit's value, or -1 for anything else.
-fn hex_digit(c: u8) -> i64 {
+/// What Java's `Character.digit(c, 16)` reads the UTF-16 unit `c` as, -1 for what isn't a digit:
+/// `0` to `9`, `a` to `f` and `A` to `F`; any other of Unicode's decimal digits, as JDK 25's
+/// tables have them, its value its place in its run of ten; and the fullwidth `ａ` to `ｆ` and
+/// `Ａ` to `Ｆ`, the only letters past ASCII Java counts as digits. A surrogate is none, so a
+/// digit past U+FFFF, such as `𝟏`, isn't one (CAL-741).
+pub fn hex_digit(c: u32) -> i64 {
     if c >= 48 and c <= 57 {
         return i64(c - 48)
     }
@@ -165,20 +161,50 @@ fn hex_digit(c: u8) -> i64 {
     if c >= 65 and c <= 70 {
         return i64(c - 55)
     }
-    return -1
+    if c >= 0xFF21 and c <= 0xFF26 {
+        return i64(c - 0xFF21 + 10)
+    }
+    if c >= 0xFF41 and c <= 0xFF46 {
+        return i64(c - 0xFF41 + 10)
+    }
+    if c < 128 or c > 0xFFFF or (c >= 0xD800 and c <= 0xDFFF) or category(c) != DECIMAL_DIGIT_NUMBER {
+        return -1
+    }
+    var zero = c
+    while category(zero - 1) == DECIMAL_DIGIT_NUMBER {
+        zero -= 1
+    }
+    return i64((c - zero) % 10)
+}
+
+// The UTF-16 units of `s`, which Java's `String` holds and counts places in.
+fn units(s: String) -> List<u32> {
+    var out = List<u32>()
+    for ch in s.chars() {
+        let cp = u32(ch)
+        if cp >= 0x10000 {
+            out.push(0xD800 + ((cp - 0x10000) >> 10))
+            out.push(0xDC00 + ((cp - 0x10000) & 0x3FF))
+        } else {
+            out.push(cp)
+        }
+    }
+    return out
 }
 
 // The message of the `NumberFormatException` Java's `Long.parseLong(s, 16)` throws on `s`, or
 // `none` where it reads it. It reads from the end of a sign or the first digit, adding each digit
 // below zero so as not to pass `Long.MIN_VALUE`, and stops at a character that isn't a digit or
-// one that would take it past a `long`; the message gives that character's place in `s`, or the
-// place after a sign with nothing after it.
+// one that would take it past a `long`; the message gives that character's place in `s`, in UTF-16
+// units, or the place after a sign with nothing after it. Each character is read as
+// `Character.digit` reads it (CAL-741).
 fn long_error(s: String) -> String? {
     if s.is_empty() {
         return some(String(#"For input string: "" under radix 16"#))
     }
-    let n = s.len()
-    let first = s.byte_at(0)
+    let u = units(s)
+    let n = u.len()
+    let first = u[0]
     // `~0xFF` marks a sign, -1 a character that isn't a digit.
     var digit: i64 = -256
     if first != 45 and first != 43 {
@@ -191,7 +217,7 @@ fn long_error(s: String) -> String? {
         var result = -(digit & 0xFF)
         var in_range = true
         while i < n {
-            digit = hex_digit(s.byte_at(i))
+            digit = hex_digit(u[i])
             i += 1
             if digit < 0 {
                 break
@@ -210,26 +236,22 @@ fn long_error(s: String) -> String? {
     return some("Error at index {at} in: \"{s}\"")
 }
 
-// The hex digits as Java's `Long.parseLong(s, 16)` reads them, with an optional `+`, or `none`
-// where it throws: no digits, a character that isn't one, or more than a `long` holds.
+// The hex digits as Java's `Long.parseLong(s, 16)` reads them, each as `Character.digit` reads
+// it, with an optional `+`, or `none` where it throws: no digits, a character that isn't one, or
+// more than a `long` holds.
 fn java_long(s: String) -> i64? {
+    let u = units(s)
     var i: usize = 0
-    if s.len() > 0 and s.byte_at(0) == 43 {
+    if u.len() > 0 and u[0] == 43 {
         i = 1
     }
-    if i == s.len() {
+    if i == u.len() {
         return none
     }
     var v: i64 = 0
-    while i < s.len() {
-        let c = s.byte_at(i)
-        let d = if c >= 48 and c <= 57 {
-            i64(c - 48)
-        } else if c >= 97 and c <= 102 {
-            i64(c - 87)
-        } else if c >= 65 and c <= 70 {
-            i64(c - 55)
-        } else {
+    while i < u.len() {
+        let d = hex_digit(u[i])
+        if d < 0 {
             return none
         }
         if v > 0x7FFFFFFFFFFFFFF {

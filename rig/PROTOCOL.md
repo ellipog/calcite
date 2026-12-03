@@ -425,7 +425,7 @@ Input `{"ops": [...]}`, with blobs. A name is a path in `world` with `/` between
 | `["load"]` | a byte: 0 if `getUnfixedDataTagWithFallback` threw, where `Main` stops; or 1, then an `int` length and the `Data` read, as `NbtIo.write` writes a file's root |
 | `["check"]` | a byte, from `fixAndGetSummaryFromTag` on what was loaded, as `Main` checks it: 0, then what it threw, as `open` writes it; 1 if it `requiresManualConversion`; 2 if it isn't `isCompatible`; or 3, then the `int` data version, `NbtUtils.getDataVersion` |
 | `["save"]` | nothing: `saveLevelData` with what was loaded |
-| `["player_load", uuid, name]` | a byte: 0 if `load(new NameAndId(uuid, name))` gives nothing; or 1, then an `int` length and the compound, as `load` writes it. The first makes the `PlayerDataStorage`, as a server makes it as it starts, which makes `players/data` |
+| `["player_load", uuid, name]` | a byte: 0 if `load(new NameAndId(uuid, name))` gives nothing; 1, then an `int` length and the compound, as `load` writes it; or 2, then what upgrading what it read threw, as `Throwable.toString` writes it, as a message. The first makes the `PlayerDataStorage`, as a server makes it as it starts, which makes `players/data` |
 | `["saved_load", folder, id]` | a byte: 0 if a new `SavedDataStorage` for the folder gives nothing for the type `id`, with no file or one it can't read; 2 if the file has no `data`; or 1, then an `int` length and its `data`, as `NbtIo.writeAnyTag` writes it. The folder is `""` for the world's `data`, or a dimension's ID for `data` in its folder. The type's codec keeps `data` as it is |
 | `["saved_save", folder, id, blob]` | a byte: 0 once a new `SavedDataStorage` for the folder has saved the blob, read as `NbtIo.readAnyTag` reads it, as the type `id`'s `data`, with `saveAndJoin`; or 1, then what the save threw, as `open` writes it |
 | `["progress_load", kind, uuid]` | what was logged, then a byte: 0 if `players/advancements/<uuid>.json`, for `kind` `advancements`, or `players/stats/<uuid>.json`, for `stats`, isn't a regular file or can't be read, as `PlayerAdvancements.load` and `ServerStatsCounter`'s constructor read it before their codecs, through a buffered UTF-8 reader with `StrictJsonParser`; or 1, then the JSON as `JsonElement.toString` writes it, as a message, then a byte: 1, then the `int` data version the kind's codec would read it as, `DataFixTypes.wrapCodec`'s for advancements and `NbtUtils.getDataVersion` for statistics, or 0 if that throws. The UUID is any name in the folder |
@@ -433,7 +433,7 @@ Input `{"ops": [...]}`, with blobs. A name is a path in `world` with `/` between
 | `["stats_locate", uuid, name]` | what was logged, then the file `PlayerList.locateStatsFile` gives for the player, as a message, moving one under their name to their UUID's |
 | `["close"]` | `close`, then every file and folder in `world`, sorted by name: an `int` count, then for each its name as a message and a byte, 0 for a file, 1 for a folder and 2 for a file that's gzip and inflates whole, then for a file an `int` length and its bytes, or for a gzipped one what it inflates to. No two deflaters write the same bytes, so a gzipped file is compared by what it holds |
 
-Opening a folder that's open, an operation on one that isn't, `check` and `save` with nothing loaded, a name outside `world`, a UUID, ID or dimension that isn't one, a blob that isn't there or isn't a tag or a JSON object, a kind that isn't `advancements` or `stats`, and an operation it doesn't have are an `error` status. Version 2 added `player_load`, version 3 `saved_load` and `saved_save`, version 4 `progress_load`, `progress_save` and `stats_locate`, and version 5 `link` and `allow`. A target that isn't a path as Java writes it is an `error` status too.
+Opening a folder that's open, an operation on one that isn't, `check` and `save` with nothing loaded, a name outside `world`, a UUID, ID or dimension that isn't one, a blob that isn't there or isn't a tag or a JSON object, a kind that isn't `advancements` or `stats`, and an operation it doesn't have are an `error` status. Version 2 added `player_load`, version 3 `saved_load` and `saved_save`, version 4 `progress_load`, `progress_save` and `stats_locate`, version 5 `link` and `allow`, and version 6 `player_load`'s 2 (CAL-739). A target that isn't a path as Java writes it is an `error` status too.
 
 ### `allow_list` (v1)
 
@@ -821,11 +821,11 @@ Calcite answers `unimplemented` for data with a part that only fixes it doesn't 
 
 Version 2 added the kinds besides `structure`, and `dimension` and `generator`.
 
-### `filefix` (v2)
+### `filefix` (v3)
 
 A world saved by an older game, upgraded as `Main` upgrades it as the server starts: `validateAndCreateAccess("world")` in a new folder of its own, the universe, `getUnfixedDataTagWithFallback`, then `DataFixers.getFileFixer().fix`, which moves a world saved before data version 4899 into 26.3's layout and upgrades its level data.
 
-Input `{"files": [...], "dirs": [...]}`, with no blobs. Each file is `{"path": name, "snbt": text}`, a compound in SNBT written as a gzipped NBT file, `{"path": name, "text": text}`, written as UTF-8, or `{"path": name, "chunks": [{"x": x, "z": z, "snbt": text}]}`, a region file holding each compound at `x`, `z` in the region, 0 to 31, zlib-compressed, one after another from its third sector; each dir is a name, an empty folder made. A name is a path in `world` with `/` between names.
+Input `{"files": [...], "dirs": [...]}`, with no blobs. Each file is `{"path": name, "snbt": text}`, a compound in SNBT written as a gzipped NBT file, `{"path": name, "text": text}`, written as UTF-8, or `{"path": name, "chunks": [{"x": x, "z": z, "snbt": text}]}`, a region file holding each compound at `x`, `z` in the region, 0 to 31, zlib-compressed, one after another from its third sector, or for a chunk `{"x": x, "z": z, "raw": base64}`, the bytes after its length as they are, its compression's ID and then its data; each dir is a name, an empty folder made. A name is a path in `world` with `/` between names.
 
 The output is `{"lines": [...], "level": s, "tree": [...]}`, or `"threw"` in place of `"level"`:
 
@@ -834,9 +834,9 @@ The output is `{"lines": [...], "level": s, "tree": [...]}`, or `"threw"` in pla
 - `threw`: what `fix` threw, its class's full name, `: ` and its message, normalized as the lines are.
 - `tree`: every file and folder in the universe afterwards, sorted by path: `{"path": p, "dir": true}` for a folder, `{"path": p, "snbt": s}` for a file that reads as gzipped NBT, `LastPlayed` 0 in a `level.dat`, `{"path": p, "chunks": [...]}` for a file whose name ends in `.mca`, each chunk its header has a place for, in the header's order, as `{"x": x, "z": z, "snbt": s}` or, where it can't be read, `{"x": x, "z": z, "unreadable": true}`, or `{"path": p, "text": t}` otherwise.
 
-Calcite answers `unimplemented` for world generation settings it can't type and for a chunk that 1493's fix of legacy structures can't read (D285).
+Calcite answers `unimplemented` for world generation settings it can't type, or that aren't a compound and were saved before 2551, and for a legacy structure file on which the data fixer would throw, which no fix up to 1493 does (D285, CAL-740).
 
-Version 2 added region files.
+Version 2 added region files, and version 3 chunks given as their bytes (CAL-740).
 
 ### `block_entity` (v1)
 

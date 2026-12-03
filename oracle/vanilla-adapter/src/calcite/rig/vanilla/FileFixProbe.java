@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Stream;
@@ -62,7 +63,7 @@ final class FileFixProbe implements Probe {
 
     @Override
     public int version() {
-        return 2;
+        return 3;
     }
 
     @Override
@@ -188,23 +189,34 @@ final class FileFixProbe implements Probe {
             JsonObject c = e.getAsJsonObject();
             int x = Args.asInt(Args.field(c, "x"), "`x`");
             int z = Args.asInt(Args.field(c, "z"), "`z`");
-            CompoundTag tag;
-            try {
-                tag = TagParser.parseCompoundFully(Args.string(c, "snbt"));
-            } catch (Exception ex) {
-                throw new CaseError("a chunk's `snbt` doesn't parse: " + ex.getMessage());
+            // What the region file holds after the chunk's length: its compression's ID, then its
+            // data, given as it is by `raw`, or the compound `snbt` zlib-compressed (CAL-740).
+            byte[] stored;
+            if (c.has("raw")) {
+                try {
+                    stored = Base64.getDecoder().decode(Args.string(c, "raw"));
+                } catch (IllegalArgumentException ex) {
+                    throw new CaseError("a chunk's `raw` isn't base64");
+                }
+            } else {
+                CompoundTag tag;
+                try {
+                    tag = TagParser.parseCompoundFully(Args.string(c, "snbt"));
+                } catch (Exception ex) {
+                    throw new CaseError("a chunk's `snbt` doesn't parse: " + ex.getMessage());
+                }
+                ByteArrayOutputStream raw = new ByteArrayOutputStream();
+                raw.write(2);
+                try (DataOutputStream data = new DataOutputStream(new DeflaterOutputStream(raw))) {
+                    NbtIo.write(tag, data);
+                }
+                stored = raw.toByteArray();
             }
-            ByteArrayOutputStream raw = new ByteArrayOutputStream();
-            try (DataOutputStream data = new DataOutputStream(new DeflaterOutputStream(raw))) {
-                NbtIo.write(tag, data);
-            }
-            byte[] compressed = raw.toByteArray();
-            ByteBuffer head = ByteBuffer.allocate(5);
-            head.putInt(compressed.length + 1);
-            head.put((byte) 2);
+            ByteBuffer head = ByteBuffer.allocate(4);
+            head.putInt(stored.length);
             out.write(head.array());
-            out.write(compressed);
-            int length = 5 + compressed.length;
+            out.write(stored);
+            int length = 4 + stored.length;
             int count = (length + 4095) / 4096;
             out.write(new byte[count * 4096 - length]);
             offsets[(x & 31) + (z & 31) * 32] = sector << 8 | count;

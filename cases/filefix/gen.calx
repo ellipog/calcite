@@ -6,7 +6,9 @@ module cases.filefix.gen
 //
 //     calx cases/filefix/gen.calx
 
+import std.bytes.{base64}
 import std.json.{Json}
+import std.zlib.{Format, compress}
 import cases.kit.{arr, case, file, n, obj, s}
 import rig.runner.cases.{write_file}
 
@@ -151,7 +153,9 @@ pub fn main() {
     player_tags(mut cases)
     fix_failures(mut cases)
     legacy_structures(mut cases)
-    write_file(file("filefix", "generated.json"), String("filefix"), String("cases/filefix/gen.calx"), cases, 2)
+    unresolved(mut cases)
+    uuid_digits(mut cases)
+    write_file(file("filefix", "generated.json"), String("filefix"), String("cases/filefix/gen.calx"), cases, 3)
 }
 
 // Worlds whose level.dat's `Player` isn't a compound (CAL-722): one of each other kind of tag, in
@@ -256,9 +260,80 @@ fn fix_failures(cases: mut List<Json>) {
     for (name, lvl) in levels {
         add(mut cases, "fails-level-{name}", [nbt("level.dat", String(lvl))], [])
     }
+    chunk_failures(mut cases)
+}
+
+// Worlds whose chunks vanilla's data fixer throws on as 1493's `LegacyStructureFileFix` upgrades
+// them, and level.dats whose world generation settings aren't a compound (CAL-740).
+fn chunk_failures(cases: mut List<Json>) {
+    let lvl = nbt("level.dat", String(#"{Data:{DataVersion:1343,LevelName:"old",RandomSeed:6L,generatorName:"default",generatorVersion:1,generatorOptions:"",MapFeatures:1b,Version:{Id:1343,Name:"1.12.2",Snapshot:0b}}}"#))
+    let temple = nbt("data/Temple.dat", String(#"{data:{Features:{"[2,3]":{ChunkX:2,ChunkZ:3,id:"Temple",BB:[I;32,64,48,52,74,68],Children:[]}}},DataVersion:1343}"#))
+    let chunks: List<(str, str)> = [
+        // 1451's `ChunkPalettedStorageFix` on a section above the 16 it has room for, and
+        // 1466's `ChunkToProtochunkFix` on a block tick above them.
+        ("section-above", #"{DataVersion:1343,Level:{xPos:2,zPos:3,Sections:[{Y:20b}]}}"#),
+        ("tick-above", #"{DataVersion:1343,Level:{xPos:2,zPos:3,Sections:[],TileTicks:[{i:"minecraft:stone",x:32,y:300,z:48,t:0,p:0}]}}"#),
+    ]
+    for (name, chunk) in chunks {
+        add(mut cases, "fails-chunk-{name}-1343", [lvl.copy(), temple.copy(), region("region/r.0.0.mca", [(2i64, 3i64, String(chunk))])], [])
+    }
+    // A chunk that throws beside one that doesn't.
+    add(mut cases, "fails-chunk-beside-1343", [lvl.copy(), temple.copy(), region("region/r.0.0.mca", [(2i64, 3i64, old_chunk(1343, 2, 3)), (3i64, 3i64, String(#"{DataVersion:1343,Level:{xPos:3,zPos:3,Sections:[{Y:20b}]}}"#))])], [])
+    // Chunks the fix's read throws on: a root that isn't a compound, zlib data that ends after its
+    // header or has a wrong check, each met as the first byte is read, and a tag type NBT hasn't;
+    // and one whose compression isn't one, which reads as no chunk.
+    let small: List<u8> = [10, 0, 0, 3, 0, 1, 97, 0, 0, 0, 1, 0]
+    let zipped = compress(small, Format.Zlib, 6)
+    var wrong_check = zipped.copy()
+    let last = wrong_check.len() - 1
+    wrong_check[last] = wrong_check[last] ^ 1
+    let raws: List<(str, List<u8>)> = [
+        ("fails-chunk-root-int", cat_bytes([2], compress([3, 0, 0, 0, 0, 0, 5], Format.Zlib, 6))),
+        ("fails-chunk-header-only", cat_bytes([2], zipped[0..2])),
+        ("fails-chunk-wrong-check", cat_bytes([2], wrong_check)),
+        ("fails-chunk-not-nbt", [3, 99, 0, 0]),
+        ("chunk-unknown-compression", [9, 1, 2, 3]),
+    ]
+    for (name, raw) in raws {
+        add(mut cases, "{name}-1343", [lvl.copy(), temple.copy(), raw_region("region/r.0.0.mca", 2, 3, raw)], [])
+    }
+    // Structure files the fix reads oddly: one that isn't gzipped NBT, features that aren't
+    // compounds or whose places aren't numbers, and pieces whose block states aren't compounds.
+    let chunk = region("region/r.0.0.mca", [(2i64, 3i64, old_chunk(1343, 2, 3))])
+    let structures: List<(str, Json)> = [
+        ("not-nbt", text("data/Temple.dat", "not a structure")),
+        ("odd-features", nbt("data/Temple.dat", String(#"{data:{Features:{"[2,3]":5,"x":{ChunkX:"a",ChunkZ:3,id:"Temple",Children:5},"y":{ChunkX:2,ChunkZ:3,id:7,Children:[5,{id:5}]}}},DataVersion:1343}"#))),
+        ("odd-states", nbt("data/Mineshaft.dat", String(#"{data:{Features:{"[2,3]":{ChunkX:2,ChunkZ:3,id:"Mineshaft",Children:[{id:"MSCorridor",CA:5,CB:{Name:5},CC:{Name:"minecraft:planks",Properties:5}}]}}},DataVersion:1343}"#))),
+        ("features-list", nbt("data/Temple.dat", String(#"{data:{Features:[{ChunkX:2,ChunkZ:3,id:"Temple"}]},DataVersion:1343}"#))),
+    ]
+    for (name, structure) in structures {
+        add(mut cases, "legacy-structures-{name}-1343", [lvl.copy(), structure.copy(), chunk.copy()], [])
+    }
+    let settings: List<(str, str)> = [
+        ("int", "5"),
+        ("string", "\"x\""),
+        ("list", "[1,2]"),
+    ]
+    for (name, wgs) in settings {
+        add(mut cases, "wgs-{name}-4189", [nbt("level.dat", "\{Data:\{DataVersion:4189,LevelName:\"x\",WorldGenSettings:{wgs}\}\}")], [])
+        add(mut cases, "wgs-{name}-4771", [nbt("level.dat", "\{Data:\{DataVersion:4771,LevelName:\"x\",world_gen_settings:{wgs}\}\}")], [])
+    }
 }
 
 // A region file of `chunks`, each its place in the region and its data.
+// A region file holding at `x`, `z` the bytes `raw` as they are after the chunk's length: its
+// compression's ID, then its data (CAL-740).
+fn raw_region(path: str, x: i64, z: i64, raw: List<u8>) -> Json {
+    let chunk = obj([(String("x"), n(x)), (String("z"), n(z)), (String("raw"), s(base64(raw)))])
+    return obj([(String("path"), s(String(path))), (String("chunks"), arr([chunk]))])
+}
+
+fn cat_bytes(a: List<u8>, b: List<u8>) -> List<u8> {
+    var out = a.copy()
+    out.extend(b.copy())
+    return out
+}
+
 fn region(path: str, chunks: List<(i64, i64, String)>) -> Json {
     var cs: List<Json> = []
     for (x, z, snbt) in chunks {
@@ -305,4 +380,82 @@ fn legacy_structures(cases: mut List<Json>) {
     add(mut cases, "legacy-structures-no-chunks-1343", [lvl.copy(), temple.copy(), mineshaft.copy(), fortress.copy(), city.copy()], [])
     let flat = nbt("level.dat", String(#"{Data:{DataVersion:1343,LevelName:"flat",RandomSeed:7L,generatorName:"flat",generatorVersion:0,generatorOptions:"",MapFeatures:1b}}"#))
     add(mut cases, "legacy-structures-flat-1343", [flat, temple.copy(), overworld.copy()], [])
+    // A chunk with entities, block entities and their items, which the chunk type reads, written
+    // at 1493 with nothing of Calcite's own left in it (CAL-740).
+    let busy = String(#"{DataVersion:1343,Level:{xPos:2,zPos:3,Sections:[],Entities:[{id:"minecraft:zombie",Pos:[32.5d,64.0d,48.5d],HandItems:[{id:"minecraft:stone",Count:1b,Damage:0s},{}],ArmorItems:[{},{},{},{}],Passengers:[{id:"minecraft:chicken",Pos:[32.5d,65.0d,48.5d]}]},{id:"minecraft:item",Item:{id:"minecraft:wool",Count:2b,Damage:14s}},{id:"minecraft:villager",Offers:{Recipes:[{buy:{id:"minecraft:emerald",Count:1b,Damage:0s},sell:{id:"minecraft:bread",Count:3b,Damage:0s}}]}}],TileEntities:[{id:"minecraft:chest",x:32,y:64,z:48,Items:[{Slot:0b,id:"minecraft:dirt",Count:1b,Damage:0s},{Slot:1b,id:"minecraft:spawn_egg",Count:1b,Damage:0s,tag:{EntityTag:{id:"minecraft:pig"}}}]},{id:"minecraft:mob_spawner",x:33,y:64,z:48,SpawnData:{id:"minecraft:skeleton"},SpawnPotentials:[{Entity:{id:"minecraft:skeleton"},Weight:1}]},{id:"minecraft:sign",x:34,y:64,z:48,Text1:"hi",Text2:"",Text3:"",Text4:""}]}}"#)
+    add(mut cases, "legacy-structures-entities-1343", [lvl.copy(), temple.copy(), region("region/r.0.0.mca", [(2i64, 3i64, busy)])], [])
+}
+
+// Entities saved before 108 whose UUIDs `EntityStringUuidFix` reads with `UUID.fromString`, whose
+// digits are what `Character.digit` reads in hex (CAL-741): other scripts' decimal digits and the
+// fullwidth `ａ` to `ｆ`, 36 of which aren't too many, and those it doesn't read: a fullwidth `ｇ`
+// and a digit past U+FFFF.
+fn uuid_digits(cases: mut List<Json>) {
+    let uuids: List<(str, str)> = [
+        ("fullwidth", "１-2-3-4-5"),
+        ("fullwidth-letters", "ａ-ｂ-ｃ-ｄ-ｅｆ"),
+        ("fullwidth-36", "ｆｆｆｆｆｆｆｆ-ｆｆｆｆ-ｆｆｆｆ-ｆｆｆｆ-ｆｆｆｆｆｆｆｆｆｆｆｆ"),
+        ("devanagari", "१२३-2-3-4-5"),
+        ("fullwidth-g", "Ｇ-2-3-4-5"),
+        ("math-digit", "1-2-3-4-𝟏"),
+    ]
+    for (name, uuid) in uuids {
+        add(mut cases, "player-uuid-{name}-100", [nbt("level.dat", "\{Data:\{DataVersion:4189,LevelName:\"x\",Player:\{DataVersion:100,UUIDMost:7L,UUIDLeast:8L,Inventory:[\{Slot:0b,id:\"minecraft:spawn_egg\",Count:1b,tag:\{EntityTag:\{id:\"Pig\",UUID:\"{uuid}\"\}\}\}]\}\}\}")], [])
+    }
+}
+
+// Items with a `BlockEntityTag` whose ID the item stack hook's map hasn't, for which
+// `V99.addNames` logs `Unable to resolve BlockEntity for ItemStack` each time it reads them
+// (CAL-737): as the fixer first reads them, and as a fix writes what holds them and reads it
+// again, in the order the types read them.
+fn unresolved(cases: mut List<Json>) {
+    let players: List<(str, str)> = [
+        // The card's: a shulker box, which `V99`'s map hasn't and `V704`'s has, read at 700's
+        // schema, and without a version, at 99's, then again by 135's player fix.
+        ("shulker-700", #"{DataVersion:700,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:shulker_box",Count:1b,tag:{BlockEntityTag:{Color:2b}}}]}"#),
+        ("shulker-unversioned", #"{Inventory:[{Slot:0b,id:"minecraft:shulker_box",Count:1b,tag:{BlockEntityTag:{Color:2b}}}]}"#),
+        ("shulker-1343", #"{DataVersion:1343,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:shulker_box",Count:1b,tag:{BlockEntityTag:{a:1}}}]}"#),
+        // Stone, in no map, read once, and again by 1022's and 135's player fixes.
+        ("stone-1343", #"{DataVersion:1343,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}}]}"#),
+        ("stone-3700", #"{DataVersion:3700,UUID:[I;1,2,3,4],Inventory:[{Slot:0b,id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}}]}"#),
+        ("stone-922", #"{DataVersion:922,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}}]}"#),
+        ("stone-169", #"{Inventory:[{Slot:0b,id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}}]}"#),
+        // An ID that isn't a string is air to the hook, until 102's fix names it; air itself; an
+        // empty ID, `minecraft:`; one without its namespace; a block entity that isn't a
+        // compound; and an item with no count.
+        ("numeric-169", #"{Inventory:[{Slot:0b,id:1s,Count:1b,tag:{BlockEntityTag:{a:1}}}]}"#),
+        ("air-1343", #"{DataVersion:1343,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:air",Count:1b,tag:{BlockEntityTag:{a:1}}}]}"#),
+        ("empty-id-1343", #"{DataVersion:1343,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"",Count:1b,tag:{BlockEntityTag:{a:1}}}]}"#),
+        ("short-id-1343", #"{DataVersion:1343,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"stone",Count:1b,tag:{BlockEntityTag:{a:1}}}]}"#),
+        ("int-block-entity-1343", #"{DataVersion:1343,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:5}}]}"#),
+        ("no-count-1343", #"{DataVersion:1343,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:stone",tag:{BlockEntityTag:{a:1}}}]}"#),
+        // The order the player type reads its fields in: its vehicle, ender pearls, inventory,
+        // ender items and shoulders; at 922 again in 1022's schema, which has the shoulders.
+        ("order-1343", #"{DataVersion:1343,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:dirt",Count:1b,tag:{BlockEntityTag:{a:1}}},{Slot:1b,id:"minecraft:glass",Count:1b,tag:{BlockEntityTag:{a:1}}}],EnderItems:[{Slot:0b,id:"minecraft:sand",Count:1b,tag:{BlockEntityTag:{a:1}}}],ShoulderEntityLeft:{id:"minecraft:zombie",HandItems:[{id:"minecraft:gravel",Count:1b,tag:{BlockEntityTag:{a:1}}},{}]},ender_pearls:[{id:"minecraft:zombie",HandItems:[{id:"minecraft:clay",Count:1b,tag:{BlockEntityTag:{a:1}}},{}]}],RootVehicle:{AttachMost:1L,AttachLeast:2L,Entity:{id:"minecraft:zombie",HandItems:[{id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}},{}]}}}"#),
+        ("order-922", #"{DataVersion:922,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:dirt",Count:1b,tag:{BlockEntityTag:{a:1}}}],EnderItems:[{Slot:0b,id:"minecraft:sand",Count:1b,tag:{BlockEntityTag:{a:1}}}],ShoulderEntityLeft:{id:"minecraft:zombie",HandItems:[{id:"minecraft:gravel",Count:1b,tag:{BlockEntityTag:{a:1}}},{}]},ender_pearls:[{id:"minecraft:zombie",HandItems:[{id:"minecraft:clay",Count:1b,tag:{BlockEntityTag:{a:1}}},{}]}],RootVehicle:{AttachMost:1L,AttachLeast:2L,Entity:{id:"minecraft:zombie",HandItems:[{id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}},{}]}}}"#),
+        // An entity's riders before it, and its armour before its hands; a minecart's rider
+        // before its items; an item's entity before its own items.
+        ("entity-1343", #"{DataVersion:1343,UUIDMost:7L,UUIDLeast:8L,RootVehicle:{AttachMost:1L,AttachLeast:2L,Entity:{id:"minecraft:zombie",ArmorItems:[{id:"minecraft:dirt",Count:1b,tag:{BlockEntityTag:{a:1}}},{},{},{}],HandItems:[{id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}},{id:"minecraft:sand",Count:1b,tag:{BlockEntityTag:{a:1}}}],Passengers:[{id:"minecraft:zombie",HandItems:[{id:"minecraft:clay",Count:1b,tag:{BlockEntityTag:{a:1}}},{}]}]}}}"#),
+        ("entity-922", #"{DataVersion:922,UUIDMost:7L,UUIDLeast:8L,RootVehicle:{AttachMost:1L,AttachLeast:2L,Entity:{id:"minecraft:zombie",ArmorItems:[{id:"minecraft:dirt",Count:1b,tag:{BlockEntityTag:{a:1}}},{},{},{}],HandItems:[{id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}},{id:"minecraft:sand",Count:1b,tag:{BlockEntityTag:{a:1}}}],Passengers:[{id:"minecraft:zombie",HandItems:[{id:"minecraft:clay",Count:1b,tag:{BlockEntityTag:{a:1}}},{}]}]}}}"#),
+        ("minecart-1343", #"{DataVersion:1343,UUIDMost:7L,UUIDLeast:8L,RootVehicle:{AttachMost:1L,AttachLeast:2L,Entity:{id:"minecraft:chest_minecart",Items:[{Slot:0b,id:"minecraft:dirt",Count:1b,tag:{BlockEntityTag:{a:1}}}],Passengers:[{id:"minecraft:item",Item:{id:"minecraft:clay",Count:1b,tag:{BlockEntityTag:{a:1}}}}]}}}"#),
+        ("item-in-item-1343", #"{DataVersion:1343,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:dirt",Count:1b,tag:{BlockEntityTag:{a:1},Items:[{id:"minecraft:clay",Count:1b,tag:{BlockEntityTag:{a:1}}}],EntityTag:{id:"minecraft:zombie",HandItems:[{id:"minecraft:sand",Count:1b,tag:{BlockEntityTag:{a:1}}},{}]}}}]}"#),
+        // The fixes that read what holds an item again: 105's spawn egg, 1458's nameable block
+        // entity, after the whole first read, and its entity with an empty name.
+        ("egg-100", #"{DataVersion:100,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:spawn_egg",Damage:54s,Count:1b,tag:{EntityTag:{id:"Skeleton",HandItems:[{id:"minecraft:clay",Count:1b,tag:{BlockEntityTag:{a:1}}},{}]}}}]}"#),
+        ("chest-1343", #"{DataVersion:1343,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:chest",Count:1b,tag:{BlockEntityTag:{Items:[{Slot:0b,id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}}]}}}]}"#),
+        ("chest-1457", #"{DataVersion:1457,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:chest",Count:1b,tag:{BlockEntityTag:{Items:[{Slot:0b,id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}},{Slot:1b,id:"minecraft:dirt",Count:1b,tag:{BlockEntityTag:{a:1}}}]}}},{Slot:1b,id:"minecraft:sand",Count:1b,tag:{BlockEntityTag:{a:1}}}]}"#),
+        ("named-zombie-1457", #"{DataVersion:1457,UUIDMost:7L,UUIDLeast:8L,RootVehicle:{AttachMost:1L,AttachLeast:2L,Entity:{id:"minecraft:zombie",CustomName:"",HandItems:[{id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}},{}]}}}"#),
+        // Logged before a later fix throws, which the file fixer throws after it.
+        ("then-throws-100", #"{DataVersion:100,UUIDMost:7L,UUIDLeast:8L,Inventory:[{Slot:0b,id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}},{Slot:1b,id:"minecraft:spawn_egg",Count:1b,tag:{EntityTag:{id:"Pig",UUID:"12x-2-3-4-5"}}}]}"#),
+    ]
+    for (name, player) in players {
+        let version = if name == "shulker-700" { 700 } else { 4189 }
+        add(mut cases, "unresolved-player-{name}", [nbt("level.dat", "\{Data:\{DataVersion:{version},LevelName:\"x\",Player:{player}\}\}")], [])
+    }
+    // A chunk 1493's file fix of legacy structures upgrades: a chest's and a hopper's items, read
+    // first, and again by 1451.1's, 1458's and 1466's fixes.
+    let temple = nbt("data/Temple.dat", String(#"{data:{Features:{"[2,3]":{ChunkX:2,ChunkZ:3,id:"Temple",BB:[I;32,64,48,52,74,68],Children:[{id:"TeDP",BB:[I;32,64,48,52,74,68],O:0,GD:0,Width:21,Height:15,Depth:21,HPos:-1,hasPlacedChest0:0b,hasPlacedChest1:0b,hasPlacedChest2:0b,hasPlacedChest3:0b}]}}}}"#))
+    let chunk = String(#"{DataVersion:1343,Level:{xPos:2,zPos:3,LastUpdate:5L,TerrainPopulated:1b,LightPopulated:1b,InhabitedTime:0L,Sections:[],Entities:[],TileEntities:[{id:"minecraft:chest",x:32,y:1,z:48,Items:[{Slot:0b,id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}},{Slot:1b,id:"minecraft:furnace",Count:1b,tag:{BlockEntityTag:{a:1}}}]},{id:"minecraft:hopper",x:33,y:1,z:48,Items:[{Slot:0b,id:"minecraft:dirt",Count:1b,tag:{BlockEntityTag:{a:1}}}]}]}}"#)
+    let lvl = nbt("level.dat", String(#"{Data:{DataVersion:1343,LevelName:"old",RandomSeed:6L,generatorName:"default",generatorVersion:1,generatorOptions:"",MapFeatures:1b}}"#))
+    add(mut cases, "unresolved-chunk-1343", [lvl, temple, region("region/r.0.0.mca", [(2i64, 3i64, chunk)])], [])
 }

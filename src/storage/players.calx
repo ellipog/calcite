@@ -10,7 +10,7 @@ import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.fs.{Kind, is_file, kind, make_dir_all, metadata, read, remove_dir, set_modified, write}
 import std.time.{DateTime}
-import datafix.fixes.{fix_player}
+import datafix.fixes.{Upgrade, cast_error, upgrade_player_to}
 import protocol.ids.{DATA_VERSION}
 import storage.level.{data_version_or, not_upgraded}
 import storage.problems.{Problems, Step}
@@ -148,32 +148,58 @@ impl PlayerFiles {
     /// `<id>.dat`, or if that isn't a file or can't be read, a copy of it kept as
     /// `<id>_corrupted_` and the time `now`, local, and `<id>.dat_old` read instead. `none` for
     /// a player new to the world, or whose files can't be read, who starts afresh. Data saved in
-    /// an older version than 26.3, or with no `DataVersion`, is upgraded as vanilla upgrades it.
-    pub fn load(self, id: Uuid, name: String, now: DateTime, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? {
+    /// an older version than 26.3, or with no `DataVersion`, is upgraded as vanilla upgrades it,
+    /// outside the try that reads the file, so it fails with what that throws (CAL-739).
+    pub fn load(self, id: Uuid, name: String, now: DateTime, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? ! String {
         let uuid = id.to_string()
-        if let data = self.load_checked("{uuid}.dat", name, mut lines) {
-            return some(data)
+        if let data = self.load_file("{uuid}.dat", name, mut lines) {
+            return some(try self.upgrade(data, "{uuid}.dat", mut lines))
         }
         self.backup(uuid, name, now, mut lines)
-        return self.load_checked("{uuid}.dat_old", name, mut lines)
+        let data = self.load_file("{uuid}.dat_old", name, mut lines) else return none
+        return some(try self.upgrade(data, "{uuid}.dat_old", mut lines))
     }
 
-    // `load_file`, then what it read upgraded from its `DataVersion`, -1 without one, as
-    // `DataFixTypes.PLAYER` upgrades it; read as it is, with `not_upgraded`'s warning, where
-    // Calcite can't.
-    fn load_checked(self, file: String, name: String, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? {
-        let data = self.load_file(file, name, mut lines) else return none
+    // The data read from `file` upgraded from its `DataVersion`, -1 without one, as
+    // `DataFixTypes.PLAYER.updateToCurrentVersion` upgrades it: what the fixer warns of as it
+    // reads the data logged first. Where the data can't be written, `DataFixerUpper.update` logs
+    // why and gives back what it can, which `updateToCurrentVersion` casts to a compound; where a
+    // fix throws, the exception goes on, after what the fixer logged as it threw. Read as it is,
+    // with `not_upgraded`'s warning, where Calcite can't upgrade it (CAL-739).
+    fn upgrade(self, data: own JavaHashMap<String, Tag>, file: String, lines: mut List<Entry>) -> JavaHashMap<String, Tag> ! String {
         let version = data_version_or(data, -1)
         if version >= DATA_VERSION {
-            return some(data)
+            return data
         }
-        let why = match fix_player(data.copy(), version) {
-            ok(some(fixed)) => return some(fixed),
-            ok(none) => String("vanilla's data fixer throws on it"),
-            err(e) => e,
+        var warned = List<String>()
+        let upgraded = match upgrade_player_to(data.copy(), version, DATA_VERSION, mut warned) {
+            ok(u) => u,
+            err(why) => {
+                lines.push(not_upgraded(join(self.folder, file), version, why))
+                return data
+            },
         }
-        lines.push(not_upgraded(join(self.folder, file), version, why))
-        return some(data)
+        for w in warned {
+            lines.push(Entry.warn(w.copy()))
+        }
+        return match upgraded {
+            Upgrade.Fixed(fixed) => fixed,
+            Upgrade.Logged(error, given) => {
+                lines.push(Entry.error(error))
+                match given {
+                    Tag.Compound(c) => c,
+                    other => {
+                        fail cast_error(other)
+                    },
+                }
+            },
+            Upgrade.Threw(said, e) => {
+                if let error = said {
+                    lines.push(Entry.error(error))
+                }
+                fail e
+            },
+        }
     }
 
     /// Writes the data of the player `id`, named `name` in the lines, as `save` writes it: to a

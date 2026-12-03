@@ -89,7 +89,7 @@ final class WorldFolderProbe implements Probe {
 
     @Override
     public int version() {
-        return 5;
+        return 6;
     }
 
     // Logs as `PlayerAdvancements` and `ServerStatsCounter` log, for the parts of them run here.
@@ -245,9 +245,20 @@ final class WorldFolderProbe implements Probe {
                             // As the server makes it as it starts, which makes `players/data`.
                             players = new PlayerDataStorage(a, DataFixers.getDataFixer());
                         }
-                        Optional<CompoundTag> tag = players.load(new NameAndId(id, player));
+                        // `load` upgrades what it read outside its try, so what that throws goes
+                        // on, to the login (CAL-739).
+                        Optional<CompoundTag> tag = Optional.empty();
+                        String thrown = null;
+                        try {
+                            tag = players.load(new NameAndId(id, player));
+                        } catch (RuntimeException e) {
+                            thrown = e.toString();
+                        }
                         lines.write(out);
-                        if (tag.isEmpty()) {
+                        if (thrown != null) {
+                            out.writeByte(2);
+                            text(out, lines.normal(thrown));
+                        } else if (tag.isEmpty()) {
                             out.writeByte(0);
                         } else {
                             out.writeByte(1);

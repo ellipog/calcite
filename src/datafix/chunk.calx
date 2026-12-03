@@ -13,7 +13,7 @@ import datafix.blocks.{fix_block_state_between, rename_block_between}
 import datafix.chunk_flattening.{fix_starts, leaf_distances, palette_chunk, protochunk, rename_heightmaps}
 import datafix.early.{inject_beds}
 import datafix.names.{name_read_items}
-import datafix.fixes.{Run, UNREAD, be_id, be_states, block_entity, entity_list, entity_states, fix_keys, forget_marks, reversed, schema_version, strip_unread}
+import datafix.fixes.{Run, UNREAD, be_id, be_states, block_entity, entity_list, entity_states, fix_keys, forget_marks, reversed, schema_version, strip_marks, strip_unread}
 import datafix.util.{bool_or, int_or, namespaced, rename, string_at, take_compound, take_list}
 import java.number.{parse_int}
 import nbt.tag.{Tag}
@@ -59,14 +59,15 @@ fn merged(a: List<i32>, b: List<i32>) -> List<i32> {
 /// it: as it is if it's as new, else with `context` beside it while the fixes run, as vanilla's
 /// `__context`, and 26.3's `DataVersion` after. `none` where vanilla's fixer throws, which the
 /// server reports as a crash, and as it was given, with 26.3's `DataVersion`, where a fix's
-/// result is an error.
-pub fn fix_chunk(given: own JavaHashMap<String, Tag>, from: i32, context: ChunkContext) -> JavaHashMap<String, Tag>? ! String {
-    return try fix_chunk_to(given, from, context, DATA_VERSION)
+/// result is an error. What vanilla logs at WARN as it reads the chunk is added to `warned`
+/// (CAL-737).
+pub fn fix_chunk(given: own JavaHashMap<String, Tag>, from: i32, context: ChunkContext, warned: mut List<String>) -> JavaHashMap<String, Tag>? ! String {
+    return try fix_chunk_to(given, from, context, DATA_VERSION, mut warned)
 }
 
 /// `fix_chunk`, upgrading to data version `to` instead of 26.3's, as `upgradeChunkTag` does with
 /// a target, which 1493's file fix of legacy structures gives.
-pub fn fix_chunk_to(given: own JavaHashMap<String, Tag>, version: i32, context: ChunkContext, to: i32) -> JavaHashMap<String, Tag>? ! String {
+pub fn fix_chunk_to(given: own JavaHashMap<String, Tag>, version: i32, context: ChunkContext, to: i32, warned: mut List<String>) -> JavaHashMap<String, Tag>? ! String {
     if version >= to {
         return some(given)
     }
@@ -98,6 +99,7 @@ pub fn fix_chunk_to(given: own JavaHashMap<String, Tag>, version: i32, context: 
             chunk_parts(mut r, mut root, false)
         }
         chunk_rule(mut r, mut root, context.dimension)
+        warned.extend(r.logged())
         marked = marked or r.marked
         if r.fails {
             var kept = original.copy()
@@ -117,7 +119,13 @@ pub fn fix_chunk_to(given: own JavaHashMap<String, Tag>, version: i32, context: 
         states_in(mut root, "block_entities", from, be_states)
         states_in(mut root, "entities", from, entity_states)
     }
-    if marked {
+    if to < DATA_VERSION {
+        // Short of the fixes that use them, the entities' marks are still in the chunk
+        // (CAL-740).
+        if let Tag.Compound(stripped) = strip_marks(Tag.Compound(root.copy())) {
+            root = stripped
+        }
+    } else if marked {
         if let Tag.Compound(stripped) = strip_unread(Tag.Compound(root.copy())) {
             root = stripped
         }
@@ -144,8 +152,9 @@ fn states_in(m: mut JavaHashMap<String, Tag>, key: str, from: i32, f: fn(own Tag
 
 /// An entity chunk saved at data version `from`, upgraded as `EntityStorage` upgrades it: each of
 /// its `Entities`, and 26.3's `DataVersion` after; as it was given, with that version, where a
-/// fix's result is an error.
-pub fn fix_entity_chunk(given: own JavaHashMap<String, Tag>, version: i32) -> JavaHashMap<String, Tag>? ! String {
+/// fix's result is an error. What vanilla logs at WARN as it reads the chunk is added to
+/// `warned` (CAL-737).
+pub fn fix_entity_chunk(given: own JavaHashMap<String, Tag>, version: i32, warned: mut List<String>) -> JavaHashMap<String, Tag>? ! String {
     if version >= DATA_VERSION {
         return some(given)
     }
@@ -161,6 +170,7 @@ pub fn fix_entity_chunk(given: own JavaHashMap<String, Tag>, version: i32) -> Ja
         var r = Run { key: key, from: from, first: first }
         first = false
         entity_list(mut r, mut root, "Entities")
+        warned.extend(r.logged())
         marked = marked or r.marked
         if r.fails {
             var kept = original.copy()
@@ -513,7 +523,7 @@ fn chunk_rule(r: mut Run, root: mut JavaHashMap<String, Tag>, dimension: String)
         overreaching_ticks(mut root)
     } else if k == 29700 {
         structures_become_configured(mut root)
-        name_chunk_items(mut root, 2970)
+        name_chunk_items(mut r, mut root, 2970)
     } else if k == 30770 {
         if not bool_or(root, "isLightOn", false) {
             delete_light(mut root)
@@ -554,8 +564,9 @@ fn chunk_rule(r: mut Run, root: mut JavaHashMap<String, Tag>, dimension: String)
 // The items in a chunk's entities and block entities given the names their hook gives as they're
 // read, as 1451.1's `ChunkPalettedStorageFix`, 1466's `ChunkToProtochunkFix` and 2970's
 // `StructuresBecomeConfiguredFix` write the chunk and read it again (`writeFixAndRead`) in the
-// schema of data version `schema`.
-fn name_chunk_items(m: mut JavaHashMap<String, Tag>, schema: i32) {
+// schema of data version `schema`, with what the hook logs added to the run's warnings
+// (CAL-737).
+fn name_chunk_items(r: mut Run, m: mut JavaHashMap<String, Tag>, schema: i32) {
     for key in ["Entities", "TileEntities", "entities", "block_entities"] {
         match m.remove(key) {
             some(Tag.List(items)) => {
@@ -564,7 +575,7 @@ fn name_chunk_items(m: mut JavaHashMap<String, Tag>, schema: i32) {
                     out.push(match e {
                         Tag.Compound(c) => {
                             var cc = c.copy()
-                            name_read_items(mut cc, schema, true)
+                            name_read_items(mut cc, schema, true, mut r.warnings)
                             Tag.Compound(cc)
                         },
                         other => other.copy(),
@@ -588,12 +599,12 @@ fn older_level(r: mut Run, l: mut JavaHashMap<String, Tag>) {
         if not palette_chunk(mut l) {
             r.throws = true
         }
-        name_chunk_items(mut l, 1451)
+        name_chunk_items(mut r, mut l, 1451)
     } else if k == 14660 {
         if not protochunk(mut l) {
             r.throws = true
         }
-        name_chunk_items(mut l, 1466)
+        name_chunk_items(mut r, mut l, 1466)
     } else if k == 14840 {
         rename_heightmaps(mut l)
     } else if k == 14880 or k == 14920 {

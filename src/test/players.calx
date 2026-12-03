@@ -1,12 +1,13 @@
 /// Checks `storage.players` on a world of its own: a player's data saved, saved again with the
-/// first kept as `.dat_old`, read back, a broken one copied aside with its time, and the line
-/// for a save with nowhere to go. The rig's `world_folder` probe checks reading against vanilla.
+/// first kept as `.dat_old`, read back, a broken one copied aside with its time, older data
+/// upgraded and data the fixer fails on (CAL-739), and the line for a save with nowhere to go.
+/// The rig's `world_folder` probe checks reading against vanilla.
 module test.players
 
 import java.uuid.{Uuid}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, Tag}
-import server.log.{Entry}
+import server.log.{Entry, Level}
 import std.fs.{list, metadata, read, remove_dir_all, set_modified, temp_dir, write}
 import std.time.{DateTime, Timestamp}
 import storage.players.{PlayerFiles, saved_position}
@@ -28,6 +29,54 @@ fn player(points: i32) -> Tag {
 fn health(found: JavaHashMap<String, Tag>?) -> String {
     let tags = found else return String("none")
     return tags["Health"].to_snbt()
+}
+
+// Data vanilla's fixer fails on, saved and read back, as the `world_folder` cases
+// player-upgrade-* have vanilla's `load` give it (CAL-739): what a fix throws goes on, after the
+// item stack hook's warning; a locator bar icon the fixer gives back, logged, isn't a compound;
+// and an item's entity's that 4996's fix can't write is logged as it throws.
+fn failed_upgrades(players: PlayerFiles, id: Uuid, name: String, now: DateTime) {
+    var merges = List<String>()
+    for _ in 0..8 {
+        merges.push(String("mergeToMap called with not a map: 5"))
+    }
+    let failing: List<(str, str, String)> = [
+        (#"{DataVersion:100,Inventory:[{Slot:1b,id:"minecraft:stone",Count:1b,tag:{BlockEntityTag:{a:1}}},{Slot:0b,id:"minecraft:spawn_egg",Count:1b,tag:{EntityTag:{id:"Pig",UUID:"x"}}}]}"#,
+         "java.lang.IllegalArgumentException: Invalid UUID string: x", String("[WARN Unable to resolve BlockEntity for ItemStack: minecraft:stone]")),
+        (#"{DataVersion:4189,locator_bar_icon:5}"#,
+         "java.lang.ClassCastException: class net.minecraft.nbt.IntTag cannot be cast to class net.minecraft.nbt.CompoundTag (net.minecraft.nbt.IntTag and net.minecraft.nbt.CompoundTag are in unnamed module of loader 'app')", "[ERROR {merges.join("; ")}]"),
+        (#"{DataVersion:4423,Inventory:[{Slot:0b,id:"minecraft:pig_spawn_egg",count:1,components:{"minecraft:entity_data":{id:"minecraft:pig",locator_bar_icon:1}}}]}"#,
+         "java.lang.RuntimeException: Could not write the object in Pot decoration structure fix", String("[ERROR Not a map: 1]")),
+    ]
+    for (saved, thrown, logged) in failing {
+        var lines = List<Entry>()
+        players.save(id, name, parse_compound(String(saved))!, mut lines)
+        match players.load(id, name, now, mut lines) {
+            ok(_) => panic("{saved}: read"),
+            err(e) => check(e, String(thrown), "what upgrading {saved} threw"),
+        }
+        check(levelled(lines), logged, "what upgrading {saved} logged")
+    }
+    // A parrot's icon on its shoulder: logged, and the data read as it was.
+    var lines = List<Entry>()
+    let shoulder = #"{DataVersion:4423,Health:4.0f,ShoulderEntityLeft:{id:"minecraft:parrot",locator_bar_icon:1}}"#
+    players.save(id, name, parse_compound(String(shoulder))!, mut lines)
+    let kept = players.load(id, name, now, mut lines)! else panic("no parrot's player")
+    check(Tag.Compound(kept).to_snbt(), String(shoulder), "the parrot's player")
+    check(levelled(lines), "[ERROR Not a map: 1]", "what upgrading the parrot's player logged")
+}
+
+fn levelled(lines: List<Entry>) -> String {
+    var out = String()
+    for e in lines {
+        let level = match e.level {
+            Level.Warn => "WARN",
+            Level.Error => "ERROR",
+            _ => "INFO",
+        }
+        out.push_str("[{level} {e.message}]")
+    }
+    return out
 }
 
 fn shown(lines: List<Entry>) -> String {
@@ -85,12 +134,12 @@ fn main() {
     var lines = List<Entry>()
 
     // New to the world.
-    check(health(players.load(id, name, now, mut lines)), "none", "a new player")
+    check(health(players.load(id, name, now, mut lines)!), "none", "a new player")
 
     // Saved, then saved again: the first is kept, and no new file is left.
     players.save(id, name, player(20), mut lines)
     players.save(id, name, player(7), mut lines)
-    check(health(players.load(id, name, now, mut lines)), "7", "the player's data")
+    check(health(players.load(id, name, now, mut lines)!), "7", "the player's data")
     var accounter = Accounter.unlimited()
     let old = read_compressed(join(players.folder, String("069a79f4-44e9-4726-a5be-fca90e38aaf5.dat_old")), mut accounter)!
     check(old["Health"].to_snbt(), "20", "the data before")
@@ -103,7 +152,7 @@ fn main() {
     write(current, [1, 2, 3])!
     let then = Timestamp { unix_ms: 1700000000000 }
     set_modified(current, then)!
-    check(health(players.load(id, name, now, mut lines)), "20", "the fallback")
+    check(health(players.load(id, name, now, mut lines)!), "20", "the fallback")
     check(shown(lines), "[Failed to load player data for Notch]", "the fallback's line")
     let copy = join(players.folder, String("069a79f4-44e9-4726-a5be-fca90e38aaf5_corrupted_2026-10-31_01-02-03.dat"))
     let kept = read(copy)!
@@ -117,7 +166,7 @@ fn main() {
         Tag.Compound(m) => m,
         _ => panic("not a compound"),
     }), mut lines)
-    let upgraded = players.load(id, name, now, mut lines) else panic("no player")
+    let upgraded = players.load(id, name, now, mut lines)! else panic("no player")
     check(Tag.Compound(upgraded).to_snbt(), String(#"{DataVersion:4311,Inventory:[{Slot:9b,count:2,id:"minecraft:stone"},{count:1,id:"minecraft:dirt"}],equipment:{chest:{count:1,id:"minecraft:elytra"}}}"#), "an upgraded player")
     check(shown(lines), "", "an upgraded player's lines")
 
@@ -126,7 +175,7 @@ fn main() {
     var old_tags = JavaHashMap<String, Tag>()
     old_tags.insert(String("Health"), Tag.Int(3))
     players.save(id, name, Tag.Compound(old_tags), mut lines)
-    check(health(players.load(id, name, now, mut lines)), "3", "an old player")
+    check(health(players.load(id, name, now, mut lines)!), "3", "an old player")
     check(shown(lines), "", "an old player's lines")
 
     // From before the flattening, each upgraded to what vanilla's fixer gives (CAL-688): 1.10's
@@ -144,10 +193,11 @@ fn main() {
     ]
     for (saved, want) in old_players {
         players.save(id, name, parse_compound(String(saved))!, mut lines)
-        let loaded = players.load(id, name, now, mut lines) else panic("no player from before the flattening")
+        let loaded = players.load(id, name, now, mut lines)! else panic("no player from before the flattening")
         check(Tag.Compound(loaded).to_snbt(), String(want), "a player from before the flattening")
     }
     check(shown(lines), "", "the lines of players from before the flattening")
+    failed_upgrades(players, id, name, now)
 
     // Nowhere to save: vanilla's warning.
     lines = List<Entry>()

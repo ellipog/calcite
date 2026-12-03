@@ -20,18 +20,19 @@
 module storage.filefix
 
 import datafix.chunk.{ChunkContext, fix_chunk_to}
-import datafix.fixes.{Upgrade, fix_level, upgrade_level_to, upgrade_player_to}
+import datafix.fixes.{Upgrade, cast_error, fix_level, upgrade_level_to, upgrade_player_to}
 import datafix.saved.{fix_saved_data}
 import datafix.util.{string_at}
-import datafix.world_gen.{fix_world_gen_settings}
-import nbt.tag.{Accounter, Tag, read_unnamed}
+import datafix.world_gen.{fix_world_gen_settings, settings_fixed_between}
+import nbt.tag.{Accounter, Tag}
 import protocol.ids.{DATA_VERSION, game_version}
 import server.log.{Entry}
 import std.c.{CLibrary}
 import std.crypto.{random_bytes}
 import std.env.{os}
 import std.fs.{FsError, Kind, is_file, kind, make_dir, read, read_text, remove_dir, remove_dir_all, remove_file, rename, separator, walk, write, write_text}
-import storage.region.{Compression, Stored, encode, file_name, index_of, region_of, stored_in, unpack}
+import storage.region.{Compression, ReadError, Stored, encode, file_name, index_of, region_of, stored_in, unpack}
+import storage.regions.{read_root}
 import storage.world.{WorldFolder, exception, exists, gzipped, join, read_gzipped}
 import world.pos.{ChunkPos}
 
@@ -625,6 +626,8 @@ fn legacy_structures(tree: mut Tree, lines: mut List<Entry>) ! Failure {
             let from = version_of(root)
             let fixed = match fix_saved_data(String("structure_feature_indices"), root, from, 1493) {
                 ok(some(f)) => f,
+                // No fix of structure features up to 1493 throws, nor does vanilla's on the odd
+                // files the `legacy-structures-*` cases give it (CAL-740).
                 ok(none) => {
                     fail Failure.Other("Unimplemented: legacy structures' data/{s}.dat, on which vanilla's data fixer throws")
                 },
@@ -734,14 +737,26 @@ fn store_structures(tree: mut Tree, folder: List<String>, structures: List<Legac
             if let stored = stored_in(bytes, index) {
                 if let chunk = try read_chunk(data.pos, stored, mut lines) {
                     let from = version_of(chunk)
-                    let upgraded = match fix_chunk_to(chunk, from, ChunkContext { dimension: context.dimension.copy(), generator: context.generator.copy() }, 1493) {
-                        ok(some(c)) => c,
-                        ok(none) => {
-                            fail Failure.Other("Unimplemented: a chunk on which vanilla's data fixer throws as 1493's file fix of legacy structures upgrades it")
-                        },
-                        err(e) => {
-                            fail Failure.Other(if e.starts_with("Unimplemented") { e } else { "Unimplemented: {e}" })
-                        },
+                    // What the fixer logs as it reads the chunk, such as `V99.addNames`' warning,
+                    // as it upgrades it (CAL-737).
+                    var warned = List<String>()
+                    var fixed: JavaHashMap<String, Tag>? = none
+                    var unported: String? = none
+                    match fix_chunk_to(chunk, from, ChunkContext { dimension: context.dimension.copy(), generator: context.generator.copy() }, 1493, mut warned) {
+                        ok(c) => fixed = c,
+                        err(e) => unported = some(e),
+                    }
+                    for w in warned {
+                        lines.push(Entry.warn(w.copy()))
+                    }
+                    if let e = unported {
+                        fail Failure.Other(if e.starts_with("Unimplemented") { e } else { "Unimplemented: {e}" })
+                    }
+                    // What the fixer throws, `upgradeChunkTag` reports as a crash, `Updated
+                    // chunk`, which ends the chunk's future, and waiting on it throws that on,
+                    // wrapped, so the upgrade stops with the world as it was (CAL-740).
+                    let upgraded = fixed else {
+                        fail Failure.Other(String("java.util.concurrent.CompletionException: net.minecraft.ReportedException: Updated chunk"))
                     }
                     var root = upgraded
                     var level = compound_at(root, "Level")
@@ -782,24 +797,47 @@ fn store_structures(tree: mut Tree, folder: List<String>, structures: List<Legac
     }
 }
 
-// A chunk's data as `RegionFileStorage.read` reads it, or `none` if it can't be read; what
-// vanilla's reading throws, which fails the fix, Calcite doesn't port.
+// A chunk's data as `RegionFileStorage.read` reads it, or `none` where the region file has none
+// or `getChunkDataInputStream` gives none, with what it logs. What the read throws, data that
+// doesn't inflate or isn't NBT, or a root that isn't a compound, fails the fix (CAL-740).
 fn read_chunk(pos: ChunkPos, stored: Stored, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? ! Failure {
     let raw = match unpack(pos, stored, mut lines) {
         ok(some(r)) => r,
         ok(none) => return none,
         err(e) => {
-            fail Failure.Other("Unimplemented: a chunk that can't be read ({e.exception}: {e.message}) as 1493's file fix of legacy structures reads it")
+            fail unreadable(pos, e, mut lines)
         },
     }
-    var at: usize = 0
-    var accounter = Accounter.unlimited()
-    return match read_unnamed(raw, mut at, mut accounter) {
+    return match read_root(raw) {
         ok(Tag.Compound(c)) => some(c),
-        _ => {
-            fail Failure.Other(String("Unimplemented: a chunk that isn't a compound as 1493's file fix of legacy structures reads it"))
+        ok(_) => none,
+        err(e) => {
+            fail unreadable(pos, e, mut lines)
         },
     }
+}
+
+// What `IOWorker.loadAsync` does with what reading a chunk threw: logs it and throws it on, which
+// ends the chunk's future, and waiting on that throws it on, wrapped (CAL-740).
+fn unreadable(pos: ChunkPos, e: ReadError, lines: mut List<Entry>) -> Failure {
+    lines.push(Entry.warn("Failed to read chunk [{pos.x}, {pos.z}]"))
+    let name = java_class(e.exception)
+    let thrown = if e.message.is_empty() { name } else { "{name}: {e.message}" }
+    return Failure.Other("java.util.concurrent.CompletionException: {thrown}")
+}
+
+// The full name of the exception a read throws, by the simple name `ReadError` gives it.
+fn java_class(simple: String) -> String {
+    let package = if simple == "ZipException" {
+        "java.util.zip"
+    } else if simple.starts_with("Nbt") or simple == "ReportedNbtException" {
+        "net.minecraft.nbt"
+    } else if simple == "IllegalArgumentException" {
+        "java.lang"
+    } else {
+        "java.io"
+    }
+    return "{package}.{simple}"
 }
 
 // `DimensionStorageFileFix`.
@@ -945,7 +983,7 @@ fn read_level(tree: Tree, target: i32, lines: mut List<Entry>) -> JavaHashMap<St
 fn level_fixed(data: own JavaHashMap<String, Tag>, from: i32, to: i32) -> JavaHashMap<String, Tag> ! Failure {
     return match upgrade_level_to(data, from, to) {
         ok(Upgrade.Fixed(c)) => c,
-        ok(Upgrade.Threw(e)) => {
+        ok(Upgrade.Threw(_, e)) => {
             fail Failure.Other(e)
         },
         ok(Upgrade.Logged(error, _)) => {
@@ -996,7 +1034,7 @@ fn level_to_saved_data(tree: mut Tree, lines: mut List<Entry>) ! Failure {
         let from = version_of(content)
         let fixed = match w {
             Tag.Compound(m) => match fix_world_gen_settings(m, from, 4772) {
-                ok(some(f)) => f,
+                ok(some(f)) => Tag.Compound(f),
                 ok(none) => {
                     fail Failure.Other(String("net.minecraft.nbt.NbtFormatException: Unable load old custom worlds."))
                 },
@@ -1004,11 +1042,20 @@ fn level_to_saved_data(tree: mut Tree, lines: mut List<Entry>) ! Failure {
                     fail Failure.Other(e)
                 },
             },
-            _ => {
-                fail Failure.Other(String("Unimplemented: world generation settings that aren't a compound, which vanilla's file fixer upgrades"))
+            other => {
+                // `DataFixTypes.WORLD_GEN_SETTINGS.update` on a `Dynamic` doesn't cast: where a
+                // fix reaches the settings, DataFixerUpper can't read them as a map, logs why and
+                // gives them back, and they're written as they are (CAL-740).
+                if from < 2551 {
+                    fail Failure.Other(String("Unimplemented: world generation settings that aren't a compound, saved before 2551, which vanilla's file fixer upgrades"))
+                }
+                if settings_fixed_between(from, 4772) {
+                    lines.push(Entry.error("Not a map: {other.to_snbt()}"))
+                }
+                other
             },
         }
-        try write_saved(mut tree, "data/minecraft/world_gen_settings.dat", Tag.Compound(fixed), 4772)
+        try write_saved(mut tree, "data/minecraft/world_gen_settings.dat", fixed, 4772)
     }
     try extract(mut tree, mut content, "world_clocks", "data/minecraft/world_clocks.dat")
     try write_level(mut tree, content, 4772)
@@ -1044,11 +1091,22 @@ fn player_uuid(tree: mut Tree, p: own Tag, lines: mut List<Entry>) -> Tag ! Fail
             fail not_compound(other)
         },
     }
-    // From its own data version, -1 without one.
+    // From its own data version, -1 without one. What the fixer logs as it reads the data, such
+    // as `V99.addNames`' warning, comes first, those before a fix that throws too (CAL-737).
     let from = version_of(m)
-    let fixed = match upgrade_player_to(m, from, 4772) {
-        ok(Upgrade.Fixed(f)) => f,
-        ok(Upgrade.Logged(error, data)) => {
+    var warned = List<String>()
+    let upgraded = match upgrade_player_to(m, from, 4772, mut warned) {
+        ok(u) => u,
+        err(e) => {
+            fail Failure.Other(e)
+        },
+    }
+    for w in warned {
+        lines.push(Entry.warn(w.copy()))
+    }
+    let fixed = match upgraded {
+        Upgrade.Fixed(f) => f,
+        Upgrade.Logged(error, data) => {
             // `DataFixerUpper.update` logs why the data couldn't be written and goes on with what
             // it gives back: the data as it was, or the locator bar icon 4424's fix made its
             // remainder, which has no `UUID` either (CAL-726).
@@ -1060,12 +1118,12 @@ fn player_uuid(tree: mut Tree, p: own Tag, lines: mut List<Entry>) -> Tag ! Fail
                 },
             }
         },
-        ok(Upgrade.Threw(e)) => {
+        Upgrade.Threw(said, e) => {
             // What a fix throws goes through `fix`, which lets it through, and the upgrade stops
-            // with the world as it was (CAL-726).
-            fail Failure.Other(e)
-        },
-        err(e) => {
+            // with the world as it was (CAL-726), after what the fixer logged as it threw.
+            if let error = said {
+                lines.push(Entry.error(error))
+            }
             fail Failure.Other(e)
         },
     }
@@ -1082,8 +1140,7 @@ fn player_uuid(tree: mut Tree, p: own Tag, lines: mut List<Entry>) -> Tag ! Fail
 // `NbtUtils.addDataVersion` can't set its version, and `CompressedNbt.writeFile` casts it to a
 // compound, so the upgrade stops with the world as it was (CAL-722).
 fn not_compound(t: Tag) -> Failure {
-    let class = t.class_name()
-    return Failure.Other("java.lang.ClassCastException: class net.minecraft.nbt.{class} cannot be cast to class net.minecraft.nbt.CompoundTag (net.minecraft.nbt.{class} and net.minecraft.nbt.CompoundTag are in unnamed module of loader 'app')")
+    return Failure.Other(cast_error(t))
 }
 
 // `ReenableSpectatorsGenerateChunksInHardcoreWorldsFileFix`: a hardcore world that was played
