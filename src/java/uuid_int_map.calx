@@ -1,0 +1,288 @@
+/// fastutil's `Object2IntOpenHashMap` of UUIDs (8.5.18), as a warden's anger at those it lost
+/// track of needs it, `AngerManagement.angerByUuid` (CAL-715): the UUIDs kept by open addressing
+/// on their mixed `hashCode`, grown and shrunk as fastutil does, iterated down the table with the
+/// entries a removal wraps past the iterator's start last, and streamed up it, so that they come
+/// out in the order vanilla's do. It has no null key, which no UUID is.
+module java.uuid_int_map
+
+import java.object_set.{array_size, max_fill, mix}
+
+/// `UUID.hashCode`: the high and low halves of its two longs' xor, xored.
+pub fn uuid_hash(u: (i64, i64)) -> i32 {
+    let (most, least) = u
+    let hilo = most ^ least
+    return i32.wrap(hilo >> 32) ^ i32.wrap(hilo)
+}
+
+/// An `Object2IntOpenHashMap<UUID>` at a load factor of 0.75; `UuidIntMap()` is one made for
+/// none, `Object2IntOpenHashMap(0)`, its table made as it's first used.
+pub struct UuidIntMap {
+    keys: List<(i64, i64)?> = List<(i64, i64)?>()
+    values: List<i32> = List<i32>()
+    n: i32 = 0
+    // The table's length as it was made, `minN`, which it never shrinks below.
+    min_n: i32 = 0
+    mask: i32 = 0
+    max_fill: i32 = 0
+    size: i32 = 0
+}
+
+/// Where an iteration of a `UuidIntMap` is, its `MapIterator`: the place it's at, going down the
+/// table, how many entries are left, and the keys removals moved past its start, `wrapped`, which
+/// it comes to once it's below 0.
+pub struct UuidIntIter {
+    pos: i32
+    c: i32
+    wrapped: List<(i64, i64)> = List<(i64, i64)>()
+}
+
+impl UuidIntMap {
+    /// `Object2IntOpenHashMap(expected)`.
+    pub fn with_expected(expected: i32) -> UuidIntMap {
+        var m = UuidIntMap()
+        m.made(array_size(expected, 0.75f32))
+        return m
+    }
+
+    // A table `n` long, as it's made.
+    fn made(mut self, n: i32) {
+        self.keys = List<(i64, i64)?>()
+        self.values = List<i32>()
+        for _ in 0..n + 1 {
+            self.keys.push(none)
+            self.values.push(0)
+        }
+        self.n = n
+        self.min_n = n
+        self.mask = n - 1
+        self.max_fill = max_fill(n, 0.75f32)
+    }
+
+    // Made for none where it isn't yet.
+    fn ready(mut self) {
+        if self.n == 0 {
+            self.made(array_size(0, 0.75f32))
+        }
+    }
+
+    // Where `k`'s probe starts.
+    fn slot(self, k: (i64, i64)) -> i32 {
+        return mix(uuid_hash(k)) & self.mask
+    }
+
+    // The place of `k`, if it's there.
+    fn find(self, k: (i64, i64)) -> i32? {
+        if self.n == 0 {
+            return none
+        }
+        var pos = self.slot(k)
+        while let at = self.keys[usize.wrap(pos)] {
+            if at == k {
+                return some(pos)
+            }
+            pos = (pos + 1) & self.mask
+        }
+        return none
+    }
+
+    pub fn len(self) -> usize {
+        return usize.wrap(self.size)
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.size == 0
+    }
+
+    pub fn contains(self, k: (i64, i64)) -> bool {
+        return self.find(k) != none
+    }
+
+    /// `put`: a key that's there takes `v` in its place; a new one goes at the end of its run, and
+    /// the table's grown once it's past `maxFill`.
+    pub fn put(mut self, k: (i64, i64), v: i32) {
+        self.ready()
+        var pos = self.slot(k)
+        while let at = self.keys[usize.wrap(pos)] {
+            if at == k {
+                self.values[usize.wrap(pos)] = v
+                return
+            }
+            pos = (pos + 1) & self.mask
+        }
+        self.keys[usize.wrap(pos)] = some(k)
+        self.values[usize.wrap(pos)] = v
+        let before = self.size
+        self.size += 1
+        if before >= self.max_fill {
+            let grown = array_size(self.size + 1, 0.75f32)
+            self.rehash(grown)
+        }
+    }
+
+    /// `removeInt`: its value, 0 where it wasn't there; the keys after it in its run shifted back,
+    /// `shiftKeys`, and a table grown past the one it was made with, over 16 long and under a
+    /// quarter of its `maxFill` used, halved.
+    pub fn remove_int(mut self, k: (i64, i64)) -> i32 {
+        let pos = self.find(k) else return 0
+        let v = self.values[usize.wrap(pos)]
+        self.size -= 1
+        self.shift_keys(pos)
+        if self.n > self.min_n and self.size < self.max_fill / 4 and self.n > 16 {
+            let halved = self.n / 2
+            self.rehash(halved)
+        }
+        return v
+    }
+
+    // `shiftKeys`: the place `from` emptied, each key after it in its run that may move back is
+    // moved into the gap, which moves to where it was, till the run ends.
+    fn shift_keys(mut self, from: i32) {
+        var pos = from
+        loop {
+            let last = pos
+            pos = (pos + 1) & self.mask
+            var moved = false
+            while let curr = self.keys[usize.wrap(pos)] {
+                let home = self.slot(curr)
+                let back = if last <= pos { last >= home or home > pos } else { last >= home and home > pos }
+                if back {
+                    self.keys[usize.wrap(last)] = some(curr)
+                    self.values[usize.wrap(last)] = self.values[usize.wrap(pos)]
+                    moved = true
+                    break
+                }
+                pos = (pos + 1) & self.mask
+            }
+            if not moved {
+                self.keys[usize.wrap(last)] = none
+                return
+            }
+        }
+    }
+
+    // `rehash`: every entry, from the top of the table down, put in a table `n` long.
+    fn rehash(mut self, n: i32) {
+        let mask = n - 1
+        var keys = List<(i64, i64)?>()
+        var values = List<i32>()
+        for _ in 0..n + 1 {
+            keys.push(none)
+            values.push(0)
+        }
+        var i = self.n
+        for _ in 0..self.size {
+            i -= 1
+            while self.keys[usize.wrap(i)] == none {
+                i -= 1
+            }
+            let k = self.keys[usize.wrap(i)] ?? (0i64, 0i64)
+            var pos = mix(uuid_hash(k)) & mask
+            while keys[usize.wrap(pos)] != none {
+                pos = (pos + 1) & mask
+            }
+            keys[usize.wrap(pos)] = some(k)
+            values[usize.wrap(pos)] = self.values[usize.wrap(i)]
+        }
+        self.n = n
+        self.mask = mask
+        self.max_fill = max_fill(n, 0.75f32)
+        self.keys = keys
+        self.values = values
+    }
+
+    /// The entries in a stream's order, its `EntrySpliterator`'s: up the table.
+    pub fn stream(self) -> List<((i64, i64), i32)> {
+        var out = List<((i64, i64), i32)>()
+        for pos in 0..self.n {
+            if let k = self.keys[usize.wrap(pos)] {
+                out.push((k, self.values[usize.wrap(pos)]))
+            }
+        }
+        return out
+    }
+
+    /// An iteration of its entries, `object2IntEntrySet().iterator()`.
+    pub fn iter(self) -> UuidIntIter {
+        return UuidIntIter { pos: self.n, c: self.size }
+    }
+
+    /// `nextEntry`: the place of the next entry, down the table, then of those removals moved past
+    /// its start; none once there are no more.
+    pub fn next(self, it: mut UuidIntIter) -> i32? {
+        if it.c == 0 {
+            return none
+        }
+        it.c -= 1
+        loop {
+            it.pos -= 1
+            if it.pos < 0 {
+                let k = it.wrapped[usize.wrap(-it.pos - 1)]
+                var p = self.slot(k)
+                while self.keys[usize.wrap(p)] != some(k) {
+                    p = (p + 1) & self.mask
+                }
+                return some(p)
+            }
+            if self.keys[usize.wrap(it.pos)] != none {
+                return some(it.pos)
+            }
+        }
+    }
+
+    /// The key at `p`, a place `next` gave.
+    pub fn key_at(self, p: i32) -> (i64, i64) {
+        return self.keys[usize.wrap(p)] ?? (0i64, 0i64)
+    }
+
+    /// The value at `p`, a place `next` gave.
+    pub fn value_at(self, p: i32) -> i32 {
+        return self.values[usize.wrap(p)]
+    }
+
+    /// The entry at `p` takes `v`, `setValue`.
+    pub fn set_value_at(mut self, p: i32, v: i32) {
+        self.values[usize.wrap(p)] = v
+    }
+
+    /// The iterator's `remove` of the entry `next` last gave, at `p`: one on the table shifted
+    /// out as the iterator shifts, the keys that wrap past its start kept for it to come to; one
+    /// it came to among those, removed as `remove` removes it, which may halve the table.
+    pub fn remove_at(mut self, it: mut UuidIntIter, p: i32) {
+        if it.pos < 0 {
+            let k = it.wrapped[usize.wrap(-it.pos - 1)]
+            _ = self.remove_int(k)
+            return
+        }
+        self.iter_shift(mut it, p)
+        self.size -= 1
+    }
+
+    // The iterator's `shiftKeys`: as `shift_keys`, a key moved back from past the table's end to
+    // above where it's emptied kept among `wrapped`, as the iterator's gone by there.
+    fn iter_shift(mut self, it: mut UuidIntIter, from: i32) {
+        var pos = from
+        loop {
+            let last = pos
+            pos = (pos + 1) & self.mask
+            var moved: (i64, i64)? = none
+            while let curr = self.keys[usize.wrap(pos)] {
+                let home = self.slot(curr)
+                let back = if last <= pos { last >= home or home > pos } else { last >= home and home > pos }
+                if back {
+                    moved = some(curr)
+                    break
+                }
+                pos = (pos + 1) & self.mask
+            }
+            let k = moved else {
+                self.keys[usize.wrap(last)] = none
+                return
+            }
+            if pos < last {
+                it.wrapped.push(k)
+            }
+            self.keys[usize.wrap(last)] = some(k)
+            self.values[usize.wrap(last)] = self.values[usize.wrap(pos)]
+        }
+    }
+}

@@ -4,6 +4,7 @@
 module world.warden
 
 import nbt.tag.{Tag}
+import java.uuid_int_map.{UuidIntMap}
 import world.uuids.{uuid_of, uuid_tag}
 
 /// `AngerManagement.MAX_ANGER`.
@@ -40,49 +41,66 @@ pub const SUSPECT_AWAY: i32 = 1
 pub const SUSPECT_GONE: i32 = 2
 
 /// `AngerManagement`: its suspects, sorted, their anger in each, the anger by UUID of those it
-/// lost track of, in the order it came by them, the highest anger as its sort found it, and the
-/// ticks till it looks up those by UUID again, `conversionDelay`, which vanilla draws from 0 to 2
-/// from a random of its thread's own, here 2.
+/// lost track of, `angerByUuid`, in a hash map's order (CAL-715), the highest anger as its sort
+/// found it, and the ticks till it looks up those by UUID again, `conversionDelay`, which
+/// vanilla draws from 0 to 2 from a random of its thread's own, here 2.
 pub struct Anger {
     pub suspects: List<Suspect> = List<Suspect>()
-    pub by_uuid: List<((i64, i64), i32)> = List<((i64, i64), i32)>()
+    pub by_uuid: UuidIntMap = UuidIntMap()
     pub highest: i32 = 0
     pub conversion_delay: i32 = 2
 }
 
 impl Anger {
-    /// `AngerManagement.codec`'s: `suspects`, each its `uuid` and `anger`.
+    /// `AngerManagement.codec`'s: `suspects`, each its `uuid` and `anger` at least 0, put by
+    /// UUID in a map made for as many, a later one of a UUID in place of the earlier. Read
+    /// leniently, `lenientOptionalFieldOf`: one that isn't so, or a field that isn't a list,
+    /// leaves none (CAL-715).
     pub fn from_tag(tag: Tag) -> Anger {
-        var out = Anger {}
-        let Tag.Compound(m) = tag else return out
+        let Tag.Compound(m) = tag else return Anger {}
         if not m.contains("suspects") {
-            return out
+            return Anger {}
         }
-        let Tag.List(items) = m["suspects"].copy() else return out
+        let Tag.List(items) = m["suspects"].copy() else return Anger {}
+        var pairs = List<((i64, i64), i32)>()
         for item in items {
-            let Tag.Compound(c) = item else continue
-            let uuid = uuid_of(c, "uuid") else continue
+            let Tag.Compound(c) = item else return Anger {}
+            let uuid = uuid_of(c, "uuid") else return Anger {}
             if not c.contains("anger") {
-                continue
+                return Anger {}
             }
             let anger = c["anger"].number_int() ?? -1
             if anger < 0 {
-                continue
+                return Anger {}
             }
-            out.by_uuid.push((uuid, anger))
+            pairs.push((uuid, anger))
+        }
+        var by_uuid = UuidIntMap.with_expected(i32.wrap(pairs.len()))
+        for (uuid, anger) in pairs {
+            by_uuid.put(uuid, anger)
+        }
+        return Anger { by_uuid: by_uuid }
+    }
+
+    /// The UUIDs of those it lost track of, in the map's order.
+    pub fn kept_uuids(self) -> List<(i64, i64)> {
+        var out = List<(i64, i64)>()
+        for (uuid, _) in self.by_uuid.stream() {
+            out.push(uuid)
         }
         return out
     }
 
-    /// As it's saved, `createUuidAngerPairs`: its suspects, then those by UUID; none at all where
-    /// there are none, the field's default left out.
+    /// As it's saved, `createUuidAngerPairs`: its suspects, then those by UUID as the map streams
+    /// them, up its table (CAL-715); none at all where there are none, the field's default left
+    /// out.
     pub fn to_tag(self) -> Tag {
         var m = JavaHashMap<String, Tag>()
         var list = List<Tag>()
         for s in self.suspects {
             list.push(pair_tag(s.uuid, s.anger))
         }
-        for (uuid, anger) in self.by_uuid {
+        for (uuid, anger) in self.by_uuid.stream() {
             list.push(pair_tag(uuid, anger))
         }
         if not list.is_empty() {
@@ -122,17 +140,7 @@ impl Anger {
             self.sort()
             return now
         }
-        var anger = by.min(MAX_ANGER)
-        var k = 0usize
-        while k < self.by_uuid.len() {
-            let (uuid, kept) = self.by_uuid[k]
-            if uuid == who.uuid {
-                anger += kept
-                _ = self.by_uuid.remove(k)
-                break
-            }
-            k += 1
-        }
+        let anger = by.min(MAX_ANGER) + self.by_uuid.remove_int(who.uuid)
         self.suspects.push(Suspect { id: who.id, uuid: who.uuid, player: who.player, anger: anger })
         self.sort()
         return anger
@@ -147,34 +155,33 @@ impl Anger {
     }
 
     /// `AngerManagement.tick`'s start: where it's time, those kept by UUID that `found` has, as
-    /// suspects again, `convertFromUuids`, then those kept by UUID calmer by 1, gone at 1.
+    /// suspects again in the map's iteration order, `convertFromUuids`, then those kept by UUID
+    /// calmer by 1, gone at 1, each taken out as the map's iterator takes it (CAL-715).
     pub fn tick_kept(mut self, found: List<Suspect>) {
         self.conversion_delay -= 1
         if self.conversion_delay <= 0 {
-            var kept = List<((i64, i64), i32)>()
-            for (uuid, anger) in self.by_uuid {
-                var back = false
+            var it = self.by_uuid.iter()
+            while let p = self.by_uuid.next(mut it) {
+                let uuid = self.by_uuid.key_at(p)
                 for f in found {
                     if f.uuid == uuid {
-                        self.suspects.push(Suspect { id: f.id, uuid: uuid, player: f.player, anger: anger })
-                        back = true
+                        self.suspects.push(Suspect { id: f.id, uuid: uuid, player: f.player, anger: self.by_uuid.value_at(p) })
+                        self.by_uuid.remove_at(mut it, p)
                         break
                     }
                 }
-                if not back {
-                    kept.push((uuid, anger))
-                }
             }
-            self.by_uuid = kept
             self.conversion_delay = 2
         }
-        var calmer = List<((i64, i64), i32)>()
-        for (uuid, anger) in self.by_uuid {
-            if anger > 1 {
-                calmer.push((uuid, anger - 1))
+        var it = self.by_uuid.iter()
+        while let p = self.by_uuid.next(mut it) {
+            let anger = self.by_uuid.value_at(p)
+            if anger <= 1 {
+                self.by_uuid.remove_at(mut it, p)
+            } else {
+                self.by_uuid.set_value_at(p, anger - 1)
             }
         }
-        self.by_uuid = calmer
     }
 
     /// `AngerManagement.tick`'s rest, `state` what became of each suspect, by its place: each
@@ -188,7 +195,7 @@ impl Anger {
             if s.anger > 1 and st == SUSPECT_VALID {
                 kept.push(Suspect { id: s.id, uuid: s.uuid, player: s.player, anger: s.anger - 1 })
             } else if s.anger > 1 and st == SUSPECT_AWAY {
-                self.by_uuid.push((s.uuid, s.anger - 1))
+                self.by_uuid.put(s.uuid, s.anger - 1)
             }
         }
         self.suspects = kept
