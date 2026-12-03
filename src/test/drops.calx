@@ -24,6 +24,7 @@ import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import rig.registries.{load_vanilla}
 import server.level.{Dropped, Level}
+import server.play.{damage_types_of}
 import world.chunk.{BlockStates}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
@@ -32,9 +33,9 @@ import registry.registries.{Registries}
 import world.digging.{enchanted_value, value_effect}
 import world.drops.{get_drops, loot_table_of}
 import world.mob.{charge_duration, charging_sounds}
-import world.damage.{DamageTypes}
+import world.damage.{DamageTypes, resists}
 import world.living.{after_absorb, after_magic_absorb, armor_share}
-import world.loot.{Attacked, EffectCursor, Loot, LootEntity, LootParams, PostAttack, context_int, distance_holds, enchanted_amount, equipment_drop_chance, hit_block_until, item_entity_value, mob_experience, post_attack_effects, post_attack_until, random_sequence, roll_table, spawned_effects, spawned_until, weapon_effects, worn_amount, worn_immune}
+import world.loot.{Attacked, EffectCursor, Loot, LootEntity, LootParams, PostAttack, context_int, distance_holds, enchanted_amount, equipment_drop_chance, hit_block_until, item_entity_value, item_filtered_value, mob_experience, post_attack_effects, post_attack_until, random_sequence, roll_table, spawned_effects, spawned_until, weapon_effects, worn_amount, worn_immune}
 import world.random_sequences.{RandomSequences}
 import worldgen.facts.{Facts}
 
@@ -818,7 +819,73 @@ fn main() {
     resumed(f, level, r.copy())
     charged(loot, loaded.items.value.copy())
     loyal(f, level, loot, loaded.items.value.copy())
+    contexts(f, level, loot, loaded.items.value.copy(), r.copy())
+    struck(f, mut level, loot, r.copy())
     println("ok")
+}
+
+// Damage type tags the bits don't keep (CAL-675), as the world's registry has them: a lightning
+// bolt of `#is_lightning` and an arrow not; magic, thorns and an explosion of
+// `#avoids_guardian_thorns` and a player's attack not; an explosion of
+// `#always_hurts_ender_dragons`; a tag the registry hasn't matching nothing; vanilla's own,
+// without a registry, knowing those and not another. And a turtle's table, which tests
+// `#is_lightning` of what killed it, a bowl as lightning kills it and none as an arrow does,
+// with nothing missing.
+fn struck(f: Facts, level: mut Level, loot: Loot, given: own Registries) {
+    let types = damage_types_of(given)
+    let lightning = types.id("lightning_bolt")
+    let arrow = types.id("arrow")
+    let tagged: List<(str, str, bool)> = [
+        ("lightning_bolt", "minecraft:is_lightning", true),
+        ("arrow", "minecraft:is_lightning", false),
+        ("magic", "minecraft:avoids_guardian_thorns", true),
+        ("thorns", "minecraft:avoids_guardian_thorns", true),
+        ("explosion", "minecraft:avoids_guardian_thorns", true),
+        ("player_attack", "minecraft:avoids_guardian_thorns", false),
+        ("explosion", "minecraft:always_hurts_ender_dragons", true),
+        ("arrow", "minecraft:always_hurts_ender_dragons", false),
+        ("mace_smash", "minecraft:mace_smash", true),
+        ("arrow", "rig:nothing", false),
+    ]
+    let plain = DamageTypes.vanilla()
+    for (kind, tag, want) in tagged {
+        let got = types.in_tag(types.id(kind), String(tag))
+        if got != some(want) {
+            panic("{kind} in {tag}: {got}, want {want}")
+        }
+        if tag != "rig:nothing" and plain.in_tag(plain.id(kind), String(tag)) != some(want) {
+            panic("{kind} in vanilla's {tag}")
+        }
+    }
+    if plain.in_tag(plain.id("arrow"), String("rig:nothing")) != none {
+        panic("vanilla's types know a tag they haven't")
+    }
+    // `damage_resistant` of `#is_lightning` resists a lightning bolt and not an arrow.
+    let resistant = parse(String("\{types:\"#minecraft:is_lightning\"\}"))!
+    if not resists(some(resistant.copy()), types, lightning) or resists(some(resistant), types, arrow) {
+        panic("damage_resistant of #is_lightning")
+    }
+    for (kind, bowl) in [(lightning, true), (arrow, false)] {
+        let table = String("minecraft:entities/turtle")
+        let params = LootParams { origin: some((0.5, -60.0, 0.5)), this_entity: true, this: some(LootEntity { kind: String("minecraft:turtle") }), damage_source: true, damage_tags: some(types.tags_of(kind)), damage_kind: kind }
+        let sequence = random_sequence(loot, table.copy()) ?? panic("{table} has no sequence")
+        var random = level.lend_sequence(sequence.copy()) ?? panic("no sequence {sequence}")
+        var missing = List<String>()
+        let stacks = roll_table(loot, f, level, mut random, params, table.copy(), mut missing)
+        level.give_back_sequence(sequence, random)
+        for m in missing {
+            panic("{table}: missing {m}")
+        }
+        var dropped = false
+        for s in stacks {
+            if let Tag.Compound(m) = s.copy() ?? Tag.End {
+                dropped = dropped or (m.contains("id") and m["id"] == Tag.Str(String("minecraft:bowl")))
+            }
+        }
+        if dropped != bowl {
+            panic("a turtle killed by {types.names[usize.wrap(kind)]}: a bowl {dropped}, want {bowl}")
+        }
+    }
 }
 
 // A trident's loyalty as `getTridentReturnToOwnerAcceleration` has it (CAL-547): loyalty III's
@@ -946,6 +1013,58 @@ fn resumed(f: Facts, level: Level, given: own Registries) {
     }
 }
 
+// Value effects tested in their contexts (CAL-675): infinity's `ammo_use`, which asks the ammo be
+// an arrow, in the ammo's item context, `item_filtered_value`, 0 of an arrow and 1 of a spectral
+// arrow; and a pack's, mending made one, `projectile_piercing` that asks the ammo be a spectral
+// arrow, 2 of one and none of an arrow, and `projectile_spread` that asks a sure chance and its
+// shooter be a skeleton, in the shooter's context, `item_entity_value`, 10 for a skeleton and none
+// for a zombie, the chance drawn from the level's random and nothing from the shooter's.
+fn contexts(f: Facts, level: Level, loot: Loot, items: ItemCodecs, given: own Registries) {
+    let infinite = items.stack(parse(String("\{id:\"minecraft:bow\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:infinity\":1\}\}\}"))!, false) ?? panic("no bow")
+    let arrow = items.stack(parse(String("\{id:\"minecraft:arrow\",count:1\}"))!, false) ?? panic("no arrow")
+    let spectral = items.stack(parse(String("\{id:\"minecraft:spectral_arrow\",count:1\}"))!, false) ?? panic("no spectral arrow")
+    var missing = List<String>()
+    var random = TapedRandom.new(0)
+    let kept = item_filtered_value(loot, f, level, mut random, infinite.copy(), "minecraft:ammo_use", arrow.copy(), 1.0f32, mut missing)
+    let used = item_filtered_value(loot, f, level, mut random, infinite.copy(), "minecraft:ammo_use", spectral.copy(), 1.0f32, mut missing)
+    if kept != 0.0f32 or used != 1.0f32 {
+        panic("infinity's ammo_use: {kept} of an arrow, {used} of a spectral arrow")
+    }
+    let piercing = "\"minecraft:projectile_piercing\":[\{requirements:\{type:\"minecraft:match_tool\",predicate:\{items:\"minecraft:spectral_arrow\"\}\},effect:\{type:\"minecraft:add\",value:2.0f\}\}]"
+    let spread = "\"minecraft:projectile_spread\":[\{requirements:\{type:\"minecraft:all_of\",terms:[\{type:\"minecraft:random_chance\",chance:1.0f\},\{type:\"minecraft:entity_properties\",entity:\"this\",predicate:\{\"minecraft:entity_type\":\"minecraft:skeleton\"\}\}]\},effect:\{type:\"minecraft:add\",value:10.0f\}\}]"
+    let wear = "\"minecraft:item_damage\":[\{requirements:\{type:\"minecraft:random_chance\",chance:1.0f\},effect:\{type:\"minecraft:add\",value:2.0f\}\}]"
+    let (made, pack) = mended_as(given, "{piercing},{spread},{wear}")
+    let mended = sword(made, "\"minecraft:mending\":1")
+    let pierced = item_filtered_value(pack, f, level, mut random, mended.copy(), "minecraft:projectile_piercing", spectral, 0.0f32, mut missing)
+    let unpierced = item_filtered_value(pack, f, level, mut random, mended.copy(), "minecraft:projectile_piercing", arrow, 0.0f32, mut missing)
+    if pierced != 2.0f32 or unpierced != 0.0f32 {
+        panic("a pack's piercing: {pierced} of a spectral arrow, {unpierced} of an arrow")
+    }
+    for (kind, want) in [("minecraft:skeleton", 10.0f32), ("minecraft:zombie", 0.0f32)] {
+        let shooter = LootParams { origin: some((0.5, -60.0, 0.5)), this_entity: true, this: some(LootEntity { kind: String(kind) }) }
+        var levels = TapedRandom.new(0)
+        levels.tape(String("l"))
+        var theirs = TapedRandom.new(0)
+        theirs.tape(String("t"))
+        let got = item_entity_value(pack, f, level, mut levels, mut theirs, mended.copy(), "minecraft:projectile_spread", shooter, 0.0f32, mut missing)
+        if got != want or levels.take_lines().is_empty() or not theirs.take_lines().is_empty() {
+            panic("a pack's spread for {kind}: {got}, want {want}")
+        }
+    }
+    // A pack's `item_damage` that asks a sure chance, which `digging.holds` can't test, adds 2 to
+    // a wear of 1 as the server tests it in the stack's item context, the chance drawn from the
+    // level's random (CAL-675); `enchanted_value`, without the loot, leaves it.
+    var levels = TapedRandom.new(0)
+    levels.tape(String("l"))
+    let worn = item_filtered_value(pack, f, level, mut levels, mended.copy(), "minecraft:item_damage", mended.copy(), 1.0f32, mut missing)
+    if worn != 3.0f32 or levels.take_lines().is_empty() or enchanted_value(mended.copy(), "minecraft:item_damage", 1, made, mut levels) != 1 {
+        panic("a pack's item_damage: {worn}, want 3")
+    }
+    for m in missing {
+        panic("contexts: missing {m}")
+    }
+}
+
 // The effects `found`, each whom it's done to and what, in short, as `resumed` checks them.
 fn shown(found: List<PostAttack>) -> String {
     var parts = List<String>()
@@ -1032,6 +1151,24 @@ fn maced(f: Facts, level: Level, loot: Loot, items: ItemCodecs) {
     let plain = items.stack(parse(String("\{id:\"minecraft:mace\",count:1\}"))!, false) ?? panic("no plain mace")
     if not weapon_effects(loot, f, level, mut random, plain, "minecraft:armor_effectiveness", context("minecraft:zombie", true), mut missing).is_empty() {
         panic("a plain mace had armor effects")
+    }
+    // Wielded by a zombie against a player, `mob_damage_context`'s shape, and fired at a zombie
+    // in an arrow's context, nothing causing it but the arrow, breach is found the same (CAL-675).
+    let player = LootEntity { kind: String("minecraft:player") }
+    let zombie = LootEntity { kind: String("minecraft:zombie") }
+    let arrow = LootEntity { kind: String("minecraft:arrow") }
+    let hits = [
+        LootParams { origin: some((0.5, -60.0, 0.5)), this_entity: true, this: some(player), damage_source: true, attacker: some(zombie.copy()), direct_attacker: some(zombie.copy()), direct: true },
+        LootParams { origin: some((0.5, -60.0, 0.5)), this_entity: true, this: some(zombie), damage_source: true, attacker: some(arrow.copy()), direct_attacker: some(arrow), direct: true },
+    ]
+    for params in hits {
+        let wielded = weapon_effects(loot, f, level, mut random, mace.copy(), "minecraft:armor_effectiveness", params, mut missing)
+        if wielded.len() != 1usize or wielded[0].1 != 4 {
+            panic("breach in another's hit: {wielded.len()} effects")
+        }
+    }
+    for m in missing {
+        panic("mace: missing {m}")
     }
 }
 
