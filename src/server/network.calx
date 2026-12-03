@@ -82,7 +82,7 @@ import server.rpc.{Admin, IpBan, Operator, Run as RpcRun, Setting, UserBan, Valu
 import server.sending.{Outbox, Sending, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter}
-import server.play.{environment_with, World, WorldState, component_of as text_of, damage_types_of, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
+import server.play.{environment_with, World, WorldState, component_of as text_of, damage_types_of, entity_tag_kinds, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{EntityDone, EntityJobs}
 import server.saving.{Save, Saving}
 import server.waypoints.{Beacon, Told, Waypoints, receives, transmits}
@@ -225,7 +225,7 @@ import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_o
 import world.anvil.{Anvil, anvil_result, valid_name}
 import world.grindstone.{crafting_enchantments, enchantments_type, levels_of, set_component}
 import world.enchanting.{upgrade}
-import world.menu.{BookPlaced, PICKUP, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, add_item, holds_own, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
+import world.menu.{BookPlaced, PICKUP, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, add_item, holds_own, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
 import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots}
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, types_of, village_types}
@@ -15102,6 +15102,14 @@ impl Network {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
+        // A spectator's refused a container block whose loot's yet to be made, its loot table still
+        // there, `RandomizableContainerBlockEntity.canOpen`, nothing made of it:
+        // `container.spectatorCantOpen` in red over their hotbar, `ServerPlayer.openMenu` (CAL-708).
+        // A chest vehicle's refused before this, `open_boat_chest` (CAL-730).
+        if con.player.mode == GameType.Spectator and self.loot_unmade(d, o) {
+            self.send(mut con, ClientboundSystemChat { content: Component.translatable("container.spectatorCantOpen", []).colored("red"), overlay: true }, State.Play)
+            return
+        }
         if not o.locks.is_empty() and con.player.mode != GameType.Spectator and not self.unlocks(con, o.locks) {
             self.send(mut con, ClientboundSystemChat { content: Component.translatable(String("container.isLocked"), [o.title.copy()]), overlay: true }, State.Play)
             let (lx, ly, lz) = o.locked_at
@@ -15151,6 +15159,22 @@ impl Network {
         // `inventory_changed` for each stack of the player's inventory (CAL-164).
         self.listen_container(mut con)
         self.send_container(mut con)
+    }
+
+    // Whether any of the blocks the opening `o` in the level `d` opens has a loot table it's yet to
+    // be filled from (CAL-708), where they're a `RandomizableContainerBlockEntity`: a chest's, a
+    // barrel's, a shulker box's, a dispenser's, a dropper's, a hopper's or a crafter's, an ender
+    // chest's none. A chest vehicle's is `open_boat_chest`'s (CAL-730).
+    fn loot_unmade(self, d: usize, o: Opening) -> bool {
+        if o.ender or not [CHEST_MENU, SHULKER_MENU, DISPENSER_MENU, HOPPER_MENU, CRAFTER_MENU].contains(o.kind) {
+            return false
+        }
+        for p in o.parts {
+            if loot_table_of(self.levels[d].block_entity_tag(p.x, p.y, p.z)) != none {
+                return true
+            }
+        }
+        return false
     }
 
     // Whether the player's main hand holds each of `locks`, `LockCode.unlocksWith`, an item
@@ -22001,6 +22025,21 @@ impl Network {
                     self.post_by_entity(d, "minecraft:entity_dismount", at, by)
                 }
                 return all
+            },
+            Shown.Outgrown((v, width)) => {
+                // A mob grown up in a boat that's no wider, off it as `Shown.Dismount` has it,
+                // `AgeableMob.ageBoundaryReached` (CAL-708).
+                var all = es
+                if all.list.vehicle_of(id) != some(v) {
+                    return all
+                }
+                let boat = all.list.lend_boat(v) else return all
+                let roomy = width < boat.body.width
+                all.list.give_back_boat(boat)
+                if roomy {
+                    return all
+                }
+                return self.show_one(all, d, id, Shown.Dismount(v))
             },
             Shown.Ejected => {
                 // `ejectPassengers` of the mob (CAL-487), last first: each off it, `stopRiding`,
@@ -35153,6 +35192,10 @@ impl Network {
             lf.piglin_weapons = item_tag_names(r.value, "piglin_preferred_weapons")
             lf.wither_disliked = item_tag_names(r.value, "wither_skeleton_disliked_weapons")
             lf.eggs = item_tag_names(r.value, "eggs")
+            // What a golden dandelion doesn't lock the age of, as the world's packs say (CAL-708).
+            if let kinds = entity_tag_kinds(r.value, "cannot_be_age_locked") {
+                lf.age_unlockable = kinds
+            }
         }
         if let e = unread {
             self.logs.push(Entry.warn("The sulfur cube archetypes don't read: {e}"))
@@ -40363,10 +40406,10 @@ impl Network {
     // `spawnFire(4)`; the lightning rod under it struck, `powerLightningRod`; the copper under it
     // scraped, `clearCopperOnLightningStrike`; and `LIGHTNING_STRIKE` where it is (CAL-275). As a
     // flash comes: fire at it again, `spawnFire(0)`. While it lasts: what's
-    // alive in its box struck. Gone: the players within 256 of it told, `LIGHTNING_STRIKE`, which
-    // Calcite doesn't do yet. Gone below the world as its tick began, `onBelowWorld`'s `discard`,
-    // its removal sent then, before the rest of its tick, which goes on, the game event its own
-    // though its level no longer has it (CAL-732).
+    // alive in its box struck. Gone: the players within 256 of it told,
+    // `CriteriaTriggers.LIGHTNING_STRIKE`, `lightning_strike_for` (CAL-708). Gone below the world
+    // as its tick began, `onBelowWorld`'s `discard`, its removal sent then, before the rest of its
+    // tick, which goes on, the game event its own though its level no longer has it (CAL-732).
     fn bolt_strikes(mut self, es: own LevelEntities, d: usize, due: BoltDue) -> LevelEntities {
         var all = es
         if due.fell {
@@ -42326,6 +42369,7 @@ impl Network {
         let kb = knot.body.bounding_box()
         let held_knot = Held { id: kid, uuid: knot.body.uuid, knot: some(knot.at) }
         let (fx, fy, fz) = knot.at
+        let knot_at = (knot.body.x, knot.body.y, knot.body.z)
         let tied_sound = knot.sound("item.lead.tied")
         all.list.give_back_knot(knot)
         let pose = con.player.entity_data.number(POSE_ID)
@@ -42343,6 +42387,9 @@ impl Network {
         var used = false
         var wear = 0
         var riders = List<i32>()
+        // Its game event, made by the player where it is (CAL-708): `SHEAR` as it's cut free,
+        // `dropAllLeashConnections`, else `BLOCK_ATTACH` as leashes are tied to it or taken from it.
+        var knot_event: str? = none
         if item == "minecraft:shears" {
             let mobs = all.list.leashed_to(kid, false, 0u64, leash_area(kb))
             for m in mobs {
@@ -42354,6 +42401,7 @@ impl Network {
                 sounds.push(EntitySound { sound: String("item.shears.snip"), x: f64(fx) + 0.5, y: f64(fy) + 0.5, z: f64(fz) + 0.5, volume: 1.0f32, pitch: 1.0f32, source: PLAYERS })
                 used = true
                 wear = 1
+                knot_event = some("minecraft:shear")
             }
         }
         if not used {
@@ -42385,6 +42433,7 @@ impl Network {
                     sounds.push(s)
                 }
                 used = true
+                knot_event = some("minecraft:block_attach")
             }
         }
         self.put_entities(d, all)
@@ -42398,6 +42447,9 @@ impl Network {
         if wear > 0 {
             self.send_level_events_with(d, mut con)
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, wear)
+        }
+        if let event = knot_event {
+            self.post_by_player_at(con, event, knot_at)
         }
         if used {
             if let seen = self.entity_looted(d, kid, con) {
@@ -46355,8 +46407,8 @@ impl Network {
     // its rule lets it be now, `canSetSpawn`, `setRespawnPosition`, which tells them
     // `block.minecraft.set_spawn` where it's somewhere new; its rule's message where it doesn't
     // let them sleep now, `canSleep`; and out of creative, `block.minecraft.bed.not_safe` where a
-    // monster's within 8 across and 5 up or down of its floor's middle, as every monster Calcite
-    // has keeps a player from resting, `isPreventingPlayerRest`. Then they sleep, `startSleeping`,
+    // monster that keeps them from resting, `isPreventingPlayerRest`, is within 8 across and 5 up
+    // or down of its floor's middle, `monster_near_bed` (CAL-708). Then they sleep, `startSleeping`,
     // their sleep's ticks from 0, the bed's statistic counted, `getSleptInBedStatType`, and,
     // where it set their spawn, `SLEPT_IN_BED`; `sleep.not_possible` where the game rule asks
     // more than all of them to sleep; and the level's sleepers counted again.
@@ -46482,10 +46534,11 @@ impl Network {
     }
 
     // `LivingEntity.startSleeping` in the bed at x, y, z, and `ServerPlayer.startSleeping`
-    // (D574): where it's a bed with a height, `getSleepHeight`, they're put on it,
-    // `setPosToBed`; the bed occupied, set and updated; their pose sleeping and where they sleep
-    // set, which their data says; their motion none, `needsSync`; the time since they rested
-    // none, `resetStat`; and they're sent where they are, `teleport`. Whether they lay down.
+    // (D574): where it's a bed with a height, `getSleepHeight`, they get off what they ride,
+    // `stopRiding` (CAL-708), and they're put on it, `setPosToBed`; the bed occupied, set and
+    // updated; their pose sleeping and where they sleep set, which their data says; their motion
+    // none, `needsSync`; the time since they rested none, `resetStat`; and they're sent where they
+    // are, `teleport`. Whether they lay down.
     fn start_sleeping(mut self, con: mut Connection, f: Facts, x: i32, y: i32, z: i32) -> bool {
         let d = con.player.dim
         let state = self.block_at(d, f, x, y, z) else return false
@@ -46499,6 +46552,10 @@ impl Network {
         let height = bed_sleep_height(f, m, self.levels[d], x, y, z)
         self.movement = some(m)
         let h = height else return false
+        // Off what they ride first, `stopRiding` (CAL-708).
+        if con.player.vehicle != none {
+            self.stop_riding_now(d, mut con)
+        }
         self.levels[d].set_bed(x, y, z, true)
         con.player.entity_data.set(POSE_ID, Value.Number(SLEEPING))
         con.player.sleeping = some((x, y, z))
@@ -55963,6 +56020,9 @@ impl Network {
         var heard = List<EntitySound>()
         var riders = List<i32>()
         var tied_to_player = false
+        // The game event of what it did, made by the player, as a mob's (CAL-708): `ENTITY_ACTION`
+        // at the middle of the boat's block, `SHEAR` or `ENTITY_INTERACT` where it is.
+        var boat_event: (str, (f64, f64, f64))? = none
         if secondary {
             var tied = false
             for other in es.list.leashed_to(lead_holder.id, true, lead_holder.object, leash_area(b)) {
@@ -55980,6 +56040,7 @@ impl Network {
                 if let (_, some(s)) = es.list.boat_heard(id, "item.lead.tied") {
                     heard.push(s)
                 }
+                boat_event = some(("minecraft:entity_action", (bx.floor() + 0.5, by.floor() + 0.5, bz.floor() + 0.5)))
             }
         }
         if result == INTERACT_PASS and item == "minecraft:shears" {
@@ -56003,6 +56064,7 @@ impl Network {
                 result = INTERACT_SUCCESS
                 wear = 1
                 heard.push(EntitySound { sound: String("item.shears.snip"), x: bx.floor() + 0.5, y: by.floor() + 0.5, z: bz.floor() + 0.5, volume: 1.0f32, pitch: 1.0f32, source: PLAYERS })
+                boat_event = some(("minecraft:shear", (bx, by, bz)))
             }
         }
         if result == INTERACT_PASS {
@@ -56024,6 +56086,7 @@ impl Network {
                 if let (_, some(s)) = es.list.boat_heard(id, "item.lead.untied") {
                     heard.push(s)
                 }
+                boat_event = some(("minecraft:entity_interact", (bx, by, bz)))
             } else if item == "minecraft:lead" and not by_player {
                 let pose = con.player.entity_data.number(POSE_ID)
                 let player_box = scaled_pose_box(pose, con.player.scale, con.player.x, con.player.y, con.player.z)
@@ -56077,6 +56140,9 @@ impl Network {
         if wear > 0 {
             self.send_level_events_with(d, mut con)
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, wear)
+        }
+        if let (event, at) = boat_event {
+            self.post_by_player_at(con, event, at)
         }
         if let seen = self.entity_looted(d, id, con) {
             let awarded: Tag? = if without_item { none } else { held.copy() }
@@ -56216,8 +56282,8 @@ impl Network {
 
     // `interactWithContainerVehicle` of the chest boat or chest minecart `id` of the level `d` for
     // the player of `con` (CAL-315): `openMenu`, a chest's menu of three rows, `ChestMenu.threeRows`, titled as
-    // the boat's shown, `getDisplayName`, its slots the boat's own; but where it's yet to be
-    // filled from its loot table, none for a spectator, and the table's fill said to be missing.
+    // the boat's shown, `getDisplayName`, its slots the boat's own, filled from its loot table
+    // first where it's yet to be; a spectator's refused one yet to be filled (CAL-730).
     fn open_boat_chest(mut self, con: mut Connection, d: usize, id: i32) {
         var es = self.take_entities(d)
         var kind = String()
@@ -58568,6 +58634,11 @@ impl Network {
         var leash_steps = List<LeashStep>()
         var leash_done: Interaction? = none
         var rides_tied: List<i32> = List<i32>()
+        // The game event `Entity.interact` posts of what it does, made by the player, which
+        // `Mob.interact` follows with none of its own: `ENTITY_ACTION` at the middle of the mob's
+        // block as the player's mobs are tied to it, `SHEAR` where it is as it's cut free or
+        // shorn, and `ENTITY_INTERACT` there as it's let go; none as a lead ties it (CAL-708).
+        var entity_event: (str, (f64, f64, f64))? = none
         if before and secondary and mob.can_be_leashed() and not mob.baby() {
             var tied = false
             for other in es.list.leashed_to(lead_holder.id, true, lead_holder.object, leash_area(mob_box)) {
@@ -58583,6 +58654,7 @@ impl Network {
                 var out = Interaction { result: INTERACT_SERVER, used: false, without_item: true }
                 mob.living.play(mut out.sounds, String("item.lead.tied"), 1.0f32, 1.0f32)
                 leash_done = some(out)
+                entity_event = some(("minecraft:entity_action", (mob.living.body.x.floor() + 0.5, mob.living.body.y.floor() + 0.5, mob.living.body.z.floor() + 0.5)))
             }
         }
         if before and leash_done == none and item == "minecraft:shears" {
@@ -58604,6 +58676,7 @@ impl Network {
                 let (sx, sy, sz) = (mx.floor() + 0.5, my.floor() + 0.5, mz.floor() + 0.5)
                 out.sounds.push(EntitySound { sound: String("item.shears.snip"), x: sx, y: sy, z: sz, volume: 1.0f32, pitch: 1.0f32, source: PLAYERS })
                 leash_done = some(out)
+                entity_event = some(("minecraft:shear", (mx, my, mz)))
             }
         }
         // Shears next, `Entity.interact`, on a mob that carries no one, `canShearEquipment`, by a
@@ -58616,6 +58689,10 @@ impl Network {
             if let items = self.items.take() {
                 sheared_off = mob.shear_equipment(items, con.player.mode == GameType.Creative)
                 self.items = some(items)
+            }
+            // Its `SHEAR` as what it wore's taken off, `shearItem`.
+            if sheared_off != none {
+                entity_event = some(("minecraft:shear", (mob.living.body.x, mob.living.body.y, mob.living.body.z)))
             }
         }
         // Then its own leash (CAL-179): held by the player, let go, its lead dropped unless they
@@ -58640,6 +58717,7 @@ impl Network {
                 var out = Interaction { result: INTERACT_SUCCESS, used: false, without_item: true }
                 mob.living.play(mut out.sounds, String("item.lead.untied"), 1.0f32, 1.0f32)
                 leash_done = some(out)
+                entity_event = some(("minecraft:entity_interact", (mx, my, mz)))
             } else if item == "minecraft:lead" and not by_player {
                 let player_box = scaled_pose_box(pose, con.player.scale, con.player.x, con.player.y, con.player.z)
                 if mob.may_tie_to(player_box, lead_holder.id) {
@@ -58724,6 +58802,8 @@ impl Network {
             }
         }
         let bar_before = mob.living.body.bar_name.copy()
+        // Whether `Entity.interact` took the use, its leashes or its shearing (CAL-708).
+        let by_entity = leash_done != none or sheared_off != none
         var done = if let name = tag_name { mob.named_by(name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary) }
         // A copper golem's waxing's level event, before its sound (CAL-317).
         if let (event, at) = done.level_event {
@@ -58842,6 +58922,10 @@ impl Network {
             }
             top = my + 1.5
         }
+        // The game events it posted as it was used, each made by what it says: an armadillo's
+        // brushing its own `ENTITY_INTERACT`, `brushOffScute`, a sulfur cube's swallowing its own,
+        // a horse's eating its `EAT` (CAL-708).
+        self.post_shown(d, mob.living.take_game_events())
         // Each shorn mob's `SHEAR` where it is, made by the player, after its shearing (CAL-275).
         if done.shorn {
             self.post_by_player_at(con, "minecraft:shear", (mx, my, mz))
@@ -58977,6 +59061,8 @@ impl Network {
         var swings = List<(i32, i32, i32)>()
         // How many of the use's sounds it had played as it showed its first event (CAL-201).
         var lead: usize? = none
+        // A boat it outgrew as it was fed and grew up, `ageBoundaryReached` (CAL-708).
+        var outgrown: (i32, f32)? = none
         for i in 0..mob.living.shown.len() {
             if let Shown.Event(n) = mob.living.shown[i] {
                 events.push(i32(n))
@@ -58986,6 +59072,9 @@ impl Network {
             }
             if let Shown.Swung(s) = mob.living.shown[i] {
                 swings.push(s)
+            }
+            if let Shown.Outgrown(o) = mob.living.shown[i] {
+                outgrown = some(o)
             }
         }
         mob.living.shown.clear()
@@ -58999,6 +59088,11 @@ impl Network {
             if let seen = seen_events {
                 self.send_to_seen(seen, encode_play(op))
             }
+        }
+        if let o = outgrown {
+            let grown = self.take_entities(d)
+            let off = self.show_one(grown, d, id, Shown.Outgrown(o))
+            self.put_entities(d, off)
         }
         // An allay's copy added before its event 18's broadcast, as `duplicateAllay` comes first
         // (CAL-465).
@@ -59248,6 +59342,15 @@ impl Network {
             // Its sounds sent first, to the player too, as vanilla's are as they're played.
             self.send_level_events_with(d, mut con)
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, wear)
+        }
+        // The use's game event, made by the player (CAL-708): `Entity.interact`'s where that took
+        // it; else, where the mob or what was held took it, `ENTITY_INTERACT` where the mob is, as
+        // `Mob.interact` posts it after `checkAndHandleImportantInteractions` or `mobInteract`, and
+        // `Player.interactOn` after the item's own use on it, `interactLivingEntity`.
+        if let (event, at) = entity_event {
+            self.post_by_player_at(con, event, at)
+        } else if not by_entity and done.result != INTERACT_PASS {
+            self.post_by_player_at(con, "minecraft:entity_interact", (mx, my, mz))
         }
         // `PLAYER_INTERACTED_WITH_ENTITY` of what the hand held before the use, where it
         // succeeded, of the mob as it is now (CAL-164); of nothing for a use without the item,
@@ -76174,6 +76277,24 @@ impl Network {
         }
     }
 
+    // The game events `posted` in the level `d`, each made by its own source, as an entity showed
+    // them as it was used, `take_game_events` (CAL-708).
+    fn post_shown(mut self, d: usize, posted: List<(String, (f64, f64, f64), u32?, EventSource, bool)>) {
+        if posted.is_empty() {
+            return
+        }
+        let f = self.block_facts(d) else return
+        for (event, at, state, by, asked) in posted {
+            let (x, y, z) = at
+            self.levels[d].post_asked = asked
+            match post(f, mut self.levels[d], event.copy(), x, y, z, by, state) {
+                ok => {},
+                err(thrown) => self.levels[d].unimplemented(thrown.message),
+            }
+            self.levels[d].post_asked = false
+        }
+    }
+
     // Where the entity `id` of the level `d` is, its box's bottom middle, where it's there.
     fn entity_at(self, d: usize, id: i32) -> (f64, f64, f64)? {
         if d >= self.entities.len() {
@@ -87862,6 +87983,12 @@ fn respawned_player(old: Player, information: ClientInformation, random: own Leg
     if keeps {
         data.set(SCORE, Value.Number(old.entity_data.number(SCORE)))
     }
+    // What sat on their shoulders, whatever else is kept, `restoreFrom`'s `setShoulderEntityLeft`
+    // and `setShoulderEntityRight`, which their data shows: a parrot on one as they leave the End,
+    // or one that sat there within 20 ticks of their death, as `removeEntitiesOnShoulder` leaves it
+    // (CAL-708).
+    data.set(PARROT_LEFT, shoulder_value(old.shoulder_left.copy()))
+    data.set(PARROT_RIGHT, shoulder_value(old.shoulder_right.copy()))
     let (max_health, _) = player_maxes(attributes)
     let health = if keep_all { old.entity_data.float(HEALTH) } else { max_health }
     set_health(mut data, health, max_health)
@@ -87884,7 +88011,7 @@ fn respawned_player(old: Player, information: ClientInformation, random: own Leg
     status.sent_xp = -1
     let inventory = if keeps { old.inventory.copy() } else { Inventory.empty() }
     let selected = if keeps { old.selected } else { 0 }
-    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: old.data.copy(), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker }
+    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: old.data.copy(), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker, shoulder_left: old.shoulder_left.copy(), shoulder_right: old.shoulder_right.copy() }
 }
 
 // What a player's saved data `d` says of their death (D427): the ticks they've been dead,
@@ -90368,20 +90495,20 @@ fn shoulder_variant(tag: Tag?) -> i32? {
     return some(if v < 0 { 0 } else if v > 4 { 4 } else { v })
 }
 
+// What sits on a shoulder, `tag`, as a player's data shows it, `extractParrotVariant`: a parrot's
+// variant, an `OptionalInt`, written one more, or none, written 0 (CAL-201).
+fn shoulder_value(tag: Tag?) -> Value {
+    return match shoulder_variant(tag) {
+        some(v) => Value.Number(v + 1),
+        none => Value.Empty,
+    }
+}
+
 // What's on the player `con`'s shoulders shown, `setShoulderParrotLeft` and
-// `setShoulderParrotRight`: each a parrot's variant, an `OptionalInt`, written one more, or none,
-// written 0 (CAL-201).
+// `setShoulderParrotRight`, `shoulder_value` (CAL-201).
 fn show_shoulders(con: mut Connection) {
-    let left = match shoulder_variant(con.player.shoulder_left.copy()) {
-        some(v) => Value.Number(v + 1),
-        none => Value.Empty,
-    }
-    let right = match shoulder_variant(con.player.shoulder_right.copy()) {
-        some(v) => Value.Number(v + 1),
-        none => Value.Empty,
-    }
-    con.player.entity_data.set(PARROT_LEFT, left)
-    con.player.entity_data.set(PARROT_RIGHT, right)
+    con.player.entity_data.set(PARROT_LEFT, shoulder_value(con.player.shoulder_left.copy()))
+    con.player.entity_data.set(PARROT_RIGHT, shoulder_value(con.player.shoulder_right.copy()))
 }
 
 // The loot context of the armor stand `stand`'s hurt by `attacker`, as `mob_on_mob_context` has
