@@ -73,7 +73,7 @@ import server.configuration.{Configuration, strip_color, update_tags}
 import server.layout.{Layout, Placed}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, Heard, Level, LevelEvent, LightChanges, LevelParticles, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, region_about, section_key}
 import server.link.{FileRead, InPass, Input, Link, Report}
-import server.functions.{Function, FunctionFiles, instantiate, read_function, stamped}
+import server.functions.{Function, FunctionFiles, Unmade, instantiate, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, WorkGate, gate_ack, gated}
 import server.log.{Entry, Look}
 import server.pregen.{Choice, Run, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
@@ -37520,10 +37520,12 @@ impl Network {
     }
 
     // `EntityDataAccessor.setData` on the entity `id` of the level `d`, which isn't a player
-    // (D823): `Entity.load` onto it as it is, then its UUID put back, as a mob, an armor stand, an
-    // item, an end crystal, an orb, a cloud, a fireball, TNT, an eye, an arrow or a thrown item reads
-    // its tag (CAL-165); an item left empty discarded, as its `readAdditionalSaveData`
-    // discards it, its removal sent at once. Calcite says it can't yet change another's.
+    // (D823): `Entity.load` onto it as it is, then its UUID put back, as each kind reads its tag
+    // (CAL-165): a mob, an armor stand, an item, an end crystal, an orb, a cloud, a fireball, a
+    // falling block, a boat, a minecart, TNT, an eye, an arrow, a thrown item, evoker fangs, a
+    // hanging entity, a leash knot, lightning, an ominous item spawner, a marker, an interaction
+    // or a display; an item left empty discarded, as its `readAdditionalSaveData` discards it,
+    // its removal sent at once (CAL-750).
     fn entity_data_set(mut self, d: usize, id: i32, data: own Tag) ! Failure {
         let Tag.Compound(given) = data else return
         // Its item stacks as vanilla's codecs read them (CAL-330).
@@ -40155,7 +40157,7 @@ impl Network {
                             // The display itself `@s`, though it isn't in its level yet (CAL-515).
                             self.pending_pick = some(prop_picking(p))
                             var resolved: Component? = none
-                            match self.resolve_text(source, text.copy(), none, 0) {
+                            match self.resolve_for_source(source, text.copy()) {
                                 ok(c) => resolved = some(c),
                                 err(_) => {},
                             }
@@ -61136,7 +61138,7 @@ impl Network {
     // logged and fails, `io_failure`. Otherwise `commands.datapack.create.success` goes to the
     // source and the admins, and it gives 1.
     fn create_pack(mut self, source: Source, id: String, description: Component) -> i32 ! Failure {
-        let resolved = try self.resolve_text(source, description, source.entity, 0)
+        let resolved = try self.resolve_for_source(source, description)
         let shown = Component.literal(id.copy())
         let setup = self.world.packs_setup.copy() else fail Failure.alone(Component.translatable("commands.datapack.create.io_failure", [shown]))
         if not valid_pack_id(id) {
@@ -61869,9 +61871,9 @@ impl Network {
     // `data`, `DataCommands` (CAL-165): the NBT of an entity, a block entity or a command storage
     // compound, read whole or by a path, merged into, changed at a path, or taken from, each
     // failure vanilla's. A `modify`'s source is found before its target, as vanilla's lambda
-    // finds them. A player's data can't be changed, as in vanilla, and a block entity's can't
-    // yet. A storage compound is changed in place, as vanilla changes the one `get` gives, so
-    // what a change made on the way stays where it fails.
+    // finds them. A player's data can't be changed, as in vanilla; a block entity's is loaded
+    // onto it, `data_write`. A storage compound is changed in place, as vanilla changes the one
+    // `get` gives, so what a change made on the way stays where it fails.
     fn data_command(mut self, source: Source, action: own DataAction) -> i32 ! Failure {
         match action {
             DataAction.Merge(target, nbt) => {
@@ -62875,8 +62877,10 @@ impl Network {
                         }
                     },
                     err(f) => {
-                        self.trace_error(f)
+                        // Forked, `ContextChain.runModifier` gives no sources for it and throws
+                        // nothing, so `handleError` neither traces nor tells it (CAL-750).
                         if not forked {
+                            self.trace_error(f)
                             self.command_failed(s, f)
                             return
                         }
@@ -62975,7 +62979,9 @@ impl Network {
 
     // `ExecuteCommand.execute` (CAL-165, D566, D567): the plan's end run by `s`, what it gives,
     // or that it failed, told its callback, as `runExecutable` tells it before the failure's
-    // told; which, but where it's forked, it is.
+    // told; which, but where it's forked, it is. Forked, `runExecutable` throws nothing and
+    // gives 1 where it ran and 0 where it failed, which the trace has as what it returned, with
+    // no `[E]` line (CAL-750).
     fn execute_run(mut self, s: Source, plan: usize, modifiers: u8) ! Failure {
         self.quota -= 1
         var result = 0
@@ -62997,22 +63003,26 @@ impl Network {
             },
         }
         try self.callback(s.callback, failure == none, result)
+        let forked = modifiers & FORKED != 0
+        let at_depth = self.queue_depth
+        let input = self.plans[plan].input.copy()
         if let f = failure {
-            self.trace_error(f)
-            if modifiers & FORKED == 0 {
+            if forked {
+                self.trace_return(at_depth, input, 0)
+            } else {
+                self.trace_error(f)
                 self.command_failed(s, f)
             }
         } else {
-            let at_depth = self.queue_depth
-            let input = self.plans[plan].input.copy()
-            self.trace_return(at_depth, input, result)
+            self.trace_return(at_depth, input, if forked { 1 } else { result })
         }
     }
 
     // `function` and `return`, run as `s` (D567), as their custom executors run: `function`'s
     // failure told `s`, but where it's forked, and its callback told it failed,
-    // `WithErrorHandling`; `return` telling `s`'s callback and the frame's what it returns, or
-    // that it fails, then throwing away the rest of the frame.
+    // `WithErrorHandling`, which catches only a `CommandSyntaxException`, so what else is thrown
+    // goes on up, `thrown` (CAL-750); `return` telling `s`'s callback and the frame's what it
+    // returns, or that it fails, then throwing away the rest of the frame.
     fn run_custom(mut self, s: Source, plan: usize, modifiers: u8, frame: usize) ! Failure {
         let end = self.plans[plan].end.copy()
         let ExecuteEnd.Run(run) = end else return
@@ -63021,6 +63031,9 @@ impl Network {
                 match self.queue_functions(s, id, tag, args, modifiers, frame) {
                     ok => {},
                     err(f) => {
+                        if f.thrown {
+                            fail f
+                        }
                         self.trace_error(f)
                         if modifiers & FORKED == 0 {
                             self.command_failed(s, f)
@@ -63155,7 +63168,9 @@ impl Network {
     // `instantiateAndQueueFunctions` (D567, D568): the function, made with what it's given, its
     // call queued for `s` in `frame`. A macro function's made with its arguments, which it must
     // have, `missing_arguments`, as `instantiate` makes it, kept among the functions till the
-    // queue's done; one that can't be fails, `commands.function.instantiationFailure`.
+    // queue's done; one that can't be fails, `commands.function.instantiationFailure`. What
+    // `instantiate` throws that isn't a `FunctionInstantiationException`, a line made too long,
+    // isn't caught there, so it stops the queue, `command.failed` with its message (CAL-750).
     fn queue_call(mut self, given: Tag?, frame: usize, s: Source, f: usize, back: usize, return_parent: bool) ! Failure {
         var called = f
         if self.functions[f].is_macro() {
@@ -63165,15 +63180,24 @@ impl Network {
             let set = self.commands.take() else return
             var made: Function? = none
             var why: Component? = none
+            var threw: String? = none
             // A reading for its macro lines where it's an instance not kept (CAL-665).
             let fresh = self.adventure_kept.fresh()
             let level = self.function_level
             let lang = self.lang.copy()
             match instantiate(mut self.functions[f], arguments, set.tree, set.types, level, lang, fresh) {
                 ok(instance) => made = some(instance),
-                err(reason) => why = some(reason),
+                err(Unmade.Failed(reason)) => why = some(reason),
+                err(Unmade.Threw(message)) => threw = some(message),
             }
             self.commands = some(set)
+            if let message = threw {
+                var failed = Component.translatable("command.failed", [])
+                failed.style.hover_event = some(HoverEvent.ShowText(Box(Component.literal(message))))
+                var thrown = Failure.alone(failed)
+                thrown.thrown = true
+                fail thrown
+            }
             if let reason = why {
                 fail Failure.alone(Component.translatable("commands.function.instantiationFailure", [id, reason]))
             }
@@ -63636,10 +63660,10 @@ impl Network {
         return params
     }
 
-    // `item` (D571), as `ItemCommands` runs it on a block's container, entities, players or others
-    // (CAL-165): the targets found, then what goes in, an item argument's stack or copies of what's
-    // in a source's slots; then each target's slots filled, `setItems`, or changed by a modifier,
-    // `modifyItems`.
+    // `item` (D571), as `ItemCommands` runs it on entities, players or others (CAL-165), and on
+    // a block's container, `item_owners`: the targets found, then what goes in, an item
+    // argument's stack or copies of what's in a source's slots; then each target's slots filled,
+    // `setItems`, or changed by a modifier, `modifyItems`.
     fn item_command(mut self, s: Source, action: own ItemAction) -> i32 ! Failure {
         match action {
             ItemAction.Modify(target, slots, md) => {
@@ -64757,10 +64781,13 @@ impl Network {
                 return i32.wrap(n)
             },
             BossBarAction.Add(id, name) => {
+                // The name resolved as its argument's got, `getResolvedComponent`, a score's `*`
+                // the source's entity, before the bar's looked for; `createBar` resolving it
+                // again with none changes nothing (CAL-750).
+                let resolved = try self.resolve_for_source(source, name)
                 if self.world.boss_bars.get(id) != none {
                     fail Failure.alone(Component.translatable(String("commands.bossbar.create.failed"), [Component.literal(id.to_string())]))
                 }
-                let resolved = try self.resolve_text(source, name, none, 0)
                 var r = self.levels[source.dim].lend_random()
                 let most = (r.next_long() & -61441) | 16384
                 let least = (r.next_long() & 4611686018427387903) | i64.MIN
@@ -64781,7 +64808,8 @@ impl Network {
             },
             BossBarAction.Name(id, name) => {
                 var bar = try self.boss_bar(id)
-                let resolved = try self.resolve_text(source, name, none, 0)
+                // As `add` resolves it, after the bar's found, `getBossBar` (CAL-750).
+                let resolved = try self.resolve_for_source(source, name)
                 if same_text(bar.name, resolved) {
                     fail Failure.alone(Component.translatable(String("commands.bossbar.set.name.unchanged"), []))
                 }
@@ -64964,7 +64992,7 @@ impl Network {
             ScoreboardAction.SetDisplay(slot, name) => try self.set_display_slot(source, slot, name),
             ScoreboardAction.DisplayName(name, given) => {
                 let o = try self.objective_arg(name)
-                let shown = try self.resolve_text(source, given, source.entity, 0)
+                let shown = try self.resolve_for_source(source, given)
                 if o.display_name != shown.to_nbt() {
                     let changes = self.world.scoreboard.set_display_name(o.name.copy(), shown.to_nbt())
                     self.tell_scoreboard(changes)
@@ -65060,7 +65088,7 @@ impl Network {
     fn add_objective(mut self, source: Source, name: String, criteria: String, given: Component?) ! Failure {
         var shown = Component.literal(name.copy())
         if let g = given {
-            shown = try self.resolve_text(source, g, source.entity, 0)
+            shown = try self.resolve_for_source(source, g)
         }
         if self.world.scoreboard.objectives.contains(name) {
             fail Failure.alone(Component.translatable("commands.scoreboard.objectives.add.duplicate", []))
@@ -65244,7 +65272,7 @@ impl Network {
         let o = try self.objective_arg(name)
         var display: Component? = none
         if let g = given {
-            display = some(try self.resolve_text(source, g, source.entity, 0))
+            display = some(try self.resolve_for_source(source, g))
         }
         let saved = match display {
             some(d) => some(d.to_nbt()),
@@ -65360,7 +65388,7 @@ impl Network {
         match g {
             NumberFormatGiven.Blank => m.insert(String("type"), Tag.Str(String("minecraft:blank"))),
             NumberFormatGiven.Fixed(c) => {
-                let shown = try self.resolve_text(source, c, source.entity, 0)
+                let shown = try self.resolve_for_source(source, c)
                 m.insert(String("type"), Tag.Str(String("minecraft:fixed")))
                 m.insert(String("value"), shown.to_nbt())
             },
@@ -65903,17 +65931,18 @@ impl Network {
 
     // `Position.getSpawnY` at `x`, `z` in the level `d` (CAL-165): down from above `max_height`
     // to the first block that isn't air under two that are, one above it; else above
-    // `max_height`.
+    // `max_height`. Each block read as `level.getBlockState` reads it, its chunk loaded where it
+    // isn't full, `block_loading` (CAL-750).
     fn spawn_y(mut self, d: usize, f: Facts, x: f64, z: f64, max_height: i32) -> i32 {
         let (bx, bz) = (mth_floor(x), mth_floor(z))
         let bottom = self.world.dims[d].min_y
         var y = max_height + 1
-        var air_2_above = f.is_air(self.block_at(d, f, bx, y, bz) ?? f.ids.air_state)
+        var air_2_above = f.is_air(self.block_loading(d, f, bx, y, bz) ?? f.ids.air_state)
         y -= 1
-        var air_1_above = f.is_air(self.block_at(d, f, bx, y, bz) ?? f.ids.air_state)
+        var air_1_above = f.is_air(self.block_loading(d, f, bx, y, bz) ?? f.ids.air_state)
         while y > bottom {
             y -= 1
-            let air = f.is_air(self.block_at(d, f, bx, y, bz) ?? f.ids.air_state)
+            let air = f.is_air(self.block_loading(d, f, bx, y, bz) ?? f.ids.air_state)
             if not air and air_1_above and air_2_above {
                 return y + 1
             }
@@ -65924,11 +65953,46 @@ impl Network {
     }
 
     // `Position.isSafe` (CAL-165): the block under where it'd land below `max_height`, no liquid,
-    // and one entities can teleport to, `#entities_can_teleport_to`.
+    // and one entities can teleport to, `#entities_can_teleport_to`, read as `spawn_y` reads it
+    // (CAL-750).
     fn spread_safe(mut self, d: usize, f: Facts, x: f64, z: f64, max_height: i32) -> bool {
         let y = self.spawn_y(d, f, x, z, max_height) - 1
-        let state = self.block_at(d, f, mth_floor(x), y, mth_floor(z)) ?? f.ids.air_state
+        let state = self.block_loading(d, f, mth_floor(x), y, mth_floor(z)) ?? f.ids.air_state
         return y < max_height and not f.is_liquid(state) and f.tag_or_empty(String("minecraft:entities_can_teleport_to")).contains(f.block(state))
+    }
+
+    // The block at `x`, `y`, `z` in the level `d` as `Level.getBlockState` reads it on the
+    // server's thread (CAL-750): inside the world's height and 30,000,000 blocks out,
+    // `isInValidBounds`, its chunk read there and then where it isn't full, `getChunk` for
+    // `FULL`, as `read_now` reads it; then the block, `block_at`, void air outside the world.
+    fn block_loading(mut self, d: usize, f: Facts, x: i32, y: i32, z: i32) -> u32? {
+        let bottom = self.world.dims[d].min_y
+        let inside = y >= bottom and y < bottom + self.world.dims[d].height and x >= -30000000 and x < 30000000 and z >= -30000000 and z < 30000000
+        if inside {
+            let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+            if not self.levels[d].full(pos) {
+                _ = self.read_now(d, pos)
+            }
+        }
+        return self.block_at(d, f, x, y, z)
+    }
+
+    // The chunks of the four blocks beside x and z in the level `d`, inside the world's 30,000,000
+    // blocks out, read on the server's thread where they aren't full, west, east, north then
+    // south, as `getBlockState` loads each the first time a block's neighbours are read
+    // (CAL-750): by `updateFromNeighbourShapes`, `updateNeighbourShapes` and `updateNeighborsAt`,
+    // which read all six. What's read further out is read as its chunk is.
+    fn neighbour_chunks_now(mut self, d: usize, x: i32, z: i32) {
+        for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let (nx, nz) = (x + dx, z + dz)
+            if nx < -30000000 or nx >= 30000000 or nz < -30000000 or nz >= 30000000 {
+                continue
+            }
+            let pos = ChunkPos { x: nx >> 4, z: nz >> 4 }
+            if not self.levels[d].full(pos) {
+                _ = self.read_now(d, pos)
+            }
+        }
     }
 
     // `clone` as `CloneCommands` runs it (CAL-165): the dimensions named, else the source's,
@@ -66020,6 +66084,10 @@ impl Network {
             }
             let standard = if strict { flags } else { 3 }
             for (x, y, z) in clear {
+                // Its neighbours' chunks loaded as their shapes are updated (CAL-750).
+                if not strict {
+                    self.neighbour_chunks_now(fd, x, z)
+                }
                 _ = self.levels[fd].set_block_limited(x, y, z, air, standard, UPDATE_LIMIT)
             }
         }
@@ -66038,6 +66106,10 @@ impl Network {
         }
         var count = 0
         for (x, y, z, state, _, _) in all.copy() {
+            // Its neighbours' chunks loaded as their shapes are updated (CAL-750).
+            if not strict {
+                self.neighbour_chunks_now(td, x, z)
+            }
             if self.levels[td].set_block_limited(x, y, z, state, flags, UPDATE_LIMIT) {
                 count += 1
             }
@@ -67299,8 +67371,7 @@ impl Network {
     // player's or another entity's, as loot reads them, with what `t`, the table, condition,
     // modifier or provider rolled, asks of it (CAL-494).
     fn source_as_this(mut self, source: Source, params: mut LootParams, t: Tag) {
-        let who = if let slot = source.entity { some(Picked.Player(slot)) } else if let (od, oid) = source.other { some(Picked.Entity(od, oid)) } else { none }
-        let p = who else return
+        let p = source_picked(source) else return
         let asks = self.asks_in_level(source.dim, t)
         params.this = self.loot_entity_asked(p, asks)
         params.this_entity = true
@@ -67693,8 +67764,7 @@ impl Network {
             let p = seen else return text
             source = Source { output: Output.Console, entity: none, other: some((d, id)), x: p.x, y: p.y, z: p.z, x_rot: p.x_rot, y_rot: p.y_rot, dim: d, level: GAMEMASTERS, silent: true }
         }
-        let entity = source.entity
-        return match self.resolve_text(source, c.copy(), entity, 0) {
+        return match self.resolve_for_source(source, c.copy()) {
             ok(done) => done.to_nbt(),
             err(_) => {
                 self.logs.push(Entry.warn(String("Failed to resolve text component")))
@@ -68246,7 +68316,7 @@ impl Network {
             TeamAction.Add(name, display) => {
                 var given = Component.literal(name.copy())
                 if let d = display {
-                    given = try self.resolve_text(source, d, source.entity, 0)
+                    given = try self.resolve_for_source(source, d)
                 }
                 if self.world.scoreboard.teams.contains(name) {
                     fail Failure.alone(Component.translatable("commands.team.add.duplicate", []))
@@ -68350,7 +68420,7 @@ impl Network {
                 var result = 0
                 match change {
                     TeamChange.Name(given) => {
-                        let resolved = try self.resolve_text(source, given, source.entity, 0)
+                        let resolved = try self.resolve_for_source(source, given)
                         let tag = resolved.to_nbt()
                         if tag == t.display_name {
                             fail Failure.alone(Component.translatable("commands.team.option.name.unchanged", []))
@@ -68404,14 +68474,14 @@ impl Network {
                         said = some(Component.translatable("commands.team.option.collisionRule.success", [team_shown(t), Component.translatable("team.collision.{collision_name(v)}", [])]))
                     },
                     TeamChange.Prefix(given) => {
-                        let resolved = try self.resolve_text(source, given, source.entity, 0)
+                        let resolved = try self.resolve_for_source(source, given)
                         t.prefix = resolved.to_nbt()
                         said = some(Component.translatable("commands.team.option.prefix.success", [resolved]))
                         broadcast = false
                         result = 1
                     },
                     TeamChange.Suffix(given) => {
-                        let resolved = try self.resolve_text(source, given, source.entity, 0)
+                        let resolved = try self.resolve_for_source(source, given)
                         t.suffix = resolved.to_nbt()
                         said = some(Component.translatable("commands.team.option.suffix.success", [resolved]))
                         broadcast = false
@@ -70686,8 +70756,8 @@ impl Network {
     // told, and the operators, `commands.damage.success`, of the amount and its display name; or,
     // where it wasn't hurt, `commands.damage.invulnerable`, what it dropped made first (CAL-692).
     // It gives 1. An ender dragon's hurt through its body, `EnderDragon.hurtServer`; an armor
-    // stand and an end crystal as what's shot hurts them (CAL-498). Calcite says it can't yet hurt
-    // so another entity that isn't living.
+    // stand and an end crystal as what's shot hurts them (CAL-498); another entity that isn't
+    // living as `damage_unliving` hurts it.
     fn damage_command(mut self, source: Source, target: own Selector, amount: f32, kind: own Identifier?, from: own DamageFrom) -> i32 ! Failure {
         let found = try self.entities_picked(source, target)
         if found.is_empty() {
@@ -72024,16 +72094,17 @@ impl Network {
     }
 
     // `BlockInput.place` of `input` at `x`, `y`, `z` in the level `d`, with `flags` (CAL-165):
-    // its state made again from its neighbours' shapes, `updateFromNeighbourShapes`, unless
-    // `UPDATE_KNOWN_SHAPE`, its own where that's air, with the properties written put back,
-    // `overwriteWithDefinedProperties`, then set; then the block entity there loaded from the
-    // NBT given, `load_block_entity_input` (D592). Whether it was set, or the block entity
-    // changed.
+    // its state made again from its neighbours' shapes, `updateFromNeighbourShapes`, their
+    // chunks loaded where they aren't full (CAL-750), unless `UPDATE_KNOWN_SHAPE`, its own where
+    // that's air, with the properties written put back, `overwriteWithDefinedProperties`, then
+    // set; then the block entity there loaded from the NBT given, `load_block_entity_input`
+    // (D592). Whether it was set, or the block entity changed.
     fn place_input(mut self, d: usize, input: BlockInput, x: i32, y: i32, z: i32, flags: i32) -> bool {
         let shared = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = shared.value
         var state = input.state
         if flags & 16 == 0 {
+            self.neighbour_chunks_now(d, x, z)
             state = match update_from_neighbours(shared.value, mut self.levels[d], input.state, x, y, z) {
                 ok(s) => s,
                 err(thrown) => {
@@ -72089,11 +72160,13 @@ impl Network {
 
     // `Level.updateNeighboursOnBlockSet` of the block at `x`, `y`, `z` in the level `d`, which
     // was `old` (CAL-165): where its block changed, what the old one does as it goes,
-    // `affectNeighborsAfterRemoval`; the six around told, `updateNeighborsAt`; and comparators by
-    // it where its block has an output signal.
+    // `affectNeighborsAfterRemoval`; the six around told, `updateNeighborsAt`, their chunks loaded
+    // where they aren't full (CAL-750); and comparators by it where its block has an output
+    // signal.
     fn block_set(mut self, d: usize, x: i32, y: i32, z: i32, old: u32) {
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
+        self.neighbour_chunks_now(d, x, z)
         let now = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         let block = f.block(now)
         if f.block(old) != block {
@@ -72418,6 +72491,11 @@ impl Network {
         }
         var needed = true
         if mode == "destroy" {
+            // A block there broken, `destroyBlock`, whose `setBlock` updates its neighbours,
+            // their chunks loaded (CAL-750).
+            if not f.is_air(here) {
+                self.neighbour_chunks_now(d, x, z)
+            }
             match level_destroy_block(shared.value, mut self.levels[d], x, y, z, true, none, UPDATE_LIMIT) {
                 ok(_) => {},
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
@@ -73011,6 +73089,11 @@ impl Network {
                     }
                     var affected = false
                     if mode == "destroy" {
+                        // A block there broken, its neighbours' chunks loaded as `setblock`'s
+                        // are (CAL-750).
+                        if not f.is_air(old) {
+                            self.neighbour_chunks_now(d, x, z)
+                        }
                         affected = match level_destroy_block(shared.value, mut self.levels[d], x, y, z, true, none, UPDATE_LIMIT) {
                             ok(broke) => broke,
                             err(thrown) => {
@@ -73671,7 +73754,7 @@ impl Network {
             fail Failure.alone(Component.translatable("argument.entity.notfound.player", []))
         }
         for slot in who {
-            let text = try self.resolve_text(source, message, some(slot), 0)
+            let text = try self.resolve_text(source, message, some(Picked.Player(slot)), 0)
             self.tell_slot(slot, text)
         }
         return i32.wrap(who.len())
@@ -73691,9 +73774,9 @@ impl Network {
             }
             var shown: Component? = none
             match action {
-                TitleAction.Title(t) => shown = some(try self.resolve_text(source, t, some(slot), 0)),
-                TitleAction.Subtitle(t) => shown = some(try self.resolve_text(source, t, some(slot), 0)),
-                TitleAction.ActionBar(t) => shown = some(try self.resolve_text(source, t, some(slot), 0)),
+                TitleAction.Title(t) => shown = some(try self.resolve_text(source, t, some(Picked.Player(slot)), 0)),
+                TitleAction.Subtitle(t) => shown = some(try self.resolve_text(source, t, some(Picked.Player(slot)), 0)),
+                TitleAction.ActionBar(t) => shown = some(try self.resolve_text(source, t, some(Picked.Player(slot)), 0)),
                 _ => {},
             }
             var con = self.connections[slot].take() else continue
@@ -73724,13 +73807,21 @@ impl Network {
         return i32.wrap(who.len())
     }
 
-    // `ComponentUtils.resolve` of `c` for `source`, a score's `*` being the player in `entity`
-    // where there's one (CAL-165): past a depth of 100, the rest as it is; else its contents
-    // resolved, a selector's to the names of the players it picks, its separator, resolved, or a
-    // gray `, ` between them; a score's to the holder's score as its number format shows it; a
-    // translation's arguments each; then its siblings, each, and its style over what that made,
-    // the text it shows when pointed at resolved too; NBT's to what its path finds, `nbt_text`.
-    fn resolve_text(mut self, source: Source, c: Component, entity: usize?, depth: i32) -> Component ! Failure {
+    // `ComponentUtils.resolve` of `c` in `ResolutionContext.create(source)`, a score's `*` being
+    // the source's entity, `source.getEntity()`, a player or not (CAL-750).
+    fn resolve_for_source(mut self, source: Source, c: Component) -> Component ! Failure {
+        let star = source_picked(source)
+        return try self.resolve_text(source, c, star, 0)
+    }
+
+    // `ComponentUtils.resolve` of `c` for `source`, a score's `*` being `entity`, its
+    // `defaultScoreboardEntity`, where there's one (CAL-165, CAL-750): past a depth of 100, the
+    // rest as it is; else its contents resolved, a selector's to the names of the players it
+    // picks, its separator, resolved, or a gray `, ` between them; a score's to the holder's
+    // score as its number format shows it; a translation's arguments each; then its siblings,
+    // each, and its style over what that made, the text it shows when pointed at resolved too;
+    // NBT's to what its path finds, `nbt_text`.
+    fn resolve_text(mut self, source: Source, c: Component, entity: Picked?, depth: i32) -> Component ! Failure {
         if depth > 100 {
             return c.copy()
         }
@@ -73780,7 +73871,7 @@ impl Network {
     // where `interpret`, read as a text component and resolved, those that don't read left out.
     // They're joined by the separator, resolved, or `, `, appended to the first, which is empty
     // where there are none.
-    fn nbt_text(mut self, source: Source, n: NbtText, entity: usize?, depth: i32) -> Component ! Failure {
+    fn nbt_text(mut self, source: Source, n: NbtText, entity: Picked?, depth: i32) -> Component ! Failure {
         var data = List<Tag>()
         match n.source {
             TextSource.Entity(pattern) => {
@@ -73848,9 +73939,10 @@ impl Network {
     }
 
     // `ScoreContents.resolve`: the holder its name names, the one entity a selector there
-    // picks, or the name as written where it picks none, `*` being the player in `entity`; then
-    // their score of the objective as `formatValue` shows it, where there's both, else nothing.
-    fn score_text(mut self, source: Source, sc: ScoreText, entity: usize?) -> Component ! Failure {
+    // picks, or the name as written where it picks none, `*` being `entity` where there's one,
+    // a player or not, `defaultScoreboardEntity` (CAL-750); then their score of the objective as
+    // `formatValue` shows it, where there's both, else nothing.
+    fn score_text(mut self, source: Source, sc: ScoreText, entity: Picked?) -> Component ! Failure {
         var holder = sc.name.copy()
         // The codec reads the name as a selector where it can, `CompilableString`.
         var r = CommandReader.new(sc.name.copy())
@@ -73876,8 +73968,8 @@ impl Network {
             err(_) => {},
         }
         if holder == "*" {
-            if let slot = entity {
-                holder = self.score_name(slot) ?? holder
+            if let p = entity {
+                holder = self.star_holder(p) ?? holder
             }
         }
         let (value, format) = self.world.scoreboard.score_shown(holder, sc.objective.copy()) else return Component.empty()
@@ -73893,6 +73985,27 @@ impl Network {
             },
             some((2, some(fixed))) => text_of(fixed),
             _ => Component.literal("{value}"),
+        }
+    }
+
+    // The scoreboard name of `p`, which a score's `*` takes, `getScoreboardName` (CAL-750): a
+    // player's name, or another entity's UUID, a display being read among them, `pending_of`.
+    fn star_holder(mut self, p: Picked) -> String? {
+        match p {
+            Picked.Player(slot) => return self.score_name(slot),
+            Picked.Entity(d, id) => {
+                if let pending = self.pending_of(id) {
+                    return some(Uuid.new(pending.uuid.0, pending.uuid.1).to_string())
+                }
+                if d >= self.entities.len() or self.entities[d] == none {
+                    return none
+                }
+                let es = self.take_entities(d)
+                let seen = es.list.picking(id)
+                self.put_entities(d, es)
+                let e = seen else return none
+                return some(Uuid.new(e.uuid.0, e.uuid.1).to_string())
+            },
         }
     }
 
@@ -79108,7 +79221,7 @@ impl Network {
             ok(c) => c,
             err(_) => return some(page.copy()),
         }
-        match self.resolve_text(source, c.copy(), source.entity, 0) {
+        match self.resolve_for_source(source, c.copy()) {
             ok(r) => {
                 if r.to_json().utf16_len() > 32767 {
                     return none
@@ -90486,6 +90599,18 @@ fn team_wrapped(shown: own Component, t: Team) -> Component {
     out.style.hover_event = hover
     out.style.insertion = insertion
     return out
+}
+
+// The source's entity, `getEntity`, where it has one: a player by their slot, another entity by
+// its level and ID (CAL-750).
+fn source_picked(source: Source) -> Picked? {
+    if let slot = source.entity {
+        return some(Picked.Player(slot))
+    }
+    if let (d, id) = source.other {
+        return some(Picked.Entity(d, id))
+    }
+    return none
 }
 
 // The marker, interaction or display `p` as a selector picks it, `picking`'s, for one not in its
