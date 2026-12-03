@@ -74,8 +74,9 @@ import java.security.ProtectionDomain;
  * {@code INITIALIZE_LIGHT} or later, so a block a neighbour's {@code FEATURES} step sets while the
  * step runs is lit, where vanilla's lights it as air (CAL-546). Between ticks, before the server's
  * thread parks and as its wait for the next tick ends, it waits till the levels' chunk work, their
- * workers', light's, the ticket throttler's, main-thread tasks' and IO reads', is done,
- * {@link #settleWorkers} and {@link #settled} (CAL-312, CAL-541).
+ * workers', the chunk steps' tasks on the shared background workers, light's, the ticket
+ * throttler's, main-thread tasks' and IO reads', is done, {@link #settleWorkers} and
+ * {@link #settled} (CAL-312, CAL-541, CAL-719).
  *
  * <p>This class names no game class, so loading it loads none: {@code ServerLevel} and
  * {@code LegacyRandomSource} must load after the transformer is in place to be changed.
@@ -103,6 +104,7 @@ public final class Agent {
     private static final String PROTO = "net/minecraft/world/level/chunk/ProtoChunk";
     private static final String ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/AttributeMap";
     private static final String IO = "net/minecraft/world/level/chunk/storage/IOWorker";
+    private static final String TRACING = "net/minecraft/TracingExecutor";
 
     private Agent() {
     }
@@ -167,7 +169,8 @@ public final class Agent {
                     && !PROVIDER.equals(name) && !SHUFFLING.equals(name) && !INSIDE.equals(name) && !LONG_JUMP.equals(name) && !PILLARS.equals(name)
                     && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name) && !REGION.equals(name)
                     && !SERVER.equals(name) && !COMMON.equals(name) && !GAME.equals(name) && !LIGHT.equals(name)
-                    && !STEPS.equals(name) && !PROTO.equals(name) && !ATTRIBUTES.equals(name) && !IO.equals(name)) {
+                    && !STEPS.equals(name) && !PROTO.equals(name) && !ATTRIBUTES.equals(name) && !IO.equals(name)
+                    && !TRACING.equals(name)) {
                 return null;
             }
             try {
@@ -185,6 +188,7 @@ public final class Agent {
                         : LIGHT.equals(name) ? light(cf, bytes)
                         : STEPS.equals(name) ? steps(cf, bytes) : PROTO.equals(name) ? proto(cf, bytes)
                         : ATTRIBUTES.equals(name) ? attributes(cf, bytes) : IO.equals(name) ? io(cf, bytes)
+                        : TRACING.equals(name) ? tracing(cf, bytes)
                         : legacy(cf, bytes);
             } catch (Throwable t) {
                 // A transformer's exception is swallowed by the JVM, and the class loads unchanged,
@@ -735,6 +739,75 @@ public final class Agent {
         return future;
     }
 
+    // TracingExecutor.forName hands the executor it gives and the name to Agent.named as it
+    // returns (CAL-719), which counts the tasks of a chunk's steps it's handed till each is done,
+    // as settle waits for them.
+    private static byte[] tracing(ClassFile cf, byte[] bytes) {
+        MethodTypeDesc naming = MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object, ConstantDescs.CD_Object);
+        ClassDesc executor = ClassDesc.of("java.util.concurrent.Executor");
+        int[] hooked = {0};
+        ClassTransform each = (cb, ce) -> {
+            if (!(ce instanceof MethodModel m) || !m.methodName().equalsString("forName")
+                    || !m.methodType().equalsString("(Ljava/lang/String;)Ljava/util/concurrent/Executor;")) {
+                cb.with(ce);
+                return;
+            }
+            CodeTransform last = (b, e) -> {
+                if (e instanceof ReturnInstruction) {
+                    b.aload(1);
+                    b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Agent"), "named", naming);
+                    b.checkcast(executor);
+                    hooked[0]++;
+                }
+                b.with(e);
+            };
+            cb.transformMethod(m, MethodTransform.transformingCode(last));
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), each);
+        if (hooked[0] == 0) {
+            throw new IllegalStateException("TracingExecutor's forName has no return");
+        }
+        return out;
+    }
+
+    // The tasks of a chunk's steps on the shared background workers not yet done (CAL-719).
+    private static final java.util.concurrent.atomic.AtomicInteger STEPPING = new java.util.concurrent.atomic.AtomicInteger();
+
+    // The names of the tasks a chunk's generation or load hands the shared background workers,
+    // Util.backgroundExecutor(), and not the worldgen dispatcher's executor, which waits for them
+    // without running: its BIOMES and NOISE steps' work, createBiomes and buildTerrain, and the
+    // parsing of what an IO read gave, parseChunk, upgradeChunk and parseSection (CAL-719).
+    private static final java.util.Set<String> STEP_TASKS = java.util.Set.of(
+            "createBiomes", "buildTerrain", "parseChunk", "upgradeChunk", "parseSection");
+
+    /**
+     * The executor {@code TracingExecutor.forName} gives for {@code name}, which, where that's one
+     * of a chunk's steps' tasks, counts each task it's handed till it and what it completes have
+     * run (CAL-719): the chunk's generation task is handed back to the worldgen dispatcher as the
+     * step's future completes, in that run, so the count goes down only once the dispatcher has it.
+     */
+    public static Object named(Object executor, Object name) {
+        if (!STEP_TASKS.contains((String) name)) {
+            return executor;
+        }
+        java.util.concurrent.Executor to = (java.util.concurrent.Executor) executor;
+        return (java.util.concurrent.Executor) command -> {
+            STEPPING.incrementAndGet();
+            try {
+                to.execute(() -> {
+                    try {
+                        command.run();
+                    } finally {
+                        STEPPING.decrementAndGet();
+                    }
+                });
+            } catch (RuntimeException e) {
+                STEPPING.decrementAndGet();
+                throw e;
+            }
+        };
+    }
+
     // How long the wait for the levels' chunk work to settle goes on at most, so a server whose
     // work never ends still ticks (CAL-541); once a wait's reached it, the rest wait 50 ms at most,
     // so a session doesn't take that long a tick.
@@ -779,7 +852,8 @@ public final class Agent {
     // Polls the server's tasks and its levels' chunk sources, and waits for their chunk work, till
     // none is left, however long past the next tick's time that takes, or the cap's reached
     // (CAL-541). The work is every level's worldgen dispatcher and the workers it hands its tasks
-    // to; its light engine, as Lights.busy waits for a batch, scheduled or with work
+    // to, and the tasks of chunks' steps on the shared background workers, STEPPING, whose ends
+    // hand their generation back to the dispatcher (CAL-719); its light engine, as Lights.busy waits for a batch, scheduled or with work
     // tryScheduleUpdate hasn't handed over; its player ticket throttler, whose release goes from the
     // main thread to its dispatcher on the shared workers and back; its chunk source's main-thread
     // tasks; its entity deserializer; and every IO worker's reads, reading, not its writes, which
@@ -860,6 +934,12 @@ public final class Agent {
                     && Lights.executing(Lights.field(entityStorageClass, "entityDeserializerQueue").get(entityStorage))) {
                 return "the entity deserializer";
             }
+        }
+        // A chunk's BIOMES and NOISE steps run on the shared background workers while its
+        // generation task waits, the dispatcher idle, so a join's outermost full chunks were
+        // generated after the next tick began, a different tick each run (CAL-719, CAL-693).
+        if (STEPPING.get() > 0) {
+            return "a chunk step on the background workers";
         }
         if (READS.get() > 0) {
             return "an IO read";
