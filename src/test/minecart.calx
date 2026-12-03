@@ -6,7 +6,9 @@
 /// for its level to take in what's about it from, none where it rests on its track (CAL-707).
 /// And a TNT minecart set off only by a projectile on fire where one dealt its hurt (CAL-700). And
 /// the fall a minecart passes on to what rides it as it lands, as each block takes it, and the
-/// steps along its track a hopper minecart tries to take in after (CAL-700).
+/// steps along its track a hopper minecart tries to take in after (CAL-700), each where the step
+/// left it, a take after one its level does left to its level too (CAL-732). And a minecart that
+/// runs into what rides it moving on, `AbstractMinecart.move` (CAL-732).
 module test.minecart
 
 import nbt.tag.{Tag}
@@ -17,12 +19,15 @@ import server.log.{Entry}
 import world.body.{BodyFacts, EntitySound}
 import world.boat.{Boat}
 import world.chunk.{BlockStates}
-import world.collision.{CollisionBlocks}
+import world.collision.{Aabb, CollisionBlocks}
 import world.damage.{DamageTypes}
+import world.entities.{Entities, StackSizes}
 import world.entity_data.{CART_DISPLAY_BLOCK, CART_DISPLAY_OFFSET}
 import world.event_source.{EventSource}
 import world.inside.{Acted, GatewayExit, Gateways, Rain}
-import world.minecart.{Minecart, fall_taken}
+import world.item_entity.{ItemEntity}
+import world.living.{Shown}
+import world.minecart.{CartNear, Minecart, fall_taken}
 import world.movement.{MovementStates}
 import worldgen.facts.{Facts}
 
@@ -154,6 +159,34 @@ fn moves() {
     check(kind_moves(f, Floor { below: stone, at: 0 }, 64.0, 0.0, "minecraft:hopper_minecart", true), " collided")
 }
 
+// A minecart with `minecart_improvements` going east on stone at 0.3 into a cow's box, which
+// would ride it where `rides`, ticked once: what its move took in and whether it moved on, and
+// where it ended.
+fn ran_into(f: Facts, rides: bool) -> (i32?, bool, i32?, f64) {
+    var c = Minecart.placed(3, 11i64, 0.5, 64.0, 0.5, String("minecraft:minecart"))
+    c.experimental = true
+    c.body.vx = 0.3
+    let cow = Aabb { min_x: 1.05, min_y: 64.0, min_z: 0.05, max_x: 1.95, max_y: 65.4, max_z: 0.95 }
+    c.body.others.push(cow)
+    c.near.push(CartNear { id: 9, bounds: cow, rides: rides, pushed: true })
+    var sounds = List<EntitySound>()
+    _ = c.tick(f, MovementStates.new(f), BodyFacts.new(f), DamageTypes.vanilla(), Floor { below: state(f, "minecraft:stone"), at: 0 }, -64, none, true, mut sounds)
+    let mv = c.moved[0]
+    return (mv.took, mv.moved_on, c.picked, c.body.x)
+}
+
+// A minecart that runs into what will ride it takes it in, which rides it for the rest of its
+// tick, and, having pushed nothing, moves on as far as it was going, `AbstractMinecart.move`;
+// one that runs into what won't stops against it, near 0.56 (CAL-732).
+fn moves_on() {
+    let f = facts()
+    let (took, on, picked, x) = ran_into(f, true)
+    let (none_took, stayed, none_picked, stopped) = ran_into(f, false)
+    check("{took} {on} {picked}", "some(9) true some(9)")
+    check("{none_took} {stayed} {none_picked}", "none false none")
+    check("{(x - 0.8).abs() < 1.0e-9} {(stopped - 0.56).abs() < 1.0e-6}", "true true")
+}
+
 fn loaded(kind: str, tag: JavaHashMap<String, Tag>) -> Minecart {
     var lines = List<Entry>()
     let c = Minecart.loaded(1, 7i64, String(kind), tag, mut lines) else panic("the minecart didn't load")
@@ -253,6 +286,67 @@ fn falls() {
     check(landed(f, stone, "minecraft:tnt_minecart", true, false), " passed 5.0 1.0 false minecraft:hit_ground")
 }
 
+// A chest at 0, 65, 0 and air elsewhere.
+struct Chested {
+    chest: u32
+}
+
+impl CollisionBlocks for Chested {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return some(if x == 0 and y == 65 and z == 0 { self.chest } else { 0 })
+    }
+}
+
+struct Sizes {}
+
+impl StackSizes for Sizes {
+    fn stack_most(self, stack: Tag) -> i32 {
+        _ = stack
+        return 64
+    }
+}
+
+// What a hopper minecart's level is left to do of its takes: each pull with the block and where it
+// was, each loot and take with where it was.
+fn takes_shown(es: mut Entities) -> String {
+    var out = String()
+    for w in es.take_shown() {
+        match w {
+            Shown.CartPull((block, at)) => out.push_str(" pull {block} at {at}"),
+            Shown.CartLoot(at) => out.push_str(" loot at {at}"),
+            Shown.CartTake(at) => out.push_str(" take at {at}"),
+            _ => out.push_str(" other"),
+        }
+    }
+    return out
+}
+
+// A hopper minecart's takes in a tick, `MinecartHopper.makeStepAlongTrack`'s and `tick`'s
+// `tryConsumeItems` (CAL-732): a step under a chest leaves its pull to its level, with where the
+// step left it; a later step by an item entity then leaves that take to its level too, after the
+// pull, which may take something, `consumedItemThisFrame`, the item left for it. In a tick with no
+// pull before, the same step takes the item in there and then.
+fn hopper_takes() {
+    let f = facts()
+    let blocks = Chested { chest: state(f, "minecraft:chest") }
+    var es = Entities.new()
+    es.add_cart(Minecart.placed(3, 11i64, 0.5, 64.0, 0.5, String("minecraft:hopper_minecart")))
+    var stack = JavaHashMap<String, Tag>()
+    stack.insert(String("id"), Tag.Str(String("minecraft:stone")))
+    stack.insert(String("count"), Tag.Int(1))
+    es.add(ItemEntity.new(4, 12i64, 2.5, 64.0, 0.5, Tag.Compound(stack)))
+    es.hopper_cart_takes(3, f, blocks, Sizes {})
+    _ = es.cart_put_at(3, (2.5, 64.0, 0.5))
+    es.hopper_cart_takes(3, f, blocks, Sizes {})
+    check(takes_shown(mut es), " pull (0, 65, 0) at (0.5, 64.0, 0.5) take at (2.5, 64.0, 0.5)")
+    check("{es.cart_has_consumed(3)} {es.contains(4)}", "false true")
+    var fresh = es.lend_cart(3) ?? panic("no cart")
+    fresh.takes_later = false
+    es.give_back_cart(fresh)
+    es.hopper_cart_takes(3, f, blocks, Sizes {})
+    check("{takes_shown(mut es)} {es.cart_has_consumed(3)} {es.contains(4)}", " true false")
+}
+
 fn main() {
     // No offset saved: its kind's, a chest minecart's 8; none shown.
     let plain = loaded("minecraft:chest_minecart", JavaHashMap<String, Tag>())
@@ -274,5 +368,7 @@ fn main() {
     moves()
     tnt_lit()
     falls()
+    hopper_takes()
+    moves_on()
     println("ok")
 }

@@ -29,7 +29,7 @@ import std.java.math.{atan2 as java_atan2}
 import world.analog_output.{slots_signal}
 import world.boat.{chest_read, slotted}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, VEHICLE_PORTAL_DELAY, bool_or, int_or}
-import world.collision.{CollisionBlocks}
+import world.collision.{Aabb, CollisionBlocks}
 import world.damage.{BYPASSES_INVULNERABILITY, DamageTypes, IS_EXPLOSION, IS_FIRE}
 import world.living.{Blast}
 import world.entity_data.{BOOLEAN, AIR_SUPPLY, CART_COMMAND, CART_DISPLAY_BLOCK, CART_DISPLAY_OFFSET, CART_FUEL, CART_LAST_OUTPUT, COMPONENT, STRING, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, SHARED_FLAGS, SILENT, TICKS_FROZEN, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value, minecart_data}
@@ -102,7 +102,9 @@ pub fn exits(s: i32) -> ((i32, i32, i32), (i32, i32, i32)) {
 /// place, motion and facing after the move, whether a step along its track, which sets its motion
 /// after, made the move, and whether it collided. Or, `step`, where a hopper minecart's step along
 /// its track left it, alive and enabled, for its level to have it try to take in from there,
-/// `MinecartHopper.makeStepAlongTrack` (CAL-700).
+/// `MinecartHopper.makeStepAlongTrack` (CAL-700). And what it took in there as it ticked, as what
+/// was about it had it, `took`, and whether, having taken that in where it collided and pushed
+/// nothing, it moved on, `moved_on`, for its level to see it do the same (CAL-732).
 pub struct CartMove {
     pub x: f64
     pub y: f64
@@ -114,6 +116,19 @@ pub struct CartMove {
     pub on_track: bool
     pub collided: bool = true
     pub step: bool = false
+    pub took: i32? = none
+    pub moved_on: bool = false
+}
+
+/// What's about a minecart that moves as `NewMinecartBehavior` has it, as its level found it
+/// before its tick, nothing else moving while it ticks (CAL-732): its ID and box; whether it would
+/// ride the minecart were it taken in, `pickupEntities`' own checks and `startRiding`'s, `rides`;
+/// and whether the minecart, ridden, pushes it, `pushEntities`, `pushed`.
+pub struct CartNear {
+    pub id: i32
+    pub bounds: Aabb
+    pub rides: bool
+    pub pushed: bool
 }
 
 /// What a minecart's tick leaves its level to do with it.
@@ -147,6 +162,11 @@ pub struct Minecart {
     /// Where it was after each move of its own this tick, for its level to take in what's about it
     /// from, and push it from where the move collided (CAL-315, CAL-707).
     pub moved: List<CartMove> = List<CartMove>()
+    /// What's about it that it may take in or push as it moves, as its level gives it before its
+    /// tick, and what it took in as it moved, which rides it for the rest of its tick, its level's
+    /// to take in for good after (CAL-732).
+    pub near: List<CartNear> = List<CartNear>()
+    pub picked: i32? = none
     /// The block it shows, as it was saved, `DisplayState`, and how far up, `DisplayOffset`.
     display: Tag? = none
     display_offset: i32? = none
@@ -166,6 +186,9 @@ pub struct Minecart {
     /// Whether a hopper minecart took something in this tick, so tries no more till its next,
     /// `consumedItemThisFrame` (CAL-700).
     pub consumed: bool = false
+    /// Whether a take of a hopper minecart's this tick is its level's to do, which may take
+    /// something, so each take after it is its level's too, in turn (CAL-732).
+    pub takes_later: bool = false
     /// A command block minecart's command block, as `BaseCommandBlock.save` writes it, and the
     /// tick it last ran it in, `lastActivated` (CAL-388).
     pub commands: JavaHashMap<String, Tag> = JavaHashMap<String, Tag>()
@@ -552,6 +575,7 @@ impl Minecart {
         self.body.fell_on = none
         // `MinecartHopper.tick`, before the rest (CAL-700).
         self.consumed = false
+        self.takes_later = false
         let hurt_time = self.data.number(VEHICLE_HURT)
         if hurt_time > 0 {
             self.data.set(VEHICLE_HURT, Value.Number(hurt_time - 1))
@@ -1904,8 +1928,33 @@ impl Minecart {
     // `AbstractMinecart.move` as it moves as `NewMinecartBehavior` has it: its move, colliding
     // with no block under the rail it's on, nor the one its slope climbs onto,
     // `MinecartCollisionContext`; its level takes in or pushes what's about it after its tick,
-    // from where each move left it, `moved`.
+    // from where each move left it, `moved`. What it takes in it knows of as it moves, from what's
+    // about it, `near`: that rides it for the rest of its tick, its box no longer in its way; and,
+    // where the move collided and, ridden now, it pushes nothing, it moves on there and then as far
+    // as it was going, `AbstractMinecart.move`'s second `move`, which takes in nothing (CAL-732).
     fn move_new<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, on_track: bool, sounds: mut List<EntitySound>) {
+        let (tx, ty, tz) = (self.body.x + dx, self.body.y + dy, self.body.z + dz)
+        self.cart_move(f, m, t, blocks, dx, dy, dz)
+        // `AbstractMinecart.move`: what's about it taken in from where it is now, and, where it
+        // collided, pushed (CAL-707).
+        let collided = self.body.horizontal_collision or self.body.vertical_collision
+        let at = self.moved.len()
+        self.moved.push(CartMove { x: self.body.x, y: self.body.y, z: self.body.z, vx: self.body.vx, vy: self.body.vy, vz: self.body.vz, y_rot: self.body.y_rot, on_track: on_track, collided: collided })
+        self.moved_acts(f, m, t, blocks, mut sounds)
+        let took = self.takes_near() else return
+        self.moved[at].took = some(took)
+        if not collided or self.pushes_near(took) {
+            return
+        }
+        self.moved[at].moved_on = true
+        let (x, y, z) = (self.body.x, self.body.y, self.body.z)
+        self.cart_move(f, m, t, blocks, tx - x, ty - y, tz - z)
+        self.moved_acts(f, m, t, blocks, mut sounds)
+    }
+
+    // `Entity.move` of it by dx, dy, dz, colliding with no block under the rail it's on, nor the
+    // one its slope climbs onto, `MinecartCollisionContext`.
+    fn cart_move<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64) {
         let (rx, ry, rz) = self.rail_pos(f, blocks)
         let state = blocks.collision_state(rx, ry, rz) ?? 0
         self.body.skip_a = none
@@ -1926,11 +1975,48 @@ impl Minecart {
         self.body.move_by(f, m, t, blocks, dx, dy, dz)
         self.body.skip_a = none
         self.body.skip_b = none
-        // `AbstractMinecart.move`: what's about it taken in from where it is now, and, where it
-        // collided, pushed (CAL-707).
-        let collided = self.body.horizontal_collision or self.body.vertical_collision
-        self.moved.push(CartMove { x: self.body.x, y: self.body.y, z: self.body.z, vx: self.body.vx, vy: self.body.vy, vz: self.body.vz, y_rot: self.body.y_rot, on_track: on_track, collided: collided })
-        self.moved_acts(f, m, t, blocks, mut sounds)
+    }
+
+    // `NewMinecartBehavior.pickupEntities` where it is, as `near` has what's about it (CAL-732): a
+    // rideable one with no rider takes in the first within 0.2 across of its box that would ride
+    // it, which then does, its box out of its way, and is given; none else.
+    fn takes_near(mut self) -> i32? {
+        if not self.rideable() or not self.body.passengers.is_empty() or self.picked != none {
+            return none
+        }
+        let bb = self.body.bounding_box()
+        let hit = Aabb { min_x: bb.min_x - 0.2, min_y: bb.min_y, min_z: bb.min_z - 0.2, max_x: bb.max_x + 0.2, max_y: bb.max_y, max_z: bb.max_z + 0.2 }
+        var took: CartNear? = none
+        for n in self.near {
+            if n.rides and n.bounds.intersects(hit.min_x, hit.min_y, hit.min_z, hit.max_x, hit.max_y, hit.max_z) {
+                took = some(n)
+                break
+            }
+        }
+        let picked = took else return none
+        self.picked = some(picked.id)
+        self.body.passengers.push(picked.id)
+        let b = picked.bounds
+        for k in 0..self.body.others.len() {
+            let o = self.body.others[k]
+            if o.min_x == b.min_x and o.min_y == b.min_y and o.min_z == b.min_z and o.max_x == b.max_x and o.max_y == b.max_y and o.max_z == b.max_z {
+                _ = self.body.others.remove(k)
+                break
+            }
+        }
+        return some(picked.id)
+    }
+
+    // `NewMinecartBehavior.pushEntities` where it is, ridden: whether it pushes anything within a
+    // hair of its box but `rider`, as `near` has what's about it (CAL-732).
+    fn pushes_near(self, rider: i32) -> bool {
+        let near = self.body.bounding_box().inflate(1.0e-7, 1.0e-7, 1.0e-7)
+        for n in self.near {
+            if n.id != rider and n.pushed and n.bounds.intersects(near.min_x, near.min_y, near.min_z, near.max_x, near.max_y, near.max_z) {
+                return true
+            }
+        }
+        return false
     }
 
     // `comeOffTrack` as it moves as `NewMinecartBehavior` has it, its move `move_new`'s.
