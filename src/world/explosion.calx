@@ -25,7 +25,7 @@ import world.drops.{DropLevel, explosion_drops, pop_resource, spawn_after_break}
 import world.level_writer.{UPDATE_LIMIT}
 import world.menu.{count_of, same_components, with_count}
 import world.movement.{MovementStates, Mover}
-import world.pos.{BlockPos}
+import world.pos.{BlockPos, ChunkPos}
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{BlockSet, EMPTY_FLUID, Facts}
 
@@ -173,11 +173,66 @@ fn step() -> f64 {
     return f64(0.3f32)
 }
 
+/// How far an explosion's rays have got, `calculateExplodedPositions` (CAL-699): the place on the
+/// cube's faces of the ray on its way or next, whether it's on its way, its way, the power it has
+/// left and where it's got to; and the places the rays have reached with power left.
+pub struct Rays {
+    xx: i32 = 0
+    yy: i32 = 0
+    zz: i32 = 0
+    going: bool = false
+    xd: f64 = 0.0
+    yd: f64 = 0.0
+    zd: f64 = 0.0
+    power: f32 = 0.0f32
+    xp: f64 = 0.0
+    yp: f64 = 0.0
+    zp: f64 = 0.0
+    blown: JavaHashSet<BlockPos> = JavaHashSet<BlockPos>()
+}
+
+impl Rays {
+    /// The places the rays reached with power left, in the order their `HashSet` gives them.
+    pub fn places(self) -> List<BlockPos> {
+        var out = List<BlockPos>()
+        for p in self.blown {
+            out.push(p)
+        }
+        return out
+    }
+
+    // On to the next place in the cube, `zz` fastest.
+    fn next(mut self) {
+        self.going = false
+        self.zz += 1
+        if self.zz == 16 {
+            self.zz = 0
+            self.yy += 1
+            if self.yy == 16 {
+                self.yy = 0
+                self.xx += 1
+            }
+        }
+    }
+}
+
 /// `calculateExplodedPositions`: the places the explosion `e`'s rays reach with power left, in
 /// the order its `HashSet` gives them, each ray's power drawn from the level's random, 1,352
 /// floats in all. A ray stops at the world's edge, below its bottom or above its top, or 30
-/// million blocks out.
+/// million blocks out. A block whose chunk isn't full is read as air, which is said; `trace_rays`
+/// lets its caller load the chunk there and then, as vanilla does.
 pub fn blown_places<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, e: Explosion) -> List<BlockPos> {
+    var rays = Rays()
+    _ = trace_rays(f, mut level, e, mut rays, true)
+    return rays.places()
+}
+
+/// The explosion `e`'s rays from where `rays` has them, as `blown_places` traces them (CAL-699):
+/// none once they're all done; or the chunk of a block a ray reads that isn't full, the ray kept
+/// where it was before the read, for the caller to load as `getBlockState` loads it on the
+/// server's thread, and wait for, before it goes on. Where `as_air`, such a block's read as air,
+/// which is said, and the rays go on.
+pub fn trace_rays<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, e: Explosion, rays: mut Rays, as_air: bool) -> ChunkPos? {
     let resistances = explosion_resistances()
     let air = f.ids.air_state
     let rails = f.tag("minecraft:rails")
@@ -185,53 +240,59 @@ pub fn blown_places<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level:
         Calculator.Rails => true,
         _ => false,
     }
-    var blown = JavaHashSet<BlockPos>()
-    for xx in 0..16 {
-        for yy in 0..16 {
-            for zz in 0..16 {
-                if xx != 0 and xx != 15 and yy != 0 and yy != 15 and zz != 0 and zz != 15 {
-                    continue
-                }
-                var xd = f64(f32.nearest(xx) / 15.0f32 * 2.0f32 - 1.0f32)
-                var yd = f64(f32.nearest(yy) / 15.0f32 * 2.0f32 - 1.0f32)
-                var zd = f64(f32.nearest(zz) / 15.0f32 * 2.0f32 - 1.0f32)
-                let d = (xd * xd + yd * yd + zd * zd).sqrt()
-                xd /= d
-                yd /= d
-                zd /= d
-                var power = e.radius * (0.7f32 + level.next_float() * 0.6f32)
-                var xp = e.x
-                var yp = e.y
-                var zp = e.z
-                while power > 0.0f32 {
-                    let x = floor(xp)
-                    let y = floor(yp)
-                    let z = floor(zp)
-                    if not level.in_height(y) or x < -30000000 or z < -30000000 or x >= 30000000 or z >= 30000000 {
-                        break
-                    }
-                    let state = state_at(f, mut level, x, y, z, air)
-                    let spared = spares and (f.in_set(state, rails) or f.in_set(state_at(f, mut level, x, y + 1, z, air), rails))
-                    if let r = resistance(f, resistances, e.calculator, x, y, z, state) {
-                        let worn = if spared { 0.0f32 } else { r }
-                        power -= (worn + 0.3f32) * 0.3f32
-                    }
-                    if power > 0.0f32 and not spared and blows(f, e.calculator, state) {
-                        blown.insert(BlockPos { x: x, y: y, z: z })
-                    }
-                    xp += xd * step()
-                    yp += yd * step()
-                    zp += zd * step()
-                    power -= 0.22500001f32
-                }
+    while rays.xx < 16 {
+        if not rays.going {
+            let (xx, yy, zz) = (rays.xx, rays.yy, rays.zz)
+            if xx != 0 and xx != 15 and yy != 0 and yy != 15 and zz != 0 and zz != 15 {
+                rays.next()
+                continue
             }
+            let xd = f64(f32.nearest(xx) / 15.0f32 * 2.0f32 - 1.0f32)
+            let yd = f64(f32.nearest(yy) / 15.0f32 * 2.0f32 - 1.0f32)
+            let zd = f64(f32.nearest(zz) / 15.0f32 * 2.0f32 - 1.0f32)
+            let d = (xd * xd + yd * yd + zd * zd).sqrt()
+            rays.xd = xd / d
+            rays.yd = yd / d
+            rays.zd = zd / d
+            rays.power = e.radius * (0.7f32 + level.next_float() * 0.6f32)
+            rays.xp = e.x
+            rays.yp = e.y
+            rays.zp = e.z
+            rays.going = true
         }
+        while rays.power > 0.0f32 {
+            let x = floor(rays.xp)
+            let y = floor(rays.yp)
+            let z = floor(rays.zp)
+            if not level.in_height(y) or x < -30000000 or z < -30000000 or x >= 30000000 or z >= 30000000 {
+                break
+            }
+            let state = match level.state(f, x, y, z) {
+                ok(s) => s,
+                err(thrown) => {
+                    if not as_air {
+                        return some(ChunkPos { x: x >> 4, z: z >> 4 })
+                    }
+                    level.unimplemented(thrown.message)
+                    air
+                },
+            }
+            let spared = spares and (f.in_set(state, rails) or f.in_set(state_at(f, mut level, x, y + 1, z, air), rails))
+            if let r = resistance(f, resistances, e.calculator, x, y, z, state) {
+                let worn = if spared { 0.0f32 } else { r }
+                rays.power -= (worn + 0.3f32) * 0.3f32
+            }
+            if rays.power > 0.0f32 and not spared and blows(f, e.calculator, state) {
+                rays.blown.insert(BlockPos { x: x, y: y, z: z })
+            }
+            rays.xp += rays.xd * step()
+            rays.yp += rays.yd * step()
+            rays.zp += rays.zd * step()
+            rays.power -= 0.22500001f32
+        }
+        rays.next()
     }
-    var out = List<BlockPos>()
-    for p in blown {
-        out.push(p)
-    }
-    return out
+    return none
 }
 
 // The state at x, y, z, `air` where it can't be read, which is said.

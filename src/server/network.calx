@@ -131,7 +131,7 @@ import world.arrow.{ALLOWED, Arrow, ArrowHit, BlockStruck, CREATIVE_ONLY, triden
 import math.joml.{Quatf, Vec3f}
 import world.cloud.{Dose, EffectCloud}
 import world.crystal.{EndCrystal}
-import world.explosion.{Calculator, Cause, Explosion, blow_block, blown_places, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, shuffle_places}
+import world.explosion.{Calculator, Cause, Explosion, Rays, blow_block, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, shuffle_places, trace_rays}
 import world.eye_of_ender.{EyeOfEnder}
 import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, fireball_class, wind_kind}
 import world.thrown.{Doser, PearlHit, RocketBurst, Splash, ThrownItem, rocket_item, shoot_body, shoot_body_from, snowball_item}
@@ -31876,7 +31876,7 @@ impl Network {
 
     // `ServerLevel.explode` of `e` in the level `d` (CAL-182), hurting with `source`, showing and
     // sounding as `look` has it, `silent` where what it came from is: the places its rays reach,
-    // `blown_places`; the entities it reaches hurt and pushed, `blast_entities`; where it acts on
+    // `trace_rays`; the entities it reaches hurt and pushed, `blast_entities`; where it acts on
     // blocks, those broken, `blow_blocks`, and where it makes fire, that, `set_fires`; what they
     // dropped made, and what was heard sent; then `ClientboundExplodePacket` to each player in the
     // level within 64 blocks of its middle, with the push it gave them where it gave one, its small
@@ -31890,7 +31890,18 @@ impl Network {
             ok => {},
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
-        var places = blown_places(f, mut self.levels[d], e)
+        // Its rays, a block one reads in a chunk that isn't full loaded there and then, as
+        // `getBlockState` on the server's thread waits for it, `read_now`, the ray going on once
+        // it's full (CAL-699); where it can't be, the rest read it as air, which is said.
+        var rays = Rays()
+        loop {
+            let waiting = trace_rays(f, mut self.levels[d], e, mut rays, false) else break
+            if not self.read_now(d, waiting) {
+                _ = trace_rays(f, mut self.levels[d], e, mut rays, true)
+                break
+            }
+        }
+        var places = rays.places()
         let pushed = self.blast_entities(d, f, e, source)
         if e.interacts() {
             self.sequences_to(d)
@@ -32110,8 +32121,8 @@ impl Network {
     // by what a mob caused without `mob_griefing`, or an orb hurt, `ItemEntity.hurtServer` and
     // `ExperienceOrb.hurtServer`, and gone at once where that leaves it no health; an armor stand,
     // a mob and an end crystal hurt as a projectile hurts one, `shoot_stand`, `shoot_mob` and
-    // `shoot_crystal`, and an ender dragon's part its dragon through it (D667), with nothing to
-    // loot of what caused it, which Calcite's explosions don't carry yet. An arrow or a thrown
+    // `shoot_crystal`, and an ender dragon's part its dragon through it (D667), a mob with what
+    // caused the explosion and what dealt it to its loot (CAL-699). An arrow or a thrown
     // item has its motion sent, `Projectile.hurtServer`, which the push of one in the ground
     // doesn't; clouds, eyes of ender, dragon fireballs and primed TNT aren't hurt. The level's
     // entities.
@@ -32193,13 +32204,19 @@ impl Network {
             let (back, _) = self.shoot_stand(all, d, id, source, stander, false, false)
             return back
         }
-        if kind == 8 {
-            let (back, _, _) = self.shoot_mob(all, d, id, source, amount, none, none, false, false, none)
-            return back
-        }
-        if kind == 1024 {
+        if kind == 8 or kind == 1024 {
+            // What caused it and what dealt it, to the loot of a mob it kills, `ATTACKING_ENTITY`
+            // and `DIRECT_ATTACKING_ENTITY`, as `getDefaultDamageSource` makes the damage: what it
+            // came from, and what that came from, `getIndirectSourceEntity`, the creeper, or the
+            // player who lit the TNT (CAL-699).
+            let attacker = self.looted_in(all, d, source.cause)
+            let dealt_by = if source.direct != source.cause { self.looted_in(all, d, source.direct) } else { none }
+            if kind == 8 {
+                let (back, _, _) = self.shoot_mob(all, d, id, source, amount, attacker, dealt_by, false, false, none)
+                return back
+            }
             let (dragon, part) = all.list.part_of(id) else return all
-            let (back, _, _) = self.shoot_mob(all, d, dragon, source, amount, none, none, false, false, some(part))
+            let (back, _, _) = self.shoot_mob(all, d, dragon, source, amount, attacker, dealt_by, false, false, some(part))
             return back
         }
         if kind == 128 {
@@ -32257,6 +32274,37 @@ impl Network {
             return none
         }
         return some((id, kx, ky, kz))
+    }
+
+    // What loot reads of the entity `id` of the level `d`, its entities `all` in hand, as
+    // `entity_looted` reads it (CAL-699): the mob lent out where it's that one, what an explosion
+    // came from where it's gone, `blast_source`, a player, or one of `all`; none where it isn't
+    // there, or for -1.
+    fn looted_in(mut self, all: LevelEntities, d: usize, id: i32) -> LootEntity? {
+        if id < 0 {
+            return none
+        }
+        if let (lent, seen) = self.lent_mob {
+            if lent == id {
+                return some(seen.copy())
+            }
+        }
+        if let (gone, seen) = self.blast_source {
+            if gone == id {
+                return some(seen.copy())
+            }
+        }
+        if let slot = self.slot_of_entity(id) {
+            let here = match self.connections[slot] {
+                some(con) => con.player.dim == d,
+                none => false,
+            }
+            return if here { self.looted_at(slot) } else { none }
+        }
+        if all.list.place(id) == none {
+            return none
+        }
+        return some(all.list.loot_entity_of(id))
     }
 
     // What caused the blast `source` that reaches the player `con` and what dealt it, named as its
@@ -60923,9 +60971,8 @@ impl Network {
                 }
             }
             if let r = was_recipes {
-                let packed = con.player.recipe_book.pack(r.value)
-                var unlogged = List<Entry>()
-                con.player.recipe_book = RecipeBook.loaded(recipes.value, packed, mut unlogged)
+                // The same keys, those whose recipes are gone kept by their IDs (CAL-712).
+                con.player.recipe_book = con.player.recipe_book.reloaded(r.value, recipes.value)
                 con.player.menu.used = same_recipe(con.player.menu.used, r.value, recipes.value)
                 if let open = con.player.container.take() {
                     var o = open
@@ -63270,10 +63317,10 @@ impl Network {
         return params
     }
 
-    // `item` (D571), as `ItemCommands` runs it on entities, players or others (CAL-165): the targets found,
-    // then what goes in, an item argument's stack or copies of what's in a source's slots; then
-    // each target's slots filled, `setItems`, or changed by a modifier, `modifyItems`. A block's
-    // container Calcite doesn't reach yet.
+    // `item` (D571), as `ItemCommands` runs it on a block's container, entities, players or others
+    // (CAL-165): the targets found, then what goes in, an item argument's stack or copies of what's
+    // in a source's slots; then each target's slots filled, `setItems`, or changed by a modifier,
+    // `modifyItems`.
     fn item_command(mut self, s: Source, action: own ItemAction) -> i32 ! Failure {
         match action {
             ItemAction.Modify(target, slots, md) => {
@@ -67102,9 +67149,8 @@ impl Network {
             for id in asks.recipes {
                 var knows = false
                 if let shared = self.world.recipes.copy() {
-                    if let i = shared.value.find(id.copy()) {
-                        knows = con.player.recipe_book.knows(i)
-                    }
+                    // `contains`, which holds of a recipe a `/reload` took away (CAL-712).
+                    knows = con.player.recipe_book.knows_id(shared.value, id.copy())
                 }
                 recipes.push((id.copy(), knows))
             }
@@ -77810,7 +77856,7 @@ impl Network {
                 }
                 // Sent as they're played, before what their death sends.
                 self.send_level_events_with(d, mut con)
-                self.player_dies(mut con, lf.damage)
+                self.player_dies(mut con, lf.damage, source)
             }
         } else if whole {
             self.own_sound(con, String(lf.damage.player_hurt_sound(kind)), 1.0f32, 1.0f32)
@@ -83904,18 +83950,14 @@ impl Network {
         }
     }
 
-    // The blow that killed the player of `con` in the level `d`, as `die` has its source
-    // (CAL-464): their combat's last hurt, its type's tags, what caused it and what dealt it as
-    // they are, and whether they're one; not known where there's none.
-    fn player_blow(mut self, d: usize, con: Connection, types: DamageTypes) -> Blow {
-        let n = con.player.combat.entries.len()
-        if n == 0 {
-            return Blow {}
-        }
-        let e = con.player.combat.entries[n - 1].copy()
-        let cause = if e.cause >= 0 { self.entity_looted(d, e.cause, con) } else { none }
-        let direct = if e.direct >= 0 { self.entity_looted(d, e.direct, con) } else { none }
-        return Blow { known: true, kind: e.kind, tags: types.tags_of(e.kind), cause: cause, direct: direct, is_direct: e.cause == e.direct }
+    // The blow that killed the player of `con` in the level `d`, the source `die` is given
+    // (CAL-464): the damage `source` that killed them, its type's tags, what caused it and what
+    // dealt it as they are, and whether they're one, `isDirect`. It's always known, as vanilla's
+    // `die` always has its source, whether or not their combat kept the hurt (CAL-712).
+    fn player_blow(mut self, d: usize, con: Connection, types: DamageTypes, source: Damage) -> Blow {
+        let cause = if source.cause >= 0 { self.entity_looted(d, source.cause, con) } else { none }
+        let direct = if source.direct >= 0 { self.entity_looted(d, source.direct, con) } else { none }
+        return Blow { known: true, kind: source.kind, tags: types.tags_of(source.kind), cause: cause, direct: direct, is_direct: source.cause == source.direct }
     }
 
     // `ServerPlayer.die` of the player, the damage types `types` (D427): their `ENTITY_DIE` first
@@ -83932,12 +83974,11 @@ impl Network {
     // `getKillCredit`, by its name as it was (D442). Where `forgive_dead_players` says so, the
     // mobs near them told, `tellNeutralMobsThatIDied`, so the neutral ones angry at them stop
     // being, before their drops (CAL-159). Teams, the parrots on their shoulders, the scoreboard
-    // and stats come with those.
-    fn player_dies(mut self, con: mut Connection, types: DamageTypes) {
+    // and stats come with those. `source` is the damage that killed them.
+    fn player_dies(mut self, con: mut Connection, types: DamageTypes, source: Damage) {
         let d = con.player.dim
-        // The blow that killed them, their combat's last hurt, kept before it's forgotten
-        // (CAL-464).
-        let blow = self.player_blow(d, con, types)
+        // The blow that killed them, the source `die` is given (CAL-464, CAL-712).
+        let blow = self.player_blow(d, con, types, source)
         let no_block: u32? = none
         let died = (String("minecraft:entity_die"), (con.player.x, con.player.y, con.player.z), no_block, EventSource { id: con.player.entity_id }, false)
         if let f = self.block_facts(d) {
@@ -83965,8 +84006,8 @@ impl Network {
         // Each hurt's names still lacking, as what caused and dealt it show now (CAL-675).
         for i in 0..con.player.combat.entries.len() {
             let e = con.player.combat.entries[i].copy()
-            let source = Damage { kind: e.kind, cause: e.cause, direct: e.direct }
-            let named = self.named_blame(con, source, Blame { cause: e.cause_name.copy(), direct: e.direct_name.copy(), weapon: e.weapon.copy() })
+            let hurt = Damage { kind: e.kind, cause: e.cause, direct: e.direct }
+            let named = self.named_blame(con, hurt, Blame { cause: e.cause_name.copy(), direct: e.direct_name.copy(), weapon: e.weapon.copy() })
             con.player.combat.entries[i].cause_name = named.cause
             con.player.combat.entries[i].direct_name = named.direct
             con.player.combat.entries[i].weapon = named.weapon

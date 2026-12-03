@@ -344,6 +344,156 @@ fn picked(f: Facts, level: Level, loot: Loot, table: Tag, seed: i64, luck: f32) 
     return String()
 }
 
+// What the item modifier `md`, SNBT as its codec writes it, makes of `given` with `params`,
+// drawing from a random of `seed`, and what it said was missing.
+fn modified(f: Facts, level: Level, loot: Loot, params: LootParams, md: String, given: Tag?, seed: i64) -> (Tag?, List<String>) {
+    var random = TapedRandom.new(seed)
+    var missing = List<String>()
+    let got = modify_stack(loot, f, level, mut random, params, parse(md)!, given, mut missing)
+    return (got, missing)
+}
+
+// `modified`, with nothing said to be missing, in SNBT.
+fn modified_snbt(f: Facts, level: Level, loot: Loot, params: LootParams, md: str, given: Tag?) -> String {
+    let (got, missing) = modified(f, level, loot, params, String(md), given, 0)
+    for m in missing {
+        panic("{md}: missing {m}")
+    }
+    return match got {
+        some(t) => t.to_snbt(),
+        none => String("empty"),
+    }
+}
+
+fn expect_modified(f: Facts, level: Level, loot: Loot, params: LootParams, md: str, given: Tag?, want: str) {
+    let got = modified_snbt(f, level, loot, params, md, given)
+    if got != String(want) {
+        panic("{md}: {got}, want {want}")
+    }
+}
+
+// The keys of the patch of the stack `t`, in its order.
+fn patch_keys(t: Tag?) -> String {
+    var out = List<String>()
+    if let Tag.Compound(m) = t.copy() ?? Tag.End {
+        if m.contains("components") {
+            if let Tag.Compound(c) = m["components"] {
+                for (k, _) in c {
+                    out.push(k.copy())
+                }
+            }
+        }
+    }
+    return out.join(" ")
+}
+
+// The item modifiers as vanilla's run them where CAL-712 put Calcite right: `limit_count` held by
+// `Mth.clamp`, its most where its least is above it; `set_custom_data` that leaves it empty taking
+// it away, `CustomData.update`; `set_fireworks` past 256 explosions, which vanilla's `Fireworks`
+// throws at, said to be missing; `copy_components` from the tool or an entity in `include`'s order,
+// else the registry's; `set_components` put back where the stack isn't valid,
+// `applyComponentsAndValidate`; `set_contents` making each entry as it expands, so a child's count
+// is drawn before the next child's chance; and `toggle_tooltips` hiding in its toggles' order.
+fn modifiers(f: Facts, level: Level, loot: Loot) {
+    let stick = stack("\{id:\"minecraft:stick\",count:1\}")
+    let p = LootParams()
+    expect_modified(f, level, loot, p, "\{type:\"minecraft:limit_count\",limit:\{min:5,max:3\}\}", stick, "\{count:3,id:\"minecraft:stick\"\}")
+    expect_modified(f, level, loot, p, "\{type:\"minecraft:limit_count\",limit:\{min:2,max:3\}\}", stick, "\{count:2,id:\"minecraft:stick\"\}")
+    expect_modified(f, level, loot, p, "\{type:\"minecraft:set_custom_data\",tag:\{\}\}", stick, "\{count:1,id:\"minecraft:stick\"\}")
+    expect_modified(f, level, loot, p, "\{type:\"minecraft:set_custom_data\",tag:\{a:1\}\}", stick, "\{components:\{\"minecraft:custom_data\":\{a:1\}\},count:1,id:\"minecraft:stick\"\}")
+
+    // 200 explosions and 100 more: 300, past the 256 a `Fireworks` holds.
+    var had = List<String>()
+    for _ in 0..200 {
+        had.push(String("\{shape:\"small_ball\"\}"))
+    }
+    var more = List<String>()
+    for _ in 0..100 {
+        more.push(String("\{shape:\"star\"\}"))
+    }
+    let rocket: Tag? = some(parse("\{id:\"minecraft:firework_rocket\",count:1,components:\{\"minecraft:fireworks\":\{explosions:[{had.join(",")}]\}\}\}")!)
+    let (_, past) = modified(f, level, loot, p, "\{type:\"minecraft:set_fireworks\",explosions:\{values:[{more.join(",")}],mode:\"append\"\}\}", rocket, 0)
+    if past.is_empty() {
+        panic("set_fireworks past 256: nothing missing")
+    }
+    let (_, within) = modified(f, level, loot, p, "\{type:\"minecraft:set_fireworks\",explosions:\{values:[{more[0..50].join(",")}],mode:\"append\"\}\}", rocket, 0)
+    if not within.is_empty() {
+        panic("set_fireworks within 256: missing {within[0]}")
+    }
+
+    let tool = LootParams { has_tool: true, tool: stack("\{id:\"minecraft:stick\",count:1,components:\{\"minecraft:lore\":[\"a\"],\"minecraft:custom_name\":\"n\"\}\}") }
+    for (md, want) in [
+        ("\{type:\"minecraft:copy_components\",source:\"tool\",include:[\"minecraft:lore\",\"minecraft:custom_name\"]\}", "minecraft:lore minecraft:custom_name"),
+        ("\{type:\"minecraft:copy_components\",source:\"tool\",include:[\"minecraft:custom_name\",\"minecraft:lore\"]\}", "minecraft:custom_name minecraft:lore"),
+        ("\{type:\"minecraft:copy_components\",source:\"tool\"\}", "minecraft:custom_name minecraft:lore"),
+        ("\{type:\"minecraft:copy_components\",source:\"tool\",exclude:[\"minecraft:lore\"]\}", "minecraft:custom_name"),
+    ] {
+        let (got, _) = modified(f, level, loot, tool, String(md), stick, 0)
+        if patch_keys(got) != String(want) {
+            panic("{md}: {patch_keys(got)}, want {want}")
+        }
+    }
+    var parts = JavaHashMap<String, Tag>()
+    parts.insert(String("minecraft:custom_data"), parse(String("\{a:1\}"))!)
+    parts.insert(String("minecraft:custom_name"), Tag.Str(String("Bob")))
+    let pig = with_this(LootEntity { kind: String("minecraft:pig"), components: some(parts) })
+    let (named, _) = modified(f, level, loot, pig, String("\{type:\"minecraft:copy_components\",source:\"this\",include:[\"minecraft:custom_name\",\"minecraft:custom_data\"]\}"), stick, 0)
+    if patch_keys(named) != "minecraft:custom_name minecraft:custom_data" {
+        panic("copy_components of an entity: {patch_keys(named)}")
+    }
+
+    // Damageable and stackable, or more than it stacks to: the old patch put back.
+    expect_modified(f, level, loot, p, "\{type:\"minecraft:set_components\",components:\{\"minecraft:max_damage\":10\}\}", stick, "\{count:1,id:\"minecraft:stick\"\}")
+    expect_modified(f, level, loot, p, "\{type:\"minecraft:set_components\",components:\{\"minecraft:max_damage\":10,\"minecraft:max_stack_size\":1\}\}", stick, "\{components:\{\"minecraft:max_damage\":10,\"minecraft:max_stack_size\":1\},count:1,id:\"minecraft:stick\"\}")
+    expect_modified(f, level, loot, p, "\{type:\"minecraft:set_components\",components:\{\"minecraft:max_stack_size\":5\}\}", stack("\{id:\"minecraft:stick\",count:10\}"), "\{count:10,id:\"minecraft:stick\"\}")
+
+    // A group of a stick of 1 to 64 and a diamond at even odds: the stick's count drawn first, then
+    // the diamond's chance.
+    let fill = "\{type:\"minecraft:set_contents\",component:\"minecraft:container\",entries:[\{type:\"minecraft:group\",children:[\{type:\"minecraft:item\",name:\"minecraft:stick\",modifier:\{type:\"minecraft:set_count\",count:\{type:\"minecraft:uniform\",min:1,max:64\}\}\},\{type:\"minecraft:item\",name:\"minecraft:diamond\",condition:\{type:\"minecraft:random_chance\",chance:0.5f\}\}]\}]\}"
+    let box = stack("\{id:\"minecraft:shulker_box\",count:1\}")
+    var told = false
+    for seed in 0i64..32 {
+        var draws = TapedRandom.new(seed)
+        let count = draws.next_int_below(64) + 1
+        let diamond = draws.next_float() < 0.5f32
+        var other = TapedRandom.new(seed)
+        let other_diamond = other.next_float() < 0.5f32
+        let other_count = other.next_int_below(64) + 1
+        if other_count != count or other_diamond != diamond {
+            told = true
+        }
+        let (got, missing) = modified(f, level, loot, p, String(fill), box, seed)
+        if not missing.is_empty() {
+            panic("set_contents: missing {missing[0]}")
+        }
+        var sticks = 0
+        var diamonds = 0
+        let Tag.Compound(m) = got ?? Tag.End else panic("set_contents: no stack")
+        let Tag.Compound(c) = m["components"] else panic("set_contents: no components")
+        let Tag.List(slots) = c["minecraft:container"] else panic("set_contents: no container")
+        for s in slots {
+            let Tag.Compound(slot) = s else continue
+            let Tag.Compound(item) = slot["item"] else continue
+            let n = if item.contains("count") { item["count"].number_int() ?? 1 } else { 1 }
+            if item["id"] == Tag.Str(String("minecraft:stick")) {
+                sticks += n
+            } else {
+                diamonds += n
+            }
+        }
+        if sticks != count or (diamonds > 0) != diamond {
+            panic("set_contents from {seed}: {sticks} sticks and {diamonds} diamonds, want {count} and {diamond}")
+        }
+    }
+    if not told {
+        panic("set_contents: no seed tells the orders apart")
+    }
+
+    // Hidden in the toggles' order, as their codec kept it.
+    expect_modified(f, level, loot, p, "\{type:\"minecraft:toggle_tooltips\",toggles:[\{key:\"minecraft:lore\",value:0b\},\{key:\"minecraft:enchantments\",value:0b\}]\}", stick, "\{components:\{\"minecraft:tooltip_display\":\{hidden_components:[\"minecraft:lore\",\"minecraft:enchantments\"]\}\},count:1,id:\"minecraft:stick\"\}")
+    expect_modified(f, level, loot, p, "\{type:\"minecraft:toggle_tooltips\",toggles:[\{key:\"minecraft:enchantments\",value:0b\},\{key:\"minecraft:lore\",value:0b\}]\}", stick, "\{components:\{\"minecraft:tooltip_display\":\{hidden_components:[\"minecraft:enchantments\",\"minecraft:lore\"]\}\},count:1,id:\"minecraft:stick\"\}")
+}
+
 fn asks(loot: Loot) {
     let a = asks_of(loot, parse(this_is("\{\"minecraft:slots\":\{\"armor.head\":\{\}\},\"minecraft:nbt\":\"\{\}\",\"minecraft:passenger\":\{\},\"minecraft:type_specific/player\":\{recipes:\{\"minecraft:stick\":true\},advancements:\{\"minecraft:story/root\":true\},stats:[\{type:\"minecraft:custom\",stat:\"minecraft:jump\"\}]\}\}"))!)
     if not a.data or not a.related or a.scores {
@@ -383,6 +533,7 @@ fn main() {
     unliving(f, level, loot)
     components(f, level, loot)
     lucky(f, level, loot)
+    modifiers(f, level, loot)
     asks(loot)
     println("ok")
 }

@@ -2361,6 +2361,67 @@ fn expand<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, le
     return expanded
 }
 
+// `expand` as `SetContainerContents.run` calls it, its output `createItemStack` (CAL-712): each
+// entry `entry` gives made as it's given, into `made`, through its own modifiers and those of
+// the entries about it, `outer`, the innermost first, as `adjustOutput` wraps them, so what one
+// child's modifiers draw comes before the next child's condition. Whether it expanded, as
+// `expand` says.
+fn expand_making<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, entry: Tag, outer: List<Tag>, made: mut List<Stack>) -> bool {
+    let Tag.Compound(m) = entry else return false
+    if m.contains("condition") {
+        let c = m["condition"].copy()
+        if not test(loot, f, level, mut random, params, mut roll, c) {
+            return false
+        }
+    }
+    var around = List<Tag>()
+    if m.contains("modifier") {
+        around.push(m["modifier"].copy())
+    }
+    for o in outer {
+        around.push(o.copy())
+    }
+    let kind = text_of(m, "type")
+    if kind == "minecraft:alternatives" or kind == "minecraft:sequence" or kind == "minecraft:group" {
+        let children = if m.contains("children") { m["children"].copy() } else { Tag.List([]) }
+        let Tag.List(each) = children else return false
+        // As `expand` composes them.
+        if kind == "minecraft:alternatives" {
+            for c in each {
+                if expand_making(loot, f, level, mut random, params, mut roll, c, around, mut made) {
+                    return true
+                }
+            }
+            return false
+        }
+        if kind == "minecraft:sequence" {
+            for c in each {
+                if not expand_making(loot, f, level, mut random, params, mut roll, c, around, mut made) {
+                    return false
+                }
+            }
+            return true
+        }
+        var expanded = true
+        for c in each {
+            let one = expand_making(loot, f, level, mut random, params, mut roll, c, around, mut made)
+            if each.len() == 1 {
+                expanded = one
+            }
+        }
+        return expanded
+    }
+    if kind == "minecraft:tag" and (if m.contains("expand") { m["expand"].number_bool() ?? false } else { false }) {
+        let weight = weight_of(m, params.luck)
+        for item in tag_items(loot, text_of(m, "name")) {
+            create(loot, f, level, mut random, params, mut roll, Weighed { entry: entry.copy(), weight: weight, modifiers: around.copy(), item: some(item.copy()) }, [], mut made)
+        }
+        return true
+    }
+    create(loot, f, level, mut random, params, mut roll, Weighed { entry: entry.copy(), weight: weight_of(m, params.luck), modifiers: around }, [], mut made)
+    return true
+}
+
 // `getWeight(luck)`: `weight` and `quality` times the luck, rounded down, at least 0.
 fn weight_of(m: JavaHashMap<String, Tag>, luck: f32) -> i32 {
     let weight = if m.contains("weight") { m["weight"].number_int() ?? 1 } else { 1 }
@@ -2879,18 +2940,26 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         }
     } else if kind == "minecraft:set_custom_data" {
         // `SetCustomDataFunction` (CAL-320): its `tag`, a compound or SNBT, merged into the stack's
-        // `custom_data`, `CompoundTag.merge`.
+        // `custom_data`, `CompoundTag.merge`; where that leaves it empty, `custom_data` taken away,
+        // as `CustomData.update` removes it (CAL-712).
         if let given = custom_tag(m) {
             var had = JavaHashMap<String, Tag>()
             if let Tag.Compound(c) = s.component(loot.items, String("minecraft:custom_data")) ?? Tag.End {
                 had = c.copy()
             }
-            s.set(loot.items, String("minecraft:custom_data"), Tag.Compound(merged(had, given)))
+            let now = merged(had, given)
+            if now.is_empty() {
+                s.unset(loot.items, String("minecraft:custom_data"))
+            } else {
+                s.set(loot.items, String("minecraft:custom_data"), Tag.Compound(now))
+            }
         }
     } else if kind == "minecraft:set_components" {
         // `SetComponentsFunction` (CAL-320): its `components`, a patch, each set, or taken away
-        // where it's named after `!`, `applyComponentsAndValidate`.
+        // where it's named after `!`, `applyComponentsAndValidate`; where the stack that makes
+        // isn't valid, `validateStrict`, its old patch put back, which vanilla logs (CAL-712).
         if let Tag.Compound(patch) = tag_field(m, "components") ?? Tag.End {
+            let old = s.patch.copy()
             for (k, v) in patch {
                 if k.starts_with("!") {
                     let name = whole_name(k[1..].copy())
@@ -2902,6 +2971,9 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                 } else {
                     s.set(loot.items, whole_name(k.copy()), v.copy())
                 }
+            }
+            if not strictly_valid(loot.items, s) {
+                s.patch = old
             }
         }
     } else if kind == "minecraft:set_item" {
@@ -3098,7 +3170,10 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         s.set(loot.items, String("minecraft:firework_explosion"), Tag.Compound(explosion_tag(e)))
     } else if kind == "minecraft:set_fireworks" {
         // `SetFireworksFunction` (CAL-320): the stack's `fireworks`, or none, its `flight_duration`
-        // where given and its explosions changed by `explosions`' values and mode, at most 256.
+        // where given and its explosions changed by `explosions`' values and mode. The mode runs
+        // with no limit, `ListOperation.StandAlone.apply`, and a list of more than 256 makes the
+        // `Fireworks` constructor throw, which Calcite says is missing, as it can't throw through
+        // every roll's caller (CAL-712).
         var fw = JavaHashMap<String, Tag>()
         if let Tag.Compound(had) = s.component(loot.items, String("minecraft:fireworks")) ?? Tag.End {
             fw = had.copy()
@@ -3119,7 +3194,12 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                     }
                 }
             }
-            fw.insert(String("explosions"), Tag.List(list_operation(op, old, values, 256)))
+            let changed = list_operation(op, old, values, 2147483647)
+            if changed.len() > 256 {
+                roll.miss(String("A fireworks component of more than 256 explosions, which vanilla's Fireworks throws at"))
+                return s
+            }
+            fw.insert(String("explosions"), Tag.List(changed))
         }
         if let Tag.List(l) = tag_field(fw, "explosions") ?? Tag.End {
             if l.is_empty() {
@@ -3229,17 +3309,14 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         s.set(loot.items, String("minecraft:attribute_modifiers"), Tag.List(entries))
     } else if kind == "minecraft:set_contents" {
         // `SetContainerContents` (CAL-320): on a stack that isn't empty, what each of its
-        // `entries` gives, each it expands to made, `createItemStack`, split as
-        // `createStackSplitter` splits them, as the contents of its `component`.
+        // `entries` gives, each it expands to made, `createItemStack`, as it's given, before the
+        // next child's condition is tested (CAL-712), split as `createStackSplitter` splits them,
+        // as the contents of its `component`.
         if not s.empty() {
             var made = List<Stack>()
             if let Tag.List(entries) = tag_field(m, "entries") ?? Tag.End {
                 for e in entries {
-                    var valid = List<Weighed>()
-                    _ = expand(loot, f, level, mut random, params, mut roll, e, mut valid)
-                    for w in valid {
-                        create(loot, f, level, mut random, params, mut roll, w, [], mut made)
-                    }
+                    _ = expand_making(loot, f, level, mut random, params, mut roll, e, [], mut made)
                 }
             }
             var split = List<Stack>()
@@ -3275,7 +3352,9 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         }
     } else if kind == "minecraft:toggle_tooltips" {
         // `ToggleTooltips` (CAL-320): each of its `toggles`, a component and whether it's shown,
-        // taken out of the stack's `tooltip_display`'s hidden ones or put at their end.
+        // taken out of the stack's `tooltip_display`'s hidden ones or put at their end, in the
+        // order its codec read them, the file's or the SNBT compound's, as the `ImmutableMap`
+        // `Codec.unboundedMap` makes keeps it (CAL-712).
         var hide = false
         var hidden = List<String>()
         if let Tag.Compound(display) = s.component(loot.items, String("minecraft:tooltip_display")) ?? Tag.End {
@@ -3292,21 +3371,34 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                 }
             }
         }
-        if let Tag.Compound(toggles) = tag_field(m, "toggles") ?? Tag.End {
-            for (name, shown) in toggles {
-                let id = whole_name(name.copy())
-                let show = shown.number_bool() ?? true
-                if show {
-                    var kept = List<String>()
-                    for h in hidden {
-                        if h != id {
-                            kept.push(h.copy())
-                        }
+        var toggles = List<(String, bool)>()
+        match tag_field(m, "toggles") ?? Tag.End {
+            Tag.List(pairs) => {
+                for p in pairs {
+                    if let Tag.Compound(pair) = p {
+                        toggles.push((text_of(pair, "key"), (tag_field(pair, "value") ?? Tag.Byte(1i8)).number_bool() ?? true))
                     }
-                    hidden = kept
-                } else if not hidden.contains(id) {
-                    hidden.push(id)
                 }
+            },
+            Tag.Compound(given) => {
+                for (name, shown) in given {
+                    toggles.push((name.copy(), shown.number_bool() ?? true))
+                }
+            },
+            _ => {},
+        }
+        for (name, show) in toggles {
+            let id = whole_name(name.copy())
+            if show {
+                var kept = List<String>()
+                for h in hidden {
+                    if h != id {
+                        kept.push(h.copy())
+                    }
+                }
+                hidden = kept
+            } else if not hidden.contains(id) {
+                hidden.push(id)
             }
         }
         var display = JavaHashMap<String, Tag>()
@@ -3492,6 +3584,47 @@ fn list_operation(m: JavaHashMap<String, Tag>, original: List<Tag>, replacement:
         out.push(t.copy())
     }
     return out
+}
+
+// `ItemStack.validateStrict` of the stack `s` (CAL-712): not both damageable, `max_damage`, and
+// stackable, a `max_stack_size` above 1; no stack in its `container`, `bundle_contents` or
+// `charged_projectiles` of more than that stack's most, `validateContainedItemSizes`; and its
+// count no more than its own most. A bundle's weight, which fails only where its sum overflows,
+// isn't checked.
+fn strictly_valid(items: ItemCodecs, s: Stack) -> bool {
+    if s.component(items, String("minecraft:max_damage")) != none {
+        let most = (s.component(items, String("minecraft:max_stack_size")) ?? Tag.Int(1)).number_int() ?? 1
+        if most > 1 {
+            return false
+        }
+    }
+    var held = List<Tag>()
+    if let Tag.List(slots) = s.component(items, String("minecraft:container")) ?? Tag.End {
+        for one in slots {
+            if let Tag.Compound(slot) = one {
+                if slot.contains("item") {
+                    held.push(slot["item"].copy())
+                }
+            }
+        }
+    }
+    for name in ["minecraft:bundle_contents", "minecraft:charged_projectiles"] {
+        if let Tag.List(each) = s.component(items, String(name)) ?? Tag.End {
+            for one in each {
+                held.push(one.copy())
+            }
+        }
+    }
+    for one in held {
+        let count = match one {
+            Tag.Compound(c) => if c.contains("count") { c["count"].number_int() ?? 1 } else { 1 },
+            _ => 1,
+        }
+        if count > items.max_stack_size(one.copy()) {
+            return false
+        }
+    }
+    return s.count <= items.max_stack_size(s.tag() ?? Tag.End)
 }
 
 // The most damage the stack can take where it can be damaged, `isDamageableItem`: it has
@@ -3855,6 +3988,7 @@ fn bonus_count<R: RandomSource>(m: JavaHashMap<String, Tag>, random: mut R, coun
 }
 
 // `IntLimit.clamp`: `count` held to `min` and `max`, each drawn as it's needed, the least first.
+// With both, `Mth.clamp`, `min(max(count, min), max)`, so `max` where `min` is above it (CAL-712).
 fn limited<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, limit: Tag, count: i32) -> i32 {
     let Tag.Compound(m) = limit else return count
     let has_min = m.contains("min")
@@ -3862,10 +3996,7 @@ fn limited<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, l
     if has_min and has_max {
         let low = int_value(loot, f, level, mut random, params, mut roll, m["min"])
         let high = int_value(loot, f, level, mut random, params, mut roll, m["max"])
-        if count < low {
-            return low
-        }
-        return count.min(high)
+        return count.max(low).min(high)
     }
     if has_min {
         return int_value(loot, f, level, mut random, params, mut roll, m["min"]).max(count)
@@ -3903,17 +4034,17 @@ fn copied_state(loot: Loot, f: Facts, stack: own Stack, m: JavaHashMap<String, T
     return s
 }
 
-// `CopyComponentsFunction`: from a block entity's components, those `include` names and
-// `exclude` doesn't, each set on the stack; from the tool's, the same of each component it has,
-// in the order its item's and patch's give them. From an entity, each component it has, in the
-// order of the component type registry, as `CopyComponentsFunction` walks it (CAL-519).
+// `CopyComponentsFunction`: from a block entity's components, a `DataComponentMap`, those
+// `include` names and `exclude` doesn't, each set on the stack in the map's order,
+// `applyComponents`. From the tool or an entity (CAL-519), which are only getters, each of the
+// types `include` names, in its order, or else each of the component type registry's, in its
+// order, that `exclude` doesn't name and the source has, `getTyped`, set in turn (CAL-712).
 fn copied_components(loot: Loot, params: LootParams, roll: mut Roll, stack: own Stack, m: JavaHashMap<String, Tag>) -> Stack {
     var s = stack
     let source = text_of(m, "source")
     let include: List<String>? = names_of(m, "include")
     let exclude = names_of(m, "exclude") ?? List<String>()
     var given = JavaHashMap<String, Tag>()
-    let from_entity = source != "block_entity" and source != "tool"
     if source == "block_entity" {
         let found = params.block_entity else return s
         given = found.copy()
@@ -3942,34 +4073,56 @@ fn copied_components(loot: Loot, params: LootParams, roll: mut Roll, stack: own 
         }
         given = had.copy()
     }
-    // An entity's are set in the registry's order; the others in the order their map gives.
-    var order = List<(i32, usize)>()
-    var names = List<String>()
-    for (k, _) in given {
-        let rank = if from_entity { loot.items.builtin_id("data_component_type", k.copy()) ?? i32.MAX } else { 0 }
-        order.push((rank, names.len()))
-        names.push(k.copy())
-    }
-    order.sort()
-    for (_, i) in order {
-        let k = names[i].copy()
-        let v = given[k].copy()
-        var wanted = true
-        if let only = include {
-            wanted = false
-            for n in only {
-                if n == k {
-                    wanted = true
+    if source == "block_entity" {
+        for (k, v) in given {
+            var wanted = true
+            if let only = include {
+                wanted = false
+                for n in only {
+                    if whole_name(n.copy()) == k {
+                        wanted = true
+                    }
                 }
             }
+            for n in exclude {
+                if whole_name(n.copy()) == k {
+                    wanted = false
+                }
+            }
+            if wanted {
+                s.set(loot.items, k.copy(), v.copy())
+            }
         }
+        return s
+    }
+    // The tool's or an entity's: `include`'s types in its order, or the registry's, each that
+    // `exclude` doesn't name and the source has.
+    var names = List<String>()
+    if let only = include {
+        for n in only {
+            names.push(whole_name(n.copy()))
+        }
+    } else {
+        var order = List<(i32, usize)>()
+        var held = List<String>()
+        for (k, _) in given {
+            order.push((loot.items.builtin_id("data_component_type", k.copy()) ?? i32.MAX, held.len()))
+            held.push(k.copy())
+        }
+        order.sort()
+        for (_, i) in order {
+            names.push(held[i].copy())
+        }
+    }
+    for k in names {
+        var wanted = true
         for n in exclude {
-            if n == k {
+            if whole_name(n.copy()) == k {
                 wanted = false
             }
         }
-        if wanted {
-            s.set(loot.items, k.copy(), v.copy())
+        if wanted and given.contains(k.copy()) {
+            s.set(loot.items, k.copy(), given[k].copy())
         }
     }
     return s
