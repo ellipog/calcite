@@ -20,7 +20,7 @@
 module storage.filefix
 
 import datafix.chunk.{ChunkContext, fix_chunk_to}
-import datafix.fixes.{fix_level, fix_level_to, fix_player_to}
+import datafix.fixes.{Upgrade, fix_level, upgrade_level_to, upgrade_player_to}
 import datafix.saved.{fix_saved_data}
 import datafix.util.{string_at}
 import datafix.world_gen.{fix_world_gen_settings}
@@ -936,10 +936,20 @@ fn read_level(tree: Tree, target: i32, lines: mut List<Entry>) -> JavaHashMap<St
     }
     let content = compound_at(root, "Data")
     let from = version_of(content)
-    return match fix_level_to(content, from, target) {
-        ok(some(c)) => some(c),
-        ok(none) => {
-            fail Failure.Other(String("a level.dat vanilla's data fixer can't upgrade"))
+    return some(try level_fixed(content, from, target))
+}
+
+// level.dat's `Data` upgraded from `from` to `to` by `DataFixers.getDataFixer().update`. What a
+// fix throws goes through `fix`, which lets it through, and the upgrade stops with the world as it
+// was (CAL-726).
+fn level_fixed(data: own JavaHashMap<String, Tag>, from: i32, to: i32) -> JavaHashMap<String, Tag> ! Failure {
+    return match upgrade_level_to(data, from, to) {
+        ok(Upgrade.Fixed(c)) => c,
+        ok(Upgrade.Threw(e)) => {
+            fail Failure.Other(e)
+        },
+        ok(Upgrade.Logged(error, _)) => {
+            fail Failure.Other("Unimplemented: a level.dat vanilla's data fixer can't write, logging {error}")
         },
         err(e) => {
             fail Failure.Other(e)
@@ -1028,21 +1038,32 @@ fn player_uuid(tree: mut Tree, p: own Tag, lines: mut List<Entry>) -> Tag ! Fail
         other => {
             // A Player that isn't a compound has no `DataVersion`, so `DataFixTypes.PLAYER.update`
             // upgrades it from -1. DataFixerUpper can't read it as a map, logs why and gives it
-            // back as it was. It has no `UUID`, so it's written to the nil UUID's file, where
-            // `CompressedNbt.writeFile` casts it to a compound. That throws, and the upgrade stops
-            // with the world as it was (CAL-722).
+            // back as it was. It has no `UUID`, so it's written to the nil UUID's file (CAL-722).
             let snbt = other.to_snbt()
             lines.push(Entry.error("Failed to parse either. First: Not a map: {snbt}; Second: Not a map: {snbt}"))
-            let class = other.class_name()
-            fail Failure.Other("java.lang.ClassCastException: class net.minecraft.nbt.{class} cannot be cast to class net.minecraft.nbt.CompoundTag (net.minecraft.nbt.{class} and net.minecraft.nbt.CompoundTag are in unnamed module of loader 'app')")
+            fail not_compound(other)
         },
     }
     // From its own data version, -1 without one.
     let from = version_of(m)
-    let fixed = match fix_player_to(m, from, 4772) {
-        ok(some(f)) => f,
-        ok(none) => {
-            fail Failure.Other(String("a level.dat Player vanilla's data fixer can't upgrade"))
+    let fixed = match upgrade_player_to(m, from, 4772) {
+        ok(Upgrade.Fixed(f)) => f,
+        ok(Upgrade.Logged(error, data)) => {
+            // `DataFixerUpper.update` logs why the data couldn't be written and goes on with what
+            // it gives back: the data as it was, or the locator bar icon 4424's fix made its
+            // remainder, which has no `UUID` either (CAL-726).
+            lines.push(Entry.error(error))
+            match data {
+                Tag.Compound(c) => c,
+                other => {
+                    fail not_compound(other)
+                },
+            }
+        },
+        ok(Upgrade.Threw(e)) => {
+            // What a fix throws goes through `fix`, which lets it through, and the upgrade stops
+            // with the world as it was (CAL-726).
+            fail Failure.Other(e)
         },
         err(e) => {
             fail Failure.Other(e)
@@ -1055,6 +1076,14 @@ fn player_uuid(tree: mut Tree, p: own Tag, lines: mut List<Entry>) -> Tag ! Fail
     written.insert(String("DataVersion"), Tag.Int(4772))
     try tree.write(names([], "players/data/00000000-0000-0000-0000-000000000000.dat"), gzipped(Tag.Compound(written)))
     return Tag.IntArray([0, 0, 0, 0])
+}
+
+// What writing a singleplayer's data that isn't a compound to the nil UUID's file throws:
+// `NbtUtils.addDataVersion` can't set its version, and `CompressedNbt.writeFile` casts it to a
+// compound, so the upgrade stops with the world as it was (CAL-722).
+fn not_compound(t: Tag) -> Failure {
+    let class = t.class_name()
+    return Failure.Other("java.lang.ClassCastException: class net.minecraft.nbt.{class} cannot be cast to class net.minecraft.nbt.CompoundTag (net.minecraft.nbt.{class} and net.minecraft.nbt.CompoundTag are in unnamed module of loader 'app')")
 }
 
 // `ReenableSpectatorsGenerateChunksInHardcoreWorldsFileFix`: a hardcore world that was played
@@ -1122,15 +1151,7 @@ fn write_updated_level(tree: mut Tree, now: i64) ! Failure {
     }
     let data = compound_at(root, "Data")
     let from = version_of(data)
-    let fixed = match fix_level_to(data, from, DATA_VERSION) {
-        ok(some(f)) => f,
-        ok(none) => {
-            fail Failure.Other(String("a level.dat vanilla's data fixer can't upgrade"))
-        },
-        err(e) => {
-            fail Failure.Other(e)
-        },
-    }
+    let fixed = try level_fixed(data, from, DATA_VERSION)
     var out = JavaHashMap<String, Tag>()
     out.insert(String("Data"), Tag.Compound(add_versions(fixed, now)))
     try tree.write(level, gzipped(Tag.Compound(out)))

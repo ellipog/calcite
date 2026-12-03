@@ -10,7 +10,7 @@
 module datafix.fixes
 
 import datafix.blocks.{fix_block_state, fix_block_state_between, fix_flat_block_state_between, rename_block_between}
-import datafix.early.{early_block_entity, early_entity, early_item, item_name, new_block_entity_id, new_entity_id, spawner_entity_ids, item_block_entity}
+import datafix.early.{early_block_entity, early_entity, early_item, item_name, new_block_entity_id, new_entity_id, spawner_entity_ids}
 import datafix.flattening.{flatten_block_entity, flatten_block_name, flatten_entity, flatten_item, flatten_item_tag, flatten_level}
 import datafix.legacy.{legacy_renames}
 import datafix.legacy_tables.{nameable_block_entities_values}
@@ -53,7 +53,19 @@ pub struct Run {
     pub key: i32
     pub problems: List<String> = List<String>()
     pub throws: bool = false
+    /// What vanilla throws where `throws`, as `toString` gives it: the exception's class and its
+    /// message (CAL-726).
+    pub thrown: String = String()
     pub fails: bool = false
+    /// The messages of the errors writing the data meets where `fails`, in the order
+    /// DataFixerUpper joins them: each entity that can't be written, as `Not a map: ` and the
+    /// value it was given in place of its own (CAL-726).
+    pub errors: List<String> = List<String>()
+    /// Where a player's own locator bar icon isn't a map, the icon, which 4424's `AddFieldFix`
+    /// gives as the player's remainder (CAL-726).
+    pub icon: Tag? = none
+    /// The data version the data is upgraded to.
+    pub to: i32 = DATA_VERSION
     /// The data version the data was saved at, whose schema reads it into the type, and whether
     /// this is the first fix run on it, which meets the IDs as they were read; 0 where it isn't
     /// known.
@@ -135,6 +147,37 @@ impl Run {
             self.problems.push(what)
         }
     }
+
+    /// Vanilla's fixer throws `what` here, as `toString` gives it; the first throw stops it.
+    pub fn threw(mut self, what: own String) {
+        if not self.throws {
+            self.throws = true
+            self.thrown = what
+        }
+    }
+}
+
+/// What vanilla's data fixer makes of data it upgrades (CAL-726).
+pub enum Upgrade {
+    /// The data, upgraded.
+    Fixed(JavaHashMap<String, Tag>)
+    /// The data couldn't be written: `DataFixerUpper.update` logs the error's message and gives
+    /// back what the error holds in part, or the data as it was given where it holds none.
+    Logged(String, Tag)
+    /// A fix threw, as `toString` gives the exception.
+    Threw(String)
+}
+
+impl Upgrade {
+    /// The upgraded data as `DataFixTypes.update` gives it for a `CompoundTag`, which casts what
+    /// the fixer gives back to one: `none` where that or the fixer throws.
+    pub fn compound(own self) -> JavaHashMap<String, Tag>? {
+        return match self {
+            Upgrade.Fixed(c) => some(c),
+            Upgrade.Logged(_, Tag.Compound(c)) => some(c),
+            _ => none,
+        }
+    }
 }
 
 /// A world's `level.dat` data, its `Data`, saved at data version `from`, upgraded as
@@ -151,8 +194,15 @@ pub fn fix_level(given: own JavaHashMap<String, Tag>, from: i32) -> JavaHashMap<
 /// own is past 4771, and none before 1.12's last release reaches what level.dat holds, which is its
 /// own fields and its boss bars' names, texts kept as strings until 4290.
 pub fn fix_level_to(given: own JavaHashMap<String, Tag>, from: i32, to: i32) -> JavaHashMap<String, Tag>? ! String {
+    return (try upgrade_level_to(given, from, to)).compound()
+}
+
+/// A world's `level.dat` data upgraded from data version `from` to `to`, as `fix_level_to`
+/// upgrades it, or the exception vanilla's fixer throws on it (CAL-726). No fix of the level's
+/// gives an error that its write meets.
+pub fn upgrade_level_to(given: own JavaHashMap<String, Tag>, from: i32, to: i32) -> Upgrade ! String {
     if from >= to {
-        return some(given)
+        return Upgrade.Fixed(given)
     }
     var c = given
     let level_keys: List<i32> = [15060, 25140, 25380, 34400, 34590, 39390, 40670, 41800, 44240, 45440, 45480, 46580, 47660, 47710]
@@ -204,18 +254,18 @@ pub fn fix_level_to(given: own JavaHashMap<String, Tag>, from: i32, to: i32) -> 
                 })
             }
         }
-        if not flatten_level(key, mut c) {
-            return none
+        if let thrown = flatten_level(key, mut c) {
+            r.threw(thrown)
         }
         level_rule(key, mut c)
         if r.throws {
-            return none
+            return Upgrade.Threw(r.thrown)
         }
         if not r.problems.is_empty() {
             fail "Unimplemented: {r.problems[0]}, which vanilla's data fixer upgrades from data version {from}"
         }
     }
-    return some(c)
+    return Upgrade.Fixed(c)
 }
 
 // The fixes of a world's own fields.
@@ -603,8 +653,14 @@ pub fn fix_player(given: own JavaHashMap<String, Tag>, from: i32) -> JavaHashMap
 /// A player's data saved at data version `from`, upgraded as `DataFixTypes.PLAYER.update` upgrades
 /// it to data version `to`, as the file fixer upgrades the player it takes out of level.dat.
 pub fn fix_player_to(given: own JavaHashMap<String, Tag>, version: i32, to: i32) -> JavaHashMap<String, Tag>? ! String {
+    return (try upgrade_player_to(given, version, to)).compound()
+}
+
+/// A player's data upgraded as `fix_player_to` upgrades it, with what vanilla's fixer logs where
+/// the data can't be written, or what it throws (CAL-726).
+pub fn upgrade_player_to(given: own JavaHashMap<String, Tag>, version: i32, to: i32) -> Upgrade ! String {
     if version >= to {
-        return some(given)
+        return Upgrade.Fixed(given)
     }
     let from = schema_version(version)
     let original = given.copy()
@@ -627,16 +683,16 @@ pub fn fix_player_to(given: own JavaHashMap<String, Tag>, version: i32, to: i32)
         if key <= from * 10 or key > to * 10 {
             continue
         }
-        var r = Run { key: key, from: from, first: first }
+        var r = Run { key: key, from: from, first: first, to: to }
         first = false
-        player_parts(mut r, mut c)
+        let written = player_parts(mut r, mut c)
         player_rule(mut r, mut c)
         marked = marked or r.marked
-        if r.fails {
-            return some(original.copy())
-        }
         if r.throws {
-            return none
+            return Upgrade.Threw(r.thrown)
+        }
+        if r.fails or r.icon != none {
+            return unwritable(r, written, original.copy())
         }
         if not r.problems.is_empty() {
             fail "Unimplemented: {r.problems[0]}, which vanilla's data fixer upgrades from data version {from}"
@@ -668,24 +724,85 @@ pub fn fix_player_to(given: own JavaHashMap<String, Tag>, version: i32, to: i32)
             c = stripped
         }
     }
-    return some(c)
+    return Upgrade.Fixed(c)
+}
+
+// What `DataFixerUpper.update` makes of a player 4424's fix left that can't be written: an entity
+// in it whose locator bar icon isn't a map, or its own icon that isn't, which the fix made its
+// remainder. `PairCodec` writes the type's fields last first into the remainder, each with
+// `flatMap`, so where the remainder isn't a map each field `written` before the first that can't
+// be written adds `mergeToMap called with not a map` and goes on with the remainder in part. A
+// field that can't be written has no part, which stops the write, and the fixer gives back the
+// data as it was given; where every field is written the error holds the icon, which it gives
+// back. The messages are joined with `; `, and logged (CAL-726).
+fn unwritable(r: Run, written: usize, original: own JavaHashMap<String, Tag>) -> Upgrade {
+    var messages = List<String>()
+    if let icon = r.icon {
+        let snbt = icon.to_snbt()
+        for _ in 0..written {
+            messages.push("mergeToMap called with not a map: {snbt}")
+        }
+        if r.errors.is_empty() {
+            return Upgrade.Logged(messages.join("; "), icon.copy())
+        }
+    }
+    messages.extend(r.errors)
+    return Upgrade.Logged(messages.join("; "), Tag.Compound(original))
+}
+
+// The fields of 4312's player type in the order `PairCodec` writes them, last first: its
+// `optionalFields` and then `ENTITY_EQUIPMENT`'s `equipment`.
+const PLAYER_FIELDS: usize = 8
+
+// The errors the fields so far met, moved to the field at `place` in the order vanilla writes
+// them.
+fn part_errors(r: mut Run, groups: mut List<List<String>>, place: usize) {
+    if not r.errors.is_empty() {
+        groups[place] = r.errors.copy()
+        r.errors.clear()
+    }
+}
+
+// How many of the player's fields vanilla writes before the first it can't, with that field's
+// errors left in `r.errors`, and all of them where it can write each.
+fn first_unwritable(r: mut Run, groups: List<List<String>>) -> usize {
+    var written: usize = 0
+    for g in groups {
+        if not g.is_empty() {
+            r.errors = g.copy()
+            return written
+        }
+        written += 1
+    }
+    return written
 }
 
 // The parts of a player's data the schema types: `V99`'s items, `V135`'s vehicle and ender
-// pearls, and `V1022`'s shoulder entities and recipes.
-fn player_parts(r: mut Run, c: mut JavaHashMap<String, Tag>) {
+// pearls, and `V1022`'s shoulder entities and recipes. How many of its fields vanilla's write gets
+// through, as `first_unwritable` gives it.
+fn player_parts(r: mut Run, c: mut JavaHashMap<String, Tag>) -> usize {
+    var groups = List<List<String>>()
+    for _ in 0..PLAYER_FIELDS {
+        groups.push(List<String>())
+    }
     each_item(mut r, mut c, "Inventory")
+    part_errors(mut r, mut groups, 4)
     each_item(mut r, mut c, "EnderItems")
+    part_errors(mut r, mut groups, 3)
     if r.key <= 1350 {
-        return
+        return first_unwritable(mut r, groups)
     }
     inner(mut r, mut c, "RootVehicle", "Entity", entity_tree)
+    part_errors(mut r, mut groups, 6)
     each(mut r, mut c, "ender_pearls", entity_tree)
+    part_errors(mut r, mut groups, 5)
     if r.key <= 10220 {
-        return
+        return first_unwritable(mut r, groups)
     }
     field(mut r, mut c, "ShoulderEntityLeft", entity_tree)
+    part_errors(mut r, mut groups, 2)
     field(mut r, mut c, "ShoulderEntityRight", entity_tree)
+    part_errors(mut r, mut groups, 1)
     if let book = take_compound(mut c, "recipeBook") {
         var bc = book
         for key in ["recipes", "toBeDisplayed"] {
@@ -731,15 +848,25 @@ fn player_parts(r: mut Run, c: mut JavaHashMap<String, Tag>) {
             c.insert(String("equipment"), match v {
                 Tag.Compound(e) => {
                     var ec = e
+                    // The slots are written last first too, so the last that can't be written
+                    // stops the write.
+                    var unwritten = List<String>()
                     for slot in ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"] {
                         field(mut r, mut ec, slot, item_part)
+                        if not r.errors.is_empty() {
+                            unwritten = r.errors.copy()
+                            r.errors.clear()
+                        }
                     }
+                    r.errors = unwritten
                     Tag.Compound(ec)
                 },
                 other => other,
             })
         }
+        part_errors(mut r, mut groups, 7)
     }
+    return first_unwritable(mut r, groups)
 }
 
 // The fixes of a player's own fields.
@@ -1266,9 +1393,20 @@ fn each_of(r: mut Run, t: own Tag, f: fn(mut Run, own Tag) -> Tag) -> Tag {
     match t {
         Tag.List(items) => {
             var out = List<Tag>()
+            // The errors of each element that can't be written, which `ListCodec` joins last
+            // first (CAL-726).
+            var unwritten = List<List<String>>()
             var items_left = reversed(items)
             while let e = items_left.pop() {
+                let at = r.errors.len()
                 out.push(f(mut r, e))
+                if r.errors.len() > at {
+                    unwritten.push(r.errors[at..])
+                    r.errors.truncate(at)
+                }
+            }
+            while let errors = unwritten.pop() {
+                r.errors.extend(errors)
             }
             return Tag.List(out)
         },
@@ -1341,7 +1479,10 @@ fn text_part(r: mut Run, t: own Tag) -> Tag {
         return match unflatten(t) {
             some(read) => read,
             none => {
-                r.throws = true
+                // The fix reads the text it made as 4290's type with `Util.readTypedOrThrow`,
+                // which a number or a boolean doesn't read as, and throws the crash report it
+                // makes of that (CAL-726).
+                r.threw(String("net.minecraft.ReportedException: Reading type"))
                 Tag.End
             },
         }
@@ -1842,8 +1983,17 @@ pub fn entity_tree(r: mut Run, t: own Tag) -> Tag {
                 return Tag.Compound(c)
             }
             if r.key > 1350 {
+                let at = r.errors.len()
                 each(mut r, mut c, "Passengers", entity_tree)
+                let riders = r.errors.len()
                 entity(mut r, mut c)
+                // The tree writes the entity before its passengers, so one that can't be written
+                // stops it before them (CAL-726).
+                if r.errors.len() > riders {
+                    let its = r.errors[riders..]
+                    r.errors.truncate(at)
+                    r.errors.extend(its)
+                }
                 return Tag.Compound(c)
             }
             // `V99`'s tree: the entity it rides, `Riding`, which the entity's remainder keeps as
@@ -2260,14 +2410,6 @@ pub fn item_part(r: mut Run, t: own Tag) -> Tag {
                     })
                 }
             }
-            // The color of a shulker box's block entity, which 813's item fix reads before its
-            // block entity fix takes it out.
-            var color = 0
-            if r.key == 8130 {
-                if let be = item_block_entity(c) {
-                    color = int_or(be, "Color", 0)
-                }
-            }
             if r.key <= 38185 {
                 // Before componentization, what's in its tag.
                 if let v = c.remove("tag") {
@@ -2301,8 +2443,8 @@ pub fn item_part(r: mut Run, t: own Tag) -> Tag {
                     })
                 }
                 if r.key < 14510 {
-                    if not early_item(r.key, mut c, color) {
-                        r.throws = true
+                    if let thrown = early_item(r.key, mut c) {
+                        r.threw(thrown)
                     }
                 } else if r.key < 15190 {
                     flatten_item(r.key, mut c)
@@ -2455,13 +2597,15 @@ fn typed_block_entity(r: mut Run, t: own Tag) -> Tag {
 // An item's entity, read into the type by its ID as a block entity is.
 fn typed_entity(r: mut Run, t: own Tag) -> Tag {
     if has_string_id(t) {
-        // A fix that fails on the entity in an item throws, where the same entity elsewhere
-        // has the data given back as it was.
+        // An entity in an item that can't be written can't be written by 4996's
+        // `PotDecorationsComponentUnflatteningFix` either, whose `writeFixAndRead` writes the
+        // item's components, logs that and throws; before 4996 the error is the write's, as an
+        // entity's elsewhere is (CAL-726).
         let failed_before = r.fails
         let fixed = entity_tree(mut r, t)
-        if r.fails and not failed_before {
+        if r.fails and not failed_before and r.to >= 4996 {
             r.fails = false
-            r.throws = true
+            r.threw(String("java.lang.RuntimeException: Could not write the object in Pot decoration structure fix"))
         }
         return fixed
     }
@@ -3227,7 +3371,7 @@ fn entity_rule(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
     if reread and not r.throws {
         name_read_items(mut c, r.key / 10, false)
         if r.key == 14580 and holds_nameable_be(Tag.Compound(c.copy())) {
-            r.throws = true
+            r.threw(String("java.lang.ClassCastException: class com.mojang.datafixers.util.Pair cannot be cast to class com.mojang.serialization.Dynamic (com.mojang.datafixers.util.Pair and com.mojang.serialization.Dynamic are in unnamed module of loader 'app')"))
         }
     }
 }
@@ -3305,8 +3449,8 @@ fn entity_rereads(k: i32, id: String, c: JavaHashMap<String, Tag>) -> bool {
 fn entity_fix(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
     let k = r.key
     if k < 14510 {
-        if not early_entity(k, id, mut c) {
-            r.throws = true
+        if let thrown = early_entity(k, id, mut c) {
+            r.threw(thrown)
         }
         return
     }
@@ -3342,8 +3486,9 @@ fn entity_fix(r: mut Run, id: String, c: mut JavaHashMap<String, Tag>) {
                 if n >= 0 and n < 3 {
                     c.insert(String("variant"), Tag.Str("minecraft:{names[usize.wrap(n)]}"))
                 } else {
-                    // A number with no name has none, and `createString(null)` throws.
-                    r.throws = true
+                    // A number with no name has none, and `createString(null)` throws as
+                    // `StringTag.valueOf` asks the `null` if it's empty (CAL-726).
+                    r.threw(String(#"java.lang.NullPointerException: Cannot invoke "String.isEmpty()" because "data" is null"#))
                 }
             } else {
                 c.insert(String("variant"), v)
@@ -4267,8 +4412,10 @@ pub fn keep_remainder(c: mut JavaHashMap<String, Tag>, fresh: bool) {
 
 // 4424's `AddFieldFix` on data with a `locator_bar_icon`: it sets `style` on the icon and gives
 // that back as the data's remainder, so only the fields of `kept` its type reads stay, written
-// over it, with Calcite's own marks. An entity's icon that isn't a map fails the fix, as its `id`
-// can't be written over it, and vanilla's fixer gives the data back as it was; a player's throws.
+// over it, with Calcite's own marks. An icon that isn't a map can't be written over. An entity's
+// can't be written at all, as `getMap` can't read its `id` back, `Not a map: ` and the icon, and
+// vanilla's fixer gives the data back as it was; a player's is written over as `unwritable` says
+// (CAL-726).
 fn icon_remainder(r: mut Run, c: mut JavaHashMap<String, Tag>, kept: List<String>, of_entity: bool) {
     let untyped_particle = c.contains("calcite:untyped_custom_particle")
     var typed = List<String>()
@@ -4279,11 +4426,12 @@ fn icon_remainder(r: mut Run, c: mut JavaHashMap<String, Tag>, kept: List<String
     }
     var out = match c["locator_bar_icon"] {
         Tag.Compound(icon) => icon.copy(),
-        _ => {
+        other => {
             if of_entity {
                 r.fails = true
+                r.errors.push("Not a map: {other.to_snbt()}")
             } else {
-                r.throws = true
+                r.icon = some(other.copy())
             }
             return
         },
