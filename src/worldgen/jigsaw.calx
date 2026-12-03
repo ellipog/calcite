@@ -4,13 +4,14 @@
 /// the space left.
 module worldgen.jigsaw
 
-import json.tree.{Json, Member, as_string}
+import json.tree.{Json, Member, as_string, parse, write}
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource, position_seed}
 import random.worldgen.{WorldgenRandom}
 import resources.identifier.{Identifier}
+import server.log.{Entry}
 import world.chunk.{WORLD_SURFACE_WG}
 import worldgen.codec.{bool_field, field, int_of, int_range_field, map_of, no_key, type_of}
 import worldgen.density.{data_json}
@@ -100,6 +101,19 @@ impl Pools {
         if self.missing.contains(id) {
             return none
         }
+        // A pool written out where it's named, a direct holder: read from its text, and found
+        // by it again.
+        if is_direct(id) {
+            let json = parse(id.copy()) else fail Thrown { exception: "IllegalStateException", message: "a template pool written out isn't JSON" }
+            let pool = match read_pool(id.copy(), json) {
+                ok(p) => p,
+                err(e) => fail Thrown { exception: "IllegalStateException", message: e },
+            }
+            self.list.push(pool)
+            let i = self.list.len() - 1
+            self.ids.insert(id.copy(), i)
+            return some(i)
+        }
         let colon = id.find(":") else return none
         let path = "data/{id[..colon]}/worldgen/template_pool/{id[colon + 1..]}.json"
         if zip.find(path) == none {
@@ -168,12 +182,41 @@ fn tag_json(t: Tag) -> Json {
     }
 }
 
+/// What names a holder written out, as `RegistryFileCodec` reads one: its JSON, compact, which
+/// no identifier can be, as `{` isn't one of their characters. Each is read as it's named, and
+/// found again by the same text.
+pub fn direct_ref(value: Json) -> String {
+    var out = List<u8>()
+    write(mut out, value)
+    return String.from_utf8(out) ?? String()
+}
+
+/// Whether the name is of a holder written out, `direct_ref`'s.
+pub fn is_direct(name: String) -> bool {
+    return name.starts_with("\{")
+}
+
+// A holder's key as vanilla logs it, `unwrapKey().map(...).orElse("<unregistered>")`.
+fn registered(name: String) -> String {
+    return if is_direct(name) { String("<unregistered>") } else { name.copy() }
+}
+
+// `StructureTemplatePool.CODEC`, a `RegistryFileCodec`: a pool by its ID, or written out, which is
+// read now, as vanilla reads it with what names it.
+fn pool_ref(value: Json) -> String ! String {
+    if let text = as_string(value) {
+        return (try Identifier.read_codec(text)).to_string()
+    }
+    let id = direct_ref(value)
+    _ = try read_pool(id.copy(), value)
+    return id
+}
+
 // `StructureTemplatePool.DIRECT_CODEC`.
 fn read_pool(id: own String, value: Json) -> Pool ! String {
     let m = try map_of(value)
     let fv = field(m, "fallback") else fail no_key("fallback", m)
-    let ft = as_string(fv) else fail "a fallback pool written out isn't supported"
-    let fallback = (try Identifier.read_codec(ft)).to_string()
+    let fallback = try pool_ref(fv)
     let ev = field(m, "elements") else fail no_key("elements", m)
     var elements = List<Element>()
     var templates = List<usize>()
@@ -221,8 +264,15 @@ fn read_element(value: Json) -> Element ! String {
     }
     if kind == "minecraft:feature_pool_element" {
         let fv = field(m, "feature") else fail no_key("feature", m)
-        let ft = as_string(fv) else fail "a placed feature written out in a pool element isn't supported"
-        let feature = (try Identifier.read_codec(ft)).to_string()
+        // `PlacedFeature.CODEC`: by its ID, or written out, which is read as the element's pieces
+        // are placed, from `direct_ref`'s text.
+        let feature = match as_string(fv) {
+            some(ft) => (try Identifier.read_codec(ft)).to_string(),
+            none => {
+                _ = try map_of(fv)
+                direct_ref(fv)
+            },
+        }
         return Element { kind: ElementKind.Feature, location: feature, processors: Tag.End, rigid: rigid, liquid: -1, children: List<Element>() }
     }
     if kind == "minecraft:list_pool_element" {
@@ -266,12 +316,67 @@ fn processors_tag(value: Json) -> Tag ! String {
         },
         _ => fail "Not a processor list: {value}",
     }
-    if not items.is_empty() {
-        fail "a processor list written out in a pool element isn't supported"
+    // Written out, it saves as `DIRECT_CODEC` encodes it, `{processors: [...]}`, and is read as
+    // the element's pieces are placed.
+    var list = List<Tag>()
+    for item in items {
+        list.push(saved_tag(item))
     }
     var t = JavaHashMap<String, Tag>()
-    t.insert("processors", Tag.List(List<Tag>()))
+    t.insert("processors", Tag.List(list))
     return Tag.Compound(t)
+}
+
+// What's written out as a codec saves it with `NbtOps`, as near as it can be told without the
+// codec: a whole number an int, or a long past an int, as the codecs' `INT` and `LONG` write them;
+// another number a float, as their `FLOAT` does, which is what worldgen's fractions are; a boolean
+// a byte; a list a list and an object a compound.
+fn saved_tag(value: Json) -> Tag {
+    return match value {
+        Json.Null => Tag.End,
+        Json.Bool(b) => Tag.Byte(if b { 1i8 } else { 0i8 }),
+        Json.Number(digits) => {
+            if let n = i32.parse(digits.copy()) {
+                Tag.Int(n)
+            } else if let l = i64.parse(digits.copy()) {
+                Tag.Long(l)
+            } else {
+                Tag.Float(f32.nearest(f64.parse(digits.copy()) ?? 0.0))
+            }
+        },
+        Json.Str(s) => Tag.Str(s.copy()),
+        Json.Array(items) => {
+            var out = List<Tag>()
+            for item in items {
+                out.push(saved_tag(item))
+            }
+            Tag.List(out)
+        },
+        Json.Object(members) => {
+            var m = JavaHashMap<String, Tag>()
+            for member in members {
+                m.insert(member.key.copy(), saved_tag(member.value))
+            }
+            Tag.Compound(m)
+        },
+    }
+}
+
+/// What finds a single element's processors: the list's ID, `direct_ref`'s text of a list written
+/// out, or nothing for one written out empty.
+pub fn processors_key(t: Tag) -> String {
+    return match t {
+        Tag.Str(id) => id.copy(),
+        Tag.Compound(m) => {
+            if let Tag.List(items) = m.find("processors") {
+                if not items.is_empty() {
+                    return direct_ref(t.to_json())
+                }
+            }
+            String()
+        },
+        _ => String(),
+    }
 }
 
 /// The element as `StructurePoolElement.CODEC` saves it.
@@ -300,7 +405,14 @@ pub fn element_tag(e: Element) -> Tag {
         },
         ElementKind.Feature => {
             kind = "minecraft:feature_pool_element"
-            t.insert("feature", Tag.Str(e.location.copy()))
+            // One written out saves written out, as `RegistryFileCodec` encodes a direct holder.
+            var feature = Tag.Str(e.location.copy())
+            if is_direct(e.location) {
+                if let json = parse(e.location.copy()) {
+                    feature = saved_tag(json)
+                }
+            }
+            t.insert("feature", feature)
             t.insert("projection", projection)
         },
         ElementKind.List => {
@@ -347,8 +459,7 @@ pub struct JigsawConfig {
 /// `JigsawStructure.CODEC`'s own fields.
 pub fn read_jigsaw(m: List<Member>, adaptation_edge: i32) -> JigsawConfig ! String {
     let sv = field(m, "start_pool") else fail no_key("start_pool", m)
-    let st = as_string(sv) else fail "a start pool written out isn't supported"
-    let start_pool = (try Identifier.read_codec(st)).to_string()
+    let start_pool = try pool_ref(sv)
     var start_jigsaw: String? = none
     if let v = field(m, "start_jigsaw_name") {
         let t = as_string(v) else fail "Not a string: {v}"
@@ -676,6 +787,7 @@ pub fn jigsaw_from(w: mut StructureWorld, pools: mut Pools, zip: Data, px: i32, 
             }
         }
         if not found {
+            w.logged.push(Entry.error("No starting jigsaw {name} found in start pool {registered(c.start_pool)}"))
             return List<Piece>()
         }
     }
@@ -772,13 +884,18 @@ fn place_children(w: mut StructureWorld, pools: mut Pools, zip: Data, p: mut Pla
         let sj_local_y = sj.y - src_box_y
         var base: i32? = none
         let pool_name = lookup(p.bound, sj.pool)
-        let target_pool = try pools.get(zip, pool_name) else continue
+        let target_pool = try pools.get(zip, pool_name) else {
+            w.logged.push(Entry.warn("Empty or non-existent pool: {pool_name}"))
+            continue
+        }
         if pools.list[target_pool].templates.is_empty() and pool_name != empty_pool() {
+            w.logged.push(Entry.warn("Empty or non-existent pool: {pool_name}"))
             continue
         }
         let fallback_name = pools.list[target_pool].fallback.copy()
         let fallback = try pools.get(zip, fallback_name) else fail Thrown { exception: "IllegalStateException", message: "Failed to get element ResourceKey[minecraft:worldgen/template_pool / {fallback_name}]" }
         if pools.list[fallback].templates.is_empty() and fallback_name != empty_pool() {
+            w.logged.push(Entry.warn("Empty or non-existent fallback pool: {registered(fallback_name)}"))
             continue
         }
         var children_free = context_free

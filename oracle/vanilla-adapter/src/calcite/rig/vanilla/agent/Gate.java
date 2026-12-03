@@ -6,6 +6,7 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.Map;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
+import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
@@ -14,17 +15,20 @@ import net.minecraft.util.thread.BlockableEventLoop;
 
 /**
  * The rig's tick gate (CAL-539), with {@code gate}: the next tick doesn't start till each player's
- * client has said it's read every {@code ClientboundSetTimePacket} it was sent, so what the rig's
- * bot sends on reading one, a step the server's clock times, is in when that tick's
- * {@code processPacketsAndTick} starts, however late the bot's machine let it send.
+ * client has said it's read every {@code ClientboundSetTimePacket} and
+ * {@code ClientboundChunkBatchFinishedPacket} it was sent, so what the rig's bot sends on reading
+ * one, a step the server's clock times or its answer to a chunk batch, is in when that tick's
+ * {@code processPacketsAndTick} starts, however late the bot's machine let it send. So a player's
+ * next chunk batch goes on the tick after the last, as {@code rig-gate} Calcite's does (CAL-501).
  *
  * <p>The bot says so with a custom payload whose channel is {@code calcite:ack/N}, N the number of
  * them it's read in play, sent after what it sent on reading them; vanilla reads such a payload
  * as a {@code DiscardedPayload} with that channel and does nothing with it. Its connection's
  * thread hands it to {@link #payload} as it's read, in order with what came before it.
  * {@code ServerCommonPacketListenerImpl.send} hands each packet it's sent to {@link #sent}, which
- * counts the time packets each play listener's sent. As {@code waitUntilNextTick} returns,
- * {@link #await} waits, running the server's tasks as its wait for the tick does, a command among
+ * counts the time packets and batches' ends each play listener's sent. As
+ * {@code waitUntilNextTick} returns, {@link #await} waits, running the server's tasks as its wait
+ * for the tick does, a command among
  * them, till every player still connected has said it's read as many as it was sent; then it runs
  * the tasks that have come, a command that came with the last ack among them, as Calcite runs all
  * that's come before each tick. Nothing vanilla does with a packet changes: only when its next
@@ -36,8 +40,8 @@ public final class Gate {
     private static final String CHANNEL = "ack/";
     private static final long GIVE_UP_NANOS = 10_000_000_000L;
     private static volatile boolean on;
-    // Each play listener sent a time packet, by itself: how many it's been sent, then how many its
-    // client's said it's read.
+    // Each play listener sent a time packet or a batch's end, by itself: how many it's been sent,
+    // then how many its client's said it's read.
     private static final Map<Object, long[]> told = new IdentityHashMap<>();
     private static Method runAllTasks;
 
@@ -48,9 +52,11 @@ public final class Gate {
         on = true;
     }
 
-    /** As a listener's sent {@code packet}: a time packet to a player counts. */
+    /** As a listener's sent {@code packet}: a time packet or a batch's end to a player counts. */
     public static void sent(Object listener, Object packet) {
-        if (!on || !(packet instanceof ClientboundSetTimePacket) || !(listener instanceof ServerGamePacketListenerImpl)) {
+        boolean counted = packet instanceof ClientboundSetTimePacket
+            || packet instanceof ClientboundChunkBatchFinishedPacket;
+        if (!on || !counted || !(listener instanceof ServerGamePacketListenerImpl)) {
             return;
         }
         synchronized (told) {
@@ -90,8 +96,8 @@ public final class Gate {
         }
     }
 
-    // Whether every player still connected has said it's read every time packet it was sent. One
-    // that's gone is forgotten.
+    // Whether every player still connected has said it's read every time packet and batch's end
+    // it was sent. One that's gone is forgotten.
     private static boolean open() {
         synchronized (told) {
             boolean open = true;

@@ -1,5 +1,6 @@
-/// fastutil's `LongOpenHashSet`, as far as vanilla's chunk references need it: the longs kept by
-/// open addressing on their mixed hash, so that they come out in the order vanilla's do.
+/// fastutil's `LongOpenHashSet` (8.5.18), as far as vanilla's chunk references and a player's
+/// chunks waiting to be sent need it: the longs kept by open addressing on their mixed hash, grown
+/// and shrunk as fastutil grows and shrinks it, so that they come out in the order vanilla's do.
 module java.long_set
 
 /// `HashCommon.mix`: the long's hash, its bits spread by the golden ratio.
@@ -24,31 +25,53 @@ fn max_fill(n: i32, f: f32) -> i32 {
     return i32.saturate((f64(n) * f64(f)).ceil()).min(n - 1)
 }
 
-/// A `LongOpenHashSet` made with its defaults: room for 16 at a load factor of 0.75.
+/// A `LongOpenHashSet` made with its defaults: room for 16 at a load factor of 0.75. Its table
+/// is made as the first key comes, so `LongOpenHashSet()` is an empty one too.
 pub struct LongOpenHashSet {
-    keys: List<i64>
-    n: i32
-    mask: i32
-    max_fill: i32
-    size: i32
-    contains_null: bool
+    keys: List<i64> = []
+    n: i32 = 0
+    // The table's length as it was made, `minN`, which it never shrinks below.
+    min_n: i32 = 0
+    mask: i32 = 0
+    max_fill: i32 = 0
+    size: i32 = 0
+    contains_null: bool = false
 }
 
 impl LongOpenHashSet {
     pub fn new() -> LongOpenHashSet {
+        var s = LongOpenHashSet()
+        s.made()
+        return s
+    }
+
+    // The table, `LongOpenHashSet(16, 0.75f)`'s.
+    fn made(mut self) {
         let n = array_size(16, 0.75f32)
-        return LongOpenHashSet { keys: [0i64; usize.wrap(n) + 1], n: n, mask: n - 1, max_fill: max_fill(n, 0.75f32), size: 0, contains_null: false }
+        self.keys = [0i64; usize.wrap(n) + 1]
+        self.n = n
+        self.min_n = n
+        self.mask = n - 1
+        self.max_fill = max_fill(n, 0.75f32)
+    }
+
+    // Where `k`'s probe starts.
+    fn slot(self, k: i64) -> i32 {
+        return i32.wrap(mix(k)) & self.mask
     }
 
     /// `add`: false if it was already there.
     pub fn add(mut self, k: i64) -> bool {
+        if self.n == 0 {
+            self.made()
+        }
         if k == 0 {
             if self.contains_null {
                 return false
             }
             self.contains_null = true
         } else {
-            var pos = i32.wrap(mix(k)) & self.mask
+            var pos = self.slot(k)
             while self.keys[usize.wrap(pos)] != 0 {
                 if self.keys[usize.wrap(pos)] == k {
                     return false
@@ -64,6 +87,87 @@ impl LongOpenHashSet {
             self.rehash(n)
         }
         return true
+    }
+
+    /// `remove`: false if it wasn't there. The keys after it in its run are shifted back,
+    /// `shiftKeys`, and a table under a quarter full that's grown is halved.
+    pub fn remove(mut self, k: i64) -> bool {
+        if self.n == 0 {
+            return false
+        }
+        if k == 0 {
+            if not self.contains_null {
+                return false
+            }
+            self.contains_null = false
+            self.size -= 1
+            self.shrink()
+            return true
+        }
+        var pos = self.slot(k)
+        while self.keys[usize.wrap(pos)] != 0 {
+            if self.keys[usize.wrap(pos)] == k {
+                self.size -= 1
+                self.shift_keys(pos)
+                self.shrink()
+                return true
+            }
+            pos = (pos + 1) & self.mask
+        }
+        return false
+    }
+
+    /// `contains`.
+    pub fn contains(self, k: i64) -> bool {
+        if k == 0 {
+            return self.contains_null
+        }
+        if self.n == 0 {
+            return false
+        }
+        var pos = self.slot(k)
+        while self.keys[usize.wrap(pos)] != 0 {
+            if self.keys[usize.wrap(pos)] == k {
+                return true
+            }
+            pos = (pos + 1) & self.mask
+        }
+        return false
+    }
+
+    // `shiftKeys`: the place `from` emptied, each key after it in its run that may move back is
+    // moved into the gap, which moves to where it was, till the run ends.
+    fn shift_keys(mut self, from: i32) {
+        var pos = from
+        loop {
+            let last = pos
+            pos = (pos + 1) & self.mask
+            var moved = false
+            while self.keys[usize.wrap(pos)] != 0 {
+                let curr = self.keys[usize.wrap(pos)]
+                let home = self.slot(curr)
+                let back = if last <= pos { last >= home or home > pos } else { last >= home and home > pos }
+                if back {
+                    self.keys[usize.wrap(last)] = curr
+                    moved = true
+                    break
+                }
+                pos = (pos + 1) & self.mask
+            }
+            if not moved {
+                self.keys[usize.wrap(last)] = 0
+                return
+            }
+        }
+    }
+
+    // `removeEntry`'s halving: a table grown past the one it was made with, and over 16 long,
+    // under a quarter of whose `maxFill` is used.
+    fn shrink(mut self) {
+        if self.n > self.min_n and self.size < self.max_fill / 4 and self.n > 16 {
+            let n = self.n / 2
+            self.rehash(n)
+        }
     }
 
     // `rehash`: every key, from the top of the table down, put in a table `n` long.
@@ -94,7 +198,8 @@ impl LongOpenHashSet {
         return usize.wrap(self.size)
     }
 
-    /// The keys in the iterator's order: 0 first if it's there, then down the table.
+    /// The keys in the iterator's order, and `forEach`'s: 0 first if it's there, then down the
+    /// table.
     pub fn values(self) -> List<i64> {
         var out = List<i64>()
         if self.contains_null {
@@ -103,6 +208,21 @@ impl LongOpenHashSet {
         var pos = self.n
         while pos > 0 {
             pos -= 1
+            if self.keys[usize.wrap(pos)] != 0 {
+                out.push(self.keys[usize.wrap(pos)])
+            }
+        }
+        return out
+    }
+
+    /// The keys in a stream's order, its `SetSpliterator`'s, which `stream()` and `longStream()`
+    /// go by: 0 first if it's there, then up the table.
+    pub fn stream(self) -> List<i64> {
+        var out = List<i64>()
+        if self.contains_null {
+            out.push(0)
+        }
+        for pos in 0..self.n {
             if self.keys[usize.wrap(pos)] != 0 {
                 out.push(self.keys[usize.wrap(pos)])
             }

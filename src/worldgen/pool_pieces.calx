@@ -5,7 +5,7 @@
 /// nothing for an empty one.
 module worldgen.pool_pieces
 
-import json.tree.{Json}
+import json.tree.{Json, parse}
 import pack.data.{Data}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource, position_seed}
@@ -14,7 +14,7 @@ import world.chunk.{WORLD_SURFACE_WG}
 import worldgen.facts.{BlockSet, Facts}
 import worldgen.features.{Catalog, Gen, place_placed}
 import worldgen.interval.{Thrown}
-import worldgen.jigsaw.{Element, ElementKind, Pools}
+import worldgen.jigsaw.{Element, ElementKind, Pools, is_direct, processors_key}
 import worldgen.pieces.{JigsawPiece, Piece, PieceData}
 import worldgen.predicates.{Readers}
 import worldgen.region.{Region}
@@ -52,7 +52,7 @@ impl ElementCache {
             ElementKind.Legacy => try self.load_single(mut w, zip, facts, rd, e),
             ElementKind.Feature => {
                 if not self.features.contains(e.location) {
-                    match catalog.read_placed(zip, facts, rd, Json.Str(e.location.copy())) {
+                    match catalog.read_placed(zip, facts, rd, try written(e.location, "placed feature")) {
                         ok(i) => self.features.insert(e.location.copy(), i),
                         err(m) => fail Thrown { exception: "IllegalStateException", message: m },
                     }
@@ -74,7 +74,7 @@ impl ElementCache {
         }
         let key = processors_key(e.processors)
         if not key.is_empty() and not self.processors.contains(key) {
-            match read_processor_list(zip, facts, rd, Json.Str(key.copy())) {
+            match read_processor_list(zip, facts, rd, try written(key, "processor list")) {
                 ok(list) => self.processors.insert(key, list),
                 err(m) => fail Thrown { exception: "IllegalStateException", message: m },
             }
@@ -82,18 +82,19 @@ impl ElementCache {
     }
 }
 
-// A single element's processor list's ID, or nothing for an empty list written out.
-fn processors_key(t: Tag) -> String {
-    return match t {
-        Tag.Str(id) => id.copy(),
-        _ => String(),
+// What an element names by `name`: its ID, or what's written out, from `direct_ref`'s text.
+fn written(name: String, what: str) -> Json ! Thrown {
+    if not is_direct(name) {
+        return Json.Str(name.copy())
     }
+    let json = parse(name.copy()) else fail Thrown { exception: "IllegalStateException", message: "a {what} written out isn't JSON" }
+    return json
 }
 
 /// `PoolElementStructurePiece.postProcess`: the element placed from the piece's position, turned
 /// as the piece is, with the chunk's area as its bounds.
-pub fn place_jigsaw<T: RandomSource>(g: Gen, w: StructureWorld, c: ElementCache, pools: Pools, r: mut Region, random: mut T, j: JigsawPiece, area: Bounds, ref_x: i32, ref_y: i32, ref_z: i32) ! Thrown {
-    _ = try place_element(g, w, c, mut r, mut random, pools.list[j.pool].elements[j.index], j.x, j.y, j.z, ref_x, ref_y, ref_z, j.rotation, area, j.ignore_waterlogging)
+pub fn place_jigsaw<T: RandomSource>(g: Gen, w: StructureWorld, c: ElementCache, pools: Pools, r: mut Region, random: mut T, j: JigsawPiece, area: Bounds, ref_x: i32, ref_y: i32, ref_z: i32, keep_jigsaws: bool) ! Thrown {
+    _ = try place_element(g, w, c, mut r, mut random, pools.list[j.pool].elements[j.index], j.x, j.y, j.z, ref_x, ref_y, ref_z, j.rotation, area, j.ignore_waterlogging, keep_jigsaws)
 }
 
 /// The chunks a jigsaw piece placed into the running level reads, in the order its blocks first
@@ -103,15 +104,17 @@ pub fn place_jigsaw<T: RandomSource>(g: Gen, w: StructureWorld, c: ElementCache,
 /// turn; a feature element's from the chunk it's placed at, then the rest of the piece's box,
 /// `bb`, `x` fastest, as what it sets isn't known before it's placed; nothing for an empty one.
 /// Each once, as `getChunk` reads one the first time something of the piece is set or read in it.
-pub fn jigsaw_chunks(f: Facts, w: StructureWorld, c: ElementCache, pools: Pools, j: JigsawPiece, bb: Bounds) -> List<(i32, i32)> {
+/// Its jigsaws are run through no `JigsawReplacementProcessor` where they're kept, `keep_jigsaws`,
+/// as a jigsaw block's Generate may keep them (CAL-501).
+pub fn jigsaw_chunks(f: Facts, w: StructureWorld, c: ElementCache, pools: Pools, j: JigsawPiece, bb: Bounds, keep_jigsaws: bool) -> List<(i32, i32)> {
     var out = List<(i32, i32)>()
-    element_chunks(f, w, c, pools.list[j.pool].elements[j.index], j.x, j.y, j.z, j.rotation, bb, mut out)
+    element_chunks(f, w, c, pools.list[j.pool].elements[j.index], j.x, j.y, j.z, j.rotation, bb, keep_jigsaws, mut out)
     return out
 }
 
 // `jigsaw_chunks` of the element `e` placed from x, y, z turned by `rotation`, each new chunk put
 // in `out`.
-fn element_chunks(f: Facts, w: StructureWorld, c: ElementCache, e: Element, x: i32, y: i32, z: i32, rotation: i32, bb: Bounds, out: mut List<(i32, i32)>) {
+fn element_chunks(f: Facts, w: StructureWorld, c: ElementCache, e: Element, x: i32, y: i32, z: i32, rotation: i32, bb: Bounds, keep_jigsaws: bool, out: mut List<(i32, i32)>) {
     match e.kind {
         ElementKind.Empty => return,
         ElementKind.Feature => {
@@ -125,7 +128,7 @@ fn element_chunks(f: Facts, w: StructureWorld, c: ElementCache, e: Element, x: i
         },
         ElementKind.List => {
             for child in e.children {
-                element_chunks(f, w, c, child, x, y, z, rotation, bb, mut out)
+                element_chunks(f, w, c, child, x, y, z, rotation, bb, keep_jigsaws, mut out)
             }
             return
         },
@@ -133,7 +136,7 @@ fn element_chunks(f: Facts, w: StructureWorld, c: ElementCache, e: Element, x: i
     }
     let t = c.templates.get(e.location) else return
     let shared = w.templates.list[t].copy()
-    let processors = match element_processors(f, c, e) {
+    let processors = match element_processors(f, c, e, keep_jigsaws) {
         ok(list) => list,
         err(_) => return,
     }
@@ -220,7 +223,10 @@ pub fn processed_read(f: Facts, processors: List<Processor>, state: u32, data: J
                         text = t.copy()
                     }
                 }
-                let replaced = parse_state(f, text) else return BlockRead.Dropped
+                let replaced = match parse_state(f, text) {
+                    ok(s) => s,
+                    err(_) => return BlockRead.Dropped,
+                }
                 match f.named_block(String("structure_void")) {
                     ok(void) => {
                         if f.block(replaced) == void {
@@ -251,7 +257,7 @@ pub fn processed_read(f: Facts, processors: List<Processor>, state: u32, data: J
 }
 
 // `StructurePoolElement.place` of each kind.
-fn place_element<T: RandomSource>(g: Gen, w: StructureWorld, c: ElementCache, r: mut Region, random: mut T, e: Element, x: i32, y: i32, z: i32, ref_x: i32, ref_y: i32, ref_z: i32, rotation: i32, area: Bounds, ignore_waterlogging: bool) -> bool ! Thrown {
+fn place_element<T: RandomSource>(g: Gen, w: StructureWorld, c: ElementCache, r: mut Region, random: mut T, e: Element, x: i32, y: i32, z: i32, ref_x: i32, ref_y: i32, ref_z: i32, rotation: i32, area: Bounds, ignore_waterlogging: bool, keep_jigsaws: bool) -> bool ! Thrown {
     let Gen { env: env, .. } = g
     let Env { facts: f, .. } = env
     match e.kind {
@@ -262,7 +268,7 @@ fn place_element<T: RandomSource>(g: Gen, w: StructureWorld, c: ElementCache, r:
         },
         ElementKind.List => {
             for child in e.children {
-                if not try place_element(g, w, c, mut r, mut random, child, x, y, z, ref_x, ref_y, ref_z, rotation, area, ignore_waterlogging) {
+                if not try place_element(g, w, c, mut r, mut random, child, x, y, z, ref_x, ref_y, ref_z, rotation, area, ignore_waterlogging, keep_jigsaws) {
                     return false
                 }
             }
@@ -272,7 +278,7 @@ fn place_element<T: RandomSource>(g: Gen, w: StructureWorld, c: ElementCache, r:
     }
     // A single element, or a legacy one, which ignores air too.
     let t = c.templates.get(e.location) else fail Thrown { exception: "IllegalStateException", message: "the template {e.location} wasn't loaded" }
-    let processors = try element_processors(f, c, e)
+    let processors = try element_processors(f, c, e, keep_jigsaws)
     let waterlogging = if e.liquid >= 0 { e.liquid == 1 } else { not ignore_waterlogging }
     let s = Settings { rotation: rotation, bounds: some(area), known_shape: true, waterlogging: waterlogging, processors: processors, finalize_entities: true }
     // Data markers are run through the processors too, but a single element does nothing with
@@ -282,17 +288,19 @@ fn place_element<T: RandomSource>(g: Gen, w: StructureWorld, c: ElementCache, r:
 
 // The processors of the single or legacy element `e`, in the order `getSettings` adds them:
 // structure blocks ignored, unless it's legacy; jigsaws replaced by their final states,
-// `JigsawReplacementProcessor`; its own list's; gravity onto the surface where it isn't rigid,
+// `JigsawReplacementProcessor`, unless they're kept, `keep_jigsaws` (CAL-501); its own list's; gravity onto the surface where it isn't rigid,
 // its projection's; and, where it's legacy, air and structure blocks ignored last,
 // `STRUCTURE_AND_AIR`.
-fn element_processors(f: Facts, c: ElementCache, e: Element) -> List<Processor> ! Thrown {
+fn element_processors(f: Facts, c: ElementCache, e: Element, keep_jigsaws: bool) -> List<Processor> ! Thrown {
     let structure_block = i32.wrap(try f.named_block(String("structure_block")))
     let legacy = e.kind == ElementKind.Legacy
     var processors = List<Processor>()
     if not legacy {
         processors.push(Processor.Ignore(BlockSet.of([structure_block], f.block_count)))
     }
-    processors.push(Processor.JigsawReplacement)
+    if not keep_jigsaws {
+        processors.push(Processor.JigsawReplacement)
+    }
     let key = processors_key(e.processors)
     if not key.is_empty() {
         if not c.processors.contains(key) {

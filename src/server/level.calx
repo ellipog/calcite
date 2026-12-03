@@ -895,6 +895,8 @@ pub struct Level {
     light_eager: bool = false
     light_sent: u64 = 0
     light_covered: u64 = 0
+    // Whether the last step taken in left chunks ready to light for the next (CAL-501).
+    light_more: bool = false
     // The waits for light the sender and the broadcast made (CAL-555), each its steps, by the asks
     // each had taken, and whether it got the light, for the network to record; replaying, the
     // recording's, to make again here, and whether one went another way (CAL-240).
@@ -1038,6 +1040,10 @@ pub struct Level {
     ticking: OpenHashSet<i64> = OpenHashSet<i64>()
     to_tick: LinkedSet<i64> = LinkedSet<i64>()
     in_tick: bool = false
+    // For each player by entity ID, the chunks whose ticking chunk came in since their sender
+    // last took them, in the order they came, for it to keep waiting as `onChunkReadyToSend`
+    // marks them for each player (CAL-501).
+    ready_for: OpenHashMap<i32, List<i64>> = OpenHashMap<i32, List<i64>>()
     // The chunks whose entities are in the tick list, `Visibility.TICKING`: those whose holder's
     // chunk ticks its entities, from the main-thread pass after it came to, as
     // `scheduleFullChunkPromotion` tells the entity manager on vanilla's main-thread executor,
@@ -1567,6 +1573,20 @@ impl Level {
         }
     }
 
+    /// Whether the level's chunk work is out: chunks and regions its workers were asked for and
+    /// haven't handed back, asks its light thread was handed and hasn't taken, or chunks ready to
+    /// light past what its last step lit. The rig's gate waits for none to be, as the rig's agent
+    /// waits for vanilla's worldgen and light workers and its reads (D1450, CAL-501).
+    pub fn work_away(self) -> bool {
+        if self.chunks_away() > 0 {
+            return true
+        }
+        return match self.light_to {
+            some(_) => self.light_covered < self.light_handed or self.light_more,
+            none => false,
+        }
+    }
+
     /// Whether chunks that aren't saved are generated, rather than flat.
     pub fn generates(self) -> bool {
         return self.opened and self.gen != none
@@ -1657,6 +1677,7 @@ impl Level {
             self.free_far(k)
         }
         _ = self.far_loads.remove(player)
+        self.stop_ready(player)
     }
 
     /// The chunk at `pos` left `player`'s view: a far chunk read for them goes.
@@ -2364,6 +2385,24 @@ impl Level {
     /// has it (D447).
     pub fn sendable(self, pos: ChunkPos) -> bool {
         return self.ticking.contains(pos.pack())
+    }
+
+    /// The chunks whose ticking chunk came in since the player `player` last took them, in the
+    /// order they came, which `onChunkReadyToSend` marks to be sent to each player who sees them;
+    /// from now on, those that come in are kept for them (CAL-501).
+    pub fn take_ready(mut self, player: i32) -> List<i64> {
+        if let ready = mut self.ready_for.find(player) {
+            let out = ready.copy()
+            ready.clear()
+            return out
+        }
+        self.ready_for.insert(player, List<i64>())
+        return List<i64>()
+    }
+
+    /// The chunks that come in are no longer kept for the player `player`, who's out of the level.
+    pub fn stop_ready(mut self, player: i32) {
+        _ = self.ready_for.remove(player)
     }
 
     /// Lets players' tickets load `most` chunks at once, rather than `PLAYER_LOADS`, before any
@@ -6820,7 +6859,7 @@ impl Level {
         var g = self.generator.take() else return Nearest.nothing()
         let found = g.locate(wanted, x, y, z, reach)
         for p in g.problems {
-            lines.push(Entry.warn(p.copy()).on(gen_thread()))
+            lines.push(p.copy().on(gen_thread()))
         }
         g.problems.clear()
         self.generator = some(g)
@@ -7038,6 +7077,10 @@ impl Level {
             if full and not self.wg_kept.contains(k) {
                 self.wg_kept.insert(k, (surface, floor))
             }
+        }
+        // What vanilla logs as it makes and places it, on the server's thread, as it's placed there.
+        for line in got.logged {
+            lines.push(line.copy())
         }
         for p in got.problems {
             lines.push(Entry.warn(p.copy()))
@@ -7555,7 +7598,7 @@ impl Level {
             }
         }
         for p in g.problems {
-            lines.push(Entry.warn(p.copy()).on(gen_thread()))
+            lines.push(p.copy().on(gen_thread()))
         }
         g.problems.clear()
         self.generator = some(g)
@@ -8772,6 +8815,7 @@ impl Level {
         let d = done
         let covered = d.covered
         self.light_covered = covered
+        self.light_more = d.more
         for k in d.initialized {
             if self.current(k, covered) {
                 self.initialized.insert(k)
@@ -9157,6 +9201,9 @@ impl Level {
                 self.to_tick.remove(k)
                 self.ticking.insert(k)
                 self.ticks_to_check.insert(k)
+                for ready in mut self.ready_for.values() {
+                    ready.push(k)
+                }
                 self.debug_chunk_ready(k)
                 if self.lighting and not self.light_data.contains(k) and not self.watching.contains(k) and not self.flat_around(unpacked(k)) {
                     self.watch(k)
@@ -10040,6 +10087,9 @@ impl DropLevel for Level {
         }
         for m in found.missing {
             self.report(m.copy())
+        }
+        for line in found.logged {
+            lines.push(line.copy())
         }
         for p in found.problems {
             lines.push(Entry.warn(p.copy()))
@@ -12041,6 +12091,11 @@ impl Chunks for Level {
         self.far.insert(k, Far { owner: self.serving, body: Body.Loading })
         self.ask(k)
         return Next.Skip
+    }
+
+    // `getChunkToSend` non-null: its ticking chunk's in (D447).
+    fn ready(self, pos: ChunkPos) -> bool {
+        return self.sendable(pos)
     }
 }
 

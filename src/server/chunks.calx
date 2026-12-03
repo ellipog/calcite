@@ -1,15 +1,21 @@
 /// Which chunks a player sees, and how fast they're sent, as vanilla's `ChunkTrackingView` and
 /// `PlayerChunkSender` decide: a batch at a time, nearest first, as many a tick as the client
-/// says it can take, of those that are ready. A view is walked a column at a time, and the chunks
-/// waiting are found in the order they go, so the work grows with the chunks that come and go,
-/// not with the view's area, and a view of 1024 chunks, 3.3 million of them, keeps a tick under
-/// 2 ms.
+/// says it can take, of those that are ready. A view is walked a column at a time, so the work of
+/// a move grows with the chunks that come and go, not with the view's area.
+///
+/// Up to vanilla's widest view, 32, the chunks ready to send wait as vanilla's sender keeps them,
+/// `pendingChunks`, a fastutil `LongOpenHashSet`, and each batch is what `Comparators.least`
+/// picks of them, so chunks as near as each other go in vanilla's order (CAL-501). Past it, the
+/// chunks waiting are found in the order they go, by distance, then `x`, then `z`, so a view of
+/// 1024 chunks, 3.3 million of them, keeps a tick under 2 ms.
 ///
 /// The world says which chunks are ready, through `Chunks`. Those within 33 chunks of the
 /// player on both axes are the ones the player's tickets load, as far as vanilla's view goes;
 /// a view wider than that has the rest loaded as they come to be sent.
 module server.chunks
 
+import java.long_set.{LongOpenHashSet}
+import java.top_k.{by_rank, least}
 import world.pos.{ChunkPos}
 
 /// Whether the chunk at `x`, `z` is tracked by a player whose view is `view` chunks around
@@ -119,6 +125,10 @@ fn max(a: i32, b: i32) -> i32 {
     return if a > b { a } else { b }
 }
 
+fn min(a: i32, b: i32) -> i32 {
+    return if a < b { a } else { b }
+}
+
 // A chunk's place in the order chunks are sent from `center`: the square of its distance, then
 // its `x`, then its `z`, as offsets from `center`, in one long, which sorts as they would. An
 // offset is from -32768 to 32767, far wider than a view goes.
@@ -155,7 +165,15 @@ pub interface Chunks {
     /// Whether the chunk at `pos` goes now, as the sender comes to it, nearest the player first.
     /// `near` is whether it's within `NEAR` of the player on both axes.
     fn next(mut self, pos: ChunkPos, near: bool) -> Next
+
+    /// Whether the chunk at `pos`, near the player, is ready to send, as vanilla's
+    /// `getChunkToSend` has it, asking nothing of the world.
+    fn ready(self, pos: ChunkPos) -> bool
 }
+
+/// The widest view vanilla sends, `serverViewDistance`'s most: up to it, the sender picks its
+/// batches as vanilla's does (CAL-501).
+pub const VANILLA_VIEW: i32 = 32
 
 // The distances squared a ring of the spiral spans, which is about 65,000 chunks.
 const RING: i64 = 20000
@@ -268,6 +286,10 @@ pub struct ChunkSender {
     // How many batches the chunks `next_batch` last gave go in (D270), and the most a tick.
     parts: usize = 0
     most_batches: usize = MOST_BATCHES_A_TICK
+    // The chunks near the player waiting that are ready to send, as vanilla's `pendingChunks`
+    // holds them: each put in as the view takes it in ready, or as it comes to be ready in the
+    // view, `markChunkPendingToSend`, and taken out as it's sent or leaves the view (CAL-501).
+    pending: LongOpenHashSet = LongOpenHashSet()
 }
 
 /// The most batches a tick's chunks go in (D270). The client's rate is its own measure of how
@@ -377,6 +399,109 @@ impl ChunkSender {
         self.from = 0
     }
 
+    /// The chunk at `pos` is ready to send: where it's near the player, in the view and not sent,
+    /// it waits among the chunks ready, `markChunkPendingToSend` (CAL-501).
+    pub fn enter(mut self, pos: ChunkPos) {
+        if self.near(pos) and self.waiting(pos) {
+            _ = self.pending.add(pos.pack())
+        }
+    }
+
+    /// The chunk at `pos` left the view: it no longer waits among the chunks ready,
+    /// `dropChunk`'s `remove` (CAL-501).
+    pub fn leave(mut self, pos: ChunkPos) {
+        _ = self.pending.remove(pos.pack())
+    }
+
+    /// Whether the chunk at `pos` waits among the chunks ready to send, `isPending` (CAL-501).
+    pub fn is_pending(self, pos: ChunkPos) -> bool {
+        return self.pending.contains(pos.pack())
+    }
+
+    /// The view moved from `old`, `old_view` chunks wide, or none where that's under 0, to where
+    /// it is now, its chunks queued and dropped: the chunks ready to send wait or stop waiting as
+    /// `ChunkTrackingView.difference` walks them, by `x`, then `z`, in the squares one wider than
+    /// both views where they meet, each that came into the view waiting if `chunks` says it's
+    /// ready, each that left it no more; else, those of the old view leaving, then those of the
+    /// new coming, each view's by `x`, then `z` (CAL-501). Past vanilla's widest view, which
+    /// vanilla's order isn't kept for, only which chunks wait is.
+    pub fn moved<C: Chunks>(mut self, old: ChunkPos, old_view: i32, chunks: C) {
+        let center = self.center()
+        let view = self.view
+        if view > VANILLA_VIEW or old_view > VANILLA_VIEW {
+            self.repend(chunks)
+            return
+        }
+        let meet = old_view >= 0 and old.x - old_view - 1 <= center.x + view + 1 and old.x + old_view + 1 >= center.x - view - 1 and old.z - old_view - 1 <= center.z + view + 1 and old.z + old_view + 1 >= center.z - view - 1
+        if not meet {
+            if old_view >= 0 {
+                for c in in_view_all(old, old_view) {
+                    self.leave(c)
+                }
+            }
+            for c in in_view_all(center, view) {
+                if chunks.ready(c) {
+                    self.enter(c)
+                }
+            }
+            return
+        }
+        let min_x = min(old.x - old_view, center.x - view) - 1
+        let max_x = max(old.x + old_view, center.x + view) + 1
+        for x in min_x..max_x + 1 {
+            let (was_lo, was_hi) = column(old, old_view, x)
+            let (now_lo, now_hi) = column(center, view, x)
+            let saw_any = was_lo <= was_hi
+            let sees_any = now_lo <= now_hi
+            if not saw_any and not sees_any {
+                continue
+            }
+            let lo = if not saw_any { now_lo } else if not sees_any { was_lo } else { min(was_lo, now_lo) }
+            let hi = if not saw_any { now_hi } else if not sees_any { was_hi } else { max(was_hi, now_hi) }
+            var z = lo
+            while z <= hi {
+                let saw = saw_any and z >= was_lo and z <= was_hi
+                let sees = sees_any and z >= now_lo and z <= now_hi
+                if saw and sees {
+                    // Both hold the rest of their overlap.
+                    z = min(was_hi, now_hi) + 1
+                    continue
+                }
+                let pos = ChunkPos { x: x, z: z }
+                if sees {
+                    if chunks.ready(pos) {
+                        self.enter(pos)
+                    }
+                } else if saw {
+                    self.leave(pos)
+                }
+                z += 1
+            }
+        }
+    }
+
+    // The chunks ready that wait, past vanilla's widest view: those no longer near, in the view
+    // and not sent go, and each near that `chunks` says is ready waits, if it doesn't already.
+    // It looks at the chunks near the player alone, so a view of thousands costs no more.
+    fn repend<C: Chunks>(mut self, chunks: C) {
+        for k in self.pending.values() {
+            let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+            if not (self.near(pos) and self.waiting(pos)) {
+                _ = self.pending.remove(k)
+            }
+        }
+        let center = self.center()
+        for x in center.x - NEAR..center.x + NEAR + 1 {
+            let (lo, hi) = column(center, self.view, x)
+            for z in max(lo, center.z - NEAR)..min(hi, center.z + NEAR) + 1 {
+                let pos = ChunkPos { x: x, z: z }
+                if chunks.ready(pos) {
+                    self.enter(pos)
+                }
+            }
+        }
+    }
+
     /// Whether `pos` is within `NEAR` of the view's center on both axes.
     pub fn near(self, pos: ChunkPos) -> bool {
         return abs(pos.x - self.center_x) <= NEAR and abs(pos.z - self.center_z) <= NEAR
@@ -436,7 +561,7 @@ impl ChunkSender {
     /// Takes a chunk that left the player's view off the queue, and says whether the client has
     /// it. Vanilla tells the client to forget each chunk that isn't waiting, `dropChunk`, and
     /// a chunk only waits in its sender once it's ready, so the caller tells it to forget one
-    /// the client has, and one it hasn't that was near but not ready.
+    /// the client has, and one it hasn't that was near but not among the chunks ready.
     pub fn drop_chunk(mut self, pos: ChunkPos) -> bool {
         if self.width > 0 {
             let at = self.place(pos)
@@ -467,6 +592,9 @@ impl ChunkSender {
         let most = if self.desired_chunks_per_tick > 1.0 { self.desired_chunks_per_tick } else { 1.0 }
         let quota = self.batch_quota + self.desired_chunks_per_tick
         self.batch_quota = if quota < most { quota } else { most }
+        if self.view <= VANILLA_VIEW {
+            return self.next_pending(mut chunks)
+        }
         if self.batch_quota < 1.0 or self.count == 0 {
             return out
         }
@@ -495,6 +623,7 @@ impl ChunkSender {
                             Next.Send => {
                                 self.sent[place / 64] |= bit
                                 self.count -= 1
+                                _ = self.pending.remove(pos.pack())
                                 out.push(pos)
                             },
                             Next.Skip => {
@@ -514,16 +643,60 @@ impl ChunkSender {
             }
         }
         self.from = if self.count == 0 { NOTHING } else if left != NOTHING { left } else if ended { NOTHING } else if at < spiral.keys.len() { spiral.keys[at] } else { spiral.built << 32 }
-        if out.is_empty() {
+        self.batched(out.len())
+        return out
+    }
+
+    // A view no wider than vanilla's: the batch `collectChunksToSend` picks of the chunks ready
+    // and waiting, in their set's stream order (CAL-501). Where there are more than the quota's
+    // whole chunks, `Comparators.least` of that many by their distance squared from the player,
+    // else all of them sorted by it, ties kept in their order; then each the world still has
+    // ready goes, and stops waiting, and one it hasn't waits on, `getChunkToSend` null.
+    fn next_pending<C: Chunks>(mut self, chunks: mut C) -> List<ChunkPos> {
+        var out = List<ChunkPos>()
+        if self.batch_quota < 1.0 or self.pending.len() == 0 {
             return out
         }
-        // Up to `MOST_BATCHES_A_TICK`, a chunk each at least, as many as may be unacknowledged.
-        // Until the client first answers, one may be, so it's one batch, as vanilla's.
-        let room = usize.wrap(self.max_unacknowledged_batches - self.unacknowledged_batches)
-        self.parts = self.most_batches.min(out.len()).min(room)
-        self.unacknowledged_batches += i32.wrap(self.parts)
-        self.batch_quota -= f32.nearest(f64(u32.wrap(out.len())))
+        let n = usize.wrap(i32.saturate(f64(self.batch_quota).floor()))
+        let center = self.center()
+        var ranked = List<(i32, i64)>()
+        for k in self.pending.stream() {
+            let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+            ranked.push((pos.distance_squared(center), k))
+        }
+        let picked = if ranked.len() > n { least(ranked, n) } else { by_rank(ranked) }
+        for (_, k) in picked {
+            let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+            if not self.waiting(pos) {
+                _ = self.pending.remove(k)
+                continue
+            }
+            match chunks.next(pos, true) {
+                Next.Send => {
+                    let place = self.place(pos)
+                    self.sent[place / 64] |= 1u64 << (place % 64)
+                    self.count -= 1
+                    _ = self.pending.remove(k)
+                    out.push(pos)
+                },
+                _ => {},
+            }
+        }
+        self.batched(out.len())
         return out
+    }
+
+    // A batch of `n` chunks was picked: up to `MOST_BATCHES_A_TICK` batches, a chunk each at
+    // least, as many as may be unacknowledged. Until the client first answers, one may be, so
+    // it's one batch, as vanilla's.
+    fn batched(mut self, n: usize) {
+        if n == 0 {
+            return
+        }
+        let room = usize.wrap(self.max_unacknowledged_batches - self.unacknowledged_batches)
+        self.parts = self.most_batches.min(n).min(room)
+        self.unacknowledged_batches += i32.wrap(self.parts)
+        self.batch_quota -= f32.nearest(f64(u32.wrap(n)))
     }
 
     /// The same, its chunks a tick going in at most `most` batches, 1 as vanilla's (CAL-321).

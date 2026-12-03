@@ -1,18 +1,68 @@
 /// The rig's tick gate (CAL-539): with `rig-gate` in calcite.properties, each tick waits till
 /// every player's client has said, with a custom payload `calcite:ack/N`, that it's read the N
-/// time packets, `ClientboundSetTimePacket`, it was sent in play. The rig's bot says it once it's
-/// sent what it sends on reading them, the steps the server's clock times, so they come before the
-/// tick however late its machine sends them; the rig's agent has vanilla's `waitUntilNextTick`
-/// wait the same way. A game client never says it.
+/// time packets, `ClientboundSetTimePacket`, and chunk batches' ends,
+/// `ClientboundChunkBatchFinishedPacket`, it was sent in play. The rig's bot says it once it's
+/// sent what it sends on reading them, the steps the server's clock times and its answer to a
+/// batch, so they come before the tick however late its machine sends them, and a player's next
+/// batch goes on the tick after the last (CAL-501); the rig's agent has vanilla's
+/// `waitUntilNextTick` wait the same way. A game client never says it.
 module server.gate
 
+import protocol.play.{ClientboundChunkBatchFinished, ClientboundSetTime}
+import protocol.state.{State}
 import resources.identifier.{Identifier}
 
 /// How long the next tick waits for a player's client to say it's read the time packets it was
 /// sent before it lets it go, as the rig's agent waits: 10 seconds.
 pub const GATE_GIVE_UP_NS: u64 = 10000000000
 
-/// The channel the rig's bot says with that it's read `read` time packets in play.
+/// How long a due tick waits at most for the levels' chunk work, as the rig's agent waits for
+/// vanilla's (D1450): 5 seconds, then, once a wait's reached that, 50 ms (CAL-501).
+pub const WORK_CAP_NS: u64 = 5000000000
+pub const WORK_CAPPED_NS: u64 = 50000000
+
+/// The wait of a due tick for the levels' chunk work (CAL-501): the chunks their workers were
+/// asked for and the light their light threads were told, which the rig's agent has vanilla wait
+/// for between ticks, past the next tick's time, till its worldgen and light workers, its ticket
+/// throttler and its reads are idle (D1450). So a chunk a join or a new world asks for comes to
+/// tick on the same tick on both servers, however busy the machine is. A wait goes on at most
+/// `WORK_CAP_NS`, and once one's reached it, `WORK_CAPPED_NS`, so a server whose work never ends
+/// still ticks.
+pub struct WorkGate {
+    since: u64? = none
+    capped: bool = false
+}
+
+impl WorkGate {
+    /// Whether the due tick waits at `now`, on the caller's clock, with chunk work `away`, and
+    /// what's to be logged, once, as a wait first reaches the cap.
+    pub fn held(mut self, away: bool, now: u64) -> (bool, String?) {
+        if not away {
+            return (false, none)
+        }
+        let from = self.since else {
+            self.since = some(now)
+            return (true, none)
+        }
+        let cap = if self.capped { WORK_CAPPED_NS } else { WORK_CAP_NS }
+        if now - from < cap {
+            return (true, none)
+        }
+        if self.capped {
+            return (false, none)
+        }
+        self.capped = true
+        return (false, some("the levels' chunk work didn't settle in {cap / 1000000} ms; from now on a tick waits {WORK_CAPPED_NS / 1000000} ms for it at most"))
+    }
+
+    /// The tick ran, so the next waits afresh.
+    pub fn ticked(mut self) {
+        self.since = none
+    }
+}
+
+/// The channel the rig's bot says with that it's read `read` time packets and chunk batches' ends
+/// in play.
 pub fn ack_channel(read: u64) -> Identifier {
     return Identifier { namespace: String("calcite"), path: "ack/{read}" }
 }
@@ -31,6 +81,13 @@ pub fn gate_ack(namespace: String, path: String) -> u64? {
         n = n * 10 + u64(b - 48)
     }
     return some(n)
+}
+
+/// Whether `packet`, sent in play, counts toward what the next tick waits for its client to say
+/// it's read: a time packet, or a chunk batch's end, so the bot's answer to the batch is in by the
+/// next tick (CAL-501).
+pub fn gated(packet: List<u8>) -> bool {
+    return packet_is(packet, ClientboundSetTime.id(State.Play)) or packet_is(packet, ClientboundChunkBatchFinished.id(State.Play))
 }
 
 /// Whether `packet`, its ID then its fields, starts with the ID `id`, a VarInt.

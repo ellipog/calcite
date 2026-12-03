@@ -1,13 +1,13 @@
 /// Checks the rig's tick gate's wire (CAL-539): the channel the bot says it's read the time
 /// packets with, which `rig-gate` Calcite reads back, what it won't read as one, and the packet ID
-/// check that counts the time packets sent.
+/// check that counts the time packets sent; and its wait for the levels' chunk work (CAL-501).
 module test.gate
 
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundSetTime}
+import protocol.play.{ClientboundChunkBatchFinished, ClientboundChunkBatchStart, ClientboundSetTime}
 import protocol.state.{Bound, State}
 import protocol.wire.{Writer, write_packet}
-import server.gate.{GATE_GIVE_UP_NS, ack_channel, gate_ack, packet_is}
+import server.gate.{GATE_GIVE_UP_NS, WORK_CAPPED_NS, WORK_CAP_NS, WorkGate, ack_channel, gate_ack, gated, packet_is}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -74,11 +74,48 @@ fn counted() {
     check("{packet_is(List<u8>(), 0)}", "false")
     check("{packet_is([128u8, 128u8].to_list(), 0)}", "false")
     check("{GATE_GIVE_UP_NS}", "10000000000")
+    // A chunk batch's end counts as a time packet does, so the bot's answer to it is in by the
+    // next tick; its start doesn't (CAL-501).
+    var finished = Writer.new()
+    write_packet(ClientboundChunkBatchFinished { batch_size: 9 }, State.Play, mut finished)
+    var started = Writer.new()
+    write_packet(ClientboundChunkBatchStart {}, State.Play, mut started)
+    check("{gated(bytes.copy())} {gated(finished.into_bytes())} {gated(started.into_bytes())}", "true true false")
+}
+
+fn held(g: mut WorkGate, away: bool, now: u64) -> String {
+    let (h, note) = g.held(away, now)
+    return match note {
+        some(n) => "{h} {n}",
+        none => "{h}",
+    }
+}
+
+// A due tick waits for the levels' chunk work while it's out, from when it was due, up to 5
+// seconds, then, once a wait's reached that, 50 ms a tick; work that's done holds nothing
+// (CAL-501).
+fn work() {
+    var g = WorkGate()
+    check(held(mut g, false, 100), "false")
+    check(held(mut g, true, 1000), "true")
+    check(held(mut g, true, 1000 + WORK_CAP_NS - 1), "true")
+    check(held(mut g, false, 1000 + WORK_CAP_NS - 1), "false")
+    g.ticked()
+    // The next tick's wait starts as it's due, and lets the tick go at the cap, saying so once.
+    check(held(mut g, true, 10000000000), "true")
+    check(held(mut g, true, 10000000000 + WORK_CAP_NS), "false the levels' chunk work didn't settle in 5000 ms; from now on a tick waits 50 ms for it at most")
+    check(held(mut g, true, 10000000000 + WORK_CAP_NS + 1), "false")
+    g.ticked()
+    check(held(mut g, true, 20000000000), "true")
+    check(held(mut g, true, 20000000000 + WORK_CAPPED_NS - 1), "true")
+    check(held(mut g, true, 20000000000 + WORK_CAPPED_NS), "false")
+    check("{WORK_CAP_NS} {WORK_CAPPED_NS}", "5000000000 50000000")
 }
 
 fn main() {
     round_trip()
     others()
     counted()
+    work()
     println("ok")
 }

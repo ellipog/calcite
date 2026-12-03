@@ -611,8 +611,8 @@ public final class Agent {
     // given before each tick. The wait for the next tick still goes by the clock.
     //
     // With `gate`, waitUntilNextTick hands the server to Gate.await as it returns, which holds the
-    // next tick till the players' clients have said they've read the time packets they were sent
-    // (CAL-539).
+    // next tick till the players' clients have said they've read the time packets and chunk
+    // batches' ends they were sent (CAL-539, CAL-501).
     //
     // And before the server's thread parks as it waits for the next tick, waitForTasks, it waits
     // for the levels' worldgen and light workers to have nothing left to run, while there's time,

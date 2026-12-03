@@ -5,9 +5,12 @@
 /// structures will.
 module worldgen.template
 
+import chat.language.{Language}
+import command.block_state.{parse_for_block}
+import command.reader.{Reader}
 import datafix.fixes.{fix_structure}
 import json.tree.{Json, Member, as_string}
-import nbt.snbt.{parse_compound}
+import nbt.snbt.{SyntaxError}
 import nbt.tag.{Accounter, Tag}
 import std.thread.{Task}
 import pack.data.{Data}
@@ -15,6 +18,7 @@ import protocol.ids.{DATA_VERSION}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource, position_seed}
 import random.taped.{TapedRandom}
+import server.log.{Entry}
 import resources.identifier.{Identifier}
 import storage.world.{read_gzipped}
 import world.chunk.{OCEAN_FLOOR_WG, WORLD_SURFACE_WG}
@@ -1058,7 +1062,27 @@ pub fn place_in_world<T: RandomSource>(e: Env, r: mut Region, t: Template, x: i3
     if (t.palettes[pi].is_empty() and (s.ignore_entities or t.entities.is_empty())) or t.size_x < 1 or t.size_y < 1 or t.size_z < 1 {
         return false
     }
-    let processed = if mine { try process_infos(e, r, x, y, z, rx, ry, rz, s, t, pi, mut kept) } else { try process_infos(e, r, x, y, z, rx, ry, rz, s, t, pi, mut rand) }
+    var logs = List<Entry>()
+    var processed = List<Placing>()
+    var failed: Thrown? = none
+    if mine {
+        match process_infos(e, r, x, y, z, rx, ry, rz, s, t, pi, mut kept, mut logs) {
+            ok(infos) => processed = infos,
+            err(thrown) => failed = some(thrown),
+        }
+    } else {
+        match process_infos(e, r, x, y, z, rx, ry, rz, s, t, pi, mut rand, mut logs) {
+            ok(infos) => processed = infos,
+            err(thrown) => failed = some(thrown),
+        }
+    }
+    // What was logged before anything went wrong.
+    for line in logs {
+        r.logged.push(line.copy())
+    }
+    if let thrown = failed {
+        fail thrown
+    }
     var to_fill = List<(i32, i32, i32)>()
     var locked = List<(i32, i32, i32)>()
     var placed = List<(i32, i32, i32)>()
@@ -1316,45 +1340,26 @@ pub fn transform_vec(x: f64, y: f64, z: f64, mirror: i32, rotation: i32, pivot_x
     }
 }
 
-/// `BlockStateParser.parseForBlock` of a block, its properties and its block entity data, as
-/// `minecraft:name[a=b]{c:d}`, with the data allowed, as a jigsaw's `final_state` is parsed: the
-/// state, the data, which must be a compound, read and then left (CAL-629). None if it doesn't parse.
-pub fn parse_state(f: Facts, given: String) -> u32? {
-    var text = given.copy()
-    if let brace = given.find("\{") {
-        match parse_compound(given[brace..].copy()) {
-            ok(_) => {},
-            err(_) => return none,
-        }
-        text = given[..brace].copy()
+/// `BlockStateParser.parseForBlock` of `text` with NBT allowed, as a jigsaw's final state is read,
+/// `command.block_state`'s: what follows the block is left unread, as the string's reader leaves it.
+pub fn parse_state(f: Facts, text: String) -> u32 ! SyntaxError {
+    var r = Reader.new(text.copy())
+    let b = try parse_for_block(mut r, f.codec, true)
+    return b.state
+}
+
+/// `BlockPos.toString`.
+pub fn block_pos(at: (i32, i32, i32)) -> String {
+    let (x, y, z) = at
+    return "BlockPos\{x={x}, y={y}, z={z}\}"
+}
+
+// `CommandSyntaxException.getMessage` of `why`, in the server's language where it's given.
+fn syntax_message(e: Env, why: SyntaxError) -> String {
+    if let l = e.lang {
+        return why.text(l.value)
     }
-    var name = text.copy()
-    var props = JavaHashMap<String, Tag>()
-    if let open = text.find("[") {
-        if not text.ends_with("]") {
-            return none
-        }
-        name = text[..open].copy()
-        let inside = text[open + 1..text.len() - 1].copy()
-        var rest = inside.copy()
-        while not rest.is_empty() {
-            let end = rest.find(",") ?? rest.len()
-            let pair = rest[..end].copy()
-            let eq = pair.find("=") else return none
-            props.insert(pair[..eq].copy(), Tag.Str(pair[eq + 1..].copy()))
-            rest = if end < rest.len() { rest[end + 1..].copy() } else { String() }
-        }
-    }
-    let id = if name.contains(":") { name.copy() } else { "minecraft:{name}" }
-    var tag = JavaHashMap<String, Tag>()
-    tag.insert("id", Tag.Str(id))
-    if props.len() > 0 {
-        tag.insert("properties", Tag.Compound(props))
-    }
-    return match f.codec.decode(Tag.Compound(tag)) {
-        ok(s) => some(s),
-        err(_) => none,
-    }
+    return why.text(Language.empty())
 }
 
 
@@ -1388,8 +1393,8 @@ fn place_liquid(f: Facts, r: mut Region, x: i32, y: i32, z: i32, state: u32, flu
 }
 
 // `processBlockInfos`: where each block of the template's palette `pi` goes, run through the
-// processors, without those they drop.
-fn process_infos<T: RandomSource>(e: Env, r: Region, x: i32, y: i32, z: i32, rx: i32, ry: i32, rz: i32, s: Settings, t: Template, pi: usize, rand: mut T) -> List<Placing> ! Thrown {
+// processors, without those they drop, with what they log in `logs`.
+fn process_infos<T: RandomSource>(e: Env, r: Region, x: i32, y: i32, z: i32, rx: i32, ry: i32, rz: i32, s: Settings, t: Template, pi: usize, rand: mut T, logs: mut List<Entry>) -> List<Placing> ! Thrown {
     var whole = false
     for p in s.processors {
         match p {
@@ -1413,7 +1418,7 @@ fn process_infos<T: RandomSource>(e: Env, r: Region, x: i32, y: i32, z: i32, rx:
         var current = Placing { x: wx, y: wy, z: wz, state: info.state, nbt: t.data_of(info), tx: info.x, ty: info.y, tz: info.z }
         var kept = true
         for p in s.processors {
-            match try process(e, r, p, current, rx, ry, rz, s, mut rand) {
+            match try process(e, r, p, current, (x, y, z), rx, ry, rz, s, mut rand, mut logs) {
                 some(next) => current = next,
                 none => {
                     kept = false
@@ -1428,7 +1433,7 @@ fn process_infos<T: RandomSource>(e: Env, r: Region, x: i32, y: i32, z: i32, rx:
     // `finalizeProcessing`.
     for p in s.processors {
         match p {
-            Processor.Capped { delegate, limit } => try cap(e, r, delegate.value, limit, mut out, x, y, z, rx, ry, rz, s, mut rand),
+            Processor.Capped { delegate, limit } => try cap(e, r, delegate.value, limit, mut out, x, y, z, rx, ry, rz, s, mut rand, mut logs),
             _ => {},
         }
     }
@@ -1438,7 +1443,7 @@ fn process_infos<T: RandomSource>(e: Env, r: Region, x: i32, y: i32, z: i32, rx:
 // `CappedProcessor.finalizeProcessing`: up to a sample of `limit` blocks, picked in a shuffled
 // order from a random at the placing position seeded by the world's seed, run through the
 // delegate, until that many have changed.
-fn cap<T: RandomSource>(e: Env, r: Region, delegate: Processor, limit: IntProvider, out: mut List<Placing>, x: i32, y: i32, z: i32, rx: i32, ry: i32, rz: i32, s: Settings, rand: mut T) ! Thrown {
+fn cap<T: RandomSource>(e: Env, r: Region, delegate: Processor, limit: IntProvider, out: mut List<Placing>, x: i32, y: i32, z: i32, rx: i32, ry: i32, rz: i32, s: Settings, rand: mut T, logs: mut List<Entry>) ! Thrown {
     if limit.max() == 0 or out.is_empty() {
         return
     }
@@ -1465,7 +1470,7 @@ fn cap<T: RandomSource>(e: Env, r: Region, delegate: Processor, limit: IntProvid
             break
         }
         let current = out[index].copy()
-        if let after = try process(e, r, delegate, current, rx, ry, rz, s, mut rand) {
+        if let after = try process(e, r, delegate, current, (x, y, z), rx, ry, rz, s, mut rand, mut logs) {
             if not same(after, out[index]) {
                 replaced += 1
                 out[index] = after
@@ -1490,8 +1495,8 @@ fn same(a: Placing, b: Placing) -> bool {
     return at == bt
 }
 
-// `processBlock` of one processor.
-fn process<T: RandomSource>(e: Env, r: Region, p: Processor, info: Placing, rx: i32, ry: i32, rz: i32, s: Settings, rand: mut T) -> Placing? ! Thrown {
+// `processBlock` of one processor, for the template placed at `at`, with what it logs in `logs`.
+fn process<T: RandomSource>(e: Env, r: Region, p: Processor, info: Placing, at: (i32, i32, i32), rx: i32, ry: i32, rz: i32, s: Settings, rand: mut T, logs: mut List<Entry>) -> Placing? ! Thrown {
     let Env { facts: f, .. } = e
     match p {
         Processor.Rot { blocks, integrity } => {
@@ -1547,7 +1552,10 @@ fn process<T: RandomSource>(e: Env, r: Region, p: Processor, info: Placing, rx: 
             if f.block(info.state) != try f.named_block(String("jigsaw")) {
                 return some(info.copy())
             }
-            let nbt = info.nbt else return some(info.copy())
+            let nbt = info.nbt else {
+                logs.push(Entry.warn("Jigsaw block at {block_pos(at)} is missing nbt, will not replace"))
+                return some(info.copy())
+            }
             var text = String("minecraft:air")
             if nbt.contains("final_state") {
                 match nbt["final_state"] {
@@ -1555,7 +1563,13 @@ fn process<T: RandomSource>(e: Env, r: Region, p: Processor, info: Placing, rx: 
                     _ => {},
                 }
             }
-            let state = parse_state(f, text) else return none
+            let state = match parse_state(f, text) {
+                ok(parsed) => parsed,
+                err(why) => {
+                    logs.push(Entry.error("Failed to parse jigsaw replacement state '{text}' at {block_pos(at)}: {syntax_message(e, why)}"))
+                    return none
+                },
+            }
             if f.block(state) == try f.named_block(String("structure_void")) {
                 return none
             }

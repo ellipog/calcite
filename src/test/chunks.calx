@@ -1,7 +1,8 @@
 /// Checks `server.chunks`: that a view's columns hold what `in_view` does, and that the chunk
-/// sender sends what one that sorts every chunk waiting each batch would, in its order, and
+/// sender sends what one that sorts every chunk waiting each batch would, nearest first, and
 /// says the same of which chunks the client has, while a player walks, jumps far and changes
-/// their view; and that chunks that aren't ready wait, in their place, until they are.
+/// their view; that chunks as near as each other go in vanilla's order, as it sent a joining
+/// player's; and that chunks that aren't ready wait, in their place, until they are.
 module test.chunks
 
 import server.chunks.{ChunkSender, Chunks, NEAR, Next, Spiral, chunks_held, column, in_view, in_view_all, in_view_count}
@@ -15,6 +16,10 @@ struct Ready {
 impl Chunks for Ready {
     fn next(mut self, pos: ChunkPos, near: bool) -> Next {
         return Next.Send
+    }
+
+    fn ready(self, pos: ChunkPos) -> bool {
+        return true
     }
 }
 
@@ -41,6 +46,10 @@ impl Chunks for Gate {
             return Next.Skip
         }
         return Next.Send
+    }
+
+    fn ready(self, pos: ChunkPos) -> bool {
+        return not self.closed.contains(pos.pack())
     }
 }
 
@@ -101,7 +110,7 @@ fn held() {
 }
 
 // The sender as it was: every chunk waiting in a list, all of them sorted each batch, by their
-// distance squared, then `x`, then `z`.
+// distance squared.
 struct Reference {
     pending: List<ChunkPos> = []
 }
@@ -117,23 +126,26 @@ impl Reference {
         return true
     }
 
-    fn take(mut self, center: ChunkPos, n: usize) -> List<ChunkPos> {
-        var near = List<(i32, i32, i32)>()
+    // Takes the chunks `got`, which are to be as near as the nearest that many waiting, in
+    // their order; of those as near as each other, the sender picks which go first.
+    fn take(mut self, center: ChunkPos, got: List<ChunkPos>) {
+        var near = List<i32>()
         for p in self.pending {
-            near.push((p.distance_squared(center), p.x, p.z))
+            near.push(p.distance_squared(center))
         }
         near.sort()
-        var out = List<ChunkPos>()
-        for (_, x, z) in near {
-            if out.len() == n {
-                break
+        if got.len() > near.len() {
+            panic("{got.len()} chunks were sent of the {near.len()} waiting")
+        }
+        for i in 0..got.len() {
+            let c = got[i]
+            if c.distance_squared(center) != near[i] {
+                panic("chunk {i} of the batch, {c.x}, {c.z}, is {c.distance_squared(center)} away squared, where {near[i]} is next")
             }
-            out.push(ChunkPos { x: x, z: z })
+            if self.unmark(c) {
+                panic("{c.x}, {c.z} was sent, but wasn't waiting")
+            }
         }
-        for p in out {
-            _ = self.unmark(p)
-        }
-        return out
     }
 }
 
@@ -145,7 +157,7 @@ fn roll(seed: mut u64, n: i32) -> i32 {
 
 // Moves both senders' view from `old` to `center`, as the network does: those that left are
 // dropped, then the view moves, then those that came are queued, all at once if the views
-// don't meet.
+// don't meet, and the chunks ready wait or don't as vanilla's difference walks them.
 fn step(sender: mut ChunkSender, reference: mut Reference, spiral: mut Spiral, old: ChunkPos, old_view: i32, center: ChunkPos, view: i32) {
     spiral.fit(view)
     for c in in_view_all(old, old_view) {
@@ -169,19 +181,14 @@ fn step(sender: mut ChunkSender, reference: mut Reference, spiral: mut Spiral, o
             reference.pending.push(c)
         }
     }
+    sender.moved(old, old_view, Ready())
 }
 
-// Takes a batch from each, which must be the same, and acknowledges it, asking for `desired`.
+// Takes a batch from each, which must be as near, and acknowledges it, asking for `desired`.
 fn batch(sender: mut ChunkSender, reference: mut Reference, spiral: mut Spiral, center: ChunkPos, desired: f32) -> usize {
     var ready = Ready()
     let got = sender.next_batch(mut spiral, mut ready)
-    let want = reference.take(center, got.len())
-    check_int(i64.wrap(got.len()), i64.wrap(want.len()))
-    for i in 0..got.len() {
-        if got[i] != want[i] {
-            panic("chunk {i} of the batch is {got[i].x}, {got[i].z}, where {want[i].x}, {want[i].z} is next")
-        }
-    }
+    reference.take(center, got)
     for _ in 0..sender.batches() {
         sender.batch_received(desired)
     }
@@ -451,6 +458,7 @@ fn split() {
     sender.move_to(center, 20)
     sender.mark_all()
     var ready = Ready()
+    sender.moved(center, -1, ready)
     check_int(i64.wrap(sender.next_batch(mut spiral, mut ready).len()), 9)
     check_int(i64.wrap(sender.batches()), 1)
     check_int(i64.wrap(sender.next_batch(mut spiral, mut ready).len()), 0)
@@ -477,6 +485,69 @@ fn check_rate(got: f32, want: String) {
     }
 }
 
+// A player joining at chunk 0, 0 with a view of 3, every chunk of it ready, is sent the
+// batches vanilla sent the rig's bot there, 9, then 25, 25 and 22 as it asked for 25 a tick,
+// those as near as each other in the order vanilla's `pendingChunks`, a fastutil
+// `LongOpenHashSet`, and `Comparators.least` left them (CAL-501).
+fn vanilla_join() {
+    let want: List<str> = [
+        "0,0 -1,0 0,-1 1,0 0,1 1,1 1,-1 -1,-1 -1,1",
+        "2,0 0,-2 0,2 -2,0 2,1 -1,-2 -2,-1 -2,1 2,-1 1,2 1,-2 -1,2 -2,2 -2,-2 2,2 2,-2 0,-3 0,3 -3,0 3,0 1,3 -1,3 3,-1 3,1 -3,-1",
+        "-1,-3 -3,1 1,-3 2,-3 3,2 -2,-3 2,3 -3,2 -3,-2 -2,3 3,-2 -4,0 4,0 0,-4 0,4 -4,1 4,1 -1,-4 1,4 1,-4 4,-1 -4,-1 -1,4 -3,-3 3,3",
+        "-3,3 3,-3 4,2 -2,-4 -2,4 4,-2 2,4 -4,2 2,-4 -4,-2 3,-4 -4,-3 -3,4 -3,-4 -4,3 4,3 4,-3 3,4 4,4 4,-4 -4,-4 -4,4",
+    ]
+    var sender = ChunkSender.with_rate(64, 1.0f32, 1.0f32).in_batches(1)
+    var spiral = Spiral()
+    let center = ChunkPos { x: 0, z: 0 }
+    spiral.fit(3)
+    sender.move_to(center, 3)
+    sender.mark_all()
+    var ready = Ready()
+    sender.moved(center, -1, ready)
+    for line in want {
+        let got = sender.next_batch(mut spiral, mut ready)
+        var said = String()
+        for c in got {
+            if not said.is_empty() {
+                said.push_str(" ")
+            }
+            said.push_str("{c.x},{c.z}")
+        }
+        if said != line {
+            panic("the batch is {said}, where vanilla's was {line}")
+        }
+        check_int(i64.wrap(sender.batches()), 1)
+        sender.batch_received(25.0f32)
+    }
+    check_int(i64.wrap(sender.next_batch(mut spiral, mut ready).len()), 0)
+    // The player walks a chunk east: those that came in wait, and go nearest first.
+    let east = ChunkPos { x: 1, z: 0 }
+    var left = 0
+    for c in in_view_all(center, 3) {
+        if not in_view(east, 3, c.x, c.z) {
+            check_int(if sender.drop_chunk(c) { 1 } else { 0 }, 1)
+            left += 1
+        }
+    }
+    sender.move_to(east, 3)
+    var came = 0
+    for c in in_view_all(east, 3) {
+        if not in_view(center, 3, c.x, c.z) {
+            sender.mark_pending(c)
+            came += 1
+        }
+    }
+    sender.moved(center, 3, ready)
+    check_int(i64(left), 9)
+    check_int(i64(came), 9)
+    let got = sender.next_batch(mut spiral, mut ready)
+    check_int(i64.wrap(got.len()), 9)
+    for c in got {
+        check_int(i64(c.x), 5)
+    }
+    println("ok vanilla join")
+}
+
 fn main() {
     columns()
     held()
@@ -485,5 +556,6 @@ fn main() {
     not_ready()
     rates()
     split()
+    vanilla_join()
     println("ok")
 }

@@ -24,6 +24,7 @@
 /// start made by one names its pools and templates by ID, so another can place it.
 module worldgen.generator
 
+import chat.language.{Language}
 import json.tree.{Json, Member, get}
 import nbt.tag.{Tag}
 import pack.data.{Data}
@@ -122,6 +123,9 @@ pub struct GenSetup {
     /// The registries, complete, which the items in structures' block entities are read
     /// against, or `none`, where an item can't be read (D367).
     pub registries: Shared<Registries>? = none
+    /// The server's language, which a command syntax error's message vanilla logs is in, or
+    /// none for its keys alone.
+    pub lang: Shared<Language>? = none
     /// The variants and villager types structures' mobs are made with (CAL-87), or `none` for
     /// vanilla's, by no biome's tags; and the world's difficulty, which they're finalized at, as
     /// in a world no older than 3 days and its chunk new, `getCurrentDifficultyAt`.
@@ -277,8 +281,9 @@ pub enum Placement {
     Structure(StructurePlacement)
 }
 
-/// A jigsaw as `place jigsaw` places it: the pool's ID, the jigsaw's name, the depth, and the
-/// start its pieces made, once they're made.
+/// A jigsaw as `place jigsaw` places it, or a jigsaw block's Generate button: the pool's ID, the
+/// jigsaw's name, the depth, the start its pieces made, once they're made, and whether the
+/// pieces' jigsaw blocks are kept, as the button may keep them, rather than replaced.
 pub struct JigsawPlacement {
     pub pool: String
     pub target: String
@@ -288,6 +293,7 @@ pub struct JigsawPlacement {
     /// places them one after another, the chunks each reads full before it's placed; none for
     /// them all (CAL-555).
     pub piece: usize? = none
+    pub keep_jigsaws: bool = false
 }
 
 /// A structure as `place structure` places it: its ID, and its start, once it's made, as the
@@ -354,6 +360,8 @@ pub struct PlaceBack {
     /// A jigsaw's pieces as they were made, each's chunks in the order placing it into the
     /// running level reads them, `jigsaw_chunks`, by its place among the start's (CAL-555).
     pub piece_chunks: List<List<(i32, i32)>> = List<List<(i32, i32)>>()
+    /// The lines vanilla logs as it's made and placed, in order, for the server to log.
+    pub logged: List<Entry> = List<Entry>()
 }
 
 /// A chunk decorated around, to make the server's chunk of, with its biomes, its references to
@@ -394,18 +402,19 @@ impl Job {
     }
 }
 
-/// What a job made, with what went wrong making it, which leaves no starts, a chunk of air, or a
-/// decoration stopped where it went wrong, as Calcite has no crash for it to be.
+/// What a job made, with the lines to log of what vanilla logs making it and of what went wrong
+/// making it, which leaves no starts, a chunk of air, or a decoration stopped where it went
+/// wrong, as Calcite has no crash for it to be.
 pub enum Made {
     /// A ring search's set, its place in the set's list, and the chunk it found.
-    Ring(usize, usize, i32, i32, List<String>)
+    Ring(usize, usize, i32, i32, List<Entry>)
     /// The block's chunks' starts, `z` outer, `x` inner.
-    Starts(i32, i32, List<List<Start>>, List<String>)
+    Starts(i32, i32, List<List<Start>>, List<Entry>)
     /// The block's chunks' biomes, `z` outer, `x` inner, as `BiomeSource.chunk` gives them.
-    Biomes(i32, i32, List<List<i32>>, List<String>)
-    Terrain(i32, i32, RegionChunk, List<String>)
+    Biomes(i32, i32, List<List<i32>>, List<Entry>)
+    Terrain(i32, i32, RegionChunk, List<Entry>)
     /// The job back, with its chunks and its starts as the decoration left them.
-    Decorated(DecorateJob, List<String>)
+    Decorated(DecorateJob, List<Entry>)
     /// The server's chunk, its heightmaps made from its blocks, and the rest of what it saves;
     /// its light is the server's to work out.
     Finished(i32, i32, Chunk, ChunkRest)
@@ -636,7 +645,7 @@ impl Worker {
             flat_adjusted = some(f.adjusted(facts.table))
         }
         let ctx = if setup.flat != none { GenContext.new(FLAT_GEN_MIN_Y, FLAT_GEN_DEPTH, FLAT_GEN_SEA_LEVEL, setup.min_y, setup.height) } else if setup.debug { GenContext.new(DEBUG_GEN_MIN_Y, DEBUG_GEN_DEPTH, DEBUG_GEN_SEA_LEVEL, setup.min_y, setup.height) } else { terrain.mat.gen }
-        let env = Env { facts: facts, ctx: ctx, sky_light: setup.sky_light, gen_depth: shape.height, items: items }
+        let env = Env { facts: facts, ctx: ctx, sky_light: setup.sky_light, gen_depth: shape.height, items: items, lang: setup.lang.copy() }
         let g = Gen.new(env, catalog, decoration, terrain.mat.temps.copy())
         let w = StructureWorld { functions: functions, shape: shape, facts: world_facts, biomes: SourceBiomes.new(source, climate, setup.seed), templates: Templates.new(), temps: terrain.mat.temps.copy(), level_min: setup.min_y, level_height: setup.height, seed: setup.seed, flat: flat_layers.copy(), debug: setup.debug }
         let mob_generation = match get(members, "disable_mob_generation") {
@@ -653,7 +662,16 @@ impl Worker {
         }
         var mobs = WorldgenMobs.new(LivingFacts.new(w.facts), with_structure_tags(mob_facts, zip, placer.structures), occasion)
         mobs.dimension = setup.dimension.copy()
-        return Worker { zip: Shared(zip), rd: rd, g: g, w: w, placer: placer, state: state, terrain: terrain, kernel: beard_kernel(), seed: setup.seed, targets: targets, mob_generation: spawns_mobs, legacy: legacy, mobs: mobs, flat_layers: flat_layers, flat_adjusted: flat_adjusted, debug: setup.debug }
+        var worker = Worker { zip: Shared(zip), rd: rd, g: g, w: w, placer: placer, state: state, terrain: terrain, kernel: beard_kernel(), seed: setup.seed, targets: targets, mob_generation: spawns_mobs, legacy: legacy, mobs: mobs, flat_layers: flat_layers, flat_adjusted: flat_adjusted, debug: setup.debug }
+        // `createState` takes the generator's origin, which only a `dimension_origin` placement
+        // reads, so it's only looked for where one may place (CAL-501).
+        if worker.state.needs_origin(worker.placer.structures) {
+            worker.state.origin = match worker.origin() {
+                ok(o) => o,
+                err(t) => fail "Couldn't find the dimension's origin: {t.exception}: {t.message}",
+            }
+        }
+        return worker
     }
 
     /// Starts the service, on a thread of its own, that sees each structure template is loaded
@@ -723,7 +741,8 @@ impl Worker {
 
     /// `NoiseBasedChunkGenerator.getOrigin`: the chunk a new world's spawn is looked for from, as
     /// `NoiseSpawnFinder` finds it, where the settings' spawn target fits best near the origin.
-    /// The chunk at the origin if there's no target.
+    /// The chunk at the origin if there's no target, or for a flat level, whose `FlatLevelSource`
+    /// keeps `ChunkGenerator.getOrigin`'s.
     pub fn origin(self) -> (i32, i32) ! Thrown {
         // `FlatLevelSource` keeps `ChunkGenerator.getOrigin`'s, the origin.
         if self.targets.is_empty() or self.flat_layers != none or self.debug {
@@ -792,9 +811,9 @@ impl Worker {
                 match ring_search(mut self.w.biomes, self.w.functions.program, r) {
                     ok(c) => {
                         let (cx, cz) = c
-                        Made.Ring(set, index, cx, cz, List<String>())
+                        Made.Ring(set, index, cx, cz, List<Entry>())
                     },
-                    err(t) => Made.Ring(set, index, 0, 0, ["Couldn't place a stronghold ring position: {t.exception}: {t.message}"]),
+                    err(t) => Made.Ring(set, index, 0, 0, [Entry.warn("Couldn't place a stronghold ring position: {t.exception}: {t.message}")]),
                 }
             },
             Job.Starts(bx, bz, rings, adjusted) => {
@@ -822,8 +841,17 @@ impl Worker {
     /// strongholds' rings whole, `rings`: as `findNearestMapStructure` finds it, out to so many
     /// sectors for those spread at random (D599), or as Calcite's search does, anywhere (D600),
     /// by `reach`. Where it is and which it is, or that there's no such structure or tag, with
-    /// what went wrong, none then. Or the nearest of some biomes, Calcite's search (D601).
+    /// what went wrong, none then. Or the nearest of some biomes, Calcite's search (D601). What
+    /// vanilla logs as it makes the starts comes back with it.
     pub fn locate(mut self, rings: own Rings, wanted: own Wanted, x: i32, y: i32, z: i32, reach: Reach) -> Nearest {
+        var found = self.finding(rings, wanted, x, y, z, reach)
+        found.logged = self.w.logged.copy()
+        self.w.logged.clear()
+        return found
+    }
+
+    // `locate`, but for what the structure world logs.
+    fn finding(mut self, rings: own Rings, wanted: own Wanted, x: i32, y: i32, z: i32, reach: Reach) -> Nearest {
         self.state.set_rings(rings)
         self.flat_as(true)
         if let Wanted.Biomes(ask) = wanted {
@@ -880,15 +908,24 @@ impl Worker {
     // `createStructures` for each chunk of the block.
     fn starts(mut self, bx: i32, bz: i32) -> Made {
         var lists = List<List<Start>>()
-        var problems = List<String>()
+        var problems = List<Entry>()
         for z in bz << BLOCK_SHIFT..(bz + 1) << BLOCK_SHIFT {
             for x in bx << BLOCK_SHIFT..(bx + 1) << BLOCK_SHIFT {
+                var failed: Thrown? = none
                 match create_structures(mut self.w, mut self.placer.pools, self.zip.value, self.placer.structures, mut self.state, x, z) {
-                    ok(made) => lists.push(made),
+                    ok(starts) => lists.push(starts),
                     err(t) => {
-                        problems.push("Couldn't start the structures of chunk [{x}, {z}]: {t.exception}: {t.message}")
+                        failed = some(t)
                         lists.push(List<Start>())
                     },
+                }
+                // What vanilla logged making them, before what went wrong.
+                for line in self.w.logged {
+                    problems.push(line.copy())
+                }
+                self.w.logged.clear()
+                if let t = failed {
+                    problems.push(Entry.warn("Couldn't start the structures of chunk [{x}, {z}]: {t.exception}: {t.message}"))
                 }
             }
         }
@@ -899,7 +936,7 @@ impl Worker {
     // `getBiomeResolver`, which gives the old biomes near the old chunks (CAL-502).
     fn biomes(mut self, bx: i32, bz: i32, given: own List<Blender?>) -> Made {
         var lists = List<List<i32>>()
-        var problems = List<String>()
+        var problems = List<Entry>()
         var blenders = given
         blenders.reverse()
         for z in bz << BLOCK_SHIFT..(bz + 1) << BLOCK_SHIFT {
@@ -915,7 +952,7 @@ impl Worker {
                 match self.w.biomes.chunk_fixed(self.w.functions.program, x, z, self.w.level_min, self.w.level_height, fixed, mut b) {
                     ok => {},
                     err(t) => {
-                        problems.push("Couldn't make the biomes of chunk [{x}, {z}]: {t.exception}: {t.message}")
+                        problems.push(Entry.warn("Couldn't make the biomes of chunk [{x}, {z}]: {t.exception}: {t.message}"))
                         b = [0; usize.wrap(self.w.level_height >> 2) * 16]
                     },
                 }
@@ -931,16 +968,16 @@ impl Worker {
         let z = job.z
         var j = job
         if let saved = j.saved.take() {
-            return Made.Terrain(x, z, RegionChunk.saved(self.g.env.facts, saved, self.w.level_min, self.w.level_height), List<String>())
+            return Made.Terrain(x, z, RegionChunk.saved(self.g.env.facts, saved, self.w.level_min, self.w.level_height), List<Entry>())
         }
         // The debug world's is air (CAL-499).
         if self.debug {
-            return Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height)), List<String>())
+            return Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height)), List<Entry>())
         }
         // A flat level's is its layers, as they are when the job went out (CAL-500).
         if let full = self.flat_layers {
             let layers = if j.adjusted { self.flat_adjusted.copy() ?? full.copy() } else { full.copy() }
-            return Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, flat_terrain(layers, self.g.env.facts.table, self.w.level_min, self.w.level_height)), List<String>())
+            return Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, flat_terrain(layers, self.g.env.facts.table, self.w.level_min, self.w.level_height)), List<Entry>())
         }
         if let b = j.beard.take() {
             var beard = b
@@ -960,13 +997,13 @@ impl Worker {
             let upgrade = data.upgrade.take()
             let old = RegionChunk.saved(self.g.env.facts, data, self.w.level_min, self.w.level_height)
             return match self.terrain.make_retro(j, padded(old.filled.copy())) {
-                ok(f) => Made.Terrain(x, z, RegionChunk.retrogen(self.g.env.facts, some(f), old, missing, upgrade, upgrading), List<String>()),
-                err(t) => Made.Terrain(x, z, RegionChunk.retrogen(self.g.env.facts, none, old, missing, upgrade, upgrading), ["Couldn't make the terrain of chunk [{x}, {z}] below zero, so it's air there: {t.exception}: {t.message}"]),
+                ok(f) => Made.Terrain(x, z, RegionChunk.retrogen(self.g.env.facts, some(f), old, missing, upgrade, upgrading), List<Entry>()),
+                err(t) => Made.Terrain(x, z, RegionChunk.retrogen(self.g.env.facts, none, old, missing, upgrade, upgrading), [Entry.warn("Couldn't make the terrain of chunk [{x}, {z}] below zero, so it's air there: {t.exception}: {t.message}")]),
             }
         }
         return match self.terrain.make(j) {
-            ok(f) => Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, f), List<String>()),
-            err(t) => Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height)), ["Couldn't make the terrain of chunk [{x}, {z}], so it's air: {t.exception}: {t.message}"]),
+            ok(f) => Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, f), List<Entry>()),
+            err(t) => Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height)), [Entry.warn("Couldn't make the terrain of chunk [{x}, {z}], so it's air: {t.exception}: {t.message}")]),
         }
     }
 
@@ -975,10 +1012,10 @@ impl Worker {
     fn decorate(mut self, job: own DecorateJob) -> Made {
         let DecorateJob { x: x, z: z, chunks: chunks, biomes: biomes, refs: refs, starts: given, time: time, border: border, below_zero: below_zero } = job
         var starts = given
-        var problems = List<String>()
+        var problems = List<Entry>()
         match self.localize(mut starts) {
             ok => {},
-            err(t) => problems.push("Couldn't load the structures of chunk [{x}, {z}]: {t.exception}: {t.message}"),
+            err(t) => problems.push(Entry.warn("Couldn't load the structures of chunk [{x}, {z}]: {t.exception}: {t.message}")),
         }
         let zoom = Zoom { chunk_x: x, chunk_z: z, min_y: self.w.level_min, height: self.w.level_height, seed: self.w.biomes.seed, chunks: biomes }
         var region_hash = self.w.functions.positional().from_hash_of(String("minecraft:worldgen_region_random"))
@@ -995,13 +1032,18 @@ impl Worker {
         if problems.is_empty() and self.debug {
             match place_debug(self.g.env.facts, mut r, x * 16, z * 16) {
                 ok => {},
-                err(t) => problems.push("Couldn't decorate chunk [{x}, {z}]: {t.exception}: {t.message}"),
+                err(t) => problems.push(Entry.warn("Couldn't decorate chunk [{x}, {z}]: {t.exception}: {t.message}")),
             }
         } else if problems.is_empty() {
             match decorate_structured(self.g, self.w, self.placer, mut starts, refs, mut r, self.seed) {
                 ok => {},
-                err(t) => problems.push("Couldn't decorate chunk [{x}, {z}]: {t.exception}: {t.message}"),
+                err(t) => problems.push(Entry.warn("Couldn't decorate chunk [{x}, {z}]: {t.exception}: {t.message}")),
             }
+        }
+        // What vanilla logged as it placed, before what went wrong.
+        var lines = r.logged.copy()
+        for p in problems {
+            lines.push(p.copy())
         }
         let Region { chunks: given_back, zoom: zoom_back, .. } = r
         var back = given_back
@@ -1010,7 +1052,7 @@ impl Worker {
                 border_ticks(self.g.env.facts, mut back[4], b)
             }
         }
-        return Made.Decorated(DecorateJob { x: x, z: z, chunks: back, biomes: zoom_back.chunks, refs: refs, starts: starts, time: time }, problems)
+        return Made.Decorated(DecorateJob { x: x, z: z, chunks: back, biomes: zoom_back.chunks, refs: refs, starts: starts, time: time }, lines)
     }
 
     /// Places what the job says into the running level (CAL-362), in a region of the job's
@@ -1021,8 +1063,21 @@ impl Worker {
     /// by its integrity where that's under 1, and placed with flags 2, and 816 more where strict.
     /// Vanilla gives that a random of its own, seeded as the placing's is, which Calcite's
     /// template has the placing's take the place of. The region's own random, which what a
-    /// block's shape draws takes, is the one decoration gives its middle chunk.
+    /// block's shape draws takes, is the one decoration gives its middle chunk. What vanilla logs
+    /// as it makes the pieces and places them comes back with it.
     pub fn place(mut self, job: own PlaceJob) -> PlaceBack {
+        var back = self.placing(job)
+        var lines = self.w.logged.copy()
+        self.w.logged.clear()
+        for line in back.logged {
+            lines.push(line.copy())
+        }
+        back.logged = lines
+        return back
+    }
+
+    // `place`, but for what the structure world logs.
+    fn placing(mut self, job: own PlaceJob) -> PlaceBack {
         let PlaceJob { what: what, x: x, y: y, z: z, cx: cx, cz: cz, reach: reach, chunks: chunks, biomes: biomes, random: given, live: live } = job
         var random = given
         // A running level's chunks are decorated, so a flat one's layers are adjusted (CAL-500).
@@ -1158,9 +1213,10 @@ impl Worker {
                     err(thrown) => problems.push("Couldn't place a template at {x}, {y}, {z}: {thrown.exception}: {thrown.message}"),
                 }
             },
-            Placement.Jigsaw(_) => {
+            Placement.Jigsaw(jp) => {
                 // Each pool element's piece, in a box without end, from the block given,
-                // `PoolElementStructurePiece.place`, its jigsaws replaced.
+                // `PoolElementStructurePiece.place`, its jigsaws replaced unless they're kept.
+                let keep_jigsaws = jp.keep_jigsaws
                 let infinite = Bounds { min_x: -2147483648, min_y: -2147483648, min_z: -2147483648, max_x: 2147483647, max_y: 2147483647, max_z: 2147483647 }
                 for i in 0..start.pieces.len() {
                     // The one asked for alone, where it's one (CAL-555).
@@ -1170,7 +1226,7 @@ impl Worker {
                         }
                     }
                     if let PieceData.Jigsaw(j) = start.pieces[i].data {
-                        match place_jigsaw(self.g, self.w, self.placer.elements, self.placer.pools, mut r, mut random, j, infinite, x, y, z) {
+                        match place_jigsaw(self.g, self.w, self.placer.elements, self.placer.pools, mut r, mut random, j, infinite, x, y, z, keep_jigsaws) {
                             ok => {},
                             err(t) => problems.push("Couldn't place a jigsaw's piece at {x}, {y}, {z}: {t.exception}: {t.message}"),
                         }
@@ -1208,7 +1264,7 @@ impl Worker {
                 wg_read.push(i)
             }
         }
-        return PlaceBack { placed: placed, done: done, random: random, problems: problems, start: start_back, wg_read: wg_read }
+        return PlaceBack { placed: placed, done: done, random: random, problems: problems, start: start_back, wg_read: wg_read, logged: r.logged.copy() }
     }
 
     // `JigsawPlacement.generateJigsaw`'s pieces, before they're placed (CAL-362): `addPieces` from
@@ -1250,7 +1306,7 @@ impl Worker {
                 ok => {
                     for p in local.pieces {
                         let chunks = match p.data {
-                            PieceData.Jigsaw(j) => jigsaw_chunks(self.g.env.facts, self.w, self.placer.elements, self.placer.pools, j, p.bb),
+                            PieceData.Jigsaw(j) => jigsaw_chunks(self.g.env.facts, self.w, self.placer.elements, self.placer.pools, j, p.bb, jp.keep_jigsaws),
                             _ => List<(i32, i32)>(),
                         }
                         back.piece_chunks.push(chunks)

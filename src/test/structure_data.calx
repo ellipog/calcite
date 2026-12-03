@@ -1,0 +1,159 @@
+/// Checks what a pack's structure data reads as (CAL-501): a `dimension_origin` placement, which
+/// the world then finds its origin for; a jigsaw structure whose start pool, the pool's fallback,
+/// a feature element's placed feature and a single element's processor list are written out, each
+/// read as it's named and found again by its text; one written out that doesn't read, which fails
+/// as vanilla's codec fails; and a jigsaw's final state with block entity data, `parseForBlock`.
+module test.structure_data
+
+import chat.language.{Language}
+import nbt.tag.{Tag}
+import pack.data.{Data, Place}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import std.zip.{Zip}
+import world.chunk.{BlockStates}
+import worldgen.facts.{Facts}
+import worldgen.jigsaw.{ElementKind, Pools, element_tag, is_direct, processors_key}
+import worldgen.structures.{Config, Placement, StructureState, Structures}
+import worldgen.template.{parse_state}
+
+fn check(got: String, want: String, what: str) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+// A pack of the files given, each its path and its text.
+fn pack(files: List<(str, str)>) -> Data {
+    var out = List<(String, Place)>()
+    for (path, text) in files {
+        out.push((String(path), Place.Bytes(String(text).to_bytes())))
+    }
+    return Data.new(List<Zip>(), out)
+}
+
+fn biomes() -> Registry {
+    var r = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    r.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    return r
+}
+
+const ORIGIN_SET: str = "\{\"structures\":[\{\"structure\":\"rig:inline\",\"weight\":1\}],\"placement\":\{\"type\":\"minecraft:dimension_origin\"\}\}"
+
+// A jigsaw structure whose start pool is written out: an oak, weighted 2, whose placed feature is
+// written out, and an igloo's top whose processors are, falling back to a pool written out empty.
+const INLINE_STRUCTURE: str = "\{\"type\":\"minecraft:jigsaw\",\"biomes\":\"minecraft:plains\",\"step\":\"surface_structures\",\"spawn_overrides\":\{\},\"size\":1,\"start_height\":\{\"absolute\":0\},\"max_distance_from_center\":80,\"use_expansion_hack\":false,\"start_pool\":\{\"fallback\":\{\"fallback\":\"minecraft:empty\",\"elements\":[]\},\"elements\":[\{\"weight\":2,\"element\":\{\"element_type\":\"minecraft:feature_pool_element\",\"projection\":\"rigid\",\"feature\":\{\"feature\":\"minecraft:oak\",\"placement\":[]\}\}\},\{\"weight\":1,\"element\":\{\"element_type\":\"minecraft:single_pool_element\",\"location\":\"minecraft:igloo/top\",\"projection\":\"terrain_matching\",\"processors\":[\{\"processor_type\":\"minecraft:gravity\",\"heightmap\":\"MOTION_BLOCKING\",\"offset\":0\}]\}\}]\}\}"
+
+// The same with its pool's element weighted 0, which `Codec.intRange(1, 150)` refuses.
+const BAD_STRUCTURE: str = "\{\"type\":\"minecraft:jigsaw\",\"biomes\":\"minecraft:plains\",\"step\":\"surface_structures\",\"spawn_overrides\":\{\},\"size\":1,\"start_height\":\{\"absolute\":0\},\"max_distance_from_center\":80,\"use_expansion_hack\":false,\"start_pool\":\{\"fallback\":\"minecraft:empty\",\"elements\":[\{\"weight\":0,\"element\":\{\"element_type\":\"minecraft:empty_pool_element\"\}\}]\}\}"
+
+fn main() {
+    let data = pack([
+        ("data/rig/worldgen/structure_set/origin.json", ORIGIN_SET),
+        ("data/rig/worldgen/structure/inline.json", INLINE_STRUCTURE),
+    ])
+    let s = match Structures.read(data, biomes()) {
+        ok(read) => read,
+        err(e) => panic("the pack's structures don't read: {e}"),
+    }
+    match s.sets[0].placement {
+        Placement.DimensionOrigin => {},
+        _ => panic("the set isn't placed at the origin"),
+    }
+    // The world finds its origin only where such a set may place: one of its structures' biomes
+    // is one the source gives.
+    let state = StructureState.new(s, [0], 7)
+    check("{state.needs_origin(s)}", "true", "a set placed at the origin, which may place")
+    check("{state.origin}", "{(0, 0)}", "the origin before it's found")
+    let barren = StructureState.new(s, List<i32>(), 7)
+    check("{barren.needs_origin(s)}", "false", "a set placed at the origin, which may not place")
+
+    let Config.Jigsaw(c) = s.structures[0].config else panic("not a jigsaw")
+    check("{is_direct(c.start_pool)}", "true", "a start pool written out")
+    var pools = Pools.new()
+    let start = match pools.get(data, c.start_pool) {
+        ok(some(i)) => i,
+        _ => panic("the start pool doesn't read"),
+    }
+    check("{pools.list[start].templates}", "{[0usize, 0, 1]}", "the elements by weight")
+    check("{pools.get(data, c.start_pool)!}", "{some(start)}", "the same pool, found by its text")
+    let fallback = pools.list[start].fallback.copy()
+    check("{is_direct(fallback)}", "true", "a fallback written out")
+    let f = match pools.get(data, fallback) {
+        ok(some(i)) => i,
+        _ => panic("the fallback doesn't read"),
+    }
+    check("{pools.list[f].templates.len()}", "0", "the fallback's elements")
+    let oak = pools.list[start].elements[0].copy()
+    check("{oak.kind == ElementKind.Feature}", "true", "a feature element")
+    check("{is_direct(oak.location)}", "true", "a placed feature written out")
+    let Tag.Compound(saved) = element_tag(oak) else panic("not a compound")
+    let Tag.Compound(feature) = saved["feature"] else panic("the placed feature isn't saved written out")
+    check("{feature["feature"]}", "{Tag.Str("minecraft:oak")}", "the placed feature's feature, saved")
+    let igloo = pools.list[start].elements[1].copy()
+    check("{is_direct(processors_key(igloo.processors))}", "true", "a processor list written out")
+    let Tag.Compound(p) = igloo.processors else panic("the processors aren't saved written out")
+    let Tag.List(list) = p["processors"] else panic("no processors")
+    check("{list.len()}", "1", "the processors saved")
+
+    // A pool written out that doesn't read fails the structure, as `RegistryFileCodec` reads it
+    // where it's named.
+    let bad = pack([("data/rig/worldgen/structure/bad.json", BAD_STRUCTURE)])
+    match Structures.read(bad, biomes()) {
+        ok(_) => panic("a pool weighted 0 read"),
+        err(e) => check(e, "Value 0 outside of range [1:150]", "a pool weighted 0"),
+    }
+
+    final_states()
+    println("ok")
+}
+
+// A jigsaw's final state as `BlockStateParser.parseForBlock` reads it with NBT allowed: its
+// properties, its block entity's data read and dropped, and what follows left unread; one that
+// isn't, a property it hasn't, and NBT that doesn't read, each the error vanilla's parser gives,
+// where it gives it.
+fn final_states() {
+    let f = match Facts.new(registry(4, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(made) => made,
+        err(e) => panic("the block facts: {e}"),
+    }
+    let chest = parsed(f, "minecraft:chest[facing=east]\{LootTable:\"minecraft:chests/igloo_chest\"\}")
+    check(f.codec.blocks.name(f.block(chest)), "minecraft:chest", "the chest")
+    check("{f.get_name(chest, String("facing"))}", "{some(String("east"))}", "its facing")
+    let stone = parsed(f, "stone trailing")
+    check(f.codec.blocks.name(f.block(stone)), "minecraft:stone", "the stone")
+    check(not_parsed(f, "minecraft:nope"), "argument.block.id.invalid at position 0: <--[HERE]", "a block that isn't")
+    check(not_parsed(f, "minecraft:chest[size=2]"), "argument.block.property.unknown at position 16: ...aft:chest[<--[HERE]", "a property it hasn't")
+    check("{not_parsed(f, "minecraft:chest\{a:") != "parsed"}", "true", "data that doesn't read")
+}
+
+fn parsed(f: Facts, text: str) -> u32 {
+    return match parse_state(f, String(text)) {
+        ok(state) => state,
+        err(why) => panic("{text} didn't parse: {why.text(Language.empty())}"),
+    }
+}
+
+// The error `text` gives, in no language, so with its key.
+fn not_parsed(f: Facts, text: str) -> String {
+    return match parse_state(f, String(text)) {
+        ok(_) => String("parsed"),
+        err(why) => why.text(Language.empty()),
+    }
+}
