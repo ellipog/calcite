@@ -141,7 +141,7 @@ import world.minecart.{Minecart, is_minecart_kind}
 import world.rails.{is_rail, rail_shape}
 import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
-import world.combat.{Blame, CombatEntry, CombatTracker, LADDER_FALL, OTHER_CLIMBABLE_FALL, SCAFFOLDING_FALL, TWISTING_VINES_FALL, VINES_FALL, WATER_FALL, WEEPING_VINES_FALL, display_name_typed, entity_display_name, item_display_name, stack_display_name}
+import world.combat.{Blame, CombatEntry, CombatTracker, LADDER_FALL, OTHER_CLIMBABLE_FALL, SCAFFOLDING_FALL, TWISTING_VINES_FALL, VINES_FALL, WATER_FALL, WEEPING_VINES_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name}
 import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, FREEZE, GatewayExit, inside_blocks, intersections, Movement, PortalProcess, Touched, Travel as PortalWay}
 import world.drops.{award_experience, clone_with_block_entity, get_drops_at, holds_items, roll_exploring, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
@@ -1671,14 +1671,17 @@ struct MobMaking {
     boarded: List<(i32, i32)> = List<(i32, i32)>()
     // The level's dimension, which a mob's in as it's made, as a piglin brute's home is (CAL-200).
     dimension: String = String()
+    // The moon's brightness in the level, `getMoonBrightness`, which a mob made with no more
+    // known of where it is picks its variant by (CAL-696).
+    moon: f32? = none
 }
 
 impl MobMaking {
-    // Where `mob`'s made at `at`, `Mob.spawning_at`, a summoned cat's variants by the moon there
-    // (CAL-201).
-    fn spawning_at(self, mob: mut Mob, at: SpawnAt) {
+    // Where `mob`'s made in the biome `biome`, `Mob.spawning_at`, with the level's moon and no
+    // structures.
+    fn spawning_in(self, mob: mut Mob, biome: i32) {
         if let facts = self.facts {
-            mob.spawning_at(facts, at)
+            mob.spawning_at(facts, SpawnAt { biome: biome, moon: self.moon })
         }
     }
 }
@@ -1723,10 +1726,17 @@ impl MobMaker for MobMaking {
         return some(mob)
     }
 
-    fn spawning_in(self, mob: mut Mob, biome: i32) {
+    // Where `mob`'s made at `at`, `Mob.spawning_at`, its variants by the biome, the moon and the
+    // structures there (CAL-201, CAL-696).
+    fn spawning_at(self, mob: mut Mob, at: SpawnAt) {
         if let facts = self.facts {
-            mob.spawning_in(facts, biome)
+            mob.spawning_at(facts, at)
         }
+    }
+
+    fn reads_structures(self, mob: Mob) -> bool {
+        let facts = self.facts else return false
+        return mob.variant_reads_structures(facts)
     }
 
 
@@ -7191,12 +7201,24 @@ impl Network {
     // `Entity.toString` of the ender dragon `m`, as vanilla logs it (D625): its class, its name,
     // the one it's given or its type's, its ID, its level and where it is, to two places.
     fn dragon_described(self, m: Mob) -> String {
-        let name = match custom_name_of(m.living) {
+        return self.described("EnderDragon", custom_name_of(m.living), String("entity.minecraft.ender_dragon"), m.living.body)
+    }
+
+    // `Entity.toString` of the entity of the class `class` and the body `b` (D625): its name, the
+    // one it's given, `name`, or its type's, of the key `key`, `getPlainTextName`, its ID, its
+    // level and where it is, to two places.
+    fn described(self, class: str, name: Component?, key: String, b: Body) -> String {
+        let plain = match name {
             some(c) => c.get_string(self.lang),
-            none => Component.translatable(String("entity.minecraft.ender_dragon"), List<Component>()).get_string(self.lang),
+            none => Component.translatable(key, List<Component>()).get_string(self.lang),
         }
-        let b = m.living.body.copy()
-        return "EnderDragon['{name}'/{b.id}, l='ServerLevel[{self.level_name}]', x={format_fixed(b.x, 2)}, y={format_fixed(b.y, 2)}, z={format_fixed(b.z, 2)}]"
+        return "{class}['{plain}'/{b.id}, l='ServerLevel[{self.level_name}]', x={format_fixed(b.x, 2)}, y={format_fixed(b.y, 2)}, z={format_fixed(b.z, 2)}]"
+    }
+
+    // A villager's `Entity.toString`, `m`'s, its name its profession's, `getTypeName` (CAL-696).
+    fn villager_described(self, m: Mob) -> String {
+        let key = m.type_name_key() ?? String("entity.minecraft.villager")
+        return self.described("Villager", custom_name_of(m.living), key, m.living.body)
     }
 
     // The players of the level `d` its dragon fight finds, `validPlayer` (D586): alive, within
@@ -9870,7 +9892,8 @@ impl Network {
             kinds.push((self.entity_type(type_name(species)), species))
         }
         let loot = self.loot_of()
-        return MobMaking { kinds: kinds, base: self.entity_base, now: self.now, blocking: blocking, hard: hard, loot: loot, dimension: self.world.dims[d].id.to_string() }
+        let moon = self.moon_at(d)
+        return MobMaking { kinds: kinds, base: self.entity_base, now: self.now, blocking: blocking, hard: hard, loot: loot, dimension: self.world.dims[d].id.to_string(), moon: some(moon) }
     }
 
     // `mob_making` for the level `d` where what it makes is in the level as it's made, natural
@@ -32123,7 +32146,7 @@ impl Network {
         let (x, y, z) = (death.x, death.y, death.z)
         // A villager gives back its points of interest first, `Villager.die`'s `releaseAllPois`,
         // so one a zombie turns gives back its bed too (CAL-167).
-        self.villager_died(d, id, death.murderer)
+        self.villager_died(d, id, death)
         // A raider's raid told first, `Raider.die` (CAL-167).
         self.raider_died(d, id, death.by_player)
         // A tame wolf's death told its owner first, `TamableAnimal.die` (CAL-201).
@@ -32295,7 +32318,10 @@ impl Network {
         self.put_entities(d, es)
     }
 
-    fn villager_died(mut self, d: usize, id: i32, murderer: (i64, i64)?) {
+    // `Villager.die` of the villager `id` of the level `d`, dead of `death`: its death logged first
+    // (CAL-696); then its witnesses told of who murdered it; then its points of interest given
+    // back, `releaseAllPois`.
+    fn villager_died(mut self, d: usize, id: i32, death: Death) {
         var es = self.take_entities(d)
         if not es.list.is_mob(id) or es.list.mob(id).species != VILLAGER {
             self.put_entities(d, es)
@@ -32306,7 +32332,9 @@ impl Network {
             return
         }
         var villager = lent
-        if let who = murderer {
+        let line = self.villager_death_line(es, d, villager, death)
+        self.logs.push(Entry.info(line))
+        if let who = death.murderer {
             es = self.tell_witnesses(es, d, mut villager, who)
         }
         self.put_entities(d, es)
@@ -32336,10 +32364,47 @@ impl Network {
         self.put_entities(d, back)
     }
 
+    // `Villager.die`'s log line of the villager `m` of the level `d`, dead of `death` (CAL-696):
+    // it, as `toString` has it, and the message of the damage that killed it,
+    // `getLocalizedDeathMessage`, naming it as it shows, who caused or dealt that as they show
+    // among the level's entities `es`, the weapon the one that caused it holds where it's named,
+    // and who has the credit, `getKillCredit`: the player who hurt it lately, else the mob.
+    fn villager_death_line(self, es: LevelEntities, d: usize, m: Mob, death: Death) -> String {
+        let victim = self.mob_shown(d, mob_display_name(m), m)
+        var killing = CombatEntry { kind: death.damage, cause: death.cause, direct: death.dealt_by, damage: 0.0f32, fall_distance: 0.0f32 }
+        killing.cause_name = self.entity_name_in(es, d, death.cause)
+        killing.direct_name = self.entity_name_in(es, d, death.dealt_by)
+        if death.cause >= 0 {
+            if es.list.is_mob(death.cause) {
+                killing.weapon = self.weapon_name(es.list.mob(death.cause).living.equipment[0].copy())
+            } else if let slot = self.slot_of_entity(death.cause) {
+                if let c = self.connections[slot] {
+                    killing.weapon = self.weapon_name(held_in(c, 0))
+                }
+            }
+        }
+        var credit: Component? = none
+        if let u = death.killed_by ?? death.last_hurt_by {
+            if let who = es.list.id_with_uuid(u) {
+                credit = self.entity_name_in(es, d, who)
+            } else if let s = self.slot_of_uuid(d, u) {
+                if let other = self.connections[s] {
+                    if let p = other.profile {
+                        credit = some(self.player_name(p))
+                    }
+                }
+            }
+        }
+        let lf = self.living_facts else return "Villager {self.villager_described(m)} died, message: ''"
+        var missing = List<String>()
+        let message = localized_death_message(lf.damage, killing, victim, credit, mut missing)
+        return "Villager {self.villager_described(m)} died, message: '{message.get_string(self.lang)}'"
+    }
+
     // `Villager.releasePoi` of a point of interest in another dimension (CAL-488): where that
     // dimension's level is, its point of interest at `at` of one of the types `kinds` holds, as
-    // `world.poi`'s bits, given a ticket back, `release`. One whose chunk's points of interest
-    // aren't read yet, which vanilla reads then, is said to be missing.
+    // `world.poi`'s bits, given a ticket back, `release`, its chunk's points of interest read
+    // first where they're not known, `getOrLoad` (CAL-696).
     fn release_poi_in(mut self, dimension: String, at: (i32, i32, i32), kinds: u32) {
         for d in 0..self.world.dims.len() {
             if self.world.dims[d].id.to_string() != dimension or d >= self.levels.len() {
@@ -32347,36 +32412,29 @@ impl Network {
             }
             let (x, y, z) = at
             let pos = BlockPos { x: x, y: y, z: z }
+            self.levels[d].read_pois_now(pos.chunk())
             var pois = self.levels[d].lend_pois()
-            let known = pois.knows(pos.chunk())
-            if known and pois.exists(pos, types_of(kinds)) {
+            if pois.exists(pos, types_of(kinds)) {
                 _ = pois.release(pos)
             }
             self.levels[d].give_back_pois(pois)
-            if not known {
-                self.levels[d].unimplemented(String("A villager's giving back a point of interest's ticket in another dimension where its chunk's points of interest aren't read, releasePoi"))
-            }
             return
         }
     }
 
     // The type of the point of interest at `pos` in the dimension `dimension`, as `world.poi` has
     // it, or -1 for none, `getLevel(dimension).getPoiManager().getType`, for a villager's job site
-    // there (CAL-676): none where there's no such level. One whose chunk's points of interest that
-    // level hasn't read, which vanilla reads then, is said to be missing, and none.
+    // there (CAL-676): none where there's no such level. Its chunk's points of interest are read
+    // first where they're not known, `getOrLoad` (CAL-696).
     fn poi_type_in(mut self, dimension: String, pos: BlockPos) -> i32 {
         for d in 0..self.world.dims.len() {
             if self.world.dims[d].id.to_string() != dimension or d >= self.levels.len() {
                 continue
             }
+            self.levels[d].read_pois_now(pos.chunk())
             let pois = self.levels[d].lend_pois()
-            let known = pois.knows(pos.chunk())
             let at = pois.type_at(pos)
             self.levels[d].give_back_pois(pois)
-            if not known {
-                self.levels[d].unimplemented(String("A villager's taking a profession at a job site in another dimension where its chunk's points of interest aren't read, AssignProfessionFromJobSite"))
-                return -1
-            }
             return at ?? -1
         }
         return -1
@@ -39285,6 +39343,16 @@ impl Network {
                 return back
             }
             if (species == PIG or species == VILLAGER) and not peaceful {
+                if species == VILLAGER {
+                    // `Villager.thunderHit` logs it first, it and the bolt as `toString` has them
+                    // (CAL-696).
+                    if let lent = all.list.lend_bolt(bolt) {
+                        let struck = self.villager_described(all.list.mob(id))
+                        let by = self.described("LightningBolt", custom_name_in(lent.body), String("entity.minecraft.lightning_bolt"), lent.body)
+                        all.list.give_back_bolt(lent)
+                        self.logs.push(Entry.info("Villager {struck} was struck by lightning {by}."))
+                    }
+                }
                 self.put_entities(d, all)
                 self.struck_into(d, id, if species == PIG { ZOMBIFIED_PIGLIN } else { WITCH })
                 return self.take_entities(d)
@@ -49460,19 +49528,16 @@ impl Network {
     // `LodestoneTracker.tick` for the stack `stack` ticked in the level `d` (D603), from
     // `CompassItem.inventoryTick`: where it's a compass whose tracker, tracking, has its target
     // in this level, out of the world, `isInWorldBounds`, or where no lodestone's point of
-    // interest is, `existsAtPosition`, the stack with its tracker's target gone, `{}`. None where
-    // it stays as it is, as it does where the target's chunk's points of interest aren't read
-    // yet, asked for, which vanilla reads then and there, `getOrLoad`.
+    // interest is, `existsAtPosition`, the stack with its tracker's target gone, `{}`, the
+    // target's chunk's points of interest read then and there where they're not known yet,
+    // `getOrLoad` (CAL-696). None where it stays as it is.
     fn lodestone_ticked(mut self, d: usize, stack: Tag?) -> Tag? {
         let dimension = self.world.dims[d].id.to_string()
         var pois = self.levels[d].lend_pois()
         var ticked = lodestone_tick(stack.copy(), dimension.copy(), pois)
         self.levels[d].give_back_pois(pois)
         if let TrackerTick.Unknown(chunk) = ticked {
-            // Asked for, which a level that reads no files knows at once.
-            if not self.levels[d].pois_known(chunk, 0) {
-                return none
-            }
+            self.levels[d].read_pois_now(chunk)
             pois = self.levels[d].lend_pois()
             ticked = lodestone_tick(stack, dimension, pois)
             self.levels[d].give_back_pois(pois)

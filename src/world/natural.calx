@@ -44,6 +44,7 @@ import world.difficulty.{LocalDifficulty}
 import world.block_flags.{COLLISION_TOP_FULL}
 import math.mth.{wrap_degrees}
 import world.mob.{cube_kind, water_kind, nautilus_kind, BAT, PILLAGER, WARDEN, CREAKING, HOGLIN, SILVERFISH, HAPPY_GHAST, ENDER_DRAGON, GHAST, PHANTOM, STRIDER, GIANT, GUARDIAN, ELDER_GUARDIAN, AXOLOTL, NAUTILUS, ZOMBIE_NAUTILUS, RAVAGER, TROPICAL_FISH, DROWNED, OCELOT, ENDERMAN, HUSK, MOOSHROOM, BEE, TURTLE, Making, Mob, Occasion, SpawnGroup, despawn_distance}
+import world.variants.{SpawnAt}
 import world.modes.{Difficulty}
 import world.infested.{Infested}
 import world.paths.{PathStates}
@@ -469,9 +470,11 @@ pub interface MobMaker {
     /// `getMobForSpawn`: a new mob of the type `type_id` at x, y, z, its ID and its own random
     /// taken as its constructor takes them; none where Calcite doesn't make the type yet.
     fn make(mut self, type_id: i32, x: f64, y: f64, z: f64) -> Mob?
-    /// Where the mob's to be finalized, in the biome `biome` where it stands: what its kind draws
-    /// by there, a farm animal's variants to spawn as and a sheep's climate.
-    fn spawning_in(self, mob: mut Mob, biome: i32)
+    /// Where the mob's to be finalized, `at` where it stands, its `SpawnContext`: what its kind
+    /// draws by there, a farm animal's variants to spawn as and a sheep's climate (CAL-696).
+    fn spawning_at(self, mob: mut Mob, at: SpawnAt)
+    /// Whether picking the variant `mob` spawns as reads the structures where it is (CAL-696).
+    fn reads_structures(self, mob: Mob) -> bool
     /// `isUnobstructed`: whether nothing that blocks building, `blocksBuilding`, isn't gone and
     /// isn't a spectator has a box that meets `b`.
     fn unobstructed(self, b: Aabb) -> bool
@@ -1137,7 +1140,9 @@ pub fn reinforce<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: Rando
             continue
         }
         made.take_target(target)
-        maker.spawning_in(mut made, level.biome(xt, yt, zt))
+        let biome = level.biome(xt, yt, zt)
+        let at = spawn_context(place, level, maker, made, biome, xt, yt, zt)
+        maker.spawning_at(mut made, at)
         let o = Occasion { local: difficulty_at(place, level, xt, zt), halloween: place.halloween, monsters: place.monsters, natural: false }
         _ = made.finalize_spawn(none, o, mut maker, mut r)
         zombie.charge_reinforcement(mut made)
@@ -1486,7 +1491,8 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                 continue
             }
             let biome = level.biome(px, y, pz)
-            maker.spawning_in(mut mob, biome)
+            let at = spawn_context(place, level, maker, mob, biome, px, y, pz)
+            maker.spawning_at(mut mob, at)
             var o = Occasion { local: difficulty_at(place, level, px, pz), halloween: place.halloween, monsters: place.monsters, frequent_drowned: flag_of(mobs.frequent_drowned, biome), game_time: place.game_time }
             if mob.species == HUSK {
                 // A camel husk's spawn box, 1.7 across and 2.375 high, at the middle of the block
@@ -1767,6 +1773,22 @@ fn difficulty_at<L: SpawnLevel>(place: SpawnPlace, level: L, x: i32, z: i32) -> 
     return LocalDifficulty.new(place.difficulty, place.clock, local, moon)
 }
 
+// `SpawnContext.create` where the mob `mob` stands, the block x, y, z of the biome `biome`
+// (CAL-696): the moon's brightness, and the structures with a piece there,
+// `getStructureWithPieceAt`, read only where its kind's variants ask, as `StructureCheck` reads
+// them.
+fn spawn_context<L: SpawnLevel, M: MobMaker>(place: SpawnPlace, level: L, maker: M, mob: Mob, biome: i32, x: i32, y: i32, z: i32) -> SpawnAt {
+    var at = SpawnAt { biome: biome, moon: some(place.moon) }
+    if maker.reads_structures(mob) {
+        for s in level.starts_at(x, y, z) {
+            if s.piece and not at.inside.contains(s.structure) {
+                at.inside.push(s.structure.copy())
+            }
+        }
+    }
+    return at
+}
+
 // The nearest player to the place that isn't a spectator, and their distance squared, as
 // `getNearestPlayer` with no limit finds them: the first of the nearest, in the level's order.
 fn nearest_player(players: List<SpawnerPlayer>, x: f64, y: f64, z: f64) -> (usize, f64)? {
@@ -1894,7 +1916,8 @@ pub fn spawn_for_generation<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
                     // included, which wait in the chunk as tags.
                     if spawn_rules_hold(n, place, level, mob.species, mob.monster, bx, y, bz) and not n.any_fluid(level, mb) {
                         let biome = level.biome(bx, y, bz)
-                        maker.spawning_in(mut mob, biome)
+                        let at = spawn_context(place, level, maker, mob, biome, bx, y, bz)
+                        maker.spawning_at(mut mob, at)
                         let o = Occasion { local: LocalDifficulty.new(place.difficulty, place.clock, 0, place.moon), halloween: place.halloween, monsters: place.monsters, natural: false, game_time: place.game_time }
                         group = mob.finalize_spawn(group, o, mut maker, mut region)
                         maker.add(mob)
@@ -2134,8 +2157,9 @@ pub fn spawn_position_ok<L: SpawnLevel>(n: Natural, place: SpawnPlace, level: L,
 /// `EntitySpawnReason.SPAWNER` (CAL-408): none in peaceful for a type that isn't allowed in it;
 /// then its rule as a spawner has it. A mob's and a light-ignoring monster's take any block,
 /// `isSpawner`. A monster's and a surface monster's want it dark enough, as `isDarkEnoughToSpawn`
-/// draws, since only a trial spawner ignores the light. The rules that don't read the reason are
-/// as natural spawning has them. A bat's, a ghast's, a slime's, a stray's and a drowned's
+/// draws, since only a trial spawner ignores the light, as it does an animal's and a polar
+/// bear's on the usual blocks (CAL-696). The rules that don't read the reason are as natural
+/// spawning has them. A bat's, a ghast's, a slime's, a stray's and a drowned's
 /// are theirs with any block below, as a spawner has `checkMobSpawnRules` (CAL-413): a stray's
 /// with no look at the sky, a drowned's with no water below or in it, but its draw of 15 or 40
 /// where it's too light. None for a rule whose spawner form Calcite hasn't.
@@ -2154,7 +2178,8 @@ pub fn spawner_rules<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, pla
         Rule.MagmaCube => true,
         Rule.ZombifiedPiglin => true,
         Rule.Hoglin => true,
-        Rule.Animal => true,
+        // Any light for a trial spawner's, `ignoresLightRequirements` (CAL-696).
+        Rule.Animal => return some((trial or raw_brightness(level, x, y, z, 0) > 8) and n.facts.in_set(level.spawn_state(x, y - 1, z), n.animals_on)),
         Rule.Mushroom => true,
         Rule.Armadillo => true,
         Rule.Wolf => true,
@@ -2167,7 +2192,14 @@ pub fn spawner_rules<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, pla
         Rule.Strider => true,
         Rule.Nautilus => true,
         Rule.Ocelot => true,
-        Rule.PolarBear => true,
+        // Any light for a trial spawner's where it's not on the other blocks, as
+        // `checkAnimalSpawnRules` has it (CAL-696).
+        Rule.PolarBear => {
+            let alternate = flag_of(mobs.polar_alternate, level.biome(x, y, z))
+            let bright = (trial and not alternate) or raw_brightness(level, x, y, z, 0) > 8
+            let on = if alternate { n.facts.in_set(level.spawn_state(x, y - 1, z), n.polar_alternate) } else { n.facts.in_set(level.spawn_state(x, y - 1, z), n.animals_on) }
+            return some(bright and on)
+        },
         Rule.GlowSquid => true,
         Rule.TropicalFish => true,
         Rule.SurfaceWater => true,
