@@ -13,13 +13,16 @@
 /// back as `[]`, losing it, which Calcite doesn't.
 module server.access
 
+import auth.profile.{GameProfile}
 import chat.component.{Component}
 import java.date.{zone_name}
 import java.uuid.{Uuid}
 import json.gson.{pretty}
 import json.tree.{Json, Member, get, parse}
 import server.log.{Entry}
-import std.fs.{is_file, read, write}
+import std.fs.{is_dir, is_file, list, make_dir_all, read, rename, write}
+import std.text.utf8.{decode_lossy}
+import std.thread
 import std.time.{Timestamp}
 
 /// A player's name and UUID, vanilla's `NameAndId`.
@@ -1004,4 +1007,372 @@ fn civil_days(year: i64, month: i64) -> i64 {
 // `n` in two digits at least.
 fn two(n: i32) -> String {
     return if n < 10 { "0{n}" } else { "{n}" }
+}
+
+/// What converting the lists from before 1.7.6 did (CAL-705): whether vanilla counts them
+/// converted, which it does where any step went through, a step with nothing to convert too, for
+/// usercache.json to be written; and the players found, in the order they were, whom vanilla
+/// adds to usercache.json as it finds them.
+pub struct Converted {
+    pub converted: bool
+    pub found: List<Named>
+}
+
+/// The lists from before 1.7.6 in `folder`, the server's, converted as `DedicatedServer`'s
+/// `convertOldUsers` converts them as the server starts (CAL-705): banned-players.txt,
+/// banned-ips.txt, ops.txt and white-list.txt, each added to its JSON list, which is read first
+/// where it's there and written as it's added to, then renamed with `.converted` after it; then
+/// the player files in `world`'s `players` folder named by a player's name, moved to
+/// `players/data` named by their UUID. Each step is tried up to 3 times, 5 seconds apart.
+///
+/// A player is their offline UUID, `createOfflinePlayerUUID`, as `lookupPlayers` gives it where
+/// the server doesn't authenticate. Where it does, vanilla asks Mojang for each name at once, which
+/// Calcite doesn't, so `needs_lookups` says where it's to be left. A banned player is named in
+/// lower case, as `readOldListFormat` keys the list, and an op or a whitelisted player by the line
+/// as it is. `op_level` is `op-permission-level`, `now` the wall clock. What vanilla logs is put in
+/// `lines`. A line of a ban list that's only `|`, which leaves `split` nothing and stops vanilla's
+/// server, is passed over.
+pub fn convert_old_users(folder: String, world: String?, op_level: i32, now: i64, lines: mut List<Entry>) -> Converted {
+    var found = List<Named>()
+    var any = false
+    let steps = [("user banlist", 0), ("ip banlist", 1), ("op list", 2), ("whitelist", 3), ("player save files", 4)]
+    for (what, step) in steps {
+        var converted = false
+        var tries = 0
+        while not converted and tries <= 2 {
+            if tries > 0 {
+                lines.push(Entry.warn("Encountered a problem while converting the {what}, retrying in a few seconds"))
+                unsafe { thread.sleep(5000000000) }
+            }
+            converted = match step {
+                0 => convert_bans(folder, now, mut found, mut lines),
+                1 => convert_ip_bans(folder, now, mut lines),
+                2 => convert_names(folder, true, op_level, mut found, mut lines),
+                3 => convert_names(folder, false, op_level, mut found, mut lines),
+                _ => convert_players(world, mut found, mut lines),
+            }
+            tries += 1
+        }
+        any = any or converted
+    }
+    return Converted { converted: any, found: found }
+}
+
+/// Whether converting the lists from before 1.7.6 in `folder`, and the player files in `world`,
+/// would ask Mojang for a player, as `lookupPlayers` asks where the server authenticates
+/// (CAL-705): where there's banned-players.txt, ops.txt or white-list.txt, or a player file in the
+/// `players` folder named by a name.
+pub fn needs_lookups(folder: String, world: String?) -> bool {
+    if is_file("{folder}/banned-players.txt") or is_file("{folder}/ops.txt") or is_file("{folder}/white-list.txt") {
+        return true
+    }
+    let w = world else return false
+    return not old_player_names("{w}/players").is_empty()
+}
+
+/// Whether the lists from before 1.7.6 are gone from `folder`, `areOldUserlistsRemoved`
+/// (CAL-705). Where any is still there, vanilla's warnings naming them are put in `lines`, and the
+/// server doesn't start.
+pub fn old_lists_removed(folder: String, lines: mut List<Entry>) -> bool {
+    var left = List<String>()
+    for name in OLD_LISTS {
+        if is_file("{folder}/{name}") {
+            left.push(String(name))
+        }
+    }
+    if left.is_empty() {
+        return true
+    }
+    lines.push(Entry.warn(String("**** FAILED TO START THE SERVER AFTER ACCOUNT CONVERSION!")))
+    lines.push(Entry.warn(String("** please remove the following files and restart the server:")))
+    for name in left {
+        lines.push(Entry.warn("* {name}"))
+    }
+    return false
+}
+
+// The lists from before 1.7.6, in the order `areOldUserlistsRemoved` names them.
+const OLD_LISTS: [str; 4] = ["banned-players.txt", "banned-ips.txt", "ops.txt", "white-list.txt"]
+
+// A list in `folder` for a converter to add to, written as it's added to.
+fn list_for(folder: String) -> Access {
+    var into = Access.empty(false)
+    into.folder = folder.copy()
+    into.saves = true
+    return into
+}
+
+// The converter's last `save` of `into`, `step` naming which, which throws where it can't write:
+// whether it wrote. The warnings of those before it are put in `lines`.
+fn saved_last(into: mut Access, step: i32, lines: mut List<Entry>) -> bool {
+    lines.extend(into.take_warnings())
+    match step {
+        0 => into.save_bans(true),
+        1 => into.save_ip_bans(true),
+        2 => into.save_ops(true),
+        _ => into.save_whitelist(true),
+    }
+    return into.take_warnings().is_empty()
+}
+
+// `convertUserBanlist`: each line's player banned in banned-players.json, named in lower case,
+// with the dates, source and reason the line has.
+fn convert_bans(folder: String, now: i64, found: mut List<Named>, lines: mut List<Entry>) -> bool {
+    if not is_file("{folder}/banned-players.txt") {
+        return true
+    }
+    var into = list_for(folder)
+    for o in entries(folder, "banned-players.json", "user banlist", mut lines) {
+        if let u = user(o) {
+            into.bans.insert(u.id.to_string(), ban(o, u.name, now))
+        }
+    }
+    let users = old_list_format(folder, "banned-players.txt") else {
+        lines.push(Entry.warn(String("Could not read old user banlist to convert it!")))
+        return false
+    }
+    // `lookupPlayers`: each name the map has, in its order, but an empty one.
+    for (name, parts) in users {
+        if name.is_empty() {
+            continue
+        }
+        let profile = Named { id: GameProfile.offline(name.copy()).id, name: name.copy() }
+        found.push(profile.copy())
+        into.bans.insert(profile.id.to_string(), old_ban(name, parts, now))
+        into.save_bans(true)
+    }
+    if not saved_last(mut into, 0, mut lines) {
+        lines.push(Entry.warn(String("Could not read old user banlist to convert it!")))
+        return false
+    }
+    rename_old(folder, "banned-players.txt")
+    return true
+}
+
+// `convertIpBanlist`: each line's address banned in banned-ips.json, in lower case, with the
+// dates, source and reason the line has.
+fn convert_ip_bans(folder: String, now: i64, lines: mut List<Entry>) -> bool {
+    if not is_file("{folder}/banned-ips.txt") {
+        return true
+    }
+    var into = list_for(folder)
+    for o in entries(folder, "banned-ips.json", "ip banlist", mut lines) {
+        if let ip = string_of(o, "ip") {
+            into.ip_bans.insert(ip.copy(), ban(o, ip, now))
+        }
+    }
+    let addresses = old_list_format(folder, "banned-ips.txt") else {
+        lines.push(Entry.warn(String("Could not parse old ip banlist to convert it!")))
+        return false
+    }
+    for (ip, parts) in addresses {
+        into.ip_bans.insert(ip.copy(), old_ban(ip, parts, now))
+        into.save_ip_bans(true)
+    }
+    if not saved_last(mut into, 1, mut lines) {
+        lines.push(Entry.warn(String("Could not parse old ip banlist to convert it!")))
+        return false
+    }
+    rename_old(folder, "banned-ips.txt")
+    return true
+}
+
+// `convertOpsList` where `ops` says, each line's player an op at `op_level` who doesn't bypass
+// the player limit, else `convertWhiteList`, each line's player on the whitelist: the line as it
+// is, but an empty one.
+fn convert_names(folder: String, ops: bool, op_level: i32, found: mut List<Named>, lines: mut List<Entry>) -> bool {
+    let old = if ops { "ops.txt" } else { "white-list.txt" }
+    if not is_file("{folder}/{old}") {
+        return true
+    }
+    var into = list_for(folder)
+    if ops {
+        for o in entries(folder, "ops.json", "operators list", mut lines) {
+            if let u = user(o) {
+                into.ops.insert(u.id.to_string(), Op { name: u.name.copy(), level: op_level_of(o), bypass: flag(o, "bypassesPlayerLimit") })
+            }
+        }
+    } else {
+        into.read_whitelist(mut lines)
+    }
+    let what = if ops { "oplist" } else { "whitelist" }
+    let names = old_lines(folder, old) else {
+        lines.push(Entry.warn("Could not read old {what} to convert it!"))
+        return false
+    }
+    for name in names {
+        if name.is_empty() {
+            continue
+        }
+        let profile = Named { id: GameProfile.offline(name.copy()).id, name: name.copy() }
+        found.push(profile.copy())
+        if ops {
+            into.ops.insert(profile.id.to_string(), Op { name: name.copy(), level: op_level, bypass: false })
+            into.save_ops(true)
+        } else {
+            into.whitelist.insert(profile.id.to_string(), name.copy())
+            into.save_whitelist(true)
+        }
+    }
+    if not saved_last(mut into, if ops { 2 } else { 3 }, mut lines) {
+        lines.push(Entry.warn("Could not read old {what} to convert it!"))
+        return false
+    }
+    rename_old(folder, old)
+    return true
+}
+
+// `convertPlayers`: each file in `world`'s `players` folder named `NAME.dat`, `.dat` in any case,
+// moved to `players/data` named by the player's UUID, the folder made where it isn't. One that
+// can't be moved fails it, `Conversion failed, please try again later`, the players before it
+// found and moved.
+fn convert_players(world: String?, found: mut List<Named>, lines: mut List<Entry>) -> bool {
+    let w = world else return true
+    let old = "{w}/players"
+    if not is_dir(old) {
+        return true
+    }
+    let data = "{old}/data"
+    for name in old_player_names(old) {
+        found.push(Named { id: GameProfile.offline(name.copy()).id, name: name.copy() })
+        if is_file(data) or (not is_dir(data) and not made_dir(data)) {
+            lines.push(Entry.error(String("Conversion failed, please try again later")))
+            return false
+        }
+        let id = GameProfile.offline(name.copy()).id
+        match rename("{old}/{name}.dat", "{data}/{id.to_string()}.dat") {
+            ok => {},
+            err(_) => {
+                lines.push(Entry.error(String("Conversion failed, please try again later")))
+                return false
+            },
+        }
+    }
+    return true
+}
+
+// Whether the folder `path` was made, with those on the way to it.
+fn made_dir(path: String) -> bool {
+    return match make_dir_all(path) {
+        ok => true,
+        err(_) => false,
+    }
+}
+
+// The names of the player files in the old `players` folder, those named `NAME.dat` with `.dat` in
+// any case, in the order it's listed in, but one named only `.dat`.
+fn old_player_names(old: String) -> List<String> {
+    var names = List<String>()
+    if not is_dir(old) {
+        return names
+    }
+    let files = match list(old) {
+        ok(all) => all,
+        err(_) => return names,
+    }
+    for file in files {
+        if file.len() > 4 and file[file.len() - 4..].to_lower_root() == ".dat" {
+            names.push(file[..file.len() - 4])
+        }
+    }
+    return names
+}
+
+// A ban of `name` from the parts of an old list's line, those after the name: when it was made,
+// else now; who made it, else `(Unknown)`; when it ends, else never, as a date that doesn't parse
+// is, `Forever` too; and why, else none.
+fn old_ban(name: String, parts: List<String>, now: i64) -> Ban {
+    let created = if parts.len() > 1 { parse_date(parts[1].copy()) ?? now } else { now }
+    let source = if parts.len() > 2 { parts[2].copy() } else { String("(Unknown)") }
+    let expires = if parts.len() > 3 { parse_date(parts[3].copy()) } else { none }
+    let reason: String? = if parts.len() > 4 { some(parts[4].copy()) } else { none }
+    return Ban { name: name.copy(), created: created, source: source, expires: expires, reason: reason }
+}
+
+// `readOldListFormat`: each line of the old list `name` in `folder`, trimmed, that isn't empty or
+// a comment, cut at each `|` as Java's `split` cuts it, by its first part in lower case, in a
+// `HashMap`; `none` where it can't be read.
+fn old_list_format(folder: String, name: str) -> JavaHashMap<String, List<String>>? {
+    let all = old_lines(folder, name) else return none
+    var out = JavaHashMap<String, List<String>>()
+    for raw in all {
+        let line = java_trim(raw)
+        if line.is_empty() or line.starts_with("#") {
+            continue
+        }
+        let parts = java_split(line)
+        if parts.is_empty() {
+            continue
+        }
+        out.insert(parts[0].to_lower_root(), parts)
+    }
+    return some(out)
+}
+
+// The lines of the old list `name` in `folder`, as Guava's `Files.readLines` reads them in UTF-8:
+// what isn't UTF-8 as Java's decoder replaces it, cut at `\n`, `\r\n` or `\r`, without an empty
+// one after the last; `none` where it can't be read.
+fn old_lines(folder: String, name: str) -> List<String>? {
+    let bytes = match read("{folder}/{name}") {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    let text = decode_lossy(bytes, 0, bytes.len())
+    var out = List<String>()
+    var start: usize = 0
+    var i: usize = 0
+    while i < text.len() {
+        let c = text.byte_at(i)
+        if c == 10 or c == 13 {
+            out.push(text[start..i])
+            if c == 13 and i + 1 < text.len() and text.byte_at(i + 1) == 10 {
+                i += 1
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < text.len() {
+        out.push(text[start..])
+    }
+    return some(out)
+}
+
+// Java's `String.trim`: what's at or below a space taken off both ends.
+fn java_trim(text: String) -> String {
+    var start: usize = 0
+    var end = text.len()
+    while start < end and text.byte_at(start) <= 32 {
+        start += 1
+    }
+    while end > start and text.byte_at(end - 1) <= 32 {
+        end -= 1
+    }
+    return text[start..end]
+}
+
+// Java's `split("\\|")`: the parts between the `|`s, those empty at the end left off.
+fn java_split(text: String) -> List<String> {
+    var parts = List<String>()
+    var start: usize = 0
+    for i in 0..text.len() {
+        if text.byte_at(i) == 124 {
+            parts.push(text[start..i])
+            start = i + 1
+        }
+    }
+    parts.push(text[start..])
+    while not parts.is_empty() and parts[parts.len() - 1].is_empty() {
+        _ = parts.pop()
+    }
+    return parts
+}
+
+// `renameOldFile`: the old list `name` in `folder` renamed with `.converted` after it, or left
+// where it can't be.
+fn rename_old(folder: String, name: str) {
+    match rename("{folder}/{name}", "{folder}/{name}.converted") {
+        ok => {},
+        err(_) => {},
+    }
 }

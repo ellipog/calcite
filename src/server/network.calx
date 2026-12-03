@@ -166,7 +166,7 @@ import std.java.math.{acos as strict_acos, cos as strict_cos, sin as strict_sin}
 import random.xoroshiro.{mix_stafford13}
 import world.tickets.{saved_id as tickets_id}
 import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DURATION_MIN, THUNDER_DURATION_MAX, THUNDER_DURATION_MIN, WeatherLevels, advance as advance_weather, between as weather_between, joining as weather_joining, saved_id as weather_id}
-import world.flat.{MIN_Y, SECTIONS, SURFACE_Y}
+import world.flat.{SURFACE_Y}
 import world.brewing.{brewing_data, potions_match}
 import world.furnace.{furnace_data, furnace_slots, input_set}
 import worldgen.providers.{GenContext, IntProvider}
@@ -192,6 +192,7 @@ import world.transformers.{Transformers, transform_at}
 import world.loot.{Asks, Drawless, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties}
 import world.containers.{chest_parts}
 import worldgen.generator.{GenTime, setup_data}
+import worldgen.flat_gen.{spawn_height as flat_spawn_height}
 import worldgen.codec.{typed_maps}
 import worldgen.features.{FeatureCheck}
 import worldgen.predicates.{Readers}
@@ -250,7 +251,7 @@ import world.recipes.{RecipeBook, Recipes, Stonecutting}
 import world.sources.{hook_placed, lectern_page, take_lectern_book, turn_lectern_page}
 import world.spawners.{SpawnerPlayer, SpawnerView, Spawners, patrol_offset, trader_id}
 import world.structure_mobs.{CHANGED_AS_DEFINED, LiveMobs, made_on, made_on_named}
-import world.spawn.{BORDER_HALF, Candidate, DEFAULT_RESPAWN_RADIUS, SpawnSearch, border_distance, candidate_count, fits, fixup_height, search_radius}
+import world.spawn.{BORDER_HALF, Candidate, DEFAULT_RESPAWN_RADIUS, SpawnSearch, candidate_count, fits, fixup_height, search_radius}
 import world.stats.{PlayerStats, stat_ids}
 
 // A player on their way to another dimension: their entity, the dimension, by its place in the
@@ -2754,6 +2755,10 @@ pub struct Network {
     // `respawn_radius`; the world's player files, which a replay hasn't; and what collisions see
     // of each block state, made for the first search.
     respawn: Spawn
+    // The world's spawn as players are sent it and respawn by it, `effectiveRespawnData`: moved
+    // to the top of its level's border's center where it's outside the border, as
+    // `updateEffectiveRespawnData` moves it as the levels tick (CAL-705).
+    effective_respawn: Spawn
     respawn_radius: i32 = DEFAULT_RESPAWN_RADIUS
     // Whether the generator is still finding a new world's spawn, which players new to it wait
     // for.
@@ -3250,7 +3255,7 @@ impl Network {
             }
             levels.push(level)
         }
-        var network = Network { link: link, connections: List<Connection?>(), transformers: Transformers.new(), status: status, settings: settings, lang: lang, services: services, status_json: String(), status_due: 0, key: none, public_key: List<u8>(), coming: keys, checks: List<Check>(), authenticators: 0, session: none, configuration: configuration, world: given, levels: levels, spiral: Spiral(), entity_ids: 0, ticks: 0, clock: Timestamp { unix_ms: 0 }, logs: List<Entry>(), sending: Sending.new(), to_flush: List<Conn>(), last_logins: Map<String, u64>(), access: Access.empty(false), users: UserCache.empty(), halted: false, respawn: Spawn { dimension: overworld(), pos: BlockPos { x: 0, y: SURFACE_Y, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 } }
+        var network = Network { link: link, connections: List<Connection?>(), transformers: Transformers.new(), status: status, settings: settings, lang: lang, services: services, status_json: String(), status_due: 0, key: none, public_key: List<u8>(), coming: keys, checks: List<Check>(), authenticators: 0, session: none, configuration: configuration, world: given, levels: levels, spiral: Spiral(), entity_ids: 0, ticks: 0, clock: Timestamp { unix_ms: 0 }, logs: List<Entry>(), sending: Sending.new(), to_flush: List<Conn>(), last_logins: Map<String, u64>(), access: Access.empty(false), users: UserCache.empty(), halted: false, respawn: Spawn { dimension: overworld(), pos: BlockPos { x: 0, y: SURFACE_Y, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, effective_respawn: Spawn { dimension: overworld(), pos: BlockPos { x: 0, y: SURFACE_Y, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 } }
         network.rebuild_status()
         return network
     }
@@ -3260,6 +3265,7 @@ impl Network {
     /// saved places are read from, which a replay hasn't. Until it's set, players spawn at the
     /// flat world's 0, 0, 10 around, as in a world that's new.
     pub fn set_spawn(mut self, respawn: own Spawn, respawn_radius: i32, players: own PlayerFiles?) {
+        self.effective_respawn = respawn.copy()
         self.respawn = respawn
         self.respawn_radius = respawn_radius
         self.players = players
@@ -4176,9 +4182,10 @@ impl Network {
 
     // `RconConsoleSource.createCommandSourceStack`: RCON as a command's source, at the corner of
     // the world's spawn block in the Overworld, looking ahead, at the owners' level, named `Rcon`.
+    // The spawn's the one moved inside the border, `getRespawnData` (CAL-705).
     fn rcon_source(self) -> Source {
         let dim = self.world.dimension_of(overworld()) ?? 0
-        let at = self.respawn.pos
+        let at = self.effective_respawn.pos
         return Source { output: Output.Rcon, entity: none, x: f64(at.x), y: f64(at.y), z: f64(at.z), x_rot: 0.0f32, y_rot: 0.0f32, dim: dim, level: OWNERS }
     }
 
@@ -5075,6 +5082,8 @@ impl Network {
         if not self.levels_ready {
             if self.prepared() {
                 self.levels_ready = true
+                // As `prepareLevels` ends (CAL-705).
+                self.update_effective_respawn()
             }
             // The spawn's chunks are decorated at the world's time as it was saved.
             self.gen_times_out()
@@ -5146,8 +5155,6 @@ impl Network {
         self.tallied = true
         // Who's sent the next tick's sample, as `endMetricsRecordingTick` asks (CAL-465).
         self.tick_time_subscribers = self.tick_time_ops()
-        // And the debug views asked for, `debugSubscribers.tick` (CAL-505).
-        self.debug_subscribers_tick()
         // What the tick changed of the levels' tickets settles before the next, as vanilla's
         // server, waiting for it, runs `pollTask`, whose chunk sources run
         // `runDistanceManagerUpdates` while it has time: a dead player taken out of their level
@@ -6121,6 +6128,9 @@ impl Network {
             self.broadcast(time)
             self.forget_logins(now)
         }
+        // The world's spawn as the levels see it this tick, as `tickChildren` works it out
+        // before they tick (CAL-705).
+        self.update_effective_respawn()
         for d in self.all_levels() {
             self.tick_level(d)
             // What the codec threads have encoded goes as the tick goes on (D576).
@@ -6132,6 +6142,9 @@ impl Network {
         self.tick_connections(now)
         self.travel()
         self.tick_player_list()
+        // The debug views asked for, `debugSubscribers.tick` (CAL-505), after the players and
+        // before the game tests and the chunks sent, as `tickChildren` runs it (CAL-705).
+        self.debug_subscribers_tick()
         // The game tests, after the players, as `tickChildren` ticks them (CAL-365).
         self.tick_tests()
         self.send_encoded()
@@ -7560,7 +7573,9 @@ impl Network {
             }
             self.connections[slot] = some(con)
         }
-        let es = self.take_entities(d)
+        var es = self.take_entities(d)
+        // How far what rides each entity is seen, as the trackers are looked at next (CAL-705).
+        riders_ranges(mut es)
         var order = List<(i32, bool)>()
         for (id, player) in es.tracked {
             order.push((id, player))
@@ -10354,8 +10369,10 @@ impl Network {
     fn spawn_place(mut self, d: usize, players: own List<SpawnerPlayer>, spawning: List<i32>) -> SpawnPlace {
         var respawn: (i32, i32, i32)? = none
         let here = self.world.dims[d].id.copy()
-        if self.respawn.dimension.namespace == here.namespace and self.respawn.dimension.path == here.path {
-            respawn = some((self.respawn.pos.x, self.respawn.pos.y, self.respawn.pos.z))
+        // The spawn moved inside the border, `getRespawnData` (CAL-705).
+        let s = self.effective_respawn.copy()
+        if s.dimension.namespace == here.namespace and s.dimension.path == here.path {
+            respawn = some((s.pos.x, s.pos.y, s.pos.z))
         }
         let peaceful = self.world.settings.difficulty == Difficulty.Peaceful
         var chances = List<f32>()
@@ -11399,11 +11416,13 @@ impl Network {
     }
 
     // Starts the spawn task, as `PrepareSpawnTask.start`: the player's place and angle are where
-    // they were saved, or, for one new to the world, a place found around the world's spawn,
-    // facing as it does. In adventure mode that's the spawn, moved up or down to where they fit
-    // in what's loaded; otherwise a search starts, which the configuration ticks go on with as
-    // each candidate's chunk loads. A player saved in a dimension the world has joins it; one
-    // saved in another joins the Overworld at the same place, as vanilla puts them (CAL-69).
+    // they were saved, or, for one new to the world, a place found around the world's spawn as
+    // `level.dat` has it, facing as it does. In adventure mode that's the spawn, moved up or down
+    // to where they fit in what's loaded; otherwise a search starts, which the configuration
+    // ticks go on with as each candidate's chunk loads. A player saved in a dimension the world
+    // has joins it (CAL-69); one saved in none, or in one it hasn't, joins the level of the
+    // world's spawn, `findRespawnDimension`'s, at the place they were saved at, if they were
+    // (CAL-705).
     fn start_spawn(mut self, con: mut Connection) {
         con.prepare = Prepare()
         var saved = SavedPosition { dimension: none, pos: none, rotation: none }
@@ -11415,8 +11434,11 @@ impl Network {
         if let line = saved.logged() {
             self.logs.push(line)
         }
+        con.prepare.dim = self.find_respawn_dimension()
         if let id = saved.dimension {
-            con.prepare.dim = self.world.dimension_of(id) ?? 0
+            if let d = self.world.dimension_of(id) {
+                con.prepare.dim = d
+            }
         }
         var y_rot = self.respawn.yaw
         var x_rot = self.respawn.pitch
@@ -11435,73 +11457,104 @@ impl Network {
             con.prepare.awaiting = true
             return
         }
-        self.search_new_spawn(mut con)
+        let d = con.prepare.dim
+        let origin = self.respawn.pos
+        self.search_new_spawn(mut con, d, origin)
     }
 
     // Starts the search for where a player new to the world, or respawning without a bed,
-    // goes, `adjustSpawnLocation`: in adventure mode the world's spawn, moved up or down to where
-    // they fit in what's loaded; otherwise `PlayerSpawnFinder`'s, from a random candidate around
-    // it, which goes on as each candidate's chunk loads (D428).
-    fn search_new_spawn(mut self, con: mut Connection) {
-        let origin = self.respawn.pos
+    // goes, in the level `d`, about `origin`, `PlayerSpawnFinder.findSpawn`: in adventure mode
+    // `origin`, moved up or down to where they fit in what's loaded; otherwise from a random
+    // candidate around it, which goes on as each candidate's chunk loads (D428). How far around
+    // it goes is held to the distance to the level's own border (CAL-705).
+    fn search_new_spawn(mut self, con: mut Connection, d: usize, origin: BlockPos) {
         if self.collisions == none {
             self.collisions = some(CollisionStates.new())
         }
+        con.prepare.dim = d
         if self.world.settings.game_type == GameType.Adventure {
             var y = origin.y
             if let states = self.collisions {
-                y = fixup_height(states, self.levels[0], origin.x, origin.y, origin.z, MIN_Y, MIN_Y + SECTIONS * 16 - 1)
+                let (min_y, max_y) = self.level_bounds(d)
+                y = fixup_height(states, self.levels[d], origin.x, origin.y, origin.z, min_y, max_y)
             }
-            con.prepare.dim = 0
             con.prepare.place(f64(origin.x) + 0.5, f64(y), f64(origin.z) + 0.5)
             return
         }
         // The search starts from a random candidate, which vanilla draws with a new random source
         // seeded from the thread's.
-        let radius = search_radius(self.respawn_radius, border_distance(origin.x, origin.z))
+        let radius = search_radius(self.respawn_radius, self.world.dims[d].border.distance(f64(origin.x), f64(origin.z)))
         var seed: i64 = 0
         for b in self.link.random(8) {
             seed = (seed << 8) | i64(b)
         }
         var random = LegacyRandom.new(seed)
         var search = SpawnSearch.new(origin, radius, random.next_int_below(candidate_count(radius)))
-        con.prepare.dim = 0
         let first = search.next()
         con.prepare.search = some(search)
         self.next_candidate(mut con, first)
     }
 
+    // The lowest and highest block of the level `d`, `getMinY` and `getMaxY` (CAL-705).
+    fn level_bounds(self, d: usize) -> (i32, i32) {
+        let min_y = self.world.dims[d].min_y
+        return (min_y, min_y + self.world.dims[d].height - 1)
+    }
+
+    // The height a search in the level `d` looks down from in each column, where its type has a
+    // ceiling, `getLevelRespawnPos`'s `getSpawnHeight`: a flat generator's bottom and its layers,
+    // and 64 for the others (CAL-705). A level with no generator setup is the flat Overworld,
+    // which has none.
+    fn cave_top(self, d: usize) -> i32? {
+        if not self.world.dims[d].ceiling {
+            return none
+        }
+        if let g = self.world.dims[d].gen {
+            if let f = g.flat {
+                return some(flat_spawn_height(i32.wrap(f.layers.len()), g.min_y, g.height))
+            }
+        }
+        return some(64)
+    }
+
     // Loads the chunk of the search's next candidate, `candidate`, to check it once it's full.
     fn next_candidate(mut self, con: mut Connection, candidate: Candidate) {
-        self.levels[0].search_spawn(ChunkPos { x: candidate.x >> 4, z: candidate.z >> 4 })
+        let d = con.prepare.dim
+        self.levels[d].search_spawn(ChunkPos { x: candidate.x >> 4, z: candidate.z >> 4 })
         con.prepare.candidate = some(candidate)
         self.level_lines()
-        self.levels[0].dispatch()
+        self.levels[d].dispatch()
     }
 
     // Goes on with the spawn search while its candidate's chunk is full, as vanilla checks each
     // on the server's thread once its chunk is: the place is the candidate's column where a
     // player can stand on its surface and fits, or the next candidate's chunk is loaded; and
-    // after them all, the world's spawn, moved up or down to where they fit.
+    // after them all, the search's origin, moved up or down to where they fit.
     fn search_spawn(mut self, con: mut Connection) {
+        let d = con.prepare.dim
+        let cave_top = self.cave_top(d)
+        let (min_y, max_y) = self.level_bounds(d)
+        let origin = match con.prepare.search {
+            some(s) => s.origin,
+            none => return,
+        }
         loop {
             let candidate = con.prepare.candidate else return
-            if not self.levels[0].full(ChunkPos { x: candidate.x >> 4, z: candidate.z >> 4 }) {
+            if not self.levels[d].full(ChunkPos { x: candidate.x >> 4, z: candidate.z >> 4 }) {
                 return
             }
             // A candidate's column is read as `getLevelRespawnPos` reads it, `level.getChunk` on the
             // server's thread: its `UNKNOWN` ticket, unless it last asked for that chunk among its
             // 4 (CAL-608).
             if not candidate.last {
-                self.levels[0].load_now(ChunkPos { x: candidate.x >> 4, z: candidate.z >> 4 })
+                self.levels[d].load_now(ChunkPos { x: candidate.x >> 4, z: candidate.z >> 4 })
             }
             var place: BlockPos? = none
             if let states = self.collisions {
                 if candidate.last {
-                    let origin = self.respawn.pos
-                    place = some(BlockPos { x: origin.x, y: fixup_height(states, self.levels[0], origin.x, origin.y, origin.z, MIN_Y, MIN_Y + SECTIONS * 16 - 1), z: origin.z })
-                } else if let pos = self.levels[0].respawn_pos(states, candidate.x, candidate.z) {
-                    if fits(states, self.levels[0], pos.x, pos.y, pos.z) {
+                    place = some(BlockPos { x: origin.x, y: fixup_height(states, self.levels[d], origin.x, origin.y, origin.z, min_y, max_y), z: origin.z })
+                } else if let pos = self.levels[d].respawn_pos(states, candidate.x, candidate.z, cave_top) {
+                    if fits(states, self.levels[d], pos.x, pos.y, pos.z) {
                         place = some(pos)
                     }
                 }
@@ -11644,6 +11697,14 @@ impl Network {
                     self.suppress("net.minecraft.network.protocol.configuration.ServerboundFinishConfigurationPacket", problem)
                     return true
                 }
+                // Vanilla sets up play's protocol to send in, then checks again, as
+                // `handleConfigurationFinished` does, so the reason goes in play's disconnect
+                // packet (CAL-705).
+                con.outbound = State.Play
+                if let refused = self.refused_on_joining(con) {
+                    self.disconnect(mut con, refused)
+                    return false
+                }
                 // Play's listener is new, `ServerGamePacketListenerImpl`, so its keep-alive
                 // timer starts now, with none pending, as `ServerCommonPacketListenerImpl`'s
                 // constructor has it (D517).
@@ -11653,6 +11714,19 @@ impl Network {
                 return true
             },
         }
+    }
+
+    // Why a player who has finished configuring may not join after all, as
+    // `handleConfigurationFinished` asks again: someone with their UUID is in the world already,
+    // `multiplayer.disconnect.duplicate_login`, as two clients with one UUID may both have been
+    // configuring, then `canPlayerLogin`'s ban, whitelist, address ban and full server, any of
+    // which may have changed since they logged in (CAL-705).
+    fn refused_on_joining(self, con: Connection) -> Component? {
+        let profile = con.profile else return none
+        if not self.in_world_with(profile.id).is_empty() {
+            return some(Component.translatable("multiplayer.disconnect.duplicate_login", []))
+        }
+        return self.access.refusal(profile.id, con.ban_ip, self.players_online(), self.world.settings.max_players, self.clock)
     }
 
     // Sends the registries, as `SynchronizeRegistriesTask.handleResponse`: the entries of the
@@ -12266,7 +12340,8 @@ impl Network {
         self.send(mut con, border, State.Play)
         let time = ClientboundSetTime { game_time: self.world.game_time, clocks: self.world.clocks.updates(self.world.advance_time) }
         self.send(mut con, time, State.Play)
-        let respawn = ClientboundSetDefaultSpawnPosition { pos: GlobalPos { dimension: self.respawn.dimension.copy(), pos: self.respawn.pos }, yaw: self.respawn.yaw, pitch: self.respawn.pitch }
+        // The spawn moved inside the border, `getRespawnData` (CAL-705).
+        let respawn = ClientboundSetDefaultSpawnPosition { pos: GlobalPos { dimension: self.effective_respawn.dimension.copy(), pos: self.effective_respawn.pos }, yaw: self.effective_respawn.yaw, pitch: self.effective_respawn.pitch }
         self.send(mut con, respawn, State.Play)
         // If it's raining there, that it is, and how hard, as `sendLevelInfo` says (CAL-105).
         if self.world.dims[d].weathered {
@@ -34774,6 +34849,7 @@ impl Network {
     fn items_see(mut self, con: mut Connection, mine: bool) {
         let d = con.player.dim
         var es = self.take_entities(d)
+        riders_ranges(mut es)
         var ids = List<(i32, bool)>()
         for (id, player) in es.tracked {
             ids.push((id, player))
@@ -34877,6 +34953,7 @@ impl Network {
         var es = self.take_entities(d)
         if let kept = es.trackers.remove(id) {
             var tr = kept
+            tr.riders = riders_range(es, id)
             if let e = es.list.lend(id) {
                 self.item_seen(mut tr, e, mut con)
                 es.list.give_back(e)
@@ -35018,13 +35095,14 @@ impl Network {
     }
 
     // Whether the player `con` is in sight of an entity of the tracker `tr` at `x`, `z`: no further
-    // across than the lesser of its range, scaled by `entity-broadcast-range-percentage`
+    // across than the lesser of its range, or the farthest of what rides it where that's farther,
+    // `getEffectiveRange` (CAL-705), scaled by `entity-broadcast-range-percentage`
     // (`getScaledTrackingDistance`), and their view, in a chunk that's accessible and that they
     // track.
     fn in_sight(self, tr: Tracker, x: f64, z: f64, con: Connection) -> bool {
         let dx = con.player.x - x
         let dz = con.player.z - z
-        let range = f64(min(self.world.settings.entity_broadcast_range_percentage * (tr.range * 16) / 100, con.player.view * 16))
+        let range = f64(min(self.world.settings.entity_broadcast_range_percentage * (tr.reach() * 16) / 100, con.player.view * 16))
         let chunk = ChunkPos.containing(x, z)
         return dx * dx + dz * dz <= range * range and self.levels[con.player.dim].accessible(chunk) and self.chunk_tracked(con, chunk)
     }
@@ -44378,8 +44456,8 @@ impl Network {
             con.prepare = Prepare()
             con.prepare.portal = true
             con.prepare.keep_block = true
-            con.prepare.y_rot = self.respawn.yaw
-            con.prepare.x_rot = self.respawn.pitch
+            con.prepare.y_rot = self.effective_respawn.yaw
+            con.prepare.x_rot = self.effective_respawn.pitch
             if con.player.respawn != none {
                 con.prepare.block = true
                 self.respawn_block(mut con)
@@ -44402,6 +44480,44 @@ impl Network {
         return self.world.dimension_of(self.respawn.dimension.copy())
     }
 
+    // The level players new to the world and those with no spawn block of their own go to,
+    // `findRespawnDimension`: the world's spawn's, or the Overworld where the world hasn't that
+    // dimension (CAL-705).
+    fn find_respawn_dimension(self) -> usize {
+        return self.respawn_level() ?? (self.world.dimension_of(overworld()) ?? 0)
+    }
+
+    // `updateEffectiveRespawnData`: the world's spawn as `level.dat` has it, but where it's outside
+    // the border of `findRespawnDimension`'s level, moved to the border's center, on top of what
+    // stops motion there, `getWorldBorderAdjustedRespawnData` (CAL-705). That height is
+    // `getHeight`'s: the level's bottom where the chunk has no holder at a level it's full at,
+    // `hasChunk`, and else the chunk's, read on the server's thread, which adds `UNKNOWN`'s
+    // ticket. Vanilla's thread would wait for a chunk that has a holder but isn't loaded yet;
+    // here that's the level's bottom too.
+    fn update_effective_respawn(mut self) {
+        var effective = self.respawn.copy()
+        let d = self.find_respawn_dimension()
+        if d < self.world.dims.len() {
+            let b = self.world.dims[d].border
+            if not b.within(f64(effective.pos.x), f64(effective.pos.z)) {
+                let x = mth_floor(b.center_x)
+                let z = mth_floor(b.center_z)
+                var y = self.world.dims[d].min_y
+                if x < -30000000 or z < -30000000 or x >= 30000000 or z >= 30000000 {
+                    y = self.world.dims[d].sea_level + 1
+                } else if d < self.levels.len() {
+                    let chunk = ChunkPos { x: x >> 4, z: z >> 4 }
+                    if self.levels[d].has_chunk(chunk) {
+                        self.levels[d].load_now(chunk)
+                        y = self.levels[d].height_at(MOTION_BLOCKING, x, z) ?? y
+                    }
+                }
+                effective.pos = BlockPos { x: x, y: y, z: z }
+            }
+        }
+        self.effective_respawn = effective
+    }
+
     // Whether what an end portal of the level at `from` reads on its way is loaded (D587), each
     // chunk that isn't asked for as reading it on the server's thread would load it: into the
     // End, the chunks of its platform, `createEndPlatform`; out of it, for what isn't a player,
@@ -44412,7 +44528,8 @@ impl Network {
             return self.area_full(to, END_SPAWN_X - 2, END_SPAWN_Z - 2, END_SPAWN_X + 2, END_SPAWN_Z + 2)
         }
         let to = self.respawn_level() else return true
-        let (sx, sz) = (self.respawn.pos.x, self.respawn.pos.z)
+        // The spawn moved inside the border, `getRespawnData` (CAL-705).
+        let (sx, sz) = (self.effective_respawn.pos.x, self.effective_respawn.pos.z)
         return self.area_full(to, sx, sz, sx, sz)
     }
 
@@ -44433,9 +44550,11 @@ impl Network {
             return some(PortalExit { to: to, x: f64(END_SPAWN_X) + 0.5, y: f64(END_SPAWN_Y), z: f64(END_SPAWN_Z) + 0.5, y_rot: 90.0f32, found: none, absolute: true })
         }
         let to = self.respawn_level() else return none
-        let (sx, sz) = (self.respawn.pos.x, self.respawn.pos.z)
+        // The spawn moved inside the border, `getRespawnData` (CAL-705).
+        let s = self.effective_respawn.copy()
+        let (sx, sz) = (s.pos.x, s.pos.z)
         let h = self.levels[to].height_at(MOTION_BLOCKING_NO_LEAVES, sx, sz) else return none
-        return some(PortalExit { to: to, x: f64(sx) + 0.5, y: f64(h), z: f64(sz) + 0.5, y_rot: self.respawn.yaw, found: none, x_rot: self.respawn.pitch })
+        return some(PortalExit { to: to, x: f64(sx) + 0.5, y: f64(h), z: f64(sz) + 0.5, y_rot: s.yaw, found: none, x_rot: s.pitch })
     }
 
     // The UUIDs of the players in the world who haven't seen the credits, `seenCredits`, whose
@@ -51529,9 +51648,11 @@ impl Network {
     // `DedicatedServer.isUnderSpawnProtection` (D376): in the dimension players spawn in, while
     // there are operators and the player isn't one, within `spawn-protection` of the spawn,
     // across or along.
+    // The spawn's the one moved inside the border, `getRespawnData` (CAL-705).
     fn spawn_protected(self, con: Connection, d: usize, x: i32, z: i32) -> bool {
         let here = self.world.dims[d].id.copy()
-        if self.respawn.dimension.namespace != here.namespace or self.respawn.dimension.path != here.path {
+        let spawn = self.effective_respawn.copy()
+        if spawn.dimension.namespace != here.namespace or spawn.dimension.path != here.path {
             return false
         }
         if not self.access.has_ops() {
@@ -51546,7 +51667,7 @@ impl Network {
         if radius <= 0 {
             return false
         }
-        let dist = (x - self.respawn.pos.x).abs().max((z - self.respawn.pos.z).abs())
+        let dist = (x - spawn.pos.x).abs().max((z - spawn.pos.z).abs())
         return dist <= radius
     }
 
@@ -52832,10 +52953,12 @@ impl Network {
                 return true
             },
             PlayIn.PlayerInput(i) => {
+                // The input's kept whether the client's loaded or not, `setLastClientInput`; only
+                // the action and the crouch wait for it, as `handlePlayerInput` has them (CAL-705).
+                con.player.input_flags = i.flags
                 if client_loaded(con) {
                     self.acted(mut con)
                     con.player.shift = i.flags & 32 != 0
-                    con.player.input_flags = i.flags
                     con.player.entity_data.set_flag(SHARED_FLAGS, CROUCHING_FLAG, con.player.shift)
                 }
                 return true
@@ -59223,6 +59346,23 @@ impl Network {
         return none
     }
 
+    /// The last input the player in the world named `name` sent, `getLastClientInput`, as its
+    /// packet's flags, or `none` where no one by that name is (CAL-705).
+    pub fn last_input(self, name: String) -> u8? {
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            let c = self.connections[slot] else continue
+            if let p = c.profile {
+                if p.name == name {
+                    return some(c.player.input_flags)
+                }
+            }
+        }
+        return none
+    }
+
     /// The players' names, in the order they joined, `getPlayerNames`, the one in `asking`, out
     /// of its slot while it's answered, among them, which a full query lists too (CAL-508).
     pub fn player_names(self) -> List<String> {
@@ -60724,10 +60864,12 @@ impl Network {
     }
 
     // `MinecraftServer.createCommandSourceStack`: the console as a command's source, at the
-    // corner of the world's spawn block in its level, looking ahead, at the owners' level.
+    // corner of the world's spawn block in its level, looking ahead, at the owners' level. The
+    // spawn's the one moved inside the border, `getRespawnData`, its level `findRespawnDimension`'s
+    // (CAL-705).
     fn console_source(self) -> Source {
-        let dim = self.world.dimension_of(self.respawn.dimension.copy()) ?? (self.world.dimension_of(overworld()) ?? 0)
-        let at = self.respawn.pos
+        let dim = self.find_respawn_dimension()
+        let at = self.effective_respawn.pos
         return Source { output: Output.Console, entity: none, x: f64(at.x), y: f64(at.y), z: f64(at.z), x_rot: 0.0f32, y_rot: 0.0f32, dim: dim, level: OWNERS }
     }
 
@@ -68319,6 +68461,9 @@ impl Network {
                 self.level_data = some(data)
             }
             self.broadcast(encode_play(ClientboundSetDefaultSpawnPosition { pos: GlobalPos { dimension: spawn.dimension.copy(), pos: spawn.pos }, yaw: spawn.yaw, pitch: spawn.pitch }))
+            // `setRespawnData` works out the spawn players respawn by again, after it's sent the
+            // one it was given (CAL-705).
+            self.update_effective_respawn()
         }
         let args: List<Argument> = [Argument.Number(Tag.Int(pos.x)), Argument.Number(Tag.Int(pos.y)), Argument.Number(Tag.Int(pos.z)), Argument.Number(Tag.Float(spawn.yaw)), Argument.Number(Tag.Float(spawn.pitch)), Argument.Text(Component.literal(spawn.dimension.to_string()))]
         self.success(source, Component.translatable_args(String("commands.setworldspawn.success"), args), true)
@@ -73529,7 +73674,7 @@ impl Network {
             return (100.5, 0.5)
         }
         if self.world.dims[from].id.path == "the_end" and self.world.dims[from].id.namespace == "minecraft" {
-            return (f64(self.respawn.pos.x) + 0.5, f64(self.respawn.pos.z) + 0.5)
+            return (f64(self.effective_respawn.pos.x) + 0.5, f64(self.effective_respawn.pos.z) + 0.5)
         }
         let scale = self.world.dims[from].scale / self.world.dims[to].scale
         let edge = BORDER_HALF
@@ -83615,8 +83760,8 @@ impl Network {
         con.prepare = Prepare()
         con.prepare.keep_all = keep_all
         con.prepare.keep_block = keep_all
-        con.prepare.y_rot = self.respawn.yaw
-        con.prepare.x_rot = self.respawn.pitch
+        con.prepare.y_rot = self.effective_respawn.yaw
+        con.prepare.x_rot = self.effective_respawn.pitch
         con.player.respawning = true
         if con.player.respawn != none {
             con.prepare.block = true
@@ -83670,9 +83815,13 @@ impl Network {
 
     // A respawn at the world's spawn (D428), facing as it does, found as a new player's place is,
     // which the server waits on, `managedBlock`, so its tick holds, `respawns_wait`, while the
-    // candidates' chunks load; then `respawned`.
+    // candidates' chunks load; then `respawned`. It's in the level of the world's spawn,
+    // `findRespawnDimension`'s, about the spawn moved inside the border, `getRespawnData`, as
+    // `TeleportTransition.createDefault` and `missingRespawnBlock` find it (CAL-705).
     fn world_respawn(mut self, con: mut Connection) {
-        self.search_new_spawn(mut con)
+        let d = self.find_respawn_dimension()
+        let origin = self.effective_respawn.pos
+        self.search_new_spawn(mut con, d, origin)
         if not con.prepare.found {
             self.search_spawn(mut con)
         }
@@ -84131,7 +84280,8 @@ impl Network {
         // once it returns, so its teleport turns that one's head: the new one's keeps its draw,
         // which is what the others are first sent, then their yaw on the next tick (CAL-165).
         con.player.y_head_rot = head
-        let respawn = ClientboundSetDefaultSpawnPosition { pos: GlobalPos { dimension: self.respawn.dimension.copy(), pos: self.respawn.pos }, yaw: self.respawn.yaw, pitch: self.respawn.pitch }
+        // The spawn moved inside the border, `getRespawnData` (CAL-705).
+        let respawn = ClientboundSetDefaultSpawnPosition { pos: GlobalPos { dimension: self.effective_respawn.dimension.copy(), pos: self.effective_respawn.pos }, yaw: self.effective_respawn.yaw, pitch: self.effective_respawn.pitch }
         self.send(mut con, respawn, State.Play)
         let difficulty = self.world.settings.difficulty
         let locked = self.difficulty_locked()
@@ -90222,4 +90372,31 @@ struct Opened {
     component: String
     pick: Pick
     count: i32 = 0
+}
+
+// How far, in chunks, what rides the entity `id` of `es` is seen, directly or not,
+// `getIndirectPassengers`: the farthest of their trackers' ranges, for `getEffectiveRange`; 0
+// where nothing does (CAL-705).
+fn riders_range(es: LevelEntities, id: i32) -> i32 {
+    var most = 0
+    for p in es.list.riders_under(id) {
+        if es.trackers.contains(p) {
+            most = most.max(es.trackers[p].range)
+        }
+    }
+    return most
+}
+
+// Sets how far what rides each tracker's entity in `es` is seen, `riders_range`, as the trackers
+// are about to be looked at (CAL-705). Only what's ridden has its riders looked through.
+fn riders_ranges(es: mut LevelEntities) {
+    var ranges = List<(i32, i32)>()
+    for (id, tr) in es.trackers {
+        if tr.riders != 0 or not es.list.passengers_of(id).is_empty() {
+            ranges.push((id, riders_range(es, id)))
+        }
+    }
+    for (id, r) in ranges {
+        es.trackers[id].riders = r
+    }
 }

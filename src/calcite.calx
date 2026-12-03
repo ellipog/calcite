@@ -60,7 +60,7 @@ import registry.load.{load_registries}
 import registry.registries.{Registries}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
-import server.access.{Access}
+import server.access.{Access, convert_old_users, needs_lookups, old_lists_removed}
 import server.users.{UserCache}
 import server.boot.{Boot, cache_key, cache_path, load_boot, save_boot}
 import server.config.{CalciteConfig, default_text}
@@ -1908,21 +1908,43 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // Then each level's saved tickets are activated, and the first tick waits for the chunks
     // they load, as `prepareLevels` waits (D319).
     network.prepare_levels()
-    // Vanilla's `DedicatedPlayerList` reads the bans, the ops and the whitelist as it's made, and
-    // writes those that aren't there. A replay reads them too, as they were, and writes nothing.
-    var access_warnings = List<Entry>()
-    var access = Access.load(String("."), props.white_list, mut access_warnings)
-    access.enforce_whitelist = written.get(String("enforce-whitelist")) == some(String("true"))
-    access.op_level = i32.parse(written.get(String("op-permission-level")) ?? String("4")) ?? 4
-    network.set_function_level(i32.parse(written.get(String("function-permission-level")) ?? String("2")) ?? 2)
     // usercache.json, as `Services.create` reads it, whose names no one has get offline
     // profiles where the server doesn't authenticate (CAL-361).
+    var access_warnings = List<Entry>()
     var users = UserCache.load(join(universe.copy(), String("usercache.json")), mut access_warnings)
     users.offline = not props.online_mode
+    let op_level = i32.parse(written.get(String("op-permission-level")) ?? String("4")) ?? 4
+    // Then the lists from before 1.7.6 are converted, as `convertOldUsers` converts them, and
+    // usercache.json is written, with the players found, where any step went through, as one with
+    // nothing to convert does (CAL-705). What it logs, and the check that the old lists are gone,
+    // come after the warning of offline mode, as vanilla converts them once it listens. Where the
+    // server authenticates and a player would be asked of Mojang, which Calcite doesn't do here,
+    // nothing is converted or checked. A replay converts nothing.
+    var conversion = List<Entry>()
+    var converting = false
+    if replaying == none {
+        users.writes_back()
+        converting = not props.online_mode or not needs_lookups(String("."), some(world_path.copy()))
+        if converting {
+            let now = unsafe { Timestamp.now() }.unix_ms
+            let converted = convert_old_users(String("."), some(world_path.copy()), op_level, now, mut conversion)
+            for n in converted.found {
+                users.add(n, now)
+            }
+            if converted.converted {
+                users.save()
+            }
+        }
+    }
+    // Vanilla's `DedicatedPlayerList` reads the bans, the ops and the whitelist as it's made, and
+    // writes those that aren't there. A replay reads them too, as they were, and writes nothing.
+    var access = Access.load(String("."), props.white_list, mut access_warnings)
+    access.enforce_whitelist = written.get(String("enforce-whitelist")) == some(String("true"))
+    access.op_level = op_level
+    network.set_function_level(i32.parse(written.get(String("function-permission-level")) ?? String("2")) ?? 2)
     if replaying == none {
         Access.make_missing(String("."), mut access_warnings)
         access.writes_back()
-        users.writes_back()
     }
     network.set_users(users)
     for e in access_warnings {
@@ -1974,6 +1996,19 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         say(mut out, Level.Warn, "The server will make no attempt to authenticate usernames. Beware.", Look.Quiet)
         say(mut out, Level.Warn, "While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.", Look.Quiet)
         say(mut out, Level.Warn, "To change this, set \"online-mode\" to \"true\" in the server.properties file.", Look.Quiet)
+    }
+    for e in conversion {
+        out.entry(String("Server thread"), e)
+    }
+    if converting {
+        var left = List<Entry>()
+        let removed = old_lists_removed(String("."), mut left)
+        for e in left {
+            out.entry(String("Server thread"), e)
+        }
+        if not removed {
+            return
+        }
     }
     // Then the levels are prepared, as `loadLevel` prepares them, and only then is the server
     // done, timed from here as `initServer` times it (CAL-556). A replay hands over what the

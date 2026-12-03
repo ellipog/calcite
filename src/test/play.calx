@@ -30,7 +30,7 @@ import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelect
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{DATA_VERSION, packet_names}
 import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
-import protocol.play.{Abilities, ServerboundDebugSubscriptionRequest, ClientboundGameEvent, ClientboundLogin, ClientboundPlayerAbilities, ClientboundRespawn, ClientboundSetHeldSlot, KEEP_ALL_DATA, ServerboundSetCarriedItem, ClientboundPlayerInfoUpdate, ClientboundSystemChat, INITIALIZE_CHAT, PlayerEntry, PlayerInfo, ServerboundAcceptTeleportation, ServerboundChangeGameMode, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAbilities, ServerboundPlayerInput, ServerboundPlayerLoaded, ON_GROUND, UPDATE_GAME_MODE}
+import protocol.play.{Abilities, ClientboundSetDefaultSpawnPosition, GlobalPos, ServerboundDebugSubscriptionRequest, ClientboundGameEvent, ClientboundLogin, ClientboundPlayerAbilities, ClientboundRespawn, ClientboundSetHeldSlot, KEEP_ALL_DATA, ServerboundSetCarriedItem, ClientboundPlayerInfoUpdate, ClientboundSystemChat, INITIALIZE_CHAT, PlayerEntry, PlayerInfo, ServerboundAcceptTeleportation, ServerboundChangeGameMode, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAbilities, ServerboundPlayerInput, ServerboundPlayerLoaded, ON_GROUND, UPDATE_GAME_MODE}
 import server.access.{Access}
 import server.commands.{tree}
 import world.inventory.{Inventory}
@@ -352,6 +352,16 @@ impl Rig {
         _ = self.server.take_logs()
         var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view)
         replay.set_world_state(unchecked())
+        let report = replay.replay_all()
+        assert(report.same(), "the replay differs: {report.to_string()}")
+    }
+
+    // As `replays`, for a server whose world's spawn is `spawn`, searched `radius` around
+    // (CAL-705).
+    fn replays_spawn(mut self, spawn: own Spawn, radius: i32) {
+        _ = self.server.take_logs()
+        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view)
+        replay.set_spawn(spawn, radius, none)
         let report = replay.replay_all()
         assert(report.same(), "the replay differs: {report.to_string()}")
     }
@@ -1741,6 +1751,70 @@ fn spawning() {
     println("ok spawning")
 }
 
+// Where the log says the player who joined last logged in, as its x and z, which must be the middle
+// of a column `most` or less from the origin's; and its y.
+fn placed_within(log: String, most: f64) -> String {
+    let place = logged_place(log)
+    for i in [0usize, 2usize] {
+        let v = f64.parse(place[i]) ?? 100.0
+        if v < -most + 0.5 or v > most + 0.5 or (v - 0.5).floor() != v - 0.5 {
+            panic("{place[i]} isn't the middle of a column {most} or less from the spawn")
+        }
+    }
+    return place[1].copy()
+}
+
+// The world's spawn as vanilla's `getRespawnData` has it (CAL-705). Where the Overworld's border
+// leaves the spawn out, players are sent the spawn at the border's center, on top of what stops
+// motion there, the level's bottom where its chunk isn't loaded, `getWorldBorderAdjustedRespawnData`;
+// a new player's search still goes about the spawn `level.dat` has, but no further than 1 around
+// it, as the border's behind it. A border 3.5 from the spawn holds a search of 10 to 3. And a
+// spawn in the Nether has a new player join the Nether, `findRespawnDimension`, about it, on the
+// Nether's floor, where there's nothing to stand on above it.
+fn world_spawn() {
+    let overworld = Identifier { namespace: "minecraft", path: "overworld" }
+    for _ in 0..4 {
+        var rig = new_rig()
+        rig.server.set_spawn(flat_spawn(), 10, none)
+        rig.server.command("worldborder center 100 100")
+        rig.server.command("worldborder set 10")
+        rig.tick(50)
+        _ = rig.logs()
+        let steve = rig.join("Steve")
+        let sent = rig.clients[steve].after(["login", "change_difficulty", "player_abilities", "set_held_slot", "update_recipes", "entity_event", "commands", "recipe_book_settings", "recipe_book_add", "player_position", "server_data", "player_info_update", "initialize_border", "set_time"])
+        check(sent.name, "set_default_spawn_position")
+        let moved = ClientboundSetDefaultSpawnPosition { pos: GlobalPos { dimension: overworld.copy(), pos: BlockPos { x: 100, y: -64, z: 100 } }, yaw: 0.0f32, pitch: 0.0f32 }
+        if sent.body != fields(moved) {
+            panic("the spawn wasn't moved inside the border: {sent.body}")
+        }
+        check(placed_within(rig.logs(), 1.0), "-60.0")
+        rig.replays_spawn(flat_spawn(), 10)
+    }
+    for _ in 0..4 {
+        var rig = new_rig()
+        rig.server.set_spawn(flat_spawn(), 10, none)
+        rig.server.command("worldborder set 7")
+        rig.tick(50)
+        _ = rig.logs()
+        _ = rig.join("Steve")
+        check(placed_within(rig.logs(), 3.0), "-60.0")
+        rig.replays_spawn(flat_spawn(), 10)
+    }
+    var rig = new_rig()
+    let nether = Spawn { dimension: Identifier { namespace: "minecraft", path: "the_nether" }, pos: BlockPos { x: 3, y: 64, z: -2 }, yaw: 0.0f32, pitch: 0.0f32 }
+    rig.server.set_spawn(nether.copy(), 0, none)
+    let steve = rig.join("Steve")
+    let login = rig.next(steve)
+    check(login.name, "login")
+    var r = Reader.new(login.body)
+    let sent = ClientboundLogin.read(mut r)!
+    check(sent.spawn.dimension.to_string(), "minecraft:the_nether")
+    let place = logged_place(rig.logs())
+    check("{place[0]} {place[1]} {place[2]}", "3.5 1.0 -1.5")
+    rig.replays_spawn(nether, 0)
+    println("ok world spawn")
+}
+
 // A gzipped NBT file's compound.
 fn read_nbt(path: String) -> JavaHashMap<String, Tag> {
     var accounter = Accounter.unlimited()
@@ -1949,6 +2023,21 @@ fn sneak_by_boats() {
     println("ok sneaking by boats")
 }
 
+// A player's input is kept before their client has loaded, `setLastClientInput`, as
+// `handlePlayerInput` keeps it, though they don't crouch till it has (CAL-705).
+fn input_before_loading() {
+    var rig = new_rig()
+    let steve = rig.join("Steve")
+    rig.clients[steve].drain()
+    // Forward and crouching.
+    rig.send(steve, play(ServerboundPlayerInput { flags: 33 }))
+    rig.tick(50)
+    check("{rig.server.last_input(String("Steve")) ?? 0}", "33")
+    check("{data_set(mut rig, steve)}", "[]")
+    rig.replays(Services.offline())
+    println("ok input before loading")
+}
+
 // A riptide spin's trident follows a swap of hands, the same stack, and stays where it is as the
 // hotbar's selection changes (CAL-676).
 fn spin_swaps() {
@@ -2051,6 +2140,7 @@ fn main() {
     game_modes()
     fast_flight()
     spawning()
+    world_spawn()
     saving()
     dimensions()
     pregenerating()
@@ -2062,6 +2152,7 @@ fn main() {
     spin_swaps()
     spin_follows()
     sneak_by_boats()
+    input_before_loading()
     println("ok")
 }
 

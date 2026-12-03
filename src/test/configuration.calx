@@ -97,12 +97,14 @@ fn plain() -> Configuration {
     return Configuration.new("calcite", [], [id("vanilla")], registries(), packs)
 }
 
-fn new_server(link: own Link, configuration: own Configuration) -> Network {
+fn new_server(link: own Link, configuration: own Configuration, max_players: i32) -> Network {
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
     var lang = Language.empty()
     lang.add("disconnect.genericReason", "Error: %s")
-    return Network.new(link, status, settings, lang, Services.offline(), key_ready(RsaKey.generate(1024)), configuration, World.defaults())
+    var world = World.defaults()
+    world.settings.max_players = max_players
+    return Network.new(link, status, settings, lang, Services.offline(), key_ready(RsaKey.generate(1024)), configuration, world)
 }
 
 fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
@@ -165,17 +167,20 @@ impl Client {
     }
 }
 
-// A server and its one client, on a clock the test moves.
+// A server and its client, with any others that joined after it, on a clock the test moves.
 struct Rig {
     net: Net
     server: Network
     client: Client
+    others: List<Client>
     now: u64
+    port: u16
+    max_players: i32
 }
 
 impl Rig {
-    // Polls until nothing more comes for 50 ms, giving the server its events and the client
-    // what it was sent.
+    // Polls until nothing more comes for 50 ms, giving the server its events and the clients
+    // what they were sent.
     fn settle(mut self) {
         loop {
             var events = List<Event>()
@@ -192,16 +197,49 @@ impl Rig {
                         if c == self.client.conn {
                             _ = self.client.codec.read_from(self.net, c)
                         }
+                        for i in 0..self.others.len() {
+                            if c == self.others[i].conn {
+                                _ = self.others[i].codec.read_from(self.net, c)
+                            }
+                        }
                     },
                     Event.Closed(c) => {
                         if c == self.client.conn {
                             self.client.closed = true
+                        }
+                        for i in 0..self.others.len() {
+                            if c == self.others[i].conn {
+                                self.others[i].closed = true
+                            }
                         }
                     },
                     _ => {},
                 }
             }
         }
+    }
+
+    // Another client logs in as `name`, and is in configuration, as `joined`'s first; its index
+    // in `others`.
+    fn log_in(mut self, name: String) -> usize {
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.others.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login })
+        let i = self.others.len() - 1
+        self.settle()
+        let intention = ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
+        self.others[i].send(self.net, packet(intention, State.Handshake))
+        self.send_from(i, packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        self.tick(50)
+        check(self.others[i].next()[..2], "2:")
+        self.send_from(i, packet(ServerboundLoginAcknowledged {}, State.Login))
+        self.others[i].state = State.Configuration
+        return i
+    }
+
+    // What the `i`th of the others sends.
+    fn send_from(mut self, i: usize, p: own List<u8>) {
+        self.others[i].send(self.net, p)
+        self.settle()
     }
 
     fn send(mut self, p: own List<u8>) {
@@ -220,7 +258,7 @@ impl Rig {
     // and log what this one did (D21).
     fn replays(mut self, configuration: own Configuration) {
         _ = self.server.take_logs()
-        var replay = new_server(Link.replay(self.server.take_log())!, configuration)
+        var replay = new_server(Link.replay(self.server.take_log())!, configuration, self.max_players)
         let report = replay.replay_all()
         assert(report.same(), "the replay differs: {report.to_string()}")
     }
@@ -238,11 +276,16 @@ impl Rig {
 // A server with `configuration`, and Steve, logged in and in configuration, having been sent
 // what comes before the first task's answer.
 fn joined(configuration: own Configuration) -> Rig {
+    return joined_with(configuration, 20)
+}
+
+// `joined`, on a server with room for `max_players`.
+fn joined_with(configuration: own Configuration, max_players: i32) -> Rig {
     let net = Net.new()!
-    let server = new_server(Link.record(net), configuration)
+    let server = new_server(Link.record(net), configuration, max_players)
     let port = server.listen("127.0.0.1", 0)!
     let conn = net.connect("127.0.0.1", port)!
-    var rig = Rig { net: net, server: server, client: Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login }, now: 0 }
+    var rig = Rig { net: net, server: server, client: Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login }, others: [], now: 0, port: port, max_players: max_players }
     rig.settle()
     let intention = ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
     rig.client.send(net, packet(intention, State.Handshake))
@@ -549,6 +592,64 @@ fn tasks() {
     optional.replays(pack(false))
 }
 
+// The first client and another that logged in as `name` while it was configuring both configure,
+// then the first joins the world; the other's end of configuration is then sent, and run. The
+// other's index.
+fn both_configure(rig: mut Rig, name: String) -> usize {
+    opening(mut rig)
+    let o = rig.log_in(name)
+    check(rig.others[o].next(), brand())
+    check(rig.others[o].next(), features())
+    check(rig.others[o].next(), offer())
+    rig.client.send(rig.net, config(ServerboundSelectKnownPacks { packs: [core()] }))
+    rig.send_from(o, config(ServerboundSelectKnownPacks { packs: [core()] }))
+    rig.tick(50)
+    for want in registry_data() {
+        check(rig.client.next(), want)
+        check(rig.others[o].next(), want)
+    }
+    check(rig.client.next(), "3:")
+    check(rig.others[o].next(), "3:")
+    rig.client.state = State.Play
+    rig.send(config(ServerboundFinishConfiguration {}))
+    rig.tick(50)
+    let login = "{clientbound_id(State.Play, "login")}:"
+    check(rig.client.next()[..login.len()], login)
+    _ = rig.logs()
+    rig.others[o].state = State.Play
+    rig.send_from(o, config(ServerboundFinishConfiguration {}))
+    rig.tick(50)
+    return o
+}
+
+// A play disconnect whose reason is the translation of `key`.
+fn played_out(key: String) -> String {
+    return "{clientbound_id(State.Play, "disconnect")}:0a08{n("translate")}{n(key)}00"
+}
+
+// Configuration's end checks again whether the player may join, as
+// `handleConfigurationFinished` does, and turns them away in play's disconnect packet, as it has
+// set up play's protocol to send in by then (CAL-705).
+fn rechecked() {
+    // Two clients with Steve's UUID, both configuring: the second to finish finds him in the
+    // world.
+    var dupe = joined(plain())
+    let o = both_configure(mut dupe, String("Steve"))
+    check(dupe.others[o].next(), played_out("multiplayer.disconnect.duplicate_login"))
+    check(dupe.others[o].next(), "closed")
+    dupe.tick(50)
+    check(dupe.logs(), "{steve()} lost connection: multiplayer.disconnect.duplicate_login|")
+    dupe.replays(plain())
+    // Room for one, and two configuring: the second to finish finds the server full.
+    var full = joined_with(plain(), 1)
+    let a = both_configure(mut full, String("Alex"))
+    check(full.others[a].next(), played_out("multiplayer.disconnect.server_full"))
+    check(full.others[a].next(), "closed")
+    full.tick(50)
+    check(full.logs(), "Alex (36532b5e-c442-3dbb-a24c-c7e55d0f979a) lost connection: multiplayer.disconnect.server_full|")
+    full.replays(plain())
+}
+
 fn main() {
     make_dir_all("build/packets")!
     write(capture_path(), [])!
@@ -556,5 +657,6 @@ fn main() {
     timeout()
     wrong_times()
     tasks()
+    rechecked()
     println("ok")
 }
