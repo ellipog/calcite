@@ -54,7 +54,7 @@ module server.level
 import world.hopper_reach.{HopperWorld, Shearable, Wearer}
 import json.tree.{Json}
 import nbt.tag.{Accounter, Tag}
-import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundDebugBlockValue, ClientboundDebugEvent, ClientboundLevelChunkWithLight, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENTS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_VILLAGE_SECTIONS, DebugGameEvent, DebugUpdate, DebugValue, LightData}
+import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundDebugBlockValue, ClientboundDebugEvent, ClientboundLevelChunkWithLight, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENTS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_REDSTONE_WIRE_ORIENTATIONS, DEBUG_VILLAGE_SECTIONS, DebugGameEvent, DebugUpdate, DebugValue, LightData}
 import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
 import random.legacy.{LegacyRandom}
@@ -134,6 +134,7 @@ import world.mob.{ChestAt, MobLight, bed_wake, held_name}
 import world.goals.{Grazed}
 import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.natural.{SpawnLevel, StartAt, raw_brightness}
+import world.orientation.{Orientation, initial_orientation as initial_orientation_of, with_front_of}
 import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{respawn_pos, respawn_pos_in_cave, standing_y}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
@@ -538,18 +539,20 @@ impl Holders for Reading {
     }
 }
 
-// One update waiting in the level's updater, as `CollectingNeighborUpdater` keeps them (D326).
+// One update waiting in the level's updater, as `CollectingNeighborUpdater` keeps them (D326),
+// each but a shape's with the orientation the experimental redstone carries, `o`, none where
+// there's none (CAL-704).
 enum Update {
     // `ShapeUpdate`: the block at x, y, z told its neighbour toward `d` is `neighbour` now.
     Shape { d: i32, neighbour: u32, x: i32, y: i32, z: i32, flags: i32, limit: i32 }
     // `SimpleNeighborUpdate`: the block at x, y, z told the block `source` beside it changed.
-    Simple { x: i32, y: i32, z: i32, source: u32 }
+    Simple { x: i32, y: i32, z: i32, source: u32, o: Orientation? }
     // `FullNeighborUpdate`: the same, with the state it's told as, and whether a piston moved
     // what changed.
-    Full { state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool }
+    Full { state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation? }
     // `MultiNeighborUpdate`: the six around x, y, z told `source` changed, in `UPDATE_ORDER`,
     // but the one toward `skip`, -1 for none; `next` is the next to be told.
-    Multi { x: i32, y: i32, z: i32, source: u32, skip: i32, next: i32 }
+    Multi { x: i32, y: i32, z: i32, source: u32, skip: i32, next: i32, o: Orientation? }
 }
 
 /// An event at a block, `levelEvent`, for the players within 64 blocks of it (D326), but the
@@ -1202,6 +1205,9 @@ pub struct Level {
     update_count: i32 = 0
     /// `max-chained-neighbor-updates`: how many updates a chain may run, or no end if below 0.
     pub max_chained: i32 = 1000000
+    /// Whether the world has `redstone_experiments` on, so its redstone runs as
+    /// `ExperimentalRedstoneWireEvaluator` and its updates carry orientations (CAL-704).
+    pub experimental_redstone: bool = false
     reported: Set<String> = Set<String>()
     /// Its debug views, `debugSynchronizers` (CAL-505).
     pub debug_views: DebugViews = DebugViews()
@@ -5529,35 +5535,50 @@ impl Level {
                 self.shape_update(d, x, y, z, neighbour, flags, limit)
                 return false
             },
-            Update.Simple { x, y, z, source } => {
+            Update.Simple { x, y, z, source, o } => {
                 let some_env = self.env.copy()
                 let shared = some_env else return false
                 let Env { facts: f, .. } = shared.value
                 let state = self.state_or_report(f, x, y, z) else return false
-                self.neighbour_update(state, x, y, z, source, false)
+                self.neighbour_update(state, x, y, z, source, false, o)
                 return false
             },
-            Update.Full { state, x, y, z, source, moved } => {
-                self.neighbour_update(state, x, y, z, source, moved)
+            Update.Full { state, x, y, z, source, moved, o } => {
+                self.neighbour_update(state, x, y, z, source, moved, o)
                 return false
             },
-            Update.Multi { x, y, z, source, skip, next } => {
+            Update.Multi { x, y, z, source, skip, next, o } => {
                 let d = update_order(next)
                 var after = next + 1
                 if after < 6 and update_order(after) == skip {
                     after += 1
                 }
-                // Moved on before it runs, which adds only to `update_added`.
-                self.update_stack[top] = Update.Multi { x: x, y: y, z: z, source: source, skip: skip, next: after }
                 let nx = x + step_x(d)
                 let ny = y + step_y(d)
                 let nz = z + step_z(d)
                 let some_env = self.env.copy()
-                if let shared = some_env {
+                let state: u32? = if let shared = some_env {
                     let Env { facts: f, .. } = shared.value
-                    if let state = self.state_or_report(f, nx, ny, nz) {
-                        self.neighbour_update(state, nx, ny, nz, source, false)
+                    self.state_or_report(f, nx, ny, nz)
+                } else {
+                    none
+                }
+                // With `redstone_experiments`, each neighbour's told its orientation turned to
+                // face it, the update's, drawn from the level's random as it first tells one,
+                // `initialOrientation`, facing away from the one it skips, where it was given
+                // none (CAL-704).
+                var kept = o
+                var told: Orientation? = none
+                if self.experimental_redstone {
+                    if kept == none {
+                        kept = self.initial_orientation(if skip == -1 { none } else { some(opposite(skip)) }, none)
                     }
+                    told = with_front_of(kept, d)
+                }
+                // Moved on before it runs, which adds only to `update_added`.
+                self.update_stack[top] = Update.Multi { x: x, y: y, z: z, source: source, skip: skip, next: after, o: kept }
+                if let s = state {
+                    self.neighbour_update(s, nx, ny, nz, source, false, told)
                 }
                 return after < 6
             },
@@ -5589,20 +5610,23 @@ impl Level {
     }
 
     // `NeighborUpdater.executeUpdate`: the block `state` at x, y, z told `source` beside it
-    // changed.
-    fn neighbour_update(mut self, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool) {
+    // changed, with the orientation `o` (CAL-704).
+    fn neighbour_update(mut self, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?) {
         let some_env = self.env.copy()
         let shared = some_env else return
-        match on_neighbour_changed(shared.value, mut self, state, x, y, z, source, moved) {
+        match on_neighbour_changed(shared.value, mut self, state, x, y, z, source, moved, o) {
             ok => {},
             err(t) => self.report(t.message),
         }
     }
 
-    // `updateNeighborsAt`: the six around the block at x, y, z told `source` there changed, as
-    // one `MultiNeighborUpdate`.
+    // `ServerLevel.updateNeighborsAt(pos, block)`: the six around the block at x, y, z told
+    // `source` there changed, as one `MultiNeighborUpdate`, with the orientation
+    // `initialOrientation(this, null, null)` draws from the level's random first where the world
+    // has `redstone_experiments` (CAL-704).
     fn update_neighbours_at(mut self, x: i32, y: i32, z: i32, source: u32) {
-        self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: 0 })
+        let o = self.initial_orientation(none, none)
+        self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: 0, o: o })
     }
 
     // `BlockState.updateNeighbourShapes`: each of the six around the block at x, y, z, in
@@ -10586,22 +10610,47 @@ impl BlockLevel for Level {
         return y >= self.min_section * 16 and y < (self.min_section + self.sections) * 16
     }
 
-    fn neighbour_changed(mut self, x: i32, y: i32, z: i32, source: u32) {
-        self.add_and_run(x, y, z, Update.Simple { x: x, y: y, z: z, source: source })
+    fn neighbour_changed_with(mut self, x: i32, y: i32, z: i32, source: u32, o: Orientation?) {
+        self.add_and_run(x, y, z, Update.Simple { x: x, y: y, z: z, source: source, o: o })
     }
 
-    fn neighbour_changed_as(mut self, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool) {
-        self.add_and_run(x, y, z, Update.Full { state: state, x: x, y: y, z: z, source: source, moved: moved })
+    fn neighbour_changed_as(mut self, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?) {
+        self.add_and_run(x, y, z, Update.Full { state: state, x: x, y: y, z: z, source: source, moved: moved, o: o })
+    }
+
+    fn redstone_experiments(self) -> bool {
+        return self.experimental_redstone
+    }
+
+    fn initial_orientation(mut self, front: i32?, up: i32?) -> Orientation? {
+        let on = self.experimental_redstone
+        return initial_orientation_of(mut self, on, front, up)
+    }
+
+    fn debug_wire_orientation(mut self, x: i32, y: i32, z: i32, o: Orientation) {
+        if not self.debug_views.on(DEBUG_REDSTONE_WIRE_ORIENTATIONS) {
+            return
+        }
+        let pos = BlockPos { x: x, y: y, z: z }
+        var w = Writer.new()
+        write_packet(ClientboundDebugBlockValue { pos: pos, update: DebugUpdate { subscription: DEBUG_REDSTONE_WIRE_ORIENTATIONS, value: some(DebugValue.Orientation(o.index())) } }, State.Play, mut w)
+        self.debug_send(pos.chunk(), -1, true, usize.wrap(DEBUG_REDSTONE_WIRE_ORIENTATIONS), w.into_bytes())
     }
 
     fn update_neighbours(mut self, x: i32, y: i32, z: i32, source: u32) {
         self.update_neighbours_at(x, y, z, source)
     }
 
+    // `ServerLevel.updateNeighborsAt(pos, block, orientation)`, `updateNeighborsAtExceptFromFacing`
+    // skipping none.
+    fn update_neighbours_with(mut self, x: i32, y: i32, z: i32, source: u32, o: Orientation?) {
+        self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: 0, o: o })
+    }
+
     // `MultiNeighborUpdate` past `skip` from the first, as its constructor starts it.
-    fn update_neighbours_except(mut self, x: i32, y: i32, z: i32, source: u32, skip: i32) {
+    fn update_neighbours_except(mut self, x: i32, y: i32, z: i32, source: u32, skip: i32, o: Orientation?) {
         let first = if update_order(0) == skip { 1 } else { 0 }
-        self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: skip, next: first })
+        self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: skip, next: first, o: o })
     }
 
     // `willTickThisTick`: whether it's among the block ticks still to run, a set of them made as

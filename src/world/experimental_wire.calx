@@ -1,0 +1,253 @@
+/// Redstone wire's power where a world has `redstone_experiments` on, vanilla's
+/// `ExperimentalRedstoneWireEvaluator`, which `RedstoneWireBlock.updatePowerStrength` runs there
+/// in place of `DefaultRedstoneWireEvaluator` (CAL-704): the wires whose power changes worked out
+/// first, each with the orientation it was reached in, turning off and then on in the order they
+/// were reached; then each set with flags 2, and the blocks it's joined to told, in the order of
+/// its orientation's directions, with an orientation of their own.
+module world.experimental_wire
+
+import random.source.{RandomSource}
+import world.block_level.{BlockLevel}
+import world.level_writer.{UPDATE_CLIENTS, UPDATE_LIMIT, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
+import world.orientation.{Orientation, random_orientation}
+import world.pos.{BlockPos}
+import worldgen.access.{BlockAccess}
+import worldgen.facts.{DOWN, Facts, UP, direction_name, horizontal, opposite, step_x, step_y, step_z}
+import worldgen.interval.{Thrown}
+import worldgen.signals.{best_neighbour_signal}
+
+// What one evaluation keeps, a new evaluator's fields, as `updatePowerStrength` makes one each
+// time: the wires to turn off and to turn on, `wiresToTurnOff` and `wiresToTurnOn`, in the order
+// they were added; and the wires whose power it's worked out, `updatedWires`, a linked map in the
+// order they were first reached, each its orientation's index shifted 4 and its power,
+// `packOrientationAndPower`. Places are packed, `BlockPos.asLong`.
+struct Evaluator {
+    off: Deque<i64> = Deque<i64>()
+    on: Deque<i64> = Deque<i64>()
+    updated: LinkedMap<i64, i32> = LinkedMap<i64, i32>()
+}
+
+/// `ExperimentalRedstoneWireEvaluator.updatePowerStrength` of the wire at x, y, z, told with the
+/// orientation `o`, none where it was told with none: its changes worked out from the
+/// orientation, `getInitialOrientation`; each wire whose power they change set to it with flags
+/// 2, and `UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE` but for the first where
+/// `shape_update_initial`, `shapeUpdateWiresAroundInitialPosition`, those that aren't wire or
+/// have that power already let go; then the blocks around those told, `causeNeighborUpdates`.
+pub fn update_power_strength<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, o: Orientation?, shape_update_initial: bool) ! Thrown {
+    let initial = initial_orientation(mut level, o)
+    var e = Evaluator()
+    try calculate_current_changes(f, level, mut e, BlockPos { x: x, y: y, z: z }, initial)
+    let wire = f.ids.redstone_wire
+    // The map can't change in a loop over it, so its places are taken in order first; only the
+    // one the loop's at is taken out, as the iterator's `remove` takes it.
+    var order = List<i64>()
+    for (k, _) in e.updated {
+        order.push(k)
+    }
+    var initial_wire = true
+    for k in order {
+        let p = BlockPos.unpack(k)
+        let power = e.updated[k] & 15
+        let state = try level.state(f, p.x, p.y, p.z)
+        if f.block(state) == wire and (f.get_int(state, "power") ?? 0) != power {
+            var flags = UPDATE_CLIENTS
+            if not shape_update_initial or not initial_wire {
+                flags |= UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE
+            }
+            _ = level.set_block_limited(p.x, p.y, p.z, try f.with_int(state, "power", power), flags, UPDATE_LIMIT)
+        } else {
+            _ = e.updated.remove(k)
+        }
+        initial_wire = false
+    }
+    try cause_neighbour_updates(f, mut level, e)
+}
+
+// `causeNeighborUpdates`: for each wire set, in the order reached, each way of its orientation's
+// directions it's joined, the block there told with the orientation turned to face it, keeping
+// up, `withFrontPreserveUp`, `FullNeighborUpdate` with the state it has as it's asked; and where
+// that's a redstone conductor, each block around it but the wire's, by the directions of that
+// orientation, told with it turned to face each.
+fn cause_neighbour_updates<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, e: Evaluator) ! Thrown {
+    let wire = f.ids.redstone_wire
+    for (k, packed) in e.updated {
+        let o = Orientation.from_index(packed >> 4)
+        let p = BlockPos.unpack(k)
+        let state = try level.state(f, p.x, p.y, p.z)
+        for d in o.directions() {
+            if not try is_connected(f, state, d) {
+                continue
+            }
+            let (nx, ny, nz) = (p.x + step_x(d), p.y + step_y(d), p.z + step_z(d))
+            let neighbour = try level.state(f, nx, ny, nz)
+            let turned = o.with_front_preserve_up(d)
+            level.neighbour_changed_as(neighbour, nx, ny, nz, wire, false, some(turned))
+            if f.redstone_conductor(neighbour) {
+                for d2 in turned.directions() {
+                    if d2 != opposite(d) {
+                        level.neighbour_changed_with(nx + step_x(d2), ny + step_y(d2), nz + step_z(d2), wire, some(turned.with_front_preserve_up(d2)))
+                    }
+                }
+            }
+        }
+    }
+    // Then each wire's orientation for the debug view `redstone_wire_orientations`, in the same
+    // order, where anyone asks for it.
+    for (k, packed) in e.updated {
+        let p = BlockPos.unpack(k)
+        level.debug_wire_orientation(p.x, p.y, p.z, Orientation.from_index(packed >> 4))
+    }
+}
+
+// `isConnected`: joined toward a side, up or side, by that side's property; down, always; up,
+// never. A state that isn't wire has no side property, which `getValue` throws at.
+fn is_connected(f: Facts, state: u32, d: i32) -> bool ! Thrown {
+    if d == DOWN or d == UP {
+        return d == DOWN
+    }
+    let side = f.get_name(state, direction_name(d)) else {
+        fail Thrown { exception: "IllegalArgumentException", message: "Cannot get property {direction_name(d)} as it does not exist in a block that isn't redstone wire" }
+    }
+    return side != "none"
+}
+
+// `getInitialOrientation`: the orientation it was told with, or one drawn from the level's
+// random, `Orientation.random`, where none; turned up and biased left.
+fn initial_orientation<R: RandomSource>(r: mut R, incoming: Orientation?) -> Orientation {
+    let o = if let given = incoming { given } else { random_orientation(mut r) }
+    return o.with_up(UP).with_side_bias(true)
+}
+
+// `calculateCurrentChanges`: from the wire at `start`, kept at its power and to be turned off;
+// or, where it isn't wire, from its neighbours, as at power 0, allowed to turn off. Each wire to
+// turn off, first in first, takes the most the blocks around it give and the wire beside it
+// gives, a step less: under its power, it's 0, and to be turned on again where the blocks give it
+// any; and the change passes to the wire around it, which may turn off where it went down. Then
+// each wire to turn on takes that most, and passes it on.
+fn calculate_current_changes<L: BlockAccess>(f: Facts, level: L, e: mut Evaluator, start: BlockPos, initial: Orientation) ! Thrown {
+    let state = try level.state(f, start.x, start.y, start.z)
+    if f.block(state) == f.ids.redstone_wire {
+        set_power(mut e, start.pack(), f.get_int(state, "power") ?? 0, initial)
+        e.off.push_last(start.pack())
+    } else {
+        try propagate_change_to_neighbours(f, level, mut e, start, 0, initial, true)
+    }
+    while let k = e.off.pop_first() {
+        let p = BlockPos.unpack(k)
+        let packed = e.updated[k]
+        let o = Orientation.from_index(packed >> 4)
+        let old = packed & 15
+        let block_power = try best_neighbour_signal(f, level, p.x, p.y, p.z, false)
+        let wire_power = try incoming_wire_signal(f, level, e, p)
+        let new = block_power.max(wire_power)
+        var to_set = new
+        if new < old {
+            if block_power > 0 and not e.on.contains(k) {
+                e.on.push_last(k)
+            }
+            to_set = 0
+        }
+        if to_set != old {
+            set_power(mut e, k, to_set, o)
+        }
+        try propagate_change_to_neighbours(f, level, mut e, p, to_set, o, old > new)
+    }
+    while let k = e.on.pop_first() {
+        let p = BlockPos.unpack(k)
+        let packed = e.updated[k]
+        let old = packed & 15
+        let block_power = try best_neighbour_signal(f, level, p.x, p.y, p.z, false)
+        let wire_power = try incoming_wire_signal(f, level, e, p)
+        let new = block_power.max(wire_power)
+        let o = Orientation.from_index(packed >> 4)
+        if new > old {
+            set_power(mut e, k, new, o)
+        } else if new < old {
+            fail Thrown { exception: "IllegalStateException", message: "Turning off wire while trying to turn it on. Should not happen." }
+        }
+        try propagate_change_to_neighbours(f, level, mut e, p, new, o, false)
+    }
+}
+
+// `setPower`: the wire at `k` worked out at `power`, keeping the orientation it was first reached
+// in, or with `o` where it's new, which goes last.
+fn set_power(e: mut Evaluator, k: i64, power: i32, o: Orientation) {
+    let index = if let packed = e.updated.find(k) { packed >> 4 } else { o.index() }
+    e.updated.insert(k, (index << 4) | power)
+}
+
+// `propagateChangeToNeighbors`: the wire beside `p`, by the orientation's horizontal directions,
+// each reached with it turned to face that way; then for each of its vertical directions, the
+// wire above each beside it where what's above `p` doesn't conduct, and below each beside it
+// that doesn't conduct.
+fn propagate_change_to_neighbours<L: BlockAccess>(f: Facts, level: L, e: mut Evaluator, p: BlockPos, power: i32, o: Orientation, allow_off: bool) ! Thrown {
+    let sides = o.horizontal_directions()
+    for d in sides {
+        try enqueue_neighbour_wire(f, level, mut e, BlockPos { x: p.x + step_x(d), y: p.y + step_y(d), z: p.z + step_z(d) }, power, o.with_front(d), allow_off)
+    }
+    for v in o.vertical_directions() {
+        let (vx, vy, vz) = (p.x + step_x(v), p.y + step_y(v), p.z + step_z(v))
+        let solid = f.redstone_conductor(try level.state(f, vx, vy, vz))
+        for d in sides {
+            let along = BlockPos { x: vx + step_x(d), y: vy + step_y(d), z: vz + step_z(d) }
+            if v == UP and not solid {
+                try enqueue_neighbour_wire(f, level, mut e, along, power, o.with_front(d), allow_off)
+            } else if v == DOWN and not f.redstone_conductor(try level.state(f, p.x + step_x(d), p.y + step_y(d), p.z + step_z(d))) {
+                try enqueue_neighbour_wire(f, level, mut e, along, power, o.with_front(d), allow_off)
+            }
+        }
+    }
+}
+
+// `enqueueNeighborWire`: wire at `p` more than a step under `from` to be turned on, and, where
+// it may turn off, wire over `from` to be turned off, each kept at its power, reached with `o`,
+// once each while it waits.
+fn enqueue_neighbour_wire<L: BlockAccess>(f: Facts, level: L, e: mut Evaluator, p: BlockPos, from: i32, o: Orientation, allow_off: bool) ! Thrown {
+    let state = try level.state(f, p.x, p.y, p.z)
+    if f.block(state) != f.ids.redstone_wire {
+        return
+    }
+    let k = p.pack()
+    let to = wire_signal(f, e, k, state)
+    if to < from - 1 and not e.on.contains(k) {
+        e.on.push_last(k)
+        set_power(mut e, k, to, o)
+    }
+    if allow_off and to > from and not e.off.contains(k) {
+        e.off.push_last(k)
+        set_power(mut e, k, to, o)
+    }
+}
+
+// `getWireSignal`, as the experimental evaluator has it: the power it's worked out for the wire
+// at `k`, else the state's, 0 for what isn't wire.
+fn wire_signal(f: Facts, e: Evaluator, k: i64, state: u32) -> i32 {
+    if let packed = e.updated.find(k) {
+        return packed & 15
+    }
+    if f.block(state) != f.ids.redstone_wire {
+        return 0
+    }
+    return f.get_int(state, "power") ?? 0
+}
+
+// `RedstoneWireEvaluator.getIncomingWireSignal` through the experimental `getWireSignal`: the
+// most of the wire beside `p`, in `Direction.Plane.HORIZONTAL`'s order, and above that where it
+// conducts and what's above `p` doesn't, or below it where it doesn't, one less.
+fn incoming_wire_signal<R: BlockAccess>(f: Facts, r: R, e: Evaluator, p: BlockPos) -> i32 ! Thrown {
+    var most = 0
+    for i in 0..4 {
+        let d = horizontal(i)
+        let n = BlockPos { x: p.x + step_x(d), y: p.y, z: p.z + step_z(d) }
+        let beside = try r.state(f, n.x, n.y, n.z)
+        most = most.max(wire_signal(f, e, n.pack(), beside))
+        if f.redstone_conductor(beside) and not f.redstone_conductor(try r.state(f, p.x, p.y + 1, p.z)) {
+            let above = BlockPos { x: n.x, y: n.y + 1, z: n.z }
+            most = most.max(wire_signal(f, e, above.pack(), try r.state(f, above.x, above.y, above.z)))
+        } else if not f.redstone_conductor(beside) {
+            let below = BlockPos { x: n.x, y: n.y - 1, z: n.z }
+            most = most.max(wire_signal(f, e, below.pack(), try r.state(f, below.x, below.y, below.z)))
+        }
+    }
+    return (most - 1).max(0)
+}

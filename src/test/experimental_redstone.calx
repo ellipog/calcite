@@ -1,0 +1,295 @@
+/// Checks the experimental redstone, where a world has `redstone_experiments` on (CAL-704), in the
+/// server's level, as `test/redstone.calx` checks the default: the orientations drawn from the
+/// level's random, each `nextInt(48)`, `Orientation.random`, as vanilla draws them. Without the
+/// experiment, none. With it, a block set with flags 3 draws one for `updateNeighborsAt(pos,
+/// block)`; lone wire set draws four and taken away eight, its evaluator's own among them; a torch
+/// set draws two, one for all six of its updates; an observer's pulse one at each edge; a multiple
+/// update given no orientation draws one as it first tells a neighbour, `MultiNeighborUpdate`, and
+/// one given an orientation none. And wire laid from a redstone block powered a step less each
+/// block on by `ExperimentalRedstoneWireEvaluator`, all of it off once the block goes.
+module test.experimental_redstone
+
+import random.taped.{TapedRandom}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{Level, SPAWN_RADIUS}
+import storage.chunk.{ChunkFormat}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.orientation.{Orientation}
+import world.pos.{ChunkPos}
+import worldgen.facts.{EAST, Facts, UP}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+// The level random's seed in each test.
+const SEED: i64 = 704
+
+fn check(got: bool, what: str) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+// The built-in registries, and plains as the one biome, in a world from y -64 to 320.
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+// The flat world: bedrock, two dirt and grass, by vanilla's IDs, air from y -60.
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+// The block facts, from the built-in block and fluid registries (4 and 2).
+fn facts() -> Facts {
+    return match Facts.new(registry(4, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+// A flat level, its spawn's chunks full and given the facts, with a player at its middle, so
+// its chunks tick, its random seeded with `SEED`, and `redstone_experiments` on where `on`.
+fn flat_level(f: Facts, on: bool) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), "a spawn chunk wasn't asked for")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "the spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    level.set_random(TapedRandom.new(SEED))
+    level.experimental_redstone = on
+    return level
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => f.default_state(b),
+        err(_) => panic("no block {name}"),
+    }
+}
+
+fn with(f: Facts, name: str, prop: str, value: str) -> u32 {
+    return match f.with_name(named(f, name), String(prop), String(value)) {
+        ok(s) => s,
+        err(_) => panic("{name} has no {prop} {value}"),
+    }
+}
+
+// Runs `ticks` ticks of the level's blocks, as `ServerLevel.tick` runs them.
+fn run(level: mut Level, ticks: i32) {
+    for _ in 0..ticks {
+        level.game_time += 1
+        level.run_block_ticks()
+    }
+}
+
+fn set(level: mut Level, x: i32, y: i32, z: i32, state: u32, what: str) {
+    check(level.set_block(x, y, z, state, UPDATE_ALL), what)
+}
+
+fn flag(f: Facts, level: Level, x: i32, y: i32, z: i32, name: str) -> bool {
+    return f.get_bool(level.spawn_state(x, y, z), String(name))
+}
+
+fn power(f: Facts, level: Level, x: i32, y: i32, z: i32) -> i32 {
+    return f.get_int(level.spawn_state(x, y, z), String("power")) ?? -1
+}
+
+// What the level reported isn't in Calcite yet, one line each.
+fn quiet(level: mut Level, what: str) {
+    var out = String("")
+    for e in level.take_lines() {
+        if e.message.contains("isn't in Calcite yet") {
+            out = "{out}{e.message}; "
+        }
+    }
+    if not out.is_empty() {
+        panic("{what} reported {out}")
+    }
+}
+
+// Whether the level's random has drawn `draws` orientations since `mark`, a random seeded as it
+// was then that's drawn as many: the next int of each the same. `mark` is moved on past it.
+fn drew(level: mut Level, mark: mut TapedRandom, draws: i32) -> bool {
+    for _ in 0..draws {
+        _ = mark.next_int_below(48)
+    }
+    return level.next_int() == mark.next_int()
+}
+
+// Without the experiment, wire, a torch and a redstone block set and taken away draw nothing.
+fn off() {
+    let f = facts()
+    var level = flat_level(f, false)
+    var mark = TapedRandom.new(SEED)
+    set(mut level, 2, -60, 2, named(f, "redstone_wire"), "the wire wasn't set")
+    set(mut level, 3, -60, 2, named(f, "redstone_block"), "the redstone block wasn't set")
+    set(mut level, 5, -60, 2, named(f, "redstone_torch"), "the torch wasn't set")
+    set(mut level, 2, -60, 2, AIR_STATE, "the wire wasn't taken away")
+    check(drew(mut level, mut mark, 0), "the default redstone drew from the level's random")
+    quiet(mut level, "the default redstone")
+    println("ok off")
+}
+
+// Lone wire set with flags 3 draws four: its evaluator's initial orientation, `onPlace`'s two
+// `updateNeighborsAt` above and below it, then `setBlock`'s. Taken away it draws eight: six from
+// `affectNeighborsAfterRemoval`'s updates, its evaluator's, then `setBlock`'s. Stone set draws
+// one, `setBlock`'s.
+fn wire_draws() {
+    let f = facts()
+    var level = flat_level(f, true)
+    var mark = TapedRandom.new(SEED)
+    set(mut level, 2, -60, 2, named(f, "redstone_wire"), "the wire wasn't set")
+    check(drew(mut level, mut mark, 4), "lone wire set didn't draw four orientations")
+    set(mut level, 2, -60, 2, AIR_STATE, "the wire wasn't taken away")
+    check(drew(mut level, mut mark, 8), "lone wire taken away didn't draw eight orientations")
+    set(mut level, 4, -60, 2, named(f, "stone"), "the stone wasn't set")
+    check(drew(mut level, mut mark, 1), "stone set didn't draw one orientation")
+    quiet(mut level, "lone wire")
+    println("ok wire draws")
+}
+
+// A torch set draws two: `notifyNeighbors`' one, `randomOrientation`, which its six updates
+// share, then `setBlock`'s. A wall torch the same.
+fn torch_draws() {
+    let f = facts()
+    var level = flat_level(f, true)
+    var mark = TapedRandom.new(SEED)
+    set(mut level, 8, -60, 6, named(f, "redstone_torch"), "the torch wasn't set")
+    check(drew(mut level, mut mark, 2), "a torch set didn't draw two orientations")
+    check(flag(f, level, 8, -60, 6, "lit"), "the torch isn't lit")
+    set(mut level, 8, -60, 9, named(f, "stone"), "the wall wasn't set")
+    check(drew(mut level, mut mark, 1), "the wall didn't draw one orientation")
+    set(mut level, 8, -60, 8, with(f, "redstone_wall_torch", "facing", "north"), "the wall torch wasn't set")
+    check(drew(mut level, mut mark, 2), "a wall torch set didn't draw two orientations")
+    quiet(mut level, "the torch")
+    println("ok torch draws")
+}
+
+// An observer facing the block a stone's set in pulses 2 ticks on, for 2 ticks, lighting the
+// lamp behind it, which goes out 4 ticks after, as by default. Each set draws one; each edge of
+// its pulse sets it with flags 2, drawing none, then draws one as it tells what's behind it,
+// `updateNeighborsInFront`; the lamp lit and put out with flags 2 draws none.
+fn observer_draws() {
+    let f = facts()
+    var level = flat_level(f, true)
+    var mark = TapedRandom.new(SEED)
+    set(mut level, 9, -60, 13, named(f, "redstone_lamp"), "the lamp wasn't set")
+    set(mut level, 10, -60, 13, with(f, "observer", "facing", "east"), "the observer wasn't set")
+    set(mut level, 11, -60, 13, named(f, "stone"), "the stone wasn't set")
+    check(drew(mut level, mut mark, 3), "three blocks set didn't draw three orientations")
+    run(mut level, 1)
+    check(not flag(f, level, 10, -60, 13, "powered"), "the observer's powered before its tick")
+    run(mut level, 1)
+    check(flag(f, level, 10, -60, 13, "powered"), "the observer isn't powered 2 ticks on")
+    check(flag(f, level, 9, -60, 13, "lit"), "the lamp behind the observer isn't lit")
+    check(drew(mut level, mut mark, 1), "the observer's pulse didn't draw one orientation")
+    run(mut level, 2)
+    check(not flag(f, level, 10, -60, 13, "powered"), "the observer's still powered 2 ticks on")
+    check(drew(mut level, mut mark, 1), "the observer's pulse ending didn't draw one orientation")
+    run(mut level, 4)
+    check(not flag(f, level, 9, -60, 13, "lit"), "the lamp didn't go out")
+    check(drew(mut level, mut mark, 0), "the lamp going out drew an orientation")
+    quiet(mut level, "the observer")
+    println("ok observer draws")
+}
+
+// A multiple update given no orientation draws one as it tells its first neighbour,
+// `initialOrientation` facing away from the one it skips, `MultiNeighborUpdate.runNext`; one
+// given an orientation draws none.
+fn multi_draws() {
+    let f = facts()
+    var level = flat_level(f, true)
+    var mark = TapedRandom.new(SEED)
+    let stone = f.block(named(f, "stone"))
+    level.update_neighbours_with(6, -60, 6, stone, none)
+    check(drew(mut level, mut mark, 1), "a multiple update with no orientation didn't draw one")
+    level.update_neighbours_except(6, -60, 6, stone, EAST, none)
+    check(drew(mut level, mut mark, 1), "a multiple update skipping east with no orientation didn't draw one")
+    level.update_neighbours_with(6, -60, 6, stone, some(Orientation.of(UP, EAST, true)))
+    check(drew(mut level, mut mark, 0), "a multiple update with an orientation drew one")
+    quiet(mut level, "the multiple updates")
+    println("ok multi draws")
+}
+
+// Wire laid from a redstone block, by the experimental evaluator: 15 beside it and a step less
+// each block on; with the block gone, all of it off.
+fn wire_power() {
+    let f = facts()
+    var level = flat_level(f, true)
+    set(mut level, 0, -60, 6, named(f, "redstone_block"), "the redstone block wasn't set")
+    for x in 1..5 {
+        set(mut level, x, -60, 6, named(f, "redstone_wire"), "the wire wasn't set")
+    }
+    for x in 1..5 {
+        check(power(f, level, x, -60, 6) == 16 - x, "the wire's power isn't a step less each block")
+    }
+    set(mut level, 0, -60, 6, AIR_STATE, "the redstone block wasn't taken away")
+    for x in 1..5 {
+        check(power(f, level, x, -60, 6) == 0, "the wire's still powered with the block gone")
+    }
+    // A lamp at the line's end lights with it and goes out 4 ticks after.
+    set(mut level, 5, -60, 6, named(f, "redstone_lamp"), "the lamp wasn't set")
+    set(mut level, 0, -60, 6, named(f, "redstone_block"), "the redstone block wasn't set again")
+    check(power(f, level, 4, -60, 6) == 12, "the wire isn't powered again")
+    check(flag(f, level, 5, -60, 6, "lit"), "the lamp at the wire's end isn't lit")
+    set(mut level, 0, -60, 6, AIR_STATE, "the redstone block wasn't taken away again")
+    run(mut level, 4)
+    check(not flag(f, level, 5, -60, 6, "lit"), "the lamp didn't go out")
+    quiet(mut level, "the wire")
+    println("ok wire power")
+}
+
+fn main() {
+    off()
+    wire_draws()
+    torch_draws()
+    observer_draws()
+    multi_draws()
+    wire_power()
+    println("ok")
+}

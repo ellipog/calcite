@@ -20,9 +20,11 @@ import std.java.math.{pow}
 import world.analog_output.{LOOT_TO_COME, analog_output}
 import world.block_level.{BlockLevel, LAVA_FIZZ, SOUND_RECORDS, TORCH_BURNOUT, destroy_block, remove_block, update_output_signal}
 import world.containers.{items_at}
+import world.experimental_wire.{update_power_strength as experimental_power}
 import world.golem_building.{try_spawn_golem}
 import world.menu.{count_of, with_count}
 import world.level_writer.{UPDATE_LIMIT}
+import world.orientation.{Orientation, with_front_of}
 import world.pistons.{check_if_extend, fitting_base}
 import world.rails.{detector_placed, detector_tick, rail_neighbour_changed, rail_placed, rail_removed}
 import world.shelves.{powering_down, shelf_neighbour_changed, shelf_placed}
@@ -158,7 +160,7 @@ pub fn on_place<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L
         return
     }
     if kind == "RedstoneTorchBlock" {
-        torch_neighbours(mut level, block, x, y, z)
+        try torch_neighbours(f, mut level, state, x, y, z)
         return
     }
     if kind == "CopperBulbBlock" {
@@ -211,7 +213,7 @@ pub fn on_place<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L
         if f.block(old) == block {
             return
         }
-        try wire_power(f, mut level, state, x, y, z)
+        try update_power_strength(f, mut level, state, x, y, z, none, true)
         level.update_neighbours(x, y + 1, z, block)
         level.update_neighbours(x, y - 1, z, block)
         try wire_neighbours_of_wires(f, mut level, block, x, y, z)
@@ -306,7 +308,7 @@ pub fn after_removal<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: 
     }
     if kind == "RedstoneTorchBlock" {
         if not moved {
-            torch_neighbours(mut level, block, x, y, z)
+            try torch_neighbours(f, mut level, old, x, y, z)
         }
         return
     }
@@ -328,7 +330,7 @@ pub fn after_removal<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: 
         for d in 0..6 {
             level.update_neighbours(x + step_x(d), y + step_y(d), z + step_z(d), block)
         }
-        try wire_power(f, mut level, old, x, y, z)
+        try update_power_strength(f, mut level, old, x, y, z, none, false)
         try wire_neighbours_of_wires(f, mut level, block, x, y, z)
         return
     }
@@ -675,8 +677,9 @@ fn holds_nothing<L: BlockAccess>(level: L, x: i32, y: i32, z: i32) -> bool ! Thr
 }
 
 /// `BlockState.handleNeighborChanged`, its block's `neighborChanged`: what the block `state` at
-/// `x`, `y`, `z` does as the block `source` beside it changes, `moved` if a piston moved it.
-pub fn on_neighbour_changed<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool) ! Thrown {
+/// `x`, `y`, `z` does as the block `source` beside it changes, `moved` if a piston moved it, told
+/// with the orientation `o` the experimental redstone carries, none where there's none (CAL-704).
+pub fn on_neighbour_changed<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?) ! Thrown {
     let Env { facts: f, .. } = e
     let kind = f.neighbour_class(f.block(state))
     if kind == "BlockBehaviour" {
@@ -909,16 +912,22 @@ pub fn on_neighbour_changed<L: BlockAccess + BlockLevel + RandomSource>(e: Env, 
         return
     }
     if kind == "PistonHeadBlock" {
-        // Where it can stay, the piston it's out of told what changed (CAL-125).
+        // Where it can stay, the piston it's out of told what changed (CAL-125), with the
+        // orientation it was told with turned to face the piston, `withFront` (CAL-704).
         if try can_survive(e, level, state, x, y, z) {
             let d = opposite(try facing_of(f, state))
-            level.neighbour_changed(x + step_x(d), y + step_y(d), z + step_z(d), source)
+            level.neighbour_changed_with(x + step_x(d), y + step_y(d), z + step_z(d), source, with_front_of(o, d))
         }
         return
     }
     if kind == "RedstoneWireBlock" {
+        // Where the world has `redstone_experiments`, wire isn't told of other wire, as the
+        // experimental evaluator tells what it changes itself (CAL-704).
+        if source == f.ids.redstone_wire and level.redstone_experiments() {
+            return
+        }
         if try can_survive(e, level, state, x, y, z) {
-            try wire_power(f, mut level, state, x, y, z)
+            try update_power_strength(f, mut level, state, x, y, z, o, false)
         } else {
             level.drop_resources(f, state, x, y, z, none, none, none)
             _ = try remove_block(f, mut level, x, y, z)
@@ -1522,21 +1531,31 @@ fn reset_tilt<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L
 }
 
 // `ObserverBlock.updateNeighborsInFront` and `DiodeBlock`'s: the block behind it, the way it
-// faces away from, told it changed, then the blocks around that but the one back toward it.
+// faces away from, told it changed, then the blocks around that but the one back toward it, both
+// with the orientation `initialOrientation` draws first where the world has
+// `redstone_experiments`, facing that way, up for a diode's and as drawn for an observer's
+// (CAL-704).
 fn update_in_front<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
     let facing = try facing_of(f, state)
     let back = opposite(facing)
     let (fx, fy, fz) = (x + step_x(back), y + step_y(back), z + step_z(back))
     let block = f.block(state)
-    level.neighbour_changed(fx, fy, fz, block)
-    level.update_neighbours_except(fx, fy, fz, block, facing)
+    let up: i32? = if f.is_a(block, "ObserverBlock") { none } else { some(UP) }
+    let o = level.initial_orientation(some(back), up)
+    level.neighbour_changed_with(fx, fy, fz, block, o)
+    level.update_neighbours_except(fx, fy, fz, block, facing, o)
 }
 
 // `RedstoneTorchBlock.notifyNeighbors`: the blocks around each of the six beside it told, in
-// `Direction`'s order.
-fn torch_neighbours<L: BlockLevel>(level: mut L, block: u32, x: i32, y: i32, z: i32) {
+// `Direction`'s order, each with the orientation `randomOrientation` draws once first where the
+// world has `redstone_experiments`, up, facing away from a wall torch's wall, turned to face that
+// way, `withFront` (CAL-704).
+fn torch_neighbours<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+    let block = f.block(state)
+    let front: i32? = if f.is_a(block, "RedstoneWallTorchBlock") { some(opposite(try facing_of(f, state))) } else { none }
+    let o = level.initial_orientation(front, some(UP))
     for d in 0..6 {
-        level.update_neighbours(x + step_x(d), y + step_y(d), z + step_z(d), block)
+        level.update_neighbours_with(x + step_x(d), y + step_y(d), z + step_z(d), block, with_front_of(o, d))
     }
 }
 
@@ -1769,6 +1788,18 @@ fn comparator_sides<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, 
     let a = try control_input(f, r, x + step_x(cw), y, z + step_z(cw), cw, false, true)
     let b = try control_input(f, r, x + step_x(ccw), y, z + step_z(ccw), ccw, false, true)
     return a.max(b)
+}
+
+// `RedstoneWireBlock.updatePowerStrength` of the wire `state` at x, y, z, told with the
+// orientation `o`: where the world has `redstone_experiments`, a new
+// `ExperimentalRedstoneWireEvaluator`'s, shape updating the wires around it where
+// `shape_update_initial`; else the default evaluator's, which reads neither (CAL-704).
+fn update_power_strength<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, o: Orientation?, shape_update_initial: bool) ! Thrown {
+    if level.redstone_experiments() {
+        try experimental_power(f, mut level, x, y, z, o, shape_update_initial)
+        return
+    }
+    try wire_power(f, mut level, state, x, y, z)
 }
 
 // `DefaultRedstoneWireEvaluator.updatePowerStrength`: where the power the wire at x, y, z should
