@@ -110,14 +110,15 @@ import world.dispenser.{dispense_from}
 import world.uuids.{uuid_of}
 import world.drops.{DropLevel, award_experience, drop_block_resources, get_drops_at, pop_resource, spill_stack}
 import world.crafting.{Input as CraftInput, find as find_crafting, made_by, remaining as left_in_grid}
-import world.menu.{CHEST_MENU, count_of}
+import world.menu.{CHEST_MENU, count_of, map_post_processed}
 import chat.component.{Component}
 import world.recipes.{Recipes}
 import world.end_portal.{PortalMatch, exit_portal_match}
-import world.living.{Warding}
+import world.living.{Warding, random_teleport_spot}
+import world.movement.{MovementStates}
 import world.damage.{Damage}
 import world.maps.{MapData, MapLoan}
-import world.loot.{Drawless, Explored, ExploreAsk, Loot, LootParams, provider_enchanted, worn_amount, worn_immune}
+import world.loot.{Drawless, Explored, ExploreAsk, Loot, LootParams, provider_enchanted, worn_amount, worn_immune, LootEntity, context_int}
 import world.random_sequences.{RandomSequences, SequenceRandom}
 import world.containers.{Opening, Part, chest_parts, items_at, shulker_event, start_open, stop_open}
 import world.container_loot.{removed_loot, unpack_loot}
@@ -728,7 +729,7 @@ pub enum Dropped {
     /// A mob a dispenser's shears sheared, and the shears, `Shearable.shear` (CAL-378).
     Shear(i32, Tag)
     /// An armadillo a dispenser's brush brushed, `brushOffScute` (CAL-378).
-    Brush(i32)
+    Brush(i32, Tag)
     /// An entity whose leashes a dispenser's shears cut, `shearOffAllLeashConnections` (CAL-378).
     Cut(i32)
     /// A donkey or llama a dispenser put a chest on (CAL-378).
@@ -848,6 +849,8 @@ pub struct Level {
     // is to be finalized, for the server to make (CAL-368), whether it's a mob made whole already
     // (CAL-438), and whether a piece made it new, keeping its constructor's turn.
     placed_entities: List<(Tag, bool, bool, bool)> = List<(Tag, bool, bool, bool)>()
+    // The lecterns the last placements loaded a book onto, for the server to resolve (CAL-495).
+    placed_books: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
     // Each full chunk's `_WG` heightmaps, world surface then ocean floor, as a placement first
     // read them, which `LevelChunk.setBlockState` never updates after, so later placements read
     // them as they were till the chunk unloads (CAL-472).
@@ -1133,6 +1136,11 @@ pub struct Level {
     /// The item codecs, which the network lends while the block ticks run, for what a crafter
     /// crafts (CAL-338).
     pub items: ItemCodecs? = none
+    /// The maps there's data for, the next map ID and the maps a crafter made, the network giving
+    /// the first two while the block ticks run and making the last (CAL-495).
+    pub map_facts: List<(i32, i32, bool)> = List<(i32, i32, bool)>()
+    pub next_map: i32 = 0
+    pub made_maps: List<(i32, i32, bool)> = List<(i32, i32, bool)>()
     /// The item codecs as the network shares them, which a block entity's load reads (CAL-399).
     pub shared_items: Shared<ItemCodecs>? = none
     pub sequences: RandomSequences? = none
@@ -2686,6 +2694,29 @@ impl Level {
         if self.env == none {
             self.running.clear()
         }
+    }
+
+    // `map_post_processed` of what a crafter made, `stack`, with the maps the network gave the
+    // level, where it has the item codecs (CAL-495).
+    fn map_crafted(self, stack: Tag) -> (Tag?, (i32, i32, bool)?) {
+        let items = self.items else return (some(stack.copy()), none)
+        return map_post_processed(some(stack.copy()), items, self.map_facts, self.next_map)
+    }
+
+    /// Whether a tick of one of the blocks `blocks` is among the block ticks taken, as a dropper's
+    /// and a crafter's reach a container entity in front, `getEntityContainer`, and a crafter's
+    /// makes maps (CAL-495).
+    pub fn ticks_any_of(self, blocks: List<str>) -> bool {
+        let shared = self.env.copy() else return false
+        for t in self.running {
+            let name = shared.value.facts.codec.blocks.name(t.kind)
+            for b in blocks {
+                if name == b {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /// Runs the block ticks taken, until a command block's, which the network runs, whose place it
@@ -5915,6 +5946,13 @@ impl Level {
         return self.block_entity_at(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), BlockPos { x: x, y: y, z: z })
     }
 
+    /// Which block entity is at x, y, z, its turn of making there (CAL-430), none for one the
+    /// level read with its chunk or where there's none, as an `AdventureModePredicate` tells it
+    /// from another (CAL-495).
+    pub fn block_entity_made_at(self, x: i32, y: i32, z: i32) -> i64? {
+        return self.block_entity_made.get(BlockPos { x: x, y: y, z: z }.pack())
+    }
+
     /// The height of the column at `x`, `z` on the heightmap `kind`, one above the highest block
     /// it counts, `getHeight`, where its chunk is full (CAL-165).
     pub fn height_at(self, kind: i32, x: i32, z: i32) -> i32? {
@@ -7336,6 +7374,14 @@ impl Level {
         return out
     }
 
+    /// The lecterns the placements since the last ask loaded a book onto, in order, for the
+    /// server to resolve their books, `LecternBlockEntity.loadAdditional` (CAL-495).
+    pub fn take_placed_books(mut self) -> List<(i32, i32, i32)> {
+        let out = self.placed_books.copy()
+        self.placed_books.clear()
+        return out
+    }
+
     // The data `tag` of a block entity as a placing left it put in the one at x, y, z, all but
     // its type and place (CAL-362).
     fn keep_block_entity_data(mut self, x: i32, y: i32, z: i32, tag: own Tag) {
@@ -7359,6 +7405,10 @@ impl Level {
         // none and `trySaveLootTable` saves none (CAL-370).
         if given.contains("LootTable") {
             _ = tags.remove("Items")
+        }
+        // A lectern given a book has it resolved by the server, `resolveBook` (CAL-495).
+        if given.contains("Book") and tags.contains("id") and tags["id"] == Tag.Str(String("minecraft:lectern")) {
+            self.placed_books.push((x, y, z))
         }
         self.columns.block_entities[k].insert(pos, Tag.Compound(tags))
         self.touched(k)
@@ -9810,6 +9860,19 @@ impl Warding for Level {
         }
         return (out, missing)
     }
+
+    fn teleport_floor(self) -> i32? {
+        if self.env == none {
+            return none
+        }
+        return some(self.min_y())
+    }
+
+    fn teleport_spot(self, onto: BlockSet, avoids: BlockSet, border: (f64, f64, f64, f64), x: f64, y: f64, z: f64, width: f32, height: f32) -> (f64, f64, f64)? {
+        let env = self.env.copy() else return none
+        let Env { facts: f, .. } = env.value
+        return random_teleport_spot(f, MovementStates.new(f), self, onto, avoids, self.min_y(), border, x, y, z, width, height, false)
+    }
 }
 
 impl Rain for Level {
@@ -9890,6 +9953,21 @@ impl NavLevel for Level {
     // `getHeight`, where the chunk's full (D613).
     fn column_height(self, kind: i32, x: i32, z: i32) -> i32? {
         return self.height_at(kind, x, z)
+    }
+
+    // `ComposterBlock.addLayer`'s layers for a farmer's composting (CAL-495), with the world's
+    // loot where it's made, as `compost_layers` works them out for a player's and a hopper's.
+    fn compost_layers_by(self, f: Facts, compost: Tag, state: u32, x: i32, y: i32, z: i32, who: LootEntity, random: mut TapedRandom, missing: mut List<String>) -> i32? {
+        let shared = self.loot.copy() else return none
+        let Tag.Compound(m) = compost else return some(0)
+        if not m.contains("layers") {
+            return some(0)
+        }
+        let layers = m["layers"].copy()
+        let Tag.Str(name) = layers else return some(layers.number_int() ?? 0)
+        let key = if name.find(":") != none { name.copy() } else { "minecraft:{name}" }
+        let params = LootParams { origin: some((f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)), state: some(state), interacting: some(who.copy()) }
+        return some(context_int(shared.value, f, self, mut random, params, Tag.Str(key), mut missing))
     }
 }
 
@@ -10439,9 +10517,23 @@ impl BlockLevel for Level {
     fn crafter_recipe(self, grid: List<Tag?>) -> (usize, Tag?, List<Tag?>)? {
         let recipes = self.recipes.copy() else return none
         let items = self.items else return none
-        let input = CraftInput.of(3, 3, grid.copy())
+        var input = CraftInput.of(3, 3, grid.copy())
+        // The maps' scales, which extending a map reads, `MapExtendingRecipe.matches` with the
+        // level's map data (CAL-495).
+        for (id, scale, _) in self.map_facts {
+            input.map_scales.push((id, scale))
+        }
         let at = find_crafting(recipes.value, input, items) else return none
         return some((recipes.value.crafting[at].at, made_by(recipes.value, at, input, items), left_in_grid(recipes.value, input, items)))
+    }
+
+    fn crafted_by_system(mut self, stack: Tag) -> Tag {
+        let (out, made) = self.map_crafted(stack)
+        if let m = made {
+            self.next_map += 1
+            self.made_maps.push(m)
+        }
+        return out ?? stack.copy()
     }
 
     fn crafter_spawn(mut self, x: f64, y: f64, z: f64, stack: own Tag, vx: f64, vy: f64, vz: f64, cx: i32, cy: i32, cz: i32, recipe: usize, grid: List<Tag?>) {
@@ -11122,8 +11214,8 @@ impl BlockLevel for Level {
         self.dropped_heard.push(self.events.len())
     }
 
-    fn add_brush(mut self, id: i32) {
-        self.dropped.push(Dropped.Brush(id))
+    fn add_brush(mut self, id: i32, tool: own Tag) {
+        self.dropped.push(Dropped.Brush(id, tool))
         self.dropped_heard.push(self.events.len())
     }
 

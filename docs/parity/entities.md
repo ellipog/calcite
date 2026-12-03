@@ -6,7 +6,7 @@ Every row was checked in Calcite's code. Entity types Calcite runs in full are l
 |---|---|---|---|
 | **Markers, interactions and displays** | | | |
 | **Tameables** | | | |
-| `TeleportRandomlyConsumeEffect.apply` for a fox riding something | A fox riding something as it eats chorus fruit reports `Shown.Missing` instead of getting off and teleporting. Vanilla's `stopRiding` puts it where it gets off, `dismountVehicle`, partway through its tick, and its tries start from there; Calcite works out where a mob gets off only as the next entity's tick begins. | src/world/mob.calx (`fox_teleport`) | s |
+| `TeleportRandomlyConsumeEffect.apply` for a mob riding something | A mob riding something as it eats chorus fruit draws its tries after the first around where it rode, not where it gets off. Vanilla's `stopRiding` puts it where it gets off, `dismountVehicle`, after its first try is drawn, and the rest start from there; Calcite works out where a mob gets off only as the next entity's tick begins. | src/world/mob.calx (`mob_teleport_randomly`) | s |
 | **Golems and helpers** | | | |
 | **Villagers and traders** | | | |
 | `AssignProfessionFromJobSite`, `Villager.releasePoi` and `GoToPotentialJobSite.stop` where another dimension's POI chunk isn't read | A villager taking a profession at a job site in another dimension gets no profession, and a ticket given back there (`ReleasePoi`) is dropped, each with a `Missing` notice, when that level hasn't read the chunk's POIs, which vanilla reads then. | src/server/network.calx (`poi_type_in`, `release_poi_in`) | xs |

@@ -72,8 +72,11 @@ pub fn dispense_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: 
     }
     let at = slot else {
         level.level_event(DISPENSER_FAIL, x, y, z, 0)
-        // Its `BLOCK_ACTIVATE`, of its own state, made by no one (CAL-654).
-        try post(f, mut level, String("minecraft:block_activate"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(state))
+        // A dispenser's `BLOCK_ACTIVATE`, of its own state, made by no one (CAL-654); a
+        // dropper's none, as `DropperBlock.dispenseFrom` posts none (CAL-495).
+        if not dropper {
+            try post(f, mut level, String("minecraft:block_activate"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(state))
+        }
         return
     }
     let stack = slots[at].copy() ?? Tag.End
@@ -130,9 +133,10 @@ pub fn dispense_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: 
             left = with_count(stack, count_of(some(stack.copy())) - 1)
         } else if id == "minecraft:tnt" {
             // TNT's, an `OptionalDispenseItemBehavior`: with the game rule `tnt_explodes` on,
-            // primed in front, as `new PrimedTnt` makes it, with its sound, and one used; else it
-            // fails; a sulfur cube in front swallows it first, `SulfurCubeBlockDispenseItemBehavior`
-            // (CAL-402). Its event, either way, and its smoke.
+            // primed in front, as `new PrimedTnt` makes it, with its sound and `ENTITY_PLACE` there
+            // (CAL-654), `dispense_tnt`, and one used; else it fails; a sulfur cube in front
+            // swallows it first, `SulfurCubeBlockDispenseItemBehavior` (CAL-402). Its event, either
+            // way, and its smoke.
             if level.tnt_rule() and swallow_into(mut level, x + step_x(front), y + step_y(front), z + step_z(front), stack.copy()) {
                 // A sulfur cube in front swallows it first (CAL-402).
                 level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
@@ -302,13 +306,18 @@ pub fn dispense_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: 
             }
         } else if let kind = egg_kind(level, stack, id.copy()) {
             // `SpawnEggItemBehavior`: its mob spawned in front, `EntityType.spawn`, moved down
-            // unless the dispenser faces up, one used; its click and smoke. In peaceful a monster
-            // spawns too, `create` not asking, and is gone at its first look at despawning
-            // (CAL-378).
-            let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-            level.add_egg(kind, stack.copy(), tx, ty, tz, front != UP)
-            try dispensed_event(f, mut level, "minecraft:entity_place", x, y, z)
-            left = with_count(stack, count_of(some(stack.copy())) - 1)
+            // unless the dispenser faces up, one used, and its `ENTITY_PLACE` at the dispenser
+            // (CAL-654); its click and smoke. In peaceful a type kept from it isn't made, `create`
+            // null, and the egg's kept with no `ENTITY_PLACE` (CAL-495), as a player's never is,
+            // `createNothing` (CAL-528).
+            if kind == "minecraft:player" or (level.difficulty() == 0 and not_in_peaceful(kind.copy())) {
+                left = some(stack.copy())
+            } else {
+                let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+                level.add_egg(kind, stack.copy(), tx, ty, tz, front != UP)
+                try dispensed_event(f, mut level, "minecraft:entity_place", x, y, z)
+                left = with_count(stack, count_of(some(stack.copy())) - 1)
+            }
             level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
             level.level_event(DISPENSER_SMOKE, x, y, z, front)
         } else if own_named(id.copy()) {
@@ -528,7 +537,7 @@ fn brush<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x
     var success = false
     for at in shearables_in(ts, block) {
         if ts[at].brushable {
-            level.add_brush(ts[at].id)
+            level.add_brush(ts[at].id, stack.copy())
             success = true
             break
         }
@@ -559,9 +568,9 @@ fn worn_by<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L,
 // x, y, z facing `front` (CAL-378): placed in front, `BlockItem.place` with a
 // `DirectionalPlaceContext`, where what's there can be replaced, facing the dispenser's way, or up
 // where the block under it isn't air, set with flags 11, heard placed by all from its middle, its
-// sound type's place sound at half again its volume and 0.8 its pitch, and one used; not where a
-// living entity's in the way, and its block entity given the stack's components (CAL-399). Its
-// click or its failure's, and its smoke.
+// sound type's place sound at half again its volume and 0.8 its pitch, and one used; not where
+// something that blocks building is in the way (CAL-495), and its block entity given the stack's
+// components (CAL-399). Its click or its failure's, and its smoke.
 fn place_shulker_box<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, id: String) -> Tag? ! Thrown {
     let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
     let block = try f.named_block(id.trim_prefix("minecraft:"))
@@ -779,7 +788,10 @@ fn charge_anchor<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fact
     if f.is_a(f.block(there), String("RespawnAnchorBlock")) {
         let charges = f.get_int(there, "charges") ?? 0
         if charges != 4 {
-            _ = level.set_block_limited(tx, ty, tz, try f.with_int(there, String("charges"), charges + 1), 3, UPDATE_LIMIT)
+            let charged = try f.with_int(there, String("charges"), charges + 1)
+            _ = level.set_block_limited(tx, ty, tz, charged, 3, UPDATE_LIMIT)
+            // `charge`'s `BLOCK_CHANGE` of its new state, before its sound (CAL-495).
+            try post(f, mut level, String("minecraft:block_change"), f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, EventSource {}, some(charged))
             level.play_sound(tx, ty, tz, String("block.respawn_anchor.charge"), 1.0f32, 1.0f32)
             left = with_count(stack, count_of(some(stack.copy())) - 1)
         } else {
@@ -977,6 +989,18 @@ fn egg_kind<L: BlockLevel + DropLevel>(level: L, stack: Tag, id: String) -> Stri
     }
     let Tag.Str(kind) = data["id"] else return none
     return some(kind.copy())
+}
+
+// Whether the entity type `kind`, a whole ID, isn't allowed in peaceful, `EntityTypes`'
+// `notInPeaceful` (CAL-495).
+fn not_in_peaceful(kind: String) -> bool {
+    let names: List<str> = ["blaze", "bogged", "breeze", "cave_spider", "creaking", "creeper", "drowned", "elder_guardian", "enderman", "endermite", "evoker", "ghast", "giant", "guardian", "hoglin", "husk", "illusioner", "magma_cube", "parched", "phantom", "piglin_brute", "pillager", "ravager", "silverfish", "skeleton", "slime", "spider", "stray", "vex", "vindicator", "warden", "witch", "wither", "wither_skeleton", "zoglin", "zombie", "zombie_villager", "zombified_piglin"]
+    for n in names {
+        if kind == "minecraft:{n}" {
+            return true
+        }
+    }
+    return false
 }
 
 // Whether the item `id` has a behavior of its own, `DISPENSER_REGISTRY`'s, of those Calcite
