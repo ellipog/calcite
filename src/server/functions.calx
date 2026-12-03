@@ -20,9 +20,14 @@ import pack.resources.{Resources}
 import registry.tags.{TagFiles, read_tag_files}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
-import server.commands.{ExecuteEnd, Failure, ItemAction, ItemFrom, Parsed, parse_in}
+import server.commands.{ExecuteEnd, Failure, ItemAction, ItemFrom, LootSource, Parsed, parse_in}
 import server.log.{Entry}
 import std.text.utf8.{decode_lossy}
+import world.digging.{kept_mixed, stamped_kept}
+import world.loot.{command_read}
+
+// How many instances of a macro function are kept, `MacroFunction.MAX_CACHE_ENTRIES`.
+const MACRO_CACHE: usize = 8
 
 /// The world's packs' functions as their files hold them, each by its ID with its text, the top
 /// pack's, and the files of their tags, for the server to read once its commands are ready
@@ -74,6 +79,10 @@ pub struct Function {
     /// A macro function's parameters, `macroArguments`: each variable its lines name, in the order
     /// they first name them.
     pub parameters: List<String>
+    /// A macro function's last instances, `MacroFunction.cache`: each by its arguments' values,
+    /// with the reading its macro lines were read in, the least lately made or used first
+    /// (CAL-665).
+    pub instances: List<(List<String>, i64)> = List<(List<String>, i64)>()
 }
 
 impl Function {
@@ -95,8 +104,9 @@ pub enum FunctionLine {
 
 /// The function `id` read from its file's `text` against the tree `t` at `level`, or why it
 /// can't be, the exception vanilla's `fromLines` throws as Java writes it, its class then its
-/// message; a failure's message is in `lang`.
-pub fn read_function(id: Identifier, text: String, t: Tree, types: Registry, level: i32, lang: Language) -> Function ! String {
+/// message; a failure's message is in `lang`. `reading` is which reading of the files this is,
+/// which the loot tables and item modifiers its commands give whole are decoded in (CAL-665).
+pub fn read_function(id: Identifier, text: String, t: Tree, types: Registry, level: i32, lang: Language, reading: i64) -> Function ! String {
     let lines = file_lines(text)
     var out = Function { id: id.copy(), lines: List<Parsed>(), template: List<FunctionLine>(), parameters: List<String>() }
     var i: usize = 0
@@ -155,7 +165,8 @@ pub fn read_function(id: Identifier, text: String, t: Tree, types: Registry, lev
         }
         match parse_in(t, line.copy(), level, types) {
             ok(read) => {
-                let p = stamped(read, (i64(string_hash(id.to_string())) << 24) | i64.wrap(number))
+                let stamp = (i64(string_hash(id.to_string())) << 24) | i64.wrap(number)
+                let p = stamped(read, stamp, kept_mixed(reading, stamp))
                 out.template.push(FunctionLine.Plain(p.copy(), line.copy()))
                 out.lines.push(p)
                 out.texts.push(line.copy())
@@ -173,10 +184,13 @@ pub fn read_function(id: Identifier, text: String, t: Tree, types: Registry, lev
     return out
 }
 
-// The command `p` of a function file with each item it makes stamped `stamp`, as the file read
-// once keeps its components' values, which the stacks it makes share: `give`'s, `item`'s
-// `replace`, `fill` and `override` `with`, and what `execute` runs (CAL-612).
-fn stamped(p: own Parsed, stamp: i64) -> Parsed {
+/// The command `p` of a function file with each item it makes stamped `stamp`, as the file read
+/// once keeps its components' values, which the stacks it makes share: `give`'s, `item`'s
+/// `replace`, `fill` and `override` `with`, and what `execute` runs (CAL-612); and each loot table
+/// and item modifier it gives whole decoded as it's read, `command_read`, `at` which reading of
+/// it this is: `loot`'s table, `item modify`'s modifier and the one `item ... from` changes its
+/// stacks by (CAL-665). A typed command, read for its run alone, has the stamp 0.
+pub fn stamped(p: own Parsed, stamp: i64, at: i64) -> Parsed {
     return match p {
         Parsed.Give(who, input, count) => {
             var given = input
@@ -188,7 +202,17 @@ fn stamped(p: own Parsed, stamp: i64) -> Parsed {
             given.stamp = stamp
             Parsed.Item(ItemAction.Set(word, target, slots, ItemFrom.With(given, count)))
         },
-        Parsed.Execute(steps, ExecuteEnd.Run(run)) => Parsed.Execute(steps, ExecuteEnd.Run(Box(stamped(run.value.copy(), stamp)))),
+        Parsed.Item(ItemAction.Set(word, target, slots, ItemFrom.From(source, from, md))) => {
+            let read = match md {
+                some(m) => some(command_read(m, at)),
+                none => none,
+            }
+            Parsed.Item(ItemAction.Set(word, target, slots, ItemFrom.From(source, from, read)))
+        },
+        Parsed.Item(ItemAction.Modify(target, slots, md)) => Parsed.Item(ItemAction.Modify(target, slots, command_read(md, at))),
+        Parsed.Loot(target, LootSource.Table(table)) => Parsed.Loot(target, LootSource.Table(command_read(table, at))),
+        Parsed.Loot(target, LootSource.Fish(table, place, tool)) => Parsed.Loot(target, LootSource.Fish(command_read(table, at), place, tool)),
+        Parsed.Execute(steps, ExecuteEnd.Run(run)) => Parsed.Execute(steps, ExecuteEnd.Run(Box(stamped(run.value.copy(), stamp, at)))),
         other => other,
     }
 }
@@ -200,11 +224,14 @@ fn stamped(p: own Parsed, stamp: i64) -> Parsed {
 /// read against `t` at `level`, `commands.function.error.parse` where it can't be, its
 /// message in `lang`; a plain function of those and its commands, whose ID is the macro
 /// function's with `/` and the hash of its parameters' names after it, `substituteAndParse`'s
-/// `keys.hashCode()`, as a `debug function` trace shows it (CAL-712). Vanilla keeps the last
-/// eight it made of each, `MacroFunction.cache`, so a call with the same arguments as one of those
-/// runs the lines it read then, whose items share their components' values; Calcite reads them
-/// again each time (CAL-665).
-pub fn instantiate(f: Function, arguments: Tag, t: Tree, types: Registry, level: i32, lang: Language) -> Function ! Component {
+/// `keys.hashCode()`, as a `debug function` trace shows it (CAL-712).
+///
+/// `f` keeps the last eight instances it made, `MacroFunction.cache` (CAL-665): one made with
+/// the same values before is the same instance, moved last, `getAndMoveToLast`, its macro lines
+/// read with the reading they were read in, so the items and loot they make share their
+/// predicates as its commands decoded once do; else the least lately used is let go,
+/// `removeFirst`, before the lines are read with `fresh`, and the instance is kept once they read.
+pub fn instantiate(f: mut Function, arguments: Tag, t: Tree, types: Registry, level: i32, lang: Language, fresh: i64) -> Function ! Component {
     let id = Component.literal(f.id.to_string())
     let Tag.Compound(given) = arguments else fail Component.translatable("commands.function.error.missing_arguments", [id])
     var values = List<String>()
@@ -214,32 +241,51 @@ pub fn instantiate(f: Function, arguments: Tag, t: Tree, types: Registry, level:
         }
         values.push(macro_value(given[p]))
     }
+    var reading = fresh
+    var cached = false
+    for k in 0..f.instances.len() {
+        if f.instances[k].0 == values {
+            let hit = f.instances.remove(k)
+            reading = hit.1
+            f.instances.push(hit)
+            cached = true
+            break
+        }
+    }
+    if not cached and f.instances.len() >= MACRO_CACHE {
+        _ = f.instances.remove(0)
+    }
     let made_id = Identifier { namespace: f.id.namespace.copy(), path: "{f.id.path}/{names_hash(f.parameters)}" }
     var out = Function { id: made_id, lines: List<Parsed>(), template: List<FunctionLine>(), parameters: List<String>() }
-    for line in f.template {
-        match line {
+    for i in 0..f.template.len() {
+        match f.template[i] {
             FunctionLine.Plain(p, text) => {
                 out.lines.push(p.copy())
                 out.texts.push(text.copy())
             },
             FunctionLine.Macro(segments, places) => {
                 var command = String()
-                for i in 0..places.len() {
-                    command.push_str(segments[i])
-                    command.push_str(values[places[i]])
+                for j in 0..places.len() {
+                    command.push_str(segments[j])
+                    command.push_str(values[places[j]])
                 }
                 if segments.len() > places.len() {
                     command.push_str(segments[segments.len() - 1])
                 }
                 match parse_in(t, command.copy(), level, types) {
                     ok(p) => {
-                        out.lines.push(p)
+                        // Stamped apart from a file's lines, whose stamps are under 2^55.
+                        let at = kept_mixed(reading, i64.wrap(i))
+                        out.lines.push(stamped(p, stamped_kept(at), at))
                         out.texts.push(command.copy())
                     },
                     err(e) => fail Component.translatable("commands.function.error.parse", [id, Component.literal(command), Component.literal(exception_message(e, lang))]),
                 }
             },
         }
+    }
+    if not cached {
+        f.instances.push((values, reading))
     }
     return out
 }

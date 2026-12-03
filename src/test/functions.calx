@@ -6,10 +6,15 @@ module test.functions
 
 import chat.component.{Argument, Component, Contents}
 import chat.language.{Language}
-import command.dispatcher.{entity_types}
+import command.dispatcher.{ResourceNames, Tree, entity_types}
 import nbt.snbt.{parse as parse_snbt}
+import nbt.tag.{HIDDEN, Tag}
+import registry.components.{ItemCodecs}
+import registry.loot_tables.{LootCodecs}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
 import resources.identifier.{Identifier}
-import server.commands.{full_tree}
+import server.commands.{LootSource, Parsed, full_tree}
 import server.functions.{Function, instantiate, macro_value, read_function}
 
 fn check(got: String, want: String, what: String) {
@@ -21,7 +26,7 @@ fn check(got: String, want: String, what: String) {
 // The function `t:f` with the file's text, or the exception it can't be read for.
 fn function_of(text: String) -> Function ! String {
     let id = Identifier { namespace: String("t"), path: String("f") }
-    return try read_function(id, text, full_tree(), entity_types(), 2, Language.empty())
+    return try read_function(id, text, full_tree(), entity_types(), 2, Language.empty(), 1)
 }
 
 // How many commands the function `t:f` with the file's text has, or for a macro function how many
@@ -50,7 +55,7 @@ fn shown(f: Function) -> String {
 // The macro function `t:f` with the file's text made with the arguments in SNBT: how many commands
 // it has, or why it can't be made, its key and its arguments' text.
 fn made_with(text: String, arguments: str) -> String {
-    let f = match function_of(text) {
+    var f = match function_of(text) {
         ok(f) => f,
         err(_) => panic("{text} doesn't read"),
     }
@@ -58,7 +63,7 @@ fn made_with(text: String, arguments: str) -> String {
         ok(t) => t,
         err(_) => panic("{arguments} doesn't read"),
     }
-    return match instantiate(f, given, full_tree(), entity_types(), 2, Language.empty()) {
+    return match instantiate(mut f, given, full_tree(), entity_types(), 2, Language.empty(), 1) {
         ok(made) => shown(made),
         err(c) => reason(c),
     }
@@ -66,11 +71,92 @@ fn made_with(text: String, arguments: str) -> String {
 
 // The ID of the macro function `t:f` with the file's text made with the arguments in SNBT.
 fn made_id(text: String, arguments: str) -> String {
-    let f = function_of(text)!
+    var f = function_of(text)!
     let given = parse_snbt(String(arguments))!
-    return match instantiate(f, given, full_tree(), entity_types(), 2, Language.empty()) {
+    return match instantiate(mut f, given, full_tree(), entity_types(), 2, Language.empty(), 1) {
         ok(made) => made.id.to_string(),
         err(c) => reason(c),
+    }
+}
+
+// Every command, with the codecs items and loot tables given whole are read with, of the built-in
+// registries, and no loot tables of the world's own.
+fn loot_tree() -> Tree {
+    var t = full_tree()
+    let tables = Registry.new(Identifier { namespace: String("minecraft"), path: String("loot_table") }, false)
+    t.resources.push(ResourceNames { registry: String("minecraft:loot_table"), names: List<Identifier>() })
+    t.loot = some(Shared(LootCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries(), reloadable: [tables] }))))
+    t.items = some(Shared(ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+    return t
+}
+
+// The function `t:f` with the file's text read against `tree` in the `reading`th reading of the
+// files, which must read.
+fn function_in(tree: Tree, text: String, reading: i64) -> Function {
+    let id = Identifier { namespace: String("t"), path: String("f") }
+    return match read_function(id, text.copy(), tree, entity_types(), 2, Language.empty(), reading) {
+        ok(f) => f,
+        err(why) => panic("{text} doesn't read: {why}"),
+    }
+}
+
+// The stamp of the item the `n`th command of `f` made with the arguments in SNBT gives, and the
+// number the `set_components` of the loot table it rolls is marked with, each 0 where there's
+// none; `f`'s instance made against `tree` with `fresh` where it isn't kept.
+fn stamps_of(f: mut Function, tree: Tree, arguments: String, fresh: i64, n: usize) -> (i64, i64) {
+    let given = match parse_snbt(arguments.copy()) {
+        ok(t) => t,
+        err(_) => panic("{arguments} doesn't read"),
+    }
+    let made = match instantiate(mut f, given, tree, entity_types(), 2, Language.empty(), fresh) {
+        ok(m) => m,
+        err(c) => panic("{arguments}: {reason(c)}"),
+    }
+    return (give_stamp(made.lines[n]), loot_stamp(made, n))
+}
+
+// The stamp of the item `p` gives, or 0.
+fn give_stamp(p: Parsed) -> i64 {
+    return match p {
+        Parsed.Give(_, input, _) => input.stamp,
+        _ => 0,
+    }
+}
+
+// The number the `set_components` of the loot table the `n`th command of `f` rolls is marked
+// with, or 0.
+fn loot_stamp(f: Function, n: usize) -> i64 {
+    let Parsed.Loot(_, LootSource.Table(table)) = f.lines[n] else return 0
+    return marked_in(table)
+}
+
+// The number under `HIDDEN` in `t` or what it holds, first found, or 0.
+fn marked_in(t: Tag) -> i64 {
+    match t {
+        Tag.Compound(m) => {
+            if let v = m.find(HIDDEN) {
+                if let Tag.Long(n) = v {
+                    return n
+                }
+            }
+            for (_, v) in m {
+                let n = marked_in(v)
+                if n != 0 {
+                    return n
+                }
+            }
+            return 0
+        },
+        Tag.List(list) => {
+            for v in list {
+                let n = marked_in(v)
+                if n != 0 {
+                    return n
+                }
+            }
+            return 0
+        },
+        _ => return 0,
     }
 }
 
@@ -129,6 +215,42 @@ fn main() {
     // 128 + 'b') + "mode".hashCode().
     check(made_id(String("$say $(a)"), "\{a:1\}"), "t:f/128", "a made function's ID")
     check(made_id(macro.copy(), "\{a:1,b:2,mode:creative\}"), "t:f/3483137", "a made function's ID of three parameters")
+    // A macro function keeps its last eight instances by their values, `MacroFunction.cache`:
+    // made again with the same values, its macro lines are read as they were, so the items they
+    // give and the loot they roll share their predicates, and with others anew; the least lately
+    // used is let go as a ninth is made. Its plain lines keep the file's reading (CAL-665).
+    let looted = loot_tree()
+    let rolled = "loot give @s loot \{pools:[\{rolls:1,entries:[\{type:\"minecraft:item\",name:\"minecraft:stone\",modifier:\{type:\"minecraft:set_components\",components:\{\"minecraft:can_place_on\":\{nbt:\{CustomName:\"$(n)\"\}\}\}\}\}]\}]\}"
+    let given = "give @s stone[can_place_on=\{nbt:\{CustomName:\"$(n)\"\}\}]"
+    var giver = function_in(looted.copy(), "{given.replace("$(n)", "Box")}\n${given}\n${rolled}", 1)
+    let a = String("\{n:a\}")
+    let b = String("\{n:b\}")
+    let (first, first_loot) = stamps_of(mut giver, looted.copy(), a.copy(), 100, 1)
+    let (again, again_loot) = stamps_of(mut giver, looted.copy(), a.copy(), 101, 1)
+    let (other, other_loot) = stamps_of(mut giver, looted.copy(), b.copy(), 102, 1)
+    check("{first == again} {first == other} {first != 0}", "true false true", "a macro line's item stamped as its instance was")
+    let (_, rolled_first) = stamps_of(mut giver, looted.copy(), a.copy(), 103, 2)
+    let (_, rolled_other) = stamps_of(mut giver, looted.copy(), b.copy(), 104, 2)
+    check("{first_loot == 0} {again_loot == 0} {other_loot == 0} {rolled_first != 0} {rolled_first == rolled_other}", "true true true true false", "a macro line's loot read as its instance was")
+    let (plain, _) = stamps_of(mut giver, looted.copy(), a.copy(), 105, 0)
+    let (plain_other, _) = stamps_of(mut giver, looted.copy(), b.copy(), 106, 0)
+    check("{plain == plain_other} {plain == first} {plain != 0}", "true false true", "a plain line keeps the file's stamp")
+    for k in 0..6 {
+        _ = stamps_of(mut giver, looted.copy(), "\{n:c{k}\}", 200 + i64(k), 1)
+    }
+    let (a_kept, _) = stamps_of(mut giver, looted.copy(), a.copy(), 300, 1)
+    _ = stamps_of(mut giver, looted.copy(), String("\{n:c6\}"), 301, 1)
+    let (b_new, _) = stamps_of(mut giver, looted.copy(), b.copy(), 302, 1)
+    let (a_still, _) = stamps_of(mut giver, looted.copy(), a.copy(), 303, 1)
+    check("{a_kept == first} {b_new == other} {a_still == first} {giver.instances.len()}", "true false true 8", "the least lately used let go")
+    // A loot table a function file's command gives whole, decoded as the file's read, its
+    // `set_components` marked by which reading and command it is (CAL-665).
+    let table = rolled.replace("$(n)", "Box")
+    let read_once = function_in(looted.copy(), "{table}\n{table}", 1)
+    let read_again = function_in(looted.copy(), table.copy(), 1)
+    let reloaded = function_in(looted.copy(), table.copy(), 2)
+    let one = loot_stamp(read_once, 0)
+    check("{one != 0} {one == loot_stamp(read_once, 1)} {one == loot_stamp(read_again, 0)} {one == loot_stamp(reloaded, 0)}", "true false true false", "a function's own loot table marked by its reading and line")
     // Values as `stringify` writes them.
     check(value("1"), "1", "an int")
     check(value("2b"), "2", "a byte")

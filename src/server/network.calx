@@ -73,7 +73,7 @@ import server.configuration.{Configuration, strip_color, update_tags}
 import server.layout.{Layout, Placed}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, Heard, Level, LevelEvent, LightChanges, LevelParticles, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, region_about, section_key}
 import server.link.{FileRead, InPass, Input, Link, Report}
-import server.functions.{Function, FunctionFiles, instantiate, read_function}
+import server.functions.{Function, FunctionFiles, instantiate, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, WorkGate, gate_ack, gated}
 import server.log.{Entry, Look}
 import server.pregen.{Choice, Run, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
@@ -11921,6 +11921,15 @@ impl Network {
         self.joins += 1
         con.player = Player { entity_id: id, x: con.prepare.x, y: con.prepare.y, z: con.prepare.z, y_rot: y_rot, x_rot: x_rot, last_seen: LastSeenValidator.new(), chat_spam: chat_spam, command_spam: command_spam, data: saved_data, mode: mode, previous_mode: previous, abilities: kept, level: self.access.level(profile.id), joined: self.joins, sender: ChunkSender.with_rate(self.world.settings.chunk_send_cap, self.world.settings.chunk_send_multiplier, self.world.settings.chunk_send_boost).in_batches(self.world.settings.chunk_send_batches), dim: con.prepare.dim, selected: selected, inventory: inventory, ender: ender, attributes: attributes, worn: unworn(), old_attributes: old_attributes, entity_data: player_data(), random: some(random) }
         con.player.last_action = millis(self.now)
+        // Their stacks decoded, as `readAdditionalSaveData` reads their inventory and ender
+        // chest, their predicates new, which the halves of one they split before they act share
+        // (CAL-665).
+        self.mark_carried(mut con)
+        for i in 0..con.player.ender.items.len() {
+            if wants_mark(con.player.ender.items[i]) {
+                con.player.ender.items[i] = self.adventure_kept.marked(con.player.ender.items[i].copy())
+            }
+        }
         // Their statistics, as `getPlayerStats` makes them with the player, before their
         // advancements: their file found, `locateStatsFile`, and read, then all marked to be sent,
         // `markAllDirty`, as `placeNewPlayer` marks them (CAL-164).
@@ -14918,6 +14927,9 @@ impl Network {
         // `ContainerInput.BY_ID`, whose IDs out of range are `PICKUP`'s.
         let input = if c.input >= 0 and c.input <= 6 { c.input } else { 0 }
         let who = clicker(con)
+        // What they carry with predicates of their own where it has none yet, so the halves a
+        // click splits a stack into share them (CAL-665).
+        self.mark_carried(mut con)
         let taken = self.items.take() else return true
         var menu = con.player.menu.copy()
         menu.suppress()
@@ -16500,7 +16512,17 @@ impl Network {
         let input = if c.input >= 0 and c.input <= 6 { c.input } else { 0 }
         let who = clicker(con)
         self.ready_menu_maps(con)
+        // What they carry, and the container's stacks, with predicates of their own where they
+        // have none yet, as a block entity's were decoded as it loaded, so the halves a click
+        // splits one into share them, the container's saved with it as the click changes it
+        // (CAL-665).
+        self.mark_carried(mut con)
         var slots = self.container_slots(con)
+        for i in 0..slots.container.len() {
+            if wants_mark(slots.container[i]) {
+                slots.container[i] = self.adventure_kept.marked(slots.container[i].copy())
+            }
+        }
         let had_book = lectern and slots.container.len() > 0 and slots.container[0] != none
         var open = con.player.container.take() else return true
         let resync = c.state_id != open.state
@@ -16972,7 +16994,11 @@ impl Network {
             some(r) => r.copy(),
             none => return none,
         }
-        let made = Shared(Loot.new(shared))
+        var fresh_loot = Loot.new(shared)
+        // A reading of its own, as each reload decodes the tables and item modifiers again, their
+        // `set_components` predicates new (CAL-665).
+        fresh_loot.epoch = self.adventure_kept.fresh()
+        let made = Shared(fresh_loot)
         self.loot = some(made.copy())
         return some(made)
     }
@@ -36841,6 +36867,9 @@ impl Network {
                     state = codecs.state_of(tag["inBlockState"].copy())
                 }
             }
+            // Its stack decoded, its predicates new, which the stack it's picked up as shares,
+            // `getPickupItem` (CAL-665).
+            item = self.adventure_kept.marked(item)
             let hits = self.hits_blocks(item.copy())
             if let a = Arrow.loaded_trident(id, seed, tag, item.copy(), weapon, state, 0, mut lines) {
                 var arrow = a
@@ -36874,6 +36903,10 @@ impl Network {
                     state = codecs.state_of(tag["inBlockState"].copy())
                 }
             }
+            // Its stack decoded, its predicates new, apart from its own `can_break`, and shared
+            // by the stack it's picked up as, `getPickupItem`, which takes what TNT it primed
+            // tested into the inventory (CAL-665).
+            item = self.adventure_kept.marked(item)
             // A spectral arrow (CAL-214), read as an arrow is, with its duration.
             // What its weapon does as it hits a block, `hitBlockEnchantmentEffects` (CAL-493).
             let hits = self.hits_blocks(weapon.copy())
@@ -37229,6 +37262,9 @@ impl Network {
                 stack = codecs.stack(tag["Item"], true)
             }
         }
+        // Its stack decoded, its predicates new, which the parts it's split into share, as a
+        // player picks up some of it or it's merged (CAL-665).
+        stack = self.adventure_kept.marked(stack)
         self.entity_ids += 1
         let id = self.entity_ids
         let seed = self.entity_seed(id)
@@ -37532,6 +37568,8 @@ impl Network {
                     stack = codecs.stack(m["Item"], true)
                 }
             }
+            // Decoded again, `Entity.load`, its predicates new (CAL-665).
+            stack = self.adventure_kept.marked(stack)
             _ = t.load_onto(m, stack, mut lines)
             t.body.uuid = uuid
             empty = t.is_empty()
@@ -37601,6 +37639,8 @@ impl Network {
             // An arrow, a spectral arrow or a trident, its loyalty its stack's (CAL-165).
             var t = lent
             let uuid = t.body.uuid
+            // Its stack decoded again, `Entity.load`, its predicates new (CAL-665).
+            shot_item = self.adventure_kept.marked(shot_item)
             _ = t.load_onto(m, shot_item.copy(), shot_weapon, shot_state, 0, mut lines)
             if t.trident {
                 self.trident_loyalty(d, shot_item ?? trident_item(), mut t)
@@ -59999,8 +60039,11 @@ impl Network {
         let set = self.commands.take() else return
         let level = source.level
         match parse_in(set.tree, input.copy(), level, set.types) {
-            ok(p) => {
+            ok(typed) => {
                 self.commands = some(set)
+                // The loot tables and item modifiers it gives whole decoded for this run alone,
+                // what each makes in it sharing their predicates (CAL-665).
+                let p = stamped(typed, 0, self.adventure_kept.fresh())
                 self.run_parsed(source, p, signed, input)
             },
             err(f) => {
@@ -60623,8 +60666,10 @@ impl Network {
     // first, `postReload`.
     fn read_functions(mut self) {
         self.functions_read = true
-        // The commands read again, each item they make with predicates of its own (CAL-612).
+        // The commands read again, each item they make with predicates of its own (CAL-612), and
+        // each loot table and item modifier they give whole (CAL-665).
         self.adventure_kept.forget_stamps()
+        let reading = self.adventure_kept.fresh()
         self.ready_commands()
         let set = self.commands.take() else return
         var texts = JavaHashMap<Identifier, String>()
@@ -60633,7 +60678,7 @@ impl Network {
         }
         var names = Registry.new(Identifier { namespace: String("minecraft"), path: String("function") }, false)
         for (id, text) in texts {
-            match read_function(id.copy(), text.copy(), set.tree, set.types, self.function_level, self.lang) {
+            match read_function(id.copy(), text.copy(), set.tree, set.types, self.function_level, self.lang, reading) {
                 ok(f) => {
                     names.add(id.copy(), none)
                     self.functions.push(f)
@@ -63044,7 +63089,11 @@ impl Network {
             let set = self.commands.take() else return
             var made: Function? = none
             var why: Component? = none
-            match instantiate(self.functions[f], arguments, set.tree, set.types, self.function_level, self.lang) {
+            // A reading for its macro lines where it's an instance not kept (CAL-665).
+            let fresh = self.adventure_kept.fresh()
+            let level = self.function_level
+            let lang = self.lang.copy()
+            match instantiate(mut self.functions[f], arguments, set.tree, set.types, level, lang, fresh) {
                 ok(instance) => made = some(instance),
                 err(reason) => why = some(reason),
             }

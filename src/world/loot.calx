@@ -28,7 +28,7 @@ import command.item_test.{ALWAYS, COUNT_IN, HAS, HOLDS, ITEM_IN, ITEM_IS, ItemTe
 import java.number.{parse_int}
 import nbt.path.{compare_nbt, parse as parse_path}
 import nbt.snbt.{parse_compound}
-import nbt.tag.{Accounter, Tag, read_any}
+import nbt.tag.{Accounter, HIDDEN, Tag, read_any}
 import math.mth.{round_float, table_cos, table_sin}
 import random.source.{RandomSource}
 import registry.components.{ItemCodecs}
@@ -41,7 +41,7 @@ import world.block_level.{BlockLevel}
 import world.collision.{Aabb}
 import world.crafting.{dye_name, mixed_dyes}
 import world.damage.{damage_tag_names}
-import world.digging.{java_int, nbt_holds, properties_match, value_effect}
+import world.digging.{java_int, keeps_test, kept_id, kept_mixed, nbt_holds, properties_match, stamped_kept, value_effect}
 import world.effects.{ActiveEffect, effect_facts, effect_id, effect_names, potion_effects}
 import world.enchanting.{Enchanting, enchanting_of, upgrade}
 import world.flowing.{liquid_of}
@@ -80,6 +80,9 @@ pub struct Loot {
     // Each registry's place among the reloadable ones, and its entries' places by name.
     places: List<usize?>
     names: List<JavaHashMap<String, usize>>
+    /// Which reading of the data this is, new each time it's read again, as a reload decodes the
+    /// tables and item modifiers again, each `set_components`'s predicates new (CAL-665).
+    pub epoch: i64 = 0
 }
 
 impl Loot {
@@ -408,11 +411,14 @@ pub struct LootEntity {
 }
 
 // A stack as loot makes it, `ItemStack`: its item, its count, which a modifier can take to 0 and
-// back again, and its components as a patch of its item's, as `ItemStack.CODEC` writes them.
+// back again, and its components as a patch of its item's, as `ItemStack.CODEC` writes them; and
+// the number of its adventure predicates, `world.digging`'s `AdventureKept`, which its copies
+// keep, as they keep its component values, where it has one (CAL-665).
 struct Stack {
     id: String
     count: i32
     patch: JavaHashMap<String, Tag>
+    kept: i64? = none
 }
 
 impl Stack {
@@ -420,8 +426,10 @@ impl Stack {
         return Stack { id: id.copy(), count: 1, patch: JavaHashMap<String, Tag>() }
     }
 
-    // `ItemStack.CODEC`'s form of a stack, or none for `ItemStack.EMPTY`.
+    // `ItemStack.CODEC`'s form of a stack, or none for `ItemStack.EMPTY`, with the number of its
+    // predicates where it has one.
     fn from(t: Tag?) -> Stack? {
+        let kept = kept_id(t.copy())
         let given = t else return none
         let Tag.Compound(m) = given else return none
         if not m.contains("id") {
@@ -441,7 +449,7 @@ impl Stack {
                 patch = c.copy()
             }
         }
-        return some(Stack { id: id, count: count, patch: patch })
+        return some(Stack { id: id, count: count, patch: patch, kept: kept })
     }
 
     // `isEmpty`.
@@ -449,7 +457,8 @@ impl Stack {
         return self.count <= 0 or self.id == "minecraft:air"
     }
 
-    // The stack as `ItemStack.CODEC` writes it, none where it's empty.
+    // The stack as `ItemStack.CODEC` writes it, none where it's empty, with the number of its
+    // predicates, which nothing writes.
     fn tag(self) -> Tag? {
         if self.empty() {
             return none
@@ -460,7 +469,15 @@ impl Stack {
         if not self.patch.is_empty() {
             m.insert(String("components"), Tag.Compound(self.patch.copy()))
         }
+        if let n = self.kept {
+            m.insert(String(HIDDEN), Tag.Long(n))
+        }
         return some(Tag.Compound(m))
+    }
+
+    // A copy of it with `count` of it, `copyWithCount`, its predicates' number kept.
+    fn with_count(self, count: i32) -> Stack {
+        return Stack { id: self.id.copy(), count: count, patch: self.patch.copy(), kept: self.kept }
     }
 
     // Its component `name`, a whole ID: its patch's, none where its patch takes it away, or
@@ -597,7 +614,18 @@ pub fn roll_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: 
     var out = List<Tag?>()
     var r = Roll { missing: missing.copy(), visited: List<String>() }
     var made = List<Stack>()
-    table_items(loot, f, level, mut random, params, mut r, table, name, [], mut made)
+    // One of the world's tables as it was decoded once, its `set_components` predicates told
+    // apart by its ID; a command's own was decoded with the command, `command_read` (CAL-665).
+    var read: Tag? = none
+    if let n = name.copy() {
+        if stamps_any(table) {
+            read = some(stamped(table.copy(), named_read(loot.epoch, "table", n)))
+        }
+    }
+    match read {
+        some(t) => table_items(loot, f, level, mut random, params, mut r, t, name, [], mut made),
+        none => table_items(loot, f, level, mut random, params, mut r, table, name, [], mut made),
+    }
     for s in made {
         let most = loot.items.max_stack_size(s.tag() ?? Tag.End).max(1)
         if s.count < most {
@@ -606,7 +634,7 @@ pub fn roll_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: 
         }
         var count = s.count
         while count > 0 {
-            var copy = Stack { id: s.id.copy(), count: count.min(most), patch: s.patch.copy() }
+            var copy = s.with_count(count.min(most))
             count -= copy.count
             out.push(copy.tag())
             copy.count = 0
@@ -617,6 +645,108 @@ pub fn roll_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: 
         missing.push(m.copy())
     }
     return Rolled { items: out, asks: r.asks.copy() }
+}
+
+/// A loot table or an item modifier a command gives whole, `t`, as its codec decodes it as the
+/// command's read, `at` which reading of the command that is (CAL-665): each `set_components`
+/// predicate in it marked with the number the stacks it makes share, as `stamped` marks the
+/// world's. One named by its ID is read as the world's is, as it's used.
+pub fn command_read(t: own Tag, at: i64) -> Tag {
+    if let Tag.Str(_) = t {
+        return t
+    }
+    return stamped(t, kept_mixed(at, text_hash(String("command"))))
+}
+
+// `t`, a loot table or an item modifier, as its codec decodes it once (CAL-665): each
+// `set_components` in it that sets a `can_break` or `can_place_on` keeping what it tests, as
+// `SetComponentsFunction` holds the predicate objects it decoded for every stack it makes, marked
+// under `HIDDEN` with the number they're kept by, from `at`, which reading it is, and its place
+// in it. Nothing else in it changes.
+fn stamped(t: own Tag, at: i64) -> Tag {
+    if not stamps_any(t) {
+        return t
+    }
+    match t {
+        Tag.Compound(m) => {
+            var out = m.copy()
+            if sets_kept(m) {
+                out.insert(String(HIDDEN), Tag.Long(stamped_kept(at)))
+                return Tag.Compound(out)
+            }
+            for (k, v) in m {
+                if stamps_any(v) {
+                    out.insert(k.copy(), stamped(v.copy(), kept_mixed(at, text_hash(k.copy()))))
+                }
+            }
+            return Tag.Compound(out)
+        },
+        Tag.List(list) => {
+            var out = List<Tag>()
+            for i in 0..list.len() {
+                out.push(stamped(list[i].copy(), kept_mixed(at, i64.wrap(i))))
+            }
+            return Tag.List(out)
+        },
+        other => return other,
+    }
+}
+
+// Whether `t` has a `set_components` that `stamped` marks.
+fn stamps_any(t: Tag) -> bool {
+    match t {
+        Tag.Compound(m) => {
+            if sets_kept(m) {
+                return true
+            }
+            for (_, v) in m {
+                if stamps_any(v) {
+                    return true
+                }
+            }
+            return false
+        },
+        Tag.List(list) => {
+            for v in list {
+                if stamps_any(v) {
+                    return true
+                }
+            }
+            return false
+        },
+        _ => return false,
+    }
+}
+
+// Whether the item modifier `m` is a `set_components` that sets a `can_break` or `can_place_on`
+// keeping what it tests, one with a predicate that reads a block entity.
+fn sets_kept(m: JavaHashMap<String, Tag>) -> bool {
+    if text_of(m, "type") != "minecraft:set_components" {
+        return false
+    }
+    let Tag.Compound(patch) = tag_field(m, "components") ?? Tag.End else return false
+    for (k, v) in patch {
+        let name = whole_name(k.copy())
+        if (name == "minecraft:can_break" or name == "minecraft:can_place_on") and keeps_test(v) {
+            return true
+        }
+    }
+    return false
+}
+
+// Which reading of the world's table or item modifier `name` this is, of the kind `kind`, in the
+// data read for the `epoch`th time (CAL-665).
+fn named_read(epoch: i64, kind: str, name: String) -> i64 {
+    return kept_mixed(kept_mixed(epoch, text_hash(String(kind))), text_hash(name))
+}
+
+// `text` hashed, 64-bit FNV-1a.
+fn text_hash(text: String) -> i64 {
+    var h = -3750763034362895579i64
+    for b in text.to_bytes() {
+        h = (h ^ i64(b)).wrapping_mul(1099511628211i64)
+    }
+    return h
 }
 
 /// What the enchantments on the weapon `stack` make of `amount`, `EnchantmentHelper.modifyDamage`
@@ -2452,7 +2582,9 @@ fn create<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, le
         match m["value"] {
             Tag.Str(id) => {
                 let nested = loot.table(id.copy()) else return
-                table_items(loot, f, level, mut random, params, mut roll, nested, some(id.copy()), through, mut out)
+                // As it was decoded once, by its ID (CAL-665).
+                let read = stamped(nested, named_read(loot.epoch, "table", id.copy()))
+                table_items(loot, f, level, mut random, params, mut roll, read, some(id.copy()), through, mut out)
             },
             other => table_items(loot, f, level, mut random, params, mut roll, other.copy(), none, through, mut out),
         }
@@ -2627,7 +2759,9 @@ fn modify<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, le
             }
             let named = loot.entry(MODIFIERS, id.copy()) else return s
             roll.visited.push(k.copy())
-            s = modify(loot, f, level, mut random, params, mut roll, s, named)
+            // As it was decoded once, by its ID (CAL-665).
+            let read = stamped(named, named_read(loot.epoch, "item_modifier", id.copy()))
+            s = modify(loot, f, level, mut random, params, mut roll, s, read)
             _ = roll.visited.pop()
             return s
         },
@@ -2972,8 +3106,22 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                     s.set(loot.items, whole_name(k.copy()), v.copy())
                 }
             }
+            // A `can_break` or `can_place_on` it sets is the predicate it decoded once, which
+            // every stack it sets it on shares, an equal one a stack had before or not, with
+            // what it last tested: the number `stamped` marked it with, else a new one (CAL-665).
+            let old_kept = s.kept
+            if sets_kept(m) {
+                s.kept = none
+                if let stamp = m.find(HIDDEN) {
+                    if let Tag.Long(n) = stamp {
+                        s.kept = some(n)
+                    }
+                }
+            }
+            // The old patch put back puts back the predicates it had.
             if not strictly_valid(loot.items, s) {
                 s.patch = old
+                s.kept = old_kept
             }
         }
     } else if kind == "minecraft:set_item" {
@@ -6532,7 +6680,7 @@ fn split_stack(loot: Loot, s: Stack) -> List<Stack> {
     var count = s.count
     while count > 0 {
         let n = count.min(most)
-        out.push(Stack { id: s.id.copy(), count: n, patch: s.patch.copy() })
+        out.push(s.with_count(n))
         count -= n
     }
     return out
@@ -6716,7 +6864,7 @@ fn bundle_insert(loot: Loot, held: mut List<Stack>, weight: (i64, i64), s: Stack
             joined.count += i32.wrap(n)
             held.insert(0, joined)
         },
-        none => held.insert(0, Stack { id: s.id.copy(), count: i32.wrap(n), patch: s.patch.copy() }),
+        none => held.insert(0, s.with_count(i32.wrap(n))),
     }
     return after
 }
