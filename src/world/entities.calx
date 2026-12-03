@@ -52,7 +52,7 @@ import world.boat.{Boat}
 import world.minecart.{CartMove, Minecart, cart_seat}
 import world.tnt.{PrimedTnt}
 import world.damage.{DamageTypes}
-import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motion_direction, horse_dismount, strider_dismount}
+import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motion_direction, cart_top_pose, horse_dismount, strider_dismount}
 import world.entity_data.{FALL_FLYING_FLAG, INVISIBLE_FLAG, POSE_ID, SHARED_FLAGS, STANDING, Value}
 import world.scoreboard.{Allegiance, RULE_ALWAYS, same_team, team_pushes}
 import world.effects.{ActiveEffect, HERO_OF_THE_VILLAGE}
@@ -318,10 +318,13 @@ impl FreeChicken {
 /// A player as an ender pearl of theirs asks after them, wherever they are,
 /// `findOwnerIncludingDeadPlayer` (D579): their UUID, and whether they're alive, `isAlive`; and
 /// their serial, the player a pearl putting its ticket again is among the pearls of (D580).
+/// Whether they've won the game and watch the credits, `wonGame`, out of their level so not
+/// alive, whose pearls stay (CAL-707).
 pub struct PearlOwner {
     pub uuid: (i64, i64)
     pub alive: bool
     pub serial: i64
+    pub won_game: bool = false
 }
 
 /// What an ender pearl that landed took of its owner, not a player, in their level, `pearl_take`
@@ -511,6 +514,14 @@ pub struct Entities {
     pub logical_top: i32? = none
     /// Its level's top, `getMaxY`, above which by more than 30 a wind charge bursts (CAL-182).
     pub max_y: i32 = 319
+    /// Whether its level's the End, `Level.END`, out of which a falling block going through any
+    /// portal lands as well, `forceTickAfterTeleportToDuplicate`, as its level sets it each tick
+    /// (CAL-707).
+    pub the_end: bool = false
+    /// The falling block that last went through a portal in its tick as it landed, as it was,
+    /// for its level to hurt what it fell on and land it where it was, which it's gone from by
+    /// then (CAL-707).
+    pub fell_away: List<FallingBlock> = List<FallingBlock>()
     /// Whether the level's nether portals may take what's in them where they lead,
     /// `isAllowedToEnterPortal`, which `allow_entering_nether_using_portals` says of the Nether,
     /// as its level sets it each tick, each entity told as it ticks (D578); and its end portals,
@@ -1026,6 +1037,21 @@ impl Entities {
         return match slot {
             Entity.Fireball(_) => true,
             _ => false,
+        }
+    }
+
+    /// Where the entity `id` is here and a projectile, `Projectile`, an arrow, a thrown item or a
+    /// fireball, whether it's on fire, `isOnFire` (CAL-700); else none.
+    pub fn projectile_fire_of(self, id: i32) -> bool? {
+        if not self.at.contains(id) {
+            return none
+        }
+        let slot = self.all[self.at[id]] else return none
+        return match slot {
+            Entity.Arrow(a) => some(a.body.burning(false)),
+            Entity.Thrown(t) => some(t.body.burning(false)),
+            Entity.Fireball(b) => some(b.body.burning(false)),
+            _ => none,
         }
     }
 
@@ -3408,6 +3434,17 @@ impl Entities {
         }
     }
 
+    /// The falling block `id` as it was as it went through a portal in its tick, `fell_away`,
+    /// kept for its level to deal its landing, till the next falling block ticks (CAL-707).
+    pub fn fell_away_of(self, id: i32) -> FallingBlock? {
+        for p in self.fell_away {
+            if p.body.id == id {
+                return some(p.copy())
+            }
+        }
+        return none
+    }
+
     /// Puts back a falling block `lend_falling` took out, as `give_back` puts back an item.
     pub fn give_back_falling(mut self, p: own FallingBlock) {
         let id = p.body.id
@@ -4802,7 +4839,8 @@ impl Entities {
                 if let (spot, pose) = cart_dismount(f, m, blocks, border, off.x, off.y, off.z, forward, width, heights, mover) {
                     return (spot, some(pose))
                 }
-                return ((off.x, off.top, off.z), none)
+                // On its top, in the first pose that fits under the ceiling there (CAL-700).
+                return ((off.x, off.top, off.z), cart_top_pose(f, m, blocks, off.x, off.z, off.top, heights))
             }
             if off.horse {
                 if let (spot, pose) = horse_dismount(f, m, blocks, border, off.x, off.z, off.bottom, off.top, off.yaw, off.width, off.left, width, heights, mover) {
@@ -7380,21 +7418,21 @@ impl Entities {
             },
             Entity.Fangs(p) => {
                 if ticks {
-                    self.tick_fangs(i, p, min_y, sounds.len())
+                    self.tick_fangs(i, p, f, t, blocks, min_y, fast_lava, mut sounds)
                 } else {
                     self.all[i] = some(Entity.Fangs(p))
                 }
             },
             Entity.Bolt(p) => {
                 if ticks {
-                    self.tick_bolt(i, p, min_y, sounds.len())
+                    self.tick_bolt(i, p, f, t, blocks, min_y, fast_lava, mut sounds)
                 } else {
                     self.all[i] = some(Entity.Bolt(p))
                 }
             },
             Entity.Omen(p) => {
                 if ticks {
-                    self.tick_omen(i, p, min_y, sounds.len())
+                    self.tick_omen(i, p, f, t, blocks, min_y, fast_lava, mut sounds)
                 } else {
                     self.all[i] = some(Entity.Omen(p))
                 }
@@ -7412,12 +7450,29 @@ impl Entities {
         return true
     }
 
-    // A lightning bolt's tick, at `i` (CAL-326), `LightningBolt.tick`, `heard` the sounds so far:
-    // what it does to the level, `Shown.Bolt`, which its level does after the sounds so far; gone
-    // once it has no flashes left.
-    fn tick_bolt(mut self, i: usize, bolt: own LightningBolt, min_y: i32, heard: usize) {
+    // The `SPLASH` of a splash coming into water as `body`'s base tick posted it, made by it, after
+    // the sounds so far, `heard`, as `doWaterSplashEffect` makes it (CAL-700).
+    fn post_splashes(mut self, body: mut Body, heard: usize) {
+        let by = EventSource { id: body.id, uuid: some(body.uuid), dampens: body.dampens }
+        var acts = List<Acted>()
+        var afters = List<usize>()
+        for (event, at) in body.take_posted() {
+            acts.push(Acted.GameEventBy((event.copy(), at, none, by)))
+            afters.push(heard)
+        }
+        if not acts.is_empty() {
+            self.keep_acted(body.id, body.bounding_box(), acts, afters)
+        }
+    }
+
+    // A lightning bolt's tick, at `i` (CAL-326), `LightningBolt.tick`, among `blocks`: its splash's
+    // `SPLASH` (CAL-700); what it does to the level, `Shown.Bolt`, which its level does after the
+    // sounds so far; gone once it has no flashes left.
+    fn tick_bolt<B: CollisionBlocks>(mut self, i: usize, bolt: own LightningBolt, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
         var p = bolt
-        let out = p.tick(min_y)
+        let out = p.tick(f, t, blocks, min_y, fast_lava, mut sounds)
+        let heard = sounds.len()
+        self.post_splashes(mut p.body, heard)
         let id = p.body.id
         if out.strike or out.flash or out.hits or out.gone {
             self.shown.push(Shown.Bolt(BoltDue { id: id, x: p.body.x, y: p.body.y, z: p.body.z, strike: out.strike, flash: out.flash, hits: out.hits, gone: out.gone, struck: p.struck.copy(), fires: p.fires, name: p.body.custom_name_tag() }))
@@ -7432,12 +7487,14 @@ impl Entities {
         }
     }
 
-    // An ominous item spawner's tick, at `i` (CAL-459), `OminousItemSpawner.tick`, `heard` the
-    // sounds so far: its warning and its drop, `Shown.Omen`, which its level does after the sounds
-    // so far; gone once it's dropped its item.
-    fn tick_omen(mut self, i: usize, omen: own OminousItemSpawner, min_y: i32, heard: usize) {
+    // An ominous item spawner's tick, at `i` (CAL-459), `OminousItemSpawner.tick`, among `blocks`:
+    // its splash's `SPLASH` (CAL-700); its warning and its drop, `Shown.Omen`, which its level does
+    // after the sounds so far; gone once it's dropped its item.
+    fn tick_omen<B: CollisionBlocks>(mut self, i: usize, omen: own OminousItemSpawner, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
         var p = omen
-        let out = p.tick(min_y)
+        let out = p.tick(f, t, blocks, min_y, fast_lava, mut sounds)
+        let heard = sounds.len()
+        self.post_splashes(mut p.body, heard)
         let id = p.body.id
         if out.warn or out.drop {
             let drop = if out.drop { p.item.copy() } else { none }
@@ -7453,12 +7510,14 @@ impl Entities {
         }
     }
 
-    // Fangs' tick, at `i` (CAL-200), `EvokerFangs.tick`, `heard` the sounds so far: their bite
-    // shown, entity event 4, and their bite, `Shown.Fanged`, which their level does, after the
-    // sounds so far; gone once their life's out.
-    fn tick_fangs(mut self, i: usize, fangs: own EvokerFangs, min_y: i32, heard: usize) {
+    // Fangs' tick, at `i` (CAL-200), `EvokerFangs.tick`, among `blocks`: their splash's `SPLASH`
+    // (CAL-700); their bite shown, entity event 4, and their bite, `Shown.Fanged`, which their
+    // level does, after the sounds so far; gone once their life's out.
+    fn tick_fangs<B: CollisionBlocks>(mut self, i: usize, fangs: own EvokerFangs, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
         var p = fangs
-        let out = p.tick(min_y)
+        let out = p.tick(f, t, blocks, min_y, fast_lava, mut sounds)
+        let heard = sounds.len()
+        self.post_splashes(mut p.body, heard)
         let id = p.body.id
         if out.bite {
             let b = p.body.bounding_box()
@@ -7557,13 +7616,28 @@ impl Entities {
         }
     }
 
-    // A boat's tick, at `i` (CAL-315): its own, `world.boat`'s, steered where its first rider's a
-    // player, `getControllingPassenger`, its drop where it breaks as the game rule `entity_drops`
-    // has it; then what its blocks did, kept, and a bubble column's lift or sink shown, its entity
-    // event; and 60 ticks under water, its riders let go, `ejectPassengers`. Last, what's about it
-    // taken in or pushed, `boat_pushes`.
+    // A boat's tick, at `i` (CAL-315): 60 ticks under water, its riders let go first,
+    // `ejectPassengers`, put where they get off before it moves (CAL-707); then its own,
+    // `world.boat`'s, steered where its first rider's a player, `getControllingPassenger`, its
+    // drop where it breaks as the game rule `entity_drops` has it; then what its blocks did, kept,
+    // and a bubble column's lift or sink shown, its entity event. Last, what's about it taken in
+    // or pushed, `boat_pushes`.
     fn tick_boat<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, i: usize, boat: own Boat, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var b = boat
+        if b.tick_status(f, m, blocks) and not b.body.passengers.is_empty() {
+            let id = b.body.id
+            self.all[i] = some(Entity.Boat(b))
+            self.eject(id, false)
+            self.seat_off(f, m, blocks)
+            let held = self.all[i].take() else return
+            match held {
+                Entity.Boat(again) => b = again,
+                other => {
+                    self.all[i] = some(other)
+                    return
+                },
+            }
+        }
         let steered = self.boat_steerer(b) != none
         // The player steering it moves its splash, `doWaterSplashEffect`'s
         // `getControllingPassenger`, as their motion is as its tick begins: their own tick's
@@ -7587,7 +7661,7 @@ impl Entities {
         // `restoreLeashFromSave` gets or makes as its leash ticks, for it to be tied to then, as a
         // mob's is; asked once (CAL-676). What it did so far kept first, its tick stopping there
         // till its level's made the knot, `boat_on` (CAL-680).
-        if let at = b.tick_start(f, m, t, lf.damage, blocks, min_y, fast_lava, self.entity_drops, mut sounds) {
+        if let at = b.tick_start(f, t, lf.damage, blocks, min_y, fast_lava, self.entity_drops, mut sounds) {
             let id = b.body.id
             self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
             b.acted.clear()
@@ -7620,8 +7694,8 @@ impl Entities {
     fn boat_on<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, i: usize, boat: own Boat, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
         var b = boat
         let steerer = self.boat_steerer(b)
-        let steered = steerer != none
-        let eject = b.tick_rest(f, m, t, lf.damage, blocks, self.entity_drops, steerer, mut sounds)
+        var steered = steerer != none
+        b.tick_rest(f, m, t, lf.damage, blocks, self.entity_drops, steerer, mut sounds)
         b.body.others.clear()
         // The happy ghast holding its leash by four points told, `notifyLeashHolder` (CAL-488).
         if let g = b.notifies_holder.take() {
@@ -7633,18 +7707,24 @@ impl Entities {
         self.keep_acted(id, bb, b.acted, b.acted_after)
         b.acted.clear()
         b.acted_after.clear()
-        if let ev = b.bubbled.take() {
-            self.shown.push(Shown.Event(ev))
-            self.shown_by.push(id)
-            self.shown_after.push(sounds.len())
-        }
+        let bubbled = b.bubbled.take()
         let key = section_key(b.body.x, b.body.y, b.body.z)
         let removed = b.body.removed
         let riders = not b.body.passengers.is_empty()
         self.all[i] = some(Entity.Boat(b))
         self.heard = sounds.len()
-        if eject and riders {
-            self.eject(id, false)
+        if let ev = bubbled {
+            // A column dragging it down lets its riders go before its event, put where they get
+            // off, `tickBubbleColumn`'s `ejectPassengers`, so no player steers it as it takes
+            // in what's about it (CAL-707).
+            if ev == 71i8 and riders {
+                self.eject(id, false)
+                self.seat_off(f, m, blocks)
+                steered = false
+            }
+            self.shown.push(Shown.Event(ev))
+            self.shown_by.push(id)
+            self.shown_after.push(sounds.len())
         }
         if removed {
             self.remove(id)
@@ -7678,6 +7758,12 @@ impl Entities {
         }
         let ticked = c.tick(f, m, t, lf.damage, blocks, min_y, intent, self.entity_drops, mut sounds)
         c.body.others.clear()
+        // A fall it landed from onto farmland, drawn for though it's never alive to trample it,
+        // `FarmlandBlock.fallOn` (CAL-700).
+        if let landed = c.body.farmland_fall.take() {
+            let (fell, _, _, _) = landed
+            _ = self.farmland_draw(fell)
+        }
         let id = c.body.id
         let bb = c.body.bounding_box()
         self.keep_acted_as(id, bb, true, c.acted, c.acted_after)
@@ -7706,7 +7792,7 @@ impl Entities {
             self.eject(id, false)
         }
         if ticked.push and self.carts_experimental {
-            self.cart_pushes_new(id, lf, f, blocks, players)
+            self.cart_pushes_new(id, lf, f, blocks, codecs, players)
         } else if ticked.push {
             self.cart_pushes(id, lf, f, blocks, players)
         }
@@ -7734,10 +7820,11 @@ impl Entities {
     // entities taken in, `cart_takes_near`; but with a loot table of its own, where one of them
     // would be put in, alive with something in it, its level's to make its loot first, as its
     // first slot's read, `getItem`'s `unpackChestVehicleLootTable(null)`, then take them in
-    // (CAL-490).
+    // (CAL-490). Not where it took something in already this tick, `consumedItemThisFrame`
+    // (CAL-700).
     fn hopper_cart_takes<B: CollisionBlocks, S: StackSizes>(mut self, id: i32, f: Facts, blocks: B, codecs: S) {
         let c = self.lend_cart(id) else return
-        let takes = c.is_hopper() and c.enabled and not c.body.removed
+        let takes = c.is_hopper() and c.enabled and not c.body.removed and not c.consumed
         let (x, y, z) = (c.body.x, c.body.y, c.body.z)
         let bb = c.body.bounding_box()
         let looted = c.loot_table != none
@@ -7775,7 +7862,26 @@ impl Entities {
             }
             return
         }
-        _ = self.cart_takes_near(id, codecs)
+        if self.cart_takes_near(id, codecs) != none {
+            self.cart_consumed(id)
+        }
+    }
+
+    /// That the hopper minecart `id` took something in this tick, `consumedItemThisFrame`, so
+    /// tries no more till its next (CAL-700).
+    pub fn cart_consumed(mut self, id: i32) {
+        var c = self.lend_cart(id) else return
+        c.consumed = true
+        self.give_back_cart(c)
+    }
+
+    /// Whether the hopper minecart `id` took something in this tick, `consumedItemThisFrame`
+    /// (CAL-700).
+    pub fn cart_has_consumed(self, id: i32) -> bool {
+        return match self.all[self.at[id]] {
+            some(Entity.Cart(c)) => c.consumed,
+            _ => false,
+        }
     }
 
     /// The item entities the hopper minecart `id` takes in, `suckInItems` (CAL-388): those in its
@@ -7971,43 +8077,24 @@ impl Entities {
     }
 
     // `NewMinecartBehavior.pushAndPickupEntities` of the minecart `id` (CAL-315), after its tick
-    // rather than after each of its moves: a rideable minecart with no rider takes in the first
-    // that will ride it of what may be pushed within 0.2 across of its box but players, iron
-    // golems, minecarts and what rides already, `pickupEntities`. Then where it hit something as
-    // it moved, what's within a hair of its box is pushed off it, `pushEntities`: for a rideable
-    // one what may be pushed that's a player, an iron golem, a minecart or a rider, or anything
-    // where it has a rider; for another, the minecarts that don't ride it.
-    fn cart_pushes_new<B: CollisionBlocks + EntityTicking>(mut self, id: i32, lf: LivingFacts, f: Facts, blocks: B, players: List<Follower>) {
-        let me = self.body_at(id) else return
-        let bb = me.bounding_box()
+    // from where each of its moves left it, as nothing else moves while it ticks (CAL-707): a
+    // rideable minecart with no rider takes in what will ride it, `cart_picks_up`. Then where it
+    // hit something as it moved, what's within a hair of its box is pushed off it,
+    // `pushEntities`: for a rideable one what may be pushed that's a player, an iron golem, a
+    // minecart or a rider, or anything where it has a rider; for another, the minecarts that
+    // don't ride it. A hopper minecart's steps along its track each try to take in, `step`
+    // (CAL-700).
+    fn cart_pushes_new<B: CollisionBlocks + EntityTicking, S: StackSizes>(mut self, id: i32, lf: LivingFacts, f: Facts, blocks: B, codecs: S, players: List<Follower>) {
         let rideable = match self.all[self.at[id]] {
             some(Entity.Cart(c)) => c.rideable(),
             _ => false,
         }
-        if rideable and me.passengers.is_empty() {
-            let hit = Aabb { min_x: bb.min_x - 0.2, min_y: bb.min_y, min_z: bb.min_z - 0.2, max_x: bb.max_x + 0.2, max_y: bb.max_y, max_z: bb.max_z + 0.2 }
-            for other in self.found(hit, id, 8 | BOATS) {
-                let pushable = if self.is_boat(other) { true } else { self.mob_pushable(other, none, lf, f, blocks) }
-                if not pushable {
-                    continue
-                }
-                let golem = self.is_mob(other) and self.mob(other).species == IRON_GOLEM
-                let empty = match self.body_at(id) {
-                    some(b) => b.passengers.is_empty(),
-                    none => false,
-                }
-                if not golem and empty and self.vehicle_of(other) == none {
-                    if self.start_riding(other, id, false) {
-                        break
-                    }
-                }
-            }
-        }
-        // Each move of its own that collided pushes from where it was then, its motion and
-        // facing then; a step along its track sets its own motion after, so what the push did
-        // to it is gone (CAL-315).
+        // Each move of its own takes in from where it was then, and, where it collided, pushes
+        // from there, its motion and facing then; a step along its track sets its own motion
+        // after, so what the push did to it is gone (CAL-315). None made, it takes in nothing, as
+        // a minecart still on its track doesn't move (CAL-707).
         let moves = match self.all[self.at[id]] {
-            some(Entity.Cart(c)) => c.collided.copy(),
+            some(Entity.Cart(c)) => c.moved.copy(),
             _ => List<CartMove>(),
         }
         for mv in moves {
@@ -8021,7 +8108,24 @@ impl Entities {
             c.body.vz = mv.vz
             c.body.y_rot = mv.y_rot
             self.give_back_cart(c)
-            self.cart_pushes_from(id, rideable, lf, f, blocks, players)
+            if mv.step {
+                // `MinecartHopper.makeStepAlongTrack`: a hopper minecart tries to take in from
+                // where each step along its track left it, `tryConsumeItems` (CAL-700).
+                self.hopper_cart_takes(id, f, blocks, codecs)
+            } else {
+                let took = self.cart_picks_up(id, rideable, lf, f, blocks)
+                if mv.collided {
+                    let pushed = self.cart_pushes_from(id, rideable, lf, f, blocks, players)
+                    if took and not pushed {
+                        // `AbstractMinecart.move`: having taken in what it ran into, it moves on
+                        // as far as it was going, there and then, before the rest of its tick,
+                        // which its level can't do after it.
+                        self.shown.push(Shown.Missing(String("A minecart that took in what it collided with moving on, `AbstractMinecart.move`")))
+                        self.shown_by.push(id)
+                        self.shown_after.push(self.heard)
+                    }
+                }
+            }
             var back = self.lend_cart(id) else return
             let (kx, ky, kz, kvx, kvy, kvz, kr) = kept
             let (pvx, pvy, pvz) = (back.body.vx - mv.vx, back.body.vy - mv.vy, back.body.vz - mv.vz)
@@ -8041,11 +8145,42 @@ impl Entities {
         }
     }
 
+    // `NewMinecartBehavior.pickupEntities` of the minecart `id` where it is (CAL-315): a rideable
+    // one with no rider takes in the first that will ride it of what may be pushed within 0.2
+    // across of its box but players, iron golems, minecarts and what rides already; whether it
+    // took one in.
+    fn cart_picks_up<B: CollisionBlocks + EntityTicking>(mut self, id: i32, rideable: bool, lf: LivingFacts, f: Facts, blocks: B) -> bool {
+        let me = self.body_at(id) else return false
+        if not rideable or not me.passengers.is_empty() {
+            return false
+        }
+        let bb = me.bounding_box()
+        let hit = Aabb { min_x: bb.min_x - 0.2, min_y: bb.min_y, min_z: bb.min_z - 0.2, max_x: bb.max_x + 0.2, max_y: bb.max_y, max_z: bb.max_z + 0.2 }
+        for other in self.found(hit, id, 8 | BOATS) {
+            let pushable = if self.is_boat(other) { true } else { self.mob_pushable(other, none, lf, f, blocks) }
+            if not pushable {
+                continue
+            }
+            let golem = self.is_mob(other) and self.mob(other).species == IRON_GOLEM
+            let empty = match self.body_at(id) {
+                some(b) => b.passengers.is_empty(),
+                none => false,
+            }
+            if not golem and empty and self.vehicle_of(other) == none {
+                if self.start_riding(other, id, false) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     // What the minecart `id` pushes where it is, its box a hair wider, as
-    // `NewMinecartBehavior.pushEntities` has it (CAL-315).
-    fn cart_pushes_from<B: CollisionBlocks + EntityTicking>(mut self, id: i32, rideable: bool, lf: LivingFacts, f: Facts, blocks: B, players: List<Follower>) {
-        let after = self.body_at(id) else return
+    // `NewMinecartBehavior.pushEntities` has it (CAL-315); whether it pushed anything.
+    fn cart_pushes_from<B: CollisionBlocks + EntityTicking>(mut self, id: i32, rideable: bool, lf: LivingFacts, f: Facts, blocks: B, players: List<Follower>) -> bool {
+        let after = self.body_at(id) else return false
         let near = after.bounding_box().inflate(1.0e-7, 1.0e-7, 1.0e-7)
+        var pushed = false
         if rideable {
             let ridden = not after.passengers.is_empty()
             for other in self.found(near, id, 8 | BOATS | CARTS | PLAYERS) {
@@ -8060,6 +8195,7 @@ impl Entities {
                         }
                         if pb.intersects(near.min_x, near.min_y, near.min_z, near.max_x, near.max_y, near.max_z) {
                             self.pushed_off_cart(other, id, p.x, p.z, lf, f, blocks)
+                            pushed = true
                         }
                     }
                     continue
@@ -8072,9 +8208,10 @@ impl Entities {
                 if golem or self.is_cart(other) or ridden or self.vehicle_of(other) != none {
                     let ob = self.body_at(other) else continue
                     self.pushed_off_cart(other, id, ob.x, ob.z, lf, f, blocks)
+                    pushed = true
                 }
             }
-            return
+            return pushed
         }
         for other in self.found(near, id, CARTS) {
             if after.passengers.contains(other) {
@@ -8082,7 +8219,9 @@ impl Entities {
             }
             let ob = self.body_at(other) else continue
             self.pushed_off_cart(other, id, ob.x, ob.z, lf, f, blocks)
+            pushed = true
         }
+        return pushed
     }
 
     // `other.push(cart)`, `other` at `ox`, `oz`, pushing itself off the minecart `cart` (CAL-315):
@@ -8467,8 +8606,10 @@ impl Entities {
 
     // A falling block's tick, at `i` (CAL-243): its own, `world.falling_block`'s, in a world from
     // `min_y` to `max_y`, then what its blocks did, kept, and its landing shown, for its level to
-    // land or drop it, `Shown.Fell`.
+    // land or drop it, `Shown.Fell`. Gone through a portal as it landed, it's kept as it was in
+    // `fell_away` for that (CAL-707).
     fn tick_falling<B: CollisionBlocks + Rain + Gateways>(mut self, i: usize, falling: own FallingBlock, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, min_y: i32, sounds: mut List<EntitySound>) {
+        self.fell_away.clear()
         var p = falling
         let block = f.block(p.state)
         let air = f.is_air(p.state)
@@ -8482,7 +8623,7 @@ impl Entities {
             }
             self.landing = kept
         }
-        p.tick(f, m, t, blocks, air, concrete, min_y, self.max_y, mut sounds)
+        p.tick(f, m, t, blocks, air, concrete, self.the_end, min_y, self.max_y, mut sounds)
         if let landed = p.body.farmland_fall.take() {
             let (fell, _, _, _) = landed
             _ = self.farmland_draw(fell)
@@ -8491,10 +8632,12 @@ impl Entities {
         self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
         p.acted.clear()
         p.acted_after.clear()
+        var lands = false
         if let hurt = p.hurt.take() {
             self.shown.push(Shown.FallingHurt(hurt))
             self.shown_by.push(id)
             self.shown_after.push(sounds.len())
+            lands = true
         }
         if let fell = p.fell.take() {
             self.shown.push(Shown.Fell(fell))
@@ -8503,9 +8646,13 @@ impl Entities {
             if not p.body.passengers.is_empty() {
                 self.landing.push(id)
             }
+            lands = true
         }
         let key = section_key(p.body.x, p.body.y, p.body.z)
         let removed = p.body.removed
+        if lands and p.body.moved_away {
+            self.fell_away.push(p.copy())
+        }
         self.all[i] = some(Entity.Falling(p))
         self.heard = sounds.len()
         if removed {
@@ -8873,13 +9020,14 @@ impl Entities {
         var p = thrown
         // `ThrownEnderpearl.tick`'s first (D579): the chunk it's in, and its owner, a player
         // wherever they are; one whose owner's dead goes where `ender_pearls_vanish_on_death`
-        // has it, its tick passed over.
+        // has it, its tick passed over, but not while they watch the credits, `wonGame`
+        // (CAL-707).
         let (cx, cz) = (i32.saturate(p.body.x.floor()) >> 4, i32.saturate(p.body.z.floor()) >> 4)
         var pearl_owner: PearlOwner? = none
         if p.pearl {
             pearl_owner = self.pearl_owner_of(p.owner)
             if let o = pearl_owner {
-                if not o.alive and self.pearls_vanish {
+                if not o.alive and not o.won_game and self.pearls_vanish {
                     p.body.removed = true
                 }
             }
@@ -8908,9 +9056,8 @@ impl Entities {
             // A firework rocket's own tick, `FireworkRocketEntity.tick` (CAL-214):
             // `Projectile.tick`'s and `baseTick` first, its motion sped up, and what it hits along
             // that; then its move, then its hit, then its turn, its launch and its life, bursting
-            // past its lifetime. Where it burst as it hit, vanilla bursts it again past its
-            // lifetime, seen by no one then, which Calcite doesn't, as what its explosions hurt is
-            // said missing.
+            // past its lifetime. One gone already, as it burst as it hit, bursts again past its
+            // lifetime, `explode` with no `isRemoved` asked, seen by no one then (CAL-707).
             // One stuck to a player, found among `players`, boosts them where they glide, their
             // motion its level's to set, `Shown.Boosted`, and doesn't move itself.
             let owner = self.owner_of(p.owner, players)
@@ -8948,8 +9095,9 @@ impl Entities {
             } else {
                 self.rocket_hit(mut p, f, m, blocks, players, hit, sounds.len())
             }
-            if p.rocket_end(mut sounds) and not p.body.removed {
-                self.burst(mut p, f, m, blocks, players, sounds.len())
+            if p.rocket_end(mut sounds) {
+                let seen = not p.body.removed
+                self.burst(mut p, f, m, blocks, players, seen, sounds.len())
             }
         } else if p.bobber and not p.body.removed {
             // A fishing hook's own tick, `FishingHook.tick` (CAL-214): its owner, a player among
@@ -9173,14 +9321,14 @@ impl Entities {
         let landed = p.snowball_hit(f, hit, state) else return
         let land = land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, hit, (p.way.bx, p.way.by, p.way.bz), state)
         if landed.entity != none {
-            self.burst(mut p, f, m, blocks, players, heard)
+            self.burst(mut p, f, m, blocks, players, true, heard)
             p.acted.push(land)
             p.acted_after.push(heard)
             return
         }
         p.rocket_inside(f, state, heard)
         if p.explosions > 0 {
-            self.burst(mut p, f, m, blocks, players, heard)
+            self.burst(mut p, f, m, blocks, players, true, heard)
         }
         if let s = p.struck(f, state) {
             self.struck_shown(mut p.acted, mut p.acted_after, p.body.id, p.body.bounding_box(), s, heard)
@@ -9192,7 +9340,8 @@ impl Entities {
     // `FireworkRocketEntity.explode` of the rocket `p` (CAL-214): what blocks did that its level's
     // to do first; then its burst, `Shown.Burst`, with what its explosions hurt, `rocket_hurts`,
     // for its level to send and deal, after `heard` of its tick's sounds; and it's gone, `discard`.
-    fn burst<B: CollisionBlocks>(mut self, p: mut ThrownItem, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, heard: usize) {
+    // Its event 17 is `seen` only while it's here, not as it bursts again gone (CAL-707).
+    fn burst<B: CollisionBlocks>(mut self, p: mut ThrownItem, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, seen: bool, heard: usize) {
         let id = p.body.id
         self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
         p.acted.clear()
@@ -9202,7 +9351,7 @@ impl Entities {
             name = some(p.body.extras["CustomName"].copy())
         }
         let hurts = self.rocket_hurts(p, f, m, blocks, players)
-        self.shown.push(Shown.Burst(RocketBurst { id: id, uuid: p.body.uuid, name: name, owner: p.owner, at: (p.body.x, p.body.y, p.body.z), hurts: hurts }))
+        self.shown.push(Shown.Burst(RocketBurst { id: id, uuid: p.body.uuid, name: name, owner: p.owner, at: (p.body.x, p.body.y, p.body.z), hurts: hurts, seen: seen }))
         self.shown_by.push(id)
         self.shown_after.push(heard)
         p.body.removed = true
@@ -12632,6 +12781,8 @@ impl Entities {
                 Acted.Check => Shown.Check,
                 Acted.Redirected(r) => Shown.Redirected(r),
                 Acted.Destroyed(d) => Shown.Destroyed(d),
+                Acted.Crits((x, y, z)) => Shown.Spread(Spread { particle: String("minecraft:crit"), x: x, y: y, z: z, count: 15, dx: 0.2, dy: 0.2, dz: 0.2, speed: 0.0 }),
+                Acted.PassedFall(p) => Shown.PassedFall(p),
             }
             self.shown.push(shown)
             self.shown_by.push(id)

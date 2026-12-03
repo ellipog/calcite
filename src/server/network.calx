@@ -116,7 +116,7 @@ import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
 import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKING, VaultConfig, VaultServer, VaultShared}
 import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, names_entity}
-import world.currents.{InFluids, fluids_seen_in, push as current_push}
+import world.currents.{InFluids, fluids_seen_in, normalize, push as current_push}
 import world.damage.{damage_tag_names, Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FIRE, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
 import world.knot.{LeashKnot}
@@ -17147,6 +17147,29 @@ impl Network {
             self.projectile_spawned(d, id, shot.stack.copy(), none)
             return some(id)
         }
+        if item == "minecraft:trident" {
+            // A trident of one of it, `TridentItem.asProjectile`, `new ThrownTrident(level, x, y,
+            // z, item)`, which an ominous item spawner shoots (CAL-700): owned by nothing, fired
+            // from itself, piercing as it has it, `getPiercingCount`, its loyalty and glint its
+            // item's, anyone may pick it up; its hits on blocks doing what its enchantments do.
+            // Shot, then what its enchantments do as it's spawned, once, as it's its own weapon.
+            let one_of = with_count(shot.stack.copy(), 1) ?? shot.stack.copy()
+            let foil = self.trident_foil(one_of.copy())
+            var a = Arrow.thrown_trident(id, seed, shot.x, shot.y, shot.z, (0i64, 0i64), one_of.copy(), 0, foil)
+            a.owner = none
+            a.weapon = some(one_of.copy())
+            let pierce = self.piercing_count(d, one_of.copy(), one_of.copy())
+            if pierce > 0 {
+                a.set_pierce(pierce)
+            }
+            self.trident_loyalty(d, one_of.copy(), mut a)
+            a.pickup = ALLOWED
+            a.hit_effects = self.hits_blocks(some(one_of.copy()))
+            a.shoot(dx, dy, dz, shot.power, shot.uncertainty)
+            self.add_arrow(d, a)
+            self.projectile_spawned(d, id, shot.stack.copy(), none)
+            return some(id)
+        }
         var p = if item == "minecraft:snowball" {
             ThrownItem.snowball_thrown(id, seed, shot.x, shot.y, shot.z, (0, 0), shot.stack.copy())
         } else if item == "minecraft:egg" or item == "minecraft:blue_egg" or item == "minecraft:brown_egg" {
@@ -18711,6 +18734,7 @@ impl Network {
         // What carries a player who hasn't seen the credits stays in the End, `canTeleport`
         // (CAL-492).
         es.list.credits_unseen = List<i32>()
+        es.list.the_end = self.dim_is(d, "the_end")
         if self.dim_is(d, "the_end") and end_target != none and self.dim_is(end_target ?? 0, "overworld") {
             for s in 0..self.connections.len() {
                 let c = self.connections[s] else continue
@@ -18746,7 +18770,7 @@ impl Network {
                 continue
             }
             let p = c.profile else continue
-            owners.push(PearlOwner { uuid: (p.id.most, p.id.least), alive: player_alive(c), serial: c.player.serial })
+            owners.push(PearlOwner { uuid: (p.id.most, p.id.least), alive: player_alive(c), serial: c.player.serial, won_game: c.player.won_game })
         }
         es.list.pearl_owners = owners
         es.list.pearls_vanish = self.world.pearls_vanish
@@ -19352,13 +19376,22 @@ impl Network {
     // waterlogged where it can be in water, with flags 3, and, where that set it, the block and a
     // transient block sent those who see it, it's gone, it lands, `onLand`, and its block entity
     // takes its data, which Calcite doesn't do yet. Where it couldn't be set, or can't land, it's
-    // gone, and, where it drops, broken, `onBrokenAfterFall`, its item dropped.
+    // gone, and, where it drops, broken, `onBrokenAfterFall`, its item dropped. One that went into
+    // the End or out of it as it landed lands all the same, as it was, `fell_away_of`, gone from
+    // those who saw it first, as its tracker went as it went, so its block isn't sent them,
+    // `forceTickAfterTeleportToDuplicate` (CAL-707).
     fn falling_landed(mut self, given: own LevelEntities, d: usize, id: i32, fell: Fell) -> LevelEntities {
         var es = given
         // The placement tables, which `can_be_replaced` and the drop read, made the first time.
         _ = self.place_ready()
-        let lent = es.list.lend_falling(id) else return es
-        let p = lent
+        let p = match es.list.lend_falling(id) {
+            some(lent) => lent,
+            none => {
+                let left = es.list.fell_away_of(id) else return es
+                self.item_gone(mut es, id)
+                left
+            },
+        }
         let shared_env = self.levels[d].shared_env()
         let shared = shared_env else {
             es.list.give_back_falling(p)
@@ -19484,7 +19517,9 @@ impl Network {
     // from where it is. An armor stand takes none of it, as its kinds don't break one.
     fn falling_hurts(mut self, given: own LevelEntities, d: usize, id: i32, hurt: FallingHurt) -> LevelEntities {
         var all = given
-        let lent = all.list.lend_falling(id) else return all
+        // One that went through a portal after it landed, `move` before `handlePortal`, as it
+        // was then (CAL-707).
+        let lent = all.list.lend_falling(id) ?? all.list.fell_away_of(id) else return all
         var p = lent
         if hurt.chipped {
             if let codecs = self.items.copy() {
@@ -20013,7 +20048,7 @@ impl Network {
                 // A wind charge or large fireball it hit sent on first, `onRedirectProjectile`
                 // (CAL-257).
                 let all = match splash.entity {
-                    some(target) => self.redirect(es, d, target, splash.owner),
+                    some(target) => self.redirect(es, d, target, splash.owner, none),
                     none => es,
                 }
                 return self.splash(all, d, splash)
@@ -20069,7 +20104,7 @@ impl Network {
                 // A wind charge or large fireball it hit sent on first, `onRedirectProjectile`
                 // (CAL-257).
                 let sent = match landed.entity {
-                    some(target) => self.redirect(es, d, target, landed.owner),
+                    some(target) => self.redirect(es, d, target, landed.owner, none),
                     none => es,
                 }
                 let (hx, hy, hz) = landed.hit_at
@@ -20087,10 +20122,11 @@ impl Network {
                 // A firework rocket's burst (CAL-214), `explode`: its event 17, its explosions,
                 // sent those who see it, `broadcastEntityEvent`; then what its explosions hurt,
                 // `dealExplosionDamage`, each in turn, `rocket_hurt`; `EXPLODE` between, where it
-                // is, made by its owner (CAL-275).
+                // is, made by its owner (CAL-275). Its event isn't sent as it bursts again once
+                // it's gone, as no one sees it then (CAL-707).
                 self.send_level_events(d)
                 var all = es
-                if all.trackers.contains(id) {
+                if burst.seen and all.trackers.contains(id) {
                     self.send_to_seen(all.trackers[id].seen_by, encode_play(ClientboundEntityEvent { entity_id: id, event: i8.wrap(17) }))
                 }
                 if let f = self.block_facts(d) {
@@ -20135,7 +20171,7 @@ impl Network {
                 // A wind charge or large fireball it hit sent on first, `onRedirectProjectile`
                 // (CAL-416).
                 let sent = match struck.target {
-                    some(target) => self.redirect(es, d, target, struck.owner),
+                    some(target) => self.redirect(es, d, target, struck.owner, if struck.kind == SHULKER_BULLET { some(struck.known) } else { none }),
                     none => es,
                 }
                 if wind_kind(struck.kind) {
@@ -20292,7 +20328,7 @@ impl Network {
                 // A wind charge or large fireball a fishing hook hit, sent the way its owner
                 // looks, `onRedirectProjectile` (CAL-416).
                 self.send_level_events(d)
-                return self.redirect(es, d, target, owner)
+                return self.redirect(es, d, target, owner, none)
             },
             Shown.KnotLeft(knot) => {
                 self.send_level_events(d)
@@ -20457,15 +20493,24 @@ impl Network {
             },
             Shown.CartPull((x, y, z)) => {
                 // A hopper minecart pulling from the container block above it, `suckInItems`
-                // (CAL-388), as a hopper pulls, what's put into it its slots again.
+                // (CAL-388), as a hopper pulls, what's put into it its slots again; not where it
+                // took something in already this tick, and where it takes something, no more till
+                // its next, `consumedItemThisFrame` (CAL-700).
                 self.send_level_events(d)
                 var all = es
+                if all.list.cart_has_consumed(id) {
+                    return all
+                }
                 let w = all.list.hopper_world()
-                if let back = self.levels[d].cart_pulls(x, y, z, id, w) {
+                let (pulled, took) = self.levels[d].cart_pulls(x, y, z, id, w)
+                if let back = pulled {
                     let gone = all.list.hopper_world_back(back)
                     for g in gone {
                         all = self.gone_now(all, d, g)
                     }
+                }
+                if took {
+                    all.list.cart_consumed(id)
                 }
                 self.send_level_events(d)
                 return all
@@ -20474,8 +20519,13 @@ impl Network {
                 // A hopper minecart with a loot table taking in an item entity (CAL-490): its loot
                 // made with no player, as `addItem` reads its first slot, `getItem`'s
                 // `unpackChestVehicleLootTable(null)`, then the item entities taken in, the one all
-                // taken in gone at once.
+                // taken in gone at once; not where it took something in already this tick, and
+                // where it takes one all in, no more till its next, `consumedItemThisFrame`
+                // (CAL-700).
                 self.send_level_events(d)
+                if es.list.cart_has_consumed(id) {
+                    return es
+                }
                 self.put_entities(d, es)
                 self.fill_vehicle(d, id, none, 0.0f32)
                 var all = self.take_entities(d)
@@ -20483,6 +20533,7 @@ impl Network {
                     let gone = all.list.cart_takes_near(id, codecs)
                     self.items = some(codecs)
                     if let g = gone {
+                        all.list.cart_consumed(id)
                         all = self.gone_now(all, d, g)
                     }
                 }
@@ -20741,8 +20792,9 @@ impl Network {
                 }
             },
             Shown.PassedFall((fell, modifier, stalagmite)) => {
-                // `propagateFallToPassengers` of a horse's hurting fall (CAL-282): each player
-                // riding it falls as it did, `Player.causeFallDamage`. Mobs riding one don't yet.
+                // `propagateFallToPassengers` of a horse's hurting fall (CAL-282) or a minecart's
+                // landing (CAL-700): each player riding it falls as it did,
+                // `Player.causeFallDamage`. Mobs riding one don't yet.
                 self.send_level_events(d)
                 let f = self.block_facts(d) else return es
                 self.put_entities(d, es)
@@ -23656,26 +23708,30 @@ impl Network {
     // A projectile's hit on the boat or minecart `id` of the level `d` by `amount` of `source`
     // (CAL-417), `onHitEntity` on a `VehicleEntity`: where it `burns`, the vehicle set alight
     // for 5 seconds, `igniteForSeconds`, its fire as it was where it's not hurt; a TNT minecart
-    // blown up by a burning `arrow`, `MinecartTNT.hurtServer`, by its speed squared `speed_sqr`,
-    // caused by what shot it, `owner`; then `VehicleEntity.hurtServer`, gone at once where a
-    // player in creative mode caused it (CAL-611), else where that breaks it, what it held spilled
-    // and its item dropped, as an explosion's hurt has them, `blast_hurt`. The level's entities,
-    // and whether it was hurt.
+    // blown up by a burning `arrow` or trident, `MinecartTNT.hurtServer`, by its speed squared
+    // `speed_sqr`, caused by what shot it, `owner`; then `VehicleEntity.hurtServer`, gone at once
+    // where a player in creative mode caused it (CAL-611), else where that breaks it, what it
+    // held spilled and its item dropped, as an explosion's hurt has them, `blast_hurt`. The
+    // level's entities, and whether it was hurt.
     fn shoot_vehicle(mut self, es: own LevelEntities, d: usize, id: i32, source: Damage, amount: f32, burns: bool, arrow: bool, owner: (i64, i64)?, speed_sqr: f64) -> (LevelEntities, bool) {
         var all = es
         let drops = self.world.entity_drops
         let lf = self.living_facts.take() else return (all, false)
         var hurt = false
+        let by = self.cause_source(d, all.list, source)
+        // Dealt by a projectile, whether it's on fire, where its hit didn't say (CAL-700).
+        let fired = source.projectile_fire ?? all.list.projectile_fire_of(source.direct)
         if let lent = all.list.lend_cart(id) {
             var cart = lent
             let fire = cart.body.fire
             if burns and cart.body.fire < 100 {
                 cart.body.fire = 100
             }
-            if burns and arrow {
+            // Any arrow on fire, a trident too, `AbstractArrow` (CAL-700).
+            if arrow and fired == some(true) {
                 cart.shot_burning(speed_sqr, owner)
             }
-            hurt = cart.hurt(lf.damage, source.kind, amount, source.creative, drops, owner, 0)
+            hurt = cart.hurt(lf.damage, source.kind, amount, source.creative, drops, owner, by, fired, 0)
             if not hurt {
                 cart.body.fire = fire
             }
@@ -23706,7 +23762,7 @@ impl Network {
             if burns and boat.body.fire < 100 {
                 boat.body.fire = 100
             }
-            hurt = boat.hurt(lf.damage, source.kind, amount, source.creative, drops, 0)
+            hurt = boat.hurt(lf.damage, source.kind, amount, source.creative, drops, by, 0)
             if not hurt {
                 boat.body.fire = fire
             }
@@ -23731,6 +23787,24 @@ impl Network {
         }
         self.living_facts = some(lf)
         return (all, false)
+    }
+
+    // What caused the damage `source` in the level `d`, `source.getEntity()`, as what makes a
+    // game event (CAL-707): a player as their connection has them, else the entity of the ID
+    // `cause` among `list`, else nothing.
+    fn cause_source(self, d: usize, list: Entities, source: Damage) -> EventSource {
+        if let u = source.player {
+            if let slot = self.slot_of_uuid(d, u) {
+                if let c = self.connections[slot] {
+                    return event_source_of(c)
+                }
+            }
+            return self.levels[d].source_of(some(u))
+        }
+        if source.cause >= 0 {
+            return list.event_source(source.cause)
+        }
+        return EventSource {}
     }
 
     // An arrow's hits on what its way met this step, nearest first, `hitTargetsOrDeflectSelf`
@@ -23785,7 +23859,7 @@ impl Network {
         var a = arrow
         // A wind charge or large fireball it hit sent on first, `onRedirectProjectile`, by what
         // owns it (CAL-416); it's hurt by nothing, so the arrow's turned back, or the trident.
-        var all = self.redirect(es, d, h.target, a.owner)
+        var all = self.redirect(es, d, h.target, a.owner, none)
         let id = a.body.id
         let trident = a.trident
         var kind = -1
@@ -23812,7 +23886,7 @@ impl Network {
         let context = LootParams { damage_source: true, attacker: some(cause), direct_attacker: some(me), direct: direct, damage_tags: tags, damage_kind: kind }
         let weapon = a.weapon.copy()
         let (avx, avz) = (a.body.vx, a.body.vz)
-        var source = Damage { kind: kind, cause: id, direct: id, at: some((a.body.x, a.body.y, a.body.z)), knock: some((a.body.vx, a.body.vz)), arrow: true }
+        var source = Damage { kind: kind, cause: id, direct: id, at: some((a.body.x, a.body.y, a.body.z)), knock: some((a.body.vx, a.body.vz)), arrow: true, projectile_fire: some(a.body.burning(false)) }
         var custom: Component? = none
         if a.body.extras.contains("CustomName") {
             match Component.from_nbt(a.body.extras["CustomName"].copy()) {
@@ -29807,17 +29881,35 @@ impl Network {
 
     // `affectEntitiesAround` of the thrown potion of water `s` in the level `d`: each living thing
     // in its box grown 4 across and 2 up and down whose place is within 4 of the potion's,
-    // `distanceToSqr`, the mobs as `find_living` finds them, then the players. A blaze, a snow
-    // golem or a strider, which water hurts, `isSensitiveToWater`, is hurt by 1 of
-    // `indirect_magic` from the potion, caused by its owner, as a harming splash hurts it, an
-    // enderman before it dodges, `hurtWithCleanWater`. Then one alive and on fire is put out, `extinguishFire`, its
+    // `distanceToSqr`, the mobs, armor stands and players in one search, in the order the
+    // sections give them, `getEntitiesOfClass(LivingEntity)` (CAL-707). A blaze, a snow golem or
+    // a strider, which water hurts, `isSensitiveToWater`, is hurt by 1 of `indirect_magic` from
+    // the potion, caused by its owner, as a harming splash hurts it, an enderman before it
+    // dodges, `hurtWithCleanWater`. Then one alive and on fire is put out, `extinguishFire`, its
     // hiss heard where it is, its pitch drawn from its random.
     fn splash_water(mut self, es: own LevelEntities, d: usize, s: Splash) -> LevelEntities {
         var all = es
         let b = s.bounds
         let area = Aabb { min_x: b.min_x - 4.0, min_y: b.min_y - 2.0, min_z: b.min_z - 4.0, max_x: b.max_x + 4.0, max_y: b.max_y + 2.0, max_z: b.max_z + 4.0 }
         let by = s.doser()
-        for id in all.list.find_living(area, -1) {
+        for id in all.list.find_living_and_players(area, -1) {
+            if all.list.is_player(id) {
+                self.splash_water_player(d, id, s, area)
+                continue
+            }
+            if all.list.is_stand(id) {
+                // An armor stand, alive and on fire, put out as a mob is (CAL-707).
+                let lent = all.list.lend_stand(id) else continue
+                var a = lent
+                let (dx, dy, dz) = (a.living.body.x - s.x, a.living.body.y - s.y, a.living.body.z - s.z)
+                if dx * dx + dy * dy + dz * dz < 16.0 and a.living.body.burning(a.living.fire_immune) and not a.living.body.removed and a.living.health() > 0.0f32 {
+                    let pitch = 1.6f32 + (a.living.body.random.next_float() - a.living.body.random.next_float()) * 0.4f32
+                    self.levels[d].play_sound_from_source(String("entity.generic.extinguish_fire"), a.living.body.x, a.living.body.y, a.living.body.z, a.living.body.sound_source, 0.7f32, pitch)
+                    a.living.body.put_out()
+                }
+                all.list.give_back_stand(a)
+                continue
+            }
             if not all.list.is_mob(id) {
                 continue
             }
@@ -29851,23 +29943,28 @@ impl Network {
             }
             all.list.give_back_mob(mob)
         }
-        for slot in self.level_slots(d) {
-            var con = self.connections[slot].take() else continue
-            let (dx, dy, dz) = (con.player.x - s.x, con.player.y - s.y, con.player.z - s.z)
-            let pb = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
-            let near = pb.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) and dx * dx + dy * dy + dz * dz < 16.0
-            if near and con.player.fire > 0 and con.player.entity_data.float(HEALTH) > 0.0f32 and not con.player.removed {
-                if let r = con.player.random {
-                    var drawn = r
-                    let pitch = 1.6f32 + (drawn.next_float() - drawn.next_float()) * 0.4f32
-                    con.player.random = some(drawn)
-                    self.levels[d].play_sound_from_source(String("entity.generic.extinguish_fire"), con.player.x, con.player.y, con.player.z, PLAYERS_SOURCE, 0.7f32, pitch)
-                }
-                con.player.fire = con.player.fire.min(0)
-            }
-            self.connections[slot] = some(con)
-        }
         return all
+    }
+
+    // The player `id` of the level `d` in the search box `area` of the thrown potion of water `s`
+    // where their box meets it, put out where they're within 4 of the potion, alive and on fire,
+    // `extinguishFire`, their hiss heard where they are, its pitch drawn from their random.
+    fn splash_water_player(mut self, d: usize, id: i32, s: Splash, area: Aabb) {
+        let slot = self.player_slot(d, id) else return
+        var con = self.connections[slot].take() else return
+        let (dx, dy, dz) = (con.player.x - s.x, con.player.y - s.y, con.player.z - s.z)
+        let pb = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
+        let near = pb.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) and dx * dx + dy * dy + dz * dz < 16.0
+        if near and con.player.fire > 0 and con.player.entity_data.float(HEALTH) > 0.0f32 and not con.player.removed {
+            if let r = con.player.random {
+                var drawn = r
+                let pitch = 1.6f32 + (drawn.next_float() - drawn.next_float()) * 0.4f32
+                con.player.random = some(drawn)
+                self.levels[d].play_sound_from_source(String("entity.generic.extinguish_fire"), con.player.x, con.player.y, con.player.z, PLAYERS_SOURCE, 0.7f32, pitch)
+            }
+            con.player.fire = con.player.fire.min(0)
+        }
+        self.connections[slot] = some(con)
     }
 
     // `ThrownSplashPotion.onHitAsPotion` of the effects `effects`, the potion's `getAllEffects`,
@@ -30067,7 +30164,7 @@ impl Network {
         }
         // A player's wind charge, `WindCharge`, is one a powered wither and a sitting dragon spurn;
         // a breeze's isn't (CAL-694).
-        var source = Damage { kind: kind, direct: s.id, at: some((s.x, s.y, s.z)), knock: some((s.motion.0, s.motion.2)), arrow: s.kind == WIND_CHARGE }
+        var source = Damage { kind: kind, direct: s.id, at: some((s.x, s.y, s.z)), knock: some((s.motion.0, s.motion.2)), arrow: s.kind == WIND_CHARGE, projectile_fire: some(s.burning) }
         var custom: Component? = none
         if let tag = s.name {
             match Component.from_nbt(tag.copy()) {
@@ -30374,7 +30471,7 @@ impl Network {
         if kind < 0 or plain < 0 {
             return all
         }
-        var source = Damage { kind: plain, direct: s.id, at: some((s.x, s.y, s.z)) }
+        var source = Damage { kind: plain, direct: s.id, at: some((s.x, s.y, s.z)), projectile_fire: some(s.burning) }
         var indirect: (i64, i64)? = none
         var by_player = false
         if let o = by {
@@ -30418,7 +30515,7 @@ impl Network {
         if kind < 0 or plain < 0 {
             return all
         }
-        var source = Damage { kind: plain, direct: s.id, at: some((s.x, s.y, s.z)) }
+        var source = Damage { kind: plain, direct: s.id, at: some((s.x, s.y, s.z)), projectile_fire: some(s.burning) }
         var indirect: (i64, i64)? = none
         var by_player = false
         if let o = by {
@@ -30527,7 +30624,7 @@ impl Network {
         // `damageSources().magic()`, as a wither skull without a living owner hurts, has no entity
         // and no place, `new DamageSource(type)`, so nothing deals it (CAL-465).
         let plain = damage == "magic"
-        var source = if plain { Damage { kind: kind } } else { Damage { kind: kind, direct: s.id, at: some((s.x, s.y, s.z)), knock: some((s.motion.0, s.motion.2)), shulker_bullet: name == "minecraft:shulker_bullet" } }
+        var source = if plain { Damage { kind: kind } } else { Damage { kind: kind, direct: s.id, at: some((s.x, s.y, s.z)), knock: some((s.motion.0, s.motion.2)), shulker_bullet: name == "minecraft:shulker_bullet", projectile_fire: some(s.burning) } }
         // `new DamageSource(type, entity)`, caused by what hits.
         if damage == "unattributed_fireball" {
             source.cause = s.id
@@ -31429,11 +31526,13 @@ impl Network {
         if kind == CARTS {
             // A minecart, `VehicleEntity.hurtServer`, gone where that breaks it, its item dropped
             // among the level's drops (CAL-315).
+            let by = self.cause_source(d, all.list, source)
+            let fired = source.projectile_fire ?? all.list.projectile_fire_of(source.direct)
             var cart = all.list.lend_cart(id) else return all
             var gone = false
             let drops = self.world.entity_drops
             if let lf = self.living_facts {
-                _ = cart.hurt(lf.damage, source.kind, amount, false, drops, none, 0)
+                _ = cart.hurt(lf.damage, source.kind, amount, false, drops, none, by, fired, 0)
                 gone = cart.body.removed
             }
             if cart.primed_now {
@@ -31447,11 +31546,12 @@ impl Network {
         if kind == BOATS {
             // A boat, `VehicleEntity.hurtServer`, gone where that breaks it, its item dropped
             // among the level's drops (CAL-315).
+            let by = self.cause_source(d, all.list, source)
             var boat = all.list.lend_boat(id) else return all
             var gone = false
             let drops = self.world.entity_drops
             if let lf = self.living_facts {
-                _ = boat.hurt(lf.damage, source.kind, amount, false, drops, 0)
+                _ = boat.hurt(lf.damage, source.kind, amount, false, drops, by, 0)
                 gone = boat.body.removed
             }
             // Its leash's link let go, and the knot it left, as `boat_gone` has them (CAL-315).
@@ -39074,10 +39174,12 @@ impl Network {
     // `OminousItemSpawner.spawnItem` of `item` by the ominous item spawner `due` in the level `d`
     // (CAL-459). A projectile's item is shot straight down from where it is, as a dispenser
     // facing down shoots it, `spawnProjectile`: a fire charge or a wind charge after its event,
-    // 1018 or 1051, `overrideDispenseEvent`, and its way drawn about down, `asProjectile`; the
-    // projectile then owned by it, `setOwner`. Another item is dropped there, `new ItemEntity`,
-    // thrown by the level's random. Then level event 3021 at its block with 1, and the made
-    // entity's `ENTITY_PLACE` where it is.
+    // 1018 or 1051, `overrideDispenseEvent`, and its way drawn about down, `asProjectile`; a
+    // firework rocket after its event, 1004, at 0.5, 1 off; a trident at 1.1, 6 off, as any
+    // `ProjectileItem` is, though dispensers don't shoot one (CAL-700); the projectile then owned
+    // by it, `setOwner`. Another item is dropped there, `new ItemEntity`, thrown by the level's
+    // random. Then level event 3021 at its block with 1, and the made entity's `ENTITY_PLACE`
+    // where it is.
     fn omen_drop(mut self, d: usize, due: OmenDue, item: own Tag) {
         let name = stack_item(some(item.copy()))
         let (bx, by, bz) = (mth_floor(due.x), mth_floor(due.y), mth_floor(due.z))
@@ -39092,6 +39194,12 @@ impl Network {
             let ay = self.levels[d].triangle(-1.0, 0.11485000000000001)
             let az = self.levels[d].triangle(0.0, 0.11485000000000001)
             made = self.dispensed_shot(d, Shot { stack: item, x: due.x, y: due.y, z: due.z, dx: 0, dy: -1, dz: 0, power: 1.0f32, uncertainty: 6.6666665f32, aim: some((ax, ay, az)) })
+        } else if name == "minecraft:firework_rocket" {
+            self.levels[d].mob_level_event(1004, bx, by, bz, 0)
+            self.send_level_events(d)
+            made = self.dispensed_shot(d, Shot { stack: item, x: due.x, y: due.y, z: due.z, dx: 0, dy: -1, dz: 0, power: 0.5f32, uncertainty: 1.0f32 })
+        } else if name == "minecraft:trident" {
+            made = self.dispensed_shot(d, Shot { stack: item, x: due.x, y: due.y, z: due.z, dx: 0, dy: -1, dz: 0, power: 1.1f32, uncertainty: 6.0f32 })
         } else if shot {
             made = self.dispensed_shot(d, Shot { stack: item, x: due.x, y: due.y, z: due.z, dx: 0, dy: -1, dz: 0, power: power, uncertainty: uncertainty })
         } else {
@@ -54253,10 +54361,13 @@ impl Network {
             self.connections[slot] = some(con)
             return
         }
-        s.hurt = b.hurt(lf.damage, s.source.kind, s.base + s.magic, s.source.creative, drops, 0)
+        s.hurt = b.hurt(lf.damage, s.source.kind, s.base + s.magic, s.source.creative, drops, event_source_of(con), 0)
         self.living_facts = some(lf)
         if b.body.removed {
             self.boat_gone(mut con, d, mut b, not s.source.creative)
+        } else {
+            // Its hurt's `ENTITY_DAMAGE`, made by them (CAL-707).
+            self.broken(d, b.take_broken())
         }
         if not s.hurt {
             self.player_sound(d, con, "entity.player.attack.nodamage")
@@ -54328,10 +54439,13 @@ impl Network {
             return
         }
         let who = player_id(con)
-        s.hurt = b.hurt(lf.damage, s.source.kind, s.base + s.magic, s.source.creative, drops, some((who.most, who.least)), 0)
+        s.hurt = b.hurt(lf.damage, s.source.kind, s.base + s.magic, s.source.creative, drops, some((who.most, who.least)), event_source_of(con), none, 0)
         self.living_facts = some(lf)
         if b.body.removed {
             self.cart_gone(mut con, d, mut b, not s.source.creative)
+        } else {
+            // Its hurt's `ENTITY_DAMAGE`, made by them (CAL-707).
+            self.broken(d, b.take_broken())
         }
         if b.primed_now {
             self.cart_primed(d, mut b, mut con)
@@ -54907,12 +55021,21 @@ impl Network {
 
     // What a chest vehicle spilled and dropped as it broke in the level `d`, `broke`, in the order
     // it did them, `take_broken`: what it held spilled, `spill_held`, its item and lead dropped
-    // where they were, and its emptied slots spilled again, `chestVehicleDestroyed` (CAL-386).
+    // where they were, and its emptied slots spilled again, `chestVehicleDestroyed` (CAL-386); and
+    // its hurt's `ENTITY_DAMAGE` and its death's `ENTITY_DIE` among them (CAL-707).
     fn broken(mut self, d: usize, broke: List<Acted>) {
         for a in broke {
             match a {
                 Acted.ChestSpilled(s) => self.spill_held(d, s.copy()),
                 Acted.Dropped(((x, y, z), stack)) => self.levels[d].add_dropped(x, y, z, stack.copy()),
+                Acted.GameEventBy((event, (x, y, z), state, by)) => {
+                    if let f = self.block_facts(d) {
+                        match post(f, mut self.levels[d], event.copy(), x, y, z, by, state) {
+                            ok => {},
+                            err(thrown) => self.levels[d].unimplemented(thrown.message),
+                        }
+                    }
+                },
                 _ => {},
             }
         }
@@ -80486,8 +80609,10 @@ impl Network {
     // `Projectile.onRedirectProjectile` of the wind charge or large fireball `target` of the level
     // `d`, hit by a projectile owned by `owner` (CAL-257): unless it's a wind charge in its first
     // 5 ticks, `noDeflectTicks`, sent the way the owner looks where there's one, `AIM_DEFLECT`,
-    // theirs now, `setOwner`, its acceleration 0.1, `onDeflection`.
-    fn redirect(self, es: own LevelEntities, d: usize, target: i32, owner: (i64, i64)?) -> LevelEntities {
+    // or, hit by a shulker bullet, the way the bullet went, `momentum`, `getKnownSpeed`, made a
+    // unit long, `MOMENTUM_DEFLECT` (CAL-700); theirs now, `setOwner`, its acceleration 0.1,
+    // `onDeflection`.
+    fn redirect(self, es: own LevelEntities, d: usize, target: i32, owner: (i64, i64)?, momentum: (f64, f64, f64)?) -> LevelEntities {
         var all = es
         if not all.list.is_fireball(target) {
             return all
@@ -80515,7 +80640,13 @@ impl Network {
             all.list.give_back_fireball(ball)
             return all
         }
-        if let (xr, yr) = look {
+        if let (kx, ky, kz) = momentum {
+            let (vx, vy, vz) = normalize(kx, ky, kz)
+            ball.body.vx = vx
+            ball.body.vy = vy
+            ball.body.vz = vz
+            ball.body.needs_sync = true
+        } else if let (xr, yr) = look {
             let (vx, vy, vz) = view_vector(xr, yr)
             ball.body.vx = vx
             ball.body.vy = vy
@@ -80530,7 +80661,7 @@ impl Network {
 
     fn thrown_hurts(mut self, es: own LevelEntities, d: usize, h: PearlHit, target: i32, kind_name: str, amount: f32) -> LevelEntities {
         // A wind charge or large fireball it hit sent on first, `onRedirectProjectile` (CAL-257).
-        let all = self.redirect(es, d, target, h.owner)
+        let all = self.redirect(es, d, target, h.owner, none)
         var kind = -1
         if let lf = self.living_facts {
             // A llama's spit's own, `DamageSources.spit` (CAL-201).
@@ -80540,7 +80671,7 @@ impl Network {
             return all
         }
         let by = self.pearl_shooter(d, all.list, h.owner)
-        var source = Damage { kind: kind, direct: h.id, at: some(h.hit_at), knock: some(h.motion) }
+        var source = Damage { kind: kind, direct: h.id, at: some(h.hit_at), knock: some(h.motion), projectile_fire: some(h.burning) }
         var custom: Component? = none
         if let tag = h.name {
             match Component.from_nbt(tag.copy()) {

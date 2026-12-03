@@ -1,11 +1,22 @@
 /// Checks an ominous item spawner (CAL-459), as vanilla's `OminousItemSpawner` ticks and saves:
 /// its warning 36 ticks before it's done waiting, its drop once it is, then gone; and what it
-/// saves, `item` and `spawn_item_after_ticks`, read back.
+/// saves, `item` and `spawn_item_after_ticks`, read back. And `Entity.baseTick` as its tick runs it
+/// first, as evoker fangs' and a lightning bolt's do (CAL-700): its fire a tick less, shown till
+/// it's out; a splash coming into water after its first tick, heard and posted; and the current of
+/// flowing water pushing it.
 module test.omen_spawner
 
 import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
 import server.log.{Entry}
+import world.body.{BodyFacts, EntitySound}
+import world.chunk.{BlockStates}
+import world.collision.{CollisionBlocks}
+import world.entity_data.{ON_FIRE_FLAG, SHARED_FLAGS}
 import world.omen_spawner.{OMEN_ITEM, OminousItemSpawner}
+import worldgen.facts.{Facts}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -13,17 +24,74 @@ fn check(got: String, want: String) {
     }
 }
 
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn facts() -> Facts {
+    return match Facts.new(registry(4, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn state(f: Facts, name: str) -> u32 {
+    let block = f.block_named(String(name)) ?? panic("no {name}")
+    return f.default_state(block)
+}
+
+// Stone below y 0, `at` in 0, 0, 0, `west` in -1, 0, 0, air elsewhere.
+struct World {
+    stone: u32
+    at: u32
+    west: u32
+}
+
+impl CollisionBlocks for World {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if y < 0 {
+            return some(self.stone)
+        }
+        if y == 0 and z == 0 and x == 0 {
+            return some(self.at)
+        }
+        if y == 0 and z == 0 and x == -1 {
+            return some(self.west)
+        }
+        return some(0)
+    }
+}
+
+fn item() -> Tag {
+    var stack = JavaHashMap<String, Tag>()
+    stack.insert(String("id"), Tag.Str(String("minecraft:arrow")))
+    stack.insert(String("count"), Tag.Int(1))
+    return Tag.Compound(stack)
+}
+
 fn main() {
-    var item = JavaHashMap<String, Tag>()
-    item.insert(String("id"), Tag.Str(String("minecraft:arrow")))
-    item.insert(String("count"), Tag.Int(1))
-    var o = OminousItemSpawner.made(5, 77, Tag.Compound(item.copy()), [1u8, 2u8], 61, 1.5, -58.0, 2.5)
-    check("{o.body.no_physics} {o.body.x} {o.body.y} {o.body.z} {o.after}", "true 1.5 -58.0 2.5 61")
+    let f = facts()
+    let t = BodyFacts.new(f)
+    let air = World { stone: state(f, "minecraft:stone"), at: 0, west: 0 }
+    var sounds = List<EntitySound>()
+    var o = OminousItemSpawner.made(5, 77, item(), [1u8, 2u8], 61, 0.5, 0.0, 0.5)
+    check("{o.body.no_physics} {o.body.x} {o.body.y} {o.body.z} {o.after}", "true 0.5 0.0 0.5 61")
     // Its warning at tick 25, 36 before 61, and nothing else till 61.
     var warned = List<i32>()
     var dropped = -1
     for _ in 0..61 {
-        let out = o.tick(-64)
+        let out = o.tick(f, t, air, -64, false, mut sounds)
         if out.warn {
             warned.push(o.body.tick_count)
         }
@@ -40,8 +108,41 @@ fn main() {
     let back = OminousItemSpawner.loaded(6, 78, m, mut lines) else panic("didn't load")
     check("{back.after} {back.item != none} {back.body.no_physics} {back.data.number(OMEN_ITEM) == 0}", "61 true true true")
     // Below the world, gone at once, nothing dropped.
-    var low = OminousItemSpawner.made(7, 79, Tag.Compound(item), [0u8], 61, 0.0, -200.0, 0.0)
-    let out = low.tick(-64)
+    var low = OminousItemSpawner.made(7, 79, item(), [0u8], 61, 0.0, -200.0, 0.0)
+    let out = low.tick(f, t, air, -64, false, mut sounds)
     check("{out.drop} {low.body.removed}", "false true")
+    base_tick(f, t, air)
     println("ok")
+}
+
+// Burning 2 ticks: shown on fire the first tick, its fire 1, then put out the next, not hurt.
+// Made in water: no splash its first tick; water coming to it after: one splash, heard and
+// posted. Flowing water with its source to the west: pushed east.
+fn base_tick(f: Facts, t: BodyFacts, air: World) {
+    var sounds = List<EntitySound>()
+    var lit = OminousItemSpawner.made(8, 80, item(), [0u8], 61, 0.5, 0.0, 0.5)
+    lit.body.fire = 2
+    _ = lit.tick(f, t, air, -64, false, mut sounds)
+    check("{lit.body.fire} {i32(lit.data.byte(SHARED_FLAGS)) & ON_FIRE_FLAG}", "1 1")
+    _ = lit.tick(f, t, air, -64, false, mut sounds)
+    _ = lit.tick(f, t, air, -64, false, mut sounds)
+    check("{lit.body.fire} {i32(lit.data.byte(SHARED_FLAGS)) & ON_FIRE_FLAG} {lit.body.removed}", "0 0 false")
+    let water = state(f, "minecraft:water")
+    let wet = World { stone: air.stone, at: water, west: 0 }
+    var made_in = OminousItemSpawner.made(9, 81, item(), [0u8], 61, 0.5, 0.0, 0.5)
+    _ = made_in.tick(f, t, wet, -64, false, mut sounds)
+    check("{sounds.len()} {made_in.body.take_posted().len()}", "0 0")
+    var came = OminousItemSpawner.made(10, 82, item(), [0u8], 61, 0.5, 0.0, 0.5)
+    _ = came.tick(f, t, air, -64, false, mut sounds)
+    _ = came.tick(f, t, wet, -64, false, mut sounds)
+    let posted = came.body.take_posted()
+    check("{sounds.len()} {sounds[0].sound} {posted.len()} {posted[0].0}", "1 entity.generic.splash 1 minecraft:splash")
+    let flowing = match f.with_int(water, String("level"), 1) {
+        ok(s) => s,
+        err(_) => panic("water has no level"),
+    }
+    let flows = World { stone: air.stone, at: flowing, west: water }
+    var pushed = OminousItemSpawner.made(11, 83, item(), [0u8], 61, 0.5, 0.0, 0.5)
+    _ = pushed.tick(f, t, flows, -64, false, mut sounds)
+    check("{pushed.body.vx > 0.0} {pushed.body.x}", "true 0.5")
 }

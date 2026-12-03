@@ -6,7 +6,8 @@
 /// its tag has none; 0.3125 across, its box 0.15 below it; its motion kept, in water too; what it
 /// hits, an entity where it is, a block 0.25 out of the face it met, none in the air; and
 /// bursting where it is once it's more than 30 above the world's top. And a shulker's bullet's save
-/// and load (CAL-200).
+/// and load (CAL-200), a cactus it goes through destroying it (CAL-707), and its hit carrying how
+/// far it went, which sends what it redirects along it (CAL-700).
 module test.fireball
 
 import nbt.snbt.{parse}
@@ -14,12 +15,58 @@ import nbt.tag.{Tag}
 import rig.registries.{load_vanilla}
 import server.log.{Entry}
 import world.arrow.{Target}
+import world.body.{BodyFacts, EntitySound}
 import world.chunk.{BlockStates}
 import world.clip.{BlockHit}
-import world.collision.{Aabb}
+import world.collision.{Aabb, CollisionBlocks}
 import world.fireball.{DRAGON_FIREBALL, Fireball, SHULKER_BULLET, WIND_CHARGE}
+import world.inside.{Acted, GatewayExit, Gateways, Rain}
 import world.thrown.{ThrownHit}
 import worldgen.facts.{Facts}
+
+// A cactus at 1, 64, 0 and air about it, with no rain or gateways.
+struct Cactus {
+    state: u32
+}
+
+impl CollisionBlocks for Cactus {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return some(if x == 1 and y == 64 and z == 0 { self.state } else { 0 })
+    }
+}
+
+impl Rain for Cactus {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+}
+
+impl Gateways for Cactus {
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit {
+        _ = x + y + z
+        return GatewayExit.Nowhere
+    }
+
+    fn gateways_allowed(self) -> bool {
+        return true
+    }
+}
 
 fn check(got: bool, what: str) {
     if not got {
@@ -126,6 +173,59 @@ fn winds(lines: mut List<Entry>) {
     let burst = high.burst_above(319) else panic("a wind charge didn't burst above the top")
     check(burst.target == none and burst.y == 350.0, "a wind charge's burst above the top")
     check(b_dragon().burst_above(319) == none, "a dragon fireball burst above the top")
+    bullet_in_cactus(f, mut lines)
+    bullet_known(f, mut lines)
+}
+
+// A shulker's bullet's hit carries how far it went between its last two base ticks,
+// `computeSpeed`, which sends what it redirects along it, `MOMENTUM_DEFLECT` (CAL-700): nothing
+// at its first, then its move.
+fn bullet_known(f: Facts, lines: mut List<Entry>) {
+    let t = BodyFacts.new(f)
+    let air = Cactus { state: f.ids.air_state }
+    var b = Fireball.loaded(SHULKER_BULLET, 15, 1111, compound("\{id:\"minecraft:shulker_bullet\",Pos:[0.5d,64.0d,0.5d]\}"), mut lines) else panic("bullet not read")
+    var sounds = List<EntitySound>()
+    b.tick_end(f, t, air, -64, false, none, mut sounds)
+    let hit = ThrownHit { target: 3, x: 0.5, y: 64.0, z: 0.5, player: false }
+    let first = b.bullet_hit(some(hit)) else panic("a bullet hit nothing")
+    check(first.known == (0.0, 0.0, 0.0), "a bullet knew a speed at its first base tick")
+    b.body.x = 0.75
+    b.body.z = 0.25
+    b.tick_end(f, t, air, -64, false, none, mut sounds)
+    let then = b.bullet_hit(some(hit)) else panic("a bullet hit nothing")
+    check(then.known == (0.25, 0.0, -0.25), "a bullet's known speed isn't its move")
+}
+
+// A shulker's bullet going east into a cactus, though it goes through blocks, is hurt by it and
+// destroyed, `ShulkerBullet.isAffectedByBlocks` and `hurtServer` (CAL-707): its hurt heard, its
+// crits, then its `ENTITY_DAMAGE` made by it; silent, unheard.
+fn bullet_in_cactus(f: Facts, lines: mut List<Entry>) {
+    let cactus = Cactus { state: f.default_state(f.block_named(String("minecraft:cactus")) ?? panic("no cactus")) }
+    for silent in [false, true] {
+        let tag = if silent { "\{id:\"minecraft:shulker_bullet\",Pos:[0.5d,64.0d,0.5d],Motion:[0.6d,0.0d,0.0d],Silent:1b\}" } else { "\{id:\"minecraft:shulker_bullet\",Pos:[0.5d,64.0d,0.5d],Motion:[0.6d,0.0d,0.0d]\}" }
+        var b = Fireball.loaded(SHULKER_BULLET, 14, 1110, compound(tag), mut lines) else panic("bullet not read")
+        b.tick_begin()
+        var sounds = List<EntitySound>()
+        b.bullet_go(f, cactus, mut sounds)
+        check(b.body.removed and b.body.x == 1.1, "a bullet in a cactus stayed")
+        var heard = String()
+        for s in sounds {
+            heard.push_str(" {s.sound}")
+        }
+        var told = String()
+        for k in 0..b.acted.len() {
+            match b.acted[k] {
+                Acted.Crits((x, _, _)) => told.push_str(" crits at {x} after {b.acted_after[k]}"),
+                Acted.GameEventBy((event, _, _, by)) => told.push_str(" {event} by {by.id} after {b.acted_after[k]}"),
+                _ => told.push_str(" other"),
+            }
+        }
+        if silent {
+            check(heard.is_empty() and told == " crits at 1.1 after 0 minecraft:entity_damage by 14 after 0", "a silent bullet's hurt in a cactus")
+        } else {
+            check(heard == " entity.shulker_bullet.hurt" and told == " crits at 1.1 after 1 minecraft:entity_damage by 14 after 1", "a bullet's hurt in a cactus")
+        }
+    }
 }
 
 // A dragon fireball far above the world's top.

@@ -1,11 +1,30 @@
 /// Checks a minecart's display block and offset among its values, `AbstractMinecart`'s
-/// `DATA_ID_CUSTOM_DISPLAY_BLOCK` and `DATA_ID_DISPLAY_OFFSET`, as it loads them (CAL-495).
+/// `DATA_ID_CUSTOM_DISPLAY_BLOCK` and `DATA_ID_DISPLAY_OFFSET`, as it loads them (CAL-495). And a
+/// minecart's and a boat's hurts' game events, `VehicleEntity.hurtServer` (CAL-707):
+/// `ENTITY_DAMAGE` made by what hurt it, and, broken, `ENTITY_DIE` made by it before its item.
+/// And, with `minecart_improvements`, where each of its moves left it and whether it collided,
+/// for its level to take in what's about it from, none where it rests on its track (CAL-707).
+/// And a TNT minecart set off only by a projectile on fire where one dealt its hurt (CAL-700). And
+/// the fall a minecart passes on to what rides it as it lands, as each block takes it, and the
+/// steps along its track a hopper minecart tries to take in after (CAL-700).
 module test.minecart
 
 import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry, Tag as RegistryTag}
+import resources.identifier.{Identifier}
 import server.log.{Entry}
+import world.body.{BodyFacts, EntitySound}
+import world.boat.{Boat}
+import world.chunk.{BlockStates}
+import world.collision.{CollisionBlocks}
+import world.damage.{DamageTypes}
 import world.entity_data.{CART_DISPLAY_BLOCK, CART_DISPLAY_OFFSET}
-import world.minecart.{Minecart}
+import world.event_source.{EventSource}
+import world.inside.{Acted, GatewayExit, Gateways, Rain}
+import world.minecart.{Minecart, fall_taken}
+import world.movement.{MovementStates}
+import worldgen.facts.{Facts}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -13,10 +32,225 @@ fn check(got: String, want: String) {
     }
 }
 
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+// The block facts, from the built-in block and fluid registries, with vanilla's `#rails`.
+fn facts() -> Facts {
+    var blocks = registry(4, "block")
+    var ids = List<i32>()
+    for n in ["rail", "powered_rail", "detector_rail", "activator_rail"] {
+        let id = blocks.id(full(String(n))) else panic("no {n}")
+        ids.push(id)
+    }
+    blocks.tags.push(RegistryTag { name: full(String("rails")), values: ids })
+    return match Facts.new(blocks, registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn state(f: Facts, name: str) -> u32 {
+    let block = f.block_named(String(name)) ?? panic("no {name}")
+    return f.default_state(block)
+}
+
+// The block `below` under y 64 and `at` at 0, 64, 0, air elsewhere, with no rain or gateways.
+struct Floor {
+    below: u32
+    at: u32
+}
+
+impl CollisionBlocks for Floor {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if y < 64 {
+            return some(self.below)
+        }
+        return some(if x == 0 and y == 64 and z == 0 { self.at } else { 0 })
+    }
+}
+
+impl Rain for Floor {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+}
+
+impl Gateways for Floor {
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit {
+        _ = x + y + z
+        return GatewayExit.Nowhere
+    }
+
+    fn gateways_allowed(self) -> bool {
+        return true
+    }
+}
+
+// A minecart with `minecart_improvements` at 0.5, `y`, 0.5 going east at `vx` over `floor`,
+// ticked once: each of its moves, `collided` or `free`.
+fn moves_of(f: Facts, floor: Floor, y: f64, vx: f64) -> String {
+    return kind_moves(f, floor, y, vx, "minecraft:minecart", true)
+}
+
+// The same for a minecart of `kind`, a hopper minecart `enabled` or not: each of its moves, and
+// each step along its track it tries to take in from, `step`.
+fn kind_moves(f: Facts, floor: Floor, y: f64, vx: f64, kind: str, enabled: bool) -> String {
+    var c = Minecart.placed(3, 11i64, 0.5, y, 0.5, String(kind))
+    c.experimental = true
+    c.enabled = enabled
+    c.body.vx = vx
+    var sounds = List<EntitySound>()
+    _ = c.tick(f, MovementStates.new(f), BodyFacts.new(f), DamageTypes.vanilla(), floor, -64, none, true, mut sounds)
+    var out = String()
+    for mv in c.moved {
+        out.push_str(if mv.step { " step" } else if mv.collided { " collided" } else { " free" })
+    }
+    return out
+}
+
+// Off its track it moves once a tick, colliding where it lands on the stone; at rest on its track
+// it doesn't move, so takes in nothing, `NewMinecartBehavior.stepAlongTrack` (CAL-707). A hopper
+// minecart tries to take in after each step along its track, at rest too, but not where it's
+// off its track or not enabled, `MinecartHopper.makeStepAlongTrack` (CAL-700).
+fn moves() {
+    let f = facts()
+    let stone = state(f, "minecraft:stone")
+    let railed = Floor { below: stone, at: state(f, "minecraft:rail") }
+    check(moves_of(f, Floor { below: 0, at: 0 }, 70.0, 0.1), " free")
+    check(moves_of(f, Floor { below: stone, at: 0 }, 64.0, 0.0), " collided")
+    check(moves_of(f, railed, 64.0, 0.0), "")
+    check(kind_moves(f, railed, 64.0, 0.0, "minecraft:hopper_minecart", true), " step")
+    check(kind_moves(f, railed, 64.0, 0.1, "minecraft:hopper_minecart", true), " free step")
+    check(kind_moves(f, railed, 64.0, 0.1, "minecraft:hopper_minecart", false), " free")
+    check(kind_moves(f, Floor { below: stone, at: 0 }, 64.0, 0.0, "minecraft:hopper_minecart", true), " collided")
+}
+
 fn loaded(kind: str, tag: JavaHashMap<String, Tag>) -> Minecart {
     var lines = List<Entry>()
     let c = Minecart.loaded(1, 7i64, String(kind), tag, mut lines) else panic("the minecart didn't load")
     return c
+}
+
+// What a vehicle did as it was hurt, as its level takes it: each game event's name and the ID of
+// what made it, and each drop as `dropped`.
+fn told(broke: List<Acted>) -> String {
+    var out = String()
+    for a in broke {
+        match a {
+            Acted.GameEventBy((event, _, _, by)) => out.push_str(" {event} by {by.id}"),
+            Acted.Dropped(_) => out.push_str(" dropped"),
+            _ => out.push_str(" other"),
+        }
+    }
+    return out
+}
+
+// A minecart hurt by the player 9 by 3: rocked, its `ENTITY_DAMAGE` made by them; again past 40,
+// broken, its `ENTITY_DAMAGE`, then its `ENTITY_DIE` made by itself, then its item. A boat's the
+// same; and a creative player's hurt discards it, with no `ENTITY_DIE` (CAL-707).
+fn hurt_events() {
+    let types = DamageTypes.vanilla()
+    let kind = types.id("player_attack")
+    let player = EventSource { id: 9, player: true }
+    var cart = loaded("minecraft:minecart", JavaHashMap<String, Tag>())
+    check("{cart.hurt(types, kind, 3.0f32, false, true, none, player, none, 0)}{told(cart.take_broken())}", "true minecraft:entity_damage by 9")
+    check("{cart.hurt(types, kind, 3.0f32, false, true, none, player, none, 0)}{told(cart.take_broken())}", "true minecraft:entity_damage by 9 minecraft:entity_die by 1 dropped")
+    var boat = Boat.placed(2, 31, 0.5, 62.0, 0.5, 0.0f32, String("minecraft:oak_boat"))
+    check("{boat.hurt(types, kind, 5.0f32, false, true, player, 0)}{told(boat.take_broken())}", "true minecraft:entity_damage by 9 minecraft:entity_die by 2 dropped")
+    var gone = Boat.placed(3, 62, 0.5, 62.0, 0.5, 0.0f32, String("minecraft:oak_boat"))
+    check("{gone.hurt(types, kind, 1.0f32, true, true, player, 0)} {gone.body.removed}{told(gone.take_broken())}", "true true minecraft:entity_damage by 9")
+}
+
+// A TNT minecart hurt past 40 by an explosion, `MinecartTNT.damageSourceIgnitesTnt` (CAL-700):
+// one a projectile not on fire dealt, a wither skull's, breaks it, its item dropped; one with no
+// projectile behind it primes it; and so does a snowball on fire, though its damage isn't fire.
+fn tnt_lit() {
+    let types = DamageTypes.vanilla()
+    let blast = types.id("explosion")
+    let thrown = types.id("thrown")
+    var skulled = loaded("minecraft:tnt_minecart", JavaHashMap<String, Tag>())
+    _ = skulled.hurt(types, blast, 5.0f32, false, true, none, EventSource {}, some(false), 0)
+    check("{skulled.body.removed} {skulled.fuse}{told(skulled.take_broken())}", "true -1 minecraft:entity_damage by -1 minecraft:entity_die by 1 dropped")
+    var blown = loaded("minecraft:tnt_minecart", JavaHashMap<String, Tag>())
+    _ = blown.hurt(types, blast, 5.0f32, false, true, none, EventSource {}, none, 0)
+    check("{blown.body.removed} {blown.fuse >= 0}", "false true")
+    var snowballed = loaded("minecraft:tnt_minecart", JavaHashMap<String, Tag>())
+    _ = snowballed.hurt(types, thrown, 0.0f32, false, true, none, EventSource {}, some(true), 0)
+    check("{snowballed.body.removed} {snowballed.fuse >= 0}", "false true")
+}
+
+// What a minecart of `kind` at rest on the block under y 64 of `floor` after a fall of 5, with a
+// rider where `ridden` and TNT that blows up where `blows`, shows of its landing, ticked once: its
+// fall passed on to its rider, `passed`, and its game events.
+fn landed(f: Facts, floor: Floor, kind: str, ridden: bool, blows: bool) -> String {
+    var c = Minecart.placed(3, 11i64, 0.5, 64.0, 0.5, String(kind))
+    c.tnt_explodes = blows
+    c.body.fall = 5.0
+    if ridden {
+        c.body.passengers.push(4)
+    }
+    var sounds = List<EntitySound>()
+    _ = c.tick(f, MovementStates.new(f), BodyFacts.new(f), DamageTypes.vanilla(), floor, -64, none, true, mut sounds)
+    var out = String()
+    for a in c.acted {
+        match a {
+            Acted.PassedFall((fell, modifier, stalagmite)) => out.push_str(" passed {fell} {modifier} {stalagmite}"),
+            Acted.GameEventBy((event, _, _, _)) => out.push_str(" {event}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+// What a minecart passes on of a fall of 5 to what rides it, `Entity.causeFallDamage` as each
+// block's `fallOn` has it, `fall_taken` (CAL-700): all of it on stone; a fifth of the hurt on hay;
+// none on slime; half of it on a bed; 2.5 more, twice the hurt, a stalagmite's, on an upward
+// dripstone tip; nothing on powder snow. Landing, a ridden one passes it before its `HIT_GROUND`;
+// one with no rider doesn't; a TNT minecart that blows up as it lands doesn't, its rider off;
+// one that doesn't, as TNT doesn't explode, does.
+fn falls() {
+    let f = facts()
+    let m = MovementStates.new(f)
+    check("{fall_taken(f, m, 5.0, state(f, "minecraft:stone"))}", "some((5.0, 1.0, false))")
+    check("{fall_taken(f, m, 5.0, state(f, "minecraft:hay_block"))}", "some((5.0, 0.2, false))")
+    check("{fall_taken(f, m, 5.0, state(f, "minecraft:slime_block"))}", "some((5.0, 0.0, false))")
+    check("{fall_taken(f, m, 5.0, state(f, "minecraft:red_bed"))}", "some((2.5, 1.0, false))")
+    check("{fall_taken(f, m, 5.0, state(f, "minecraft:pointed_dripstone"))}", "some((7.5, 2.0, true))")
+    check("{fall_taken(f, m, 5.0, state(f, "minecraft:powder_snow"))}", "none")
+    let stone = Floor { below: state(f, "minecraft:stone"), at: 0 }
+    check(landed(f, stone, "minecraft:minecart", true, true), " passed 5.0 1.0 false minecraft:hit_ground")
+    check(landed(f, stone, "minecraft:minecart", false, true), " minecraft:hit_ground")
+    check(landed(f, stone, "minecraft:tnt_minecart", true, true), " minecraft:hit_ground")
+    check(landed(f, stone, "minecraft:tnt_minecart", true, false), " passed 5.0 1.0 false minecraft:hit_ground")
 }
 
 fn main() {
@@ -36,5 +270,9 @@ fn main() {
     check("{cart.data.number(CART_DISPLAY_BLOCK)}", "1")
     cart.show_display(none, none)
     check("{cart.data.number(CART_DISPLAY_BLOCK)} {cart.written_display()}", "0 none")
+    hurt_events()
+    moves()
+    tnt_lit()
+    falls()
     println("ok")
 }

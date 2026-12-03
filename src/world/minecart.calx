@@ -96,9 +96,12 @@ pub fn exits(s: i32) -> ((i32, i32, i32), (i32, i32, i32)) {
     return ((0, 0, -1), (1, 0, 0))
 }
 
-/// Where a minecart was as a move of its own collided, as `NewMinecartBehavior.pushAndPickupEntities`
-/// pushes what's about it then (CAL-315): its place, motion and facing after the move, and whether
-/// a step along its track, which sets its motion after, made the move.
+/// Where a minecart was after a move of its own, as `NewMinecartBehavior.pushAndPickupEntities`
+/// takes in what's about it then, and, where the move collided, pushes it (CAL-315, CAL-707): its
+/// place, motion and facing after the move, whether a step along its track, which sets its motion
+/// after, made the move, and whether it collided. Or, `step`, where a hopper minecart's step along
+/// its track left it, alive and enabled, for its level to have it try to take in from there,
+/// `MinecartHopper.makeStepAlongTrack` (CAL-700).
 pub struct CartMove {
     pub x: f64
     pub y: f64
@@ -108,6 +111,8 @@ pub struct CartMove {
     pub vz: f64
     pub y_rot: f32
     pub on_track: bool
+    pub collided: bool = true
+    pub step: bool = false
 }
 
 /// What a minecart's tick leaves its level to do with it.
@@ -138,9 +143,9 @@ pub struct Minecart {
     pub max_cart_speed: i32 = 8
     /// The steps of its way since its tracker last sent them, `lerpSteps`.
     pub lerp_steps: List<CartStep> = List<CartStep>()
-    /// Where it was each time a move of its own collided this tick, for its level to push what's
-    /// about it from (CAL-315).
-    pub collided: List<CartMove> = List<CartMove>()
+    /// Where it was after each move of its own this tick, for its level to take in what's about it
+    /// from, and push it from where the move collided (CAL-315, CAL-707).
+    pub moved: List<CartMove> = List<CartMove>()
     /// The block it shows, as it was saved, `DisplayState`, and how far up, `DisplayOffset`.
     display: Tag? = none
     display_offset: i32? = none
@@ -157,6 +162,9 @@ pub struct Minecart {
     /// Whether a hopper minecart takes in items, `enabled`: not while it's on a powered activator
     /// rail (CAL-388).
     pub enabled: bool = true
+    /// Whether a hopper minecart took something in this tick, so tries no more till its next,
+    /// `consumedItemThisFrame` (CAL-700).
+    pub consumed: bool = false
     /// A command block minecart's command block, as `BaseCommandBlock.save` writes it, and the
     /// tick it last ran it in, `lastActivated` (CAL-388).
     pub commands: JavaHashMap<String, Tag> = JavaHashMap<String, Tag>()
@@ -277,23 +285,39 @@ impl Minecart {
         if not self.is_tnt() {
             return
         }
-        let block = f.block(on)
-        if f.is_a(block, String("PowderSnowBlock")) {
-            return
-        }
-        var distance = fell * f64(1.0f32 - m.fall_reduction(block))
-        if f.is_a(block, String("HayBlock")) or f.is_a(block, String("HoneyBlock")) or f.is_a(block, String("SlimeBlock")) {
-            distance = fell
-        } else if f.is_a(block, String("PointedDripstoneBlock")) {
-            let up = f.get_name(on, String("vertical_direction")) == some(String("up"))
-            let tip = f.get_name(on, String("thickness")) == some(String("tip"))
-            if up and tip {
-                distance = fell + 2.5
-            }
-        }
+        let (distance, _, _) = fall_taken(f, m, fell, on) else return
         if distance >= 3.0 {
             let p = distance / 10.0
             self.explode(p * p)
+        }
+    }
+
+    // The acts of its move, `moved_acts`, with, before the `HIT_GROUND` of a fall it landed from,
+    // that fall passed on to what rides it, as `checkFallDamage` has the block's `fallOn` before
+    // it, and `Entity.causeFallDamage` passes it on, `propagateFallToPassengers` (CAL-700): but
+    // where the block takes none of it, or a TNT minecart's blows it up, gone and its riders off,
+    // `MinecartTNT.causeFallDamage`.
+    fn moved_acts<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
+        var passed: (f64, f32, bool)? = none
+        if let (fell, on) = self.body.fell_on {
+            if not self.body.passengers.is_empty() {
+                passed = fall_taken(f, m, fell, on)
+            }
+        }
+        if let (distance, _, _) = passed {
+            if self.is_tnt() and distance >= 3.0 and (self.tnt_explodes or self.fuse > -1) {
+                passed = none
+            }
+        }
+        for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
+            if let Acted.GameEventBy((name, _, _, _)) = a {
+                if name == "minecraft:hit_ground" {
+                    if let p = passed.take() {
+                        self.act(Acted.PassedFall(p), heard)
+                    }
+                }
+            }
+            self.act(a.copy(), heard)
         }
     }
 
@@ -525,6 +549,8 @@ impl Minecart {
         let y_rot_o = self.body.y_rot
         self.body.tick_count += 1
         self.body.fell_on = none
+        // `MinecartHopper.tick`, before the rest (CAL-700).
+        self.consumed = false
         let hurt_time = self.data.number(VEHICLE_HURT)
         if hurt_time > 0 {
             self.data.set(VEHICLE_HURT, Value.Number(hurt_time - 1))
@@ -559,7 +585,7 @@ impl Minecart {
             // `NewMinecartBehavior.tick`: on its first tick set on the rail it's on, then its
             // fall and its way along the track. Its level takes in or pushes what's about it as
             // it moves (CAL-315).
-            self.collided.clear()
+            self.moved.clear()
             let (rx, ry, rz) = self.rail_pos(f, blocks)
             let state = blocks.collision_state(rx, ry, rz) ?? 0
             if self.body.first_tick {
@@ -621,7 +647,7 @@ impl Minecart {
         }
         if self.body.in_lava() {
             self.body.ignite_for(300)
-            if self.hurt(types, types.id("lava"), 4.0f32, false, drops, none, sounds.len()) and not self.silent() {
+            if self.hurt(types, types.id("lava"), 4.0f32, false, drops, none, EventSource {}, none, sounds.len()) and not self.silent() {
                 let pitch = 2.0f32 + self.body.random.next_float() * 0.4f32
                 sounds.push(EntitySound { sound: String("entity.generic.burn"), x: self.body.x, y: self.body.y, z: self.body.z, volume: 0.4f32, pitch: pitch, source: self.body.sound_source })
             }
@@ -691,7 +717,7 @@ impl Minecart {
                 c.advance(i.step)
                 match touch_block(f, i, mut c, false, false, self.body.on_ground, self.body.y) {
                     Touched.Cactus => {
-                        _ = self.hurt(types, types.id("cactus"), 1.0f32, false, drops, none, sounds.len())
+                        _ = self.hurt(types, types.id("cactus"), 1.0f32, false, drops, none, EventSource {}, none, sounds.len())
                     },
                     Touched.Missing(what) => self.act(Acted.Missing(what), sounds.len()),
                     Touched.Plate(at) => self.act(Acted.Plate(at), sounds.len()),
@@ -762,10 +788,10 @@ impl Minecart {
                     }
                 },
                 BlockEffect.InFire(amount) => {
-                    _ = self.hurt(types, types.id("in_fire"), amount, false, drops, none, sounds.len())
+                    _ = self.hurt(types, types.id("in_fire"), amount, false, drops, none, EventSource {}, none, sounds.len())
                 },
                 BlockEffect.LavaHurt => {
-                    if self.hurt(types, types.id("lava"), 4.0f32, false, drops, none, sounds.len()) and not self.silent() {
+                    if self.hurt(types, types.id("lava"), 4.0f32, false, drops, none, EventSource {}, none, sounds.len()) and not self.silent() {
                         let pitch = 2.0f32 + self.body.random.next_float() * 0.4f32
                         sounds.push(EntitySound { sound: String("entity.generic.burn"), x: self.body.x, y: self.body.y, z: self.body.z, volume: 0.4f32, pitch: pitch, source: self.body.sound_source })
                     }
@@ -903,9 +929,7 @@ impl Minecart {
         }
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
         self.body.move_by(f, m, t, blocks, vx, vy, vz)
-        for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
-            self.act(a.copy(), heard)
-        }
+        self.moved_acts(f, m, t, blocks, mut sounds)
         self.moved_effects(f, t, types, blocks, drops, mut sounds)
         if not self.body.on_ground {
             let drag = f64(0.95f32)
@@ -1007,9 +1031,7 @@ impl Minecart {
         let mx = clamp(scale * self.body.vx, -most, most)
         let mz = clamp(scale * self.body.vz, -most, most)
         self.body.move_by(f, m, t, blocks, mx, 0.0, mz)
-        for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
-            self.act(a.copy(), heard)
-        }
+        self.moved_acts(f, m, t, blocks, mut sounds)
         self.moved_effects(f, t, types, blocks, drops, mut sounds)
         let fx = i32.saturate(self.body.x.floor()) - rx
         let fz = i32.saturate(self.body.z.floor()) - rz
@@ -1108,8 +1130,11 @@ impl Minecart {
     /// `VehicleEntity.hurtServer` by `amount` of the damage `kind`, by a player in creative mode
     /// where `creative`, as a boat's is, but rocked as `AbstractMinecart.animateHurt` has it, its
     /// damage ten times what it was more, before the hurt's own; broken past 40, its item dropped
-    /// where `drops`. Whether it took it.
-    pub fn hurt(mut self, types: DamageTypes, kind: i32, amount: f32, creative: bool, drops: bool, by: (i64, i64)?, heard: usize) -> bool {
+    /// where `drops`. Its `ENTITY_DAMAGE` where it is, made by what caused the hurt, `made_by`,
+    /// `source.getEntity()`, whose UUID is `by`; and broken, its `ENTITY_DIE`, made by it, as
+    /// `kill` has it, before its item (CAL-707). Whether it took it. Where a projectile dealt it,
+    /// whether that was on fire, `fired`, `Damage.projectile_fire`.
+    pub fn hurt(mut self, types: DamageTypes, kind: i32, amount: f32, creative: bool, drops: bool, by: (i64, i64)?, made_by: EventSource, fired: bool?, heard: usize) -> bool {
         if self.body.removed {
             return true
         }
@@ -1122,10 +1147,18 @@ impl Minecart {
         self.body.sync_velocity = true
         let damage = self.data.float(VEHICLE_DAMAGE) + amount * 10.0f32
         self.data.set(VEHICLE_DAMAGE, Value.Float(damage))
+        let at = (self.body.x, self.body.y, self.body.z)
+        self.act(Acted.GameEventBy((String("minecraft:entity_damage"), at, none, made_by)), heard)
         // A TNT minecart's broken by fire and explosions whatever its damage,
         // `shouldSourceDestroy`, and primed, not broken, where that or its speed would set it off,
-        // `MinecartTNT.destroy`, burning 0 to 38 ticks.
-        let ignites = self.is_tnt() and (types.is(kind, IS_FIRE) or types.is(kind, IS_EXPLOSION))
+        // `MinecartTNT.destroy`, burning 0 to 38 ticks. Dealt by a projectile, only one on fire
+        // sets it off, whatever the damage, `damageSourceIgnitesTnt`, so a wither skull's
+        // explosion breaks it (CAL-700).
+        let lights = match fired {
+            some(burning) => burning,
+            none => types.is(kind, IS_FIRE) or types.is(kind, IS_EXPLOSION),
+        }
+        let ignites = self.is_tnt() and lights
         if self.is_tnt() and (ignites or (not creative and damage > 40.0f32)) {
             let speed = self.body.vx * self.body.vx + self.body.vz * self.body.vz
             if ignites or speed >= f64(0.01f32) {
@@ -1144,6 +1177,8 @@ impl Minecart {
         } else if damage > 40.0f32 or ignites {
             self.body.removed = true
             self.spill(heard)
+            let itself = EventSource { id: self.body.id, uuid: some(self.body.uuid) }
+            self.act(Acted.GameEventBy((String("minecraft:entity_die"), at, none, itself)), heard)
             if drops {
                 var stack = JavaHashMap<String, Tag>()
                 // A command block minecart drops a minecart, `getDropItem` (CAL-388).
@@ -1155,7 +1190,6 @@ impl Minecart {
                     components.insert(String("minecraft:custom_name"), self.body.extras["CustomName"].copy())
                     stack.insert(String("components"), Tag.Compound(components))
                 }
-                let at = (self.body.x, self.body.y, self.body.z)
                 self.act(Acted.Dropped((at, Tag.Compound(stack))), heard)
                 self.spill_again(heard)
             }
@@ -1177,14 +1211,16 @@ impl Minecart {
         self.act(again, heard)
     }
 
-    /// What it spilled and dropped as it broke, in the order it did them, taken out of what it
-    /// did, which is then cleared, for a level hurting it outside its tick (CAL-386).
+    /// What it spilled and dropped as it broke, in the order it did them, its hurt's and its
+    /// death's game events among them (CAL-707), taken out of what it did, which is then cleared,
+    /// for a level hurting it outside its tick (CAL-386).
     pub fn take_broken(mut self) -> List<Acted> {
         var out = List<Acted>()
         for a in self.acted {
             match a {
                 Acted.ChestSpilled(_) => out.push(a.copy()),
                 Acted.Dropped(_) => out.push(a.copy()),
+                Acted.GameEventBy(_) => out.push(a.copy()),
                 _ => {},
             }
         }
@@ -1392,6 +1428,32 @@ struct TrackIteration {
     boosted: bool = false
 }
 
+/// What a minecart landing on `on` from `fell` up takes of it, `causeFallDamage`'s fall, modifier
+/// and whether it's a stalagmite's, as the block's `fallOn` passes it (CAL-700): a fifth of the
+/// hurt on hay or honey; none on slime, which a minecart doesn't suppress the bounce of; 2.5
+/// more, twice the hurt, a stalagmite's, on an upward pointed dripstone's tip; nothing at all on
+/// powder snow; else what's left of it after the block's reduction, `getFallDistanceReduction`.
+pub fn fall_taken(f: Facts, m: MovementStates, fell: f64, on: u32) -> (f64, f32, bool)? {
+    let block = f.block(on)
+    if f.is_a(block, String("PowderSnowBlock")) {
+        return none
+    }
+    if f.is_a(block, String("HayBlock")) or f.is_a(block, String("HoneyBlock")) {
+        return some((fell, 0.2f32, false))
+    }
+    if f.is_a(block, String("SlimeBlock")) {
+        return some((fell, 0.0f32, false))
+    }
+    if f.is_a(block, String("PointedDripstoneBlock")) {
+        let up = f.get_name(on, String("vertical_direction")) == some(String("up"))
+        let tip = f.get_name(on, String("thickness")) == some(String("tip"))
+        if up and tip {
+            return some((fell + 2.5, 2.0f32, true))
+        }
+    }
+    return some((fell * f64(1.0f32 - m.fall_reduction(block)), 1.0f32, false))
+}
+
 // `Mth.SQRT_OF_TWO`, a float.
 const SQRT_OF_TWO: f32 = 1.4142135f32
 
@@ -1567,6 +1629,12 @@ impl Minecart {
                 self.body.vy = ny
                 self.body.vz = nz
                 it.left = self.step_along(f, m, t, blocks, rx, ry, rz, shape, it.left, mut sounds)
+                // `MinecartHopper.makeStepAlongTrack`: a hopper minecart, alive and enabled, tries
+                // to take in from where the step left it, `tryConsumeItems`, its level's to do
+                // (CAL-700).
+                if self.is_hopper() and self.enabled and not self.body.removed {
+                    self.moved.push(CartMove { x: self.body.x, y: self.body.y, z: self.body.z, vx: self.body.vx, vy: self.body.vy, vz: self.body.vz, y_rot: self.body.y_rot, on_track: true, collided: false, step: true })
+                }
             } else {
                 self.come_off_new(f, m, t, blocks, mut sounds)
                 it.left = 0.0
@@ -1818,7 +1886,8 @@ impl Minecart {
 
     // `AbstractMinecart.move` as it moves as `NewMinecartBehavior` has it: its move, colliding
     // with no block under the rail it's on, nor the one its slope climbs onto,
-    // `MinecartCollisionContext`; its level takes in or pushes what's about it after its tick.
+    // `MinecartCollisionContext`; its level takes in or pushes what's about it after its tick,
+    // from where each move left it, `moved`.
     fn move_new<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, on_track: bool, sounds: mut List<EntitySound>) {
         let (rx, ry, rz) = self.rail_pos(f, blocks)
         let state = blocks.collision_state(rx, ry, rz) ?? 0
@@ -1840,13 +1909,11 @@ impl Minecart {
         self.body.move_by(f, m, t, blocks, dx, dy, dz)
         self.body.skip_a = none
         self.body.skip_b = none
-        // `AbstractMinecart.move`: where it collided, what's about it pushed from where it is now.
-        if self.body.horizontal_collision or self.body.vertical_collision {
-            self.collided.push(CartMove { x: self.body.x, y: self.body.y, z: self.body.z, vx: self.body.vx, vy: self.body.vy, vz: self.body.vz, y_rot: self.body.y_rot, on_track: on_track })
-        }
-        for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
-            self.act(a.copy(), heard)
-        }
+        // `AbstractMinecart.move`: what's about it taken in from where it is now, and, where it
+        // collided, pushed (CAL-707).
+        let collided = self.body.horizontal_collision or self.body.vertical_collision
+        self.moved.push(CartMove { x: self.body.x, y: self.body.y, z: self.body.z, vx: self.body.vx, vy: self.body.vy, vz: self.body.vz, y_rot: self.body.y_rot, on_track: on_track, collided: collided })
+        self.moved_acts(f, m, t, blocks, mut sounds)
     }
 
     // `comeOffTrack` as it moves as `NewMinecartBehavior` has it, its move `move_new`'s.
