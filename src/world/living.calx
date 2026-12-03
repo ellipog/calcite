@@ -46,6 +46,7 @@ import world.block_facts.{fall_sound_names, place_sound_pitches, place_sound_vol
 import world.body.{Body, BodyFacts, EntitySound, Moved, PORTAL_DELAY, bool_or, int_or, short_or}
 import world.uuids.{uuid_of, uuid_tag}
 import java.uuid.{Uuid as JavaUuid}
+import world.vibrations.{post_chunk_reads}
 import world.cloud.{Dose}
 import world.collision.{Aabb, CollisionBlocks}
 import world.combat.{CombatEntry, CombatTracker, WATER_FALL}
@@ -421,8 +422,9 @@ pub enum Shown {
     Shrieked(((i32, i32, i32), (i64, i64)))
     /// A game event it made, at the place, of the block state where it's a block's, as
     /// `Entity.gameEvent` and `level.gameEvent` with it as the source post them (CAL-275): its
-    /// steps, swims, flaps and landings.
-    GameEvent((String, (f64, f64, f64), u32?, EventSource))
+    /// steps, swims, flaps and landings; and whether the chunks within its reach were asked for
+    /// where it was made, as `GameEventDispatcher.post` asks for them there (CAL-542).
+    GameEvent((String, (f64, f64, f64), u32?, EventSource, bool))
     /// A warden's darkness on the players within 20 of where it is, `applyDarknessAround`, which its
     /// level gives them (CAL-207).
     Darkness((f64, f64, f64))
@@ -2699,7 +2701,7 @@ impl Living {
         }
         // Its splash's `SPLASH`, silent or not (CAL-275).
         for (event, at) in self.body.take_posted() {
-            self.post_at(event.copy(), at, none, sounds.len())
+            self.post_at_now(blocks, event.copy(), at, none, sounds.len())
         }
     }
 
@@ -4126,7 +4128,7 @@ impl Living {
             self.body.bounce_after(f, m, t, went)
             // The block's `bounceOn` and its `BOUNCE` (CAL-424).
             if self.body.bounce_on(f, t, blocks, true, mut sounds) {
-                self.post(String("minecraft:bounce"), none, sounds.len())
+                self.post_now(blocks, String("minecraft:bounce"), none, sounds.len())
             }
         }
         if self.body.vehicle == none and (not self.body.player or not (self.flying or (self.body.on_ground and self.body.shift))) {
@@ -4164,7 +4166,7 @@ impl Living {
             if let (bx, by, bz) = self.body.support {
                 landed_on = blocks.collision_state(bx, by, bz) ?? 0
             }
-            self.post(String("minecraft:hit_ground"), some(landed_on), sounds.len())
+            self.post_now(blocks, String("minecraft:hit_ground"), some(landed_on), sounds.len())
         }
         if self.body.on_ground {
             self.last_climbable = none
@@ -4260,14 +4262,32 @@ impl Living {
     pub fn post(mut self, event: own String, state: u32?, heard: usize) {
         let by = EventSource { id: self.body.id, uuid: some(self.body.uuid), player: self.body.player, careful: self.body.shift, dampens: self.body.dampens }
         let at = (self.body.x, self.body.y, self.body.z)
-        self.show(Shown.GameEvent((event, at, state, by)), heard)
+        self.show(Shown.GameEvent((event, at, state, by, false)), heard)
     }
 
     /// Its game event `event` at `at`, as at a block's middle, shown as `post` shows one
     /// (CAL-275).
     pub fn post_at(mut self, event: own String, at: (f64, f64, f64), state: u32?, heard: usize) {
         let by = EventSource { id: self.body.id, uuid: some(self.body.uuid), player: self.body.player, careful: self.body.shift, dampens: self.body.dampens }
-        self.show(Shown.GameEvent((event, at, state, by)), heard)
+        self.show(Shown.GameEvent((event, at, state, by, false)), heard)
+    }
+
+    /// `post` of a game event made in its tick, the chunks within the event's reach asked for of
+    /// `blocks`' chunk cache there and then, as `GameEventDispatcher.post` asks for them where
+    /// `gameEvent` is called, such as in the middle of `Entity.move`, before the block reads after
+    /// it (CAL-542). The level posts it after the tick without asking again.
+    pub fn post_now<B: CollisionBlocks>(mut self, blocks: B, event: own String, state: u32?, heard: usize) {
+        let at = (self.body.x, self.body.y, self.body.z)
+        self.post_at_now(blocks, event, at, state, heard)
+    }
+
+    /// `post_at` of a game event made in its tick, its chunks asked for as `post_now` asks
+    /// (CAL-542).
+    pub fn post_at_now<B: CollisionBlocks>(mut self, blocks: B, event: own String, at: (f64, f64, f64), state: u32?, heard: usize) {
+        let (x, _, z) = at
+        post_chunk_reads(blocks, event.copy(), x, z)
+        let by = EventSource { id: self.body.id, uuid: some(self.body.uuid), player: self.body.player, careful: self.body.shift, dampens: self.body.dampens }
+        self.show(Shown.GameEvent((event, at, state, by, true)), heard)
     }
 
     /// The sculk sensor at `at` it stepped on shown for its level to hear it, `heard` of its
@@ -4280,8 +4300,8 @@ impl Living {
 
     /// Its game events shown, taken out of what it showed, as a player's move has them
     /// (CAL-275).
-    pub fn take_game_events(mut self) -> List<(String, (f64, f64, f64), u32?, EventSource)> {
-        var out = List<(String, (f64, f64, f64), u32?, EventSource)>()
+    pub fn take_game_events(mut self) -> List<(String, (f64, f64, f64), u32?, EventSource, bool)> {
+        var out = List<(String, (f64, f64, f64), u32?, EventSource, bool)>()
         var kept = List<Shown>()
         var kept_after = List<usize>()
         for k in 0..self.shown.len() {
@@ -4477,7 +4497,7 @@ impl Living {
                     self.next_flap = self.fly_dist + self.flap_speed / 2.0f32
                 }
                 if self.emits_events {
-                    self.post(String("minecraft:flap"), none, sounds.len())
+                    self.post_now(blocks, String("minecraft:flap"), none, sounds.len())
                 }
             }
             return
@@ -4497,7 +4517,7 @@ impl Living {
                 self.swim_sound(mut sounds)
             }
             if self.emits_events {
-                self.post(String("minecraft:swim"), none, sounds.len())
+                self.post_now(blocks, String("minecraft:swim"), none, sounds.len())
             }
         }
     }
@@ -4639,7 +4659,7 @@ impl Living {
             }
         }
         if vibrates {
-            self.post(String("minecraft:step"), some(state), sounds.len())
+            self.post_now(blocks, String("minecraft:step"), some(state), sounds.len())
         }
         return true
     }
@@ -5846,12 +5866,27 @@ pub fn climbable_at<B: CollisionBlocks>(lf: LivingFacts, f: Facts, blocks: B, x:
     if f.in_set(state, lf.climbable) {
         return true
     }
-    if f.is_a(f.block(state), String("TrapDoorBlock")) and f.get_bool(state, String("open")) {
-        let below = blocks.collision_state(x, y - 1, z) ?? 0
-        let facing = f.get_name(state, String("facing")) ?? String()
-        return f.block(below) == lf.ladder and (f.get_name(below, String("facing")) ?? String()) == facing
+    if open_trapdoor(f, state) {
+        return climbable_state(lf, f, state, blocks.collision_state(x, y - 1, z) ?? 0)
     }
     return false
+}
+
+/// `onClimbable` of the block `state` with the block `below` under it: whether it's climbable, or
+/// an open trapdoor over a ladder facing its way, `trapdoorUsableAsLadder` (CAL-542).
+pub fn climbable_state(lf: LivingFacts, f: Facts, state: u32, below: u32) -> bool {
+    if f.in_set(state, lf.climbable) {
+        return true
+    }
+    if not open_trapdoor(f, state) {
+        return false
+    }
+    let facing = f.get_name(state, String("facing")) ?? String()
+    return f.block(below) == lf.ladder and (f.get_name(below, String("facing")) ?? String()) == facing
+}
+
+fn open_trapdoor(f: Facts, state: u32) -> bool {
+    return f.is_a(f.block(state), String("TrapDoorBlock")) and f.get_bool(state, String("open"))
 }
 
 /// `computeModifiedFriction`: a friction made less, `1 - (1 - friction) * modifier`, within 0 and 1.
