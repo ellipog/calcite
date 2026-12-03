@@ -36,6 +36,7 @@ import math.mth.{floor, table_cos, table_sin}
 import nbt.tag.{Tag}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
+import random.taped.{TapedRandom}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.java.math.{atan2 as java_atan2, cos as java_cos, pow}
@@ -65,7 +66,7 @@ import world.inside.{Acted, CLEAR_FREEZE, Collector, EXTINGUISH, BlockEffect, bu
 import world.pos.{BlockPos}
 import world.lightning.{BoltDue}
 import world.omen_spawner.{OmenDue}
-import world.loot.{Located, LocatedEntry, Loot, LootEntity, LootParams, effect_list}
+import world.loot.{Drawless, Located, LocatedEntry, Loot, LootEntity, LootParams, effect_list}
 import world.movement.{Mover, MovementStates, meets, moved}
 import world.paths.{PathStates}
 import world.portal.{free_center}
@@ -3585,7 +3586,9 @@ impl Living {
     /// player, where that caused it and dealt it; none where nothing it has is enchanted. A mob's
     /// and an armor stand's alike (D441). And the first of its hands, the main then the off,
     /// whose stack has `death_protection`, with it, as `checkTotemDeathProtection` looks (D518).
-    pub fn ward<B: Warding, W: Wearing>(self, blocks: B, items: W, types: DamageTypes, d: Damage, this: LootEntity, attacker: LootEntity?, missing: mut List<String>) -> Ward {
+    /// Their requirements draw from its level's random, `random`, and protection's value effects
+    /// from its own (CAL-681).
+    pub fn ward<B: Warding, W: Wearing, R: RandomSource>(mut self, blocks: B, items: W, types: DamageTypes, d: Damage, this: LootEntity, attacker: LootEntity?, random: mut R, missing: mut List<String>) -> Ward {
         var totem: (usize, Tag)? = none
         var found = false
         for hand in 0usize..2usize {
@@ -3611,14 +3614,14 @@ impl Living {
         }
         let params = LootParams { origin: some((self.body.x, self.body.y, self.body.z)), this_entity: true, this: some(this.copy()), damage_source: true, attacker: attacker.copy(), direct_attacker: attacker.copy(), direct: true, damage_tags: some(types.tags_of(d.kind)), damage_kind: d.kind }
         let worn = self.equipment.copy()
-        let (immune, why) = blocks.immune(worn.copy(), params.copy())
+        let (immune, why) = blocks.immune(worn.copy(), params.copy(), mut random)
         for m in why {
             missing.push(m.copy())
         }
         if immune {
             return Ward { immune: true, totem: totem }
         }
-        let (protection, unknown) = blocks.protection(worn, params)
+        let (protection, unknown) = blocks.protection(worn, params, mut random, mut self.body.random)
         for m in unknown {
             missing.push(m.copy())
         }
@@ -5149,6 +5152,9 @@ pub struct ArmorStand {
     // Its swing, `swingState`: its ticks, and its length, -1 for none under way (CAL-165).
     swing_ticks: i32 = 0
     swing_duration: i32 = -1
+    /// Its level's random, which its level lends it for its tick, as a mob's `level_random`, which
+    /// what it wears draws from as it's tested against a hurt of its own (CAL-681).
+    pub level_random: TapedRandom? = none
 }
 
 impl ArmorStand {
@@ -5416,14 +5422,34 @@ impl ArmorStand {
         return StandBreak { x: b.x, y: b.y, z: b.z, width: b.width, height: b.height, itself: itself, name: name, drops: drops, small: self.small(), equipment: worn, particles: particles, damage: some(d), looted: some(seen) }
     }
 
+    /// What it wears against the damage `d` of `types`, `Living.ward`, itself to loot as it is, and
+    /// `attacker` where that caused it and dealt it, its requirements drawing from the level's
+    /// random it's lent, `level_random`; where none is, from one whose draws are said to be missing
+    /// (CAL-681).
+    pub fn ward<B: Warding, W: Wearing>(mut self, blocks: B, items: W, types: DamageTypes, d: Damage, attacker: LootEntity?, missing: mut List<String>) -> Ward {
+        let this = self.loot_entity()
+        if let lent = self.level_random.take() {
+            var random = lent
+            let out = self.living.ward(blocks, items, types, d, this, attacker, mut random, mut missing)
+            self.level_random = some(random)
+            return out
+        }
+        var random = Drawless()
+        let out = self.living.ward(blocks, items, types, d, this, attacker, mut random, mut missing)
+        if random.drawn {
+            missing.push(String("Enchantments' protection or immunity that draws, against a hurt with no level's random"))
+        }
+        return out
+    }
+
     // A hurt of its own of the type named `name`, `heard` of its tick's sounds played (D441): what
-    // it wears tested against it among `blocks`, as a mob's is, then `hurt`, its breaking shown
-    // for its level to do. What hurts it of its own is never what breaks or kills armor stands,
-    // whose hits alone read the time, so none's given.
+    // it wears tested against it among `blocks`, as a mob's is, `ward`, then `hurt`, its
+    // breaking shown for its level to do. What hurts it of its own is never what breaks or kills
+    // armor stands, whose hits alone read the time, so none's given.
     fn hurt_own<B: Warding, W: Wearing>(mut self, lf: LivingFacts, blocks: B, items: W, name: str, heard: usize) {
         let d = Damage.of(lf.damage, name)
         var missing = List<String>()
-        let ward = self.living.ward(blocks, items, lf.damage, d, self.loot_entity(), none, mut missing)
+        let ward = self.ward(blocks, items, lf.damage, d, none, mut missing)
         for m in missing {
             self.living.show(Shown.Missing(m.copy()), heard)
         }
@@ -6183,10 +6209,12 @@ pub fn after_magic_absorb(damage: f32, protection: f32) -> f32 {
 /// with its loot (D439): the protection it gives, `EnchantmentHelper.getDamageProtection`, and
 /// whether it makes the entity immune, `isImmuneToDamage`, against the damage whose context is
 /// `params`, `worn` the entity's equipment by slot in `slot_names`' order; each with what it
-/// couldn't tell, said to be missing.
+/// couldn't tell, said to be missing. Their requirements draw from the level's random, `random`,
+/// as `damageContext`'s loot context does, and protection's value effects from the entity's own,
+/// `theirs`, `victim.getRandom()` (CAL-681).
 pub interface Warding {
-    fn protection(self, worn: List<Tag?>, params: LootParams) -> (f32, List<String>)
-    fn immune(self, worn: List<Tag?>, params: LootParams) -> (bool, List<String>)
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>)
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>)
     /// The level's lowest block, `getMinY`, for a random teleport of what a mob's totem does as it
     /// saves it (CAL-495); none where the level can't find it a place, `teleport_spot`.
     fn teleport_floor(self) -> i32? {
@@ -6195,6 +6223,18 @@ pub interface Warding {
     /// The place a body `width` by `height` teleports to about x, y, z, within the border
     /// `border`, onto a block of `onto` and of no `avoids`, `random_teleport_spot` (CAL-495).
     fn teleport_spot(self, onto: BlockSet, avoids: BlockSet, border: (f64, f64, f64, f64), x: f64, y: f64, z: f64, width: f32, height: f32) -> (f64, f64, f64)? {
+        return none
+    }
+    /// What the value effects `component` of the enchantments on `stack` make of `start` for what
+    /// holds it, in its context `params`, `modifyEntityFilteredValue`, as `processProjectileCount`
+    /// runs them for a mob's crossbow (CAL-681): their requirements tested with the level's random,
+    /// `random`, their values drawing from the holder's own, `theirs`, with what it couldn't tell.
+    /// None where it can't test them, as a level without the world's loot can't, nothing drawn.
+    fn entity_value<R: RandomSource, V: RandomSource>(self, stack: Tag, component: str, params: LootParams, start: f32, random: mut R, theirs: mut V) -> (f32, List<String>)? {
+        _ = stack
+        _ = component
+        _ = params.this_entity
+        _ = start
         return none
     }
 }
