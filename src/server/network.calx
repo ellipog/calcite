@@ -110,7 +110,7 @@ import world.chunk.{MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WOR
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.entities.{BOATS, body_looted, dismounts_underwater, CARTS, HANGING, Related, Entities, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, tag_change}
-import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, across_enough, bool_or, insecure_uuid, int_or, on_pos_of, push_between, splash_draws, stood_on_at, support_of}
+import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, across_enough, bool_or, insecure_uuid, int_or, on_pos_of, push_between, rotated_delta, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
@@ -142,7 +142,7 @@ import world.rails.{is_rail, rail_shape}
 import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
 import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name}
-import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, FREEZE, GatewayExit, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
+import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
 import world.drops.{award_experience, clone_with_block_entity, get_drops_at, holds_items, roll_exploring, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
 import world.beacon.{beacon_data, beacon_effect, valid_effects}
@@ -3081,6 +3081,10 @@ pub struct Network {
     // The entities this tick's to take through end gateways with no exit in the End, by level and
     // ID, with the gateway and where each is, whose exits are made as their ticks begin (D595).
     gateway_makes: List<(usize, i32, (i32, i32, i32), (f64, f64))> = List<(usize, i32, (i32, i32, i32), (f64, f64))>()
+    // The entities this tick's to take through nether portals, by level and ID, with what their
+    // portals read of them, whose ways out are looked for as their ticks begin, `way_out_for`
+    // (CAL-687).
+    nether_ways: List<(usize, i32, Traveller)> = List<(usize, i32, Traveller)>()
     movement: MovementStates? = none
     item_facts: BodyFacts? = none
     living_facts: LivingFacts? = none
@@ -19680,6 +19684,14 @@ impl Network {
             }
         }
         self.put_entities(d, coming)
+        // An end gateway with no exit in the End makes one as the entity it takes ticks (D595),
+        // what its search reads read on the server's thread there and then, with the level's
+        // entities in, so a main-thread pass may wait for them (CAL-686).
+        if let id = ticking {
+            self.gateway_make_for(d, id)
+            // And a nether portal it's to go through leads somewhere, or leaves it be (CAL-687).
+            self.way_out_for(d, id)
+        }
         let m = self.movement.take() else return (false, false)
         let t = self.item_facts.take() else {
             self.movement = some(m)
@@ -19699,12 +19711,6 @@ impl Network {
         let min_y = self.world.dims[d].min_y
         let fast = self.levels[d].fast_lava
         var es = self.take_entities(d)
-        // An end gateway with no exit in the End makes one as the entity it takes ticks (D595).
-        if not self.gateway_makes.is_empty() {
-            if let id = es.list.next_up(before) {
-                self.gateway_make_for(d, id)
-            }
-        }
         var sounds = List<EntitySound>()
         es.list.tracing = self.tracing
         es.list.trace_controls = self.trace_controls
@@ -22182,16 +22188,10 @@ impl Network {
                 let (at, cursor) = g
                 self.gateway_cooled(d, at, cursor)
             },
-            // Its way through one within its level, `teleportSameDimension` (D594): those that see
-            // it told at once where they're told, where it is, how it's moving and turned, nothing
-            // relative, `ClientboundTeleportEntityPacket`, then a portal ticket put 3 about its
-            // chunk, `PLACE_PORTAL_TICKET`.
-            Shown.Moved(m) => {
-                if m.told and es.trackers.contains(m.id) {
-                    self.send_to_seen(es.trackers[m.id].seen_by, encode_play(ClientboundTeleportEntity { entity_id: m.id, x: m.x, y: m.y, z: m.z, delta_x: m.vx, delta_y: m.vy, delta_z: m.vz, y_rot: m.y_rot, x_rot: m.x_rot, relatives: 0, on_ground: m.on_ground }))
-                }
-                self.levels[d].load_portal(ChunkPos { x: i32.saturate(m.x.floor()) >> 4, z: i32.saturate(m.z.floor()) >> 4 })
-            },
+            // Its way through one within its level, an end gateway's (D594) or an end portal's in
+            // the End with the world's spawn in it (CAL-687), `teleportSameDimension`:
+            // `moved_within`.
+            Shown.Moved(m) => return self.moved_within(es, d, m),
         }
         return es
     }
@@ -44669,6 +44669,7 @@ impl Network {
         let was = self.portal_known_of.copy()
         var kept = List<PortalKnown>()
         self.gateway_makes.clear()
+        self.nether_ways.clear()
         for d in 0..self.entities.len() {
             var due = match self.entities[d] {
                 some(es) => es.list.portals_due(),
@@ -44685,6 +44686,9 @@ impl Network {
                     }
                 }
                 let t = Traveller { from: d, x: p.x, y: p.y, z: p.z, width: p.width, height: p.height, fall: p.fall, descending: false, spectator: false, entry: (p.portal.x, p.portal.y, p.portal.z), end: p.portal.end, gateway: p.portal.gateway }
+                if not p.portal.end and not p.portal.gateway {
+                    self.nether_ways.push((d, p.id, t))
+                }
                 if not self.portal_ready_for(t, mut known) {
                     waiting = true
                 } else if p.portal.gateway and self.levels[d].exit_needs(p.portal.x, p.portal.y, p.portal.z) != none {
@@ -44890,6 +44894,81 @@ impl Network {
         return exit
     }
 
+    // Where `createPortal` builds a portal about `aim` in the level `to`, along `x` where `along_x`
+    // (D577): `portal_site`, the chunks kept as the way began in `known`, where they're that
+    // level's, and those of the portal blocks looked at, which reading them loaded, being those
+    // whose heights it reads, `getHeight`. None where there's nowhere.
+    fn build_site(mut self, to: usize, f: Facts, aim: BlockPos, radius: i32, along_x: bool, known: (usize, Set<i64>)?) -> PortalSite? {
+        var loaded = Set<i64>()
+        if let (d, kept) = known {
+            if d == to {
+                loaded = kept.copy()
+            }
+        }
+        for pos in self.portal_points(to, aim, radius) {
+            loaded.insert(ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }.pack())
+        }
+        let heights = Heights { min_y: self.world.dims[to].min_y, height: self.world.dims[to].height, logical: self.world.dims[to].logical_height }
+        return portal_site(f, self.levels[to], mut loaded, (aim.x, aim.y, aim.z), along_x, self.border_of(to), heights)
+    }
+
+    // Whether the nether portal that takes what isn't a player, `t`, leads anywhere,
+    // `NetherPortalBlock.getPortalDestination` not null (CAL-687): to a portal the level it leads
+    // to knows of, `findClosestPortalPosition`, or to one built where there's room for it,
+    // `createPortal`, `build_site`, the chunks kept as its way began in `known`. Where the world
+    // has no such level, it does, as its portals don't open, `portal_open`. Read as its way
+    // reads it, building nothing.
+    fn nether_way_out(mut self, t: Traveller, known: (usize, Set<i64>)?) -> bool {
+        let to = self.portal_target(t.from) else return true
+        let shared = self.levels[to].shared_env() else return true
+        let Env { facts: f, .. } = shared.value
+        let aim = self.portal_aim(t, to)
+        let radius = self.portal_radius(to)
+        if let (_, _) = self.closest_portal(to, f, aim, radius) {
+            return true
+        }
+        let (px, py, pz) = t.entry
+        let went = self.block_at(t.from, f, px, py, pz) ?? f.ids.air_state
+        let along_x = if f.is_a(f.block(went), String("NetherPortalBlock")) { portal_along_x(f, went) } else { true }
+        return self.build_site(to, f, aim, radius, along_x, known) != none
+    }
+
+    // Whether the entity of the ID `id` of the level `d`, a nether portal's to take in its tick
+    // this tick, `nether_ways`, has a way out, `nether_way_out`, as its tick begins, so its
+    // portal leaves it in its level where it has none, as vanilla's `handlePortal` leaves it where
+    // `getPortalDestination` gives none (CAL-687): its entities told which it is, `stuck`. The
+    // levels are only peeked at, `peeking`, as the way's read for itself in the entity's tick,
+    // `entity_travel`, which asks the server's thread's cache for its chunks as vanilla does.
+    fn way_out_for(mut self, d: usize, id: i32) {
+        if self.nether_ways.is_empty() {
+            return
+        }
+        var stuck = false
+        for (wd, wid, t) in self.nether_ways.copy() {
+            if wd == d and wid == id {
+                var known: (usize, Set<i64>)? = none
+                for k in self.portal_known_of {
+                    if k.d == d and k.id == id {
+                        known = some(k.known.copy())
+                    }
+                }
+                for l in 0..self.levels.len() {
+                    self.levels[l].peeking = true
+                }
+                stuck = not self.nether_way_out(t, known)
+                for l in 0..self.levels.len() {
+                    self.levels[l].peeking = false
+                }
+            }
+        }
+        if not stuck {
+            return
+        }
+        var es = self.take_entities(d)
+        es.list.stuck = some(id)
+        self.put_entities(d, es)
+    }
+
     // `portal_exit` for what the portal takes, `t`, whatever it is (D578), the chunks kept as it
     // began in `known`; an end portal's, `end_exit_for` (D587).
     fn portal_exit_for(mut self, t: Traveller, known: mut (usize, Set<i64>)?) -> PortalExit? {
@@ -44926,18 +45005,7 @@ impl Network {
             if t.spectator {
                 return none
             }
-            var loaded = Set<i64>()
-            if let (d, kept) = known.take() {
-                if d == to {
-                    loaded = kept
-                }
-            }
-            // The chunks of the portal blocks looked at, which reading them loaded.
-            for pos in self.portal_points(to, aim, radius) {
-                loaded.insert(ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }.pack())
-            }
-            let heights = Heights { min_y: self.world.dims[to].min_y, height: self.world.dims[to].height, logical: self.world.dims[to].logical_height }
-            let site = portal_site(f, self.levels[to], mut loaded, (aim.x, aim.y, aim.z), along_x, border, heights) else {
+            let site = self.build_site(to, f, aim, radius, along_x, known.take()) else {
                 self.logs.push(Entry.error("Unable to create a portal, likely target out of worldborder"))
                 return none
             }
@@ -45065,12 +45133,13 @@ impl Network {
 
     // Where the end gateway at x, y, z in the level `d` takes what goes into it,
     // `TheEndGatewayBlockEntity.getPortalPosition` (D593): none where it has no exit, but in the
-    // End, where it finds one and makes it first, `make_gateway_exit` (D595); else its exit where
-    // it's exact, `ExactTeleport`, else above the tallest block about it, `findExitPosition`.
+    // End, where it finds one and makes it first, `gateway_build` (D595, CAL-686); else its exit
+    // where it's exact, `ExactTeleport`, else above the tallest block about it,
+    // `findExitPosition`.
     fn gateway_exit(mut self, d: usize, x: i32, y: i32, z: i32) -> BlockPos? {
         var exit = self.levels[d].gateway_exit(x, y, z)
         if let GatewayExit.Missing(_) = exit {
-            if self.levels[d].make_gateway_exit(x, y, z) {
+            if self.gateway_build(d, x, y, z) {
                 exit = self.levels[d].gateway_exit(x, y, z)
             }
         }
@@ -45085,22 +45154,78 @@ impl Network {
     }
 
     // The exit made for the end gateway at `at` in the level `d` with none in the End, as the
-    // tick of the entity of the ID `id` it's to take begins, where it's among this tick's
-    // `gateway_makes` (D595), as vanilla makes it in that entity's `handlePortal`: only where it's
-    // to tick, its chunk listed and its entities ticking.
+    // tick of the entity of the ID `id` it's to take begins, as vanilla makes it in that entity's
+    // `handlePortal`, `gateway_build`: where it's among this tick's `gateway_makes` (D595); or
+    // where it's a fireball flying into one, which takes it in the step it comes to it, as its
+    // move comes before its base tick, which the tick's hold didn't foresee, `gateway_coming`
+    // (CAL-686). Nothing before `handlePortal` in its step reads a chunk, so reading them just
+    // before it keeps vanilla's order. Only where it's to tick, its chunk listed and its entities
+    // ticking.
     fn gateway_make_for(mut self, d: usize, id: i32) {
-        for (md, mid, at, place) in self.gateway_makes {
+        if not self.levels[d].the_end {
+            return
+        }
+        var at: (i32, i32, i32)? = none
+        var place: (f64, f64)? = none
+        for (md, mid, gate, p) in self.gateway_makes {
             if md == d and mid == id {
-                let (ex, ez) = place
-                let (cx, cz) = (i32.saturate(ex.floor()) >> 4, i32.saturate(ez.floor()) >> 4)
-                if not self.levels[d].listed(cx, cz) or not self.levels[d].ticks_entities(cx, cz) {
-                    return
-                }
-                let (x, y, z) = at
-                _ = self.levels[d].make_gateway_exit(x, y, z)
-                return
+                at = some(gate)
+                place = some(p)
             }
         }
+        if at == none {
+            let fireball = match self.entities[d] {
+                some(es) => es.list.is_fireball(id),
+                none => false,
+            }
+            if not fireball {
+                return
+            }
+            let shared = self.levels[d].shared_env() else return
+            let Env { facts: f, .. } = shared.value
+            let m = self.movement.take() else return
+            if let es = self.entities[d] {
+                at = es.list.gateway_coming(id, f, m, self.levels[d])
+                if let (x, _, z) = es.list.place(id) {
+                    place = some((x, z))
+                }
+            }
+            self.movement = some(m)
+        }
+        let (x, y, z) = at else return
+        let (ex, ez) = place else return
+        let (cx, cz) = (i32.saturate(ex.floor()) >> 4, i32.saturate(ez.floor()) >> 4)
+        if not self.levels[d].listed(cx, cz) or not self.levels[d].ticks_entities(cx, cz) {
+            return
+        }
+        if self.levels[d].exit_needs(x, y, z) == none {
+            return
+        }
+        _ = self.gateway_build(d, x, y, z)
+    }
+
+    // `findOrCreateValidTeleportPos` of the end gateway at x, y, z of the level `d`, with no exit
+    // in the End, as `handlePortal` runs it on the server's thread (D595, CAL-686): each chunk its
+    // search reads next that isn't full, `exit_needs`, read there and then, `read_now`, `UNKNOWN`'s
+    // ticket at it and the server's thread waiting in a main-thread pass till it's full, as
+    // `getChunk` waits in `managedBlock`, the search going on from there with what it found; then
+    // the exit made, `make_gateway_exit`. Where a pass can't run, or gives up, it's said to be
+    // missing and none's made. Whether one was.
+    fn gateway_build(mut self, d: usize, x: i32, y: i32, z: i32) -> bool {
+        var last: ChunkPos? = none
+        loop {
+            let needs = self.levels[d].exit_needs(x, y, z) else return false
+            if needs.is_empty() {
+                break
+            }
+            let next = needs[0]
+            if last == some(next) or not self.read_now(d, next) {
+                self.levels[d].unimplemented(String("An end gateway's exit made where a chunk it reads couldn't be waited for in the tick"))
+                return false
+            }
+            last = some(next)
+        }
+        return self.levels[d].make_gateway_exit(x, y, z)
     }
 
     // Whether what the end gateway the player's in, `p`, reads on its way is loaded, as
@@ -45243,6 +45368,20 @@ impl Network {
             }
         }
         self.effective_respawn = effective
+        // And the levels told where it leads their end portals (CAL-687).
+        for l in 0..self.levels.len() {
+            self.end_within_told(l)
+        }
+    }
+
+    // The level `d` told where the world's spawn is, as `getRespawnData` gives it, the spawn
+    // moved inside the border, `effective_respawn`, where that's in it and it's the End: that its
+    // end portals take what isn't a player within it, `EndPortalBlock.getPortalDestination`'s
+    // `fromEnd`, to that place, turned by its yaw and pitch (CAL-687). Told each time that's
+    // worked out again, as each tick begins and as the spawn's set.
+    fn end_within_told(mut self, d: usize) {
+        let s = self.effective_respawn.copy()
+        self.levels[d].end_within = if self.dim_is(d, "the_end") and self.world.dimension_of(s.dimension.copy()) == some(d) { some((s.pos.x, s.pos.y, s.pos.z, s.yaw, s.pitch)) } else { none }
     }
 
     // Whether what an end portal of the level at `from` reads on its way is loaded (D587), each
@@ -45349,9 +45488,12 @@ impl Network {
     // it, `mergeWithNeighbours`, what that takes away gone then; its new level's empty time
     // none, `resetEmptyTime` (D621); then a portal ticket's put 3 about the chunk of the portal
     // it found, or of where it came out of one built,
-    // `PLACE_PORTAL_TICKET`. Where it has no way out, vanilla keeps it where it was, which
-    // Calcite, having taken it away, says is missing. What rode it goes with it, taken there
-    // first and boarding it again there (CAL-492).
+    // `PLACE_PORTAL_TICKET`. Where it has no way out, vanilla keeps it where it was: its tick
+    // found that out as it began, `way_out_for`, and the portal didn't take it, so it's here only
+    // to read the way and log that no portal could be made (CAL-687); one the tick's start didn't
+    // foresee, already taken away, is said to be missing. An end portal leads within the End only
+    // for what the End's level foresaw going there, `end_within` (CAL-687). What rode it goes
+    // with it, taken there first and boarding it again there (CAL-492).
     fn entity_travel(mut self, d: usize, id: i32, way: PortalWay) {
         var known: (usize, Set<i64>)? = none
         var rest = List<PortalKnown>()
@@ -45370,12 +45512,12 @@ impl Network {
         }
         let exit = self.portal_exit_for(t, mut known) else {
             if way.goes {
-                self.levels[d].unimplemented("An entity {kind} portal has no way out for, which vanilla keeps where it is")
+                self.levels[d].unimplemented("An entity {kind} portal has no way out for, which its tick didn't foresee and vanilla keeps where it is")
             }
             return
         }
         if exit.to == d {
-            self.levels[d].unimplemented(String("An entity an end portal takes within its own dimension, `teleportSameDimension`"))
+            self.levels[d].unimplemented(String("An entity an end portal takes within its own dimension, `teleportSameDimension`, where its level didn't know the world's spawn was in it"))
             return
         }
         if not way.goes {
@@ -73570,6 +73712,88 @@ impl Network {
         self.put_entities(ed, all)
     }
 
+    // `teleportSameDimension` of the entity of the level `d` that a portal took within its level in
+    // its own tick, `m`, not a player, as its tick had it set there: an end gateway's (D594) or
+    // an end portal's in the End where the world's spawn is in it (CAL-687). What rides it first,
+    // taken along as a passenger, `take_along`, each putting a portal ticket 3 about its chunk,
+    // `PLACE_PORTAL_TICKET`, a player as `rider_through` takes them; then the players riding it
+    // told of its teleport, `sendTeleportTransitionToPlayers`: one who steers it,
+    // `getControllingPassenger`, as the portal gives it, relative where it's relative, the others
+    // where it is now; then those who see it but don't ride it, where they're told at all,
+    // nothing relative; then its own portal ticket. An item's merged with those about it then,
+    // `ItemEntity.teleport`'s `mergeWithNeighbours`, what that takes away gone then.
+    fn moved_within(mut self, es: own LevelEntities, d: usize, m: GatewayMove) -> LevelEntities {
+        var all = es
+        let along = all.list.take_along(m.id, m.from, m.to, m.relatives)
+        let taken = all.list.riders_taken.copy()
+        all.list.riders_taken.clear()
+        var riding = List<i32>()
+        for r in all.list.riders_under(m.id) {
+            if all.list.place(r) == none {
+                riding.push(r)
+            }
+        }
+        for (ax, az) in along {
+            self.levels[d].load_portal(ChunkPos { x: i32.saturate(ax.floor()) >> 4, z: i32.saturate(az.floor()) >> 4 })
+        }
+        if not taken.is_empty() {
+            self.put_entities(d, all)
+            for rt in taken {
+                self.rider_through(d, rt, m.relatives)
+            }
+            all = self.take_entities(d)
+        }
+        let (tx, ty, tz, t_y_rot, t_x_rot) = m.to
+        for r in riding {
+            let slot = self.slot_of_entity(r) else continue
+            var con = self.connections[slot].take() else continue
+            let pigs = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
+            let striders = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
+            let packet = if all.list.steered(m.id, r, pigs, striders) != none {
+                ClientboundTeleportEntity { entity_id: m.id, x: tx, y: ty, z: tz, delta_x: 0.0, delta_y: 0.0, delta_z: 0.0, y_rot: t_y_rot, x_rot: t_x_rot, relatives: m.relatives, on_ground: m.on_ground }
+            } else {
+                ClientboundTeleportEntity { entity_id: m.id, x: m.x, y: m.y, z: m.z, delta_x: m.vx, delta_y: m.vy, delta_z: m.vz, y_rot: m.y_rot, x_rot: m.x_rot, relatives: 0, on_ground: m.on_ground }
+            }
+            self.send(mut con, packet, State.Play)
+            self.connections[slot] = some(con)
+        }
+        if m.told and all.trackers.contains(m.id) {
+            var seen_by = List<i32>()
+            for s in all.trackers[m.id].seen_by {
+                if not riding.contains(s) {
+                    seen_by.push(s)
+                }
+            }
+            self.send_to_seen(seen_by, encode_play(ClientboundTeleportEntity { entity_id: m.id, x: m.x, y: m.y, z: m.z, delta_x: m.vx, delta_y: m.vy, delta_z: m.vz, y_rot: m.y_rot, x_rot: m.x_rot, relatives: 0, on_ground: m.on_ground }))
+        }
+        self.levels[d].load_portal(ChunkPos { x: i32.saturate(m.x.floor()) >> 4, z: i32.saturate(m.z.floor()) >> 4 })
+        if all.list.is_item(m.id) {
+            if let codecs = self.items.take() {
+                all.list.merge_item(m.id, codecs)
+                for g in all.list.take_gone() {
+                    self.item_gone(mut all, g)
+                }
+                self.items = some(codecs)
+            }
+        }
+        return all
+    }
+
+    // `ServerPlayer.teleport` of a player riding what a portal took within its level, `r`, as a
+    // passenger (CAL-687): as `rider_teleported` takes them, then, where they weren't removed, the
+    // portal's sound to them alone, level event 1032 at 0, 0, 0, `PLAY_PORTAL_SOUND`, and a portal
+    // ticket put 3 about where they came out, `PLACE_PORTAL_TICKET`.
+    fn rider_through(mut self, d: usize, r: RiderTaken, relatives: i32) {
+        self.rider_teleported(r, relatives)
+        let slot = self.slot_of_entity(r.player) else return
+        var con = self.connections[slot].take() else return
+        if not con.player.removed {
+            self.send(mut con, ClientboundLevelEvent { kind: 1032, pos: BlockPos { x: 0, y: 0, z: 0 }, data: 0, global: false }, State.Play)
+            self.levels[d].load_portal(ChunkPos { x: i32.saturate(con.player.x.floor()) >> 4, z: i32.saturate(con.player.z.floor()) >> 4 })
+        }
+        self.connections[slot] = some(con)
+    }
+
     // `ServerPlayer.teleport` of a player riding what a command took within its level, `r`, as a
     // passenger (CAL-492): where `calculatePassengerTransition` puts them, as far from where the
     // command put it as they were from it, and turned as far from its turn, along what
@@ -87153,18 +87377,9 @@ fn portal_along_x(f: Facts, state: u32) -> bool {
 }
 
 // The motion `m` turned with what it's of from the yaw and pitch `from` to `to`, `ROTATE_DELTA`
-// (D577; drawn out of `teleport_by`, D578): by the pitch it turns by, then the yaw, as
-// `Vec3.xRot` and `yRot` turn it, of `Mth`'s table, each `Math.toRadians` of it as a float.
+// (D577; drawn out of `teleport_by`, D578), as the body turns it, `rotated_delta` (CAL-687).
 fn rotate_delta(m: (f64, f64, f64), from: (f32, f32), to: (f32, f32)) -> (f64, f64, f64) {
-    let (mx, my, mz) = m
-    let (from_y, from_x) = from
-    let (to_y, to_x) = to
-    let pitch = f64(f32.nearest(f64(from_x - to_x) * 0.017453292519943295))
-    let (pc, ps) = (f64(table_cos(pitch)), f64(table_sin(pitch)))
-    let (py, pz) = (my * pc + mz * ps, mz * pc - my * ps)
-    let yaw = f64(f32.nearest(f64(from_y - to_y) * 0.017453292519943295))
-    let (yc, ys) = (f64(table_cos(yaw)), f64(table_sin(yaw)))
-    return (mx * yc + pz * ys, py, pz * yc - mx * ys)
+    return rotated_delta(m, from, to)
 }
 
 // The player as the nether portal they're in reads them (D578): none where they're in none.

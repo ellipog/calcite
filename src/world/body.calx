@@ -14,6 +14,7 @@
 module world.body
 
 import chat.component.{Component}
+import math.mth.{table_cos, table_sin}
 import nbt.tag.{Tag}
 import random.legacy.{LegacyRandom}
 import server.log.{Entry}
@@ -59,6 +60,11 @@ pub const VEHICLE_PORTAL_DELAY: i32 = 10
 /// A player's, `Player.getDimensionChangingDelay`, which what a player rides first waits too,
 /// `Entity.getDimensionChangingDelay` (CAL-492).
 pub const PLAYER_PORTAL_DELAY: i32 = 10
+/// `Relative.ROTATE_DELTA`'s bit, and `Relative.union(DELTA, ROTATION)`'s: the yaw, the pitch,
+/// the motion along each axis and its turning with them, as an end gateway's and an end portal's
+/// way within the End keep them (D594, CAL-687).
+pub const ROTATE_DELTA: i32 = 256
+pub const DELTA_ROTATION: i32 = 8 | 16 | 32 | 64 | 128 | ROTATE_DELTA
 
 pub const BLOCKS_SOURCE: i32 = 4
 pub const HOSTILE_SOURCE: i32 = 5
@@ -391,7 +397,12 @@ impl Body {
     /// nought and still, `Set.of()`. It was there last tick too, `setOldPosAndRot`, and its moves
     /// this tick are forgotten, `clearMovementThisTick`. What its level's to do of it: the move,
     /// those that see it told where `told`; what's missing; or nothing.
+    /// An end portal whose level is the End with the world's spawn in it takes it there within its
+    /// level the same way (CAL-687), `end_within_goes`.
     pub fn gateway_goes<G: Gateways>(mut self, portal: PortalProcess, gates: G, pearl: bool, told: bool) -> Acted? {
+        if portal.end {
+            return self.end_within_goes(gates, told)
+        }
         let (ex, ey, ez) = match gates.gateway_exit(portal.x, portal.y, portal.z) {
             GatewayExit.Nowhere => return none,
             GatewayExit.Missing(what) => return some(Acted.Missing(what)),
@@ -400,6 +411,8 @@ impl Body {
         if not gates.gateways_allowed() {
             return none
         }
+        let from = (self.x, self.y, self.z, self.y_rot, self.x_rot)
+        let to = (f64(ex) + 0.5, f64(ey), f64(ez) + 0.5, 0.0f32, 0.0f32)
         self.x = f64(ex) + 0.5
         self.y = f64(ey)
         self.z = f64(ez) + 0.5
@@ -421,7 +434,23 @@ impl Body {
         self.yo = self.y
         self.zo = self.z
         self.moves.clear()
-        return some(Acted.Moved(GatewayMove { id: self.id, x: self.x, y: self.y, z: self.z, y_rot: self.y_rot, x_rot: self.x_rot, vx: self.vx, vy: self.vy, vz: self.vz, on_ground: self.on_ground, told: told }))
+        let relatives = if pearl { 0 } else { DELTA_ROTATION }
+        return some(Acted.Moved(GatewayMove { id: self.id, x: self.x, y: self.y, z: self.z, y_rot: self.y_rot, x_rot: self.x_rot, vx: self.vx, vy: self.vy, vz: self.vz, on_ground: self.on_ground, told: told, from: from, to: to, relatives: relatives }))
+    }
+
+    /// `teleportToPortalDestination` of an end portal from the End to the world's spawn in it, as
+    /// what isn't a player goes (CAL-687), `gates` its level: where `getPortalDestination` puts
+    /// it, `end_exit_within`, it's set within its level, `teleportSameDimension`'s
+    /// `teleportSetPosition`, the place as given, turned by the spawn's yaw and pitch and moving
+    /// as it was, `Relative.union(DELTA, ROTATION)`. What its level's to do of it as of a
+    /// gateway's move, `Acted.Moved`; or, where its way can't be read, what's missing.
+    pub fn end_within_goes<G: Gateways>(mut self, gates: G, told: bool) -> Acted? {
+        let (x, y, z, yaw, pitch) = gates.end_exit_within() else {
+            return some(Acted.Missing(String("An end portal's way within the End read before the chunk of the world's spawn was loaded")))
+        }
+        let from = (self.x, self.y, self.z, self.y_rot, self.x_rot)
+        self.teleport_set(x, y, z, DELTA_ROTATION, yaw, pitch)
+        return some(Acted.Moved(GatewayMove { id: self.id, x: self.x, y: self.y, z: self.z, y_rot: self.y_rot, x_rot: self.x_rot, vx: self.vx, vy: self.vy, vz: self.vz, on_ground: self.on_ground, told: told, from: from, to: (x, y, z, yaw, pitch), relatives: DELTA_ROTATION }))
     }
 
     /// `teleportSetPosition` of what a command teleports (CAL-165), to `x`, `y`, `z`, turned
@@ -432,16 +461,18 @@ impl Body {
     /// else none. Put there, `setPosRaw`, so turned, its pitch kept within a right angle again,
     /// `setXRot`; where it was last known forgotten, `reapplyPosition`; there last tick too,
     /// `setOldPosAndRot`; so moving, `setDeltaMovement`; and what it moved this tick forgotten,
-    /// `clearMovementThisTick`.
+    /// `clearMovementThisTick`. Where `ROTATE_DELTA`, a portal's, its motion's turned first by
+    /// as much as it's turned, `rotated_delta` (CAL-687).
     pub fn teleport_set(mut self, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32) {
         let ax = (if relatives & 1 != 0 { self.x } else { 0.0 }) + x
         let ay = (if relatives & 2 != 0 { self.y } else { 0.0 }) + y
         let az = (if relatives & 4 != 0 { self.z } else { 0.0 }) + z
         let a_y_rot = (if relatives & 8 != 0 { self.y_rot } else { 0.0f32 }) + y_rot
         let a_x_rot = ((if relatives & 16 != 0 { self.x_rot } else { 0.0f32 }) + x_rot).max(-90.0f32).min(90.0f32)
-        let vx = if relatives & 32 != 0 { self.vx + 0.0 } else { 0.0 }
-        let vy = if relatives & 64 != 0 { self.vy + 0.0 } else { 0.0 }
-        let vz = if relatives & 128 != 0 { self.vz + 0.0 } else { 0.0 }
+        let (mx, my, mz) = if relatives & ROTATE_DELTA != 0 { rotated_delta((self.vx, self.vy, self.vz), (self.y_rot, self.x_rot), (a_y_rot, a_x_rot)) } else { (self.vx, self.vy, self.vz) }
+        let vx = if relatives & 32 != 0 { mx + 0.0 } else { 0.0 }
+        let vy = if relatives & 64 != 0 { my + 0.0 } else { 0.0 }
+        let vz = if relatives & 128 != 0 { mz + 0.0 } else { 0.0 }
         self.x = ax
         self.y = ay
         self.z = az
@@ -1810,4 +1841,20 @@ pub fn across_enough(mx: f64, mz: f64) -> bool {
     }
     let least = f64(0.003f32)
     return mx.abs() >= least or mz.abs() >= least
+}
+
+/// The motion `m` turned with what it's of from the yaw and pitch `from` to `to`, `ROTATE_DELTA`
+/// in `PositionMoveRotation.calculateAbsolute` (CAL-687), as the network's portals turn it: by
+/// the pitch it turns by, then the yaw, as `Vec3.xRot` and `yRot` turn it, of `Mth`'s table,
+/// each `Math.toRadians` of it as a float.
+pub fn rotated_delta(m: (f64, f64, f64), from: (f32, f32), to: (f32, f32)) -> (f64, f64, f64) {
+    let (mx, my, mz) = m
+    let (from_y, from_x) = from
+    let (to_y, to_x) = to
+    let pitch = f64(f32.nearest(f64(from_x - to_x) * 0.017453292519943295))
+    let (pc, ps) = (f64(table_cos(pitch)), f64(table_sin(pitch)))
+    let (py, pz) = (my * pc + mz * ps, mz * pc - my * ps)
+    let yaw = f64(f32.nearest(f64(from_y - to_y) * 0.017453292519943295))
+    let (yc, ys) = (f64(table_cos(yaw)), f64(table_sin(yaw)))
+    return (mx * yc + pz * ys, py, pz * yc - mx * ys)
 }

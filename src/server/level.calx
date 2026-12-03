@@ -1100,6 +1100,14 @@ pub struct Level {
     /// Whether it's a level of the debug world, `isDebug`, where no block is set (CAL-499).
     pub debug: bool = false
     pub portals_closed: bool = false
+    /// The world's spawn, its block and its yaw and pitch, where its end portals lead within it,
+    /// as an End's do where the world's spawn is in it, `EndPortalBlock.getPortalDestination`'s
+    /// `fromEnd`, as the network sets it each tick; none where they lead out (CAL-687).
+    pub end_within: (i32, i32, i32, f32, f32)? = none
+    /// Whether what's read of it now is a look ahead at what something's to read later, which
+    /// asks the server's thread's cache for no chunk, so the read itself, when it comes, asks as
+    /// vanilla's does, once (CAL-686, CAL-687).
+    pub peeking: bool = false
     /// Its dimension's sea level, `getSeaLevel`, as the world gives it, which a drowned's goals
     /// swim up toward and look for beaches by (CAL-175).
     pub sea: i32 = 63
@@ -2087,7 +2095,18 @@ impl Level {
         if x < -30000000 or x >= 30000000 or z < -30000000 or z >= 30000000 {
             return
         }
-        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+        self.ask_chunk(ChunkPos { x: x >> 4, z: z >> 4 })
+    }
+
+    /// `getChunk(x, z)` on the server's thread for the chunk at `pos`, `FULL`, loading it, as a
+    /// block read, `getBlockState`, and an end gateway's search ask for it: where it isn't one of
+    /// the 4 the thread last asked for, `UNKNOWN`'s ticket at it waits for the distance manager,
+    /// full or not (CAL-525, CAL-686).
+    /// Not while a placement reads its region, nor while it's peeked at, `peeking`.
+    fn ask_chunk(self, pos: ChunkPos) {
+        if self.region != none or self.peeking {
+            return
+        }
         let k = pos.pack()
         if not self.asked_chunks.hit(k, READ_FULL, true) {
             self.asked_chunks.miss(k, READ_FULL, self.full(pos), true)
@@ -3066,7 +3085,9 @@ impl Level {
     /// seeded by where it goes; about that, 16 each way, the tallest block, bedrock too, where the
     /// gateway goes 10 above; then, where it isn't exact, what `findExitPosition` reads about
     /// that, 5 each way. The chunks it'd read next that aren't full are what it `needs`, where
-    /// it's as far as it gets.
+    /// it's as far as it gets. Each chunk it asks for whole, `getChunk`, and each block it reads,
+    /// is asked of the server's thread's cache, `ask_chunk`, `UNKNOWN`'s ticket put where it
+    /// isn't one of the 4 asked for last (CAL-686).
     pub fn exit_plan(self, f: Facts, x: i32, z: i32, exact: bool) -> ExitPlan {
         var plan = ExitPlan { needs: List<ChunkPos>(), spawn: BlockPos { x: 0, y: 0, z: 0 }, exit: BlockPos { x: 0, y: 0, z: 0 }, island: none }
         let (gx, gz) = (f64(x), f64(z))
@@ -3077,6 +3098,7 @@ impl Level {
         var back = 16
         loop {
             let c = tentative_chunk(px, pz)
+            self.ask_chunk(c)
             let top = self.highest_filled(c) else {
                 plan.needs.push(c)
                 return plan
@@ -3091,6 +3113,7 @@ impl Level {
         var on = 16
         loop {
             let c = tentative_chunk(px, pz)
+            self.ask_chunk(c)
             let top = self.highest_filled(c) else {
                 plan.needs.push(c)
                 return plan
@@ -3103,6 +3126,7 @@ impl Level {
             pz = pz + dz * 16.0
         }
         var stone = Set<i64>()
+        self.ask_chunk(tentative_chunk(px, pz))
         match self.valid_spawn_in(f, tentative_chunk(px, pz)) {
             some(p) => plan.spawn = p,
             none => {
@@ -3134,8 +3158,21 @@ impl Level {
         }
         let t = self.tallest_over(s, 16, true, stone)
         plan.exit = BlockPos { x: t.x, y: t.y + 10, z: t.z }
+        // The exit's gateway, 3 across each way, `EndGatewayFeature.place`'s blocks, each set
+        // through `getChunkAt`, by z, then y, then x fastest, as `betweenClosed` goes (CAL-686).
+        let e = plan.exit
+        for cz in ((e.z - 1) >> 4)..(((e.z + 1) >> 4) + 1) {
+            for cx in ((e.x - 1) >> 4)..(((e.x + 1) >> 4) + 1) {
+                let c = ChunkPos { x: cx, z: cz }
+                if not self.full(c) and not plan.needs.contains(c) {
+                    plan.needs.push(c)
+                }
+            }
+        }
+        if not plan.needs.is_empty() {
+            return plan
+        }
         if not exact {
-            let e = plan.exit
             self.unfull_in(mut plan.needs, e.x - 5, e.z - 5, e.x + 5, e.z + 5)
         }
         return plan
@@ -3155,8 +3192,9 @@ impl Level {
 
     /// The chunks the end gateway at x, y, z would read next as it makes itself an exit, that
     /// aren't full yet, `exit_plan`, where it's one with none in the End; none where it isn't
-    /// (D595).
-    pub fn exit_needs(self, x: i32, y: i32, z: i32) -> List<ChunkPos>? {
+    /// (D595). Only peeked at, `peeking`, as vanilla reads them once, as it makes the exit
+    /// (CAL-686).
+    pub fn exit_needs(mut self, x: i32, y: i32, z: i32) -> List<ChunkPos>? {
         if not self.the_end {
             return none
         }
@@ -3167,7 +3205,10 @@ impl Level {
         let some_env = self.env.copy()
         let shared = some_env else return none
         let Env { facts: f, .. } = shared.value
-        return some(self.exit_plan(f, x, z, gateway_exact(tags)).needs)
+        self.peeking = true
+        let plan = self.exit_plan(f, x, z, gateway_exact(tags))
+        self.peeking = false
+        return some(plan.needs)
     }
 
     /// `getPortalPosition`'s making of an exit for the end gateway at x, y, z with none, in the
@@ -12142,6 +12183,22 @@ impl Gateways for Level {
     // As the server last worked out its subscriptions (CAL-613).
     fn intersections_asked(self) -> bool {
         return self.debug_views.server_on(DEBUG_ENTITY_BLOCK_INTERSECTIONS)
+    }
+
+    fn end_leads_within(self) -> bool {
+        return self.end_within != none
+    }
+
+    // `EndPortalBlock.getPortalDestination` of what isn't a player, where the world's spawn is in
+    // this level, the End (CAL-687): its chunk read on the server's thread as `getChunkAt` reads
+    // it, `UNKNOWN`'s ticket at it where it isn't one of the 4 asked for last; then the bottom
+    // middle of the block over the highest there that stops motion but for leaves,
+    // `adjustSpawnLocation`, turned by the spawn's yaw and pitch. None where its chunk isn't full.
+    fn end_exit_within(self) -> (f64, f64, f64, f32, f32)? {
+        let (x, _, z, yaw, pitch) = self.end_within else return none
+        self.ask_chunk(ChunkPos { x: x >> 4, z: z >> 4 })
+        let h = self.height_at(MOTION_BLOCKING_NO_LEAVES, x, z) else return none
+        return some((f64(x) + 0.5, f64(h), f64(z) + 0.5, yaw, pitch))
     }
 }
 

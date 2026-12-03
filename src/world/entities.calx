@@ -707,6 +707,13 @@ pub struct Entities {
     /// The players riding what a command took within its level, in the order it took them, for
     /// the network to take along (CAL-492).
     pub riders_taken: List<RiderTaken> = List<RiderTaken>()
+    /// The entity whose nether portal leads nowhere, as its tick begins, so it stays in its level
+    /// and its tick goes on, as vanilla's `handlePortal` leaves it where `getPortalDestination`
+    /// gives none: its portals are shut to it for that tick (CAL-687).
+    pub stuck: i32? = none
+    // Where each entity `command_moved` took came to be, in the order it took them, its passengers
+    // before it, which a portal's way within its level puts a ticket by, `take_along` (CAL-687).
+    moved_along: List<(f64, f64)> = List<(f64, f64)>()
     // The sounds happy ghasts made as things got on or off them, their goggles, for the level to
     // play, `take_said` (CAL-384).
     said: List<EntitySound> = List<EntitySound>()
@@ -5798,6 +5805,7 @@ impl Entities {
     /// along (CAL-492).
     pub fn command_take(mut self, id: i32, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: (f64, f64, f64, bool)?) -> CommandTaken? {
         self.riders_taken.clear()
+        self.moved_along.clear()
         let b = self.body_at(id) else return none
         if b.removed {
             return none
@@ -5920,6 +5928,38 @@ impl Entities {
         return true
     }
 
+    /// What rides the entity `id`, which a portal took within its level in its own tick,
+    /// `teleportSameDimension` (D594, CAL-687), taken along first, as `command_moved` takes what
+    /// rides what a command takes: each as far from where the portal put it, `to`, as it was from
+    /// where it was, `from`, along what `relatives` doesn't make relative, and turned as far from
+    /// its turn, `calculatePassengerTransition`, a passenger, so not told; a player among them
+    /// kept in `riders_taken`. Where each it took came to be, in the order it took them, what
+    /// rides each before it, for the portal ticket each puts, `PLACE_PORTAL_TICKET`.
+    pub fn take_along(mut self, id: i32, from: (f64, f64, f64, f32, f32), to: (f64, f64, f64, f32, f32), relatives: i32) -> List<(f64, f64)> {
+        self.riders_taken.clear()
+        self.moved_along.clear()
+        let v = self.body_at(id) else return List<(f64, f64)>()
+        let (vx, vy, vz, v_y_rot, v_x_rot) = from
+        let (x, y, z, y_rot, x_rot) = to
+        for p in v.passengers {
+            let r = self.body_at(p) else {
+                if self.riding_player(p) != none {
+                    self.riders_taken.push(RiderTaken { player: p, from: from, to: to })
+                }
+                continue
+            }
+            let p_y_rot = y_rot + (if relatives & 8 != 0 { 0.0f32 } else { r.y_rot - v_y_rot })
+            let p_x_rot = x_rot + (if relatives & 16 != 0 { 0.0f32 } else { r.x_rot - v_x_rot })
+            let px = x + (if relatives & 1 != 0 { 0.0 } else { r.x - vx })
+            let py = y + (if relatives & 2 != 0 { 0.0 } else { r.y - vy })
+            let pz = z + (if relatives & 4 != 0 { 0.0 } else { r.z - vz })
+            _ = self.command_moved(p, px, py, pz, relatives, p_y_rot, p_x_rot)
+        }
+        let out = self.moved_along.copy()
+        self.moved_along.clear()
+        return out
+    }
+
     // `Entity.teleport` of the entity `id`, by a command, within its level, `teleportSameDimension`
     // (CAL-165), to `x`, `y`, `z` turned `y_rot` and `x_rot`, along what `relatives` makes
     // relative: what rides it taken with it first, each as far from it as it was along what's
@@ -6007,6 +6047,7 @@ impl Entities {
             },
         })
         self.move_section(id, section_key(bx, by, bz))
+        self.moved_along.push((bx, bz))
         return some(taken)
     }
 
@@ -6980,8 +7021,13 @@ impl Entities {
         let next_id = self.tick_list[self.cursor] else return false
         let i = self.at[next_id]
         let end_open = self.end_portal_open and not self.carries_unseen(next_id)
+        // A nether portal that leads nowhere for it takes it nowhere, this tick alone (CAL-687).
+        let open = self.portal_open and self.stuck != some(next_id)
+        if self.stuck == some(next_id) {
+            self.stuck = none
+        }
         let held = self.all[i].take() else return false
-        let taken = opened(held, self.portal_open, end_open, self.pearls_kept)
+        let taken = opened(held, open, end_open, self.pearls_kept)
         let (x, _, z) = place_of(taken)
         if entered_of(taken) >= before {
             self.all[i] = some(taken)
@@ -12894,6 +12940,31 @@ impl Entities {
     /// among `blocks` as they are then, what entities it'd hit passed over, where its way takes
     /// it into a portal while its cooldown's out. So the server's tick holds for what their
     /// ways read too, which vanilla's thread loads as their ticks take them.
+    /// The end gateway the fireball `id` goes into in its step this tick, where it does
+    /// (CAL-686): its move comes before its base tick, `AbstractHurtingProjectile.tick`, so a
+    /// gateway it flies into takes it in the step it comes to it, which the tick's hold as it
+    /// began didn't foresee, as `portals_coming` runs only thrown items and arrows ahead. Run
+    /// ahead on a copy as those are, among `blocks` as they are now, what it'd hit passed over.
+    pub fn gateway_coming<B: CollisionBlocks + Rain + Gateways>(self, id: i32, f: Facts, m: MovementStates, blocks: B) -> (i32, i32, i32)? {
+        if not self.at.contains(id) {
+            return none
+        }
+        let e = self.all[self.at[id]] else return none
+        let Entity.Fireball(b) = e else return none
+        if b.body.removed {
+            return none
+        }
+        var ahead = b.copy()
+        var heard = List<EntitySound>()
+        ahead.tick_start(f, m, blocks, self.border ?? widest_border())
+        ahead.go(f, blocks, none, mut heard)
+        let p = ahead.body.portal_process else return none
+        if not p.inside or not p.gateway {
+            return none
+        }
+        return some((p.x, p.y, p.z))
+    }
+
     pub fn portals_coming<B: CollisionBlocks + Rain + Gateways>(self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool) -> List<PortalDue> {
         var out = List<PortalDue>()
         let border = self.border ?? widest_border()
