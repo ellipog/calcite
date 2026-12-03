@@ -57,7 +57,10 @@ import world.leash.{Held, Leash}
 import world.boat.{Boat}
 import world.knot.{LeashKnot}
 import world.thrown.{ThrownItem}
+import world.arrow.{Arrow}
 import world.brain.{ACTIVITY_PLAY, ACTIVITY_REST, GlobalPos, MEMORY_JOB_SITE, MEMORY_NEAREST_HOSTILE, MEMORY_POTENTIAL_JOB_SITE, Memo}
+import world.fireball.{Fireball}
+import world.item_entity.{ItemEntity}
 import world.poi.{ARMORER as POI_ARMORER}
 import world.pos.{BlockPos}
 import world.villager_brain.{profession_at}
@@ -2556,6 +2559,33 @@ fn walls(s: Setup) {
     println("walls: hurt every 10 ticks in stone; not in glass, nor above farmland's shape, nor in an open shulker box")
 }
 
+// A step on an inactive sculk sensor (CAL-710): a cow standing on one has its level hear the step,
+// `Shown.SensorStep`, each tick it's on it; a warden standing on one doesn't, as
+// `SculkSensorBlock.stepOn` leaves a warden out.
+fn sensor_steps(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:sculk_sensor") }
+    for (species, name, heard) in [(COW, "cow", true), (WARDEN, "warden", false)] {
+        var mob = animal(s, species, name, 11, 155)
+        mob.living.body.y = 0.5
+        mob.living.body.on_ground = true
+        mob.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true)
+        var sounds = List<EntitySound>()
+        var paths = PathTypeCache()
+        var steps = 0
+        for _ in 0..3 {
+            let before = mob.living.shown.len()
+            mob.tick(s.lf, s.f, s.m, s.t, w, Sizes {}, mut paths, List<Follower>(), -64, false, mut sounds)
+            for k in before..mob.living.shown.len() {
+                if let Shown.SensorStep(_) = mob.living.shown[k] {
+                    steps += 1
+                }
+            }
+        }
+        check((steps > 0) == heard, if heard { "a cow on a sculk sensor wasn't heard stepping" } else { "a warden on a sculk sensor was heard stepping" })
+    }
+    println("sensor_steps: a cow's step on a sculk sensor heard, a warden's not")
+}
+
 // A mob's fall (D477): a cow dropped 6 blocks onto stone hurt by 3 of `fall` once, as it lands,
 // to 7 health, its hurt sound right after the fall's sounds, its own small fall and the stone's,
 // as vanilla's `causeFallDamage` plays them before it hurts.
@@ -2793,6 +2823,7 @@ fn main() {
     drowning(s)
     freeze_hurts(s)
     walls(s)
+    sensor_steps(s)
     falling(s)
     spears(s)
     use_vibrations(s)
@@ -2816,6 +2847,8 @@ fn main() {
     search_budgets(s)
     shared_sensor_range(s)
     schedule_where_it_stands(s)
+    responsible(s)
+    projectile_shots(s)
     println("ok")
 }
 
@@ -3005,6 +3038,60 @@ fn rests_by_schedule(s: Setup, w: World) -> bool {
     }
     let brain = store.mob(31).brain ?? panic("the villager lost its brain")
     return brain.is_active(ACTIVITY_REST)
+}
+
+// The entities a player's behind, as a shrieker's `tryGetPlayer` finds them (CAL-710): a fishing
+// hook a player online owns and an item they threw, each with that player `responsible`; a hook
+// whose owner isn't online, an item no one threw, and a pig no one rides, none.
+fn responsible(s: Setup) {
+    let online = (1i64, 2i64)
+    var store = Entities.new()
+    store.add_thrown(ThrownItem.hook_cast(7, 155, 0.5, 3.0, 0.5, 0.0f32, 0.0f32, online, 0, 0))
+    store.add_thrown(ThrownItem.hook_cast(8, 156, 0.5, 3.0, 0.5, 0.0f32, 0.0f32, (3i64, 4i64), 0, 0))
+    var thrown = ItemEntity.new(9, 148, 0.5, 2.0, 0.5, one("minecraft:stone"))
+    thrown.thrower = some(online)
+    store.add(thrown)
+    store.add(ItemEntity.new(10, 149, 1.5, 2.0, 0.5, one("minecraft:stone")))
+    store.add_mob(still_pig(s, 11, 2.5, 0.5))
+    var found = List<(i32, (i64, i64)?)>()
+    for by in store.responsible_sources(List<Follower>(), [online]) {
+        found.push((by.id, by.responsible))
+    }
+    let want: List<(i32, (i64, i64)?)> = [(7, some(online)), (9, some(online))]
+    if found != want {
+        panic("the entities a player's behind: {found}")
+    }
+    println("responsible: a hook and an item of a player online, not another's, nor a pig")
+}
+
+// A projectile's first tick's `PROJECTILE_SHOOT`, made by its owner, `Projectile.tick`'s
+// `getOwner` (CAL-710): an arrow's, a fishing hook's and a wind charge's, each lent out of its
+// level's entities as it ticks, by their owner's UUID, which their level finds a player by; one
+// with no owner's by nothing.
+fn projectile_shots(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    let owner = (1i64, 2i64)
+    var store = Entities.new()
+    let item = parse(String("\{id:\"minecraft:arrow\",count:1\}"))!
+    let bow = parse(String("\{id:\"minecraft:bow\",count:1\}"))!
+    store.add_arrow(Arrow.fired(7, 1103, 0.5, 3.0, 0.5, owner, item.copy(), bow))
+    store.add_arrow(Arrow.dispensed(8, 1104, 4.5, 3.0, 0.5, item, false))
+    store.add_thrown(ThrownItem.hook_cast(9, 155, 8.5, 3.0, 0.5, 0.0f32, 0.0f32, owner, 0, 0))
+    store.add_fireball(Fireball.wind_thrown(10, 156, 12.5, 3.0, 0.5, owner))
+    tick_once(s, mut store, w, List<Follower>())
+    var by = List<(i64, i64)?>()
+    for shown in store.take_shown() {
+        if let Shown.GameEvent((event, _, _, source, _)) = shown {
+            if event == "minecraft:projectile_shoot" {
+                by.push(source.uuid)
+            }
+        }
+    }
+    let want: List<(i64, i64)?> = [some(owner), none, some(owner), some(owner)]
+    if by != want {
+        panic("the projectiles' shots made by {by}")
+    }
+    println("projectile shots: made by their owners as they're lent out")
 }
 
 // A drowned spawned naturally holding a trident, grown (CAL-316): one time in two, by the level's

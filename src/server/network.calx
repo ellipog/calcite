@@ -127,7 +127,7 @@ import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{BLOCK_DISPLAY, DISPLAY_UPDATE_INTERVAL, INTERACTION, INTERACTION_UPDATE_INTERVAL, ITEM_DISPLAY, MARKER, PROP_TRACKING_RANGE, Prop as PropEntity, TEXT_DISPLAY, air_state, prop_kind, prop_type}
 import world.dispenser.{shot_of}
 import world.leash.{Held, LeashStep, lead_stack, leash_area}
-import world.arrow.{ALLOWED, Arrow, ArrowHit, BlockStruck, CREATIVE_ONLY, trident_item}
+import world.arrow.{ALLOWED, Arrow, ArrowHit, BlockStruck, CREATIVE_ONLY, DISALLOWED, trident_item}
 import math.joml.{Quatf, Vec3f}
 import world.cloud.{Dose, EffectCloud}
 import world.crystal.{EndCrystal}
@@ -10195,8 +10195,36 @@ impl Network {
                 }
             }
         }
+        // The players online in any level, as a projectile's owner or an item's thrower is found,
+        // `EntityReference.getEntity` (CAL-710).
+        var online = List<(i64, i64)>()
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            let c = self.connections[slot] else continue
+            if c.player.removed {
+                continue
+            }
+            if let p = c.profile {
+                online.push((p.id.most, p.id.least))
+            }
+        }
         if d < self.entities.len() {
             if let es = self.entities[d] {
+                // The entities a player's behind, `tryGetPlayer`, as what makes game events, so a
+                // shrieker hears a sensor's clicking they made (CAL-710).
+                var steering = List<Follower>()
+                if es.list.players_ride() {
+                    if let lf = self.living_facts {
+                        if let shared = self.levels[d].shared_env() {
+                            steering = self.followers(d, lf, shared.value.facts)
+                        }
+                    }
+                }
+                for s in es.list.responsible_sources(steering, online) {
+                    sources.push(s)
+                }
                 arrows = es.list.arrow_places()
                 touchers = es.list.touchers()
                 blockers = es.list.blocking()
@@ -16033,6 +16061,16 @@ impl Network {
             self.items_see(mut con, false)
             self.system_message(mut con, Component.translatable_args(String(key), [named_text(name.copy())]))
         } else if p.update == 3 {
+            // `getEnclosingBoundingBox`'s `findBlocksIn` reads each chunk within 80 across of a
+            // block in SAVE mode, x by x and z by z in each, `getChunk`, which loads those that
+            // aren't, on the server's thread (CAL-710).
+            if mode == "SAVE" {
+                for cx in (x - 80) >> 4..((x + 80) >> 4) + 1 {
+                    for cz in (z - 80) >> 4..((z + 80) >> 4) + 1 {
+                        _ = self.read_now(d, ChunkPos { x: cx, z: cz })
+                    }
+                }
+            }
             if self.levels[d].structure_block_scan(f, x, y, z) {
                 self.system_message(mut con, Component.translatable_args(String("structure_block.size_success"), [named_text(name.copy())]))
             } else {
@@ -25019,8 +25057,8 @@ impl Network {
     //   cooldown ends, not ominous, reset and waiting for players.
     // Where it turns ominous as it finds players, its mob is spawned by its ominous config,
     // `activeConfig` as `spawnMob` and `getOrCreateNextSpawnData` take it then, though what's drawn
-    // after is by the config it began with. An ominous trial spawner's item spawners are said to be
-    // missing.
+    // after is by the config it began with. An ominous one drops its item spawners as it's active,
+    // `trial_item_spawner`, `spawnOminousOminousItemSpawner`.
     fn trial_step(mut self, d: usize, f: Facts, x: i32, y: i32, z: i32, now: own String, data: mut TrialData, config: TrialConfig, omened: TrialConfig, updated: mut bool) -> String {
         let time = self.levels[d].game_time
         if now == INACTIVE {
@@ -40228,13 +40266,15 @@ impl Network {
         self.send_level_events(d)
     }
 
-    // The projectile `id` of the level `d` owned by the entity of the UUID `owner`,
-    // `Projectile.setOwner` (CAL-459).
+    // The projectile `id` of the level `d` owned by the ominous item spawner of the UUID `owner`,
+    // `Projectile.setOwner` (CAL-459): an arrow's then no one's to pick up, as
+    // `AbstractArrow.setOwner` has one an `OminousItemSpawner` owns (CAL-710).
     fn own_projectile(mut self, d: usize, id: i32, owner: (i64, i64)) {
         var es = self.take_entities(d)
         if let a = es.list.lend_arrow(id) {
             var t = a
             t.owner = some(owner)
+            t.pickup = DISALLOWED
             es.list.give_back_arrow(t)
         } else if let p = es.list.lend_thrown(id) {
             var t = p
@@ -52670,8 +52710,19 @@ impl Network {
         }
         // `ShulkerBoxBlock.playerWillDestroy`: one that isn't dropped whole, as one that holds
         // something broken by a player who builds instantly is, has its loot made for the player
-        // first, `unpackLootTable(player)` (CAL-465), so it drops it.
+        // first, `unpackLootTable(player)` (CAL-465), so it drops it. Whether it holds something
+        // is `isEmpty`, which makes its loot for no one first, `unpackLootTable(null)`, so a
+        // player who builds instantly has its loot made with no luck and none of them, and it's
+        // dropped whole with it (CAL-710).
         if f.is_a(block, "ShulkerBoxBlock") {
+            if instabuild {
+                self.lend_maps(d)
+                match self.levels[d].unpack_container_loot(f, x, y, z) {
+                    ok => {},
+                    err(thrown) => self.levels[d].unimplemented(thrown.message),
+                }
+                self.take_back_maps(d)
+            }
             let holding = match self.levels[d].block_entity_tag(x, y, z) {
                 some(t) => holds_items(t),
                 none => false,

@@ -13,8 +13,9 @@ module test.sources
 
 import nbt.tag.{Tag}
 import registry.builtin.{builtin_entries, builtin_names}
+import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
-import registry.registry.{Registry}
+import registry.registry.{Registry, Tag as RegistryTag}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, Loaded}
 import server.level.{Heard, Level, SPAWN_RADIUS}
@@ -104,6 +105,41 @@ fn flat_level(f: Facts) -> Level {
     level.add_player(spawn, 1)
     level.pump()
     level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+// Vanilla's `#vibrations`, `data/minecraft/tags/game_event/vibrations.json`, without the
+// namespace.
+fn vibrations() -> List<str> {
+    return ["block_attach", "block_change", "block_close", "block_destroy", "block_detach", "block_open", "block_place", "block_activate", "block_deactivate", "bounce", "container_close", "container_open", "drink", "eat", "elytra_glide", "entity_damage", "entity_die", "entity_dismount", "entity_interact", "entity_mount", "entity_place", "entity_action", "equip", "explode", "fluid_pickup", "fluid_place", "hit_ground", "instrument_play", "item_interact_finish", "lightning_strike", "note_block_play", "prime_fuse", "projectile_land", "projectile_shoot", "shear", "splash", "step", "swim", "teleport", "unequip", "resonate_1", "resonate_2", "resonate_3", "resonate_4", "resonate_5", "resonate_6", "resonate_7", "resonate_8", "resonate_9", "resonate_10", "resonate_11", "resonate_12", "resonate_13", "resonate_14", "resonate_15", "flap"]
+}
+
+// `flat_level` whose registries have the game event tags sensors and shriekers read (CAL-710):
+// vanilla's `#shrieker_can_listen` and `#ignore_vibrations_sneaking`, and `vibrations` as its
+// `#vibrations`.
+fn sculk_level(f: Facts, vibrating: List<str>) -> Level {
+    var level = flat_level(f)
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        if names[i] == "game_event" {
+            let sneaking: List<str> = ["hit_ground", "projectile_shoot", "step", "swim", "item_interact_start", "item_interact_finish"]
+            let shrieker: List<str> = ["sculk_sensor_tendrils_clicking"]
+            for (tag, values) in [("vibrations", vibrating.copy()), ("shrieker_can_listen", shrieker), ("ignore_vibrations_sneaking", sneaking)] {
+                var ids = List<i32>()
+                for v in values {
+                    ids.push(r.id(full(String(v))) ?? panic("no game event {v}"))
+                }
+                r.tags.push(RegistryTag { name: full(String(tag)), values: ids })
+            }
+        }
+        builtin.push(r)
+    }
+    level.shared_items = some(Shared(ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin }))))
     return level
 }
 
@@ -338,7 +374,7 @@ fn pressure_plates() {
 // tripping, made by nothing (CAL-703).
 fn tripwire() {
     let f = facts()
-    var level = flat_level(f)
+    var level = sculk_level(f, vibrations())
     set(mut level, 10, -60, 3, named(f, "stone"), "the north stone wasn't set")
     set(mut level, 10, -60, 9, named(f, "stone"), "the south stone wasn't set")
     let hook = named(f, "tripwire_hook")
@@ -465,10 +501,12 @@ fn sculk_sensor() {
 // A sculk sensor hears a step 2 blocks off (CAL-275): the step kept by its selector, then, the
 // tick after, on its way, its particle sent, 2 ticks to travel, `floor(2.0)`; then heard, the
 // sensor active with 15 less `floor(15 / 8 * 2)`, 12, and its tendrils' click heard. A sensor
-// that's already active hears nothing.
+// that's already active hears nothing. Where a pack's `#vibrations` has no step, a sensor hears
+// none, nor a placed block where it has only steps; a frequency 0 event a pack adds to it, an
+// item's use's start, it doesn't take, `canReceiveVibration` (CAL-710).
 fn sculk_hears() {
     let f = facts()
-    var level = flat_level(f)
+    var level = sculk_level(f, vibrations())
     set(mut level, 4, -60, 26, named(f, "sculk_sensor"), "the sensor wasn't set")
     _ = heard(mut level)
     run(mut level, 1)
@@ -493,6 +531,17 @@ fn sculk_hears() {
     run(mut level, 4)
     check(heard(mut level).names.is_empty(), "the active sensor heard again")
     quiet(mut level, "a sculk sensor hearing")
+    let packs: List<(List<str>, str)> = [(["block_place", "item_interact_start"].to_list(), "minecraft:step"), (["step"].to_list(), "minecraft:block_place"), (["item_interact_start"].to_list(), "minecraft:item_interact_start")]
+    for (vibrating, made) in packs {
+        var packed = sculk_level(f, vibrating)
+        set(mut packed, 4, -60, 26, named(f, "sculk_sensor"), "the sensor wasn't set")
+        run(mut packed, 1)
+        post_or_panic(f, mut packed, made, 6.5, -59.5, 26.5)
+        run(mut packed, 4)
+        if f.get_name(packed.spawn_state(4, -60, 26), "sculk_sensor_phase") != some(String("inactive")) {
+            panic("a sensor heard {made}, which a pack's #vibrations makes it not hear")
+        }
+    }
     println("ok sculk_hears")
 }
 
@@ -511,6 +560,69 @@ fn vibration(level: Level, x: i32, y: i32, z: i32) -> String {
     }
     let v = taken else return String("-")
     return if v.source == none { "{v.event} by nothing" } else { "{v.event} by something" }
+}
+
+// A sculk sensor's comparators told as its vibration's data changes (CAL-710): a comparator two
+// blocks east of a sensor, through stone, facing away from it and set powered with nothing in, is
+// told as the sensor chooses a step, `onDataChanged`'s `updateNeighbourForOutputSignal`, so it's
+// let go 2 ticks on, before the step arrives; it's no neighbour of the sensor's, so nothing else
+// tells it.
+fn sculk_comparators() {
+    let f = facts()
+    var level = sculk_level(f, vibrations())
+    set(mut level, 4, -60, 30, named(f, "sculk_sensor"), "the sensor wasn't set")
+    set(mut level, 5, -60, 30, named(f, "stone"), "the stone wasn't set")
+    let comparator = with(f, with(f, named(f, "comparator"), "facing", "east"), "powered", "true")
+    check(level.set_block(6, -60, 30, comparator, UPDATE_CLIENTS), "the comparator wasn't set")
+    run(mut level, 1)
+    post_or_panic(f, mut level, "minecraft:step", 4.5, -59.5, 33.5)
+    run(mut level, 1)
+    check(flag(f, level, 6, -60, 30, "powered"), "the comparator was let go before the sensor chose the step")
+    run(mut level, 2)
+    check(not flag(f, level, 6, -60, 30, "powered"), "the comparator wasn't told as the sensor chose the step")
+    quiet(mut level, "a sculk sensor's comparators")
+    println("ok sculk_comparators")
+}
+
+// A shrieker 3 blocks from a sculk sensor, the sensor set off by something a player's behind
+// (CAL-710): an arrow a player owns landing, then an item a player threw hitting the ground,
+// each found among the level's sources with that player `responsible`, as
+// `SculkShriekerBlockEntity.tryGetPlayer` finds them; the shrieker hears the sensor's clicking,
+// `canReceiveVibration`, and has its server shriek for that player once it arrives. A pig's step,
+// which no player's behind, sets the sensor off, but the shrieker doesn't take its clicking.
+fn shrieker_players() {
+    let f = facts()
+    let player = (11i64, 12i64)
+    let arrow = EventSource { id: 50, uuid: some((21i64, 22i64)), owner: some(player), responsible: some(player) }
+    let item = EventSource { id: 51, uuid: some((31i64, 32i64)), responsible: some(player) }
+    let pig = EventSource { id: 52, uuid: some((41i64, 42i64)) }
+    for (what, made, by) in [("an arrow", "minecraft:projectile_land", arrow), ("an item", "minecraft:hit_ground", item), ("a pig", "minecraft:step", pig)] {
+        var level = sculk_level(f, vibrations())
+        set(mut level, 4, -60, 34, named(f, "sculk_sensor"), "the sensor wasn't set")
+        set(mut level, 7, -60, 34, named(f, "sculk_shrieker"), "the shrieker wasn't set")
+        level.place.sources = [arrow, item]
+        run(mut level, 1)
+        match post(f, mut level, String(made), 4.5, -59.5, 36.5, by, none) {
+            ok => {},
+            err(t) => panic("posting {made}: {t.message}"),
+        }
+        var shrieks = List<((i32, i32, i32), (i64, i64)?)>()
+        for _ in 0..12 {
+            run(mut level, 1)
+            for s in level.take_shrieks() {
+                shrieks.push(s)
+            }
+        }
+        if f.get_name(level.spawn_state(4, -60, 34), "sculk_sensor_phase") == some(String("inactive")) {
+            panic("{what} didn't set the sensor off")
+        }
+        let right = if by.responsible == none { shrieks.is_empty() } else { shrieks.len() == 1 and shrieks[0] == ((7, -60, 34), some(player)) }
+        if not right {
+            panic("the shrieker heard {what}'s clicking as it shouldn't: {shrieks}")
+        }
+        quiet(mut level, "a shrieker's players")
+    }
+    println("ok shrieker_players")
 }
 
 fn post_or_panic(f: Facts, level: mut Level, event: str, x: f64, y: f64, z: f64) {
@@ -584,6 +696,8 @@ fn main() {
     detector_rail()
     sculk_sensor()
     sculk_hears()
+    sculk_comparators()
+    shrieker_players()
     arrow_buttons()
     println("ok")
 }

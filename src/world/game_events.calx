@@ -5,16 +5,16 @@
 /// `VibrationSystem.Ticker.tick`, which sends it on its way and has the sensor hear it once it's
 /// there; a calibrated sensor only where the signal into its back is 0 or the vibration's
 /// frequency; a shrieker's, which its server has shriek; and a catalyst's, which takes a death in,
-/// `catalyst_heard`. And the entities' own listeners, `DynamicGameEventListener`'s, which only an
-/// allay and a warden have: an allay's vibration listener and its jukebox listener, and a warden's
-/// vibration listener (CAL-207, CAL-706).
+/// `catalyst_heard`. And the entities' listeners, `DynamicGameEventListener`'s: an allay's and a
+/// warden's vibrations and an allay's jukebox listener, which their level tells them of,
+/// `entity_heard` (CAL-207, CAL-706).
 module world.game_events
 
 import nbt.tag.{Tag}
-import world.block_level.{BlockLevel}
+import world.block_level.{BlockLevel, update_output_signal}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource}
-import world.vibrations.{Carried, EntityListener, Hearing, Vibration, frequency, ignored_sneaking, line_blocks, notification_radius, occlusion_lines, redstone_strength}
+import world.vibrations.{Carried, EntityListener, Hearing, Vibration, frequency, line_blocks, notification_radius, occlusion_lines, redstone_strength}
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{Facts, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
@@ -68,10 +68,14 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
         }
     }
     // The entities' listeners in the sections it reaches, by where they are: an allay's
-    // vibrations', `#allay_can_listen`, a note block's, within 16, kept where none's on its way,
-    // the event's valid, `isValidVibration`, the allay takes it, `canReceiveVibration`, and the
-    // way to its eyes isn't occluded, its distance the source's to its eyes; its jukebox
-    // listener's, a jukebox's playing or stopping, within 10, `JukeboxListener`.
+    // vibrations', `#allay_can_listen`, within 16, kept where none's on its way, the event's
+    // valid, `isValidVibration`, the allay takes it, `canReceiveVibration`, and the way to its
+    // eyes isn't occluded, its distance the source's to its eyes; then its jukebox listener's, a
+    // jukebox's playing or stopping, within 10, `JukeboxListener`, as the allay adds them in that
+    // order. A warden's (CAL-207): `#warden_can_listen`, within 16, as an allay's, a player
+    // stepping carefully told they avoided it, `canTriggerAvoidVibration`, the warden takes it,
+    // `canReceiveVibration`, which its level tells by what made it as it hears it. The tags are
+    // the packs', `getListenableEvents` (CAL-710).
     for l in level.entity_listeners() {
         if not reaches(l, cx, cy, cz, radius) {
             continue
@@ -81,43 +85,22 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
         if far <= 256 {
             applicable = true
         }
-        if not l.warden and (event == "minecraft:jukebox_play" or event == "minecraft:jukebox_stop_play") {
-            if far <= 100 {
-                level.entity_heard(l.id, Hearing.Jukebox(((cx, cy, cz), event == "minecraft:jukebox_play")))
+        let listens = if l.warden { "#minecraft:warden_can_listen" } else { "#minecraft:allay_can_listen" }
+        if far <= 256 and not l.busy and level.game_event_in(event.copy(), listens) {
+            var takes = valid_vibration(f, mut level, event.copy(), source, state, l.warden) and not l.deaf
+            if let liked = l.liked {
+                takes = takes and liked == (cx, cy, cz)
             }
-            continue
-        }
-        if l.warden {
-            // A warden's (CAL-207): `#warden_can_listen`, within 16, kept where none's on its way,
-            // the event's valid, a player stepping carefully told they avoided it,
-            // `canTriggerAvoidVibration`, the warden takes it, `canReceiveVibration`, which its
-            // level tells by what made it as it hears it, and the way to its eyes isn't occluded.
-            if not warden_listens(event.copy()) or far > 256 or l.busy or l.deaf {
-                continue
-            }
-            if not valid_vibration(f, mut level, event.copy(), source, state, true) {
-                continue
-            }
-        } else {
-            if event != "minecraft:note_block_play" or far > 256 or l.busy or l.deaf {
-                continue
-            }
-            if not valid_vibration(f, mut level, event.copy(), source, state, false) {
-                continue
+            if takes and not try occluded(f, level, (x, y, z), (l.x, l.y, l.z)) {
+                let (ex, ey, ez) = (x - l.x, y - l.y, z - l.z)
+                let distance = f32.nearest((ex * ex + ey * ey + ez * ez).sqrt())
+                let now = level.time_now()
+                level.entity_heard(l.id, Hearing.Vibration((Vibration { event: event.copy(), distance: distance, x: x, y: y, z: z, source: source.uuid, owner: source.owner }, now)))
             }
         }
-        if let liked = l.liked {
-            if liked != (cx, cy, cz) {
-                continue
-            }
+        if not l.warden and (event == "minecraft:jukebox_play" or event == "minecraft:jukebox_stop_play") and far <= 100 {
+            level.entity_heard(l.id, Hearing.Jukebox(((cx, cy, cz), event == "minecraft:jukebox_play")))
         }
-        if try occluded(f, level, (x, y, z), (l.x, l.y, l.z)) {
-            continue
-        }
-        let (ex, ey, ez) = (x - l.x, y - l.y, z - l.z)
-        let distance = f32.nearest((ex * ex + ey * ey + ez * ez).sqrt())
-        let now = level.time_now()
-        level.entity_heard(l.id, Hearing.Vibration((Vibration { event: event.copy(), distance: distance, x: x, y: y, z: z, source: source.uuid, owner: source.owner }, now)))
     }
     // A catalyst's `CatalystListener.handleGameEvent` of a death.
     for (_, p) in catalysts {
@@ -134,12 +117,6 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
 /// z, made by nothing (CAL-698).
 pub fn post_at_block<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: str, x: i32, y: i32, z: i32, state: u32?) ! Thrown {
     try post(f, mut level, "minecraft:{event}", f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, state)
-}
-
-// Whether a warden listens to the game event `event`, `#warden_can_listen`: the vibrations, a
-// shriek and a sensor's tendrils clicking (CAL-207).
-fn warden_listens(event: String) -> bool {
-    return frequency(event.copy()) != 0 or event == "minecraft:shriek" or event == "minecraft:sculk_sensor_tendrils_clicking"
 }
 
 // Whether the listener `l` is in a section an event at `cx`, `cy`, `cz` of `radius` reaches.
@@ -164,10 +141,11 @@ fn id_of(tags: JavaHashMap<String, Tag>) -> String {
 // `VibrationSystem.Listener.handleGameEvent` of the sensor or shrieker at `p`: nothing where it
 // has a vibration on its way, the event isn't one of its, `isValidVibration`, it can't take it,
 // `canReceiveVibration`, or the way's occluded, `isOccluded`; else kept as a candidate,
-// `scheduleVibration`, its distance the source's to its block's middle. A shrieker listens only
-// to `#shrieker_can_listen`, a sensor's tendrils clicking, and takes it only where it isn't
-// shrieking and there's a player behind it, `tryGetPlayer`. A catalyst hears only deaths, which
-// `post` tells it of.
+// `scheduleVibration`, its distance the source's to its block's middle. A sensor listens to
+// `#vibrations` and takes only those with a frequency, `getGameEventFrequency`; a shrieker
+// listens to `#shrieker_can_listen` and takes it only where it isn't shrieking and there's a
+// player behind it, `tryGetPlayer`. The tags are the packs', `getListenableEvents` (CAL-710). A
+// catalyst hears only deaths, which `post` tells it of.
 fn hear<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, p: BlockPos, kind: String, tags: JavaHashMap<String, Tag>, event: String, x: f64, y: f64, z: f64, source: EventSource, state: u32?) ! Thrown {
     if kind == "minecraft:sculk_catalyst" {
         return
@@ -180,8 +158,8 @@ fn hear<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, p: BlockPos, kind: 
     if carried.current != none {
         return
     }
-    let listens = if shrieker { event == "minecraft:sculk_sensor_tendrils_clicking" } else { frequency(event.copy()) != 0 }
-    if not listens or not valid_vibration(f, mut level, event.copy(), source, state, not shrieker) {
+    let listens = if shrieker { "#minecraft:shrieker_can_listen" } else { "#minecraft:vibrations" }
+    if not level.game_event_in(event.copy(), listens) or not valid_vibration(f, mut level, event.copy(), source, state, not shrieker) {
         return
     }
     let sensor = try level.state(f, p.x, p.y, p.z)
@@ -193,7 +171,7 @@ fn hear<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, p: BlockPos, kind: 
         if (floor(x), floor(y), floor(z)) == (p.x, p.y, p.z) and (event == "minecraft:block_destroy" or event == "minecraft:block_place") {
             return
         }
-        if (f.get_name(sensor, "sculk_sensor_phase") ?? String("inactive")) != "inactive" {
+        if frequency(event.copy()) == 0 or (f.get_name(sensor, "sculk_sensor_phase") ?? String("inactive")) != "inactive" {
             return
         }
     }
@@ -219,8 +197,9 @@ fn calibrated_refuses<L: BlockAccess>(f: Facts, level: L, p: BlockPos, state: u3
     return input != 0 and frequency(event) != input
 }
 
-// `VibrationSystem.User.isValidVibration`, the event one its listener listens to: not a
-// spectator's, nor one stepping carefully's that's ignored then, which a sensor's `AVOID_VIBRATION`
+// `VibrationSystem.User.isValidVibration`, past the event's being one its listener listens to,
+// which its caller asks: not a spectator's, nor one stepping carefully's of
+// `#ignore_vibrations_sneaking`, the packs' (CAL-710), which a sensor's `AVOID_VIBRATION`
 // trigger, `avoids`, would count for a player, nor one that dampens vibrations; nor of a block of
 // `#dampens_vibrations`.
 fn valid_vibration<L: BlockLevel>(f: Facts, level: mut L, event: String, source: EventSource, state: u32?, avoids: bool) -> bool {
@@ -228,7 +207,7 @@ fn valid_vibration<L: BlockLevel>(f: Facts, level: mut L, event: String, source:
         if source.spectator {
             return false
         }
-        if source.careful and ignored_sneaking(event.copy()) {
+        if source.careful and level.game_event_in(event.copy(), "#minecraft:ignore_vibrations_sneaking") {
             if source.player and avoids {
                 level.avoided_vibration(source.id)
             }
@@ -290,8 +269,12 @@ pub fn force_step<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y
 /// particle sent, `trySelectAndScheduleVibration`; then the one on its way, its particle sent
 /// again once it was read back where a player sees it, `tryReloadVibrationParticle`, a tick
 /// nearer, and heard where it's there, `receiveVibration`, as `heard` has the sensor hear it.
-/// Its data's saved again where it changed, `onDataChanged`. None of it needs a draw.
-pub fn tick_vibration<L: BlockAccess + BlockLevel>(level: mut L, tags: JavaHashMap<String, Tag>, x: i32, y: i32, z: i32) -> Vibration? {
+/// Its data's saved again where it changed, and each change is `onDataChanged`, its block
+/// entity's `setChanged`, which tells the comparators by it, `vibration_data_changed` (CAL-710):
+/// as one's chosen, once its particle's sent, and as one moves on or arrives; one that arrived,
+/// its caller tells them of once it's heard it, as `onReceiveVibration` comes first. None of it
+/// needs a draw.
+pub fn tick_vibration<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, tags: JavaHashMap<String, Tag>, x: i32, y: i32, z: i32) -> Vibration? ! Thrown {
     var carried = if tags.contains("listener") { Carried.from_tag(tags["listener"].copy()) } else { Carried {} }
     var changed = false
     var arrived: Vibration? = none
@@ -300,12 +283,14 @@ pub fn tick_vibration<L: BlockAccess + BlockLevel>(level: mut L, tags: JavaHashM
             carried.travel = floor(f64(chosen.distance))
             _ = level.send_vibration(chosen.x, chosen.y, chosen.z, (x, y, z), carried.travel)
             carried.current = some(chosen)
+            try vibration_data_changed(f, mut level, x, y, z)
             carried.selector.start_over()
             changed = true
         }
     }
+    var moved = false
     if let v = carried.current.copy() {
-        var moved = carried.travel > 0
+        moved = carried.travel > 0
         if level.vibration_reload_pending(x, y, z) {
             let (tx, ty, tz) = (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)
             let initial = floor(f64(v.distance))
@@ -332,7 +317,21 @@ pub fn tick_vibration<L: BlockAccess + BlockLevel>(level: mut L, tags: JavaHashM
     if changed {
         level.set_block_entity_value(x, y, z, "listener", carried.to_tag())
     }
+    if moved and arrived == none {
+        try vibration_data_changed(f, mut level, x, y, z)
+    }
     return arrived
+}
+
+/// `VibrationSystem.User.onDataChanged` of a sculk sensor's or shrieker's block entity at x, y,
+/// z, its `setChanged(level, pos, state)` (CAL-710): its chunk to be saved, and the comparators by
+/// it told, `updateNeighbourForOutputSignal`.
+pub fn vibration_data_changed<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y: i32, z: i32) ! Thrown {
+    level.touch_block_entity(x, y, z)
+    let state = try level.state(f, x, y, z)
+    if state != f.ids.air_state {
+        try update_output_signal(f, mut level, f.block(state), x, y, z)
+    }
 }
 
 /// `SculkSensorBlockEntity.VibrationUser.onReceiveVibration`'s power for the vibration `v` that
