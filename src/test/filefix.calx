@@ -1,0 +1,105 @@
+/// Checks `storage.filefix` on worlds of its own: a level.dat whose `Player` isn't a compound,
+/// which vanilla's file fixer logs and then throws on with the world left as it was (CAL-722). The
+/// rig's `filefix` probe checks the same against vanilla.
+module test.filefix
+
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import server.log.{Entry, Level}
+import std.fs.{list, make_dir_all, read, remove_dir_all, temp_dir}
+import std.time.{DateTime}
+import storage.filefix.{fix_world}
+import storage.world.{WorldFolder, exists, join, write_compressed}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+// The lines, but for the progress lines, which vanilla logs by the clock, as the probe leaves them
+// out.
+fn shown(lines: List<Entry>) -> String {
+    var out = String()
+    for e in lines {
+        if e.message.starts_with("Upgrading progress: ") {
+            continue
+        }
+        let level = match e.level {
+            Level.Warn => "WARN",
+            Level.Error => "ERROR",
+            _ => "INFO",
+        }
+        out.push_str("[{level} {e.message}]")
+    }
+    return out
+}
+
+// A 1.21.4 world whose level.dat's `Player` is `player`, upgraded: what it logged, what it threw
+// or the level it gave, and whether its folder holds what it did before, level.dat as it was.
+fn upgraded(player: String) -> (String, String, bool) {
+    let universe = temp_dir()!
+    let world = join(universe, String("world"))
+    let root = parse_compound("\{Data:\{DataVersion:4189,LevelName:\"x\",Player:{player}\}\}")!
+    make_dir_all(world.copy())!
+    let level = join(world, String("level.dat"))
+    write_compressed(root, level.copy())!
+    let before = read(level.copy())!
+    var lines = List<Entry>()
+    var folder = match WorldFolder.open(universe.copy(), String("world"), mut lines) {
+        ok(f) => f,
+        err(e) => panic("the world didn't open: {e}"),
+    }
+    let now = DateTime { year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0, milli: 0 }
+    let data = folder.load_level(now, mut lines) ?? panic("level.dat didn't load")
+    let result = match fix_world(mut folder, data, 0, mut lines) {
+        ok(fixed) => Tag.Compound(fixed).to_snbt(),
+        err(e) => e,
+    }
+    var closing = List<Entry>()
+    folder.close(mut closing)
+    let after = read(level)!
+    let files = list(world)!
+    let same = after == before and files.len() == 2 and not exists(join(world, String("filefix")))
+    remove_dir_all(universe)!
+    return (shown(lines), result, same)
+}
+
+// Each kind of tag that isn't a compound: DataFixerUpper's line with the tag as `toString` writes
+// it, then the cast in `CompressedNbt.writeFile` failing with the tag's class, and the world left
+// as it was, as vanilla's `extractPlayerDataToFile` leaves it.
+fn not_compounds() {
+    let kinds: List<(str, str)> = [
+        ("1b", "ByteTag"),
+        ("5s", "ShortTag"),
+        ("5", "IntTag"),
+        ("5L", "LongTag"),
+        ("5.0f", "FloatTag"),
+        ("5.0d", "DoubleTag"),
+        (#""steve""#, "StringTag"),
+        (#"'say "hi"'"#, "StringTag"),
+        ("[1,2]", "ListTag"),
+        ("[]", "ListTag"),
+        ("[B;1B,2B]", "ByteArrayTag"),
+        ("[I;1,2,3,4]", "IntArrayTag"),
+        ("[L;1L,2L]", "LongArrayTag"),
+    ]
+    for (given, class) in kinds {
+        let (lines, result, same) = upgraded(String(given))
+        check(lines, "[INFO Starting upgrade for world \"world\"][ERROR Failed to parse either. First: Not a map: {given}; Second: Not a map: {given}]", "the lines for {given}")
+        check(result, "java.lang.ClassCastException: class net.minecraft.nbt.{class} cannot be cast to class net.minecraft.nbt.CompoundTag (net.minecraft.nbt.{class} and net.minecraft.nbt.CompoundTag are in unnamed module of loader 'app')", "what {given} threw")
+        check("{same}", "true", "the world after {given}")
+    }
+}
+
+// A compound with a UUID, which the fixer takes out of level.dat as the singleplayer's.
+fn compound() {
+    let (lines, result, _) = upgraded(String("\{UUID:[I;1,2,3,4]\}"))
+    check("{lines.contains("ERROR")} {result.contains("singleplayer_uuid:[I;1,2,3,4]")} {result.contains("Player")}", "false true false", "a compound")
+}
+
+fn main() {
+    not_compounds()
+    compound()
+    println("ok")
+}
