@@ -5,7 +5,7 @@ module test.access
 
 import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
-import server.access.{Access, Ban, Named, ban_ip, convert_old_users, is_inet_address, list_date, needs_lookups, old_lists_removed, parse_date}
+import server.access.{Access, Ban, Named, Refusal, ban_ip, convert_old_users, is_inet_address, list_date, needs_lookups, old_lists_removed, parse_date}
 import server.log.{Entry}
 import std.fs.{is_file, make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.time.{Timestamp}
@@ -103,9 +103,12 @@ fn converts(base: String, noon: i64) {
     check("{old_lists_removed(folder, mut lines)} {warnings(lines)}", "false **** FAILED TO START THE SERVER AFTER ACCOUNT CONVERSION!|** please remove the following files and restart the server:|* banned-ips.txt|* white-list.txt|")
 }
 
-fn reason(a: Access, id: Uuid, ip: str, online: usize, max: i32, now: i64) -> String {
+fn reason(a: mut Access, id: Uuid, ip: str, online: usize, max: i32, now: i64) -> String {
     let r = a.refusal(id, String(ip), online, max, Timestamp { unix_ms: now }) else return String("let in")
-    return r.to_json()
+    return match r {
+        Refusal.Told(c) => c.to_json(),
+        Refusal.Thrown(e) => "thrown {e}",
+    }
 }
 
 fn main() {
@@ -143,7 +146,7 @@ fn main() {
     var lines = List<Entry>()
     let none_yet = Access.load(folder.copy(), true, mut lines)
     check("{none_yet.listed()} {warnings(lines)}", "0 ")
-    Access.make_missing(folder.copy(), mut lines)
+    none_yet.save_at_start(mut lines)
     check(String.from_utf8(read("{folder}/whitelist.json")!) ?? String(), "[]")
     check("{is_file("{folder}/ops.json")} {is_file("{folder}/banned-players.json")} {is_file("{folder}/banned-ips.json")}", "true true true")
     check(warnings(lines), "")
@@ -161,32 +164,56 @@ fn main() {
     put(folder, "banned-players.json", #"[{"uuid": "00000000-0000-0000-0000-000000000002", "name": "Banned", "created": "2026-01-01 00:00:00 +0000", "source": "Server", "expires": "forever", "reason": "Griefing"}, {"uuid": "8667ba71-b85a-4004-af54-457a9734eed7", "name": "Steve", "expires": "2026-10-29 12:00:00 +0000"}]"#)
     put(folder, "banned-ips.json", #"{"ip": "10.0.0.9"}"#)
     lines = List<Entry>()
-    let a = Access.load(folder.copy(), true, mut lines)
+    var a = Access.load(folder.copy(), true, mut lines)
     check(warnings(lines), "Failed to load ip banlist: banned-ips.json isn't a JSON array|Failed to load white-list: an entry in whitelist.json isn't an object|")
     check("{a.listed()}", "2")
 
     let noon: i64 = 1793275200000
     // A ban comes first, with its reason, then the whitelist, which lets ops past.
-    check(reason(a, banned, "1.2.3.4", 0, 20, noon), #"{"translate":"multiplayer.disconnect.banned.reason","with":["Griefing"]}"#)
-    check(reason(a, stranger, "1.2.3.4", 0, 20, noon), #"{"translate":"multiplayer.disconnect.not_whitelisted"}"#)
-    check(reason(a, alex, "1.2.3.4", 0, 20, noon), #"{"translate":"multiplayer.disconnect.not_whitelisted"}"#)
-    check(reason(a, op, "1.2.3.4", 0, 20, noon), "let in")
-    // Steve's ban ends at noon: until then, noon included, it says when, and after, it's gone.
-    let before = reason(a, steve, "1.2.3.4", 0, 20, noon)
+    check(reason(mut a, banned, "1.2.3.4", 0, 20, noon), #"{"translate":"multiplayer.disconnect.banned.reason","with":["Griefing"]}"#)
+    check(reason(mut a, stranger, "1.2.3.4", 0, 20, noon), #"{"translate":"multiplayer.disconnect.not_whitelisted"}"#)
+    check(reason(mut a, alex, "1.2.3.4", 0, 20, noon), #"{"translate":"multiplayer.disconnect.not_whitelisted"}"#)
+    check(reason(mut a, op, "1.2.3.4", 0, 20, noon), "let in")
+    // Steve's ban ends at noon: until then, noon included, it says when. After, it's found, then
+    // dropped as its reason's asked for, `get`, which throws, so that login fails; the next one
+    // goes in, and the list no longer has it (CAL-709).
+    let before = reason(mut a, steve, "1.2.3.4", 0, 20, noon)
     check("{before.starts_with(#"{"translate":"multiplayer.disconnect.banned.reason","with":[{"translate":"multiplayer.disconnect.banned.reason.default"}],"extra":[{"translate":"multiplayer.disconnect.banned.expiration","with":["2026-10-29 at "#)}", "true")
-    check(reason(a, steve, "1.2.3.4", 0, 20, noon + 1), "let in")
+    check("{a.banned_names()}", "[Steve, Banned]")
+    check(reason(mut a, steve, "1.2.3.4", 0, 20, noon + 1), #"thrown java.lang.NullPointerException: Cannot invoke "net.minecraft.server.players.UserBanListEntry.getReasonMessage()" because "ban" is null"#)
+    check("{a.banned_names()}", "[Banned]")
+    check(reason(mut a, steve, "1.2.3.4", 0, 20, noon + 1), "let in")
     // A full server, which an op who may bypass the limit gets into anyway.
-    check(reason(a, steve, "1.2.3.4", 20, 20, noon + 1), #"{"translate":"multiplayer.disconnect.server_full"}"#)
-    check(reason(a, op, "1.2.3.4", 20, 20, noon), "let in")
+    check(reason(mut a, steve, "1.2.3.4", 20, 20, noon + 1), #"{"translate":"multiplayer.disconnect.server_full"}"#)
+    check(reason(mut a, op, "1.2.3.4", 20, 20, noon), "let in")
 
-    // Without the whitelist, anyone not banned; and an address's ban, after the whitelist.
-    put(folder, "banned-ips.json", #"[{"ip": "10.0.0.9", "reason": "Spam"}]"#)
+    // Without the whitelist, anyone not banned; and an address's ban, after the whitelist; one
+    // that's expired throws as a player's does.
+    put(folder, "banned-ips.json", #"[{"ip": "10.0.0.9", "reason": "Spam"}, {"ip": "10.0.0.8", "expires": "2026-10-29 12:00:00 +0000"}]"#)
     lines = List<Entry>()
-    let open = Access.load(folder.copy(), false, mut lines)
+    var open = Access.load(folder.copy(), false, mut lines)
     check(warnings(lines), "Failed to load white-list: an entry in whitelist.json isn't an object|")
-    check(reason(open, stranger, "1.2.3.4", 0, 20, noon), "let in")
-    check(reason(open, stranger, "10.0.0.9", 0, 20, noon), #"{"translate":"multiplayer.disconnect.banned_ip.reason","with":["Spam"]}"#)
-    check(reason(a, stranger, "10.0.0.9", 0, 20, noon), #"{"translate":"multiplayer.disconnect.not_whitelisted"}"#)
+    check(reason(mut open, stranger, "1.2.3.4", 0, 20, noon), "let in")
+    check(reason(mut open, stranger, "10.0.0.9", 0, 20, noon), #"{"translate":"multiplayer.disconnect.banned_ip.reason","with":["Spam"]}"#)
+    check(reason(mut open, stranger, "10.0.0.8", 0, 20, noon + 1), #"thrown java.lang.NullPointerException: Cannot invoke "net.minecraft.server.players.IpBanListEntry.getReasonMessage()" because "ban" is null"#)
+    check(reason(mut open, stranger, "10.0.0.8", 0, 20, noon + 1), "let in")
+    check(reason(mut a, stranger, "10.0.0.9", 0, 20, noon), #"{"translate":"multiplayer.disconnect.not_whitelisted"}"#)
+
+    // At start, the bans and the ops are written back in vanilla's form, what was passed over
+    // gone and what was left out written; the whitelist, which is there, isn't, nor a ban list
+    // that isn't a JSON array, which vanilla doesn't start with (CAL-709).
+    put(folder, "banned-players.json", #"[{"uuid": "00000000-0000-0000-0000-000000000002", "name": "Banned", "created": "2026-01-01 00:00:00 +0000", "reason": "Griefing"}, {"name": "Nobody"}]"#)
+    put(folder, "banned-ips.json", #"{"ip": "10.0.0.9"}"#)
+    put(folder, "ops.json", #"[{"uuid": "0-0-0-0-1", "name": "Op", "level": 4}, 5, {"uuid": "0-0-0-0-3", "name": "Late", "level": 4}]"#)
+    lines = List<Entry>()
+    let started = Access.load(folder.copy(), true, mut lines)
+    started.save_at_start(mut lines)
+    check(warnings(lines), "Failed to load ip banlist: banned-ips.json isn't a JSON array|Failed to load operators list: an entry in ops.json isn't an object|Failed to load white-list: an entry in whitelist.json isn't an object|")
+    check(String.from_utf8(read("{folder}/banned-players.json")!) ?? String(), "[\n  \{\n    \"uuid\": \"00000000-0000-0000-0000-000000000002\",\n    \"name\": \"Banned\",\n    \"created\": \"{list_date(1767225600000)}\",\n    \"source\": \"(Unknown)\",\n    \"expires\": \"forever\",\n    \"reason\": \"Griefing\"\n  \}\n]")
+    check(String.from_utf8(read("{folder}/banned-ips.json")!) ?? String(), #"{"ip": "10.0.0.9"}"#)
+    check(String.from_utf8(read("{folder}/ops.json")!) ?? String(), "[\n  \{\n    \"uuid\": \"00000000-0000-0000-0000-000000000001\",\n    \"name\": \"Op\",\n    \"level\": 4,\n    \"bypassesPlayerLimit\": false\n  \}\n]")
+    check("{(String.from_utf8(read("{folder}/whitelist.json")!) ?? String()).starts_with("[\{\"uuid\": \"8667")}", "true")
+    put(folder, "banned-ips.json", "[]")
 
     // An empty file is no list, as Gson reads it, without a warning.
     put(folder, "ops.json", "  \n")

@@ -1,0 +1,159 @@
+/// Checks a block entity whose block an ore placed in the running level has turned into another,
+/// as `OreFeature` sets its blocks in their sections and leaves the block entities there: its
+/// ticker warns, once, that its block isn't one its type ticks on, `BoundTickingBlockEntity.tick`
+/// (CAL-706). Run from the checkout with `oracle/jars`, as it places with vanilla's data.
+module test.invalid_ticking
+
+import json.tree.{parse}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{Level, SPAWN_RADIUS}
+import server.log.{Entry}
+import server.play.{block_states}
+import storage.chunk.{ChunkFormat}
+import world.chunk.{BlockStates}
+import world.flat.{FlatBlocks, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.pos.{ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.generator.{GenSetup}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+// An ore of stone, as big as `OreFeature` makes them, put only in place of furnaces.
+const ORE: str = "\{\"type\":\"minecraft:ore\",\"size\":16,\"discard_chance_on_air_exposure\":0.0,\"targets\":[\{\"target\":\{\"predicate_type\":\"minecraft:block_match\",\"block\":\"minecraft:furnace\"\},\"state\":\"minecraft:stone\"\}]\}"
+
+fn check(got: bool, what: str) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+// The built-in registries, and plains as the one biome, in a world from y -64 to 320.
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+// A flat level about the spawn, bedrock, two dirt and grass, air from y -60, with its chunks
+// ticking, placing with `setup`.
+fn flat_level(f: Facts, setup: own GenSetup) -> Level {
+    var level = Level.new(10, 10)
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let chunk = world.take_chunk() else panic("the flat world has no chunk")
+    level.ground(chunk)
+    level.open(none, context(), none)
+    level.place_with(some(setup))
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), "a spawn chunk wasn't asked for")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "the spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+// Runs `ticks` of the level's block entities.
+fn run(level: mut Level, ticks: i32) {
+    for _ in 0..ticks {
+        level.game_time += 1
+        level.tick_block_entities()
+    }
+}
+
+// The level's lines that say a block entity's block isn't one it ticks on.
+fn invalid(level: mut Level) -> List<String> {
+    var out = List<String>()
+    for e in level.take_lines() {
+        if e.message.contains("invalid for ticking") {
+            out.push(e.message.copy())
+        }
+    }
+    return out
+}
+
+fn main() {
+    let loaded = load_vanilla()!
+    let b = loaded.registries.find_builtin(String("block")) ?? panic("no block registry")
+    let fl = loaded.registries.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let bi = loaded.registries.find(String("worldgen/biome")) ?? panic("no biome registry")
+    let table = block_states(loaded.registries)!
+    let f = Facts.new(loaded.registries.builtin[b].copy(), loaded.registries.builtin[fl].copy(), table.copy())!
+    let setup = GenSetup { settings: String("minecraft:overworld"), blocks: loaded.registries.builtin[b].copy(), fluids: loaded.registries.builtin[fl].copy(), biomes: loaded.registries.synced[bi].copy(), table: table, uncarvable: List<i32>(), seed: 20261203 }
+    var level = flat_level(f, setup)
+    let furnace = f.default_state(f.named_block(String("furnace"))!)
+    let stone = f.default_state(f.ids.stone)
+    for x in 6..11 {
+        for y in -60..-56 {
+            for z in 6..11 {
+                check(level.set_block(x, y, z, furnace, UPDATE_ALL), "a furnace wasn't set")
+            }
+        }
+    }
+    run(mut level, 2)
+    _ = level.take_lines()
+    var lines = List<Entry>()
+    let placed = match level.place_feature(parse(String(ORE)) ?? panic("the ore isn't JSON"), 8, -58, 8, mut lines) {
+        ok(p) => p,
+        err(e) => panic("the ore couldn't be read: {e}"),
+    }
+    check(placed, "the ore wasn't placed")
+    check(lines.is_empty(), "placing the ore logged something")
+    var turned = List<String>()
+    for x in 6..11 {
+        for y in -60..-56 {
+            for z in 6..11 {
+                if level.spawn_state(x, y, z) == stone {
+                    turned.push("Block entity minecraft:furnace @ BlockPos\{x={x}, y={y}, z={z}\} state Block\{minecraft:stone\} invalid for ticking:")
+                } else {
+                    check(level.spawn_state(x, y, z) == furnace, "a furnace the ore missed changed")
+                }
+            }
+        }
+    }
+    check(not turned.is_empty(), "the ore turned no furnace into stone")
+    run(mut level, 1)
+    let first = invalid(mut level)
+    if first != turned {
+        panic("the furnaces turned into stone warned {first}, want {turned}")
+    }
+    run(mut level, 20)
+    let again = invalid(mut level)
+    if not again.is_empty() {
+        panic("a furnace turned into stone warned again: {again}")
+    }
+    // A state with properties is written with them, in name order.
+    let written = f.codec.java_text(furnace)
+    if written != "Block\{minecraft:furnace\}[facing=north,lit=false]" {
+        panic("a furnace's state is written {written}")
+    }
+    println("ok")
+}

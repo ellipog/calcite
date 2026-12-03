@@ -12,6 +12,7 @@ import datafix.fixes.{fix_structure}
 import json.tree.{Json, Member, as_string}
 import nbt.snbt.{SyntaxError}
 import nbt.tag.{Accounter, Tag}
+import std.fs.{is_file, read as read_file}
 import std.thread.{Task}
 import pack.data.{Data}
 import protocol.ids.{DATA_VERSION}
@@ -96,6 +97,9 @@ pub struct Templates {
     /// The service that loads each template once for every worker that asks it, or none to load
     /// them here.
     pub service: Sender<TemplateAsk>? = none
+    /// The world's `generated` folder, read before the data, `DirectoryTemplateSource`
+    /// (CAL-706), or none.
+    pub generated: String? = none
 }
 
 impl Templates {
@@ -103,8 +107,14 @@ impl Templates {
         return Templates { list: List<Shared<Template>>(), ids: Map<String, usize>() }
     }
 
-    /// `StructureTemplateManager.getOrCreate`: the template `id`, loaded from
-    /// `data/<namespace>/structure/<path>.nbt`, or an empty one if there's none. With a service,
+    /// None loaded yet, those in the folder `generated` read before the data's (CAL-706).
+    pub fn in_folder(generated: own String?) -> Templates {
+        return Templates { list: List<Shared<Template>>(), ids: Map<String, usize>(), generated: generated }
+    }
+
+    /// `StructureTemplateManager.getOrCreate`: the template `id`, loaded from the world's
+    /// `generated/<namespace>/structure/<path>.nbt`, else `data/<namespace>/structure/<path>.nbt`,
+    /// as its sources are tried in turn, `tryLoad` (CAL-706), or an empty one if there's none. With a service,
     /// it's asked for the template, and hands back the one loaded for all who ask; if no one has
     /// loaded it yet, it's loaded here, and given to the service for the rest.
     pub fn get_or_create(mut self, zip: Data, facts: Facts, id: String) -> usize ! String {
@@ -122,7 +132,7 @@ impl Templates {
                 some(TemplateAnswer.Loaded(t)) => template = some(t),
                 some(TemplateAnswer.Failed(e)) => failed = some(e),
                 some(TemplateAnswer.Yours) => {
-                    match read_template(zip, facts, id) {
+                    match read_template(zip, facts, id, self.generated) {
                         ok(t) => {
                             let s = Shared(t)
                             to.send(TemplateAsk.Done(id.copy(), s.copy()))
@@ -142,7 +152,7 @@ impl Templates {
             }
         }
         if template == none {
-            template = some(Shared(try read_template(zip, facts, id)))
+            template = some(Shared(try read_template(zip, facts, id, self.generated)))
         }
         let loaded = template else fail "no template {id}"
         self.list.push(loaded)
@@ -224,10 +234,23 @@ impl Task for TemplateService {
     }
 }
 
-// The template `id` from `data/<namespace>/structure/<path>.nbt`, or an empty one if there's
-// none.
-fn read_template(zip: Data, facts: Facts, id: String) -> Template ! String {
+// The template `id` from the folder `generated`, where it's given and has it,
+// `DirectoryTemplateSource.load` (CAL-706), else from `data/<namespace>/structure/<path>.nbt`,
+// `ResourceManagerTemplateSource`, or an empty one if there's none. One in the folder that can't
+// be read is passed over for the data's, as `tryLoad` goes on to the next source.
+fn read_template(zip: Data, facts: Facts, id: String, generated: String?) -> Template ! String {
     let colon = id.find(":") else fail "`{id}` isn't an identifier"
+    if let folder = generated {
+        let file = "{folder}/{id[..colon]}/structure/{id[colon + 1..]}.nbt"
+        if is_file(file) {
+            if let ok(bytes) = read_file(file) {
+                var counted = Accounter.unlimited()
+                if let ok(root) = read_gzipped(bytes, mut counted) {
+                    return load(facts, root)
+                }
+            }
+        }
+    }
     let path = "data/{id[..colon]}/structure/{id[colon + 1..]}.nbt"
     let at = zip.find(path) else return empty_template()
     let bytes = try zip.read(at)

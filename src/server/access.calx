@@ -5,12 +5,14 @@
 /// `IpBanList` cuts from the connection's, as vanilla's `StoredUserList` keys them, each list a
 /// Java `HashMap` by those keys, which the commands go over in its order (CAL-361).
 ///
-/// The lists are read at start, and the whitelist again by `whitelist reload`. Vanilla writes the
-/// first three back as it starts, and the whitelist if it isn't there. Calcite writes each one
-/// that isn't there, as `[]`, and leaves the rest as they are, since writing them back only
-/// formats them again. A command that changes a list writes it back, as `StoredUserList.save`
-/// writes it, where `writes_back` says so (CAL-361). Vanilla also writes a list it couldn't read
-/// back as `[]`, losing it, which Calcite doesn't.
+/// The lists are read at start, and the whitelist again by `whitelist reload`. The bans, the
+/// addresses' bans and the ops are written back as the server starts, as `DedicatedPlayerList`
+/// saves them after loading them, so each is written in vanilla's form whatever it was, with what
+/// of it could be read; the whitelist only where it isn't there (CAL-709). A command that changes
+/// a list writes it back, as `StoredUserList.save` writes it, where `writes_back` says so
+/// (CAL-361). A ban list that isn't a JSON array of objects throws `JsonSyntaxException` in
+/// vanilla, which its `IOException` catch lets through, so the server doesn't start; Calcite
+/// starts with the bans it could read, leaving that file as it was.
 module server.access
 
 import auth.profile.{GameProfile}
@@ -74,6 +76,14 @@ pub enum Change {
     IpUnbanned(String)
 }
 
+/// Why `canPlayerLogin` keeps a player out (CAL-709): the reason they're told, or, where the ban
+/// it found had expired by the time it asked for it, the exception it throws, as Java's
+/// `toString` writes it, as `StoredUserList.get` drops what's expired and gives `null`.
+pub enum Refusal {
+    Told(Component)
+    Thrown(String)
+}
+
 /// Who may join: the four lists and `white-list`.
 pub struct Access {
     /// `white-list` from server.properties, default `true`: whether only ops and the players on
@@ -96,6 +106,10 @@ pub struct Access {
     failed: List<Entry>
     // The lists' changes, till they're taken.
     changes: List<Change> = List<Change>()
+    // Whether the players' or the addresses' ban list wasn't a JSON array of objects, which
+    // vanilla doesn't start with, so it isn't written back (CAL-709).
+    bans_unread: bool = false
+    ip_bans_unread: bool = false
 }
 
 impl Access {
@@ -112,17 +126,22 @@ impl Access {
         var access = Access.empty(whitelist_on)
         access.folder = folder.copy()
         let now = unsafe { Timestamp.now() }.unix_ms
-        for o in entries(folder, "banned-players.json", "user banlist", mut lines) {
+        let (bans, bans_thrown) = entries(folder, "banned-players.json", "user banlist", mut lines)
+        access.bans_unread = bans_thrown
+        for o in bans {
             if let u = user(o) {
                 access.bans.insert(u.id.to_string(), ban(o, u.name, now))
             }
         }
-        for o in entries(folder, "banned-ips.json", "ip banlist", mut lines) {
+        let (ip_bans, ip_bans_thrown) = entries(folder, "banned-ips.json", "ip banlist", mut lines)
+        access.ip_bans_unread = ip_bans_thrown
+        for o in ip_bans {
             if let ip = string_of(o, "ip") {
                 access.ip_bans.insert(ip.copy(), ban(o, ip, now))
             }
         }
-        for o in entries(folder, "ops.json", "operators list", mut lines) {
+        let (ops, _) = entries(folder, "ops.json", "operators list", mut lines)
+        for o in ops {
             if let u = user(o) {
                 access.ops.insert(u.id.to_string(), Op { name: u.name.copy(), level: op_level_of(o), bypass: flag(o, "bypassesPlayerLimit") })
             }
@@ -248,7 +267,7 @@ impl Access {
             return
         }
         self.whitelist.clear()
-        let found = entries(self.folder, "whitelist.json", "white-list", mut lines)
+        let (found, _) = entries(self.folder, "whitelist.json", "white-list", mut lines)
         for o in found {
             if let u = user(o) {
                 self.whitelist.insert(u.id.to_string(), u.name.copy())
@@ -428,19 +447,30 @@ impl Access {
         return n
     }
 
-    /// Writes each list that isn't in `folder` as an empty one, as vanilla does as it starts,
-    /// with a warning in `lines` for each that can't be written.
-    pub fn make_missing(folder: String, lines: mut List<Entry>) {
-        let files = [("banned-players.json", "user banlist"), ("banned-ips.json", "ip banlist"), ("ops.json", "operators list"), ("whitelist.json", "white-list")]
-        for (name, what) in files {
-            let path = "{folder}/{name}"
-            if is_file(path) {
-                continue
-            }
-            match write(path, String("[]").to_bytes()) {
-                ok => {},
-                err(_) => lines.push(Entry.warn("Failed to save {what}: {name} can't be written")),
-            }
+    /// Writes the lists as `DedicatedPlayerList` does as the server starts, after it's loaded
+    /// them (CAL-709): the bans, the addresses' bans and the ops each as `StoredUserList.save`
+    /// writes them, in their maps' order, so a list is written in vanilla's form, the defaults it
+    /// read written out and the entries it passed over gone, an ops list only partly read keeping
+    /// what was; then the whitelist, only where it isn't there. A ban list vanilla wouldn't start
+    /// with is left as it is. A warning in `lines` for each that can't be written.
+    pub fn save_at_start(self, lines: mut List<Entry>) {
+        if not self.bans_unread {
+            self.write_list("banned-players.json", self.bans_items(), "user banlist", mut lines)
+        }
+        if not self.ip_bans_unread {
+            self.write_list("banned-ips.json", self.ip_bans_items(), "ip banlist", mut lines)
+        }
+        self.write_list("ops.json", self.ops_items(), "operators list", mut lines)
+        if not is_file("{self.folder}/whitelist.json") {
+            self.write_list("whitelist.json", self.whitelist_items(), "white-list", mut lines)
+        }
+    }
+
+    // `DedicatedPlayerList`'s `save*` of the list `name`, `what` in its warning.
+    fn write_list(self, name: str, items: own List<Json>, what: str, lines: mut List<Entry>) {
+        match write("{self.folder}/{name}", pretty(Json.Array(items)).to_bytes()) {
+            ok => {},
+            err(_) => lines.push(Entry.warn("Failed to save {what}: {name} can't be written")),
         }
     }
 
@@ -449,35 +479,40 @@ impl Access {
     /// address, then a full server, with `online` playing and room for `max`, which an op may be
     /// let past. `now` is the wall clock, which ends a ban that expires.
     ///
-    /// Vanilla finds a ban that has expired as it checks, then throws when it asks for its
-    /// reason, as asking for it is what drops it; the login fails, and the next one goes in. Here
-    /// a ban that has expired is no ban.
-    pub fn refusal(self, id: Uuid, ip: String, online: usize, max: i32, now: Timestamp) -> Component? {
+    /// A ban is found as `isBanned` finds it, expired or not; then its reason's asked for with
+    /// `get`, which first drops every ban of that list that's expired, `removeExpired`, so one
+    /// that has is `null`, and asking for its reason throws (CAL-709). That login fails, and the
+    /// next one goes in. What's dropped is written only as the list's next change writes it.
+    pub fn refusal(mut self, id: Uuid, ip: String, online: usize, max: i32, now: Timestamp) -> Refusal? {
         let key = id.to_string()
         if self.bans.contains(key) {
-            if let reason = banned(self.bans[key], "multiplayer.disconnect.banned", now) {
-                return some(reason)
+            drop_expired(mut self.bans, now)
+            if not self.bans.contains(key) {
+                return some(Refusal.Thrown(String("java.lang.NullPointerException: Cannot invoke \"net.minecraft.server.players.UserBanListEntry.getReasonMessage()\" because \"ban\" is null")))
             }
+            return some(Refusal.Told(banned(self.bans[key], "multiplayer.disconnect.banned")))
         }
         if self.whitelist_on and not self.ops.contains(key) and not self.whitelist.contains(key) {
-            return some(Component.translatable("multiplayer.disconnect.not_whitelisted", []))
+            return some(Refusal.Told(Component.translatable("multiplayer.disconnect.not_whitelisted", [])))
         }
         if self.ip_bans.contains(ip) {
-            if let reason = banned(self.ip_bans[ip], "multiplayer.disconnect.banned_ip", now) {
-                return some(reason)
+            drop_expired(mut self.ip_bans, now)
+            if not self.ip_bans.contains(ip) {
+                return some(Refusal.Thrown(String("java.lang.NullPointerException: Cannot invoke \"net.minecraft.server.players.IpBanListEntry.getReasonMessage()\" because \"ban\" is null")))
             }
+            return some(Refusal.Told(banned(self.ip_bans[ip], "multiplayer.disconnect.banned_ip")))
         }
         let full = max <= 0 or online >= usize.wrap(max)
         let bypass = self.ops.contains(key) and self.ops[key].bypass
         if full and not bypass {
-            return some(Component.translatable("multiplayer.disconnect.server_full", []))
+            return some(Refusal.Told(Component.translatable("multiplayer.disconnect.server_full", [])))
         }
         return none
     }
 
     // ops.json as `ServerOpList.save` writes it: each op's UUID, name, level and
     // `bypassesPlayerLimit`.
-    fn save_ops(mut self, added: bool) {
+    fn ops_items(self) -> List<Json> {
         var items = List<Json>()
         for (key, o) in self.ops {
             var m = named_members(key, o.name)
@@ -485,38 +520,58 @@ impl Access {
             m.push(Member { key: String("bypassesPlayerLimit"), value: Json.Bool(o.bypass) })
             items.push(Json.Object(m))
         }
+        return items
+    }
+
+    fn save_ops(mut self, added: bool) {
+        let items = self.ops_items()
         self.save("ops.json", items, added)
     }
 
     // whitelist.json as `UserWhiteList.save` writes it: each player's UUID and name.
-    fn save_whitelist(mut self, added: bool) {
+    fn whitelist_items(self) -> List<Json> {
         var items = List<Json>()
         for (key, name) in self.whitelist {
             items.push(Json.Object(named_members(key, name)))
         }
+        return items
+    }
+
+    fn save_whitelist(mut self, added: bool) {
+        let items = self.whitelist_items()
         self.save("whitelist.json", items, added)
     }
 
     // banned-players.json as `UserBanList.save` writes it: each player's UUID and name, then
     // their ban.
-    fn save_bans(mut self, added: bool) {
+    fn bans_items(self) -> List<Json> {
         var items = List<Json>()
         for (key, b) in self.bans {
             var m = named_members(key, b.name)
             ban_members(mut m, b)
             items.push(Json.Object(m))
         }
+        return items
+    }
+
+    fn save_bans(mut self, added: bool) {
+        let items = self.bans_items()
         self.save("banned-players.json", items, added)
     }
 
     // banned-ips.json as `IpBanList.save` writes it: each address, then its ban.
-    fn save_ip_bans(mut self, added: bool) {
+    fn ip_bans_items(self) -> List<Json> {
         var items = List<Json>()
         for (ip, b) in self.ip_bans {
             var m: List<Member> = [Member { key: String("ip"), value: Json.Str(ip.copy()) }]
             ban_members(mut m, b)
             items.push(Json.Object(m))
         }
+        return items
+    }
+
+    fn save_ip_bans(mut self, added: bool) {
+        let items = self.ip_bans_items()
         self.save("banned-ips.json", items, added)
     }
 
@@ -751,16 +806,29 @@ fn hex_of(v: i32) -> String {
 }
 
 // The reason a ban gives, `key` with its reason and, if it expires, `key.expiration` with the
-// date, or `none` if it has expired.
-fn banned(b: Ban, key: str, now: Timestamp) -> Component? {
+// date.
+fn banned(b: Ban, key: str) -> Component {
     var reason = Component.translatable("{key}.reason", [b.reason_message()])
     if let at = b.expires {
-        if at < now.unix_ms {
-            return none
-        }
         reason.extra.push(Component.translatable("{key}.expiration", [Component.literal(ban_date(Timestamp { unix_ms: at }))]))
     }
-    return some(reason)
+    return reason
+}
+
+// `StoredUserList.removeExpired`: each ban whose end is before `now`, `hasExpired`, taken out,
+// found in the map's order then taken out in turn (CAL-709).
+fn drop_expired(bans: mut JavaHashMap<String, Ban>, now: Timestamp) {
+    var gone = List<String>()
+    for (key, b) in bans {
+        if let at = b.expires {
+            if at < now.unix_ms {
+                gone.push(key.copy())
+            }
+        }
+    }
+    for key in gone {
+        _ = bans.remove(key)
+    }
 }
 
 // The date a ban ends, as `PlayerList`'s `yyyy-MM-dd 'at' HH:mm:ss z` writes it, in the
@@ -786,31 +854,32 @@ pub fn list_date(at: i64) -> String {
 
 // The objects in the list `path` in `folder`: none if it isn't there or is empty, none with a
 // warning if it isn't a JSON array, and the objects before the first value that isn't one, with
-// a warning.
-fn entries(folder: String, path: str, what: str, lines: mut List<Entry>) -> List<List<Member>> {
+// a warning; and whether what's there isn't a JSON array of objects, where Gson throws
+// `JsonSyntaxException` (CAL-709).
+fn entries(folder: String, path: str, what: str, lines: mut List<Entry>) -> (List<List<Member>>, bool) {
     var objects = List<List<Member>>()
     let file = "{folder}/{path}"
     if not is_file(file) {
-        return objects
+        return (objects, false)
     }
     let bytes = match read(file) {
         ok(b) => b,
         err(_) => {
             lines.push(Entry.warn("Failed to load {what}: {path} can't be read"))
-            return objects
+            return (objects, false)
         },
     }
     let text = String.from_utf8(bytes) else {
         lines.push(Entry.warn("Failed to load {what}: {path} isn't UTF-8"))
-        return objects
+        return (objects, true)
     }
     // Gson reads an empty file, or `null`, as no list at all.
     if blank(text) {
-        return objects
+        return (objects, false)
     }
     let json = parse(text) else {
         lines.push(Entry.warn("Failed to load {what}: {path} isn't JSON"))
-        return objects
+        return (objects, true)
     }
     match json {
         Json.Null => {},
@@ -820,14 +889,17 @@ fn entries(folder: String, path: str, what: str, lines: mut List<Entry>) -> List
                     Json.Object(members) => objects.push(members.copy()),
                     _ => {
                         lines.push(Entry.warn("Failed to load {what}: an entry in {path} isn't an object"))
-                        return objects
+                        return (objects, true)
                     },
                 }
             }
         },
-        _ => lines.push(Entry.warn("Failed to load {what}: {path} isn't a JSON array")),
+        _ => {
+            lines.push(Entry.warn("Failed to load {what}: {path} isn't a JSON array"))
+            return (objects, true)
+        },
     }
-    return objects
+    return (objects, false)
 }
 
 /// The player an entry names, as `NameAndId.fromJson` reads them: `none` if it hasn't both
@@ -1122,7 +1194,8 @@ fn convert_bans(folder: String, now: i64, found: mut List<Named>, lines: mut Lis
         return true
     }
     var into = list_for(folder)
-    for o in entries(folder, "banned-players.json", "user banlist", mut lines) {
+    let (bans, _) = entries(folder, "banned-players.json", "user banlist", mut lines)
+    for o in bans {
         if let u = user(o) {
             into.bans.insert(u.id.to_string(), ban(o, u.name, now))
         }
@@ -1156,7 +1229,8 @@ fn convert_ip_bans(folder: String, now: i64, lines: mut List<Entry>) -> bool {
         return true
     }
     var into = list_for(folder)
-    for o in entries(folder, "banned-ips.json", "ip banlist", mut lines) {
+    let (ip_bans, _) = entries(folder, "banned-ips.json", "ip banlist", mut lines)
+    for o in ip_bans {
         if let ip = string_of(o, "ip") {
             into.ip_bans.insert(ip.copy(), ban(o, ip, now))
         }
@@ -1187,7 +1261,8 @@ fn convert_names(folder: String, ops: bool, op_level: i32, found: mut List<Named
     }
     var into = list_for(folder)
     if ops {
-        for o in entries(folder, "ops.json", "operators list", mut lines) {
+        let (listed, _) = entries(folder, "ops.json", "operators list", mut lines)
+        for o in listed {
             if let u = user(o) {
                 into.ops.insert(u.id.to_string(), Op { name: u.name.copy(), level: op_level_of(o), bypass: flag(o, "bypassesPlayerLimit") })
             }

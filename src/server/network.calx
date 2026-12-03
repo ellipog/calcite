@@ -63,7 +63,7 @@ import random.taped.{TapedRandom}
 import resources.identifier.{Identifier}
 import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugChunkValue, ClientboundDebugEntityValue, DEBUG_BEES, DEBUG_BEE_HIVES, DEBUG_BRAINS, DEBUG_BREEZES, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_GOAL_SELECTORS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_RAIDS, DEBUG_STRUCTURES, DEBUG_SUBSCRIPTION_COUNT, DEBUG_VILLAGE_SECTIONS, DebugBee, DebugBox, DebugGoal, DebugHive, DebugNode, DebugPath, DebugPiece, DebugStructure, DebugUpdate, DebugValue}
 import server.debug_views.{ChunkKey, DebugSent, EntitySource, POI_SYNC, SYNC_COUNT, ValueSource, VILLAGE_SYNC, poi_value}
-import server.access.{Access, Ban, Change as ListChange, Named, ban_ip, is_inet_address}
+import server.access.{Access, Ban, Change as ListChange, Named, Refusal, ban_ip, is_inet_address}
 import server.users.{UserCache}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
@@ -3382,9 +3382,7 @@ impl Network {
             // Its raids, as it saved them or fresh (CAL-170).
             self.world.dims[d].raids = if raids.is_empty() { Raids.fresh() } else { raids.remove(0) }
             if not tickets.is_empty() {
-                if let saved = tickets.remove(0) {
-                    self.levels[d].load_tickets(saved)
-                }
+                self.levels[d].load_tickets(tickets.remove(0))
             }
             self.levels[d].game_time = self.world.game_time
             self.levels[d].clocks = self.clock_totals()
@@ -3806,6 +3804,20 @@ impl Network {
     pub fn open_world(mut self, regions: List<String>) {
         var all_jobs = List<ChunkJobs?>()
         var reads = false
+        // The world's `generated` folder, whose templates its generators read before the data's,
+        // as the server has one `StructureTemplateManager` (CAL-706).
+        for d in 0..self.world.dims.len() {
+            if let g = self.world.dims[d].gen.take() {
+                var setup = g
+                setup.generated = self.generated_folder.copy()
+                self.world.dims[d].gen = some(setup)
+            }
+            if let g = self.world.dims[d].place_gen.take() {
+                var setup = g
+                setup.generated = self.generated_folder.copy()
+                self.world.dims[d].place_gen = some(setup)
+            }
+        }
         for d in 0..self.world.dims.len() {
             var jobs: ChunkJobs? = none
             var context: ChunkContext? = none
@@ -4312,6 +4324,14 @@ impl Network {
             self.save_pregen()
         }
         self.logs.push(Entry.info(String("Saving worlds")).calcite(Look.Words(String("Saving the world"))))
+        // Each level's tickets deactivated, `deactivateTicketsOnClosing`, so they're saved from
+        // the deactivated table as vanilla saves them (CAL-709). Vanilla then ticks the chunk
+        // source till nothing's left to unload, so each chunk goes through `processUnloads`;
+        // Calcite saves what's loaded as `saveAllChunks` would, as its players are still in the
+        // distance manager here.
+        for d in self.all_levels() {
+            self.levels[d].deactivate_tickets_on_closing()
+        }
         // `saveAllChunks`, which the management server's clients hear of as it starts and ends
         // (CAL-509).
         self.rpc_notify("server/saving", none)
@@ -11241,14 +11261,29 @@ impl Network {
     // and where there were any, the login waits till they're gone (CAL-506).
     fn verify(mut self, con: mut Connection) {
         let online = self.players_online()
-        var refused: Component? = none
+        var refused: Refusal? = none
         if let profile = con.profile {
             refused = self.access.refusal(profile.id, con.ban_ip, online, self.world.settings.max_players, self.clock)
         }
-        if let reason = refused {
-            self.disconnect(mut con, reason)
-            self.close(mut con)
-            return
+        match refused {
+            some(Refusal.Told(reason)) => {
+                self.disconnect(mut con, reason)
+                self.close(mut con)
+                return
+            },
+            some(Refusal.Thrown(exception)) => {
+                // `canPlayerLogin` threw, a ban expired as it was asked for (CAL-709):
+                // `ServerConnectionListener.tick` logs it and sends `Internal server error` in
+                // the disconnect packet, which the login's protocol doesn't have, so it isn't
+                // sent, `Error sending packet`, and the send's listener closes the connection
+                // with that reason.
+                self.logs.push(Entry.warn("Failed to handle packet for {con.address}\n{exception}"))
+                self.logs.push(Entry.error("Error sending packet clientbound/minecraft:disconnect\nio.netty.handler.codec.EncoderException: Sending unknown packet 'clientbound/minecraft:disconnect'"))
+                con.reason = some(Component.literal("Internal server error"))
+                self.close(mut con)
+                return
+            },
+            none => {},
         }
         let threshold = self.settings.compression_threshold
         if threshold >= 0 {
@@ -11721,12 +11756,19 @@ impl Network {
     // `multiplayer.disconnect.duplicate_login`, as two clients with one UUID may both have been
     // configuring, then `canPlayerLogin`'s ban, whitelist, address ban and full server, any of
     // which may have changed since they logged in (CAL-705).
-    fn refused_on_joining(self, con: Connection) -> Component? {
+    fn refused_on_joining(mut self, con: Connection) -> Component? {
         let profile = con.profile else return none
         if not self.in_world_with(profile.id).is_empty() {
             return some(Component.translatable("multiplayer.disconnect.duplicate_login", []))
         }
-        return self.access.refusal(profile.id, con.ban_ip, self.players_online(), self.world.settings.max_players, self.clock)
+        // `canPlayerLogin` throws for a ban that's expired (CAL-709), but any ban they had kept
+        // them out as they logged in, and one made since, `/ban`'s, doesn't expire, so here it
+        // only ever tells them why.
+        return match self.access.refusal(profile.id, con.ban_ip, self.players_online(), self.world.settings.max_players, self.clock) {
+            some(Refusal.Told(reason)) => some(reason),
+            some(Refusal.Thrown(_)) => none,
+            none => none,
+        }
     }
 
     // Sends the registries, as `SynchronizeRegistriesTask.handleResponse`: the entries of the
@@ -14457,8 +14499,8 @@ impl Network {
     }
 
 
-    // `ServerLevel.EntityCallbacks.onDestroyed`'s `entityRemoved` of the living entities the
-    // scoreboard had that were taken away, `es`'s `unscored`, that of `id` where it's given, else
+    // `ServerLevel.EntityCallbacks.onDestroyed`'s `entityRemoved` of the entities the scoreboard
+    // had that were destroyed, `es`'s `unscored`, that of `id` where it's given, else
     // all (CAL-164): each one's scores gone, `reset_score` of them all, then it out of its team,
     // `set_player_team` taking it out, to every player.
     fn unscore(mut self, es: mut LevelEntities, id: i32?) {
@@ -17497,8 +17539,9 @@ impl Network {
     // in a slot of their inventory menu, from 1 to 45, where it's no more than its item stacks
     // to. What's thrown out, under 0, is dropped as an item thrown from their hand, its swing
     // predicted by their client, `drop(stack, true, PREDICTED)`, where they've not thrown too
-    // much lately, `dropSpamThrottler`, else it's let be with a warning (CAL-496). A stack with a
-    // component whose stream Calcite doesn't read yet is let be, with a warning.
+    // much lately, `dropSpamThrottler`, else it's let be with a warning (CAL-496). Every
+    // component type's stream is read (D365); a stack whose component's codec Calcite can't find
+    // all the same is let be, with a warning, where vanilla has no such case (CAL-709).
     fn creative_slot(mut self, con: mut Connection, c: ServerboundSetCreativeModeSlot) -> bool {
         var stack: Tag? = none
         var valid_data = true
@@ -17831,9 +17874,22 @@ impl Network {
             return
         }
         var sound = String("item.armor.equip_generic")
+        // `Equippable.equipSound` is a `Holder<SoundEvent>`, which `onEquipItem` plays whether
+        // it's a registered one's ID or one written out in full, `{sound_id, range}`, a direct
+        // holder whose `sound_id` keeps its namespace (CAL-709).
+        var inline = false
+        var range: f32? = none
         if e.contains("equip_sound") {
             match e["equip_sound"] {
                 Tag.Str(s) => sound = if s.starts_with("minecraft:") { s[10..].copy() } else { s.copy() },
+                Tag.Compound(m) => {
+                    let id = text_of_tag(m.copy(), "sound_id")
+                    sound = if id.contains(":") { id } else { "minecraft:{id}" }
+                    inline = true
+                    if m.contains("range") {
+                        range = m["range"].number_float()
+                    }
+                },
                 _ => return,
             }
         }
@@ -17845,7 +17901,11 @@ impl Network {
         var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
         let seed = random.next_long()
         con.player.random = some(random)
-        self.levels[d].play_seeded(sound, x, y, z, PLAYERS, 1.0f32, 1.0f32, seed)
+        if inline {
+            self.levels[d].play_seeded_inline(sound, range, x, y, z, PLAYERS, 1.0f32, 1.0f32, seed)
+        } else {
+            self.levels[d].play_seeded(sound, x, y, z, PLAYERS, 1.0f32, 1.0f32, seed)
+        }
         self.send_level_events_with(d, mut con)
     }
 
@@ -31849,9 +31909,12 @@ impl Network {
 
     // The entity `id` of the level `d`, in `es`, gone outside its tick: taken out of the level's
     // entities, and its removal sent those who see it at once, after what was heard before, as
-    // `remove` has `ChunkMap.removeEntity` send it, not with the tick's (CAL-182).
+    // `remove` has `ChunkMap.removeEntity` send it, not with the tick's (CAL-182). Then, where
+    // the scoreboard had it, by the scoreboard as it is now, it's forgotten there and then,
+    // `onDestroyed`'s `entityRemoved` (CAL-709).
     fn gone_now(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
         var all = es
+        all.list.scored = if self.world.scoreboard.scores.is_empty() and self.world.scoreboard.team_of.is_empty() { List<(i64, i64)>() } else { self.world.scoreboard.uuid_holders() }
         all.list.remove(id)
         var i = 0usize
         while i < all.list.gone.len() {
@@ -31876,6 +31939,9 @@ impl Network {
         self.send_to_seen(seen, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
         // Then its waypoint, `onRemoval` (CAL-490).
         self.waypoint_gone(mut all, id)
+        if not all.list.unscored.is_empty() {
+            self.unscore(mut all, some(id))
+        }
         return all
     }
 
@@ -53222,7 +53288,8 @@ impl Network {
                 return true
             },
             // `handleJigsawGenerate` and `handleTestInstanceBlockAction` (CAL-446): for one who may
-            // use game master blocks, on the block entity of its kind, what isn't here yet.
+            // use game master blocks, on the block entity of its kind, `jigsaw_generate` and
+            // `test_block_action`.
             PlayIn.JigsawGenerate(j) => {
                 if self.game_master_at(con, j.pos, "minecraft:jigsaw") {
                     self.jigsaw_generate(mut con, j)

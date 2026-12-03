@@ -30,14 +30,14 @@ import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelect
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{DATA_VERSION, packet_names}
 import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
-import protocol.play.{Abilities, ClientboundSetDefaultSpawnPosition, GlobalPos, ServerboundDebugSubscriptionRequest, ClientboundGameEvent, ClientboundLogin, ClientboundPlayerAbilities, ClientboundRespawn, ClientboundSetHeldSlot, KEEP_ALL_DATA, ServerboundSetCarriedItem, ClientboundPlayerInfoUpdate, ClientboundSystemChat, INITIALIZE_CHAT, PlayerEntry, PlayerInfo, ServerboundAcceptTeleportation, ServerboundChangeGameMode, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAbilities, ServerboundPlayerInput, ServerboundPlayerLoaded, ON_GROUND, UPDATE_GAME_MODE}
+import protocol.play.{Abilities, ClientboundSetDefaultSpawnPosition, GlobalPos, ServerboundDebugSubscriptionRequest, ClientboundGameEvent, ClientboundSound, ClientboundLogin, ClientboundPlayerAbilities, ClientboundRespawn, ClientboundSetHeldSlot, KEEP_ALL_DATA, ServerboundSetCarriedItem, ClientboundPlayerInfoUpdate, ClientboundSystemChat, INITIALIZE_CHAT, PlayerEntry, PlayerInfo, ServerboundAcceptTeleportation, ServerboundChangeGameMode, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAbilities, ServerboundPlayerInput, ServerboundPlayerLoaded, ON_GROUND, UPDATE_GAME_MODE}
 import server.access.{Access}
 import server.commands.{tree}
 import world.inventory.{Inventory}
 import world.modes.{GameType}
 import protocol.state.{State, Bound}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
-import registry.registries.{Registries}
+import registry.registries.{Registries, builtin_registries}
 import resources.identifier.{Identifier}
 import server.chat.{MessageBody, checksum, key_payload, signed_payload}
 import server.chunks.{in_view, in_view_all, in_view_count}
@@ -2155,6 +2155,7 @@ fn main() {
     spin_follows()
     sneak_by_boats()
     input_before_loading()
+    inline_equip_sounds()
     println("ok")
 }
 
@@ -2324,6 +2325,57 @@ fn rcon_commands() {
     let heard = quiet.clients[op].names()
     assert(not heard.contains("system_chat"), "the op was told what RCON did: {heard}")
     println("ok rcon")
+}
+
+// The sound the client was sent next, past what else came, or none once nothing's left.
+fn next_sound(rig: mut Rig, client: usize) -> ClientboundSound? {
+    loop {
+        let got = rig.next(client)
+        if got.name == "nothing" or got.name == "closed" {
+            return none
+        }
+        if got.name == "sound" {
+            var r = Reader.new(got.body)
+            return some(ClientboundSound.read(mut r)!)
+        }
+    }
+}
+
+// An equippable whose equip sound is written out in full, `{sound_id, range}`, a direct
+// `Holder<SoundEvent>`, plays it as it's put on, `onEquipItem` (CAL-709): the sound sent whole,
+// its namespace and range kept; and one named by its ID, as a registered sound.
+fn inline_equip_sounds() {
+    // The built-in registries, so the server reads items.
+    var world = World.defaults()
+    world.registries = some(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    let net = Net.new()!
+    let server = new_server_in(Link.record(net), Services.offline(), 0, 0, world)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0 }
+    let steve = rig.join("Steve")
+    _ = rig.first_chunks(steve)
+    rig.tick(50)
+    rig.clients[steve].drain()
+    _ = rig.logs()
+    rig.server.command("item replace entity Steve armor.head with minecraft:leather_helmet[minecraft:equippable=\{slot:\"head\",equip_sound:\{sound_id:\"custom:ding\",range:20.0f\}\}]")
+    rig.tick(50)
+    let inline = next_sound(mut rig, steve) else panic("no sound for the inline equip sound: {rig.logs()}")
+    check_int(i64(inline.sound.id), 0)
+    check(inline.sound.name, "custom:ding")
+    check("{inline.sound.range}", "some(20.0)")
+    rig.clients[steve].drain()
+    rig.server.command("item replace entity Steve armor.chest with minecraft:leather_chestplate[minecraft:equippable=\{slot:\"chest\",equip_sound:\{sound_id:\"ding\"\}\}]")
+    rig.tick(50)
+    let plain = next_sound(mut rig, steve) else panic("no sound for the inline equip sound without a namespace")
+    check(plain.sound.name, "minecraft:ding")
+    check("{plain.sound.range}", "none")
+    rig.clients[steve].drain()
+    rig.server.command("item replace entity Steve armor.legs with minecraft:leather_leggings[minecraft:equippable=\{slot:\"legs\",equip_sound:\"minecraft:item.armor.equip_leather\"\}]")
+    rig.tick(50)
+    let named = next_sound(mut rig, steve) else panic("no sound for a registered equip sound")
+    if named.sound.id == 0 {
+        panic("a registered equip sound was sent written out: {named.sound.name}")
+    }
 }
 
 // The server's tick time chart (CAL-465): an op who asks for `dedicated_server_tick_time`, the

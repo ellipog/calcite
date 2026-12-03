@@ -252,6 +252,49 @@ fn reads() {
     println("ok reads")
 }
 
+// A portal's ticket, which runs down only where its holder's ready to save, `isReadyForSaving`,
+// doesn't while its chunk ticks but its entities wait for the 5×5 about it, one of which waits for
+// its light for a chunk 3 out still read, as the holder's save sync waits on its entity-ticking
+// future (CAL-709); once that's read, it runs down and its chunks go.
+fn promoting_tickets() {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let centre = at(0, 0)
+    level.load_portal(centre)
+    let late = at(3, 3)
+    loop {
+        var any = false
+        for x in -4..5 {
+            for z in -4..5 {
+                if x == late.x and z == late.z {
+                    continue
+                }
+                if level.read_chunk(at(x, z), [], Loaded.Generate, []) {
+                    any = true
+                }
+            }
+        }
+        if not any {
+            break
+        }
+    }
+    check(level.sendable(centre), "the portal's chunk doesn't tick with the chunks beside it full")
+    check(not level.full_around(centre, 2), "the 5×5 about the portal is full with a chunk 3 out still read")
+    for _ in 0..400 {
+        level.tick()
+    }
+    check(level.entity_ticking(centre), "the portal's ticket ran down while its entity-ticking chunk waited")
+    check(level.read_chunk(late, [], Loaded.Generate, []), "the chunk 3 out wasn't asked for")
+    level.pump()
+    check(level.full_around(centre, 2), "the 5×5 about the portal isn't full once every chunk's read")
+    for _ in 0..400 {
+        level.tick()
+    }
+    check(not level.entity_ticking(centre), "the portal's ticket didn't run down once its 5×5 was full")
+    println("ok promoting_tickets")
+}
+
 // A region's chunks as `Region.Known` holds them, a bit each by `x + z * 32` in 16 words: all
 // of them but `missing`.
 fn all_but(missing: ChunkPos) -> List<u64> {
@@ -1142,13 +1185,24 @@ fn let_go() {
     level.tick()
     check(level.light_of(spawn) != none, "the spawn's chunk isn't lit")
     check(not level.around_done(spawn, SPAWN_RADIUS), "the spawn is ready with chunks still read")
-    var ticks = 1
-    while not level.around_done(spawn, SPAWN_RADIUS) and ticks < 100 {
+    // Its ticket, 3 about it, has its own chunk tick its entities, whose future waits for the 5×5
+    // about it to be full, and the holder's save sync waits on that, `isReadyForSaving`, so it
+    // doesn't run down while those are read (CAL-709).
+    for _ in 0..100 {
+        level.tick()
+    }
+    check(level.full(spawn), "the spawn's own chunk went while the chunks about it were read")
+    check(not level.around_done(spawn, SPAWN_RADIUS), "the spawn is ready with chunks still read")
+    // Once they're read, it runs down, and the chunks go.
+    _ = hand_back(mut level, spawn, SPAWN_RADIUS + 1)
+    check(level.around_done(spawn, SPAWN_RADIUS), "the spawn isn't ready once its chunks are read")
+    var ticks = 0
+    while level.full(spawn) and ticks < 100 {
         level.tick()
         ticks += 1
     }
     check_int(i64(ticks), 21, "ticks before the spawn ticket ran out")
-    check(not level.full_around(spawn, SPAWN_RADIUS), "the chunks still read were taken in")
+    check(not level.full_around(spawn, SPAWN_RADIUS), "the chunks about the spawn were kept")
     // Nothing else holds the spawn's own chunk, so it goes too, until the player's ready spawn
     // adds the ticket again.
     check(not level.full(spawn), "the spawn's own chunk was kept")
@@ -1301,7 +1355,15 @@ fn saved_tickets() {
         _ => panic("the saved tickets' SNBT isn't a compound"),
     }
     let saved = TicketStorage.parse(root, mut lines) else panic("the saved tickets don't read")
-    level.load_tickets(saved)
+    level.load_tickets(some(saved))
+    check(level.take_dirty_tickets() == none, "the tickets read from the file are marked to be saved")
+    // A dimension that saved none has new tickets, which `computeIfAbsent`'s `set` marks, so
+    // its first save writes them, none (CAL-709).
+    var fresh = Level.new(10, 10)
+    fresh.load_tickets(none)
+    let first = fresh.take_dirty_tickets() else panic("a dimension's new tickets aren't marked to be saved")
+    check(first.to_snbt() == "\{\}", "a dimension's new tickets aren't saved as no tickets")
+    check(fresh.take_dirty_tickets() == none, "a dimension's new tickets are saved again unchanged")
     level.pump()
     check_int(holders(level), 0, "chunks loaded before the saved tickets are activated")
     let wanted = level.activate_saved_tickets()
@@ -1312,6 +1374,12 @@ fn saved_tickets() {
     let packed = level.take_dirty_tickets() else panic("the activated tickets aren't marked to be saved")
     check(packed.to_snbt().contains("minecraft:forced"), "the forced ticket isn't saved")
     check(level.take_dirty_tickets() == none, "the tickets are saved again unchanged")
+    // As the server stops, they're deactivated, `deactivateTicketsOnClosing`, and saved from the
+    // deactivated table, none left in use (CAL-709).
+    level.deactivate_tickets_on_closing()
+    let closing = level.take_dirty_tickets() else panic("the tickets deactivated as the server stops aren't marked to be saved")
+    check(closing.to_snbt().contains("minecraft:forced"), "the forced ticket isn't saved once it's deactivated")
+    check(not level.dm.has_tickets(), "a ticket is still in use once they're deactivated")
     println("ok saved_tickets")
 }
 
@@ -1676,6 +1744,7 @@ fn main() {
     block_access()
     spawning()
     reads()
+    promoting_tickets()
     withdrawn()
     let_go()
     steps()

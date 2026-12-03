@@ -520,15 +520,21 @@ enum Ask {
 // to save until they're read and lit, as `isReadyForSaving` says while a generation task still
 // holds the holder, so their tickets that don't run out unloaded don't run down. Without the
 // second, a spawn search's ticket ran out while its chunk waited for light, and the chunk was
-// let go before it was full, so the search never went on (CAL-89).
+// let go before it was full, so the search never went on (CAL-89). And those at a ticking level
+// whose ticking chunk isn't in yet, `to_tick`, or at an entity-ticking level whose 5×5 isn't full
+// yet, `waiting`, as the holder's save sync waits on its ticking and entity-ticking futures too,
+// `updateFutures`' `addSaveDependency`, filled from those as the tickets are purged (CAL-709).
+// Vanilla's also waits while a generation task holds the holder as its neighbour,
+// `increaseGenerationRefCount`, which Calcite's generator doesn't (D243).
 struct Reading {
     chunks: OpenHashSet<i64> = OpenHashSet<i64>()
     unlit: OpenHashSet<i64> = OpenHashSet<i64>()
+    promoting: OpenHashSet<i64> = OpenHashSet<i64>()
 }
 
 impl Holders for Reading {
     fn ready_for_saving(self, chunk: i64) -> bool {
-        return not self.chunks.contains(chunk) and not self.unlit.contains(chunk)
+        return not self.chunks.contains(chunk) and not self.unlit.contains(chunk) and not self.promoting.contains(chunk)
     }
 }
 
@@ -648,6 +654,9 @@ struct Ticker {
     id: u64
     kind: i32
     first: bool
+    // Whether it's warned that its block isn't one its type ticks on, since it last ticked,
+    // `loggedInvalidBlockState` (CAL-706).
+    logged_invalid: bool = false
 }
 
 // A redstone torch's toggle, `RedstoneTorchBlock.Toggle`: where, and the game time it toggled at.
@@ -4690,6 +4699,13 @@ impl Level {
         self.events.push(Heard.Sound(LevelSound { sound: sound, x: x, y: y, z: z, volume: volume, pitch: pitch, seed: seed, source: source }))
     }
 
+    /// `play_seeded` of a sound event written out in full, `sound` its name and `range` its fixed
+    /// range where it has one, a direct `Holder<SoundEvent>`, as an inline equip sound plays
+    /// (CAL-709).
+    pub fn play_seeded_inline(mut self, sound: own String, range: f32?, x: f64, y: f64, z: f64, source: i32, volume: f32, pitch: f32, seed: i64) {
+        self.events.push(Heard.Sound(LevelSound { sound: sound, x: x, y: y, z: z, volume: volume, pitch: pitch, seed: seed, source: source, inline: true, fixed_range: range }))
+    }
+
     /// `ServerLevel.sendParticles` of particles as `p` has them, for the network to send (CAL-179).
     pub fn send_level_particles(mut self, p: own LevelParticles) {
         self.events.push(Heard.Particles(p))
@@ -4905,7 +4921,13 @@ impl Level {
             }
             let state = self.block_state(t.pos.x, t.pos.y, t.pos.z) ?? f.ids.air_state
             if f.block_entity_type(f.block(state)) != t.kind {
-                kept.push(t)
+                // `BoundTickingBlockEntity.tick`'s warning, once till it ticks again,
+                // `loggedInvalidBlockState` (CAL-706).
+                if not t.logged_invalid {
+                    let at = t.pos
+                    self.lines.push(Entry.warn("Block entity {f.block_entity_name(t.kind)} @ BlockPos\{x={at.x}, y={at.y}, z={at.z}\} state {f.codec.java_text(state)} invalid for ticking:"))
+                }
+                kept.push(Ticker { pos: t.pos, id: t.id, kind: t.kind, first: t.first, logged_invalid: true })
                 continue
             }
             kept.push(Ticker { pos: t.pos, id: t.id, kind: t.kind, first: false })
@@ -5604,9 +5626,15 @@ impl Level {
     }
 
     /// Gives the level the tickets its dimension's `chunk_tickets` saved, all deactivated, as
-    /// `TicketStorage.fromPacked` keeps them, until `activate_saved_tickets` (D319).
-    pub fn load_tickets(mut self, saved: own TicketStorage) {
-        self.dm.tickets = saved
+    /// `TicketStorage.fromPacked` keeps them, until `activate_saved_tickets` (D319). With none
+    /// saved, or none that read, the level's are new, as `ServerChunkCache` makes them with
+    /// `computeIfAbsent`, whose `set` marks them dirty, so the save as the server's made writes
+    /// `chunk_tickets` for every dimension, whether or not a ticket's come (CAL-709).
+    pub fn load_tickets(mut self, saved: own TicketStorage?) {
+        match saved {
+            some(s) => self.dm.tickets = s,
+            none => self.dm.tickets.dirty = true,
+        }
     }
 
     /// Activates the tickets the level was given, as `activateAllDeactivatedTickets`, and
@@ -5657,6 +5685,13 @@ impl Level {
         return true
     }
 
+    /// The level's tickets deactivated as the server stops, `ServerChunkCache.deactivateTicketsOnClosing`,
+    /// all but those of `unknown` type, so `chunk_tickets` is written from the deactivated table,
+    /// in its order (CAL-709).
+    pub fn deactivate_tickets_on_closing(mut self) {
+        self.dm.deactivate_on_closing()
+    }
+
     /// The tickets as the dimension's `chunk_tickets` saves them, if one that persists has come
     /// or gone since they were last taken, as vanilla marks its `TicketStorage` (D319).
     pub fn take_dirty_tickets(mut self) -> Tag? {
@@ -5692,6 +5727,23 @@ impl Level {
     pub fn tick_tickets_with(mut self, purge: bool) {
         self.take_reads()
         if purge {
+            // The holders whose ticking or entity-ticking chunk is still to come, whose save
+            // sync isn't done, `isReadyForSaving` (CAL-709).
+            self.reading.promoting.clear()
+            for k in self.to_tick {
+                if self.dm.chunk_level(k, false) <= TICKING {
+                    self.reading.promoting.insert(k)
+                }
+            }
+            for (k, _) in self.waiting {
+                let still = match self.dm.holder(k) {
+                    some(h) => h.ticking == Ticking.Waiting,
+                    none => false,
+                }
+                if still {
+                    self.reading.promoting.insert(k)
+                }
+            }
             self.dm.purge_stale(self.reading)
         }
         self.pump()
@@ -7160,6 +7212,16 @@ impl Level {
                 Placing.Loaded(bx, by, bz, tag) => self.keep_block_entity_data(bx, by, bz, tag.copy()),
                 Placing.Data(_, _, _) => {},
                 Placing.Entity(tag, finalize, made, created) => self.placed_entities.push((tag.copy(), finalize, made, created)),
+                // `Level.destroyBlock` of what a planted huge fungus breaks (CAL-706): its break
+                // shown, the fluid it held in its place, and `BLOCK_DESTROY`, by nothing; its
+                // drops left out, as their draws from the level's random come between the
+                // fungus's own in vanilla, which the worker made with the random lent.
+                Placing.Destroy(bx, by, bz) => {
+                    match destroy_block(shared.value, mut self, bx, by, bz, false, none, UPDATE_LIMIT) {
+                        ok(_) => {},
+                        err(thrown) => self.report(thrown.message),
+                    }
+                },
             }
         }
         return some(got)
