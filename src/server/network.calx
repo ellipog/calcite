@@ -141,7 +141,7 @@ import world.minecart.{Minecart, is_minecart_kind}
 import world.rails.{is_rail, rail_shape}
 import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
-import world.combat.{Blame, CombatEntry, CombatTracker, LADDER_FALL, OTHER_CLIMBABLE_FALL, SCAFFOLDING_FALL, TWISTING_VINES_FALL, VINES_FALL, WATER_FALL, WEEPING_VINES_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name}
+import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name}
 import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, FREEZE, GatewayExit, inside_blocks, intersections, Movement, PortalProcess, Touched, Travel as PortalWay}
 import world.drops.{award_experience, clone_with_block_entity, get_drops_at, holds_items, roll_exploring, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
@@ -151,7 +151,7 @@ import world.consumable.{CONSUME_LISTENERS, Consumable, bad_omen, listener_order
 import world.cooldowns.{ItemCooldowns, cooldown_ticks}
 import world.effects.{ActiveEffect, BLINDNESS, OOZING, WIND_CHARGED, DARKNESS, Details, SPEED, SLOWNESS, BAD_OMEN, HERO_OF_THE_VILLAGE, RAID_OMEN, DOLPHINS_GRACE, GLOWING, HUNGER, NAUSEA, POISON, effect_id, effect_names, contents_color, potion_effects, BREATH_OF_THE_NAUTILUS, TRIAL_OMEN, CONDUIT_POWER, FIRE_RESISTANCE, HASTE, INFESTED, INSTANT_DAMAGE, INSTANT_HEALTH, JUMP_BOOST, LEVITATION, MINING_FATIGUE, NO_HURT, REGENERATION, RESISTANCE, SLOW_FALLING, WATER_BREATHING, WITHER, WITHER_HURT, contents_effects, jump_boost_power}
 import world.player_effects.{EffectEvent, PlayerEffects}
-import world.living.{WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurter, Stepped, Ward, after_absorb, armor_share, after_magic_absorb, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
+import world.living.{WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, RiderTold, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurter, Stepped, Ward, after_absorb, armor_share, after_magic_absorb, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
 import world.bucket.{Poured, empty_contents, pickup_block}
 import world.clip.{BlockHit, box_within_border, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
 import world.difficulty.{LocalDifficulty, moon_brightness}
@@ -14164,13 +14164,11 @@ impl Network {
         }
         if shown == RULE_ALWAYS {
             self.broadcast_system(message.copy(), Look.Quiet)
-            if con.information.chat_visibility != ChatVisibility.Hidden {
-                self.send(mut con, ClientboundSystemChat { content: message, overlay: false }, State.Play)
-            }
+            self.system_message(mut con, message)
             return
         }
         let t = team else return
-        let packet = encode_play(ClientboundSystemChat { content: message, overlay: false })
+        let packet = self.system_chat_bytes(message)
         if shown == RULE_OTHER_TEAMS {
             for name in t.players {
                 let slot = self.slot_named(name.copy()) else continue
@@ -14213,12 +14211,42 @@ impl Network {
 
     // A system message, `packet`, to the player in `slot` where they show system messages,
     // `sendSystemMessage`.
-    fn system_to(mut self, slot: usize, packet: own List<u8>) {
+    fn system_to(mut self, slot: usize, packet: own SystemChat) {
         var other = self.connections[slot].take() else return
         if other.information.chat_visibility != ChatVisibility.Hidden {
-            self.send_bytes(mut other, packet)
+            self.send_system_chat(mut other, packet)
         }
         self.connections[slot] = some(other)
+    }
+
+    // `ClientboundSystemChatPacket` of `message`, not an overlay, as `sendSystemMessage` sends it
+    // (CAL-701): where it can't be written, as vanilla's encoder fails on a string over 65535
+    // bytes, its fallback, `PacketSendListener.exceptionallySend`'s:
+    // `multiplayer.message_not_delivered` in red, with the first 256 units of the message's text,
+    // `getString(256)`, in yellow; and why.
+    fn system_chat_bytes(self, message: Component) -> SystemChat {
+        var w = Writer.new()
+        write_packet(ClientboundSystemChat { content: message.copy(), overlay: false }, State.Play, mut w)
+        let problem = w.problem() else return SystemChat { bytes: w.into_bytes() }
+        let fallback = not_delivered(message.get_string(self.lang))
+        return SystemChat { bytes: encode_play(ClientboundSystemChat { content: fallback, overlay: false }), problem: some(problem) }
+    }
+
+    // A system message, `chat`, sent the player, its packet's failure logged first where it's the
+    // fallback, as vanilla's encoder and `exceptionallySend` log it for each (CAL-701).
+    fn send_system_chat(mut self, con: mut Connection, chat: own SystemChat) {
+        if let p = chat.problem {
+            self.fell_back(p, "system_chat")
+        }
+        self.send_bytes(mut con, chat.bytes)
+    }
+
+    // A packet that couldn't be written, `problem`, of the kind `kind`, and the fallback sent in
+    // its place, logged, `PacketEncoder.encode` and `PacketSendListener.exceptionallySend`
+    // (CAL-701).
+    fn fell_back(mut self, problem: String, kind: str) {
+        self.logs.push(Entry.error("Failed to send packet: {problem}"))
+        self.logs.push(Entry.warn("Failed to deliver packet, sending fallback clientbound/minecraft:{kind}"))
     }
 
     // The name of the player of the UUID `who`, `con`'s or another playing's (CAL-164).
@@ -17897,6 +17925,8 @@ impl Network {
         con.player.status.sent_xp = -1
         con.player.status.sent_health = -1.0f32
         con.player.status.sent_food = -1
+        // Then those watching them follow, `teleportSpectators` (CAL-701).
+        self.spectators_follow(from, con.player.entity_id, to, x, y, z, y_rot, x_rot, relatives)
     }
 
     // Whether the dimension at `d` is vanilla's `minecraft:` one named `path`.
@@ -18601,34 +18631,150 @@ impl Network {
     }
 
     // `TamableAnimal.die`'s message (CAL-201): where death messages are shown and the owner of the
-    // UUID `owner` is a player in the level `d`, the death message of the mob `id` sent them, its
-    // combat tracker `combat`'s, `getDeathMessage`: the mob named as it shows, who hurt it named
-    // as they show now, players or mobs of the level, and its credit who last hurt it, of the UUID
-    // `hurt_by`.
-    fn tell_owner_death(mut self, d: usize, id: i32, owner: (i64, i64), combat: CombatTracker, hurt_by: (i64, i64)?) {
+    // UUID `owner` is a player in any level, `getOwner`'s `getEntityInAnyDimension` (CAL-701), the
+    // death message of the mob `id` of the level `d` sent them, `mob_death_message`.
+    fn tell_owner_death(mut self, d: usize, id: i32, owner: (i64, i64), combat: CombatTracker, hurt_by: (i64, i64)?, by_player: bool) {
         if not self.world.show_death_messages {
             return
         }
-        let slot = self.slot_of_uuid(d, owner) else return
-        let lf = self.living_facts.take() else return
+        let slot = self.playing_slot_of(owner) else return
+        let message = self.mob_death_message(d, id, combat, hurt_by, by_player) else return
+        var con = self.connections[slot].take() else return
+        self.system_message(mut con, message)
+        self.connections[slot] = some(con)
+    }
+
+    // `LivingEntity.die`'s log of a named mob's death (CAL-701): where the mob `id` of the level
+    // `d` has a custom name, `hasCustomName`, it's logged as `Entity.toString` names it, its
+    // class, its plain name, its ID, its level and where it died, x, y, z, with the plain text of
+    // its death message, `mob_death_message`.
+    fn log_named_death(mut self, d: usize, id: i32, combat: CombatTracker, hurt_by: (i64, i64)?, by_player: bool, x: f64, y: f64, z: f64) {
+        let (class, name) = self.named_mob(d, id) else return
+        let message = self.mob_death_message(d, id, combat, hurt_by, by_player) else return
+        self.log_death_of(class, name, id, x, y, z, message)
+    }
+
+    // `LivingEntity.die`'s log line (CAL-701) of the entity `id` of the class `class` named
+    // `name`, dead at x, y, z of this level by the message `message`.
+    fn log_death_of(mut self, class: String, name: String, id: i32, x: f64, y: f64, z: f64, message: Component) {
+        let shown = "{class}['{name}'/{id}, l='ServerLevel[{self.level_name}]', x={format_fixed(x, 2)}, y={format_fixed(y, 2)}, z={format_fixed(z, 2)}]"
+        self.logs.push(Entry.info("Named entity {shown} died: {message.get_string(self.lang)}"))
+    }
+
+    // `TamableAnimal.die`'s message (CAL-701) of a mob the player of `con` killed, `message`, sent
+    // its owner of the UUID `owner` where death messages are shown and they're playing in any
+    // level: the player of `con`, or another.
+    fn tell_lent_owner(mut self, con: mut Connection, owner: (i64, i64), message: own Component) {
+        if not self.world.show_death_messages {
+            return
+        }
+        let theirs = match con.profile {
+            some(p) => p.id.most == owner.0 and p.id.least == owner.1,
+            none => false,
+        }
+        if theirs {
+            self.system_message(mut con, message)
+            return
+        }
+        let slot = self.playing_slot_of(owner) else return
+        var other = self.connections[slot].take() else return
+        self.system_message(mut other, message)
+        self.connections[slot] = some(other)
+    }
+
+    // The class and plain name of the mob `id` of the level `d`, `getClass().getSimpleName()` and
+    // `getPlainTextName`, where it's there and has a custom name.
+    fn named_mob(self, d: usize, id: i32) -> (String, String)? {
+        let es = self.entities[d] else return none
+        if not es.list.is_mob(id) {
+            return none
+        }
+        let m = es.list.mob(id)
+        let custom = custom_name_of(m.living) else return none
+        return some((mob_class(m.species), custom.get_string(self.lang)))
+    }
+
+    // The combat tracker `combat` of a mob of the level `d` whose entities are `es`, who hurt it
+    // named as they show now, players or what's living there, and what caused each hurt with the
+    // custom-named stack in its main hand (CAL-701); else as they showed as they hurt it.
+    fn named_now(self, es: LevelEntities, d: usize, combat: CombatTracker) -> CombatTracker {
+        var c = combat.copy()
+        for i in 0..c.entries.len() {
+            let cause = c.entries[i].cause
+            if let named = self.entity_name_in(es, d, cause) {
+                c.entries[i].cause_name = some(named)
+                c.entries[i].weapon = self.main_hand_weapon(es, d, cause)
+            }
+            if let named = self.entity_name_in(es, d, c.entries[i].direct) {
+                c.entries[i].direct_name = some(named)
+            }
+        }
+        return c
+    }
+
+    // The death message of the mob `mob`, lent out of the level `d`'s entities `es` as the player
+    // of `con` kills it, by its combat tracker, `CombatTracker.getDeathMessage` (CAL-701): as
+    // `mob_death_message` has it, but its credit, `getKillCredit`, the player of `con`, who hurt
+    // it last, where it remembers them, else what last hurt it of the level.
+    fn lent_death_message(self, con: Connection, d: usize, es: LevelEntities, mob: Mob, lf: LivingFacts, missing: mut List<String>) -> Component? {
+        let combat = mob.living.combat.copy() else return none
+        let c = self.named_now(es, d, combat)
+        var credit: Component? = none
+        if mob.living.hurt_by_player_memory > 0 {
+            if let p = con.profile {
+                credit = some(self.player_name(p))
+            }
+        } else if let u = mob.living.hurt_by_mob {
+            if let who = es.list.id_with_uuid(u) {
+                credit = self.entity_name_in(es, d, who)
+            }
+        }
+        let victim = self.mob_shown(d, mob_display_name(mob), mob)
+        return some(c.death_message(lf.damage, victim, credit, mut missing))
+    }
+
+    // The death message of the mob `id` of the level `d` by its combat tracker `combat`,
+    // `CombatTracker.getDeathMessage` (CAL-201): the mob named as it shows; who hurt it named as
+    // they show now, players or mobs of the level, or else as they showed as they hurt it, and what
+    // caused each hurt with the custom-named stack in its main hand, the message's `.item`
+    // (CAL-701); and its credit, `getKillCredit`, of the UUID `hurt_by`: a player in any level
+    // where `by_player`, `getPlayerInAnyDimension`, else anything living in any level (CAL-701).
+    // None where the damage types aren't read.
+    fn mob_death_message(mut self, d: usize, id: i32, combat: CombatTracker, hurt_by: (i64, i64)?, by_player: bool) -> Component? {
+        let lf = self.living_facts.take() else return none
         let es = self.take_entities(d)
         var victim = Component.literal(String())
         if es.list.is_mob(id) {
             victim = self.mob_shown(d, mob_display_name(es.list.mob(id)), es.list.mob(id))
         }
-        var c = combat.copy()
-        for i in 0..c.entries.len() {
-            c.entries[i].cause_name = self.entity_name_in(es, d, c.entries[i].cause)
-            c.entries[i].direct_name = self.entity_name_in(es, d, c.entries[i].direct)
-        }
+        let c = self.named_now(es, d, combat)
         var credit: Component? = none
         if let u = hurt_by {
-            if let who = es.list.id_with_uuid(u) {
+            if by_player {
+                if let s = self.playing_slot_of(u) {
+                    if let other = self.connections[s] {
+                        if let p = other.profile {
+                            credit = some(self.player_name(p))
+                        }
+                    }
+                }
+            } else if let who = es.list.id_with_uuid(u) {
                 credit = self.entity_name_in(es, d, who)
-            } else if let s = self.slot_of_uuid(d, u) {
+            } else if let s = self.playing_slot_of(u) {
                 if let other = self.connections[s] {
                     if let p = other.profile {
                         credit = some(self.player_name(p))
+                    }
+                }
+            } else {
+                for o in 0..self.entities.len() {
+                    if o == d or credit != none {
+                        continue
+                    }
+                    if let other = self.entities[o] {
+                        if let who = other.list.id_with_uuid(u) {
+                            credit = self.entity_name_in(other, o, who)
+                        }
                     }
                 }
             }
@@ -18640,9 +18786,7 @@ impl Network {
         for m in missing {
             self.levels[d].unimplemented(m)
         }
-        var con = self.connections[slot].take() else return
-        self.system_message(mut con, message)
-        self.connections[slot] = some(con)
+        return some(message)
     }
 
     // The name of the entity `id` of the level `d` as it shows, `getDisplayName`, among its
@@ -18679,6 +18823,66 @@ impl Network {
             none => none,
         }
         return some(self.shown_in_own_team(display_name_typed(p.kind.copy(), Uuid.new(p.uuid.0, p.uuid.1), custom, self.type_name_in(es, p)), p.uuid))
+    }
+
+    // The names of what caused and dealt the hurts the mob `mob` keeps, a tame one's, where they
+    // aren't named yet, and of the custom-named stack in the main hand of what caused each, as they
+    // show now among the level `d`'s entities `es`, so its death message names them where they're
+    // gone by then, as vanilla's damage source keeps the entities themselves (CAL-701).
+    fn name_hurts(self, es: LevelEntities, d: usize, mob: mut Mob) {
+        let tracker = mob.living.combat.take() else return
+        var c = tracker
+        for i in 0..c.entries.len() {
+            if c.entries[i].cause_name == none {
+                let cause = c.entries[i].cause
+                c.entries[i].cause_name = self.entity_name_in(es, d, cause)
+                c.entries[i].weapon = self.main_hand_weapon(es, d, cause)
+            }
+            if c.entries[i].direct_name == none {
+                c.entries[i].direct_name = self.entity_name_in(es, d, c.entries[i].direct)
+            }
+        }
+        mob.living.combat = some(c)
+    }
+
+    // The custom-named stack in the main hand of the entity `id` of the level `d`, among its
+    // entities `es`, a mob's or a player's, as a death message's `.item` names it,
+    // `getMainHandItem` (CAL-701); none for anything else.
+    fn main_hand_weapon(self, es: LevelEntities, d: usize, id: i32) -> Component? {
+        if id < 0 {
+            return none
+        }
+        if es.list.is_mob(id) {
+            let held = es.list.mob(id).living.equipment
+            return if held.is_empty() { none } else { self.weapon_name(held[0].copy()) }
+        }
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            let c = self.connections[slot] else continue
+            if c.player.entity_id == id and c.player.dim == d {
+                return self.weapon_name(c.player.inventory.selected(c.player.selected))
+            }
+        }
+        return none
+    }
+
+    // The slot of the player of the UUID `who` playing in any level, `getPlayerInAnyDimension`
+    // (CAL-701).
+    fn playing_slot_of(self, who: (i64, i64)) -> usize? {
+        let (most, least) = who
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            let c = self.connections[slot] else continue
+            let p = c.profile else continue
+            if p.id.most == most and p.id.least == least {
+                return some(slot)
+            }
+        }
+        return none
     }
 
     // The slot of the player of the UUID `who` in the level `d`, where they're there and playing
@@ -29938,6 +30142,8 @@ impl Network {
             some(p) => mob.hurt_part(lf, lf.damage, source, amount, self.world.game_time, ward, p, self.levels[d], mut sounds, mut missing),
             none => mob.hurt(lf, lf.damage, source, amount, self.world.game_time, ward, self.levels[d], mut sounds, mut missing),
         }
+        // Who hurt a tame one named now, for its owner's message (CAL-701).
+        self.name_hurts(all, d, mut mob)
         self.shot_kindled = h.kindled
         if let who = source.player {
             self.dealt_by(who, h)
@@ -32713,7 +32919,7 @@ impl Network {
         // A tame wolf's death told its owner first, `TamableAnimal.die` (CAL-201).
         if let owner = death.owner {
             if let c = death.combat.copy() {
-                self.tell_owner_death(d, id, owner, c, death.hurt_by)
+                self.tell_owner_death(d, id, owner, c, death.hurt_by, death.hurt_by_player)
             }
         }
         // `awardKillScore` of the player who gets the credit, `PLAYER_KILLED_ENTITY` (CAL-164);
@@ -32732,6 +32938,11 @@ impl Network {
                 let blow = Blow { known: true, kind: death.damage, tags: tags, cause: death.attacker.copy(), direct: death.direct_attacker.copy(), is_direct: death.direct }
                 self.player_killed(d, who, victim, name, blow)
             }
+        }
+        // A named mob's death logged, `LivingEntity.die`, after its credit's `awardKillScore`
+        // and before its killer's `killedEntity` (CAL-701).
+        if let c = death.combat.copy() {
+            self.log_named_death(d, id, c, death.hurt_by, death.hurt_by_player, x, y, z)
         }
         if let who = death.by_player {
             if let victim = death.this.copy() {
@@ -35784,12 +35995,52 @@ impl Network {
             }
         }
         self.forgiven = forgiven_left
+        // What of the effects of what players ride changed while they were out, for those riding
+        // it, `sendEffectToPassengers` and `onEffectsRemoved` (CAL-701): kept for later where one
+        // of them is being worked on.
+        var rider_told = List<(List<usize>, i32, List<RiderTold>)>()
+        for v in all.list.player_vehicles() {
+            var slots = List<usize>()
+            var held = false
+            for p in all.list.player_riders_of(v) {
+                match self.slot_of_entity(p) {
+                    some(slot) => slots.push(slot),
+                    none => held = true,
+                }
+            }
+            if not held {
+                let told = all.list.take_rider_told(v)
+                if not told.is_empty() {
+                    rider_told.push((slots, v, told))
+                }
+            }
+        }
         // The `ENTITY_DISMOUNT`s of what got off something as it or that was taken away,
         // `setRemoved` (CAL-518).
         let dismounts = all.list.take_dismounts()
         self.entities[d] = some(all)
+        for (slots, v, told) in rider_told {
+            self.tell_riders(slots, v, told)
+        }
         for (by, at) in dismounts {
             self.post_by_entity(d, "minecraft:entity_dismount", at, by)
+        }
+    }
+
+    // What of the effects of the entity `v` changed, `told`, sent each player riding it, the
+    // players in `slots`, an effect at a time, each in their order, `sendEffectToPassengers`'s
+    // `ClientboundUpdateMobEffectPacket` without its blend or `onEffectsRemoved`'s
+    // `ClientboundRemoveMobEffectPacket` (CAL-701).
+    fn tell_riders(mut self, slots: List<usize>, v: i32, told: List<RiderTold>) {
+        for t in told {
+            for slot in slots {
+                var con = self.connections[slot].take() else continue
+                match t {
+                    RiderTold.Shown(e) => self.send(mut con, effect_packet(v, e.copy(), false), State.Play),
+                    RiderTold.Gone(k) => self.send(mut con, ClientboundRemoveMobEffect { entity_id: v, effect: k }, State.Play),
+                }
+                self.connections[slot] = some(con)
+            }
         }
     }
 
@@ -36284,8 +36535,34 @@ impl Network {
     // The entity `tag` saves, as the level `d` reads it in, `EntityType.loadEntityRecursive`
     // (D578, drawn out of `entity_chunk_read`): each kind Calcite runs with the next ID and a seed
     // from it, as its `loaded` reads it in, the rest kept as they were; none for one with no
-    // type, which vanilla skips, or one that can't be read, what that logs added to `lines`.
+    // type, which vanilla skips, or one that can't be read, what that logs added to `lines`. One
+    // that reads joins the team its tag names, `load_team` (CAL-701), a mob as `loaded_mob` reads
+    // it.
     fn entity_from(mut self, d: usize, given: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> ReadEntity? {
+        let made = self.entity_read(d, given, mut lines) else return none
+        if let ReadEntity.Mob(_) = made {
+            return some(made)
+        }
+        let b = read_body(made) else return some(made)
+        self.load_team(given, b.uuid, mut lines)
+        return some(made)
+    }
+
+    // `Entity.load`'s team (CAL-701): where `given` names a team, `Team`, the entity of the UUID
+    // `uuid` is put on it, every player told, `ServerScoreboard.addPlayerToTeam`, or, where
+    // there's no such team, that's logged, to `lines`.
+    fn load_team(mut self, given: JavaHashMap<String, Tag>, uuid: (i64, i64), lines: mut List<Entry>) {
+        if not given.contains("Team") {
+            return
+        }
+        let Tag.Str(team) = given["Team"] else return
+        if self.put_on_team(Uuid.new(uuid.0, uuid.1).to_string(), team.copy()) == none {
+            lines.push(Entry.warn("Unable to add entity to team \"{team}\" (that team probably doesn't exist)"))
+        }
+    }
+
+    // `entity_from` but for its team.
+    fn entity_read(mut self, d: usize, given: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> ReadEntity? {
         let codecs_ready = self.items_ready()
         var type_id = String()
         if given.contains("id") {
@@ -36783,12 +37060,18 @@ impl Network {
             }
         }
         let kind = u32.wrap(self.entity_type(type_name(species)))
-        let lf = self.living_facts else return none
-        let facts = self.mob_facts else return none
-        let (got, turn) = Mob.loaded_turned(lf, facts, kind, id, seed, tag, mut lines) else return none
+        let (got, turn) = self.mob_read(kind, id, seed, tag, mut lines) else return none
         var mb = got
+        self.load_team(given, mb.living.body.uuid, mut lines)
         self.mob_after_load(mut mb)
         return some((mb, turn))
+    }
+
+    // `Mob.loaded_turned` with the server's facts, none where they aren't read yet.
+    fn mob_read(self, kind: u32, id: i32, seed: i64, tag: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> (Mob, f32)? {
+        let lf = self.living_facts else return none
+        let facts = self.mob_facts else return none
+        return Mob.loaded_turned(lf, facts, kind, id, seed, tag, mut lines)
     }
 
     // `applyComponentsFromItemStack` of the item `components` on the mob `mob` (CAL-495): its name,
@@ -36821,6 +37104,12 @@ impl Network {
         let uuid = mob.living.body.uuid
         var lines = List<Entry>()
         _ = mob.load_onto(lf, loaded, mut lines)
+        // The team `data` names joined as `load` reads it, by the UUID it read (CAL-701).
+        var told = List<Entry>()
+        self.load_team(data, mob.living.body.uuid, mut told)
+        for e in told {
+            self.logs.push(e.copy())
+        }
         mob.living.body.uuid = uuid
         self.mob_after_load(mut mob)
     }
@@ -42204,14 +42493,21 @@ impl Network {
     }
 
     // `Player.aiStep`'s pickup (CAL-148): each entity whose box meets the player's, a block bigger
-    // across and half a block up and down, in the order `getEntities` finds them: each item,
-    // arrow and mob that isn't gone touched, `playerTouch`, in turn, a slime's `touch_mob`
-    // (CAL-159), and then one of the orbs, the player's random's pick, `Util.getRandom` (CAL-154).
+    // across and half a block up and down, or, riding something still here, the box holding
+    // theirs and its, a block bigger across only, `minmax` (CAL-701); in the order `getEntities`
+    // finds them: each item, arrow and mob that isn't gone touched, `playerTouch`, in turn, a
+    // slime's `touch_mob` (CAL-159), and then one of the orbs, the player's random's pick,
+    // `Util.getRandom` (CAL-154).
     fn pick_up_items(mut self, con: mut Connection) {
         let d = con.player.dim
         let b = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
-        let area = Aabb { min_x: b.min_x - 1.0, min_y: b.min_y - 0.5, min_z: b.min_z - 1.0, max_x: b.max_x + 1.0, max_y: b.max_y + 0.5, max_z: b.max_z + 1.0 }
         let es = self.take_entities(d)
+        var area = b.inflate(1.0, 0.5, 1.0)
+        if let v = con.player.vehicle {
+            if let vb = es.list.bounds_of(v) {
+                area = b.minmax(vb).inflate(1.0, 0.0, 1.0)
+            }
+        }
         let found = es.list.find_any(area, -1)
         var orbs = List<i32>()
         var arrows = List<i32>()
@@ -43301,6 +43597,15 @@ impl Network {
         if con.player.impulse_grace > 0 {
             con.player.impulse_grace -= 1
         }
+        // `Player.tick`'s, once `LivingEntity.tick` is done (CAL-701): their x and z kept within
+        // 2.9999999E7 either way, put there with `setPos` where either was past it.
+        let (nx, nz) = (clamp_f64(con.player.x, -2.9999999e7, 2.9999999e7), clamp_f64(con.player.z, -2.9999999e7, 2.9999999e7))
+        if nx != con.player.x or nz != con.player.z {
+            let was = (con.player.x, con.player.y, con.player.z)
+            con.player.x = nx
+            con.player.z = nz
+            self.moved_from(mut con, was)
+        }
         // `Player.tick`'s attack strength (D416): a tick more, from 0 again where the item in their
         // main hand changed, `resetAttackStrengthTicker`, the stack kept where it changed at all.
         con.player.attack_ticker += 1
@@ -43313,6 +43618,12 @@ impl Network {
         }
         // `Player.aiStep`'s `setSpeed`: their movement speed, a float (D417).
         con.player.speed = f32.nearest(con.player.attributes.value(attribute_id(String("movement_speed")) ?? 0))
+        // `Player.tick`'s `turtleHelmetTick` (CAL-701): with their eyes out of water and a turtle
+        // helmet worn where its `equippable` puts it, `isEquipped`, water breathing for 200 ticks,
+        // not ambient, no particles, its icon shown.
+        if not con.player.eye_in_water and self.turtle_helmet_worn(con) {
+            _ = self.effect_player(mut con, ActiveEffect { id: WATER_BREATHING, now: Details { duration: 200, amplifier: 0, visible: false } })
+        }
         // `Player.tick`'s cooldowns: a tick more, the client told of each that ended, 0 (D579),
         // and their pose, as `Player.tick` ends, before `doTick` goes on to their food and
         // health (CAL-530).
@@ -43348,6 +43659,23 @@ impl Network {
         if con.player.stats.has_scored() {
             self.stat_scores(mut con)
         }
+    }
+
+    // `Player.isEquipped(Items.TURTLE_HELMET)` (CAL-701): whether, going through `EquipmentSlot`'s
+    // slots in order, one holds a turtle helmet whose `equippable` puts it in that slot.
+    fn turtle_helmet_worn(self, con: Connection) -> bool {
+        let names = equipment_names()
+        for slot in 0..names.len() {
+            let stack = worn_in(con, slot) else continue
+            if stack_item(some(stack.copy())) != "minecraft:turtle_helmet" {
+                continue
+            }
+            let Tag.Compound(e) = self.stack_component(stack, String("minecraft:equippable")) ?? Tag.End else continue
+            if e.contains("slot") and e["slot"] == Tag.Str(names[slot].copy()) {
+                return true
+            }
+        }
+        return false
     }
 
     // Whether the chunks about the player are all loaded, as `touchingUnloadedChunk` asks
@@ -44691,6 +45019,8 @@ impl Network {
         if let (px, pz) = pearl_at {
             self.levels[to].load_portal(ChunkPos { x: px, z: pz })
         }
+        // Then those watching it follow, `teleportSpectators` (CAL-701).
+        self.spectators_follow(d, id, to, crossing.x, crossing.y, crossing.z, crossing.y_rot, crossing.x_rot, crossing.relatives)
         self.level_lines()
         self.levels[to].dispatch()
     }
@@ -44988,6 +45318,8 @@ impl Network {
         if let (px, pz) = pearl_at {
             self.levels[c.to].load_portal(ChunkPos { x: px, z: pz })
         }
+        // Then those watching it follow, `teleportSpectators` (CAL-701).
+        self.spectators_follow(ed, id, c.to, c.x, c.y, c.z, c.y_rot, c.x_rot, c.relatives)
         return some(made_id)
     }
 
@@ -56377,6 +56709,20 @@ impl Network {
             some(p) => mob.hurt_part(lf, lf.damage, source, amount, now, ward, p, self.levels[d], mut sounds, mut missing),
             none => mob.hurt(lf, lf.damage, source, amount, now, ward, self.levels[d], mut sounds, mut missing),
         }
+        // A tame one's hurt by the player named now, them and what they hold, for its owner's
+        // message (CAL-701).
+        if let tracker = mob.living.combat.take() {
+            var c = tracker
+            if let p = con.profile {
+                for i in 0..c.entries.len() {
+                    if c.entries[i].cause == con.player.entity_id and c.entries[i].cause_name == none {
+                        c.entries[i].cause_name = some(self.player_name(p))
+                        c.entries[i].weapon = self.weapon_name(con.player.inventory.selected(con.player.selected))
+                    }
+                }
+            }
+            mob.living.combat = some(c)
+        }
         mob.trade_pays = false
         if source.player != none {
             dealt_counted(mut con, h)
@@ -56482,8 +56828,22 @@ impl Network {
             self.send_to_seen_with(es.trackers[id].seen_by.copy(), encode_play(ClientboundEntityEvent { entity_id: id, event: 35i8 }), mut con)
         }
         if h.dies {
+            // A tame animal's death message told its owner first, `TamableAnimal.die`, and a
+            // named mob's kept for its log, `LivingEntity.die` (CAL-701).
+            let owner = mob.tame_owner()
+            let named = custom_name_of(mob.living) != none
+            var message: Component? = none
+            if owner != none or named {
+                message = self.lent_death_message(con, d, es, mob, lf, mut missing)
+            }
+            if let o = owner {
+                if let m = message {
+                    self.tell_lent_owner(mut con, o, m.copy())
+                }
+            }
+            let logged = if named { message } else { none }
             let died_as = EventSource { id: id, uuid: some(mob.living.body.uuid) }
-            self.mob_dies(mut con, d, items, mut mob, source.kind, lf.damage.tags_of(source.kind), died_as)
+            self.mob_dies(mut con, d, items, mut mob, source.kind, lf.damage.tags_of(source.kind), died_as, logged)
         }
         if late < sounds.len() or (h.dies and not ink.is_empty()) {
             _ = self.play_until(d, sounds, late, sounds.len())
@@ -57127,8 +57487,9 @@ impl Network {
     // entity, `killedEntity`, their `ENTITY_KILLED` of its type. Its `ENTITY_DIE`, made by `by`,
     // comes before its drops, and a catalyst that heard it takes in what experience it'd drop,
     // drawn then, so that it drops none (CAL-275). Either is what the player's enchantments make
-    // of it, `getExperienceReward` (CAL-547).
-    fn mob_dies(mut self, con: mut Connection, d: usize, items: ItemCodecs, mob: mut Mob, kind: i32, tags: u32, by: EventSource) {
+    // of it, `getExperienceReward` (CAL-547). A named mob's death is logged by its message
+    // `logged` before its killing blow, `LivingEntity.die` (CAL-701).
+    fn mob_dies(mut self, con: mut Connection, d: usize, items: ItemCodecs, mob: mut Mob, kind: i32, tags: u32, by: EventSource, logged: Component?) {
         if mob.living.hurt_by_player_memory > 0 {
             let me = self.looted(con)
             let blow = Blow { known: true, kind: kind, tags: tags, cause: me.copy(), direct: me, is_direct: true }
@@ -57140,6 +57501,12 @@ impl Network {
         // `ITEM_INTERACT_FINISH` where what it used vibrates (CAL-535).
         if mob.living.stop_using_unposted() {
             self.post_by_entity(d, "minecraft:item_interact_finish", (x, y, z), by)
+        }
+        if let m = logged {
+            if let n = custom_name_of(mob.living) {
+                let name = n.get_string(self.lang)
+                self.log_death_of(mob_class(mob.species), name, mob.living.body.id, x, y, z, m)
+            }
         }
         mob.killing_blow()
         let killed_by_player = mob.living.hurt_by_player_memory > 0
@@ -65745,6 +66112,30 @@ impl Network {
         }
     }
 
+    // `Entity.teleportSpectators` (CAL-701): each player of the level `from` whose camera is the
+    // entity `id`, gone to the level `to`, taken there as it was, to x, y, z turned `y_rot`,
+    // `x_rot`, along what `relatives` makes relative, `ServerPlayer.teleport`, then their camera
+    // theirs again, `setCamera(null)`.
+    fn spectators_follow(mut self, from: usize, id: i32, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32) {
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            let watching = match self.connections[slot] {
+                some(c) => c.player.dim == from and c.player.camera != none and c.player.camera_id == id,
+                none => false,
+            }
+            if not watching {
+                continue
+            }
+            var spectator = self.connections[slot].take() else continue
+            self.change_dimension_by(mut spectator, to, x, y, z, y_rot, x_rot, relatives)
+            let theirs = spectator.player.entity_id
+            self.set_camera(mut spectator, none, theirs, false)
+            self.connections[slot] = some(spectator)
+        }
+    }
+
     // `absSnapTo` of the player (CAL-358): put at x, y, z, the x and z kept within the world's
     // 30 million, where they were before set to it too, `xo`, and turned to the yaw and pitch,
     // `% 360`, the pitch first kept within a right angle; then moved in the chunk map.
@@ -74220,10 +74611,11 @@ impl Network {
     }
 
     // A message from the server to one player, as `ServerPlayer.sendSystemMessage`, which a
-    // player who hides chat doesn't get.
+    // player who hides chat doesn't get; its fallback where it can't be written (CAL-701).
     fn system_message(mut self, con: mut Connection, message: own Component) {
         if con.information.chat_visibility != ChatVisibility.Hidden {
-            self.send(mut con, ClientboundSystemChat { content: message, overlay: false }, State.Play)
+            let chat = self.system_chat_bytes(message)
+            self.send_system_chat(mut con, chat)
         }
     }
 
@@ -83144,33 +83536,13 @@ impl Network {
     }
 
     // `FallLocation.getCurrentFallLocation` of the player (D427): by the block where they were
-    // last on what's climbable, if they've been since they were on the ground: a ladder or a
-    // trapdoor, a ladder's; a vine, vines'; weeping and twisting vines, theirs; scaffolding, its;
-    // anything else, another climbable's; else water's where they're in it, and none where
+    // last on what's climbable, if they've been since they were on the ground, as their level
+    // has it, `fall_location_at` (CAL-701); else water's where they're in it, and none where
     // they're not.
     fn fall_location(self, con: Connection) -> u8? {
         let d = con.player.dim
         let (x, y, z) = con.player.last_climbable else return if con.player.in_water { some(WATER_FALL) } else { none }
-        let shared = self.levels[d].shared_env() else return some(OTHER_CLIMBABLE_FALL)
-        let Env { facts: f, .. } = shared.value
-        let state = self.levels[d].collision_state(x, y, z) ?? 0
-        let block = some(f.block(state))
-        if block == f.block_named(String("minecraft:ladder")) or f.in_set(state, f.tag_or_empty(String("minecraft:trapdoors"))) {
-            return some(LADDER_FALL)
-        }
-        if block == f.block_named(String("minecraft:vine")) {
-            return some(VINES_FALL)
-        }
-        if block == f.block_named(String("minecraft:weeping_vines")) or block == f.block_named(String("minecraft:weeping_vines_plant")) {
-            return some(WEEPING_VINES_FALL)
-        }
-        if block == f.block_named(String("minecraft:twisting_vines")) or block == f.block_named(String("minecraft:twisting_vines_plant")) {
-            return some(TWISTING_VINES_FALL)
-        }
-        if block == f.block_named(String("minecraft:scaffolding")) {
-            return some(SCAFFOLDING_FALL)
-        }
-        return some(OTHER_CLIMBABLE_FALL)
+        return some(self.levels[d].fall_location_at(x, y, z))
     }
 
     // `dealDefaultKnockback` of the player by `source` (D442): from where it came from across,
@@ -83605,7 +83977,19 @@ impl Network {
             self.levels[d].unimplemented(m)
         }
         if self.world.show_death_messages {
-            self.send(mut con, ClientboundPlayerCombatKill { player_id: me, message: message.copy() }, State.Play)
+            // Where it can't be written, as vanilla's encoder fails on a string over 65535 bytes,
+            // `exceptionallySend`'s fallback (CAL-701): `death.attack.even_more_magic` naming them,
+            // `death.attack.message_too_long` with the first 256 units of its text in yellow shown
+            // over it.
+            var w = Writer.new()
+            write_packet(ClientboundPlayerCombatKill { player_id: me, message: message.copy() }, State.Play, mut w)
+            if let problem = w.problem() {
+                let fake = death_too_long(message.get_string(self.lang), victim)
+                self.fell_back(problem, "player_combat_kill")
+                self.send(mut con, ClientboundPlayerCombatKill { player_id: me, message: fake }, State.Play)
+            } else {
+                self.send_bytes(mut con, w.into_bytes())
+            }
             self.death_message(mut con, message)
         } else {
             self.send(mut con, ClientboundPlayerCombatKill { player_id: me, message: Component.literal(String()) }, State.Play)
@@ -84822,14 +85206,14 @@ impl Network {
     // `look` is how Calcite's style shows it.
     fn broadcast_system(mut self, message: own Component, look: own Look) {
         self.logs.push(Entry.info("System chat: {message.get_string(self.lang)}").calcite(look))
-        let packet = encode_play(ClientboundSystemChat { content: message, overlay: false })
+        let packet = self.system_chat_bytes(message)
         for i in 0..self.connections.len() {
             if not self.playing(i) {
                 continue
             }
             var other = self.connections[i].take() else continue
             if other.information.chat_visibility != ChatVisibility.Hidden {
-                self.send_bytes(mut other, packet.copy())
+                self.send_system_chat(mut other, packet.copy())
             }
             self.connections[i] = some(other)
         }
@@ -86976,6 +87360,40 @@ fn section(y: f64) -> i32 {
     return i32.saturate(y.floor()) >> 4
 }
 
+// A system message's packet, as `system_chat_bytes` makes it: its bytes, and why the message
+// couldn't be written where they're its fallback's (CAL-701).
+struct SystemChat {
+    bytes: List<u8>
+    problem: String? = none
+}
+
+/// `ServerPlayer.sendSystemMessage`'s fallback for a message whose text, `getString`, is `text`
+/// (CAL-701): `multiplayer.message_not_delivered` in red, with the first 256 units of the text in
+/// yellow.
+pub fn not_delivered(text: own String) -> Component {
+    let contents = Component.literal(java_prefix(text, 256)).colored("yellow")
+    return Component.translatable("multiplayer.message_not_delivered", [contents]).colored("red")
+}
+
+/// `ServerPlayer.die`'s fallback for a death message whose text is `text`, of the player named
+/// `victim`, `getDisplayName` (CAL-701): `death.attack.even_more_magic` naming them, with
+/// `death.attack.message_too_long` and the first 256 units of the text in yellow shown over it.
+pub fn death_too_long(text: own String, victim: Component) -> Component {
+    let shortened = Component.literal(java_prefix(text, 256)).colored("yellow")
+    let explanation = Component.translatable("death.attack.message_too_long", [shortened])
+    return Component.translatable("death.attack.even_more_magic", [victim.copy()]).styled(Style { hover_event: some(HoverEvent.ShowText(Box(explanation))) })
+}
+
+// The first `n` UTF-16 units of `s`, as Java's `substring(0, n)` cuts it, all of it where it has
+// no more (CAL-701).
+fn java_prefix(s: own String, n: usize) -> String {
+    let units = units_of(s.copy())
+    if units.len() <= n {
+        return s
+    }
+    return from_units(units, 0, n)
+}
+
 // A play packet's ID and fields.
 fn encode_play<T: Wire + Packet>(p: T) -> List<u8> {
     var w = Writer.new()
@@ -88301,6 +88719,27 @@ fn custom_name_of(living: Living) -> Component? {
         ok(c) => some(c),
         err(_) => none,
     }
+}
+
+// The simple name of the class of a mob of the kind `species`, `getClass().getSimpleName()`
+// (CAL-701): its type's ID in camel case, `zombie_villager` `ZombieVillager`, but a mooshroom's,
+// `MushroomCow`, and a wither's, `WitherBoss`, as `EntityTypes` registers them.
+pub fn mob_class(species: i32) -> String {
+    if species == MOOSHROOM {
+        return String("MushroomCow")
+    }
+    if species == WITHER_BOSS {
+        return String("WitherBoss")
+    }
+    var out = String()
+    for part in type_name(species).trim_prefix("minecraft:").split("_") {
+        if part.is_empty() {
+            continue
+        }
+        out.push_str(part[0..1].to_upper_root())
+        out.push_str(part[1..part.len()])
+    }
+    return out
 }
 
 // The custom name `b` was saved with, `CustomName`, where it reads as one (D578).

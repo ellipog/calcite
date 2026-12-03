@@ -50,7 +50,7 @@ import java.uuid.{Uuid as JavaUuid}
 import world.vibrations.{post_chunk_reads}
 import world.cloud.{Dose}
 import world.collision.{Aabb, CollisionBlocks}
-import world.combat.{CombatEntry, CombatTracker, WATER_FALL}
+import world.combat.{CombatEntry, CombatTracker, OTHER_CLIMBABLE_FALL, WATER_FALL}
 import world.consume_effects.{ConsumeEffect, death_effects}
 import world.digging.{java_int, shrunk, value_effect}
 import registry.builtin.{builtin_entries}
@@ -1251,12 +1251,14 @@ pub struct Death {
     /// The ID of the entity that dealt its damage, `getDirectEntity`, which a villager's death
     /// message names where nothing caused it, `Villager.die` (CAL-696); -1 where there's none.
     pub dealt_by: i32 = -1
-    /// A tame wolf's: its owner's UUID, what had hurt it lately, `getCombatTracker`, and who last
-    /// hurt it, by UUID, its kill credit, whose death message its level tells its owner,
-    /// `TamableAnimal.die` (CAL-201).
+    /// A tame wolf's: its owner's UUID, what had hurt it lately, `getCombatTracker`, and its kill
+    /// credit, `getKillCredit`, by UUID: the player who last hurt it while it remembers them,
+    /// `hurt_by_player` (CAL-701), found only among players, else what last hurt it, of any kind;
+    /// whose death message its level tells its owner, `TamableAnimal.die` (CAL-201).
     pub owner: (i64, i64)? = none
     pub combat: CombatTracker? = none
     pub hurt_by: (i64, i64)? = none
+    pub hurt_by_player: bool = false
 }
 
 /// What living entities read of blocks and attributes: the climbable blocks, those that chime,
@@ -1585,6 +1587,14 @@ fn attribute(name: str) -> u32 {
     return attribute_id("minecraft:{name}") ?? panic("no attribute {name}")
 }
 
+/// What of a living entity's effects changed that the players riding it are told (CAL-701): one
+/// added or changed, `ClientboundUpdateMobEffectPacket` without its blend, or one taken off, by its
+/// kind's ID, `ClientboundRemoveMobEffectPacket`.
+pub enum RiderTold {
+    Shown(ActiveEffect)
+    Gone(i32)
+}
+
 /// A living entity.
 pub struct Living {
     /// What every entity has; its type, by its ID in the entity type registry; its attributes and
@@ -1768,8 +1778,9 @@ pub struct Living {
     pub dead: bool = false
     /// What's hurt it lately, `CombatTracker`, kept only for a kind whose death's told, a tame
     /// wolf's to its owner, `TamableAnimal.die`; its mob makes it, a wolf's (CAL-201). The names
-    /// of who hurt it are found as it dies, as vanilla's death message names them then; where a
-    /// fall began is only water's, its climbables' not yet told apart.
+    /// of who hurt it are found as it dies, as vanilla's death message names them then, or as they
+    /// were as it was hurt where they're gone (CAL-701); where a fall began is the block it last
+    /// climbed, as its ward has it, or water (CAL-701).
     pub combat: CombatTracker? = none
     /// How far it fell where the hurt it's taking is its fall's, dealt after its move's reset
     /// that, `fallDistance` as `causeFallDamage` had it (CAL-201).
@@ -1893,6 +1904,10 @@ pub struct Living {
     pub effects: List<ActiveEffect> = List<ActiveEffect>()
     pub effects_dirty: bool = false
     pub stand: bool = false
+    /// Whether a player rides it, and what of its effects changed since for the server to tell the
+    /// players riding it, in its order, `sendEffectToPassengers` and `onEffectsRemoved` (CAL-701).
+    player_ridden: bool = false
+    rider_told: List<RiderTold> = List<RiderTold>()
     /// What it wears and holds, `equipment`, by `EquipmentSlot`'s order, and that as it last looked
     /// at it, `lastEquipmentItems`, nothing at first (CAL-156).
     pub equipment: List<Tag?> = List<Tag?>()
@@ -2455,10 +2470,12 @@ impl Living {
         let absorbed = self.absorption - (original - damage)
         self.set_absorption(lf, absorbed)
         if damage != 0.0f32 {
-            // `recordDamage` (CAL-201).
+            // `recordDamage` (CAL-201), with where it fell from, `getCurrentFallLocation`: the
+            // block it last climbed, as its ward found it (CAL-701), else water where it's in it.
             if let tracker = self.combat.take() {
                 var c = tracker
-                let entry = CombatEntry { kind: d.kind, cause: d.cause, direct: d.direct, damage: damage, fall_location: if self.body.in_water { some(WATER_FALL) } else { none }, fall_distance: f32.nearest(self.hurt_fall ?? self.body.fall) }
+                let fell_from = if self.last_climbable != none { some(ward.climbed ?? OTHER_CLIMBABLE_FALL) } else if self.body.in_water { some(WATER_FALL) } else { none }
+                let entry = CombatEntry { kind: d.kind, cause: d.cause, direct: d.direct, damage: damage, fall_location: fell_from, fall_distance: f32.nearest(self.hurt_fall ?? self.body.fall) }
                 _ = c.record(entry, self.body.tick_count, self.health() > 0.0f32, d.living_cause or d.player != none)
                 self.combat = some(c)
             }
@@ -3154,6 +3171,7 @@ impl Living {
             self.effects.push(e.copy())
             self.effects_dirty = true
             self.modifiers_on(lf, e.id, e.amplifier())
+            self.tell_riders(RiderTold.Shown(e.copy()))
             changed = true
             if let s = lf.effects[usize.wrap(e.id)].sound {
                 sounds.push(EntitySound { sound: s.copy(), x: self.body.x, y: self.body.y, z: self.body.z, volume: 1.0f32, pitch: 1.0f32, source: self.body.sound_source })
@@ -3247,7 +3265,8 @@ impl Living {
     }
 
     // `onEffectUpdated` of its effect at `i`: to be shown, and where `refresh`, its kind's
-    // modifiers put on again at its level and its attributes looked at, `refreshDirtyAttributes`.
+    // modifiers put on again at its level and its attributes looked at, `refreshDirtyAttributes`;
+    // then the players riding it told, `sendEffectToPassengers` (CAL-701).
     fn effect_updated(mut self, lf: LivingFacts, i: usize, refresh: bool) {
         self.effects_dirty = true
         if refresh {
@@ -3257,14 +3276,42 @@ impl Living {
             self.modifiers_on(lf, id, amp)
             self.keep_health(lf)
         }
+        let now = self.effects[i].copy()
+        self.tell_riders(RiderTold.Shown(now))
     }
 
     // `onEffectsRemoved` of an effect of the kind `id`: to be shown, its kind's modifiers taken
-    // off and its attributes looked at.
+    // off and the players riding it told, `ClientboundRemoveMobEffectPacket` (CAL-701), then its
+    // attributes looked at.
     fn effect_removed(mut self, lf: LivingFacts, id: i32) {
         self.effects_dirty = true
         self.modifiers_off(lf, id)
+        self.tell_riders(RiderTold.Gone(id))
         self.keep_health(lf)
+    }
+
+    // What of its effects changed, kept for the server to tell the players riding it where one
+    // does (CAL-701).
+    fn tell_riders(mut self, told: own RiderTold) {
+        if self.player_ridden {
+            self.rider_told.push(told)
+        }
+    }
+
+    /// Whether a player rides it now (CAL-701): what was kept to tell riders is dropped where none
+    /// did, as the one who gets on is sent all its effects as they are, and where none does now.
+    pub fn ridden_by_player(mut self, ridden: bool) {
+        if not (self.player_ridden and ridden) {
+            self.rider_told.clear()
+        }
+        self.player_ridden = ridden
+    }
+
+    /// What of its effects changed since for the players riding it, taken (CAL-701).
+    pub fn take_rider_told(mut self) -> List<RiderTold> {
+        let out = self.rider_told.copy()
+        self.rider_told.clear()
+        return out
     }
 
     // `addAttributeModifiers` of the kind `id` at `amplifier`: its modifier, where it has one, on
@@ -3587,8 +3634,13 @@ impl Living {
     /// and an armor stand's alike (D441). And the first of its hands, the main then the off,
     /// whose stack has `death_protection`, with it, as `checkTotemDeathProtection` looks (D518).
     /// Their requirements draw from its level's random, `random`, and protection's value effects
-    /// from its own (CAL-681).
+    /// from its own (CAL-681). And the fall location of the block it last climbed, for its combat
+    /// record (CAL-701).
     pub fn ward<B: Warding, W: Wearing, R: RandomSource>(mut self, blocks: B, items: W, types: DamageTypes, d: Damage, this: LootEntity, attacker: LootEntity?, random: mut R, missing: mut List<String>) -> Ward {
+        var climbed: u8? = none
+        if let (cx, cy, cz) = self.last_climbable {
+            climbed = some(blocks.fall_location_at(cx, cy, cz))
+        }
         var totem: (usize, Tag)? = none
         var found = false
         for hand in 0usize..2usize {
@@ -3610,7 +3662,7 @@ impl Living {
             }
         }
         if not enchanted {
-            return Ward { totem: totem }
+            return Ward { totem: totem, climbed: climbed }
         }
         let params = LootParams { origin: some((self.body.x, self.body.y, self.body.z)), this_entity: true, this: some(this.copy()), damage_source: true, attacker: attacker.copy(), direct_attacker: attacker.copy(), direct: true, damage_tags: some(types.tags_of(d.kind)), damage_kind: d.kind }
         let worn = self.equipment.copy()
@@ -3619,13 +3671,13 @@ impl Living {
             missing.push(m.copy())
         }
         if immune {
-            return Ward { immune: true, totem: totem }
+            return Ward { immune: true, totem: totem, climbed: climbed }
         }
         let (protection, unknown) = blocks.protection(worn, params, mut random, mut self.body.random)
         for m in unknown {
             missing.push(m.copy())
         }
-        return Ward { protection: protection, totem: totem }
+        return Ward { protection: protection, totem: totem, climbed: climbed }
     }
 
     // The jump in `aiStep`, as it's told to jump: up through water or lava deeper than it jumps
@@ -6237,6 +6289,26 @@ pub interface Warding {
         _ = start
         return none
     }
+    /// The fall location of the block at x, y, z, as a living entity last climbed there,
+    /// `FallLocation.blockToFallLocation` of `getBlockState` (CAL-701); another climbable's where
+    /// the level can't tell.
+    fn fall_location_at(self, x: i32, y: i32, z: i32) -> u8 {
+        return OTHER_CLIMBABLE_FALL
+    }
+    /// How a living entity `width` by `height`, turned `yaw`, asleep in the bed at x, y, z gets
+    /// up within the border `border`, `LivingEntity.stopSleeping` (CAL-701); none where the level
+    /// can't tell.
+    fn wake_from(self, x: i32, y: i32, z: i32, yaw: f32, width: f32, height: f32, border: (f64, f64, f64, f64)) -> Wake? {
+        return none
+    }
+}
+
+/// How a sleeping living entity gets up, `LivingEntity.stopSleeping` (CAL-701): from a bed still
+/// there, in a chunk that's there, to where it stands up, `findStandUpPosition`, else on the block
+/// over the bed; or, with no bed there, where it is.
+pub enum Wake {
+    NoBed
+    Bed((f64, f64, f64))
 }
 
 /// What a living entity's enchanted equipment does against one damage, as `Warding` works it out
@@ -6251,6 +6323,13 @@ pub struct Ward {
     /// The hand that holds what has `death_protection`, the first of the main and the off, and
     /// that protection, which saves it where the damage would kill it (D518).
     pub totem: (usize, Tag)? = none
+    /// The fall location of the block it last climbed, as its level has that block now, for its
+    /// combat record, `FallLocation.getCurrentFallLocation` (CAL-701); none where it hasn't
+    /// climbed since it was last on the ground, or where nothing looked.
+    pub climbed: u8? = none
+    /// How it gets up where it sleeps, which its hurt wakes it, `hurtServer`'s `stopSleeping`
+    /// (CAL-701); none where nothing could tell.
+    pub wake: Wake? = none
 }
 
 /// `CombatRules.getDamageAfterAbsorb` of `damage` against `armor` and `toughness`, in floats, with
