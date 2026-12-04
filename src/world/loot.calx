@@ -579,6 +579,10 @@ pub struct Explored {
 pub struct Rolled {
     pub items: List<Tag?>
     pub asks: List<ExploreAsk>
+    /// The message of what threw in it, a bundle's weight overflowing an int in a modifier or a
+    /// `time_check` of period 0, which `getRandomItems` doesn't catch, so it gave nothing; none
+    /// where nothing threw, a provider's `ArithmeticException` caught by `getInt` (CAL-818).
+    pub thrown: String? = none
 }
 
 struct Roll {
@@ -633,8 +637,15 @@ pub fn roll_given<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: F
     if not rolled.asks.is_empty() {
         missing.push(String("An exploration map rolled where its level can't make one, findNearestMapStructure"))
     }
+    if rolled.thrown != none {
+        missing.push(String(ROLL_THROWN))
+    }
     return rolled.items
 }
+
+/// What a loot table's roll that throws is said to be where nothing catches it but the server's
+/// tick, which vanilla's crashes on, `getRandomItems`'s exception escaping (CAL-818).
+pub const ROLL_THROWN: str = "A loot table's roll whose modifier throws, which crashes vanilla's server"
 
 /// `roll_given`, with the exploration maps it came to past those `params.explored` answers asked
 /// for, unmade (CAL-167): its caller answers them and rolls again from the same random, which
@@ -672,6 +683,9 @@ pub fn roll_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: 
     missing.clear()
     for m in r.missing {
         missing.push(m.copy())
+    }
+    if let e = r.thrown.copy() {
+        return Rolled { items: List<Tag?>(), asks: r.asks.copy(), thrown: some(e) }
     }
     return Rolled { items: out, asks: r.asks.copy() }
 }
@@ -2389,6 +2403,11 @@ fn table_items<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fact
     if m.contains("pools") {
         if let Tag.List(pools) = m["pools"] {
             for pool in pools {
+                // Nothing more once a modifier threw, as vanilla's exception leaves the rest of
+                // the roll undone (CAL-818).
+                if roll.thrown != none {
+                    break
+                }
                 pool_items(loot, f, level, mut random, params, mut roll, pool, wrapped, mut out)
             }
         }
@@ -2433,7 +2452,7 @@ fn pool_items<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
     let bonus = if m.contains("bonus_rolls") { float_value(loot, f, level, mut random, params, mut roll, m["bonus_rolls"]) } else { 0.0f32 }
     let count = rolls + floor_f32(bonus * params.luck)
     var i = 0
-    while i < count {
+    while i < count and roll.thrown == none {
         i += 1
         var valid = List<Weighed>()
         if m.contains("entries") {
@@ -2442,6 +2461,10 @@ fn pool_items<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
                     _ = expand(loot, f, level, mut random, params, mut roll, e, mut valid)
                 }
             }
+        }
+        // A condition that threw, `time_check`'s `/ by zero`, leaves the rest undone (CAL-818).
+        if roll.thrown != none {
+            break
         }
         var total = 0
         var kept = List<Weighed>()
@@ -2474,6 +2497,9 @@ fn pool_items<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
 // picked as, into `out`, each with its own modifier wrapped round it.
 fn expand<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, entry: Tag, out: mut List<Weighed>) -> bool {
     let Tag.Compound(m) = entry else return false
+    if roll.thrown != none {
+        return false
+    }
     if m.contains("condition") {
         let c = m["condition"].copy()
         if not test(loot, f, level, mut random, params, mut roll, c) {
@@ -4422,8 +4448,12 @@ fn enchantment_level(loot: Loot, tool: Tag?, name: String) -> i32 {
     return levels[name].number_int() ?? 0
 }
 
-// A condition, `LootItemCondition.test`: by its ID, a named predicate, or given whole.
+// A condition, `LootItemCondition.test`: by its ID, a named predicate, or given whole. None once
+// something's thrown, as vanilla's exception leaves the rest undone (CAL-818).
 fn test<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, c: Tag) -> bool {
+    if roll.thrown != none {
+        return false
+    }
     match c {
         Tag.Str(id) => {
             let k = "predicate {id}"
@@ -6073,9 +6103,13 @@ pub fn context_float<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f
     return v
 }
 
-// `ContextIntProvider.getInt`: `getIntUnsafe`, 0 where anything in it overflows (D523).
+// `ContextIntProvider.getInt`: `getIntUnsafe`, 0 where anything in it overflows (D523), the
+// `ArithmeticException` caught, so the roll goes on (CAL-818).
 fn int_value<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, t: Tag) -> i32 {
-    return int_unsafe(loot, f, level, mut random, params, mut roll, t) ?? 0
+    let before = roll.thrown.copy()
+    let v = int_unsafe(loot, f, level, mut random, params, mut roll, t)
+    roll.thrown = before
+    return v ?? 0
 }
 
 // `ContextIntProvider.getIntUnsafe`: a constant, a named provider, or one given whole, of which
@@ -6336,9 +6370,13 @@ fn int_field<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts,
     return int_unsafe(loot, f, level, mut random, params, mut roll, m[key])
 }
 
-// `ContextFloatProvider.getFloat`: `float_unsafe`, 0 where it throws or isn't finite (CAL-364).
+// `ContextFloatProvider.getFloat`: `float_unsafe`, 0 where it throws or isn't finite (CAL-364),
+// what it threw caught, so the roll goes on (CAL-818).
 fn float_value<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, t: Tag) -> f32 {
-    let v = float_unsafe(loot, f, level, mut random, params, mut roll, t) ?? 0.0f32
+    let before = roll.thrown.copy()
+    let got = float_unsafe(loot, f, level, mut random, params, mut roll, t)
+    roll.thrown = before
+    let v = got ?? 0.0f32
     if v != v or v == f32.INFINITY or v == -f32.INFINITY {
         return 0.0f32
     }
