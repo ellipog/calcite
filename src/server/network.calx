@@ -52671,7 +52671,11 @@ impl Network {
             return
         }
         jp.start = some(start.copy())
-        _ = self.place_jigsaw_pieces(d, jp, back.piece_chunks, start, x, y, z)
+        // What a piece throws stops the pieces; a jigsaw block's packet handling isn't ported to report it.
+        match self.place_jigsaw_pieces(d, jp, back.piece_chunks, start, x, y, z) {
+            ok(_) => {},
+            err(_) => {},
+        }
         self.heard_now(d)
     }
 
@@ -74161,6 +74165,9 @@ impl Network {
             fail Failure.alone(Component.translatable("argument.resource_or_id.failed_to_parse", [Component.literal(why)]))
         }
         self.heard_now(d)
+        if let t = self.levels[d].place_thrown.take() {
+            fail place_threw(t)
+        }
         if not placed {
             fail Failure.alone(Component.translatable("commands.place.feature.failed", []))
         }
@@ -74230,6 +74237,9 @@ impl Network {
         self.resolve_placed_books(d)
         self.add_placed_entities(d)
         self.heard_now(d)
+        if let t = self.levels[d].place_thrown.take() {
+            fail place_threw(t)
+        }
         if placed != some(true) {
             fail Failure.alone(Component.translatable("commands.place.template.failed", []))
         }
@@ -74284,7 +74294,13 @@ impl Network {
             none => fail Failure.alone(Component.translatable("commands.place.jigsaw.failed", [])),
         }
         jp.start = some(start.copy())
-        let unloaded = self.place_jigsaw_pieces(d, jp, back.piece_chunks, start, x, y, z)
+        let unloaded = match self.place_jigsaw_pieces(d, jp, back.piece_chunks, start, x, y, z) {
+            ok(u) => u,
+            err(t) => {
+                self.heard_now(d)
+                fail place_threw(t)
+            },
+        }
         self.heard_now(d)
         if unloaded {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
@@ -74301,8 +74317,8 @@ impl Network {
     // blocks reach them, else those of its box, `x` fastest, read just before it's placed, which
     // waits for those that aren't full, `read_now` (CAL-478); the mobs it placed added before the
     // next, as `placeEntities` adds them. Whether one of a piece's chunks couldn't be read full,
-    // which stops it there.
-    fn place_jigsaw_pieces(mut self, d: usize, given: own JigsawPlacement, piece_chunks: List<List<(i32, i32)>>, start: Start, x: i32, y: i32, z: i32) -> bool {
+    // which stops it there. What a piece threw stops it too, and goes on up (CAL-799).
+    fn place_jigsaw_pieces(mut self, d: usize, given: own JigsawPlacement, piece_chunks: List<List<(i32, i32)>>, start: Start, x: i32, y: i32, z: i32) -> bool ! Thrown {
         var jp = given
         var lines = List<Entry>()
         for i in 0..start.pieces.len() {
@@ -74328,13 +74344,18 @@ impl Network {
             }
             let (cx, cz, reach) = region_about(covered)
             jp.piece = some(i)
-            _ = self.levels[d].placed(GenPlacement.Jigsaw(jp.copy()), x, y, z, cx, cz, reach, mut lines)
+            let back = self.levels[d].placed(GenPlacement.Jigsaw(jp.copy()), x, y, z, cx, cz, reach, mut lines)
             for e in lines {
                 self.logs.push(e.copy())
             }
             lines.clear()
             self.resolve_placed_books(d)
             self.add_placed_entities(d)
+            if let got = back {
+                if let t = got.thrown {
+                    fail t.copy()
+                }
+            }
         }
         return false
     }
@@ -74382,10 +74403,12 @@ impl Network {
         for cz in (b.min_z >> 4)..(b.max_z >> 4) + 1 {
             for cx in (b.min_x >> 4)..(b.max_x >> 4) + 1 {
                 sp.start = some(start.copy())
+                var threw: Thrown? = none
                 if let after = self.levels[d].placed(GenPlacement.Structure(sp.copy()), x, y, z, cx, cz, 1, mut lines) {
                     if let s = after.start {
                         start = s.copy()
                     }
+                    threw = after.thrown.copy()
                 }
                 for e in lines {
                     self.logs.push(e.copy())
@@ -74393,6 +74416,11 @@ impl Network {
                 lines.clear()
                 self.resolve_placed_books(d)
                 self.add_placed_entities(d)
+                // What a chunk's placing threw ends it, `placeInChunk` (CAL-799).
+                if let t = threw {
+                    self.heard_now(d)
+                    fail place_threw(t)
+                }
             }
         }
         self.heard_now(d)
@@ -93889,4 +93917,35 @@ fn structure_ids(files: Data) -> List<Identifier> {
     }
     ids.sort_by(|a, b| if a.namespace != b.namespace { a.namespace.cmp(b.namespace) } else { a.path.cmp(b.path) })
     return ids
+}
+
+// What `Commands.performCommand` makes of an exception `t` a command threw that isn't a
+// `CommandSyntaxException`, as one a feature throws under `place` is (CAL-799): `command.failed`,
+// its hover the exception's message, or its class's name where it has none; thrown, as a function
+// passes it on.
+fn place_threw(t: Thrown) -> Failure {
+    let message = if t.message.is_empty() { java_class_name(t.exception) } else { t.message.copy() }
+    var failed = Component.translatable("command.failed", [])
+    failed.style.hover_event = some(HoverEvent.ShowText(Box(Component.literal(message))))
+    var thrown = Failure.alone(failed)
+    thrown.thrown = true
+    return thrown
+}
+
+// The full name of the class of the exception Calcite names `simple`, as `getClass().getName()`
+// gives it.
+fn java_class_name(simple: String) -> String {
+    if simple.contains(".") {
+        return simple.copy()
+    }
+    if simple == "NoSuchElementException" {
+        return String("java.util.NoSuchElementException")
+    }
+    if simple == "UTFDataFormatException" {
+        return String("java.io.UTFDataFormatException")
+    }
+    if simple == "ReportedException" {
+        return String("net.minecraft.ReportedException")
+    }
+    return "java.lang.{simple}"
 }
