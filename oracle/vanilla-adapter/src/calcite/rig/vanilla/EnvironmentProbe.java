@@ -25,6 +25,8 @@ import net.minecraft.world.clock.ClockManager;
 import net.minecraft.world.clock.WorldClock;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.timeline.Timeline;
+import org.joml.Vector3fc;
+import org.joml.Vector4fc;
 
 /**
  * `environment`: vanilla's own {@link EnvironmentAttributeSystem}, built as a level builds its
@@ -87,8 +89,8 @@ final class EnvironmentProbe implements Probe {
             Identifier id = identifier(Args.asString(names.get(i), "`read`[" + i + "]"), "`read`[" + i + "]");
             EnvironmentAttribute<?> attribute = BuiltInRegistries.ENVIRONMENT_ATTRIBUTE.getOptional(id)
                     .orElseThrow(() -> new CaseError("no environment attribute `" + id + "`"));
-            if (attribute.type() != AttributeTypes.FLOAT && attribute.type() != AttributeTypes.BOOLEAN) {
-                throw new CaseError("`" + id + "` is neither a float nor a boolean");
+            if (width(attribute) == 0) {
+                throw new CaseError("`" + id + "` is neither a float, a boolean nor a colour");
             }
             read.add(attribute);
         }
@@ -105,7 +107,7 @@ final class EnvironmentProbe implements Probe {
         ByteBuffer records = Args.records(blobs, 16);
         int width = 0;
         for (EnvironmentAttribute<?> a : read) {
-            width += a.type() == AttributeTypes.FLOAT ? 4 : 1;
+            width += width(a);
         }
         ByteBuffer out = ByteBuffer.allocate(records.capacity() / 16 * width);
         while (records.hasRemaining()) {
@@ -116,15 +118,34 @@ final class EnvironmentProbe implements Probe {
             system.invalidateTickCache();
             for (EnvironmentAttribute<?> a : read) {
                 Object value = system.getDimensionValue(a);
-                if (a.type() == AttributeTypes.FLOAT) {
-                    // Every NaN as one, as no code sees a NaN's sign or payload (D198).
-                    out.putInt(Float.floatToIntBits((Float) value));
+                // Every NaN as one, as no code sees a NaN's sign or payload (D198).
+                if (value instanceof Float f) {
+                    out.putInt(Float.floatToIntBits(f));
+                } else if (value instanceof Vector4fc c) {
+                    out.putInt(Float.floatToIntBits(c.x())).putInt(Float.floatToIntBits(c.y())).putInt(Float.floatToIntBits(c.z())).putInt(Float.floatToIntBits(c.w()));
+                } else if (value instanceof Vector3fc c) {
+                    out.putInt(Float.floatToIntBits(c.x())).putInt(Float.floatToIntBits(c.y())).putInt(Float.floatToIntBits(c.z()));
                 } else {
                     out.put((byte) ((Boolean) value ? 1 : 0));
                 }
             }
         }
         return Result.ok(new JsonObject(), out.array());
+    }
+
+    // The bytes an attribute's value takes: a float's or an angle's 4, an RGB colour's 12 and an ARGB
+    // one's 16, a boolean's 1, and 0 for a type the probe doesn't write (CAL-849).
+    private static int width(EnvironmentAttribute<?> a) {
+        if (a.type() == AttributeTypes.FLOAT || a.type() == AttributeTypes.ANGLE_DEGREES) {
+            return 4;
+        }
+        if (a.type() == AttributeTypes.RGB_COLOR) {
+            return 12;
+        }
+        if (a.type() == AttributeTypes.ARGB_COLOR) {
+            return 16;
+        }
+        return a.type() == AttributeTypes.BOOLEAN ? 1 : 0;
     }
 
     private static Identifier identifier(String text, String what) {

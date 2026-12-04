@@ -14,9 +14,9 @@
 /// the same for the rest of the tick once it's asked for, as `ValueSampler` keeps it, until
 /// `invalidate` starts the next.
 ///
-/// Calcite evaluates the float and boolean attributes, and the moon's phase, which local difficulty
-/// reads (CAL-156). The others are colors, angles, sounds and the like, which the client works out
-/// from the same data.
+/// Calcite evaluates every attribute, as a loot table's `environment_attribute_check` may ask for
+/// any of them (CAL-849): the server itself reads the floats, the booleans, the moon's phase, the
+/// villagers' activities, the bed rules, the eyeblossoms' tri-state and the clouds' colour.
 module world.environment
 
 import math.mth.{SinTable}
@@ -25,28 +25,54 @@ import resources.identifier.{Identifier}
 import std.java.math.{pow, sin}
 import world.clocks.{Clocks}
 
-/// An attribute's kind, of those Calcite evaluates: a float, a boolean, the moon's phase, by its
-/// place in `MoonPhase`'s order, `full_moon` first, or a villager's activity, by `world.brain`'s
-/// numbering, `activity_names`, each of which only overrides and steps from one keyframe to the
-/// next, as `ofNotInterpolated` has it (CAL-160); or a bed's rule, `BedRule`, the same, by its
-/// place among the rules the environment read, `rule_of` (D574).
-/// An ARGB colour is evaluated for its alpha alone, from 0 to 1, `Kind.Alpha`, as `isInClouds`
-/// reads `visual/cloud_color`'s (CAL-620).
+/// An attribute's kind, `AttributeTypes`: a float, an angle in degrees among them, whose
+/// keyframes, weather and modifiers are a float's (`ofDegrees` only eases the client's partial
+/// ticks), or a boolean; the moon's phase, by its place in `MoonPhase`'s order, `full_moon` first,
+/// or a villager's activity, by `world.brain`'s numbering, `activity_names`, each of which only
+/// overrides and steps from one keyframe to the next, as `ofNotInterpolated` has it (CAL-160); a
+/// bed's rule, `BedRule`, the same, by its place among the values the environment read,
+/// `rule_of` (D574); an RGB colour, `Vector3fc`, or an ARGB one, `Vector4fc`, in `Value`'s `r`,
+/// `g` and `b`, an ARGB's alpha in `number`, as `isInClouds` reads `visual/cloud_color`'s
+/// (CAL-620); a `TriState`, 0 for `DEFAULT`, 1 for `TRUE` and 2 for `FALSE` (CAL-380); a particle,
+/// background music or ambient sounds, `Data`, kept as a bed rule is; the ambient particles, a
+/// list that `append` joins and keyframes cross-fade, `Particles`, worked out by `particles`; and
+/// the natural spawns, `Spawns`, which no check equals, as `MobSpawnSettings` has no `equals`
+/// (CAL-849).
 pub enum Kind {
     Float
     Boolean
     Phase
     Activity
     Rule
-    Alpha
+    Rgb
+    Argb
+    Tri
+    Data
+    Particles
+    Spawns
 }
 
 /// An attribute's value, or what a modifier takes: a float, with the alpha that `alpha_blend`
-/// blends by, or a boolean.
+/// blends by; a boolean; a colour's red, green and blue, from 0 to 1, with an ARGB's alpha as its
+/// number; or what `blend_to_gray` takes, its brightness as `r` and its factor as `g`.
 pub struct Value {
     pub number: f32 = 0.0f32
     pub alpha: f32 = 1.0f32
     pub flag: bool = false
+    pub r: f32 = 0.0f32
+    pub g: f32 = 0.0f32
+    pub b: f32 = 0.0f32
+}
+
+/// An attribute as a roll reads it where it is, `getValue(context, attribute)` (CAL-849): its full
+/// name and kind, its value, and, for a bed rule, a particle, music or sounds, the value as its
+/// codec read it, `Tag.End` for the attribute's default, or the ambient particles as a list of
+/// them.
+pub struct Reading {
+    pub name: String
+    pub kind: Kind
+    pub value: Value = Value()
+    pub data: Tag
 }
 
 // What a layer does to the value so far: `AttributeModifier`'s operations on floats and
@@ -66,6 +92,7 @@ enum Op {
     Nor
     Xor
     Xnor
+    Append
 }
 
 // `CubicBezier.CubicCurve`: `((a t + b) t + c) t`, from a curve's two inner controls.
@@ -166,8 +193,9 @@ pub struct Environment {
     rules: List<Tag> = List<Tag>()
 }
 
-// Each float and boolean attribute: its name, whether it's a float, its default, and its range,
-// where it has one, as `EnvironmentAttributes` registers them.
+// Each attribute: its name, its kind, its default, and its range, where it has one, as
+// `EnvironmentAttributes` registers them. A colour's default is `color_default`'s, and a bed
+// rule's, a particle's, music's, sounds' and the ambient particles' is 0, none read.
 fn catalog() -> List<(String, Kind, f32, bool, f32, f32)> {
     let inf = f32.INFINITY
     let f = Kind.Float
@@ -182,8 +210,8 @@ fn catalog() -> List<(String, Kind, f32, bool, f32, f32)> {
         ("minecraft:visual/cloud_fog_end_distance", f, 2048.0f32, true, 0.0f32, inf),
         ("minecraft:visual/water_fog_start_distance", f, -8.0f32, false, 0.0f32, 0.0f32),
         ("minecraft:visual/water_fog_end_distance", f, 96.0f32, true, 0.0f32, inf),
-        // Its alpha alone; the default, ARGB 0, has none (CAL-620).
-        ("minecraft:visual/cloud_color", Kind.Alpha, 0.0f32, false, 0.0f32, 0.0f32),
+        // ARGB 0, with no alpha, by default (CAL-620).
+        ("minecraft:visual/cloud_color", Kind.Argb, 0.0f32, false, 0.0f32, 0.0f32),
         ("minecraft:visual/cloud_height", f, 192.33f32, false, 0.0f32, 0.0f32),
         // An angle in degrees, whose keyframes and modifiers are a float's (CAL-130).
         ("minecraft:visual/sun_angle", f, 0.0f32, false, 0.0f32, 0.0f32),
@@ -215,8 +243,23 @@ fn catalog() -> List<(String, Kind, f32, bool, f32, f32)> {
         // `CAN_SLEEP_WHEN_DARK` and `DESTROY_ON_LEAVE`, each its attribute's default, 0 (D574).
         ("minecraft:gameplay/bed_rule", r, 0.0f32, false, 0.0f32, 0.0f32),
         ("minecraft:gameplay/straw_bed_rule", r, 0.0f32, false, 0.0f32, 0.0f32),
-        // A tri-state, `DEFAULT` where nothing sets it, read as a boolean with `layered` (CAL-380).
-        ("minecraft:gameplay/eyeblossom_open", b, 0.0f32, false, 0.0f32, 0.0f32),
+        // A tri-state, `DEFAULT` by default (CAL-380).
+        ("minecraft:gameplay/eyeblossom_open", Kind.Tri, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:visual/fog_color", Kind.Rgb, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:visual/water_fog_color", Kind.Rgb, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:visual/sky_color", Kind.Rgb, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:visual/sunrise_sunset_color", Kind.Argb, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:visual/block_light_tint", Kind.Rgb, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:visual/sky_light_color", Kind.Rgb, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:visual/night_vision_color", Kind.Rgb, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:visual/ambient_light_color", Kind.Rgb, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:visual/moon_angle", f, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:visual/star_angle", f, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:visual/default_dripstone_particle", Kind.Data, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:visual/ambient_particles", Kind.Particles, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:audio/background_music", Kind.Data, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:audio/ambient_sounds", Kind.Data, 0.0f32, false, 0.0f32, 0.0f32),
+        ("minecraft:gameplay/natural_mob_spawns", Kind.Spawns, 0.0f32, false, 0.0f32, 0.0f32),
     ]
 }
 
@@ -403,8 +446,30 @@ pub fn moon_phase_names() -> List<String> {
 
 // What the rain does to the attribute `name`, and what the thunder does, as `WeatherAttributes`
 // has them. The sky's light blends towards 4, the sky light factor towards 0.24, the stars go
-// out, and bees stay in their hives.
+// out, and bees stay in their hives. The sky and the clouds blend to gray, the fog and the
+// sunrise darken, `colorFromFloat(1, 0.5, 0.5, 0.6)` and `(1, 0.25, 0.25, 0.3)`, and the sky's
+// light blends towards the night's, `NIGHT_SKY_LIGHT_COLOR` (CAL-849).
 fn weather_changes(name: String) -> (Change?, Change?) {
+    if name == "minecraft:visual/sky_color" {
+        return (some(to_gray(0.6f32, 0.75f32)), some(to_gray(0.24f32, 0.94f32)))
+    }
+    if name == "minecraft:visual/cloud_color" {
+        return (some(to_gray(0.24f32, 0.5f32)), some(to_gray(0.095f32, 0.94f32)))
+    }
+    if name == "minecraft:visual/fog_color" or name == "minecraft:visual/sunrise_sunset_color" {
+        // `vector3fFromRGB24` of the colour for the fog, `vector4fFromARGB32` for the sunrise,
+        // whose alpha is 1.
+        let rain = argb32(color_from_float(1.0f32, 0.5f32, 0.5f32, 0.6f32))
+        let thunder = argb32(color_from_float(1.0f32, 0.25f32, 0.25f32, 0.3f32))
+        return (some(Change { op: Op.Multiply, argument: rain }), some(Change { op: Op.Multiply, argument: thunder }))
+    }
+    if name == "minecraft:visual/sky_light_color" {
+        // `ARGB.color(alpha, NIGHT_SKY_LIGHT_COLOR)`, its alpha `as8BitChannel`.
+        let night = color_from_float(1.0f32, 0.48f32, 0.48f32, 1.0f32) & 0xffffff
+        let rain = argb32(as_8_bit(0.3125f32) << 24 | night)
+        let thunder = argb32(as_8_bit(0.52734375f32) << 24 | night)
+        return (some(Change { op: Op.AlphaBlend, argument: rain }), some(Change { op: Op.AlphaBlend, argument: thunder }))
+    }
     if name == "minecraft:gameplay/sky_light_level" {
         return (some(blend(4.0f32, 0.3125f32)), some(blend(4.0f32, 0.52734375f32)))
     }
@@ -424,6 +489,48 @@ fn weather_changes(name: String) -> (Change?, Change?) {
 
 fn blend(value: f32, alpha: f32) -> Change {
     return Change { op: Op.AlphaBlend, argument: Value { number: value, alpha: alpha } }
+}
+
+fn to_gray(brightness: f32, factor: f32) -> Change {
+    return Change { op: Op.BlendToGray, argument: Value { r: brightness, g: factor } }
+}
+
+// The default of the colour attribute `name`, as an ARGB int, `vector3fFromRGB24` or
+// `vector4fFromARGB32` of it.
+fn color_default(name: String) -> i32 {
+    if name == "minecraft:visual/water_fog_color" {
+        return -16448205
+    }
+    if name == "minecraft:visual/block_light_tint" {
+        return -10100
+    }
+    if name == "minecraft:visual/sky_light_color" {
+        return -1
+    }
+    if name == "minecraft:visual/night_vision_color" {
+        return -6710887
+    }
+    return 0
+}
+
+// `ARGB.as8BitChannel`: `Mth.floor(value * 255)`.
+fn as_8_bit(v: f32) -> i32 {
+    return i32.saturate((v * 255.0f32).floor())
+}
+
+// `ARGB.colorFromFloat`.
+fn color_from_float(a: f32, r: f32, g: f32, b: f32) -> i32 {
+    return as_8_bit(a) << 24 | as_8_bit(r) << 16 | as_8_bit(g) << 8 | as_8_bit(b)
+}
+
+// `ARGB.vector4fFromARGB32` of `c`, its alpha in `number`; `vector3fFromRGB24` is the same but
+// for the alpha, which an RGB colour doesn't read. Each channel is `from8BitChannel`, over 255.
+fn argb32(c: i32) -> Value {
+    return Value { r: channel(c, 16), g: channel(c, 8), b: channel(c, 0), number: channel(c, 24) }
+}
+
+fn channel(c: i32, shift: i32) -> f32 {
+    return f32.nearest((c >> shift) & 255) / 255.0f32
 }
 
 impl Environment {
@@ -448,7 +555,12 @@ impl Environment {
         var sines = false
         var rules = List<Tag>()
         for (name, kind, default, range, min, max) in catalog() {
-            let base = if kind == Kind.Boolean { Value { flag: default != 0.0f32 } } else { Value { number: default } }
+            let base = if kind == Kind.Boolean { Value { flag: default != 0.0f32 } } else if kind == Kind.Rgb or kind == Kind.Argb { argb32(color_default(name)) } else { Value { number: default } }
+            if kind == Kind.Spawns {
+                // Never read: no check equals its value.
+                samplers.push(Sampler { name: name.copy(), kind: kind, base: base, range: range, min: min, max: max, layers: List<Layer>() })
+                continue
+            }
             var layers = List<Layer>()
             let entry = field(attributes, name)
             if entry != Tag.End {
@@ -603,16 +715,410 @@ impl Environment {
     pub fn flag(mut self, at: usize, clocks: Clocks, rain: f32, thunder: f32) -> bool {
         return self.value(at, clocks, rain, thunder).flag
     }
+
+    /// The attribute at `at` as a roll reads it (CAL-849): at a place in the biome whose
+    /// attributes are `biome`, `value_at`, or the dimension's, `value`, where that's none; a bed
+    /// rule's, a particle's, music's or sounds' value as its codec read it, and the ambient
+    /// particles as `particles` works them out.
+    pub fn reading(mut self, at: usize, biome: Tag?, clocks: Clocks, rain: f32, thunder: f32) -> Reading {
+        let kind = self.samplers[at].kind
+        let name = self.samplers[at].name.copy()
+        if kind == Kind.Particles {
+            return Reading { name: name, kind: kind, data: Tag.List(self.particles(at, biome, clocks)) }
+        }
+        let v = match biome {
+            some(b) => self.value_at(at, b, clocks, rain, thunder),
+            none => self.value(at, clocks, rain, thunder),
+        }
+        let data = if kind == Kind.Rule or kind == Kind.Data { self.rule_of(v) } else { Tag.End }
+        return Reading { name: name, kind: kind, value: v, data: data }
+    }
+
+    /// The ambient particles at `at` at a place in the biome whose attributes are `biome`, or the
+    /// dimension's where that's none, each `{particle, probability}` as their codec reads them
+    /// (CAL-849): its layers as `value_at` takes them, an `append` joining its list after the
+    /// value's, `ListModifier.Append`, and a keyframe's lists cross-faded towards the next,
+    /// `ofListCrossFade`, the first's probabilities scaled down as the second's are scaled up.
+    /// The weather doesn't change them.
+    pub fn particles(mut self, at: usize, biome: Tag?, clocks: Clocks) -> List<Tag> {
+        let kind = self.samplers[at].kind
+        var biome_layer: (Op, Value)? = none
+        if let b = biome {
+            let entry = field(b, self.samplers[at].name)
+            if entry != Tag.End {
+                biome_layer = some(entry_of(entry, kind, mut self.rules))
+            }
+        }
+        var v = List<Tag>()
+        for layer in self.samplers[at].layers {
+            match layer {
+                Layer.Constant { .. } => {},
+                _ => {
+                    if let (op, argument) = biome_layer.take() {
+                        v = joined(op, v, self.listed(argument))
+                    }
+                },
+            }
+            match layer {
+                Layer.Constant { op, argument } => {
+                    v = joined(op, v, self.listed(argument))
+                },
+                Layer.Timed(track) => {
+                    let (from, to, eased) = segment_at(track, clocks, self.table)
+                    let argument = match eased {
+                        some(e) => cross_faded(e, self.listed(from), self.listed(to)),
+                        none => self.listed(from),
+                    }
+                    v = joined(track.op, v, argument)
+                },
+                Layer.Weather { .. } => {},
+            }
+        }
+        if let (op, argument) = biome_layer.take() {
+            v = joined(op, v, self.listed(argument))
+        }
+        return v
+    }
+
+    // The list of ambient particles `v` stands for, its place in `rules`, none for 0.
+    fn listed(self, v: Value) -> List<Tag> {
+        let at = i64.saturate(v.number)
+        if at < 1 or at > i64.wrap(self.rules.len()) {
+            return List<Tag>()
+        }
+        return match self.rules[usize.wrap(at - 1)] {
+            Tag.List(items) => items.copy(),
+            _ => List<Tag>(),
+        }
+    }
 }
 
-// `modifier.apply(value, argument)`: the moon's phase, an activity and a bed rule are only ever
-// overridden.
-fn apply(kind: Kind, op: Op, v: Value, a: Value) -> Value {
-    if kind == Kind.Phase or kind == Kind.Activity or kind == Kind.Rule {
-        return a
+// `override`'s list, or `append`'s: the argument after the value, either alone where the other's
+// empty.
+fn joined(op: Op, value: own List<Tag>, argument: own List<Tag>) -> List<Tag> {
+    if op != Op.Append or value.is_empty() {
+        return argument
     }
-    if kind == Kind.Alpha {
-        return Value { number: alpha_applied(op, v.number, a.number) }
+    var out = value
+    for a in argument {
+        out.push(a.copy())
+    }
+    return out
+}
+
+// `ofListCrossFade` at `alpha`: `from` where it's 0, `to` where it's 1, and else each of `from`'s
+// with its probability times `1 - alpha`, then each of `to`'s times `alpha`.
+fn cross_faded(alpha: f32, from: own List<Tag>, to: own List<Tag>) -> List<Tag> {
+    if alpha == 0.0f32 {
+        return from
+    }
+    if alpha == 1.0f32 {
+        return to
+    }
+    var out = List<Tag>()
+    for p in from {
+        out.push(scaled_particle(p, 1.0f32 - alpha))
+    }
+    for p in to {
+        out.push(scaled_particle(p, alpha))
+    }
+    return out
+}
+
+// `new AmbientParticle(p.particle(), p.probability() * alpha)`.
+fn scaled_particle(p: Tag, alpha: f32) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("particle"), field(p, String("particle")))
+    fields.insert(String("probability"), Tag.Float(number_of(field(p, String("probability"))) * alpha))
+    return Tag.Compound(fields)
+}
+
+/// Whether `value`, as the attribute's codec reads it, is what the attribute is as `r` reads it,
+/// `EnvironmentAttributeCheck.test`'s `equals` (CAL-849): a float by its bits, as `Float.equals`
+/// compares them, every NaN alike and -0 not 0; a boolean, a tri-state, the moon's phase or an
+/// activity by its constant; a colour by each channel's bits, `Vector3f.equals` and
+/// `Vector4f.equals`; a bed rule, music and sounds field by field, as their records compare,
+/// sounds by their holders, an ID or a sound written out; a particle only where it's a simple
+/// one of the same type or a record of the same fields, as the other particles' options have no
+/// `equals` and a read one is a new object; the ambient particles each in turn; and the natural
+/// spawns never.
+pub fn reading_matches(r: Reading, value: Tag) -> bool {
+    let v = r.value
+    return match r.kind {
+        Kind.Float => float_bits(number_of(value)) == float_bits(v.number),
+        Kind.Boolean => match value {
+            Tag.Byte(b) => (b != 0i8) == v.flag,
+            _ => false,
+        },
+        Kind.Tri => tri_of(value).number == v.number,
+        Kind.Phase => phase_matches(value, v.number),
+        Kind.Activity => activity_matches(value, v.number),
+        Kind.Rgb => {
+            let c = rgb_of(value)
+            float_bits(c.r) == float_bits(v.r) and float_bits(c.g) == float_bits(v.g) and float_bits(c.b) == float_bits(v.b)
+        },
+        Kind.Argb => {
+            let c = argb_of(value)
+            float_bits(c.r) == float_bits(v.r) and float_bits(c.g) == float_bits(v.g) and float_bits(c.b) == float_bits(v.b) and float_bits(c.number) == float_bits(v.number)
+        },
+        Kind.Rule => bed_rules_match(value, if r.data == Tag.End { default_bed_rule(r.name.copy()) } else { r.data.copy() }),
+        Kind.Data => data_matches(r.name.copy(), value, r.data.copy()),
+        Kind.Particles => particle_lists_match(value, r.data.copy()),
+        Kind.Spawns => false,
+    }
+}
+
+/// A float attribute's number as `r` reads it, `toFloat`: a float's or an angle's, none for any
+/// other kind.
+pub fn reading_float(r: Reading) -> f32? {
+    if r.kind == Kind.Float {
+        return some(r.value.number)
+    }
+    return none
+}
+
+// `Float.floatToIntBits`: every NaN as one.
+fn float_bits(v: f32) -> u32 {
+    return if v.is_nan() { 0x7fc00000u32 } else { v.to_bits() }
+}
+
+// `Double.doubleToLongBits`, as `Double.equals` and `Double.compare` compare doubles.
+fn double_bits(v: f64) -> u64 {
+    return if v.is_nan() { 0x7ff8000000000000u64 } else { v.to_bits() }
+}
+
+fn double_of(tag: Tag) -> f64 {
+    return match tag {
+        Tag.Double(v) => v,
+        Tag.Float(v) => f64(v),
+        Tag.Int(v) => f64(v),
+        _ => 0.0,
+    }
+}
+
+fn int_of(tag: Tag) -> i64 {
+    return match tag {
+        Tag.Int(v) => i64(v),
+        Tag.Long(v) => v,
+        Tag.Short(v) => i64(v),
+        Tag.Byte(v) => i64(v),
+        _ => 0i64,
+    }
+}
+
+fn same_double(a: Tag, b: Tag) -> bool {
+    return double_bits(double_of(a)) == double_bits(double_of(b))
+}
+
+fn same_float(a: Tag, b: Tag) -> bool {
+    return float_bits(number_of(a)) == float_bits(number_of(b))
+}
+
+// An ID with `minecraft:` where it has no namespace.
+fn full_id(tag: Tag) -> String {
+    let Tag.Str(s) = tag else return String()
+    return if s.contains(":") { s.copy() } else { "minecraft:{s}" }
+}
+
+fn phase_matches(value: Tag, number: f32) -> bool {
+    let Tag.Str(name) = value else return false
+    let names = moon_phase_names()
+    for i in 0..names.len() {
+        if names[i] == name {
+            return f32.nearest(i32.wrap(i)) == number
+        }
+    }
+    return false
+}
+
+fn activity_matches(value: Tag, number: f32) -> bool {
+    let Tag.Str(name) = value else return false
+    let bare = if name.starts_with("minecraft:") { name[10..].copy() } else { name.copy() }
+    let names = activity_names()
+    for i in 0..names.len() {
+        if names[i] == bare {
+            return f32.nearest(i32.wrap(i)) == number
+        }
+    }
+    return false
+}
+
+// `BedRule.CAN_SLEEP_WHEN_DARK`, `bed_rule`'s default, or `DESTROY_ON_LEAVE`, `straw_bed_rule`'s,
+// as the codec reads them.
+fn default_bed_rule(name: String) -> Tag {
+    var message = JavaHashMap<String, Tag>()
+    message.insert(String("translate"), Tag.Str(String("block.minecraft.bed.no_sleep")))
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("can_sleep"), Tag.Str(String("when_dark")))
+    if name == "minecraft:gameplay/straw_bed_rule" {
+        fields.insert(String("can_set_spawn"), Tag.Str(String("never")))
+        fields.insert(String("destroy_on_leave"), Tag.Byte(1i8))
+    } else {
+        fields.insert(String("can_set_spawn"), Tag.Str(String("always")))
+    }
+    fields.insert(String("error_message"), Tag.Compound(message))
+    return Tag.Compound(fields)
+}
+
+// `BedRule`'s `equals`: its rules, its two flags, false where they aren't given, and its message,
+// if it has one, as the text codec read it.
+fn bed_rules_match(a: Tag, b: Tag) -> bool {
+    return (field(a, String("can_sleep")) == field(b, String("can_sleep"))
+        and field(a, String("can_set_spawn")) == field(b, String("can_set_spawn"))
+        and int_of(field(a, String("destroy_on_use"))) == int_of(field(b, String("destroy_on_use")))
+        and int_of(field(a, String("destroy_on_leave"))) == int_of(field(b, String("destroy_on_leave")))
+        and field(a, String("error_message")) == field(b, String("error_message")))
+}
+
+// A particle, music or sounds attribute's value `actual`, `Tag.End` for its default, equal to
+// `value`.
+fn data_matches(name: String, value: Tag, actual: Tag) -> bool {
+    if name == "minecraft:visual/default_dripstone_particle" {
+        var dripping = JavaHashMap<String, Tag>()
+        dripping.insert(String("type"), Tag.Str(String("minecraft:dripping_dripstone_water")))
+        return particles_match(value, if actual == Tag.End { Tag.Compound(dripping) } else { actual.copy() })
+    }
+    if name == "minecraft:audio/background_music" {
+        return music_kinds_match(value, actual)
+    }
+    return sounds_match(value, actual)
+}
+
+// `ParticleOptions`' `equals`: a `SimpleParticleType` is one object, and so equal to itself; the
+// records `GeyserParticleOptions`, `GeyserBaseParticleOptions`, `SculkChargeParticleOptions` and
+// `TrailParticleOption` compare their fields; any other type's options, a class without
+// `equals`, equal no other read.
+fn particles_match(a: Tag, b: Tag) -> bool {
+    let kind = full_id(field(a, String("type")))
+    if kind != full_id(field(b, String("type"))) {
+        return false
+    }
+    if kind == "minecraft:geyser" or kind == "minecraft:geyser_plume" {
+        return int_of(field(a, String("water_blocks"))) == int_of(field(b, String("water_blocks")))
+    }
+    if kind == "minecraft:geyser_base" or kind == "minecraft:geyser_poof" {
+        return int_of(field(a, String("water_blocks"))) == int_of(field(b, String("water_blocks"))) and same_float(field(a, String("burst_impulse_base")), field(b, String("burst_impulse_base")))
+    }
+    if kind == "minecraft:sculk_charge" {
+        return same_float(field(a, String("roll")), field(b, String("roll")))
+    }
+    if kind == "minecraft:trail" {
+        let (ta, tb) = (field(a, String("target")), field(b, String("target")))
+        let (Tag.List(pa), Tag.List(pb)) = (ta, tb) else return false
+        if pa.len() != 3 or pb.len() != 3 {
+            return false
+        }
+        for i in 0usize..3 {
+            if not same_double(pa[i].copy(), pb[i].copy()) {
+                return false
+            }
+        }
+        return int_of(field(a, String("color"))) == int_of(field(b, String("color"))) and int_of(field(a, String("duration"))) == int_of(field(b, String("duration")))
+    }
+    let options: List<str> = [
+        "block", "block_marker", "falling_dust", "dust_pillar", "block_crumble", "dragon_breath", "dust",
+        "dust_color_transition", "effect", "instant_effect", "entity_effect", "tinted_leaves", "flash", "item",
+        "vibration", "shriek",
+    ]
+    for o in options {
+        if kind == "minecraft:{o}" {
+            return false
+        }
+    }
+    return true
+}
+
+// The ambient particles' lists, each `AmbientParticle` equal in turn, its particle and its
+// probability.
+fn particle_lists_match(a: Tag, b: Tag) -> bool {
+    let (Tag.List(la), Tag.List(lb)) = (a.copy(), b.copy()) else return false
+    if la.len() != lb.len() {
+        return false
+    }
+    for i in 0..la.len() {
+        if not particles_match(field(la[i].copy(), String("particle")), field(lb[i].copy(), String("particle"))) {
+            return false
+        }
+        if not same_float(field(la[i].copy(), String("probability")), field(lb[i].copy(), String("probability"))) {
+            return false
+        }
+    }
+    return true
+}
+
+// A sound's holder: a registered one by its ID, the same object for the same ID, or one written
+// out, `Holder.Direct`, by its `SoundEvent`, its ID and its range, if it has one.
+fn sounds_same(a: Tag, b: Tag) -> bool {
+    return match (a.copy(), b.copy()) {
+        (Tag.Str(_), Tag.Str(_)) => full_id(a.copy()) == full_id(b.copy()),
+        (Tag.Compound(_), Tag.Compound(_)) => {
+            let (ra, rb) = (field(a, String("range")), field(b, String("range")))
+            full_id(field(a, String("sound_id"))) == full_id(field(b, String("sound_id"))) and (ra == Tag.End) == (rb == Tag.End) and (ra == Tag.End or same_float(ra, rb))
+        },
+        _ => false,
+    }
+}
+
+// `BackgroundMusic`'s `equals`: each of its three `Optional<Music>`.
+fn music_kinds_match(a: Tag, b: Tag) -> bool {
+    for k in ["default", "creative", "underwater"] {
+        let (ma, mb) = (field(a, String(k)), field(b, String(k)))
+        if (ma == Tag.End) != (mb == Tag.End) {
+            return false
+        }
+        if ma != Tag.End and not (sounds_same(field(ma, String("sound")), field(mb, String("sound")))
+            and int_of(field(ma, String("min_delay"))) == int_of(field(mb, String("min_delay")))
+            and int_of(field(ma, String("max_delay"))) == int_of(field(mb, String("max_delay")))
+            and int_of(field(ma, String("replace_current_music"))) == int_of(field(mb, String("replace_current_music")))) {
+            return false
+        }
+    }
+    return true
+}
+
+// `AmbientSounds`' `equals`: its loop, its mood and its additions, a compact list, one alone or
+// several.
+fn sounds_match(a: Tag, b: Tag) -> bool {
+    let (la, lb) = (field(a, String("loop")), field(b, String("loop")))
+    if (la == Tag.End) != (lb == Tag.End) or (la != Tag.End and not sounds_same(la, lb)) {
+        return false
+    }
+    let (ma, mb) = (field(a, String("mood")), field(b, String("mood")))
+    if (ma == Tag.End) != (mb == Tag.End) {
+        return false
+    }
+    if ma != Tag.End and not (sounds_same(field(ma, String("sound")), field(mb, String("sound")))
+        and int_of(field(ma, String("tick_delay"))) == int_of(field(mb, String("tick_delay")))
+        and int_of(field(ma, String("block_search_extent"))) == int_of(field(mb, String("block_search_extent")))
+        and same_double(field(ma, String("offset")), field(mb, String("offset")))) {
+        return false
+    }
+    let (xa, xb) = (additions(field(a, String("additions"))), additions(field(b, String("additions"))))
+    if xa.len() != xb.len() {
+        return false
+    }
+    for i in 0..xa.len() {
+        if not sounds_same(field(xa[i].copy(), String("sound")), field(xb[i].copy(), String("sound"))) or not same_double(field(xa[i].copy(), String("tick_chance")), field(xb[i].copy(), String("tick_chance"))) {
+            return false
+        }
+    }
+    return true
+}
+
+fn additions(tag: Tag) -> List<Tag> {
+    return match tag {
+        Tag.List(items) => items.copy(),
+        Tag.Compound(_) => [tag.copy()],
+        _ => List<Tag>(),
+    }
+}
+
+// `modifier.apply(value, argument)`: a float's and a boolean's library, a colour's
+// (`color_applied`); the moon's phase, an activity, a bed rule, a tri-state and the values kept as
+// their tags are only ever overridden, and the ambient particles' `append` is `particles`'.
+fn apply(kind: Kind, op: Op, v: Value, a: Value) -> Value {
+    if kind == Kind.Rgb or kind == Kind.Argb {
+        return color_applied(kind == Kind.Argb, op, v, a)
     }
     if kind == Kind.Boolean {
         let (x, y) = (v.flag, a.flag)
@@ -626,6 +1132,9 @@ fn apply(kind: Kind, op: Op, v: Value, a: Value) -> Value {
             _ => y,
         } }
     }
+    if kind != Kind.Float {
+        return a
+    }
     let (x, y) = (v.number, a.number)
     return Value { number: match op {
         Op.AlphaBlend => lerp(a.alpha, x, y),
@@ -636,6 +1145,62 @@ fn apply(kind: Kind, op: Op, v: Value, a: Value) -> Value {
         Op.Maximum => java_max(x, y),
         _ => y,
     } }
+}
+
+// What a colour modifier does to `v` with the argument `a`, an ARGB colour's where `argb`,
+// `ColorModifier` (CAL-849): `alpha_blend`, `ARGB.alphaBlend`, an RGB colour lerped towards the
+// argument's by its alpha, `Vector3f.lerp`, an ARGB one blended by both alphas; `add` and
+// `subtract`, `addRgb` and `subtractRgb`, each channel kept from 0 to 1, the alpha left; `multiply`,
+// every channel, the alpha too for an ARGB colour; `blend_to_gray`, the colour lerped by the
+// factor towards its gray, `greyscale`, scaled by the brightness and kept from 0 to 1,
+// `scaleRGB`. JOML's `fma`s are plain products and sums, as `math.joml` has them.
+fn color_applied(argb: bool, op: Op, v: Value, a: Value) -> Value {
+    if op == Op.AlphaBlend {
+        let source = a.number
+        if argb {
+            if source == 1.0f32 {
+                return a
+            }
+            if source == 0.0f32 {
+                return v
+            }
+            let alpha = source + v.number * (1.0f32 - source)
+            return Value { r: blend_channel(alpha, source, v.r, a.r), g: blend_channel(alpha, source, v.g, a.g), b: blend_channel(alpha, source, v.b, a.b), number: alpha }
+        }
+        if source == 0.0f32 {
+            return v
+        }
+        return Value { r: lerp(source, v.r, a.r), g: lerp(source, v.g, a.g), b: lerp(source, v.b, a.b), number: v.number }
+    }
+    if op == Op.Add {
+        return Value { r: java_min(v.r + a.r, 1.0f32), g: java_min(v.g + a.g, 1.0f32), b: java_min(v.b + a.b, 1.0f32), number: v.number }
+    }
+    if op == Op.Subtract {
+        return Value { r: java_max(v.r - a.r, 0.0f32), g: java_max(v.g - a.g, 0.0f32), b: java_max(v.b - a.b, 0.0f32), number: v.number }
+    }
+    if op == Op.Multiply {
+        // `ARGB.multiply`, which gives one side back where the other is white, the same floats.
+        return Value { r: v.r * a.r, g: v.g * a.g, b: v.b * a.b, number: if argb { v.number * a.number } else { v.number } }
+    }
+    if op == Op.BlendToGray {
+        let gray = v.r * 0.3f32 + v.g * 0.59f32 + v.b * 0.11f32
+        // `Math.clamp(float, float, float)`: `Math.min(max, Math.max(value, min))`.
+        let scaled = java_min(1.0f32, java_max(gray * a.r, 0.0f32))
+        let factor = a.g
+        return Value { r: lerp(factor, v.r, scaled), g: lerp(factor, v.g, scaled), b: lerp(factor, v.b, scaled), number: if argb { lerp(factor, v.number, v.number) } else { v.number } }
+    }
+    return a
+}
+
+// `ARGB.alphaBlendChannel` in floats.
+fn blend_channel(alpha: f32, source_alpha: f32, destination: f32, source: f32) -> f32 {
+    return (source * source_alpha + destination * (alpha - source_alpha)) / alpha
+}
+
+// Each of a colour's channels lerped, its alpha with them, `ARGB.srgbLerp`, `Vector4f.lerp`; and
+// what `blend_to_gray` takes, `BlendToGray.lerp`.
+fn color_lerp(alpha: f32, from: Value, to: Value) -> Value {
+    return Value { r: lerp(alpha, from.r, to.r), g: lerp(alpha, from.g, to.g), b: lerp(alpha, from.b, to.b), number: lerp(alpha, from.number, to.number) }
 }
 
 // The weather's layer, as `WeatherAttributes.addLayer`'s does it: the rain's change by how much
@@ -657,16 +1222,29 @@ fn weathered(kind: Kind, v: Value, on_rain: Change?, on_thunder: Change?, rain: 
     return out
 }
 
-// `AttributeType.stateChangeLerp`: `Mth.lerp` for a float, `ofStep(0)` for a boolean.
+// `AttributeType.stateChangeLerp`: `Mth.lerp` for a float, `srgbLerp` for a colour, `ofStep(0)`
+// for a boolean.
 fn state_lerp(kind: Kind, alpha: f32, from: Value, to: Value) -> Value {
-    if kind == Kind.Float or kind == Kind.Alpha {
+    if kind == Kind.Float {
         return Value { number: lerp(alpha, from.number, to.number) }
+    }
+    if kind == Kind.Rgb or kind == Kind.Argb {
+        return color_lerp(alpha, from, to)
     }
     return if alpha >= 0.0f32 { to } else { from }
 }
 
 // `KeyframeTrackSampler.sample` at the track's clock's ticks.
 fn sample(track: Track, clocks: Clocks, kind: Kind, table: SinTable?) -> Value {
+    let (from, to, eased) = segment_at(track, clocks, table)
+    let e = eased else return from
+    return keyframe_lerp(kind, track.op, e, from, to)
+}
+
+// Where the track is at its clock's ticks: its segment's two keyframes and how far from the
+// first to the second it is, eased, or none where it's at or past either end, that end given
+// twice.
+fn segment_at(track: Track, clocks: Clocks, table: SinTable?) -> (Value, Value, f32?) {
     var ticks = clocks.total_ticks(track.clock)
     if let p = track.period {
         // `Math.floorMod(long, int)`.
@@ -682,22 +1260,25 @@ fn sample(track: Track, clocks: Clocks, kind: Kind, table: SinTable?) -> Value {
     }
     let s = track.segments[at]
     if ticks <= i64(s.from_ticks) {
-        return s.from
+        return (s.from, s.from, none)
     }
     if ticks >= i64(s.to_ticks) {
-        return s.to
+        return (s.to, s.to, none)
     }
     // `(float)(ticks - from) / (float)(to - from)`, a `long` and an `int` each rounded to a float.
     let alpha = f32.nearest(ticks - i64(s.from_ticks)) / f32.nearest(s.to_ticks.wrapping_sub(s.from_ticks))
-    let eased = ease(s.ease, alpha, table)
-    return keyframe_lerp(kind, track.op, eased, s.from, s.to)
+    return (s.from, s.to, some(ease(s.ease, alpha, table)))
 }
 
 // `modifier.argumentKeyframeLerp`: a float's `Mth.lerp`, of the value and the alpha both for
-// `alpha_blend`, and for a boolean or the moon's phase the value it's from until the easing
-// reaches 1, as `ofConstant`, the boolean type's `keyframeLerp` and `ofStep(1)` all are.
+// `alpha_blend`, a colour's `color_lerp`, whatever its modifier takes, and for a boolean or the
+// moon's phase the value it's from until the easing reaches 1, as `ofConstant`, the boolean
+// type's `keyframeLerp` and `ofStep(1)` all are.
 fn keyframe_lerp(kind: Kind, op: Op, alpha: f32, from: Value, to: Value) -> Value {
-    if kind != Kind.Float and kind != Kind.Alpha {
+    if kind == Kind.Rgb or kind == Kind.Argb {
+        return color_lerp(alpha, from, to)
+    }
+    if kind != Kind.Float {
         return if alpha >= 1.0f32 { to } else { from }
     }
     if op == Op.AlphaBlend {
@@ -739,22 +1320,28 @@ fn java_max(a: f32, b: f32) -> f32 {
 }
 
 // What a map's entry does: its value alone overrides, and `{modifier, argument}` names its
-// operation. A bed rule has no modifiers, so its entry is the rule, kept in `rules`.
+// operation. A bed rule, a tri-state and the values kept as tags have no modifiers but
+// `override`, which their codecs have taken away, so their entry is the value, a bed rule's kept
+// in `rules`.
 fn entry_of(entry: Tag, kind: Kind, rules: mut List<Tag>) -> (Op, Value) {
-    if kind == Kind.Rule {
-        return (Op.Override, argument_of(entry, kind, mut rules))
+    if kind == Kind.Rule or kind == Kind.Data or kind == Kind.Tri {
+        return (Op.Override, argument_of(entry, kind, Op.Override, mut rules))
     }
     match field(entry, String("modifier")) {
-        Tag.Str(name) => return (op_named(name), argument_of(field(entry, String("argument")), kind, mut rules)),
-        _ => return (Op.Override, argument_of(entry, kind, mut rules)),
+        Tag.Str(name) => {
+            let op = op_named(name)
+            return (op, argument_of(field(entry, String("argument")), kind, op, mut rules))
+        },
+        _ => return (Op.Override, argument_of(entry, kind, Op.Override, mut rules)),
     }
 }
 
-// A value or an argument as its codec reads it: a float, or `{value, alpha}`, a boolean, the
-// moon's phase by its name, the full moon for another, or a bed rule, put in `rules` where it
-// isn't there already, as a biome's is asked about again and again.
-fn argument_of(tag: Tag, kind: Kind, rules: mut List<Tag>) -> Value {
-    if kind == Kind.Rule {
+// A value or an argument of the modifier `op` as its codec reads it: a float, or `{value,
+// alpha}`, a boolean, the moon's phase by its name, the full moon for another, a tri-state, a
+// colour, or a bed rule, a particle, music, sounds or the ambient particles, put in `rules` where
+// it isn't there already, as a biome's is asked about again and again.
+fn argument_of(tag: Tag, kind: Kind, op: Op, rules: mut List<Tag>) -> Value {
+    if kind == Kind.Rule or kind == Kind.Data or kind == Kind.Particles or kind == Kind.Spawns {
         for i in 0..rules.len() {
             if rules[i] == tag {
                 return Value { number: f32.nearest(i64.wrap(i + 1)) }
@@ -787,8 +1374,19 @@ fn argument_of(tag: Tag, kind: Kind, rules: mut List<Tag>) -> Value {
         }
         return Value { number: 1.0f32 }
     }
-    if kind == Kind.Alpha {
-        return Value { number: alpha_of(tag) }
+    if kind == Kind.Tri {
+        return tri_of(tag)
+    }
+    if kind == Kind.Rgb or kind == Kind.Argb {
+        if op == Op.BlendToGray {
+            return Value { r: number_of(field(tag, String("brightness"))), g: number_of(field(tag, String("factor"))) }
+        }
+        // `ArgbModifier`s take an ARGB colour, `RgbModifier`s an RGB one, and `override` the
+        // attribute's own.
+        if op == Op.AlphaBlend or (kind == Kind.Argb and (op == Op.Multiply or op == Op.Override)) {
+            return argb_of(tag)
+        }
+        return rgb_of(tag)
     }
     if kind == Kind.Boolean {
         return Value { flag: match tag {
@@ -814,38 +1412,59 @@ fn number_of(tag: Tag) -> f32 {
     }
 }
 
-// The alpha of an ARGB colour as `ExtraCodecs.STRING_ARGB_VEC4_COLOR` reads it, `#AARRGGBB`,
-// or `#RRGGBB` with none given, opaque, or an int, from 0 to 1 as `ARGB.vector4fFromARGB32` gives
-// it (CAL-620).
-fn alpha_of(tag: Tag) -> f32 {
-    match tag {
-        Tag.Str(s) => {
-            if s.len() == 9 and s.starts_with("#") {
-                let a = i32.parse_radix(s[1..3], 16) ?? 0
-                return f32.nearest(a) / 255.0f32
-            }
-            return 1.0f32
-        },
-        Tag.Int(v) => return f32.nearest((v >> 24) & 255) / 255.0f32,
-        _ => return 0.0f32,
-    }
+// A `TriState` as its codec reads it, `true` or `false` or `default`, as `Kind.Tri` numbers it.
+fn tri_of(tag: Tag) -> Value {
+    return Value { number: match tag {
+        Tag.Byte(b) => if b != 0i8 { 1.0f32 } else { 2.0f32 },
+        Tag.Str(s) => if s == "true" { 1.0f32 } else if s == "false" { 2.0f32 } else { 0.0f32 },
+        _ => 0.0f32,
+    } }
 }
 
-// What an ARGB modifier does to the alpha `x` with the argument's alpha `y`: `override`'s and
-// `multiply`'s, `ARGB.multiply`; `alpha_blend`'s, `ARGB.alphaBlend`; `add`, `subtract` and
-// `blend_to_gray` change the colour alone (CAL-620).
-fn alpha_applied(op: Op, x: f32, y: f32) -> f32 {
-    return match op {
-        Op.Multiply => x * y,
-        Op.AlphaBlend => if y == 1.0f32 { y } else if y == 0.0f32 { x } else { y + x * (1.0f32 - y) },
-        Op.Add => x,
-        Op.Subtract => x,
-        Op.BlendToGray => x,
-        _ => y,
+// An RGB colour as `ExtraCodecs.STRING_RGB_VEC3_COLOR` reads it: `#rrggbb`, three floats or an
+// int, `vector3fFromRGB24`.
+fn rgb_of(tag: Tag) -> Value {
+    match tag {
+        Tag.Str(s) => return argb32(hex_of(s)),
+        Tag.List(items) => {
+            if items.len() == 3 {
+                return Value { r: number_of(items[0].copy()), g: number_of(items[1].copy()), b: number_of(items[2].copy()) }
+            }
+        },
+        Tag.Int(v) => return argb32(v),
+        _ => {},
     }
+    return Value()
+}
+
+// An ARGB colour as `ExtraCodecs.STRING_ARGB_VEC4_COLOR` reads it: `#aarrggbb`, or `#rrggbb`
+// opaque, four floats, red first, or an int, `vector4fFromARGB32` (CAL-620).
+fn argb_of(tag: Tag) -> Value {
+    match tag {
+        Tag.Str(s) => return argb32(if s.len() == 7 { hex_of(s) | i32.wrap(0xff000000u32) } else { hex_of(s) }),
+        Tag.List(items) => {
+            if items.len() == 4 {
+                return Value { r: number_of(items[0].copy()), g: number_of(items[1].copy()), b: number_of(items[2].copy()), number: number_of(items[3].copy()) }
+            }
+        },
+        Tag.Int(v) => return argb32(v),
+        _ => {},
+    }
+    return Value()
+}
+
+// The digits after a colour's `#`.
+fn hex_of(s: String) -> i32 {
+    if s.len() < 2 {
+        return 0
+    }
+    return i32.wrap(i64.parse_radix(s[1..], 16) ?? 0i64)
 }
 
 fn op_named(name: String) -> Op {
+    if name == "append" {
+        return Op.Append
+    }
     if name == "alpha_blend" {
         return Op.AlphaBlend
     }
@@ -920,7 +1539,7 @@ fn track_of(track: Tag, kind: Kind, period_tag: Tag, clock: i32?, rules: mut Lis
                     Tag.Int(v) => v,
                     _ => 0,
                 }
-                frames.push((t, argument_of(field(f, String("value")), kind, mut rules)))
+                frames.push((t, argument_of(field(f, String("value")), kind, op, mut rules)))
             }
         },
         _ => {},
