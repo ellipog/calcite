@@ -24902,7 +24902,9 @@ impl Network {
             source.cause = o.id
             source.player = o.player
             source.creative = o.creative
-            source.living_cause = o.mob
+            // Living and no player, an armor stand too, `LivingEntity`, which brings a player it
+            // hurts into combat, `shouldEnterCombat` (CAL-716).
+            source.living_cause = o.living != none
             source.mob = o.living
             source.cause_species = o.species
             blame.cause = o.name.copy()
@@ -28942,7 +28944,8 @@ impl Network {
     // effects, are said to be missing where there are any. An arrow no one owns, `arrow`, is its
     // own attacker, `arrow(this, this)` (CAL-465). What it hit that isn't living, as it was,
     // `unliving`, has the weapon's effects done to it where the hit's taken it away (CAL-681).
-    // What a mob wears against an armor stand's arrow, `mob_worn_against_stand` (CAL-702).
+    // What a mob wears against an armor stand's arrow, `mob_worn_against_stand` (CAL-702), and
+    // what a player wears, `player_worn_against` (CAL-716).
     fn arrow_post_attack(mut self, es: own LevelEntities, d: usize, arrow: i32, h: ArrowHit, by: Shooter?, weapon: Tag?, context: LootParams, unliving: HitUnliving?) -> LevelEntities {
         let itself: i32? = match by {
             some(_) => none,
@@ -28976,8 +28979,14 @@ impl Network {
                             some(o) => if o.player != none { o.slot } else { none },
                             none => none,
                         }
+                        // An armor stand's arrow, or another entity's, that its attacker,
+                        // `getEntity` (CAL-716, CAL-718).
+                        let other: i32? = match by {
+                            some(o) => if o.player == none { some(o.id) } else { none },
+                            none => none,
+                        }
                         self.put_entities(d, all)
-                        self.player_worn_against(d, slot, from_player, itself, some(arrow), context, "an arrow")
+                        self.player_worn_against(d, slot, from_player, itself, other, some(arrow), context, "an arrow")
                         all = self.take_entities(d)
                     }
                     all = self.bursts_now(all, d)
@@ -29454,8 +29463,11 @@ impl Network {
     // `effect_on_projectile`, a bolt's cause them, whoever shot it back in their slot meanwhile
     // (CAL-675). Where they shot it themselves, what's for the attacker is done to them, as what's
     // for the victim is, thorns' `damage_entity` caused by them, `self_damage`, and its
-    // `change_item_damage` wearing their slot (CAL-702).
-    fn player_worn_against(mut self, d: usize, t: usize, shooter: usize?, itself: i32?, direct: i32?, context: LootParams, what: str) {
+    // `change_item_damage` wearing their slot (CAL-702). Where an armor stand or another entity
+    // that's no player owns it, `other`, what's for the attacker is done to that, where it's
+    // there: `damage_entity` caused by them, who own what's enchanted, `owner_damages`, the rest
+    // `effect_on_entity`, `change_item_damage` wearing their slot (CAL-716, CAL-718).
+    fn player_worn_against(mut self, d: usize, t: usize, shooter: usize?, itself: i32?, other: i32?, direct: i32?, context: LootParams, what: str) {
         let shared = self.levels[d].world_loot() else return
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
@@ -29489,6 +29501,24 @@ impl Network {
                                 var wearer = self.connections[t].take() else continue
                                 self.on_projectile(d, pid, p.lv, p.what.copy(), mut wearer, at, mut missing)
                                 self.connections[t] = some(wearer)
+                            } else if let o = other {
+                                if let Attacked.ItemDamage(by) = p.what.copy() {
+                                    var wearer = self.connections[t].take() else continue
+                                    self.located_wear(mut wearer, at, truncated(by))
+                                    self.connections[t] = some(wearer)
+                                    continue
+                                }
+                                let es = self.take_entities(d)
+                                if not es.list.contains(o) {
+                                    self.put_entities(d, es)
+                                    continue
+                                }
+                                let wearing = self.player_shooter(t)
+                                let back = match p.what.copy() {
+                                    Attacked.Damage(name, low, high) => self.owner_damages(es, d, o, none, wearing, name, low, high, mut missing),
+                                    kind => self.effect_on_entity(es, d, o, none, p.lv, kind, none, mut missing),
+                                }
+                                self.put_entities(d, back)
                             }
                             continue
                         }
@@ -30802,6 +30832,15 @@ impl Network {
         return back
     }
 
+    // The player in the slot `slot` as what owns a projectile, `shooter_of` (CAL-159), or what
+    // wears or holds an enchanted item, `item.owner()` (CAL-716); none where no one's there.
+    fn player_shooter(self, slot: usize) -> Shooter? {
+        let c = self.connections[slot] else return none
+        let p = c.profile else return none
+        let me = player_brief(c)
+        return some(Shooter { id: c.player.entity_id, player: some((p.id.most, p.id.least)), slot: some(slot), creative: c.player.mode == GameType.Creative, may_build: c.player.abilities.may_build, name: some(self.player_name(p)), weapon: self.weapon_name(held_in(c, 0)), loot: some(me) })
+    }
+
     // What owns an arrow, of the UUID `uuid`, in the level `d`, `getOwner` (CAL-159): a player of
     // the level, or a mob or armor stand of `list`; none where nothing there has it, or something
     // else does.
@@ -30811,8 +30850,7 @@ impl Network {
             if let c = self.connections[slot] {
                 if let p = c.profile {
                     if p.id.most == most and p.id.least == least and in_world(c) {
-                        let me = player_brief(c)
-                        return some(Shooter { id: c.player.entity_id, player: some((most, least)), slot: some(slot), creative: c.player.mode == GameType.Creative, may_build: c.player.abilities.may_build, name: some(self.player_name(p)), weapon: self.weapon_name(held_in(c, 0)), loot: some(me) })
+                        return self.player_shooter(slot)
                     }
                 }
             }
@@ -31673,7 +31711,7 @@ impl Network {
                 // What they wear against the player who owns the charge, thorns hurting them
                 // (CAL-547).
                 if against_player {
-                    self.player_worn_against(d, slot, from_player, none, some(s.id), context.copy(), "a wind charge")
+                    self.player_worn_against(d, slot, from_player, none, none, some(s.id), context.copy(), "a wind charge")
                 }
                 if hurt {
                     let back = self.take_entities(d)
@@ -32150,7 +32188,7 @@ impl Network {
                         }
                         self.connections[slot] = some(con)
                         let itself: i32? = if damage == "unattributed_fireball" { some(s.id) } else { none }
-                        self.player_worn_against(d, slot, from_player, itself, some(s.id), context, "a fireball")
+                        self.player_worn_against(d, slot, from_player, itself, none, some(s.id), context, "a fireball")
                     }
                 } else {
                     self.connections[slot] = some(con)
