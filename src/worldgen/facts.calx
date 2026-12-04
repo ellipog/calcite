@@ -456,6 +456,8 @@ pub struct Facts {
     pub ids: Known
     // The tables, which every copy of these facts shares: each worker has a copy (D220).
     t: Shared<Tables>
+    // The block and fluid tags, which `/reload` binds again, `retagged` (CAL-880).
+    tags: Shared<TagTables>
 }
 
 // What `Facts` knows of each state and block.
@@ -515,10 +517,6 @@ struct Tables {
     containers: BlockSet
     dynamic: BlockSet
     parents: List<u32>
-    tags: Map<String, BlockSet>
-    // Each block tag's blocks in the tag's own order, `HolderSet.Named.contents` (CAL-711).
-    tag_lists: Map<String, List<i32>>
-    fluid_tags: Map<String, u32>
     poi_types: Map<u32, i32>
     // Each block's block entity type, as an index into `entity_names`.
     entity_kinds: Map<u32, u32>
@@ -538,9 +536,6 @@ struct Tables {
     fluid_covers: List<u64>
     face_starts: List<u16>
     face_rects: List<u8>
-    // `FlowingFluid.canHoldAnyFluid`: the blocks that hold liquid, and those fluids wash away, by
-    // the tag `washed_away_by_fluids` (D328).
-    holds: BlockSet
     // The states that move, each as an index into the grids and the starts of their boxes, and
     // each block vanilla offsets by its position.
     moving: Map<u32, usize>
@@ -553,6 +548,50 @@ struct Tables {
     instruments: List<u8>
     instrument_names: List<String>
     instruments_above: u64
+}
+
+// The block and fluid tags as a registry binds them, which every copy of the facts made with them
+// shares, and which `/reload` binds again (CAL-880).
+struct TagTables {
+    tags: Map<String, BlockSet>
+    // Each block tag's blocks in the tag's own order, `HolderSet.Named.contents` (CAL-711).
+    tag_lists: Map<String, List<i32>>
+    fluid_tags: Map<String, u32>
+    // `FlowingFluid.canHoldAnyFluid`: the blocks that hold liquid, and those fluids wash away, by
+    // the tag `washed_away_by_fluids` (D328).
+    holds: BlockSet
+}
+
+impl TagTables {
+    // The tags of `blocks` and `fluids`, the `block` and `fluid` registries, of `count` blocks.
+    fn of(blocks: Registry, fluids: Registry, count: u32) -> TagTables {
+        var tags = Map<String, BlockSet>()
+        var tag_lists = Map<String, List<i32>>()
+        for t in blocks.tags {
+            tags.insert(t.name.to_string(), BlockSet.of(t.values, count))
+            tag_lists.insert(t.name.to_string(), t.values.copy())
+        }
+        var fluid_tags = Map<String, u32>()
+        for t in fluids.tags {
+            var mask: u32 = 0
+            for v in t.values {
+                mask |= 1u32 << u32.wrap(v)
+            }
+            fluid_tags.insert(t.name.to_string(), mask)
+        }
+        var holds = BlockSet.of(block_ids(waterloggable_blocks()), count)
+        for b in liquid_containers() {
+            holds.add(b)
+        }
+        for t in blocks.tags {
+            if t.name.to_string() == "minecraft:washed_away_by_fluids" {
+                for v in t.values {
+                    holds.add(u32.wrap(v))
+                }
+            }
+        }
+        return TagTables { tags: tags, tag_lists: tag_lists, fluid_tags: fluid_tags, holds: holds }
+    }
 }
 
 // How a block is offset by its position: up and down too, or only across, and how far at most
@@ -660,20 +699,6 @@ impl Facts {
         for v in state_fluids() {
             fluid_facts.push(u8.wrap(v))
         }
-        var tags = Map<String, BlockSet>()
-        var tag_lists = Map<String, List<i32>>()
-        for t in blocks.tags {
-            tags.insert(t.name.to_string(), BlockSet.of(t.values, count))
-            tag_lists.insert(t.name.to_string(), t.values.copy())
-        }
-        var fluid_tags = Map<String, u32>()
-        for t in fluids.tags {
-            var mask: u32 = 0
-            for v in t.values {
-                mask |= 1u32 << u32.wrap(v)
-            }
-            fluid_tags.insert(t.name.to_string(), mask)
-        }
         let known = try known_blocks(codec)
         var poi = Map<u32, i32>()
         var entity_kinds = Map<u32, u32>()
@@ -710,17 +735,6 @@ impl Facts {
         while i + 1 < pairs.len() {
             poi.insert(pairs[i], i32.wrap(pairs[i + 1]))
             i += 2
-        }
-        var holds = BlockSet.of(block_ids(waterloggable_blocks()), count)
-        for b in liquid_containers() {
-            holds.add(b)
-        }
-        for t in blocks.tags {
-            if t.name.to_string() == "minecraft:washed_away_by_fluids" {
-                for v in t.values {
-                    holds.add(u32.wrap(v))
-                }
-            }
         }
         let (face_sets, face_of) = state_fluid_faces()
         var instruments = List<u8>()
@@ -854,9 +868,6 @@ impl Facts {
                 dynamic: BlockSet.of(block_ids(dynamic_shape_blocks()), count),
                 names: names,
                 parents: class_parents(),
-                tags: tags,
-                tag_lists: tag_lists,
-                fluid_tags: fluid_tags,
                 poi_types: poi,
                 entity_kinds: entity_kinds,
                 outline_flipped: outline_flipped,
@@ -868,7 +879,6 @@ impl Facts {
                 fluid_covers: fluid_covers(),
                 face_starts: face_starts(),
                 face_rects: face_rects(),
-                holds: holds,
                 moving: moving,
                 moving_grids: moving_grids(),
                 moving_starts: moving_starts(),
@@ -878,7 +888,18 @@ impl Facts {
                 instrument_names: played,
                 instruments_above: above,
             }),
+            tags: Shared(TagTables.of(blocks, fluids, count)),
         }
+    }
+
+    /// These facts with the tags of `blocks` and `fluids`, the `block` and `fluid` registries as
+    /// `/reload` bound their tags again, `TagLoader.loadTagsForExistingRegistries` then
+    /// `updateStaticRegistryTags`, so every `is(TagKey)` reads the new ones (CAL-880). The rest is
+    /// shared with these, as the blocks and fluids don't change.
+    pub fn retagged(self, blocks: Registry, fluids: Registry) -> Facts {
+        var out = self.copy()
+        out.tags = Shared(TagTables.of(blocks, fluids, self.block_count))
+        return out
     }
 
     /// The face of the state's collision shape toward `d` a fluid sees, as `world.fluid_faces`
@@ -1187,7 +1208,7 @@ impl Facts {
 
     /// Whether the state's fluid is in the fluid tag `name`, as `minecraft:water`.
     pub fn fluid_in(self, state: u32, name: String) -> bool {
-        let mask = self.t.value.fluid_tags.get(name) ?? 0
+        let mask = self.tags.value.fluid_tags.get(name) ?? 0
         return mask & (1u32 << self.fluid(state)) != 0
     }
 
@@ -1199,8 +1220,8 @@ impl Facts {
 
     /// The block tag `name`, as `minecraft:dirt`, empty if there's none.
     pub fn tag_or_empty(self, name: String) -> BlockSet {
-        if self.t.value.tags.contains(name) {
-            return self.t.value.tags[name].copy()
+        if self.tags.value.tags.contains(name) {
+            return self.tags.value.tags[name].copy()
         }
         return BlockSet.empty(self.block_count)
     }
@@ -1209,7 +1230,7 @@ impl Facts {
     /// `HolderSet.Named.contents` holds them; none where there's no such tag (CAL-711).
     pub fn tag_blocks(self, name: String) -> List<u32> {
         var out = List<u32>()
-        if let values = self.t.value.tag_lists.find(name) {
+        if let values = self.tags.value.tag_lists.find(name) {
             for v in values {
                 out.push(u32.wrap(v))
             }
@@ -1219,8 +1240,8 @@ impl Facts {
 
     /// The block tag `name`, if there's one.
     pub fn find_tag(self, name: String) -> BlockSet? {
-        if self.t.value.tags.contains(name) {
-            return some(self.t.value.tags[name].copy())
+        if self.tags.value.tags.contains(name) {
+            return some(self.tags.value.tags[name].copy())
         }
         return none
     }
@@ -1283,13 +1304,19 @@ impl Facts {
     /// `FlowingFluid.canHoldAnyFluid`: whether the state's block holds liquid, or is one fluids
     /// wash away, in the tag `washed_away_by_fluids` (D328).
     pub fn holds_fluid(self, state: u32) -> bool {
-        return self.t.value.holds.contains(self.block(state))
+        return self.tags.value.holds.contains(self.block(state))
+    }
+
+    /// The fluids of the fluid tag `name`, a bit each by its ID in the fluid registry, none where
+    /// there's no such tag (CAL-880).
+    pub fn fluid_tag_mask(self, name: String) -> u32 {
+        return self.tags.value.fluid_tags.get(name) ?? 0
     }
 
     /// Whether the fluid, by its ID in the fluid registry, is in the fluid tag `name`, as
     /// `Fluid.is(TagKey)` asks.
     pub fn fluid_type_in(self, fluid: u32, name: String) -> bool {
-        let mask = self.t.value.fluid_tags.get(name) ?? 0
+        let mask = self.tags.value.fluid_tags.get(name) ?? 0
         return mask & (1u32 << fluid) != 0
     }
 
