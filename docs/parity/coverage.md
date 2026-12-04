@@ -371,6 +371,7 @@ Differs: how likely Calcite's differs from vanilla's. Seen: how much a player wo
 | Parrot flies, wanders to leaves, follows and imitates mobs | `parrots`, `parrot-egg` |
 | Parrot tamed with seeds, sits; cookie kills it | `parrot-tame` |
 | Parrot lands on shoulder, leaves in water or powder snow, shoulder race | `parrot-shoulder`, `parrot-snow`, `parrot-race` |
+| Turning spectator lets shoulder parrots off and takes a rider off its vehicle; dying lets them off | `spectator-shoulders` |
 | Parrot dances to a jukebox | none |
 | Llama strolls, spits when hit, caravans, chest, fed hay | `llamas`, `llama-spit`, `llama-caravan`, `llama-chest` |
 | Llama tamed by riding | none |
