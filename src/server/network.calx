@@ -159,7 +159,7 @@ import world.living.{BodyWear, WornLocated, infested_silverfish, webs_about, dra
 import world.bucket.{Poured, empty_contents, pickup_block}
 import world.clip.{BlockHit, box_within_border, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
 import world.difficulty.{LocalDifficulty, moon_brightness}
-import world.vibrations.{Hearing}
+import world.vibrations.{EntityListener, Hearing}
 import world.mob.{board as mount_rider, MANNEQUIN, enemy_kind, squid_kind, ALLAY, WARDEN, CREAKING, COPPER_GOLEM, GOAT, FROG, TADPOLE, AXOLOTL, stack_of, charging_sounds, SNIFFER, camel_kind, GIANT, ILLUSIONER, CAMEL, CAMEL_HUSK, BREEZE, STRIDER, HAPPY_GHAST, NAUTILUS, ZOMBIE_NAUTILUS, nautilus_kind, WANDERING_TRADER, TRADER_LLAMA, IRON_GOLEM, SULFUR_CUBE, WITHER_BOSS, SNOW_GOLEM, ARMADILLO, TROPICAL_FISH, PUFFERFISH, SQUID, GLOW_SQUID, DOLPHIN, WOLF, CAT, OCELOT, RABBIT, POLAR_BEAR, FOX, LLAMA, PANDA, PARROT, TURTLE, BAT, SALMON, parrot_mimics, whole_stack, own_component, bow_power, uncounted, charged_of, crossbow_charged, charge_duration, without_component, illager_kind, EVOKER, MAGMA_CUBE, BLAZE, GHAST, ZOMBIFIED_PIGLIN, SHULKER, HOGLIN, ZOGLIN, PIGLIN_BRUTE, PIGLIN, RED_WOOL, BEE, CHICKEN, COD, COW, Hatch, Interaction, dye_id, passenger_point, CREEPER, DONKEY, DROWNED, ENDERMAN, ENDERMITE, ENDER_DRAGON, HORSE, INTERACT_PASS, INTERACT_SUCCESS, INTERACT_SERVER, MOOSHROOM, Making, Mob, Occasion, PIG, SHEEP, SILVERFISH, SKELETON, SLIME, STRAY, HUSK, BOGGED, PARCHED, WITHER_SKELETON, CAVE_SPIDER, PHANTOM, GUARDIAN, ELDER_GUARDIAN, VINDICATOR, PILLAGER, RAVAGER, VEX, zombie_kind, SPIDER, SpawnGroup, VILLAGER, WITCH, ZOMBIE, ZOMBIE_HORSE, SKELETON_HORSE, MULE, ZOMBIE_VILLAGER, bed_sleep_height, bed_yaw, held_name, species_named, type_name}
 import world.variants.{MobFacts, SpawnAt}
 import world.loot.{Attacked, context_float_exact, context_int_exact, provider_storages, provider_attributes, contents_can_grow, Burst, Located, LocatedEntry, Loot, LootEntity, LootParams, PostAttack, condition_holds, modify_stack_or_throw, disk_blocks, disk_holds, distance_holds, doubles_match, doubles_match_sqr, enchanted_amount, equipment_drop_chance, item_entity_value, mob_experience as enchanted_experience, float_sample, ints_hold, inventory_may_hold, item_holds, item_may_hold, item_test_holds, place_holds, location_entries, location_holds, piercing_entries, post_attack_until, hit_block_until, EffectCursor, random_sequence, state_holds, tick_entries, tick_holds, trade_sequence, weapon_effects, looted_entity, texts_to_resolve, spawned_until}
@@ -6646,6 +6646,50 @@ impl Network {
         for (id, radii) in moved {
             self.debug_listener_radii(d, id, radii)
         }
+    }
+
+    // The listeners of the level `d`'s entities `es` as they are now, after an entity's tick or a
+    // command's teleport (CAL-766): a game event's heard where each listener's source is as it
+    // comes, `EntityPositionSource`, so each is read again from its mob, gone where it's none, and
+    // `ticking`'s, the entity that just ticked, added where it's new, as it's registered as it's
+    // added, `onTrackingStart`. Each one's feet that something else put in another section, as
+    // riding does, `positionRider`, or a teleport, has its radii sent then and there, as
+    // `setPosRaw` moves it, `DynamicGameEventListener.move`, its level's entities put back for it.
+    fn follow_listeners(mut self, d: usize, es: own LevelEntities, ticking: i32?) -> LevelEntities {
+        var all = es
+        var kept = List<EntityListener>()
+        var moved = List<(i32, List<i32>)>()
+        var ids = List<i32>()
+        for l in self.levels[d].listening {
+            ids.push(l.id)
+        }
+        if let t = ticking {
+            if not ids.contains(t) and all.list.is_mob(t) and all.list.mob(t).listener() != none {
+                ids.push(t)
+            }
+        }
+        for id in ids {
+            let lent = all.list.lend_mob(id) else continue
+            var mob = lent
+            if mob.living.listener_moved() {
+                if let ls = mob.living.listening {
+                    moved.push((id, ls.radii.copy()))
+                }
+            }
+            if let now = mob.listener() {
+                kept.push(now)
+            }
+            all.list.give_back_mob(mob)
+        }
+        self.levels[d].listening = kept
+        if moved.is_empty() {
+            return all
+        }
+        self.put_entities(d, all)
+        for (id, radii) in moved {
+            self.debug_listener_radii(d, id, radii)
+        }
+        return self.take_entities(d)
     }
 
     // The radius of each listener of the entity `id` of the level `d`, `radii`, registered again,
@@ -19943,11 +19987,14 @@ impl Network {
                 es = self.take_entities(d)
                 es.list.level_random = some(self.levels[d].lend_random())
             }
+            // Its players, where those in the way are now, as a minecart it pushes finds them
+            // (CAL-841).
+            let followers = self.followers(d, lf, f)
             if let (b, (dx, dy, dz)) = lid {
-                es.list.lid_push(lf, f, m, t, self.levels[d], b, dx, dy, dz, fast, mut sounds)
+                es.list.lid_push(lf, f, m, t, self.levels[d], followers.copy(), b, dx, dy, dz, fast, mut sounds)
             }
             if let p = pushed {
-                es.list.piston_push(lf, f, m, t, self.levels[d], p, boxes, top, now, fast, mut sounds)
+                es.list.piston_push(lf, f, m, t, self.levels[d], followers, p, boxes, top, now, fast, mut sounds)
             }
         }
         match es.list.level_random.take() {
@@ -20098,6 +20145,8 @@ impl Network {
             self.put_entities(d, es)
             return (false, false)
         }
+        // Its listeners, and its riders', where they are now, for what it showed (CAL-766).
+        es = self.follow_listeners(d, es, ticking)
         let after = es.list.gone_after.copy()
         let gone = es.list.take_gone()
         let shown_by = es.list.shown_by.copy()
@@ -22454,7 +22503,9 @@ impl Network {
                 }
                 var sounds = List<EntitySound>()
                 all.list.level_random = some(self.levels[d].lend_random())
-                all.list.peek_push(lf, f, m, t, self.levels[d], id, b, dx, dy, dz, fast, mut sounds)
+                // Its players as a minecart it pushes finds them (CAL-841).
+                let players = self.followers(d, lf, f)
+                all.list.peek_push(lf, f, m, t, self.levels[d], players, id, b, dx, dy, dz, fast, mut sounds)
                 match all.list.level_random.take() {
                     some(r) => self.levels[d].give_back_random(r),
                     none => panic("the entities kept the level's random"),
@@ -75460,6 +75511,8 @@ impl Network {
             none => none,
         }
         if let t = all.list.command_take(id, cx, cy, cz, relatives, c_y_rot, c_x_rot, at) {
+            // Its listeners and its riders' moved with it (CAL-766).
+            all = self.follow_listeners(ed, all, none)
             let taken = all.list.riders_taken.copy()
             all.list.riders_taken.clear()
             var riding = List<i32>()

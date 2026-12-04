@@ -373,6 +373,10 @@ pub struct CommandTaken {
 /// The ticks an ender pearl's ticket lasts, `TicketType.ENDER_PEARL`'s timeout (D579).
 pub const PEARL_TICKET_TICKS: i64 = 40
 
+/// How long what a removed projectile or thrown item made of game events is kept, `gone_sources`:
+/// longer than any vibration it made, or a sensor's clicking it made, takes to arrive (CAL-781).
+const GONE_SOURCE_TICKS: i64 = 100
+
 /// An entity a nether portal's to take as its next tick handles it, as its level's tick begins
 /// (D578): its ID, where it is, how big, how far it's fallen, and its portal.
 pub struct PortalDue {
@@ -632,6 +636,11 @@ pub struct Entities {
     /// The players parrots sat on, by their UUIDs, once for each, and the game time they did, which
     /// a parrot ticking after in the same tick finds taken, `setEntityOnShoulder` (CAL-487).
     pub shouldered: List<((i64, i64), i64)> = List<((i64, i64), i64)>()
+    /// What projectiles and thrown items that had an owner made of game events as they were
+    /// removed, with their owner's UUID and the game time they went (CAL-781): a vibration on its
+    /// way keeps the entity that made it, `VibrationInfo.entity`, gone or not, so what hears it
+    /// still finds its owner, `tryGetPlayer`. Kept `GONE_SOURCE_TICKS`.
+    pub gone_sources: List<(EventSource, (i64, i64), i64)> = List<(EventSource, (i64, i64), i64)>()
     /// The ID of the world's difficulty, which a mob with a target reads how far its paths may
     /// drop by (CAL-159).
     pub difficulty: i32 = 2
@@ -926,8 +935,9 @@ impl Entities {
         }
     }
 
-    /// Whether the entity `id` is here and a projectile, an arrow or a thrown one, and the UUID of
-    /// its owner, if any, which its `mayInteract` goes by (CAL-172).
+    /// Whether the entity `id` is here and a projectile, an arrow, a thrown one or a fireball, and
+    /// the UUID of its owner, if any, which its `mayInteract` goes by (CAL-172) and its vibrations
+    /// carry, `VibrationInfo.getProjectileOwner` (CAL-781).
     pub fn projectile_owner(self, id: i32) -> (bool, (i64, i64)?) {
         if not self.at.contains(id) {
             return (false, none)
@@ -936,6 +946,7 @@ impl Entities {
         return match slot {
             Entity.Arrow(a) => (true, a.owner),
             Entity.Thrown(p) => (true, p.owner),
+            Entity.Fireball(b) => (true, b.owner),
             _ => (false, none),
         }
     }
@@ -1186,6 +1197,14 @@ impl Entities {
             var by = self.event_source(id_of(e))
             by.responsible = some(u)
             out.push(by)
+        }
+        // And those of the ones gone lately, as a vibration on its way keeps what made it (CAL-781).
+        for (source, u, at) in self.gone_sources {
+            if self.game_time - at < GONE_SOURCE_TICKS and online.contains(u) {
+                var by = source
+                by.responsible = some(u)
+                out.push(by)
+            }
         }
         return out
     }
@@ -2993,11 +3012,32 @@ impl Entities {
         }
         let i = self.at[id]
         var left: (f32, bool, (i64, i64))? = none
+        var owned_by: (i64, i64)? = none
         if let e = self.all[i] {
             if let Entity.Mob(m) = e {
                 if m.raid != none {
                     left = some((m.living.health(), m.patrol_leader, m.living.body.uuid))
                 }
+            }
+            owned_by = match e {
+                Entity.Arrow(a) => a.owner,
+                Entity.Thrown(p) => p.owner,
+                Entity.Fireball(b) => b.owner,
+                Entity.Item(it) => it.thrower,
+                _ => none,
+            }
+        }
+        if let u = owned_by {
+            if not self.unloading {
+                var kept = List<(EventSource, (i64, i64), i64)>()
+                for g in self.gone_sources {
+                    let (_, _, at) = g
+                    if self.game_time - at < GONE_SOURCE_TICKS {
+                        kept.push(g)
+                    }
+                }
+                kept.push((self.event_source(id), u, self.game_time))
+                self.gone_sources = kept
             }
         }
         if let l = left {
@@ -10947,6 +10987,7 @@ impl Entities {
         }
         // The range its sensors test with, any mob's last, and that its own sensors leave (CAL-697).
         a.sensor_range = self.sensor_range
+        a.gone_before_ai = a.living.body.removed
         let entered = a.tick_thinking_on(lf, f, m, blocks, items, mut self.path_types, players, min_y, mut sounds)
         self.sensor_range = a.sensor_range
         self.level_random = a.level_random.take()
@@ -11390,15 +11431,9 @@ impl Entities {
         a.sneezed = false
         // Whether it splits as it's taken out, a slime's `SPLIT_ON_DEATH` (CAL-175).
         var splits = false
-        // Whether it sat on its owner's shoulder in its tick, gone in its goal, so its `aiStep`
-        // went on to its push (CAL-798).
-        var shouldered = false
         for w in a.living.shown {
             if let Shown.Split(s) = w {
                 splits = not s.places.is_empty()
-            }
-            if let Shown.Shouldered(_) = w {
-                shouldered = true
             }
         }
         a.living.body.others.clear()
@@ -11414,6 +11449,7 @@ impl Entities {
         let (ax, ay, az) = (a.living.body.x, a.living.body.y, a.living.body.z)
         let within = a.living.attributes.value(lf.follow_range)
         let species = a.species
+        let gone_before = a.gone_before_ai
         let shouts = a.shouts.copy()
         a.shouts.clear()
         let reset_after = a.reset_others
@@ -11440,10 +11476,12 @@ impl Entities {
         }
         self.tell_others(told, f, mut sounds)
         if removed {
-            // A parrot that sat on its owner's shoulder, `discard` in `LandOnOwnersShoulderGoal`,
-            // still travels and pushes what's around it as `aiStep` goes on, a minecart beside
-            // it among them, before it's taken away (CAL-798).
-            if shouldered and not converting {
+            // Taken away in its AI step, it still travels and pushes what's around it as `aiStep`
+            // goes on, which asks no more whether it's removed: a parrot that sat on its owner's
+            // shoulder, `LandOnOwnersShoulderGoal` (CAL-798), a silverfish gone into a block,
+            // `SilverfishMergeWithStoneGoal`, or a bee into its hive, `BeeEnterHiveGoal`. One gone
+            // before it, despawned or done dying, had no `aiStep`, `LivingEntity.tick` (CAL-823).
+            if not converting and not pushed and not gone_before {
                 self.push_entities(id, lf, f, m, blocks, items, players, mut sounds)
             }
             // Gone in its own tick, a silverfish into a block, it's traced as vanilla's agent
@@ -13261,7 +13299,7 @@ impl Entities {
     fn keep_acted_as(mut self, id: i32, boxed: Aabb, cart: bool, acted: List<Acted>, after: List<usize>) {
         for k in 0..acted.len() {
             let shown = match acted[k] {
-                Acted.Plate(at) => Shown.Plate((at, self.plate_counts(at, id, some(boxed), false), self.event_source(id))),
+                Acted.Plate((at, by)) => Shown.Plate((at, self.plate_counts(at, id, some(boxed), false), by)),
                 Acted.Tripwire(at) => Shown.Tripwire(at),
                 Acted.Dripleaf(at) => Shown.Dripleaf(at),
                 Acted.Rail(at) => Shown.Rail((at, self.carts_in(at, id, if cart { some(boxed) } else { none }))),
@@ -13273,7 +13311,7 @@ impl Entities {
                 Acted.Lit(at) => Shown.Lit(at),
                 Acted.SensorStep(stepped) => Shown.SensorStep(stepped),
                 Acted.Shrieked(stepped) => Shown.Shrieked(stepped),
-                Acted.Pressed(at) => Shown.Pressed((at, self.event_source(id))),
+                Acted.Pressed((at, by)) => Shown.Pressed((at, by)),
                 Acted.Missing(what) => Shown.Missing(what.copy()),
                 Acted.Event(n) => Shown.Event(n),
                 Acted.GameEventBy((event, at, state, by)) => Shown.GameEvent((event.copy(), at, state, by, false)),
@@ -13449,7 +13487,7 @@ impl Entities {
     /// in the ground with nothing around, `shoved`; the rest's moves, farmland drawing as they land
     /// on it, and what isn't alive landing or bouncing heard, `HIT_GROUND` and `BOUNCE` (CAL-426).
     /// Each is moved into the section it's in then.
-    pub fn lid_push<B: CollisionBlocks + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, b: Aabb, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
+    pub fn lid_push<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, b: Aabb, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
         for id in self.found(b, -1, PUSHED | HANGING | KNOTS) {
             if self.attached(id) {
                 self.push_broken(id, sounds.len())
@@ -13471,7 +13509,7 @@ impl Entities {
                 }
                 continue
             }
-            self.shove(lf, f, m, t, blocks, id, dx, dy, dz, fast_lava, mut sounds)
+            self.shove(lf, f, m, t, blocks, players, id, dx, dy, dz, (dx, dy, dz), fast_lava, mut sounds)
         }
     }
 
@@ -13480,7 +13518,7 @@ impl Entities {
     /// physics, `noPhysics`, and what rides with it, `isPassengerOfSameVehicle`, moved by dx, dy,
     /// dz, `Entity.move(MoverType.SHULKER, ...)`, as `lid_push` moves them, and evoker fangs and
     /// lightning too. What hangs and leash knots break instead, as it gets to them, `push_broken`.
-    pub fn peek_push<B: CollisionBlocks + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, shulker: i32, b: Aabb, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
+    pub fn peek_push<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, shulker: i32, b: Aabb, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
         let root = self.root_vehicle(shulker)
         for id in self.found(b, shulker, PUSHED | FANGS | BOLTS | HANGING | KNOTS) {
             let body = self.body_at(id) else continue
@@ -13494,7 +13532,7 @@ impl Entities {
             if self.is_mob(id) and self.mob(id).species == SHULKER {
                 continue
             }
-            self.shove(lf, f, m, t, blocks, id, dx, dy, dz, fast_lava, mut sounds)
+            self.shove(lf, f, m, t, blocks, players, id, dx, dy, dz, (dx, dy, dz), fast_lava, mut sounds)
         }
     }
 
@@ -13526,7 +13564,7 @@ impl Entities {
     /// piston's own base going back in put out of it again, `fixEntityWithinPistonBase`,
     /// `base_push`. Then `moveStuckEntities`: what a honey block going across carries along,
     /// `carried`, those in its `stuck_area` found first, moved as far as it goes.
-    pub fn piston_push<B: CollisionBlocks + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, p: PistonPush, boxes: List<Aabb>, top: f64, now: i64, fast_lava: bool, sounds: mut List<EntitySound>) {
+    pub fn piston_push<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, p: PistonPush, boxes: List<Aabb>, top: f64, now: i64, fast_lava: bool, sounds: mut List<EntitySound>) {
         if let area = push_area(boxes, p) {
             for id in self.found(area, -1, PUSHED | HANGING | KNOTS) {
                 let had = self.body_at(id) else continue
@@ -13554,11 +13592,11 @@ impl Entities {
                     self.put_body(id, body.copy())
                 }
                 let delta = push_by(boxes, p, body.bounding_box()) else continue
-                self.piston_shove(lf, f, m, t, blocks, id, p.movement, delta, p.movement, now, fast_lava, mut sounds)
+                self.piston_shove(lf, f, m, t, blocks, players, id, p.movement, delta, p.movement, now, fast_lava, mut sounds)
                 if p.fix_base {
                     let after = self.body_at(id) else continue
                     if let back = base_push(p, after.bounding_box()) {
-                        self.piston_shove(lf, f, m, t, blocks, id, p.movement, back, opposite(p.movement), now, fast_lava, mut sounds)
+                        self.piston_shove(lf, f, m, t, blocks, players, id, p.movement, back, opposite(p.movement), now, fast_lava, mut sounds)
                     }
                 }
             }
@@ -13573,7 +13611,7 @@ impl Entities {
                 }
             }
             for id in stuck {
-                self.piston_shove(lf, f, m, t, blocks, id, p.movement, p.delta, p.movement, now, fast_lava, mut sounds)
+                self.piston_shove(lf, f, m, t, blocks, players, id, p.movement, p.delta, p.movement, now, fast_lava, mut sounds)
             }
         }
     }
@@ -13583,7 +13621,7 @@ impl Entities {
     // goes, `NOCLIP` (CAL-445). What it moves through acts on it with what it moves next tick, as
     // `applyEffectsFromBlocks` has it, but a minecart's that moves the old way, at once, `shove`
     // (CAL-791).
-    fn piston_shove<B: CollisionBlocks + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, id: i32, noclip: i32, delta: f64, along: i32, now: i64, fast_lava: bool, sounds: mut List<EntitySound>) {
+    fn piston_shove<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, id: i32, noclip: i32, delta: f64, along: i32, now: i64, fast_lava: bool, sounds: mut List<EntitySound>) {
         let had = self.body_at(id) else return
         var body = had
         let (dx, dy, dz) = push_step(along, delta)
@@ -13597,7 +13635,7 @@ impl Entities {
         }
         body.noclip = noclip
         self.put_body(id, body)
-        self.shove(lf, f, m, t, blocks, id, gx, gy, gz, fast_lava, mut sounds)
+        self.shove(lf, f, m, t, blocks, players, id, gx, gy, gz, (dx, dy, dz), fast_lava, mut sounds)
         let moved = self.body_at(id) else return
         var after = moved
         after.noclip = -1
@@ -13619,7 +13657,7 @@ impl Entities {
 
     // One entity's push by dx, dy, dz, as `lid_push` and `piston_shove` move each, moved into the
     // section it's in then.
-    fn shove<B: CollisionBlocks + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, id: i32, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
+    fn shove<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, id: i32, dx: f64, dy: f64, dz: f64, aim: (f64, f64, f64), fast_lava: bool, sounds: mut List<EntitySound>) {
         let griefing = self.mob_griefing
         if not self.at.contains(id) {
             return
@@ -13627,6 +13665,7 @@ impl Entities {
         let i = self.at[id]
         let taken = self.all[i].take() else return
         var fell: f64? = none
+        var cart_moved: ((f64, f64, f64), bool, bool, bool)? = none
         let pushed = match taken {
             Entity.Stand(a) => {
                 var it = a
@@ -13748,21 +13787,27 @@ impl Entities {
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 Entity.Boat(it)
             },
-            // A minecart's, `AbstractMinecart.move` (CAL-749): off its rails after a piston's
-            // where its movement's experimental, what the blocks do to it waiting for its tick, as
-            // the others' do. Where it isn't, what the blocks where it is do to it then and there,
-            // `applyEffectsFromBlocks(position, position)`, `moved_effects`, a detector rail it's
-            // pushed onto pressed in the push's tick, kept as what it shows (CAL-791).
+            // A minecart's, `AbstractMinecart.move` (CAL-749): where its movement's experimental,
+            // colliding with what it would as it ticks, `canVehicleCollide`, then taking in or
+            // pushing what's about it, `cart_shoved_on` (CAL-841), what the blocks do to it waiting
+            // for its tick, as the others' do. Where it isn't, what the blocks where it is do to it
+            // then and there, `applyEffectsFromBlocks(position, position)`, `moved_effects`, a
+            // detector rail it's pushed onto pressed in the push's tick, kept as what it shows
+            // (CAL-791).
             Entity.Cart(c) => {
                 var it = c
-                let piston = it.body.noclip >= 0
+                let (x0, y0, z0) = (it.body.x, it.body.y, it.body.z)
+                if self.carts_experimental {
+                    let reach = dx.abs() + dy.abs() + dz.abs() + 0.5
+                    it.body.others = self.boat_others(lf, f, blocks, it.body, it.body.bounding_box().inflate(reach, reach, reach), players)
+                }
                 it.body.move_by(f, m, t, blocks, dx, dy, dz)
+                it.body.others.clear()
                 fell = landed_on_farmland(mut it.body)
                 self.pushed_acts(id, mut it.body, f, t, blocks, true, mut sounds)
                 if self.carts_experimental {
-                    if piston {
-                        it.on_rails = false
-                    }
+                    let (ax, ay, az) = aim
+                    cart_moved = some(((x0 + ax, y0 + ay, z0 + az), it.body.horizontal_collision or it.body.vertical_collision, it.rideable(), it.body.noclip >= 0))
                 } else {
                     it.moved_effects(f, t, lf.damage, blocks, self.entity_drops, mut sounds)
                     let bb = it.body.bounding_box()
@@ -13788,6 +13833,50 @@ impl Entities {
         let (x, y, z) = place_of(pushed)
         self.all[i] = some(pushed)
         self.move_section(id, section_key(x, y, z))
+        if let (target, collided, rideable, piston) = cart_moved {
+            self.cart_shoved_on(lf, f, m, t, blocks, players, id, target, collided, rideable, piston, mut sounds)
+        }
+    }
+
+    // The rest of `AbstractMinecart.move` of the minecart `id` with `minecart_improvements`, after
+    // its first move, `super.move` (CAL-841): `NewMinecartBehavior.pushAndPickupEntities` there and
+    // then, what will ride it taken in, `cart_picks_up`, and, where the move `collided`, what's
+    // within a hair of its box pushed, `cart_pushes_from`. Having taken one in and pushed nothing,
+    // it moves on to `target`, where it was headed, a piston's push, `piston`, cut again,
+    // `limitPistonMovement`. Then, a piston's, it's off its rails.
+    fn cart_shoved_on<B: CollisionBlocks + EntityTicking>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, id: i32, target: (f64, f64, f64), collided: bool, rideable: bool, piston: bool, sounds: mut List<EntitySound>) {
+        let took = self.cart_picks_up(id, rideable, lf, f, blocks)
+        var on = false
+        if collided {
+            let pushed = self.cart_pushes_from(id, rideable, lf, f, blocks, players)
+            on = took and not pushed
+        }
+        var c = self.lend_cart(id) else return
+        var fell: f64? = none
+        if on {
+            let (tx, ty, tz) = target
+            var go: (f64, f64, f64)? = some((tx - c.body.x, ty - c.body.y, tz - c.body.z))
+            if piston and not c.body.no_physics {
+                let (rx, ry, rz) = (tx - c.body.x, ty - c.body.y, tz - c.body.z)
+                let now = c.body.piston_time
+                go = c.body.piston_limit(rx, ry, rz, now)
+            }
+            if let (gx, gy, gz) = go {
+                let reach = gx.abs() + gy.abs() + gz.abs() + 0.5
+                c.body.others = self.boat_others(lf, f, blocks, c.body, c.body.bounding_box().inflate(reach, reach, reach), players)
+                c.body.move_by(f, m, t, blocks, gx, gy, gz)
+                c.body.others.clear()
+                fell = landed_on_farmland(mut c.body)
+                self.pushed_acts(id, mut c.body, f, t, blocks, true, mut sounds)
+            }
+        }
+        if piston {
+            c.on_rails = false
+        }
+        self.give_back_cart(c)
+        if let landed = fell {
+            _ = self.farmland_draw(landed)
+        }
     }
 
     // What a push does that's heard of what isn't alive, `body` after its `move_by` (CAL-426): its
