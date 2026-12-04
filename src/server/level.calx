@@ -104,7 +104,7 @@ import world.rails.{CartLoot, CartOutput, detector_read}
 import world.analog_output.{slots_signal}
 import world.sources.{arrow_press, arrows_press, plate_entered, rail_entered, rod_struck, tripwire_entered}
 import world.implicit_components.{with_item_components}
-import world.block_entity_updates.{block_entity_ids, block_entity_infos, block_entity_map, is_dummy, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, saved_block_entities, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
+import world.block_entity_updates.{block_entity_class, block_entity_ids, block_entity_infos, block_entity_map, is_dummy, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, saved_block_entities, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
 import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed, stop_song, tick_block_entity, ticker_of}
 import world.block_level.{BLOCK_BROKEN, BeaconPulse, BeaconState, BlockLevel, ConduitState, brush_stage, MovingPiston, Openers, PistonPush, Released, SHULKER_CLOSED, destroy_block, remove_block, update_or_destroy, update_output_signal}
 import world.digging.{decrease_eggs, interact_ore, java_int, wants_mark, with_damage}
@@ -151,7 +151,7 @@ import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.blending.{OldChunk}
 import worldgen.predicates.{PredAccess}
 import worldgen.biome_manager.{corner}
-import worldgen.block_entities.{fresh_of, front_across, loaded as loaded_block_entity, test_instance_reads}
+import worldgen.block_entities.{fresh_of, front_across, loaded as loaded_block_entity, loaded_reporting, test_instance_reads}
 import registry.components.{ItemCodecs}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium}
 import worldgen.facts.{BlockSet, FLOWING_LAVA, Facts, LAVA_FLUID, horizontal, opposite, step_x, step_y, step_z}
@@ -163,7 +163,7 @@ import worldgen.scheduler.{Generator, Saved}
 import worldgen.shapes.{update_from_neighbours, update_shape}
 import worldgen.survive.{Env, can_survive, direction_property}
 import worldgen.temperature.{Temperatures}
-import worldgen.template.{Bounds, EntityInfo, Template, empty_template, template_file_parts, template_from, template_of}
+import worldgen.template.{Bounds, EntityInfo, Template, empty_template, template_file_parts, template_from, template_of, tree_report}
 import worldgen.terrain.{Filled}
 
 /// How far around the spawn chunk a joining player's spawn ticket loads full chunks,
@@ -9436,7 +9436,7 @@ impl Level {
             let state = if pos.y >= low and pos.y < high { chunk.value.block(pos.x & 15, pos.y, pos.z & 15) } else { f.ids.air_state }
             let made = f.block_entity_kind(f.block(state))
             if made != none and kind_of(t) == made {
-                let normal = self.loaded_from_disk(f, t.copy(), state)
+                let normal = self.loaded_from_disk(f, t.copy(), state, pos, mut lines)
                 changed = changed or normal != t
                 kept.push(normal)
                 continue
@@ -9448,8 +9448,11 @@ impl Level {
             if pending and is_dummy(t) {
                 changed = true
                 let state_text = f.codec.java_text(state)
+                // With none made, `promotePendingBlockEntity` warns that it failed too (CAL-851).
                 let kind = made else {
-                    lines.push(Entry.warn("Tried to load a DUMMY block entity @ BlockPos\{x={pos.x}, y={pos.y}, z={pos.z}\} but found not block entity block {state_text} at location"))
+                    let place = "BlockPos\{x={pos.x}, y={pos.y}, z={pos.z}\}"
+                    lines.push(Entry.warn("Tried to load a DUMMY block entity @ {place} but found not block entity block {state_text} at location"))
+                    lines.push(Entry.warn("Tried to load a block entity for block {state_text} but failed at location {place}"))
                     continue
                 }
                 let data = fresh_data(f, kind.copy(), state) else {
@@ -9462,7 +9465,7 @@ impl Level {
             }
             match load_static(t, pos, f.codec.java_text(state), made, self.block_entity_ids, pending, mut lines) {
                 some((loaded, rewritten)) => {
-                    let normal = self.loaded_from_disk(f, loaded.copy(), state)
+                    let normal = self.loaded_from_disk(f, loaded.copy(), state, pos, mut lines)
                     changed = changed or rewritten or normal != loaded
                     kept.push(normal)
                 },
@@ -9488,13 +9491,20 @@ impl Level {
     // the server lends, a trial spawner's configs that the registry hasn't named left out; its
     // components, type, place and `keepPacked` as it saved them. One of a type, or with a field,
     // Calcite doesn't load yet, or read before the server lends its codecs, is kept as saved.
-    fn loaded_from_disk(self, f: Facts, saved: own Tag, state: u32) -> Tag {
+    // What its `TagValueInput` reported, the block entity at `pos`, is logged as `loadStatic`'s
+    // `ScopedCollector` logs it, under the block entity's `problemPath` (CAL-851).
+    fn loaded_from_disk(self, f: Facts, saved: own Tag, state: u32, pos: BlockPos, lines: mut List<Entry>) -> Tag {
         let items = self.shared_items.copy() else return saved
         let kind = kind_of(saved.copy()) else return saved
         let Tag.Compound(before) = saved else return saved
-        var after = match loaded_block_entity(kind.copy(), before.copy(), some(items), front_across(f.codec, state)) {
+        var problems = List<String>()
+        var after = match loaded_reporting(kind.copy(), before.copy(), some(items), front_across(f.codec, state), mut problems) {
             ok(a) => a,
             err(_) => return Tag.Compound(before),
+        }
+        if not problems.is_empty() {
+            let path = "{kind} // {block_entity_class(kind.copy())}@BlockPos\{x={pos.x}, y={pos.y}, z={pos.z}\}"
+            lines.push(Entry.warn("[net.minecraft.world.level.block.entity.BlockEntity] Serialization errors:\n{tree_report([(path, problems)].to_list())}"))
         }
         if kind == "minecraft:trial_spawner" {
             self.drop_unnamed_trial_configs(mut after)
