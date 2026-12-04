@@ -1,0 +1,11 @@
+- [Land small and often](land-small-and-often.md) — Calcite fixes go to main as each is verified, every hour or two, not held in a big stack
+- [Killed background loops keep running](killed-background-loops-keep-running.md) — a stopped bash task leaves its runat_*.sh loop (or batch.sh slot wait) running; kill the tree before requeuing, or nohup the batch (a T3 restart kills one that isn't)
+- [No edits while sessions build](no-edits-while-sessions-build.md) — each rig session rebuilds calcite.exe from the worktree; park edits as a patch until the batch ends
+- [Perf on the shared PC](perf-on-the-shared-pc.md) — pause the rig via Phase 6, sample Windows CPU, report quiet minutes; other projects still load it
+- [Start batches with batch.sh](start-batches-with-batch-sh.md) — RIG_SLOTS=6 t175/batch.sh (batchf.sh for flags) takes a slot, cleans up, checks disk; vanilla cache + both sides at once
+- [Phase 6 means vanilla parity](phase6-means-vanilla-parity.md) — functional parity cards + audit + coverage, then gate CAL-29, then stop and report (12-03); perf and CAL-540 out of scope
+- [No shell cwd in kept sessions](no-shell-cwd-in-kept-sessions.md) — a cwd inside build/rig/sessions/<s>/ locks it; the next --keep batch fails with "system error 32"
+- [Rig runs out of memory](rig-runs-out-of-memory.md) — a busy PC fails builds and vanilla's JVM mid-session; no play line or a flood of "only Calcite sends it" means re-run, not regression
+- [Rig TAGs get reused](rig-tags-get-reused.md) — other agents use your TAG range too; check t175 for done/sess/slot<TAG> before each batch
+- [One batch per worktree](one-batch-per-worktree.md) — a second batchq in the same worktree checks out its commit under the first; use a free worktree for re-runs
+- [Cap parallel work](cap-parallel-work.md) — PC ran out of memory at ~15 children + 6 slots (12-03); use 5 rig slots, ~6 building children

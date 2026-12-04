@@ -1,0 +1,28 @@
+# Second gap audit (CAL-520): brief for each auditor
+
+Calcite is a Minecraft Java Edition server written from scratch in Calx (a strict language, `.calx` files). Its goal for this phase is to behave exactly like vanilla 26.3's server: same packets, same random draws, same order of work in a tick, same saves. You compare one slice of vanilla's source against Calcite's code and list what Calcite lacks or does differently.
+
+## Where things are
+
+- Vanilla 26.3, decompiled Java: `C:\Users\Ellio\Documents\GitHub\mc-server\calcite\oracle\decompiled\26.3\net\minecraft\`
+- Calcite at current main, read-only: `C:\Users\Ellio\Documents\GitHub\mc-server\calcite\build\scratch\d533\t175\wt-audit\` (`src/` holds the server; `src/server/network.calx` is the big server file, `src/world/` the simulation, `src/worldgen/`, `src/storage/`, `src/command/`, `src/datafix/`).
+- Calcite's recorded decisions: `wt-audit\docs\decisions.md`. A row there that says a difference is deliberate (for example D29, chunk decoration order) means it isn't a gap.
+
+Don't open `wt-audit\docs\parity\` or `wt-audit\docs\parity\coverage.md`; the audit is meant to be independent of the earlier one's findings.
+
+## What to do
+
+1. Go through your slice of vanilla, class by class. For each behaviour that matters to a server (what it sends, what it saves, what it draws from a random, what it changes in the world, the order things happen in a tick), find where Calcite does it. Calcite names vanilla's classes and methods in its comments (`` `LivingEntity.hurtServer` ``), so grep `wt-audit\src` for the method or class name first.
+2. Report a gap only with evidence: you found Calcite's code for it and it differs, or you searched for it (say what you searched for) and it isn't there. Calcite reports some unfinished paths with `unimplemented(...)` or "Calcite can't ... yet"; each of those in your slice is a gap.
+3. Skip: client-only code (rendering, sounds the client makes alone, screens), JVM-only features (JMX, JFR, native transport), performance, and anything a `docs/decisions.md` row calls deliberate.
+4. Don't edit anything in `wt-audit` or anywhere else except your output file. Don't run builds or the rig.
+
+## Output
+
+Write your findings to `C:\Users\Ellio\Documents\GitHub\mc-server\calcite\build\scratch\d533\t175\audit2\<slice-name>.md` as a Markdown table, one row per gap, most important first:
+
+| Vanilla (class.method) | What Calcite lacks or does differently | Calcite code (file:line), or what you searched for | Size (xs, s, m, l) | Evidence |
+
+Keep each cell short and specific: name the field, packet, draw or order that differs. Under the table, list the vanilla classes you went through and those you didn't get to, so the next round can pick them up.
+
+Finish with a one-paragraph summary in your reply: how many gaps, the biggest ones, and what you didn't cover. Your reply is all the parent sees, apart from the file.
