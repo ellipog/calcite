@@ -214,7 +214,8 @@ pub struct LightService {
     // How many asks it's taken.
     taken: u64 = 0
     // How many tasks vanilla's light thread would have been handed since its last run, of those
-    // counted: a block set's, `block_set` (CAL-546).
+    // counted: a block set's, `block_set` (CAL-546), and a chunk's read and unload's,
+    // `added` (CAL-821).
     tasks: i32 = 0
     // What a block set in a chunk's copy here is set with, its heightmaps and its sections'
     // counts, once the level's given it (D321).
@@ -267,10 +268,7 @@ impl LightService {
             self.taken += 1
             worked = true
             if self.tasks >= LIGHT_BATCH {
-                self.forget_moved()
-                _ = self.light.run(self.columns.flat.states, self.columns)
-                self.note(mut done)
-                self.tasks = 0
+                self.run_batch(mut done)
             }
         }
         self.forget_moved()
@@ -301,6 +299,26 @@ impl LightService {
         return some(done)
     }
 
+    // The run vanilla's light thread makes as the task that makes `LIGHT_BATCH` is handed it,
+    // `addTask`'s `runUpdate` (CAL-546).
+    fn run_batch(mut self, done: mut LightDone) {
+        self.forget_moved()
+        _ = self.light.run(self.columns.flat.states, self.columns)
+        self.note(mut done)
+        self.tasks = 0
+    }
+
+    // One more task handed vanilla's light thread, a chunk's `retainData` or a section's
+    // `queueSectionData` as it's read, or `updateChunkStatus` as it goes, which it counts toward
+    // its run with the rest; at `LIGHT_BATCH` it runs there and then, part way through a chunk's
+    // read where that's where the count comes to it (CAL-821).
+    fn added(mut self, done: mut LightDone) {
+        self.tasks += 1
+        if self.tasks >= LIGHT_BATCH {
+            self.run_batch(mut done)
+        }
+    }
+
     // What came or went, light reads again (D254).
     fn forget_moved(mut self) {
         for k in self.moved {
@@ -313,12 +331,13 @@ impl LightService {
     // Takes an ask in.
     fn take(mut self, ask: own LightAsk, done: mut LightDone) {
         match ask {
-            LightAsk.Came { k, body, sky, block, lighted } => self.came(k, body, sky, block, lighted),
+            LightAsk.Came { k, body, sky, block, lighted } => self.came(k, body, sky, block, lighted, mut done),
             LightAsk.Went { k, save } => {
                 if save {
                     done.saves.push(self.saved_light(k))
                 }
                 self.went(k)
+                self.added(mut done)
             },
             LightAsk.Save(k) => done.saves.push(self.saved_light(k)),
             LightAsk.Full { k, full } => {
@@ -358,8 +377,8 @@ impl LightService {
 
     // The chunk at `k` came: its saved light goes to the engine, as `SerializableChunkData.read`
     // queues it, a section at a time from the lowest, the chunk's kept from the first section
-    // with any; it's to be initialized.
-    fn came(mut self, k: i64, body: own LightBody, sky: own List<List<u8>?>, block: own List<List<u8>?>, lighted: bool) {
+    // with any, each a task toward the run, `added` (CAL-821); it's to be initialized.
+    fn came(mut self, k: i64, body: own LightBody, sky: own List<List<u8>?>, block: own List<List<u8>?>, lighted: bool, done: mut LightDone) {
         let pos = unpacked(k)
         var skies = sky
         var blocks = block
@@ -370,14 +389,17 @@ impl LightService {
             }
             if not kept {
                 self.light.retain_data(pos.x, pos.z, true)
+                self.added(mut done)
                 kept = true
             }
             let y = self.min_section - 1 + i32.wrap(i)
             if let b = blocks[i].take() {
                 self.light.queue_section_data(false, pos.x, y, pos.z, some(Layer.of(b)))
+                self.added(mut done)
             }
             if let l = skies[i].take() {
                 self.light.queue_section_data(true, pos.x, y, pos.z, some(Layer.of(l)))
+                self.added(mut done)
             }
         }
         if lighted {
