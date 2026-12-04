@@ -13942,6 +13942,9 @@ impl Network {
             // An item frame, a painting or a cushion, its type and where it is, as
             // `player_interacted_with_entity` reads what was used (CAL-497).
             out = some(body_looted(String(h.type_name()), h.body))
+        } else {
+            // An ender dragon's part, as a lightning bolt strikes it (CAL-751).
+            out = es.list.part_looted(id)
         }
         self.put_entities(d, es)
         return out
@@ -41010,6 +41013,12 @@ impl Network {
                 near.push(e)
             }
         }
+        // The ender dragons' parts meeting it that it didn't strike, after the rest (CAL-751).
+        for p in all.list.parts_reached(b, due.id) {
+            if not due.struck.contains(p.id) {
+                near.push(p.id)
+            }
+        }
         self.put_entities(d, all)
         for slot in self.level_slots(d) {
             var con = self.connections[slot].take() else continue
@@ -41095,11 +41104,19 @@ impl Network {
     // What the lightning bolt `due` strikes in the level `d` this tick (CAL-326): each entity alive
     // in its box, 3 about it and 6 more up, but the bolt, in the order its level finds them,
     // `getEntities(this, box, Entity::isAlive)`, struck, `thunderHit`, then all of them kept as
-    // struck, `hitEntities`.
+    // struck, `hitEntities`. The ender dragons' parts meeting it come after the rest (CAL-751);
+    // a part's `thunderHit` hurts its dragon, `EnderDragon.hurt(part, ...)`, only by a player's
+    // hurt or one of `#always_hurts_ender_dragons`, which a bolt's isn't, so it does nothing but
+    // set the part's own fire, which nothing reads, but the parts are struck, for the
+    // advancements.
     fn bolt_hits(mut self, es: own LevelEntities, d: usize, due: BoltDue) -> LevelEntities {
         var all = es
         let b = Aabb { min_x: due.x - 3.0, min_y: due.y - 3.0, min_z: due.z - 3.0, max_x: due.x + 3.0, max_y: due.y + 9.0, max_z: due.z + 3.0 }
         var hit = List<i32>()
+        var parts = List<i32>()
+        for p in all.list.parts_reached(b, due.id) {
+            parts.push(p.id)
+        }
         for e in all.list.in_box_order(b) {
             if e == due.id {
                 continue
@@ -41118,6 +41135,9 @@ impl Network {
         }
         for e in hit {
             all = self.thunder_hit(all, d, e, due.id)
+        }
+        for p in parts {
+            hit.push(p)
         }
         // The player who brought it, its own where its level still has it, else as it was as its
         // tick began, for one gone below the world (CAL-732).
@@ -50051,7 +50071,8 @@ impl Network {
     }
 
     // `MinecraftServer.setDifficulty(difficulty, true)` (CAL-376): set though it's locked, hard on
-    // hardcore, and every player told.
+    // hardcore, the levels' monster spawning set again, `updateMobSpawningFlags` (CAL-751), and
+    // every player told.
     fn set_difficulty_forced(mut self, wanted: Difficulty) {
         let set = if self.world.settings.hardcore { Difficulty.Hard } else { wanted }
         self.world.settings.difficulty = set
@@ -50060,6 +50081,7 @@ impl Network {
             data.difficulty.difficulty = set
             self.level_data = some(data)
         }
+        self.world.spawn_rules.update_enemies()
         let locked = self.difficulty_locked()
         self.broadcast(encode_play(ClientboundChangeDifficulty { difficulty: set, locked: locked }))
     }
@@ -52300,8 +52322,9 @@ impl Network {
     }
 
     // `handleChangeDifficulty` (CAL-446): for a game master, `setDifficulty` minding the lock:
-    // unless it's locked, hard in a hardcore world, whatever's given, saved in level.dat, and sent
-    // to every player, `sendDifficultyUpdate`; anyone else's logged.
+    // unless it's locked, hard in a hardcore world, whatever's given, saved in level.dat, the
+    // levels' monster spawning set again, `updateMobSpawningFlags` (CAL-751), and sent to every
+    // player, `sendDifficultyUpdate`; anyone else's logged.
     fn change_difficulty(mut self, con: mut Connection, wanted: Difficulty) {
         if con.player.level < GAMEMASTERS {
             self.logs.push(Entry.warn("Player {player_name(con)} tried to change difficulty to translation\{key='options.difficulty.{wanted.name()}', args=[]\} without required permissions"))
@@ -52317,6 +52340,7 @@ impl Network {
             data.difficulty.difficulty = set
             self.level_data = some(data)
         }
+        self.world.spawn_rules.update_enemies()
         let locked = self.difficulty_locked()
         self.send(mut con, ClientboundChangeDifficulty { difficulty: set, locked: locked }, State.Play)
         self.broadcast(encode_play(ClientboundChangeDifficulty { difficulty: set, locked: locked }))
@@ -60533,9 +60557,10 @@ impl Network {
             return stays
         }
         // `performUnsignedChatCommand`: one with arguments a client signs isn't run unsigned
-        // while the server enforces secure chat (CAL-165).
+        // while the server enforces secure chat (CAL-165), and vanilla logs it with the command
+        // (CAL-751).
         if self.enforces_secure_chat() and not self.signable_of(con, command.copy()).is_empty() {
-            self.logs.push(Entry.error("Received unsigned command packet from {player_name(con)}, but the command requires signing"))
+            self.logs.push(Entry.error("Received unsigned command packet from {player_name(con)}, but the command requires signable arguments: {command}"))
             self.system_message(mut con, Component.translatable("chat.disabled.invalid_command_signature", []).colored("red"))
             return self.spam(mut con, true)
         }
@@ -70768,8 +70793,9 @@ impl Network {
     // `difficulty` as `DifficultyCommand` runs it (CAL-165): the source told the world's, its ID
     // the result; or it set, unless it's that already, `commands.difficulty.failure`, as
     // `setDifficulty` sets it whatever the lock: hard in a hardcore world, whatever's given, saved
-    // in level.dat, and sent to every player, `sendDifficultyUpdate`; then the source told the
-    // one given, and the operators.
+    // in level.dat, the levels' monster spawning set again, `updateMobSpawningFlags` (CAL-751),
+    // and sent to every player, `sendDifficultyUpdate`; then the source told the one given, and
+    // the operators.
     fn difficulty_command(mut self, source: Source, given: Difficulty?) -> i32 ! Failure {
         let now = self.world.settings.difficulty
         if given == none {
@@ -70787,6 +70813,7 @@ impl Network {
             data.difficulty.difficulty = set
             self.level_data = some(data)
         }
+        self.world.spawn_rules.update_enemies()
         let locked = self.difficulty_locked()
         self.broadcast(encode_play(ClientboundChangeDifficulty { difficulty: set, locked: locked }))
         self.success(source, Component.translatable("commands.difficulty.success", [difficulty_shown(wanted)]), true)
