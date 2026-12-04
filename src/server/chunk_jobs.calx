@@ -42,6 +42,7 @@ module server.chunk_jobs
 import datafix.chunk.{ChunkContext as FixContext, upgrade_chunk}
 import datafix.fixes.{Upgrade as Fixed}
 import nbt.tag.{Tag}
+import pack.data.{Data}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import server.crash.{Category, CrashReport, ReportKind, chunk_file}
@@ -1383,6 +1384,8 @@ enum GenIn {
     Proto(ProtoWork)
     // A template a structure block saved, or let go of where none (CAL-833).
     Saved(String, Shared<Template>?)
+    // The packs `/reload` selected, whose templates are read from now (CAL-826).
+    Reload(Shared<Data>)
 }
 
 // A chunk read for `STRUCTURE_STARTS` whose starts are to be made, with what the IO thread logged
@@ -1417,11 +1420,21 @@ enum GenTask {
     Sample(SampleAsk)
 }
 
-// A task as it's handed out, with the templates structure blocks have saved or let go of so far,
-// in turn, which a worker's copy takes in before it does the task (CAL-833).
+// A task as it's handed out, with what's changed of the templates so far, which a worker's copy
+// takes in before it does the task (CAL-833).
 struct GenGiven {
     task: GenTask
-    saved: Shared<List<(String, Shared<Template>?)>>
+    changes: Shared<TemplateChanges>
+}
+
+// What's changed of the templates the generator was made with: how many times `/reload` has
+// selected packs, and the last packs it selected, whose templates are read in place of the data's
+// (CAL-826); then the templates structure blocks saved since, or let go of where none, in turn
+// (CAL-833).
+struct TemplateChanges {
+    reloads: usize = 0
+    data: Shared<Data>? = none
+    saved: List<(String, Shared<Template>?)> = List<(String, Shared<Template>?)>()
 }
 
 // A search for the nearest of the structures `wanted` is for about the block x, y, z, as far as
@@ -1470,7 +1483,9 @@ impl Task for GenWorker {
         // handed nothing for a while; the next job copies it again. What a chunk comes to doesn't
         // depend on which worker makes it, or what it made before (D226).
         var held: Worker? = none
-        // How many of the templates structure blocks saved the held copy has taken in (CAL-833).
+        // How many reloads the held copy has taken in, and of the templates structure blocks
+        // saved since, how many (CAL-833, CAL-826). A new copy is the generator as it was made.
+        var reloads_in: usize = 0
         var taken_in: usize = 0
         let light = LightStates.new()
         loop {
@@ -1486,12 +1501,20 @@ impl Task for GenWorker {
             }
             let handed = next else return
             if held == none {
+                reloads_in = 0
                 taken_in = 0
             }
             var w = held.take() ?? worker.value.copy()
-            let GenGiven { task: task, saved: saved_so_far } = handed
-            while taken_in < saved_so_far.value.len() {
-                let (id, t) = saved_so_far.value[taken_in]
+            let GenGiven { task: task, changes: changes } = handed
+            if changes.value.reloads != reloads_in {
+                if let data = changes.value.data {
+                    w.templates_reloaded(data.copy(), changes.value.reloads)
+                }
+                reloads_in = changes.value.reloads
+                taken_in = 0
+            }
+            while taken_in < changes.value.saved.len() {
+                let (id, t) = changes.value.saved[taken_in]
                 w.template_saved(id.copy(), t.copy())
                 taken_in += 1
             }
@@ -1638,9 +1661,10 @@ struct GenState {
     wants: usize = 0
     // The service that loads the structure templates for every worker.
     to_templates: Sender<TemplateAsk>? = none
-    // The templates structure blocks saved, or let go of where none, in turn, which every task
-    // carries (CAL-833).
-    saved: Shared<List<(String, Shared<Template>?)>> = Shared(List<(String, Shared<Template>?)>())
+    // What's changed of the templates, which every task carries: the packs the last `/reload`
+    // selected (CAL-826), and the templates structure blocks saved since, or let go of where none,
+    // in turn (CAL-833).
+    changes: Shared<TemplateChanges> = Shared(TemplateChanges {})
     collisions: CollisionStates? = none
     // The chunks asked for and not handed back, by `chunk_key`, and each finished, as it was
     // handed back, until it's written, to hand back again if it's asked for again. Those
@@ -1920,7 +1944,7 @@ impl GenOut {
             GenIn.Place(ask) => {
                 if let t = s.to_tasks.take() {
                     var tasks = t
-                    tasks.send(GenGiven { task: GenTask.Place(ask), saved: s.saved.copy() })
+                    tasks.send(GenGiven { task: GenTask.Place(ask), changes: s.changes.copy() })
                     s.to_tasks = some(tasks)
                 } else {
                     let PlaceAsk { job: job, reply: back } = ask
@@ -1932,7 +1956,7 @@ impl GenOut {
             GenIn.Sample(ask) => {
                 if let t = s.to_tasks.take() {
                     var tasks = t
-                    tasks.send(GenGiven { task: GenTask.Sample(ask), saved: s.saved.copy() })
+                    tasks.send(GenGiven { task: GenTask.Sample(ask), changes: s.changes.copy() })
                     s.to_tasks = some(tasks)
                 } else {
                     let SampleAsk { quarts: quarts, reply: back } = ask
@@ -2039,15 +2063,26 @@ impl GenOut {
                     templates.send(TemplateAsk.Saved(id.copy(), t.copy()))
                     s.to_templates = some(templates)
                 }
-                var list = s.saved.value.copy()
-                list.push((id.copy(), t.copy()))
-                s.saved = Shared(list)
+                var changes = s.changes.value.copy()
+                changes.saved.push((id.copy(), t.copy()))
+                s.changes = Shared(changes)
+            },
+            // The service told first, as for a saved one; then the tasks handed out from now
+            // carry the packs, and nothing saved before them, as the reload let go of every
+            // template held (CAL-826).
+            GenIn.Reload(data) => {
+                if let held = s.to_templates.take() {
+                    var templates = held
+                    templates.send(TemplateAsk.Reload)
+                    s.to_templates = some(templates)
+                }
+                s.changes = Shared(TemplateChanges { reloads: s.changes.value.reloads + 1, data: some(data) })
             },
             GenIn.Spawn => {
                 s.spawn_wanted = true
                 if let t = s.to_tasks.take() {
                     var tasks = t
-                    tasks.send(GenGiven { task: GenTask.Origin, saved: s.saved.copy() })
+                    tasks.send(GenGiven { task: GenTask.Origin, changes: s.changes.copy() })
                     s.to_tasks = some(tasks)
                 }
             },
@@ -2133,7 +2168,7 @@ impl GenOut {
             } else if let t = s.to_tasks.take() {
                 var tasks = t
                 while not s.locates.is_empty() {
-                    tasks.send(GenGiven { task: GenTask.Locate(s.locates.remove(0), sched.found_rings()), saved: s.saved.copy() })
+                    tasks.send(GenGiven { task: GenTask.Locate(s.locates.remove(0), sched.found_rings()), changes: s.changes.copy() })
                 }
                 s.to_tasks = some(tasks)
                 progressed = true
@@ -2193,7 +2228,7 @@ impl GenOut {
                         none => i += 1,
                     }
                 }
-                tasks.send(GenGiven { task: GenTask.Jobs(s.epoch, jobs), saved: s.saved.copy() })
+                tasks.send(GenGiven { task: GenTask.Jobs(s.epoch, jobs), changes: s.changes.copy() })
                 s.tasks_out += 1
                 progressed = true
             }
@@ -2722,6 +2757,22 @@ impl ChunkJobs {
         let held = self.to_gen.take() else return
         var g = held
         g.send(GenIn.Saved(id.copy(), t.copy()))
+        self.to_gen = some(g)
+    }
+
+    /// Has the generator's workers read their templates from `data`, the packs `/reload`
+    /// selected, from now, as the server's one `StructureTemplateManager` reads the new resource
+    /// manager (CAL-826). Where its thread hasn't started, the generator's made reading them.
+    pub fn templates_reloaded(mut self, data: Shared<Data>) {
+        if let held = self.gen.take() {
+            var setup = held
+            setup.templates = some(data.copy())
+            self.gen = some(setup)
+            return
+        }
+        let held = self.to_gen.take() else return
+        var g = held
+        g.send(GenIn.Reload(data.copy()))
         self.to_gen = some(g)
     }
 

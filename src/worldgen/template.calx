@@ -104,6 +104,12 @@ pub struct Templates {
     // The IDs whose lookup was logged here, each once, as `StructureTemplateManager` keeps what
     // it found of each, `structureRepository`.
     looked: Set<String> = Set<String>()
+    /// The packs `/reload` selected, read in place of the data templates are asked for with, as
+    /// the manager reads the new resource manager while the worldgen registries stay as they
+    /// started (CAL-826), or none before a reload.
+    pub data: Shared<Data>? = none
+    // How many reloads these have taken in, which a load asked of the service carries (CAL-826).
+    reloads: usize = 0
 }
 
 impl Templates {
@@ -126,26 +132,43 @@ impl Templates {
         if let i = self.ids.get(id) {
             return i
         }
-        var template: Shared<Template>? = none
+        let loaded = try self.fetch(zip, facts, id)
+        self.list.push(loaded)
+        let i = self.list.len() - 1
+        self.ids.insert(id.copy(), i)
+        return i
+    }
+
+    // The template `id` as `get_or_create` finds one it doesn't hold: from the service, or read
+    // here, from the reloaded packs where there's been a reload, else `zip`.
+    fn fetch(mut self, zip: Data, facts: Facts, id: String) -> Shared<Template> ! String {
+        if let reloaded = self.data.copy() {
+            return try self.fetch_from(reloaded.value, facts, id)
+        }
+        return try self.fetch_from(zip, facts, id)
+    }
+
+    fn fetch_from(mut self, zip: Data, facts: Facts, id: String) -> Shared<Template> ! String {
         if let link = self.service.take() {
             var to = link
             var back = Receiver<TemplateAnswer>()
-            to.send(TemplateAsk.Load(id.copy(), back.sender()))
+            to.send(TemplateAsk.Load(id.copy(), back.sender(), self.reloads))
             let answer = back.wait()
+            var template: Shared<Template>? = none
             var failed: String? = none
             match answer {
                 some(TemplateAnswer.Loaded(t)) => template = some(t),
                 some(TemplateAnswer.Failed(e)) => failed = some(e),
                 some(TemplateAnswer.Yours) => {
-                    self.looked_up(zip, id)
+                    self.looked_up_in(zip, id)
                     match read_template(zip, facts, id, self.generated, mut self.logged) {
                         ok(t) => {
                             let s = Shared(t)
-                            to.send(TemplateAsk.Done(id.copy(), s.copy()))
+                            to.send(TemplateAsk.Done(id.copy(), s.copy(), self.reloads))
                             template = some(s)
                         },
                         err(e) => {
-                            to.send(TemplateAsk.Failed(id.copy(), e.copy()))
+                            to.send(TemplateAsk.Failed(id.copy(), e.copy(), self.reloads))
                             failed = some(e)
                         },
                     }
@@ -156,24 +179,68 @@ impl Templates {
             if let e = failed {
                 fail e
             }
+            let found = template else fail "no template {id}"
+            return found
         }
-        if template == none {
-            self.looked_up(zip, id)
-            template = some(Shared(try read_template(zip, facts, id, self.generated, mut self.logged)))
+        self.looked_up_in(zip, id)
+        return Shared(try read_template(zip, facts, id, self.generated, mut self.logged))
+    }
+
+    /// The packs `/reload` selected, `data`, the `reloads`th, read from now in place of the data
+    /// templates are asked for with, as `StructureTemplateManager.onResourceManagerReload` swaps
+    /// the resource manager and clears `structureRepository` (CAL-826). Each template held is
+    /// read again from them in its place, so what's pointed at it is pointed at the new one; a
+    /// structure block's is let go of with the rest, as the levels let go of theirs. Gives the
+    /// places read again, for what was read of them to be let go of; one that can't be is let go
+    /// of, so it's asked for again.
+    pub fn reload(mut self, data: Shared<Data>, facts: Facts, reloads: usize) -> List<usize> {
+        self.data = some(data.copy())
+        self.reloads = reloads
+        self.looked = Set<String>()
+        var held = List<(String, usize)>()
+        for (id, i) in self.ids {
+            held.push((id.copy(), i))
         }
-        let loaded = template else fail "no template {id}"
-        self.list.push(loaded)
-        let i = self.list.len() - 1
-        self.ids.insert(id.copy(), i)
-        return i
+        var out = List<usize>()
+        for (id, i) in held {
+            match self.fetch_from(data.value, facts, id) {
+                ok(t) => {
+                    self.list[i] = t
+                    out.push(i)
+                },
+                err(_) => {
+                    _ = self.ids.remove(id)
+                },
+            }
+        }
+        return out
     }
 
     /// What looking up the template `id` logs, `tryLoad`, once for each ID, into `logged`
     /// (CAL-803): where its file's path doesn't decompose, `template_file_parts`,
     /// `DirectoryTemplateSource` logs `Invalid path` where the world's `generated` folder is
-    /// there, then each pack the resource manager asks, `Data.invalid_path_lines`. A path that
-    /// decomposes logs nothing.
+    /// there, then each pack the resource manager asks, `Data.invalid_path_lines`, the reloaded
+    /// packs where there's been a reload (CAL-826). A path that decomposes logs nothing.
     pub fn looked_up(mut self, zip: Data, id: String) {
+        if let reloaded = self.data.copy() {
+            self.looked_up_in(reloaded.value, id)
+            return
+        }
+        self.looked_up_in(zip, id)
+    }
+
+    /// Whether the data templates are read from, the reloaded packs' where there's been a reload
+    /// (CAL-826), else `zip`, has the file of the template `id`.
+    pub fn has_file(self, zip: Data, id: String) -> bool {
+        let colon = id.find(":") else return false
+        let path = "data/{id[..colon]}/structure/{id[colon + 1..]}.nbt"
+        if let reloaded = self.data {
+            return reloaded.value.find(path) != none
+        }
+        return zip.find(path) != none
+    }
+
+    fn looked_up_in(mut self, zip: Data, id: String) {
         if self.looked.contains(id) {
             return
         }
@@ -217,13 +284,17 @@ impl Templates {
 /// template an asker was given to load, loaded, or why it couldn't be; to let go of those it
 /// loaded, as the generator does of what it cached once it's been quiet a while; or a template a
 /// structure block saved, or let go of where none, which the server's one
-/// `StructureTemplateManager` hands every worker from then (CAL-833).
+/// `StructureTemplateManager` hands every worker from then (CAL-833); or to let go of everything,
+/// as `/reload` has the manager read the reloaded packs (CAL-826). A load and its answer carry
+/// how many reloads the asker has taken in, so one read from packs a reload has let go of is
+/// handed to no one else.
 pub enum TemplateAsk {
-    Load(String, Sender<TemplateAnswer>)
-    Done(String, Shared<Template>)
-    Failed(String, String)
+    Load(String, Sender<TemplateAnswer>, usize)
+    Done(String, Shared<Template>, usize)
+    Failed(String, String, usize)
     Forget
     Saved(String, Shared<Template>?)
+    Reload
 }
 
 /// The service's answer: the template, why it couldn't be loaded, or that no one has loaded it
@@ -255,11 +326,17 @@ impl Task for TemplateService {
         var saved = Map<String, Shared<Template>>()
         // The templates being loaded, with who else is waiting for each.
         var loading = Map<String, List<Sender<TemplateAnswer>>>()
+        // How many reloads it's been told of (CAL-826).
+        var reloads: usize = 0
         while let ask = asks.wait() {
             match ask {
-                TemplateAsk.Load(id, back) => {
+                TemplateAsk.Load(id, back, taken_in) => {
                     var to = back
-                    if saved.contains(id) {
+                    if taken_in != reloads {
+                        // An asker still reading the packs a reload let go of loads it itself,
+                        // and what it loads isn't kept.
+                        to.send(TemplateAnswer.Yours)
+                    } else if saved.contains(id) {
                         to.send(TemplateAnswer.Loaded(saved[id].copy()))
                     } else if loaded.contains(id) {
                         to.send(TemplateAnswer.Loaded(loaded[id].copy()))
@@ -272,7 +349,10 @@ impl Task for TemplateService {
                         to.send(TemplateAnswer.Yours)
                     }
                 },
-                TemplateAsk.Done(id, t) => {
+                TemplateAsk.Done(id, t, taken_in) => {
+                    if taken_in != reloads {
+                        continue
+                    }
                     var waiting = loading.remove(id) ?? List<Sender<TemplateAnswer>>()
                     while let w = waiting.pop() {
                         var to = w
@@ -280,7 +360,10 @@ impl Task for TemplateService {
                     }
                     loaded.insert(id, t)
                 },
-                TemplateAsk.Failed(id, e) => {
+                TemplateAsk.Failed(id, e, taken_in) => {
+                    if taken_in != reloads {
+                        continue
+                    }
                     var waiting = loading.remove(id) ?? List<Sender<TemplateAnswer>>()
                     while let w = waiting.pop() {
                         var to = w
@@ -298,6 +381,24 @@ impl Task for TemplateService {
                             _ = saved.remove(id)
                         },
                     }
+                },
+                // Everything let go of; those waiting on a load from the old packs load it
+                // themselves, and it isn't kept.
+                TemplateAsk.Reload => {
+                    loaded = Map<String, Shared<Template>>()
+                    saved = Map<String, Shared<Template>>()
+                    var ids = List<String>()
+                    for (id, _) in loading {
+                        ids.push(id.copy())
+                    }
+                    for id in ids {
+                        var waiting = loading.remove(id) ?? List<Sender<TemplateAnswer>>()
+                        while let w = waiting.pop() {
+                            var to = w
+                            to.send(TemplateAnswer.Yours)
+                        }
+                    }
+                    reloads += 1
                 },
             }
         }
