@@ -108,7 +108,7 @@ import world.block_level.{BLOCK_BROKEN, BeaconPulse, BeaconState, BlockLevel, Co
 import world.digging.{decrease_eggs, interact_ore}
 import world.dispenser.{dispense_from}
 import world.uuids.{uuid_of}
-import world.drops.{DropLevel, award_experience, drop_block_resources, get_drops_at, pop_resource, spill_stack}
+import world.drops.{DropLevel, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, pop_resource, spill_stack}
 import world.crafting.{Input as CraftInput, find as find_crafting, made_by, remaining as left_in_grid}
 import world.menu.{CHEST_MENU, count_of, map_post_processed}
 import chat.component.{Component}
@@ -1283,9 +1283,12 @@ pub struct Level {
     // The spawners whose block entities ticked, in their order, for the server to tick with the
     // level's entities, `BaseSpawner.serverTick` (CAL-408).
     spawners_ticked: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
-    // The creaking hearts that ticked, each with whether it was its first, which its level ticks
-    // after, and each heart's block entity as it runs, by its place (CAL-412).
-    hearts_ticked: List<((i32, i32, i32), bool)> = List<((i32, i32, i32), bool)>()
+    /// Whether the block entity `resume_block_entities` last stopped at ticks for the first time,
+    /// which a creaking heart's tick reads (CAL-412, CAL-752).
+    pub resumed_first: bool = false
+    // The doubles a planted huge fungus's worker drew for the stacks the block it breaks drops,
+    // three a stack, which `drop_resources` pops them by as the level breaks it (CAL-754).
+    drawn_drops: List<f64>? = none
     hearts: Map<i64, HeartState> = Map<i64, HeartState>()
     // Whether the network runs command blocks' commands as the block ticks stop for them, and the
     // one they stopped for (CAL-410).
@@ -5206,7 +5209,7 @@ impl Level {
 
     /// `tick_block_entities`, those taken away dropped and those added put at the end, but none
     /// ticked where not `runs`, as a frozen game's aren't, `runsNormally` (CAL-360). The spawners
-    /// that tick are kept for `take_spawners_ticked`.
+    /// and creaking hearts that tick, the server's to tick, are kept for `take_spawners_ticked`.
     pub fn tick_block_entities_with(mut self, runs: bool) {
         self.begin_block_entities(runs)
         while let at = self.resume_block_entities() {
@@ -5307,15 +5310,14 @@ impl Level {
                 self.bells_ticked.push((t.pos.x, t.pos.y, t.pos.z))
                 continue
             }
-            if ticker == CREAKING_HEART_TICKER {
-                // `CreakingHeartBlockEntity.serverTick` (CAL-412), apart as it needs the level's
-                // entities.
-                self.hearts_ticked.push(((t.pos.x, t.pos.y, t.pos.z), t.first))
-                continue
-            }
-            if ticker == SPAWNER_TICKER or ticker == TRIAL_SPAWNER_TICKER or ticker == VAULT_TICKER {
+            // A creaking heart's tick, `CreakingHeartBlockEntity.serverTick` (CAL-412), needs the
+            // level's entities, as a spawner's does, so its server ticks it in its place too: its
+            // draws from the level's random come between those of the block entities before and
+            // after it in the list, as vanilla's do (CAL-752).
+            if ticker == SPAWNER_TICKER or ticker == TRIAL_SPAWNER_TICKER or ticker == VAULT_TICKER or ticker == CREAKING_HEART_TICKER {
                 self.ticker_at = i
                 self.tickers_kept = kept
+                self.resumed_first = t.first
                 return some((t.pos.x, t.pos.y, t.pos.z))
             }
             if ticker == BREWING_TICKER {
@@ -5433,13 +5435,6 @@ impl Level {
         return out
     }
 
-    /// The creaking hearts that ticked since this was last asked, each with whether it was its
-    /// first (CAL-412).
-    pub fn take_hearts_ticked(mut self) -> List<((i32, i32, i32), bool)> {
-        let out = self.hearts_ticked.copy()
-        self.hearts_ticked.clear()
-        return out
-    }
 
     /// The block entity of the creaking heart at x, y, z as it runs, taken out, a new one's where
     /// it's `first` ticked or there's none (CAL-412).
@@ -7535,31 +7530,24 @@ impl Level {
             live = some(l)
         }
         let random = self.lend_random()
-        let job = PlaceJob { what: what, x: x, y: y, z: z, cx: cx, cz: cz, reach: reach, chunks: chunks, biomes: biomes, random: random.copy(), live: live }
-        var back: PlaceBack? = none
-        let flat = match self.gen {
-            some(_) => false,
-            none => true,
-        }
-        if flat {
-            // A flat level places with its placer, here, as its workers have no generator.
-            self.make_placer(mut lines)
-            if let held = self.placer.take() {
-                var g = held
-                back = some(g.place(job))
-                self.placer = some(g)
+        var job = PlaceJob { what: what, x: x, y: y, z: z, cx: cx, cz: cz, reach: reach, chunks: chunks, biomes: biomes, random: random.copy(), live: live }
+        var back = self.run_place_job(job.copy(), mut lines)
+        // A block a planted huge fungus breaks drops what its loot gives, `popResource` drawing
+        // three doubles a stack from the level's random between the fungus's own draws, which the
+        // worker makes from the random it was lent. So it's placed again from the same random,
+        // each break's stacks planned as the loot rolls them, till the plan holds; each run's
+        // breaks are the last's up to the first whose plan was wrong, so it holds within as many
+        // runs as there are breaks (CAL-754).
+        var runs = 0
+        while keep and runs < 64 {
+            let tried = back.copy() else break
+            let rolled = self.planted_drops(f, tried.done, tried.random)
+            if plan_holds(job.drop_plan, rolled) {
+                break
             }
-        } else if let held = self.jobs.take() {
-            var jobs = held
-            back = jobs.place(job)
-            self.jobs = some(jobs)
-        } else {
-            self.make_generator(mut lines)
-            if let held = self.generator.take() {
-                var g = held
-                back = some(g.place(job))
-                self.generator = some(g)
-            }
+            job.drop_plan = rolled
+            back = self.run_place_job(job.copy(), mut lines)
+            runs += 1
         }
         let got = back else {
             self.random = some(random)
@@ -7597,18 +7585,81 @@ impl Level {
                 Placing.Data(_, _, _) => {},
                 Placing.Entity(tag, finalize, made, created) => self.placed_entities.push((tag.copy(), finalize, made, created)),
                 // `Level.destroyBlock` of what a planted huge fungus breaks (CAL-706): its break
-                // shown, the fluid it held in its place, and `BLOCK_DESTROY`, by nothing; its
-                // drops left out, as their draws from the level's random come between the
-                // fungus's own in vanilla, which the worker made with the random lent.
-                Placing.Destroy(bx, by, bz) => {
-                    match destroy_block(shared.value, mut self, bx, by, bz, false, none, UPDATE_LIMIT) {
+                // shown, its drops, each stack where the worker drew it from the level's random
+                // between the fungus's own draws (CAL-754), the fluid it held in its place, and
+                // `BLOCK_DESTROY`, by nothing.
+                Placing.Destroy(bx, by, bz, _, drawn) => {
+                    self.drawn_drops = some(drawn.copy())
+                    match destroy_block(shared.value, mut self, bx, by, bz, true, none, UPDATE_LIMIT) {
                         ok(_) => {},
                         err(thrown) => self.report(thrown.message),
                     }
+                    self.drawn_drops = none
                 },
             }
         }
         return some(got)
+    }
+
+    // `job` placed by the level's placer, its workers or its generator, whichever it has: what it
+    // came to, none where nothing generates.
+    fn run_place_job(mut self, job: own PlaceJob, lines: mut List<Entry>) -> PlaceBack? {
+        let flat = match self.gen {
+            some(_) => false,
+            none => true,
+        }
+        var back: PlaceBack? = none
+        if flat {
+            // A flat level places with its placer, here, as its workers have no generator.
+            self.make_placer(mut lines)
+            if let held = self.placer.take() {
+                var g = held
+                back = some(g.place(job))
+                self.placer = some(g)
+            }
+        } else if let held = self.jobs.take() {
+            var jobs = held
+            back = jobs.place(job)
+            self.jobs = some(jobs)
+        } else {
+            self.make_generator(mut lines)
+            if let held = self.generator.take() {
+                var g = held
+                back = some(g.place(job))
+                self.generator = some(g)
+            }
+        }
+        return back
+    }
+
+    // How many stacks each block `done` breaks drops, in order, its loot rolled as the level will
+    // roll it as it breaks it, `get_drops`, from its random sequence: the sequences put back as
+    // they were after, and a table with none, which draws from the level's random, drawn from
+    // `random`, where the placing left it, not where vanilla draws it, between the placing's own
+    // draws, which none of vanilla's blocks' tables do (CAL-754).
+    fn planted_drops(mut self, f: Facts, done: List<Placing>, random: TapedRandom) -> List<i32> {
+        var out = List<i32>()
+        var breaks = false
+        for step in done {
+            if let Placing.Destroy(_, _, _, _, _) = step {
+                breaks = true
+            }
+        }
+        if not breaks {
+            return out
+        }
+        let sequences = self.sequences.copy()
+        let held = self.random.take()
+        self.random = some(random.copy())
+        for step in done {
+            if let Placing.Destroy(bx, by, bz, state, _) = step {
+                let be = if f.has_block_entity(state) { self.block_entity_tag(bx, by, bz) } else { none }
+                out.push(i32.wrap(get_drops(f, mut self, state, bx, by, bz, be, none, none).len()))
+            }
+        }
+        self.sequences = sequences
+        self.random = held
+        return out
     }
 
     /// `StructureBlockEntity.saveStructure` by the structure block at x, y, z (CAL-415): where it
@@ -10958,6 +11009,11 @@ impl BlockLevel for Level {
     }
 
     fn drop_resources(mut self, f: Facts, state: u32, x: i32, y: i32, z: i32, block_entity: Tag?, breaker: i32?, tool: Tag?) {
+        // What a planted huge fungus breaks pops its stacks where its worker drew them (CAL-754).
+        if let drawn = self.drawn_drops.take() {
+            drop_block_resources_drawn(f, mut self, state, x, y, z, block_entity, breaker, tool, drawn)
+            return
+        }
         drop_block_resources(f, mut self, state, x, y, z, block_entity, breaker, tool)
     }
 
@@ -13075,4 +13131,16 @@ fn column_respawn_pos(states: CollisionStates, chunk: Chunk, x: i32, z: i32, cav
         return respawn_pos_in_cave(states, chunk, x, z, top)
     }
     return respawn_pos(states, chunk, x, z)
+}
+
+// Whether each break a placement made was planned the stacks its loot rolled, `rolled`, each its
+// place in `plan`, none past its end (CAL-754).
+fn plan_holds(plan: List<i32>, rolled: List<i32>) -> bool {
+    for i in 0..rolled.len() {
+        let planned = if i < plan.len() { plan[i] } else { 0 }
+        if planned != rolled[i] {
+            return false
+        }
+    }
+    return true
 }

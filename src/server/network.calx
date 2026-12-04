@@ -202,7 +202,7 @@ import world.event_source.{EventSource}
 import world.warden_tracker.{MOST_WARNINGS, WardenTracker, try_warn}
 import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureKept, AdventurePlace, CAN_PLACE_ON, CAN_BREAK, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, break_block, can_destroy, destroy_progress, durability_change, entity_in_reach, game_master, has_correct_tool, in_reach, java_int, within_range, kept_id, may_use_at, projectile_kept, wants_mark, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, item_damage_applied, mends_in, value_effect}
 import world.block_level.{BeaconPulse, Breaker, PistonPush, Released, SOUND_BLOCKS, brush_stage, destroy_block as level_destroy_block, remove_block, update_output_signal}
-import world.block_entity_ticks.{HeartState, heart_signal, EMERGENCY, empty_hive, trigger_cooldown, TRIAL_SPAWNER_TICKER, VAULT_TICKER}
+import world.block_entity_ticks.{HeartState, heart_signal, EMERGENCY, empty_hive, trigger_cooldown, CREAKING_HEART_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER}
 import world.beds.{BedRule}
 import world.dismount.{anchor_stand_up_position, stand_up_position}
 import world.end_portal.{fill_frame}
@@ -226,7 +226,7 @@ import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_o
 import world.anvil.{Anvil, anvil_result, valid_name}
 import world.grindstone.{crafting_enchantments, enchantments_type, levels_of, set_component}
 import world.enchanting.{upgrade}
-import world.menu.{BookPlaced, PICKUP, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, add_item, holds_own, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
+import world.menu.{BookPlaced, PICKUP, is_empty_stack, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, add_item, holds_own, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
 import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots}
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, types_of, village_types}
@@ -6494,12 +6494,16 @@ impl Network {
                 if hopping {
                     self.hopper_world_back(d)
                 }
-                // A trial spawner's and a vault's in their places too (CAL-458).
+                // A trial spawner's and a vault's in their places too (CAL-458), and a creaking
+                // heart's (CAL-752).
                 let ticker = self.levels[d].ticker_kind_at(sx, sy, sz)
                 if ticker == TRIAL_SPAWNER_TICKER {
                     self.trial_spawner_tick(d, sx, sy, sz)
                 } else if ticker == VAULT_TICKER {
                     self.vault_tick(d, sx, sy, sz)
+                } else if ticker == CREAKING_HEART_TICKER {
+                    let first = self.levels[d].resumed_first
+                    self.heart_tick(d, sx, sy, sz, first)
                 } else {
                     self.spawner_tick(d, sx, sy, sz)
                 }
@@ -6515,7 +6519,6 @@ impl Network {
             self.hear_entities(d)
             self.shriek_heard(d)
             self.tick_bells(d)
-            self.tick_hearts(d)
             // The signs' editors, `SignBlockEntity.tick` (CAL-443).
             if runs {
                 self.forget_sign_editors(d)
@@ -26474,15 +26477,6 @@ impl Network {
         self.put_entities(d, es)
     }
 
-    // The creaking hearts of the level `d` that ticked as its block entities did, each in turn,
-    // `heart_tick` (CAL-412).
-    fn tick_hearts(mut self, d: usize) {
-        for (at, first) in self.levels[d].take_hearts_ticked() {
-            let (x, y, z) = at
-            self.heart_tick(d, x, y, z, first)
-        }
-    }
-
     // The UUID of the creaking of the heart at x, y, z of the level `d`, its block entity's
     // `creaking`, `creakingInfo` (CAL-412).
     fn heart_creaking(self, d: usize, x: i32, y: i32, z: i32) -> (i64, i64)? {
@@ -36138,16 +36132,23 @@ impl Network {
     }
 
     // `addPairing`: the item as a bundle, `add_entity` from its tracker and its stack as its data
-    // was last sent, `trackedDataValues`.
+    // was last sent, `trackedDataValues`. An empty stack is `DATA_ITEM`'s default, which
+    // `getNonDefaultValues` leaves out, and with nothing else set no data is sent, as for the empty
+    // item a piglin throws (CAL-752).
     fn pair_item(mut self, con: mut Connection, tr: Tracker, e: ItemEntity) {
         let item_type = self.item_type()
         let body = tr.add_entity_body(e.body, item_type)
         let flags: i8? = if tr.flags != 0i8 { some(tr.flags) } else { none }
         let frozen: i32? = if tr.frozen != 0 { some(tr.frozen) } else { none }
-        let data = self.thing_data_floating(flags, if e.body.no_gravity { some(true) } else { none }, frozen, some(tr.data.copy()))
+        let stack: Tag? = if is_empty_stack(tr.data.copy()) { none } else { some(tr.data.copy()) }
+        let floating: bool? = if e.body.no_gravity { some(true) } else { none }
+        let any = flags != none or floating != none or frozen != none or stack != none
+        let data = self.thing_data_floating(flags, floating, frozen, stack)
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
         self.send(mut con, ClientboundAddEntity { entity_id: e.body.id, body: body }, State.Play)
-        self.send(mut con, ClientboundSetEntityData { entity_id: e.body.id, items: data }, State.Play)
+        if any {
+            self.send(mut con, ClientboundSetEntityData { entity_id: e.body.id, items: data }, State.Play)
+        }
         self.send_riding(mut con, e.body)
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
     }
@@ -59541,7 +59542,7 @@ impl Network {
         let bar_before = mob.living.body.bar_name.copy()
         // Whether `Entity.interact` took the use, its leashes or its shearing (CAL-708).
         let by_entity = leash_done != none or sheared_off != none
-        var done = if let name = tag_name { mob.named_by(name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary) }
+        var done = if let name = tag_name { mob.named_by(name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), held.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary) }
         // A copper golem's waxing's level event, before its sound (CAL-317).
         if let (event, at) = done.level_event {
             if not done.event_after {
