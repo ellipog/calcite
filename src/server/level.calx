@@ -53,7 +53,7 @@ module server.level
 
 import world.hopper_reach.{HopperWorld, Shearable, Wearer}
 import json.tree.{Json}
-import nbt.tag.{Accounter, Tag}
+import nbt.tag.{Accounter, HIDDEN, Tag}
 import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundDebugBlockValue, ClientboundDebugEvent, ClientboundLevelChunkWithLight, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENTS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_REDSTONE_WIRE_ORIENTATIONS, DEBUG_VILLAGE_SECTIONS, DebugGameEvent, DebugUpdate, DebugValue, LightData}
 import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
@@ -106,7 +106,7 @@ import world.implicit_components.{with_item_components}
 import world.block_entity_updates.{block_entity_ids, block_entity_infos, block_entity_map, kept_packed, kind_of, load_static, made_block_entity, place_of, saved_block_entities, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
 import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed, stop_song, tick_block_entity, ticker_of}
 import world.block_level.{BLOCK_BROKEN, BeaconPulse, BeaconState, BlockLevel, ConduitState, brush_stage, MovingPiston, Openers, PistonPush, Released, SHULKER_CLOSED, destroy_block, remove_block, update_or_destroy, update_output_signal}
-import world.digging.{decrease_eggs, interact_ore}
+import world.digging.{decrease_eggs, interact_ore, wants_mark}
 import world.dispenser.{dispense_from}
 import world.uuids.{uuid_of}
 import world.drops.{DropLevel, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, pop_resource, spill_stack}
@@ -997,6 +997,11 @@ pub struct Level {
     // The test blocks triggered, by place, `TestBlockEntity.triggered`, which isn't saved
     // (CAL-376).
     test_triggered: Set<i64> = Set<i64>()
+    // The numbers it gives its containers' stacks' adventure predicates, `AdventureKept`'s, as
+    // their block entities' were decoded as they loaded: from below `adventure_base`, counting
+    // down (CAL-764).
+    adventure_base: i64 = -(1i64 << 40)
+    adventure_made: i64 = 0
     lines: List<Entry> = List<Entry>()
     /// The templates the server holds by ID, `StructureTemplateManager`'s `structureRepository`
     /// where a structure block saved one, `getOrCreate`, which every level has (CAL-415).
@@ -1496,6 +1501,9 @@ impl Level {
     pub fn set_dimension(mut self, dim: usize, key: own String) {
         self.versions = u64(dim) << VERSION_SHIFT
         self.key = key
+        // Its adventure predicates' numbers below 0, apart from each other level's and from the
+        // server's, which are above (CAL-764).
+        self.adventure_base = -((i64.wrap(dim) + 1) << 40)
     }
 
     /// Gives the level its dimension's bottom and height, which a level that's opened has from
@@ -5836,6 +5844,30 @@ impl Level {
         for p in places {
             _ = self.ticker_ids.remove(p)
             _ = self.ticker_kinds.remove(p)
+        }
+    }
+
+    /// The stacks of the container at x, y, z given predicates of their own where they want them
+    /// and have none, `adventure_marked`, as its block entity decoded them as it loaded, so a
+    /// copy `item` takes of one shares them; its chunk not made unsaved by it (CAL-764).
+    pub fn mark_container_stacks(mut self, x: i32, y: i32, z: i32) {
+        let Tag.Compound(m) = self.block_entity_tag(x, y, z) ?? Tag.End else return
+        if not m.contains("Items") {
+            return
+        }
+        let Tag.List(entries) = m["Items"] else return
+        var out = List<Tag>()
+        var changed = false
+        for t in entries {
+            if wants_mark(some(t.copy())) {
+                out.push(self.adventure_marked(some(t.copy())) ?? t.copy())
+                changed = true
+            } else {
+                out.push(t.copy())
+            }
+        }
+        if changed {
+            self.keep_block_entity_value(x, y, z, "Items", Tag.List(out))
         }
     }
 
@@ -11064,6 +11096,17 @@ impl DropLevel for Level {
 }
 
 impl BlockLevel for Level {
+    fn adventure_marked(mut self, stack: own Tag?) -> Tag? {
+        if not wants_mark(stack.copy()) {
+            return stack
+        }
+        let Tag.Compound(m) = stack.copy() ?? Tag.End else return stack
+        self.adventure_made += 1
+        var out = m.copy()
+        out.insert(String(HIDDEN), Tag.Long(self.adventure_base - self.adventure_made))
+        return some(Tag.Compound(out))
+    }
+
     fn block_destroyed(mut self, f: Facts, x: i32, y: i32, z: i32, by: EventSource, state: u32) ! Thrown {
         try post(f, mut self, String("minecraft:block_destroy"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, by, some(state))
     }
