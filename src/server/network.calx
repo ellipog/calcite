@@ -145,6 +145,7 @@ import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name
 import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
 import world.drops.{award_experience, clone_with_block_entity, get_drops_at, holds_items, roll_exploring, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
+import world.bundle_weight.{content_weight}
 import world.beacon.{beacon_data, beacon_effect, valid_effects}
 import world.consume_effects.{ConsumeEffect, death_effects}
 import world.consumable.{CONSUME_LISTENERS, Consumable, bad_omen, listener_order, read_consumable, read_food, stew_effects, template_stack}
@@ -1961,9 +1962,10 @@ const DROP_FAKE: i32 = 2
 
 // `ItemInput.createItemStack(1)` of `input`, with the items' codecs `items` (CAL-165): one of its
 // item with its patch applied to the item's components, as `ItemStack.CODEC` writes it, or why
-// it isn't one, `validateStrict`: damageable and stackable both, or a stack it holds of more than
-// that stack's most. A bundle's weight isn't checked yet. Air's is an empty stack, none, whatever
-// its patch, which `validateStrict` passes, as an empty stack has no components (D604).
+// it isn't one, `validateStrict`: damageable and stackable both, a stack it holds of more than
+// that stack's most, or a bundle whose weight is an error (CAL-711). Air's is an empty stack,
+// none, whatever its patch, which `validateStrict` passes, as an empty stack has no components
+// (D604).
 fn made_stack(items: ItemCodecs, input: ItemInput) -> Tag? ! String {
     if input.item == "minecraft:air" {
         return none
@@ -1981,11 +1983,21 @@ fn made_stack(items: ItemCodecs, input: ItemInput) -> Tag? ! String {
     if items.component(stack.copy(), String("minecraft:max_damage")) != none and items.max_stack_size(stack.copy()) > 1 {
         fail String("Item cannot be both damageable and stackable")
     }
-    for held in held_stacks(items, stack.copy()) {
-        let n = count_of(held.copy())
-        let most = items.max_stack_size(held)
-        if n > most {
-            fail "Item stack with count of {n} was larger than maximum: {most}"
+    for name in ["minecraft:container", "minecraft:bundle_contents", "minecraft:charged_projectiles"] {
+        let held = held_stacks(items, stack.copy(), name)
+        for one in held {
+            let n = count_of(one.copy())
+            let most = items.max_stack_size(one.copy())
+            if n > most {
+                fail "Item stack with count of {n} was larger than maximum: {most}"
+            }
+        }
+        // A bundle's weight, after its stacks' sizes, `computeContentWeight` (CAL-711).
+        if name == "minecraft:bundle_contents" and items.component(stack.copy(), String(name)) != none {
+            match content_weight(items, held) {
+                some(_) => {},
+                none => fail String("Excessive total bundle weight"),
+            }
         }
     }
     return some(stack)
@@ -2046,23 +2058,17 @@ fn is_air(stack: Tag) -> bool {
     return (text_field(m, "id") ?? String()) == "minecraft:air"
 }
 
-// The stacks the stack `stack` holds, `validateComponents` checks: its container's, its bundle's
-// and its charged projectiles, as their codecs write them.
-fn held_stacks(items: ItemCodecs, stack: Tag) -> List<Tag> {
+// The stacks the stack `stack` holds in its component `name`, which `validateComponents` checks:
+// its container's, its bundle's or its charged projectiles, as their codecs write them.
+fn held_stacks(items: ItemCodecs, stack: Tag, name: str) -> List<Tag> {
     var out = List<Tag>()
-    if let Tag.List(slots) = items.component(stack.copy(), String("minecraft:container")) {
-        for s in slots {
-            if let Tag.Compound(m) = s {
-                if m.contains("item") {
-                    out.push(m["item"].copy())
-                }
-            }
-        }
-    }
-    for name in ["minecraft:bundle_contents", "minecraft:charged_projectiles"] {
-        if let Tag.List(each) = items.component(stack.copy(), String(name)) {
-            for s in each {
-                out.push(s.copy())
+    let Tag.List(each) = items.component(stack.copy(), String(name)) ?? Tag.End else return out
+    for s in each {
+        if name != "minecraft:container" {
+            out.push(s.copy())
+        } else if let Tag.Compound(m) = s {
+            if m.contains("item") {
+                out.push(m["item"].copy())
             }
         }
     }
@@ -10161,6 +10167,12 @@ impl Network {
     // it (D339); and the game rule `max_snow_accumulation_height` (D340). Whether monsters spawn,
     // and `NETHER_PORTAL_SPAWNS_PIGLINS`, its own and that of each biome that sets it (D582).
     fn tick_place(mut self, d: usize) -> TickPlace {
+        // The biomes bone meal grows coral in, `level.getBiome(...).is(...)`, and those of the
+        // rabbits, from the mobs' facts, made here where nothing's asked for them yet: a level
+        // with no mob in it grew no coral (CAL-711).
+        _ = self.mob_facts_ready()
+        let rabbit_biomes = if let mf = self.mob_facts { mf.rabbits.copy() } else { List<i32>() }
+        let coral_biomes = if let mf = self.mob_facts { mf.corals.copy() } else { List<i32>() }
         var standing = List<(f64, f64, f64)>()
         // Alive and not spectating, as `hasNearbyAlivePlayer` counts them (CAL-512).
         for p in self.level_players(d) {
@@ -10435,8 +10447,8 @@ impl Network {
             hatch_biomes: hatch_biomes,
             gift: gift,
             gift_biomes: gift_biomes,
-            rabbit_biomes: if let mf = self.mob_facts { mf.rabbits.copy() } else { List<i32>() },
-            coral_biomes: if let mf = self.mob_facts { mf.corals.copy() } else { List<i32>() },
+            rabbit_biomes: rabbit_biomes,
+            coral_biomes: coral_biomes,
             zombify: zombify,
             zombify_biomes: zombify_biomes,
             melts: melts,
@@ -24318,7 +24330,9 @@ impl Network {
     // (CAL-496), as `mob_hurt_enemy` has it on a player: its motion up 0.01 and its impulse kept,
     // the smash's sound where the mob it hit is on the ground or not, level event 2013 at the
     // block that mob's on, and each player, then each living entity, whose box meets its own 3.5
-    // larger each way, but the two of them and a marker armor stand, pushed away from it.
+    // larger each way, but the two of them, a marker armor stand, one allied to the mob that
+    // struck, `isAlliedTo`, and a tame animal of the mob it hit, `isOwnedBy`, as
+    // `knockbackPredicate` leaves them out (CAL-711), pushed away from it.
     fn mob_smash_mob(mut self, es: own LevelEntities, d: usize, id: i32, target: i32) -> LevelEntities {
         var all = es
         if not all.list.is_mob(target) {
@@ -24326,6 +24340,7 @@ impl Network {
         }
         let hit = all.list.mob(target).living.body.copy()
         var mob = all.list.lend_mob(id) else return all
+        let side = mob.allegiance()
         let (x, y, z) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
         mob.living.body.vy = f64(0.01f32)
         var impact = (x, y, z)
@@ -24353,11 +24368,16 @@ impl Network {
         self.levels[d].level_event(2013, ox, oy, oz, 750)
         self.send_level_events(d)
         let around = hit.bounding_box().inflate(3.5, 3.5, 3.5)
-        self.smash_players(d, none, id, target, (hit.x, hit.y, hit.z), around, fell)
+        self.smash_players(d, some(side), id, target, (hit.x, hit.y, hit.z), around, fell)
         let lf = self.living_facts.take() else return all
         for near in all.list.find_living(around, target) {
             if near == id {
                 continue
+            }
+            if let other = all.list.side_of(near) {
+                if side.allied(other) {
+                    continue
+                }
             }
             if all.list.is_stand(near) {
                 var a = all.list.lend_stand(near) ?? panic("an armor stand a smash pushed went missing")
@@ -24367,7 +24387,9 @@ impl Network {
                 all.list.give_back_stand(a)
             } else if all.list.is_mob(near) {
                 var m = all.list.lend_mob(near) ?? panic("a mob a smash pushed went missing")
-                smash_push(mut m.living, lf, hit.x, hit.y, hit.z, fell)
+                if not m.tamed_by(hit.uuid) {
+                    smash_push(mut m.living, lf, hit.x, hit.y, hit.z, fell)
+                }
                 all.list.give_back_mob(m)
             }
         }
@@ -79937,8 +79959,7 @@ impl Network {
     // heard by all but them, its pitch drawn from the level's random, and its contents left in
     // their hand, none of its own where it's then empty, as its default is; then the stack, whole,
     // thrown from their hand as they predict, `drop(stack, true, PREDICTED)`; then its contents'
-    // drop heard at their block and their `ITEM_USED` of it. An overweight bundle's, which vanilla
-    // takes as empty, is dropped as any other's.
+    // drop heard at their block and their `ITEM_USED` of it.
     fn bundle_use_tick(mut self, con: mut Connection, held: Tag, left: i32) {
         if left != 200 and not (left < 190 and left % 2 == 0) {
             return
@@ -79946,6 +79967,14 @@ impl Network {
         let contents = own_component(some(held.copy()), "minecraft:bundle_contents") else return
         let Tag.List(items) = contents else return
         if items.is_empty() {
+            return
+        }
+        // One whose weight is an error, as an int overflowing makes it, is taken as empty,
+        // `asMutable`, so nothing comes out (CAL-711).
+        let codecs = self.items.take() else return
+        let weighed = content_weight(codecs, items.copy())
+        self.items = some(codecs)
+        if weighed == none {
             return
         }
         let hand = used_hand(con)

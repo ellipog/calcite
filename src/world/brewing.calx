@@ -2,8 +2,9 @@
 /// holds burnt as its fuel's run out, for as many brews as its `brewing_fuel` gives, at the speed
 /// it gives, each worked out in the stand's loot context; then, with a reagent the world's brewing
 /// recipes take and a bottle one of them brews with it, a brew of 400 ticks over its speed,
-/// which, done, brews each bottle by the first recipe of the world's that matches it with the
-/// reagent, `doBrew`, and uses one of the reagent up; one whose reagent is taken away or changed,
+/// which, done, brews each bottle by the recipe the stand last found where that still matches it
+/// with the reagent, `quickCheck` (CAL-711), else by the first recipe of the world's that does,
+/// `doBrew`, and uses one of the reagent up; one whose reagent is taken away or changed,
 /// or that can no longer brew, stops. The stand shows a bottle in each place that holds one. What
 /// it holds is kept as it saves, `Items` and its fields; what it keeps unsaved, the reagent its
 /// brew began with and the bottles it last showed, is `BrewingState`.
@@ -15,6 +16,7 @@ import world.block_level.{BlockLevel, update_output_signal}
 import world.container_loot.{items_of}
 import world.crafting.{crafting_remainder}
 import world.drops.{DropLevel, spill_stack}
+import world.furnace.{container_params}
 import world.level_writer.{UPDATE_LIMIT}
 import world.loot.{Loot, LootParams, context_float, context_int, potion_effects_hold}
 import world.menu.{count_of, with_count}
@@ -24,11 +26,13 @@ import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
 
 /// What a brewing stand keeps unsaved (CAL-337): the item its brew began with, `ingredient`, none
-/// where it's brewed nothing since it was loaded but for a brew it saved partway; and the bottles
-/// it last showed, `lastPotionCount`, none before its first tick.
+/// where it's brewed nothing since it was loaded but for a brew it saved partway; the bottles
+/// it last showed, `lastPotionCount`, none before its first tick; and the recipe it last found,
+/// by its ID, its `quickCheck`'s `lastRecipe`, none before it's found one (CAL-711).
 pub struct BrewingState {
     pub ingredient: String? = none
     pub last: List<bool>? = none
+    pub hint: String? = none
 }
 
 /// `BrewingStandBlockEntity.serverTick` of the brewing stand `state` at x, y, z, with what it
@@ -68,10 +72,16 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
     if fuel <= 0 {
         if let s = fuel_stack {
             if let Tag.Compound(c) = shared.value.items.component(s.copy(), String("minecraft:brewing_fuel")) {
-                let params = LootParams { origin: some((f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)), state: some(state) }
+                // Each in the stand's loot context, as it is when it's asked: its speed once its
+                // fuel's set to the uses (CAL-711).
+                let params = container_params(shared.value, state, x, y, z, saved.copy())
                 fuel = if c.contains("uses") { context_number(f, mut level, shared.value, params, c["uses"]) } else { 0 }
                 total_fuel = fuel
-                speed = if c.contains("speed_multiplier") { context_speed(f, mut level, shared.value, params, c["speed_multiplier"]) } else { 1.0f32 }
+                var now_tags = tags.copy()
+                now_tags.insert(String("Fuel"), Tag.Int(fuel))
+                now_tags.insert(String("total_fuel"), Tag.Int(total_fuel))
+                let fuelled = container_params(shared.value, state, x, y, z, Tag.Compound(now_tags))
+                speed = if c.contains("speed_multiplier") { context_speed(f, mut level, shared.value, fuelled, c["speed_multiplier"]) } else { 1.0f32 }
                 let left = with_count(s.copy(), count_of(some(s.copy())) - 1)
                 if let r = crafting_remainder(some(s.copy())) {
                     if left == none {
@@ -88,11 +98,12 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
             }
         }
     }
-    let brewable = is_brewable(shared.value, slots)
+    var hint = keep.hint.copy()
+    let brewable = is_brewable(shared.value, slots, mut hint)
     if brew_time > 0 {
         brew_time -= 1
         if brew_time == 0 and brewable {
-            brew(mut level, shared.value, mut slots, x, y, z)
+            brew(mut level, shared.value, mut slots, x, y, z, mut hint)
             stacks_changed = true
         } else if not brewable or keep.ingredient != some(item_of(slots[3].copy())) {
             brew_time = 0
@@ -106,6 +117,7 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
         keep.ingredient = some(item_of(slots[3].copy()))
         changed = true
     }
+    keep.hint = hint
     let now = (brew_time, total_brew, fuel, total_fuel, speed.to_bits())
     if now != old {
         level.keep_block_entity_value(x, y, z, "BrewTime", Tag.Int(brew_time))
@@ -167,11 +179,42 @@ pub fn brewing_for(loot: Loot, bottle: Tag?, reagent: Tag?) -> usize? {
         return none
     }
     for i in 0..loot.brewing.len() {
-        if potion_ingredient(loot, loot.brewing[i].input, loot.brewing[i].input_potions, bottle.copy()) and potion_ingredient(loot, loot.brewing[i].reagent, loot.brewing[i].reagent_potions, reagent.copy()) {
+        if brews(loot, i, bottle.copy(), reagent.copy()) {
             return some(i)
         }
     }
     return none
+}
+
+// `BrewingRecipe.matches`: whether the recipe at `i` brews `bottle` with `reagent`.
+fn brews(loot: Loot, i: usize, bottle: Tag?, reagent: Tag?) -> bool {
+    return potion_ingredient(loot, loot.brewing[i].input, loot.brewing[i].input_potions, bottle.copy()) and potion_ingredient(loot, loot.brewing[i].reagent, loot.brewing[i].reagent_potions, reagent)
+}
+
+// `quickCheck.getRecipeFor` (CAL-711): the recipe the stand last found, `hint`, by its ID, where
+// it brews `bottle` with `reagent`, as `getRecipeFor` with a recipe hint tries it first; else
+// `brewing_for`'s; what it finds kept as the hint, `lastRecipe`.
+fn cached_brewing(loot: Loot, bottle: Tag?, reagent: Tag?, hint: mut String?) -> usize? {
+    var found: usize? = none
+    if count_of(bottle.copy()) > 0 and count_of(reagent.copy()) > 0 {
+        if let h = hint.copy() {
+            for i in 0..loot.brewing.len() {
+                if loot.brewing[i].id == h {
+                    if brews(loot, i, bottle.copy(), reagent.copy()) {
+                        found = some(i)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if found == none {
+        found = brewing_for(loot, bottle, reagent)
+    }
+    if let r = found {
+        hint = some(loot.brewing[r].id.copy())
+    }
+    return found
 }
 
 /// `PotionsPredicate.matches` of the predicate `p` against `contents`, a stack's
@@ -209,26 +252,27 @@ fn potion_ingredient(loot: Loot, ingredient: Ingredient, potions: Tag?, stack: T
 }
 
 // `isBrewable`: a reagent the world's brewing recipes take, `BREWING_REAGENTS`, and a bottle a
-// recipe brews with it.
-fn is_brewable(loot: Loot, slots: List<Tag?>) -> bool {
+// recipe brews with it, each found by the stand's `quickCheck`, `hint` (CAL-711).
+fn is_brewable(loot: Loot, slots: List<Tag?>, hint: mut String?) -> bool {
     if count_of(slots[3].copy()) <= 0 or not is_reagent(loot, slots[3].copy()) {
         return false
     }
     for dest in 0usize..3 {
-        if count_of(slots[dest].copy()) > 0 and brewing_for(loot, slots[dest].copy(), slots[3].copy()) != none {
+        if count_of(slots[dest].copy()) > 0 and cached_brewing(loot, slots[dest].copy(), slots[3].copy(), mut hint) != none {
             return true
         }
     }
     return false
 }
 
-// `doBrew`: each bottle brewed by the recipe it matches with the reagent, `assemble`, its output
-// made a stack, else left; one of the reagent used up, what its item leaves taking its place,
-// else dropped; then the level event 1035 for everyone.
-fn brew<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, loot: Loot, slots: mut List<Tag?>, x: i32, y: i32, z: i32) {
+// `doBrew`: each bottle brewed by the recipe it matches with the reagent, found by the stand's
+// `quickCheck`, `hint` (CAL-711), `assemble`, its output made a stack, else left; one of the
+// reagent used up, what its item leaves taking its place, else dropped; then the level event
+// 1035 for everyone.
+fn brew<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, loot: Loot, slots: mut List<Tag?>, x: i32, y: i32, z: i32, hint: mut String?) {
     let reagent = slots[3].copy()
     for dest in 0usize..3 {
-        if let r = brewing_for(loot, slots[dest].copy(), reagent.copy()) {
+        if let r = cached_brewing(loot, slots[dest].copy(), reagent.copy(), mut hint) {
             let output = loot.brewing[r].output.copy()
             slots[dest] = with_count(output.copy(), count_of(some(output)))
         }

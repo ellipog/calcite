@@ -5,8 +5,8 @@
 /// recipe class does: a shaped recipe's pattern, mirrored too; a shapeless one's ingredients, each
 /// to its own stack, as `StackedContents` picks them; a transmute's input and materials; a dye's,
 /// an imbue's, a book clone's, a firework rocket's, a star's and a star's fade, a banner's copy, a
-/// shield's decoration, a decorated pot's sherds, and two worn tools repaired into one. A map
-/// can't be extended until Calcite keeps maps' data, as vanilla's can't without it.
+/// shield's decoration, a decorated pot's sherds, two worn tools repaired into one, and a map
+/// extended, by the scales of the maps there's data for (CAL-338).
 ///
 /// Stacks are as `ItemStack.CODEC` writes them, or nothing; what's made is written the same,
 /// its components against its item's defaults with `items`.
@@ -119,12 +119,17 @@ pub fn remaining(recipes: Recipes, input: Input, items: ItemCodecs) -> List<Tag?
     var out = List<Tag?>()
     var cloned = false
     for stack in input.items {
+        // `BookCloningRecipe.getRemainingItems` stops at the first written book, so each slot
+        // after it is left empty, one whose item leaves something too (CAL-711).
+        if cloned {
+            out.push(none)
+            continue
+        }
         var left = crafting_remainder(stack)
         if left == none and stack != none {
             if kind == "minecraft:crafting_special_bannerduplicate" and patterns(stack, items) > 0 {
                 left = with_count(stack, 1)
-            } else if kind == "minecraft:crafting_special_bookcloning" and not cloned and has(stack, "minecraft:written_book_content", items) {
-                // Only the first written book is kept, as vanilla's loop stops there.
+            } else if kind == "minecraft:crafting_special_bookcloning" and has(stack, "minecraft:written_book_content", items) {
                 left = with_count(stack, 1)
                 cloned = true
             }
@@ -728,8 +733,11 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
                 decorations.insert(String(side), Tag.Compound(one))
             }
         }
-        var patch = components_of(given)
+        // `ItemStackTemplate.apply`: what it made, then the result's own components over it
+        // (CAL-711).
+        var patch = JavaHashMap<String, Tag>()
         put(mut patch, "minecraft:pot_decorations", Tag.Compound(decorations))
+        apply(mut patch, field(given, "components"))
         return made(result_item(given), result_count_of(given), patch, items)
     }
     if kind == "minecraft:crafting_special_bookcloning" {
@@ -779,8 +787,11 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
         var fireworks = JavaHashMap<String, Tag>()
         fireworks.insert(String("flight_duration"), Tag.Byte(i8.wrap(fuel)))
         fireworks.insert(String("explosions"), Tag.List(explosions))
-        var patch = components_of(given)
+        // `ItemStackTemplate.apply`: what it made, then the result's own components over it
+        // (CAL-711).
+        var patch = JavaHashMap<String, Tag>()
         put(mut patch, "minecraft:fireworks", Tag.Compound(fireworks))
+        apply(mut patch, field(given, "components"))
         return made(result_item(given), result_count_of(given), patch, items)
     }
     if kind == "minecraft:crafting_special_firework_star" {
@@ -825,7 +836,12 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
         if target == none or colors.is_empty() {
             return none
         }
-        let current = items.component(target.copy() ?? Tag.End, String("minecraft:firework_explosion"))
+        var patch = patch_of(target)
+        apply(mut patch, field(given, "components"))
+        // `update` reads the explosion the result has once the template's components are over
+        // the target's, `getOrDefault` (CAL-711).
+        let faded = made(result_item(given), result_count_of(given), patch.copy(), items) else return none
+        let current = items.component(faded, String("minecraft:firework_explosion"))
         var explosion = match current {
             some(Tag.Compound(m)) => m.copy(),
             _ => {
@@ -835,8 +851,6 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
             },
         }
         explosion.insert(String("fade_colors"), Tag.List(colors))
-        var patch = patch_of(target)
-        apply(mut patch, field(given, "components"))
         put(mut patch, "minecraft:firework_explosion", Tag.Compound(explosion))
         return made(result_item(given), result_count_of(given), patch, items)
     }
@@ -903,12 +917,15 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
         let most = int_of(items.component(first.copy(), String("minecraft:max_damage")) ?? Tag.End) ?? 0
         let other = int_of(items.component(second.copy(), String("minecraft:max_damage")) ?? Tag.End) ?? 0
         let durability = most.max(other)
-        let left_first = most - (int_of(items.component(first.copy(), String("minecraft:damage")) ?? Tag.End) ?? 0)
-        let left_second = other - (int_of(items.component(second.copy(), String("minecraft:damage")) ?? Tag.End) ?? 0)
+        // Each one's damage as `getDamageValue` has it, no less than 0 nor more than its most
+        // (CAL-711).
+        let left_first = most - damage_value(items, first, most)
+        let left_second = other - damage_value(items, second, other)
         let left = left_first + left_second + durability * 5 / 100
         var patch = JavaHashMap<String, Tag>()
         put(mut patch, "minecraft:max_damage", Tag.Int(durability))
-        put(mut patch, "minecraft:damage", Tag.Int((durability - left).max(0)))
+        // `setDamageValue`, no more than its new most either (CAL-711).
+        put(mut patch, "minecraft:damage", Tag.Int((durability - left).max(0).min(durability)))
         let item = item_of(some(first.copy()))
         let stored = item == "minecraft:enchanted_book"
         let name = if stored { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
@@ -919,6 +936,13 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
         return made(item, 1, patch, items)
     }
     return none
+}
+
+// `ItemStack.getDamageValue` of `stack`, whose most damage is `most`: its `damage`, 0 where it has
+// none, `Mth.clamp`ed to no less than 0 nor more than `most` (CAL-711).
+fn damage_value(items: ItemCodecs, stack: Tag, most: i32) -> i32 {
+    let d = int_of(items.component(stack.copy(), String("minecraft:damage")) ?? Tag.End) ?? 0
+    return d.max(0).min(most)
 }
 
 // The curses `first` and `second` have of the enchantments component `name`, each at the higher

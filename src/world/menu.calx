@@ -25,6 +25,7 @@
 /// `setSelectedBundleItemIndex` (CAL-446).
 module world.menu
 
+import java.fraction.{Fraction, ZERO}
 import nbt.tag.{Tag}
 import protocol.wire.{DecodeError, Reader}
 import registry.codec.{same}
@@ -33,6 +34,7 @@ import world.anvil.{Anvil, remove_component}
 import world.enchanting_table.{enchantable}
 import world.smithing.{smithing_find, smithing_made}
 import world.grindstone.{grind_experience, grind_result, grindable, set_component}
+import world.bundle_weight.{Weight, content_weight, item_weight, most_to_add, stacked_weight}
 import world.crafting.{Input, crafting_index, find as find_crafting, made_by, matches_recipe, remaining as left_in_grid}
 import world.inventory.{Inventory, MENU_SLOTS}
 import world.recipes.{Placing, RecipeBook, Recipes}
@@ -614,7 +616,8 @@ impl Menu {
     /// `clicked`: what the client's click on slot `slot` with `button`, of the kind `input`,
     /// does to the slots `s` and the cursor, as `doClick` does it, with what else it does in `fx`.
     /// `false` where vanilla throws, as it does for a swap or a drag onto a slot under 0, having
-    /// changed nothing. `slot` is one `isValidSlotIndex` lets through.
+    /// changed nothing, or for a bundle's weight that overflows an int, having changed what it had
+    /// (CAL-711). `slot` is one `isValidSlotIndex` lets through.
     pub fn click(mut self, s: mut Slots, items: ItemCodecs, who: Clicker, slot: i32, button: i32, input: i32, fx: mut List<Effect>) -> bool {
         self.prune_picks(s, items)
         if input == QUICK_CRAFT {
@@ -707,8 +710,12 @@ impl Menu {
                 return true
             }
             // `tryItemClickBehaviourOverride` (CAL-446): a bundle may take the click, then only the
-            // slot's `setChanged` is left.
-            if self.bundle_click(mut s, items, who, n, primary, mut fx) {
+            // slot's `setChanged` is left. A bundle weight's overflow throws (CAL-711).
+            let took = match self.bundle_click(mut s, items, who, n, primary, mut fx) {
+                ok(t) => t,
+                err(_) => return false,
+            }
+            if took {
                 changed(mut s, n, items, mut fx)
                 return true
             }
@@ -963,7 +970,8 @@ impl Menu {
 
     /// `setSelectedBundleItemIndex` (CAL-446): the stack in slot `slot` of `s`, where there's such
     /// a slot and the stack has bundle contents, given `index` as its selected item,
-    /// `toggleSelectedItem`: none again where it had that one already or has no such item.
+    /// `toggleSelectedItem`: none again where it had that one already or has no such item. A
+    /// bundle whose weight is an error, which vanilla empties here, is left as it is (CAL-768).
     pub fn select_bundle_item(mut self, s: Slots, slot: i32, index: i32, items: ItemCodecs) {
         if slot < 0 or usize.wrap(slot) >= s.count() {
             return
@@ -1023,9 +1031,11 @@ impl Menu {
     // takes in what's carried on a primary click, and on a secondary one with nothing carried
     // gives its selected item, else its first, to the cursor, each where the slot may be
     // changed, `allowModification`; a primary click with nothing carried or a secondary one with
-    // something, which it doesn't take, has it select nothing. Each it takes sounds, and tells
-    // the menu its slots changed, `slotsChanged`.
-    fn bundle_click(mut self, s: mut Slots, items: ItemCodecs, who: Clicker, n: usize, primary: bool, fx: mut List<Effect>) -> bool {
+    // something, which it doesn't take, has it select nothing, `toggle_off`. Each it takes
+    // sounds, and tells the menu its slots changed, `slotsChanged`. A bundle whose weight is an
+    // error is taken as empty, `asMutable`; and the click fails where a weight overflows an int,
+    // as vanilla's `Fraction` throws, having changed what it had (CAL-711).
+    fn bundle_click(mut self, s: mut Slots, items: ItemCodecs, who: Clicker, n: usize, primary: bool, fx: mut List<Effect>) -> bool ! String {
         let clicked = get(s, n)
         let carried = self.carried.copy()
         if let c = carried.copy() {
@@ -1034,25 +1044,18 @@ impl Menu {
                     var held = found
                     if primary and clicked != none {
                         let other = clicked.copy() ?? Tag.End
-                        var added = 0
-                        if fits_in_bundle(other.copy()) {
-                            let most = bundle_room(held, other, items)
-                            if let taken = try_remove(mut s, n, count_of(clicked.copy()), most, items, who, mut fx) {
-                                on_take(mut s, n, items, who, some(taken.copy()), mut fx)
-                                added = bundle_insert(mut held, taken, items)
-                            }
-                        }
+                        let added = try bundle_transfer(mut held, mut s, n, other, items, who, mut fx)
                         fx.push(insert_sound(added > 0))
                         self.carried = some(with_bundle(c, held, items))
                         bundle_slots_changed(mut s, items, mut fx)
                         return true
                     }
                     if not primary and clicked == none {
-                        if let one = bundle_remove_one(mut held, -1, items) {
+                        if let one = try bundle_remove_one(mut held, -1, items) {
                             let amount = count_of(some(one.copy()))
                             let left = safe_insert(mut s, n, one, amount, items, mut fx)
                             if count_of(left.copy()) > 0 {
-                                _ = bundle_insert(mut held, left ?? Tag.End, items)
+                                _ = try bundle_insert(mut held, left ?? Tag.End, items)
                             } else {
                                 fx.push(Effect.Bundled(String("item.bundle.remove_one"), true))
                             }
@@ -1069,11 +1072,11 @@ impl Menu {
             return false
         }
         if primary and carried == none {
-            self.forget_pick(n)
+            self.toggle_off(mut s, n, here, items)
             return false
         }
         if not primary and carried != none {
-            self.forget_pick(n)
+            self.toggle_off(mut s, n, here, items)
             return false
         }
         let found = bundle_held(here.copy(), items) else return false
@@ -1083,14 +1086,14 @@ impl Menu {
             let c = carried.copy() ?? Tag.End
             var added = 0
             if allowed {
-                added = bundle_insert(mut held, c.copy(), items)
+                added = try bundle_insert(mut held, c.copy(), items)
             }
             fx.push(insert_sound(added > 0))
             if added > 0 {
                 self.carried = with_count(c, count_of(carried.copy()) - added)
             }
         } else if allowed {
-            if let removed = bundle_remove_one(mut held, self.bundle_pick(n), items) {
+            if let removed = try bundle_remove_one(mut held, self.bundle_pick(n), items) {
                 self.forget_pick(n)
                 fx.push(Effect.Bundled(String("item.bundle.remove_one"), true))
                 self.carried = some(removed)
@@ -1099,6 +1102,18 @@ impl Menu {
         put(mut s, n, some(with_bundle(here, held, items)))
         bundle_slots_changed(mut s, items, mut fx)
         return true
+    }
+
+    // `toggleSelectedItem(self, -1)` of the bundle `here` in slot `n` (CAL-446): nothing selected,
+    // and its contents written back as `asMutable` gives them, which takes them all away where
+    // what they weigh is an error (CAL-711).
+    fn toggle_off(mut self, s: mut Slots, n: usize, here: Tag, items: ItemCodecs) {
+        self.forget_pick(n)
+        let Tag.List(list) = items.component(here.copy(), String("minecraft:bundle_contents")) ?? Tag.End else return
+        match content_weight(items, list.copy()) {
+            some(_) => {},
+            none => put(mut s, n, some(with_bundle(here, Held { stacks: List<Tag>(), weight: ZERO }, items))),
+        }
     }
 
     fn reset_quickcraft(mut self) {
@@ -3987,10 +4002,10 @@ fn map_number(stack: Tag?) -> i32? {
 }
 
 // What a bundle holds, `BundleContents.Mutable` (CAL-446): its stacks, the first in front, as
-// `ItemStackTemplate.CODEC` writes them, and what they weigh, a fraction.
+// `ItemStackTemplate.CODEC` writes them, and what they weigh, an int fraction (CAL-711).
 struct Held {
     stacks: List<Tag>
-    weight: (i64, i64)
+    weight: Fraction
 }
 
 // Whether `item` is a bundle, plain or dyed, a `BundleItem` (CAL-446).
@@ -4005,60 +4020,54 @@ fn fits_in_bundle(stack: Tag) -> bool {
     return item != "minecraft:air" and not item.ends_with("shulker_box")
 }
 
-// The bundle contents `stack` has, its own or its item's, with what they weigh,
-// `computeContentWeight`; none where it has none (CAL-446).
+// The bundle contents `stack` has, its own or its item's, with what they weigh, `asMutable`; none
+// where it has none (CAL-446). Where what they weigh is an error, `computeContentWeight`'s, which
+// an int that overflows makes it, it holds nothing (CAL-711).
 fn bundle_held(stack: Tag, items: ItemCodecs) -> Held? {
     let Tag.List(list) = items.component(stack, String("minecraft:bundle_contents")) ?? Tag.End else return none
-    var w = (0i64, 1i64)
-    for t in list {
-        let (a, b) = bundle_weight(t.copy(), items)
-        w = fraction_add(w, fraction(a * i64(count_of(some(t.copy()))), b))
-    }
+    let w = content_weight(items, list.copy()) else return some(Held { stacks: List<Tag>(), weight: ZERO })
     return some(Held { stacks: list.copy(), weight: w })
 }
 
-// What one of `stack` weighs in a bundle, `getWeight` (CAL-446): a bundle's contents and a
-// sixteenth more; one with bees in it 1; else one over what it stacks to.
-fn bundle_weight(stack: Tag, items: ItemCodecs) -> (i64, i64) {
-    if let held = bundle_held(stack.copy(), items) {
-        return fraction_add(held.weight, (1i64, 16i64))
+// What one of `stack` weighs in a bundle, `getWeight` (CAL-446): none where that's an error, and
+// the message of the `ArithmeticException` where one gets out (CAL-711).
+fn bundle_weight(stack: Tag, items: ItemCodecs) -> Fraction? ! String {
+    return match item_weight(items, stack) {
+        Weight.Of(f) => some(f),
+        Weight.Excessive => none,
+        Weight.Throws(e) => fail e,
     }
-    if let Tag.List(bees) = items.component(stack.copy(), String("minecraft:bees")) ?? Tag.End {
-        if not bees.is_empty() {
-            return (1i64, 1i64)
-        }
-    }
-    let most = items.max_stack_size(stack)
-    return fraction(1i64, i64(if most < 1 { 1 } else { most }))
 }
 
-// How many of `stack` the weight `held` has left takes, `getMaxAmountToAdd` (CAL-446): what's
-// left of 1 over what one weighs, as a whole number, none below 0.
-fn bundle_room(held: Held, stack: Tag, items: ItemCodecs) -> i32 {
-    let (wn, wd) = held.weight
-    let (iw, id) = bundle_weight(stack, items)
-    let over = (wd - wn) * id
-    let under = wd * iw
-    if over <= 0 or under <= 0 {
+// `tryTransfer` of slot `n`'s `other` into `held` (CAL-446): nothing where what one weighs is an
+// error; else as many as the weight left takes, `getMaxAmountToAdd`, taken from the slot,
+// `safeTake`, where it may go in a bundle, and put in, `tryInsert`. How many went in. Fails where
+// an int overflows, as vanilla's `Fraction` throws (CAL-711).
+fn bundle_transfer(held: mut Held, s: mut Slots, n: usize, other: Tag, items: ItemCodecs, who: Clicker, fx: mut List<Effect>) -> i32 ! String {
+    let w = try bundle_weight(other.copy(), items) else return 0
+    let most = try most_to_add(held.weight, w)
+    if not fits_in_bundle(other.copy()) {
         return 0
     }
-    let most = over / under
-    return if most > i64(i32.MAX) { i32.MAX } else { i32.wrap(most) }
+    let taken = try_remove(mut s, n, count_of(some(other.copy())), most, items, who, mut fx) else return 0
+    on_take(mut s, n, items, who, some(taken.copy()), mut fx)
+    return try bundle_insert(mut held, taken, items)
 }
 
-// `tryInsert` of `stack` into `held` (CAL-446): nothing of what can't go in a bundle; else as many
-// as the weight left takes, put in front, onto one of the same item and components where it
-// stacks, which comes out of where it was. How many went in.
-fn bundle_insert(held: mut Held, stack: Tag, items: ItemCodecs) -> i32 {
+// `tryInsert` of `stack` into `held` (CAL-446): nothing of what can't go in a bundle, or whose
+// weight is an error; else as many as the weight left takes, put in front, onto one of the same
+// item and components where it stacks, which comes out of where it was. How many went in. Fails
+// where an int overflows, as vanilla's `Fraction` throws, having changed nothing (CAL-711).
+fn bundle_insert(held: mut Held, stack: Tag, items: ItemCodecs) -> i32 ! String {
     if not fits_in_bundle(stack.copy()) {
         return 0
     }
-    let amount = min(count_of(some(stack.copy())), bundle_room(held, stack.copy(), items))
+    let w = try bundle_weight(stack.copy(), items) else return 0
+    let amount = min(count_of(some(stack.copy())), try most_to_add(held.weight, w))
     if amount <= 0 {
         return 0
     }
-    let (iw, id) = bundle_weight(stack.copy(), items)
-    held.weight = fraction_add(held.weight, fraction(iw * i64(amount), id))
+    held.weight = try held.weight.add(try stacked_weight(w, amount))
     var at: usize? = none
     if stackable(some(stack.copy()), items) {
         for k in 0..held.stacks.len() {
@@ -4080,15 +4089,16 @@ fn bundle_insert(held: mut Held, stack: Tag, items: ItemCodecs) -> i32 {
 }
 
 // `removeOne` of `held` (CAL-446): its `selected` stack, else its first, taken out, and its
-// weight; none where it holds none.
-fn bundle_remove_one(held: mut Held, selected: i32, items: ItemCodecs) -> Tag? {
+// weight; none where it holds none. Fails where that weight is an error, `getOrThrow`, or the
+// difference overflows an int, as vanilla throws (CAL-711).
+fn bundle_remove_one(held: mut Held, selected: i32, items: ItemCodecs) -> Tag? ! String {
     if held.stacks.is_empty() {
         return none
     }
     let at = if selected < 0 or usize.wrap(selected) >= held.stacks.len() { 0usize } else { usize.wrap(selected) }
     let stack = held.stacks.remove(at)
-    let (a, b) = bundle_weight(stack.copy(), items)
-    held.weight = fraction_sub(held.weight, fraction(a * i64(count_of(some(stack.copy()))), b))
+    let w = try bundle_weight(stack.copy(), items) else fail String("Excessive total bundle weight")
+    held.weight = try held.weight.subtract(try stacked_weight(w, count_of(some(stack.copy()))))
     return some(stack)
 }
 
@@ -4148,31 +4158,4 @@ fn bundle_slots_changed(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
         update_sell(mut s, items, mut fx)
     }
     s.broadcast = true
-}
-
-// `n / d` reduced, as `Fraction` keeps it (CAL-446).
-fn fraction(n: i64, d: i64) -> (i64, i64) {
-    var a = if n < 0 { 0 - n } else { n }
-    var b = if d < 0 { 0 - d } else { d }
-    while b != 0 {
-        let r = a % b
-        a = b
-        b = r
-    }
-    if a == 0 {
-        return (0i64, 1i64)
-    }
-    return (n / a, d / a)
-}
-
-fn fraction_add(x: (i64, i64), y: (i64, i64)) -> (i64, i64) {
-    let (a, b) = x
-    let (c, d) = y
-    return fraction(a * d + c * b, b * d)
-}
-
-fn fraction_sub(x: (i64, i64), y: (i64, i64)) -> (i64, i64) {
-    let (a, b) = x
-    let (c, d) = y
-    return fraction(a * d - c * b, b * d)
 }

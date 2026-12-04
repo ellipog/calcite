@@ -1,6 +1,7 @@
 /// A furnace's cooking, `AbstractFurnaceBlockEntity.serverTick`, for a furnace, a blast furnace
 /// and a smoker, each cooking by its own recipe type (CAL-336): what's in its input slot cooked
-/// by the first recipe of the type it matches, while its fuel burns, a new one burnt from its
+/// by the recipe it last cooked by where that still takes it, `quickCheck` (CAL-711), else by the
+/// first recipe of the type it matches, while its fuel burns, a new one burnt from its
 /// fuel slot as the last goes out, for as long as its fuel's `cooking_fuel` gives, at the speed
 /// it gives, each worked out in the furnace's loot context, so a blast furnace and a smoker burn
 /// their fuel twice as fast; and the furnace lit and put out with it. Each recipe it uses is
@@ -10,6 +11,7 @@ module world.furnace
 
 import nbt.tag.{Tag}
 import random.source.{RandomSource}
+import world.be_components.{collect_components}
 import world.block_level.{BlockLevel, update_output_signal}
 import world.container_loot.{items_of}
 import world.crafting.{crafting_remainder}
@@ -51,6 +53,39 @@ pub fn cooking_for(loot: Loot, kind: String, stack: Tag?) -> usize? {
         }
     }
     return none
+}
+
+/// `RecipeManager.CachedCheck.getRecipeFor` of a furnace or a lit campfire (CAL-711): the recipe
+/// it last cooked by, `hint`, by its ID, where that's of the type `kind`, `byKeyTyped`, and
+/// `stack` is its ingredient, as `getRecipeFor` with a recipe hint tries it first; else
+/// `cooking_for`'s. The caller keeps what it gives as the hint after, `lastRecipe`.
+pub fn cached_cooking(loot: Loot, kind: String, stack: Tag?, hint: String?) -> usize? {
+    if count_of(stack.copy()) > 0 {
+        if let h = hint {
+            for i in 0..loot.cooking.len() {
+                if loot.cooking[i].id != h {
+                    continue
+                }
+                if loot.cooking[i].kind == kind and loot.cooking[i].input.test(stack.copy()) {
+                    return some(i)
+                }
+                break
+            }
+        }
+    }
+    return cooking_for(loot, kind, stack)
+}
+
+/// `BaseContainerBlockEntity.getLootContext` of the furnace or brewing stand `state` at x, y, z,
+/// its data as it is when it's asked, `data` (CAL-711): `BLOCK_STATE`; `BLOCK_ENTITY`, its
+/// components, `collectComponents`, and its data, `saveWithFullMetadata`; and `ORIGIN`, the
+/// block's middle. Its `CONTAINER` is only read by a loot table's `slots` entries, which no value a
+/// fuel gives holds.
+pub fn container_params(loot: Loot, state: u32, x: i32, y: i32, z: i32, data: Tag) -> LootParams {
+    var params = LootParams { origin: some((f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)), state: some(state) }
+    params.block_entity = some(collect_components(loot.items, data.copy()))
+    params.block_entity_data = some(data.copy())
+    return params
 }
 
 /// `getTotalCookTime` of the recipe `r` at the speed `speed`: its cooking time over the speed,
@@ -110,14 +145,19 @@ pub fn furnace_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
             }
             let block = f.block(state)
             let kind = cooking_type(f.block_entity_kind(block) ?? String())
-            if let r = cooking_for(shared.value, kind, slots[0].copy()) {
+            // `quickCheck`, the recipe it last cooked by tried first (CAL-711).
+            if let r = cached_cooking(shared.value, kind, slots[0].copy(), level.recipe_hint(x, y, z)) {
+                level.set_recipe_hint(x, y, z, shared.value.cooking[r].id.copy())
                 let recipe = shared.value.cooking[r].copy()
                 // `assemble`, the result's template made a stack, its count 1 where it gives none.
                 let assembled = with_count(recipe.result.copy(), count_of(some(recipe.result.copy())))
                 let made = assembled.copy() ?? Tag.End
                 if assembled != none and can_burn(shared.value, slots, made) {
                     if not is_lit {
-                        let params = LootParams { origin: some((f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)), state: some(state) }
+                        // Its data as it is then, its fuel's time left counted down.
+                        var now_tags = tags.copy()
+                        now_tags.insert(String("lit_time_remaining"), Tag.Int(lit))
+                        let params = container_params(shared.value, state, x, y, z, Tag.Compound(now_tags))
                         let fuel = slots[1].copy()
                         let new_lit = burn_duration(f, mut level, shared.value, params, fuel)
                         let new_speed = speed_multiplier(f, mut level, shared.value, params, fuel)
@@ -220,7 +260,9 @@ pub fn campfire_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: 
                 return
             }
             var result = stack.copy()
-            if let r = cooking_for(shared.value, String("minecraft:campfire_cooking"), some(stack.copy())) {
+            // The ticker's `recipeCache`, the recipe it last cooked by tried first (CAL-711).
+            if let r = cached_cooking(shared.value, String("minecraft:campfire_cooking"), some(stack.copy()), level.recipe_hint(x, y, z)) {
+                level.set_recipe_hint(x, y, z, shared.value.cooking[r].id.copy())
                 let recipe = shared.value.cooking[r].copy()
                 // `assemble`, the result's template made a stack, its count 1 where it gives none.
                 if let made = with_count(recipe.result.copy(), count_of(some(recipe.result.copy()))) {
@@ -338,8 +380,9 @@ pub fn furnace_data(saved: Tag?) -> List<i32> {
 /// `AbstractFurnaceBlockEntity.setItem` of the input slot of the furnace `state` at x, y, z, from
 /// `old` to `stack`, once it's there (CAL-336): where it isn't the same item with the same
 /// components, its cooking starts again, its total time the recipe's for what's there now at
-/// the speed it burns at, `getTotalCookTime`, 200 where none cooks it. Its `setChanged` is the
-/// caller's, as a menu's click saves what it changed.
+/// the speed it burns at, `getTotalCookTime`, 200 where none cooks it, found by its `quickCheck`,
+/// which keeps it as the recipe it last cooked by (CAL-711). Its `setChanged` is the caller's, as
+/// a menu's click saves what it changed.
 pub fn input_set<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, old: Tag?, stack: Tag?) {
     if count_of(stack.copy()) > 0 and same_components(old, stack.copy()) {
         return
@@ -350,7 +393,8 @@ pub fn input_set<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L
     var total = 200
     if let shared = level.world_loot() {
         let kind = cooking_type(f.block_entity_kind(f.block(state)) ?? String())
-        if let r = cooking_for(shared.value, kind, stack) {
+        if let r = cached_cooking(shared.value, kind, stack, level.recipe_hint(x, y, z)) {
+            level.set_recipe_hint(x, y, z, shared.value.cooking[r].id.copy())
             total = total_cook_time(shared.value.cooking[r], speed)
         }
     }

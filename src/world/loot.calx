@@ -25,6 +25,7 @@ module world.loot
 
 import chat.component.{Component}
 import command.item_test.{ALWAYS, COUNT_IN, HAS, HOLDS, ITEM_IN, ITEM_IS, ItemTerm, ItemTest, VALUE_IS}
+import java.fraction.{Fraction, ONE, ZERO}
 import java.number.{parse_int}
 import nbt.path.{compare_nbt, parse as parse_path}
 import nbt.snbt.{parse_compound}
@@ -36,6 +37,7 @@ import std.java.math.{pow}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
 import world.be_components.{collect_components}
+import world.bundle_weight.{Weight, content_weight, item_weight, most_to_add, stacked_weight}
 import world.attributes.{group_has, slot_names}
 import world.block_level.{BlockLevel}
 import world.collision.{Aabb}
@@ -4385,12 +4387,10 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
         return random.next_float() < chances[at]
     }
     if kind == "minecraft:match_block" {
+        // `BlockPredicate.matchesBlockEntity` reads the block entity's data,
+        // `saveWithFullMetadata`, and collects its components from that (CAL-711).
         let state = params.state else return false
-        let entity: Tag? = match params.block_entity {
-            some(be) => some(Tag.Compound(be.copy())),
-            none => none,
-        }
-        return block_matches(loot, f, mut roll, m, state, entity)
+        return block_matches(loot, f, mut roll, m, state, params.block_entity_data.copy())
     }
     if kind == "minecraft:match_tool" {
         if not params.has_tool {
@@ -6753,7 +6753,7 @@ fn with_contents(loot: Loot, stack: own Stack, component: String, items: List<St
         }
     } else if component == "minecraft:bundle_contents" {
         var held = List<Stack>()
-        var weight = (0i64, 1i64)
+        var weight = ZERO
         for one in items {
             weight = bundle_insert(loot, mut held, weight, one)
         }
@@ -6775,46 +6775,16 @@ fn with_contents(loot: Loot, stack: own Stack, component: String, items: List<St
     return s
 }
 
-// `n / d` as `Fraction` keeps it, reduced (CAL-320).
-fn reduced(n: i64, d: i64) -> (i64, i64) {
-    var a = if n < 0 { 0 - n } else { n }
-    var b = if d < 0 { 0 - d } else { d }
-    while b != 0 {
-        let r = a % b
-        a = b
-        b = r
+// `BundleContents.getWeight` of `s` (CAL-320), in Commons Lang's int `Fraction` (CAL-711): a
+// bundle's, its contents' and a sixteenth more; one with bees in it 1; else one over what it
+// stacks to. None where that's an error, its contents' weight overflowing an int, and where the
+// sixteenth more overflows one, which vanilla throws out of what's going on, and Calcite refuses
+// (CAL-767).
+fn bundle_weight(loot: Loot, s: Stack) -> Fraction? {
+    return match item_weight(loot.items, s.tag() ?? Tag.End) {
+        Weight.Of(f) => some(f),
+        _ => none,
     }
-    if a == 0 {
-        return (0i64, 1i64)
-    }
-    return (n / a, d / a)
-}
-
-fn fraction_sum(x: (i64, i64), y: (i64, i64)) -> (i64, i64) {
-    let (a, b) = x
-    let (c, d) = y
-    return reduced(a * d + c * b, b * d)
-}
-
-// `BundleContents.getWeight` of `s` (CAL-320): a bundle's, its contents' and a sixteenth more; one
-// with bees in it 1; else one over what it stacks to.
-fn bundle_weight(loot: Loot, s: Stack) -> (i64, i64) {
-    if let Tag.List(inner) = s.component(loot.items, String("minecraft:bundle_contents")) ?? Tag.End {
-        var w = (0i64, 1i64)
-        for t in inner {
-            if let one = Stack.from(some(t.copy())) {
-                let (a, b) = bundle_weight(loot, one)
-                w = fraction_sum(w, reduced(a * i64(one.count), b))
-            }
-        }
-        return fraction_sum(w, (1i64, 16i64))
-    }
-    if let Tag.List(bees) = s.component(loot.items, String("minecraft:bees")) ?? Tag.End {
-        if not bees.is_empty() {
-            return (1i64, 1i64)
-        }
-    }
-    return reduced(1i64, i64(loot.items.max_stack_size(s.tag() ?? Tag.End).max(1)))
 }
 
 // `isStackable`: it stacks to more than 1 and isn't damaged.
@@ -6831,22 +6801,31 @@ fn stackable(loot: Loot, s: Stack) -> bool {
 }
 
 // `BundleContents.Mutable.tryInsert` of `s` into `held`, which weighs `weight` (CAL-320): nothing
-// of a stack that's empty or a shulker box, `canItemBeInBundle`; else as many as the weight left
-// takes, put at the front, merged with one of the same item and components where it stacks, that
-// one taken from where it was. The weight it then has.
-fn bundle_insert(loot: Loot, held: mut List<Stack>, weight: (i64, i64), s: Stack) -> (i64, i64) {
+// of a stack that's empty or a shulker box, `canItemBeInBundle`, or whose weight is an error; else
+// as many as the weight left takes, `getMaxAmountToAdd`, put at the front, merged with one of the
+// same item and components where it stacks, that one taken from where it was. The weight it then
+// has. Nothing where an int overflows, which vanilla throws (CAL-711, CAL-767).
+fn bundle_insert(loot: Loot, held: mut List<Stack>, weight: Fraction, s: Stack) -> Fraction {
     if s.empty() or s.id.ends_with("shulker_box") {
         return weight
     }
-    let (wn, wd) = weight
-    let (iw, id) = bundle_weight(loot, s)
-    let left = (wd - wn) * id
-    let most = if left <= 0 { 0i64 } else { left / (wd * iw) }
-    let n = i64(s.count).min(most)
+    let w = bundle_weight(loot, s) else return weight
+    let most = match most_to_add(weight, w) {
+        ok(m) => m,
+        err(_) => return weight,
+    }
+    let n = s.count.min(most)
     if n <= 0 {
         return weight
     }
-    let after = fraction_sum(weight, reduced(iw * n, id))
+    let more = match stacked_weight(w, n) {
+        ok(f) => f,
+        err(_) => return weight,
+    }
+    let after = match weight.add(more) {
+        ok(f) => f,
+        err(_) => return weight,
+    }
     var at: usize? = none
     if stackable(loot, s) {
         var k: usize = 0
@@ -6861,10 +6840,10 @@ fn bundle_insert(loot: Loot, held: mut List<Stack>, weight: (i64, i64), s: Stack
     match at {
         some(k) => {
             var joined = held.remove(k)
-            joined.count += i32.wrap(n)
+            joined.count += n
             held.insert(0, joined)
         },
-        none => held.insert(0, s.with_count(i32.wrap(n))),
+        none => held.insert(0, s.with_count(n)),
     }
     return after
 }
@@ -7414,12 +7393,12 @@ fn text_component(t: Tag) -> Tag {
 }
 
 /// A container component's stacks as they're changed in place, `ContainerComponent.Mutable`
-/// (CAL-165): each slot's stack, none for an empty one, with a bundle's weight and whether its
-/// like stacks are to be put together again.
+/// (CAL-165): each slot's stack, none for an empty one, with a bundle's weight, an int fraction
+/// (CAL-711), and whether its like stacks are to be put together again.
 pub struct Contents {
     pub component: String
     pub items: List<Tag?>
-    weight: (i64, i64) = (0i64, 1i64)
+    weight: Fraction = ZERO
     flatten: bool = false
 }
 
@@ -7437,15 +7416,20 @@ impl Loot {
     }
 
     /// `getOrDefault(type, empty).asMutable()` of `stack`'s `component` (CAL-165): its stacks, a
-    /// bundle's with their weight, an empty one where that can't be told, as `asMutable` makes it.
+    /// bundle's with their weight, `computeContentWeight`, and none of them where that's an error,
+    /// as an int overflowing makes it (CAL-711).
     pub fn mutable_contents(self, stack: Tag?, component: String) -> Contents {
         var c = Contents { component: component.copy(), items: self.contents_items(stack, component.copy()) }
         if component == "minecraft:bundle_contents" {
+            var each = List<Tag>()
             for t in c.items {
-                if let one = Stack.from(t.copy()) {
-                    let (a, b) = bundle_weight(self, one)
-                    c.weight = fraction_sum(c.weight, reduced(a * i64(one.count), b))
+                if let one = t {
+                    each.push(one.copy())
                 }
+            }
+            match content_weight(self.items, each) {
+                some(w) => c.weight = w,
+                none => c.items = List<Tag?>(),
             }
         }
         return c
@@ -7453,15 +7437,22 @@ impl Loot {
 
     /// `setItem(slot, stack)` (CAL-165): a bundle's only where what's put still lets it weigh no
     /// more than 1, `getWeightWithAddedItems`, its like stacks then to be put together; else
-    /// always. Whether it's set.
+    /// always. Whether it's set. Not where an int overflows, which vanilla throws (CAL-711,
+    /// CAL-767).
     pub fn contents_set(self, c: mut Contents, slot: usize, stack: own Tag?) -> bool {
         if c.component == "minecraft:bundle_contents" {
             var left = c.weight
             if let current = Stack.from(c.items[slot].copy()) {
                 if not current.empty() {
-                    let (a, b) = bundle_weight(self, current)
-                    let (wn, wd) = left
-                    left = reduced(wn * b - a * i64(current.count) * wd, wd * b)
+                    let w = bundle_weight(self, current) else return false
+                    let less = match stacked_weight(w, current.count) {
+                        ok(f) => f,
+                        err(_) => return false,
+                    }
+                    left = match left.subtract(less) {
+                        ok(f) => f,
+                        err(_) => return false,
+                    }
                 }
             }
             let now = match Stack.from(stack.copy()) {
@@ -7485,7 +7476,10 @@ impl Loot {
             return true
         }
         let s = Stack.from(stack) else return false
-        return self.weight_with(c.weight, s) != none
+        return match self.weight_with(c.weight, s) {
+            some(_) => true,
+            none => false,
+        }
     }
 
     /// `addSlotWithItem`'s add (CAL-165): `stack` a new slot at the end, a bundle's weight more by
@@ -7607,15 +7601,22 @@ impl Loot {
     }
 
     // `getWeightWithAddedItems(weight, stack)`: the weight with `stack` in it, where it may be in
-    // a bundle, `canItemBeInBundle`, and that's no more than 1.
-    fn weight_with(self, weight: (i64, i64), s: Stack) -> (i64, i64)? {
+    // a bundle, `canItemBeInBundle`, its weight isn't an error and that's no more than 1. None
+    // where an int overflows, which vanilla throws (CAL-711, CAL-767).
+    fn weight_with(self, weight: Fraction, s: Stack) -> Fraction? {
         if s.empty() or s.id.ends_with("shulker_box") {
             return none
         }
-        let (a, b) = bundle_weight(self, s)
-        let after = fraction_sum(weight, reduced(a * i64(s.count), b))
-        let (n, d) = after
-        if n > d {
+        let w = bundle_weight(self, s) else return none
+        let more = match stacked_weight(w, s.count) {
+            ok(f) => f,
+            err(_) => return none,
+        }
+        let after = match weight.add(more) {
+            ok(f) => f,
+            err(_) => return none,
+        }
+        if after.compare_to(ONE) > 0 {
             return none
         }
         return some(after)
@@ -7629,8 +7630,7 @@ pub fn contents_can_grow(c: Contents) -> bool {
         return c.items.len() < 256
     }
     if c.component == "minecraft:bundle_contents" {
-        let (n, d) = c.weight
-        return n < d
+        return c.weight.compare_to(ONE) < 0
     }
     return c.items.len() < 1024
 }
