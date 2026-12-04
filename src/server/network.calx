@@ -3075,6 +3075,9 @@ pub struct Network {
     use_swung_self: bool = false
     // The `locate structure` searches not yet answered (D600).
     locating: List<Locating> = List<Locating>()
+    // The `locate structure` searches answered whose worker hands back the chunks vanilla's search
+    // reads after, each with its dimension (CAL-831).
+    locate_reads: List<(usize, Receiver<Nearest>)> = List<(usize, Receiver<Nearest>)>()
     // The UUID and entity ID of the player throwing what's being added, out of the connections
     // as they throw it, its owner as those who see it are told (D579).
     thrower: ((i64, i64), i32)? = none
@@ -74748,7 +74751,10 @@ impl Network {
                 if let reply = self.levels[a.dim].locate_later(sought, a.x, a.y, a.z, Reach.Anywhere) {
                     var r = reply
                     match unsafe { r.wait_for(LOCATE_WAIT_NANOS) } {
-                        some(found) => got = some(found),
+                        some(found) => {
+                            self.reads_later(a.dim, a.source.dim, a.biome, r)
+                            got = some(found)
+                        },
                         none => {
                             a.reply = r
                             self.locating.push(a)
@@ -74774,10 +74780,34 @@ impl Network {
         }
     }
 
+    // A `locate structure` search of the dimension `dim`, from the source's `source_dim`, answered
+    // on `back`, which its worker hands the chunks vanilla's search reads to next (CAL-831): kept
+    // for `locates_in` to read them, where it searched the source's dimension, the only one
+    // vanilla's searches; a biome's has none.
+    fn reads_later(mut self, dim: usize, source_dim: usize, biome: bool, back: own Receiver<Nearest>) {
+        if biome or dim != source_dim {
+            return
+        }
+        self.locate_reads.push((dim, back))
+    }
+
     // The `locate` searches answered since the last tick (D600, D601), each shown to its
     // source, where the player who asked is still playing, or searched for on in the next
-    // dimension, `located`.
+    // dimension, `located`. First, the chunks vanilla's searches read, for those whose reads
+    // have come, read on the server's thread in their order, `getStructureGeneratingAt`'s
+    // `getChunk` at `STRUCTURE_STARTS`, as an eye's are (CAL-831). Vanilla reads them as its
+    // command runs, which waits for the search; Calcite's answer doesn't wait for them.
     fn locates_in(mut self) {
+        var r = 0usize
+        while r < self.locate_reads.len() {
+            match self.locate_reads[r].1.next() {
+                some(after) => {
+                    let (d, _) = self.locate_reads.remove(r)
+                    self.starts_read(d, after.reads)
+                },
+                none => r += 1,
+            }
+        }
         var i = 0usize
         while i < self.locating.len() {
             var got = Nearest.nothing()
@@ -74792,7 +74822,12 @@ impl Network {
                 got = self.poi_found(d, x, y, z, wanted)
             } else {
                 match self.locating[i].reply.next() {
-                    some(found) => got = found,
+                    some(found) => {
+                        let back = self.locating[i].reply.share()
+                        let (d, from, biome) = (self.locating[i].dim, self.locating[i].source.dim, self.locating[i].biome)
+                        self.reads_later(d, from, biome, back)
+                        got = found
+                    },
                     none => {
                         i += 1
                         continue
@@ -74840,6 +74875,12 @@ impl Network {
         }
         for p in found.problems {
             self.logs.push(Entry.warn(p.copy()))
+        }
+        // The chunks vanilla's search reads at `STRUCTURE_STARTS`, `getStructureGeneratingAt`'s
+        // `getChunk`, read on the server's thread in their order, as an eye's are (CAL-831): in
+        // the source's dimension alone, which is the only one vanilla's searches.
+        if ask.dim == ask.source.dim {
+            self.starts_read(ask.dim, found.reads.copy())
         }
         let shown = if ask.tag { "#{ask.key.to_string()}" } else { ask.key.to_string() }
         let kind = if ask.biome { "biome" } else if ask.poi { "poi" } else { "structure" }
