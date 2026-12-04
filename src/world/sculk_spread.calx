@@ -12,7 +12,7 @@ import std.java.math.{log1p}
 import world.block_level.{BlockLevel}
 import world.collision.{Aabb}
 import world.level_writer.{UPDATE_LIMIT}
-import world.movement.{MovementStates, Mover}
+import world.movement.{AXIS_X, AXIS_Y, AXIS_Z, MovementStates, Mover}
 import world.push_ups.{PushUps}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.facts.{DOWN, EAST, EMPTY_FLUID, FULL, Facts, NORTH, SOUTH, UP, WATER_FLUID, WEST, opposite, step_x, step_y, step_z}
@@ -442,33 +442,82 @@ fn place_sculk<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSou
 }
 
 // `Block.pushEntitiesUp` of sculk where `old` was: nothing where that was a full block; else
-// what's in the part of the block its collision shape left, `ONLY_SECOND`, pushed onto it. Mud and
-// soul sand, 14 high, the only such blocks in vanilla's `#sculk_replaceable`, leave the top two
-// pixels; one a data pack adds leaves the whole block where it has no collision, or what's above
-// it where it's one box the width of the block from its floor (CAL-626). Another's said missing.
+// what's in the part of the block its collision shape left, `ONLY_SECOND`, pushed onto it: the
+// whole block where it has no collision, else each cell of the two shapes' grid, merged as
+// `IndirectMerger` merges them, that the old shape doesn't fill (CAL-626, CAL-736).
 fn push_up<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(f: Facts, level: mut L, old: u32, x: i32, y: i32, z: i32) ! Thrown {
     if f.collision_full_block(old) {
         return
     }
-    if f.is(old, try f.named_block("mud")) or f.is(old, try f.named_block("soul_sand")) {
-        level.add_push_up(Aabb { min_x: f64(x), min_y: f64(y) + 0.875, min_z: f64(z), max_x: f64(x) + 1.0, max_y: f64(y) + 1.0, max_z: f64(z) + 1.0 })
-        return
-    }
     let m = MovementStates.new(f)
     let boxes = m.state_boxes(f, old, x, y, z, Mover { y: -1.0e300, fall: 0.0 })
-    var floor = 0.0
-    if boxes.len() == 1 {
-        let b = boxes[0]
-        if b.min_x > 0.0 or b.min_z > 0.0 or b.max_x < 1.0 or b.max_z < 1.0 or b.min_y > 0.0 {
-            level.unimplemented(String("Sculk pushing up what's on a block it replaced whose shape isn't one box from its floor, `pushEntitiesUp`"))
-            return
-        }
-        floor = b.max_y
-    } else if not boxes.is_empty() {
-        level.unimplemented(String("Sculk pushing up what's on a block it replaced whose shape isn't one box from its floor, `pushEntitiesUp`"))
+    if boxes.is_empty() {
+        level.add_push_up(Aabb { min_x: f64(x), min_y: f64(y), min_z: f64(z), max_x: f64(x) + 1.0, max_y: f64(y) + 1.0, max_z: f64(z) + 1.0 })
         return
     }
-    level.add_push_up(Aabb { min_x: f64(x), min_y: f64(y) + floor, min_z: f64(z), max_x: f64(x) + 1.0, max_y: f64(y) + 1.0, max_z: f64(z) + 1.0 })
+    let xs = block_lines(m.state_grid(f, old, x, y, z, AXIS_X))
+    let ys = block_lines(m.state_grid(f, old, x, y, z, AXIS_Y))
+    let zs = block_lines(m.state_grid(f, old, x, y, z, AXIS_Z))
+    var shape = List<Aabb>()
+    for i in 1..xs.len() {
+        for j in 1..ys.len() {
+            for k in 1..zs.len() {
+                let (cx, cy, cz) = ((xs[i - 1] + xs[i]) / 2.0, (ys[j - 1] + ys[j]) / 2.0, (zs[k - 1] + zs[k]) / 2.0)
+                var filled = false
+                for b in boxes {
+                    if b.min_x < cx and cx < b.max_x and b.min_y < cy and cy < b.max_y and b.min_z < cz and cz < b.max_z {
+                        filled = true
+                        break
+                    }
+                }
+                if not filled {
+                    shape.push(Aabb { min_x: f64(x) + xs[i - 1], min_y: f64(y) + ys[j - 1], min_z: f64(z) + zs[k - 1], max_x: f64(x) + xs[i], max_y: f64(y) + ys[j], max_z: f64(z) + zs[k] })
+                }
+            }
+        }
+    }
+    if not shape.is_empty() {
+        level.add_push_shape(shape)
+    }
+}
+
+// The lines of a grid merged with a whole block's, 0 and 1, as `Shapes.joinUnoptimized` merges
+// them for `ONLY_SECOND`, `IndirectMerger`: in order, one of two within 1.0E-7 of each other
+// kept, and the first shape's lines before the block's first or after its last left out, as only
+// the second shape matters there. `DiscreteCubeMerger`'s lines for two cube shapes are the same.
+fn block_lines(grid: List<f64>) -> List<f64> {
+    var first = List<f64>()
+    for line in grid {
+        var at = first.len()
+        while at > 0 and first[at - 1] > line {
+            at -= 1
+        }
+        first.insert(at, line)
+    }
+    let second = [0.0, 1.0]
+    var out = List<f64>()
+    var a = 0usize
+    var b = 0usize
+    while a < first.len() or b < second.len() {
+        let out_of_first = a >= first.len()
+        let out_of_second = b >= second.len()
+        let takes_first = not out_of_first and (out_of_second or first[a] < second[b] + 1.0e-7)
+        var line = 0.0
+        if takes_first {
+            a += 1
+            if b == 0 or out_of_second {
+                continue
+            }
+            line = first[a - 1]
+        } else {
+            b += 1
+            line = second[b - 1]
+        }
+        if out.is_empty() or not (out[out.len() - 1] >= line - 1.0e-7) {
+            out.push(line)
+        }
+    }
+    return out
 }
 
 // `SculkBehaviour.onDischarged`: a vein loses the faces on sculk, and goes if none are left.
