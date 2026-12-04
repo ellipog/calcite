@@ -3094,6 +3094,9 @@ pub struct Network {
     // (CAL-185): a player's, a mob's or a shot's (CAL-675); its requirements tested there, after
     // their armor's wear, as `getDamageAfterAbsorb` tests them (CAL-721).
     armor_pending: (Tag, LootParams)? = none
+    // How many NBT components the text being resolved has resolved, `resolvedComponentCount`,
+    // from none at each resolution's start (CAL-874).
+    resolved_nbt: i32 = 0
     // The weapon of a mob's attack or a shot on a mob, `getWeaponItem`, while `shoot_mob` deals it,
     // whose armor effectiveness it works out for the mob's ward (CAL-675).
     armor_weapon: Tag? = none
@@ -75138,17 +75141,21 @@ impl Network {
         var lines = List<Entry>()
         self.ready_placing(d)
         let made = self.levels[d].placed(GenPlacement.Jigsaw(jp.copy()), x, y, z, x >> 4, z >> 4, 1, mut lines)
+        // A pool that isn't there, then the place given, are the arguments', so they fail before
+        // anything generating logged (CAL-874).
+        if let b = made {
+            if b.unread != none {
+                fail Failure.alone(Component.translatable("commands.place.jigsaw.invalid", [Component.literal(pool.to_string())]))
+            }
+        }
+        if let given = at {
+            _ = try self.loaded_pos(source, given)
+        }
         for e in lines {
             self.logs.push(e.copy())
         }
         lines.clear()
         let back = made else fail Failure.alone(Component.translatable("commands.place.jigsaw.failed", []))
-        if back.unread != none {
-            fail Failure.alone(Component.translatable("commands.place.jigsaw.invalid", [Component.literal(pool.to_string())]))
-        }
-        if let given = at {
-            _ = try self.loaded_pos(source, given)
-        }
         if not self.chunks_loaded(d, x, z, x, z) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
@@ -75247,17 +75254,21 @@ impl Network {
         var lines = List<Entry>()
         self.ready_placing(d)
         let made = self.levels[d].placed(GenPlacement.Structure(sp.copy()), x, y, z, x >> 4, z >> 4, 1, mut lines)
+        // A structure that isn't there, then the place given, are the arguments', so they fail
+        // before anything generating logged (CAL-874).
+        if let b = made {
+            if b.unread != none {
+                fail Failure.alone(Component.translatable("commands.place.structure.invalid", [Component.literal(id.to_string())]))
+            }
+        }
+        if let given = at {
+            _ = try self.loaded_pos(source, given)
+        }
         for e in lines {
             self.logs.push(e.copy())
         }
         lines.clear()
         let back = made else fail Failure.alone(Component.translatable("commands.place.structure.failed", []))
-        if back.unread != none {
-            fail Failure.alone(Component.translatable("commands.place.structure.invalid", [Component.literal(id.to_string())]))
-        }
-        if let given = at {
-            _ = try self.loaded_pos(source, given)
-        }
         let first = back.start else fail Failure.alone(Component.translatable("commands.place.structure.failed", []))
         let b = back.bounds else fail Failure.alone(Component.translatable("commands.place.structure.failed", []))
         if not self.chunks_loaded(d, b.min_x, b.min_z, b.max_x, b.max_z) {
@@ -76755,8 +76766,12 @@ impl Network {
     // picks, its separator, resolved, or a gray `, ` between them; a score's to the holder's
     // score as its number format shows it; a translation's arguments each; then its siblings,
     // each, and its style over what that made, the text it shows when pointed at resolved too;
-    // NBT's to what its path finds, `nbt_text`.
+    // NBT's to what its path finds, `nbt_text`; an object's fallback (CAL-874). A resolution
+    // begins at depth 0, its count of NBT resolved from none.
     fn resolve_text(mut self, source: Source, c: Component, entity: Picked?, depth: i32) -> Component ! Failure {
+        if depth == 0 {
+            self.resolved_nbt = 0
+        }
         if depth > 100 {
             return c.copy()
         }
@@ -76785,6 +76800,14 @@ impl Network {
                 }
                 Component { contents: Contents.Translatable(Translation { key: t.key.copy(), fallback: t.fallback.copy(), args: args }), extra: [], style: Style() }
             },
+            Contents.Object(o) => {
+                // Its fallback resolved, `ObjectContents.resolve`, any object valid (CAL-874).
+                var fallback: Box<Component>? = none
+                if let f = o.fallback {
+                    fallback = some(Box(try self.resolve_text(source, f.value, entity, depth + 1)))
+                }
+                Component { contents: Contents.Object(ObjectText { info: o.info.copy(), fallback: fallback }), extra: [], style: Style() }
+            },
             _ => Component { contents: c.contents.copy(), extra: [], style: Style() },
         }
         for sibling in c.extra {
@@ -76803,10 +76826,17 @@ impl Network {
     // `getData`: each entity its selector picks, as `getEntityTagToCompare` gives it; the block
     // entity at the place, where it's loaded and there's one, as it saves; or the storage's
     // compound. Each is shown as `TextComponentTagVisitor` shows it, plainly where `plain`; or,
-    // where `interpret`, read as a text component and resolved, those that don't read left out.
+    // where `interpret`, read as a text component and resolved, those that don't read left out,
+    // each logged, `Failed to parse component`; nothing past 65536 resolved in one resolution
+    // (CAL-874).
     // They're joined by the separator, resolved, or `, `, appended to the first, which is empty
     // where there are none.
     fn nbt_text(mut self, source: Source, n: NbtText, entity: Picked?, depth: i32) -> Component ! Failure {
+        // Nothing past 65536 resolved in one resolution, `resolvedComponentLimit` (CAL-874).
+        if self.resolved_nbt > 65536 {
+            return Component.empty()
+        }
+        self.resolved_nbt += 1
         var data = List<Tag>()
         match n.source {
             TextSource.Entity(pattern) => {
@@ -76854,7 +76884,7 @@ impl Network {
             if n.interpret {
                 match Component.from_nbt(t.copy()) {
                     ok(c) => shown.push(try self.resolve_text(source, c, entity, depth + 1)),
-                    err(_) => {},
+                    err(_) => self.logs.push(Entry.warn("Failed to parse component: {t.to_snbt()}")),
                 }
             } else if n.plain {
                 shown.push(pretty_plain_nbt(t.copy()))
