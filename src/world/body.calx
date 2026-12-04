@@ -17,9 +17,10 @@ import chat.component.{Component}
 import math.mth.{table_cos, table_sin}
 import nbt.tag.{Tag}
 import random.legacy.{LegacyRandom}
+import resources.identifier.{Identifier}
 import server.log.{Entry}
 import world.event_source.{EventSource}
-import world.uuids.{uuid_of, uuid_tag}
+import world.uuids.{uuid_tag}
 import world.clip.{ResetFacts, resets_fall}
 import world.collision.{Aabb, CollisionBlocks}
 import world.currents.{FlowFacts, InFluids, fluids_seen_in, push}
@@ -1536,8 +1537,13 @@ impl Body {
         self.invulnerable = bool_or(tag, "Invulnerable")
         let invulnerable_time = int_or(tag, "invulnerable_time", 0)
         self.portal_cooldown = int_or(tag, "PortalCooldown", 0)
-        if let u = uuid_of(tag, "UUID") {
-            self.uuid = u
+        // `UUIDUtil.CODEC` through `TagValueInput.read`: four ints, the first four of more as the
+        // failed decode's partial value (CAL-830).
+        if tag.contains("UUID") {
+            var error: String? = none
+            if let ints = tag["UUID"].fixed_ints(4, mut error) {
+                self.uuid = ((i64(ints[0]) << 32) | (i64(ints[1]) & 4294967295), (i64(ints[2]) << 32) | (i64(ints[3]) & 4294967295))
+            }
         }
         if not (finite(self.x) and finite(self.y) and finite(self.z)) {
             lines.push(Entry.warn(String("Exception loading entity: net.minecraft.ReportedException: Loading entity NBT")))
@@ -1747,38 +1753,198 @@ pub fn insecure_uuid(random: mut LegacyRandom) -> (i64, i64) {
     return (most, least)
 }
 
-// The `n` numbers saved as `key`, as `Vec3.CODEC` reads them, or none.
+// The `n` numbers saved as `key`, as `Vec3.CODEC` reads them through `TagValueInput.read`: those
+// of a list or an array that are numbers, `Codec.DOUBLE.listOf()`'s partial value, then
+// `Util.fixedSize`, the first `n` of more as its partial value; none of fewer (CAL-830).
 fn doubles(tag: JavaHashMap<String, Tag>, key: str, n: usize) -> List<f64>? {
     if not tag.contains(key) {
         return none
     }
-    let Tag.List(items) = tag[key] else return none
-    if items.len() != n {
+    var all = tag[key].doubles() else return none
+    if all.len() < n {
         return none
     }
-    var out = List<f64>()
-    for item in items {
-        let v = item.number_double() else return none
-        out.push(v)
-    }
-    return some(out)
+    all.truncate(n)
+    return some(all)
 }
 
-// The two angles saved as `key`, as `Vec2.CODEC` reads them, or none.
+// The two angles saved as `key`, as `Vec2.CODEC` reads them through `TagValueInput.read`, as
+// `doubles` reads three with `Codec.FLOAT` (CAL-830).
 fn floats(tag: JavaHashMap<String, Tag>, key: str) -> List<f32>? {
     if not tag.contains(key) {
         return none
     }
-    let Tag.List(items) = tag[key] else return none
-    if items.len() != 2 {
+    var all = tag[key].floats() else return none
+    if all.len() < 2 {
         return none
     }
-    var out = List<f32>()
-    for item in items {
-        let v = item.number_float() else return none
-        out.push(v)
+    all.truncate(2)
+    return some(all)
+}
+
+/// What `Entity.load` reports to its `TagValueInput`'s reporter reading `tag`, before the type's
+/// own `readAdditionalSaveData`, in the order it reads them (CAL-830): `Pos`, `Motion` and
+/// `Rotation` that don't read as `Vec3.CODEC` and `Vec2.CODEC` read them, each getter's field
+/// that isn't a number, `UnexpectedNonNumberProblem`, a `UUID` that `UUIDUtil.CODEC` doesn't read,
+/// `Tags` that `Codec.STRING.sizeLimitedListOf(1024)` doesn't, and a `Team` that isn't a string,
+/// `UnexpectedTypeProblem`. Not yet its `CustomName` or `data`, which need the codecs.
+pub fn entity_base_problems(tag: JavaHashMap<String, Tag>) -> List<String> {
+    var out = List<String>()
+    vec_problem(mut out, tag, "Pos", 3)
+    vec_problem(mut out, tag, "Motion", 3)
+    vec_problem(mut out, tag, "Rotation", 2)
+    for key in ["fall_distance", "Fire", "Air", "OnGround", "Invulnerable", "invulnerable_time", "PortalCooldown"] {
+        number_problem(mut out, tag, key)
     }
-    return some(out)
+    ints_problem(mut out, tag, "UUID", 4)
+    for key in ["CustomNameVisible", "Silent", "NoGravity", "Glowing", "TicksFrozen", "HasVisualFire"] {
+        number_problem(mut out, tag, key)
+    }
+    if tag.contains("Tags") {
+        match tag["Tags"] {
+            Tag.List(items) => {
+                if items.len() > 1024 {
+                    out.push(decode_problem(tag, "Tags", "List is too long: {items.len()}, expected range [0-1024]"))
+                } else {
+                    var bad = List<String>()
+                    for t in items {
+                        if let Tag.Str(_) = t {
+                            continue
+                        }
+                        bad.push(String("Not a string"))
+                    }
+                    if not bad.is_empty() {
+                        out.push(decode_problem(tag, "Tags", bad.join("; ")))
+                    }
+                }
+            },
+            // An array's elements are numbers, none of them a string.
+            Tag.ByteArray(_) | Tag.IntArray(_) | Tag.LongArray(_) => {
+                let count = tag["Tags"].doubles().map(|l| l.len()) ?? 0
+                if count > 1024 {
+                    out.push(decode_problem(tag, "Tags", "List is too long: {count}, expected range [0-1024]"))
+                } else if count > 0 {
+                    var bad = List<String>()
+                    for _ in 0..count {
+                        bad.push(String("Not a string"))
+                    }
+                    out.push(decode_problem(tag, "Tags", bad.join("; ")))
+                }
+            },
+            other => out.push(decode_problem(tag, "Tags", "Not a list: {other.to_snbt()}")),
+        }
+    }
+    if tag.contains("Team") {
+        if let Tag.Str(_) = tag["Team"] {} else {
+            out.push("Expected field 'Team' to contain value of type STRING, but got {tag["Team"].type_name()}")
+        }
+    }
+    return out
+}
+
+/// What `LivingEntity.readAdditionalSaveData` reports reading `tag`, in its order, after
+/// `entity_base_problems` and before a mob's own (CAL-830): each getter's field that isn't a
+/// number; `sleeping_pos`, `BlockPos.CODEC`, and the entities that last hurt it,
+/// `EntityReference.read`'s `UUIDUtil.CODEC`, that don't read as ints; and an impact position
+/// that doesn't as `Vec3.CODEC`. Not yet its attributes, effects, brain, equipment or locator bar
+/// icon, which need their codecs.
+pub fn living_base_problems(tag: JavaHashMap<String, Tag>) -> List<String> {
+    var out = List<String>()
+    number_problem(mut out, tag, "AbsorptionAmount")
+    for key in ["Health", "HurtTime", "DeathTime", "FallFlying"] {
+        number_problem(mut out, tag, key)
+    }
+    ints_problem(mut out, tag, "sleeping_pos", 3)
+    ints_problem(mut out, tag, "last_hurt_by_player", 4)
+    number_problem(mut out, tag, "last_hurt_by_player_memory_time")
+    ints_problem(mut out, tag, "last_hurt_by_mob", 4)
+    number_problem(mut out, tag, "ticks_since_last_hurt_by_mob")
+    number_problem(mut out, tag, "current_impulse_context_reset_grace_time")
+    vec_problem(mut out, tag, "current_explosion_impact_pos", 3)
+    return out
+}
+
+/// What `Mob.readAdditionalSaveData` reports reading `tag`, in its order, after
+/// `living_base_problems` (CAL-830): each getter's field that isn't a number; `home_pos`,
+/// `BlockPos.CODEC`, read only where `home_radius` is 0 or more; and `DeathLootTable`,
+/// `LootTable.KEY_CODEC`, an ID. Not yet its `drop_chances` or `leash`, which need their codecs.
+pub fn mob_base_problems(tag: JavaHashMap<String, Tag>) -> List<String> {
+    var out = List<String>()
+    for key in ["CanPickUpLoot", "PersistenceRequired", "home_radius"] {
+        number_problem(mut out, tag, key)
+    }
+    if int_or(tag, "home_radius", -1) >= 0 {
+        ints_problem(mut out, tag, "home_pos", 3)
+    }
+    number_problem(mut out, tag, "LeftHanded")
+    if tag.contains("DeathLootTable") {
+        match tag["DeathLootTable"] {
+            Tag.Str(s) => {
+                if let err(e) = Identifier.read_codec(s.copy()) {
+                    out.push(decode_problem(tag, "DeathLootTable", e))
+                }
+            },
+            _ => out.push(decode_problem(tag, "DeathLootTable", String("Not a string"))),
+        }
+    }
+    for key in ["DeathLootTableSeed", "NoAI"] {
+        number_problem(mut out, tag, key)
+    }
+    return out
+}
+
+// A field of `n` ints, `BlockPos.CODEC`'s or `UUIDUtil.CODEC`'s, that doesn't read whole, as its
+// `DecodeFromFieldFailedProblem` says it (CAL-830).
+fn ints_problem(out: mut List<String>, tag: JavaHashMap<String, Tag>, key: str, n: usize) {
+    if not tag.contains(key) {
+        return
+    }
+    var error: String? = none
+    _ = tag[key].fixed_ints(n, mut error)
+    if let e = error {
+        out.push(decode_problem(tag, key, e))
+    }
+}
+
+// A field of `n` numbers, `Vec3.CODEC`'s or `Vec2.CODEC`'s, that doesn't read whole, as its
+// `DecodeFromFieldFailedProblem` says it (CAL-830): what isn't a list, `Not a list`; each element
+// that isn't a number, then, where the numbers aren't `n`, `Util.fixedSize`'s message after them,
+// as `flatMap` appends it.
+fn vec_problem(out: mut List<String>, tag: JavaHashMap<String, Tag>, key: str, n: usize) {
+    if not tag.contains(key) {
+        return
+    }
+    let numbers = tag[key].doubles() else {
+        out.push(decode_problem(tag, key, "Not a list: {tag[key].to_snbt()}"))
+        return
+    }
+    var parts = List<String>()
+    if let Tag.List(items) = tag[key] {
+        for _ in numbers.len()..items.len() {
+            parts.push(String("Not a number"))
+        }
+    }
+    if numbers.len() != n {
+        parts.push("Input is not a list of {n} elements")
+    }
+    if not parts.is_empty() {
+        out.push(decode_problem(tag, key, parts.join("; ")))
+    }
+}
+
+// A getter's `UnexpectedNonNumberProblem` where `key` holds what isn't a number (CAL-830).
+fn number_problem(out: mut List<String>, tag: JavaHashMap<String, Tag>, key: str) {
+    if not tag.contains(key) {
+        return
+    }
+    if tag[key].number_double() == none {
+        out.push("Expected field '{key}' to contain number, but got {tag[key].type_name()}")
+    }
+}
+
+// `DecodeFromFieldFailedProblem`'s description of `key`'s value with the codec's message `e`.
+fn decode_problem(tag: JavaHashMap<String, Tag>, key: str, e: String) -> String {
+    return "Failed to decode value '{tag[key].to_snbt()}' from field '{key}': {e}"
 }
 
 // The number saved as `key`, as `getDoubleOr` reads it.

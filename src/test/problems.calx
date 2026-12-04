@@ -4,7 +4,12 @@
 /// checks the report against vanilla's.
 module test.problems
 
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import random.legacy.{LegacyRandom}
+import server.log.{Entry}
 import storage.problems.{Problems, Step}
+import world.body.{Body, entity_base_problems, living_base_problems, mob_base_problems}
 import world.pos.{ChunkPos}
 
 fn check(got: String, want: String, what: String) {
@@ -90,5 +95,78 @@ fn main() {
     decoded.report(0, String("Expected field 'b' to contain number, but got STRING"))
     decoded.report(0, String("Expected field 'b' to contain number, but got STRING"))
     check(decoded.tree(), "chunk@[3, -4]:\n  Failed to decode value '1' from field 'a': Not a string\n  Failed to decode value '1' from field 'a': Not a string\n  Expected field 'b' to contain number, but got STRING", "failed decodes kept each time")
+    entity_fields()
     println("ok")
+}
+
+// What `Entity.load` reports of an entity's own fields, in its order (CAL-830): `Vec3.CODEC` and
+// `Vec2.CODEC`, `Codec.DOUBLE.listOf()` then `Util.fixedSize`, whose message `flatMap` appends
+// after the elements'; `NbtOps.getList`'s `Not a list`; `getNumberValue`'s `Not a number`; each
+// getter's `UnexpectedNonNumberProblem`; `UUIDUtil.CODEC`'s ints; `TAG_LIST_CODEC`'s strings;
+// `getString("Team")`'s `UnexpectedTypeProblem`. And what it reads of a failed decode, its
+// partial value.
+fn entity_fields() {
+    let Tag.Compound(odd) = parse_compound(String(#"{Pos:[1.0d,2.0d,3.0d,4.0d],Motion:"x",Rotation:[1.0f,"a"],Fire:"hot",OnGround:[],UUID:[I;1,2,3],Silent:{},Tags:["a",5],Team:3}"#))! else panic("not a compound")
+    let got = entity_base_problems(odd)
+    let want: List<str> = [
+        "Failed to decode value '[1.0d,2.0d,3.0d,4.0d]' from field 'Pos': Input is not a list of 3 elements",
+        #"Failed to decode value '"x"' from field 'Motion': Not a list: "x""#,
+        #"Failed to decode value '[1.0f,"a"]' from field 'Rotation': Not a number; Input is not a list of 2 elements"#,
+        "Expected field 'Fire' to contain number, but got STRING",
+        "Expected field 'OnGround' to contain number, but got LIST",
+        "Failed to decode value '[I;1,2,3]' from field 'UUID': Input is not a list of 4 ints",
+        "Expected field 'Silent' to contain number, but got COMPOUND",
+        #"Failed to decode value '["a",5]' from field 'Tags': Not a string"#,
+        "Expected field 'Team' to contain value of type STRING, but got INT",
+    ]
+    check("{got.len()}", "{want.len()}", "an entity's problems")
+    for i in 0..want.len() {
+        check(got[i].copy(), String(want[i]), "an entity's problem {i}")
+    }
+    let Tag.Compound(fine) = parse_compound(String(#"{Pos:[1,2,3],Motion:[I;0,0,0],Rotation:[0.0f,0.0f],UUID:[1,2,3,4],Tags:["a"],Team:"t",OnGround:1b}"#))! else panic("not a compound")
+    check("{entity_base_problems(fine).len()}", "0", "an entity that reads")
+
+    // What `LivingEntity.readAdditionalSaveData` reports, after them: its getters, `sleeping_pos`
+    // and `EntityReference.read`'s UUIDs as ints, the impact position as `Vec3.CODEC`.
+    let Tag.Compound(living) = parse_compound(String(#"{Health:"full",DeathTime:[B;1b],sleeping_pos:[I;1,2],last_hurt_by_mob:"Steve",ticks_since_last_hurt_by_mob:{},current_explosion_impact_pos:[1.0d,2.0d]}"#))! else panic("not a compound")
+    let hurt = living_base_problems(living)
+    let hurt_want: List<str> = [
+        "Expected field 'Health' to contain number, but got STRING",
+        "Expected field 'DeathTime' to contain number, but got BYTE[]",
+        "Failed to decode value '[I;1,2]' from field 'sleeping_pos': Input is not a list of 3 ints",
+        #"Failed to decode value '"Steve"' from field 'last_hurt_by_mob': Not a list"#,
+        "Expected field 'ticks_since_last_hurt_by_mob' to contain number, but got COMPOUND",
+        "Failed to decode value '[1.0d,2.0d]' from field 'current_explosion_impact_pos': Input is not a list of 3 elements",
+    ]
+    check("{hurt.len()}", "{hurt_want.len()}", "a living entity's problems")
+    for i in 0..hurt_want.len() {
+        check(hurt[i].copy(), String(hurt_want[i]), "a living entity's problem {i}")
+    }
+
+    // What `Mob.readAdditionalSaveData` reports, after them: its getters, `home_pos` only where
+    // `home_radius` is 0 or more, and `DeathLootTable`'s ID.
+    let Tag.Compound(mob) = parse_compound(String(#"{PersistenceRequired:"y",home_radius:4,home_pos:[I;1],DeathLootTable:"Bad Table",NoAI:[]}"#))! else panic("not a compound")
+    let mob_got = mob_base_problems(mob)
+    let mob_want: List<str> = [
+        "Expected field 'PersistenceRequired' to contain number, but got STRING",
+        "Failed to decode value '[I;1]' from field 'home_pos': Input is not a list of 3 ints",
+        #"Failed to decode value '"Bad Table"' from field 'DeathLootTable': Not a valid resource location: Bad Table Non [a-z0-9/._-] character in path of location: minecraft:Bad Table"#,
+        "Expected field 'NoAI' to contain number, but got LIST",
+    ]
+    check("{mob_got.len()}", "{mob_want.len()}", "a mob's problems")
+    for i in 0..mob_want.len() {
+        check(mob_got[i].copy(), String(mob_want[i]), "a mob's problem {i}")
+    }
+    let Tag.Compound(homeless) = parse_compound(String(#"{home_pos:"x",DeathLootTable:5}"#))! else panic("not a compound")
+    let homeless_got = mob_base_problems(homeless)
+    check("{homeless_got.len()}", "1", "a mob without a home radius")
+    check(homeless_got[0].copy(), String("Failed to decode value '5' from field 'DeathLootTable': Not a string"), "a mob's table that isn't a string")
+
+    // A failed decode's partial value: the first three of four numbers, the first four of five ints.
+    let Tag.Compound(longer) = parse_compound(String(#"{Pos:[1.0d,2.0d,3.0d,4.0d],UUID:[I;1,2,3,4,5]}"#))! else panic("not a compound")
+    var b = Body { id: 1, uuid: (0i64, 0i64), x: 0.0, y: 0.0, z: 0.0, width: 0.6f32, height: 1.8f32, eyes: 1.62f32, gravity: 0.08, random: LegacyRandom.new(0) }
+    var lines = List<Entry>()
+    check("{b.load_from(longer, mut lines)}", "true", "an entity with more than it reads")
+    check("{b.x} {b.y} {b.z}", "1.0 2.0 3.0", "its position, partly read")
+    check("{b.uuid.0} {b.uuid.1}", "{(1i64 << 32) | 2} {(3i64 << 32) | 4}", "its UUID, partly read")
 }
