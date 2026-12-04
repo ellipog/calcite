@@ -48,6 +48,8 @@ import random.legacy.{LegacyRandom}
 import random.worldgen.{WorldgenRandom}
 import pack.repository.{Found, Repository, Source as PackSource, discover, missing_flags}
 import pack.vanilla.{data_path, vanilla_data}
+import pack.data.{Data}
+import pack.resources.{folder_ids}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codec.{same}
 import registry.codecs.{environment_attributes}
@@ -3098,6 +3100,14 @@ pub struct Network {
     // to be full, which vanilla's are as the chunk's promoted, `postLoadProtoChunk`, before it can
     // be ready to send; so they pair with whoever's view has it as it isn't sent yet (D589).
     coming_full: (usize, i64)? = none
+    // Whether a pass that a command or a tick holds is polling its level, `managedBlock`, whose
+    // chunks that come to be full are promoted only once the main thread polls again, as
+    // `scheduleFullChunkPromotion` queues the promotion when the chunk's full future is done,
+    // after `getChunk` has what it waited for (CAL-782).
+    passing: bool = false
+    // The chunks, of a level and packed, that came to be full in a pass and aren't accessible to
+    // what finds entities yet, `updateChunkStatus` (CAL-782).
+    opening: List<(usize, i64)> = List<(usize, i64)>()
     // What placing blocks reads of vanilla's tables, made the first time a block's used (CAL-139).
     placing: PlaceFacts? = none
     streams: Streams? = none
@@ -38900,6 +38910,19 @@ impl Network {
     // does as they respawn (CAL-193).
     fn entity_visibility(mut self, d: usize) {
         self.generation_spawns(d)
+        if not self.passing and not self.opening.is_empty() {
+            var later = List<(usize, i64)>()
+            var es = self.take_entities(d)
+            for (at, k) in self.opening {
+                if at != d {
+                    later.push((at, k))
+                } else if es.visible.contains(k) {
+                    es.list.set_accessible(k, true)
+                }
+            }
+            self.put_entities(d, es)
+            self.opening = later
+        }
         let changes = self.levels[d].take_full_changes()
         for (pos, full) in changes {
             let k = pos.pack()
@@ -38921,6 +38944,14 @@ impl Network {
             } else {
                 es.visible.remove(k)
                 es.to_unload.insert(k)
+            }
+            // What's in it found again, or no longer, `startTracking` and `stopTracking`
+            // (CAL-782). One that comes to be full in a pass is found once the main thread polls
+            // again.
+            if full and self.passing {
+                self.opening.push((d, k))
+            } else {
+                es.list.set_accessible(k, full)
             }
             self.put_entities(d, es)
             if full {
@@ -45442,9 +45473,10 @@ impl Network {
 
     // The way through a portal of the entity `id` of the level `d`, which isn't a player, read as
     // its step's about to run, as vanilla's thread reads it in the entity's `handlePortal`
-    // (CAL-527): one in a portal as its tick begins, `portals_due`; a thrown item or arrow its
-    // step would take into one, `portals_coming`; or a fireball whose move takes it into an end
-    // gateway before its base tick, `gateway_coming` (CAL-686). Its step finds a way within its
+    // (CAL-527): one in a portal as its tick begins, `portals_due`; a thrown item, an arrow, a
+    // fireball or a wind charge its step would take into one, `portals_coming` (CAL-783); or a
+    // fireball whose move takes it into an end gateway before its base tick, `gateway_coming`
+    // (CAL-686). Its step finds a way within its
     // level among the level's blocks, where no pass can wait, and a nether portal's is to be known
     // to lead somewhere before it, so what each reads is waited for here, in a main-thread pass in
     // the level's chunk source, `read_now`. Nothing before `handlePortal` in its step reads a
@@ -45541,6 +45573,7 @@ impl Network {
     }
 
     // `portals_coming` of the entity `id` of the level at `d`, a thrown item or an arrow (D579),
+    // a fireball or a wind charge (CAL-783),
     // run ahead among its blocks as its step's about to run (CAL-527).
     fn portals_coming(mut self, d: usize, id: i32) -> List<PortalDue> {
         let shared = self.levels[d].shared_env() else return List<PortalDue>()
@@ -62122,37 +62155,54 @@ impl Network {
         return 0
     }
 
-    // The templates there are, as `StructureTemplateManager.listTemplates` lists them: each
-    // `data/<namespace>/structure/<path>.nbt` of the vanilla data, which is where Calcite's
-    // templates come from, as it has no world's `generated` folder (CAL-371).
+    // The templates there are, as `StructureTemplateManager.listTemplates` lists them, each
+    // once: the world's `generated` folder's, listed each time, `DirectoryTemplateSource.list`,
+    // then the data packs', `ResourceManagerTemplateSource.list`, as they were last loaded,
+    // sorted, as `listResources` gives them (CAL-743).
     fn template_ids(mut self) -> List<Identifier> {
-        if let known = self.templates_known {
-            return known.copy()
-        }
         var ids = List<Identifier>()
+        var seen = Set<String>()
+        if let folder = self.generated_folder.copy() {
+            var lines = List<Entry>()
+            for id in folder_ids(folder, String("structure"), String(".nbt"), mut lines) {
+                if not seen.contains(id.to_string()) {
+                    seen.insert(id.to_string())
+                    ids.push(id.copy())
+                }
+            }
+            for e in lines {
+                self.logs.push(e.copy())
+            }
+        }
+        if self.templates_known == none {
+            self.templates_known = some(self.pack_template_ids())
+        }
+        if let known = self.templates_known {
+            for id in known {
+                if not seen.contains(id.to_string()) {
+                    seen.insert(id.to_string())
+                    ids.push(id.copy())
+                }
+            }
+        }
+        return ids
+    }
+
+    // The data packs' templates, each `data/<namespace>/structure/<path>.nbt` of the data the
+    // generators read, the world's packs' or vanilla's own, sorted by ID.
+    fn pack_template_ids(self) -> List<Identifier> {
+        for d in self.world.dims {
+            if let g = d.gen {
+                if let given = g.data {
+                    return structure_ids(given.value)
+                }
+            }
+        }
         var lines = List<Entry>()
         match vanilla_data(data_path(), mut lines) {
-            ok(zip) => {
-                for i in 0..zip.len() {
-                    let name = zip.name(i)
-                    let rest = name.trim_prefix("data/")
-                    if rest.len() == name.len() or not rest.ends_with(".nbt") {
-                        continue
-                    }
-                    let (namespace, file) = rest.split_once("/structure/") else continue
-                    if namespace.contains("/") {
-                        continue
-                    }
-                    match Identifier.parse("{namespace}:{file.trim_suffix(".nbt")}") {
-                        ok(id) => ids.push(id),
-                        err(_) => {},
-                    }
-                }
-            },
-            err(_) => {},
+            ok(zip) => return structure_ids(Data.of_zip(zip)),
+            err(_) => return List<Identifier>(),
         }
-        self.templates_known = some(ids.copy())
-        return ids
     }
 
     // The packs found again, as `PackRepository.reload` finds them, what that logs logged if
@@ -62469,6 +62519,14 @@ impl Network {
             return
         }
         let registries = Shared(loaded)
+        // The packs' templates as `place template` lists them now, from the new resource
+        // manager, `onResourceManagerReload` (CAL-743).
+        var list_lines = List<Entry>()
+        var templates = List<Identifier>()
+        for r in resources.list(String("structure"), String(".nbt"), mut list_lines) {
+            templates.push(Identifier { namespace: r.id.namespace.copy(), path: r.id.path["structure/".len()..r.id.path.len() - ".nbt".len()] })
+        }
+        self.templates_known = some(templates)
         // The advancements put in their tree as `ReloadableServerResources` is made, then the
         // functions read, as `ServerFunctionLibrary.reload` reads them after, so what they log
         // comes after `Loaded N advancements` (CAL-755); the recipes' warnings after both, as
@@ -86891,7 +86949,9 @@ impl Network {
         self.levels[d].pump()
         self.level_lines()
         self.levels[d].dispatch()
+        self.passing = true
         self.entity_visibility(d)
+        self.passing = false
     }
 
     // Closes the pass `p` (CAL-478): its levels back in their tick as they were.
@@ -93287,4 +93347,27 @@ fn riders_ranges(es: mut LevelEntities) {
     for (id, r) in ranges {
         es.trackers[id].riders = r
     }
+}
+
+// The templates in `files`, each `data/<namespace>/structure/<path>.nbt`, sorted by ID, as
+// `ResourceManagerTemplateSource.list` lists them from `listResources`' tree (CAL-743).
+fn structure_ids(files: Data) -> List<Identifier> {
+    var ids = List<Identifier>()
+    for i in 0..files.len() {
+        let name = files.name(i)
+        let rest = name.trim_prefix("data/")
+        if rest.len() == name.len() or not rest.ends_with(".nbt") {
+            continue
+        }
+        let (namespace, file) = rest.split_once("/structure/") else continue
+        if namespace.contains("/") {
+            continue
+        }
+        match Identifier.parse("{namespace}:{file.trim_suffix(".nbt")}") {
+            ok(id) => ids.push(id),
+            err(_) => {},
+        }
+    }
+    ids.sort_by(|a, b| if a.namespace != b.namespace { a.namespace.cmp(b.namespace) } else { a.path.cmp(b.path) })
+    return ids
 }

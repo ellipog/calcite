@@ -438,6 +438,11 @@ pub struct Entities {
     section_of: Map<i32, i64> = Map<i32, i64>()
     // Each chunk's sections that have something in them, by `ChunkPos.pack`.
     chunk_sections: Map<i64, List<i64>> = Map<i64, List<i64>>()
+    /// The chunks whose sections are accessible, `Visibility.isAccessible`, by `ChunkPos.pack`, as
+    /// the network follows them, or none where it doesn't, as a test's level, which finds all.
+    /// What's in the rest isn't found, as `stopTracking` takes it out of `visibleEntityStorage`
+    /// and `forEachAccessibleNonEmptySection` passes over its section (CAL-782).
+    pub accessible: OpenHashSet<i64>? = none
     // The players in the sections, by their IDs, each where the server last placed them, as
     // vanilla keeps them among the rest, which `found` gives in their places (CAL-190).
     players_in: OpenHashSet<i32> = OpenHashSet<i32>()
@@ -1772,6 +1777,43 @@ impl Entities {
         self.arrival.insert(id, self.arrivals)
     }
 
+    /// Whether the section `key` is in a chunk that isn't accessible (CAL-782).
+    fn section_hidden(self, key: i64) -> bool {
+        let open = self.accessible else return false
+        return not open.contains(section_chunk(key).pack())
+    }
+
+    /// Whether the entity `id`, which isn't a player, is in a section that isn't accessible, so
+    /// isn't tracked, `stopTracking` (CAL-782).
+    pub fn hidden(self, id: i32) -> bool {
+        if self.accessible == none or self.players_in.contains(id) {
+            return false
+        }
+        let key = self.section_of.get(id) else return false
+        return self.section_hidden(key)
+    }
+
+    /// The chunk at `k` accessible, or not, as `updateChunkStatus` has it. What was in it while
+    /// it wasn't is tracked again, `startTracking`, so comes last in `EntityLookup`'s order, in
+    /// its sections' order (CAL-782).
+    pub fn set_accessible(mut self, k: i64, open: bool) {
+        var known = self.accessible.take() ?? OpenHashSet<i64>()
+        let was = known.contains(k)
+        if open {
+            known.insert(k)
+        } else {
+            known.remove(k)
+        }
+        self.accessible = some(known)
+        if open and not was {
+            for id in self.in_chunk(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }) {
+                if id >= 0 and self.arrival.contains(id) {
+                    self.arrive(id)
+                }
+            }
+        }
+    }
+
     /// Every entity and player here, by ID, in the order they came, as vanilla's `EntityLookup`
     /// goes through them, `get(EntityTypeTest, consumer)`: none kept as it was read, gone or
     /// lent out (CAL-165).
@@ -1786,7 +1828,7 @@ impl Entities {
                     continue
                 }
                 let e = self.all[self.at[id]] else continue
-                if body_of(e).removed {
+                if body_of(e).removed or self.hidden(id) {
                     continue
                 }
             }
@@ -6668,7 +6710,7 @@ impl Entities {
             for sz in z0..=z1 {
                 for sy in y0..=y1 {
                     let key = pack(sx, sy, sz)
-                    if self.sections.contains(key) and not self.sections[key].is_empty() {
+                    if self.sections.contains(key) and not self.sections[key].is_empty() and not self.section_hidden(key) {
                         keys.push(key)
                     }
                 }
@@ -13174,6 +13216,19 @@ impl Entities {
                             ahead.step_acts(f, blocks, from, mut heard)
                             due_of(mut out, ahead.body, true)
                         }
+                    }
+                },
+                // A hurting projectile, a fireball or a wind charge, whose move comes before its
+                // base tick, `AbstractHurtingProjectile.tick`, so a portal it flies into takes it
+                // in that step, and one that leads nowhere leaves it be (CAL-783). Not a
+                // shulker's bullet, whose base tick comes first.
+                Entity.Fireball(b) => {
+                    if not b.body.removed and b.kind != SHULKER_BULLET {
+                        var ahead = b.copy()
+                        var heard = List<EntitySound>()
+                        ahead.tick_start(f, m, blocks, border)
+                        ahead.go(f, blocks, none, mut heard)
+                        due_of(mut out, ahead.body, true)
                     }
                 },
                 _ => {},

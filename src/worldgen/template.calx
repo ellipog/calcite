@@ -21,7 +21,7 @@ import random.source.{RandomSource, position_seed}
 import random.taped.{TapedRandom}
 import server.log.{Entry}
 import resources.identifier.{Identifier}
-import storage.world.{read_gzipped}
+import storage.world.{exception, read_gzipped}
 import world.chunk.{OCEAN_FLOOR_WG, WORLD_SURFACE_WG}
 import worldgen.block_entities.{front_across, randomizable}
 import worldgen.codec.{field, float_field, float_of, float_range_field, identifier_field, int_of, int_range_field, map_of, no_key}
@@ -100,6 +100,9 @@ pub struct Templates {
     /// The world's `generated` folder, read before the data, `DirectoryTemplateSource`
     /// (CAL-706), or none.
     pub generated: String? = none
+    /// What loading them logged, `Couldn't load structure from` a `generated` file that can't
+    /// be read, for whoever asked to log (CAL-761).
+    pub logged: List<Entry> = List<Entry>()
 }
 
 impl Templates {
@@ -132,7 +135,7 @@ impl Templates {
                 some(TemplateAnswer.Loaded(t)) => template = some(t),
                 some(TemplateAnswer.Failed(e)) => failed = some(e),
                 some(TemplateAnswer.Yours) => {
-                    match read_template(zip, facts, id, self.generated) {
+                    match read_template(zip, facts, id, self.generated, mut self.logged) {
                         ok(t) => {
                             let s = Shared(t)
                             to.send(TemplateAsk.Done(id.copy(), s.copy()))
@@ -152,7 +155,7 @@ impl Templates {
             }
         }
         if template == none {
-            template = some(Shared(try read_template(zip, facts, id, self.generated)))
+            template = some(Shared(try read_template(zip, facts, id, self.generated, mut self.logged)))
         }
         let loaded = template else fail "no template {id}"
         self.list.push(loaded)
@@ -295,10 +298,10 @@ pub fn template_path_valid(path: String) -> bool {
 // The template `id` from the folder `generated`, where it's given and has it,
 // `DirectoryTemplateSource.load` (CAL-706), else from `data/<namespace>/structure/<path>.nbt`,
 // `ResourceManagerTemplateSource`, or an empty one if there's none. One in the folder that can't
-// be read is passed over for the data's, as `tryLoad` goes on to the next source, and so is one
-// whose path doesn't decompose, which `PathPackResources.getResource` doesn't look for
-// (CAL-747).
-fn read_template(zip: Data, facts: Facts, id: String, generated: String?) -> Template ! String {
+// be read is logged and passed over for the data's, as `tryLoad` goes on to the next source, and
+// one whose path doesn't decompose isn't looked for, as `PathPackResources.getResource` doesn't
+// look for it (CAL-747).
+fn read_template(zip: Data, facts: Facts, id: String, generated: String?, logged: mut List<Entry>) -> Template ! String {
     let colon = id.find(":") else fail "`{id}` isn't an identifier"
     let looked_in = match template_file_parts(id[colon + 1..]) {
         ok(_) => generated.copy(),
@@ -307,20 +310,37 @@ fn read_template(zip: Data, facts: Facts, id: String, generated: String?) -> Tem
     if let folder = looked_in {
         let file = "{folder}/{id[..colon]}/structure/{id[colon + 1..]}.nbt"
         if is_file(file) {
-            if let ok(bytes) = read_file(file) {
-                var counted = Accounter.unlimited()
-                if let ok(root) = read_gzipped(bytes, mut counted) {
-                    return load(facts, root)
-                }
+            // One that can't be read is logged, and the data tried, as `TemplateSource.load`
+            // hands its error to `DirectoryTemplateSource`'s handler (CAL-761).
+            let failed = match read_file(file) {
+                ok(bytes) => {
+                    var counted = Accounter.unlimited()
+                    match read_gzipped(bytes, mut counted) {
+                        ok(root) => return load(facts, root),
+                        err(e) => e,
+                    }
+                },
+                err(e) => exception(e, file),
             }
+            logged.push(Entry.error("Couldn't load structure from {folder}:{id}\n{failed}"))
         }
     }
     let path = "data/{id[..colon]}/structure/{id[colon + 1..]}.nbt"
     let at = zip.find(path) else return empty_template()
-    let bytes = try zip.read(at)
-    var accounter = Accounter.unlimited()
-    let root = try read_gzipped(bytes, mut accounter)
-    return load(facts, root)
+    // One the data has that can't be read is logged, and none, so `getOrCreate` makes an
+    // empty one, `ResourceManagerTemplateSource.load` (CAL-761).
+    let failed = match zip.read(at) {
+        ok(bytes) => {
+            var accounter = Accounter.unlimited()
+            match read_gzipped(bytes, mut accounter) {
+                ok(root) => return load(facts, root),
+                err(e) => e,
+            }
+        },
+        err(e) => e,
+    }
+    logged.push(Entry.error("Couldn't load structure {id}\n{failed}"))
+    return empty_template()
 }
 
 /// `new StructureTemplate()`, which `getOrCreate` has where there's no template: no palettes, so
