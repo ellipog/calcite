@@ -1110,6 +1110,18 @@ The `fall` configuration, at a view of 3, loads [`fall.txt`](fixtures/fall.txt)'
 
 The `checks` configuration, at a view of 3, loads [`checks.txt`](fixtures/checks.txt)'s world: a stone wall two east of the spawn, five wide and three high, on dirt, as grass under it dies on random ticks, with a ladder on its west face at its north end, a block up ([D422](../docs/decisions.md)); the bot in survival at the spawn, facing east, without natural spawning or advancement messages. It compares what `fall` does of the bot's saved data ([D420](../docs/decisions.md)). Each move the server sends back, the place it's sent back to and the kick for floating, in the same tick, are vanilla's, as are the fall past the ladder, which doesn't hurt, the saved player and the chunks. Only the advancements, which Calcite doesn't have yet, differ.
 
+The `death-names` configuration is `end`'s world, in survival on normal: a vindicator without AI named Ann, holding an axe named Blade, hurts the bot by `damage`; it's renamed Bob and handed a stick; then the bot falls out of the world for 1 and dies of a fall (CAL-734). The message, `death.fell.assist`, names Bob with no `.item`, as vanilla names a death's entities as the message is made.
+
+The `death-gone` configuration is `end`'s world at midnight, in survival on normal: an arrow a skeleton without AI owns hits the bot, the skeleton's killed, then the bot falls out of the world for 1 and dies of a fall, its message naming the skeleton that's gone (CAL-809). The `death-creeper` configuration is the same with a lit creeper of radius 1 that blows up a block from the bot, which lives; its message names the creeper, gone with its blast. In both, and in `death-names`, the bot respawns 10 chunks south, `spawnpoint`, where nothing it left is in view, since which of it is seen again as it respawns turns on which chunks are yet to be sent.
+
+The `packet-fails` configuration is `end`'s world with a pack of two functions: a message of 22000 euro signs, more than a string in NBT holds, which vanilla's encoder skips for the fallback `multiplayer.message_not_delivered`; then a title of them, which fails the bot's connection with `Failed to encode packet` (CAL-734).
+
+The `rider-effects` configuration is `end`'s world: the bot rides a tame horse without AI and gives it speed and clears it by command, each change sent to the bot before the command's feedback (CAL-734).
+
+The `spectator-portals` configuration is `end`'s world: the bot, a spectator, uses a nether portal with no portal in the Nether to lead to, and is told `spectator.cannot_teleport`; then a portal's built in the Nether and the bot uses it again and is taken there (CAL-734). The Nether's chunks differ after the trip, as every Nether arrival does.
+
+The `broadcast-riders` configuration is `end`'s world at an `entity-broadcast-range-percentage` of 10: an item, seen from 9.6 blocks, summoned 12 blocks south with a pig riding it, seen from 16. The item's seen as it's added, by the pig's range (CAL-742).
+
 ## The round trip
 
 ```sh

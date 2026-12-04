@@ -81,6 +81,7 @@ import server.options.{HELP, Options, parse, split}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import server.status.{ServerStatus, check_icon}
+import server.crash.{CrashReport, ReportKind, crash_file}
 import server.watchdog.{Watch, Watchdog}
 import server.text_filter.{TextFilter, from_config as text_filter_of}
 import std.crypto.{RsaKey}
@@ -180,6 +181,27 @@ fn error(out: mut Log, message: String) {
 // A line on the server thread that Calcite's style shows as `look`.
 fn say(out: mut Log, level: Level, message: String, look: own Look) {
     out.write("Server thread", level, message, look)
+}
+
+// `runServer`'s end for a server whose `initServer` failed, as it couldn't listen or the lists
+// from before 1.7.6 are still there (CAL-742): `Failed to initialize server` thrown, logged as
+// an unexpected exception, its crash report, `Exception in server tick loop`, saved in
+// `crash-reports/`; then `stopServer`, which, with no players' list or levels made yet, saves
+// none of them.
+fn failed_to_start(out: mut Log) {
+    let exception = String("java.lang.IllegalStateException: Failed to initialize server")
+    out.write("Server thread", Level.Error, "Encountered an unexpected exception\n{exception}", Look.Words(String("The server couldn't start")))
+    let now = unsafe { Timestamp.now() }
+    let time = now.date_time(unsafe { now.local_offset() })
+    let nanos = u64.wrap(now.unix_ms) * 1000000
+    var report = CrashReport.new(String("Exception in server tick loop"), exception, unsafe { processors() })
+    report.system_detail(String("Server Running"), String("false"))
+    match report.save("crash-reports/{crash_file(time)}", String("crash-reports"), ReportKind.Crash, time, nanos) {
+        some(path) => error(mut out, "This crash report has been saved to: {path}"),
+        none => error(mut out, String("We were unable to save this crash report to disk.")),
+    }
+    say(mut out, Level.Info, String("Stopping server"), Look.Words(String("Stopping")))
+    say(mut out, Level.Info, String("Saving worlds"), Look.Quiet)
 }
 
 // Why the server couldn't listen, in Calcite's words.
@@ -1919,16 +1941,50 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     network.prepare_levels()
     // usercache.json, as `Services.create` reads it, whose names no one has get offline
     // profiles where the server doesn't authenticate (CAL-361).
-    var access_warnings = List<Entry>()
-    var users = UserCache.load(join(universe.copy(), String("usercache.json")), mut access_warnings)
+    var user_warnings = List<Entry>()
+    var users = UserCache.load(join(universe.copy(), String("usercache.json")), mut user_warnings)
     users.offline = not props.online_mode
+    for e in user_warnings {
+        main_log(mut out, e)
+    }
     let op_level = i32.parse(written.get(String("op-permission-level")) ?? String("4")) ?? 4
-    // Then the lists from before 1.7.6 are converted, as `convertOldUsers` converts them, and
-    // usercache.json is written, with the players found, where any step went through, as one with
-    // nothing to convert does (CAL-705). What it logs, and the check that the old lists are gone,
-    // come after the warning of offline mode, as vanilla converts them once it listens. Where the
-    // server authenticates and a player would be asked of Mojang, which Calcite doesn't do here,
-    // nothing is converted or checked. A replay converts nothing.
+    network.set_function_level(i32.parse(written.get(String("function-permission-level")) ?? String("2")) ?? 2)
+    let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
+    say(mut out, Level.Info, "Starting Minecraft server on {host}:{props.server_port}", Look.Quiet)
+    // Where players reach it, in Calcite's words: from this machine, where it listens on every
+    // address.
+    let place = if props.server_ip.is_empty() { "localhost:{props.server_port}" } else { "{props.server_ip}:{props.server_port}" }
+    let port = u16.try_from(props.server_port) ?? 0
+    if port == 0 and props.server_port != 0 {
+        say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on port {props.server_port}: a port is from 0 to 65535"))
+        say(mut out, Level.Warn, "The exception was: java.lang.IllegalArgumentException: port out of range:{props.server_port}", Look.Quiet)
+        say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
+        failed_to_start(mut out)
+        return
+    }
+    match network.listen(props.server_ip, port) {
+        ok(_) => {},
+        err(e) => {
+            say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on {place}: {bind_words(e)}"))
+            say(mut out, Level.Warn, "The exception was: {bind_error(e)}", Look.Quiet)
+            say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
+            failed_to_start(mut out)
+            return
+        },
+    }
+    if config.velocity_forwarding {
+        say(mut out, Level.Info, "Velocity modern forwarding is on: players are let in only through the Velocity proxy, which authenticates them", Look.Quiet)
+    } else if not props.online_mode {
+        say(mut out, Level.Warn, "**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!", Look.Quiet)
+        say(mut out, Level.Warn, "The server will make no attempt to authenticate usernames. Beware.", Look.Quiet)
+        say(mut out, Level.Warn, "While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.", Look.Quiet)
+        say(mut out, Level.Warn, "To change this, set \"online-mode\" to \"true\" in the server.properties file.", Look.Quiet)
+    }
+    // Then the lists from before 1.7.6 are converted, as `convertOldUsers` converts them once the
+    // server listens and has warned of offline mode, and usercache.json is written, with the
+    // players found, where any step went through, as one with nothing to convert does (CAL-705,
+    // CAL-742). Where the server authenticates and a player would be asked of Mojang, which
+    // Calcite doesn't do here, nothing is converted or checked. A replay converts nothing.
     var conversion = List<Entry>()
     var converting = false
     if replaying == none {
@@ -1945,20 +2001,35 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             }
         }
     }
-    // Vanilla's `DedicatedPlayerList` reads the bans, the ops and the whitelist as it's made, and
-    // writes the bans and the ops back, and the whitelist where it isn't there (CAL-709). A replay
-    // reads them too, as they were, and writes nothing.
+    for e in conversion {
+        out.entry(String("Server thread"), e)
+    }
+    if converting {
+        var left = List<Entry>()
+        let removed = old_lists_removed(String("."), mut left)
+        for e in left {
+            out.entry(String("Server thread"), e)
+        }
+        if not removed {
+            failed_to_start(mut out)
+            return
+        }
+    }
+    // Then vanilla's `DedicatedPlayerList` reads the bans, the ops and the whitelist as it's made,
+    // and writes the bans and the ops back, and the whitelist where it isn't there (CAL-709), once
+    // the old lists are converted (CAL-742). A replay reads them too, as they were, and writes
+    // nothing.
+    var access_warnings = List<Entry>()
     var access = Access.load(String("."), props.white_list, mut access_warnings)
     access.enforce_whitelist = written.get(String("enforce-whitelist")) == some(String("true"))
     access.op_level = op_level
-    network.set_function_level(i32.parse(written.get(String("function-permission-level")) ?? String("2")) ?? 2)
     if replaying == none {
         access.save_at_start(mut access_warnings)
         access.writes_back()
     }
     network.set_users(users)
     for e in access_warnings {
-        main_log(mut out, e)
+        out.entry(String("Server thread"), e)
     }
     let whitelisted = if props.white_list { some(access.listed()) } else { none }
     network.set_access(access)
@@ -1977,48 +2048,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             management = some(m)
         }
         network.set_management(to, waker, heartbeat, hide, range, props.gamemode)
-    }
-    let host = if props.server_ip.is_empty() { String("*") } else { props.server_ip.copy() }
-    say(mut out, Level.Info, "Starting Minecraft server on {host}:{props.server_port}", Look.Quiet)
-    // Where players reach it, in Calcite's words: from this machine, where it listens on every
-    // address.
-    let place = if props.server_ip.is_empty() { "localhost:{props.server_port}" } else { "{props.server_ip}:{props.server_port}" }
-    let port = u16.try_from(props.server_port) ?? 0
-    if port == 0 and props.server_port != 0 {
-        say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on port {props.server_port}: a port is from 0 to 65535"))
-        say(mut out, Level.Warn, "The exception was: java.lang.IllegalArgumentException: port out of range:{props.server_port}", Look.Quiet)
-        say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
-        return
-    }
-    match network.listen(props.server_ip, port) {
-        ok(_) => {},
-        err(e) => {
-            say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on {place}: {bind_words(e)}"))
-            say(mut out, Level.Warn, "The exception was: {bind_error(e)}", Look.Quiet)
-            say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
-            return
-        },
-    }
-    if config.velocity_forwarding {
-        say(mut out, Level.Info, "Velocity modern forwarding is on: players are let in only through the Velocity proxy, which authenticates them", Look.Quiet)
-    } else if not props.online_mode {
-        say(mut out, Level.Warn, "**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!", Look.Quiet)
-        say(mut out, Level.Warn, "The server will make no attempt to authenticate usernames. Beware.", Look.Quiet)
-        say(mut out, Level.Warn, "While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.", Look.Quiet)
-        say(mut out, Level.Warn, "To change this, set \"online-mode\" to \"true\" in the server.properties file.", Look.Quiet)
-    }
-    for e in conversion {
-        out.entry(String("Server thread"), e)
-    }
-    if converting {
-        var left = List<Entry>()
-        let removed = old_lists_removed(String("."), mut left)
-        for e in left {
-            out.entry(String("Server thread"), e)
-        }
-        if not removed {
-            return
-        }
     }
     // Then the levels are prepared, as `loadLevel` prepares them, and only then is the server
     // done, timed from here as `initServer` times it (CAL-556). A replay hands over what the
