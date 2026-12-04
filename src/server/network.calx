@@ -19551,6 +19551,19 @@ impl Network {
         es.list.mob_drops = self.world.mob_drops
         es.list.entity_drops = self.world.entity_drops
         es.list.tnt_explodes = self.world.explosions.tnt_explodes
+        if let items = self.items {
+            // `#deflects_projectiles` as the packs have it now (CAL-863).
+            var mobs = List<i32>()
+            var others = List<String>()
+            for name in items.builtin_tag_names("entity_type", "minecraft:deflects_projectiles") {
+                match species_named(name.copy()) {
+                    some(s) => mobs.push(s),
+                    none => others.push(name.copy()),
+                }
+            }
+            es.list.deflecting_mobs = mobs
+            es.list.deflecting_others = others
+        }
         es.list.carts_experimental = self.world_features() & MINECART_IMPROVEMENTS != 0
         es.list.max_cart_speed = self.world.game_rules.value_of(String("max_minecart_speed")) ?? 8
         es.list.mob_griefing = self.world.mob_griefing
@@ -31432,13 +31445,15 @@ impl Network {
         return (all, h.hurt, false)
     }
 
-    // `AbstractThrownPotion.onHit` of what the thrown potion `s` hit in the level `d` (D527): for a
-    // potion of water, which douses fire, `#douses_fire`, fire, lit candles and lit campfires about
-    // the block it hit put out, `douseFire`; what burns or water hurts about it hurt or put out,
-    // `affectEntitiesAround`, `splash_water`; its effects, where it has any, `splash_effects`, or a lingering potion's cloud,
-    // `linger` (D529); then level event 2007, where its potion has instant effects, else 2002,
-    // with its colour, at its block, and, unless it's silent, 1054 or 1053, its sound. Its
-    // removal's sent after.
+    // `AbstractThrownPotion.onHit` of what the thrown potion `s` hit in the level `d` (D527): each
+    // by its potion's tags, as the packs have them (CAL-863): of `#douses_fire`, fire, lit candles
+    // and lit campfires about the block it hit put out, `douseFire`; of
+    // `#hurts_water_sensitive_entities` or `#extinguishes_entities`, what water hurts about it
+    // hurt, or what burns put out, `affectEntitiesAround`, `splash_water`; of
+    // `#rehydrates_axolotls`, the axolotls about it given air; its effects, where it has any,
+    // `splash_effects`, or a lingering potion's cloud, `linger` (D529); then level event 2007,
+    // where its potion has instant effects, else 2002, with its colour, at its block, and, unless
+    // it's silent, 1054 or 1053, its sound. Its removal's sent after.
     fn splash(mut self, es: own LevelEntities, d: usize, s: Splash) -> LevelEntities {
         var all = es
         let contents = self.stack_component(s.item.copy(), String("minecraft:potion_contents")) ?? Tag.Compound(JavaHashMap<String, Tag>())
@@ -31454,7 +31469,12 @@ impl Network {
             },
             _ => {},
         }
-        if potion == some(String("minecraft:water")) {
+        // What its potion does by the potion tags, `PotionContents.is` (CAL-863).
+        let douses = self.potion_in(potion.copy(), "#minecraft:douses_fire")
+        let hurts = self.potion_in(potion.copy(), "#minecraft:hurts_water_sensitive_entities")
+        let puts_out = self.potion_in(potion.copy(), "#minecraft:extinguishes_entities")
+        let rehydrates = self.potion_in(potion.copy(), "#minecraft:rehydrates_axolotls")
+        if douses {
             if let (bx, by, bz, face) = s.block {
                 if self.douses_any(d, bx, by, bz, face) {
                     let thrown = all.list.event_source(s.id)
@@ -31471,7 +31491,11 @@ impl Network {
                     all = self.take_entities(d)
                 }
             }
-            all = self.splash_water(all, d, s.copy())
+        }
+        if hurts or puts_out {
+            all = self.splash_water(all, d, s.copy(), hurts, puts_out)
+        }
+        if rehydrates {
             // Each axolotl in its box grown 4 across and 2 up and down, `#rehydrates_axolotls`,
             // 1800 more air, up to 6000, `Axolotl.rehydrate` (CAL-207).
             let b = s.bounds
@@ -31531,22 +31555,34 @@ impl Network {
         return false
     }
 
-    // `affectEntitiesAround` of the thrown potion of water `s` in the level `d`: each living thing
-    // in its box grown 4 across and 2 up and down whose place is within 4 of the potion's,
-    // `distanceToSqr`, the mobs, armor stands and players in one search, in the order the
-    // sections give them, `getEntitiesOfClass(LivingEntity)` (CAL-707). A blaze, a snow golem or
-    // a strider, which water hurts, `isSensitiveToWater`, is hurt by 1 of `indirect_magic` from
-    // the potion, caused by its owner, as a harming splash hurts it, an enderman before it
-    // dodges, `hurtWithCleanWater`. Then one alive and on fire is put out, `extinguishFire`, its
-    // hiss heard where it is, its pitch drawn from its random.
-    fn splash_water(mut self, es: own LevelEntities, d: usize, s: Splash) -> LevelEntities {
+    // Whether the potion named `potion` is in the potion tag `tag`, `#` and its name,
+    // `PotionContents.is`, as the packs have it (CAL-863); none is in none.
+    fn potion_in(self, potion: String?, tag: str) -> bool {
+        let name = potion else return false
+        let items = self.items else return false
+        let id = items.builtin_id("potion", name) else return false
+        return items.holder_set_has("potion", Tag.Str(String(tag)), id)
+    }
+
+    // `affectEntitiesAround` of the thrown potion `s` in the level `d`, where it `hurts` what water
+    // hurts or `puts_out` what burns (CAL-863): each living thing in its box grown 4 across and 2
+    // up and down whose place is within 4 of the potion's, `distanceToSqr`, the mobs, armor
+    // stands and players in one search, in the order the sections give them,
+    // `getEntitiesOfClass(LivingEntity)` (CAL-707). A blaze, a snow golem or a strider, which
+    // water hurts, `isSensitiveToWater`, is hurt by 1 of `indirect_magic` from the potion, caused
+    // by its owner, as a harming splash hurts it, an enderman before it dodges,
+    // `hurtWithCleanWater`. Then one alive and on fire is put out, `extinguishFire`, its hiss
+    // heard where it is, its pitch drawn from its random.
+    fn splash_water(mut self, es: own LevelEntities, d: usize, s: Splash, hurts: bool, puts_out: bool) -> LevelEntities {
         var all = es
         let b = s.bounds
         let area = Aabb { min_x: b.min_x - 4.0, min_y: b.min_y - 2.0, min_z: b.min_z - 4.0, max_x: b.max_x + 4.0, max_y: b.max_y + 2.0, max_z: b.max_z + 4.0 }
         let by = s.doser()
         for id in all.list.find_living_and_players(area, -1) {
             if all.list.is_player(id) {
-                self.splash_water_player(d, id, s, area)
+                if puts_out {
+                    self.splash_water_player(d, id, s, area)
+                }
                 continue
             }
             if all.list.is_stand(id) {
@@ -31554,7 +31590,7 @@ impl Network {
                 let lent = all.list.lend_stand(id) else continue
                 var a = lent
                 let (dx, dy, dz) = (a.living.body.x - s.x, a.living.body.y - s.y, a.living.body.z - s.z)
-                if dx * dx + dy * dy + dz * dz < 16.0 and a.living.body.burning(a.living.fire_immune) and not a.living.body.removed and a.living.health() > 0.0f32 {
+                if puts_out and dx * dx + dy * dy + dz * dz < 16.0 and a.living.body.burning(a.living.fire_immune) and not a.living.body.removed and a.living.health() > 0.0f32 {
                     let pitch = 1.6f32 + (a.living.body.random.next_float() - a.living.body.random.next_float()) * 0.4f32
                     self.levels[d].play_sound_from_source(String("entity.generic.extinguish_fire"), a.living.body.x, a.living.body.y, a.living.body.z, a.living.body.sound_source, 0.7f32, pitch)
                     a.living.body.put_out()
@@ -31572,7 +31608,7 @@ impl Network {
             }
             let species = m.species
             let (tx, tz) = (m.living.body.x, m.living.body.z)
-            if species == ENDERMAN or species == BLAZE or species == SNOW_GOLEM or species == STRIDER {
+            if hurts and (species == ENDERMAN or species == BLAZE or species == SNOW_GOLEM or species == STRIDER) {
                 var kind = -1
                 if let lf = self.living_facts {
                     kind = lf.damage.id("indirect_magic")
@@ -31588,7 +31624,7 @@ impl Network {
             }
             let lent = all.list.lend_mob(id) else continue
             var mob = lent
-            if mob.living.body.burning(mob.living.fire_immune) and not mob.living.body.removed and mob.living.health() > 0.0f32 {
+            if puts_out and mob.living.body.burning(mob.living.fire_immune) and not mob.living.body.removed and mob.living.health() > 0.0f32 {
                 let pitch = 1.6f32 + (mob.living.body.random.next_float() - mob.living.body.random.next_float()) * 0.4f32
                 self.levels[d].play_sound_from_source(String("entity.generic.extinguish_fire"), mob.living.body.x, mob.living.body.y, mob.living.body.z, mob.living.body.sound_source, 0.7f32, pitch)
                 mob.living.body.put_out()
@@ -31621,8 +31657,8 @@ impl Network {
 
     // `ThrownSplashPotion.onHitAsPotion` of the effects `effects`, the potion's `getAllEffects`,
     // where the thrown potion `s` hit, in the level `d` (D527): each living thing in the potion's
-    // box grown 4 across and 2 up and down, `getEntitiesOfClass`, the mobs as `find_living` finds
-    // them, then the players, no spectators, each that potions take, not an armor stand nor dying,
+    // box grown 4 across and 2 up and down, `getEntitiesOfClass`, the mobs and players, no
+    // spectators, in one search (CAL-863), each that potions take, not an armor stand nor dying,
     // `isAffectedByPotions`, whose box, grown by the potion's margin, is within 4 of the potion's,
     // `distanceToSqr`, at a scale of 1 less a quarter of how far: each instant effect done at that
     // scale, `applyInstantaneousEffect`, `splash_instant`; each other added, `addEffect`, for its
@@ -31638,7 +31674,19 @@ impl Network {
         let b = s.bounds
         let area = Aabb { min_x: b.min_x - 4.0, min_y: b.min_y - 2.0, min_z: b.min_z - 4.0, max_x: b.max_x + 4.0, max_y: b.max_y + 2.0, max_z: b.max_z + 4.0 }
         let margin = f64(s.margin)
-        for id in all.list.find_living(area, -1) {
+        // The mobs, armor stands and players in one search, in the order the sections give them,
+        // `getEntitiesOfClass(LivingEntity)` (CAL-863).
+        for id in all.list.find_living_and_players(area, -1) {
+            if all.list.is_player(id) {
+                let slot = self.player_slot(d, id) else continue
+                let scale = self.splash_scale(slot, area, b, margin) else continue
+                self.put_entities(d, all)
+                for e in effects {
+                    self.splash_player(slot, d, by, e, scale, splashed_duration(e, scale, duration_scale))
+                }
+                all = self.take_entities(d)
+                continue
+            }
             if not all.list.is_mob(id) {
                 continue
             }
@@ -31656,28 +31704,27 @@ impl Network {
                 all = self.splash_mob(all, d, by, id, e, scale, splashed_duration(e, scale, duration_scale))
             }
         }
-        self.put_entities(d, all)
-        var splashed = List<(usize, f64)>()
-        for slot in self.level_slots(d) {
-            let c = self.connections[slot] else continue
-            if c.player.mode == GameType.Spectator or c.player.entity_data.float(HEALTH) <= 0.0f32 or not in_world(c) {
-                continue
-            }
-            let pb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
-            if not pb.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
-                continue
-            }
-            let dist = box_distance_sqr(b, Aabb { min_x: pb.min_x - margin, min_y: pb.min_y - margin, min_z: pb.min_z - margin, max_x: pb.max_x + margin, max_y: pb.max_y + margin, max_z: pb.max_z + margin })
-            if dist < 16.0 {
-                splashed.push((slot, 1.0 - dist.sqrt() / 4.0))
-            }
+        return all
+    }
+
+    // The scale a splash potion's effects take on the player in `slot`, where the potion's box
+    // `b` is, its search box `area`: none where they're a spectator, dying, not in the world, or
+    // their box doesn't meet `area` or, grown by `margin`, isn't within 4 of `b`; else 1 less a
+    // quarter of how far, as `splash_effects` has it (D527).
+    fn splash_scale(self, slot: usize, area: Aabb, b: Aabb, margin: f64) -> f64? {
+        let c = self.connections[slot] else return none
+        if c.player.mode == GameType.Spectator or c.player.entity_data.float(HEALTH) <= 0.0f32 or not in_world(c) {
+            return none
         }
-        for (slot, scale) in splashed {
-            for e in effects {
-                self.splash_player(slot, d, by, e, scale, splashed_duration(e, scale, duration_scale))
-            }
+        let pb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
+        if not pb.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
+            return none
         }
-        return self.take_entities(d)
+        let dist = box_distance_sqr(b, Aabb { min_x: pb.min_x - margin, min_y: pb.min_y - margin, min_z: pb.min_z - margin, max_x: pb.max_x + margin, max_y: pb.max_y + margin, max_z: pb.max_z + margin })
+        if not (dist < 16.0) {
+            return none
+        }
+        return some(1.0 - dist.sqrt() / 4.0)
     }
 
     // What the wind charge `s` hit in the level `d`, `AbstractWindCharge.onHitEntity` and
@@ -31687,7 +31734,7 @@ impl Network {
     // blown, which triggering them is, none of `#blocks_wind_charge_explosions` reached through,
     // nothing else wearing its rays down, nothing hurt and what it reaches pushed 1.22 times as
     // hard; from the charge, which is a wind charge's, with its owner behind it where they're a
-    // living thing in the level, `getIndirectSourceEntity`, with which it'd hurt as
+    // living thing in any level, `getIndirectSourceEntity` (CAL-863), with which it'd hurt as
     // `explosion(this, owner)`; its gusts its particles, no blocks' as well, and its burst its
     // sound, unless the charge is silent. Its removal's sent after.
     fn wind_burst(mut self, es: own LevelEntities, d: usize, s: FireballHit) -> LevelEntities {
@@ -31698,7 +31745,7 @@ impl Network {
         }
         let shared = self.levels[d].shared_env() else return all
         let Env { facts: f, .. } = shared.value
-        let by = self.shooter_of(d, all.list, s.owner)
+        let by = self.pearl_shooter(d, all.list, s.owner)
         if let target = s.target {
             all = self.wind_hurts(all, d, s.copy(), target, by.copy())
         }
@@ -31735,8 +31782,9 @@ impl Network {
     // The hurt of one living thing a firework rocket's explosions reach, `hurt`, its ID, where it is
     // across and by how much, `dealExplosionDamage`, in the level `d`, whose entities are `es`
     // (CAL-214): by `fireworks`, dealt by the rocket from where it burst, caused by its owner where
-    // that's found, `getOwner`, knocked back away from the rocket across,
-    // `calculateHorizontalHurtKnockbackDirection`: a mob as an arrow hurts one, `shoot_mob`, an
+    // that's found, `getOwner`, whatever it is, as `hit_owner` finds it (CAL-863), knocked back
+    // away from the rocket across, `calculateHorizontalHurtKnockbackDirection`: a mob as an arrow
+    // hurts one, `shoot_mob`, an
     // armor stand likewise, `shoot_stand`, and a player, `hurt_player_by`. The level's entities.
     fn rocket_hurt(mut self, es: own LevelEntities, d: usize, b: RocketBurst, hurt: (i32, f64, f64, f32)) -> LevelEntities {
         let all = es
@@ -31749,7 +31797,7 @@ impl Network {
             return all
         }
         let (x, y, z) = b.at
-        let by = self.shooter_of(d, all.list, b.owner)
+        let by = self.hit_owner(all, d, b.owner, b.id)
         var source = Damage { kind: kind, direct: b.id, at: some((x, y, z)), knock: some((tx - x, tz - z)) }
         var custom: Component? = none
         if let tag = b.name {
@@ -31799,7 +31847,7 @@ impl Network {
     // `AbstractWindCharge.onHitEntity`'s hurt of what the wind charge `s` hit, `target`, in the
     // level `d`, whose entities are `es` (CAL-182): its owner's last hurt, `setLastHurtMob`, which
     // nothing reads yet; hurt 1 by `wind_charge`, dealt by the charge from where it is, caused by
-    // its owner, `by`, where they're a living thing in the level, knocked back along its motion,
+    // its owner, `by`, where they're a living thing in any level, knocked back along its motion,
     // `calculateHorizontalHurtKnockbackDirection`: a mob as an arrow hurts one, `shoot_mob`, an
     // armor stand likewise, `shoot_stand`, which a wind charge always kills, an ender dragon's
     // part, its dragon through it (CAL-167), and a player, `hurt_player_by`. What what it hit
@@ -31826,7 +31874,9 @@ impl Network {
                 err(_) => {},
             }
         }
-        var blame = Blame { direct: some(self.shown_in_own_team(entity_display_name(String("minecraft:wind_charge"), Uuid.new(s.uuid.0, s.uuid.1), custom), s.uuid)) }
+        // A breeze's is named and looted as what it is, `minecraft:breeze_wind_charge` (CAL-863).
+        let charge_type = if s.kind == BREEZE_WIND_CHARGE { "minecraft:breeze_wind_charge" } else { "minecraft:wind_charge" }
+        var blame = Blame { direct: some(self.shown_in_own_team(entity_display_name(String(charge_type), Uuid.new(s.uuid.0, s.uuid.1), custom), s.uuid)) }
         var attacker: LootEntity? = none
         var stand_by = StandHurter {}
         if let o = by {
@@ -31841,7 +31891,7 @@ impl Network {
             attacker = o.loot.copy()
             stand_by = StandHurter { mob_without_griefing: o.mob and not self.world.mob_griefing, player_without_building: o.player != none and not o.may_build }
         }
-        let me = gone_looted(String("minecraft:wind_charge"), some((s.x, s.y, s.z)), s.name.copy())
+        let me = gone_looted(String(charge_type), some((s.x, s.y, s.z)), s.name.copy())
         var tags: u32? = none
         if let lf = self.living_facts {
             tags = some(lf.damage.tags_of(kind))
@@ -32004,7 +32054,7 @@ impl Network {
     // `SmallFireball.onHit` of what the small fireball `s` struck in the level `d`, whose entities
     // are `es` (CAL-200). An entity: set alight for 5 seconds, `igniteForSeconds`, then hurt 5 by
     // `fireball`, dealt by the fireball from where it is, caused by its owner where they're a
-    // living thing in the level, knocked back along its motion, its fire as it was where that
+    // living thing in any level, knocked back along its motion, its fire as it was where that
     // didn't hurt it: a mob as a flaming arrow hurts one, `shoot_mob`, an armor stand likewise,
     // `shoot_stand`, an ender dragon's part, its dragon through it, and a player, `hurt_player_by`.
     // What what it hit wears does after, `doPostAttackEffects`, is said to be missing where it
@@ -32015,7 +32065,7 @@ impl Network {
     // sent as it took it out.
     fn small_fireball_hit(mut self, es: own LevelEntities, d: usize, s: FireballHit) -> LevelEntities {
         var all = es
-        let by = self.shooter_of(d, all.list, s.owner)
+        let by = self.pearl_shooter(d, all.list, s.owner)
         if let target = s.target {
             return self.fireball_hurts(all, d, s, target, by, 5.0f32, true, "minecraft:small_fireball")
         }
@@ -32035,7 +32085,7 @@ impl Network {
 
     // `LargeFireball.onHit` of what the large fireball `s` struck in the level `d`, whose entities
     // are `es` (CAL-200): an entity hurt 6 by `fireball`, dealt by the fireball from where it is,
-    // caused by its owner where they're a living thing in the level, knocked back along its
+    // caused by its owner where they're a living thing in any level, knocked back along its
     // motion, as a small fireball hurts one but not set alight, `onHitEntity`; then, whatever it
     // hit, its explosion where it is, `level.explode(this, ...)` of its power, with fire where
     // mobs may grief, doing to blocks what a mob's does, `ExplosionInteraction.MOB`, from it, its
@@ -32044,7 +32094,7 @@ impl Network {
     // fire immunity, `isReflectedFireball` (CAL-465).
     // `WitherSkull.onHitEntity` and `onHit` of what the wither skull `s` struck in the level `d`,
     // whose entities are `es` (CAL-401). An entity: hurt 8 by `wither_skull`, dealt by the skull
-    // and caused by its owner where that's a living thing in the level, else 5 by `magic`; hurt, a
+    // and caused by its owner where that's a living thing in any level, else 5 by `magic`; hurt, a
     // living one given wither II, 10 seconds on normal and 40 on hard, `addEffect`. What the
     // enchantments of one still alive do after, and the owner healed 5 of one it killed, are said
     // to be missing. Then an explosion of 1 where it is, no fire, of mobs', by the skull, its owner
@@ -32077,7 +32127,7 @@ impl Network {
 
     fn wither_skull_hit(mut self, es: own LevelEntities, d: usize, s: FireballHit) -> LevelEntities {
         var all = es
-        let by = self.shooter_of(d, all.list, s.owner)
+        let by = self.pearl_shooter(d, all.list, s.owner)
         if let target = s.target {
             let living_owner = match by {
                 some(o) => o.mob or o.player != none,
@@ -32175,7 +32225,7 @@ impl Network {
 
     fn large_fireball_hit(mut self, es: own LevelEntities, d: usize, s: FireballHit) -> LevelEntities {
         var all = es
-        let by = self.shooter_of(d, all.list, s.owner)
+        let by = self.pearl_shooter(d, all.list, s.owner)
         if let target = s.target {
             all = self.fireball_hurts(all, d, s.copy(), target, by.copy(), 6.0f32, false, "minecraft:fireball")
         }
@@ -32213,7 +32263,7 @@ impl Network {
 
     // `ShulkerBullet.onHit` of what the shulker's bullet `s` struck in the level `d`, whose
     // entities are `es` (CAL-200). An entity: hurt 4 by `mob_projectile`, dealt by the bullet from
-    // where it is, caused by its owner where they're a living thing in the level, knocked back
+    // where it is, caused by its owner where they're a living thing in any level, knocked back
     // along its motion, as a fireball hurts one, `fireball_hurts_by`; hurt, a living thing given
     // levitation for 10 seconds, `addEffect`, from its owner or itself, `firstNonNull(owner, this)`
     // (CAL-755), and a shulker split in two as it next ticks where
@@ -32223,7 +32273,7 @@ impl Network {
     // sent as it took it out.
     fn shulker_bullet_hit(mut self, es: own LevelEntities, d: usize, s: FireballHit) -> LevelEntities {
         var all = es
-        let by = self.shooter_of(d, all.list, s.owner)
+        let by = self.pearl_shooter(d, all.list, s.owner)
         if let target = s.target {
             let owner = match by {
                 some(o) => some(o.id),
@@ -32447,7 +32497,7 @@ impl Network {
 
     // `DragonFireball.onHit` of what the dragon fireball `s` struck in the level `d` (D618): a
     // cloud of dragon's breath with the next ID where it is, owned by its owner where they're a
-    // living thing in the level, `getOwner`, `EffectCloud.fireballed`, but where the first living
+    // living thing in any level, `getOwner`, `EffectCloud.fireballed`, but where the first living
     // thing in its box grown 4 across and 2 up and down, `getEntitiesOfClass`, the mobs and armor
     // stands as `find_living` finds them, then the players, no spectators, is within 4 of it,
     // `distanceToSqr`, there; level event 2006 at its block, -1 where it's silent, else 1; and the
@@ -32492,7 +32542,7 @@ impl Network {
             }
         }
         var owner: (i64, i64)? = none
-        match self.shooter_of(d, all.list, s.owner) {
+        match self.pearl_shooter(d, all.list, s.owner) {
             some(_) => owner = s.owner,
             none => {},
         }
@@ -84840,6 +84890,17 @@ impl Network {
             return all
         }
         let by = self.pearl_shooter(d, all.list, h.owner)
+        // A llama's spit hurts only where what owns it is living, a player, a mob or an armor
+        // stand, `LlamaSpit.onHitEntity`'s `getOwner() instanceof LivingEntity` (CAL-863).
+        if kind_name == "minecraft:llama_spit" {
+            let living_owner = match by {
+                some(o) => o.player != none or o.living != none,
+                none => false,
+            }
+            if not living_owner {
+                return all
+            }
+        }
         var source = Damage { kind: kind, direct: h.id, at: some(h.hit_at), knock: some(h.motion), projectile_fire: some(h.burning) }
         var custom: Component? = none
         if let tag = h.name {
