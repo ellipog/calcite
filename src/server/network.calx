@@ -229,7 +229,7 @@ import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_o
 import world.anvil.{Anvil, anvil_result, valid_name}
 import world.grindstone.{crafting_enchantments, enchantments_type, levels_of, set_component}
 import world.enchanting.{upgrade}
-import world.menu.{BookPlaced, PICKUP, is_empty_stack, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, add_item, holds_own, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
+import world.menu.{BookPlaced, bundle_marked, bundle_unmarked, PICKUP, is_empty_stack, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, add_item, holds_own, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
 import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots}
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, types_of, village_types}
@@ -17239,7 +17239,7 @@ impl Network {
         // A dead player out of their level drops them too, as `dropOrPlaceInInventory` drops them
         // for one who's removed (D427).
         if con.closing or con.player.removed {
-            if let c = menu.carried.take() {
+            if let c = menu.take_carried_marked() {
                 fx.push(Effect.Dropped(c, true))
             }
             // A crafting table's grid, dropped as `clearContainer` drops it for a player who's
@@ -37226,7 +37226,10 @@ impl Network {
     // then `addFreshEntity`: the item as it's made, `DROP_ANY`; for them alone to pick up at once,
     // `DROP_THEIRS`; or a fake one, `DROP_FAKE`, which no one can pick up and goes after a tick,
     // `makeFakeItem` (CAL-165).
-    fn drop_from(mut self, con: mut Connection, stack: Tag, thrown: bool, kind: i32) {
+    // A bundle marked with its selected item gives it to the item, as vanilla's stays on the
+    // stack (CAL-792).
+    fn drop_from(mut self, con: mut Connection, marked: Tag, thrown: bool, kind: i32) {
+        let (stack, pick) = bundle_unmarked(marked)
         var thrower: (i64, i64)? = none
         if let p = con.profile {
             thrower = some((p.id.most, p.id.least))
@@ -37238,6 +37241,7 @@ impl Network {
         con.player.random = some(random)
         let dropped = made else return
         var e = dropped
+        e.pick = pick
         if kind == DROP_THEIRS {
             e.pickup_delay = 0
             e.target = thrower
@@ -44787,12 +44791,28 @@ impl Network {
         let org = count_of(e.stack)
         let e_thrower = e.thrower
         let e_stack = e.stack.copy()
+        // Where a bundle with an item selected goes, it keeps it, as its stack's copy does
+        // (CAL-792): the slot that was empty and holds it now.
+        var before = List<Tag?>()
+        if e.pick >= 0 {
+            for n in 9usize..46 {
+                before.push(con.player.inventory.menu_slot(n))
+            }
+        }
         let (left, added) = pick_up(mut con.player.inventory, e.stack, codecs, who)
         self.items = some(codecs)
         if not added {
             es.list.give_back(e)
             self.put_entities(d, es)
             return
+        }
+        if e.pick >= 0 and left <= 0 {
+            for n in 9usize..46 {
+                if before[n - 9] == none and con.player.inventory.menu_slot(n) == some(e_stack.copy()) {
+                    con.player.inventory.pick_bundle_item(n, e.pick)
+                    break
+                }
+            }
         }
         let pid = con.player.entity_id
         if es.trackers.contains(id) {
@@ -53576,9 +53596,12 @@ impl Network {
     fn drop_held(mut self, con: mut Connection, all: bool) {
         let slot = usize.wrap(36 + con.player.selected)
         let held = con.player.inventory.menu_slot(slot) else return
+        // A bundle's selected item, which goes with it where it's all dropped (CAL-792).
+        let pick = con.player.inventory.bundle_pick(slot)
         let count = count_of(held)
         let take = if all { count } else { 1 }
         let left = shrunk(held, take)
+        let all_gone = left == none
         con.player.inventory.set_menu_slot(slot, left.copy())
         // A riptide spin's trident split off whole, emptied (CAL-680).
         con.player.spin_slot = spin_after_drop(con.player.spin_slot, con.player.selected, left.copy())
@@ -53592,7 +53615,8 @@ impl Network {
             con.player.menu.set_remote(slot, left)
         }
         let dropped = shrunk(held, count - take) else return
-        self.drop_item(mut con, dropped, true, false)
+        let marked = if pick >= 0 and all_gone { bundle_marked(dropped, pick) } else { dropped }
+        self.drop_item(mut con, marked, true, false)
     }
 
     // `ServerPlayerGameMode.handleBlockBreakAction` (D376), the player digging the block at `x`,
@@ -87489,10 +87513,14 @@ impl Network {
                 }
             }
         }
+        // A bundle's selected item goes with it, as vanilla's stays on the stack (CAL-792).
         var stacks = List<Tag>()
+        var picks = List<i32>()
         var hand_at: usize? = none
         for i in 0..con.player.inventory.items.len() {
+            let pick = con.player.inventory.item_pick(i)
             if let s = con.player.inventory.items[i].take() {
+                picks.push(pick)
                 if i == hand {
                     hand_at = some(stacks.len())
                     con.player.hand_taken = some(s.copy())
@@ -87501,7 +87529,9 @@ impl Network {
             }
         }
         for slot in 0..con.player.inventory.equipment.len() {
+            let pick = con.player.inventory.equipment_pick(slot)
             if let s = con.player.inventory.equipment[slot].take() {
+                picks.push(pick)
                 stacks.push(s)
             }
         }
@@ -87510,7 +87540,8 @@ impl Network {
             var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
             let made = self.made_drop_around(con.player, mut random, stacks[n].copy())
             con.player.random = some(random)
-            let e = made else continue
+            var e = made else continue
+            e.pick = picks[n]
             let id = e.body.id
             if hand_at == some(n) {
                 con.player.hand_drop = some(id)
@@ -87669,7 +87700,7 @@ impl Network {
         self.sleepers(d)
         self.recheck_combat(mut con, false)
         con.player.inventory.set_menu_slot(0, none)
-        if let c = con.player.menu.carried.take() {
+        if let c = con.player.menu.take_carried_marked() {
             self.drop_item(mut con, c, false, true)
         }
         for n in 1usize..5 {
