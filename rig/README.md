@@ -1137,6 +1137,8 @@ The `data-loads` configuration is `end`'s world (CAL-871): block entities loaded
 
 The `disk-loads` configuration is its fixture's world (CAL-869), whose block entities by the spawn the runner saves as no game would, `saved_block_entities`: a furnace's recipes used with keys that aren't full IDs, a banner layer whose pattern isn't one, a sign whose color isn't a dye's, a trial spawner's players given twice and a mob that isn't four numbers, a vault's players as a list and a byte array, a chest item in a slot it hasn't, and a moving piston whose block is `{id, properties}`. The bot asks what each saves once its type has loaded it from the region file, and whether the piston placed its block.
 
+The `bundle-containers` configuration is `end`'s world (CAL-819): the bot selects the dirt of a bundle of stone, dirt and sand, shift-clicks it into a chest, closes and opens the chest, and takes one item out of the bundle there with a secondary click, which is the one selected, as vanilla keeps the selection on the stack; then the same through a hopper into a chest below, and through a dropper facing up whose item it picks up. Its clicks go to the menu it last opened, so it takes the items out with a chest open.
+
 ## The round trip
 
 ```sh
