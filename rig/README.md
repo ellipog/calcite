@@ -1133,6 +1133,8 @@ The `looting-shot` configuration is `end`'s world with a pack of `rig:plunder`, 
 
 The `rocket-unsigned` configuration is `end`'s world (CAL-865): the bot launches a firework rocket of `flight_duration` 200, kept as a byte and read unsigned, which flies on, and asks whether it flies 100 or more.
 
+The `data-loads` configuration is `end`'s world (CAL-871): block entities loaded from `data` and `setblock` as their `loadAdditional` reads them. `data remove` takes a playing jukebox's record and `data merge` swaps another's, which stops each song; a sign that allows op features has its lines resolved as it loads, and one that doesn't keeps them; a test instance block given a test that isn't an ID drops only that, and given a size that doesn't read keeps all its data; a sculk sensor's listener with a negative delay keeps its vibration; suspicious sand is given the side it was first brushed from; and the bot revives a copper golem statue with an iron axe that breaks.
+
 ## The round trip
 
 ```sh

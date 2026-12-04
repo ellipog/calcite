@@ -151,7 +151,7 @@ import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.blending.{OldChunk}
 import worldgen.predicates.{PredAccess}
 import worldgen.biome_manager.{corner}
-import worldgen.block_entities.{fresh_of, front_across, loaded as loaded_block_entity}
+import worldgen.block_entities.{fresh_of, front_across, loaded as loaded_block_entity, test_instance_reads}
 import registry.components.{ItemCodecs}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium}
 import worldgen.facts.{BlockSet, FLOWING_LAVA, Facts, LAVA_FLUID, horizontal, opposite, step_x, step_y, step_z}
@@ -875,7 +875,8 @@ pub struct Level {
     // How much of what's heard, as `take_heard` would take it now, each came after, as its piece's
     // blocks were placed before it was added (CAL-856).
     placed_heard: List<usize> = List<usize>()
-    // The lecterns the last placements loaded a book onto, for the server to resolve (CAL-495).
+    // The lecterns the last placements loaded a book onto, and the signs with op features they
+    // loaded, for the server to resolve (CAL-495, CAL-871).
     placed_books: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
     // Each full chunk's `_WG` heightmaps, world surface then ocean floor, as a placement first
     // read them, which `LevelChunk.setBlockState` never updates after, so later placements read
@@ -3645,7 +3646,34 @@ impl Level {
         if kind == "minecraft:trial_spawner" {
             self.drop_unnamed_trial_configs(mut after)
         }
+        // A test instance block given data that doesn't read keeps its own, `ifPresent(this::set)`
+        // (CAL-871).
+        if kind == "minecraft:test_instance_block" and not test_instance_reads(tag) and before.contains("data") {
+            after.insert(String("data"), before["data"].copy())
+        }
+        // A brushable block's side it was first brushed from as the data has it,
+        // `Direction.LEGACY_ID_CODEC`, else none; it isn't saved, and its brushing is otherwise
+        // as it was (CAL-871).
+        if kind == "minecraft:brushable_block" {
+            let p = pos.pack()
+            let hit = brushed_side(tag)
+            let (count, resets, cool, _) = self.brushing.get(p) ?? (0, 0i64, 0i64, -1)
+            if hit >= 0 or self.brushing.contains(p) {
+                self.brushing.insert(p, (count, resets, cool, hit))
+            }
+        }
         let same = Tag.Compound(after.copy()) == Tag.Compound(before.copy())
+        // A jukebox given another record than the one whose song it plays, or none, stops it,
+        // `JukeboxSongPlayer.stop` as `loadAdditional` reads the record (CAL-871).
+        if kind == "minecraft:jukebox" and before.contains("RecordItem") and not same_record(before, after) {
+            if let _ = playing_song(self, before.copy()) {
+                let now = self.block_state(x, y, z) ?? f.ids.air_state
+                match stop_song(f, mut self, now, x, y, z) {
+                    ok => {},
+                    err(thrown) => self.report(thrown.message),
+                }
+            }
+        }
         if same and not always {
             return false
         }
@@ -8244,8 +8272,9 @@ impl Level {
         return out
     }
 
-    /// The lecterns the placements since the last ask loaded a book onto, in order, for the
-    /// server to resolve their books, `LecternBlockEntity.loadAdditional` (CAL-495).
+    /// The lecterns the placements since the last ask loaded a book onto, and the signs with op
+    /// features they loaded, in order, for the server to resolve their books and lines,
+    /// `LecternBlockEntity.loadAdditional` and `SignBlockEntity.resolveLines` (CAL-495, CAL-871).
     pub fn take_placed_books(mut self) -> List<(i32, i32, i32)> {
         let out = self.placed_books.copy()
         self.placed_books.clear()
@@ -8278,6 +8307,10 @@ impl Level {
         }
         // A lectern given a book has it resolved by the server, `resolveBook` (CAL-495).
         if given.contains("Book") and tags.contains("id") and tags["id"] == Tag.Str(String("minecraft:lectern")) {
+            self.placed_books.push((x, y, z))
+        }
+        // A sign with op features has its lines resolved by the server, `resolveLines` (CAL-871).
+        if given.contains("allow_op_features") and tags.contains("id") and (tags["id"] == Tag.Str(String("minecraft:sign")) or tags["id"] == Tag.Str(String("minecraft:hanging_sign"))) {
             self.placed_books.push((x, y, z))
         }
         self.columns.block_entities[k].insert(pos, Tag.Compound(tags))
@@ -13753,4 +13786,24 @@ fn loaded_unpacked(saved: own Tag, unfinished: bool) -> (Tag, bool) {
     var tags = m
     _ = tags.remove(String("keepPacked"))
     return (Tag.Compound(tags), true)
+}
+
+// Whether a jukebox's record before a load, `before`'s, and after it, `after`'s, are the same item
+// with the same components, `ItemStack.isSameItemSameComponents`, none being no item (CAL-871).
+fn same_record(before: JavaHashMap<String, Tag>, after: JavaHashMap<String, Tag>) -> bool {
+    let a = tag_at(before, "RecordItem") else return not after.contains("RecordItem")
+    let b = tag_at(after, "RecordItem") else return false
+    let Tag.Compound(x) = a else return false
+    let Tag.Compound(y) = b else return false
+    let none_given = Tag.Compound(JavaHashMap<String, Tag>())
+    return tag_at(x, "id") == tag_at(y, "id") and (tag_at(x, "components") ?? none_given.copy()) == (tag_at(y, "components") ?? none_given)
+}
+
+// The side a brushable block's data gives it as first brushed from, `hit_direction` as
+// `Direction.LEGACY_ID_CODEC` reads it, a byte whose remainder by 6 it takes without its sign,
+// `from3DDataValue`; -1 for none, where it isn't a number (CAL-871).
+fn brushed_side(data: JavaHashMap<String, Tag>) -> i32 {
+    let given = tag_at(data, "hit_direction") else return -1
+    let n = given.number_int() else return -1
+    return (i32(i8.wrap(n)) % 6).abs()
 }
