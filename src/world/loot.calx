@@ -46,7 +46,9 @@ import world.damage.{damage_tag_names}
 import world.digging.{CAN_BREAK, CAN_PLACE_ON, java_int, keeps_test, kept_for, kept_id, kept_mixed, kept_tag, nbt_holds, properties_match, stamped_kept, value_effect}
 import world.effects.{ActiveEffect, effect_facts, effect_id, effect_names, potion_effects}
 import world.enchanting.{Enchanting, enchanting_of, upgrade}
-import world.environment.{Reading, reading_float, reading_matches}
+import world.environment.{Environment, Reading, find as find_attribute, reading_float, reading_matches}
+import world.clocks.{Clocks}
+import registry.codecs.{environment_attributes}
 import world.flowing.{liquid_of}
 import world.movement.{MovementStates, lit_campfire}
 import world.recipes.{Brewing, Cooking, brewing_of, cooking_of}
@@ -285,6 +287,9 @@ pub struct LootParams {
     /// The environment attributes a provider or a condition reads, as its caller worked them out
     /// where the roll is, `environmentAttributes().getValue(context, attribute)` (CAL-375, CAL-849).
     pub attributes: List<Reading> = List<Reading>()
+    /// The dimension's environment lent a level's own roll, from which an attribute `attributes`
+    /// doesn't have is worked out where the roll is, `lent_reading` (CAL-908).
+    pub environment: Shared<LentEnvironment>? = none
     /// What the level answered of the exploration maps a roll asked for, in the order it asked
     /// (CAL-167), as `roll_asking` asks and its caller answers.
     pub explored: List<Explored> = List<Explored>()
@@ -4545,6 +4550,10 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
                 return m.contains("value") and reading_matches(r, m["value"])
             }
         }
+        // One no table names, from the dimension's environment lent the level (CAL-908).
+        if let r = lent_reading(level, params, name.copy()) {
+            return m.contains("value") and reading_matches(r, m["value"])
+        }
         roll.miss("The condition minecraft:environment_attribute_check of {name}, which Calcite doesn't work out")
         return false
     }
@@ -6418,6 +6427,10 @@ fn float_unsafe<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fac
                         return some(reading_float(r) ?? 0.0f32)
                     }
                 }
+                // One no table names, from the dimension's environment lent the level (CAL-908).
+                if let r = lent_reading(level, params, name.copy()) {
+                    return some(reading_float(r) ?? 0.0f32)
+                }
                 roll.miss("The number provider minecraft:environment_attribute of {name}, which Calcite doesn't work out")
                 return some(0.0f32)
             }
@@ -8186,6 +8199,49 @@ pub struct LootLoan {
     pub world: Shared<LentWorld>? = none
     pub attributes: List<LentAttribute> = List<LentAttribute>()
     pub entities: List<LentEntity> = List<LentEntity>()
+    /// The dimension's environment as its rolls read an attribute no table names, a stack's own
+    /// provider's or an enchantment's condition's (CAL-908).
+    pub environment: Shared<LentEnvironment>? = none
+}
+
+/// A dimension's environment as a level's own rolls read an attribute it wasn't lent by name
+/// (CAL-908): its layers, each biome's attribute map by the biome's ID, the world's clocks and
+/// the level's rain and thunder levels, from which `getValue(context, attribute)` is worked out
+/// where the roll is, `lent_reading`.
+pub struct LentEnvironment {
+    pub env: Shared<Environment>
+    pub biomes: Shared<List<Tag>>
+    pub clocks: Clocks
+    pub rain: f32 = 0.0f32
+    pub thunder: f32 = 0.0f32
+}
+
+// The environment attribute `name` as `getValue(context, attribute)` gives it where the roll of
+// `params` is, from the dimension's environment lent the level, `params.environment`, where it
+// has one (CAL-908): a positional one's in the biome at the origin, `getNoiseBiomeAtPosition`,
+// asked of the level only now, as vanilla reads it; else the dimension's. None where there's no
+// environment lent or no such attribute.
+fn lent_reading<B: BlockLevel>(level: B, params: LootParams, name: String) -> Reading? {
+    let lent = params.environment else return none
+    let at = find_attribute(name.copy()) else return none
+    var positional = true
+    for (n, _type, flags) in environment_attributes() {
+        if name == "minecraft:{n}" {
+            positional = not flags.contains("n")
+        }
+    }
+    var biome: Tag? = none
+    if positional {
+        if let (x, y, z) = params.origin {
+            let b = level.roll_biome_at(i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+            if b >= 0 and usize.wrap(b) < lent.value.biomes.value.len() {
+                biome = some(lent.value.biomes.value[usize.wrap(b)].copy())
+            }
+        }
+    }
+    var env = lent.value.env.value.copy()
+    env.invalidate()
+    return some(env.reading(at, biome, lent.value.clocks, lent.value.rain, lent.value.thunder))
 }
 
 /// The scoreboard's scores and the command storage as a level's rolls read them, as vanilla's
@@ -8250,6 +8306,7 @@ impl LootLoan {
             params.scores_given = true
             params.world = some(w.copy())
         }
+        params.environment = self.environment.copy()
         for a in self.attributes {
             if a.positional and biome >= 0 and usize.wrap(biome) < a.biomes.len() {
                 params.attributes.push(a.biomes[usize.wrap(biome)].copy())
