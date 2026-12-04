@@ -1135,6 +1135,8 @@ The `rocket-unsigned` configuration is `end`'s world (CAL-865): the bot launches
 
 The `data-loads` configuration is `end`'s world (CAL-871): block entities loaded from `data` and `setblock` as their `loadAdditional` reads them. `data remove` takes a playing jukebox's record and `data merge` swaps another's, which stops each song; a sign that allows op features has its lines resolved as it loads, and one that doesn't keeps them; a test instance block given a test that isn't an ID drops only that, and given a size that doesn't read keeps all its data; a sculk sensor's listener with a negative delay keeps its vibration; suspicious sand is given the side it was first brushed from; and the bot revives a copper golem statue with an iron axe that breaks.
 
+The `disk-loads` configuration is its fixture's world (CAL-869), whose block entities by the spawn the runner saves as no game would, `saved_block_entities`: a furnace's recipes used with keys that aren't full IDs, a banner layer whose pattern isn't one, a sign whose color isn't a dye's, a trial spawner's players given twice and a mob that isn't four numbers, a vault's players as a list and a byte array, a chest item in a slot it hasn't, and a moving piston whose block is `{id, properties}`. The bot asks what each saves once its type has loaded it from the region file, and whether the piston placed its block.
+
 ## The round trip
 
 ```sh

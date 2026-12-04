@@ -1,9 +1,10 @@
 /// What block entities save, as `BlockEntity.saveAdditional` writes it for each type: for a
 /// fresh one, and for one loaded from data by `loadWithComponents`, as a structure template
-/// loads what it places. A field read with a default is written back with its type; what a type
-/// keeps through a codec (patterns, sign text, a vault's data, a sensor's listener) is kept as
-/// the data had it. Items are read with vanilla's codecs, `registry.components.ItemCodecs`
-/// (D367). A type, or a part of one, Calcite doesn't know yet is `none`.
+/// loads what it places and a chunk read from a region file does (CAL-869). A field read with a
+/// default is written back with its type, and what a type keeps through a codec as the codec
+/// writes it, its partial value where `TagValueInput.read` takes one. Items are read with
+/// vanilla's codecs, `registry.components.ItemCodecs` (D367). A type, or a part of one, Calcite
+/// doesn't know yet is `none`.
 module worldgen.block_entities
 
 import chat.component.{Component}
@@ -15,7 +16,7 @@ import resources.identifier.{Identifier}
 import world.block_entity_updates.{crafter_disabled, filled_slots, in_spawnable_bounds}
 import world.states.{StateCodec}
 import world.trial_spawner.{full_numbers}
-import world.uuids.{uuid_tag}
+import world.uuids.{in_set_order, uuid_set, uuid_tag}
 import world.vibrations.{Carried, Vibration}
 
 /// The containers that keep a loot table and its seed in place of their items until opened:
@@ -477,28 +478,19 @@ fn vault_server(tag: Tag, items: Shared<ItemCodecs>?) -> JavaHashMap<String, Tag
 }
 
 // The UUIDs saved as `key`, `UUIDUtil.CODEC_LINKED_SET`, each once in the order given, or none
-// where they don't read or are none.
+// where they don't read or are none, `uuid_set` (CAL-869).
 fn linked_uuids(m: JavaHashMap<String, Tag>, key: str) -> Tag? {
-    if not m.contains(key) {
-        return none
-    }
-    let Tag.List(items) = m[key] else return none
-    var seen = List<(i64, i64)>()
-    for item in items {
-        let Tag.IntArray(v) = item else return none
-        if v.len() != 4 {
-            return none
-        }
-        let u = ((i64(v[0]) << 32) | (i64(v[1]) & 4294967295), (i64(v[2]) << 32) | (i64(v[3]) & 4294967295))
-        if not seen.contains(u) {
-            seen.push(u)
-        }
-    }
-    if seen.is_empty() {
+    let seen = uuid_set(m, key)
+    return uuid_list(seen)
+}
+
+// UUIDs written as a list of them, four ints each, or none where there are none.
+fn uuid_list(us: List<(i64, i64)>) -> Tag? {
+    if us.is_empty() {
         return none
     }
     var out = List<Tag>()
-    for u in seen {
+    for u in us {
         out.push(uuid_tag(u))
     }
     return some(Tag.List(out))
@@ -671,7 +663,7 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
             t.insert(String(key), Tag.Int(int_or(data, key, 0)))
         }
         t.insert("speed_multiplier", Tag.Float(float_or(data, "speed_multiplier", 1.0f32)))
-        try keep(mut t, data, "RecipesUsed")
+        t.insert("RecipesUsed", recipes_used(data))
         custom_name(mut t, data, "CustomName", items)
         lock(mut t, data, items)
         return t
@@ -769,15 +761,21 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
         return t
     }
     if kind == "minecraft:piston" {
-        // `BlockState.CODEC` of the moving block, which reads a block's bare ID as its default
-        // state and anything else, properties or a compound, as air; the facing as
+        // `BlockState.CODEC` of the moving block, a block's bare ID as its default state or
+        // `{id, properties}`, written back as the codec writes it, with `items`' block states,
+        // else air (CAL-869); without them, a bare ID only. The facing as
         // `Direction.LEGACY_ID_CODEC` reads it, a byte whose remainder by 6 it takes without its
         // sign.
         if data.contains("blockState") {
-            match data["blockState"] {
-                Tag.Str(s) => t.insert("blockState", Tag.Str(builtin_id("block", s) ?? String("minecraft:air"))),
-                _ => {},
+            var read: Tag? = none
+            if let c = items {
+                if let state = c.value.state_of(data["blockState"]) {
+                    read = c.value.state_tag(state)
+                }
+            } else if let Tag.Str(s) = data["blockState"] {
+                read = builtin_id("block", s.copy()).map(|n| Tag.Str(n.copy()))
             }
+            t.insert("blockState", read ?? Tag.Str("minecraft:air"))
         }
         if data.contains("facing") {
             if let n = data["facing"].number_int() {
@@ -915,13 +913,22 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
         return t
     }
     if kind == "minecraft:banner" {
+        // `BannerPatternLayers.CODEC` with `items`' codecs, the layers that read as the list's
+        // partial value has them, none where none do, which isn't saved (CAL-869); without them,
+        // the layers as given.
         if data.contains("patterns") {
-            let empty = match data["patterns"] {
-                Tag.List(l) => l.is_empty(),
-                _ => false,
+            let read = match items {
+                some(c) => c.value.banner_patterns(data["patterns"]),
+                none => some(data["patterns"].copy()),
             }
-            if not empty {
-                t.insert("patterns", data["patterns"].copy())
+            if let p = read {
+                let empty = match p {
+                    Tag.List(l) => l.is_empty(),
+                    _ => false,
+                }
+                if not empty {
+                    t.insert("patterns", p)
+                }
             }
         }
         custom_name(mut t, data, "CustomName", items)
@@ -990,16 +997,12 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
     }
     if kind == "minecraft:trial_spawner" {
         // `TrialSpawner.load` then `store`: each field of the state and the configs written back
-        // unless it's its default; the configs, read as holders, as the data names them.
+        // unless it's its default; the configs, read as holders, as the data names them. The
+        // players and mobs are `UUIDUtil.CODEC_SET` read leniently, none where one doesn't read,
+        // each once, written in a `HashSet`'s order (CAL-869).
         for key in ["registered_players", "current_mobs"] {
-            if data.contains(key) {
-                let empty = match data[key] {
-                    Tag.List(l) => l.is_empty(),
-                    _ => false,
-                }
-                if not empty {
-                    t.insert(String(key), data[key].copy())
-                }
+            if let set = uuid_list(in_set_order(uuid_set(data, key))) {
+                t.insert(String(key), set)
             }
         }
         for key in ["cooldown_ends_at", "next_mob_spawns_at"] {
@@ -1804,4 +1807,27 @@ fn block_uuid(tag: Tag) -> Tag? {
     var error: String? = none
     let ints = tag.fixed_ints(4, mut error) else return none
     return some(Tag.IntArray(ints))
+}
+
+// A furnace's recipes used, `RECIPES_USED_CODEC`, `unboundedMap(Recipe.KEY_CODEC, Codec.INT)`, as
+// `TagValueInput.read` takes its partial value (CAL-869): each entry whose key is an ID, written in
+// full, and whose value is a number, the first of those its key names in the map's order kept
+// where two name the same; none where it isn't a compound.
+fn recipes_used(data: JavaHashMap<String, Tag>) -> Tag {
+    var out = JavaHashMap<String, Tag>()
+    if data.contains("RecipesUsed") {
+        if let Tag.Compound(m) = data["RecipesUsed"] {
+            for (key, value) in m {
+                let n = value.number_int() else continue
+                let id = match Identifier.parse(key.copy()) {
+                    ok(i) => i.to_string(),
+                    err(_) => continue,
+                }
+                if not out.contains(id) {
+                    out.insert(id, Tag.Int(n))
+                }
+            }
+        }
+    }
+    return Tag.Compound(out)
 }
