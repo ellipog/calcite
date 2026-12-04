@@ -153,7 +153,8 @@ pub struct Slots {
     pub cut: String = "minecraft:air"
     /// Whether the menu broadcast its changes during a click, `broadcastChanges` with remote
     /// updates held, which tells its listeners of each slot then, before any's sent: a
-    /// stonecutter's `setupResultSlot` and shift-click, a grindstone's `createResult` (CAL-338).
+    /// stonecutter's `setupResultSlot` and shift-click, a grindstone's `createResult` (CAL-338),
+    /// a smithing table's and an anvil's inputs changing (CAL-748).
     pub broadcast: bool = false
     /// An anvil's menu's name typed, cost and what taking its result takes (CAL-338).
     pub anvil: Anvil = Anvil()
@@ -441,10 +442,15 @@ pub struct Menu {
     /// The recipe that last made its crafting grid's result, `ResultContainer.recipeUsed`, by its
     /// place among the world's, which a click's `Slots` are lent (CAL-164).
     pub used: usize? = none
-    /// The bundles' selected items, `BundleContents.selectedItem` (CAL-446), each by the slot it's
-    /// in: vanilla keeps one on its stack and neither saves nor sends it, so Calcite keeps it by
-    /// the slot, forgotten as vanilla forgets it or once the slot holds no bundle contents.
-    bundle_picks: List<(usize, i32)> = List<(usize, i32)>()
+    /// The bundles' selected items, `BundleContents.selectedItem` (CAL-446), in the container's
+    /// slots, each by its slot with the stack as it was picked, and in what the cursor carries:
+    /// vanilla keeps one on its stack and neither saves nor sends it, so Calcite keeps it beside
+    /// the stack, forgotten as vanilla forgets it or once the slot holds another stack. The
+    /// player's own slots' are the inventory's, `Inventory.bundle_pick`. A click or a close puts
+    /// each on its stack as it starts, so it goes where its stack goes, and takes it off as it
+    /// ends, `mark_picks` (CAL-748).
+    bundle_picks: List<(usize, i32, Tag)> = List<(usize, i32, Tag)>()
+    carried_pick: (i32, Tag)? = none
 }
 
 impl Menu {
@@ -619,7 +625,14 @@ impl Menu {
     /// changed nothing, or for a bundle's weight that overflows an int, having changed what it had
     /// (CAL-711). `slot` is one `isValidSlotIndex` lets through.
     pub fn click(mut self, s: mut Slots, items: ItemCodecs, who: Clicker, slot: i32, button: i32, input: i32, fx: mut List<Effect>) -> bool {
-        self.prune_picks(s, items)
+        self.mark_picks(mut s)
+        let done = self.click_marked(mut s, items, who, slot, button, input, mut fx)
+        self.collect_picks(mut s, mut fx)
+        return done
+    }
+
+    // `click`'s, each bundle's selected item marked on its stack (CAL-748).
+    fn click_marked(mut self, s: mut Slots, items: ItemCodecs, who: Clicker, slot: i32, button: i32, input: i32, fx: mut List<Effect>) -> bool {
         if input == QUICK_CRAFT {
             let expected = self.quickcraft_status
             self.quickcraft_status = button & 3
@@ -796,12 +809,15 @@ impl Menu {
                     }
                 }
             } else {
+                // Both full, the slot's stack taken as it's swapped, `target.onTake` in both
+                // branches, so a brewed potion swapped out by its key counts as brewed (CAL-748).
                 let t = source.copy() ?? Tag.End
                 if may_pickup(s, n, items, who) and may_place(s, n, t, items) {
                     let max = max_for(s, n, t, items)
                     if count_of(source) > max {
                         s.inv.set_menu_slot(from, with_count(t, count_of(source) - max))
                         set_by_player(mut s, n, with_count(t, max), target, items, mut fx)
+                        on_take(mut s, n, items, who, target, mut fx)
                         let back = target.copy() ?? Tag.End
                         if let left = none_added(add(mut s.inv, -1, back, items, who), back) {
                             fx.push(Effect.Thrown(left))
@@ -809,6 +825,7 @@ impl Menu {
                     } else {
                         s.inv.set_menu_slot(from, target.copy())
                         set_by_player(mut s, n, source, target, items, mut fx)
+                        on_take(mut s, n, items, who, target, mut fx)
                     }
                 }
             }
@@ -891,6 +908,14 @@ impl Menu {
     /// payments, with what that sends in `fx` (CAL-160). A container's `stopOpen` is the
     /// network's, and so's the merchant's trading player let go.
     pub fn close(mut self, s: mut Slots, items: ItemCodecs, who: Clicker, fx: mut List<Effect>) {
+        self.mark_picks(mut s)
+        self.close_marked(mut s, items, who, mut fx)
+        self.collect_picks(mut s, mut fx)
+    }
+
+    // `close`'s, each bundle's selected item marked on its stack, so what's put back keeps its
+    // own (CAL-748).
+    fn close_marked(mut self, s: mut Slots, items: ItemCodecs, who: Clicker, fx: mut List<Effect>) {
         if let c = self.carried.take() {
             place_back(mut s.inv, c, items, who, mut fx)
         }
@@ -972,62 +997,107 @@ impl Menu {
     /// a slot and the stack has bundle contents, given `index` as its selected item,
     /// `toggleSelectedItem`: none again where it had that one already or has no such item. A
     /// bundle whose weight is an error, which vanilla empties here, is left as it is (CAL-768).
-    pub fn select_bundle_item(mut self, s: Slots, slot: i32, index: i32, items: ItemCodecs) {
+    pub fn select_bundle_item(mut self, s: mut Slots, slot: i32, index: i32, items: ItemCodecs) {
         if slot < 0 or usize.wrap(slot) >= s.count() {
             return
         }
         let n = usize.wrap(slot)
         let stack = get(s, n) else return
         let held = bundle_held(stack, items) else return
-        let was = self.bundle_pick(n)
-        self.forget_pick(n)
-        if was != index and index >= 0 and usize.wrap(index) < held.stacks.len() {
-            self.bundle_picks.push((n, index))
-        }
+        let was = self.bundle_pick(s, n)
+        let now = if was != index and index >= 0 and usize.wrap(index) < held.stacks.len() { index } else { -1 }
+        self.set_pick(mut s, n, now)
     }
 
-    /// The item the bundle in slot `n` has selected, -1 for none (CAL-446).
-    pub fn bundle_pick(self, n: usize) -> i32 {
-        for (k, i) in self.bundle_picks {
+    /// The item the bundle in slot `n` of `s` has selected, -1 for none (CAL-446): the
+    /// inventory's for the player's slots, else the menu's own, where the slot holds the stack
+    /// it was picked on still (CAL-748).
+    pub fn bundle_pick(self, s: Slots, n: usize) -> i32 {
+        if let k = inventory_slot(s, n) {
+            return s.inv.bundle_pick(k)
+        }
+        for (k, i, stack) in self.bundle_picks {
             if k == n {
-                return i
+                return if get(s, n) == some(stack.copy()) { i } else { -1 }
             }
         }
         return -1
     }
 
-    /// The bundle in slot `n` with no item selected, `toggleSelectedItem(-1)` (CAL-446).
-    pub fn forget_pick(mut self, n: usize) {
-        var kept = List<(usize, i32)>()
-        for (k, i) in self.bundle_picks {
+    // The bundle in slot `n` of `s` given `index` as its selected item, none under 0 (CAL-748).
+    fn set_pick(mut self, s: mut Slots, n: usize, index: i32) {
+        if let k = inventory_slot(s, n) {
+            s.inv.pick_bundle_item(k, index)
+            return
+        }
+        var kept = List<(usize, i32, Tag)>()
+        for (k, i, stack) in self.bundle_picks {
             if k != n {
-                kept.push((k, i))
+                kept.push((k, i, stack.copy()))
+            }
+        }
+        if index >= 0 {
+            if let stack = get(s, n) {
+                kept.push((n, index, stack))
             }
         }
         self.bundle_picks = kept
     }
 
-    // The picks of slots that no longer hold bundle contents forgotten (CAL-446).
-    fn prune_picks(mut self, s: Slots, items: ItemCodecs) {
-        var kept = List<(usize, i32)>()
-        for (k, i) in self.bundle_picks {
-            if k < s.count() {
-                if let stack = get(s, k) {
-                    match bundle_held(stack, items) {
-                        some(_) => kept.push((k, i)),
-                        none => {},
-                    }
+    // Each bundle's selected item, kept beside its stack, put on it as a mark as a click or a
+    // close starts, so it goes where the stack goes and is copied where it's copied, as vanilla's
+    // is on the stack, `BundleContents.selectedItem` (CAL-748).
+    fn mark_picks(mut self, s: mut Slots) {
+        for n in 0..s.count() {
+            let i = self.bundle_pick(s, n)
+            if i >= 0 {
+                if let stack = get(s, n) {
+                    retag(mut s, n, some(marked_pick(stack, i)))
                 }
             }
         }
-        self.bundle_picks = kept
+        self.bundle_picks = List<(usize, i32, Tag)>()
+        if let (i, stack) = self.carried_pick.take() {
+            if self.carried == some(stack.copy()) {
+                self.carried = some(marked_pick(stack, i))
+            }
+        }
+    }
+
+    // The marks taken off each stack as a click or a close ends, each kept beside the stack
+    // it's on now, and off every stack in `fx` (CAL-748).
+    fn collect_picks(mut self, s: mut Slots, fx: mut List<Effect>) {
+        for n in 0..s.count() {
+            var index = -1
+            if let stack = get(s, n) {
+                let (bare, i) = unpicked(stack)
+                if i >= 0 {
+                    retag(mut s, n, some(bare))
+                    index = i
+                }
+            }
+            self.set_pick(mut s, n, index)
+        }
+        if let c = self.carried.take() {
+            let (bare, i) = unpicked(c)
+            if i >= 0 {
+                self.carried_pick = some((i, bare.copy()))
+            }
+            self.carried = some(bare)
+        }
+        var plain = List<Effect>()
+        for e in fx {
+            plain.push(unpicked_effect(e.copy()))
+        }
+        fx = plain
     }
 
     // `tryItemClickBehaviourOverride` of a pickup click on slot `n` (CAL-446): a bundle carried,
     // `overrideStackedOnOther`, else one in the slot, `overrideOtherStackedOnMe`, and whether it
     // took the click. A bundle carried takes in what a primary click is on, as much as fits,
     // `tryTransfer`, as the slot gives it, `safeTake`; and on nothing, a secondary click puts its
-    // first there, `removeOne` and `safeInsert`, what doesn't go put back in. A bundle in the slot
+    // selected item, else its first, there, `removeOne` and `safeInsert`, what doesn't go put
+    // back in (CAL-748). A bundle in the slot
     // takes in what's carried on a primary click, and on a secondary one with nothing carried
     // gives its selected item, else its first, to the cursor, each where the slot may be
     // changed, `allowModification`; a primary click with nothing carried or a secondary one with
@@ -1051,7 +1121,12 @@ impl Menu {
                         return true
                     }
                     if not primary and clicked == none {
-                        if let one = try bundle_remove_one(mut held, -1, items) {
+                        // Its selected item, which goes with it, else its first, and then none
+                        // selected, `removeOne` (CAL-748).
+                        let (bare, pick) = unpicked(c.copy())
+                        var kept = c.copy()
+                        if let one = try bundle_remove_one(mut held, pick, items) {
+                            kept = bare
                             let amount = count_of(some(one.copy()))
                             let left = safe_insert(mut s, n, one, amount, items, mut fx)
                             if count_of(left.copy()) > 0 {
@@ -1060,7 +1135,7 @@ impl Menu {
                                 fx.push(Effect.Bundled(String("item.bundle.remove_one"), true))
                             }
                         }
-                        self.carried = some(with_bundle(c, held, items))
+                        self.carried = some(with_bundle(kept, held, items))
                         bundle_slots_changed(mut s, items, mut fx)
                         return true
                     }
@@ -1071,17 +1146,19 @@ impl Menu {
         if not is_bundle_item(item_of(clicked.copy())) {
             return false
         }
+        // `toggleSelectedItem(self, -1)`, which tells no one.
         if primary and carried == none {
-            self.toggle_off(mut s, n, here, items)
+            toggle_off(mut s, n, here, items)
             return false
         }
         if not primary and carried != none {
-            self.toggle_off(mut s, n, here, items)
+            toggle_off(mut s, n, here, items)
             return false
         }
         let found = bundle_held(here.copy(), items) else return false
         var held = found
         let allowed = may_pickup(s, n, items, who) and may_place(s, n, here.copy(), items)
+        var kept = here.copy()
         if primary {
             let c = carried.copy() ?? Tag.End
             var added = 0
@@ -1093,27 +1170,16 @@ impl Menu {
                 self.carried = with_count(c, count_of(carried.copy()) - added)
             }
         } else if allowed {
-            if let removed = try bundle_remove_one(mut held, self.bundle_pick(n), items) {
-                self.forget_pick(n)
+            let (bare, pick) = unpicked(here.copy())
+            if let removed = try bundle_remove_one(mut held, pick, items) {
+                kept = bare
                 fx.push(Effect.Bundled(String("item.bundle.remove_one"), true))
                 self.carried = some(removed)
             }
         }
-        put(mut s, n, some(with_bundle(here, held, items)))
+        put(mut s, n, some(with_bundle(kept, held, items)))
         bundle_slots_changed(mut s, items, mut fx)
         return true
-    }
-
-    // `toggleSelectedItem(self, -1)` of the bundle `here` in slot `n` (CAL-446): nothing selected,
-    // and its contents written back as `asMutable` gives them, which takes them all away where
-    // what they weigh is an error (CAL-711).
-    fn toggle_off(mut self, s: mut Slots, n: usize, here: Tag, items: ItemCodecs) {
-        self.forget_pick(n)
-        let Tag.List(list) = items.component(here.copy(), String("minecraft:bundle_contents")) ?? Tag.End else return
-        match content_weight(items, list.copy()) {
-            some(_) => {},
-            none => put(mut s, n, some(with_bundle(here, Held { stacks: List<Tag>(), weight: ZERO }, items))),
-        }
     }
 
     fn reset_quickcraft(mut self) {
@@ -1125,6 +1191,19 @@ impl Menu {
         while self.remote.len() < self.size {
             self.remote.push(Remote.Unknown)
         }
+    }
+}
+
+// `toggleSelectedItem(self, -1)` of the bundle `here` in slot `n` of `s` (CAL-446): nothing
+// selected, its mark taken off (CAL-748), and its contents written back as `asMutable` gives
+// them, which takes them all away where what they weigh is an error (CAL-711).
+fn toggle_off(s: mut Slots, n: usize, here: Tag, items: ItemCodecs) {
+    let bare = unpicked(here).0
+    retag(mut s, n, some(bare.copy()))
+    let Tag.List(list) = items.component(bare.copy(), String("minecraft:bundle_contents")) ?? Tag.End else return
+    match content_weight(items, list.copy()) {
+        some(_) => {},
+        none => put(mut s, n, some(with_bundle(bare, Held { stacks: List<Tag>(), weight: ZERO }, items))),
     }
 }
 
@@ -2843,17 +2922,21 @@ fn changed(s: mut Slots, n: usize, items: ItemCodecs, fx: mut List<Effect>) {
         return
     }
     // A smithing table's inputs, `createResult` (CAL-338): the recipe they match, used, and what
-    // it makes, else nothing.
+    // it makes, else nothing. Its changes are broadcast first, `ItemCombinerMenu.slotsChanged`'s
+    // `super.slotsChanged`, as an anvil's are (CAL-748).
     if s.kind == SMITHING_MENU {
         if n < 3 {
+            s.broadcast = true
             smith_result(mut s, items)
         }
         return
     }
     // An anvil's inputs, `createResult`, which `server.network` makes with the name typed and
-    // the item's name (CAL-338).
+    // the item's name (CAL-338), its changes broadcast first, `ItemCombinerMenu.slotsChanged`'s
+    // `super.slotsChanged`, whatever `createResult` does (CAL-748).
     if s.kind == ANVIL_MENU {
         if n < 2 {
+            s.broadcast = true
             fx.push(Effect.Anvil)
         }
         return
@@ -3115,6 +3198,86 @@ fn put(s: mut Slots, n: usize, stack: own Tag?) {
         return
     }
     s.inv.set_menu_slot(n, stack)
+}
+
+// Slot `n` holding `stack` again, as it was but for a bundle's selected item marked on it or
+// taken off, which isn't a change to the slot (CAL-748).
+fn retag(s: mut Slots, n: usize, stack: own Tag?) {
+    if let k = inventory_slot(s, n) {
+        s.inv.retag_menu_slot(k, stack)
+        return
+    }
+    put(mut s, n, stack)
+}
+
+// The inventory menu's slot that slot `n` of `s` is, where it's one of the player's (CAL-748).
+fn inventory_slot(s: Slots, n: usize) -> usize? {
+    if s.kind == INVENTORY_MENU {
+        return if n < MENU_SLOTS { some(n) } else { none }
+    }
+    if s.kind == LECTERN_MENU {
+        return none
+    }
+    let size = s.container.len()
+    if n >= size and n < size + 36 {
+        return some(n - size + 9)
+    }
+    return none
+}
+
+// The key of the mark a bundle's selected item is while a click or a close moves its stack,
+// which no stack keeps past it (CAL-748).
+const PICKED: str = "calcite:selected_bundle_item"
+
+// The bundle `stack` marked as having `index` selected (CAL-748).
+fn marked_pick(stack: Tag, index: i32) -> Tag {
+    let Tag.Compound(m) = stack else return stack.copy()
+    var out = m.copy()
+    out.insert(String(PICKED), Tag.Int(index))
+    return Tag.Compound(out)
+}
+
+// `stack` with no mark, and the item it had marked selected, -1 for none (CAL-748).
+fn unpicked(stack: Tag) -> (Tag, i32) {
+    let Tag.Compound(m) = stack else return (stack.copy(), -1)
+    if not m.contains(PICKED) {
+        return (stack.copy(), -1)
+    }
+    let index = match m[PICKED] {
+        Tag.Int(i) => i,
+        _ => -1,
+    }
+    var out = m.copy()
+    _ = out.remove(PICKED)
+    return (Tag.Compound(out), index)
+}
+
+// `stack`, if any, with no mark (CAL-748).
+fn unpicked_or(stack: Tag?) -> Tag? {
+    let here = stack else return none
+    return some(unpicked(here).0)
+}
+
+// The effect `e` with no stack in it marked (CAL-748).
+fn unpicked_effect(e: Effect) -> Effect {
+    return match e {
+        Effect.Grid(kind, made) => Effect.Grid(kind, unpicked_or(made)),
+        Effect.Equip(worn, old, now) => Effect.Equip(worn.copy(), unpicked_or(old), unpicked_or(now)),
+        Effect.Placed(slot, now) => Effect.Placed(slot, unpicked_or(now)),
+        Effect.Dropped(stack, alone) => Effect.Dropped(unpicked(stack).0, alone),
+        Effect.Thrown(stack) => Effect.Thrown(unpicked(stack).0),
+        Effect.Crafted(at, grid) => {
+            var bare = List<Tag?>()
+            for t in grid {
+                bare.push(unpicked_or(t.copy()))
+            }
+            Effect.Crafted(at, bare)
+        },
+        Effect.Input(old, now) => Effect.Input(unpicked_or(old), unpicked_or(now)),
+        Effect.Brewed(stack) => Effect.Brewed(unpicked_or(stack)),
+        Effect.Anviled(cost, input) => Effect.Anviled(cost, unpicked_or(input)),
+        _ => e.copy(),
+    }
 }
 
 // `Slot.mayPlace`: in a shulker box's slots, what `canFitInsideContainerItems`, which a shulker
@@ -4107,9 +4270,10 @@ fn with_bundle(stack: Tag, held: Held, items: ItemCodecs) -> Tag {
     return set_component(stack, "minecraft:bundle_contents", Tag.List(held.stacks.copy()), items)
 }
 
-// A stack as `ItemStackTemplate.CODEC` writes it, its count left out where it's 1 (CAL-446).
+// A stack as `ItemStackTemplate.CODEC` writes it, its count left out where it's 1 (CAL-446),
+// and a bundle's selected item no longer marked on it (CAL-748).
 fn template_of(stack: Tag) -> Tag {
-    let Tag.Compound(m) = stack else return stack.copy()
+    let Tag.Compound(m) = unpicked(stack).0 else return stack.copy()
     if count_of(some(stack.copy())) != 1 {
         return stack.copy()
     }

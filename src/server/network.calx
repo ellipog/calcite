@@ -14962,19 +14962,22 @@ impl Network {
     }
 
     // `handleBundleItemSelectedPacket` (CAL-446): the menu they have open's slot given the
-    // bundle's item selected, `setSelectedBundleItemIndex`.
+    // bundle's item selected, `setSelectedBundleItemIndex`, which the player's own slots keep
+    // in their inventory, as vanilla keeps it on the stack (CAL-748).
     fn select_bundle_item(mut self, con: mut Connection, b: ServerboundSelectBundleItem) {
         let taken = self.items.take() else return
         if con.player.container != none {
-            let slots = self.container_slots(con)
+            var slots = self.container_slots(con)
             if let open = con.player.container.take() {
                 var kept = open
-                kept.menu.select_bundle_item(slots, b.slot_id, b.selected_item_index, taken)
+                kept.menu.select_bundle_item(mut slots, b.slot_id, b.selected_item_index, taken)
                 con.player.container = some(kept)
+                con.player.inventory = slots.inv
             }
         } else {
-            let slots = Slots { inv: con.player.inventory.copy() }
-            con.player.menu.select_bundle_item(slots, b.slot_id, b.selected_item_index, taken)
+            var slots = Slots { inv: con.player.inventory.copy() }
+            con.player.menu.select_bundle_item(mut slots, b.slot_id, b.selected_item_index, taken)
+            con.player.inventory = slots.inv
         }
         self.items = some(taken)
     }
@@ -17147,7 +17150,22 @@ impl Network {
                 slots.container[n] = none
             }
         }
+        // A merchant's payments are dropped for a player who isn't alive too, `MerchantMenu.removed`'s
+        // `!player.isAlive()`, as for one who's dead and not yet removed; what the cursor carries is
+        // put back first, `dropOrPlaceInInventory` (CAL-748).
+        var unpaid = List<Tag>()
+        if open.opening.kind == MERCHANT_MENU and not player_alive(con) {
+            for n in 0usize..2 {
+                if let stack = slots.container[n].copy() {
+                    unpaid.push(stack)
+                }
+                slots.container[n] = none
+            }
+        }
         menu.close(mut slots, taken, who, mut fx)
+        for stack in unpaid {
+            fx.push(Effect.Dropped(stack.copy(), true))
+        }
         // A riptide spin's trident the cursor carries put back, or dropped whole (CAL-680).
         if con.player.spin_item != none {
             let last = open.menu.carried.copy()
@@ -19726,6 +19744,8 @@ impl Network {
         var sounds = List<EntitySound>()
         es.list.level_random = some(self.levels[d].lend_random())
         let now = self.levels[d].game_time
+        // What hangs and the leash knots the pushes move, broken once they're done (CAL-749).
+        var breaks = List<(i32, bool)>()
         for push in pushes {
             var lid: (Aabb, (f64, f64, f64))? = none
             var pushed: PistonPush? = none
@@ -19766,8 +19786,14 @@ impl Network {
             }
             if let (b, (dx, dy, dz)) = lid {
                 es.list.lid_push(lf, f, m, t, self.levels[d], b, dx, dy, dz, fast, mut sounds)
+                for hit in es.list.lid_breaks(b) {
+                    breaks.push(hit)
+                }
             }
             if let p = pushed {
+                for hit in es.list.piston_breaks(p, boxes.copy()) {
+                    breaks.push(hit)
+                }
                 es.list.piston_push(lf, f, m, t, self.levels[d], p, boxes, top, now, fast, mut sounds)
             }
         }
@@ -19787,6 +19813,10 @@ impl Network {
             es = self.show(es, d, shown_by[n], shown[n])
         }
         _ = self.play_until(d, sounds, k, sounds.len())
+        // What hangs and leash knots in the way broken, `BlockAttachedEntity.move` (CAL-749).
+        for (hung, knot) in breaks {
+            es = if knot { self.knot_gone(es, d, hung) } else { self.moved_hanging(es, d, hung) }
+        }
         self.send_level_events(d)
         self.put_entities(d, es)
     }
@@ -20052,10 +20082,10 @@ impl Network {
     // free below, `FallingBlock.isFree`, but for concrete powder stuck in water, it's set there,
     // waterlogged where it can be in water, with flags 3, and, where that set it, the block and a
     // transient block sent those who see it, it's gone, it lands, `onLand`, and its block entity
-    // takes its data, which Calcite doesn't do yet. Where it couldn't be set, or can't land, it's
-    // gone, and, where it drops, broken, `onBrokenAfterFall`, its item dropped. One that went into
-    // the End or out of it as it landed lands all the same, as it was, `fell_away_of`, gone from
-    // those who saw it first, as its tracker went as it went, so its block isn't sent them,
+    // takes its data, `falling_block_entity` (CAL-749). Where it couldn't be set, or can't land,
+    // it's gone, and, where it drops, broken, `onBrokenAfterFall`, its item dropped. One that went
+    // into the End or out of it as it landed lands all the same, as it was, `fell_away_of`, gone
+    // from those who saw it first, as its tracker went as it went, so its block isn't sent them,
     // `forceTickAfterTeleportToDuplicate` (CAL-707).
     fn falling_landed(mut self, given: own LevelEntities, d: usize, id: i32, fell: Fell) -> LevelEntities {
         var es = given
@@ -53019,9 +53049,14 @@ impl Network {
         let slot = usize.wrap(36 + con.player.selected)
         let main = con.player.inventory.menu_slot(slot)
         let off = con.player.inventory.menu_slot(45)
+        // A bundle's selected item goes with its stack (CAL-748).
+        let main_pick = con.player.inventory.bundle_pick(slot)
+        let off_pick = con.player.inventory.bundle_pick(45)
         con.player.inventory.set_menu_slot(45, main.copy())
+        con.player.inventory.pick_bundle_item(45, main_pick)
         self.equip_sound(mut con, String("offhand"), off.copy(), main.copy())
         con.player.inventory.set_menu_slot(slot, off.copy())
+        con.player.inventory.pick_bundle_item(slot, off_pick)
         self.equip_sound(mut con, String("mainhand"), main, off)
         // A riptide spin's trident goes with the swap, the same stack (CAL-676).
         if con.player.spin_item != none {
@@ -54327,10 +54362,20 @@ impl Network {
                 if c.action == 3 {
                     self.ride_jump(mut con, c.data)
                 }
-                // `OPEN_INVENTORY`: what they ride's inventory, a horse's (CAL-179).
+                // `OPEN_INVENTORY`: what they ride's inventory, a horse's (CAL-179), or a chest
+                // boat's, `AbstractChestBoat.openCustomInventoryScreen`: its menu opened, then
+                // `CONTAINER_OPEN` and the piglins about angered, as a use opens it (CAL-749).
                 if c.action == 5 {
                     if let v = con.player.vehicle {
-                        self.open_mount(mut con, v)
+                        let d = con.player.dim
+                        let es = self.take_entities(d)
+                        let chested = es.list.boat_has_chest(v)
+                        self.put_entities(d, es)
+                        if chested {
+                            self.open_boat_chest(mut con, d, v)
+                        } else {
+                            self.open_mount(mut con, v)
+                        }
                     }
                 }
                 return true
@@ -80259,8 +80304,8 @@ impl Network {
 
     // `BundleItem.onUseTick` of the bundle `held` the player uses, with `left` of its 200 ticks
     // left (CAL-214): on its first tick, and from its eleventh on every other one, what it holds
-    // dropped, `dropContent`: where it holds any, the one it has selected, which Calcite never has
-    // as the inventory menu keeps it for the slot it's held in (CAL-446), else its first, taken
+    // dropped, `dropContent`: where it holds any, the one it has selected, which its slot in the
+    // inventory keeps beside it (CAL-446, CAL-748), else its first, taken
     // out, `removeOne`, no longer selected, its removal
     // heard by all but them, its pitch drawn from the level's random, and its contents left in
     // their hand, none of its own where it's then empty, as its default is; then the stack, whole,
@@ -80285,9 +80330,9 @@ impl Network {
         }
         let hand = used_hand(con)
         let slot = if hand == 0 { usize.wrap(36 + con.player.selected) } else { 45usize }
-        let pick = con.player.menu.bundle_pick(slot)
+        let pick = con.player.inventory.bundle_pick(slot)
         let at = if pick < 0 or usize.wrap(pick) >= items.len() { 0usize } else { usize.wrap(pick) }
-        con.player.menu.forget_pick(slot)
+        con.player.inventory.pick_bundle_item(slot, -1)
         var rest = List<Tag>()
         for i in 0..items.len() {
             if i != at {
@@ -81852,8 +81897,12 @@ impl Network {
         if not self.player_may_interact(con, d, hit.bx, hit.bz) {
             return
         }
+        // `mayUseItemAt(pos, direction)` asks of the block behind the liquid, away from the face
+        // hit, `pos.relative(direction.getOpposite())` (CAL-748).
         if not con.player.abilities.may_build {
-            if not self.may_place_on(d, f, held, state, hit.bx, hit.by, hit.bz) {
+            let (tx, ty, tz) = (hit.bx - step_x(hit.face), hit.by - step_y(hit.face), hit.bz - step_z(hit.face))
+            let behind = self.block_at(d, f, tx, ty, tz) ?? f.ids.air_state
+            if not self.may_place_on(d, f, held, behind, tx, ty, tz) {
                 return
             }
         }
