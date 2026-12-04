@@ -9805,7 +9805,7 @@ impl Mob {
                 self.living.play(mut sounds, String("entity.fox.aggro"), 1.0f32, 1.0f32)
             }
             if self.species == CHICKEN {
-                self.chicken_step(mut sounds)
+                self.chicken_step(sounds.len())
             }
             if self.species == PARROT {
                 self.parrot_flapping()
@@ -10896,9 +10896,11 @@ impl Mob {
 
     // `Chicken.aiStep`'s: its wings' speed up 1.2 off the ground, else down 0.3, between 0 and 1,
     // which puts its next flap off (CAL-505); falling slowly, 0.6 of its fall kept in the air;
-    // and, grown, alive and no jockey's mount, its ticks until it lays counted down, at 0 its egg
-    // laid, then its sound drawn from its own random where it laid one, and its ticks drawn again.
-    fn chicken_step(mut self, sounds: mut List<EntitySound>) {
+    // and, grown, alive and no jockey's mount, its ticks until it lays counted down, at 0
+    // `gameplay/chicken_lay` rolled for it, `dropFromGiftLootTable`. Its level rolls the table
+    // after its tick, so the rest is done there, `laid_after`: its sound and `ENTITY_PLACE` where
+    // the table dropped something, and its ticks drawn again (CAL-868).
+    fn chicken_step(mut self, heard: usize) {
         let speed = self.living.flap_speed + (if self.living.body.on_ground { -1.0f32 } else { 4.0f32 }) * 0.3f32
         self.living.flap_speed = if speed < 0.0f32 { 0.0f32 } else if speed > 1.0f32 { 1.0f32 } else { speed }
         if not self.living.body.on_ground and self.living.body.vy < 0.0 {
@@ -10911,14 +10913,25 @@ impl Mob {
         if self.egg_time > 0 {
             return
         }
-        if let item = self.egg() {
-            let laid = Laid { x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, item: item, table: String("minecraft:gameplay/chicken_lay") }
-            self.living.show(Shown.Laid(laid), sounds.len())
+        let laid = Laid { x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, item: self.egg() ?? String(), table: String("minecraft:gameplay/chicken_lay"), lays: true }
+        self.living.show(Shown.Laid(laid), heard)
+    }
+
+    /// The rest of a chicken's lay once its level rolled `gameplay/chicken_lay` for it
+    /// (CAL-868): where that dropped something, its sound, its pitch drawn from its own random,
+    /// unless it's silent, then its `ENTITY_PLACE` where it is; then its ticks until it lays again
+    /// drawn. Gives the sound, which its level plays.
+    pub fn laid_after(mut self, dropped: bool) -> EntitySound? {
+        var heard: EntitySound? = none
+        if dropped {
             let a = self.living.body.random.next_float()
             let b = self.living.body.random.next_float()
+            var sounds = List<EntitySound>()
             self.living.play(mut sounds, String("entity.chicken.egg"), 1.0f32, (a - b) * 0.2f32 + 1.0f32)
+            heard = sounds.pop()
         }
         self.egg_time = self.living.body.random.next_int_below(6000) + 6000
+        return heard
     }
 
     /// The egg a chicken lays, `gameplay/chicken_lay`'s by its variant: an egg for the temperate, a
@@ -18976,7 +18989,9 @@ impl Mob {
             let n = near else return
             let (dx, dy, dz) = (self.living.body.x - n.x, self.living.body.y - n.y, self.living.body.z - n.z)
             let length = (dx * dx + dy * dy + dz * dz).sqrt()
-            if f32.nearest(length) < 1.75f32 {
+            // `target.distanceTo(body)`, each way and their sum in floats (CAL-868).
+            let (fx, fy, fz) = (f32.nearest(n.x - self.living.body.x), f32.nearest(n.y - self.living.body.y), f32.nearest(n.z - self.living.body.z))
+            if f32.nearest(f64(fx * fx + fy * fy + fz * fz).sqrt()) < 1.75f32 {
                 sounds.push(EntitySound { sound: String("entity.frog.tongue"), x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, volume: 2.0f32, pitch: 1.0f32, source: NEUTRAL_SOURCE, from_entity: some(self.living.body.id) })
                 self.goat_pose(USING_TONGUE)
                 let pull = if length < 1.0E-5 { (0.0, 0.0, 0.0) } else { (dx / length * 0.75, dy / length * 0.75, dz / length * 0.75) }
@@ -24143,7 +24158,8 @@ impl Mob {
     }
 
     // `setRawPeekAmount(amount)` (CAL-200): its armor's `covered` 20 taken off, and put back where
-    // it closes, heard closing, else heard opening; its peek, synced.
+    // it closes, heard closing and its `CONTAINER_CLOSE`, else heard opening and its
+    // `CONTAINER_OPEN` (CAL-867); its peek, synced.
     fn set_shulker_peek(mut self, amount: i32, sounds: mut List<EntitySound>) {
         let armor = attribute("armor")
         let covered = Identifier { namespace: "minecraft", path: String("covered") }
@@ -24151,15 +24167,18 @@ impl Mob {
         if amount == 0 {
             self.living.attributes.add_permanent(armor, Modifier { id: covered, amount: 20.0, operation: ADD_VALUE })
             self.living.play(mut sounds, String("entity.shulker.close"), 1.0f32, 1.0f32)
+            self.living.post(String("minecraft:container_close"), none, sounds.len())
         } else {
             self.living.play(mut sounds, String("entity.shulker.open"), 1.0f32, 1.0f32)
+            self.living.post(String("minecraft:container_open"), none, sounds.len())
         }
         self.living.data.set(MONSTER_OWN + 1, Value.Byte(i8.wrap(amount)))
     }
 
     // Whether no block's collision shape meets `b`, as `noCollision` finds it for a shulker, nor
     // the box of what it may collide with about it, a boat or another shulker, its level's
-    // `others`, `getEntityCollisions` within `b` grown by 1.0E-7 (CAL-489).
+    // `others`, `getEntityCollisions` within `b` grown by 1.0E-7 (CAL-489), nor its world border
+    // where it's close to it, `noBorderCollision` (CAL-867).
     fn shulker_room<B: CollisionBlocks>(self, f: Facts, m: MovementStates, blocks: B, b: Aabb) -> bool {
         let found = m.colliders(f, blocks, b, Mover { y: self.living.body.y, fall: 0.0 })
         for c in found.boxes {
@@ -24172,6 +24191,9 @@ impl Mob {
             if o.intersects(b.min_x - e, b.min_y - e, b.min_z - e, b.max_x + e, b.max_y + e, b.max_z + e) {
                 return false
             }
+        }
+        if border_collides(self.border ?? widest_border(), self.living.body.x, self.living.body.z, b) {
+            return false
         }
         return true
     }
@@ -24215,8 +24237,9 @@ impl Mob {
     // for a block, and a face it could stay on whose block isn't
     // `#shulker_does_not_teleport_to`: off what it rides and what rides it, `unRide`, which its
     // level does, then there, attached so, heard teleporting, its peek none,
-    // level event 2016 at where it was with the way it went packed, and no target. The world
-    // border's taken to hold it.
+    // its `TELEPORT` at where it was, its block's middle, level event 2016 there with the way it
+    // went packed, and no target. The block must be within the world border, `isWithinBounds`
+    // (CAL-867).
     fn shulker_teleport<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B, min_y: i32, sounds: mut List<EntitySound>) -> bool {
         if self.no_ai() or not self.living.alive() {
             return false
@@ -24231,6 +24254,9 @@ impl Mob {
             }
             let st = blocks.collision_state(tx, ty, tz) else continue
             if not f.is_air(st) {
+                continue
+            }
+            if not within_border(self.border ?? widest_border(), f64(tx), f64(tz)) {
                 continue
             }
             let e = 1.0e-6
@@ -24253,6 +24279,7 @@ impl Mob {
             self.living.body.y = f64(ty)
             self.living.body.z = f64(tz) + 0.5
             self.living.body.needs_sync = true
+            self.living.post_at_now(blocks, String("minecraft:teleport"), (f64(ox) + 0.5, f64(oy) + 0.5, f64(oz) + 0.5), none, sounds.len())
             let packed = ((tx - ox + 8) & 255) << 16 | ((ty - oy + 8) & 255) << 8 | ((tz - oz + 8) & 255)
             self.living.show(Shown.Level((2016, ox, oy, oz, packed)), sounds.len())
             self.living.data.set(MONSTER_OWN + 1, Value.Byte(0i8))
@@ -33026,7 +33053,7 @@ impl Mob {
     // up or down within a right angle either side; none where none's nearer. `GolemRandomStrollInVillageGoal`'s, by the
     // level's random: 3 in 10 anywhere, `LandRandomPos.getPos` up to 10 across and 7 up or down;
     // else 7 in 10 toward a villager within 32 who wants a golem, any of them, then a point of
-    // interest in a village, or the other way about; anywhere where neither's found, each toward
+    // interest in a village, or the other way about; anywhere where neither finds a place, each toward
     // as `LandRandomPos.getPosTowards` finds, up to 10 across and 7 up or down.
     fn village_stroll_position<B: CollisionBlocks + MobLight + NavLevel>(mut self, g: Stroll, lf: LivingFacts, f: Facts, blocks: B, cache: mut PathTypeCache, min_y: i32) -> (f64, f64, f64)? {
         let (bx, by, bz) = self.block_position()
@@ -33055,29 +33082,37 @@ impl Mob {
         }
         var random = self.level_random.take() ?? TapedRandom.new(0)
         let anywhere = random.next_float() < 0.3f32
-        var target: (f64, f64, f64)? = none
         if not anywhere {
+            // Each helper gives where `LandRandomPos.getPosTowards` finds toward its villager or
+            // point of interest, so one that finds none there falls through to the other, which
+            // draws again (CAL-868).
             let villagers_first = random.next_float() < 0.7f32
-            var towards = if villagers_first { self.golem_villager(mut random) } else { self.golem_poi(sx, sy, sz, mut random) }
-            if towards == none {
-                towards = if villagers_first { self.golem_poi(sx, sy, sz, mut random) } else { self.golem_villager(mut random) }
+            var target: (f64, f64, f64)? = none
+            for second in [false, true] {
+                if target != none {
+                    break
+                }
+                let to = if villagers_first != second { self.golem_villager(mut random) } else { self.golem_poi(sx, sy, sz, mut random) }
+                target = self.golem_land_towards(to, lf, f, blocks, mut cache, min_y)
             }
             self.level_random = some(random)
-            if let to = towards {
-                let (tx, ty, tz) = to
-                _ = ty
-                let w = Wander { x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, min_y: min_y, top_y: blocks.top_y(), home: self.home, amphibious: self.navigation.amphibious, flying: self.navigation.flying, stands: self.navigation.stands, swimming: self.navigation.swimming, in_water_only: self.turtle_travels(), on_lava: self.navigation.on_lava }
-                let costs = self.own_maluses()
-                let tries = away_tries(mut self.living.body.random, f, lf.paths, blocks, mut cache, costs, w, 0.0, 10.0, 7, (tx - self.living.body.x, tz - self.living.body.z))
-                target = self.best_place(lf, f, blocks, tries)
-                if target != none {
-                    return target
-                }
+            if target != none {
+                return target
             }
         } else {
             self.level_random = some(random)
         }
         return self.random_place(true, 10, 7, lf, f, blocks, mut cache, min_y)
+    }
+
+    // `LandRandomPos.getPosTowards` up to 10 across and 7 up or down toward `to`, as the village
+    // stroll's helpers give it (CAL-201, CAL-868); none where `to` is none or no place is found.
+    fn golem_land_towards<B: CollisionBlocks + MobLight + NavLevel>(mut self, to: (f64, f64, f64)?, lf: LivingFacts, f: Facts, blocks: B, cache: mut PathTypeCache, min_y: i32) -> (f64, f64, f64)? {
+        let (tx, _, tz) = to else return none
+        let w = Wander { x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, min_y: min_y, top_y: blocks.top_y(), home: self.home, amphibious: self.navigation.amphibious, flying: self.navigation.flying, stands: self.navigation.stands, swimming: self.navigation.swimming, in_water_only: self.turtle_travels(), on_lava: self.navigation.on_lava }
+        let costs = self.own_maluses()
+        let tries = away_tries(mut self.living.body.random, f, lf.paths, blocks, mut cache, costs, w, 0.0, 10.0, 7, (tx - self.living.body.x, tz - self.living.body.z))
+        return self.best_place(lf, f, blocks, tries)
     }
 
     // `getPositionTowardsVillagerWhoWantsGolem` (CAL-201): of the villagers whose boxes meet its
@@ -38834,6 +38869,24 @@ impl Mob {
             // `Drowned.canReplaceCurrentItem`: never its nautilus shell (CAL-175).
             return false
         }
+        if self.species == PIGLIN {
+            // `Piglin.canReplaceCurrentItem` (CAL-866): never what binds, in any slot,
+            // `PREVENT_ARMOR_CHANGE`; what it wants, what it loves, `isLovedItem`, or its preferred
+            // weapon, over what it doesn't, and never the other way about; else as `Mob`'s.
+            if binds(items, old.copy()) {
+                return false
+            }
+            let preferred = self.preferred_weapons(lf) ?? List<String>()
+            let (new_name, old_name) = (held_name(some(stack.copy())), held_name(some(old.copy())))
+            let wanted = lf.piglin_loved.contains(new_name.copy()) or preferred.contains(new_name)
+            let had_wanted = lf.piglin_loved.contains(old_name.copy()) or preferred.contains(old_name)
+            if wanted and not had_wanted {
+                return true
+            }
+            if had_wanted and not wanted {
+                return false
+            }
+        }
         if slot >= 2 and slot <= 6 {
             if binds(items, old.copy()) {
                 return false
@@ -38855,10 +38908,7 @@ impl Mob {
         if slot != 0 {
             return false
         }
-        // `getPreferredWeaponType`: a skeleton's, `#skeleton_preferred_weapons`; a drowned's,
-        // `#drowned_preferred_weapons` (CAL-175); a wither skeleton's none (CAL-200).
-        if (self.skeletal() and self.species != WITHER_SKELETON) or self.species == DROWNED {
-            let weapons = if self.species == DROWNED { lf.drowned_weapons.copy() } else { lf.skeleton_weapons.copy() }
+        if let weapons = self.preferred_weapons(lf) {
             let preferred = weapons.contains(held_name(some(stack.copy())))
             let had_preferred = weapons.contains(held_name(some(old.copy())))
             if had_preferred and not preferred {
@@ -38875,6 +38925,26 @@ impl Mob {
             return deals > dealt
         }
         return replaces_equal(items, stack, old)
+    }
+
+    // `getPreferredWeaponType`, the items in it: a skeleton's, `#skeleton_preferred_weapons`; a
+    // drowned's, `#drowned_preferred_weapons` (CAL-175); a wither skeleton's none (CAL-200); a
+    // grown piglin's, `#piglin_preferred_weapons`, and a pillager's,
+    // `#pillager_preferred_weapons` (CAL-866); none for others.
+    fn preferred_weapons(self, lf: LivingFacts) -> List<String>? {
+        if self.species == DROWNED {
+            return some(lf.drowned_weapons.copy())
+        }
+        if self.skeletal() and self.species != WITHER_SKELETON {
+            return some(lf.skeleton_weapons.copy())
+        }
+        if self.species == PIGLIN and not self.baby() {
+            return some(lf.piglin_weapons.copy())
+        }
+        if self.species == PILLAGER {
+            return some(lf.pillager_weapons.copy())
+        }
+        return none
     }
 
     // `setItemSlot` of `stack` in the slot `slot`, and its `onEquipItem` (CAL-159): where it's
