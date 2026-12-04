@@ -340,12 +340,11 @@ pub fn trial_config(tag: Tag) -> Tag? {
     return some(Tag.Compound(out))
 }
 
-// A trial spawner config's spawns, `tag`, as `WeightedList.codec(SpawnData.CODEC)` reads them
-// through DFU's `ListCodec`, entry by entry (CAL-812): each `{data, weight}` that has a value or a
-// partial one kept, `resultOrPartial`, those with neither left out. One whose `weight` isn't a
-// number no less than 0, or whose `data` isn't a map with a compound `entity`, has neither, as a
-// required field that fails gives a record no partial. Its data's `custom_spawn_rules` and
-// `equipment`, `optionalFieldOf`, are left out where they don't read, the partial the rest makes.
+// A trial spawner config's or a mob spawner's spawns, `tag`, as `WeightedList.codec(SpawnData.CODEC)`
+// reads them through DFU's `ListCodec`, entry by entry (CAL-812, CAL-870): each `{data, weight}`
+// that has a value or a partial one kept, `resultOrPartial`, those with neither left out. One whose
+// `weight` isn't a number no less than 0, or whose `data` has no compound `entity`, has neither,
+// as a required field that fails gives a record no partial; its data as `spawn_data` reads it.
 // None where it isn't a list, which the field's default then takes.
 fn trial_spawns(tag: Tag) -> List<Tag>? {
     let Tag.List(entries) = tag else return none
@@ -356,25 +355,9 @@ fn trial_spawns(tag: Tag) -> List<Tag>? {
         if not w.contains("data") {
             continue
         }
-        let Tag.Compound(s) = w["data"] else continue
-        if not s.contains("entity") {
-            continue
-        }
-        let Tag.Compound(_) = s["entity"] else continue
-        var spawn = JavaHashMap<String, Tag>()
-        spawn.insert(String("entity"), s["entity"].copy())
-        if s.contains("custom_spawn_rules") {
-            if let Tag.Compound(_) = s["custom_spawn_rules"] {
-                spawn.insert(String("custom_spawn_rules"), s["custom_spawn_rules"].copy())
-            }
-        }
-        if s.contains("equipment") {
-            if let table = equipment_table(s["equipment"]) {
-                spawn.insert(String("equipment"), table)
-            }
-        }
+        let spawn = spawn_data(w["data"]) else continue
         var entry = JavaHashMap<String, Tag>()
-        entry.insert("data", Tag.Compound(spawn))
+        entry.insert("data", spawn)
         entry.insert("weight", Tag.Int(weight))
         spawns.push(Tag.Compound(entry))
     }
@@ -1452,10 +1435,10 @@ fn block_pos(tag: Tag) -> Tag? {
 }
 
 // A mob spawner as `BaseSpawner.load` reads `data` and `save` writes it back: its delay and counts
-// as numbers of any type, written as shorts; its next spawn's data if `SpawnData.CODEC` reads it;
-// and its potentials if `LIST_CODEC` reads them, or else one, the next spawn's data or an empty
-// entity's, weighted 1, as `WeightedList.of` makes it. What the codecs keep is kept as the data
-// had it.
+// as numbers of any type, written as shorts; its next spawn's data where `SpawnData.CODEC` reads
+// it or a part of it; and its potentials, those of `LIST_CODEC`'s entries that read, where it's a
+// list, or else one, the next spawn's data or an empty entity's, weighted 1, as `WeightedList.of`
+// makes it (CAL-870).
 /// What `BaseSpawner.load` reads of `data` as `save` writes it back, as a spawner minecart keeps
 /// it (CAL-388).
 pub fn spawner_fields(data: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
@@ -1493,26 +1476,42 @@ fn spawner(data: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
     return t
 }
 
-// `SpawnData.CODEC` of `tag`: its entity, a compound, and its spawn rules and equipment if it has
-// them, or `none` where it has no entity, or its spawn rules don't read (CAL-413).
+// `SpawnData.CODEC` of `tag` as `TagValueInput.read` takes it, a failed decode's partial value
+// (CAL-413, CAL-870): its entity, a compound, its `id` written in full where it's an
+// `Identifier`, else taken out, as the `SpawnData` constructor does; its spawn rules and its
+// equipment, `EquipmentTable.CODEC`, where they read, and left out where they don't, as a
+// non-lenient `optionalFieldOf`'s partial is empty; `none` where it has no compound entity.
 fn spawn_data(tag: Tag) -> Tag? {
     let Tag.Compound(fields) = tag else return none
     if not fields.contains("entity") {
         return none
     }
-    match fields["entity"] {
-        Tag.Compound(_) => {},
-        _ => return none,
-    }
-    var out = JavaHashMap<String, Tag>()
-    for key in ["entity", "equipment"] {
-        if fields.contains(key) {
-            out.insert(String(key), fields[key].copy())
+    let Tag.Compound(given) = fields["entity"] else return none
+    var entity = given.copy()
+    if entity.contains("id") {
+        let id: String? = match entity["id"] {
+            Tag.Str(s) => match Identifier.parse(s.copy()) {
+                ok(i) => some(i.to_string()),
+                err(_) => none,
+            },
+            _ => none,
+        }
+        match id {
+            some(full) => entity.insert(String("id"), Tag.Str(full)),
+            none => _ = entity.remove("id"),
         }
     }
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("entity"), Tag.Compound(entity))
     if fields.contains("custom_spawn_rules") {
-        let rules = spawn_rules(fields["custom_spawn_rules"]) else return none
-        out.insert(String("custom_spawn_rules"), rules)
+        if let rules = spawn_rules(fields["custom_spawn_rules"]) {
+            out.insert(String("custom_spawn_rules"), rules)
+        }
+    }
+    if fields.contains("equipment") {
+        if let table = equipment_table(fields["equipment"]) {
+            out.insert(String("equipment"), table)
+        }
     }
     return some(Tag.Compound(out))
 }
@@ -1583,27 +1582,12 @@ pub fn light_limit(tag: Tag) -> (i32, i32)? {
     return some((a, b))
 }
 
-// `SpawnData.LIST_CODEC` of `tag`: each entry's spawn data and weight, a number no less than 0, or
-// `none` where one isn't, as the list then doesn't read.
+// `SpawnData.LIST_CODEC` of `tag`, `trial_spawns`: the entries that read, as `TagValueInput.read`
+// takes the list's partial value, which is empty where none do (CAL-870); `none` where it isn't a
+// list, which `WeightedList.of` the next spawn then takes.
 fn weighted_spawns(tag: Tag) -> Tag? {
-    let Tag.List(entries) = tag else return none
-    var out = List<Tag>()
-    for e in entries {
-        let Tag.Compound(fields) = e else return none
-        if not fields.contains("data") or not fields.contains("weight") {
-            return none
-        }
-        let d = spawn_data(fields["data"]) else return none
-        let weight = fields["weight"].number_int() else return none
-        if weight < 0 {
-            return none
-        }
-        var entry = JavaHashMap<String, Tag>()
-        entry.insert("data", d)
-        entry.insert("weight", Tag.Int(weight))
-        out.push(Tag.Compound(entry))
-    }
-    return some(Tag.List(out))
+    let spawns = trial_spawns(tag) else return none
+    return some(Tag.List(spawns))
 }
 
 // `new SpawnData()`: an empty entity.
