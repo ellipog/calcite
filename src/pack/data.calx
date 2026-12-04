@@ -6,6 +6,8 @@
 /// vanilla's own data, a single archive, is one too.
 module pack.data
 
+import pack.meta.{Block, blocks_namespace, blocks_path}
+import server.log.{Entry}
 import std.zip.{Zip}
 
 /// Where a file's bytes are: an entry of one of the archives, or read already, from a folder.
@@ -14,16 +16,30 @@ pub enum Place {
     Bytes(List<u8>)
 }
 
-/// The files, sorted by path, and the archives they're in.
+/// A pack as a lookup of a file walks the packs, `FallbackResourceManager.getResource`
+/// (CAL-803): its ID, its namespaces, whether it decomposes the path it's asked for and logs one
+/// that doesn't, as `PathPackResources` and `FixedPathPackResources` do and an archive's
+/// `FilePackResources` doesn't, and its filter.
+pub struct DataPack {
+    pub id: String
+    pub namespaces: List<String>
+    pub decomposes: bool
+    pub filter: List<Block>?
+}
+
+/// The files, sorted by path, and the archives they're in; and the packs they're from, the
+/// bottom one first.
 pub struct Data {
     zips: List<Zip>
     paths: List<String>
     places: List<Place>
     found: Map<String, usize>
+    packs: List<DataPack> = List<DataPack>()
 }
 
 impl Data {
-    /// Every file of `zip`, as vanilla's own data is one archive.
+    /// Every file of `zip`, as vanilla's own data is one archive, its one pack vanilla's,
+    /// `minecraft`'s.
     pub fn of_zip(zip: own Zip) -> Data {
         var files = List<(String, Place)>()
         for i in 0..zip.len() {
@@ -32,7 +48,48 @@ impl Data {
                 files.push((name, Place.Archive(0, i)))
             }
         }
-        return Data.new([zip], files)
+        var data = Data.new([zip], files)
+        data.packs = [DataPack { id: String("vanilla"), namespaces: [String("minecraft")], decomposes: true, filter: none }]
+        return data
+    }
+
+    /// The packs the files are from, the bottom one first.
+    pub fn from_packs(own self, packs: own List<DataPack>) -> Data {
+        var data = self
+        data.packs = packs
+        return data
+    }
+
+    /// What `MultiPackResourceManager.getResource` logs looking for the file `path` of
+    /// `namespace`, which `FileUtil.decomposePath` refuses with `message`, so no pack has it
+    /// (CAL-803): from the top pack down, of those with the namespace or a filter that takes it,
+    /// each with it that decomposes paths logs `Invalid path`, and the first whose filter takes
+    /// the path ends it, warning that it filtered it.
+    pub fn invalid_path_lines(self, namespace: String, path: String, message: String) -> List<Entry> {
+        var out = List<Entry>()
+        var i = self.packs.len()
+        while i > 0 {
+            i -= 1
+            let p = self.packs[i].copy()
+            let has = p.namespaces.contains(namespace)
+            var filters = false
+            if let f = p.filter {
+                filters = blocks_namespace(f, namespace.copy())
+            }
+            if not has and not filters {
+                continue
+            }
+            if has and p.decomposes {
+                out.push(Entry.error("Invalid path {namespace}:{path}: {message}"))
+            }
+            if let f = p.filter {
+                if filters and blocks_path(f, path.copy()) {
+                    out.push(Entry.warn("Resource {namespace}:{path} not found, but was filtered by pack {p.id}"))
+                    return out
+                }
+            }
+        }
+        return out
     }
 
     /// The files `files`, each a path and where its bytes are in `zips`. A path given twice is

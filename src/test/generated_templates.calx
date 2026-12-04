@@ -2,10 +2,15 @@
 /// before the data, as `StructureTemplateManager.tryLoad` tries `DirectoryTemplateSource` first,
 /// then `ResourceManagerTemplateSource`; in the data where the folder hasn't it, or has a file
 /// that can't be read; and in the data alone where there's no folder. And a template's path as
-/// `TemplatePathFactory` checks it (CAL-747).
+/// `TemplatePathFactory` checks it (CAL-747), what looking up one that doesn't
+/// decompose logs (CAL-803), and what upgrading one logs (CAL-777).
 module test.generated_templates
 
-import pack.data.{Data, Place}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import pack.data.{Data, DataPack, Place}
+import pack.meta.{Block}
+import server.log.{Entry, Level}
 import registry.builtin.{builtin_entries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
@@ -71,7 +76,7 @@ fn main() {
     files.push((String("data/rig/structure/broken.nbt"), Place.Bytes(template_file(f, 6))))
     files.push((String("data/rig/structure/data_only.nbt"), Place.Bytes(template_file(f, 7))))
     files.push((String("data/rig/structure/data_broken.nbt"), Place.Bytes(String("not a template").to_bytes())))
-    let data = Data.new([], files)
+    let data = Data.new([], files.copy())
     var world = Templates.in_folder(some(folder.copy()))
     let both = width(mut world, data, f, "rig:both")
     if both != 2 {
@@ -111,6 +116,58 @@ fn main() {
     if climbed != 0 {
         panic("a template whose path climbs out was read: {climbed} wide")
     }
+    // Its lookup logged as vanilla's (CAL-803): the folder's source, then each pack with its
+    // namespace that decomposes paths, from the top, the first whose filter takes it ending it;
+    // once, as the manager keeps what it found.
+    world.logged.clear()
+    let packs = [
+        DataPack { id: String("vanilla"), namespaces: [String("minecraft")], decomposes: true, filter: none },
+        DataPack { id: String("file/zipped.zip"), namespaces: [String("rig")], decomposes: false, filter: none },
+        DataPack { id: String("file/below"), namespaces: [String("rig")], decomposes: true, filter: none },
+        DataPack { id: String("file/hider"), namespaces: [String("other")], decomposes: true, filter: some([Block { namespace: none, path: none }]) },
+        DataPack { id: String("file/top"), namespaces: [String("rig"), String("other")], decomposes: true, filter: none },
+    ]
+    let packed = Data.new([], List<(String, Place)>()).from_packs(packs.to_list())
+    world.looked_up(packed, String("rig:a/../shed"))
+    world.looked_up(packed, String("rig:a/../shed"))
+    world.looked_up(packed, String("rig:fine"))
+    var lines = List<String>()
+    for e in world.logged {
+        lines.push(shown(e))
+    }
+    let message = "Invalid segment '..' in path 'structure/a/../shed.nbt'"
+    let want = [
+        "[ERROR Invalid path rig:structure/a/../shed.nbt: {message}]",
+        "[ERROR Invalid path rig:structure/a/../shed.nbt: {message}]",
+        "[WARN Resource rig:structure/a/../shed.nbt not found, but was filtered by pack file/hider]",
+    ]
+    if lines != want.to_list() {
+        panic("an invalid path's lookup logged {lines}")
+    }
+    var foldered = Templates.new()
+    foldered.looked_up(packed, String("rig:a/../shed"))
+    if foldered.logged.len() != 2 {
+        panic("with no folder, an invalid path's lookup logged {foldered.logged.len()} lines")
+    }
+    // What the fixer warns of as a template's upgraded, `V99.addNames` of an item whose block
+    // entity it can't name, twice, as vanilla 26.3 logged placing this template (CAL-777).
+    var old = JavaHashMap<String, Tag>()
+    old.insert(String("DataVersion"), Tag.Int(1343))
+    old.insert(String("size"), Tag.List([Tag.Int(1), Tag.Int(1), Tag.Int(1)].to_list()))
+    old.insert(String("palette"), Tag.List([parse(String("\{Name:\"minecraft:chest\"\}"))!].to_list()))
+    old.insert(String("blocks"), Tag.List([parse(String("\{pos:[0,0,0],state:0,nbt:\{id:\"minecraft:chest\",Items:[\{Slot:0b,id:\"minecraft:stone\",Count:1b,tag:\{BlockEntityTag:\{a:1\}\}\}]\}\}"))!].to_list()))
+    old.insert(String("entities"), Tag.List(List<Tag>()))
+    files.push((String("data/rig/structure/old.nbt"), Place.Bytes(gzipped(Tag.Compound(old)))))
+    var fresh = Templates.new()
+    _ = width(mut fresh, Data.new([], files), f, "rig:old")
+    var warned = List<String>()
+    for e in fresh.logged {
+        warned.push(shown(e))
+    }
+    let unresolved = String("[WARN Unable to resolve BlockEntity for ItemStack: minecraft:stone]")
+    if warned != [unresolved.copy(), unresolved.copy()] {
+        panic("an old template's upgrade logged {warned}")
+    }
     remove_dir_all(folder)!
     paths()
     println("ok")
@@ -148,4 +205,14 @@ fn paths() {
     if path_part_portable(String("a.")) or not path_part_portable(String("a.nbt")) {
         panic("a part ending in a dot")
     }
+}
+
+// A logged line as `[LEVEL message]`.
+fn shown(e: Entry) -> String {
+    let level = match e.level {
+        Level.Info => "INFO",
+        Level.Warn => "WARN",
+        Level.Error => "ERROR",
+    }
+    return "[{level} {e.message}]"
 }

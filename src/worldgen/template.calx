@@ -12,7 +12,7 @@ import datafix.fixes.{fix_structure}
 import json.tree.{Json, Member, as_string}
 import nbt.snbt.{SyntaxError}
 import nbt.tag.{Accounter, Tag}
-import std.fs.{is_file, read as read_file}
+import std.fs.{is_dir, is_file, read as read_file}
 import std.thread.{Task}
 import pack.data.{Data}
 import protocol.ids.{DATA_VERSION}
@@ -97,9 +97,13 @@ pub struct Templates {
     /// The world's `generated` folder, read before the data, `DirectoryTemplateSource`
     /// (CAL-706), or none.
     pub generated: String? = none
-    /// What loading them logged, `Couldn't load structure from` a `generated` file that can't
-    /// be read, for whoever asked to log (CAL-761).
+    /// What loading them logged, for whoever asked to log and clear: `Couldn't load structure
+    /// from` a `generated` file that can't be read (CAL-761), what the fixer warns of upgrading
+    /// one (CAL-777), and the lookups of a path that doesn't decompose (CAL-803).
     pub logged: List<Entry> = List<Entry>()
+    // The IDs whose lookup was logged here, each once, as `StructureTemplateManager` keeps what
+    // it found of each, `structureRepository`.
+    looked: Set<String> = Set<String>()
 }
 
 impl Templates {
@@ -116,7 +120,8 @@ impl Templates {
     /// `generated/<namespace>/structure/<path>.nbt`, else `data/<namespace>/structure/<path>.nbt`,
     /// as its sources are tried in turn, `tryLoad` (CAL-706), or an empty one if there's none. With a service,
     /// it's asked for the template, and hands back the one loaded for all who ask; if no one has
-    /// loaded it yet, it's loaded here, and given to the service for the rest.
+    /// loaded it yet, it's loaded here, and given to the service for the rest. What loading it
+    /// logs goes in `logged`, by whoever loads it.
     pub fn get_or_create(mut self, zip: Data, facts: Facts, id: String) -> usize ! String {
         if let i = self.ids.get(id) {
             return i
@@ -132,6 +137,7 @@ impl Templates {
                 some(TemplateAnswer.Loaded(t)) => template = some(t),
                 some(TemplateAnswer.Failed(e)) => failed = some(e),
                 some(TemplateAnswer.Yours) => {
+                    self.looked_up(zip, id)
                     match read_template(zip, facts, id, self.generated, mut self.logged) {
                         ok(t) => {
                             let s = Shared(t)
@@ -152,6 +158,7 @@ impl Templates {
             }
         }
         if template == none {
+            self.looked_up(zip, id)
             template = some(Shared(try read_template(zip, facts, id, self.generated, mut self.logged)))
         }
         let loaded = template else fail "no template {id}"
@@ -159,6 +166,29 @@ impl Templates {
         let i = self.list.len() - 1
         self.ids.insert(id.copy(), i)
         return i
+    }
+
+    /// What looking up the template `id` logs, `tryLoad`, once for each ID, into `logged`
+    /// (CAL-803): where its file's path doesn't decompose, `template_file_parts`,
+    /// `DirectoryTemplateSource` logs `Invalid path` where the world's `generated` folder is
+    /// there, then each pack the resource manager asks, `Data.invalid_path_lines`. A path that
+    /// decomposes logs nothing.
+    pub fn looked_up(mut self, zip: Data, id: String) {
+        if self.looked.contains(id) {
+            return
+        }
+        self.looked.insert(id.copy())
+        let (namespace, path) = id.split_once(":") else return
+        let message = match template_file_parts(path.copy()) {
+            ok(_) => return,
+            err(m) => m,
+        }
+        let file = "structure/{path}.nbt"
+        let generated_there = if let folder = self.generated { is_dir(folder) } else { false }
+        if generated_there {
+            self.logged.push(Entry.error("Invalid path {namespace}:{file}: {message}"))
+        }
+        self.logged.extend(zip.invalid_path_lines(namespace.copy(), file, message))
     }
 }
 
@@ -297,7 +327,7 @@ pub fn template_path_valid(path: String) -> bool {
 // `ResourceManagerTemplateSource`, or an empty one if there's none. One in the folder that can't
 // be read is logged and passed over for the data's, as `tryLoad` goes on to the next source, and
 // one whose path doesn't decompose isn't looked for, as `PathPackResources.getResource` doesn't
-// look for it (CAL-747).
+// look for it (CAL-747). What the fixer warns of upgrading it is logged too (CAL-777).
 fn read_template(zip: Data, facts: Facts, id: String, generated: String?, logged: mut List<Entry>) -> Template ! String {
     let colon = id.find(":") else fail "`{id}` isn't an identifier"
     let looked_in = match template_file_parts(id[colon + 1..]) {
@@ -313,7 +343,7 @@ fn read_template(zip: Data, facts: Facts, id: String, generated: String?, logged
                 ok(bytes) => {
                     var counted = Accounter.unlimited()
                     match read_gzipped(bytes, mut counted) {
-                        ok(root) => return load(facts, root),
+                        ok(root) => return load(facts, root, mut logged),
                         err(e) => e,
                     }
                 },
@@ -330,7 +360,7 @@ fn read_template(zip: Data, facts: Facts, id: String, generated: String?, logged
         ok(bytes) => {
             var accounter = Accounter.unlimited()
             match read_gzipped(bytes, mut accounter) {
-                ok(root) => return load(facts, root),
+                ok(root) => return load(facts, root, mut logged),
                 err(e) => e,
             }
         },
@@ -386,9 +416,10 @@ pub fn template_from(facts: Facts, size: (i32, i32, i32), blocks: List<(i32, i32
 }
 
 /// The template a file's NBT `root` holds, `StructureTemplate.load`, upgraded where it's older,
-/// as `TemplateSource.readStructure` upgrades it (CAL-415).
-pub fn template_of(facts: Facts, root: own JavaHashMap<String, Tag>) -> Template {
-    return load(facts, root)
+/// as `TemplateSource.readStructure` upgrades it (CAL-415), with what the fixer warns of
+/// in `logs` (CAL-777).
+pub fn template_of(facts: Facts, root: own JavaHashMap<String, Tag>, logs: mut List<Entry>) -> Template {
+    return load(facts, root, mut logs)
 }
 
 /// `StructureTemplate.save` (CAL-415): each block of its first palette, where it is, its
@@ -488,7 +519,7 @@ fn state_tag(facts: Facts, state: u32) -> Tag {
 
 // `StructureTemplate.load`. The lists are taken out of the root, which isn't wanted after, rather
 // than copied.
-fn load(facts: Facts, given: own JavaHashMap<String, Tag>) -> Template {
+fn load(facts: Facts, given: own JavaHashMap<String, Tag>, logs: mut List<Entry>) -> Template {
     var root = given
     // `NbtUtils.getDataVersion`, 500 if it isn't there.
     var version = 500
@@ -498,7 +529,14 @@ fn load(facts: Facts, given: own JavaHashMap<String, Tag>) -> Template {
     // Upgraded by vanilla's data fixes, as `TemplateSource.readStructure` upgrades it (CAL-102).
     if version < DATA_VERSION {
         // Where vanilla's fixer throws, `TemplateSource.load` has no template.
-        let fixed = fix_structure(root.copy(), version) else return empty_template()
+        // What the fixer warns of as it reads it, such as `V99.addNames`' warning, logged as it
+        // upgrades it (CAL-777).
+        var warned = List<String>()
+        let upgraded = fix_structure(root.copy(), version, mut warned)
+        for w in warned {
+            logs.push(Entry.warn(w.copy()))
+        }
+        let fixed = upgraded else return empty_template()
         root = fixed
         version = DATA_VERSION
     }
