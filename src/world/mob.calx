@@ -164,7 +164,7 @@ import java.uuid.{Uuid as JavaUuid}
 import chat.component.{Component}
 import world.menu.{count_of, empty_stack, same_components, same_stack, with_count}
 import world.modes.{Difficulty}
-import world.clip.{box_within_border, clip_collider, clip_outline, clip_visual, widest_border}
+import world.clip.{box_within_border, clip_collider, clip_outline, clip_visual, border_collides, widest_border, within_border}
 import world.movement.{Mover, MovementStates}
 import world.navigation.{same_nodes, BodyRotation, HEAD_ROT_SPEED, LookControl, MAX_HEAD_X_ROT, MAX_HEAD_Y_ROT, MOVE_JUMPING, MOVE_TO, MOVE_WAIT, MoveControl, NavFacts, NavLevel, Navigation, Walker, clamp, rotate_towards, rotlerp}
 import world.paths.{PathTypeCache, state_at}
@@ -258,9 +258,6 @@ pub struct Steering {
     pub navigation: Navigation
     pub moves: MoveControl
     pub walker: Walker
-    /// Its `chargeSpeedModifier`, which a spear user riding it charges and gets away by: a
-    /// zombie horse's 1.4, a camel husk's 4, else 1.
-    pub charge: f32 = 1.0f32
     /// Whether its path costs are its rider's too, `shouldPassengersInheritMalus`, a strider's
     /// (CAL-392).
     pub inherit: bool = false
@@ -1802,6 +1799,9 @@ pub struct Mob {
     /// teleports to, as its level says before it ticks or teleports, none for the widest
     /// (CAL-159).
     pub border: (f64, f64, f64, f64)? = none
+    /// The `chargeSpeedModifier` of what it rides at the bottom, `getRootVehicle`, where that's a
+    /// mob, else 1, which its spear's charges go by, as its level says before it ticks (CAL-713).
+    pub root_charge: f32 = 1.0f32
     /// Its level's logical top, its bottom and logical height less 1, which holds where a fox
     /// that eats chorus fruit may teleport (CAL-487), or any mob a consumed item or a totem
     /// teleports (CAL-495), as its level says before it ticks, none for no top.
@@ -12823,6 +12823,17 @@ impl Mob {
     // it goes on with the next behavior, and one whose tick broke a block stops it for its level
     // to break it, before the next running behavior ticks: whether it stopped (CAL-160).
     fn tick_brain<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
+        // Its behaviors steer what it rides, where it does, with that one's navigation and move
+        // control, `getNavigation` and `getMoveControl`, as its goals do (D710, CAL-713); its own
+        // back after, for its own controls' tick.
+        self.steer(true)
+        let stopped = self.brain_step(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds)
+        self.steer(false)
+        return stopped
+    }
+
+    // `tick_brain`'s tick, with what it steers' navigation and move control where it steers.
+    fn brain_step<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
         var brain = self.brain.take() else return false
         let lent = self.level_random.take()
         let had = lent != none
@@ -15656,7 +15667,7 @@ impl Mob {
                 }
                 for id in ids {
                     let n = self.near_of(id) else continue
-                    if self.sees_given(mut brain, n, f, m, blocks) and may_ram(n) and not self.allied_near(n) {
+                    if self.sees_given(mut brain, n, f, m, blocks) and may_ram(n, self.mob_griefing, self.border ?? widest_border()) and not self.allied_near(n) {
                         self.choose_ram(mut keep, n, lf, f, m, blocks, min_y)
                         break
                     }
@@ -15973,11 +15984,11 @@ impl Mob {
     }
 
     // `PoiCompetitorScan` (CAL-160): where its job site's a point of interest in its level,
-    // `getType`, the villagers near it alive holding that job site, in its dimension, with a
-    // profession that works there, in the order its sensor found them, each against the one
-    // keeping it so far, starting with itself: the one with more experience keeps it, the other,
-    // a tie's keeper, forgetting it, `selectWinner`, another's forgotten by the level once its
-    // tick's done.
+    // `getType`, the villagers near it alive holding that job site, `GlobalPos.equals`, in
+    // whichever dimension (CAL-713), with a profession that works there, in the order its sensor
+    // found them, each against the one keeping it so far, starting with itself: the one with more
+    // experience keeps it, the other, a tie's keeper, forgetting it, `selectWinner`, another's
+    // forgotten by the level once its tick's done.
     fn scan_competitors(mut self, brain: mut Brain) {
         let g = brain.place(MEMORY_JOB_SITE) else return
         let pois = self.pois.take() ?? Pois.new(0, 0)
@@ -15985,7 +15996,6 @@ impl Mob {
         self.pois = some(pois)
         let k = at else return
         let me = self.living.body.id
-        let here = g.dimension == self.dimension
         let pos = g.pos.pack()
         var keeper = me
         var keeper_xp = self.villager_xp
@@ -15994,7 +16004,7 @@ impl Mob {
             if id == me or n.species != VILLAGER or not n.alive {
                 continue
             }
-            let same = if let p = n.job_site { here and n.job_site_here and p == pos } else { false }
+            let same = if let p = n.job_site { n.job_site_shared and p == pos } else { false }
             if not same or held_sites(n.profession) & (1u32 << u32.wrap(k)) == 0u32 {
                 continue
             }
@@ -16188,9 +16198,16 @@ impl Mob {
         return self.navigation.about_path(id)
     }
 
+    /// The dimension its job site's in, `JOB_SITE`'s `GlobalPos`, where it has one (CAL-713).
+    pub fn job_site_dimension(self) -> String? {
+        let b = self.brain else return none
+        let g = b.place(MEMORY_JOB_SITE) else return none
+        return some(g.dimension.copy())
+    }
+
     /// A villager's profession, experience and job site as a mob near it sees them (CAL-160): its
-    /// job site's place, `BlockPos.asLong`, and whether it's in `dimension`; and whether it's
-    /// found one to take. Nothing for another mob.
+    /// job site's place, `BlockPos.asLong`, and whether it's in `dimension`, the one the mob's own
+    /// job site's in (CAL-713); and whether it's found one to take. Nothing for another mob.
     pub fn job_seen(self, dimension: String) -> (i32, i32, i64?, bool, bool) {
         if self.species != VILLAGER {
             return (0, 0, none, false, false)
@@ -16372,12 +16389,19 @@ impl Mob {
     }
 
     // `AnimalMakeLove.canStillUse` (CAL-160): what it breeds with of its partner's kind, alive,
-    // in love as it is, `canMate`, among its brain's visible living entities, which it may see,
-    // the baby's time not past, and neither panicking.
+    // in love as it is, `canMate`, a camel's both able to parent and a sniffer's both idle,
+    // scenting or happy, as each tick asks it (CAL-713), among its brain's visible living
+    // entities, which it may see, the baby's time not past, and neither panicking.
     fn still_mating<B: CollisionBlocks>(mut self, brain: mut Brain, l: MakeLove, child_at: i64, now: i64, f: Facts, m: MovementStates, blocks: B) -> bool {
         let id = brain.entity(MEMORY_BREED_TARGET) else return false
         let n = self.near_of(id) else return false
         if n.species != l.species or not n.alive or not (self.in_love > 0 and n.in_love) {
+            return false
+        }
+        if camel_kind(self.species) and not (self.horse_parent() and n.horse_parent) {
+            return false
+        }
+        if self.species == SNIFFER and not (self.sniffer_mates() and n.sniffer_mates) {
             return false
         }
         if not self.sees_near(mut brain, id, f, m, blocks) {
@@ -17107,24 +17131,28 @@ impl Mob {
                 }
             },
             Behavior.SpearApproach(s) => {
-                // `SpearApproach.tick` (CAL-200): its target looked at and walked to.
+                // `SpearApproach.tick` (CAL-200): its target looked at and walked to, by what it
+                // rides at the bottom's `chargeSpeedModifier` (CAL-713).
                 let (speed, _) = s
                 let id = brain.entity(MEMORY_ATTACK_TARGET) else return
                 let n = self.near_of(id) else return
                 brain.set(MEMORY_LOOK_TARGET, Memo.Look(Tracker.Entity(Follow { id: id, eyes: true })))
-                _ = self.move_to_entity(lf, f, m, blocks, mut cache, min_y, n.x, n.y, n.z, speed)
+                let charged = f64(self.root_charge) * speed
+                _ = self.move_to_entity(lf, f, m, blocks, mut cache, min_y, n.x, n.y, n.z, charged)
             },
             Behavior.SpearAttack(s) => self.spear_attack_tick(mut brain, s, lf, f, m, blocks, mut cache, min_y),
             Behavior.SpearRetreat(speed) => {
                 // `SpearRetreat.tick` (CAL-200): its target looked at, its ticks fleeing counted, and
-                // its place to get away to walked to.
+                // its place to get away to walked to, by what it rides at the bottom's
+                // `chargeSpeedModifier` (CAL-713).
                 let id = brain.entity(MEMORY_ATTACK_TARGET) else return
                 brain.set(MEMORY_LOOK_TARGET, Memo.Look(Tracker.Entity(Follow { id: id, eyes: true })))
                 let fleeing = brain.int(MEMORY_SPEAR_FLEEING_TIME) ?? 0
                 brain.set(MEMORY_SPEAR_FLEEING_TIME, Memo.Int(fleeing + 1))
                 if let p = brain.point(MEMORY_SPEAR_FLEEING_POSITION) {
                     let (x, y, z) = p
-                    _ = self.move_to(lf, f, m, blocks, mut cache, min_y, x, y, z, speed)
+                    let charged = f64(self.root_charge) * speed
+                    _ = self.move_to(lf, f, m, blocks, mut cache, min_y, x, y, z, charged)
                 }
             },
             Behavior.Harvest(_) => self.harvest_tick(mut brain, mut keep, now, mut random, lf, f, blocks, mut sounds),
@@ -17567,7 +17595,7 @@ impl Mob {
     // up to 5 across and 4 up or down, `LandRandomPos.getPos`.
     fn panic_place<B: CollisionBlocks + MobLight + NavLevel>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32) -> (f64, f64, f64)? {
         if self.living.on_fire() {
-            if let w = self.look_for_water(f, m, blocks, 5) {
+            if let w = self.look_for_water(f, m, blocks, 5, true) {
                 let (wx, wy, wz) = w
                 return some((f64(wx) + 0.5, f64(wy), f64(wz) + 0.5))
             }
@@ -17875,16 +17903,19 @@ impl Mob {
         self.living.play(mut sounds, String(warden_anger_sound(anger, true)), 10.0f32, pitch)
     }
 
-    // `WardenAi.setDisturbanceLocation` at the block `p` (CAL-207): where it's angry at nothing and
-    // attacks nothing, its dig put off, not to sniff for 100 ticks, the block looked at and
-    // remembered as the disturbance for 100, and its walk forgotten. The world border isn't in
-    // Calcite's yet.
+    // `WardenAi.setDisturbanceLocation` at the block `p` (CAL-207): where the block's within the
+    // world border (CAL-713) and it's angry at nothing and attacks nothing, its dig put off, not
+    // to sniff for 100 ticks, the block looked at and remembered as the disturbance for 100, and
+    // its walk forgotten.
     fn warden_disturbed(self, brain: mut Brain, p: (i32, i32, i32)) {
+        let (x, y, z) = p
+        if not within_border(self.border ?? widest_border(), f64(x), f64(z)) {
+            return
+        }
         if self.warden_angry_at(brain) != none or brain.has(MEMORY_ATTACK_TARGET) {
             return
         }
         warden_dig_later(mut brain)
-        let (x, y, z) = p
         brain.set_for(MEMORY_SNIFF_COOLDOWN, Memo.Flag(true), 100i64)
         brain.set_for(MEMORY_LOOK_TARGET, Memo.Look(Tracker.Block(Spot.of_block(x, y, z))), 100i64)
         brain.set_for(MEMORY_DISTURBANCE_LOCATION, Memo.Block(BlockPos { x: x, y: y, z: z }), 100i64)
@@ -18762,7 +18793,7 @@ impl Mob {
     fn ram_tick<B: CollisionBlocks>(mut self, brain: mut Brain, keep: Keep, random: mut TapedRandom, f: Facts, blocks: B, sounds: mut List<EntitySound>) {
         let b = self.living.body.bounding_box()
         for n in self.near.copy() {
-            if n.id == self.living.body.id or not may_ram(n) or self.allied_near(n) {
+            if n.id == self.living.body.id or not may_ram(n, self.mob_griefing, self.border ?? widest_border()) or self.allied_near(n) {
                 continue
             }
             if not n.bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
@@ -19008,11 +19039,12 @@ impl Mob {
     // `TryFindLandNearLiquid` within `range` at `speed`, for water (CAL-207): only out of water,
     // and only from its next time to try, 40 ticks on each time; the first by Manhattan distance
     // across from it with nothing to collide with there, over something to collide with, beside,
-    // north, east, south or west, air over water, looked and walked to, all the way.
+    // north, east, south or west, air over water, looked and walked to, all the way. The tag,
+    // `#frog_tries_to_find_land_near`, holds `minecraft:water` alone, a source's fluid, not
+    // flowing water's, both where it stands and beside (CAL-713).
     fn find_land_near<B: CollisionBlocks>(self, brain: mut Brain, keep: mut Keep, now: i64, range: i32, speed: f32, f: Facts, blocks: B) -> bool {
         let (bx, by, bz) = self.block_position()
-        let fl = f.fluid(state_at(blocks, bx, by, bz))
-        if fl == WATER_FLUID or fl == FLOWING_WATER {
+        if f.fluid(state_at(blocks, bx, by, bz)) == WATER_FLUID {
             return false
         }
         if now < keep.next_ok {
@@ -19034,7 +19066,7 @@ impl Mob {
             }
             for (dx, dz) in sides {
                 let under = f.fluid(state_at(blocks, x + dx, y - 1, z + dz))
-                if f.is_air(state_at(blocks, x + dx, y, z + dz)) and (under == WATER_FLUID or under == FLOWING_WATER) {
+                if f.is_air(state_at(blocks, x + dx, y, z + dz)) and under == WATER_FLUID {
                     brain.set(MEMORY_LOOK_TARGET, Memo.Look(Tracker.Block(Spot.of_block(x, y, z))))
                     brain.set(MEMORY_WALK_TARGET, Memo.Walk(Walk { target: Tracker.Block(Spot.of_block(x, y, z)), speed: speed, close_enough: 0 }))
                     found = true
@@ -19107,15 +19139,19 @@ impl Mob {
         for (dx, dz) in sides {
             let (x, z) = (bx + dx, bz + dz)
             let state = state_at(blocks, x, y, z)
-            let fl = f.fluid(state)
-            if f.collision_top_any(state) or (fl != WATER_FLUID and fl != FLOWING_WATER) {
+            if f.collision_top_any(state) {
+                continue
+            }
+            // Its fluid of `#supports_frogspawn`, still water, or its block of the block tag
+            // (CAL-713).
+            if not f.fluid_in(state, "minecraft:supports_frogspawn") and not f.in_set(state, f.tag("minecraft:supports_frogspawn")) {
                 continue
             }
             if not f.is_air(state_at(blocks, x, y + 1, z)) {
                 continue
             }
             let spawn = f.block_named(String("minecraft:frogspawn")) else return true
-            self.living.show(Shown.Planted((x, y + 1, z, f.default_state(spawn))), sounds.len())
+            self.living.show(Shown.Placed((x, y + 1, z, f.default_state(spawn))), sounds.len())
             sounds.push(EntitySound { sound: String("entity.frog.lay_spawn"), x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, volume: 1.0f32, pitch: 1.0f32, source: BLOCKS_SOURCE, from_entity: some(self.living.body.id) })
             brain.erase(MEMORY_IS_PREGNANT)
             return true
@@ -19250,9 +19286,12 @@ impl Mob {
             return some((v0r * cosxz * scale, v0y * scale, v0r * sinxz * scale))
         }
         let samples = java_ceil(r / v0r) * 2
+        // `getDimensions(Pose.LONG_JUMPING)`: a goat's 0.7 of its size, `Goat.getDefaultDimensions`,
+        // anything else's its size, each by its scale (CAL-713).
         let baby = self.baby()
-        let w = (if baby { self.baby_width } else { self.width }) * 0.7f32
-        let h = (if baby { self.baby_height } else { self.height }) * 0.7f32
+        let squash = if self.species == GOAT { 0.7f32 } else { 1.0f32 }
+        let w = (if baby { self.baby_width } else { self.width }) * squash * self.scale()
+        let h = (if baby { self.baby_height } else { self.height }) * squash * self.scale()
         var ri = 0.0
         var previous: (f64, f64, f64)? = none
         var k = 0
@@ -19261,7 +19300,7 @@ impl Mob {
             let yi = sinangrad / cosangrad * ri - pow(ri, 2.0) * g / (2.0 * v0sqr * pow(cosangrad, 2.0))
             let sample = (px + ri * cosxz, py + yi, pz + ri * sinxz)
             if let p = previous {
-                if not leap_clear(f, m, blocks, w, h, p, sample) {
+                if not self.leap_clear(f, m, blocks, w, h, p, sample) {
                     return none
                 }
             }
@@ -19270,6 +19309,61 @@ impl Mob {
         }
         let s = f64(0.95f32)
         return some((v0r * cosxz * s, v0y * s, v0r * sinxz * s))
+    }
+
+    // `LongJumpUtil.isClearTransition` (CAL-207): from `a` to `b` in steps of 0.9 of the least of
+    // its width `w` and height `h`, the last at `b`, each place's box, `makeBoundingBox`, clear,
+    // `noCollision(body, box)` (CAL-713): no block's collision shape for it as it is, its own y and
+    // fall, `CollisionContext.of(body)`; no box of what it collides with, its level's `others`,
+    // `getEntityCollisions`; and not past the world border where it's close to it,
+    // `noBorderCollision`.
+    fn leap_clear<B: CollisionBlocks>(self, f: Facts, m: MovementStates, blocks: B, w: f32, h: f32, a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
+        let (ax, ay, az) = a
+        let (bx, by, bz) = b
+        let (dx, dy, dz) = (bx - ax, by - ay, bz - az)
+        let least = f64(if w < h { w } else { h })
+        let length = (dx * dx + dy * dy + dz * dz).sqrt()
+        let checks = java_ceil(length / least)
+        let (ux, uy, uz) = if length < f64(1.0e-5f32) { (0.0, 0.0, 0.0) } else { (dx / length, dy / length, dz / length) }
+        let step = least * f64(0.9f32)
+        var (x, y, z) = a
+        let half = w / 2.0f32
+        let mover = self.living.body.mover()
+        let border = self.border ?? widest_border()
+        for i in 0..checks {
+            if i == checks - 1 {
+                x = bx
+                y = by
+                z = bz
+            } else {
+                x = x + ux * step
+                y = y + uy * step
+                z = z + uz * step
+            }
+            let box = Aabb { min_x: x - f64(half), min_y: y, min_z: z - f64(half), max_x: x + f64(half), max_y: y + f64(h), max_z: z + f64(half) }
+            if not m.colliders(f, blocks, box, mover).is_empty() {
+                return false
+            }
+            if self.meets_others(box) {
+                return false
+            }
+            if border_collides(border, self.living.body.x, self.living.body.z, box) {
+                return false
+            }
+        }
+        return true
+    }
+
+    // `getEntityCollisions(this, b)` not empty: a box of what it collides with about it, its
+    // level's `others`, meeting `b` grown by 1.0E-7 (CAL-713).
+    fn meets_others(self, b: Aabb) -> bool {
+        let e = 1.0e-7
+        for o in self.living.body.others {
+            if o.intersects(b.min_x - e, b.min_y - e, b.min_z - e, b.max_x + e, b.max_y + e, b.max_z + e) {
+                return true
+            }
+        }
+        return false
     }
 
     // `Goat.customServerAiStep` (CAL-207): its brain's tick, which stops for its level to deal a
@@ -20521,7 +20615,7 @@ impl Mob {
                     continue
                 }
                 let state = placed else continue
-                self.living.show(Shown.Planted((x, y, z, state)), sounds.len())
+                self.living.show(Shown.Placed((x, y, z, state)), sounds.len())
                 sounds.push(EntitySound { sound: String("item.crop.plant"), x: f64(x), y: f64(y), z: f64(z), volume: 1.0f32, pitch: 1.0f32, source: BLOCKS_SOURCE })
                 self.shrink_slot(i)
                 return
@@ -27066,7 +27160,10 @@ impl Mob {
     // target charged at the first, and within so far or its path done, a place 6 to 7 from them
     // less how far they are found, each 2 further where it rides, `getPosAway`, and kept, or none.
     fn spear_attack_tick<B: CollisionBlocks + MobLight + NavLevel>(mut self, brain: mut Brain, s: (f64, f64, f32), lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32) {
-        let (charging, repositioning, radius) = s
+        let (charging_at, repositioning_at, radius) = s
+        // Each by what it rides at the bottom's `chargeSpeedModifier` (CAL-713).
+        let charging = f64(self.root_charge) * charging_at
+        let repositioning = f64(self.root_charge) * repositioning_at
         let id = brain.entity(MEMORY_ATTACK_TARGET) else return
         let n = self.near_of(id) else return
         let d = self.distance_sqr_to(n.x, n.y, n.z)
@@ -27695,8 +27792,8 @@ impl Mob {
     // away longer than 50 goal ticks, it's done; else with a place to go, it goes, and once its
     // path's done, it's done where it was getting away, else it has no place; with none, it
     // charges, and within 2 of them or its path done, a place 6 to 7 from them less how far they
-    // are is found, each 2 further where it rides, `mountDistance`. Its speeds are times its mount's,
-    // `chargeSpeedModifier`, 1 where it rides nothing.
+    // are is found, each 2 further where it rides, `mountDistance`. Its speeds are times what it
+    // rides at the bottom's `chargeSpeedModifier`, `getRootVehicle`, its own where it rides nothing (CAL-713).
     fn spear_goal<B: CollisionBlocks + MobLight + NavLevel>(mut self, g: mut SpearUse, call: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, heard: usize) -> bool {
         if call == GOAL_CAN_USE {
             return self.target_in(players) != none and self.held_kinetic and not self.living.using_item()
@@ -27722,10 +27819,7 @@ impl Mob {
                 return false
             }
             let p = self.target_in(players) else return false
-            var charge = 1.0
-            if let s = self.steering {
-                charge = f64(s.charge)
-            }
+            let charge = f64(self.root_charge)
             let d = self.distance_sqr_to(p.x, p.y, p.z)
             self.look_at_now(p, 30.0f32, 30.0f32)
             let mount = if self.living.body.vehicle != none { 2.0 } else { 0.0 }
@@ -30653,7 +30747,7 @@ impl Mob {
                     let eggs = self.living.body.random.next_int_below(4) + 1
                     if let egg = f.block_named(String("minecraft:turtle_egg")) {
                         match f.with_int(f.default_state(egg), String("eggs"), eggs) {
-                            ok(state) => self.living.show(Shown.Planted((g.x, g.y + 1, g.z, state)), sounds.len()),
+                            ok(state) => self.living.show(Shown.Placed((g.x, g.y + 1, g.z, state)), sounds.len()),
                             err(_) => {},
                         }
                     }
@@ -31960,14 +32054,14 @@ impl Mob {
             }
             if g.turtle {
                 // `TurtlePanicGoal.canUse` (CAL-201): to water within 7, burning or not.
-                if let (wx, wy, wz) = self.look_for_water(f, m, blocks, 7) {
+                if let (wx, wy, wz) = self.look_for_water(f, m, blocks, 7, false) {
                     g.x = f64(wx)
                     g.y = f64(wy)
                     g.z = f64(wz)
                     return true
                 }
             } else if self.living.on_fire() {
-                if let (wx, wy, wz) = self.look_for_water(f, m, blocks, 5) {
+                if let (wx, wy, wz) = self.look_for_water(f, m, blocks, 5, false) {
                     g.x = f64(wx)
                     g.y = f64(wy)
                     g.z = f64(wz)
@@ -35605,9 +35699,7 @@ impl Mob {
     /// What it lends a mob that steers it (D710), `steering`: its navigation, its move control
     /// and what they read of it.
     pub fn steering_of(self, lf: LivingFacts) -> Steering {
-        // A camel husk's 4, `CamelHusk.chargeSpeedModifier` (CAL-207).
-        let charge = if self.species == ZOMBIE_HORSE { 1.4f32 } else if self.species == CAMEL_HUSK { 4.0f32 } else { 1.0f32 }
-        return Steering { navigation: self.navigation.copy(), moves: self.moves, walker: self.walker(lf), charge: charge, inherit: self.species == STRIDER }
+        return Steering { navigation: self.navigation.copy(), moves: self.moves, walker: self.walker(lf), inherit: self.species == STRIDER }
     }
 
     /// Its navigation and move control as the mob that steered it left them (D710).
@@ -36412,17 +36504,19 @@ impl Mob {
         self.living.after_inside(was, rained, mut sounds)
     }
 
-    // `PanicGoal.lookForWater`, as a burning mob panics (D434), or a turtle (CAL-201): where
-    // nothing it collides with is in its block, the first block holding water by how far it is,
-    // up to `reach` across, 5 or a turtle's 7, and 1 up or down,
-    // `findBlocksInBoxByManhattanDistance`, each step out x, then y, then z first south then
-    // north.
-    fn look_for_water<B: CollisionBlocks>(self, f: Facts, m: MovementStates, blocks: B, reach: i32) -> (i32, i32, i32)? {
+    // `PanicGoal.lookForWater`, as a burning mob panics (D434), or a turtle (CAL-201): where its
+    // block's collision shape for no entity, `getCollisionShape(level, pos)`, is empty (CAL-713),
+    // the first block holding water by how far it is, up to `reach` across, 5 or a turtle's 7,
+    // and 1 up or down, `findBlocksInBoxByManhattanDistance`, each step out x, then y, then z first
+    // south then north. `AnimalPanic.lookForWater`'s where `wide`: for a mob 2 across,
+    // `Mth.ceil(getBbWidth()) == 2`, water south, east and south-east of it too (CAL-713).
+    fn look_for_water<B: CollisionBlocks>(self, f: Facts, m: MovementStates, blocks: B, reach: i32, wide: bool) -> (i32, i32, i32)? {
         let (ox, oy, oz) = self.living.body.block()
         let here = blocks.collision_state(ox, oy, oz) ?? 0
-        if not m.boxes_at(f, blocks, here, ox, oy, oz, self.living.body.mover()).is_empty() {
+        if not m.boxes_at(f, blocks, here, ox, oy, oz, Mover { y: -1.0e300, fall: 0.0 }).is_empty() {
             return none
         }
+        let two = wide and java_ceil(f64(self.living.body.width)) == 2
         let (reach_xz, reach_y) = (reach, 1)
         for depth in 0..=(reach_xz + reach_y + reach_xz) {
             let most_x = reach_xz.min(depth)
@@ -36433,10 +36527,10 @@ impl Mob {
                     if z > reach_xz {
                         continue
                     }
-                    if water_at(f, blocks, ox + x, oy + y, oz + z) {
+                    if water_at(f, blocks, ox + x, oy + y, oz + z) and (not two or water_square(f, blocks, ox + x, oy + y, oz + z)) {
                         return some((ox + x, oy + y, oz + z))
                     }
-                    if z != 0 and water_at(f, blocks, ox + x, oy + y, oz - z) {
+                    if z != 0 and water_at(f, blocks, ox + x, oy + y, oz - z) and (not two or water_square(f, blocks, ox + x, oy + y, oz - z)) {
                         return some((ox + x, oy + y, oz - z))
                     }
                 }
@@ -42980,6 +43074,12 @@ fn water_at<B: CollisionBlocks>(f: Facts, blocks: B, x: i32, y: i32, z: i32) -> 
     return l.fluid == WATER_FLUID or l.fluid == FLOWING_WATER
 }
 
+// `AnimalPanic.lookForWater`'s test for a mob 2 across (CAL-713): water south of the block at x,
+// y, z, east of it, and south-east of it.
+fn water_square<B: CollisionBlocks>(f: Facts, blocks: B, x: i32, y: i32, z: i32) -> bool {
+    return water_at(f, blocks, x, y, z + 1) and water_at(f, blocks, x + 1, y, z) and water_at(f, blocks, x + 1, y, z + 1)
+}
+
 // `Math.signum` (CAL-201): 1 above 0, -1 below, else itself.
 fn signum(v: f64) -> f64 {
     return if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { v }
@@ -43825,47 +43925,24 @@ fn sign_int(v: i32) -> i32 {
     return if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
 }
 
-// `GoatAi.RAM_TARGET_CONDITIONS`, `forCombat`'s (CAL-207): one it may fight, not a goat.
-fn may_ram(n: Near) -> bool {
-    return can_attack_near(n) and n.species != GOAT
+/// `Mob.chargeSpeedModifier` of a mob of `species`, which a spear user riding it charges and gets
+/// away by: a zombie horse's 1.4, `ZombieHorse`'s, a camel husk's 4, `CamelHusk`'s (CAL-207),
+/// else 1.
+pub fn charge_speed_modifier(species: i32) -> f32 {
+    return if species == ZOMBIE_HORSE { 1.4f32 } else if species == CAMEL_HUSK { 4.0f32 } else { 1.0f32 }
+}
+
+// `GoatAi.RAM_TARGET_CONDITIONS`, `forCombat`'s (CAL-207): one it may fight, not a goat, not an
+// armor stand unless `griefing`, `MOB_GRIEFING`, is on, and its box within the world border
+// `border` (CAL-713).
+fn may_ram(n: Near, griefing: bool, border: (f64, f64, f64, f64)) -> bool {
+    return can_attack_near(n) and n.species != GOAT and (griefing or n.species != OTHER) and box_within_border(border, n.bounds)
 }
 
 // `Mth.ceil` of a double: up to the next whole number, as `(int)` cuts it (CAL-207).
 fn java_ceil(v: f64) -> i32 {
     let i = i32.saturate(v)
     return if v > f64(i) { i + 1 } else { i }
-}
-
-// `LongJumpUtil.isClearTransition` (CAL-207): from `a` to `b` in steps of 0.9 of the least of its
-// width `w` and height `h`, the last at `b`, each place's box, `makeBoundingBox`, meeting no
-// block, `noCollision`. Entities that collide and the world border aren't checked.
-fn leap_clear<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, w: f32, h: f32, a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
-    let (ax, ay, az) = a
-    let (bx, by, bz) = b
-    let (dx, dy, dz) = (bx - ax, by - ay, bz - az)
-    let least = f64(if w < h { w } else { h })
-    let length = (dx * dx + dy * dy + dz * dz).sqrt()
-    let checks = java_ceil(length / least)
-    let (ux, uy, uz) = if length < f64(1.0e-5f32) { (0.0, 0.0, 0.0) } else { (dx / length, dy / length, dz / length) }
-    let step = least * f64(0.9f32)
-    var (x, y, z) = a
-    let half = w / 2.0f32
-    for i in 0..checks {
-        if i == checks - 1 {
-            x = bx
-            y = by
-            z = bz
-        } else {
-            x = x + ux * step
-            y = y + uy * step
-            z = z + uz * step
-        }
-        let box = Aabb { min_x: x - f64(half), min_y: y, min_z: z - f64(half), max_x: x + f64(half), max_y: y + f64(h), max_z: z + f64(half) }
-        if not m.colliders(f, blocks, box, Mover { y: y, fall: 0.0 }).is_empty() {
-            return false
-        }
-    }
-    return true
 }
 
 // Whether a mob of `species` is of `#followable_friendly_mobs`, which a ghastling follows, of those
