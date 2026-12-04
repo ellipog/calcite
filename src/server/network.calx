@@ -24941,10 +24941,12 @@ impl Network {
                 return all
             }
             // A breeze it hit turns it back, and it hits nothing more, `hitTargetsOrDeflectSelf`
-            // (CAL-421).
+            // (CAL-421); though it's the breeze that last did and doesn't turn it again, it
+            // steps no more this tick, piercing or not, `stepMoveAndHit` (CAL-861).
             var sounds = List<EntitySound>()
             let (met, _) = all.list.deflects(h.target, false, mut a.body, mut sounds)
             if met {
+                a.deflected_now = true
                 all.list.give_back_arrow(a)
                 for s in sounds {
                     self.play_item_sound(d, s)
@@ -25057,9 +25059,10 @@ impl Network {
         let at_crystal = all.list.is_crystal(h.target)
         let at_part = all.list.part_of(h.target)
         let at_vehicle = all.list.is_cart(h.target) or all.list.is_boat(h.target)
+        let at_other = all.list.is_unliving_target(h.target)
         let unliving = match at_part {
             some(_) => true,
-            none => at_crystal or at_vehicle or all.list.is_fireball(h.target),
+            none => at_crystal or at_vehicle or at_other or all.list.is_fireball(h.target),
         }
         if let o = by {
             if o.mob and not trident {
@@ -25223,6 +25226,16 @@ impl Network {
             let (back, was) = self.shoot_vehicle(all, d, h.target, source, amount, burns, true, shooter, speed_sqr)
             all = back
             hurt = was
+        } else if at_other {
+            // A hanging entity, a leash knot, primed TNT, a falling block or a shulker's bullet,
+            // which isn't living, so it takes no knockback, effects or arrow; set alight first,
+            // which only a frame that drops its item and stays keeps (CAL-860).
+            let (back, was) = self.shot_unliving(all, d, h.target, source, amount, by.copy())
+            all = back
+            hurt = was
+            if burns and hurt {
+                all.list.ignite_hanging(h.target, 100)
+            }
         }
         if hurt and trident {
             // A trident's hurt: what its item's enchantments do after, then, of a living thing,
@@ -31870,6 +31883,12 @@ impl Network {
             let (back, _) = self.shoot_vehicle(all, d, target, source, 1.0f32, false, false, s.owner, 0.0)
             return back
         }
+        if all.list.is_unliving_target(target) {
+            // A hanging entity, a leash knot, primed TNT, a falling block or a shulker's bullet,
+            // hurt by 1; not living, so nothing it wears does after (CAL-860).
+            let (back, _) = self.shot_unliving(all, d, target, source, 1.0f32, by.copy())
+            return back
+        }
         self.put_entities(d, all)
         if let slot = self.slot_of_entity(target) {
             if let held = self.connections[slot].take() {
@@ -32042,6 +32061,11 @@ impl Network {
         }
         if let (dragon, _) = list.part_of(id) {
             return list.mob(dragon).living.alive()
+        }
+        // What isn't living, alive while it's here, as a frame that only dropped its item is
+        // (CAL-860).
+        if let (b, _) = list.unliving_target_seen(id) {
+            return not b.removed
         }
         if let slot = self.slot_of_entity(id) {
             if let con = self.connections[slot] {
@@ -32346,6 +32370,16 @@ impl Network {
         if all.list.is_cart(target) or all.list.is_boat(target) {
             // A boat or a minecart (CAL-417).
             return self.shoot_vehicle(all, d, target, source, amount, burns, false, s.owner, 0.0)
+        }
+        if all.list.is_unliving_target(target) {
+            // A hanging entity, a leash knot, primed TNT, a falling block or a shulker's bullet; set
+            // alight first, which only a frame that drops its item and stays keeps (CAL-860).
+            let (back, other_hurt) = self.shot_unliving(all, d, target, source, amount, by.copy())
+            var after = back
+            if burns and other_hurt {
+                after.list.ignite_hanging(target, 100)
+            }
+            return (after, other_hurt)
         }
         self.put_entities(d, all)
         var player_hurt = false
@@ -73214,6 +73248,18 @@ impl Network {
         return (all, false)
     }
 
+    // `hurtServer` of what a projectile hit that `is_unliving_target` names, `id` of the level
+    // `d`, by `amount` of `source`, as `damage_unliving` hurts it, the player who caused it, of
+    // what owns the projectile, `by`, the one a cushion asks of; and whether it took it (CAL-860).
+    // Primed TNT never does, and a falling block has only its motion sent.
+    fn shot_unliving(mut self, es: own LevelEntities, d: usize, id: i32, source: Damage, amount: f32, by: Shooter?) -> (LevelEntities, bool) {
+        let breaker = match by {
+            some(o) => if o.player != none { o.slot } else { none },
+            none => none,
+        }
+        return self.damage_unliving(es, d, id, source, amount, breaker)
+    }
+
     // `hurtServer` of the hanging entity or leash knot `id` of the level `d` by `source`, as
     // `damage` deals it (CAL-611), and whether it took it:
     // - A cushion takes nothing where the player `breaker` who caused it may not build, or may not
@@ -84845,6 +84891,12 @@ impl Network {
             let (back, _) = self.shoot_vehicle(all, d, target, source, amount, false, false, h.owner, 0.0)
             return back
         }
+        if all.list.is_unliving_target(target) {
+            // A hanging entity, a leash knot, primed TNT, a falling block or a shulker's bullet,
+            // hurt even by none, which isn't living, so nothing it wears does after (CAL-860).
+            let (back, _) = self.shot_unliving(all, d, target, source, amount, by.copy())
+            return back
+        }
         self.put_entities(d, all)
         if let slot = self.slot_of_entity(target) {
             if let held = self.connections[slot].take() {
@@ -91689,6 +91741,10 @@ fn unliving_seen(list: mut Entities, id: i32) -> HitUnliving? {
         let body = Body.made(id, 0i64, px, b.min_y, pz, w, h, h * 0.85f32, 0.0)
         let this = gone_looted(String("minecraft:ender_dragon"), some((px, b.min_y, pz)), none)
         return some(HitUnliving { body: body, silent: false, this: this, part: some((dragon, part)) })
+    }
+    // A hanging entity, a leash knot, primed TNT, a falling block or a shulker's bullet (CAL-860).
+    if let (body, silent) = list.unliving_target_seen(id) {
+        return some(HitUnliving { body: body, silent: silent, this: list.loot_entity_of(id) })
     }
     if not list.is_crystal(id) and not list.is_boat(id) and not list.is_cart(id) {
         return none
