@@ -39,7 +39,8 @@
 /// column a player can stand on in the first chunk of the 11×11 around it that has one.
 module server.chunk_jobs
 
-import datafix.chunk.{ChunkContext as FixContext, fix_chunk}
+import datafix.chunk.{ChunkContext as FixContext, upgrade_chunk}
+import datafix.fixes.{Upgrade as Fixed}
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
@@ -52,8 +53,8 @@ import std.thread.{Task}
 import std.memory.{trim}
 import std.time.{Instant, Timestamp}
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, Upgrade, this_version, written_whole}
-import storage.region.{Compression, ReadError, Stored, encode, unpack}
-import storage.regions.{ChunkRead, RegionStorage, read_root}
+import storage.region.{Compression, ReadError, Stored, encode}
+import storage.regions.{ChunkRead, RegionStorage, unpack_root}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{CollisionStates}
 import world.light.{LightStates, SkySources}
@@ -337,13 +338,8 @@ pub fn proto_of(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: Li
 // `minecraft:structure_starts` or after it (CAL-526).
 fn saved_part(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Shared<Chunk>?, bool) {
     var io = List<Entry>()
-    let unpacked: List<u8>? = match unpack(pos, stored, mut io) {
-        ok(b) => b,
-        err(_) => return (none, false),
-    }
-    let bytes = unpacked else return (none, false)
-    let fields = match read_root(bytes) {
-        ok(Tag.Compound(f)) => f,
+    let fields = match unpack_root(pos, stored, mut io) {
+        ok(some(Tag.Compound(f))) => f,
         _ => return (none, false),
     }
     var lines = List<Entry>()
@@ -445,8 +441,9 @@ pub fn prepare(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: Lig
 fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: LightStates, lines: mut List<Entry>) -> Loaded {
     var io = List<Entry>()
     var failed: ReadError? = none
-    let unpacked: List<u8>? = match unpack(pos, stored, mut io) {
-        ok(b) => b,
+    // Its stream failing where the reader meets it (CAL-779).
+    let unpacked: Tag? = match unpack_root(pos, stored, mut io) {
+        ok(t) => t,
         err(e) => {
             failed = some(e)
             none
@@ -457,15 +454,8 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
         failed_read(pos, e, context.io_report, mut lines)
         return Loaded.Generate
     }
-    let bytes = unpacked else return Loaded.Generate
-    let root_read = match read_root(bytes) {
-        ok(Tag.Compound(f)) => f,
-        ok(_) => return Loaded.Generate,
-        err(e) => {
-            failed_read(pos, e, context.io_report, mut lines)
-            return Loaded.Generate
-        },
-    }
+    let root = unpacked else return Loaded.Generate
+    let Tag.Compound(root_read) = root else return Loaded.Generate
     // Saved by an older version, so upgraded where its fixes go through (CAL-74).
     let older = not this_version(root_read)
     var upgrading = List<Entry>()
@@ -686,13 +676,21 @@ pub fn upgrade(pos: ChunkPos, fields: own JavaHashMap<String, Tag>, context: Chu
     // vanilla's is logged while it upgrades (CAL-737).
     var warned = List<String>()
     var fixed: JavaHashMap<String, Tag>? = none
+    var said: String? = none
     var unported: String? = none
-    match fix_chunk(fields, version, FixContext { dimension: context.dimension.copy() ?? String("minecraft:overworld"), generator: context.generator.copy() }, mut warned) {
-        ok(m) => fixed = m,
+    match upgrade_chunk(fields, version, FixContext { dimension: context.dimension.copy() ?? String("minecraft:overworld"), generator: context.generator.copy() }, mut warned) {
+        ok(Fixed.Fixed(m)) => fixed = some(m),
+        ok(Fixed.Threw(first, _)) => said = first,
+        ok(_) => {},
         err(why) => unported = some(why),
     }
     for w in warned {
         lines.push(Entry.warn(w.copy()))
+    }
+    // What the fixer logged at ERROR before it threw, `writeFixAndRead`'s `resultOrPartial`
+    // (CAL-778).
+    if let s = said {
+        lines.push(Entry.error(s))
     }
     if let why = unported {
         lines.push(Entry.warn("Chunk {at(pos)} was saved in data version {version}, older than 26.3's {DATA_VERSION}, and is read as it is: {why}"))
@@ -1251,13 +1249,8 @@ impl Task for ChunkWorker {
 /// `blending_data` at its own position, what the blender needs of it as an old chunk (CAL-502).
 pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved, Tag?, OldChunk?) {
     var io = List<Entry>()
-    let unpacked: List<u8>? = match unpack(pos, stored, mut io) {
-        ok(b) => b,
-        err(_) => return (Saved.Nothing, none, none),
-    }
-    let bytes = unpacked else return (Saved.Nothing, none, none)
-    let saved = match read_root(bytes) {
-        ok(Tag.Compound(f)) => f,
+    let saved = match unpack_root(pos, stored, mut io) {
+        ok(some(Tag.Compound(f))) => f,
         _ => return (Saved.Nothing, none, none),
     }
     var ignored = List<Entry>()

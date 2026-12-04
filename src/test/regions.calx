@@ -7,8 +7,9 @@ module test.regions
 import nbt.tag.{Tag}
 import server.log.{Entry, Level}
 import std.fs.{is_dir, is_file, list, remove_dir_all, temp_dir}
-import storage.region.{Compression, configured, encode, unpack}
-import storage.regions.{KEPT, RegionStorage, encode_tag, read_root}
+import storage.region.{Compression, External, Stored, configured, encode, unpack}
+import storage.regions.{KEPT, RegionStorage, encode_tag, read_root, unpack_root}
+import std.zlib.{Format, compress}
 import world.pos.{ChunkPos}
 
 fn check(got: i64, want: i64, what: String) {
@@ -52,6 +53,30 @@ fn not_there(storage: mut RegionStorage, pos: ChunkPos, what: String) {
         ok(none) => {},
         ok(some(_)) => panic("{what}: there"),
         err(e) => panic("{what}: {e.exception}: {e.message}"),
+    }
+}
+
+// The chunk `compression` and `stream` make read as a region file's, failing as `want` says,
+// or reading `{a:1}` (CAL-779).
+fn check_cut(pos: ChunkPos, compression: u8, stream: List<u8>, want: str?, what: str) {
+    let declared = stream.len() + 1
+    var sectors: List<u8> = [u8.wrap(declared >> 24), u8.wrap(declared >> 16), u8.wrap(declared >> 8), u8.wrap(declared), compression]
+    sectors.extend(stream.copy())
+    let stored = Stored { sectors: sectors, length: 4096, external: External.None }
+    var lines: List<Entry> = []
+    match unpack_root(pos, stored, mut lines) {
+        ok(some(Tag.Compound(m))) => {
+            if let w = want {
+                panic("{what}: read, not {w}")
+            }
+            check_bool(m.contains("a"), true, "{what}: its `a`")
+        },
+        ok(_) => panic("{what}: no compound"),
+        err(e) => {
+            let got = "{e.exception}: {e.message}"
+            let w = want else panic("{what}: {got}")
+            check_bool(got == w, true, "{what}: {got}")
+        },
     }
 }
 
@@ -156,6 +181,23 @@ fn main() {
         _ => panic("the cut tag read"),
     }
     storage.close()!
+
+    // A stream that fails part-way, met where the reader gets to it, as `FastBufferedInputStream`
+    // fills from the inflater (CAL-779): `{a:1}` in zlib cut 6 bytes short fails in its payload;
+    // cut 4, its check alone, reads whole; cut to its header, at the type, as the stream's own
+    // error; and gzip whose trailer is wrong, read past its data alone, reads whole.
+    let small: List<u8> = [10, 0, 0, 3, 0, 1, 97, 0, 0, 0, 1, 0]
+    let zipped = compress(small, Format.Zlib, 6)
+    let gz = compress(small, Format.Gzip, 6)
+    var bad_crc = gz.copy()
+    let crc_at = bad_crc.len() - 5
+    bad_crc[crc_at] ^= 1
+    let at = ChunkPos { x: 2, z: 3 }
+    check_cut(at, 2, zipped[0..zipped.len() - 6], some("ReportedNbtException: Loading NBT data"), "cut 6 short")
+    check_cut(at, 2, zipped[0..zipped.len() - 4], none, "its check cut")
+    check_cut(at, 2, zipped[0..2], some("EOFException: Unexpected end of ZLIB input stream"), "its header alone")
+    check_cut(at, 1, bad_crc, none, "a wrong gzip trailer")
+    check_cut(at, 1, gz[0..gz.len() - 10], some("ReportedNbtException: Loading NBT data"), "gzip cut short")
 
     // `region-file-compression`, as vanilla reads it.
     var picked: List<Entry> = []

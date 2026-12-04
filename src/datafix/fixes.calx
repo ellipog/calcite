@@ -4964,7 +4964,9 @@ fn custom_name_override(t: own Tag, banner: bool) -> Tag {
 }
 
 // `ItemStackComponentizationFix`: an item's `Count` and `tag` as its `count` and components.
-// An item without a string ID and a numeric count stays as it is.
+// An item without a string ID and a numeric count stays as it is. Its maps are made again as
+// `NbtOps`' `remove` and `mergeToMap` make each from the last, `shallowCopy`, so their keys come
+// out in vanilla's order (CAL-773).
 fn componentize(c: mut JavaHashMap<String, Tag>) {
     let raw_id = string_at(c, "id") else return
     if not c.contains("Count") {
@@ -4972,30 +4974,100 @@ fn componentize(c: mut JavaHashMap<String, Tag>) {
     }
     let count = c["Count"].number_int() else return
     let item_id = namespaced(raw_id)
+    // `read`: what's left of it, `remove("id").remove("Count")`, then without its tag, as the
+    // constructor has it.
+    _ = copied_without(mut c, "id")
+    _ = copied_without(mut c, "Count")
     var tag = JavaHashMap<String, Tag>()
     // `orElseEmptyMap` of what isn't a map is that value: the fixes on it find nothing, and
     // it's written as the custom data.
     var odd_tag: Tag? = none
-    match c.remove("tag") {
+    match copied_without(mut c, "tag") {
         some(Tag.Compound(t)) => tag = t,
         some(other) => odd_tag = some(other),
         none => {},
     }
-    _ = c.remove("id")
-    _ = c.remove("Count")
     var s = Stack { item: item_id, tag: tag, components: JavaHashMap<String, Tag>() }
     fix_item_stack(mut s)
-    // `write`, merged over what's left of the item.
-    c.insert(String("id"), Tag.Str(s.item.copy()))
-    c.insert(String("count"), Tag.Int(count))
+    // `write`: its ID and count set on an empty map, then its custom data and components, each
+    // `set` a copy.
+    var result = JavaHashMap<String, Tag>()
+    copied_with(mut result, "id", Tag.Str(s.item.copy()))
+    copied_with(mut result, "count", Tag.Int(count))
     if let odd = odd_tag {
-        s.components.insert(String("minecraft:custom_data"), odd)
+        copied_with(mut s.components, "minecraft:custom_data", odd)
     } else if not s.tag.is_empty() {
-        s.components.insert(String("minecraft:custom_data"), Tag.Compound(s.tag.copy()))
+        copied_with(mut s.components, "minecraft:custom_data", Tag.Compound(s.tag.copy()))
     }
     if not s.components.is_empty() {
-        c.insert(String("components"), Tag.Compound(s.components.copy()))
+        copied_with(mut result, "components", Tag.Compound(s.components.copy()))
     }
+    // `mergeRemainder`: a copy of what's left, the result's keys put in it in its order.
+    copy_map(mut c)
+    for (k, v) in result {
+        c.insert(k.copy(), v.copy())
+    }
+}
+
+// The keys of `m`, in its order.
+fn keys_of(m: JavaHashMap<String, Tag>) -> List<String> {
+    var out = List<String>()
+    for (k, _) in m {
+        out.push(k.copy())
+    }
+    return out
+}
+
+// `m`, whose keys were `order` but for `key`, which it no longer holds, made again as
+// `CompoundTag.shallowCopy` makes it, `new HashMap<>(tags)`: a table of its own sized for all of
+// `order`, each put in that order, so they can come out in another order than in `m`; `key` put
+// in its place with `value`, as `NbtOps.mergeToMap` replaces it in the copy, or after the rest
+// where it wasn't among them, or left out where there's no `value`, as `NbtOps.remove` leaves it
+// (CAL-773).
+fn copied_as(m: mut JavaHashMap<String, Tag>, order: List<String>, key: String?, value: own Tag?) {
+    var out = JavaHashMap<String, Tag>()
+    if not order.is_empty() {
+        out.reserve(order.len())
+    }
+    var put = value
+    for k in order {
+        if key == some(k.copy()) {
+            if let v = put.take() {
+                out.insert(k.copy(), v)
+            }
+            continue
+        }
+        if let v = m.remove(k) {
+            out.insert(k.copy(), v)
+        }
+    }
+    if let k = key {
+        if let v = put.take() {
+            out.insert(k.copy(), v)
+        }
+    }
+    m = out
+}
+
+// `m` made again as `CompoundTag.shallowCopy` makes it, `copied_as`.
+fn copy_map(m: mut JavaHashMap<String, Tag>) {
+    let order = keys_of(m)
+    copied_as(mut m, order, none, none)
+}
+
+// `NbtOps.remove`: `m` a copy without `key`, whether it held it or not, and what it held there.
+fn copied_without(m: mut JavaHashMap<String, Tag>, key: str) -> Tag? {
+    let order = keys_of(m)
+    let gone = m.remove(key)
+    copied_as(mut m, order, some(String(key)), none)
+    return gone
+}
+
+// `Dynamic.set`, `NbtOps.mergeToMap`: `m` a copy with `value` put at `key`.
+fn copied_with(m: mut JavaHashMap<String, Tag>, key: str, value: own Tag) {
+    let order = keys_of(m)
+    _ = m.remove(key)
+    copied_as(mut m, order, some(String(key)), some(value))
 }
 
 // `ItemStackData`: the item's ID, what's left of its tag, and its components so far.
@@ -5006,12 +5078,28 @@ struct Stack {
 }
 
 impl Stack {
+    // `removeTag`: the tag a copy without it (CAL-773).
     fn take(mut self, key: str) -> Tag? {
-        return self.tag.remove(key)
+        return copied_without(mut self.tag, key)
     }
 
+    // `setComponent`: the components a copy with it (CAL-773).
     fn set(mut self, component: str, value: own Tag) {
-        self.components.insert(String(component), value)
+        copied_with(mut self.components, component, value)
+    }
+
+    // `fixSubTag`'s read of the sub-tag `key`, out of the tag till `put_sub` puts what's left of
+    // it back, with the tag's keys as they were for it.
+    fn take_sub(mut self, key: str) -> (Tag?, List<String>) {
+        let order = keys_of(self.tag)
+        return (self.tag.remove(key), order)
+    }
+
+    // What `fixSubTag` leaves of the sub-tag `key`: the tag a copy with it, `set`, where it's
+    // `left`, or without it, `remove`, where it's none, as the tag was before `take_sub`
+    // (CAL-773).
+    fn put_sub(mut self, order: List<String>, key: str, left: own Tag?) {
+        copied_as(mut self.tag, order, some(String(key)), left)
     }
 
     // `moveTagToComponent` with a default: moved unless it's the default.
@@ -5029,10 +5117,10 @@ impl Stack {
         }
     }
 
-    // `moveTagInto`: the tag's value at `key` put in `target` at `to`.
+    // `moveTagInto`: the tag's value at `key` put in `target` at `to`, a copy (CAL-773).
     fn move_into(mut self, key: str, target: mut JavaHashMap<String, Tag>, to: str) {
         if let v = self.take(key) {
-            target.insert(String(to), v)
+            copied_with(mut target, to, v)
         }
     }
 
@@ -5041,15 +5129,14 @@ impl Stack {
     }
 }
 
-// What `fixSubTag` leaves of a sub-tag: back in the tag, unless it's an empty map.
-fn keep_unless_empty(s: mut Stack, key: str, left: own Tag) {
+// What `fixSubTag` leaves of a sub-tag: back in the tag as it was for it, unless it's an empty
+// map, `put_sub`.
+fn keep_unless_empty(s: mut Stack, order: List<String>, key: str, left: own Tag) {
     let empty = match left {
         Tag.Compound(m) => m.is_empty(),
         _ => false,
     }
-    if not empty {
-        s.tag.insert(String(key), left)
-    }
+    s.put_sub(order, key, if empty { none } else { some(left) })
 }
 
 // `fixFireworkExplosion`: its type as a shape's name, and its fields' new names.
@@ -5125,27 +5212,23 @@ fn fix_item_stack(s: mut Stack) {
         s.set("minecraft:block_state", block_state_tag(bst))
     }
     s.move_to("EntityTag", "minecraft:entity_data")
-    // `fixSubTag("BlockEntityTag", false, ...)`.
-    if s.tag.contains("BlockEntityTag") {
-        match s.tag.remove("BlockEntityTag") {
-            some(Tag.Compound(b)) => {
-                let inner_id = namespaced(string_at(b, "id") ?? String())
-                var be = b
-                block_entity_tag(mut s, mut be, inner_id)
-                var without_id = be.copy()
-                _ = without_id.remove("id")
-                // Calcite's mark on a block entity its schema didn't read isn't vanilla's data.
-                _ = without_id.remove(UNREAD)
-                let kept = if without_id.is_empty() { without_id } else { be }
-                if not kept.is_empty() {
-                    s.tag.insert(String("BlockEntityTag"), Tag.Compound(kept))
-                }
-            },
-            some(other) => {
-                s.tag.insert(String("BlockEntityTag"), other)
-            },
-            none => {},
-        }
+    // `fixSubTag("BlockEntityTag", false, ...)`: the tag a copy with what's left of it, or without
+    // it, as it is where it isn't there (CAL-773).
+    let (entity_tag, entity_tag_order) = s.take_sub("BlockEntityTag")
+    match entity_tag {
+        some(Tag.Compound(b)) => {
+            let inner_id = namespaced(string_at(b, "id") ?? String())
+            var be = b
+            block_entity_tag(mut s, mut be, inner_id)
+            var without_id = be.copy()
+            _ = without_id.remove("id")
+            // Calcite's mark on a block entity its schema didn't read isn't vanilla's data.
+            _ = without_id.remove(UNREAD)
+            let kept = if without_id.is_empty() { without_id } else { be }
+            s.put_sub(entity_tag_order, "BlockEntityTag", if kept.is_empty() { none } else { some(Tag.Compound(kept)) })
+        },
+        some(other) => s.put_sub(entity_tag_order, "BlockEntityTag", some(other)),
+        none => s.put_sub(entity_tag_order, "BlockEntityTag", none),
     }
     s.move_to("BlockEntityTag", "minecraft:block_entity_data")
     if let u = s.take("Unbreakable") {
@@ -5161,10 +5244,12 @@ fn fix_item_stack(s: mut Stack) {
     if s.is("minecraft:enchanted_book") {
         enchantments(mut s, "StoredEnchantments", "minecraft:stored_enchantments", (hide & 32) != 0)
     }
-    // `fixSubTag("display", false, ...)`.
+    // `fixSubTag("display", false, ...)`, the tag a copy with what's left of it or without it
+    // (CAL-773).
     var display = JavaHashMap<String, Tag>()
     var display_other: Tag? = none
-    match s.tag.remove("display") {
+    let (display_read, display_order) = s.take_sub("display")
+    match display_read {
         some(Tag.Compound(d)) => display = d,
         some(other) => display_other = some(other),
         none => {},
@@ -5174,12 +5259,10 @@ fn fix_item_stack(s: mut Stack) {
         // the hidden dye's flag still makes a colour.
         var nothing = JavaHashMap<String, Tag>()
         fix_display(mut s, mut nothing, hide)
-        s.tag.insert(String("display"), other)
+        s.put_sub(display_order, "display", some(other))
     } else {
         fix_display(mut s, mut display, hide)
-        if not display.is_empty() {
-            s.tag.insert(String("display"), Tag.Compound(display))
-        }
+        s.put_sub(display_order, "display", if display.is_empty() { none } else { some(Tag.Compound(display)) })
     }
     predicates(mut s, "CanDestroy", "minecraft:can_break", (hide & 8) != 0)
     predicates(mut s, "CanPlaceOn", "minecraft:can_place_on", (hide & 16) != 0)
@@ -5273,14 +5356,16 @@ fn fix_item_stack(s: mut Stack) {
     if s.is("minecraft:firework_rocket") {
         // `fixSubTag("Fireworks", true, ...)`: its explosions and flight as `fireworks`, what's
         // left kept in the tag unless it's an empty map.
-        if let fireworks = s.take("Fireworks") {
+        let (fireworks_read, fireworks_order) = s.take_sub("Fireworks")
+        if let fireworks = fireworks_read {
             var explosions = List<Tag>()
             var flight = 0
             var left = fireworks.copy()
             match fireworks {
                 Tag.Compound(f) => {
                     var fc = f
-                    match fc.remove("Explosions") {
+                    // `remove("Explosions").remove("Flight")`, each a copy (CAL-773).
+                    match copied_without(mut fc, "Explosions") {
                         some(Tag.List(list)) => {
                             for e in list {
                                 explosions.push(firework_explosion(e.copy()))
@@ -5288,7 +5373,7 @@ fn fix_item_stack(s: mut Stack) {
                         },
                         _ => {},
                     }
-                    if let v = fc.remove("Flight") {
+                    if let v = copied_without(mut fc, "Flight") {
                         flight = v.number_int() ?? 0
                     }
                     left = Tag.Compound(fc)
@@ -5299,23 +5384,24 @@ fn fix_item_stack(s: mut Stack) {
             comp.insert(String("explosions"), Tag.List(explosions))
             comp.insert(String("flight_duration"), Tag.Byte(i8.wrap(flight)))
             s.set("minecraft:fireworks", Tag.Compound(comp))
-            keep_unless_empty(mut s, "Fireworks", left)
+            keep_unless_empty(mut s, fireworks_order, "Fireworks", left)
         }
     }
     if s.is("minecraft:firework_star") {
-        if let explosion = s.take("Explosion") {
+        let (explosion_read, explosion_order) = s.take_sub("Explosion")
+        if let explosion = explosion_read {
             s.set("minecraft:firework_explosion", firework_explosion(explosion.copy()))
             let left = match explosion {
                 Tag.Compound(e) => {
                     var ec = e
                     for key in ["Type", "Colors", "FadeColors", "Trail", "Flicker"] {
-                        _ = ec.remove(key)
+                        _ = copied_without(mut ec, key)
                     }
                     Tag.Compound(ec)
                 },
                 other => other,
             }
-            keep_unless_empty(mut s, "Explosion", left)
+            keep_unless_empty(mut s, explosion_order, "Explosion", left)
         }
     }
     if s.is("minecraft:player_head") {

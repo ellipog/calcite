@@ -151,9 +151,29 @@ pub struct Stored {
 }
 
 /// The chunk's bytes, uncompressed, from what `read_stored` read, as `getChunkDataInputStream`
-/// gives them: none if its place or its compression is wrong, with what `lines` says. It reads
-/// nothing from the disk, so a log of `stored` gives the same each time.
+/// gives them: none if its place or its compression is wrong, with what `lines` says; what its
+/// stream fails with, wherever it fails. It reads nothing from the disk, so a log of `stored`
+/// gives the same each time.
 pub fn unpack(pos: ChunkPos, stored: Stored, lines: mut List<Entry>) -> List<u8>? ! ReadError {
+    let u = try unpack_cut(pos, stored, mut lines) else return none
+    if let e = u.cut {
+        fail e.copy()
+    }
+    return some(u.bytes)
+}
+
+/// A chunk's bytes as `unpack_cut` gives them: as far as its stream inflated, and what the stream
+/// fails with after them, if it does, which vanilla's reader meets only where it asks for more
+/// than inflated, as `FastBufferedInputStream` fills from the `InflaterInputStream` (CAL-779).
+pub struct Unpacked {
+    pub bytes: List<u8>
+    pub cut: ReadError?
+}
+
+/// `unpack`, but where the stream ends early, or a gzip stream's trailer is wrong, which it
+/// reads only past its data, `GZIPInputStream.readTrailer`, the bytes it gave before that, with
+/// what it fails with, for the reader to meet as it gets there (CAL-779).
+pub fn unpack_cut(pos: ChunkPos, stored: Stored, lines: mut List<Entry>) -> Unpacked? ! ReadError {
     if stored.sectors.len() < 5 {
         lines.push(Entry.error("Chunk {show(pos)} header is truncated: expected {stored.length} but read {stored.sectors.len()}"))
         return none
@@ -637,8 +657,9 @@ impl RegionFile {
 }
 
 // The bytes from `from` to `to` uncompressed by the compression with ID `id`, as
-// `createChunkInputStream` reads them.
-fn uncompress(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usize, lines: mut List<Entry>) -> List<u8>? ! ReadError {
+// `createChunkInputStream` reads them, those before an early end kept with what it fails with
+// (CAL-779).
+fn uncompress(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usize, lines: mut List<Entry>) -> Unpacked? ! ReadError {
     if id == 127 {
         // Vanilla reads the compression's name, with `readUTF`, and reads no further.
         if to - from < 2 {
@@ -664,16 +685,22 @@ fn uncompress(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usize, li
     }
     let limit: usize = 2147483648
     var out = List<u8>()
+    var cut: ReadError? = none
     match compression {
         // A stream that wants a dictionary ends where it asks, as `InflaterInputStream` ends it.
+        // One that ends early fails where its reader asks for more than it gave, `fill`, as does
+        // a gzip stream's trailer, which is read past its data.
         Compression.Gzip => match zlib_decompress(bytes, from, to, Format.Gzip, limit, mut out) {
             ok(_) => {},
             err(ZipError.Dictionary) => {},
+            err(ZipError.Truncated) => cut = some(zip_error(ZipError.Truncated, true)),
+            err(ZipError.Checksum) => cut = some(zip_error(ZipError.Checksum, true)),
             err(e) => fail zip_error(e, true),
         },
         Compression.Deflate => match zlib_decompress(bytes, from, to, Format.Zlib, limit, mut out) {
             ok(_) => {},
             err(ZipError.Dictionary) => {},
+            err(ZipError.Truncated) => cut = some(zip_error(ZipError.Truncated, false)),
             err(e) => fail zip_error(e, false),
         },
         Compression.Stored => {
@@ -688,7 +715,7 @@ fn uncompress(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usize, li
             err(_) => fail ReadError { exception: String("IOException"), message: String("Stream is corrupted") },
         },
     }
-    return some(out)
+    return some(Unpacked { bytes: out, cut: cut })
 }
 
 fn zip_error(e: ZipError, gzip: bool) -> ReadError {
