@@ -4,7 +4,8 @@
 /// load and finds none of them adds `UNKNOWN`'s ticket at the chunk at the status's level,
 /// `getChunkFutureMainThread`, full or not, so the block reads of a tick keep the chunks they
 /// read loaded a tick or two after; one that may not load only remembers the chunk, and so does
-/// `getChunkNow` where it's full. `clearCache` forgets them all.
+/// `getChunkNow` where it's full. A read that finds a chunk among them gets what was remembered,
+/// a chunk or none, until `clearCache` forgets them all (CAL-873).
 ///
 /// The level's reads read it through `self` alone, as vanilla's do through a `final` field, so
 /// it keeps its slots in a buffer of its own that it writes through a pointer, and the tickets
@@ -35,7 +36,19 @@ pub fn read_level(status: i64) -> i32 {
     return 33
 }
 
-// The buffer's layout: 4 chunks' packed positions, their statuses, whether each was there,
+/// What a slot holds, `lastChunk`: none, the null a read that doesn't load remembers where the
+/// chunk isn't there.
+pub const HELD_NONE: i64 = 0
+/// The chunk, there as it was asked for.
+pub const HELD_CHUNK: i64 = 1
+/// A chunk a read that loads asked for where it wasn't there yet. Vanilla's `getChunk` waits for
+/// it and remembers it loaded; here its ticket waits for the distance manager, so whether it's
+/// there is as it is when it's read again.
+pub const HELD_LOADING: i64 = 2
+/// No slot has the chunk with that status, or the cache is set aside.
+pub const NOT_HELD: i64 = -1
+
+// The buffer's layout: 4 chunks' packed positions, their statuses, what each holds,
 // then how many tickets wait, whether a path's search has the cache aside, and the waiting
 // tickets, each a position and a level.
 const SLOTS: usize = 4
@@ -95,8 +108,8 @@ impl ChunkReads {
     }
 
     /// Whether `getChunk(x, z, status, load)` for the chunk packed in `k` finds it among the 4,
-    /// with that status, and there or not wanted loaded; or the cache is `aside`, so nothing's
-    /// asked of it.
+    /// with that status, and holding a chunk, `HELD_CHUNK` or `HELD_LOADING`, or not wanted
+    /// loaded; or the cache is `aside`, so nothing's asked of it.
     pub fn hit(self, k: i64, status: i64, load: bool) -> bool {
         unsafe {
             if self.p.add(ASIDE_AT).read() != 0 {
@@ -114,12 +127,32 @@ impl ChunkReads {
     }
 
     /// What `getChunk` does where it doesn't `hit`: where `load`, `UNKNOWN`'s ticket at the
-    /// chunk waits; then it's remembered first, `there` or not.
+    /// chunk waits; then it's remembered first: the chunk where it's `there`, else, where `load`,
+    /// the chunk vanilla's read waits for, `HELD_LOADING`, and none where it doesn't load.
     pub fn miss(self, k: i64, status: i64, there: bool, load: bool) {
         if load {
             self.wait(k, read_level(status))
         }
-        self.store(k, status, there)
+        let held = if there { HELD_CHUNK } else if load { HELD_LOADING } else { HELD_NONE }
+        self.store(k, status, held)
+    }
+
+    /// What `getChunk(x, z, status, false)`, and `getChunkNow` for `FULL`, hand back from the 4
+    /// for the chunk packed in `k`: what the newest slot with it and that status holds,
+    /// `HELD_NONE`, `HELD_CHUNK` or `HELD_LOADING`, or `NOT_HELD` where none has it or the cache
+    /// is aside (CAL-873).
+    pub fn held(self, k: i64, status: i64) -> i64 {
+        unsafe {
+            if self.p.add(ASIDE_AT).read() != 0 {
+                return NOT_HELD
+            }
+            for i in 0..SLOTS {
+                if self.p.add(i).read() == k and self.p.add(STATUS_AT + i).read() == status {
+                    return self.p.add(THERE_AT + i).read()
+                }
+            }
+        }
+        return NOT_HELD
     }
 
     /// Sets the cache aside, or takes it back, as a path's search reads its own copies of the
@@ -145,12 +178,12 @@ impl ChunkReads {
             }
         }
         if full {
-            self.store(k, READ_FULL, true)
+            self.store(k, READ_FULL, HELD_CHUNK)
         }
     }
 
     // `storeInCache`: the others moved down a slot, the last forgotten, and `k` first.
-    fn store(self, k: i64, status: i64, there: bool) {
+    fn store(self, k: i64, status: i64, held: i64) {
         unsafe {
             var i = SLOTS - 1
             while i > 0 {
@@ -161,7 +194,7 @@ impl ChunkReads {
             }
             self.p.write(k)
             self.p.add(STATUS_AT).write(status)
-            self.p.add(THERE_AT).write(if there { 1 } else { 0 })
+            self.p.add(THERE_AT).write(held)
         }
     }
 

@@ -143,7 +143,7 @@ import world.orientation.{Orientation, initial_orientation as initial_orientatio
 import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{respawn_pos, respawn_pos_in_cave, standing_y}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
-import world.chunk_reads.{ChunkReads, READ_BIOMES, READ_FULL, READ_STARTS, READ_STRUCTURES}
+import world.chunk_reads.{ChunkReads, HELD_CHUNK, HELD_NONE, NOT_HELD, READ_BIOMES, READ_FULL, READ_STARTS, READ_STRUCTURES}
 import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick}
 import world.tnt.{DEFAULT_FUSE, short_fuse}
 import worldgen.signals.{best_neighbour_signal, is_source, weak_of}
@@ -6488,29 +6488,42 @@ impl Level {
 
     /// `getChunk(x, z, FULL, false)` on the server's thread at the chunk `pos`, as collisions
     /// and an entity's fluids read it, `getChunkForCollisions` and `hasFluidAndLoaded`: it's
-    /// remembered without a ticket (CAL-525). Whether it's full.
+    /// remembered without a ticket (CAL-525). Whether it hands back a chunk: where it's one of
+    /// the 4, what was remembered until `clearCache`, so one remembered as none stays none in a
+    /// tick it comes to be full in, and one remembered full stays so (CAL-873); else whether it's
+    /// full.
     pub fn peek_chunk(self, pos: ChunkPos) -> bool {
+        if self.region != none {
+            return self.full(pos)
+        }
+        let k = pos.pack()
+        let held = self.asked_chunks.held(k, READ_FULL)
+        if held == HELD_NONE {
+            return false
+        }
+        if held == HELD_CHUNK {
+            return true
+        }
         let full = self.full(pos)
-        if self.region == none {
-            let k = pos.pack()
-            if not self.asked_chunks.hit(k, READ_FULL, false) {
-                self.asked_chunks.miss(k, READ_FULL, full, false)
-            }
+        if held == NOT_HELD and not self.asked_chunks.hit(k, READ_FULL, false) {
+            self.asked_chunks.miss(k, READ_FULL, full, false)
         }
         return full
     }
 
     /// `peek_chunk` of the block at x, y, z's chunk, without asking whether it's full where
-    /// it's one of the 4 (CAL-525).
-    fn peek_block_chunk(self, x: i32, z: i32) {
+    /// it's one of the 4 (CAL-525). False where the 4 hand back none for it (CAL-873).
+    fn peek_block_chunk(self, x: i32, z: i32) -> bool {
         if self.region != none {
-            return
+            return true
         }
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
         let k = pos.pack()
-        if not self.asked_chunks.hit(k, READ_FULL, false) {
+        let held = self.asked_chunks.held(k, READ_FULL)
+        if held == NOT_HELD and not self.asked_chunks.hit(k, READ_FULL, false) {
             self.asked_chunks.miss(k, READ_FULL, self.full(pos), false)
         }
+        return held != HELD_NONE
     }
 
     /// `Level.getNoiseBiome`'s ask of the server's chunk cache for the chunk of the quart at
@@ -6527,11 +6540,23 @@ impl Level {
     }
 
     /// `getChunkNow` on the server's thread at the chunk `pos`: a full one's remembered for
-    /// `FULL` (CAL-525). Whether it's full.
+    /// `FULL` (CAL-525). Whether it hands back a chunk: where it's one of the 4 asked for `FULL`,
+    /// what was remembered until `clearCache` (CAL-873); else whether it's full.
     pub fn chunk_now(self, pos: ChunkPos) -> bool {
+        if self.region != none {
+            return self.full(pos)
+        }
+        let k = pos.pack()
+        let held = self.asked_chunks.held(k, READ_FULL)
+        if held == HELD_NONE {
+            return false
+        }
+        if held == HELD_CHUNK {
+            return true
+        }
         let full = self.full(pos)
-        if self.region == none {
-            self.asked_chunks.now(pos.pack(), full)
+        if held == NOT_HELD {
+            self.asked_chunks.now(k, full)
         }
         return full
     }
@@ -13459,9 +13484,12 @@ impl CollisionBlocks for Level {
     }
 
     // A collision's read, `BlockCollisions`, of a chunk asked for by `getChunkForCollisions`,
-    // which remembers it without a ticket (CAL-525).
+    // which remembers it without a ticket (CAL-525); none where the cache hands back none for
+    // it (CAL-873).
     fn swept_state(self, x: i32, y: i32, z: i32) -> u32? {
-        self.peek_block_chunk(x, z)
+        if not self.peek_block_chunk(x, z) {
+            return none
+        }
         return self.state_here(x, y, z)
     }
 
@@ -13470,17 +13498,16 @@ impl CollisionBlocks for Level {
         return self.state_here(x, y, z) != none
     }
 
-    // `getChunkNow`, which remembers a full chunk (CAL-525).
+    // `getChunkNow`, which remembers a full chunk (CAL-525), and hands back what the cache
+    // remembered (CAL-873).
     fn now_at(self, x: i32, y: i32, z: i32) -> bool {
-        _ = self.chunk_now(ChunkPos { x: x >> 4, z: z >> 4 })
-        return self.state_here(x, y, z) != none
+        return self.chunk_now(ChunkPos { x: x >> 4, z: z >> 4 }) and self.state_here(x, y, z) != none
     }
 
     // `hasFluidAndLoaded`'s `getChunk(x, z, FULL, false)`, which remembers it without a ticket
-    // (CAL-525).
+    // (CAL-525), and hands back what the cache remembered (CAL-873).
     fn peek_loaded(self, cx: i32, cz: i32, y: i32) -> bool {
-        _ = self.peek_chunk(ChunkPos { x: cx, z: cz })
-        return self.state_here(cx * 16, y, cz * 16) != none
+        return self.peek_chunk(ChunkPos { x: cx, z: cz }) and self.state_here(cx * 16, y, cz * 16) != none
     }
 
     // `PathNavigationRegion`'s `getChunkNow` of each chunk, x then z (CAL-525).
