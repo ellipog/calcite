@@ -590,6 +590,14 @@ pub fn front_across(states: StateCodec, state: u32) -> bool? {
 /// jigsaw's joint defaults by: an error for a type or a field Calcite doesn't load yet, with what
 /// it is, and for an item without `items`.
 pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?, across: bool?) -> JavaHashMap<String, Tag> ! String {
+    var problems = List<String>()
+    return try loaded_reporting(kind, data, items, across, mut problems)
+}
+
+/// `loaded`, with the problems its `TagValueInput` reports put in `problems`, each as its
+/// `description` gives it (CAL-844): so far an item of a container's `Items`, or of a field that's
+/// one stack, that doesn't read whole, and `Items` that isn't a list.
+pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?, across: bool?, problems: mut List<String>) -> JavaHashMap<String, Tag> ! String {
     var t = fresh(kind) else fail "a {kind} loaded from data"
     let crafter = kind == "minecraft:crafter"
     if container(kind) or crafter or kind == "minecraft:decorated_pot" or kind == "minecraft:brushable_block" {
@@ -623,7 +631,7 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
                 t.insert("LootTableSeed", Tag.Long(seed))
             }
         } else if container(kind) or crafter {
-            let kept = try container_items(data, slots_of(kind), items)
+            let kept = try container_items(data, slots_of(kind), items, mut problems)
             if kept.is_empty() and kind == "minecraft:shulker_box" {
                 _ = t.remove("Items")
             } else {
@@ -631,7 +639,7 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
             }
         } else if data.contains("item") {
             // A pot's or a brushable block's one item, `ItemStack.CODEC`.
-            if let stack = try item_stack(data["item"], items) {
+            if let stack = try field_stack(data, "item", items, mut problems) {
                 t.insert("item", stack)
             }
         }
@@ -658,7 +666,7 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
         return t
     }
     if furnace(kind) {
-        t.insert("Items", Tag.List(try container_items(data, 3, items)))
+        t.insert("Items", Tag.List(try container_items(data, 3, items, mut problems)))
         for key in ["cooking_time_spent", "cooking_total_time", "lit_time_remaining", "lit_total_time"] {
             t.insert(String(key), Tag.Int(int_or(data, key, 0)))
         }
@@ -669,7 +677,7 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
         return t
     }
     if kind == "minecraft:campfire" {
-        t.insert("Items", Tag.List(try container_items(data, 4, items)))
+        t.insert("Items", Tag.List(try container_items(data, 4, items, mut problems)))
         for key in ["CookingTimes", "CookingTotalTimes"] {
             var four: List<i32> = [0, 0, 0, 0]
             if data.contains(key) {
@@ -687,7 +695,7 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
         return t
     }
     if kind == "minecraft:brewing_stand" {
-        t.insert("Items", Tag.List(try container_items(data, 5, items)))
+        t.insert("Items", Tag.List(try container_items(data, 5, items, mut problems)))
         t.insert("BrewTime", Tag.Int(int_or(data, "BrewTime", 0)))
         t.insert("total_brew_time", Tag.Int(int_or(data, "total_brew_time", 400)))
         t.insert("Fuel", Tag.Int(int_or(data, "Fuel", 0)))
@@ -748,7 +756,7 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
         // The record `ItemStack.CODEC` reads, and how long its song has played, kept only for a
         // record with a song, `JukeboxSong.fromStack`: its `jukebox_playable`.
         if data.contains("RecordItem") {
-            if let record = try item_stack(data["RecordItem"], items) {
+            if let record = try field_stack(data, "RecordItem", items, mut problems) {
                 let song = has_component(record, "minecraft:jukebox_playable", items)
                 t.insert("RecordItem", record)
                 if song and data.contains("ticks_since_song_started") {
@@ -824,12 +832,12 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
         return t
     }
     if kind == "minecraft:chiseled_bookshelf" {
-        t.insert("Items", Tag.List(try container_items(data, 6, items)))
+        t.insert("Items", Tag.List(try container_items(data, 6, items, mut problems)))
         t.insert("last_interacted_slot", Tag.Int(int_or(data, "last_interacted_slot", -1)))
         return t
     }
     if kind == "minecraft:shelf" {
-        t.insert("Items", Tag.List(try container_items(data, 3, items)))
+        t.insert("Items", Tag.List(try container_items(data, 3, items, mut problems)))
         t.insert("align_items_to_bottom", flag(bool_or(data, "align_items_to_bottom", false)))
         return t
     }
@@ -958,7 +966,7 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
         // chunk that's generating, with no level; and the page `Mth.clamp`ed to the book's
         // pages, which is -1 for a book with none.
         if data.contains("Book") {
-            let read = try item_stack(data["Book"], items)
+            let read = try field_stack(data, "Book", items, mut problems)
             let book = read else return t
             let pages = page_count(book, items)
             t.insert("Book", book)
@@ -1168,8 +1176,10 @@ fn slots_of(kind: String) -> usize {
 // The items `ContainerHelper.loadAllItems` loads into `size` slots and `saveAllItems` saves:
 // each of `Items` that `ItemStackWithSlot.CODEC` reads, or reads in part, in its slot where
 // that's one of the container's, a later one over an earlier, written in the slots' order;
-// none where `Items` isn't a list.
-fn container_items(data: JavaHashMap<String, Tag>, size: usize, items: Shared<ItemCodecs>?) -> List<Tag> ! String {
+// none where `Items` isn't a list. What doesn't read whole is reported in `problems` as
+// `TagValueInput` reports it, `DecodeFromListFailedProblem`, and `Items` that isn't a list,
+// `UnexpectedTypeProblem` (CAL-844).
+fn container_items(data: JavaHashMap<String, Tag>, size: usize, items: Shared<ItemCodecs>?, problems: mut List<String>) -> List<Tag> ! String {
     var slots = List<Tag?>()
     for _ in 0..size {
         slots.push(none)
@@ -1177,8 +1187,12 @@ fn container_items(data: JavaHashMap<String, Tag>, size: usize, items: Shared<It
     if data.contains("Items") {
         match data["Items"] {
             Tag.List(l) => {
-                for each in l {
-                    let got = try read_with(each, items, Kind.Slotted)
+                for i in 0..l.len() {
+                    let c = items else fail String("an item, which Calcite reads only with the registries")
+                    let (got, error) = c.value.slotted_reporting(l[i].copy())
+                    if let e = error {
+                        problems.push("Failed to decode value '{l[i].to_snbt()}' from field 'Items' at index {i}': {e}")
+                    }
                     let read = got else continue
                     let slot = match read {
                         Tag.Compound(m) => match m["Slot"] {
@@ -1192,7 +1206,7 @@ fn container_items(data: JavaHashMap<String, Tag>, size: usize, items: Shared<It
                     }
                 }
             },
-            _ => {},
+            other => problems.push("Expected field 'Items' to contain value of type LIST, but got {other.type_name()}"),
         }
     }
     var out = List<Tag>()
@@ -1830,4 +1844,19 @@ fn recipes_used(data: JavaHashMap<String, Tag>) -> Tag {
         }
     }
     return Tag.Compound(out)
+}
+
+// The stack `ItemStack.CODEC` reads of `data`'s field `name`, written back, its partial value
+// too, as `TagValueInput.read` takes it; what doesn't read whole reported in `problems`,
+// `DecodeFromFieldFailedProblem` (CAL-844). None where it isn't there or nothing reads.
+fn field_stack(data: JavaHashMap<String, Tag>, name: str, items: Shared<ItemCodecs>?, problems: mut List<String>) -> Tag? ! String {
+    if not data.contains(name) {
+        return none
+    }
+    let c = items else fail String("an item, which Calcite reads only with the registries")
+    let (got, error) = c.value.stack_reporting(data[name].copy())
+    if let e = error {
+        problems.push("Failed to decode value '{data[name].to_snbt()}' from field '{name}': {e}")
+    }
+    return got
 }
