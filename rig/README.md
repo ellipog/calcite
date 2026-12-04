@@ -1131,6 +1131,8 @@ The `shulker-border`, `chicken-lay`, `puffer-team`, `squid-away` and `mob-pickup
 
 The `looting-shot` configuration is `end`'s world with a pack of `rig:plunder`, a main hand's whose `equipment_drops` sets a slot's chance to 1 where a player's the attacker (CAL-864). At midnight the bot, a sword of `rig:plunder` in its main hand, shoots a zombie of 1 health holding an iron shovel of chance 0.001 with a bow from its off hand, and the shovel drops.
 
+The `rocket-unsigned` configuration is `end`'s world (CAL-865): the bot launches a firework rocket of `flight_duration` 200, kept as a byte and read unsigned, which flies on, and asks whether it flies 100 or more.
+
 ## The round trip
 
 ```sh
