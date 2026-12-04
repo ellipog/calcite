@@ -247,7 +247,7 @@ import world.raids.{RaidView, LOSS, MAX_OMEN, ONGOING, PRE_RAID_TICKS, Raid, Rai
 import world.stopwatches.{Watch, stopwatches_id}
 import world.scoreboard.{ALLY_TAME, Allegiance, Change, Objective, RULE_ALWAYS, RULE_OTHER_TEAMS, RULE_OWN_TEAM, ScoreSent, Team, collision_name, color_name, color_rgb, format_on_wire, read_only, saved_id as scoreboard_id, slot_name, team_pushes, visibility_name}
 import world.random_ticks.{TickPlace, Viewer}
-import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancements}
+import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancements, TimeOffsets}
 import world.recipes.{RecipeBook, Recipes, Stonecutting}
 import world.sources.{hook_placed, lectern_page, take_lectern_book, turn_lectern_page}
 import world.spawners.{SpawnerPlayer, SpawnerView, Spawners, patrol_offset, trader_id}
@@ -4608,8 +4608,8 @@ impl Network {
         // Then their advancements, `PlayerAdvancements.save` (CAL-164).
         if let a = self.world.advancements {
             if let files = self.progress_files {
-                let offset = unsafe { self.clock.local_offset() }
-                let members = con.player.advancements.to_json(a.value, offset)
+                // Each time at the local offset of its own moment (CAL-755).
+                let members = con.player.advancements.to_json(a.value, TimeOffsets.Local)
                 saving.save(Save.Progress(files.copy(), files.file(p.id.to_string()), members))
             }
         }
@@ -7633,7 +7633,7 @@ impl Network {
     fn give_slot_effect(mut self, slot: usize, e: ActiveEffect) {
         let held = self.connections[slot].take() else return
         var con = held
-        _ = self.effect_player(mut con, e)
+        _ = self.effect_player(mut con, e, none)
         self.connections[slot] = some(con)
     }
 
@@ -9156,7 +9156,7 @@ impl Network {
                 let near = self.pulse_slots(d, p)
                 for e in pulse_effects(p) {
                     if first {
-                        _ = self.effect_player(mut con, e.copy())
+                        _ = self.effect_player(mut con, e.copy(), none)
                     }
                     for i in near.copy() {
                         self.give_slot_effect(i, e.copy())
@@ -12946,29 +12946,108 @@ impl Network {
         self.award_all(mut con, matched)
     }
 
-    // `CriteriaTriggers.EFFECTS_CHANGED.trigger` for the player, their effects changed (CAL-164):
-    // each criterion listening whose `effects` hold of their effects as they are now and whose
-    // player's condition holds, awarded. The entity an effect came from isn't known yet, so a
-    // criterion with a `source` doesn't hold, as of an effect from nothing.
-    fn effects_changed(mut self, con: mut Connection) {
+    // `CriteriaTriggers.EFFECTS_CHANGED.trigger(player, source)` for the player, their effects
+    // changed to `effects` (CAL-164): each criterion listening whose `effects` hold of those,
+    // whose `source` holds of what criteria read of the entity the change came from,
+    // `EntityPredicate.createContext(player, source)`, never where it came from none (CAL-755),
+    // and whose player's condition holds, awarded. Their effects are read as they were as the
+    // change was made, as vanilla fires it then, by the player's condition too, and as they are
+    // again for the awards.
+    fn effects_changed(mut self, con: mut Connection, effects: List<ActiveEffect>, source: LootEntity?) {
         let listening = con.player.advancements.listening(String("minecraft:effects_changed"))
         if listening.is_empty() {
             return
         }
+        let now = con.player.effects.list.copy()
+        con.player.effects.list = effects.copy()
         var matched = List<Listener>()
         for (key, conditions) in listening {
             let wanted = field_of(conditions, "effects")
             if wanted != Tag.End and not effects_hold(con.player.effects, wanted) {
                 continue
             }
-            if field_of(conditions, "source") != Tag.End {
-                continue
+            let from = field_of(conditions, "source")
+            if from != Tag.End {
+                let e = source else continue
+                if not self.entity_condition(con, from, e.copy()) {
+                    continue
+                }
             }
             if self.player_holds(con, conditions) {
                 matched.push(key.copy())
             }
         }
+        con.player.effects.list = now
         self.award_all(mut con, matched)
+    }
+
+    // What a criterion's `source` reads of the entity `id` of the level `d` that an effect the
+    // player `con` is given comes from, where they listen for it (CAL-755): a player as
+    // `entity_looted` reads them, else any entity of the level, `level_looted`; none where it isn't
+    // there.
+    fn effect_source(mut self, d: usize, id: i32, con: Connection) -> LootEntity? {
+        if not wants_effect_source(con) {
+            return none
+        }
+        if id == con.player.entity_id or self.slot_of_entity(id) != none {
+            return self.entity_looted(d, id, con)
+        }
+        if d >= self.entities.len() or self.entities[d] == none {
+            return none
+        }
+        let es = self.take_entities(d)
+        let out = level_looted(es.list, id)
+        self.put_entities(d, es)
+        return out
+    }
+
+    // `effect_source` of the entity of the command source `source`, `getEntity`, for the player in
+    // the slot `slot`, `con`, out of it (CAL-755): them where they're running it, another player,
+    // or another entity; none where it has none.
+    fn command_effect_source(mut self, source: Source, slot: usize, con: Connection) -> LootEntity? {
+        if not wants_effect_source(con) {
+            return none
+        }
+        if let s = source.entity {
+            if s == slot {
+                return self.entity_looted(con.player.dim, con.player.entity_id, con)
+            }
+            let (od, oid) = match self.connections[s] {
+                some(other) => (other.player.dim, other.player.entity_id),
+                none => return none,
+            }
+            return self.entity_looted(od, oid, con)
+        }
+        if let (od, oid) = source.other {
+            return self.effect_source(od, oid, con)
+        }
+        return none
+    }
+
+    // `effect_source` of the entity `id` of the level `d`, whose entities `list` are lent out
+    // (CAL-755): a player as `entity_looted` reads them, else any entity of `list` as loot reads
+    // it, `loot_entity_of`; none where it isn't there.
+    fn effect_source_in(mut self, d: usize, list: Entities, id: i32, con: Connection) -> LootEntity? {
+        if not wants_effect_source(con) {
+            return none
+        }
+        if id == con.player.entity_id or self.slot_of_entity(id) != none {
+            return self.entity_looted(d, id, con)
+        }
+        return level_looted(list, id)
+    }
+
+    // `effect_source_in` of the entity a projectile `id` doses with, `getEffectSource` (CAL-755):
+    // its owner, `owner`, where it has one, else itself, as loot reads it where it's still among
+    // `list`, else as it was as it hit, `gone`.
+    fn thrown_effect_source(mut self, d: usize, list: Entities, owner: i32?, id: i32, gone: own LootEntity, con: Connection) -> LootEntity? {
+        if not wants_effect_source(con) {
+            return none
+        }
+        if let o = owner {
+            return self.effect_source_in(d, list, o, con)
+        }
+        return some(level_looted(list, id) ?? gone)
     }
 
     // `CriteriaTriggers.LEVITATION.trigger` for the player, levitating for `ticks` since they were
@@ -13349,7 +13428,7 @@ impl Network {
             return
         }
         let lf = self.living_facts.take() else return
-        _ = self.give_effect(mut con, lf, ActiveEffect.new(WITHER, 40, 0))
+        _ = self.give_effect(mut con, lf, ActiveEffect.new(WITHER, 40, 0), none)
         self.living_facts = some(lf)
     }
 
@@ -13848,6 +13927,22 @@ impl Network {
             // `player_interacted_with_entity` reads what was used (CAL-497).
             out = some(body_looted(String(h.type_name()), h.body))
         }
+        self.put_entities(d, es)
+        return out
+    }
+
+    // What a criterion's predicates read of any entity `id` of the level `d` (CAL-755):
+    // `entity_looted`'s, else, of what that doesn't read, as loot reads any entity of the level,
+    // `level_looted`; none where it isn't there.
+    fn any_looted(mut self, d: usize, id: i32, con: Connection) -> LootEntity? {
+        if let e = self.entity_looted(d, id, con) {
+            return some(e)
+        }
+        if d >= self.entities.len() or self.entities[d] == none {
+            return none
+        }
+        let es = self.take_entities(d)
+        let out = level_looted(es.list, id)
         self.put_entities(d, es)
         return out
     }
@@ -17368,7 +17463,7 @@ impl Network {
             },
             Dropped.Darkness(x, y, z, radius) => {
                 // The player who made it, out of their slot, is darkened by `make_drops_for`.
-                self.darken_around(d, (x, y, z), radius, none)
+                self.darken_around(d, (x, y, z), radius, none, none)
                 return none
             },
             Dropped.Falling(x, y, z, state, hurts) => {
@@ -17615,7 +17710,7 @@ impl Network {
                 }
                 if let Dropped.Darkness(x, y, z, radius) = dropped {
                     if con.player.dim == d {
-                        self.darkens(mut con, (x, y, z), radius, none)
+                        self.darkens(mut con, (x, y, z), radius, none, none)
                     }
                 }
                 if let Dropped.HeartBroken(u, player) = dropped {
@@ -20384,7 +20479,7 @@ impl Network {
                 self.send_level_events(d)
                 let side = es.list.side_of(id)
                 self.put_entities(d, es)
-                self.darken_around(d, at, 20.0, side)
+                self.darken_around(d, at, 20.0, side, some(id))
                 return self.take_entities(d)
             },
             Shown.SonicBoom(b) => {
@@ -20422,7 +20517,7 @@ impl Network {
                 self.send_level_events(d)
                 let side = es.list.side_of(id)
                 self.put_entities(d, es)
-                self.elder_fatigue(d, at, side)
+                self.elder_fatigue(d, id, at, side)
                 return self.take_entities(d)
             },
             Shown.Breath(player) => {
@@ -20436,7 +20531,7 @@ impl Network {
                         if not con.player.effects.has(BREATH_OF_THE_NAUTILUS) or self.world.game_time % 40 == 0 {
                             var e = ActiveEffect.new(BREATH_OF_THE_NAUTILUS, 60, 0)
                             e.now.ambient = true
-                            _ = self.effect_player(mut con, e)
+                            _ = self.effect_player(mut con, e, none)
                         }
                         self.connections[slot] = some(con)
                     }
@@ -20446,42 +20541,46 @@ impl Network {
             Shown.Supported(player) => {
                 // An axolotl's support for the player who killed its target, where they're in its
                 // level, `applySupportingEffects` (CAL-207): regeneration where they have none or
-                // it ends within 2399 ticks, 100 ticks more than they had, 2400 at most; then no
-                // mining fatigue.
+                // it ends within 2399 ticks, 100 ticks more than they had, 2400 at most, from the
+                // axolotl (CAL-755); then no mining fatigue.
                 self.send_level_events(d)
                 self.put_entities(d, es)
                 if let slot = self.player_slot(d, player) {
                     if let held = self.connections[slot].take() {
                         var con = held
-                        self.axolotl_supports(mut con)
+                        let from = self.effect_source(d, id, con)
+                        self.axolotl_supports(mut con, from)
                         self.connections[slot] = some(con)
                     }
                 }
                 return self.take_entities(d)
             },
             Shown.Grace(player) => {
-                // A dolphin's grace for the player it swims with, 100 ticks of it,
-                // `DolphinSwimWithPlayerGoal` (CAL-201).
+                // A dolphin's grace for the player it swims with, 100 ticks of it, from the
+                // dolphin, `DolphinSwimWithPlayerGoal` (CAL-201, CAL-755).
                 self.send_level_events(d)
                 self.put_entities(d, es)
                 if let slot = self.player_slot(d, player) {
                     if let held = self.connections[slot].take() {
                         var con = held
-                        _ = self.effect_player(mut con, ActiveEffect.new(DOLPHINS_GRACE, 100, 0))
+                        let from = self.effect_source(d, id, con)
+                        _ = self.effect_player(mut con, ActiveEffect.new(DOLPHINS_GRACE, 100, 0), from)
                         self.connections[slot] = some(con)
                     }
                 }
                 return self.take_entities(d)
             },
             Shown.Blinded(target) => {
-                // An illusioner's blindness on its target, a player or a mob, 400 ticks of it,
-                // `IllusionerBlindnessSpellGoal.performSpellCasting` (CAL-486).
+                // An illusioner's blindness on its target, a player or a mob, 400 ticks of it, from
+                // the illusioner, `IllusionerBlindnessSpellGoal.performSpellCasting` (CAL-486,
+                // CAL-755).
                 self.send_level_events(d)
                 self.put_entities(d, es)
                 if let slot = self.player_slot(d, target) {
                     if let held = self.connections[slot].take() {
                         var con = held
-                        _ = self.effect_player(mut con, ActiveEffect.new(BLINDNESS, 400, 0))
+                        let from = self.effect_source(d, id, con)
+                        _ = self.effect_player(mut con, ActiveEffect.new(BLINDNESS, 400, 0), from)
                         self.connections[slot] = some(con)
                     }
                 } else if let lf = self.living_facts.take() {
@@ -22489,33 +22588,37 @@ impl Network {
             }
             if mob.species == HUSK and held == none {
                 // `Husk.doHurtTarget`, after a zombie's: hunger on them for 140 ticks each whole
-                // part of the local difficulty (CAL-175).
+                // part of the local difficulty (CAL-175), from the husk (CAL-755).
                 let (bx, bz) = (i32.saturate(mob.living.body.x.floor()), i32.saturate(mob.living.body.z.floor()))
                 let ticks = 140 * i32.saturate(f64(self.difficulty_at(d, bx, bz).effective).floor())
                 if let fed = self.connections[slot].take() {
                     var c = fed
-                    _ = self.effect_player(mut c, ActiveEffect.new(HUNGER, ticks, 0))
+                    let from = mob_effect_source(mob, c)
+                    _ = self.effect_player(mut c, ActiveEffect.new(HUNGER, ticks, 0), from)
                     self.connections[slot] = some(c)
                 }
             }
             if mob.species == WITHER_SKELETON {
                 // `WitherSkeleton.doHurtTarget`, after a mob's: wither on them for 200 ticks
-                // (CAL-200).
+                // (CAL-200), from the wither skeleton (CAL-755).
                 if let withered = self.connections[slot].take() {
                     var c = withered
-                    _ = self.effect_player(mut c, ActiveEffect.new(WITHER, 200, 0))
+                    let from = mob_effect_source(mob, c)
+                    _ = self.effect_player(mut c, ActiveEffect.new(WITHER, 200, 0), from)
                     self.connections[slot] = some(c)
                 }
             }
             if mob.species == CAVE_SPIDER {
                 // `CaveSpider.doHurtTarget`, after a mob's: poison on them for 7 seconds on normal and 15
-                // on hard, by the world's difficulty, none on easy (CAL-200).
+                // on hard, by the world's difficulty, none on easy (CAL-200), from the cave spider
+                // (CAL-755).
                 let difficulty = self.world.settings.difficulty.id()
                 let seconds = if difficulty == 2 { 7 } else if difficulty == 3 { 15 } else { 0 }
                 if seconds > 0 {
                     if let poisoned = self.connections[slot].take() {
                         var c = poisoned
-                        _ = self.effect_player(mut c, ActiveEffect.new(POISON, seconds * 20, 0))
+                        let from = mob_effect_source(mob, c)
+                        _ = self.effect_player(mut c, ActiveEffect.new(POISON, seconds * 20, 0), from)
                         self.connections[slot] = some(c)
                     }
                 }
@@ -23005,7 +23108,9 @@ impl Network {
         con.player.entity_data.set(STINGER_COUNT, Value.Number(stingers + 1))
         let seconds = if self.world.settings.difficulty == Difficulty.Normal { 10 } else if self.world.settings.difficulty == Difficulty.Hard { 18 } else { 0 }
         if seconds > 0 {
-            _ = self.effect_player(mut con, ActiveEffect.new(POISON, seconds * 20, 0))
+            // From the bee (CAL-755).
+            let from = mob_effect_source(bee, con)
+            _ = self.effect_player(mut con, ActiveEffect.new(POISON, seconds * 20, 0), from)
         }
         bee.stung()
         self.levels[d].play_sound_from_source(String("entity.bee.sting"), bee.living.body.x, bee.living.body.y, bee.living.body.z, bee.living.body.sound_source, 1.0f32, 1.0f32)
@@ -23687,9 +23792,9 @@ impl Network {
     // `MobEffectUtil.addEffectToPlayersAround` gives it: the players of the level `d` in survival
     // or adventure mode, not allied to it, `side`, `isAlliedTo` (CAL-517), closer than 50 to
     // where it is, without mining fatigue, or with it weaker than III or ending within 1,199
-    // ticks, each given mining fatigue III for 6,000 ticks; then each sent the elder's game event,
-    // 10, at 1, or 0 where it's silent.
-    fn elder_fatigue(mut self, d: usize, at: (f64, f64, f64, bool), side: Allegiance?) {
+    // ticks, each given mining fatigue III for 6,000 ticks from the elder, `id` (CAL-755); then
+    // each sent the elder's game event, 10, at 1, or 0 where it's silent.
+    fn elder_fatigue(mut self, d: usize, id: i32, at: (f64, f64, f64, bool), side: Allegiance?) {
         let (x, y, z, silent) = at
         var given = List<usize>()
         for slot in self.level_slots(d) {
@@ -23718,7 +23823,8 @@ impl Network {
         }
         for slot in given {
             var con = self.connections[slot].take() else continue
-            _ = self.effect_player(mut con, ActiveEffect.new(MINING_FATIGUE, 6000, 2))
+            let from = self.effect_source(d, id, con)
+            _ = self.effect_player(mut con, ActiveEffect.new(MINING_FATIGUE, 6000, 2), from)
             self.connections[slot] = some(con)
         }
         for slot in given {
@@ -23782,8 +23888,8 @@ impl Network {
 
     // `Pufferfish.playerTouch` of the player `con` by the pufferfish `id` (CAL-201): puffed, it
     // hurts them by 1 more than its puff, `mobAttack`; hurting them, unless it's silent, they're
-    // told of its sting, game event 9, `PUFFER_FISH_STING`, then poisoned for 60 ticks a puff.
-    // Their teams aren't asked, `doTeamsAllowDamage`.
+    // told of its sting, game event 9, `PUFFER_FISH_STING`, then poisoned for 60 ticks a puff,
+    // from it (CAL-755). Their teams aren't asked, `doTeamsAllowDamage`.
     fn puffer_touch(mut self, con: mut Connection, id: i32) {
         let d = con.player.dim
         let es = self.take_entities(d)
@@ -23813,7 +23919,8 @@ impl Network {
         if not silent {
             self.send(mut con, ClientboundGameEvent { event: 9u8, param: 0.0f32 }, State.Play)
         }
-        _ = self.effect_player(mut con, ActiveEffect.new(POISON, 60 * puff, 0))
+        let from = self.effect_source(d, id, con)
+        _ = self.effect_player(mut con, ActiveEffect.new(POISON, 60 * puff, 0), from)
     }
 
     // A warden's sonic boom on the living entity `target`, `SonicBoom.tick` (CAL-207): its hurt of
@@ -24803,7 +24910,12 @@ impl Network {
             }
             all = self.arrow_post_attack(all, d, id, h, by, weapon, context, none)
             if not effects.is_empty() {
-                all = self.arrow_effects(all, d, h, effects)
+                // From its owner, or itself where it has none, `getEffectSource` (CAL-755).
+                let from = match by {
+                    some(o) => o.id,
+                    none => id,
+                }
+                all = self.arrow_effects(all, d, h, effects, from)
             }
             if h.player and not silent {
                 if let o = by {
@@ -24929,20 +25041,21 @@ impl Network {
         return self.take_entities(d)
     }
 
-    // `addEffect` of `e` to the player (D514), `PlayerEffects.add`, what it did told them at once,
-    // `tell_effects`. Whether it changed their effects.
-    fn effect_player(mut self, con: mut Connection, e: ActiveEffect) -> bool {
+    // `addEffect` of `e` to the player (D514), `PlayerEffects.add`, from `source`, what criteria
+    // read of the entity it came from, where it came from one and they read it (CAL-755), what it
+    // did told them at once, `tell_effects`. Whether it changed their effects.
+    fn effect_player(mut self, con: mut Connection, e: ActiveEffect, source: LootEntity?) -> bool {
         let lf = self.living_facts.take() else return false
-        let changed = con.player.effects.add(lf, e, mut con.player.attributes, mut con.player.entity_data)
+        let changed = con.player.effects.add(lf, e, source, mut con.player.attributes, mut con.player.entity_data)
         self.living_facts = some(lf)
         self.tell_effects(mut con)
         return changed
     }
 
     // `Axolotl.applySupportingEffects` for the player (CAL-207): regeneration where they have none
-    // or it ends within 2399 ticks, for 100 ticks more than they had, 2400 at most; then their
-    // mining fatigue taken off, all told them.
-    fn axolotl_supports(mut self, con: mut Connection) {
+    // or it ends within 2399 ticks, for 100 ticks more than they had, 2400 at most, from the
+    // axolotl, `source` (CAL-755); then their mining fatigue taken off, all told them.
+    fn axolotl_supports(mut self, con: mut Connection, source: LootEntity?) {
         var had = 0
         var due = true
         if let i = con.player.effects.at(REGENERATION) {
@@ -24951,7 +25064,7 @@ impl Network {
             had = e.duration
         }
         if due {
-            _ = self.effect_player(mut con, ActiveEffect.new(REGENERATION, (100 + had).min(2400), 0))
+            _ = self.effect_player(mut con, ActiveEffect.new(REGENERATION, (100 + had).min(2400), 0), source)
         }
         let lf = self.living_facts.take() else return
         _ = con.player.effects.remove(lf, MINING_FATIGUE, mut con.player.attributes, mut con.player.entity_data)
@@ -24961,10 +25074,12 @@ impl Network {
 
     // What the player's effects did that their connection's to be told (D514), in its order: an
     // effect added or changed, `ClientboundUpdateMobEffectPacket`, blended in where it was added;
-    // one taken off, `ClientboundRemoveMobEffectPacket`; each then `EFFECTS_CHANGED`, levitation's
-    // start kept as it's added and forgotten as it's taken off (CAL-164); an added effect's sound,
-    // heard by all near, as `MobEffect.onEffectAdded` plays it from them, of the players' source,
-    // sent at once; and what's missing, said.
+    // one taken off, `ClientboundRemoveMobEffectPacket`, levitation's start kept as it's added and
+    // forgotten as it's taken off (CAL-164); `EFFECTS_CHANGED` where `onEffectAdded`,
+    // `onEffectUpdated` and `onEffectsRemoved` fired it, with their effects as they were then and
+    // the entity it came from (CAL-755); an added effect's sound, heard by all near, as
+    // `MobEffect.onEffectAdded` plays it from them, of the players' source, sent at once; and
+    // what's missing, said.
     fn tell_effects(mut self, con: mut Connection) {
         if con.player.effects.told.is_empty() {
             return
@@ -24977,25 +25092,20 @@ impl Network {
             match t {
                 EffectEvent.Added(e) => {
                     self.send(mut con, effect_packet(id, e, true), State.Play)
-                    // `ServerPlayer.onEffectAdded`: levitation's start kept, then
-                    // `EFFECTS_CHANGED` (CAL-164).
+                    // `ServerPlayer.onEffectAdded`: levitation's start kept (CAL-164).
                     if e.id == LEVITATION {
                         con.player.levitation_start = some((con.player.x, con.player.y, con.player.z))
                         con.player.levitation_time = con.player.own_ticks
                     }
-                    self.effects_changed(mut con)
                 },
-                EffectEvent.Updated(e) => {
-                    self.send(mut con, effect_packet(id, e, false), State.Play)
-                    self.effects_changed(mut con)
-                },
+                EffectEvent.Updated(e) => self.send(mut con, effect_packet(id, e, false), State.Play),
                 EffectEvent.Removed(k) => {
                     self.send(mut con, ClientboundRemoveMobEffect { entity_id: id, effect: k }, State.Play)
                     if k == LEVITATION {
                         con.player.levitation_start = none
                     }
-                    self.effects_changed(mut con)
                 },
+                EffectEvent.Changed(effects, source) => self.effects_changed(mut con, effects, source),
                 EffectEvent.Sound(s) => {
                     self.levels[d].play_sound_from_source(s.copy(), con.player.x, con.player.y, con.player.z, 7, 1.0f32, 1.0f32)
                     self.send_level_events_with(d, mut con)
@@ -25436,7 +25546,7 @@ impl Network {
         _ = con.player.effects.remove(lf, BAD_OMEN, mut con.player.attributes, mut con.player.entity_data)
         self.living_facts = some(lf)
         self.tell_effects(mut con)
-        _ = self.effect_player(mut con, ActiveEffect.new(TRIAL_OMEN, duration, 0))
+        _ = self.effect_player(mut con, ActiveEffect.new(TRIAL_OMEN, duration, 0), none)
     }
 
     // `applyOminous` of the trial spawner at x, y, z (CAL-458): its block ominous,
@@ -26226,7 +26336,7 @@ impl Network {
             self.levels[d].play_sound_from_source(String(replies[usize.wrap(warned - 1)]), f64(rx), f64(ry), f64(rz), HOSTILE_SOURCE, 5.0f32, 1.0f32)
             self.send_level_events(d)
         }
-        self.darken_around(d, (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5), 40.0, none)
+        self.darken_around(d, (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5), 40.0, none, none)
         self.send_level_events(d)
     }
 
@@ -26865,21 +26975,22 @@ impl Network {
         return out
     }
 
-    // `Warden.applyDarknessAround` from `at`, `radius` around, of the warden `source` or no one
-    // (CAL-275), `MobEffectUtil.addEffectToPlayersAround`: darkness for 260 ticks, its particles
-    // and icon hidden, on each player of the level `d` in survival or adventure mode, not allied to
-    // the source, `isAlliedTo` (CAL-517), within `radius` who hasn't darkness, or has it weaker or
-    // ending within 199 ticks.
-    fn darken_around(mut self, d: usize, at: (f64, f64, f64), radius: f64, source: Allegiance?) {
+    // `Warden.applyDarknessAround` from `at`, `radius` around, of the warden `by`, whose side is
+    // `source`, or of no one (CAL-275), `MobEffectUtil.addEffectToPlayersAround`: darkness for 260
+    // ticks, its particles and icon hidden, from the warden (CAL-755), on each player of the level
+    // `d` in survival or adventure mode, not allied to the source, `isAlliedTo` (CAL-517), within
+    // `radius` who hasn't darkness, or has it weaker or ending within 199 ticks.
+    fn darken_around(mut self, d: usize, at: (f64, f64, f64), radius: f64, source: Allegiance?, by: i32?) {
         for slot in self.level_slots(d) {
             var con = self.connections[slot].take() else continue
-            self.darkens(mut con, at, radius, source)
+            self.darkens(mut con, at, radius, source, by)
             self.connections[slot] = some(con)
         }
     }
 
-    // `applyDarknessAround`'s darkness on the player of `con`, where it takes (CAL-296).
-    fn darkens(mut self, con: mut Connection, at: (f64, f64, f64), radius: f64, source: Allegiance?) {
+    // `applyDarknessAround`'s darkness on the player of `con`, where it takes (CAL-296), from the
+    // warden `by`, where there's one (CAL-755).
+    fn darkens(mut self, con: mut Connection, at: (f64, f64, f64), radius: f64, source: Allegiance?, by: i32?) {
         let (cx, cy, cz) = at
         let (dx, dy, dz) = (con.player.x - cx, con.player.y - cy, con.player.z - cz)
         let survives = con.player.mode == GameType.Survival or con.player.mode == GameType.Adventure
@@ -26894,7 +27005,11 @@ impl Network {
                 takes = amp < 0 or (left != -1 and left <= 199)
             }
             if takes {
-                _ = self.effect_player(mut con, ActiveEffect { id: DARKNESS, now: Details { duration: 260, amplifier: 0, visible: false, show_icon: false } })
+                let from = match by {
+                    some(id) => self.effect_source(con.player.dim, id, con),
+                    none => none,
+                }
+                _ = self.effect_player(mut con, ActiveEffect { id: DARKNESS, now: Details { duration: 260, amplifier: 0, visible: false, show_icon: false } }, from)
             }
         }
     }
@@ -27864,7 +27979,7 @@ impl Network {
                         if con.player.mode != GameType.Spectator {
                             var hero = ActiveEffect.new(HERO_OF_THE_VILLAGE, 48000, raid.omen - 1)
                             hero.now.visible = false
-                            _ = self.effect_player(mut con, hero)
+                            _ = self.effect_player(mut con, hero, none)
                             con.player.stats.award_custom("raid_win", 1)
                             self.trigger_simple(mut con, "minecraft:hero_of_the_village")
                         }
@@ -28381,7 +28496,7 @@ impl Network {
             let e = con.player.effects.list[i].copy()
             if e.id == BAD_OMEN and not spectator and e.remaining() and self.bad_omen_takes(con) {
                 let had = con.player.effects.list.any(|o| o.id == RAID_OMEN)
-                _ = con.player.effects.add(lf, ActiveEffect.new(RAID_OMEN, 600, e.amplifier()), mut con.player.attributes, mut con.player.entity_data)
+                _ = con.player.effects.add(lf, ActiveEffect.new(RAID_OMEN, 600, e.amplifier()), none, mut con.player.attributes, mut con.player.entity_data)
                 con.player.raid_omen_at = some(player_block(con))
                 self.tell_effects(mut con)
                 if not had {
@@ -28444,15 +28559,16 @@ impl Network {
     // What a tipped arrow's potion does to the living thing it hurt, `h`'s target, of the level
     // `d`, `Arrow.doPostHurtEffects` (D513): each of its `effects` added, `addEffect`, as its type
     // lets it, in their order, the sounds of those that have one played; a player's given them,
-    // `effect_player` (D514).
-    fn arrow_effects(mut self, es: own LevelEntities, d: usize, h: ArrowHit, effects: List<ActiveEffect>) -> LevelEntities {
+    // `effect_player` (D514), each from the entity `from`, its `getEffectSource` (CAL-755).
+    fn arrow_effects(mut self, es: own LevelEntities, d: usize, h: ArrowHit, effects: List<ActiveEffect>, from: i32) -> LevelEntities {
         var all = es
         if h.player {
             if let slot = self.slot_of_entity(h.target) {
                 if let held = self.connections[slot].take() {
                     var con = held
                     for e in effects {
-                        _ = self.effect_player(mut con, e)
+                        let source = self.effect_source_in(d, all.list, from, con)
+                        _ = self.effect_player(mut con, e, source)
                     }
                     self.connections[slot] = some(con)
                 }
@@ -29977,7 +30093,7 @@ impl Network {
             let Env { facts: f, .. } = env.value
             reacts = not es.list.is_arrow(id) or es.list.arrow(id).block_reacts(f, s.state)
         }
-        let reacted = if reacts { self.block_reacts(es, d, s.copy()) } else { es }
+        let reacted = if reacts { self.block_reacts(es, d, id, s.copy()) } else { es }
         return self.hit_block_effects(reacted, d, id, s)
     }
 
@@ -30134,8 +30250,8 @@ impl Network {
     }
 
     // What the block a projectile struck does of it, `block_struck`'s first part, `onProjectileHit`
-    // (CAL-159), of any projectile, `id` the arrow where it's one (CAL-491).
-    fn block_reacts(mut self, es: own LevelEntities, d: usize, s: BlockStruck) -> LevelEntities {
+    // (CAL-159), of any projectile, `id` (CAL-491, CAL-755).
+    fn block_reacts(mut self, es: own LevelEntities, d: usize, id: i32, s: BlockStruck) -> LevelEntities {
         let all = es
         let env = self.levels[d].shared_env() else return all
         let Env { facts: f, .. } = env.value
@@ -30146,7 +30262,7 @@ impl Network {
             if let by = self.shooter_of(d, all.list, s.owner) {
                 if let slot = by.slot {
                     self.put_entities(d, all)
-                    self.target_hit(slot, s, strength)
+                    self.target_hit(slot, d, id, s, strength)
                     return self.take_entities(d)
                 }
             }
@@ -30296,12 +30412,13 @@ impl Network {
         return strength
     }
 
-    // The rest of `TargetBlock.onProjectileHit` for the player in `slot`, whose projectile struck a
-    // target block, `s`, its signal `strength` (CAL-164): their `Stats.TARGET_HIT`; then
-    // `CriteriaTriggers.TARGET_BLOCK_HIT.trigger`, each criterion listening whose
-    // `signal_strength` holds of the signal, whose `projectile` holds of the projectile, of its
-    // type (CAL-491), where it struck, and whose player's condition holds, awarded.
-    fn target_hit(mut self, slot: usize, s: BlockStruck, strength: i32) {
+    // The rest of `TargetBlock.onProjectileHit` for the player in `slot`, whose projectile `id` of
+    // the level `d` struck a target block, `s`, its signal `strength` (CAL-164): their
+    // `Stats.TARGET_HIT`; then `CriteriaTriggers.TARGET_BLOCK_HIT.trigger`, each criterion
+    // listening whose `signal_strength` holds of the signal, whose `projectile` holds of the
+    // projectile as it is, `any_looted` (CAL-755), else of its type (CAL-491), where it struck,
+    // and whose player's condition holds, awarded.
+    fn target_hit(mut self, slot: usize, d: usize, id: i32, s: BlockStruck, strength: i32) {
         let held = self.connections[slot].take() else return
         var con = held
         con.player.stats.award_custom("target_hit", 1)
@@ -30309,6 +30426,9 @@ impl Network {
         if not listening.is_empty() {
             var arrow = gone_looted(s.kind.copy(), some(s.at), s.name.copy())
             arrow.on_fire = s.burning
+            if let here = self.any_looted(d, id, con) {
+                arrow = here
+            }
             var matched = List<Listener>()
             for (key, conditions) in listening {
                 let wanted = field_of(conditions, "signal_strength")
@@ -31507,12 +31627,18 @@ impl Network {
                         self.play_item_sound(d, heard)
                     }
                 } else if seconds > 0 {
-                    // A player given it as a mob is (CAL-465). An armor stand a skull hurts is
-                    // killed, `ALWAYS_KILLS_ARMOR_STANDS`, so what it's given is never seen.
+                    // A player given it as a mob is (CAL-465), from its owner or itself,
+                    // `getEffectSource` (CAL-755). An armor stand a skull hurts is killed,
+                    // `ALWAYS_KILLS_ARMOR_STANDS`, so what it's given is never seen.
                     if let slot = self.slot_of_entity(target) {
                         if let hit = self.connections[slot].take() {
                             var c = hit
-                            _ = self.effect_player(mut c, ActiveEffect.new(WITHER, 20 * seconds, 1))
+                            let owner = match by {
+                                some(o) => some(o.id),
+                                none => none,
+                            }
+                            let from = self.thrown_effect_source(d, all.list, owner, s.id, gone_looted(String("minecraft:wither_skull"), some((s.x, s.y, s.z)), s.name.copy()), c)
+                            _ = self.effect_player(mut c, ActiveEffect.new(WITHER, 20 * seconds, 1), from)
                             self.connections[slot] = some(c)
                         }
                     }
@@ -31598,7 +31724,8 @@ impl Network {
     // entities are `es` (CAL-200). An entity: hurt 4 by `mob_projectile`, dealt by the bullet from
     // where it is, caused by its owner where they're a living thing in the level, knocked back
     // along its motion, as a fireball hurts one, `fireball_hurts_by`; hurt, a living thing given
-    // levitation for 10 seconds, `addEffect`, and a shulker split in two as it next ticks where
+    // levitation for 10 seconds, `addEffect`, from its owner or itself, `firstNonNull(owner, this)`
+    // (CAL-755), and a shulker split in two as it next ticks where
     // it can, `hitByShulkerBullet` (CAL-467). A block: what the block does of it was said missing
     // where it does anything; 2 explosion particles where it is, 0.2 about, `sendParticles`, and
     // the bullet's hit heard there, `entity.shulker_bullet.hit`. Then it's gone, which its level
@@ -31607,6 +31734,10 @@ impl Network {
         var all = es
         let by = self.shooter_of(d, all.list, s.owner)
         if let target = s.target {
+            let owner = match by {
+                some(o) => some(o.id),
+                none => none,
+            }
             let (back, hurt) = self.fireball_hurts_by(all, d, s.copy(), target, by, 4.0f32, false, "minecraft:shulker_bullet", "mob_projectile")
             all = back
             if not hurt {
@@ -31641,7 +31772,9 @@ impl Network {
             if let slot = self.slot_of_entity(target) {
                 if let held = self.connections[slot].take() {
                     var con = held
-                    _ = self.effect_player(mut con, levitation)
+                    // From its owner, or itself where it has none (CAL-755).
+                    let from = self.thrown_effect_source(d, all.list, owner, s.id, gone_looted(String("minecraft:shulker_bullet"), some((s.x, s.y, s.z)), s.name.copy()), con)
+                    _ = self.effect_player(mut con, levitation, from)
                     self.connections[slot] = some(con)
                 }
             }
@@ -31994,7 +32127,9 @@ impl Network {
     // The effect `e` of the thrown potion or cloud `s` on the player in the slot `slot`, in the
     // level `d`, at the scale `scale` (D527, D529): instant health's heal, instant damage's hurt,
     // `indirectMagic` by `s` caused by its owner, saturation's food, a level each, at a saturation
-    // modifier of 1; another added as `lasting`, where it lasts, told them.
+    // modifier of 1; another added as `lasting`, where it lasts, told them, from a thrown potion's
+    // owner, or the potion where it has none, `getEffectSource`, or from the cloud itself,
+    // `AreaEffectCloud.serverTick`'s `addEffect(..., this)` (CAL-755).
     fn splash_player(mut self, slot: usize, d: usize, s: Doser, e: ActiveEffect, scale: f64, lasting: own ActiveEffect?) {
         let lf = self.living_facts.take() else return
         let instant = lf.effects[usize.wrap(e.id)].instantaneous()
@@ -32023,7 +32158,26 @@ impl Network {
         }
         if not instant {
             if let longer = lasting {
-                _ = self.give_effect(mut con, lf, longer)
+                var from: LootEntity? = none
+                if wants_effect_source(con) {
+                    let es = self.take_entities(d)
+                    // Its owner, them where they threw it, whose connection's out of its slot.
+                    var owner: i32? = none
+                    if s.kind != "minecraft:area_effect_cloud" {
+                        if let o = self.shooter_of(d, es.list, s.owner) {
+                            owner = some(o.id)
+                        } else if let (most, least) = s.owner {
+                            if let p = con.profile {
+                                if p.id.most == most and p.id.least == least {
+                                    owner = some(con.player.entity_id)
+                                }
+                            }
+                        }
+                    }
+                    from = self.thrown_effect_source(d, es.list, owner, s.id, gone_looted(s.kind.copy(), some((s.x, s.y, s.z)), s.name.copy()), con)
+                    self.put_entities(d, es)
+                }
+                _ = self.give_effect(mut con, lf, longer, from)
             }
         } else if e.id == INSTANT_HEALTH {
             let amount = i32.saturate(scale * f64(4 << e.amplifier()) + 0.5)
@@ -34601,7 +34755,8 @@ impl Network {
 
     // A crafter's `CRAFTER_RECIPE_CRAFTED` of the recipe `at` with its grid `grid`, its 9 slots as
     // they were, for each player in the level `d` whose box meets the 17 wide box about the middle
-    // of the crafter at x, y, z, `AABB.ofSize` (CAL-338).
+    // of the crafter at x, y, z, `AABB.ofSize` (CAL-338), but spectators, as `getEntitiesOfClass`
+    // leaves them out, `NO_SPECTATORS` (CAL-755).
     fn crafter_crafted(mut self, d: usize, x: i32, y: i32, z: i32, at: usize, grid: List<Tag?>) {
         let (cx, cy, cz) = (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)
         for i in 0..self.connections.len() {
@@ -34610,7 +34765,7 @@ impl Network {
             }
             let (b, _, _) = self.player_box(i) else continue
             var con = self.connections[i].take() else continue
-            if con.player.dim == d and b.intersects(cx - 8.5, cy - 8.5, cz - 8.5, cx + 8.5, cy + 8.5, cz + 8.5) {
+            if con.player.dim == d and con.player.mode != GameType.Spectator and b.intersects(cx - 8.5, cy - 8.5, cz - 8.5, cx + 8.5, cy + 8.5, cz + 8.5) {
                 self.recipe_crafted_trigger(mut con, at, grid.copy(), "minecraft:crafter_recipe_crafted")
             }
             self.connections[i] = some(con)
@@ -40745,18 +40900,23 @@ impl Network {
                 self.connections[slot] = some(con)
                 continue
             }
+            // The bolt, what it struck and those by it, each as it is, whatever it is, `any_looted`
+            // (CAL-755).
             var struck = List<LootEntity>()
             for e in due.struck {
-                if let v = self.entity_looted(d, e, con) {
+                if let v = self.any_looted(d, e, con) {
                     struck.push(v)
                 }
             }
             var bolt = gone_looted(String("minecraft:lightning_bolt"), some((due.x, due.y, due.z)), due.name.copy())
+            if let here = self.any_looted(d, due.id, con) {
+                bolt = here
+            }
             bolt.bolt_fires = some(due.fires)
             bolt.struck = struck
             var bystanders = List<LootEntity>()
             for e in near {
-                if let v = self.entity_looted(d, e, con) {
+                if let v = self.any_looted(d, e, con) {
                     bystanders.push(v)
                 }
             }
@@ -44406,9 +44566,9 @@ impl Network {
         con.player.speed = f32.nearest(con.player.attributes.value(attribute_id(String("movement_speed")) ?? 0))
         // `Player.tick`'s `turtleHelmetTick` (CAL-701): with their eyes out of water and a turtle
         // helmet worn where its `equippable` puts it, `isEquipped`, water breathing for 200 ticks,
-        // not ambient, no particles, its icon shown.
+        // not ambient, no particles, its icon shown, from no entity, `addEffect` (CAL-755).
         if not con.player.eye_in_water and self.turtle_helmet_worn(con) {
-            _ = self.effect_player(mut con, ActiveEffect { id: WATER_BREATHING, now: Details { duration: 200, amplifier: 0, visible: false } })
+            _ = self.effect_player(mut con, ActiveEffect { id: WATER_BREATHING, now: Details { duration: 200, amplifier: 0, visible: false } }, none)
         }
         // `Player.tick`'s cooldowns: a tick more, the client told of each that ended, 0 (D579),
         // and their pose, as `Player.tick` ends, before `doTick` goes on to their food and
@@ -59748,8 +59908,13 @@ impl Network {
             self.add_item(d, e, some(me))
             self.item_sees(d, made, mut con)
         }
-        // What it held dropped whoever the player is, as a sulfur cube's block (CAL-402).
+        // What it held dropped whoever the player is, as a sulfur cube's block (CAL-402), kept
+        // where it was shorn off (CAL-755).
+        var shorn: Tag? = none
         if let (ex, ey, ez, stack) = done.ejected.take() {
+            if done.sheared {
+                shorn = some(stack.copy())
+            }
             let me = con.player.entity_id
             if let made = self.make_drop(d, Dropped.Item(ex, ey, ez, stack), some(me)) {
                 self.item_sees(d, made, mut con)
@@ -59798,6 +59963,13 @@ impl Network {
             // Its sounds sent first, to the player too, as vanilla's are as they're played.
             self.send_level_events_with(d, mut con)
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, wear)
+        }
+        // A sulfur cube's block shorn off, the player's `PLAYER_SHEARED_EQUIPMENT` of it and the
+        // cube, after their shears' wear, `SulfurCube.mobInteract` (CAL-755).
+        if let stack = shorn {
+            if let seen = self.entity_looted(d, id, con) {
+                self.item_and_entity(mut con, "minecraft:player_sheared_equipment", some(stack), seen)
+            }
         }
         // The use's game event, made by the player (CAL-708): `Entity.interact`'s where that took
         // it; else, where the mob or what was held took it, `ENTITY_INTERACT` where the mob is, as
@@ -61999,8 +62171,12 @@ impl Network {
             return
         }
         let registries = Shared(loaded)
-        let functions = FunctionFiles.read(resources, mut lines)
+        // The advancements put in their tree as `ReloadableServerResources` is made, then the
+        // functions read, as `ServerFunctionLibrary.reload` reads them after, so what they log
+        // comes after `Loaded N advancements` (CAL-755); the recipes' warnings after both, as
+        // `finalizeRecipeLoading` gives them once the reload is done.
         let advancements = Shared(Advancements.of(registries.value, mut lines))
+        let functions = FunctionFiles.read(resources, mut lines)
         let recipes = Shared(Recipes.of(registries.value, Streams.new(), mut lines))
         for e in lines {
             self.logs.push(e.copy())
@@ -62043,14 +62219,13 @@ impl Network {
         }
         self.configuration.retag(registries.value)
         let tags = update_tags(registries.value)
-        let offset = unsafe { self.clock.local_offset() }
         for i in 0..self.connections.len() {
             if not self.playing(i) {
                 continue
             }
             var con = self.connections[i].take() else continue
             if let a = was_advancements {
-                let members = con.player.advancements.to_json(a.value, offset)
+                let members = con.player.advancements.to_json(a.value, TimeOffsets.Local)
                 var path = String()
                 if let p = con.profile {
                     if let files = self.progress_files {
@@ -72040,7 +72215,8 @@ impl Network {
     }
 
     // `effect give`, `EffectCommands.giveEffect` (D675): to each named that's living, a player,
-    // a mob or an armor stand (CAL-165), `addEffect` of the effect, `computeDurationInTicks`, for
+    // a mob or an armor stand (CAL-165), `addEffect` of the effect from the source's entity
+    // (CAL-755), `computeDurationInTicks`, for
     // its seconds, 20 ticks each, -1 for ever, or 30 seconds where none were given, an instant
     // one's for its seconds as ticks, or 1; at the amplifier, not ambient, its particles and icon shown where `particles`.
     // Then the source told, and the operators, `CommandResponseTracker.sendFeedback` of those it
@@ -72069,7 +72245,9 @@ impl Network {
                         continue
                     }
                     var con = self.connections[slot].take() else continue
-                    let changed = self.give_effect(mut con, lf, e.copy())
+                    // From the source's entity, `source.getEntity()` (CAL-755).
+                    let from = self.command_effect_source(source, slot, con)
+                    let changed = self.give_effect(mut con, lf, e.copy(), from)
                     self.connections[slot] = some(con)
                     found.push((self.name_of(slot), if changed { 1 } else { 0 }))
                 },
@@ -78157,7 +78335,7 @@ impl Network {
                     let seconds = theirs.next_float() * (high - low) + low
                     let level = theirs.next_float() * (strong - weak) + weak
                     con.player.random = some(theirs)
-                    _ = self.effect_player(mut con, ActiveEffect.new(pick, round_float(seconds * 20.0f32), round_float(level).max(0)))
+                    _ = self.effect_player(mut con, ActiveEffect.new(pick, round_float(seconds * 20.0f32), round_float(level).max(0)), none)
                 }
             },
             Attacked.Explode(b) => {
@@ -79443,7 +79621,7 @@ impl Network {
                     con.player.random = some(random)
                     if drawn < probability {
                         for each in list {
-                            _ = self.give_effect(mut con, lf, each.copy())
+                            _ = self.give_effect(mut con, lf, each.copy(), none)
                         }
                     }
                 },
@@ -79567,9 +79745,10 @@ impl Network {
     }
 
     // `addEffect` of the effect `e` to the player with the living facts `lf`, lent out by the
-    // caller, told them as `effect_player` tells it (D519). Whether it changed their effects.
-    fn give_effect(mut self, con: mut Connection, lf: LivingFacts, e: ActiveEffect) -> bool {
-        let changed = con.player.effects.add(lf, e, mut con.player.attributes, mut con.player.entity_data)
+    // caller, from `source`, told them as `effect_player` tells it (D519, CAL-755). Whether it
+    // changed their effects.
+    fn give_effect(mut self, con: mut Connection, lf: LivingFacts, e: ActiveEffect, source: LootEntity?) -> bool {
+        let changed = con.player.effects.add(lf, e, source, mut con.player.attributes, mut con.player.entity_data)
         self.tell_effects(mut con)
         return changed
     }
@@ -81959,8 +82138,10 @@ impl Network {
                 held_es.list.pull_entity(h, (con.player.x - p.body.x) * 0.1, (con.player.y - p.body.y) * 0.1, (con.player.z - p.body.z) * 0.1)
                 let seen = if held_es.trackers.contains(id) { held_es.trackers[id].seen_by.copy() } else { List<i32>() }
                 self.put_entities(d, held_es)
+                // What it hooked, whatever it is, an item, an armor stand or a boat among them,
+                // else the hook, `getHookedIn() ?? hook` (CAL-755).
                 let bobber = bobber_looted(p)
-                let hooked = self.entity_looted(d, h, con) ?? bobber
+                let hooked = self.any_looted(d, h, con) ?? bobber
                 self.rod_hooked(mut con, rod.copy(), stacks, hooked)
                 self.send_to_seen_with(seen, encode_play(ClientboundEntityEvent { entity_id: id, event: 31i8 }), mut con)
                 wear = if item { 3 } else { 5 }
@@ -84927,19 +85108,19 @@ impl Network {
                 if lf.effects[usize.wrap(e.id)].instantaneous() {
                     self.drink_instant(mut con, lf, e)
                 } else {
-                    _ = self.give_effect(mut con, lf, e)
+                    _ = self.give_effect(mut con, lf, e, none)
                 }
             }
             return
         }
         if name == "minecraft:suspicious_stew_effects" {
             for e in stew_effects(value) {
-                _ = self.give_effect(mut con, lf, e)
+                _ = self.give_effect(mut con, lf, e, none)
             }
             return
         }
         if let e = bad_omen(value) {
-            _ = self.give_effect(mut con, lf, e)
+            _ = self.give_effect(mut con, lf, e, none)
         }
     }
 
@@ -86243,7 +86424,7 @@ impl Network {
             let old_id = con.player.entity_id
             con.player.entity_id = made
             for e in old_effects {
-                _ = self.effect_player(mut con, e)
+                _ = self.effect_player(mut con, e, none)
             }
             con.player.entity_id = old_id
         }
@@ -88233,6 +88414,41 @@ fn lit_near(con: Connection, d: usize, p: BeaconPulse) -> bool {
     }
     let (x, y, z) = (f64(p.x), f64(p.y), f64(p.z))
     return scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z).intersects(x - 10.0, y - 9.0, z - 10.0, x + 10.0, y + 5.0, z + 10.0)
+}
+
+// Whether the player of `con` listens for an `effects_changed` criterion with a `source`, which is
+// all that reads the entity an effect they're given came from, `addEffect`'s `source`, so it's
+// read only then (CAL-755).
+fn wants_effect_source(con: Connection) -> bool {
+    for (_, conditions) in con.player.advancements.listening(String("minecraft:effects_changed")) {
+        if field_of(conditions, "source") != Tag.End {
+            return true
+        }
+    }
+    return false
+}
+
+// What loot reads of the entity `id` of `list`, `loot_entity_of`, where it's there, not gone, and
+// of a type it knows, `picking` (CAL-755).
+fn level_looted(list: Entities, id: i32) -> LootEntity? {
+    if list.picking(id) == none {
+        return none
+    }
+    let e = list.loot_entity_of(id)
+    if e.kind.is_empty() {
+        return none
+    }
+    return some(e)
+}
+
+// What a criterion's `source` reads of the mob `m`, lent out of its level's entities, that an
+// effect the player of `con` is given comes from, its `loot_entity`, where they listen for it
+// (CAL-755).
+fn mob_effect_source(m: Mob, con: Connection) -> LootEntity? {
+    if not wants_effect_source(con) {
+        return none
+    }
+    return some(m.loot_entity())
 }
 
 // `MobEffectsPredicate.matches` of `wanted` for the effects `effects` (CAL-164): each effect it

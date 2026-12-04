@@ -7,9 +7,10 @@
 /// none and them invisible, `ServerPlayer.updateInvisibilityStatus`.
 ///
 /// What their connection's to be told of, `ServerPlayer.onEffectAdded`, `onEffectUpdated` and
-/// `onEffectsRemoved`, is kept in `told` in the order it happened, with the sound an effect's
-/// adding makes, `MobEffect.onEffectAdded`, after its packet, and what Calcite doesn't do yet: the
-/// caller sends it. An effect's hurt the caller deals, as it deals any of theirs.
+/// `onEffectsRemoved`, is kept in `told` in the order it happened, each with its
+/// `EFFECTS_CHANGED` after it, with the sound an effect's adding makes, `MobEffect.onEffectAdded`,
+/// after those, and what Calcite doesn't do yet: the caller sends it. An effect's hurt the caller
+/// deals, as it deals any of theirs.
 module world.player_effects
 
 import nbt.tag.{Tag}
@@ -18,16 +19,23 @@ import world.attributes.{Attributes, Modifier}
 import world.effects.{ABSORBS, ABSORPTION, ActiveEffect, GLOWING, HARMS_NOW, HEALS, HEALS_NOW, HUNGER, INVISIBILITY, MAGIC_HURT, NO_HURT, PLAYERS, PLAYERS_AT_END, PLAYERS_NOW, POISONS, OOZING, WEAVING, WIND_CHARGED, WITHERS, WITHER_HURT, effect_names}
 import world.entity_data.{ABSORPTION as ABSORPTION_AMOUNT, EFFECT_AMBIENCE, EFFECT_PARTICLES, EntityData, GLOWING_FLAG, HEALTH, INVISIBLE_FLAG, SHARED_FLAGS, Value}
 import world.living.{LivingFacts, read_effects}
+import world.loot.{LootEntity}
 import world.player_status.{Status, heal, set_health}
 
 /// What a player's effects did that their connection's told, in its order: an effect added, with
 /// the packet's blend, `ClientboundUpdateMobEffectPacket`; one changed, without; one taken off,
-/// by its kind's ID, `ClientboundRemoveMobEffectPacket`; the sound an effect makes as it's added,
-/// heard by all near, by its name; and what's missing, to be said.
+/// by its kind's ID, `ClientboundRemoveMobEffectPacket`; `EFFECTS_CHANGED` as it fires; the sound
+/// an effect makes as it's added, heard by all near, by its name; and what's missing, to be said.
 pub enum EffectEvent {
     Added(ActiveEffect)
     Updated(ActiveEffect)
     Removed(i32)
+    /// `CriteriaTriggers.EFFECTS_CHANGED.trigger(player, source)` as `onEffectAdded`,
+    /// `onEffectUpdated` and `onEffectsRemoved` fire it, at once, not as the caller gets to it
+    /// (CAL-755): their effects as they were then, which its `effects` reads, and what criteria
+    /// read of the entity the change came from, `addEffect`'s `source`, where it came from one
+    /// and the caller read it.
+    Changed(List<ActiveEffect>, LootEntity?)
     Sound(String)
     Missing(String)
     /// The raid omen's last tick, `RaidOmenMobEffect.applyEffectTick`, which starts or extends
@@ -94,17 +102,18 @@ impl PlayerEffects {
         return self.list[i].amplifier()
     }
 
-    /// `addEffect` of `e`, which a player's type always lets them have: where they have none of
-    /// its kind, put on, `onEffectAdded`, to be shown, its kind's modifiers on `attributes` at its
-    /// level, told with the blend, and its sound where its kind makes one; else merged into the
-    /// one they have, `update`, refreshed where that changed it, `onEffectUpdated`. Then its
-    /// start, `onEffectStarted`: absorption's, their absorption in `data` at least 4 a level, no
-    /// more than their most. Whether it changed.
-    pub fn add(mut self, lf: LivingFacts, e: ActiveEffect, attributes: mut Attributes, data: mut EntityData) -> bool {
+    /// `addEffect` of `e` from `source`, what criteria read of the entity it came from, where it
+    /// came from one, which a player's type always lets them have: where they have none of its
+    /// kind, put on, `onEffectAdded`, to be shown, its kind's modifiers on `attributes` at its
+    /// level, told with the blend, `EFFECTS_CHANGED` from `source`, and its sound where its kind
+    /// makes one; else merged into the one they have, `update`, refreshed where that changed it,
+    /// `onEffectUpdated`. Then its start, `onEffectStarted`: absorption's, their absorption in
+    /// `data` at least 4 a level, no more than their most. Whether it changed.
+    pub fn add(mut self, lf: LivingFacts, e: ActiveEffect, source: LootEntity?, attributes: mut Attributes, data: mut EntityData) -> bool {
         var changed = false
         if let at = self.at(e.id) {
             if self.list[at].update(e.now) {
-                self.updated(lf, at, true, mut attributes, mut data)
+                self.updated(lf, at, true, source, mut attributes, mut data)
                 changed = true
             }
         } else {
@@ -112,6 +121,7 @@ impl PlayerEffects {
             self.dirty = true
             modifiers_on(lf, mut attributes, e.id, e.amplifier())
             self.told.push(EffectEvent.Added(e.copy()))
+            self.told.push(EffectEvent.Changed(self.list.copy(), source.copy()))
             changed = true
             if let s = lf.effects[usize.wrap(e.id)].sound {
                 self.told.push(EffectEvent.Sound(s.copy()))
@@ -187,22 +197,24 @@ impl PlayerEffects {
     /// answer: where it's kept, a tick less of it, and where it ran out, the one it hid in its
     /// place, refreshed, `onEffectUpdated`; then taken off where that leaves it no time,
     /// `onEffectsRemoved`, or told again where what's left is a whole number of 30 seconds,
-    /// `onEffectUpdated` without its attributes. Whether it's still on, at `i`.
+    /// `onEffectUpdated` without its attributes, each from no entity. Whether it's still on, at
+    /// `i`.
     pub fn end(mut self, lf: LivingFacts, i: usize, kept: bool, attributes: mut Attributes, data: mut EntityData) -> bool {
         var on = kept
         if on {
             if self.list[i].tick_down() {
-                self.updated(lf, i, true, mut attributes, mut data)
+                self.updated(lf, i, true, none, mut attributes, mut data)
             }
             on = self.list[i].remaining()
         }
         if not on {
             let e = self.list.remove(i)
             self.removed(lf, e.id, mut attributes, mut data)
+            self.told.push(EffectEvent.Changed(self.list.copy(), none))
             return false
         }
         if self.list[i].duration() % 600 == 0 {
-            self.updated(lf, i, false, mut attributes, mut data)
+            self.updated(lf, i, false, none, mut attributes, mut data)
         }
         return true
     }
@@ -266,10 +278,10 @@ impl PlayerEffects {
         }
     }
 
-    // `onEffectUpdated` of their effect at `i`: to be shown, and where `refresh`, its kind's
-    // modifiers put on again at its level and their health and absorption kept within their most;
-    // then told, without the blend.
-    fn updated(mut self, lf: LivingFacts, i: usize, refresh: bool, attributes: mut Attributes, data: mut EntityData) {
+    // `onEffectUpdated` of their effect at `i` from `source`: to be shown, and where `refresh`, its
+    // kind's modifiers put on again at its level and their health and absorption kept within their
+    // most; then told, without the blend, and `EFFECTS_CHANGED` from `source` (CAL-755).
+    fn updated(mut self, lf: LivingFacts, i: usize, refresh: bool, source: LootEntity?, attributes: mut Attributes, data: mut EntityData) {
         self.dirty = true
         if refresh {
             let id = self.list[i].id
@@ -279,21 +291,24 @@ impl PlayerEffects {
             keep_health(lf, attributes, mut data)
         }
         self.told.push(EffectEvent.Updated(self.list[i].copy()))
+        self.told.push(EffectEvent.Changed(self.list.copy(), source.copy()))
     }
 
-    // `onEffectsRemoved` of an effect of the kind `id`: to be shown, its kind's modifiers taken
-    // off and their health and absorption kept within their most; then told.
     /// `removeEffect` of the kind `id` (D518): where they have one, taken off,
-    /// `onEffectsRemoved`, told; whether they had one.
+    /// `onEffectsRemoved`, told, then `EFFECTS_CHANGED` from no entity (CAL-755); whether they
+    /// had one.
     pub fn remove(mut self, lf: LivingFacts, id: i32, attributes: mut Attributes, data: mut EntityData) -> bool {
         let i = self.at(id) else return false
         _ = self.list.remove(i)
         self.removed(lf, id, mut attributes, mut data)
+        self.told.push(EffectEvent.Changed(self.list.copy(), none))
         return true
     }
 
     /// `removeAllEffects` (D518): every one taken off, `onEffectsRemoved`, each told, in their
-    /// order, as vanilla's copy of its map of holders has them; whether they had any.
+    /// order, as vanilla's copy of its map of holders has them; then `EFFECTS_CHANGED` once, from
+    /// no entity, as `ServerPlayer.onEffectsRemoved` fires it after every one's packet (CAL-755);
+    /// whether they had any.
     pub fn remove_all(mut self, lf: LivingFacts, attributes: mut Attributes, data: mut EntityData) -> bool {
         if self.list.is_empty() {
             return false
@@ -303,9 +318,12 @@ impl PlayerEffects {
         for e in all {
             self.removed(lf, e.id, mut attributes, mut data)
         }
+        self.told.push(EffectEvent.Changed(List<ActiveEffect>(), none))
         return true
     }
 
+    // `onEffectsRemoved` of an effect of the kind `id`: to be shown, its kind's modifiers taken
+    // off and their health and absorption kept within their most; then told.
     fn removed(mut self, lf: LivingFacts, id: i32, attributes: mut Attributes, data: mut EntityData) {
         self.dirty = true
         modifiers_off(lf, mut attributes, id)
