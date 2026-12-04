@@ -15039,20 +15039,29 @@ impl Network {
 
     // `handleBundleItemSelectedPacket` (CAL-446): the menu they have open's slot given the
     // bundle's item selected, `setSelectedBundleItemIndex`, which the player's own slots keep
-    // in their inventory, as vanilla keeps it on the stack (CAL-748).
+    // in their inventory, as vanilla keeps it on the stack (CAL-748). A bundle it empties, whose
+    // weight was an error, is written back where it is, the menu's own slots or the container's,
+    // as vanilla's `stack.set` changes it in place, with no `setChanged` (CAL-768).
     fn select_bundle_item(mut self, con: mut Connection, b: ServerboundSelectBundleItem) {
         let taken = self.items.take() else return
         if con.player.container != none {
             var slots = self.container_slots(con)
             if let open = con.player.container.take() {
                 var kept = open
-                kept.menu.select_bundle_item(mut slots, b.slot_id, b.selected_item_index, taken)
+                let written = kept.menu.select_bundle_item(mut slots, b.slot_id, b.selected_item_index, taken)
+                con.player.inventory = slots.inv.copy()
+                if written {
+                    if holds_own(kept.opening.kind) {
+                        kept.held = slots.container.copy()
+                    } else {
+                        _ = self.container_written(mut con, kept.opening, slots.container.copy())
+                    }
+                }
                 con.player.container = some(kept)
-                con.player.inventory = slots.inv
             }
         } else {
             var slots = Slots { inv: con.player.inventory.copy() }
-            con.player.menu.select_bundle_item(mut slots, b.slot_id, b.selected_item_index, taken)
+            _ = con.player.menu.select_bundle_item(mut slots, b.slot_id, b.selected_item_index, taken)
             con.player.inventory = slots.inv
         }
         self.items = some(taken)
@@ -16977,9 +16986,28 @@ impl Network {
     // player's ender chest, or saved in its block entities, each then `setChanged`, telling the
     // comparators by it, `updateNeighbourForOutputSignal`.
     fn container_changed(mut self, con: mut Connection, o: Opening, held: List<Tag?>) {
+        if not self.container_written(mut con, o, held) {
+            return
+        }
+        let d = con.player.dim
+        let shared = self.levels[d].shared_env() else return
+        let Env { facts: f, .. } = shared.value
+        for p in o.parts {
+            let state = self.block_at(d, f, p.x, p.y, p.z) ?? f.ids.air_state
+            match update_output_signal(f, mut self.levels[d], state, p.x, p.y, p.z) {
+                ok => {},
+                err(thrown) => self.levels[d].unimplemented(thrown.message),
+            }
+        }
+    }
+
+    // The slots `held` of the container `o` is of written back, as a stack changed in place in
+    // them is, with no `setChanged` (CAL-768): to the ender chest, a vehicle's own, or the block
+    // entities. Whether they're block entities'.
+    fn container_written(mut self, con: mut Connection, o: Opening, held: List<Tag?>) -> bool {
         if o.ender {
             con.player.ender.set_all(held.copy())
-            return
+            return false
         }
         if let boat = o.vehicle {
             // A chest boat's own slots (CAL-315), `setChestVehicleItem`.
@@ -16995,22 +17023,16 @@ impl Network {
                 es.list.give_back_cart(t)
             }
             self.put_entities(d, es)
-            return
+            return false
         }
         let d = con.player.dim
-        let shared = self.levels[d].shared_env() else return
+        let shared = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = shared.value
         match put_items(f, mut self.levels[d], o, held) {
             ok => {},
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
-        for p in o.parts {
-            let state = self.block_at(d, f, p.x, p.y, p.z) ?? f.ids.air_state
-            match update_output_signal(f, mut self.levels[d], state, p.x, p.y, p.z) {
-                ok => {},
-                err(thrown) => self.levels[d].unimplemented(thrown.message),
-            }
-        }
+        return true
     }
 
     // `stillValid` of the container's menu the player has open (CAL-144): each of its block
