@@ -31,7 +31,7 @@ Every row was checked in Calcite's code. Entity types Calcite runs in full are l
 These comments or README notes say something is missing that Calcite now does. They're not counted above:
 
 - goals.calx:36-48, 60, 67: creakings, llamas, turtles and axolotls "Calcite doesn't make yet". All are species now. The goals they describe are still gaps (`LATER_AVOID_CREAKING`, powder snow, `SEEK_AXOLOTL`), except the wolf's avoid-llama goal.
-- `LATER_TRIDENT` and `LATER_BREED` are defined but unused. Drowned trident throwing and horse breeding are implemented.
+- `LATER_TRIDENT`, `LATER_BREED` and `LATER_AVOID_LLAMA` were defined but unused; removed (CAL-714).
 - mob.calx:110-121, the module's "Not yet" list (loot pickup, riding, creeper explosions, conversions, cures). All are done.
 - mob.calx:3568, llama breeding "Calcite hasn't yet". Llamas breed.
 - mob.calx:24202, turtles "which Calcite hasn't yet", and mob.calx:34000, rabbits and foxes "aren't in Calcite".
