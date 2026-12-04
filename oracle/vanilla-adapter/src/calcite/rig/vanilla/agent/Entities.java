@@ -11,6 +11,8 @@ import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
+import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
+import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.levelgen.RandomSupport;
 
@@ -38,7 +40,8 @@ import net.minecraft.world.level.levelgen.RandomSupport;
  * {@code mixStafford13(seed ^ ChunkPos.pack(x, z))} of the block it stands in, where its ID
  * comes from the count of IDs given off the server's thread in the order the worker threads
  * generate, {@link Levels#offThreadId} (CAL-558), as Calcite draws a generated crystal's
- * (CAL-260).
+ * (CAL-260). So does a minecart one adds, as a mineshaft adds its chest minecarts, from
+ * {@code mixStafford13(seed ^ BlockPos.asLong(x, y, z))} of the block it's made in (CAL-889).
  */
 public final class Entities {
     private static final ThreadLocal<Entity> BRAINING = new ThreadLocal<>();
@@ -59,11 +62,14 @@ public final class Entities {
         entity.setUUID(Mth.createInsecureUUID(random));
     }
 
-    /** The entity {@code entity} a chunk's generation adds, its UUID drawn by its block where it's an end crystal (CAL-260). */
+    /** The entity {@code entity} a chunk's generation adds, its UUID drawn by its block where it's an end crystal (CAL-260) or a minecart (CAL-889). */
     public static void generated(Object entity) {
         if (entity instanceof EndCrystal crystal) {
             long at = (crystal.getBlockX() & 4294967295L) | ((crystal.getBlockZ() & 4294967295L) << 32);
             crystal.setUUID(Mth.createInsecureUUID(new LegacyRandomSource(RandomSupport.mixStafford13(Tape.seed() ^ at))));
+        } else if (entity instanceof AbstractMinecart cart) {
+            long at = BlockPos.asLong(cart.getBlockX(), cart.getBlockY(), cart.getBlockZ());
+            cart.setUUID(Mth.createInsecureUUID(new LegacyRandomSource(RandomSupport.mixStafford13(Tape.seed() ^ at))));
         }
     }
 
