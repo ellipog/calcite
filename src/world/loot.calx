@@ -295,6 +295,9 @@ pub struct LootParams {
     pub scores: List<(String, String, i32)> = List<(String, String, i32)>()
     /// Whether the caller gave the scores, as `scores` (CAL-494).
     pub scores_given: bool = false
+    /// The scoreboard and command storage as a level was last lent them, read where `scores` and
+    /// `storages` don't have what's asked for (CAL-802).
+    pub world: Shared<LentWorld>? = none
     /// `LAST_DAMAGE_PLAYER`, the player who last hurt what died, and `INTERACTING_ENTITY`, as
     /// `attacking_player` and `interacting_entity` name them, where they're given (CAL-494).
     pub attacking_player: LootEntity? = none
@@ -4731,13 +4734,7 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
         }
         let Tag.Compound(scores) = m["scores"] else return false
         for (objective, range) in scores {
-            var found: i32? = none
-            for (h, o, v) in params.scores {
-                if h == holder and o == objective {
-                    found = some(v)
-                }
-            }
-            let v = found else return false
+            let v = score_of(params, holder.copy(), objective.copy()) else return false
             if not int_range_holds(loot, f, level, mut random, params, mut roll, range, v) {
                 return false
             }
@@ -6594,12 +6591,7 @@ fn stored_number(params: LootParams, m: JavaHashMap<String, Tag>) -> Tag? {
         ok(p) => p,
         err(_) => return none,
     }
-    var data = Tag.Compound(JavaHashMap<String, Tag>())
-    for (name, held) in params.storages {
-        if name == id {
-            data = held.copy()
-        }
-    }
+    let data = storage_of(params, id) ?? Tag.Compound(JavaHashMap<String, Tag>())
     let found = match path.get(data) {
         ok(list) => list,
         err(_) => return none,
@@ -6709,10 +6701,8 @@ fn custom_source(roll: mut Roll, params: LootParams, source: Tag) -> Tag? {
                 // `StorageNbtProvider`: the command storage `source`, as its caller gave it, empty
                 // where it's never been written (CAL-494).
                 let id = text_of(p, "source")
-                for (name, held) in params.storages {
-                    if name == id {
-                        return some(held.copy())
-                    }
+                if let held = storage_of(params, id) {
+                    return some(held)
                 }
                 roll.miss(String("A command storage in loot where its caller didn't give it"))
                 return none
@@ -7791,10 +7781,58 @@ fn scored(params: LootParams, m: JavaHashMap<String, Tag>) -> i32? {
         _ => {},
     }
     let name = holder else return none
+    return score_of(params, name, objective)
+}
+
+// The score of `holder` of the objective `objective` as the context has it, what its caller gave
+// first, then what the level was lent (CAL-802); none where it's not there.
+fn score_of(params: LootParams, holder: String, objective: String) -> i32? {
     for (h, o, v) in params.scores {
-        if h == name and o == objective {
+        if h == holder and o == objective {
             return some(v)
         }
+    }
+    if let w = params.world {
+        if w.value.scores.contains(holder) {
+            if w.value.scores[holder].contains(objective) {
+                return some(w.value.scores[holder][objective])
+            }
+        }
+    }
+    return none
+}
+
+// The command storage `id` as the context has it (CAL-802): what its caller gave, else what the
+// level was lent, an empty compound where nothing's stored as it, as `CommandStorage.get` gives
+// it. None where neither has it: its caller didn't give it, or its namespace wasn't read when the
+// level was lent the storage.
+fn storage_of(params: LootParams, id: String) -> Tag? {
+    var found: Tag? = none
+    for (name, held) in params.storages {
+        if name == id {
+            found = some(held.copy())
+        }
+    }
+    if found != none {
+        return found
+    }
+    let w = params.world else return none
+    let parsed = match Identifier.parse(id) {
+        ok(i) => i,
+        err(_) => return none,
+    }
+    let namespace = parsed.namespace.copy()
+    let path = parsed.path.copy()
+    for (n, contents) in w.value.storages {
+        if n == namespace {
+            if contents.value.contains(path) {
+                return some(contents.value[path].copy())
+            }
+            return some(Tag.Compound(JavaHashMap<String, Tag>()))
+        }
+    }
+    if w.value.looked.contains(namespace) {
+        return some(Tag.Compound(JavaHashMap<String, Tag>()))
     }
     return none
 }
@@ -8132,17 +8170,27 @@ fn reads_in(t: Tag, out: mut WorldReads) {
 
 /// What the network lends a level for the loot it rolls by itself, block drops, containers
 /// unpacked by no one and its blocks' providers, as vanilla's `LootContext` reads them off its
-/// `ServerLevel` and the entities it's given (CAL-678): the scores of the objectives the world's
-/// loot reads, all holders', where it reads any; the command storages it reads, as
-/// `getCommandStorage` holds them; the environment attributes it reads, `LentAttribute`; and the
+/// `ServerLevel` and the entities it's given (CAL-678): the scoreboard and command storage as they
+/// are, `LentWorld`, which every level shares and the network makes again only after either
+/// changes (CAL-802); the environment attributes the world's loot reads, `LentAttribute`; and the
 /// entities a roll may have as `THIS_ENTITY`, a block's breaker or an explosion's source,
 /// `LentEntity`, the last lent last.
 pub struct LootLoan {
-    pub scores_given: bool = false
-    pub scores: List<(String, String, i32)> = List<(String, String, i32)>()
-    pub storages: List<(String, Tag)> = List<(String, Tag)>()
+    pub world: Shared<LentWorld>? = none
     pub attributes: List<LentAttribute> = List<LentAttribute>()
     pub entities: List<LentEntity> = List<LentEntity>()
+}
+
+/// The scoreboard's scores and the command storage as a level's rolls read them, as vanilla's
+/// `ServerLevel` gives `getScoreboard` and `getCommandStorage` (CAL-802): every holder's score of
+/// every objective, by holder, then objective, so a provider a stack holds itself, which no table
+/// names, reads any; and each namespace's compounds by their paths, each namespace shared as it
+/// was at its last change, with the namespaces whose file has been looked for, of which one with
+/// nothing in it is empty.
+pub struct LentWorld {
+    pub scores: JavaHashMap<String, JavaHashMap<String, i32>> = JavaHashMap<String, JavaHashMap<String, i32>>()
+    pub storages: List<(String, Shared<JavaHashMap<String, Tag>>)> = List<(String, Shared<JavaHashMap<String, Tag>>)>()
+    pub looked: List<String> = List<String>()
 }
 
 /// An environment attribute as `getValue(context, attribute)` reads it where a roll is (CAL-678,
@@ -8191,14 +8239,9 @@ impl LootLoan {
                 }
             }
         }
-        if self.scores_given {
+        if let w = self.world {
             params.scores_given = true
-            for s in self.scores {
-                params.scores.push(s.copy())
-            }
-        }
-        for s in self.storages {
-            params.storages.push(s.copy())
+            params.world = some(w.copy())
         }
         for a in self.attributes {
             if a.positional and biome >= 0 and usize.wrap(biome) < a.biomes.len() {

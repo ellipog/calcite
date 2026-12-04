@@ -194,7 +194,7 @@ import world.bone_meal.{BONE_MEAL_USE, Meal, grow_crop, grow_water_plant}
 import world.copper.{waxed_state}
 import world.game_events.{force_step, post}
 import world.transformers.{Transformers, transform_at}
-import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties}
+import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentWorld, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties}
 import world.containers.{chest_parts}
 import worldgen.generator.{GenTime, setup_data}
 import worldgen.flat_gen.{spawn_height as flat_spawn_height}
@@ -3049,6 +3049,12 @@ pub struct Network {
     // What the world's loot reads of the world anywhere in it, worked out the first time a level's
     // lent what its own rolls read, `loot_reads` (CAL-678).
     reads: WorldReads? = none
+    // The scoreboard and command storage as the levels were last lent them, `lent_world`, with
+    // the scoreboard's stamp then and each namespace's, by which it's made again only after a
+    // change (CAL-802).
+    world_lent: Shared<LentWorld>? = none
+    lent_scores_at: u64 = 0
+    lent_storage_at: u64 = 0
     // The scores sent every player while one's taken out of the connections, to be sent them
     // after, where they're being kept (CAL-164).
     held_scores: List<List<u8>>? = none
@@ -6447,6 +6453,8 @@ impl Network {
             // Each command block's tick as the block ticks come to it, which the network runs, the
             // item codecs back for its commands meanwhile (CAL-410).
             self.levels[d].runs_commands = true
+            // As the functions `schedule` had due may have changed them (CAL-802).
+            self.relend_world()
             self.levels[d].start_block_ticks()
             // What hoppers reach of its entities, lent where a dispenser, dropper or crafter is to
             // tick, for the container entity in front of it, and put back while a command block
@@ -6473,6 +6481,7 @@ impl Network {
                     // dispenser draws its slot, `EntityType.spawn` in its tick (CAL-603).
                     TickStop.Spawn => self.make_drops(d),
                 }
+                self.relend_world()
                 if lends {
                     let es = self.take_entities(d)
                     self.levels[d].hopper_world = some(es.list.hopper_world())
@@ -6590,6 +6599,9 @@ impl Network {
                 } else {
                     self.spawner_tick(d, sx, sy, sz)
                 }
+                // What the network ran there may have changed the scores and storage the next
+                // block entity reads (CAL-802).
+                self.relend_world()
                 if hopping {
                     let es = self.take_entities(d)
                     self.levels[d].hopper_world = some(es.list.hopper_world())
@@ -62974,6 +62986,8 @@ impl Network {
             },
             Parsed.Unrun(_) => done = some(Failure.alone(Component.literal("Calcite doesn't run this command yet"))),
         }
+        // And after, as it may have changed them (CAL-802).
+        self.relend_world()
         if let f = done {
             fail f
         }
@@ -70298,12 +70312,13 @@ impl Network {
     }
 
     // What the level `d`'s own loot rolls read of the world lent it as it is now, as its
-    // `ServerLevel` gives vanilla's `LootContext` them as each is rolled (CAL-678): the scores of
-    // the objectives the world's loot reads, every holder's, where it reads any; the command
-    // storages it reads, each read the first time it's asked for, `ready_storage`; and the
-    // environment attributes it reads, `lent_attribute`; with the entities lent it before. Lent
-    // afresh wherever the world may have changed since: as its tick and the parts of it that roll
-    // begin, as each command runs and each packet's handled, and with each entity lent.
+    // `ServerLevel` gives vanilla's `LootContext` them as each is rolled (CAL-678): the
+    // scoreboard and command storage, `lent_world`, the storages the world's loot reads read the
+    // first time they're asked for, `ready_storage`; and the environment attributes it reads,
+    // `lent_attribute`; with the entities lent it before. Lent afresh wherever the world may have
+    // changed since: as its tick and the parts of it that roll begin, after each command block
+    // and block entity the network runs among them, as each command runs and after, as each
+    // packet's handled, and with each entity lent (CAL-802).
     fn lend_loot(mut self, d: usize) {
         if d >= self.levels.len() {
             return
@@ -70314,30 +70329,102 @@ impl Network {
         if let was = self.levels[d].loot_loan.take() {
             loan.entities = was.entities
         }
-        if not reads.objectives.is_empty() {
-            loan.scores_given = true
-            for (holder, held) in self.world.scoreboard.scores {
-                for (objective, s) in held {
-                    if reads.objectives.contains(objective) {
-                        loan.scores.push((holder.copy(), objective.copy(), s.value))
-                    }
-                }
-            }
-        }
         for written in reads.storages {
-            let id = match Identifier.parse(written.copy()) {
-                ok(i) => i,
-                err(_) => continue,
+            if let ok(id) = Identifier.parse(written.copy()) {
+                self.ready_storage(id.namespace.copy())
             }
-            self.ready_storage(id.namespace.copy())
-            loan.storages.push((written.copy(), self.world.storage.get(id)))
         }
+        loan.world = some(self.lent_world())
         for name in reads.attributes {
             if let a = self.lent_attribute(d, name.copy()) {
                 loan.attributes.push(a)
             }
         }
         self.levels[d].loot_loan = some(loan)
+    }
+
+    // The scoreboard and command storage lent again to every level that's been lent its loot's
+    // reads, `lent_world`, where either may have changed since (CAL-802): after a command, and
+    // after what the network runs among a level's block ticks and block entities.
+    fn relend_world(mut self) {
+        for d in 0..self.levels.len() {
+            let lent = match self.levels[d].loot_loan {
+                some(_) => true,
+                none => false,
+            }
+            if not lent {
+                continue
+            }
+            let w = self.lent_world()
+            if let held = self.levels[d].loot_loan.take() {
+                var loan = held
+                loan.world = some(w)
+                self.levels[d].loot_loan = some(loan)
+            }
+        }
+    }
+
+    // The scoreboard and command storage as the levels' own rolls read them, `LentWorld`
+    // (CAL-802): what was made last where neither has changed since, else made again, a
+    // namespace that hasn't changed shared as it was.
+    fn lent_world(mut self) -> Shared<LentWorld> {
+        let scores_at = self.world.scoreboard.stamp()
+        let storage_at = self.world.storage.stamp()
+        if let w = self.world_lent {
+            if scores_at == self.lent_scores_at and storage_at == self.lent_storage_at {
+                return w.copy()
+            }
+        }
+        var made = LentWorld()
+        var old_storages = List<(String, Shared<JavaHashMap<String, Tag>>)>()
+        if let w = self.world_lent {
+            if scores_at == self.lent_scores_at {
+                made.scores = w.value.scores.copy()
+            } else {
+                made.scores = self.lent_scores()
+            }
+            for (n, s) in w.value.storages {
+                old_storages.push((n.copy(), s.copy()))
+            }
+        } else {
+            made.scores = self.lent_scores()
+        }
+        // A namespace changed after the last was made, or not in it, is copied; the rest are
+        // shared as they were.
+        for (namespace, at) in self.world.storage.stamped() {
+            var kept: Shared<JavaHashMap<String, Tag>>? = none
+            if at <= self.lent_storage_at {
+                for (n, s) in old_storages {
+                    if n == namespace {
+                        kept = some(s.copy())
+                    }
+                }
+            }
+            if let k = kept {
+                made.storages.push((namespace.copy(), k))
+            } else if let contents = self.world.storage.contents(namespace.copy()) {
+                made.storages.push((namespace.copy(), Shared(contents)))
+            }
+        }
+        made.looked = self.world.storage.looked_at()
+        let out = Shared(made)
+        self.world_lent = some(out.copy())
+        self.lent_scores_at = scores_at
+        self.lent_storage_at = storage_at
+        return out
+    }
+
+    // Every holder's score of every objective, by holder, then objective (CAL-802).
+    fn lent_scores(self) -> JavaHashMap<String, JavaHashMap<String, i32>> {
+        var out = JavaHashMap<String, JavaHashMap<String, i32>>()
+        for (holder, held) in self.world.scoreboard.scores {
+            var each = JavaHashMap<String, i32>()
+            for (objective, s) in held {
+                each.insert(objective.copy(), s.value)
+            }
+            out.insert(holder.copy(), each)
+        }
+        return out
     }
 
     // The environment attribute `name` of the level `d` as its rolls read it, as `attribute_where`
