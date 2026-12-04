@@ -1671,6 +1671,22 @@ pub fn condition_holds<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot,
 /// empty. An empty stack goes through it too, as vanilla's does, drawing what it draws. What it
 /// asks that loot can't do is said to be missing.
 pub fn modify_stack<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, md: Tag, stack: Tag?, missing: mut List<String>) -> Tag? {
+    let (out, _) = modified_and_thrown(loot, f, level, mut random, params, md, stack, mut missing)
+    return out
+}
+
+/// `modify_stack`, or the message of what vanilla's modifier throws, a provider's
+/// `ArithmeticException` or a bundle's weight overflowing an int, which nothing in it catches
+/// (CAL-767).
+pub fn modify_stack_or_throw<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, md: Tag, stack: Tag?, missing: mut List<String>) -> Tag? ! String {
+    let (out, thrown) = modified_and_thrown(loot, f, level, mut random, params, md, stack, mut missing)
+    if let e = thrown {
+        fail e
+    }
+    return out
+}
+
+fn modified_and_thrown<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, md: Tag, stack: Tag?, missing: mut List<String>) -> (Tag?, String?) {
     let given = Stack.from(stack) ?? Stack { id: String("minecraft:air"), count: 0, patch: JavaHashMap<String, Tag>() }
     var r = Roll { missing: missing.copy(), visited: List<String>() }
     let out = modify(loot, f, level, mut random, params, mut r, given, md)
@@ -1678,7 +1694,7 @@ pub fn modify_stack<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f:
     for each in r.missing {
         missing.push(each.copy())
     }
-    return out.tag()
+    return (out.tag(), r.thrown.copy())
 }
 
 /// Whether `ItemPredicate.test` of `stack`, `none` for `ItemStack.EMPTY`, may hold, before it's
@@ -2763,8 +2779,12 @@ fn tag_items(loot: Loot, name: String) -> List<String> {
 
 // An item modifier, `LootItemFunction.apply`, on `stack`: by its ID, a list of them in turn, or
 // one given whole, which a condition can stop, as `LootItemConditionalFunction.apply` does.
+// Nothing once something's thrown, as vanilla's exception leaves the rest undone (CAL-767).
 fn modify<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, stack: own Stack, md: Tag) -> Stack {
     var s = stack
+    if roll.thrown != none {
+        return s
+    }
     match md {
         Tag.Str(id) => {
             let k = "modifier {id}"
@@ -3489,29 +3509,63 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                     split.push(part.copy())
                 }
             }
-            s = with_contents(loot, s, whole_name(text_of(m, "component")), split)
+            // A bundle's weight that overflows throws out of `copyWithContents`, the stack left
+            // as it was (CAL-767).
+            match with_contents(loot, s.copy(), whole_name(text_of(m, "component")), split) {
+                ok(changed) => s = changed,
+                err(e) => roll.throw(e),
+            }
         }
     } else if kind == "minecraft:modify_contents" {
         // `ModifyContainerContents` (CAL-320): on a stack that isn't empty and has its
         // `component`, each stack in it that isn't empty put through its `modifier` and cut to
-        // what it stacks to, `limitSize`, then made its contents again.
+        // what it stacks to, `limitSize`, then made its contents again. The stream's lazy, so
+        // each is put in a bundle, `tryInsert`, before the next is modified, and what throws
+        // there leaves those after it unmodified and the stack as it was (CAL-767).
         let component = whole_name(text_of(m, "component"))
         if not s.empty() and m.contains("modifier") {
             if let held = contents_of(loot, s, component.copy()) {
                 var changed = List<Stack>()
+                var inserted = List<Stack>()
+                var weight = ZERO
+                let bundle = component == "minecraft:bundle_contents"
+                var threw = false
                 for one in held {
-                    if one.empty() {
-                        changed.push(one.copy())
-                        continue
+                    var c = one.copy()
+                    if not one.empty() {
+                        c = modify(loot, f, level, mut random, params, mut roll, one.copy(), m["modifier"])
+                        let most = loot.items.max_stack_size(c.tag() ?? Tag.End)
+                        if c.count > most {
+                            c.count = most
+                        }
                     }
-                    var c = modify(loot, f, level, mut random, params, mut roll, one.copy(), m["modifier"])
-                    let most = loot.items.max_stack_size(c.tag() ?? Tag.End)
-                    if c.count > most {
-                        c.count = most
+                    if roll.thrown != none {
+                        threw = true
+                        break
                     }
-                    changed.push(c)
+                    if bundle {
+                        match bundle_insert(loot, mut inserted, weight, c) {
+                            ok(w) => weight = w,
+                            err(e) => {
+                                roll.throw(e)
+                                threw = true
+                                break
+                            },
+                        }
+                    } else {
+                        changed.push(c)
+                    }
                 }
-                s = with_contents(loot, s, component, changed)
+                if not threw {
+                    if bundle {
+                        s = with_held(loot, s, component, inserted)
+                    } else {
+                        match with_contents(loot, s.copy(), component, changed) {
+                            ok(made) => s = made,
+                            err(e) => roll.throw(e),
+                        }
+                    }
+                }
             }
         }
     } else if kind == "minecraft:toggle_tooltips" {
@@ -6763,9 +6817,10 @@ fn template_tag(s: Stack) -> Tag? {
 }
 
 // `copyWithContents` of the container component `component` (CAL-320): `container`'s slots in
-// order to the last that isn't empty, `fromItems`; `bundle_contents`' each put in, `tryInsert`;
-// or `charged_projectiles`' those that aren't empty.
-fn with_contents(loot: Loot, stack: own Stack, component: String, items: List<Stack>) -> Stack {
+// order to the last that isn't empty, `fromItems`; `bundle_contents`' each put in, `tryInsert`,
+// which throws where a bundle's weight overflows an int (CAL-767); or `charged_projectiles`'
+// those that aren't empty.
+fn with_contents(loot: Loot, stack: own Stack, component: String, items: List<Stack>) -> Stack ! String {
     var s = stack
     var out = List<Tag>()
     if component == "minecraft:container" {
@@ -6783,13 +6838,9 @@ fn with_contents(loot: Loot, stack: own Stack, component: String, items: List<St
         var held = List<Stack>()
         var weight = ZERO
         for one in items {
-            weight = bundle_insert(loot, mut held, weight, one)
+            weight = try bundle_insert(loot, mut held, weight, one)
         }
-        for one in held {
-            if let t = template_tag(one) {
-                out.push(t)
-            }
-        }
+        return with_held(loot, s, component, held)
     } else if component == "minecraft:charged_projectiles" {
         for one in items {
             if let t = template_tag(one) {
@@ -6803,16 +6854,38 @@ fn with_contents(loot: Loot, stack: own Stack, component: String, items: List<St
     return s
 }
 
+// `stack` with the stacks `held`, as `tryInsert` left them, its bundle's contents,
+// `toImmutable`.
+fn with_held(loot: Loot, stack: own Stack, component: String, held: List<Stack>) -> Stack {
+    var s = stack
+    var out = List<Tag>()
+    for one in held {
+        if let t = template_tag(one) {
+            out.push(t)
+        }
+    }
+    s.set(loot.items, component, Tag.List(out))
+    return s
+}
+
 // `BundleContents.getWeight` of `s` (CAL-320), in Commons Lang's int `Fraction` (CAL-711): a
 // bundle's, its contents' and a sixteenth more; one with bees in it 1; else one over what it
-// stacks to. None where that's an error, its contents' weight overflowing an int, and where the
-// sixteenth more overflows one, which vanilla throws out of what's going on, and Calcite refuses
-// (CAL-767).
-fn bundle_weight(loot: Loot, s: Stack) -> Fraction? {
+// stacks to. None where that's an error, its contents' weight overflowing an int; the
+// `ArithmeticException`'s message where the sixteenth more overflows one, which `DataResult.map`
+// doesn't catch, so it's thrown out of what's going on (CAL-767).
+fn bundle_weight(loot: Loot, s: Stack) -> Fraction? ! String {
     return match item_weight(loot.items, s.tag() ?? Tag.End) {
         Weight.Of(f) => some(f),
-        _ => none,
+        Weight.Excessive => none,
+        Weight.Throws(e) => fail e,
     }
+}
+
+// `getStackedWeight(stack)` of what's in a bundle: its weight, `getOrThrow`, which throws
+// `IllegalStateException` with the error's message where it's one, times its count.
+fn held_weight(loot: Loot, s: Stack) -> Fraction ! String {
+    let w = try bundle_weight(loot, s) else fail String("Excessive total bundle weight")
+    return try stacked_weight(w, s.count)
 }
 
 // `isStackable`: it stacks to more than 1 and isn't damaged.
@@ -6832,28 +6905,19 @@ fn stackable(loot: Loot, s: Stack) -> bool {
 // of a stack that's empty or a shulker box, `canItemBeInBundle`, or whose weight is an error; else
 // as many as the weight left takes, `getMaxAmountToAdd`, put at the front, merged with one of the
 // same item and components where it stacks, that one taken from where it was. The weight it then
-// has. Nothing where an int overflows, which vanilla throws (CAL-711, CAL-767).
-fn bundle_insert(loot: Loot, held: mut List<Stack>, weight: Fraction, s: Stack) -> Fraction {
+// has. What `getWeight`, `getMaxAmountToAdd` or `weight.add` throws where an int overflows, before
+// anything's put in (CAL-711, CAL-767).
+fn bundle_insert(loot: Loot, held: mut List<Stack>, weight: Fraction, s: Stack) -> Fraction ! String {
     if s.empty() or s.id.ends_with("shulker_box") {
         return weight
     }
-    let w = bundle_weight(loot, s) else return weight
-    let most = match most_to_add(weight, w) {
-        ok(m) => m,
-        err(_) => return weight,
-    }
+    let w = try bundle_weight(loot, s) else return weight
+    let most = try most_to_add(weight, w)
     let n = s.count.min(most)
     if n <= 0 {
         return weight
     }
-    let more = match stacked_weight(w, n) {
-        ok(f) => f,
-        err(_) => return weight,
-    }
-    let after = match weight.add(more) {
-        ok(f) => f,
-        err(_) => return weight,
-    }
+    let after = try weight.add(try stacked_weight(w, n))
     var at: usize? = none
     if stackable(loot, s) {
         var k: usize = 0
@@ -7465,26 +7529,18 @@ impl Loot {
 
     /// `setItem(slot, stack)` (CAL-165): a bundle's only where what's put still lets it weigh no
     /// more than 1, `getWeightWithAddedItems`, its like stacks then to be put together; else
-    /// always. Whether it's set. Not where an int overflows, which vanilla throws (CAL-711,
+    /// always. Whether it's set. What vanilla throws where an int overflows, nothing set (CAL-711,
     /// CAL-767).
-    pub fn contents_set(self, c: mut Contents, slot: usize, stack: own Tag?) -> bool {
+    pub fn contents_set(self, c: mut Contents, slot: usize, stack: own Tag?) -> bool ! String {
         if c.component == "minecraft:bundle_contents" {
             var left = c.weight
             if let current = Stack.from(c.items[slot].copy()) {
                 if not current.empty() {
-                    let w = bundle_weight(self, current) else return false
-                    let less = match stacked_weight(w, current.count) {
-                        ok(f) => f,
-                        err(_) => return false,
-                    }
-                    left = match left.subtract(less) {
-                        ok(f) => f,
-                        err(_) => return false,
-                    }
+                    left = try left.subtract(try held_weight(self, current))
                 }
             }
             let now = match Stack.from(stack.copy()) {
-                some(s) => if s.empty() { some(left) } else { self.weight_with(left, s) },
+                some(s) => if s.empty() { some(left) } else { try self.weight_with(left, s) },
                 none => some(left),
             }
             let w = now else return false
@@ -7498,24 +7554,21 @@ impl Loot {
     }
 
     /// Whether `stack`, the next not empty, may be added to a bundle, `getWeightWithAddedItems`
-    /// not null; always for the others (CAL-165).
-    pub fn contents_takes(self, c: Contents, stack: Tag?) -> bool {
+    /// not null, or what that throws; always for the others (CAL-165, CAL-767).
+    pub fn contents_takes(self, c: Contents, stack: Tag?) -> bool ! String {
         if c.component != "minecraft:bundle_contents" {
             return true
         }
         let s = Stack.from(stack) else return false
-        return match self.weight_with(c.weight, s) {
-            some(_) => true,
-            none => false,
-        }
+        return (try self.weight_with(c.weight, s)) != none
     }
 
     /// `addSlotWithItem`'s add (CAL-165): `stack` a new slot at the end, a bundle's weight more by
-    /// it and its like stacks to be put together.
+    /// it, as `contents_takes` found it may be, and its like stacks to be put together.
     pub fn contents_add(self, c: mut Contents, stack: own Tag?) {
         if c.component == "minecraft:bundle_contents" {
             if let s = Stack.from(stack.copy()) {
-                if let w = self.weight_with(c.weight, s) {
+                if let ok(some(w)) = self.weight_with(c.weight, s) {
                     c.weight = w
                 }
             }
@@ -7629,21 +7682,14 @@ impl Loot {
     }
 
     // `getWeightWithAddedItems(weight, stack)`: the weight with `stack` in it, where it may be in
-    // a bundle, `canItemBeInBundle`, its weight isn't an error and that's no more than 1. None
-    // where an int overflows, which vanilla throws (CAL-711, CAL-767).
-    fn weight_with(self, weight: Fraction, s: Stack) -> Fraction? {
+    // a bundle, `canItemBeInBundle`, its weight isn't an error and that's no more than 1. What
+    // vanilla throws where an int overflows (CAL-711, CAL-767).
+    fn weight_with(self, weight: Fraction, s: Stack) -> Fraction? ! String {
         if s.empty() or s.id.ends_with("shulker_box") {
             return none
         }
-        let w = bundle_weight(self, s) else return none
-        let more = match stacked_weight(w, s.count) {
-            ok(f) => f,
-            err(_) => return none,
-        }
-        let after = match weight.add(more) {
-            ok(f) => f,
-            err(_) => return none,
-        }
+        let w = try bundle_weight(self, s) else return none
+        let after = try weight.add(try stacked_weight(w, s.count))
         if after.compare_to(ONE) > 0 {
             return none
         }
