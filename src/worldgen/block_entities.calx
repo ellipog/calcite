@@ -163,10 +163,12 @@ pub fn fresh(kind: String) -> JavaHashMap<String, Tag>? {
         return some(t)
     }
     if kind == "minecraft:structure_block" {
-        return some(structure_block(JavaHashMap<String, Tag>()))
+        var none_met = List<String>()
+        return some(structure_block(JavaHashMap<String, Tag>(), mut none_met))
     }
     if kind == "minecraft:command_block" {
-        return match command_block(JavaHashMap<String, Tag>(), none) {
+        var none_met = List<String>()
+        return match command_block(JavaHashMap<String, Tag>(), none, mut none_met) {
             ok(fields) => some(fields),
             err(_) => none,
         }
@@ -596,14 +598,26 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
 
 /// `loaded`, with the problems its `TagValueInput` reports put in `problems`, each as its
 /// `description` gives it (CAL-844): so far an item of a container's `Items`, or of a field that's
-/// one stack, that doesn't read whole, and `Items` that isn't a list.
+/// one stack, that doesn't read whole, and `Items` that isn't a list; each getter's and codec
+/// field's (CAL-894, CAL-906), in the order `loadAdditional` reads them.
 pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?, across: bool?, problems: mut List<String>) -> JavaHashMap<String, Tag> ! String {
     var t = fresh(kind) else fail "a {kind} loaded from data"
     let crafter = kind == "minecraft:crafter"
+    // A container reads its lock and name first, `BaseContainerBlockEntity.loadAdditional`, so
+    // their problems come before the rest's (CAL-906).
+    if container(kind) or crafter or furnace(kind) or kind == "minecraft:brewing_stand" {
+        lock(mut t, data, items, mut problems)
+        custom_name(mut t, data, "CustomName", items, mut problems)
+    }
     // A crafter reads its ticks left before its items, as its `loadAdditional` does (CAL-894).
     let crafter_ticks = if crafter { int_in(mut problems, data, "crafting_ticks_remaining", 0) } else { 0 }
     if container(kind) or crafter or kind == "minecraft:decorated_pot" or kind == "minecraft:brushable_block" {
         if kind == "minecraft:decorated_pot" and data.contains("sherds") {
+            if let c = items {
+                if let e = c.value.component_error(String("minecraft:pot_decorations"), data["sherds"]) {
+                    failed_field(mut problems, data, "sherds", e)
+                }
+            }
             // `PotDecorations.CODEC`: each side an `ItemStackTemplate`, in its order, a side
             // that doesn't read left out, and nothing where it isn't a compound; written unless
             // there are none.
@@ -663,10 +677,6 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
             t.insert("disabled_slots", Tag.IntArray(crafter_disabled(listed, filled_slots(t.copy()))))
             t.insert("triggered", Tag.Int(int_in(mut problems, data, "triggered", 0)))
         }
-        custom_name(mut t, data, "CustomName", items)
-        if container(kind) or crafter {
-            lock(mut t, data, items)
-        }
         return t
     }
     if furnace(kind) {
@@ -676,8 +686,6 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
         }
         t.insert("speed_multiplier", Tag.Float(float_in(mut problems, data, "speed_multiplier", 1.0f32)))
         t.insert("RecipesUsed", recipes_used(data))
-        custom_name(mut t, data, "CustomName", items)
-        lock(mut t, data, items)
         return t
     }
     if kind == "minecraft:campfire" {
@@ -705,8 +713,6 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
         t.insert("Fuel", Tag.Int(int_in(mut problems, data, "Fuel", 0)))
         t.insert("total_fuel", Tag.Int(int_in(mut problems, data, "total_fuel", 20)))
         t.insert("speed_multiplier", Tag.Float(float_in(mut problems, data, "speed_multiplier", 1.0f32)))
-        custom_name(mut t, data, "CustomName", items)
-        lock(mut t, data, items)
         return t
     }
     if kind == "minecraft:comparator" {
@@ -715,29 +721,40 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
     }
     if kind == "minecraft:sculk_sensor" or kind == "minecraft:calibrated_sculk_sensor" {
         t.insert("last_vibration_frequency", Tag.Int(int_in(mut problems, data, "last_vibration_frequency", 0)))
-        t.insert("listener", try vibration_listener(data))
+        t.insert("listener", try vibration_listener(data, mut problems))
         return t
     }
     if kind == "minecraft:sculk_shrieker" {
         t.insert("warning_level", Tag.Int(int_in(mut problems, data, "warning_level", 0)))
-        t.insert("listener", try vibration_listener(data))
+        t.insert("listener", try vibration_listener(data, mut problems))
         return t
     }
     if kind == "minecraft:sculk_catalyst" {
-        // `SculkSpreader.load`: the cursors that read, at most 32.
+        // `SculkSpreader.load`: the cursors that read, at most 32, `sizeLimitedListOf(32)`; what
+        // doesn't read reported as its list's failed decode, each later cursor's error before
+        // the earlier ones', as `apply2stable` joins them (CAL-906).
         var cursors = List<Tag>()
         if data.contains("cursors") {
             match data["cursors"] {
                 Tag.List(l) => {
+                    var errors = List<String>()
                     for c in l {
                         if cursors.len() < 32 {
+                            if let e = cursor_error(c) {
+                                errors.push(e)
+                            }
                             if let cursor = charge_cursor(c) {
                                 cursors.push(cursor)
                             }
                         }
                     }
+                    if l.len() > 32 {
+                        failed_field(mut problems, data, "cursors", "List is too long: {l.len()}, expected range [0-32]")
+                    } else if not errors.is_empty() {
+                        failed_field(mut problems, data, "cursors", joined_errors(errors))
+                    }
                 },
-                _ => {},
+                other => failed_field(mut problems, data, "cursors", "Not a list: {other.to_snbt()}"),
             }
         }
         t.insert("cursors", Tag.List(cursors))
@@ -747,13 +764,13 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
         if bool_in(mut problems, data, "allow_op_features", false) {
             t.insert("allow_op_features", Tag.Byte(1))
         }
-        t.insert("front_text", if data.contains("front_text") { sign_text(data["front_text"], items) } else { empty_sign_text() })
-        t.insert("back_text", if data.contains("back_text") { sign_text(data["back_text"], items) } else { empty_sign_text() })
+        t.insert("front_text", if data.contains("front_text") { sign_side(mut problems, data, "front_text", items) } else { empty_sign_text() })
+        t.insert("back_text", if data.contains("back_text") { sign_side(mut problems, data, "back_text", items) } else { empty_sign_text() })
         t.insert("is_waxed", flag(bool_in(mut problems, data, "is_waxed", false)))
         return t
     }
     if kind == "minecraft:enchanting_table" {
-        custom_name(mut t, data, "CustomName", items)
+        custom_name(mut t, data, "CustomName", items, mut problems)
         return t
     }
     if kind == "minecraft:jukebox" {
@@ -781,8 +798,12 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
         if data.contains("blockState") {
             var read: Tag? = none
             if let c = items {
-                if let state = c.value.state_of(data["blockState"]) {
-                    read = c.value.state_tag(state)
+                let (state, error) = c.value.state_reporting(data["blockState"])
+                if let e = error {
+                    failed_field(mut problems, data, "blockState", e)
+                }
+                if let s = state {
+                    read = c.value.state_tag(s)
                 }
             } else if let Tag.Str(s) = data["blockState"] {
                 read = builtin_id("block", s.copy()).map(|n| Tag.Str(n.copy()))
@@ -834,15 +855,15 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
                 }
             }
         }
-        custom_name(mut t, data, "CustomName", items)
-        lock(mut t, data, items)
+        custom_name(mut t, data, "CustomName", items, mut problems)
+        lock(mut t, data, items, mut problems)
         return t
     }
     if kind == "minecraft:structure_block" {
-        return structure_block(data)
+        return structure_block(data, mut problems)
     }
     if kind == "minecraft:command_block" {
-        return try command_block(data, items)
+        return try command_block(data, items, mut problems)
     }
     if kind == "minecraft:conduit" {
         // `UUIDUtil.CODEC`: four ints, or the first four of more.
@@ -960,16 +981,20 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
                 }
             }
         }
-        custom_name(mut t, data, "CustomName", items)
+        custom_name(mut t, data, "CustomName", items, mut problems)
         return t
     }
     if kind == "minecraft:skull" {
-        // `ResolvableProfile.CODEC` and `Identifier.CODEC`, each left out where it doesn't read.
+        // `ResolvableProfile.CODEC` and `Identifier.CODEC`, each left out where it doesn't read,
+        // a failed decode reported (CAL-906).
         if let c = items {
             for key in ["profile", "note_block_sound"] {
                 let k = String(key)
                 if data.contains(k) {
-                    let read = if key == "profile" { c.value.owner(data[k]) } else { c.value.identifier(data[k]) }
+                    let (read, error) = if key == "profile" { c.value.owner_reporting(data[k]) } else { c.value.identifier_reporting(data[k]) }
+                    if let e = error {
+                        failed_field(mut problems, data, key, e)
+                    }
                     if let v = read {
                         t.insert(k.copy(), v)
                     }
@@ -979,7 +1004,7 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
             try keep(mut t, data, "profile")
             try keep(mut t, data, "note_block_sound")
         }
-        custom_name(mut t, data, "custom_name", items)
+        custom_name(mut t, data, "custom_name", items, mut problems)
         return t
     }
     if kind == "minecraft:lectern" {
@@ -1119,6 +1144,12 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
         // `BlockPos.CODEC` reads it.
         var bees = List<Tag>()
         if data.contains("bees") {
+            // What doesn't read reported with the codec's message (CAL-906).
+            if let c = items {
+                if let e = c.value.component_error(String("minecraft:bees"), data["bees"]) {
+                    failed_field(mut problems, data, "bees", e)
+                }
+            }
             match data["bees"] {
                 Tag.List(l) => {
                     for b in l {
@@ -1326,14 +1357,116 @@ fn page_count(book: Tag, items: Shared<ItemCodecs>?) -> i32 {
 // where `VibrationInfo.CODEC` reads it, leniently; its delay; and its selector, its event read as
 // leniently, whose tick is -1 without one, as `VibrationSelector` keeps a tick only with one. A
 // new listener's where the data doesn't read. A vibration's game event is one of the registry's.
-fn vibration_listener(data: JavaHashMap<String, Tag>) -> Tag ! String {
+fn vibration_listener(data: JavaHashMap<String, Tag>, problems: mut List<String>) -> Tag ! String {
     if not data.contains("listener") {
         return default_listener()
+    }
+    if let e = listener_error(data["listener"]) {
+        failed_field(mut problems, data, "listener", e)
     }
     var c = Carried.from_tag(data["listener"].copy())
     c.current = registered_vibration(c.current.copy())
     c.selector.chosen = registered_vibration(c.selector.chosen.copy())
     return c.to_tag()
+}
+
+// The message `VibrationSystem.Data.CODEC` fails to read `t` with, or none where it reads
+// (CAL-906): its `event` is lenient, so only its selector, `VibrationSelector.CODEC`, whose
+// `event` is lenient too and whose `tick` is a required long, and its `event_delay`,
+// `NON_NEGATIVE_INT`, can fail, the later field's error first, as a record joins them.
+fn listener_error(t: Tag) -> String? {
+    let Tag.Compound(m) = t else return some("Not a map: {t.to_snbt()}")
+    var errors = List<String>()
+    if not m.contains("selector") {
+        errors.push("No key selector in MapLike[{t.to_snbt()}]")
+    } else {
+        match m["selector"] {
+            Tag.Compound(s) => {
+                if not s.contains("tick") {
+                    errors.push("No key tick in MapLike[{m["selector"].to_snbt()}]")
+                } else if s["tick"].number_long() == none {
+                    errors.push(String("Not a number"))
+                }
+            },
+            other => errors.push("Not a map: {other.to_snbt()}"),
+        }
+    }
+    if m.contains("event_delay") {
+        match m["event_delay"].number_int() {
+            some(n) if n < 0 => errors.push("Value must be non-negative: {n}"),
+            some(_) => {},
+            none => errors.push(String("Not a number")),
+        }
+    }
+    if errors.is_empty() {
+        return none
+    }
+    return some(joined_errors(errors))
+}
+
+// The message `SculkSpreader.ChargeCursor.CODEC` fails to read `t` with, or none where it reads
+// (CAL-906): its `pos`, `BlockPos.CODEC`, required; its `charge`, `decay_delay` and
+// `update_delay`, each an `intRange` that's optional; not its `facings`, which are lenient; the
+// later field's error first.
+fn cursor_error(t: Tag) -> String? {
+    let Tag.Compound(m) = t else return some("Not a map: {t.to_snbt()}")
+    var errors = List<String>()
+    if not m.contains("pos") {
+        errors.push("No key pos in MapLike[{t.to_snbt()}]")
+    } else {
+        var error: String? = none
+        _ = m["pos"].fixed_ints(3, mut error)
+        if let e = error {
+            errors.push(e)
+        }
+    }
+    for (key, least, most) in [("charge", 0, 1000), ("decay_delay", 0, 1), ("update_delay", 0, 2147483647)] {
+        if m.contains(key) {
+            match m[key].number_int() {
+                some(n) if n < least or n > most => errors.push("Value {n} outside of range [{least}:{most}]"),
+                some(_) => {},
+                none => errors.push(String("Not a number")),
+            }
+        }
+    }
+    if errors.is_empty() {
+        return none
+    }
+    return some(joined_errors(errors))
+}
+
+// Errors met in order, joined as a record's or a list's are, `apply2stable`: each later one
+// before the earlier ones, with `; ` between.
+fn joined_errors(errors: List<String>) -> String {
+    var out = String()
+    var i = errors.len()
+    while i > 0 {
+        i -= 1
+        if not out.is_empty() {
+            out.push_str("; ")
+        }
+        out.push_str(errors[i])
+    }
+    return out
+}
+
+// `TagValueInput.read`'s `DecodeFromFieldFailedProblem` for `data`'s field `key`, with the
+// codec's message `e` (CAL-894).
+fn failed_field(problems: mut List<String>, data: JavaHashMap<String, Tag>, key: str, e: String) {
+    problems.push("Failed to decode value '{data[key].to_snbt()}' from field '{key}': {e}")
+}
+
+// A side of a sign, `sign_text`, read through `TagValueInput.read`: with `items`' codecs, a
+// failed decode reported with the codec's message (CAL-906).
+fn sign_side(problems: mut List<String>, data: JavaHashMap<String, Tag>, key: str, items: Shared<ItemCodecs>?) -> Tag {
+    if let c = items {
+        let (read, error) = c.value.sign_reporting(data[key])
+        if let e = error {
+            failed_field(mut problems, data, key, e)
+        }
+        return read ?? empty_sign_text()
+    }
+    return sign_text(data[key], items)
 }
 
 // A vibration whose game event `GameEvent.CODEC` reads, a built-in one's ID, named in full; none
@@ -1403,62 +1536,83 @@ fn charge_cursor(t: Tag) -> Tag? {
 
 // A structure block as `StructureBlockEntity.loadAdditional` reads `data` and `saveAdditional`
 // writes it: its name an ID or empty, its offset clamped to 48 either way and its size to 0 to
-// 48, its rotation, mirror and mode by name or else their defaults, and the rest as read.
-fn structure_block(data: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+// 48, its rotation, mirror and mode by name or else their defaults, and the rest as read. Each
+// getter reports a field of another type, and each enum, `ExtraCodecs.legacyEnum`, what isn't a
+// string or one of its names, `No value with id:` (CAL-906).
+fn structure_block(data: JavaHashMap<String, Tag>, problems: mut List<String>) -> JavaHashMap<String, Tag> {
     var t = JavaHashMap<String, Tag>()
     var name = String()
-    if let given = string(data, "name") {
+    if let given = string_in(mut problems, data, "name") {
         match Identifier.parse(given) {
             ok(i) => name = i.to_string(),
             err(_) => {},
         }
     }
     t.insert("name", Tag.Str(name))
-    t.insert("author", Tag.Str(string(data, "author") ?? String()))
-    t.insert("metadata", Tag.Str(string(data, "metadata") ?? String()))
-    t.insert("posX", Tag.Int(int_or(data, "posX", 0).max(-48).min(48)))
-    t.insert("posY", Tag.Int(int_or(data, "posY", 1).max(-48).min(48)))
-    t.insert("posZ", Tag.Int(int_or(data, "posZ", 0).max(-48).min(48)))
-    t.insert("sizeX", Tag.Int(int_or(data, "sizeX", 0).max(0).min(48)))
-    t.insert("sizeY", Tag.Int(int_or(data, "sizeY", 0).max(0).min(48)))
-    t.insert("sizeZ", Tag.Int(int_or(data, "sizeZ", 0).max(0).min(48)))
-    t.insert("rotation", Tag.Str(named(data, "rotation", ["NONE", "CLOCKWISE_90", "CLOCKWISE_180", "COUNTERCLOCKWISE_90"], "NONE")))
-    t.insert("mirror", Tag.Str(named(data, "mirror", ["NONE", "LEFT_RIGHT", "FRONT_BACK"], "NONE")))
-    t.insert("mode", Tag.Str(named(data, "mode", ["SAVE", "LOAD", "CORNER", "DATA"], "DATA")))
-    t.insert("ignoreEntities", flag(bool_or(data, "ignoreEntities", true)))
-    t.insert("strict", flag(bool_or(data, "strict", false)))
-    t.insert("powered", flag(bool_or(data, "powered", false)))
-    t.insert("showair", flag(bool_or(data, "showair", false)))
-    t.insert("showboundingbox", flag(bool_or(data, "showboundingbox", true)))
-    t.insert("integrity", Tag.Float(float_or(data, "integrity", 1.0f32)))
-    t.insert("seed", Tag.Long(long_or(data, "seed", 0)))
+    t.insert("author", Tag.Str(string_in(mut problems, data, "author") ?? String()))
+    t.insert("metadata", Tag.Str(string_in(mut problems, data, "metadata") ?? String()))
+    t.insert("posX", Tag.Int(int_in(mut problems, data, "posX", 0).max(-48).min(48)))
+    t.insert("posY", Tag.Int(int_in(mut problems, data, "posY", 1).max(-48).min(48)))
+    t.insert("posZ", Tag.Int(int_in(mut problems, data, "posZ", 0).max(-48).min(48)))
+    t.insert("sizeX", Tag.Int(int_in(mut problems, data, "sizeX", 0).max(0).min(48)))
+    t.insert("sizeY", Tag.Int(int_in(mut problems, data, "sizeY", 0).max(0).min(48)))
+    t.insert("sizeZ", Tag.Int(int_in(mut problems, data, "sizeZ", 0).max(0).min(48)))
+    t.insert("rotation", Tag.Str(legacy_enum(mut problems, data, "rotation", ["NONE", "CLOCKWISE_90", "CLOCKWISE_180", "COUNTERCLOCKWISE_90"], "NONE")))
+    t.insert("mirror", Tag.Str(legacy_enum(mut problems, data, "mirror", ["NONE", "LEFT_RIGHT", "FRONT_BACK"], "NONE")))
+    t.insert("mode", Tag.Str(legacy_enum(mut problems, data, "mode", ["SAVE", "LOAD", "CORNER", "DATA"], "DATA")))
+    t.insert("ignoreEntities", flag(bool_in(mut problems, data, "ignoreEntities", true)))
+    t.insert("strict", flag(bool_in(mut problems, data, "strict", false)))
+    t.insert("powered", flag(bool_in(mut problems, data, "powered", false)))
+    t.insert("showair", flag(bool_in(mut problems, data, "showair", false)))
+    t.insert("showboundingbox", flag(bool_in(mut problems, data, "showboundingbox", true)))
+    t.insert("integrity", Tag.Float(float_in(mut problems, data, "integrity", 1.0f32)))
+    t.insert("seed", Tag.Long(long_in(mut problems, data, "seed", 0)))
     return t
+}
+
+// An enum field `ExtraCodecs.legacyEnum` reads, `valueOf` of its name, through
+// `TagValueInput.read`: the name where it's one of `names`, else `default`, with the failed
+// decode reported (CAL-906).
+fn legacy_enum(problems: mut List<String>, data: JavaHashMap<String, Tag>, key: str, names: List<str>, default: str) -> String {
+    if not data.contains(key) {
+        return String(default)
+    }
+    let Tag.Str(s) = data[key] else {
+        failed_field(mut problems, data, key, String("Not a string"))
+        return String(default)
+    }
+    if one_of(s, names) {
+        return s.copy()
+    }
+    failed_field(mut problems, data, key, "No value with id: {s}")
+    return String(default)
 }
 
 // A command block as `BaseCommandBlock.load` and `CommandBlockEntity.loadAdditional` read `data`
 // and their saves write it back: its last output only while it tracks output, and when it last
-// ran only while it keeps that and it isn't -1.
-fn command_block(data: JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?) -> JavaHashMap<String, Tag> ! String {
+// ran only while it keeps that and it isn't -1. Each getter and name reports what it meets, in
+// `load`'s order (CAL-906).
+fn command_block(data: JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?, problems: mut List<String>) -> JavaHashMap<String, Tag> ! String {
     var t = JavaHashMap<String, Tag>()
-    t.insert("Command", Tag.Str(string(data, "Command") ?? String()))
-    t.insert("SuccessCount", Tag.Int(int_or(data, "SuccessCount", 0)))
-    custom_name(mut t, data, "CustomName", items)
-    let track = bool_or(data, "TrackOutput", true)
+    t.insert("Command", Tag.Str(string_in(mut problems, data, "Command") ?? String()))
+    t.insert("SuccessCount", Tag.Int(int_in(mut problems, data, "SuccessCount", 0)))
+    custom_name(mut t, data, "CustomName", items, mut problems)
+    let track = bool_in(mut problems, data, "TrackOutput", true)
     t.insert("TrackOutput", flag(track))
     if track {
-        custom_name(mut t, data, "LastOutput", items)
+        custom_name(mut t, data, "LastOutput", items, mut problems)
     }
-    let update = bool_or(data, "UpdateLastExecution", true)
+    let update = bool_in(mut problems, data, "UpdateLastExecution", true)
     t.insert("UpdateLastExecution", flag(update))
     if update {
-        let last = long_or(data, "LastExecution", -1)
+        let last = long_in(mut problems, data, "LastExecution", -1)
         if last != -1 {
             t.insert("LastExecution", Tag.Long(last))
         }
     }
-    t.insert("powered", flag(bool_or(data, "powered", false)))
-    t.insert("conditionMet", flag(bool_or(data, "conditionMet", false)))
-    t.insert("auto", flag(bool_or(data, "auto", false)))
+    t.insert("powered", flag(bool_in(mut problems, data, "powered", false)))
+    t.insert("conditionMet", flag(bool_in(mut problems, data, "conditionMet", false)))
+    t.insert("auto", flag(bool_in(mut problems, data, "auto", false)))
     return t
 }
 
@@ -1679,32 +1833,45 @@ fn empty_spawn() -> Tag {
     return Tag.Compound(out)
 }
 
-// Keeps a field the type reads through a codec, as the data had it.
 // A name, or a command block's last output, as `parseCustomNameSafe` reads it with
 // `ComponentSerialization.CODEC` and its block entity's save writes it again, with `items`' codecs:
-// left out where it doesn't read, and kept in part where it reads in part. Without `items`, as
-// `Component` reads it (D370).
-fn custom_name(t: mut JavaHashMap<String, Tag>, data: JavaHashMap<String, Tag>, key: str, items: Shared<ItemCodecs>?) {
+// left out where it doesn't read, and kept in part where it reads in part, a failed decode
+// reported (CAL-906). Without `items`, as `Component` reads it (D370).
+fn custom_name(t: mut JavaHashMap<String, Tag>, data: JavaHashMap<String, Tag>, key: str, items: Shared<ItemCodecs>?, problems: mut List<String>) {
     if not data.contains(key) {
         return
     }
-    if let n = component_tag(data[key], items) {
+    let read = match items {
+        some(c) => {
+            let (got, error) = c.value.name_text_reporting(data[key])
+            if let e = error {
+                failed_field(mut problems, data, key, e)
+            }
+            got
+        },
+        none => component_tag(data[key], items),
+    }
+    if let n = read {
         t.insert(String(key), n)
     }
 }
 
 // A container's or a beacon's lock, `LockCode.fromTag`, an item predicate, `ItemPredicate.CODEC`,
-// written back as it reads, `addToTag`, and left out where it doesn't, as `NO_LOCK` isn't saved
-// (CAL-501). Without the registries to read it, one that's a compound is kept as the data had it
-// (CAL-581).
-fn lock(t: mut JavaHashMap<String, Tag>, data: JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?) {
+// written back as it reads, `addToTag`, and left out where nothing reads, as `NO_LOCK` isn't saved
+// (CAL-501); a failed decode reported and its partial value kept, as `TagValueInput.read` takes
+// it (CAL-906). Without the registries to read it, one that's a compound is kept as the data had
+// it (CAL-581).
+fn lock(t: mut JavaHashMap<String, Tag>, data: JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?, problems: mut List<String>) {
     if not data.contains("lock") {
         return
     }
     if let c = items {
-        match c.value.read_component(String("minecraft:lock"), data["lock"]) {
-            ok(read) => t.insert(String("lock"), read),
-            err(_) => {},
+        let (read, error) = c.value.component_reporting(String("minecraft:lock"), data["lock"])
+        if let e = error {
+            failed_field(mut problems, data, "lock", e)
+        }
+        if let l = read {
+            t.insert(String("lock"), l)
         }
         return
     }
@@ -1786,17 +1953,14 @@ fn ranged(data: JavaHashMap<String, Tag>, key: str, least: i32, most: i32, defau
     return n
 }
 
-// An enum field read by its name, as `StringRepresentable`'s codecs and `valueOf` read it: the
-// name where it's one of `names`, else `default`.
-fn named(data: JavaHashMap<String, Tag>, key: str, names: List<str>, default: str) -> String {
-    if let s = string(data, key) {
-        for n in names {
-            if s == String(n) {
-                return s
-            }
+// Whether `s` is one of `names`.
+fn one_of(s: String, names: List<str>) -> bool {
+    for n in names {
+        if s == String(n) {
+            return true
         }
     }
-    return String(default)
+    return false
 }
 
 // An `Identifier.CODEC` field through `TagValueInput.read`: the ID, namespaced; or `default`, with
