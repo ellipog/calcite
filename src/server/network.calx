@@ -1213,6 +1213,19 @@ fn worn_by(con: Connection) -> List<Tag?> {
     return out
 }
 
+// Whether any of `worn` is enchanted, as `any_enchanted` asks while the item codecs are lent out
+// (CAL-864).
+fn enchanted_among(items: ItemCodecs, worn: List<Tag?>) -> bool {
+    for each in worn {
+        if let s = each {
+            if not items.enchantments(s.copy()).is_empty() {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 // Where the location-changed effect `wanted` in the slot `slot` is among those active on the
 // player, `activeLocationDependentEnchantments`' (D524), none where it isn't.
 fn located_at(con: Connection, slot: usize, wanted: LocatedEntry) -> usize? {
@@ -31280,7 +31293,15 @@ impl Network {
         var late_from = after_death_from(mob.species, h.dies, sounds, hurt_end)
         if h.hurt {
             if h.dies {
-                mob.die_outside(items, source)
+                // Its slots' chances by what killed it, where that's living and it drops what it
+                // wears, `Mob.dropCustomDeathLoot` (CAL-864).
+                var chances = List<f32>()
+                if mob.drops_loot() and not source.converts and mob.species != MANNEQUIN {
+                    let (back, worked) = self.killer_drop_chances(all, d, items, mob, source, attacker, projectile, lf.damage.tags_of(source.kind))
+                    all = back
+                    chances = worked
+                }
+                mob.die_outside_by(items, source, chances)
                 for n in 0..mob.living.shown.len() {
                     let w = mob.living.shown[n].copy()
                     if let Shown.Died(death) = w {
@@ -59801,6 +59822,73 @@ impl Network {
             var theirs = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
             out.push(equipment_drop_chance(shared.value, f, self.levels[d], mut random, mut theirs, worn, params, base, mut missing))
             con.player.random = some(theirs)
+            self.levels[d].give_back_level_random(random)
+        }
+        for m in missing {
+            self.levels[d].unimplemented(m)
+        }
+        return out
+    }
+
+    // Each of the mob's slots' chances as `source` kills it outside a player's own blow, as an
+    // arrow, thorns or a mob does (CAL-864): where what caused it is living, a player in their slot
+    // or a mob among `es`, its own chance, `getDropChances`, as their enchantments make it,
+    // `processEquipmentDropChance`, drawn from their own random. In the damage's context: them as
+    // `this`, where they are, `attacker` as the attacker, and `projectile`, else the attacker, as
+    // what dealt it. None where nothing they have is enchanted, where what caused it isn't living,
+    // or where it's the mob itself.
+    fn killer_drop_chances(mut self, es: own LevelEntities, d: usize, items: ItemCodecs, mob: Mob, source: Damage, attacker: LootEntity?, projectile: LootEntity?, tags: u32) -> (LevelEntities, List<f32>) {
+        var all = es
+        var out = List<f32>()
+        if (source.player == none and not source.living_cause) or source.cause < 0 or source.cause == mob.living.body.id {
+            return (all, out)
+        }
+        if let slot = self.slot_of_entity(source.cause) {
+            if let taken = self.connections[slot].take() {
+                var con = taken
+                let worn = worn_by(con)
+                if enchanted_among(items, worn.copy()) {
+                    let me = self.looted(con) ?? player_brief(con)
+                    let at = (con.player.x, con.player.y, con.player.z)
+                    var theirs = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
+                    out = self.chances_by(d, mob, worn, mut theirs, me, at, attacker, projectile, tags, source.kind)
+                    con.player.random = some(theirs)
+                }
+                self.connections[slot] = some(con)
+            }
+            return (all, out)
+        }
+        if let lent = all.list.lend_mob(source.cause) {
+            var killer = lent
+            let worn = killer.living.equipment.copy()
+            if enchanted_among(items, worn.copy()) {
+                let me = killer.loot_entity()
+                let at = (killer.living.body.x, killer.living.body.y, killer.living.body.z)
+                out = self.chances_by(d, mob, worn, mut killer.living.body.random, me, at, attacker, projectile, tags, source.kind)
+            }
+            all.list.give_back_mob(killer)
+        }
+        return (all, out)
+    }
+
+    // `processEquipmentDropChance` of each of the mob's slots by what killed it, `me`, at `at`,
+    // wearing `worn`, its own random `theirs` (CAL-864); a slot of no chance kept at none.
+    fn chances_by<E: RandomSource>(mut self, d: usize, mob: Mob, worn: List<Tag?>, theirs: mut E, me: LootEntity, at: (f64, f64, f64), attacker: LootEntity?, projectile: LootEntity?, tags: u32, kind: i32) -> List<f32> {
+        var out = List<f32>()
+        let shared = self.levels[d].world_loot() else return out
+        let env = self.levels[d].shared_env() else return out
+        let Env { facts: f, .. } = env.value
+        let by = attacker.copy() ?? me.copy()
+        let params = LootParams { origin: some(at), this_entity: true, this: some(me.copy()), damage_source: true, attacker: some(by.copy()), direct_attacker: some(projectile.copy() ?? by), direct: projectile == none, damage_tags: some(tags), damage_kind: kind }
+        var missing = List<String>()
+        for slot in 0..mob.living.equipment.len() {
+            let base = mob.drop_chance(slot)
+            if base == 0.0f32 {
+                out.push(base)
+                continue
+            }
+            var random = self.levels[d].lend_level_random()
+            out.push(equipment_drop_chance(shared.value, f, self.levels[d], mut random, mut theirs, worn, params, base, mut missing))
             self.levels[d].give_back_level_random(random)
         }
         for m in missing {

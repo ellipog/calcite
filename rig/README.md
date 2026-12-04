@@ -1129,6 +1129,8 @@ The `hurt-wards` configuration is `end`'s world with a pack of `rig:breach`, a w
 
 The `shulker-border`, `chicken-lay`, `puffer-team`, `squid-away` and `mob-pickups` configurations are `end`'s world (CAL-866, CAL-867, CAL-868). In `shulker-border` two shulkers in the air teleport within a world border 9 across, a sculk sensor hearing the first's `TELEPORT`. In `chicken-lay`, with a pack whose `gameplay/chicken_lay` gives only the temperate chicken its egg, a temperate chicken lays, heard, its sensor hearing `ENTITY_PLACE`, and a cold one lays nothing and isn't heard. In `puffer-team` a puffed pufferfish on a team without friendly fire stings a pig off the team and spares its teammate and the bot, then stings the bot once it leaves the team. In `squid-away`, the Nether seeded again as `golem-away`'s is, a squid the bot hit flees from where the bot stands on the Nether's roof. In `mob-pickups` a piglin with a golden sword refuses an iron sword, one with an iron sword takes a crossbow, and two pillagers with crossbows, one worn, refuse banners.
 
+The `looting-shot` configuration is `end`'s world with a pack of `rig:plunder`, a main hand's whose `equipment_drops` sets a slot's chance to 1 where a player's the attacker (CAL-864). At midnight the bot, a sword of `rig:plunder` in its main hand, shoots a zombie of 1 health holding an iron shovel of chance 0.001 with a bow from its off hand, and the shovel drops.
+
 ## The round trip
 
 ```sh
