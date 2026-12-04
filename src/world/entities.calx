@@ -13454,7 +13454,11 @@ impl Entities {
     /// on it, and what isn't alive landing or bouncing heard, `HIT_GROUND` and `BOUNCE` (CAL-426).
     /// Each is moved into the section it's in then.
     pub fn lid_push<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, b: Aabb, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
-        for id in self.found(b, -1, PUSHED) {
+        for id in self.found(b, -1, PUSHED | HANGING | KNOTS) {
+            if self.attached(id) {
+                self.push_broken(id, sounds.len())
+                continue
+            }
             // A shulker teleports instead, `Shulker.move(MoverType.SHULKER_BOX, ...)`, finding no
             // room where the boats and shulkers about it are, and its level shown what it does
             // (CAL-489).
@@ -13479,12 +13483,16 @@ impl Entities {
     /// whose box meets it, as `getEntities(shulker, b)` finds them, but other shulkers, what has no
     /// physics, `noPhysics`, and what rides with it, `isPassengerOfSameVehicle`, moved by dx, dy,
     /// dz, `Entity.move(MoverType.SHULKER, ...)`, as `lid_push` moves them, and evoker fangs and
-    /// lightning too. What hangs and leash knots break instead, `peek_breaks`, which its level does.
+    /// lightning too. What hangs and leash knots break instead, as it gets to them, `push_broken`.
     pub fn peek_push<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, shulker: i32, b: Aabb, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
         let root = self.root_vehicle(shulker)
-        for id in self.found(b, shulker, PUSHED | FANGS | BOLTS) {
+        for id in self.found(b, shulker, PUSHED | FANGS | BOLTS | HANGING | KNOTS) {
             let body = self.body_at(id) else continue
             if body.no_physics or self.root_vehicle(id) == root {
+                continue
+            }
+            if self.attached(id) {
+                self.push_broken(id, sounds.len())
                 continue
             }
             if self.is_mob(id) and self.mob(id).species == SHULKER {
@@ -13494,54 +13502,24 @@ impl Entities {
         }
     }
 
-    /// What hangs and the leash knots in the box `b` the shulker `shulker` opens into, which its
-    /// move breaks, `BlockAttachedEntity.move` (CAL-489), by ID, each with whether it's a knot; none
-    /// gone, nor riding with the shulker.
-    pub fn peek_breaks(self, shulker: i32, b: Aabb) -> List<(i32, bool)> {
-        let root = self.root_vehicle(shulker)
-        var out = List<(i32, bool)>()
-        for id in self.found(b, shulker, HANGING | KNOTS) {
-            let body = self.body_at(id) else continue
-            if body.removed or self.root_vehicle(id) == root {
-                continue
-            }
-            out.push((id, self.is_knot(id)))
-        }
-        return out
+    // Whether the entity `id` is a hanging entity or a leash knot, a `BlockAttachedEntity`, which
+    // a push breaks instead of moving (CAL-790).
+    fn attached(self, id: i32) -> bool {
+        return self.is_knot(id) or self.is_hanging(id)
     }
 
-    /// What hangs and the leash knots in the box `b` a shulker box's lid opens into, which its
-    /// move breaks, `BlockAttachedEntity.move` (CAL-749), by ID, each with whether it's a knot;
-    /// none gone. Vanilla breaks each as the lid gets to it among the rest; Calcite once the rest
-    /// are moved, as a shulker's peek does.
-    pub fn lid_breaks(self, b: Aabb) -> List<(i32, bool)> {
-        var out = List<(i32, bool)>()
-        for id in self.found(b, -1, HANGING | KNOTS) {
-            let body = self.body_at(id) else continue
-            if not body.removed {
-                out.push((id, self.is_knot(id)))
-            }
+    // The hanging entity or leash knot `id` a push gets to, `BlockAttachedEntity.move`: killed
+    // and its item dropped there and then, among the rest the push moves, so kept as what it
+    // shows after the push's `heard` sounds so far, for its level to break (CAL-790). One gone
+    // already, or broken by an earlier push this tick, isn't broken again.
+    fn push_broken(mut self, id: i32, heard: usize) {
+        let body = self.body_at(id) else return
+        if body.removed {
+            return
         }
-        return out
-    }
-
-    /// What hangs and the leash knots the moving piston `p`, its shape's boxes `boxes`, pushes,
-    /// as `piston_push` finds what it pushes, `moveCollidedEntities`, which its move breaks,
-    /// `BlockAttachedEntity.move`, a piston's limit not cutting it (CAL-749): by ID, each with
-    /// whether it's a knot; none gone. None is stuck to a honey block, as none is on the ground.
-    pub fn piston_breaks(self, p: PistonPush, boxes: List<Aabb>) -> List<(i32, bool)> {
-        var out = List<(i32, bool)>()
-        let area = push_area(boxes, p) else return out
-        for id in self.found(area, -1, HANGING | KNOTS) {
-            let body = self.body_at(id) else continue
-            if body.removed {
-                continue
-            }
-            if push_by(boxes, p, body.bounding_box()) != none {
-                out.push((id, self.is_knot(id)))
-            }
-        }
-        return out
+        self.shown.push(Shown.PushBroken(self.is_knot(id)))
+        self.shown_by.push(id)
+        self.shown_after.push(heard)
     }
 
     /// A moving piston's push, `p` (CAL-445), its shape's boxes `boxes` from its block's corner,
@@ -13554,8 +13532,16 @@ impl Entities {
     /// `carried`, those in its `stuck_area` found first, moved as far as it goes.
     pub fn piston_push<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, p: PistonPush, boxes: List<Aabb>, top: f64, now: i64, fast_lava: bool, sounds: mut List<EntitySound>) {
         if let area = push_area(boxes, p) {
-            for id in self.found(area, -1, PUSHED) {
+            for id in self.found(area, -1, PUSHED | HANGING | KNOTS) {
                 let had = self.body_at(id) else continue
+                // What hangs and leash knots broken as the push gets to them, where it moves them
+                // at all, a piston's limit not cutting it (CAL-790).
+                if self.attached(id) {
+                    if push_by(boxes, p, had.bounding_box()) != none {
+                        self.push_broken(id, sounds.len())
+                    }
+                    continue
+                }
                 if self.ignores_pistons(id) {
                     continue
                 }
@@ -14592,7 +14578,7 @@ fn settled_place(e: Entity) -> (f64, f64, f64, bool)? {
 // What a shulker box's lid or a piston moves, `lid_push` and `piston_push`: every entity but
 // those whose `getPistonPushReaction` is `IGNORE_ENTITY`, clouds, displays, interactions,
 // markers and ominous item spawners, and marker armor stands, `ignores_pistons` (CAL-445). What
-// hangs and leash knots it moves break, `lid_breaks` and `piston_breaks` (CAL-749).
+// hangs and leash knots, which they find too, break as they get to them, `push_broken` (CAL-790).
 const PUSHED: i32 = 1983 | FALLING | BOATS | CARTS | FANGS | BOLTS
 
 fn with_body(e: own Entity, b: own Body) -> Entity {
