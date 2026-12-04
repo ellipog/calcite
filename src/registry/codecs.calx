@@ -2258,14 +2258,14 @@ fn synced_tracks(value: Tag) -> Tag {
 }
 
 // The entries of a map of attributes whose attribute clients are sent, as
-// `EnvironmentAttribute.isSyncable` picks them.
+// `EnvironmentAttribute.isSyncable` picks them, a colour as its codec writes it (`hexed`).
 fn synced_only(value: Tag) -> Tag {
     var out = JavaHashMap<String, Tag>()
     match value {
         Tag.Compound(fields) => {
             for (k, v) in fields {
                 if attribute_flag(k, "s") {
-                    out.insert(k.copy(), v.copy())
+                    out.insert(k.copy(), if color_attribute(k) { hexed(v) } else { v.copy() })
                 }
             }
         },
@@ -2278,6 +2278,71 @@ fn is_empty_compound(value: Tag) -> bool {
     return match value {
         Tag.Compound(fields) => fields.is_empty(),
         _ => false,
+    }
+}
+
+// Whether the attribute `key` is a colour, `rgb_color` or `argb_color`.
+fn color_attribute(key: String) -> bool {
+    for (name, kind, _flags) in environment_attributes() {
+        if key == "minecraft:{name}" {
+            return kind == "rgb_color" or kind == "argb_color"
+        }
+    }
+    return false
+}
+
+// A colour attribute's entry or track as the network writes it: each colour given as floats,
+// which the server keeps exact (`Vector3fc`, `Vector4fc`, CAL-893), written as
+// `STRING_RGB_VEC3_COLOR` and `STRING_ARGB_VEC4_COLOR` encode one, `#rrggbb` from three and
+// `#aarrggbb` from four. The colours are a bare override, a modifier's `argument`, and a track's
+// keyframes' `value`s; `blend_to_gray`'s argument and an easing's points aren't colours.
+fn hexed(value: Tag) -> Tag {
+    match value {
+        Tag.List(items) => {
+            if items.len() == 3 or items.len() == 4 {
+                if let Tag.Float(_) = items[0] {
+                    let f = floats_of(value)
+                    if items.len() == 3 {
+                        return rgb_hex(f[0], f[1], f[2])
+                    }
+                    return Tag.Str(hex_text(color_of(f[3], f[0], f[1], f[2]), 8))
+                }
+            }
+        },
+        Tag.Compound(fields) => {
+            var out = JavaHashMap<String, Tag>()
+            for (k, v) in fields {
+                if k == "argument" {
+                    out.insert(k.copy(), hexed(v))
+                } else if k == "keyframes" {
+                    var frames = List<Tag>()
+                    if let Tag.List(items) = v {
+                        for f in items {
+                            frames.push(keyframe_hexed(f))
+                        }
+                    }
+                    out.insert(k.copy(), Tag.List(frames))
+                } else {
+                    out.insert(k.copy(), v.copy())
+                }
+            }
+            return Tag.Compound(out)
+        },
+        _ => {},
+    }
+    return value.copy()
+}
+
+fn keyframe_hexed(frame: Tag) -> Tag {
+    match frame {
+        Tag.Compound(fields) => {
+            var out = JavaHashMap<String, Tag>()
+            for (k, v) in fields {
+                out.insert(k.copy(), if k == "value" { hexed(v) } else { v.copy() })
+            }
+            return Tag.Compound(out)
+        },
+        _ => return frame.copy(),
     }
 }
 
@@ -2784,29 +2849,31 @@ fn tri_state_of(_c: Codecs, value: Tag, _with: Tag) -> Read {
     return Read.ok(value.copy())
 }
 
-// `ExtraCodecs.STRING_RGB_VEC3_COLOR`: `#rrggbb`, three floats or an int, each made the floats
-// `ARGB.vector3fFromRGB24` gives, and written as `#rrggbb` again.
+// `ExtraCodecs.STRING_RGB_VEC3_COLOR`: `#rrggbb` or an int, kept as `#rrggbb`, which is exact
+// for what `ARGB.vector3fFromRGB24` makes of them, or three floats, kept as they are (CAL-893).
+// The network writes them as `#rrggbb` (`hexed`).
 fn rgb_color(c: mut Codecs) -> usize {
     return c.named(String("rgb_color"), make_rgb_color)
 }
 
 fn make_rgb_color(c: mut Codecs) -> Codec {
     let hex = hex_color(mut c, 6, rgb_of_int)
-    let floats = vector_of(mut c, 3, rgb_of_floats)
+    let floats = vector_of(mut c, 3, floats_kept)
     let i = i32_codec(mut c)
     let int = c.add(Codec.Then(Then { of: i, then: rgb_of_int, with: Tag.End }))
     let rest = c.add(Codec.Either(floats, int))
     return Codec.Either(hex, rest)
 }
 
-// `ExtraCodecs.STRING_ARGB_VEC4_COLOR`: `#aarrggbb`, four floats, red first, or an int.
+// `ExtraCodecs.STRING_ARGB_VEC4_COLOR`: `#aarrggbb`, four floats, red first, kept as they are,
+// or an int.
 fn argb_color(c: mut Codecs) -> usize {
     return c.named(String("argb_color"), make_argb_color)
 }
 
 fn make_argb_color(c: mut Codecs) -> Codec {
     let hex = hex_color(mut c, 8, argb_of_int)
-    let floats = vector_of(mut c, 4, argb_of_floats)
+    let floats = vector_of(mut c, 4, floats_kept)
     let i = i32_codec(mut c)
     let int = c.add(Codec.Then(Then { of: i, then: argb_of_int, with: Tag.End }))
     let rest = c.add(Codec.Either(floats, int))
@@ -2956,21 +3023,16 @@ fn rgb_of_int(_c: Codecs, value: Tag, _with: Tag) -> Read {
     return Read.ok(rgb_hex(channel_of(v, 16), channel_of(v, 8), channel_of(v, 0)))
 }
 
-fn rgb_of_floats(_c: Codecs, value: Tag, _with: Tag) -> Read {
-    let f = floats_of(value)
-    return Read.ok(rgb_hex(f[0], f[1], f[2]))
-}
-
 fn argb_of_int(_c: Codecs, value: Tag, _with: Tag) -> Read {
     let v = int_tag(value)
     let color = color_of(channel_of(v, 24), channel_of(v, 16), channel_of(v, 8), channel_of(v, 0))
     return Read.ok(Tag.Str(hex_text(color, 8)))
 }
 
-// Four floats, red first and alpha last, as `ARGB.colorFromVector4f` writes them.
-fn argb_of_floats(_c: Codecs, value: Tag, _with: Tag) -> Read {
-    let f = floats_of(value)
-    return Read.ok(Tag.Str(hex_text(color_of(f[3], f[0], f[1], f[2]), 8)))
+// A colour given as floats, kept as they are, a `Vector3f` or a `Vector4f` (red first, alpha
+// last), as the server reads it; `hexed` writes it for the network (CAL-893).
+fn floats_kept(_c: Codecs, value: Tag, _with: Tag) -> Read {
+    return Read.ok(value.copy())
 }
 
 fn rgb_int_of_floats(_c: Codecs, value: Tag, _with: Tag) -> Read {
