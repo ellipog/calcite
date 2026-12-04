@@ -61,6 +61,8 @@ import world.collision.{CollisionStates}
 import world.light.{LightStates, SkySources}
 import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{spawn_in}
+import world.variants.{MobFacts}
+import registry.registries.{Registries}
 import worldgen.blending.{OldChunk, old_chunk_of}
 import worldgen.generator.{GenSetup, GenTime, Job, Made, Parked, PlaceBack, PlaceJob, Worker, parked_data, setup_data, started_data}
 import worldgen.locate.{Nearest, Reach, Wanted}
@@ -1393,6 +1395,9 @@ enum GenIn {
     Saved(String, Shared<Template>?)
     // The packs `/reload` selected, whose templates are read from now (CAL-826).
     Reload(Shared<Data>)
+    // The registries whose tags `/reload` bound again, and the variants structures' mobs are
+    // made with from them, which the generator's made again with (CAL-880).
+    Retag(Shared<Registries>, MobFacts?)
 }
 
 // A chunk read for `STRUCTURE_STARTS` whose starts are to be made, with what the IO thread logged
@@ -1442,6 +1447,11 @@ struct TemplateChanges {
     reloads: usize = 0
     data: Shared<Data>? = none
     saved: List<(String, Shared<Template>?)> = List<(String, Shared<Template>?)>()
+    // How many times the generator's been made again with the tags `/reload` bound, and the
+    // last it was made, which a worker copies in place of the one it was given where its copy
+    // is of one made before (CAL-880).
+    retags: usize = 0
+    base: Shared<Worker>? = none
 }
 
 // A search for the nearest of the structures `wanted` is for about the block x, y, z, as far as
@@ -1494,6 +1504,9 @@ impl Task for GenWorker {
         // saved since, how many (CAL-833, CAL-826). A new copy is the generator as it was made.
         var reloads_in: usize = 0
         var taken_in: usize = 0
+        // How many times the generator had been made again with reloaded tags as the held copy
+        // was made (CAL-880).
+        var retags_in: usize = 0
         let light = LightStates.new()
         loop {
             var next: GenGiven? = none
@@ -1507,12 +1520,18 @@ impl Task for GenWorker {
                 }
             }
             let handed = next else return
+            let GenGiven { task: task, changes: changes } = handed
+            // A copy of a generator made before the tags were last reloaded is let go of, and
+            // the one made with them copied (CAL-880).
+            if changes.value.retags != retags_in {
+                held = none
+            }
             if held == none {
                 reloads_in = 0
                 taken_in = 0
+                retags_in = changes.value.retags
             }
-            var w = held.take() ?? worker.value.copy()
-            let GenGiven { task: task, changes: changes } = handed
+            var w = held.take() ?? (changes.value.base.copy() ?? worker.copy()).value.copy()
             if changes.value.reloads != reloads_in {
                 if let data = changes.value.data {
                     w.templates_reloaded(data.copy(), changes.value.reloads)
@@ -1672,6 +1691,9 @@ struct GenState {
     // selected (CAL-826), and the templates structure blocks saved since, or let go of where none,
     // in turn (CAL-833).
     changes: Shared<TemplateChanges> = Shared(TemplateChanges {})
+    // The worker as it was first made, which each thread copies, and which `/reload` makes again
+    // with the tags it bound, where none's been made again (CAL-880).
+    made: Shared<Worker>? = none
     collisions: CollisionStates? = none
     // The chunks asked for and not handed back, by `chunk_key`, and each finished, as it was
     // handed back, until it's written, to hand back again if it's asked for again. Those
@@ -1811,6 +1833,7 @@ impl Task for GenThread {
                         // worker started half a second later. The queue's sender is made first: a
                         // worker that waits on a queue with none would end at once.
                         let shared = Shared(made)
+                        s.made = some(shared.copy())
                         let tasks = Receiver<GenGiven>()
                         s.to_tasks = some(tasks.sender())
                         for _ in 0..s.workers {
@@ -2088,7 +2111,26 @@ impl GenOut {
                     templates.send(TemplateAsk.Reload)
                     s.to_templates = some(templates)
                 }
-                s.changes = Shared(TemplateChanges { reloads: s.changes.value.reloads + 1, data: some(data) })
+                s.changes = Shared(TemplateChanges { reloads: s.changes.value.reloads + 1, data: some(data), retags: s.changes.value.retags, base: s.changes.value.base.copy() })
+            },
+            // The worker made again with the tags bound now, which the tasks handed out from now
+            // carry, so each thread copies it in place of the one it holds, taking in the
+            // templates' reloads and saves as before (CAL-880). It's made here, before any task
+            // after the reload is handed out, as vanilla's chunks read the tags bound once
+            // `/reload` is done.
+            GenIn.Retag(registries, mob_facts) => {
+                let from = s.changes.value.base.copy() ?? s.made.copy()
+                if let b = from {
+                    match b.value.retagged(registries, mob_facts) {
+                        ok(w) => {
+                            var changes = s.changes.value.copy()
+                            changes.retags += 1
+                            changes.base = some(Shared(w))
+                            s.changes = Shared(changes)
+                        },
+                        err(e) => s.lines.push(Entry.error("Can't make the generator again with the reloaded tags: {e}").on(gen_thread())),
+                    }
+                }
             },
             GenIn.Spawn => {
                 s.spawn_wanted = true
@@ -2785,6 +2827,20 @@ impl ChunkJobs {
         let held = self.to_gen.take() else return
         var g = held
         g.send(GenIn.Reload(data.copy()))
+        self.to_gen = some(g)
+    }
+
+    /// Has the generator made again with the tags `/reload` bound, `registries`, and the variants
+    /// structures' mobs are made with from them, `mob_facts`, for the chunks it makes from now
+    /// (CAL-880). Where its thread hasn't started, it's made with them.
+    pub fn retagged(mut self, registries: Shared<Registries>, mob_facts: MobFacts?) {
+        if let held = self.gen.take() {
+            self.gen = some(held.retagged(registries, mob_facts))
+            return
+        }
+        let held = self.to_gen.take() else return
+        var g = held
+        g.send(GenIn.Retag(registries.copy(), mob_facts.copy()))
         self.to_gen = some(g)
     }
 
