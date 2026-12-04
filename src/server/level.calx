@@ -70,7 +70,7 @@ import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_e
 import server.log.{Entry}
 import server.pregen.{Holds}
 import server.entity_io.{EntityDone, EntityJobs}
-import storage.chunk.{Blending, ChunkRest, PackedRest, RestStore, SavedTick, Upgrade}
+import storage.chunk.{Blending, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, Upgrade, held_start}
 import storage.world.{read_gzipped}
 import std.fs.{is_file, read as read_file}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
@@ -143,7 +143,7 @@ import world.orientation.{Orientation, initial_orientation as initial_orientatio
 import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{respawn_pos, respawn_pos_in_cave, standing_y}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
-import world.chunk_reads.{ChunkReads, READ_BIOMES, READ_FULL, READ_STRUCTURES}
+import world.chunk_reads.{ChunkReads, READ_BIOMES, READ_FULL, READ_STARTS, READ_STRUCTURES}
 import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick}
 import world.tnt.{DEFAULT_FUSE, short_fuse}
 import worldgen.signals.{best_neighbour_signal, is_source, weak_of}
@@ -8724,6 +8724,14 @@ impl Level {
         if level > PROTO_LEVEL or level <= reach {
             self.drop_proto(k)
         }
+        // Past 34 and at 44 or below, its holder has its chunk at `STRUCTURE_STARTS` or past it,
+        // `ChunkLevel.generationStatus`: read from its region file with its points of interest,
+        // `scheduleChunkLoad`, or made with its starts, which the generator keeps to save at
+        // `minecraft:structure_starts`, as vanilla saves the `ProtoChunk` its holder lets go of
+        // (CAL-832).
+        if self.opened and level > reach and level <= PROTO_LEVEL and not self.protos.contains(k) and not self.proto_asked.contains(k) and not self.columns.slots.contains(k) {
+            self.ask_proto(k, true)
+        }
         if level <= reach and not self.columns.slots.contains(k) {
             self.stale(k)
             if self.opened {
@@ -10443,6 +10451,18 @@ impl SpawnLevel for Level {
     fn starts_at(self, x: i32, y: i32, z: i32) -> List<StartAt> {
         return self.structure_starts_at(x, y, z)
     }
+
+    fn referenced_at(self, x: i32, z: i32) -> List<String> {
+        return self.referenced_ids_at(x, z)
+    }
+
+    fn references_read(self, x: i32, z: i32) {
+        self.read_references(x, z)
+    }
+
+    fn read_starts_for(self, x: i32, z: i32, id: String) {
+        self.read_starts_of(x, z, id)
+    }
 }
 
 impl Level {
@@ -10744,32 +10764,99 @@ impl Level {
     /// spawner and variant read it (CAL-562).
     pub fn structure_starts_at(self, x: i32, y: i32, z: i32) -> List<StartAt> {
         var out = List<StartAt>()
-        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
-        let k = pos.pack()
-        if self.region == none and not self.asked_chunks.hit(k, READ_STRUCTURES, true) {
-            self.asked_chunks.miss(k, READ_STRUCTURES, self.full(pos), true)
-        }
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        self.read_references(x, z)
         // Read from each chunk's index, which holds what its saved `structures` do (CAL-570).
         if not self.columns.rests.index.contains(k) {
             return out
         }
         for (id, keys) in self.columns.rests.index[k].references {
             for key in keys {
-                if not self.columns.rests.index.contains(key) {
-                    continue
-                }
-                for s in self.columns.rests.index[key].starts {
-                    if s.structure != id {
-                        continue
-                    }
+                let (_, held) = self.start_in(key, id)
+                if let s = held {
                     if let b = s.whole {
                         out.push(StartAt { structure: id.copy(), piece: s.piece_at(x, y, z), min_x: b[0], min_y: b[1], min_z: b[2], max_x: b[3], max_y: b[4], max_z: b[5] })
                     }
-                    break
                 }
             }
         }
         return out
+    }
+
+    // The start of the structure `id` the chunk packed in `key` holds, `getStartForStructure` of
+    // the chunk `getChunk` gives at `STRUCTURE_STARTS` (CAL-828): from its index where it's held,
+    // else from what was read or made of it for `STRUCTURE_STARTS`, `protos`, as its holder from
+    // level 35 to 44 has it (CAL-832); none where it holds none. `false` where it isn't at that
+    // status here, which vanilla would wait for.
+    fn start_in(self, key: i64, id: String) -> (bool, HeldStart?) {
+        if self.columns.rests.has(key) {
+            if not self.columns.rests.index.contains(key) {
+                return (true, none)
+            }
+            return (true, self.columns.rests.index[key].start(id))
+        }
+        if let p = self.protos.find(key) {
+            if not p.started {
+                return (false, none)
+            }
+            if let Tag.Compound(m) = p.starts.copy() ?? Tag.End {
+                if let s = m.find(id) {
+                    return (true, some(held_start(id, s.copy())))
+                }
+            }
+            return (true, none)
+        }
+        return (false, none)
+    }
+
+    /// The block's chunk asked for on the server's thread for `STRUCTURE_REFERENCES`, `getChunk`,
+    /// which tickets it at 36 where it isn't among the 4 last asked for (CAL-562).
+    pub fn read_references(self, x: i32, z: i32) {
+        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+        let k = pos.pack()
+        if self.region == none and not self.asked_chunks.hit(k, READ_STRUCTURES, true) {
+            self.asked_chunks.miss(k, READ_STRUCTURES, self.full(pos), true)
+        }
+    }
+
+    /// The IDs of the structures the block's chunk refers to, in the order of its references, as
+    /// its rest saved them (CAL-828); none of a chunk that isn't held.
+    pub fn referenced_ids_at(self, x: i32, z: i32) -> List<String> {
+        var out = List<String>()
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        if not self.columns.rests.index.contains(k) {
+            return out
+        }
+        for (id, _) in self.columns.rests.index[k].references {
+            out.push(id.copy())
+        }
+        return out
+    }
+
+    /// Each chunk the block's chunk refers to a start of the structure `id` in, in the order of its
+    /// references, asked for on the server's thread for `STRUCTURE_STARTS`, `getChunk`, as
+    /// `fillStartsForStructure` reads them (CAL-828): one not among the 4 last asked for so has
+    /// `UNKNOWN`'s ticket at 44, `getChunkFutureMainThread`. Each is there, as the chunk it's
+    /// referred to from is full and a start's never more than 8 chunks from a chunk it reaches, so
+    /// its holder's at 41 or below and its starts are made, which a wait for it would find.
+    pub fn read_starts_of(self, x: i32, z: i32, id: String) {
+        if self.region != none {
+            return
+        }
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        if not self.columns.rests.index.contains(k) {
+            return
+        }
+        for (refers, keys) in self.columns.rests.index[k].references {
+            if refers != id {
+                continue
+            }
+            for key in keys {
+                if not self.asked_chunks.hit(key, READ_STARTS, true) {
+                    self.asked_chunks.miss(key, READ_STARTS, true, true)
+                }
+            }
+        }
     }
 
     /// The structures with a piece that holds the block, by ID, `getStructureWithPieceAt` as a
@@ -12736,6 +12823,14 @@ impl BlockLevel for Level {
     // `StructureManager`'s references read from the block's chunk asked for on the server's
     // thread for `STRUCTURE_REFERENCES`, `getChunk`, which tickets it at 36 where it isn't among
     // the 4 last asked for (CAL-525).
+    fn structures_referred_at(self, x: i32, z: i32) -> List<String> {
+        return self.referenced_ids_at(x, z)
+    }
+
+    fn read_structure_starts(self, x: i32, z: i32, id: String) {
+        self.read_starts_of(x, z, id)
+    }
+
     fn structures_with_piece_at(self, x: i32, y: i32, z: i32) -> List<String>? {
         var out = List<String>()
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
@@ -12758,13 +12853,11 @@ impl BlockLevel for Level {
         }
         for (id, keys) in self.columns.rests.index[k].references {
             for key in keys {
-                if not self.columns.rests.has(key) {
+                let (there, held) = self.start_in(key, id)
+                if not there {
                     return none
                 }
-                if not self.columns.rests.index.contains(key) {
-                    continue
-                }
-                let start = self.columns.rests.index[key].start(id) else continue
+                let start = held else continue
                 if start.piece_at(x, y, z) {
                     out.push(id.copy())
                     break
