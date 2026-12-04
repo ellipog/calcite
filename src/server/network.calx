@@ -2438,7 +2438,8 @@ enum Output {
 // (D566, D567); and whether what it says is kept to itself, `withSuppressedOutput`, as a
 // function's commands' is (D567). `execute` changes each but the output.
 // An entity a selector picked (CAL-165): a player, by their slot, or another entity, by its
-// level and its ID.
+// level and its ID, an ender dragon's part among them, whose ID is one of the eight after its
+// dragon's (CAL-786).
 enum Picked {
     Player(usize)
     Entity(usize, i32)
@@ -64227,6 +64228,7 @@ impl Network {
         match target {
             DataTarget.Entity(s) => {
                 let picked = try self.entities_picked(source, s)
+                self.parts_unsupported(picked.copy(), "data")
                 if picked.is_empty() {
                     fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
                 }
@@ -64625,6 +64627,7 @@ impl Network {
             },
             ProfileAsk.Entity(s) => {
                 let picked = try self.entities_picked(source, s)
+                self.parts_unsupported(picked.copy(), "fetchprofile")
                 if picked.is_empty() {
                     fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
                 }
@@ -67929,6 +67932,7 @@ impl Network {
         let bottom = self.world.dims[d].min_y
         let height = max_height ?? (bottom + self.world.dims[d].height)
         let found = try self.entities_picked(source, targets)
+        self.parts_unsupported(found.copy(), "spreadplayers")
         if found.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -68784,6 +68788,7 @@ impl Network {
         var picked: Picked? = none
         if let t = target {
             let found = try self.entities_picked(source, t)
+            self.parts_unsupported(found.copy(), "spectate")
             if found.is_empty() {
                 fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
             }
@@ -70316,6 +70321,7 @@ impl Network {
     // last player to hurt it; the origin where the source is.
     fn kill_loot(mut self, source: Source, s: own Selector) -> (String, LootParams) ! Failure {
         let found = try self.entities_picked(source, s)
+        self.parts_unsupported(found.copy(), "loot")
         if found.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -70716,6 +70722,7 @@ impl Network {
         }
         let picked = target else return 0
         let found = try self.entities_picked(source, picked)
+        self.parts_unsupported(found.copy(), "waypoint")
         if found.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -71583,6 +71590,7 @@ impl Network {
     // the operators.
     fn rotate_command(mut self, source: Source, target: own Selector, rotation: own Coordinates?, facing: own Facing?) -> i32 ! Failure {
         let found = try self.entities_picked(source, target)
+        self.parts_unsupported(found.copy(), "rotate")
         if found.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -72257,9 +72265,22 @@ impl Network {
                 } else if let p = es.list.picking(id) {
                     if self.entity_selects(d, es, s, p, x, y, z) {
                         out.push(Picked.Entity(d, id))
+                        if out.len() >= limit {
+                            break
+                        }
                     }
-                    if boxed and p.kind == "minecraft:ender_dragon" {
-                        self.levels[d].unimplemented(String("An ender dragon's parts, which a selector's box tests after their dragon"))
+                    // Where it's a dragon, its parts, each tested as it is, `Level.getEntities`
+                    // (CAL-786).
+                    if boxed {
+                        for part in es.list.parts_of_dragon(id) {
+                            let pp = es.list.picking(part) else continue
+                            if self.entity_selects(d, es, s, pp, x, y, z) {
+                                out.push(Picked.Entity(d, part))
+                                if out.len() >= limit {
+                                    break
+                                }
+                            }
+                        }
                     }
                 }
                 if out.len() >= limit {
@@ -72511,6 +72532,21 @@ impl Network {
         }
     }
 
+    // An ender dragon's part among `found`, which the command `what` does to it as to any entity in
+    // vanilla but Calcite doesn't, said to be missing; the rest go on as they do (CAL-786).
+    fn parts_unsupported(mut self, found: List<Picked>, what: str) {
+        for p in found {
+            let Picked.Entity(d, id) = p else continue
+            let es = self.take_entities(d)
+            let part = es.list.part_of(id) != none
+            self.put_entities(d, es)
+            if part {
+                self.levels[d].unimplemented("An ender dragon's part a selector's box picked, as /{what}'s target")
+                return
+            }
+        }
+    }
+
     // Where what was picked is (CAL-165).
     fn picked_place(mut self, p: Picked) -> (f64, f64, f64) {
         match p {
@@ -72522,7 +72558,14 @@ impl Network {
             },
             Picked.Entity(d, id) => {
                 let es = self.take_entities(d)
-                let at = es.list.place(id) ?? (0.0, 0.0, 0.0)
+                // An ender dragon's part where it is, `picking`'s (CAL-786).
+                let at = match es.list.place(id) {
+                    some(a) => a,
+                    none => match es.list.picking(id) {
+                        some(k) => (k.x, k.y, k.z),
+                        none => (0.0, 0.0, 0.0),
+                    },
+                }
                 self.put_entities(d, es)
                 return at
             },
@@ -73027,7 +73070,17 @@ impl Network {
     // tick; an ender dragon as `dragon_killed_by_command` has it. A removal is sent at once,
     // `gone_now`.
     fn kill_entity(mut self, d: usize, id: i32) {
-        let es = self.take_entities(d)
+        var es = self.take_entities(d)
+        // An ender dragon's part, `Entity.kill`: removed, so no longer alive, then its
+        // `ENTITY_DIE` where it is, made by it (CAL-786).
+        if es.list.part_of(id) != none {
+            let was = es.list.kill_part(id)
+            self.put_entities(d, es)
+            if let at = was {
+                self.post_by_entity(d, "minecraft:entity_die", at, EventSource { id: id })
+            }
+            return
+        }
         if es.list.is_mob(id) {
             if es.list.mob(id).species == ENDER_DRAGON {
                 self.dragon_killed_by_command(es, d, id)
@@ -73201,6 +73254,7 @@ impl Network {
     // it gets off then and there. The source told, and the operators, of both names. It gives 1.
     fn ride_command(mut self, source: Source, target: own Selector, vehicle: own Selector?) -> i32 ! Failure {
         let found = try self.entities_picked(source, target)
+        self.parts_unsupported(found.copy(), "ride")
         if found.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -73240,6 +73294,7 @@ impl Network {
             return 1
         }
         let mounts = try self.entities_picked(source, named)
+        self.parts_unsupported(mounts.copy(), "ride")
         if mounts.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -73434,6 +73489,20 @@ impl Network {
                     let (back, h, _) = self.shoot_mob(es, d, id, dmg, amount, attacker, projectile, false, false, none)
                     self.put_entities(d, back)
                     hurt = h
+                } else if let (dragon, part) = es.list.part_of(id) {
+                    // An ender dragon's part, `EnderDragonPart.hurtServer` (CAL-786): nothing
+                    // where it's killed, `isInvulnerableToBase`, else its dragon hurt through it.
+                    let alive = match es.list.picking(id) {
+                        some(p) => p.alive,
+                        none => false,
+                    }
+                    if alive {
+                        let (back, h, _) = self.shoot_mob(es, d, dragon, dmg, amount, attacker, projectile, false, false, some(part))
+                        self.put_entities(d, back)
+                        hurt = h
+                    } else {
+                        self.put_entities(d, es)
+                    }
                 } else {
                     let (back, h) = self.damage_unliving(es, d, id, dmg, amount, breaker)
                     self.put_entities(d, back)
@@ -73676,6 +73745,7 @@ impl Network {
     // have any, none where none do, as `NON_ZERO` counts them; it gives how many tags.
     fn tag_command(mut self, source: Source, targets: own Selector, name: own String?, add: bool) -> i32 ! Failure {
         let who = try self.entities_picked(source, targets)
+        self.parts_unsupported(who.copy(), "tag")
         if who.is_empty() {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
@@ -76042,6 +76112,20 @@ impl Network {
         let cz = if relatives & 4 != 0 { z - p.z } else { z }
         let c_y_rot = wrap_degrees(if relatives & 8 != 0 { y_rot - p.y_rot } else { y_rot })
         let c_x_rot = wrap_degrees(if relatives & 16 != 0 { x_rot - p.x_rot } else { x_rot })
+        // An ender dragon's part, which no one sees (CAL-786): put there within its level till its
+        // dragon's next tick; into another, a new dragon made of it there, which Calcite doesn't.
+        var held = self.take_entities(ed)
+        if held.list.part_of(id) != none {
+            if ed != d {
+                self.put_entities(ed, held)
+                self.levels[ed].unimplemented(String("An ender dragon's part teleported into another level"))
+                return
+            }
+            held.list.put_part(id, cx, cy, cz)
+            self.put_entities(ed, held)
+            return
+        }
+        self.put_entities(ed, held)
         if ed != d {
             self.command_cross(ed, id, d, cx, cy, cz, c_y_rot, c_x_rot, relatives)
             return
