@@ -435,6 +435,10 @@ struct Connection {
     latency: i32
     // The state of what the server sends, which is play's once configuration is done.
     outbound: State
+    // The last packet sent it and the last it sent, each its state and ID, -1 for none, which a
+    // client's close is logged with, as nothing else says why it went (#10).
+    last_sent: (State, i32) = (State.Handshake, -1)
+    last_received: (State, i32) = (State.Handshake, -1)
     // In play: the player in the world.
     player: Player
     // The ticks it's had, the packets it was handled since its last second, and their average
@@ -11120,6 +11124,7 @@ impl Network {
     // toward `rate-limit`, as vanilla counts those its `Connection` hands its listener.
     fn packet(mut self, con: mut Connection, body: own List<u8>, now: u64) -> bool {
         var r = Reader.new(body)
+        con.last_received = (phase_state(con.phase), r.peek_varint() ?? -1)
         match con.phase {
             Phase.Handshake => {
                 let intention = match HandshakeIn.read(mut r) {
@@ -21823,15 +21828,18 @@ impl Network {
                 self.send_level_events(d)
             },
             Shown.ChestLoot((pos, held, all)) => {
-                // A copper golem's look into a chest rolling its loot (CAL-431).
+                // A copper golem's look into a chest rolling its loot (CAL-431), with the world's
+                // maps lent, as the loot may make an exploration map (#10).
                 self.send_level_events(d)
                 if let shared = self.levels[d].shared_env() {
                     let Env { facts: f, .. } = shared.value
                     let (x, y, z) = pos
+                    self.lend_maps(d)
                     match self.levels[d].golem_rolls(f, x, y, z, held.copy(), all) {
                         ok => {},
                         err(thrown) => self.levels[d].unimplemented(thrown.message),
                     }
+                    self.take_back_maps(d)
                 }
                 self.send_level_events(d)
             },
@@ -54713,15 +54721,27 @@ impl Network {
         // `getDrops`'s breaker, a double plant's half among them (CAL-678).
         let tables = self.drop_tables(d, as_broken, x, y, z)
         self.lend_breaking_player(con, d, tables)
+        // A container whose loot is still to come makes it as it's broken, `removed_loot`, an
+        // exploration map among it, so the level's lent the world's maps for it (#10).
+        let lends = loot_table_of(be.copy()) != none
+        if lends {
+            self.lend_maps(d)
+        }
         let (changed, adjusted) = match break_block(shared.value, mut self.levels[d], as_broken, x, y, z, by, held, instabuild, correct) {
             ok(r) => r,
             err(thrown) => {
                 self.take_back_entity(d)
+                if lends {
+                    self.take_back_maps(d)
+                }
                 self.levels[d].unimplemented(thrown.message)
                 return false
             },
         }
         self.take_back_entity(d)
+        if lends {
+            self.take_back_maps(d)
+        }
         // `Block.playerWillDestroy` of one of `#guarded_by_piglins` angers the piglins about them,
         // seen or not (CAL-386).
         if f.tag(String("minecraft:guarded_by_piglins")).contains(f.block(state)) {
@@ -88983,6 +89003,11 @@ impl Network {
         }
         if let l = line {
             self.logs.push(Entry.info(l.copy()).calcite(look))
+            // Vanilla logs nothing more for a client that closed, so what came last each way is
+            // Calcite's own line: the client's own log says why it went, and this says where (#10).
+            if con.reason == none {
+                self.logs.push(Entry.info("{who_closed(con)} closed the connection after the server sent it {last_packet(con.last_sent, Bound.Clientbound)} and it sent {last_packet(con.last_received, Bound.Serverbound)}"))
+            }
         }
         if con.phase == Phase.Play {
             self.leave(con)
@@ -89228,6 +89253,7 @@ impl Network {
             con.times_sent += 1
         }
         self.link.sent(con.conn, packet)
+        con.last_sent = (con.outbound, leading_varint(packet))
         con.out.packet(packet)
         self.list(mut con)
     }
@@ -91236,6 +91262,62 @@ pub fn clientbound_name(state: State, id: i32) -> String {
         return names[usize.wrap(id)].copy()
     }
     return "{id}"
+}
+
+// The ID a packet's bytes start with, its first VarInt, read in place; -1 where it doesn't end
+// within five bytes (#10).
+fn leading_varint(bytes: List<u8>) -> i32 {
+    var value = 0
+    var shift = 0
+    for i in 0..bytes.len().min(5) {
+        let b = i32(bytes[i])
+        value = value | ((b & 0x7f) << shift)
+        if b & 0x80 == 0 {
+            return value
+        }
+        shift += 7
+    }
+    return -1
+}
+
+// The state of what a connection in `phase` sends (#10).
+fn phase_state(phase: Phase) -> State {
+    return match phase {
+        Phase.Handshake => State.Handshake,
+        Phase.Status => State.Status,
+        Phase.Login => State.Login,
+        Phase.Configuration => State.Configuration,
+        Phase.Play => State.Play,
+    }
+}
+
+// A packet a connection's close is logged with, as `minecraft:name` in its state, or none (#10).
+fn last_packet(last: (State, i32), bound: Bound) -> String {
+    let (state, id) = last
+    if id < 0 {
+        return String("nothing")
+    }
+    let names = packet_names(state, bound)
+    let name = if usize.wrap(id) < names.len() { names[usize.wrap(id)].copy() } else { "{id}" }
+    return "{state_word(state)}/minecraft:{name}"
+}
+
+fn state_word(state: State) -> str {
+    return match state {
+        State.Handshake => "handshake",
+        State.Status => "status",
+        State.Login => "login",
+        State.Configuration => "configuration",
+        State.Play => "play",
+    }
+}
+
+// Who a connection's close is logged for: the player's name, else the address.
+fn who_closed(con: Connection) -> String {
+    if let p = con.profile {
+        return p.name.copy()
+    }
+    return user(con)
 }
 
 // Whether vanilla's encoder skips the play packet `name` it can't write, rather than fail the
