@@ -292,8 +292,8 @@ fn loot_key(data: JavaHashMap<String, Tag>, key: str) -> String? {
 // to eject, left out where they're the consumables' and the key's, one each; and the loot table
 // of what an ominous one drops. A block entity reads it through `TagValueInput.read`, which takes
 // a failed decode's partial value, so a field that doesn't read is its default and the rest are
-// kept (CAL-747); a list with an entry that doesn't read is left out whole, where DFU's
-// `ListCodec` keeps the entries that do. None where it isn't a compound.
+// kept (CAL-747); a list keeps the entries that read, as DFU's `ListCodec` does (CAL-812).
+// None where it isn't a compound.
 pub fn trial_config(tag: Tag) -> Tag? {
     let Tag.Compound(m) = tag else return none
     var out = JavaHashMap<String, Tag>()
@@ -340,29 +340,37 @@ pub fn trial_config(tag: Tag) -> Tag? {
     return some(Tag.Compound(out))
 }
 
-// A trial spawner config's spawns, `tag`, each `{data, weight}` with its data's entity, custom
-// spawn rules and equipment; none where one doesn't read.
+// A trial spawner config's spawns, `tag`, as `WeightedList.codec(SpawnData.CODEC)` reads them
+// through DFU's `ListCodec`, entry by entry (CAL-812): each `{data, weight}` that has a value or a
+// partial one kept, `resultOrPartial`, those with neither left out. One whose `weight` isn't a
+// number no less than 0, or whose `data` isn't a map with a compound `entity`, has neither, as a
+// required field that fails gives a record no partial. Its data's `custom_spawn_rules` and
+// `equipment`, `optionalFieldOf`, are left out where they don't read, the partial the rest makes.
+// None where it isn't a list, which the field's default then takes.
 fn trial_spawns(tag: Tag) -> List<Tag>? {
     let Tag.List(entries) = tag else return none
     var spawns = List<Tag>()
     for e in entries {
-        let Tag.Compound(w) = e else return none
-        if not w.contains("data") or not w.contains("weight") {
-            return none
+        let Tag.Compound(w) = e else continue
+        let weight = list_weight(w) else continue
+        if not w.contains("data") {
+            continue
         }
-        let weight = w["weight"].number_int() else return none
-        if weight < 0 {
-            return none
-        }
-        let Tag.Compound(s) = w["data"] else return none
+        let Tag.Compound(s) = w["data"] else continue
         if not s.contains("entity") {
-            return none
+            continue
         }
-        let Tag.Compound(_) = s["entity"] else return none
+        let Tag.Compound(_) = s["entity"] else continue
         var spawn = JavaHashMap<String, Tag>()
-        for k in ["entity", "custom_spawn_rules", "equipment"] {
-            if s.contains(k) {
-                spawn.insert(String(k), s[k].copy())
+        spawn.insert(String("entity"), s["entity"].copy())
+        if s.contains("custom_spawn_rules") {
+            if let Tag.Compound(_) = s["custom_spawn_rules"] {
+                spawn.insert(String("custom_spawn_rules"), s["custom_spawn_rules"].copy())
+            }
+        }
+        if s.contains("equipment") {
+            if let table = equipment_table(s["equipment"]) {
+                spawn.insert(String("equipment"), table)
             }
         }
         var entry = JavaHashMap<String, Tag>()
@@ -373,25 +381,53 @@ fn trial_spawns(tag: Tag) -> List<Tag>? {
     return some(spawns)
 }
 
+// The `weight` of a weighted list's entry `w`, `ExtraCodecs.NON_NEGATIVE_INT`: a number no less
+// than 0, else none, which leaves the entry out.
+fn list_weight(w: JavaHashMap<String, Tag>) -> i32? {
+    if not w.contains("weight") {
+        return none
+    }
+    let weight = w["weight"].number_int() else return none
+    return if weight < 0 { none } else { some(weight) }
+}
+
+// A spawn's `equipment`, `EquipmentTable.CODEC`, where it reads: a map whose `loot_table` is an
+// ID, written in full, its `slot_drop_chances` kept where it's a number or a map and left out
+// where it isn't, as its `optionalFieldOf` default takes it; none where it isn't a map or its
+// loot table isn't an ID.
+fn equipment_table(tag: Tag) -> Tag? {
+    let Tag.Compound(m) = tag else return none
+    let table = loot_key(m, "loot_table") else return none
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("loot_table"), Tag.Str(table))
+    if m.contains("slot_drop_chances") {
+        match m["slot_drop_chances"] {
+            Tag.Compound(_) => out.insert(String("slot_drop_chances"), m["slot_drop_chances"].copy()),
+            other => {
+                if let chance = other.number_float() {
+                    out.insert(String("slot_drop_chances"), Tag.Float(chance))
+                }
+            },
+        }
+    }
+    return some(Tag.Compound(out))
+}
+
 // A trial spawner config's loot tables to eject, `tag`, each `{data, weight}`, written back, and
-// their names and weights; none where one doesn't read.
+// their names and weights, read entry by entry as `trial_spawns` reads its entries (CAL-812): one
+// whose `data` isn't an ID, `LootTable.KEY_CODEC`, or whose weight doesn't read, left out, and an
+// ID written in full. None where it isn't a list.
 fn trial_tables(tag: Tag) -> (List<Tag>, List<(String, i32)>)? {
     let Tag.List(entries) = tag else return none
     var tables = List<Tag>()
     var names = List<(String, i32)>()
     for e in entries {
-        let Tag.Compound(w) = e else return none
-        if not w.contains("data") or not w.contains("weight") {
-            return none
-        }
-        let Tag.Str(table) = w["data"] else return none
-        let weight = w["weight"].number_int() else return none
-        if weight < 0 {
-            return none
-        }
+        let Tag.Compound(w) = e else continue
+        let table = loot_key(w, "data") else continue
+        let weight = list_weight(w) else continue
         names.push((table.copy(), weight))
         var entry = JavaHashMap<String, Tag>()
-        entry.insert("data", Tag.Str(table.copy()))
+        entry.insert("data", Tag.Str(table))
         entry.insert("weight", Tag.Int(weight))
         tables.push(Tag.Compound(entry))
     }
