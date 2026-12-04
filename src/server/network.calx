@@ -12067,8 +12067,8 @@ impl Network {
                 // constructor has it (D517).
                 con.keep_alive_time = millis(now)
                 con.keep_alive_pending = false
-                self.join(mut con)
-                return true
+                // One who couldn't be placed is disconnected, and closed as one in play (CAL-816).
+                return self.join(mut con)
             },
         }
     }
@@ -12117,14 +12117,14 @@ impl Network {
     // join message for the others, their place, the server's description, the tab list, the
     // world's border, time and spawn, then their view of the world, whose chunks go as the
     // tick it's run in ticks the connections, and their inventory.
-    fn join(mut self, con: mut Connection) {
+    fn join(mut self, con: mut Connection) -> bool {
         con.outbound = State.Play
         con.phase = Phase.Play
         var found: GameProfile? = none
         if let p = con.profile {
             found = some(p.copy())
         }
-        let profile = found else return
+        let profile = found else return true
         self.entity_ids += 1
         let id = self.entity_ids
         // `Entity`'s random, which its UUID draws two longs of, though a player's is their
@@ -12443,6 +12443,9 @@ impl Network {
             self.send_bytes(mut con, packet)
         }
         self.level_info(mut con)
+        if self.duplicate_refused(mut con, profile.id) {
+            return false
+        }
         self.enter_level(mut con)
         // The one they are now, as a `ServerPlayer`'s made (D580); then each boss bar whose
         // players they're among shown them, `onPlayerConnect` (D606).
@@ -12464,6 +12467,63 @@ impl Network {
             self.rpc_notify("players/joined", some(player_json(Named { id: p.id, name: p.name.copy() })))
         }
         con.out.flush_now()
+        return true
+    }
+
+    // `ServerLevel.addPlayer` of the joining player `con`, whose UUID is `who` (CAL-816): where an
+    // entity of their level holds it, one summoned or loaded with it while they were away, it's
+    // warned of, `Force-added player with duplicate UUID`, and taken off what rides it and what it
+    // rides, `unRide`; then its cast to `ServerPlayer` throws, before it's removed or they're
+    // added. `handleConfigurationFinished` catches that, `Couldn't place player in world`, and
+    // disconnects them with `invalid_player_data`, after the join's packets so far. They're on
+    // the player list but in no level, so their game listener's `onDisconnect` takes them out as
+    // one who left, with nothing of theirs in the level to take out. Whether they were refused.
+    //
+    // The exception's message names the entity's Java class, which Calcite doesn't keep, so the
+    // logged trace is its first line's class alone.
+    fn duplicate_refused(mut self, con: mut Connection, who: Uuid) -> bool {
+        let d = con.player.dim
+        if d >= self.entities.len() or self.entities[d] == none {
+            return false
+        }
+        var es = self.take_entities(d)
+        let found = es.list.id_with_uuid((who.most, who.least))
+        let existing = found else {
+            self.put_entities(d, es)
+            return false
+        }
+        self.logs.push(Entry.warn("Force-added player with duplicate UUID {who.to_string()}"))
+        // `unRide`, as a teleporting shulker's (CAL-489): what rides it off, last first, each with
+        // `ENTITY_DISMOUNT` made by it where it is; then it off what it rides, with that one's.
+        var at = (0.0, 0.0, 0.0)
+        if let b = es.list.bounds_of(existing) {
+            at = ((b.min_x + b.max_x) / 2.0, b.min_y, (b.min_z + b.max_z) / 2.0)
+        }
+        let by = es.list.event_source(existing)
+        var was: (f64, f64, f64)? = none
+        if let v = es.list.vehicle_of(existing) {
+            if let b = es.list.bounds_of(v) {
+                was = some(((b.min_x + b.max_x) / 2.0, b.min_y, (b.min_z + b.max_z) / 2.0))
+            }
+        }
+        let riders = es.list.unride(existing, at)
+        var sources = List<EventSource>()
+        for r in riders {
+            sources.push(es.list.event_source(r))
+        }
+        self.put_entities(d, es)
+        for s in sources {
+            self.post_by_entity(d, "minecraft:entity_dismount", at, s)
+        }
+        if let w = was {
+            self.post_by_entity(d, "minecraft:entity_dismount", w, by)
+        }
+        self.logs.push(Entry.error("Couldn't place player in world\njava.lang.ClassCastException"))
+        // Never in their level, so nothing there is taken out as they go.
+        con.player.removed = true
+        self.disconnect(mut con, Component.translatable("multiplayer.disconnect.invalid_player_data", []))
+        con.out.flush_now()
+        return true
     }
 
     // `loadAndSpawnEnderPearls` of the joining player `con` (D580): each of the pearls their
