@@ -24184,25 +24184,33 @@ impl Network {
 
     // `LivingEntity.stabAttack` of the mob `id`'s spear on what `s` names that isn't living
     // (CAL-878), as `mob_stab_stand` has it: its damage source the spear's own type, caused and
-    // dealt by the mob where it is. Where it hurts, `hurtServer`: an end crystal as a projectile
-    // hurts it, `shoot_crystal`; a boat or a minecart, `shoot_vehicle`; a hanging entity, a leash
-    // knot, a falling block or a shulker's bullet, `damage_unliving`; primed TNT, an interaction, a
-    // wind charge and a large fireball take nothing, `AbstractHurtingProjectile.hurtServer`. A
-    // mob's knockback moves only what's living, `causeExtraKnockback`. Where it dismounts, it's
-    // off what it rides, but an interaction, `#cannot_be_dismounted_by_item_usage`. Where it did
-    // any of those, nothing is what it hurt last, `setLastHurtMob`. An enchanted spear's damage
-    // against it and its doings after a hurt are said to be missing. Whether it did anything.
+    // dealt by the mob where it is; an enchanted spear's damage against it worked out first,
+    // `modifyDamage`, `mob_enchanted_on_unliving` (CAL-895). Where it hurts, `hurtServer`: an end
+    // crystal as a projectile hurts it, `shoot_crystal`; a boat or a minecart, `shoot_vehicle`, its
+    // item made and seen at once, as `spawnAtLocation` adds it, the level's entities back for it
+    // (CAL-895); a hanging entity, a leash knot, a falling block or a shulker's bullet,
+    // `damage_unliving`; primed TNT, an interaction, a wind charge and a large fireball take
+    // nothing, `AbstractHurtingProjectile.hurtServer`. A mob's knockback moves only what's living,
+    // `causeExtraKnockback`, though an enchanted spear's is worked out, `getKnockback`, its draws
+    // made. Where it dismounts, it's off what it rides, but an interaction,
+    // `#cannot_be_dismounted_by_item_usage`. Where it hurt it, the spear's doings after,
+    // `doPostAttackEffects`, `mob_weapon_on_unliving` (CAL-895). Where it did any of those,
+    // nothing is what it hurt last, `setLastHurtMob`. Whether it did anything.
     fn mob_stab_unliving(mut self, es: own LevelEntities, d: usize, id: i32, s: Stab) -> (LevelEntities, bool) {
         var all = es
         if not all.list.is_mob(id) {
             return (all, false)
         }
         let seen = all.list.stab_unliving_seen(s.target)
-        let (_, _, interaction) = seen else return (all, false)
+        let (body, silent, interaction) = seen else return (all, false)
         let attacker = all.list.mob(id)
         let held = attacker.living.equipment[0].copy()
         let uuid = attacker.living.body.uuid
         let at = (attacker.living.body.x, attacker.living.body.y, attacker.living.body.z)
+        let raw_knock = f32.nearest(attacker.living.attributes.value(attribute_id(String("attack_knockback")) ?? 0))
+        let them = attacker.loot_entity()
+        let this = all.list.loot_entity_of(s.target)
+        let bullet = if all.list.is_fireball(s.target) and all.list.fireball_kind(s.target) == SHULKER_BULLET { some(all.list.event_source(s.target)) } else { none }
         var kind = -1
         if let lf = self.living_facts {
             kind = lf.damage.id("mob_attack")
@@ -24224,8 +24232,15 @@ impl Network {
         if kind < 0 {
             return (all, false)
         }
+        // What it draws of the target's random, as the player's stab has it, from its body as it
+        // was met.
+        var it = body.copy()
+        let params = unliving_hit_context(body.copy(), this.copy(), them.copy())
+        var damage = s.damage
         if enchanted {
-            self.levels[d].unimplemented(String("A mob's enchanted spear's damage against what isn't living"))
+            if let stack = held.copy() {
+                damage = self.mob_enchanted_on_unliving(d, stack, "minecraft:damage", params.copy(), mut it, s.damage)
+            }
         }
         let source = Damage { kind: kind, cause: id, direct: id, at: some(at), living_cause: true, mob: some(uuid) }
         var hurt = false
@@ -24235,13 +24250,25 @@ impl Network {
                 all = back
                 hurt = did
             } else if all.list.is_boat(s.target) or all.list.is_cart(s.target) {
-                let (back, did) = self.shoot_vehicle(all, d, s.target, source, s.damage, false, false, none, 0.0)
+                let (back, did) = self.shoot_vehicle(all, d, s.target, source, damage, false, false, none, 0.0)
                 all = back
                 hurt = did
+                // A broken boat's or minecart's item, made and seen now, before the rest of the
+                // stab, as the player's stab makes it (CAL-878).
+                self.put_entities(d, all)
+                self.make_drops(d)
+                self.send_level_events(d)
+                all = self.take_entities(d)
             } else if all.list.is_unliving_target(s.target) {
-                let (back, did) = self.damage_unliving(all, d, s.target, source, s.damage, none)
+                let (back, did) = self.damage_unliving(all, d, s.target, source, damage, none)
                 all = back
                 hurt = did
+            }
+        }
+        // `getKnockback`'s second push, which moves nothing that isn't living, its draws made.
+        if s.knocks and enchanted {
+            if let stack = held.copy() {
+                _ = self.mob_enchanted_on_unliving(d, stack, "minecraft:knockback", params.copy(), mut it, raw_knock)
             }
         }
         var dismounted = false
@@ -24250,8 +24277,10 @@ impl Network {
             all = self.seat_in(all, d)
             dismounted = true
         }
-        if hurt and enchanted {
-            self.levels[d].unimplemented(String("A mob's enchanted spear's doings after it hurt what isn't living"))
+        if hurt and enchanted and all.list.is_mob(id) {
+            if let stack = held.copy() {
+                all = self.mob_weapon_on_unliving(all, d, id, s.target, stack, it, silent, params, bullet)
+            }
         }
         let affected = s.knocks or hurt or dismounted
         if affected {
@@ -87067,6 +87096,104 @@ impl Network {
         return all
     }
 
+    // `mob_enchanted_on_stand` against what isn't living (CAL-895): a mob's weapon `held`'s
+    // effects of `name` in the hit's context `params`, the target as `this`, their requirements
+    // tested with the level's random, what they process drawing from the target's, `it`.
+    fn mob_enchanted_on_unliving(mut self, d: usize, held: Tag, name: str, params: LootParams, it: mut Body, amount: f32) -> f32 {
+        let shared = self.levels[d].world_loot() else return amount
+        let env = self.levels[d].shared_env() else return amount
+        let Env { facts: f, .. } = env.value
+        var missing = List<String>()
+        var random = self.levels[d].lend_level_random()
+        let out = enchanted_amount(shared.value, f, self.levels[d], mut random, mut it.random, held, name, params, amount, mut missing)
+        self.levels[d].give_back_level_random(random)
+        for m in missing {
+            self.levels[d].unimplemented(m)
+        }
+        return out
+    }
+
+    // `mob_weapon_on_stand` against what isn't living, `target` (CAL-895), as
+    // `doPostAttackEffectsWithItemSource` has it: nothing of what it wears, as it isn't living;
+    // the mob `id`'s weapon `held`'s `post_attack` effects for the attacker, in the hit's context
+    // `params`, done in turn. To the target where it's still there, a boat or a minecart the hit
+    // didn't break, a `damage_entity` caused by the mob, `owner_damages`, the rest
+    // `effect_on_entity`; to one the hit took away, an end crystal, a broken vehicle, a hanging
+    // entity, a knot or a shulker's bullet, as the player's stab has it, `unliving_post_attack`:
+    // what's done to its body as it was, `it`, `body_effect`, a bullet's hurt heard unless it's
+    // silent, with 15 crits and its `ENTITY_DAMAGE` again, made by it, `bullet`. To the mob as
+    // `mob_weapon_on_mob` does them; `change_item_damage` wearing its main hand.
+    fn mob_weapon_on_unliving(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, held: Tag, it: own Body, silent: bool, params: LootParams, bullet: EventSource?) -> LevelEntities {
+        var all = es
+        var body = it
+        let shared = self.levels[d].world_loot() else return all
+        let env = self.levels[d].shared_env() else return all
+        let Env { facts: f, .. } = env.value
+        if not all.list.is_mob(id) {
+            return all
+        }
+        let owner = self.shooter_of(d, all.list, some(all.list.mob(id).living.body.uuid))
+        let place = (body.x, body.y, body.z)
+        var missing = List<String>()
+        var cursor = EffectCursor {}
+        while not cursor.done and all.list.is_mob(id) {
+            var random = self.levels[d].lend_level_random()
+            let done = post_attack_until(shared.value, f, self.levels[d], mut random, held.copy(), 0, "attacker", params.copy(), mut cursor, mut missing)
+            self.levels[d].give_back_level_random(random)
+            for p in done {
+                if not all.list.is_mob(id) {
+                    break
+                }
+                if let Attacked.ItemDamage(by) = p.what.copy() {
+                    let items = self.items.take() else continue
+                    let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
+                    if let wielder = all.list.lend_mob(id) {
+                        var w = wielder
+                        self.wear_living(seen, d, mut w.living, 0, truncated(by), items)
+                        all.list.give_back_mob(w)
+                    }
+                    self.items = some(items)
+                    continue
+                }
+                if p.affected == "victim" {
+                    if all.list.contains(target) {
+                        match p.what {
+                            Attacked.Damage(name, low, high) => all = self.owner_damages(all, d, target, none, owner.copy(), name, low, high, mut missing),
+                            other => all = self.effect_on_entity(all, d, target, none, p.lv, other, some(id), mut missing),
+                        }
+                        continue
+                    }
+                    if let Attacked.Damage(_, low, high) = p.what.copy() {
+                        _ = body.random.next_float() * (high - low) + low
+                        if let by = bullet {
+                            // `ShulkerBullet.hurtServer` of what's gone (CAL-681).
+                            if not silent {
+                                self.levels[d].play_sound_from_source(String("entity.shulker_bullet.hurt"), body.x, body.y, body.z, HOSTILE_SOURCE, 1.0f32, 1.0f32)
+                            }
+                            self.levels[d].spread_particles(String("minecraft:crit"), body.x, body.y, body.z, 15, 0.2, 0.2, 0.2, 0.0)
+                            self.post_by_entity(d, "minecraft:entity_damage", place, by)
+                        }
+                        continue
+                    }
+                    // What's gone is in no level, so nothing it would set alight or push is seen.
+                    self.put_entities(d, all)
+                    self.body_effect(d, mut body, silent, place, p.lv, p.what, some(id), none, mut missing)
+                    all = self.take_entities(d)
+                    continue
+                }
+                match p.what {
+                    Attacked.Damage(name, low, high) => all = self.mob_damaged_by(all, d, id, id, name, low, high),
+                    other => all = self.effect_on_mob(all, d, id, p.lv, other, none, mut missing),
+                }
+            }
+            all = self.bursts_now(all, d)
+        }
+        for m in missing {
+            self.levels[d].unimplemented(m)
+        }
+        return all
+    }
+
     // A spear's stab's damage source by the player `con` holding `held` (CAL-214): caused and
     // dealt by them, its type the spear's own where it names one, `getDamageSource`; with whether
     // it's enchanted and its damage per attack, its `weapon` component's, which `hurtEnemy` takes.
@@ -94098,6 +94225,12 @@ fn show_shoulders(con: mut Connection) {
 // a mob's (CAL-675): the stand where it is, as this, the attacker as what caused and dealt it.
 fn stand_hit_context(stand: ArmorStand, attacker: LootEntity) -> LootParams {
     return LootParams { origin: some((stand.living.body.x, stand.living.body.y, stand.living.body.z)), this_entity: true, this: some(stand.loot_entity()), damage_source: true, attacker: some(attacker.copy()), direct_attacker: some(attacker.copy()), direct: true }
+}
+
+// The loot context of what isn't living, with the body `body`, `this` to loot, hurt by `attacker`, as
+// `stand_hit_context` has a stand's (CAL-895).
+fn unliving_hit_context(body: Body, this: own LootEntity, attacker: own LootEntity) -> LootParams {
+    return LootParams { origin: some((body.x, body.y, body.z)), this_entity: true, this: some(this), damage_source: true, attacker: some(attacker.copy()), direct_attacker: some(attacker), direct: true }
 }
 
 // The loot context of the mob `target`'s hurt by the mob `attacker`, as `damageSource` gives it
