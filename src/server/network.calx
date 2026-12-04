@@ -105,7 +105,7 @@ import std.fs.{disk_usage, is_dir, is_file, make_dir, make_dir_all, write as wri
 import std.zip.{Writer as ZipWriter}
 import storage.world.{join as join_path, write_compressed}
 import storage.world_gen.{world_gen_id}
-import world.dragon.{HEAD as DRAGON_HEAD, HOLDING_PATTERN, part_size}
+import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, part_size}
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
 import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
 import world.clocks.{saved_id as clocks_id}
@@ -754,6 +754,8 @@ struct Player {
     // What their spear's use has hit and when, by ID, `recentKineticEnemies`, where they use one
     // (CAL-214).
     recent_stabs: List<(i32, i64)>? = none
+    // What of that isn't living, which `stabbedEntities` doesn't count for `spear_mobs` (CAL-878).
+    stabbed_unliving: List<i32> = List<i32>()
     // The hand whose spear's stabs are being dealt, as `stabAttack`'s weapon is what that slot
     // holds, `getItemBySlot`, worn there and its enchantments done (CAL-214); the main hand's
     // otherwise.
@@ -24084,7 +24086,8 @@ impl Network {
 
     // `damageEntities`' hits of the mob `id`'s spear in the level `d`, `stabs`, in the order its
     // use met them (CAL-159): each on a player, `mob_stab`; on a mob, `mob_stab_mob` (CAL-200);
-    // on an armor stand, `mob_stab_stand`. Where any did something, entity event 2 of the mob's is
+    // on an armor stand, `mob_stab_stand`; on what isn't living, `mob_stab_unliving` (CAL-878).
+    // Where any did something, entity event 2 of the mob's is
     // sent those who see it, `broadcastEntityEvent`.
     fn mob_stabs(mut self, es: own LevelEntities, d: usize, id: i32, stabs: List<Stab>) -> LevelEntities {
         var all = es
@@ -24098,8 +24101,12 @@ impl Network {
                 let (back, did) = self.mob_stab_mob(all, d, id, s)
                 all = back
                 affected = affected or did
-            } else {
+            } else if all.list.is_stand(s.target) {
                 let (back, did) = self.mob_stab_stand(all, d, id, s)
+                all = back
+                affected = affected or did
+            } else {
+                let (back, did) = self.mob_stab_unliving(all, d, id, s)
                 all = back
                 affected = affected or did
             }
@@ -24110,6 +24117,88 @@ impl Network {
         // No `postPiercingAttack` here: `KineticWeapon.damageEntities` doesn't run it, only
         // `PiercingWeapon.attack`'s jab and a melee blow do (CAL-493).
         return all
+    }
+
+    // `LivingEntity.stabAttack` of the mob `id`'s spear on what `s` names that isn't living
+    // (CAL-878), as `mob_stab_stand` has it: its damage source the spear's own type, caused and
+    // dealt by the mob where it is. Where it hurts, `hurtServer`: an end crystal as a projectile
+    // hurts it, `shoot_crystal`; a boat or a minecart, `shoot_vehicle`; a hanging entity, a leash
+    // knot, a falling block or a shulker's bullet, `damage_unliving`; primed TNT, an interaction, a
+    // wind charge and a large fireball take nothing, `AbstractHurtingProjectile.hurtServer`. A
+    // mob's knockback moves only what's living, `causeExtraKnockback`. Where it dismounts, it's
+    // off what it rides, but an interaction, `#cannot_be_dismounted_by_item_usage`. Where it did
+    // any of those, nothing is what it hurt last, `setLastHurtMob`. An enchanted spear's damage
+    // against it and its doings after a hurt are said to be missing. Whether it did anything.
+    fn mob_stab_unliving(mut self, es: own LevelEntities, d: usize, id: i32, s: Stab) -> (LevelEntities, bool) {
+        var all = es
+        if not all.list.is_mob(id) {
+            return (all, false)
+        }
+        let seen = all.list.stab_unliving_seen(s.target)
+        let (_, _, interaction) = seen else return (all, false)
+        let attacker = all.list.mob(id)
+        let held = attacker.living.equipment[0].copy()
+        let uuid = attacker.living.body.uuid
+        let at = (attacker.living.body.x, attacker.living.body.y, attacker.living.body.z)
+        var kind = -1
+        if let lf = self.living_facts {
+            kind = lf.damage.id("mob_attack")
+        }
+        var enchanted = false
+        if let items = self.items {
+            if let stack = held.copy() {
+                if let Tag.Str(typed) = items.component(stack.copy(), String("minecraft:damage_type")) ?? Tag.End {
+                    if let lf = self.living_facts {
+                        let named = lf.damage.id_named(typed.copy())
+                        if named >= 0 {
+                            kind = named
+                        }
+                    }
+                }
+                enchanted = not items.enchantments(stack.copy()).is_empty()
+            }
+        }
+        if kind < 0 {
+            return (all, false)
+        }
+        if enchanted {
+            self.levels[d].unimplemented(String("A mob's enchanted spear's damage against what isn't living"))
+        }
+        let source = Damage { kind: kind, cause: id, direct: id, at: some(at), living_cause: true, mob: some(uuid) }
+        var hurt = false
+        if s.hurts {
+            if all.list.is_crystal(s.target) {
+                let (back, did) = self.shoot_crystal(all, d, s.target, source)
+                all = back
+                hurt = did
+            } else if all.list.is_boat(s.target) or all.list.is_cart(s.target) {
+                let (back, did) = self.shoot_vehicle(all, d, s.target, source, s.damage, false, false, none, 0.0)
+                all = back
+                hurt = did
+            } else if all.list.is_unliving_target(s.target) {
+                let (back, did) = self.damage_unliving(all, d, s.target, source, s.damage, none)
+                all = back
+                hurt = did
+            }
+        }
+        var dismounted = false
+        if s.dismounts and not interaction and all.list.vehicle_of(s.target) != none {
+            all.list.stop_riding(s.target)
+            all = self.seat_in(all, d)
+            dismounted = true
+        }
+        if hurt and enchanted {
+            self.levels[d].unimplemented(String("A mob's enchanted spear's doings after it hurt what isn't living"))
+        }
+        let affected = s.knocks or hurt or dismounted
+        if affected {
+            if let lent = all.list.lend_mob(id) {
+                var mob = lent
+                mob.hurt_unliving()
+                all.list.give_back_mob(mob)
+            }
+        }
+        return (all, affected)
     }
 
     // `stabAttack` of the mob `id`'s spear on the player `s` names, as `damageEntities` has it
@@ -24568,7 +24657,9 @@ impl Network {
             if enchanted {
                 self.armor_weapon = held.copy()
             }
-            let (back, did, _) = self.shoot_mob(all, d, s.target, source, damage, some(this), none, false, false, none)
+            // An ender dragon through its body, `EnderDragon.hurtServer` (CAL-878).
+            let body_part = if all.list.mob(s.target).species == ENDER_DRAGON { some(DRAGON_BODY) } else { none }
+            let (back, did, _) = self.shoot_mob(all, d, s.target, source, damage, some(this), none, false, false, body_part)
             self.armor_weapon = none
             all = back
             hurt = did
@@ -81802,6 +81893,7 @@ impl Network {
             self.start_using(mut con, hand, 72000)
             if not was and using_item(con) {
                 con.player.recent_stabs = some(List<(i32, i64)>())
+                con.player.stabbed_unliving = List<i32>()
             }
             if let Tag.Compound(c) = k {
                 // By name or written out (CAL-495).
@@ -85562,6 +85654,7 @@ impl Network {
         con.player.use_item = none
         con.player.use_remaining = 0
         con.player.recent_stabs = none
+        con.player.stabbed_unliving = List<i32>()
     }
 
     // `updatingUsingItem` of the player (D519): while they use what they hold, with the same item
@@ -85643,20 +85736,7 @@ impl Network {
         // Each stab's weapon what's in the hand it's used from, an off hand's too (CAL-214).
         con.player.stab_hand = hand
         for s in stabs {
-            if s.player {
-                if self.player_stab_player(mut con, d, s, hand) {
-                    affected = true
-                }
-                continue
-            }
-            let found = self.take_entities(d)
-            let mob = found.list.is_mob(s.target)
-            self.put_entities(d, found)
-            if mob {
-                if self.player_stab_mob(mut con, d, s, hand) {
-                    affected = true
-                }
-            } else if self.player_stab_stand(mut con, d, s, hand) {
+            if self.player_stab(mut con, d, s, hand) {
                 affected = true
             }
         }
@@ -85664,9 +85744,14 @@ impl Network {
         if affected {
             let me_id = con.player.entity_id
             self.send_seen_and_self(mut con, encode_play(ClientboundEntityEvent { entity_id: me_id, event: 2i8 }))
-            let met = match con.player.recent_stabs {
-                some(kept) => i32.wrap(kept.len()),
-                none => 0,
+            // Only what's living, `stabbedEntities(e -> e instanceof LivingEntity)` (CAL-878).
+            var met = 0
+            if let kept = con.player.recent_stabs {
+                for (id, _) in kept {
+                    if not con.player.stabbed_unliving.contains(id) {
+                        met += 1
+                    }
+                }
             }
             self.trigger_spear(mut con, met)
         }
@@ -85721,10 +85806,11 @@ impl Network {
             }
         }
         self.living_facts = some(lf)
-        let me = Stabber { id: con.player.entity_id, vehicle: con.player.vehicle, mover: Mover { y: y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: walks_on_snow(con) }, factor: 1.0 }
+        let me = Stabber { id: con.player.entity_id, vehicle: con.player.vehicle, mover: Mover { y: y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: walks_on_snow(con) }, factor: 1.0, whole: kept }
         let es = self.take_entities(d)
         var none_kept: List<(i32, i64)>? = none
-        let stabs = if kept { es.list.stabs_along(me, mut con.player.recent_stabs, due, f, m, self.levels[d], players) } else { es.list.stabs_along(me, mut none_kept, due, f, m, self.levels[d], players) }
+        var unliving = List<i32>()
+        let stabs = if kept { es.list.stabs_along(me, mut con.player.recent_stabs, mut con.player.stabbed_unliving, due, f, m, self.levels[d], players) } else { es.list.stabs_along(me, mut none_kept, mut unliving, due, f, m, self.levels[d], players) }
         self.put_entities(d, es)
         self.movement = some(m)
         return stabs
@@ -85757,20 +85843,7 @@ impl Network {
         let stabs = self.player_stabs(mut con, held.copy(), k, 0, damage, false)
         var hit = false
         for s in stabs {
-            if s.player {
-                if self.player_stab_player(mut con, d, s, 0) {
-                    hit = true
-                }
-                continue
-            }
-            let found = self.take_entities(d)
-            let mob = found.list.is_mob(s.target)
-            self.put_entities(d, found)
-            if mob {
-                if self.player_stab_mob(mut con, d, s, 0) {
-                    hit = true
-                }
-            } else if self.player_stab_stand(mut con, d, s, 0) {
+            if self.player_stab(mut con, d, s, 0) {
                 hit = true
             }
         }
@@ -85788,6 +85861,385 @@ impl Network {
         self.send_level_events_with(d, mut con)
         let (kind, duration) = self.swing_animation(con, 0, "minecraft:attack_animation")
         self.swing_and_reset(mut con, 0, kind, duration, false)
+    }
+
+    // `Player.stabAttack` of the player's spear in the hand `hand` on what `s` names in the level
+    // `d` (CAL-214): a player, `player_stab_player`; a mob, `player_stab_mob`; an armor stand,
+    // `player_stab_stand`; an ender dragon's part, `player_stab_part`; else what isn't living,
+    // `player_stab_unliving` (CAL-878). Whether it did anything.
+    fn player_stab(mut self, con: mut Connection, d: usize, s: Stab, hand: i32) -> bool {
+        if s.player {
+            return self.player_stab_player(mut con, d, s, hand)
+        }
+        let found = self.take_entities(d)
+        let mob = found.list.is_mob(s.target)
+        let stand = found.list.is_stand(s.target)
+        let part = found.list.part_of(s.target)
+        self.put_entities(d, found)
+        if mob {
+            return self.player_stab_mob(mut con, d, s, hand)
+        }
+        if stand {
+            return self.player_stab_stand(mut con, d, s, hand)
+        }
+        if let p = part {
+            return self.player_stab_part(mut con, d, s, hand, p)
+        }
+        return self.player_stab_unliving(mut con, d, s, hand)
+    }
+
+    // The player `con`, out of the others as their tick has them, put back among them, so what
+    // the level sends those who see or hear something reaches them too (CAL-878); whether they
+    // were, for `took_back`.
+    fn lent_back(mut self, con: Connection) -> bool {
+        let slot = con.conn.slot()
+        if slot < self.connections.len() and self.connections[slot] == none {
+            self.connections[slot] = some(con.copy())
+            return true
+        }
+        return false
+    }
+
+    // The player `con` out of the others again, as they are now, where `lent_back` put them back.
+    fn took_back(mut self, con: mut Connection, lent: bool) {
+        if not lent {
+            return
+        }
+        if let back = self.connections[con.conn.slot()].take() {
+            con = back
+        }
+    }
+
+    // `Player.stabAttack` of the player's spear in the hand `hand` on what `s` names in the level
+    // `d` that isn't living, nor an armor stand or a dragon's part (CAL-878):
+    // - A falling block can't be attacked, `isAttackable`.
+    // - A hanging entity or a leash knot takes it first, `skipAttackInteraction`: nothing where
+    //   they may not interact where it is, `mayInteract`; else it's hurt by their attack with
+    //   nothing, `hurtOrSimulate(playerAttack, 0)`, `hurt_hanging_by`, `knot_gone_with`, which
+    //   ends it where that hurt it.
+    // - An interaction keeps their attack and counts it as hurt, `skipAttackInteraction`, which
+    //   ends it where it has no response, as an attack has it, `attack_interaction`.
+    // Then the spear's damage source and damage, scaled where it's not what they use, as on a mob,
+    // `stab_hurt`; where it knocks back, a large fireball, or a wind charge past its first ticks,
+    // is deflected, `deflectProjectile`, `entity.player.attack.nodamage` heard, and that's all.
+    // With them among the others: where it hurts, `hurtServer`: an end crystal breaks,
+    // `shoot_crystal`; a boat or a minecart, `shoot_vehicle`, theirs; a hanging entity, a knot or a
+    // shulker's bullet, `damage_unliving`; primed TNT, an interaction and a fireball take nothing.
+    // Where it knocks back, it's pushed 0.4 along their facing and 0.1 up, then by their attack
+    // knockback, `knockback_of`, each slowing them and stopping their sprint, `causeExtraKnockback`:
+    // `Entity.push`, a hanging entity or a knot killed by it, `BlockAttachedEntity.push`, but a fixed
+    // frame, `ItemFrame.push`. Where it's to be dismounted, it's off what it rides, but an
+    // interaction. Where it did any of those, the attack's look, `attackVisualEffects`; nothing hurt
+    // last, `setLastHurtMob`; where it hurt it, the spear's enchantments' doings after,
+    // `crystal_post_attack` or `unliving_post_attack`; and their exhaustion, `attack_after`, their
+    // spear neither worn nor counted used, nor anything counted dealt, as it isn't living,
+    // `itemAttackInteraction`. Whether it did anything.
+    fn player_stab_unliving(mut self, con: mut Connection, d: usize, s: Stab, hand: i32) -> bool {
+        let held = held_in(con, hand) else return false
+        let id = s.target
+        var es = self.take_entities(d)
+        let seen = es.list.stab_unliving_seen(id)
+        let falling = es.list.is_falling(id)
+        let hanging = es.list.hanging_of(id)
+        let knot = es.list.knot_place(id)
+        let knot_invulnerable = match es.list.lend_knot(id) {
+            some(k) => {
+                let i = k.body.is_invulnerable()
+                es.list.give_back_knot(k)
+                i
+            },
+            none => false,
+        }
+        let vehicle = es.list.is_boat(id) or es.list.is_cart(id)
+        let is_crystal = es.list.is_crystal(id)
+        let crystal = if is_crystal { some(es.list.crystal(id).copy()) } else { none }
+        let kind = if es.list.is_fireball(id) { es.list.fireball_kind(id) } else { -1 }
+        let bullet = if kind == SHULKER_BULLET { some(es.list.event_source(id)) } else { none }
+        let this = es.list.loot_entity_of(id)
+        self.put_entities(d, es)
+        let (body, silent, interaction) = seen else return false
+        if falling {
+            return false
+        }
+        let creative = con.player.abilities.instabuild
+        var fixed = false
+        if let h = hanging {
+            let (hx, _, hz) = h.at
+            if self.spawn_protected(con, d, hx, hz) or not self.world.dims[d].border.within(f64(hx), f64(hz)) {
+                return false
+            }
+            fixed = h.is_frame() and h.fixed
+            let invulnerable = h.body.removed or (h.body.is_invulnerable() and not creative)
+            let refused = h.is_cushion() and not con.player.abilities.may_build
+            let takes = not refused and not ((fixed and not creative) or (invulnerable and not fixed))
+            let back = self.take_entities(d)
+            let after = self.hurt_hanging_by(back, d, id, mut con)
+            self.put_entities(d, after)
+            self.send_level_events_with(d, mut con)
+            if takes {
+                return false
+            }
+        }
+        if let (_, (fx, _, fz)) = knot {
+            if self.spawn_protected(con, d, fx, fz) or not self.world.dims[d].border.within(f64(fx), f64(fz)) {
+                return false
+            }
+            if not (knot_invulnerable and not creative) {
+                let back = self.take_entities(d)
+                let after = self.knot_gone_with(back, d, id, mut con)
+                self.put_entities(d, after)
+                self.send_level_events_with(d, mut con)
+                return false
+            }
+        }
+        if interaction {
+            let who = player_id(con)
+            let now = self.levels[d].game_time
+            var skip = true
+            es = self.take_entities(d)
+            if let lent = es.list.lend_prop(id) {
+                var p = lent
+                skip = p.attacked((who.most, who.least), now)
+                es.list.give_back_prop(p)
+            }
+            let victim = es.list.loot_entity_of(id)
+            self.put_entities(d, es)
+            var tags = 0u32
+            var generic = -1
+            if let lf = self.living_facts {
+                generic = lf.damage.id("generic")
+                tags = lf.damage.tags_of(generic)
+            }
+            self.player_hurt_entity(mut con, victim, 1.0f32, 1.0f32, false, Hit { attacker: none, direct: none, is_direct: true, tags: tags, kind: generic })
+            if skip {
+                return false
+            }
+        }
+        let made = self.stab_source(con, held.copy())
+        let (source, enchanted, _) = made else return false
+        var it = body.copy()
+        var magic = 0.0f32
+        if enchanted {
+            magic = self.enchanted_on(d, con, held.copy(), "minecraft:damage", mut it, this.copy(), s.damage) - s.damage
+        }
+        var base = s.damage
+        var strength = 1.0f32
+        if not (using_item(con) and used_hand(con) == hand) {
+            strength = strength_scale(con)
+            magic = magic * strength
+            base = base * (0.2f32 + strength * strength * 0.8f32)
+        }
+        if s.knocks and (kind == LARGE_FIREBALL or wind_kind(kind)) {
+            var deflected = false
+            es = self.take_entities(d)
+            if let lent = es.list.lend_fireball(id) {
+                var ball = lent
+                if kind == LARGE_FIREBALL or ball.no_deflect <= 0 {
+                    let (vx, vy, vz) = view_vector(con.player.x_rot, con.player.y_rot)
+                    ball.body.vx = vx
+                    ball.body.vy = vy
+                    ball.body.vz = vz
+                    ball.body.needs_sync = true
+                    let who = player_id(con)
+                    ball.owner = some((who.most, who.least))
+                    ball.acceleration = 0.1
+                    deflected = true
+                }
+                es.list.give_back_fireball(ball)
+            }
+            self.put_entities(d, es)
+            if deflected {
+                self.player_sound(d, con, "entity.player.attack.nodamage")
+                self.send_level_events_with(d, mut con)
+                return true
+            }
+        }
+        let st = Struck { hurt: false, dies: false, full: s.hurts, knockback_attack: false, sweep: false, crit: false, target: id, per: none, old_health: 0.0f32, base: base, strength: strength, source: source, enchanted: enchanted, magic: magic, armored: false, living: false, stab: true }
+        // Their knockback against it, `getKnockback`, before it's hurt, as `knockback_of` reads it.
+        var knock = 0.0f32
+        if s.knocks {
+            knock = self.knockback_of(con, d, st, mut it, this.copy())
+        }
+        let turn = con.player.y_rot * 0.017453292f32
+        let (sin, cos) = (table_sin(f64(turn)), table_cos(f64(turn)))
+        let who = player_id(con)
+        let slot = con.conn.slot()
+        let lent = self.lent_back(con)
+        var hurt = false
+        if s.hurts {
+            es = self.take_entities(d)
+            if is_crystal {
+                let (back, did) = self.shoot_crystal(es, d, id, source)
+                es = back
+                hurt = did
+            } else if vehicle {
+                let (back, did) = self.shoot_vehicle(es, d, id, source, base + magic, false, false, some((who.most, who.least)), 0.0)
+                es = back
+                hurt = did
+            } else if es.list.is_unliving_target(id) {
+                let (back, did) = self.damage_unliving(es, d, id, source, base + magic, some(slot))
+                es = back
+                hurt = did
+            }
+            self.put_entities(d, es)
+            // What it dropped, a broken boat's or minecart's item, made and seen now, as
+            // `spawnAtLocation` adds it, before the rest of the stab.
+            self.make_drops(d)
+            self.send_level_events(d)
+        }
+        var slows = 0
+        if s.knocks {
+            for power in [0.4f32, knock] {
+                if not (power > 0.0f32) {
+                    continue
+                }
+                slows += 1
+                es = self.take_entities(d)
+                if es.list.is_hanging(id) {
+                    if not fixed {
+                        es = self.hanging_killed(es, d, id, false)
+                    }
+                } else if es.list.is_knot(id) {
+                    es = self.knot_gone(es, d, id)
+                } else {
+                    es.list.push_entity(id, f64(-sin * power), 0.1, f64(cos * power))
+                }
+                self.put_entities(d, es)
+                self.send_level_events(d)
+            }
+        }
+        var dismounted = false
+        if s.dismounts and not interaction {
+            dismounted = self.stab_dismount(d, id)
+        }
+        self.took_back(mut con, lent)
+        for _ in 0..slows {
+            slowed(mut con)
+        }
+        if not hurt and not s.knocks and not dismounted {
+            return false
+        }
+        var done = st
+        done.hurt = hurt
+        self.attack_looks(mut con, d, done)
+        con.player.hurt_mob = none
+        con.player.hurt_mob_stamp = con.player.own_ticks
+        if hurt and enchanted {
+            if let c = crystal {
+                self.crystal_post_attack(mut con, d, c)
+            } else {
+                es = self.take_entities(d)
+                let gone = not es.list.contains(id)
+                self.put_entities(d, es)
+                self.unliving_post_attack(mut con, d, body.copy(), silent, this.copy(), gone, none, bullet)
+            }
+        }
+        self.stab_bursts(mut con, d)
+        self.attack_after(mut con, d, done, 0.0f32, (body.x, body.y + f64(body.height) * 0.5, body.z))
+        return true
+    }
+
+    // `Player.stabAttack` of the player's spear in the hand `hand` on the ender dragon's part `s`
+    // names in the level `d`, `part` its dragon and its place, as `PiercingWeapon.attack`'s jab meets
+    // one (CAL-878), as `attack_part` has an attack on one: the spear's damage source and damage,
+    // scaled where it's not what they use, as on a mob, `stab_hurt`; where it hurts, its dragon
+    // hurt through it, `EnderDragonPart.hurtServer`, a death's drops out once the dragon's back;
+    // where it knocks back, the part pushed, which moves nothing, as its dragon places it, each
+    // push slowing them and stopping their sprint. Where it did either, the attack's look; nothing
+    // hurt last, as the part isn't living; what their spear does to its dragon, `hurtEnemy`, worn
+    // and counted used; where it hurt, the spear's enchantments' doings after, the part the victim,
+    // `unliving_post_attack`; and their exhaustion, nothing counted dealt. Whether it did anything.
+    fn player_stab_part(mut self, con: mut Connection, d: usize, s: Stab, hand: i32, part: (i32, usize)) -> bool {
+        let held = held_in(con, hand) else return false
+        let (owner, at) = part
+        var es = self.take_entities(d)
+        let (b, px, pz) = es.list.dragon_part(s.target) else {
+            self.put_entities(d, es)
+            return false
+        }
+        self.put_entities(d, es)
+        let py = b.min_y
+        let (w, h) = part_size(at)
+        var body = Body.made(s.target, 0i64, px, py, pz, w, h, h * 0.85f32, 0.0)
+        let this = gone_looted(String("minecraft:ender_dragon"), some((px, py, pz)), none)
+        let made = self.stab_source(con, held.copy())
+        let (source, enchanted, per) = made else return false
+        var magic = 0.0f32
+        if enchanted {
+            magic = self.enchanted_on(d, con, held.copy(), "minecraft:damage", mut body, this.copy(), s.damage) - s.damage
+        }
+        var base = s.damage
+        var strength = 1.0f32
+        if not (using_item(con) and used_hand(con) == hand) {
+            strength = strength_scale(con)
+            magic = magic * strength
+            base = base * (0.2f32 + strength * strength * 0.8f32)
+        }
+        var st = Struck { hurt: false, dies: false, full: s.hurts, knockback_attack: false, sweep: false, crit: false, target: s.target, per: per, old_health: 0.0f32, base: base, strength: strength, source: source, enchanted: enchanted, magic: magic, armored: false, living: false, stab: true }
+        if s.hurts {
+            es = self.take_entities(d)
+            var mob = es.list.lend_mob(owner) else {
+                self.put_entities(d, es)
+                return false
+            }
+            let lf = self.living_facts.take() else {
+                es.list.give_back_mob(mob)
+                self.put_entities(d, es)
+                return false
+            }
+            let items = self.items.take() else {
+                self.living_facts = some(lf)
+                es.list.give_back_mob(mob)
+                self.put_entities(d, es)
+                return false
+            }
+            var missing = List<String>()
+            let hurt = self.hurt_mob(mut con, d, es, mut mob, lf, items, source, base + magic, some(at), mut missing)
+            self.items = some(items)
+            self.living_facts = some(lf)
+            // Its breath's cloud the hurt ended, as `attack_part` has it.
+            if let cloud = mob.take_quench() {
+                es.list.give_back_mob(mob)
+                let lent = self.lent_back(con)
+                es = self.show_one(es, d, owner, Shown.Quenched(cloud))
+                self.took_back(mut con, lent)
+                mob = es.list.lend_mob(owner) ?? panic("an ender dragon stabbed went missing")
+            }
+            st.hurt = hurt.hurt
+            st.dies = hurt.dies
+            for m in missing {
+                self.levels[d].unimplemented(m)
+            }
+            es.list.give_back_mob(mob)
+            self.put_entities(d, es)
+            if st.dies {
+                self.after_kill(mut con, d, owner)
+            }
+        }
+        if s.knocks {
+            slowed(mut con)
+            if self.knockback_of(con, d, st, mut body, this.copy()) > 0.0f32 {
+                slowed(mut con)
+            }
+        }
+        if not st.hurt and not s.knocks {
+            return false
+        }
+        self.attack_looks(mut con, d, st)
+        con.player.hurt_mob = none
+        con.player.hurt_mob_stamp = con.player.own_ticks
+        let found = self.take_entities(d)
+        let dragon = if found.list.is_mob(owner) { some(found.list.mob(owner).living.body.copy()) } else { none }
+        self.put_entities(d, found)
+        if let t = dragon {
+            self.hurt_enemy(mut con, d, t)
+        }
+        if st.hurt and enchanted {
+            self.unliving_post_attack(mut con, d, body, false, this, true, some((owner, at)), none)
+        }
+        self.stab_bursts(mut con, d)
+        self.attack_after(mut con, d, st, 0.0f32, (px, py, pz))
+        return true
     }
 
     // `Player.stabAttack` of the player's spear in the hand `hand` on the mob `s` names, as
@@ -86722,7 +87174,9 @@ impl Network {
             return none
         }
         var missing = List<String>()
-        let h = self.hurt_mob(mut con, d, es, mut mob, lf2, items2, source, base + magic, none, mut missing)
+        // An ender dragon through its body, `EnderDragon.hurtServer` (CAL-878).
+        let body_part = if mob.species == ENDER_DRAGON { some(DRAGON_BODY) } else { none }
+        let h = self.hurt_mob(mut con, d, es, mut mob, lf2, items2, source, base + magic, body_part, mut missing)
         self.items = some(items2)
         self.living_facts = some(lf2)
         s.hurt = h.hurt

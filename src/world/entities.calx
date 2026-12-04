@@ -248,12 +248,14 @@ pub enum Steered {
 
 /// Who uses a spear whose hits `stabs_along` finds (CAL-214): their ID, what they ride, what
 /// their collisions see of them, and what its conditions are tested at, `actionFactor`, a
-/// mob's 0.2 and a player's 1.
+/// mob's 0.2 and a player's 1; and whether a dragon's part it meets is its dragon, as a
+/// `KineticWeapon`'s are, not a `PiercingWeapon`'s jab's (CAL-878).
 pub struct Stabber {
     pub id: i32
     pub vehicle: i32?
     pub mover: Mover
     pub factor: f64
+    pub whole: bool
 }
 
 pub struct Unseat {
@@ -1175,6 +1177,27 @@ impl Entities {
             Entity.Fireball(b) => if b.kind == SHULKER_BULLET { some((b.body.copy(), b.silent())) } else { none },
             _ => none,
         }
+    }
+
+    /// The body of the entity `id` that isn't living where a spear may stab it, `stab_unliving`,
+    /// whether it's silent, and whether it's an interaction (CAL-878); none for anything else.
+    pub fn stab_unliving_seen(self, id: i32) -> (Body, bool, bool)? {
+        if not self.at.contains(id) {
+            return none
+        }
+        let slot = self.all[self.at[id]] else return none
+        let (b, interaction) = stab_unliving(slot) else return none
+        let silent = match slot {
+            Entity.Boat(p) => p.silent(),
+            Entity.Cart(p) => p.silent(),
+            Entity.Hanging(h) => h.silent(),
+            Entity.Knot(k) => k.silent(),
+            Entity.Tnt(p) => p.silent(),
+            Entity.Falling(p) => p.silent(),
+            Entity.Fireball(f) => f.silent(),
+            _ => false,
+        }
+        return some((b, silent, interaction))
     }
 
     /// The hanging entity `id`, where it's here, set on fire for `ticks` where it has less left,
@@ -11482,21 +11505,29 @@ impl Entities {
     // head's look from its eyes, from its least reach to its most and its motion along that more,
     // `getHitEntitiesAlong`, meets nothing where a block it collides with comes nearer than its
     // least reach, else ends at such a block. What its way meets, in the order the level finds
-    // them, mobs and stands, then players, is what's alive, pickable and not invulnerable, and
-    // doesn't ride with it on the same, `isPassengerOfSameVehicle` (CAL-200), whose box is within its margin of the way, there clear of colliding blocks to the box's middle,
-    // `getManyEntityHitResult`. Each not hit too lately, `wasRecentlyStabbed`, is kept as hit now,
+    // them, players among the rest, then the ender dragons' parts, `Level.getEntities`, is what
+    // `PiercingWeapon.canHitEntity` takes: alive and not invulnerable, `isInvulnerableToPiercingWeapon`,
+    // and an interaction, or else what a projectile may hit, `canBeHitByProjectile`, that doesn't
+    // ride with it on the same, `isPassengerOfSameVehicle` (CAL-200): a mob, an armor stand, a
+    // player, a boat, a minecart, an end crystal, a hanging entity, a leash knot, primed TNT, a
+    // falling block, a shulker's bullet, a wind charge or a large fireball, `isPickable` (CAL-878);
+    // whose box is within its margin of the way, there clear of colliding blocks to the box's middle,
+    // `getManyEntityHitResult`. A part met is its dragon, `parentMob`. Each not hit too lately, `wasRecentlyStabbed`, is kept as hit now,
     // and is hit where what it does holds: its speed along its look, less theirs, at least none,
     // against the spear's conditions at a mob's fifth, `test`; the damage its attack damage's
     // base and the whole of that times the spear's multiplier.
     fn stabs_of<B: CollisionBlocks>(self, a: mut Mob, due: StabDue, f: Facts, m: MovementStates, blocks: B, players: List<Follower>) -> List<Stab> {
-        let me = Stabber { id: a.living.body.id, vehicle: a.living.body.vehicle, mover: a.living.body.mover(), factor: f64(0.2f32) }
-        return self.stabs_along(me, mut a.living.recent_stabs, due, f, m, blocks, players)
+        let me = Stabber { id: a.living.body.id, vehicle: a.living.body.vehicle, mover: a.living.body.mover(), factor: f64(0.2f32), whole: true }
+        var unliving = List<i32>()
+        return self.stabs_along(me, mut a.living.recent_stabs, mut unliving, due, f, m, blocks, players)
     }
 
     /// `stabs_of` of a spear used by `me`, a mob or a player, who keeps what it hit as `kept`
     /// (CAL-214): a player's conditions are tested at their whole, `actionFactor`, and they're not
-    /// among the `players` given.
-    pub fn stabs_along<B: CollisionBlocks>(self, me: Stabber, kept: mut List<(i32, i64)>?, due: StabDue, f: Facts, m: MovementStates, blocks: B, players: List<Follower>) -> List<Stab> {
+    /// among the `players` given. What isn't living that it keeps for the first time is added to
+    /// `unliving`, which `stabbedEntities` doesn't count (CAL-878). A dragon's part is met as
+    /// itself where `me` doesn't say `whole`, `PiercingWeapon.attack`.
+    pub fn stabs_along<B: CollisionBlocks>(self, me: Stabber, kept: mut List<(i32, i64)>?, unliving: mut List<i32>, due: StabDue, f: Facts, m: MovementStates, blocks: B, players: List<Follower>) -> List<Stab> {
         var out = List<Stab>()
         let (ex, ey, ez) = due.eye
         let (hx, hy, hz) = due.head_look
@@ -11520,10 +11551,12 @@ impl Entities {
         let half = due.reach.margin / 2.0
         var area = Aabb { min_x: fx - half, min_y: fy - half, min_z: fz - half, max_x: fx + half, max_y: fy + half, max_z: fz + half }
         area = expand_towards(area, tx - fx, ty - fy, tz - fz).inflate(1.0, 1.0, 1.0)
-        var found = List<(i32, Aabb, bool, (f64, f64, f64))>()
+        // What's met: its ID, box, whether it's a player, its known speed, whether it's living,
+        // and whether it's an interaction, which may ride with it.
+        var found = List<(i32, Aabb, bool, (f64, f64, f64), bool, bool)>()
         // One search in section order, `getEntities`, the players in their places among the
         // rest (CAL-860).
-        for id in self.found(area, me.id, 12 | PLAYERS) {
+        for id in self.found(area, me.id, 12 | 128 | 512 | PLAYERS | PROPS | BOATS | CARTS | UNLIVING_KINDS) {
             if self.players_in.contains(id) {
                 for p in players {
                     if p.id != id or p.spectator or p.dead {
@@ -11531,7 +11564,7 @@ impl Entities {
                     }
                     let b = p.bounds else continue
                     if b.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
-                        found.push((p.id, b, true, (p.known_dx, p.known_dy, p.known_dz)))
+                        found.push((p.id, b, true, (p.known_dx, p.known_dy, p.known_dz), true, false))
                     }
                 }
                 continue
@@ -11540,16 +11573,36 @@ impl Entities {
             match slot {
                 Entity.Stand(s) => {
                     if not s.living.body.removed and s.living.alive() and not s.marker() and not s.living.body.invulnerable and s.living.invulnerable_time <= 0 {
-                        found.push((id, s.living.body.bounding_box(), false, (s.living.body.known_dx, s.living.body.known_dy, s.living.body.known_dz)))
+                        found.push((id, s.living.body.bounding_box(), false, (s.living.body.known_dx, s.living.body.known_dy, s.living.body.known_dz), true, false))
                     }
                 },
                 Entity.Mob(o) => {
                     if not o.living.body.removed and o.living.alive() and o.pickable() and not o.living.body.invulnerable and o.living.invulnerable_time <= 0 {
-                        found.push((id, o.living.body.bounding_box(), false, (o.living.body.known_dx, o.living.body.known_dy, o.living.body.known_dz)))
+                        found.push((id, o.living.body.bounding_box(), false, (o.living.body.known_dx, o.living.body.known_dy, o.living.body.known_dz), true, false))
                     }
                 },
-                _ => {},
+                other => {
+                    if let (b, interaction) = stab_unliving(other) {
+                        found.push((id, b.bounding_box(), false, (b.known_dx, b.known_dy, b.known_dz), false, interaction))
+                    }
+                },
             }
+        }
+        // The dragons' parts after the rest, `Level.getEntities`, each its dragon where the
+        // spear's `KineticWeapon`'s, as `damageEntities` takes its `parentMob` (CAL-878).
+        var last = -1
+        var nth = 0
+        for (dragon, part) in self.dragon_parts {
+            if dragon != last {
+                last = dragon
+                nth = 0
+            }
+            nth += 1
+            if dragon == me.id or not self.at.contains(dragon) or not part.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
+                continue
+            }
+            let known = self.known_speed_of(dragon) ?? (0.0, 0.0, 0.0)
+            found.push((if me.whole { dragon } else { dragon + nth }, part, false, known, me.whole, false))
         }
         let k = due.kinetic
         let (lx, ly, lz) = due.look
@@ -11560,8 +11613,8 @@ impl Entities {
             some(v) => self.root_vehicle(v),
             none => me.id,
         }
-        for (id, b, player, known) in found {
-            if self.root_vehicle(id) == root {
+        for (id, b, player, known, living, interaction) in found {
+            if not interaction and self.root_vehicle(id) == root {
                 continue
             }
             if not meets_way(f, m, blocks, mover, border, b, from, to, due.reach.margin) {
@@ -11569,6 +11622,9 @@ impl Entities {
             }
             if stabbed_lately_in(mut kept, id, now, k.contact_cooldown) {
                 continue
+            }
+            if not living and not unliving.contains(id) {
+                unliving.push(id)
             }
             let (kx, ky, kz) = known
             let theirs = lx * (kx * 20.0) + ly * (ky * 20.0) + lz * (kz * 20.0)
@@ -15426,6 +15482,40 @@ fn unliving_target(e: Entity, id: i32) -> Target? {
         return none
     }
     return some(Target { id: id, bounds: b.bounding_box(), x: b.x, y: b.y, z: b.z, player: false })
+}
+
+// The body of the entity `e` that isn't living where a spear may stab it (CAL-878),
+// `PiercingWeapon.canHitEntity`: alive and not invulnerable, `isInvulnerableToPiercingWeapon`;
+// an interaction, whatever it rides; or what `canBeHitByProjectile` takes, `isPickable`, a boat,
+// a minecart, an end crystal, what `unliving_target` takes, a wind charge or a large fireball,
+// `#redirectable_projectile`. Whether it's an interaction.
+fn stab_unliving(e: Entity) -> (Body, bool)? {
+    let (b, interaction) = match e {
+        Entity.Boat(p) => (p.body.copy(), false),
+        Entity.Cart(p) => (p.body.copy(), false),
+        Entity.Crystal(c) => (c.body.copy(), false),
+        Entity.Hanging(h) => (h.body.copy(), false),
+        Entity.Knot(k) => (k.body.copy(), false),
+        Entity.Tnt(p) => (p.body.copy(), false),
+        Entity.Falling(p) => (p.body.copy(), false),
+        Entity.Fireball(f) => {
+            if f.kind != SHULKER_BULLET and f.kind != LARGE_FIREBALL and not wind_kind(f.kind) {
+                return none
+            }
+            (f.body.copy(), false)
+        },
+        Entity.Prop(p) => {
+            if p.kind != INTERACTION {
+                return none
+            }
+            (p.body.copy(), true)
+        },
+        _ => return none,
+    }
+    if b.removed or b.invulnerable {
+        return none
+    }
+    return some((b, interaction))
 }
 
 fn box_of(e: Entity) -> Aabb {
