@@ -33634,39 +33634,77 @@ impl Network {
         if self.movement == none {
             self.movement = some(MovementStates.new(f))
         }
-        let m = self.movement.take() else return hit
-        let all = self.take_entities(d)
-        for id in all.list.find_every_and_players(area, e.source ?? -1) {
-            if all.list.is_player(id) {
-                let slot = self.player_slot(d, id) else continue
-                if let b = self.blasted_player(f, m, d, e, slot, area, resistance) {
-                    blasted.push(b)
+        var m = self.movement.take() else return hit
+        var all = self.take_entities(d)
+        let ids = all.list.find_every_and_players(area, e.source ?? -1)
+        for id in ids {
+            // `getSeenPercent`'s clips read a chunk that isn't full there and then, `getChunk`
+            // waiting for it, `managedBlock`: where one's read, the entities and states are put
+            // back for a main-thread pass, `read_now`, and the clips go again once it's full
+            // (CAL-904). Where it can't be, it's read as nothing, as before.
+            loop {
+                let before = self.levels[d].reads_waiting()
+                var got: Blasted? = none
+                if all.list.is_player(id) {
+                    let slot = self.player_slot(d, id) else break
+                    got = self.blasted_player(f, m, d, e, slot, area, resistance)
+                } else {
+                    // A warden digging or emerging ignores it, `ignoreExplosion` (CAL-207).
+                    if all.list.ignores_explosion(id) {
+                        break
+                    }
+                    let r = all.list.reached(id, resistance) else break
+                    // An item and an armor stand ignore what doesn't touch them, an invisible
+                    // armor stand all.
+                    if (r.kind == 1 or r.kind == 4 or r.kind == 2048 or r.kind == HANGING) and not e.affects_blocklike() {
+                        break
+                    }
+                    if r.kind == 4 and r.invisible {
+                        break
+                    }
+                    got = blasted_at(f, m, self.levels[d], e, r, false)
                 }
-                continue
-            }
-            // A warden digging or emerging ignores it, `ignoreExplosion` (CAL-207).
-            if all.list.ignores_explosion(id) {
-                continue
-            }
-            let r = all.list.reached(id, resistance) else continue
-            // An item and an armor stand ignore what doesn't touch them, an invisible armor stand
-            // all.
-            if (r.kind == 1 or r.kind == 4 or r.kind == 2048 or r.kind == HANGING) and not e.affects_blocklike() {
-                continue
-            }
-            if r.kind == 4 and r.invisible {
-                continue
-            }
-            if let b = blasted_at(f, m, self.levels[d], e, r, false) {
-                blasted.push(b)
+                let (at, waiting) = self.levels[d].first_unloaded_read(before) else {
+                    if let b = got {
+                        blasted.push(b)
+                    }
+                    break
+                }
+                self.put_entities(d, all)
+                self.movement = some(m)
+                let loaded = self.seen_read_now(d, at, waiting)
+                all = self.take_entities(d)
+                m = self.movement.take() ?? panic("the movement states are taken already")
+                if not loaded {
+                    if let b = got {
+                        blasted.push(b)
+                    }
+                    break
+                }
             }
         }
         let parts = all.list.parts_reached(area, e.source ?? -1)
         self.put_entities(d, all)
         var parts_blasted = List<Blasted>()
         for r in parts {
-            if let b = blasted_at(f, m, self.levels[d], e, r, false) {
-                parts_blasted.push(b)
+            loop {
+                let before = self.levels[d].reads_waiting()
+                let got = blasted_at(f, m, self.levels[d], e, r, false)
+                let (at, waiting) = self.levels[d].first_unloaded_read(before) else {
+                    if let b = got {
+                        parts_blasted.push(b)
+                    }
+                    break
+                }
+                self.movement = some(m)
+                let loaded = self.seen_read_now(d, at, waiting)
+                m = self.movement.take() ?? panic("the movement states are taken already")
+                if not loaded {
+                    if let b = got {
+                        parts_blasted.push(b)
+                    }
+                    break
+                }
             }
         }
         self.movement = some(m)
@@ -88964,6 +89002,18 @@ impl Network {
     // (CAL-478). Whether it's full.
     fn read_now(mut self, d: usize, pos: ChunkPos) -> bool {
         return self.read_at(d, pos, FULL_STATUS_LEVEL, false)
+    }
+
+    // The chunk at `pos` of the level `d`, which an explosion's `getSeenPercent` read and isn't
+    // full, its ticket the `at`th waiting, waited for there and then, `read_now`, the reads after
+    // it taken back to be read again, `reads_back_to` (CAL-904). Whether it's full; where no
+    // main-thread pass can run, nothing's taken back.
+    fn seen_read_now(mut self, d: usize, at: usize, pos: ChunkPos) -> bool {
+        if not self.pass_allowed() {
+            return false
+        }
+        self.levels[d].reads_back_to(at)
+        return self.read_now(d, pos)
     }
 
     // The chunk at `pos` of the level `d` read on the server's thread for the status whose level
