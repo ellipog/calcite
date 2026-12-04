@@ -119,7 +119,7 @@ import world.living.{Wake, Warding, random_teleport_spot}
 import world.movement.{MovementStates}
 import world.damage.{Damage}
 import world.maps.{MapData, MapLoan}
-import world.loot.{Explored, ExploreAsk, Loot, LootParams, item_entity_value, provider_enchanted, worn_amount, worn_immune, LootEntity, context_int}
+import world.loot.{Explored, ExploreAsk, Loot, LootLoan, LootParams, item_entity_value, provider_enchanted, worn_amount, worn_immune, LootEntity, context_int}
 import world.random_sequences.{RandomSequences, SequenceRandom}
 import world.containers.{Opening, Part, chest_parts, items_at, shulker_event, start_open, stop_open}
 import world.container_loot.{removed_loot, unpack_loot}
@@ -1029,6 +1029,10 @@ pub struct Level {
     // The chunks come to `STRUCTURE_STARTS` this run, whose starts `StructureCheck` knows,
     // `loadedChunks` (CAL-526).
     known_starts: OpenHashSet<i64> = OpenHashSet<i64>()
+    /// What the network lends the loot the level rolls by itself, the world's scores, storages
+    /// and attributes as they were when it last lent them, and the entities that may be its
+    /// rolls' `THIS_ENTITY` (CAL-678); none till it's first lent.
+    pub loot_loan: LootLoan? = none
     // The player whose sender asks next, for their far chunks.
     serving: i32 = 0
     // The packets kept for chunks another player is still to be sent, by packed position, and
@@ -4609,13 +4613,13 @@ impl Level {
         }
     }
 
-    /// What the block `carried` drops as the enderman carrying it dies at x, y, z,
+    /// What the block `carried` drops as the enderman `id` carrying it dies at x, y, z,
     /// `Enderman.dropCustomDeathLoot` (CAL-159): its loot table rolled with `ORIGIN` there, the
-    /// enderman as `THIS_ENTITY` and a diamond axe as `TOOL`, enchanted by the world's provider
-    /// `enderman_loot_drop`, vanilla's silk touch I (CAL-217), drawing from the enderman's own
-    /// random `theirs` at the special multiplier `special` of the local difficulty where it is,
-    /// `getCurrentDifficultyAt` (CAL-547).
-    pub fn carried_drops<R: RandomSource>(mut self, carried: u32, x: f64, y: f64, z: f64, theirs: mut R, special: f32) -> List<Tag> {
+    /// enderman as `THIS_ENTITY`, as the network lent it (CAL-678), and a diamond axe as `TOOL`,
+    /// enchanted by the world's provider `enderman_loot_drop`, vanilla's silk touch I (CAL-217),
+    /// drawing from the enderman's own random `theirs` at the special multiplier `special` of the
+    /// local difficulty where it is, `getCurrentDifficultyAt` (CAL-547).
+    pub fn carried_drops<R: RandomSource>(mut self, carried: u32, id: i32, x: f64, y: f64, z: f64, theirs: mut R, special: f32) -> List<Tag> {
         var out = List<Tag>()
         let shared = self.env.copy() else return out
         let Env { facts: f, .. } = shared.value
@@ -4626,7 +4630,7 @@ impl Level {
         if let loot = self.world_loot() {
             axe = provider_enchanted(loot.value, mut theirs, axe, "minecraft:enderman_loot_drop", special)
         }
-        for s in get_drops_at(f, mut self, carried, (x, y, z), none, true, some(axe)) {
+        for s in get_drops_at(f, mut self, carried, (x, y, z), none, some(id), some(axe)) {
             if let stack = s {
                 out.push(stack.copy())
             }
@@ -10573,7 +10577,10 @@ impl NavLevel for Level {
         let layers = m["layers"].copy()
         let Tag.Str(name) = layers else return some(layers.number_int() ?? 0)
         let key = if name.find(":") != none { name.copy() } else { "minecraft:{name}" }
-        let params = LootParams { origin: some((f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)), state: some(state), interacting: some(who.copy()) }
+        var params = LootParams { origin: some((f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)), state: some(state), interacting: some(who.copy()) }
+        // The world's scores, storages and attributes, which its `LootContext` reads of the
+        // `ServerLevel`, as the network last lent them (CAL-678).
+        self.give_lent_loot(mut params, none)
         return some(context_int(shared.value, f, self, mut random, params, Tag.Str(key), mut missing))
     }
 
@@ -10607,6 +10614,19 @@ impl PushUps for Level {
 impl DropLevel for Level {
     fn world_loot(self) -> Shared<Loot>? {
         return self.loot.copy()
+    }
+
+    // What the network lent it, the biome where the roll is found where an attribute it lent is
+    // positional, `getNoiseBiomeAtPosition` (CAL-678).
+    fn give_lent_loot(self, params: mut LootParams, this: i32?) {
+        let loan = self.loot_loan else return
+        var biome = -1
+        if loan.positional() {
+            if let (x, y, z) = params.origin {
+                biome = self.noise_biome_at(i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+            }
+        }
+        loan.give(mut params, this, biome)
     }
 
     // `ExplorationMapFunction.run`'s making (CAL-167), with the world's maps lent: the nearest of
@@ -11202,9 +11222,13 @@ impl BlockLevel for Level {
         self.dropped_heard.push(self.events.len())
     }
 
+    // Unpacked by no one, as a hopper or a comparator reads it, with what the level was lent of
+    // the world (CAL-678).
     fn unpack_container_loot(mut self, f: Facts, x: i32, y: i32, z: i32) ! Thrown {
         let state = self.block_state(x, y, z) ?? f.ids.air_state
-        _ = try unpack_loot(f, mut self, state, x, y, z, LootParams {})
+        var given = LootParams {}
+        self.give_lent_loot(mut given, none)
+        _ = try unpack_loot(f, mut self, state, x, y, z, given)
     }
 
     fn put_crafted(mut self, f: Facts, x: i32, y: i32, z: i32, side: i32, cx: i32, cy: i32, cz: i32, stack: Tag) -> (bool, Tag?) ! Thrown {

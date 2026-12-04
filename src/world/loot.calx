@@ -144,6 +144,20 @@ impl Loot {
         return self.entry(TABLES, name)
     }
 
+    /// What every one of its tables, predicates, modifiers, providers, trades, slot sources and
+    /// trial spawner configs reads of the world, `WorldReads` (CAL-678).
+    pub fn world_reads(self) -> WorldReads {
+        var out = WorldReads()
+        for kind in 0..self.places.len() {
+            for (name, _) in self.names[kind] {
+                if let t = self.entry(kind, name.copy()) {
+                    reads_in(t, mut out)
+                }
+            }
+        }
+        return out
+    }
+
     /// The trial spawner config `name`, a whole ID, as its codec wrote it (CAL-458).
     pub fn trial_spawner(self, name: String) -> Tag? {
         return self.entry(TRIAL_SPAWNERS, name)
@@ -7945,6 +7959,147 @@ fn storages_in(loot: Loot, t: Tag, out: mut List<String>, seen: mut List<String>
             }
         },
         _ => {},
+    }
+}
+
+/// What the world's loot reads of the world anywhere in it, by which the network knows what to
+/// lend a level for the rolls it makes by itself (CAL-678): the objectives whose scores
+/// `entity_scores` conditions and `score` providers read, the command storages `storage` providers
+/// read, and the environment attributes `environment_attribute` providers and
+/// `environment_attribute_check` conditions read, each once.
+pub struct WorldReads {
+    pub objectives: List<String> = List<String>()
+    pub storages: List<String> = List<String>()
+    pub attributes: List<String> = List<String>()
+}
+
+// `WorldReads` of `t`, an entry of the world's loot, into `out`; those it names are entries too.
+fn reads_in(t: Tag, out: mut WorldReads) {
+    match t {
+        Tag.Compound(m) => {
+            let kind = text_of(m, "type")
+            if kind == "minecraft:entity_scores" {
+                if let Tag.Compound(scores) = tag_at(m, "scores") ?? Tag.End {
+                    for (objective, _) in scores {
+                        if not out.objectives.contains(objective) {
+                            out.objectives.push(objective.copy())
+                        }
+                    }
+                }
+            }
+            if kind == "minecraft:score" {
+                let objective = text_of(m, "score")
+                if not objective.is_empty() and not out.objectives.contains(objective) {
+                    out.objectives.push(objective)
+                }
+            }
+            if kind == "minecraft:storage" {
+                let id = if m.contains("storage") { text_of(m, "storage") } else { text_of(m, "source") }
+                if not id.is_empty() and not out.storages.contains(id) {
+                    out.storages.push(id)
+                }
+            }
+            if kind == "minecraft:environment_attribute" or kind == "minecraft:environment_attribute_check" {
+                let name = attribute_name(text_of(m, "attribute"))
+                if not out.attributes.contains(name) {
+                    out.attributes.push(name)
+                }
+            }
+            for (_, v) in m {
+                reads_in(v, mut out)
+            }
+        },
+        Tag.List(items) => {
+            for v in items {
+                reads_in(v, mut out)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// What the network lends a level for the loot it rolls by itself, block drops, containers
+/// unpacked by no one and its blocks' providers, as vanilla's `LootContext` reads them off its
+/// `ServerLevel` and the entities it's given (CAL-678): the scores of the objectives the world's
+/// loot reads, all holders', where it reads any; the command storages it reads, as
+/// `getCommandStorage` holds them; the environment attributes it reads, `LentAttribute`; and the
+/// entities a roll may have as `THIS_ENTITY`, a block's breaker or an explosion's source,
+/// `LentEntity`, the last lent last.
+pub struct LootLoan {
+    pub scores_given: bool = false
+    pub scores: List<(String, String, i32)> = List<(String, String, i32)>()
+    pub storages: List<(String, Tag)> = List<(String, Tag)>()
+    pub attributes: List<LentAttribute> = List<LentAttribute>()
+    pub entities: List<LentEntity> = List<LentEntity>()
+}
+
+/// An environment attribute as `getValue(context, attribute)` reads it where a roll is (CAL-678):
+/// its full name, whether it's a float, the dimension's value, `getDimensionValue`, and, where
+/// it's positional, each biome's by the biome's ID, as its quart's biome has it; each a float's
+/// number or a boolean's flag.
+pub struct LentAttribute {
+    pub name: String
+    pub float: bool
+    pub number: f32 = 0.0f32
+    pub flag: bool = false
+    pub positional: bool = false
+    pub biomes: List<(f32, bool)> = List<(f32, bool)>()
+}
+
+/// An entity lent a level as its rolls' `THIS_ENTITY` (CAL-678): as loot reads it, its ID among
+/// it, with what the tables it may be rolled for ask of it and its team; and their `set_name` and
+/// `set_lore` texts for `this`, each with the text as its level resolved it for it.
+pub struct LentEntity {
+    pub entity: LootEntity
+    pub texts: List<(Tag, Tag)> = List<(Tag, Tag)>()
+}
+
+impl LootLoan {
+    /// Whether an attribute it lends is positional, so a roll's biome is to be found.
+    pub fn positional(self) -> bool {
+        for a in self.attributes {
+            if a.positional {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// What it lends a roll, into `params` (CAL-678): the entity `this` as its `THIS_ENTITY`, with
+    /// its texts resolved, where it's lent; the scores, storages and attributes, each attribute as
+    /// it is in the biome `biome` where the roll is, a positional one's dimension's where that's
+    /// -1 or a biome it doesn't know, as `getNoiseBiomeAtPosition` finds it.
+    pub fn give(self, params: mut LootParams, this: i32?, biome: i32) {
+        if let id = this {
+            var i = self.entities.len()
+            while i > 0 {
+                i -= 1
+                if self.entities[i].entity.id == some(id) {
+                    params.this = some(self.entities[i].entity.copy())
+                    for (text, resolved) in self.entities[i].texts {
+                        params.resolved_texts.push((String("this"), text.copy(), resolved.copy()))
+                    }
+                    break
+                }
+            }
+        }
+        if self.scores_given {
+            params.scores_given = true
+            for s in self.scores {
+                params.scores.push(s.copy())
+            }
+        }
+        for s in self.storages {
+            params.storages.push(s.copy())
+        }
+        for a in self.attributes {
+            if a.positional and biome >= 0 and usize.wrap(biome) < a.biomes.len() {
+                let (number, flag) = a.biomes[usize.wrap(biome)]
+                params.attributes.push((a.name.copy(), a.float, number, flag))
+            } else {
+                params.attributes.push((a.name.copy(), a.float, a.number, a.flag))
+            }
+        }
     }
 }
 

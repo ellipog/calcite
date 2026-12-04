@@ -39,7 +39,7 @@ import worldgen.providers.{GenContext}
 import worldgen.survive.{Env}
 import world.damage.{DamageTypes, resists}
 import world.living.{after_absorb, after_magic_absorb, armor_share}
-import world.loot.{Attacked, EffectCursor, Loot, LootEntity, LootParams, PostAttack, context_int, distance_holds, enchanted_amount, equipment_drop_chance, hit_block_until, item_entity_value, item_filtered_value, mob_experience, post_attack_effects, post_attack_until, random_sequence, roll_table, spawned_effects, spawned_until, weapon_effects, worn_amount, worn_immune}
+import world.loot.{Attacked, EffectCursor, LentAttribute, LentEntity, Loot, LootEntity, LootLoan, LootParams, PostAttack, context_int, distance_holds, enchanted_amount, equipment_drop_chance, hit_block_until, item_entity_value, item_filtered_value, mob_experience, post_attack_effects, post_attack_until, random_sequence, roll_table, spawned_effects, spawned_until, weapon_effects, worn_amount, worn_immune}
 import world.random_sequences.{RandomSequences}
 import worldgen.facts.{Facts}
 
@@ -829,6 +829,7 @@ fn main() {
     dispensed(f, mut level, loot, r.copy())
     struck(f, mut level, loot, r.copy())
     dampening(loaded.items.value.copy())
+    lent(f, r.copy())
     println("ok")
 }
 
@@ -956,6 +957,94 @@ fn charged(loot: Loot, items: ItemCodecs) {
     let quick = charging_sounds(some(shared), some(three))
     if quick.start != some(String("item.crossbow.quick_charge_3")) or quick.mid != none or quick.end != some(String("item.crossbow.loading_end")) {
         panic("quick charge III's charging sounds: {quick.start ?? String("-")} {quick.mid ?? String("-")} {quick.end ?? String("-")}")
+    }
+}
+
+// A pack's stone table that reads the world and the entity that broke it, rolled as the stone's
+// broken, `getDrops` with the breaker as `THIS_ENTITY` (CAL-678): a diamond where the breaker's a
+// zombie, an emerald where its score of `lp` is 3, iron where the storage `rig:lp`'s `v` is 7,
+// gold where water evaporates there, and paper named by a selector resolved for the breaker. With
+// what the network lent the level, the zombie 5 that broke it, its score, the storage and the
+// attribute, the dimension's as the place's biome isn't known, it drops all five with nothing
+// missing; broken by 6, which isn't lent, only what reads the world, the entity predicate and its
+// score said missing, and the paper named by the selector as it's written, as `createResolver`
+// leaves a text with no entity; with the zombie lent alone, the diamond and the named paper, the
+// score and the attribute said missing. And the loot's `world_reads` finds what the table reads,
+// where vanilla's own read none.
+fn lent(f: Facts, given: own Registries) {
+    let vanilla = Loot.new(Shared(given.copy()))
+    let plain = vanilla.world_reads()
+    if not plain.objectives.is_empty() or not plain.storages.is_empty() or not plain.attributes.is_empty() {
+        panic("vanilla's loot reads {plain.objectives.len()} objectives, {plain.storages.len()} storages and {plain.attributes.len()} attributes")
+    }
+    var r = given
+    let place = r.find_reloadable(String("loot_table")) ?? panic("no loot tables")
+    let id = r.reloadable[place].id_named(String("minecraft:blocks/stone")) ?? panic("no stone table")
+    let one = "rolls:1,entries:[\{type:\"minecraft:item\","
+    let zombie = "\{{one}name:\"minecraft:diamond\",condition:\{type:\"minecraft:entity_properties\",entity:\"this\",predicate:\{\"minecraft:entity_type\":\"minecraft:zombie\"\}\}\}]\}"
+    let scored = "\{{one}name:\"minecraft:emerald\",condition:\{type:\"minecraft:entity_scores\",entity:\"this\",scores:\{lp:3\}\}\}]\}"
+    let stored = "\{{one}name:\"minecraft:iron_ingot\",condition:\{type:\"minecraft:int_value_check\",value:\{type:\"minecraft:storage\",storage:\"rig:lp\",path:\"v\"\},test:7\}\}]\}"
+    let evaporates = "\{{one}name:\"minecraft:gold_ingot\",condition:\{type:\"minecraft:environment_attribute_check\",attribute:\"minecraft:gameplay/water_evaporates\",value:true\}\}]\}"
+    let named = "\{{one}name:\"minecraft:paper\",modifier:\{type:\"minecraft:set_name\",entity:\"this\",name:\{selector:\"@s\"\}\}\}]\}"
+    var bytes = List<u8>()
+    parse("\{pools:[{zombie},{scored},{stored},{evaporates},{named}]\}")!.write_any(mut bytes)!
+    r.reloadable[place].contents[usize.wrap(id)] = bytes
+    let loot = Loot.new(Shared(r))
+    let reads = loot.world_reads()
+    if reads.objectives != [String("lp")] or reads.storages != [String("rig:lp")] or reads.attributes != [String("minecraft:gameplay/water_evaporates")] {
+        panic("the pack's loot reads {reads.objectives.len()} objectives, {reads.storages.len()} storages and {reads.attributes.len()} attributes")
+    }
+    var level = Level.new(10, 10)
+    level.loot = some(Shared(loot))
+    level.set_random(TapedRandom.new(0))
+    let stone = state_of(f, String("minecraft:stone"))
+    let selector = parse(String("\{selector:\"@s\"\}"))!
+    let broke = LootEntity { kind: String("minecraft:zombie"), id: some(5), holder: some(String("Zed")) }
+    var storage = JavaHashMap<String, Tag>()
+    storage.insert(String("v"), Tag.Int(7))
+    level.loot_loan = some(LootLoan { scores_given: true, scores: [(String("Zed"), String("lp"), 3)], storages: [(String("rig:lp"), Tag.Compound(storage))], attributes: [LentAttribute { name: String("minecraft:gameplay/water_evaporates"), float: false, flag: true, positional: true, biomes: [(0.0f32, false)] }], entities: [LentEntity { entity: broke, texts: [(selector, Tag.Str(String("Zed")))] }] })
+    let left = " isn't in Calcite yet, so it's left out"
+    let want_all = "minecraft:diamond minecraft:emerald minecraft:iron_ingot minecraft:gold_ingot minecraft:paper[\"Zed\"]"
+    expect_dropped(f, mut level, stone, some(5), want_all, String())
+    // The attribute where the roll's biome is one it knows, that biome's.
+    let whole = level.loot_loan.copy() ?? panic("nothing lent")
+    var there = LootParams {}
+    whole.give(mut there, none, 0)
+    let (_, _, _, evaporating) = there.attributes[0]
+    if there.attributes.len() != 1 or evaporating {
+        panic("the attribute in biome 0: {there.attributes.len()} given, evaporating {evaporating}")
+    }
+    expect_dropped(f, mut level, stone, some(6), "minecraft:iron_ingot minecraft:gold_ingot minecraft:paper[\{selector:\"@s\"\}]", "Entity predicates in loot{left}, Scores in loot where the entity's name as a score holder isn't given{left}")
+    level.loot_loan = some(LootLoan { entities: [LentEntity { entity: LootEntity { kind: String("minecraft:zombie"), id: some(5), holder: some(String("Zed")) }, texts: [(parse(String("\{selector:\"@s\"\}"))!, Tag.Str(String("Zed")))] }] })
+    expect_dropped(f, mut level, stone, some(5), "minecraft:diamond minecraft:paper[\"Zed\"]", "Scores in loot where its caller didn't give them{left}, The condition minecraft:environment_attribute_check of minecraft:gameplay/water_evaporates, which Calcite doesn't work out{left}")
+}
+
+// The stone broken by `breaker` drops `want`, each item's ID and its name in brackets where it has
+// one, and says `missing` is, the lines as they come, joined.
+fn expect_dropped(f: Facts, level: mut Level, stone: u32, breaker: i32?, want: str, missing: String) {
+    var got = List<String>()
+    for s in get_drops(f, mut level, stone, 0, 0, 0, none, breaker, none) {
+        let Tag.Compound(m) = s.copy() ?? Tag.End else continue
+        let Tag.Str(item) = m["id"] else continue
+        var one = item.copy()
+        if m.contains("components") {
+            if let Tag.Compound(c) = m["components"] {
+                if c.contains("minecraft:custom_name") {
+                    let name = c["minecraft:custom_name"].to_snbt()
+                    one = "{one}[{name}]"
+                }
+            }
+        }
+        got.push(one)
+    }
+    var said = List<String>()
+    for line in level.take_lines() {
+        said.push(line.message.copy())
+    }
+    let dropped = got.join(" ")
+    let reported = said.join(", ")
+    if dropped != String(want) or reported != missing {
+        panic("broken by {breaker ?? -1}: dropped {dropped}, said {reported}; want {want}, said {missing}")
     }
 }
 

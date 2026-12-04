@@ -190,7 +190,7 @@ import world.bone_meal.{BONE_MEAL_USE, Meal, grow_crop, grow_water_plant}
 import world.copper.{waxed_state}
 import world.game_events.{force_step, post}
 import world.transformers.{Transformers, transform_at}
-import world.loot.{Asks, Drawless, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties}
+import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties}
 import world.containers.{chest_parts}
 import worldgen.generator.{GenTime, setup_data}
 import worldgen.flat_gen.{spawn_height as flat_spawn_height}
@@ -3009,6 +3009,9 @@ pub struct Network {
     // where the world has them (CAL-153).
     loot: Shared<Loot>? = none
     sequences_at: usize? = none
+    // What the world's loot reads of the world anywhere in it, worked out the first time a level's
+    // lent what its own rolls read, `loot_reads` (CAL-678).
+    reads: WorldReads? = none
     // The scores sent every player while one's taken out of the connections, to be sent them
     // after, where they're being kept (CAL-164).
     held_scores: List<List<u8>>? = none
@@ -6255,6 +6258,9 @@ impl Network {
         }
         // The random sequences, which what it drops draws from (CAL-153).
         self.sequences_to(d)
+        // What the loot it rolls by itself reads of the world, as it is as the tick begins, lent
+        // again as each part of it that rolls begins (CAL-678).
+        self.lend_loot(d)
         // `handlingTick`, from the tick's start until its block events have run (CAL-125).
         self.levels[d].handling = true
         // The `UNKNOWN` tickets the last tick's block reads added, which vanilla's storage has by
@@ -6413,6 +6419,7 @@ impl Network {
         // the blocks set as the chunks ticked broadcast after (D321), then what unloads.
         self.levels[d].tick_tickets_with(runs)
         if runs and not debug {
+            self.lend_loot(d)
             self.tick_chunks(d)
         }
         self.levels[d].set_random_site(String("entities"))
@@ -6436,6 +6443,7 @@ impl Network {
         // tick's handled; entities, which come with them, and then the block entities,
         // `tickBlockEntities` (CAL-125).
         if runs {
+            self.lend_loot(d)
             self.levels[d].run_block_events()
         }
         // Those near each bell rung hear it as its block entity takes the event (CAL-160).
@@ -6480,6 +6488,7 @@ impl Network {
             }
             // Each spawner in its place among them, with what the hoppers did put back first and
             // given them again after (CAL-413).
+            self.lend_loot(d)
             self.levels[d].begin_block_entities(runs)
             while let (sx, sy, sz) = self.levels[d].resume_block_entities() {
                 if hopping {
@@ -17226,6 +17235,8 @@ impl Network {
         fresh_loot.epoch = self.adventure_kept.fresh()
         let made = Shared(fresh_loot)
         self.loot = some(made.copy())
+        // What it reads of the world worked out again as it's next asked (CAL-678).
+        self.reads = none
         return some(made)
     }
 
@@ -21656,7 +21667,12 @@ impl Network {
                 // A villager's harvest (CAL-160): the crop broken with its drops as its brain's
                 // tick stopped for it, the items they make added then, as vanilla adds them.
                 self.send_level_events(d)
+                // The villager what the crop's drops read as `THIS_ENTITY` (CAL-678).
+                let state = self.levels[d].state_here(x, y, z) ?? 0
+                let tables = self.drop_tables(d, state, x, y, z)
+                self.lend_out(mut es, d, id, tables)
                 self.levels[d].harvest(x, y, z, es.list.event_source(id))
+                self.take_back_entity(d)
                 self.send_level_events(d)
                 self.put_entities(d, es)
                 self.make_drops(d)
@@ -21824,7 +21840,10 @@ impl Network {
                 let ravager = es.list.event_source(id)
                 self.put_entities(d, es)
                 for (x, y, z) in leaves {
+                    // The ravager what each one's drops read as `THIS_ENTITY` (CAL-678).
+                    self.lend_breaker(d, id, x, y, z)
                     self.levels[d].harvest(x, y, z, ravager)
+                    self.take_back_entity(d)
                     self.send_level_events(d)
                     self.make_drops(d)
                 }
@@ -21837,7 +21856,16 @@ impl Network {
                 self.send_level_events(d)
                 let by: EventSource? = if by_it { some(es.list.event_source(id)) } else { none }
                 self.put_entities(d, es)
+                // It what the block's drops read as `THIS_ENTITY`, where it broke it (CAL-678).
+                if by_it {
+                    self.lend_breaker(d, id, x, y, z)
+                } else {
+                    self.lend_loot(d)
+                }
                 _ = self.levels[d].destroy_with(x, y, z, drop, by)
+                if by_it {
+                    self.take_back_entity(d)
+                }
                 self.send_level_events(d)
                 self.make_drops(d)
                 return self.take_entities(d)
@@ -21858,9 +21886,12 @@ impl Network {
                     for by in y..=y + height {
                         for bx in x - width..=x + width {
                             if self.levels[d].wither_breaks(bx, by, bz, immune) {
+                                // The wither what each one's drops read as `THIS_ENTITY` (CAL-678).
+                                self.lend_breaker(d, id, bx, by, bz)
                                 if self.levels[d].destroy_by(bx, by, bz, wither) {
                                     destroyed = true
                                 }
+                                self.take_back_entity(d)
                                 // Told the navigations as it's set, `sendBlockUpdated`, before the
                                 // next is broken.
                                 self.renavigate(d)
@@ -21882,7 +21913,12 @@ impl Network {
                 // lets out made then, as the items it drops are; else made its host again.
                 self.send_level_events(d)
                 if self.world.mob_griefing {
+                    // The silverfish what the block's drops read as `THIS_ENTITY` (CAL-678).
+                    let state = self.levels[d].state_here(x, y, z) ?? 0
+                    let tables = self.drop_tables(d, state, x, y, z)
+                    self.lend_out(mut es, d, id, tables)
                     self.levels[d].harvest(x, y, z, es.list.event_source(id))
+                    self.take_back_entity(d)
                     self.send_level_events(d)
                     self.put_entities(d, es)
                     self.make_drops(d)
@@ -30415,7 +30451,11 @@ impl Network {
             }
         }
         self.put_entities(d, all)
+        // The projectile what the block's drops read as `THIS_ENTITY`, `destroyBlock`'s breaker
+        // (CAL-678).
+        self.lend_breaker(d, s.by.id, x, y, z)
         _ = self.levels[d].break_struck(x, y, z, s.by)
+        self.take_back_entity(d)
         self.send_level_events(d)
         self.make_drops(d)
         return self.take_entities(d)
@@ -32556,12 +32596,31 @@ impl Network {
             var blasted = e.copy()
             blasted.frees_bees = self.blast_frees_bees(d, e)
             shuffle_places(mut self.levels[d], mut places)
+            // What it came from lent the level as what the blocks' drops read as `THIS_ENTITY`,
+            // `getDirectSourceEntity`, with what their tables ask of it (CAL-678).
+            if let id = e.source {
+                var tables = List<Tag>()
+                for p in places {
+                    let state = self.levels[d].state_here(p.x, p.y, p.z) ?? 0
+                    for t in self.drop_tables(d, state, p.x, p.y, p.z) {
+                        if not tables.contains(t) {
+                            tables.push(t.copy())
+                        }
+                    }
+                }
+                self.lend_entity(d, id, tables)
+            } else {
+                self.lend_loot(d)
+            }
             var b = none_blown()
             for p in places {
                 if blow_block(f, mut self.levels[d], blasted, p, mut b) {
                     self.make_drops(d)
                     self.anger_bees_about(d, p.x, p.y, p.z, none)
                 }
+            }
+            if e.source != none {
+                self.take_back_entity(d)
             }
             pop_blown(mut self.levels[d], b)
             self.levels[d].blast_damage = none
@@ -53711,13 +53770,19 @@ impl Network {
                 }
             }
         }
+        // The player lent the level as what the block drops as it breaks reads as `THIS_ENTITY`,
+        // `getDrops`'s breaker, a double plant's half among them (CAL-678).
+        let tables = self.drop_tables(d, as_broken, x, y, z)
+        self.lend_breaking_player(con, d, tables)
         let (changed, adjusted) = match break_block(shared.value, mut self.levels[d], as_broken, x, y, z, by, held, instabuild, correct) {
             ok(r) => r,
             err(thrown) => {
+                self.take_back_entity(d)
                 self.levels[d].unimplemented(thrown.message)
                 return false
             },
         }
+        self.take_back_entity(d)
         // `Block.playerWillDestroy` of one of `#guarded_by_piglins` angers the piglins about them,
         // seen or not (CAL-386).
         if f.tag(String("minecraft:guarded_by_piglins")).contains(f.block(state)) {
@@ -53737,7 +53802,11 @@ impl Network {
                 con.player.status.exhaust(0.005f32)
             }
             if not f.is_a(f.block(adjusted), "DoublePlantBlock") {
+                // The player its `THIS_ENTITY`, as loot reads them (CAL-678).
+                let dropping = self.drop_tables(d, adjusted, x, y, z)
+                self.lend_breaking_player(con, d, dropping)
                 self.levels[d].drop_resources(f, adjusted, x, y, z, be.copy(), some(con.player.entity_id), held.copy())
+                self.take_back_entity(d)
             }
             // Then the block's own: a turtle egg's one fewer, ice melting and a beehive's bees,
             // unless what broke it keeps the ice or bees (CAL-156).
@@ -54133,6 +54202,9 @@ impl Network {
     // A play packet, at `now`, as the play listener's handlers and those it shares with
     // configuration. False when the connection is to close.
     fn play_packet(mut self, con: mut Connection, p: PlayIn, now: u64) -> bool {
+        // What the loot the player's level rolls by itself reads of the world lent it as it is now
+        // (CAL-678).
+        self.lend_loot(con.player.dim)
         match p {
             PlayIn.Chat(c) => return self.chat(mut con, c),
             PlayIn.ChatAck(a) => {
@@ -58858,9 +58930,13 @@ impl Network {
             }
             if let carried = mob.carried() {
                 let special = self.difficulty_at(d, i32.saturate(x.floor()), i32.saturate(z.floor())).special()
-                for stack in self.levels[d].carried_drops(carried, x, y, z, mut mob.living.body.random, special) {
+                // The enderman its `THIS_ENTITY`, as loot read it as it died (CAL-678).
+                let tables = self.drop_tables(d, carried, i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+                self.lend_seen(d, some(mob.loot_entity()), tables)
+                for stack in self.levels[d].carried_drops(carried, mob.living.body.id, x, y, z, mut mob.living.body.random, special) {
                     stacks.push(stack.copy())
                 }
+                self.take_back_entity(d)
             }
         }
         // Then its own inventory's, `dropEquipment`, loot or not, as a donkey's chest (CAL-179).
@@ -61145,6 +61221,9 @@ impl Network {
     // A command read, run as `source`: what it gives, as vanilla's `Command.run` returns it, or
     // why it failed (D566).
     fn perform(mut self, source: Source, p: own Parsed, signed: List<(String, ChatMessage)>) -> i32 ! Failure {
+        // What the loot its level rolls by itself reads of the world lent it as it is now, as the
+        // commands before may have changed it (CAL-678).
+        self.lend_loot(source.dim)
         var done: Failure? = none
         var result = 0
         match p {
@@ -68179,10 +68258,25 @@ impl Network {
                     let colon = full.find(":") ?? 0
                     fail Failure.alone(Component.translatable("commands.drop.no_loot_table.block", [Component.translatable("block.{full[..colon]}.{full[colon + 1..]}", [])]))
                 }
-                named = some(table)
+                named = some(table.copy())
                 let be = self.levels[ld].saved_block_entity(x, y, z)
-                let this_entity = source.entity != none or source.other != none
-                let rolled = get_drops_at(f, mut self.levels[ld], state, (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5), be, this_entity, held)
+                // The source's entity its `THIS_ENTITY`, lent the level as loot reads it, with
+                // what the block's table asks of it (CAL-678).
+                var this: i32? = none
+                if let slot = source.entity {
+                    if let c = self.connections[slot] {
+                        this = some(c.player.entity_id)
+                    }
+                } else if let (_, oid) = source.other {
+                    this = some(oid)
+                }
+                if let id = this {
+                    self.lend_entity(ld, id, [Tag.Str(table)])
+                }
+                let rolled = get_drops_at(f, mut self.levels[ld], state, (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5), be, this, held)
+                if this != none {
+                    self.take_back_entity(ld)
+                }
                 self.send_level_events(ld)
                 rolled
             },
@@ -68807,6 +68901,238 @@ impl Network {
             e.vehicle = some(out)
         }
         return e
+    }
+
+    // What the world's loot `loot` reads of the world anywhere in it, `world_reads`, worked out the
+    // first time it's asked for, till the loot's made again, `loot_of` (CAL-678).
+    fn loot_reads(mut self, loot: Loot) -> WorldReads {
+        if let r = self.reads {
+            return r.copy()
+        }
+        let made = loot.world_reads()
+        self.reads = some(made.copy())
+        return made
+    }
+
+    // What the level `d`'s own loot rolls read of the world lent it as it is now, as its
+    // `ServerLevel` gives vanilla's `LootContext` them as each is rolled (CAL-678): the scores of
+    // the objectives the world's loot reads, every holder's, where it reads any; the command
+    // storages it reads, each read the first time it's asked for, `ready_storage`; and the
+    // environment attributes it reads, `lent_attribute`; with the entities lent it before. Lent
+    // afresh wherever the world may have changed since: as its tick and the parts of it that roll
+    // begin, as each command runs and each packet's handled, and with each entity lent.
+    fn lend_loot(mut self, d: usize) {
+        if d >= self.levels.len() {
+            return
+        }
+        let shared = self.levels[d].world_loot() else return
+        let reads = self.loot_reads(shared.value)
+        var loan = LootLoan()
+        if let was = self.levels[d].loot_loan.take() {
+            loan.entities = was.entities
+        }
+        if not reads.objectives.is_empty() {
+            loan.scores_given = true
+            for (holder, held) in self.world.scoreboard.scores {
+                for (objective, s) in held {
+                    if reads.objectives.contains(objective) {
+                        loan.scores.push((holder.copy(), objective.copy(), s.value))
+                    }
+                }
+            }
+        }
+        for written in reads.storages {
+            let id = match Identifier.parse(written.copy()) {
+                ok(i) => i,
+                err(_) => continue,
+            }
+            self.ready_storage(id.namespace.copy())
+            loan.storages.push((written.copy(), self.world.storage.get(id)))
+        }
+        for name in reads.attributes {
+            if let a = self.lent_attribute(d, name.copy()) {
+                loan.attributes.push(a)
+            }
+        }
+        self.levels[d].loot_loan = some(loan)
+    }
+
+    // The environment attribute `name` of the level `d` as its rolls read it, as `attribute_where`
+    // works it out for one where it is (CAL-678): the dimension's, `getDimensionValue`, and, where
+    // it's positional, each biome's, `value_at`. None where it isn't a float or a boolean Calcite
+    // works out, nor the tri-state `eyeblossom_open`.
+    fn lent_attribute(mut self, d: usize, name: String) -> LentAttribute? {
+        let at = find_attribute(name.copy()) else return none
+        let kind = attribute_kind(at)
+        if (kind != AttributeKind.Float and kind != AttributeKind.Boolean) or name == "minecraft:gameplay/eyeblossom_open" {
+            return none
+        }
+        var positional = true
+        for (n, _type, flags) in environment_attributes() {
+            if name == "minecraft:{n}" {
+                positional = not flags.contains("n")
+            }
+        }
+        let rain = self.world.dims[d].weather.rain_level()
+        let thunder = self.world.dims[d].weather.thunder_level()
+        let v = self.world.dims[d].environment.value(at, self.world.clocks, rain, thunder)
+        var lent = LentAttribute { name: name.copy(), float: kind == AttributeKind.Float, number: v.number, flag: v.flag, positional: positional }
+        if positional and d < self.world.mobs.len() {
+            for b in 0..self.world.mobs[d].attributes.len() {
+                let biome = self.world.mobs[d].attributes[b].copy()
+                let there = self.world.dims[d].environment.value_at(at, biome, self.world.clocks, rain, thunder)
+                lent.biomes.push((there.number, there.flag))
+            }
+        }
+        return some(lent)
+    }
+
+    // The loot tables of what the block `state` at x, y, z of the level `d` drops, `getLootTable`,
+    // those of the block a moving piston there moves, as `get_drops` rolls them (CAL-678).
+    fn drop_tables(self, d: usize, state: u32, x: i32, y: i32, z: i32) -> List<Tag> {
+        var out = List<Tag>()
+        let env = self.levels[d].shared_env() else return out
+        let Env { facts: f, .. } = env.value
+        var block = f.block(state)
+        if f.is_a(block, "MovingPistonBlock") {
+            if let m = self.levels[d].moving_piston(x, y, z) {
+                block = f.block(m.moved)
+            }
+        }
+        if let table = block_loot_table(f, block) {
+            out.push(Tag.Str(table))
+        }
+        return out
+    }
+
+    // `lend_entity` of the entity `id` as what breaks the block at x, y, z of the level `d`,
+    // `destroyBlock`'s breaker, with what that block's table asks of it (CAL-678).
+    fn lend_breaker(mut self, d: usize, id: i32, x: i32, y: i32, z: i32) {
+        let state = self.levels[d].state_here(x, y, z) ?? 0
+        let tables = self.drop_tables(d, state, x, y, z)
+        self.lend_entity(d, id, tables)
+    }
+
+    // The entity `id` of the level `d` lent it as `THIS_ENTITY` of its own rolls of the tables
+    // `tables`, as loot reads it, a player's or another's, or what an explosion going off came
+    // from where it's gone, `blast_source`, `lend_seen`; none where it isn't there (CAL-678).
+    fn lend_entity(mut self, d: usize, id: i32, tables: List<Tag>) {
+        var seen: LootEntity? = none
+        if id < 0 {
+            seen = none
+        } else if let slot = self.slot_of_entity(id) {
+            seen = self.looted_at(slot)
+        } else if d < self.entities.len() {
+            // Read where they are, not taken out, so `put_entities` tells nothing early.
+            if let es = self.entities[d] {
+                if es.list.place(id) != none {
+                    seen = some(es.list.loot_entity_of(id))
+                }
+            }
+        }
+        if seen == none and id >= 0 {
+            if let (gone, from) = self.blast_source {
+                if gone == id {
+                    seen = some(from.copy())
+                }
+            }
+        }
+        self.lend_seen(d, seen, tables)
+    }
+
+    // `e`, an entity of the level `d` as loot read it, lent the level as `THIS_ENTITY` of its own
+    // rolls of the tables `tables`, by its ID (CAL-678): with what they ask of it read again,
+    // `asked_again`, its team, and their texts for `this` resolved for it, the world's part lent
+    // afresh, `lend_loot`. Taken back by `take_back_entity`.
+    fn lend_seen(mut self, d: usize, e: own LootEntity?, tables: List<Tag>) {
+        self.lend_loot(d)
+        let shared = self.levels[d].world_loot() else return
+        let all = Tag.List(tables.copy())
+        let known = self.asked_again(d, e, asks_of(shared.value, all.copy()))
+        self.lend_known(d, shared.value, known, all)
+    }
+
+    // `lend_seen` of the player of `con`, out of the connections, read of it, `looted` and
+    // `asked_again_with` (CAL-678).
+    fn lend_breaking_player(mut self, con: Connection, d: usize, tables: List<Tag>) {
+        self.lend_loot(d)
+        let shared = self.levels[d].world_loot() else return
+        let all = Tag.List(tables.copy())
+        let me = self.looted(con)
+        let known = self.asked_again_with(con, d, me, asks_of(shared.value, all.copy()))
+        self.lend_known(d, shared.value, known, all)
+    }
+
+    // `lend_seen` of the entity `id` of `es`, the level `d`'s entities, taken out as it ticks
+    // (CAL-678): read of them, with what the tables ask of it, its inventory read first where its
+    // slots are, as `ready_inventory_of` reads it; its texts left for loot to say it has them
+    // unresolved, as nothing's resolved for an entity while its level's are out.
+    fn lend_out(mut self, es: mut LevelEntities, d: usize, id: i32, tables: List<Tag>) {
+        self.lend_loot(d)
+        let shared = self.levels[d].world_loot() else return
+        let all = Tag.List(tables.copy())
+        let asks = asks_of(shared.value, all.copy())
+        if not asks.slots.is_empty() {
+            if let f = self.block_facts(d) {
+                if let lent = es.list.lend_mob(id) {
+                    var m = lent
+                    if m.own_slot(300) != none {
+                        m.ready_inventory(f)
+                    }
+                    es.list.give_back_mob(m)
+                }
+            }
+        }
+        var known: LootEntity? = none
+        if es.list.place(id) != none {
+            let players = if asks.related { self.players_looted(d, asks.copy()) } else { List<(i32, LootEntity)>() }
+            known = some(es.list.loot_entity_asked(id, asks, 2, players))
+        }
+        self.lend_known(d, shared.value, known, all)
+    }
+
+    // `known` lent the level `d`, last, with its team, and the texts of `tables` for `this`
+    // resolved for it, `resolve_for_entity`, where that can find it: a player in the connections,
+    // or another among its level's entities; else they're left for loot to say it has them
+    // unresolved (CAL-678). Where it's none, an entity that's no one's, so taking it back takes
+    // what this lent.
+    fn lend_known(mut self, d: usize, loot: Loot, known: own LootEntity?, tables: Tag) {
+        var lent = LentEntity { entity: LootEntity { kind: String() } }
+        if let e = known {
+            lent.entity = self.with_teams(e)
+            if let id = lent.entity.id {
+                let texts = texts_to_resolve(loot, tables)
+                var found = false
+                if texts.is_empty() {
+                    // Nothing to resolve, so nothing's looked for.
+                } else if lent.entity.kind == "minecraft:player" {
+                    found = self.slot_of_entity(id) != none
+                } else if d < self.entities.len() {
+                    if let es = self.entities[d] {
+                        found = es.list.place(id) != none
+                    }
+                }
+                if found {
+                    for (target, text) in texts {
+                        if target == "this" {
+                            let resolved = self.resolve_for_entity(d, id, text.copy())
+                            lent.texts.push((text.copy(), resolved))
+                        }
+                    }
+                }
+            }
+        }
+        var loan = self.levels[d].loot_loan.take() ?? LootLoan()
+        loan.entities.push(lent)
+        self.levels[d].loot_loan = some(loan)
+    }
+
+    // The entity a `lend_` last lent the level `d` taken back (CAL-678).
+    fn take_back_entity(mut self, d: usize) {
+        let loan = self.levels[d].loot_loan.take() else return
+        var kept = loan
+        _ = kept.entities.pop()
+        self.levels[d].loot_loan = some(kept)
     }
 
     // `loot kill`'s table and params, `dropKillLoot` (CAL-165): the one entity given, a living
@@ -76912,11 +77238,15 @@ impl Network {
     fn enderman_drops(mut self, d: usize, id: i32, carried: u32, x: f64, y: f64, z: f64) -> List<Tag> {
         var out = List<Tag>()
         let special = self.difficulty_at(d, i32.saturate(x.floor()), i32.saturate(z.floor())).special()
+        let tables = self.drop_tables(d, carried, i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
         var es = self.take_entities(d)
         if es.list.is_mob(id) {
             if let lent = es.list.lend_mob(id) {
                 var mob = lent
-                out = self.levels[d].carried_drops(carried, x, y, z, mut mob.living.body.random, special)
+                // The enderman its `THIS_ENTITY`, as loot reads it (CAL-678).
+                self.lend_seen(d, some(mob.loot_entity()), tables)
+                out = self.levels[d].carried_drops(carried, id, x, y, z, mut mob.living.body.random, special)
+                self.take_back_entity(d)
                 es.list.give_back_mob(mob)
             }
         }
