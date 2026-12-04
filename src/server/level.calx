@@ -100,6 +100,8 @@ import world.upgrade_data.{upgrade_chunk}
 import world.precipitation.{Precipitation}
 import world.push_ups.{PushUps}
 import world.random_ticks.{RandomTicks, TickPlace}
+import world.rails.{CartLoot, CartOutput, detector_read}
+import world.analog_output.{slots_signal}
 import world.sources.{arrow_press, arrows_press, plate_entered, rail_entered, rod_struck, tripwire_entered}
 import world.implicit_components.{with_item_components}
 import world.block_entity_updates.{block_entity_ids, block_entity_infos, block_entity_map, kept_packed, kind_of, load_static, made_block_entity, place_of, saved_block_entities, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
@@ -123,7 +125,7 @@ import world.maps.{MapData, MapLoan}
 import world.loot.{Explored, ExploreAsk, Loot, LootLoan, LootParams, item_entity_value, provider_enchanted, worn_amount, worn_immune, LootEntity, context_int}
 import world.random_sequences.{RandomSequences, SequenceRandom}
 import world.containers.{Opening, Part, chest_parts, items_at, shulker_event, start_open, stop_open}
-import world.container_loot.{removed_loot, unpack_loot}
+import world.container_loot.{removed_loot, unpack_loot, vehicle_loot}
 import world.copper.{first as copper_first, previous as copper_previous, waxed, weathers}
 import world.block_updates.{after_removal, blank, command_block_automatic, dripleaf_entered, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
 import world.pistons.{moving_pieces, tick_moving, trigger_event}
@@ -1170,9 +1172,12 @@ pub struct Level {
     /// Whether minecarts are on a detector rail as an entity going into it looks, as its server
     /// found then, which the rail takes in place of the place's (CAL-315).
     pub carts_on: bool? = none
-    // What a comparator reads of the detector rail an entity went into, as its server found it
-    // then (CAL-386).
-    cart_output_on: i32? = none
+    // The minecarts a comparator reads of the detector rail an entity went into, as its server
+    // found them then (CAL-386), with their loot to come (CAL-789).
+    cart_output_on: ((i32, i32, i32), List<CartOutput>)? = none
+    /// The loot comparators' reads on detector rails made of minecarts, by their IDs, for its
+    /// server to give them, `take_carts_unpacked` (CAL-789).
+    carts_unpacked: List<(i32, List<Tag?>)> = List<(i32, List<Tag?>)>()
     /// What hoppers reach of its entities as its block entities tick, its server's to give it and
     /// take back (CAL-277).
     pub hopper_world: HopperWorld? = none
@@ -4845,8 +4850,8 @@ impl Level {
 
     /// `DetectorRailBlock.entityInside` of a detector rail at x, y, z an entity went into (D704):
     /// pressed where it isn't powered and `carts`, whether minecarts were on it as its server found
-    /// then (CAL-315).
-    pub fn rail_by(mut self, x: i32, y: i32, z: i32, carts: bool, output: i32) {
+    /// then (CAL-315), a comparator reading `output`, the minecarts on it then (CAL-386, CAL-789).
+    pub fn rail_by(mut self, x: i32, y: i32, z: i32, carts: bool, output: own List<CartOutput>) {
         let shared = self.env.copy() else return
         let Env { facts: f, .. } = shared.value
         let state = match self.state(f, x, y, z) {
@@ -4857,13 +4862,45 @@ impl Level {
             },
         }
         self.carts_on = some(carts)
-        self.cart_output_on = some(output)
+        self.cart_output_on = some(((x, y, z), output))
         match rail_entered(f, mut self, state, x, y, z) {
             ok => {},
             err(thrown) => self.report(thrown.message),
         }
         self.carts_on = none
         self.cart_output_on = none
+    }
+
+    // The minecarts a comparator reads on the detector rail at x, y, z: those its server found on
+    // the rail an entity went into, where it's that one, else the place's (CAL-386).
+    fn carts_read_at(self, x: i32, y: i32, z: i32) -> List<CartOutput> {
+        if let (at, carts) = self.cart_output_on {
+            if at == (x, y, z) {
+                return carts.copy()
+            }
+        }
+        return self.place.cart_outputs.copy()
+    }
+
+    // Every minecart a comparator may read on a detector rail now: those an entity's going into
+    // one found, then the place's.
+    fn carts_read_all(self) -> List<CartOutput> {
+        var out = List<CartOutput>()
+        if let (_, carts) = self.cart_output_on {
+            out = carts.copy()
+        }
+        for c in self.place.cart_outputs {
+            out.push(c.copy())
+        }
+        return out
+    }
+
+    /// The loot comparators' reads on detector rails made of minecarts since this was last asked,
+    /// by their IDs, for its server to fill them with (CAL-789).
+    pub fn take_carts_unpacked(mut self) -> List<(i32, List<Tag?>)> {
+        let out = self.carts_unpacked.copy()
+        self.carts_unpacked.clear()
+        return out
     }
 
     /// `HopperBlockEntity.entityInside` of the hopper at x, y, z and the item entity `item` gone
@@ -11446,6 +11483,45 @@ impl BlockLevel for Level {
         _ = try unpack_loot(f, mut self, state, x, y, z, given)
     }
 
+    // Its loot rolled here and then, as the level's random has it now where its seed is 0; what
+    // the reads find of it its fill from then; kept for its server to fill it with.
+    fn unpack_cart_loot(mut self, f: Facts, id: i32) ! Thrown {
+        var found: CartLoot? = none
+        for c in self.carts_read_all() {
+            if c.id == id {
+                found = c.loot.copy()
+            }
+        }
+        let loot = found else return
+        var slots = List<Tag?>()
+        for _ in 0..loot.size {
+            slots.push(none)
+        }
+        for (slot, stack) in vehicle_loot(f, mut self, loot.table.copy(), loot.seed, loot.at, loot.size, LootParams { origin: some(loot.at) }) {
+            if slot < slots.len() {
+                slots[slot] = some(stack.copy())
+            }
+        }
+        let n = slots_signal(f, slots)
+        for i in 0..self.place.cart_outputs.len() {
+            if self.place.cart_outputs[i].id == id {
+                self.place.cart_outputs[i].n = n
+                self.place.cart_outputs[i].loot = none
+            }
+        }
+        if let (at, carts) = self.cart_output_on.take() {
+            var kept = carts
+            for i in 0..kept.len() {
+                if kept[i].id == id {
+                    kept[i].n = n
+                    kept[i].loot = none
+                }
+            }
+            self.cart_output_on = some((at, kept))
+        }
+        self.carts_unpacked.push((id, slots))
+    }
+
     fn put_crafted(mut self, f: Facts, x: i32, y: i32, z: i32, side: i32, cx: i32, cy: i32, cz: i32, stack: Tag) -> (bool, Tag?) ! Thrown {
         return try crafter_puts(f, mut self, x, y, z, side, cx, cy, cz, stack)
     }
@@ -12576,10 +12652,13 @@ impl BlockAccess for Level {
     }
 
     fn detector_output(self, x: i32, y: i32, z: i32) -> i32 {
-        if let o = self.cart_output_on {
-            return o
-        }
-        return self.place.detector_output(x, y, z)
+        let (n, _) = detector_read(self.carts_read_at(x, y, z), x, y, z)
+        return n
+    }
+
+    fn detector_loot(self, x: i32, y: i32, z: i32) -> i32? {
+        let (_, id) = detector_read(self.carts_read_at(x, y, z), x, y, z)
+        return id
     }
 
     fn open_count(self, x: i32, y: i32, z: i32) -> i32 {
