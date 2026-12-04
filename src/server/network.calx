@@ -2888,10 +2888,11 @@ pub struct Network {
     // vanilla's would (CAL-214).
     playing_slot: usize? = none
     post_reload: bool = false
-    // Whether the functions `/reload` read are yet to take the library's place, which they do
-    // once nothing running holds the places of those it has: the command queue, and the loops
-    // that run `#minecraft:tick`'s and those scheduled, `function_loops` deep (D572).
-    library_due: bool = false
+    // Where the library starts among `functions`: after the ones `/reload` replaced while the
+    // command queue or the loops that run `#minecraft:tick`'s and those scheduled,
+    // `function_loops` deep, held their places, which are let go once nothing runs (D572,
+    // CAL-827).
+    library_base: usize = 0
     function_loops: i32 = 0
     // The packs the repository has, as it last found them: as the server started, unless
     // `/reload` or `datapack list` has found them since, `available` (D573).
@@ -14251,7 +14252,7 @@ impl Network {
             self.award_recipes(mut con, adv.rewards.recipes)
         }
         if let name = adv.rewards.function {
-            for f in 0..self.functions.len() {
+            for f in self.library_base..self.functions_loaded {
                 if self.functions[f].id.is_named(name) {
                     let slot = con.conn.slot()
                     var lent = false
@@ -49437,6 +49438,11 @@ impl Network {
             let changed = self.levels[d].templates_changed.copy()
             self.levels[d].templates_changed.clear()
             for e in 0..self.levels.len() {
+                // Every level's generator too, whose workers read templates for themselves
+                // (CAL-833).
+                for (id, t) in changed {
+                    self.levels[e].template_to_generator(id.copy(), t.copy())
+                }
                 if e == d {
                     continue
                 }
@@ -50607,7 +50613,7 @@ impl Network {
     // `Functions.run` of the function `id` in the level `d` (CAL-376): as the server, a game
     // master, its output suppressed; one there isn't logged, as a batch fails for it.
     fn run_test_function(mut self, d: usize, id: String) {
-        for f in 0..self.functions.len() {
+        for f in self.library_base..self.functions_loaded {
             if self.functions[f].id.is_named(id.copy()) {
                 if self.functions[f].is_macro() {
                     return
@@ -62378,6 +62384,7 @@ impl Network {
     // first, `postReload`.
     fn read_functions(mut self) {
         self.functions_read = true
+        self.library_base = self.functions.len()
         // The commands read again, each item they make with predicates of its own (CAL-612), and
         // each loot table and item modifier they give whole (CAL-665).
         self.adventure_kept.forget_stamps()
@@ -62409,10 +62416,44 @@ impl Network {
         _ = build_tags(self.world.functions.tags, mut names, mut self.logs)
         self.ticking.clear()
         for v in names.tag_ids(Identifier { namespace: String("minecraft"), path: String("tick") }) {
-            self.ticking.push(usize.wrap(v))
+            self.ticking.push(self.library_base + usize.wrap(v))
         }
         self.function_names = some(names)
         self.post_reload = true
+    }
+
+    // The library's function `id`, by its place among `functions` (CAL-827).
+    fn library_function(self, id: Identifier) -> usize? {
+        if let names = self.function_names {
+            if let f = names.id(id) {
+                return some(self.library_base + usize.wrap(f))
+            }
+        }
+        return none
+    }
+
+    // The library's functions the tag `id` has, by their places among `functions`; a tag that
+    // isn't has none (CAL-827).
+    fn library_tag(self, id: Identifier) -> List<usize> {
+        var out = List<usize>()
+        if let names = self.function_names {
+            for v in names.tag_ids(id) {
+                out.push(self.library_base + usize.wrap(v))
+            }
+        }
+        return out
+    }
+
+    // The function `id`, or the tag `id`'s, by their places among `functions` (CAL-827).
+    fn library_called(self, id: Identifier, tag: bool) -> List<usize> {
+        if tag {
+            return self.library_tag(id)
+        }
+        var out = List<usize>()
+        if let f = self.library_function(id) {
+            out.push(f)
+        }
+        return out
     }
 
     // `ServerFunctionManager.tick` (D567): once, the functions of `#minecraft:load`, then each
@@ -62432,12 +62473,7 @@ impl Network {
         self.function_loops += 1
         if self.post_reload {
             self.post_reload = false
-            var load = List<usize>()
-            if let names = self.function_names {
-                for v in names.tag_ids(Identifier { namespace: String("minecraft"), path: String("load") }) {
-                    load.push(usize.wrap(v))
-                }
-            }
+            let load = self.library_tag(Identifier { namespace: String("minecraft"), path: String("load") })
             for f in load {
                 self.run_function(f)
             }
@@ -62447,9 +62483,7 @@ impl Network {
             self.run_function(f)
         }
         self.function_loops -= 1
-        if self.library_due and self.function_loops == 0 {
-            self.replace_library()
-        }
+        self.compact_library()
     }
 
     // `TimerQueue.tick` (D569): each event due by `now`, in turn, taken off then run: a function,
@@ -62458,41 +62492,51 @@ impl Network {
     fn tick_schedule(mut self, now: i64) {
         self.function_loops += 1
         while let run = self.world.scheduled.next_due(now) {
-            var called = List<usize>()
-            if let names = self.function_names {
-                match run {
-                    ScheduledRun.Function(id) => {
-                        if let f = names.id(id) {
-                            called.push(usize.wrap(f))
-                        }
-                    },
-                    ScheduledRun.Tag(id) => {
-                        for v in names.tag_ids(id) {
-                            called.push(usize.wrap(v))
-                        }
-                    },
-                }
+            let called = match run {
+                ScheduledRun.Function(id) => self.library_called(id, false),
+                ScheduledRun.Tag(id) => self.library_tag(id),
             }
             for f in called {
                 self.run_function(f)
             }
         }
         self.function_loops -= 1
-        if self.library_due and self.function_loops == 0 {
-            self.replace_library()
-        }
+        self.compact_library()
     }
 
-    // `replaceLibrary` (D572): the functions `/reload` read in the library's place, read as the
-    // first tick reads them, so those of `#minecraft:tick` are what runs from then, and those of
-    // `#minecraft:load` run at the next tick's start, `postReload`.
+    // `replaceLibrary` (D572): the functions `/reload` read in the library's place at once, read
+    // as the first tick reads them, so those of `#minecraft:tick` are what runs from then, and
+    // those of `#minecraft:load` run at the next tick's start, `postReload`. What's queued keeps
+    // the functions it was given, their `InstantiatedFunction`s (CAL-827): where a queue or a
+    // loop of functions runs, the new library goes after the old one, which is let go once
+    // nothing runs, `compact_library`.
     fn replace_library(mut self) {
-        self.library_due = false
-        self.functions.clear()
-        self.functions_loaded = 0
+        if not self.queue_running and self.function_loops == 0 {
+            self.functions.clear()
+        }
+        self.functions_loaded = self.functions.len()
         self.function_names = none
         self.ticking.clear()
         self.read_functions()
+    }
+
+    // The libraries `/reload` replaced while something ran let go, and the macro functions made
+    // since, once nothing runs (CAL-827).
+    fn compact_library(mut self) {
+        if self.library_base == 0 or self.queue_running or self.function_loops > 0 {
+            return
+        }
+        let base = self.library_base
+        var kept = List<Function>()
+        for f in base..self.functions_loaded {
+            kept.push(self.functions[f].copy())
+        }
+        self.functions = kept
+        self.functions_loaded = self.functions.len()
+        self.library_base = 0
+        for i in 0..self.ticking.len() {
+            self.ticking[i] -= base
+        }
     }
 
     // `reload` (D572), as `ReloadCommand` runs it: the packs found again, as
@@ -62904,10 +62948,17 @@ impl Network {
         self.world.advancements = some(advancements.copy())
         self.world.recipes = some(recipes.copy())
         self.world.functions = functions
-        self.library_due = true
         // The templates structure blocks saved let go of, as `onResourceManagerReload` clears
         // the templates' repository (CAL-415).
         for d in 0..self.levels.len() {
+            // And the generators' workers of those, so they're read again (CAL-833).
+            var held = List<String>()
+            for (id, _) in self.levels[d].templates {
+                held.push(id.copy())
+            }
+            for id in held {
+                self.levels[d].template_to_generator(id, none)
+            }
             self.levels[d].templates = Map<String, Shared<Template>>()
             self.levels[d].templates_changed.clear()
         }
@@ -62929,6 +62980,9 @@ impl Network {
             }
         }
         self.configuration.retag(registries.value)
+        // The functions read against the new commands, in the library's place at once,
+        // `replaceLibrary` (CAL-827).
+        self.replace_library()
         let tags = update_tags(registries.value)
         for i in 0..self.connections.len() {
             if not self.playing(i) {
@@ -63010,13 +63064,7 @@ impl Network {
                 let shown = Component.literal(id.to_string())
                 var macro = false
                 if not tag {
-                    var found: usize? = none
-                    if let names = self.function_names {
-                        if let f = names.id(id) {
-                            found = some(usize.wrap(f))
-                        }
-                    }
-                    let f = found else fail Failure.alone(Component.translatable("arguments.function.unknown", [shown]))
+                    let f = self.library_function(id.copy()) else fail Failure.alone(Component.translatable("arguments.function.unknown", [shown]))
                     macro = self.functions[f].is_macro()
                 }
                 if ticks == 0 {
@@ -63843,9 +63891,7 @@ impl Network {
         }
         self.queue_depth = 0
         self.queue_running = false
-        if self.library_due and self.function_loops == 0 {
-            self.replace_library()
-        }
+        self.compact_library()
     }
 
     // `onCommand` of the trace `debug function` writes, where there's one (CAL-363).
@@ -63918,16 +63964,7 @@ impl Network {
         if self.tracer != none {
             fail Failure.alone(Component.translatable("commands.debug.function.noRecursion", []))
         }
-        var called = List<usize>()
-        if let names = self.function_names {
-            if tag {
-                for v in names.tag_ids(id) {
-                    called.push(usize.wrap(v))
-                }
-            } else if let f = names.id(id) {
-                called.push(usize.wrap(f))
-            }
-        }
+        let called = self.library_called(id.copy(), tag)
         // A tag that isn't is empty, as `ServerFunctionLibrary.getTag` gives it.
         if called.is_empty() and not tag {
             fail Failure.alone(Component.translatable("arguments.function.unknown", [Component.literal(id.to_string())]))
@@ -64590,16 +64627,7 @@ impl Network {
     // they return is not 0, for `if`, or is, for `unless`; then the rest of the steps from
     // `next` for the sources kept, in order, `BuildContexts.Continuation`.
     fn function_condition(mut self, original: Source, sources: List<Source>, expected: bool, id: Identifier, tag: bool, plan: usize, next: usize, frame: usize, modifiers: u8) {
-        var called = List<usize>()
-        if let names = self.function_names {
-            if tag {
-                for v in names.tag_ids(id) {
-                    called.push(usize.wrap(v))
-                }
-            } else if let f = names.id(id) {
-                called.push(usize.wrap(f))
-            }
-        }
+        let called = self.library_called(id.copy(), tag)
         if called.is_empty() {
             return
         }
@@ -64739,16 +64767,7 @@ impl Network {
     // where it has one, their sum once they've run. Where `s` isn't kept to itself, each
     // function's result is said to it first, `decorateOutputIfNeeded`.
     fn queue_functions(mut self, s: Source, id: Identifier, tag: bool, args: FunctionArgs, modifiers: u8, frame: usize) ! Failure {
-        var called = List<usize>()
-        if let names = self.function_names {
-            if tag {
-                for v in names.tag_ids(id) {
-                    called.push(usize.wrap(v))
-                }
-            } else if let f = names.id(id) {
-                called.push(usize.wrap(f))
-            }
-        }
+        let called = self.library_called(id.copy(), tag)
         if not tag and called.is_empty() {
             fail Failure.alone(Component.translatable("arguments.function.unknown", [Component.literal(id.to_string())]))
         }
@@ -79741,13 +79760,7 @@ impl Network {
             ok(i) => i,
             err(_) => return,
         }
-        var found: usize? = none
-        if let names = self.function_names {
-            if let f = names.id(id) {
-                found = some(usize.wrap(f))
-            }
-        }
-        let f = found else {
+        let f = self.library_function(id) else {
             self.logs.push(Entry.error("Enchantment run_function effect failed for non-existent function {name}"))
             return
         }
