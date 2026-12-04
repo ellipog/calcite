@@ -875,7 +875,7 @@ The `bullet-hit` configuration is `end`'s world with the bot in survival mode hi
 
 The `dispense-rockets` configuration is `end`'s world with a dispenser facing up powered twice, each time shooting a firework rocket, and one facing east shooting a rocket that bursts green ([D1118](../docs/decisions.md)). All 227 play packets match vanilla's.
 
-The `conduit` configuration is `end`'s world with the bot in survival mode in a glass tank of water with a whole prismarine frame and a conduit at its middle, which comes on, gives it conduit power and hunts a drowned without AI in the water, then goes off as its frame is taken away ([D1118](../docs/decisions.md)). All 401 play packets match vanilla's.
+The `conduit` configuration is `end`'s world with the bot in survival mode in a glass tank of water with a whole prismarine frame and a conduit at its middle, which comes on, gives it conduit power and hunts a drowned without AI in the water. The drowned is killed, the bot goes 400 blocks east till the chunk unloads and comes back out of the water, and the conduit is off till its next check turns it on again, as a new block entity (CAL-771). It goes off as its frame is taken away ([D1118](../docs/decisions.md)). All 401 play packets match vanilla's.
 
 The `hive-fire` configuration is `end`'s world with a beehive holding two bees set south of the bot and fire set beside it, which lets them out ([D1118](../docs/decisions.md)). All 512 play packets match vanilla's.
 
