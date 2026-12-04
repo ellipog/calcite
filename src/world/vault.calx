@@ -5,6 +5,7 @@
 module world.vault
 
 import nbt.tag.{Tag}
+import resources.identifier.{Identifier}
 import world.uuids.{in_set_order, uuid_tag}
 
 /// The states of `VaultState`, by their serialized names.
@@ -26,34 +27,40 @@ pub struct VaultConfig {
 
 impl VaultConfig {
     /// The config a vault saved as `config`, or `VaultConfig.DEFAULT`, a trial key its key, where
-    /// it saved none.
+    /// it saved none, `orElse(VaultConfig.DEFAULT)`. That's also where its codec fails: where it
+    /// isn't a compound, or where it reads with an activation range past its deactivation range,
+    /// `VaultConfig.validate` (CAL-747). Its loot tables are `ResourceKey`s, so one without a
+    /// namespace is in `minecraft`'s, and one that isn't an ID is the default.
     pub fn of(saved: JavaHashMap<String, Tag>) -> VaultConfig {
         var c = VaultConfig()
         if not saved.contains("config") {
-            var key = JavaHashMap<String, Tag>()
-            key.insert(String("id"), Tag.Str("minecraft:trial_key"))
-            key.insert(String("count"), Tag.Int(1))
-            c.key = some(Tag.Compound(key))
-            return c
+            return VaultConfig.default_config()
         }
-        let Tag.Compound(m) = saved["config"] else return c
-        if m.contains("loot_table") {
-            if let Tag.Str(t) = m["loot_table"] {
-                c.loot_table = t.copy()
-            }
+        let Tag.Compound(m) = saved["config"] else return VaultConfig.default_config()
+        if let t = key_or(m, "loot_table") {
+            c.loot_table = t
         }
         c.activation_range = double_or(m, "activation_range", c.activation_range)
         c.deactivation_range = double_or(m, "deactivation_range", c.deactivation_range)
+        if c.activation_range > c.deactivation_range {
+            return VaultConfig.default_config()
+        }
         if m.contains("key_item") {
             if let Tag.Compound(k) = m["key_item"] {
                 c.key = some(Tag.Compound(k.copy()))
             }
         }
-        if m.contains("override_loot_table_to_display") {
-            if let Tag.Str(t) = m["override_loot_table_to_display"] {
-                c.display_table = some(t.copy())
-            }
-        }
+        c.display_table = key_or(m, "override_loot_table_to_display")
+        return c
+    }
+
+    /// `VaultConfig.DEFAULT`: the trial chambers' reward, 4 and 4.5 blocks, and a trial key.
+    pub fn default_config() -> VaultConfig {
+        var c = VaultConfig()
+        var key = JavaHashMap<String, Tag>()
+        key.insert(String("id"), Tag.Str("minecraft:trial_key"))
+        key.insert(String("count"), Tag.Int(1))
+        c.key = some(Tag.Compound(key))
         return c
     }
 
@@ -214,6 +221,53 @@ impl VaultShared {
     }
 }
 
+/// A vault's block entity as `loadAdditional` leaves it, from its saved `tag` read with its chunk
+/// (CAL-747): `VaultServerData.set` copies all its server data but how many ejections it needs,
+/// `totalEjectionsNeeded`, which stays a new one's, none.
+pub fn loaded_vault(tag: own Tag) -> Tag {
+    let Tag.Compound(m) = tag.copy() else return tag
+    if not m.contains("id") or m["id"] != Tag.Str("minecraft:vault") or not m.contains("server_data") {
+        return tag
+    }
+    let Tag.Compound(server) = m["server_data"] else return tag
+    if not server.contains("total_ejections_needed") {
+        return tag
+    }
+    var kept = server.copy()
+    _ = kept.remove("total_ejections_needed")
+    var out = m.copy()
+    out.insert(String("server_data"), Tag.Compound(kept))
+    return Tag.Compound(out)
+}
+
+/// A vault's `loadAdditional` of `input` onto the vault that saved `before`, its fields as
+/// `worldgen.block_entities.loaded` read them into `after` (CAL-747): its server and shared data
+/// each set only where `input` has them, `ifPresent(set)`, so it keeps its own where it hasn't;
+/// and where it's set, the server data's ejections needed kept as they were, as `set` doesn't
+/// copy them.
+pub fn reloaded_vault(input: JavaHashMap<String, Tag>, before: JavaHashMap<String, Tag>, after: mut JavaHashMap<String, Tag>) {
+    for key in ["server_data", "shared_data"] {
+        if not input.contains(key) {
+            if before.contains(key) {
+                after.insert(String(key), before[key].copy())
+            } else {
+                _ = after.remove(key)
+            }
+        }
+    }
+    if not input.contains("server_data") {
+        return
+    }
+    let Tag.Compound(was) = part(before, "server_data") else return
+    let Tag.Compound(now) = part(after.copy(), "server_data") else return
+    var server = now.copy()
+    _ = server.remove("total_ejections_needed")
+    if was.contains("total_ejections_needed") {
+        server.insert(String("total_ejections_needed"), was["total_ejections_needed"].copy())
+    }
+    after.insert(String("server_data"), Tag.Compound(server))
+}
+
 // The compound `key` of `saved`, or an empty one.
 fn part(saved: JavaHashMap<String, Tag>, key: str) -> Tag {
     if saved.contains(key) {
@@ -253,6 +307,19 @@ fn uuid_list(us: List<(i64, i64)>) -> Tag? {
         items.push(uuid_tag(u))
     }
     return some(Tag.List(items))
+}
+
+// The loot table saved as `key`, `LootTable.KEY_CODEC`, read leniently: its ID in full, or none
+// where it isn't there or isn't an ID.
+fn key_or(m: JavaHashMap<String, Tag>, key: str) -> String? {
+    if not m.contains(key) {
+        return none
+    }
+    let Tag.Str(t) = m[key] else return none
+    return match Identifier.parse(t.copy()) {
+        ok(i) => some(i.to_string()),
+        err(_) => none,
+    }
 }
 
 fn int_or(m: JavaHashMap<String, Tag>, key: str, default: i32) -> i32 {

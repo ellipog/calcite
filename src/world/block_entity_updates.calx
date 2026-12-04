@@ -59,15 +59,21 @@ pub fn block_entity_map(saved: List<Tag>) -> OpenHashMap<BlockPos, Tag> {
 
 /// What the chunk's packet sends of the block entities in its map, `map`, each one's place, type
 /// and update tag, or none where that's empty, in the map's order. `active` has the places, packed,
-/// of those whose block is a trial spawner that's active. One of a type the registry hasn't isn't
-/// sent.
-pub fn block_entity_infos(map: OpenHashMap<BlockPos, Tag>, active: Set<i64>, ids: OpenHashMap<String, i32>) -> List<BlockEntityInfo> {
+/// of those whose block is a trial spawner that's active, and `hits` the side each brushable block
+/// being brushed was first brushed from, which its update tag holds (CAL-747). One of a type the
+/// registry hasn't isn't sent.
+pub fn block_entity_infos(map: OpenHashMap<BlockPos, Tag>, active: Set<i64>, hits: Map<i64, i32>, ids: OpenHashMap<String, i32>) -> List<BlockEntityInfo> {
     var out = List<BlockEntityInfo>()
     for (pos, saved) in map {
         let tags = compound_of(saved) else continue
         let kind = text_at(tags, "id") else continue
         let id = ids.get(kind) else continue
-        let update = update_tag(kind, tags, active.contains(pos.pack()))
+        var update = update_tag(kind.copy(), tags, active.contains(pos.pack()))
+        if kind == "minecraft:brushable_block" {
+            if let hit = hits.get(pos.pack()) {
+                update = with_hit_direction(update, hit)
+            }
+        }
         out.push(BlockEntityInfo {
             packed_xz: u8.wrap(((pos.x & 15) << 4) | (pos.z & 15)),
             y: i16.wrap(pos.y),
@@ -88,6 +94,21 @@ pub fn sends_update_packet(kind: String) -> bool {
         }
     }
     return false
+}
+
+/// A brushable block's update tag `update` with the side it was first brushed from, `hit`, before
+/// its item, as `BrushableBlockEntity.getUpdateTag` writes them (CAL-435), none where it has no
+/// side, -1.
+pub fn with_hit_direction(update: own JavaHashMap<String, Tag>, hit: i32) -> JavaHashMap<String, Tag> {
+    if hit < 0 {
+        return update
+    }
+    var first = JavaHashMap<String, Tag>()
+    first.insert(String("hit_direction"), Tag.Byte(i8.wrap(hit)))
+    for (key, value) in update {
+        first.insert(key.copy(), value.copy())
+    }
+    return first
 }
 
 /// The update tag of the block entity of type `kind` that saved `saved`, as its class's
@@ -241,6 +262,77 @@ pub fn place_of(saved: Tag) -> BlockPos? {
     let y = int_at(tags, "y") else return none
     let z = int_at(tags, "z") else return none
     return some(BlockPos { x: x, y: y, z: z })
+}
+
+/// `CrafterBlockEntity.loadAdditional`'s disabled slots (CAL-747): of the slots `listed`, each of
+/// its nine that holds nothing, `slotCanBeDisabled`, as `filled` says which hold something; in
+/// order, and each once, as it saves them.
+pub fn crafter_disabled(listed: List<i32>, filled: List<i32>) -> List<i32> {
+    var out = List<i32>()
+    for slot in 0..9 {
+        if listed.contains(slot) and not filled.contains(slot) {
+            out.push(slot)
+        }
+    }
+    return out
+}
+
+/// The slots a container's saved `Items` are in, each's `Slot` an unsigned byte, as
+/// `ItemStackWithSlot.CODEC` reads it.
+pub fn filled_slots(tags: JavaHashMap<String, Tag>) -> List<i32> {
+    var out = List<i32>()
+    if not tags.contains("Items") {
+        return out
+    }
+    let Tag.List(items) = tags["Items"] else return out
+    for item in items {
+        let Tag.Compound(m) = item else continue
+        if not m.contains("Slot") {
+            continue
+        }
+        if let n = m["Slot"].number_int() {
+            out.push(n & 255)
+        }
+    }
+    return out
+}
+
+/// A crafter's block entity as `loadAdditional` leaves it, from its saved `tag` read with its
+/// chunk (CAL-747): only those of the slots it lists that hold nothing disabled.
+pub fn loaded_crafter(tag: own Tag) -> Tag {
+    let tags = compound_of(tag.copy()) else return tag
+    if text_at(tags, "id") != some(String("minecraft:crafter")) or not tags.contains("disabled_slots") {
+        return tag
+    }
+    let Tag.IntArray(listed) = tags["disabled_slots"] else return tag
+    var out = tags.copy()
+    out.insert(String("disabled_slots"), Tag.IntArray(crafter_disabled(listed, filled_slots(tags))))
+    return Tag.Compound(out)
+}
+
+/// `Level.isInSpawnableBounds` of x, y, z: 30,000,000 blocks across each way from the middle, the
+/// east and south edges out, and 20,000,000 up and down, the top out.
+pub fn in_spawnable_bounds(x: i32, y: i32, z: i32) -> bool {
+    return y >= -20000000 and y < 20000000 and x >= -30000000 and z >= -30000000 and x < 30000000 and z < 30000000
+}
+
+/// An end gateway's block entity as `loadAdditional` leaves it, from its saved `tag` read with its
+/// chunk (CAL-747): its exit kept only where it's within the world's spawnable bounds,
+/// `filter(Level::isInSpawnableBounds)`.
+pub fn loaded_gateway(tag: own Tag) -> Tag {
+    let tags = compound_of(tag.copy()) else return tag
+    if text_at(tags, "id") != some(String("minecraft:end_gateway")) or not tags.contains("exit_portal") {
+        return tag
+    }
+    var error: String? = none
+    var out = tags.copy()
+    _ = out.remove("exit_portal")
+    if let at = tags["exit_portal"].fixed_ints(3, mut error) {
+        if in_spawnable_bounds(at[0], at[1], at[2]) {
+            out.insert(String("exit_portal"), Tag.IntArray([at[0], at[1], at[2]]))
+        }
+    }
+    return Tag.Compound(out)
 }
 
 fn compound_of(t: Tag) -> JavaHashMap<String, Tag>? {

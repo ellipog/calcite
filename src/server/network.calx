@@ -115,7 +115,7 @@ import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
 import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKING, VaultConfig, VaultServer, VaultShared}
-import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, names_entity}
+import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, TrialFull, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, full_numbers, names_entity}
 import world.currents.{InFluids, fluids_seen_in, normalize, push as current_push}
 import world.damage.{damage_tag_names, Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FIRE, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
@@ -212,8 +212,8 @@ import world.states.{Prop, StateCodec}
 import worldgen.shapes.{concrete_of, mossy_topper, touches_liquid, update_from_neighbours}
 import worldgen.generator.{JigsawPlacement, Placement as GenPlacement, StructurePlacement, TemplatePlacement}
 import worldgen.pieces.{Start}
-import worldgen.template.{Bounds, CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, EntityInfo, Template, template_tag}
-import worldgen.block_entities.{light_limit}
+import worldgen.template.{Bounds, CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, EntityInfo, Template, template_path_valid, template_tag}
+import worldgen.block_entities.{light_limit, trial_config as trial_config_read}
 import world.containers.{Opening, Part, items_of, opening, put_items, start_open, stop_open}
 import world.container_loot.{vehicle_loot, loot_table_of, trade_exploring, unpack_loot, whole_id}
 import world.inventory.{EnderChest, Inventory, MENU_SLOTS, equipment_names}
@@ -16270,6 +16270,11 @@ impl Network {
         let t = if let found = self.levels[d].templates.find(name.copy()) { found.copy() } else { saved }
         let folder = self.generated_folder.copy() else return false
         let (namespace, path) = name.split_once(":") else return false
+        // `createAndValidatePathToStructure`: a path with an empty part, `.` or `..`, or a part
+        // that isn't portable, throws, so nothing's written, and nothing's logged (CAL-747).
+        if not template_path_valid(path.copy()) {
+            return false
+        }
         let file = "{folder}/{namespace}/structure/{path}.nbt"
         let parent = file[..file.len() - last_part(file).len() - 1]
         let written = match make_dir_all(parent) {
@@ -25296,7 +25301,10 @@ impl Network {
         let saved = self.spawner_data(d, x, y, z) else return
         var data = TrialData.of(saved)
         data.ominous = ominous
-        let (normal, omened) = self.trial_configs(d, saved)
+        let full = self.trial_configs(d, saved)
+        data.cooldown_length = full.cooldown
+        data.player_range = full.range
+        let (normal, omened) = (full.normal.copy(), full.ominous.copy())
         let config = if ominous { omened.copy() } else { normal.copy() }
         let time = self.levels[d].game_time
         var kept = List<(i64, i64)>()
@@ -25330,7 +25338,7 @@ impl Network {
     // `TrialSpawnerState.tickAndGetNext` from the state `now` (CAL-458), with `config`, the trial
     // spawner's active config: the state it goes to.
     // - Inactive: waiting for players once it has a display entity, `getOrCreateDisplayEntity`,
-    //   which it has where its next spawn names its entity's type.
+    //   which it makes where its next spawn names its entity's type, and keeps.
     // - Waiting for players: where it can't spawn in the level, `canSpawnInLevel`, its statistics
     //   reset; where it has no mob to spawn, inactive; else active once it finds players,
     //   `tryDetectPlayers`.
@@ -25350,11 +25358,18 @@ impl Network {
     fn trial_step(mut self, d: usize, f: Facts, x: i32, y: i32, z: i32, now: own String, data: mut TrialData, config: TrialConfig, omened: TrialConfig, updated: mut bool) -> String {
         let time = self.levels[d].game_time
         if now == INACTIVE {
-            let spawn = self.trial_next_spawn(d, mut data, config, mut updated)
-            if not names_entity(spawn) {
-                return now
+            // `getOrCreateDisplayEntity`: made once, and kept by its block entity from then on,
+            // whatever its next spawn becomes, so it doesn't draw its next spawn again, nor take
+            // another entity ID (CAL-747).
+            let p = BlockPos { x: x, y: y, z: z }.pack()
+            if not self.levels[d].trial_displays.contains(p) {
+                let spawn = self.trial_next_spawn(d, mut data, config, mut updated)
+                if not names_entity(spawn) {
+                    return now
+                }
+                self.trial_display(spawn)
+                self.levels[d].trial_displays.insert(p)
             }
-            self.trial_display(spawn)
             return String(WAITING_FOR_PLAYERS)
         }
         if now == WAITING_FOR_PLAYERS {
@@ -25456,27 +25471,35 @@ impl Network {
         return now
     }
 
-    // A trial spawner's normal and ominous configs, `FullConfig`, as `saved` names them, each
-    // `TrialSpawnerConfig.CODEC`: one of the `trial_spawner` registry's by its ID, or given in
-    // full; the default where it has none or names none there is (CAL-458).
-    fn trial_configs(self, d: usize, saved: JavaHashMap<String, Tag>) -> (TrialConfig, TrialConfig) {
+    // A trial spawner's whole config, `FullConfig.MAP_CODEC`, as `saved` has it (CAL-458): its
+    // normal and ominous configs, each `TrialSpawnerConfig.CODEC`, one of the `trial_spawner`
+    // registry's by its ID, a bare one in `minecraft`'s, or given in full, `DIRECT_CODEC`, the
+    // default where it has none; its cooldown and its players' range. `TagValueInput.read` takes
+    // the failed decode's partial value, which has each field that doesn't read at its default,
+    // `optionalFieldOf`, and the rest as read: a config that isn't an ID nor a compound, or whose
+    // ID names none there is, is the default config, a config given in full has each of its own
+    // fields so, `trial_config`, and a number out of its range is its default (CAL-747).
+    fn trial_configs(self, d: usize, saved: JavaHashMap<String, Tag>) -> TrialFull {
+        let (cooldown, range) = full_numbers(saved)
         var out = List<TrialConfig>()
         for key in ["normal_config", "ominous_config"] {
             var given: Tag? = none
             if saved.contains(key) {
                 match saved[key] {
                     Tag.Str(name) => {
-                        if let loot = self.levels[d].world_loot() {
-                            given = loot.value.trial_spawner(name.copy())
+                        if let ok(i) = Identifier.parse(name.copy()) {
+                            if let loot = self.levels[d].world_loot() {
+                                given = loot.value.trial_spawner(i.to_string())
+                            }
                         }
                     },
-                    Tag.Compound(m) => given = some(Tag.Compound(m.copy())),
+                    Tag.Compound(m) => given = trial_config_read(Tag.Compound(m.copy())),
                     _ => {},
                 }
             }
             out.push(TrialConfig.of(given))
         }
-        return (out[0].copy(), out[1].copy())
+        return TrialFull { normal: out[0].copy(), ominous: out[1].copy(), cooldown: cooldown, range: range }
     }
 
     // `canSpawnInLevel` (CAL-458): the game rule `spawner_blocks_work` on, and mobs spawning, the
@@ -25959,7 +25982,9 @@ impl Network {
         var random = self.levels[d].lend_random()
         let (sx, sy, sz) = spawner_place(entity, mut random, x, y, z, range)
         self.levels[d].give_back_random(random)
-        var allowed = spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz))
+        // `noCollision`, whose entities with hard collision, boats and shulkers, count as a
+        // mob's do (CAL-747).
+        var allowed = spawn_box_free(n, self.levels[d], spawn_box(n, type_id, sx, sy, sz)) and self.no_hard_box(d, spawn_box(n, type_id, sx, sy, sz))
         if allowed {
             if self.movement == none {
                 self.movement = some(MovementStates.new(f))
@@ -82779,12 +82804,16 @@ impl Network {
             _ = rest.remove("id")
             merge_compound(mut entity, rest)
         }
-        let (normal, omened) = self.trial_configs(d, saved)
+        let full = self.trial_configs(d, saved)
         var kept = TrialData.of(saved)
         kept.reset()
         var values = kept.saved()
-        values.push(("normal_config", some(normal.with_spawning(entity).encoded())))
-        values.push(("ominous_config", some(omened.with_spawning(entity).encoded())))
+        values.push(("normal_config", some(full.normal.with_spawning(entity).encoded())))
+        values.push(("ominous_config", some(full.ominous.with_spawning(entity).encoded())))
+        // `overrideEntity` keeps the cooldown and range its whole config read with, the
+        // default's where it didn't read (CAL-747).
+        values.push(("target_cooldown_length", if full.cooldown == 36000 { none } else { some(Tag.Int(full.cooldown)) }))
+        values.push(("required_player_range", if full.range == 14 { none } else { some(Tag.Int(full.range)) }))
         self.levels[d].lead_block_entity_values(x, y, z, values)
         self.levels[d].block_entity_changed(x, y, z)
         match f.with_name(state, String("trial_spawner_state"), String(INACTIVE)) {
@@ -88888,19 +88917,18 @@ fn in_powder_snow(c: Connection) -> bool {
     }
 }
 
-// The place a spawn's entity's data gives it, its `Pos`, `Vec3.CODEC`: three doubles (CAL-458).
+// The place a spawn's entity's data gives it, its `Pos`, `input.read("Pos", Vec3.CODEC)`
+// (CAL-458): `Codec.DOUBLE.listOf()` of a list or an array, which takes numbers of any type, so
+// floats and ints too (CAL-747), then `Util.fixedSize(3)`. `TagValueInput.read` keeps a failed
+// read's partial value, so a list's elements that aren't numbers are passed over, and where
+// three or more numbers are left, it's the first three.
 fn trial_pos(entity: JavaHashMap<String, Tag>) -> (f64, f64, f64)? {
     if not entity.contains("Pos") {
         return none
     }
-    let Tag.List(items) = entity["Pos"] else return none
-    if items.len() != 3 {
+    let at = entity["Pos"].doubles() else return none
+    if at.len() < 3 {
         return none
-    }
-    var at = List<f64>()
-    for item in items {
-        let Tag.Double(v) = item else return none
-        at.push(v)
     }
     return some((at[0], at[1], at[2]))
 }
