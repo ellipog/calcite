@@ -5,7 +5,8 @@ module test.access
 
 import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
-import server.access.{Access, Ban, Named, Refusal, ban_ip, convert_old_users, is_inet_address, list_date, needs_lookups, old_lists_removed, parse_date}
+import auth.services.{Looked}
+import server.access.{Access, Ban, NameLookup, Named, OfflineLookup, Refusal, ban_ip, convert_old_users, is_inet_address, list_date, old_lists_removed, parse_date}
 import server.log.{Entry}
 import std.fs.{is_file, make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.time.{Timestamp}
@@ -55,9 +56,10 @@ fn converts(base: String, noon: i64) {
     }
     // A world as 26.3 has it, its players in `players/data`, has nothing to convert, and goes
     // through.
+    var offline_lookup = OfflineLookup { waits: false }
     var lines = List<Entry>()
-    check("{needs_lookups(folder, some(world.copy()))}", "false")
-    let nothing = convert_old_users(folder, some(world.copy()), 3, noon, mut lines)
+
+    let nothing = convert_old_users(folder, some(world.copy()), 3, noon, mut offline_lookup, mut lines)
     check("{nothing.converted} {nothing.found.len()} {warnings(lines)}", "true 0 ")
 
     put(folder, "banned-players.txt", "# Updated 2010\nNotch|2010-01-01 00:00:00 +0000|Admin|Forever|Hacking\n  jeb_  \n|||\n\n")
@@ -66,9 +68,9 @@ fn converts(base: String, noon: i64) {
     put(folder, "white-list.txt", "Steve\n\nAlex\n")
     put(folder, "whitelist.json", #"[{"uuid": "00000000-0000-0000-0000-000000000009", "name": "Kept"}]"#)
     put(world, "players/Herobrine.dat", "player")
-    check("{needs_lookups(folder, some(world.copy()))}", "true")
+
     lines = List<Entry>()
-    let done = convert_old_users(folder, some(world.copy()), 3, noon, mut lines)
+    let done = convert_old_users(folder, some(world.copy()), 3, noon, mut offline_lookup, mut lines)
     check(warnings(lines), "")
     // The banned players are found in the order Java's `HashMap` keeps their names in, `jeb_` in
     // bucket 9 before `notch` in 10, the rest in their lines' order; the lists read back are in
@@ -95,7 +97,7 @@ fn converts(base: String, noon: i64) {
         check("{name} {is_file("{folder}/{name}")} {is_file("{folder}/{name}.converted")}", "{name} false true")
     }
     check("{is_file("{world}/players/Herobrine.dat")} {is_file("{world}/players/data/{offline("Herobrine").to_string()}.dat")}", "false true")
-    check("{needs_lookups(folder, some(world.copy()))} {old_lists_removed(folder, mut lines)} {warnings(lines)}", "false true ")
+    check("{old_lists_removed(folder, mut lines)} {warnings(lines)}", "true ")
 
     // A list left there stops the server, `areOldUserlistsRemoved`.
     put(folder, "white-list.txt", "")
@@ -249,6 +251,7 @@ fn main() {
     check(warnings(changed.take_warnings()), "")
 
     converts(folder, noon)
+    converts_online(folder, noon)
 
     // Addresses as Guava's `isInetAddress` reads them.
     let addresses = [("10.0.0.1", true), ("255.255.255.255", true), ("256.0.0.1", false), ("01.0.0.1", false), ("1.2.3", false), ("1.2.3.4.5", false),
@@ -260,4 +263,119 @@ fn main() {
 
     remove_dir_all(folder)!
     println("ok")
+}
+
+// Mojang's profiles service as a test has it (CAL-840): the players it knows, by their names in
+// lower case, with their UUIDs and their names as it gives them; whether it's down; the pages it
+// was asked for; and how many times a step waited to be tried again.
+struct FakeProfiles {
+    known: List<(String, Uuid, String)>
+    down: bool = false
+    asked: List<String> = List<String>()
+    waited: i32 = 0
+}
+
+impl NameLookup for FakeProfiles {
+    // As `findProfilesByNames` pages them: a `HashSet`'s order, ten at a time.
+    fn pages(self, names: List<String>) -> List<List<String>> {
+        var set = JavaHashMap<String, bool>()
+        for n in names {
+            if not n.is_empty() {
+                set.insert(n.copy(), true)
+            }
+        }
+        var out = List<List<String>>()
+        var page = List<String>()
+        for (n, _in) in set {
+            page.push(n.copy())
+            if page.len() == 10 {
+                out.push(page)
+                page = List<String>()
+            }
+        }
+        if not page.is_empty() {
+            out.push(page)
+        }
+        return out
+    }
+
+    fn ask(mut self, page: List<String>, lines: mut List<Entry>) -> List<Looked> {
+        self.asked.push(joined(page.copy()))
+        var out = List<Looked>()
+        if self.down {
+            for n in page {
+                out.push(Looked.Failed(n.copy()))
+            }
+            return out
+        }
+        var missing = List<String>()
+        for n in page {
+            var hit = false
+            for (lower, id, named) in self.known {
+                if lower == n.to_lower_root() {
+                    out.push(Looked.Found(id, named.copy()))
+                    hit = true
+                }
+            }
+            if not hit {
+                missing.push(n.copy())
+            }
+        }
+        for n in missing {
+            out.push(Looked.Missing(n.copy()))
+        }
+        return out
+    }
+
+    fn wait(mut self, ns: u64) {
+        if ns > 0 {
+            self.waited += 1
+        }
+    }
+}
+
+// The lists from before 1.7.6 converted where the server authenticates (CAL-840): each player as
+// Mojang's profiles give them, their UUID and their name as found; a name it doesn't know warned
+// of and left out, its player file moved to `unknownplayers`; and with the service down, each
+// step that asks failing three times, five seconds apart, its list left, which stops the server.
+fn converts_online(base: String, noon: i64) {
+    let folder = "{base}/online"
+    let world = "{folder}/world"
+    match make_dir_all("{world}/players") {
+        ok => {},
+        err(_) => panic("can't make {world}"),
+    }
+    let notch = Uuid.parse(String("069a79f4-44e9-4726-a5be-fca90e38aaf5")) ?? panic("uuid")
+    let dinnerbone = Uuid.parse(String("61699b2e-d327-4a01-9f1e-0ea8c3f06bc6")) ?? panic("uuid")
+    put(folder, "banned-players.txt", "Notch|2010-01-01 00:00:00 +0000|Admin|Forever|Hacking\nghost\n")
+    put(folder, "ops.txt", "dinnerbone\n")
+    put(folder, "white-list.txt", "ghost\n")
+    put(world, "players/notch.dat", "player")
+    put(world, "players/ghost.dat", "player")
+    var mojang = FakeProfiles { known: [(String("notch"), notch, String("Notch")), (String("dinnerbone"), dinnerbone, String("Dinnerbone"))] }
+    var lines = List<Entry>()
+    let done = convert_old_users(folder, some(world.copy()), 3, noon, mut mojang, mut lines)
+    check(warnings(lines), "Could not lookup user banlist entry for ghost|Could not lookup user whitelist entry for ghost|Could not lookup user uuid for ghost|")
+    var found = List<String>()
+    for n in done.found {
+        found.push("{n.name}={n.id.to_string()}")
+    }
+    check("{done.converted} {joined(found)} {mojang.waited}", "true Notch={notch.to_string()},Dinnerbone={dinnerbone.to_string()},Notch={notch.to_string()}, 0")
+    lines = List<Entry>()
+    let a = Access.load(folder.copy(), true, mut lines)
+    check("{joined(a.banned_names())} {a.is_banned(notch)} {joined(a.op_names())} {a.level(dinnerbone)} [{joined(a.whitelist_names())}]", "Notch, true Dinnerbone, 3 []")
+    check("{is_file("{world}/players/data/{notch.to_string()}.dat")} {is_file("{world}/unknownplayers/ghost.dat")} {is_file("{world}/players/ghost.dat")}", "true true false")
+    check("{old_lists_removed(folder, mut lines)}", "true")
+
+    // The service down: each name failed, the step tried three times, its list left.
+    put(folder, "banned-players.txt", "Notch\n")
+    var down = FakeProfiles { known: List<(String, Uuid, String)>(), down: true }
+    lines = List<Entry>()
+    let failed = convert_old_users(folder, some(world.copy()), 3, noon, mut down, mut lines)
+    let failing = "Could not lookup user banlist entry for notch|Conversion failed, please try again later|"
+    let retry = "Encountered a problem while converting the user banlist, retrying in a few seconds|"
+    check(warnings(lines), "{failing}{retry}{failing}{retry}{failing}")
+    check("{failed.converted} {down.waited} {is_file("{folder}/banned-players.txt")}", "true 2 true")
+    lines = List<Entry>()
+    check("{old_lists_removed(folder, mut lines)}", "false")
 }

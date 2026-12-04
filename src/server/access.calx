@@ -16,6 +16,7 @@
 module server.access
 
 import auth.profile.{GameProfile}
+import auth.services.{Looked}
 import chat.component.{Component}
 import java.date.{zone_name}
 import java.uuid.{Uuid}
@@ -1097,14 +1098,16 @@ pub struct Converted {
 /// the player files in `world`'s `players` folder named by a player's name, moved to
 /// `players/data` named by their UUID. Each step is tried up to 3 times, 5 seconds apart.
 ///
-/// A player is their offline UUID, `createOfflinePlayerUUID`, as `lookupPlayers` gives it where
-/// the server doesn't authenticate. Where it does, vanilla asks Mojang for each name at once, which
-/// Calcite doesn't, so `needs_lookups` says where it's to be left. A banned player is named in
-/// lower case, as `readOldListFormat` keys the list, and an op or a whitelisted player by the line
-/// as it is. `op_level` is `op-permission-level`, `now` the wall clock. What vanilla logs is put in
+/// Each player is looked up by `lookup`, `lookupPlayers` (CAL-840): their offline UUID where the
+/// server doesn't authenticate, `OfflineLookup`, else Mojang's profiles, and the name found.
+/// A banned player is asked for in lower case, as `readOldListFormat` keys the list, and an op
+/// or a whitelisted player by the line as it is. One not found is warned of, and a player file
+/// of theirs moved to `unknownplayers`; one the services couldn't be asked about, or a banned
+/// player found whom the list doesn't name, stops the step, `ConversionError`, which is tried
+/// again. `op_level` is `op-permission-level`, `now` the wall clock. What vanilla logs is put in
 /// `lines`. A line of a ban list that's only `|`, which leaves `split` nothing and stops vanilla's
 /// server, is passed over.
-pub fn convert_old_users(folder: String, world: String?, op_level: i32, now: i64, lines: mut List<Entry>) -> Converted {
+pub fn convert_old_users<L: NameLookup>(folder: String, world: String?, op_level: i32, now: i64, lookup: mut L, lines: mut List<Entry>) -> Converted {
     var found = List<Named>()
     var any = false
     let steps = [("user banlist", 0), ("ip banlist", 1), ("op list", 2), ("whitelist", 3), ("player save files", 4)]
@@ -1114,14 +1117,15 @@ pub fn convert_old_users(folder: String, world: String?, op_level: i32, now: i64
         while not converted and tries <= 2 {
             if tries > 0 {
                 lines.push(Entry.warn("Encountered a problem while converting the {what}, retrying in a few seconds"))
-                unsafe { thread.sleep(5000000000) }
+                // `waitForRetry`.
+                lookup.wait(5000000000)
             }
             converted = match step {
-                0 => convert_bans(folder, now, mut found, mut lines),
+                0 => convert_bans(folder, now, mut lookup, mut found, mut lines),
                 1 => convert_ip_bans(folder, now, mut lines),
-                2 => convert_names(folder, true, op_level, mut found, mut lines),
-                3 => convert_names(folder, false, op_level, mut found, mut lines),
-                _ => convert_players(world, mut found, mut lines),
+                2 => convert_names(folder, true, op_level, mut lookup, mut found, mut lines),
+                3 => convert_names(folder, false, op_level, mut lookup, mut found, mut lines),
+                _ => convert_players(world, mut lookup, mut found, mut lines),
             }
             tries += 1
         }
@@ -1130,16 +1134,46 @@ pub fn convert_old_users(folder: String, world: String?, op_level: i32, now: i64
     return Converted { converted: any, found: found }
 }
 
-/// Whether converting the lists from before 1.7.6 in `folder`, and the player files in `world`,
-/// would ask Mojang for a player, as `lookupPlayers` asks where the server authenticates
-/// (CAL-705): where there's banned-players.txt, ops.txt or white-list.txt, or a player file in the
-/// `players` folder named by a name.
-pub fn needs_lookups(folder: String, world: String?) -> bool {
-    if is_file("{folder}/banned-players.txt") or is_file("{folder}/ops.txt") or is_file("{folder}/white-list.txt") {
-        return true
+/// How a conversion looks players up by name, `lookupPlayers` (CAL-840).
+pub interface NameLookup {
+    /// The pages `names` is asked for in, each asked for at once, in order, an empty name left out.
+    fn pages(self, names: List<String>) -> List<List<String>>
+    /// What asking for `page` came to, each callback in turn, what it logs put in `lines`.
+    fn ask(mut self, page: List<String>, lines: mut List<Entry>) -> List<Looked>
+    /// Waits `ns` nanoseconds, as a step is tried again after, `waitForRetry`.
+    fn wait(mut self, ns: u64)
+}
+
+/// `lookupPlayers` where the server doesn't authenticate: each name, in order, an empty one left
+/// out, found as itself with its offline UUID, `createOfflinePlayerUUID`.
+pub struct OfflineLookup {
+    pub waits: bool = true
+}
+
+impl NameLookup for OfflineLookup {
+    fn pages(self, names: List<String>) -> List<List<String>> {
+        var page = List<String>()
+        for n in names {
+            if not n.is_empty() {
+                page.push(n.copy())
+            }
+        }
+        return [page]
     }
-    let w = world else return false
-    return not old_player_names("{w}/players").is_empty()
+
+    fn ask(mut self, page: List<String>, lines: mut List<Entry>) -> List<Looked> {
+        var out = List<Looked>()
+        for n in page {
+            out.push(Looked.Found(GameProfile.offline(n.copy()).id, n.copy()))
+        }
+        return out
+    }
+
+    fn wait(mut self, ns: u64) {
+        if self.waits {
+            unsafe { thread.sleep(ns) }
+        }
+    }
 }
 
 /// Whether the lists from before 1.7.6 are gone from `folder`, `areOldUserlistsRemoved`
@@ -1187,9 +1221,10 @@ fn saved_last(into: mut Access, step: i32, lines: mut List<Entry>) -> bool {
     return into.take_warnings().is_empty()
 }
 
-// `convertUserBanlist`: each line's player banned in banned-players.json, named in lower case,
-// with the dates, source and reason the line has.
-fn convert_bans(folder: String, now: i64, found: mut List<Named>, lines: mut List<Entry>) -> bool {
+// `convertUserBanlist`: each line's player, as `lookup` finds them by the name in lower case,
+// banned in banned-players.json, with the dates, source and reason the line has. A player found
+// whom the list doesn't name, or one the services couldn't be asked about, stops it (CAL-840).
+fn convert_bans<L: NameLookup>(folder: String, now: i64, lookup: mut L, found: mut List<Named>, lines: mut List<Entry>) -> bool {
     if not is_file("{folder}/banned-players.txt") {
         return true
     }
@@ -1204,15 +1239,31 @@ fn convert_bans(folder: String, now: i64, found: mut List<Named>, lines: mut Lis
         lines.push(Entry.warn(String("Could not read old user banlist to convert it!")))
         return false
     }
-    // `lookupPlayers`: each name the map has, in its order, but an empty one.
-    for (name, parts) in users {
-        if name.is_empty() {
-            continue
+    // `lookupPlayers` of the names the map has, in its order.
+    var names = List<String>()
+    for (name, _parts) in users {
+        names.push(name.copy())
+    }
+    for page in lookup.pages(names) {
+        for looked in lookup.ask(page, mut lines) {
+            match looked {
+                Looked.Found(id, name) => {
+                    let profile = Named { id: id, name: name.copy() }
+                    found.push(profile.copy())
+                    let parts = users.find(name.to_lower_root()) else {
+                        lines.push(Entry.warn("Could not convert user banlist entry for {name}"))
+                        return conversion_failed(mut lines)
+                    }
+                    into.bans.insert(profile.id.to_string(), old_ban(name, parts.copy(), now))
+                    into.save_bans(true)
+                },
+                Looked.Missing(name) => lines.push(Entry.warn("Could not lookup user banlist entry for {name}")),
+                Looked.Failed(name) => {
+                    lines.push(Entry.warn("Could not lookup user banlist entry for {name}"))
+                    return conversion_failed(mut lines)
+                },
+            }
         }
-        let profile = Named { id: GameProfile.offline(name.copy()).id, name: name.copy() }
-        found.push(profile.copy())
-        into.bans.insert(profile.id.to_string(), old_ban(name, parts, now))
-        into.save_bans(true)
     }
     if not saved_last(mut into, 0, mut lines) {
         lines.push(Entry.warn(String("Could not read old user banlist to convert it!")))
@@ -1220,6 +1271,12 @@ fn convert_bans(folder: String, now: i64, found: mut List<Named>, lines: mut Lis
     }
     rename_old(folder, "banned-players.txt")
     return true
+}
+
+// A `ConversionError` caught: logged, and the step not done.
+fn conversion_failed(lines: mut List<Entry>) -> bool {
+    lines.push(Entry.error(String("Conversion failed, please try again later")))
+    return false
 }
 
 // `convertIpBanlist`: each line's address banned in banned-ips.json, in lower case, with the
@@ -1251,10 +1308,10 @@ fn convert_ip_bans(folder: String, now: i64, lines: mut List<Entry>) -> bool {
     return true
 }
 
-// `convertOpsList` where `ops` says, each line's player an op at `op_level` who doesn't bypass
-// the player limit, else `convertWhiteList`, each line's player on the whitelist: the line as it
-// is, but an empty one.
-fn convert_names(folder: String, ops: bool, op_level: i32, found: mut List<Named>, lines: mut List<Entry>) -> bool {
+// `convertOpsList` where `ops` says, each line's player, as `lookup` finds them by the line as it
+// is, an op at `op_level` who doesn't bypass the player limit, else `convertWhiteList`, each on
+// the whitelist, by the name found. One the services couldn't be asked about stops it (CAL-840).
+fn convert_names<L: NameLookup>(folder: String, ops: bool, op_level: i32, lookup: mut L, found: mut List<Named>, lines: mut List<Entry>) -> bool {
     let old = if ops { "ops.txt" } else { "white-list.txt" }
     if not is_file("{folder}/{old}") {
         return true
@@ -1275,18 +1332,26 @@ fn convert_names(folder: String, ops: bool, op_level: i32, found: mut List<Named
         lines.push(Entry.warn("Could not read old {what} to convert it!"))
         return false
     }
-    for name in names {
-        if name.is_empty() {
-            continue
-        }
-        let profile = Named { id: GameProfile.offline(name.copy()).id, name: name.copy() }
-        found.push(profile.copy())
-        if ops {
-            into.ops.insert(profile.id.to_string(), Op { name: name.copy(), level: op_level, bypass: false })
-            into.save_ops(true)
-        } else {
-            into.whitelist.insert(profile.id.to_string(), name.copy())
-            into.save_whitelist(true)
+    let missed = if ops { "Could not lookup oplist entry for" } else { "Could not lookup user whitelist entry for" }
+    for page in lookup.pages(names) {
+        for looked in lookup.ask(page, mut lines) {
+            match looked {
+                Looked.Found(id, name) => {
+                    found.push(Named { id: id, name: name.copy() })
+                    if ops {
+                        into.ops.insert(id.to_string(), Op { name: name.copy(), level: op_level, bypass: false })
+                        into.save_ops(true)
+                    } else {
+                        into.whitelist.insert(id.to_string(), name.copy())
+                        into.save_whitelist(true)
+                    }
+                },
+                Looked.Missing(name) => lines.push(Entry.warn("{missed} {name}")),
+                Looked.Failed(name) => {
+                    lines.push(Entry.warn("{missed} {name}"))
+                    return conversion_failed(mut lines)
+                },
+            }
         }
     }
     if not saved_last(mut into, if ops { 2 } else { 3 }, mut lines) {
@@ -1298,32 +1363,66 @@ fn convert_names(folder: String, ops: bool, op_level: i32, found: mut List<Named
 }
 
 // `convertPlayers`: each file in `world`'s `players` folder named `NAME.dat`, `.dat` in any case,
-// moved to `players/data` named by the player's UUID, the folder made where it isn't. One that
-// can't be moved fails it, `Conversion failed, please try again later`, the players before it
+// its player as `lookup` finds them by `NAME`; one found moved to `players/data` named by their
+// UUID, one not found warned of and moved to `unknownplayers` as it's named (CAL-840), each
+// folder made where it isn't. The file is the first named as the name found is, in any case,
+// `getFileNameForProfile`. One that can't be moved or found, or a player the services couldn't
+// be asked about, fails it, `Conversion failed, please try again later`, the players before it
 // found and moved.
-fn convert_players(world: String?, found: mut List<Named>, lines: mut List<Entry>) -> bool {
+fn convert_players<L: NameLookup>(world: String?, lookup: mut L, found: mut List<Named>, lines: mut List<Entry>) -> bool {
     let w = world else return true
     let old = "{w}/players"
     if not is_dir(old) {
         return true
     }
-    let data = "{old}/data"
-    for name in old_player_names(old) {
-        found.push(Named { id: GameProfile.offline(name.copy()).id, name: name.copy() })
-        if is_file(data) or (not is_dir(data) and not made_dir(data)) {
-            lines.push(Entry.error(String("Conversion failed, please try again later")))
-            return false
-        }
-        let id = GameProfile.offline(name.copy()).id
-        match rename("{old}/{name}.dat", "{data}/{id.to_string()}.dat") {
-            ok => {},
-            err(_) => {
-                lines.push(Entry.error(String("Conversion failed, please try again later")))
-                return false
-            },
+    let names = old_player_names(old)
+    for page in lookup.pages(names.copy()) {
+        for looked in lookup.ask(page, mut lines) {
+            match looked {
+                Looked.Found(id, name) => {
+                    found.push(Named { id: id, name: name.copy() })
+                    let file = file_named(names, name) else return conversion_failed(mut lines)
+                    if not moved_player(old, "{old}/data", file, id.to_string()) {
+                        return conversion_failed(mut lines)
+                    }
+                },
+                Looked.Missing(name) => {
+                    lines.push(Entry.warn("Could not lookup user uuid for {name}"))
+                    let file = file_named(names, name) else return conversion_failed(mut lines)
+                    if not moved_player(old, "{w}/unknownplayers", file.copy(), file) {
+                        return conversion_failed(mut lines)
+                    }
+                },
+                Looked.Failed(name) => {
+                    lines.push(Entry.warn("Could not lookup user uuid for {name}"))
+                    return conversion_failed(mut lines)
+                },
+            }
         }
     }
     return true
+}
+
+// The first of the player files' `names` that's `name` in any case, `equalsIgnoreCase`.
+fn file_named(names: List<String>, name: String) -> String? {
+    for n in names {
+        if n.to_lower_root() == name.to_lower_root() {
+            return some(n.copy())
+        }
+    }
+    return none
+}
+
+// `movePlayerFile`: `old`'s `from.dat` moved to `folder`'s `to.dat`, the folder made where it
+// isn't, `ensureDirectoryExists`; whether it was.
+fn moved_player(old: String, folder: String, from: String, to: String) -> bool {
+    if is_file(folder) or (not is_dir(folder) and not made_dir(folder)) {
+        return false
+    }
+    return match rename("{old}/{from}.dat", "{folder}/{to}.dat") {
+        ok => true,
+        err(_) => false,
+    }
 }
 
 // Whether the folder `path` was made, with those on the way to it.

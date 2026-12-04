@@ -1,0 +1,139 @@
+/// Tests of `Services.profiles_named`, authlib's `findProfilesByNames` of a page of names
+/// (CAL-840), against a web server on a thread of its own standing in for Mojang's services: the
+/// names asked for in lower case, each player it gives found, the rest missing, and a service
+/// that fails asked three times, each name failed after.
+module test.profiles
+
+import auth.services.{Environment, Looked, Services}
+import server.link.{Link}
+import server.log.{Entry}
+import std.net.{Conn, Event, Net}
+import std.thread.{Task}
+
+fn check(got: String, want: String) {
+    if got != want {
+        panic("got {got}, want {want}")
+    }
+}
+
+// The web server: the discovery document, then for each POST to `/many` the next of `answers`,
+// a status and a body, each request's path and body sent back on `seen`.
+struct Web {
+    net: Net
+    port: u16
+    answers: List<(i32, String)>
+    seen: Sender<String>
+}
+
+impl Task for Web {
+    fn run(own self) {
+        var web = self
+        var conns = List<Conn>()
+        var buffers = List<List<u8>>()
+        var served = 0usize
+        // The discovery document, and each answer.
+        while served < web.answers.len() + 1 {
+            var events = List<Event>()
+            web.net.poll(100, mut events)
+            for e in events {
+                match e {
+                    Event.Accepted(c) => {
+                        conns.push(c)
+                        buffers.push(List<u8>())
+                    },
+                    Event.Received(c) => {
+                        for i in 0..conns.len() {
+                            if conns[i] != c {
+                                continue
+                            }
+                            var got = List<u8>()
+                            _ = web.net.read(c, mut got)
+                            buffers[i].extend(got)
+                            let text = String.from_utf8(buffers[i].copy()) ?? String()
+                            let head_end = text.find("\r\n\r\n") else continue
+                            var length = 0usize
+                            for line in text[..head_end].split("\r\n") {
+                                if line.to_lower_root().starts_with("content-length:") {
+                                    length = usize.parse(line[15..].trim()) ?? 0
+                                }
+                            }
+                            if text.len() < head_end + 4 + length {
+                                continue
+                            }
+                            buffers[i].clear()
+                            let path = text[text.find(" ")! + 1..text.find(" HTTP/")!]
+                            let body = text[head_end + 4..head_end + 4 + length]
+                            web.seen.send("{path} {body}")
+                            if path == "/discovery" {
+                                let many = "http://127.0.0.1:{web.port}/many"
+                                respond(web.net, c, 200, "\{\"environment\":\"test\",\"discovery\":\{\"profiles\":\{\"endpoints\":\{\"getManyByName\":\{\"uri\":\"{many}\"\}\}\}\}\}")
+                            } else {
+                                let (status, answer) = web.answers[served - 1]
+                                respond(web.net, c, status, answer)
+                            }
+                            served += 1
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+}
+
+fn respond(net: Net, c: Conn, status: i32, body: String) {
+    net.write(c, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n{body}".to_bytes())
+    net.close(c)
+}
+
+fn shown(found: List<Looked>) -> String {
+    var out = String()
+    for l in found {
+        match l {
+            Looked.Found(id, name) => out.push_str("found {name} {id.to_string()}|"),
+            Looked.Missing(name) => out.push_str("missing {name}|"),
+            Looked.Failed(name) => out.push_str("failed {name}|"),
+        }
+    }
+    return out
+}
+
+// The page asked of a web server that gives `answers`, and what the server saw, each request.
+fn asked(page: List<String>, answers: List<(i32, String)>) -> (String, String) {
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    var seen = Receiver<String>()
+    let web = Web { net: net, port: port, answers: answers.copy(), seen: seen.sender() }
+    let thread = unsafe { Thread.spawn(web) }
+    var link = Link.live(Net.new()!)
+    var services = Services.new(Environment.from_properties(none, some("http://127.0.0.1:{port}/discovery")))
+    var logs = List<Entry>()
+    services.tick(0, mut logs, mut link)
+    services.settle(0, mut logs, mut link)
+    let found = services.profiles_named(page, mut logs, mut link)
+    thread.join()
+    var requests = String()
+    while let s = seen.next() {
+        requests.push_str("{s}|")
+    }
+    return (shown(found), requests)
+}
+
+fn main() {
+    let notch = "\{\"id\":\"069a79f444e94726a5befca90e38aaf5\",\"name\":\"Notch\"\}"
+    // Found as the service gives them, in its order, then the rest missing.
+    let (found, requests) = asked([String("Ghost"), String("NOTCH")], [(200, "[{notch}]")])
+    check(found, "found Notch 069a79f4-44e9-4726-a5be-fca90e38aaf5|missing Ghost|")
+    check(requests, "/discovery |/many [\"ghost\",\"notch\"]|")
+    // An empty answer finds no one.
+    let (empty, _) = asked([String("Ghost")], [(204, String())])
+    check(empty, "missing Ghost|")
+    // A failure asked again, 750 ms later, then found.
+    let (again, tries) = asked([String("Notch")], [(503, "\{\"error\":\"ServiceUnavailableException\"\}"), (200, "[{notch}]")])
+    check(again, "found Notch 069a79f4-44e9-4726-a5be-fca90e38aaf5|")
+    check(tries, "/discovery |/many [\"notch\"]|/many [\"notch\"]|")
+    // Three failures, what doesn't read among them, fail each name.
+    let (down, _) = asked([String("Notch"), String("Ghost")], [(500, String()), (200, String("[1]")), (503, String())])
+    check(down, "failed Notch|failed Ghost|")
+    println("ok")
+}

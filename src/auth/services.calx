@@ -9,10 +9,11 @@ import auth.session.{Answer, Joined, answer, has_joined_url, joined, undashed}
 import java.uuid.{Uuid}
 import java.base64.{decode}
 import json.gson.{is_text, text_of}
-import json.tree.{Json, Member, get, parse}
+import json.tree.{Json, Member, get, parse, write as write_json}
 import server.link.{Call, Link}
 import server.log.{Entry}
 import std.http.{Header, Response}
+import std.thread
 
 /// The thread vanilla fetches the discovery document and the keys on.
 pub fn discovery_thread() -> String {
@@ -312,6 +313,100 @@ impl Services {
         return some(Asked { call: link.get(url, List<Header>(), TIMEOUT_MS, LIMIT), url: url })
     }
 
+    /// The discovery document's first try waited for, where it's still being fetched, as
+    /// `RetryableFetch`'s supplier waits for it, `ready.join()` (CAL-840), as of `now` nanoseconds,
+    /// through `link`. What it logs goes in `logs`, on the discovery thread.
+    pub fn settle(mut self, now: u64, logs: mut List<Entry>, link: mut Link) {
+        if self.discovery.tried or not self.discovery.running() {
+            return
+        }
+        var lines = List<Entry>()
+        var r = self.discovery.request.pop()!
+        let response: Response? = match link.wait(mut r) {
+            ok(got) => some(got),
+            err(_) => none,
+        }
+        let a = answer(response, self.discovery.url, mut lines)
+        self.discovered(a, now, mut lines)
+        for e in lines {
+            logs.push(Entry { level: e.level, message: e.message.copy(), thread: some(discovery_thread()), look: e.look.copy() })
+        }
+    }
+
+    /// `findProfilesByNames` of one page of names, `request`, up to ten (CAL-840): the profiles
+    /// service's `getManyByName` asked for them in lower case, through `link`, each player it
+    /// gives found, in its order, then each name it didn't give missing, `ProfileNotFoundException`,
+    /// with 100 ms waited after; where it can't be asked, fails or gives what doesn't read, asked
+    /// again 750 ms later, and after the third such try each name failed. What `getUrl` warns goes
+    /// in `logs`.
+    pub fn profiles_named(self, request: List<String>, logs: mut List<Entry>, link: mut Link) -> List<Looked> {
+        var lowered = List<Json>()
+        for name in request {
+            lowered.push(Json.Str(name.to_lower_root()))
+        }
+        var body = List<u8>()
+        write_json(mut body, Json.Array(lowered))
+        var fails = 0
+        loop {
+            if let found = self.many_named(body, mut logs, mut link) {
+                var out = List<Looked>()
+                var received = List<String>()
+                for (id, named) in found {
+                    received.push(named.to_lower_root())
+                    out.push(Looked.Found(id, named.copy()))
+                }
+                for name in request {
+                    if not received.contains(name.to_lower_root()) {
+                        out.push(Looked.Missing(name.copy()))
+                    }
+                }
+                unsafe { thread.sleep(100000000) }
+                return out
+            }
+            fails += 1
+            if fails == 3 {
+                var out = List<Looked>()
+                for name in request {
+                    out.push(Looked.Failed(name.copy()))
+                }
+                return out
+            }
+            unsafe { thread.sleep(750000000) }
+        }
+    }
+
+    // One try of `getManyByName` with the JSON `body`: the players it gives, each a `NameAndId`
+    // with its UUID undashed, none for an empty answer, or `none` for a `MinecraftClientException`.
+    fn many_named(self, body: List<u8>, logs: mut List<Entry>, link: mut Link) -> List<(Uuid, String)>? {
+        let url = self.url("PROFILES", "getManyByName", mut logs) else return none
+        let headers: List<Header> = [Header { name: String("Content-Type"), value: String("application/json; charset=utf-8") }]
+        var call = link.post(url, headers, body.copy(), TIMEOUT_MS, LIMIT)
+        let response: Response? = match link.wait(mut call) {
+            ok(got) => some(got),
+            err(_) => none,
+        }
+        let text = match answer(response, url, mut logs) {
+            Answer.Body(t) => t.copy(),
+            Answer.Empty => return some(List<(Uuid, String)>()),
+            Answer.Failed(_) => return none,
+        }
+        var out = List<(Uuid, String)>()
+        match parse(text) {
+            some(Json.Array(items)) => {
+                for item in items {
+                    let Json.Object(members) = item else return none
+                    let id = text_of(get(members, "id")) else return none
+                    let named = text_of(get(members, "name")) else return none
+                    let uuid = Uuid.parse(undashed(id)) else return none
+                    out.push((uuid, named))
+                }
+            },
+            some(Json.Null) => {},
+            _ => return none,
+        }
+        return some(out)
+    }
+
     // The URL of a service's endpoint, as `getUrl` gives it from the discovery document, or
     // `none`, with authlib's warning, if it has none.
     fn url(self, service: String, key: String, logs: mut List<Entry>) -> String? {
@@ -571,4 +666,14 @@ pub fn profile_answer(id: Uuid, asked: mut Asked, logs: mut List<Entry>, link: m
             none
         },
     }
+}
+
+/// What looking a player up by name came to, as authlib's `ProfileLookupCallback` hears it
+/// (CAL-840): found, their UUID and their name as it was found, `onProfileLookupSucceeded`;
+/// missing, as no such player is, a `ProfileNotFoundException`; or failed, as the services couldn't
+/// be asked.
+pub enum Looked {
+    Found(Uuid, String)
+    Missing(String)
+    Failed(String)
 }
