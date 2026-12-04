@@ -1125,6 +1125,7 @@ The `rider-effects` configuration is `end`'s world: the bot rides a tame horse w
 The `spectator-portals` configuration is `end`'s world: the bot, a spectator, uses a nether portal with no portal in the Nether to lead to, and is told `spectator.cannot_teleport`; then a portal's built in the Nether and the bot uses it again and is taken there (CAL-734). The Nether's chunks differ after the trip, as every Nether arrival does.
 
 The `broadcast-riders` configuration is `end`'s world at an `entity-broadcast-range-percentage` of 10: an item, seen from 9.6 blocks, summoned 12 blocks south with a pig riding it, seen from 16. The item's seen as it's added, by the pig's range (CAL-742).
+The `hurt-wards` configuration is `end`'s world with a pack of `rig:breach`, a weapon's whose `armor_effectiveness` draws a `random_chance`, and `rig:guard`, armor's whose `damage_protection` draws one, taped (CAL-807, CAL-805). The bot hits a tame horse in iron horse armor of unbreaking III four times with a sword of `rig:breach`, the last twice in a tick, the second refused by its cooldown; then a zombie in a chestplate of `rig:guard` stands on magma for 5 seconds. Inside each hurt the armor's unbreaking draws, then breach's requirement, then guard's, as `actuallyHurt` draws them, and the refused hit draws neither.
 
 ## The round trip
 
