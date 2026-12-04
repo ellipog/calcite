@@ -108,7 +108,7 @@ import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
 import world.clocks.{saved_id as clocks_id}
 import world.chunk.{MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
-import world.collision.{Aabb, CollisionBlocks, CollisionStates, scaled_eye_height, scaled_pose_box, scaled_pose_size}
+import world.collision.{Aabb, CollisionBlocks, CollisionStates, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.entities.{BOATS, body_looted, dismounts_underwater, CARTS, HANGING, Related, Entities, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, across_enough, bool_or, insecure_uuid, int_or, on_pos_of, push_between, rotated_delta, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
@@ -5167,6 +5167,13 @@ impl Network {
         // The `debug` profiler and the `perf` recording start where they're due, as the main
         // loop starts them before the tick (CAL-363).
         self.profilers_start()
+        // What the chunk workers and light handed back while the tick waited is run on the main
+        // thread before it starts, as vanilla's `pollTask` runs every task queued before its tick
+        // (D1166): a chunk that came to be full meanwhile is promoted, `updateChunkStatus`, and
+        // what its generation made comes into its level and pairs with who sees it, as an End
+        // spike's crystal does with a player who's just arrived, before the tick's chunk map
+        // sends its first move and the player's tick its advancements (CAL-762).
+        self.settle_between()
         // The tick starts, where vanilla's main-thread executor doesn't run: a chunk that comes
         // to a ticking level ticks from the pass after it (D447). What light's told in the tick
         // waits for its end, as vanilla's light work waits for a `pollTask` (CAL-183), which the
@@ -7824,20 +7831,39 @@ impl Network {
     // world as themselves, not through a camera (CAL-358), and no one else sees a spectator.
     // Coming to see them, the viewer's sent them, `addPairing`.
     fn player_seen(mut self, tr: mut Tracker, target: Connection, viewer: mut Connection) {
+        let riding = self.riding_of(target)
+        self.player_seen_riding(mut tr, target, mut viewer, riding)
+    }
+
+    // `player_seen`, with what the player `target` rides and all that rides it, `riding`, given,
+    // for where their level's entities are lent out (CAL-758).
+    fn player_seen_riding(mut self, tr: mut Tracker, target: Connection, viewer: mut Connection, riding: (i32, List<i32>)?) {
         if viewer.player.entity_id == target.player.entity_id {
             return
         }
         let shown = if viewer.player.mode == GameType.Spectator { target.player.camera == none } else { target.player.mode != GameType.Spectator }
         if self.comes_to_see_if(mut tr, tracked_body(target), mut viewer, shown) {
-            self.pair_player(mut viewer, tr, target)
+            self.pair_player(mut viewer, tr, target, riding)
         }
+    }
+
+    // What the player `con` rides and what rides it, in order, `getPassengers`, where they ride
+    // something and their level's entities aren't lent out (CAL-758).
+    fn riding_of(self, con: Connection) -> (i32, List<i32>)? {
+        let d = con.player.dim
+        if con.player.vehicle == none or d >= self.entities.len() {
+            return none
+        }
+        let es = self.entities[d] else return none
+        return rides_in(es.list, con)
     }
 
     // `addPairing` of the player `target` (CAL-174), as a living entity's: their `add_entity`
     // from their tracker, of the player type; their values as they were last sent, where any
-    // aren't their defaults; their attributes that are sent to clients; and what they hold and
-    // wear, by slot, `getItemBySlot`.
-    fn pair_player(mut self, con: mut Connection, tr: Tracker, target: Connection) {
+    // aren't their defaults; their attributes that are sent to clients; what they hold and
+    // wear, by slot, `getItemBySlot`; and, where they ride something, `riding`, what rides it,
+    // `isPassenger`'s `ClientboundSetPassengersPacket` of their vehicle (CAL-758).
+    fn pair_player(mut self, con: mut Connection, tr: Tracker, target: Connection, riding: (i32, List<i32>)?) {
         let id = target.player.entity_id
         let kind = self.entity_type("minecraft:player")
         let body = tr.add_entity_body(tracked_body(target), kind)
@@ -7858,6 +7884,9 @@ impl Network {
         }
         if not worn.is_empty() {
             self.send(mut con, ClientboundSetEquipment { entity_id: id, slots: WornSlots { slots: worn } }, State.Play)
+        }
+        if let (vehicle, riders) = riding {
+            self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: riders.copy() }, State.Play)
         }
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
     }
@@ -35875,15 +35904,16 @@ impl Network {
             if player {
                 if id == con.player.entity_id {
                     if mine {
+                        let riding = rides_in(es.list, con)
                         for slot in self.level_slots(d) {
                             var viewer = self.connections[slot].take() else continue
-                            self.player_seen(mut tr, con, mut viewer)
+                            self.player_seen_riding(mut tr, con, mut viewer, riding.copy())
                             self.connections[slot] = some(viewer)
                         }
                     }
                 } else if let slot = self.slot_of_entity(id) {
                     if let target = self.connections[slot].take() {
-                        self.player_seen(mut tr, target, mut con)
+                        self.player_seen_riding(mut tr, target, mut con, rides_in(es.list, target))
                         self.connections[slot] = some(target)
                     }
                 }
@@ -77651,8 +77681,9 @@ impl Network {
         }
         // Their eyes in water as the look at their box finds them, `eyesInside` (D444): in its
         // loop, once `hasFluidAndLoaded` has asked for the chunks about them without loading
-        // them, so its reads of their own chunk find it in the chunk cache (CAL-542).
-        let eyes = (i32.saturate(con.player.x.floor()), con.player.y + scaled_eye_height(pose, con.player.scale), i32.saturate(con.player.z.floor()))
+        // them, so its reads of their own chunk find it in the chunk cache (CAL-542). Their box
+        // and eyes are as their scale has them (CAL-787).
+        let eyes = eyes_at(pose, con.player.scale, con.player.x, con.player.y, con.player.z)
         let r = if none_seen { InFluids() } else { fluids_seen_in(f, t.flow, self.levels[d], b, inner, flying, some(eyes)) }
         con.player.eye_in_water = r.water_eyes
         let wet = r.water > 0.0
@@ -88412,6 +88443,17 @@ fn body_of(con: mut Connection, lf: LivingFacts, portal: bool) -> Living {
     l.sprinting = sprints(con)
     l.swimming = swimming(con)
     return l
+}
+
+// What the player `con` rides, of `list`, and what rides it, in order, for a pairing of them to
+// send (CAL-758); none where they ride nothing or it isn't there.
+fn rides_in(list: Entities, con: Connection) -> (i32, List<i32>)? {
+    let vehicle = con.player.vehicle else return none
+    let riders = list.passengers_of(vehicle)
+    if riders.is_empty() {
+        return none
+    }
+    return some((vehicle, riders))
 }
 
 // `PowderSnowBlock.canEntityWalkOnPowderSnow` of the player (D698): in leather boots, as worn in
