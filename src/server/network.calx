@@ -2096,6 +2096,14 @@ fn held_stacks(items: ItemCodecs, stack: Tag, name: str) -> List<Tag> {
     return out
 }
 
+// Whether what's shown is a game event, `Shown.GameEvent` (CAL-858).
+fn is_game_event(s: Shown) -> bool {
+    return match s {
+        Shown.GameEvent(_) => true,
+        _ => false,
+    }
+}
+
 // Whether what's shown is a shulker's split, `Shown.ShulkerSplit`.
 fn is_split(s: Shown) -> bool {
     return match s {
@@ -6709,6 +6717,31 @@ impl Network {
             self.debug_listener_radii(d, id, radii)
         }
         return self.take_entities(d)
+    }
+
+    // The listeners of the level `d` whose entity's own move in the tick just done, `shown`, each
+    // shown by `shown_by`, put them somewhere else (CAL-858): each heard from where it was before
+    // the tick, as `before` has it, till its move's `ListenerAt` comes. Each one's place now,
+    // `follow_listeners`', for after all it showed.
+    fn listeners_held(mut self, d: usize, before: List<EntityListener>, shown_by: List<i32>, shown: List<Shown>) -> List<(i32, (f64, f64, f64))> {
+        var held = List<(i32, (f64, f64, f64))>()
+        var seen = List<i32>()
+        for j in 0..shown.len() {
+            let Shown.ListenerAt(_) = shown[j] else continue
+            let id = shown_by[j]
+            if seen.contains(id) {
+                continue
+            }
+            seen.push(id)
+            let now = self.levels[d].listener_place(id) else continue
+            for l in before {
+                if l.id == id {
+                    self.levels[d].listener_at(id, (l.x, l.y, l.z))
+                    held.push((id, now))
+                }
+            }
+        }
+        return held
     }
 
     // The radius of each listener of the entity `id` of the level `d`, `radii`, registered again,
@@ -20204,12 +20237,18 @@ impl Network {
             return (false, false)
         }
         // Its listeners, and its riders', where they are now, for what it showed (CAL-766).
+        let heard_before = self.levels[d].listening.copy()
         es = self.follow_listeners(d, es, ticking)
         let after = es.list.gone_after.copy()
         let gone = es.list.take_gone()
         let shown_by = es.list.shown_by.copy()
         let shown_after = es.list.shown_after.copy()
         let shown = es.list.take_shown()
+        // Each listener that moved itself in the tick hears what was made before its move from
+        // where it was, and what came after from where its move showed it went,
+        // `EntityPositionSource` read as each game event comes (CAL-858); where it is now once
+        // all of it is done.
+        let held = self.listeners_held(d, heard_before, shown_by.copy(), shown.copy())
         var attacked = false
         for w in shown {
             match w {
@@ -20250,6 +20289,9 @@ impl Network {
             k = self.play_until(d, sounds, k, shown_after[n])
             es = self.show(es, d, shown_by[n], shown[n])
             n += 1
+        }
+        for (id, now) in held {
+            self.levels[d].listener_at(id, now)
         }
         if let lent = self.living_facts.take() {
             if let wearing = self.items.take() {
@@ -22081,6 +22123,9 @@ impl Network {
                 self.debug_listener_radii(d, id, radii.copy())
                 return self.take_entities(d)
             },
+            // Where its listeners hear from after its own move, for the game events it made after
+            // it (CAL-858).
+            Shown.ListenerAt(at) => self.levels[d].listener_at(id, at),
             // A point of interest a behavior of its told the debug view `pois` of, `updatePoi`
             // (CAL-604).
             Shown.PoiTold(pos) => self.levels[d].debug_poi_told(pos),
@@ -31390,6 +31435,24 @@ impl Network {
         self.wear_body_now(d, wearers, mut mob, items)
         self.items = some(items)
         self.living_facts = some(lf)
+        // The game events of its hurt, its `ENTITY_DAMAGE` and what follows it, posted as the
+        // hurt comes, `gameEvent` in `hurtServer`, not on its next tick: within the tick of what
+        // hurt it, a listener there hears it from where it is then (CAL-858).
+        var posted = List<Shown>()
+        var rest = List<Shown>()
+        var rest_after = List<usize>()
+        for n in 0..mob.living.shown.len() {
+            if n >= shown_before and is_game_event(mob.living.shown[n]) {
+                posted.push(mob.living.shown[n].copy())
+            } else {
+                rest.push(mob.living.shown[n].copy())
+                rest_after.push(mob.living.shown_after[n])
+            }
+        }
+        if not posted.is_empty() {
+            mob.living.shown = rest
+            mob.living.shown_after = rest_after
+        }
         // The silverfish its infested effect let out, as `hurtServer` ends, `onMobHurt`, shown
         // now rather than with the rest of what it shows on its tick (CAL-274); and a creaking's
         // heart hurt, `creakingHurt`, in turn with its sounds, as `hurtServer` has it (CAL-412);
@@ -31464,6 +31527,9 @@ impl Network {
             for w in infested {
                 all = self.show(all, d, target, w)
             }
+        }
+        for w in posted {
+            all = self.show(all, d, target, w)
         }
         if dodged {
             // An enderman's dodge, after a thrown potion of water's hurt where that hurt it,
