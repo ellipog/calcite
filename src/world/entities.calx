@@ -35,6 +35,7 @@ import registry.components.{ItemCodecs}
 import world.arrow.{Arrow, BlockStruck, OwnerView, Target}
 import world.attributes.{Attributes, Wearing, attribute_id, slot_names}
 import world.body.{Body, BodyFacts, EntitySound, push_between}
+import server.log.{Entry}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource}
 import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
@@ -2061,18 +2062,8 @@ impl Entities {
                 (named, true)
             },
         }
-        var tags = List<String>()
-        if b.extras.contains("Tags") {
-            if let Tag.List(items) = b.extras["Tags"] {
-                for t in items {
-                    if let Tag.Str(s) = t {
-                        tags.push(s.copy())
-                    }
-                }
-            }
-        }
         let name: Tag? = if b.extras.contains("CustomName") { some(b.extras["CustomName"].copy()) } else { none }
-        return some(Picking { id: id, kind: kind, uuid: b.uuid, x: b.x, y: b.y, z: b.z, x_rot: b.x_rot, y_rot: b.y_rot, bounds: box_of(e), eyes: b.eyes, alive: alive, tags: tags, name: name })
+        return some(Picking { id: id, kind: kind, uuid: b.uuid, x: b.x, y: b.y, z: b.z, x_rot: b.x_rot, y_rot: b.y_rot, bounds: box_of(e), eyes: b.eyes, alive: alive, tags: tags_in(b), name: name })
     }
 
     /// The entity here of the UUID `uuid`, which isn't a player, by its ID, where it isn't gone,
@@ -2343,6 +2334,10 @@ impl Entities {
     /// What the entity `id`, which must be here, is saved as, `saveAsPassenger`, with what rides
     /// it, here, each so in turn, `Passengers` (D708).
     pub fn saved(self, id: i32) -> Tag {
+        // An ender dragon's part's, which nothing rides here (CAL-892).
+        if not self.at.contains(id) {
+            return self.part_saved(id, true) ?? Tag.Compound(JavaHashMap<String, Tag>())
+        }
         let own_tag = self.saved_alone(id)
         let riders = self.passengers_of(id)
         if riders.is_empty() {
@@ -2524,6 +2519,9 @@ impl Entities {
     /// What the entity `id` saves as `saveWithoutId` writes it, without its type, which is never put
     /// in, so its compound grows as vanilla's does (CAL-315); none where it isn't here.
     pub fn saved_without_id(mut self, id: i32) -> Tag? {
+        if not self.at.contains(id) {
+            return self.part_saved(id, false)
+        }
         var b = self.body_at(id) else return none
         b.without_id = true
         self.put_body(id, b)
@@ -5704,7 +5702,9 @@ impl Entities {
     /// `addTag` or `removeTag` of the entity `id`, not a player (CAL-165), by `tag_change`. Whether
     /// it changed.
     pub fn change_tag(mut self, id: i32, name: String, add: bool) -> bool {
-        var b = self.body_at(id) else return false
+        // An ender dragon's part's own, `addTag` on it (CAL-892).
+        let is_part = not self.at.contains(id) and self.part_of(id) != none
+        var b = (if is_part { self.part_body(id) } else { self.body_at(id) }) else return false
         if b.removed {
             return false
         }
@@ -5717,7 +5717,11 @@ impl Entities {
             some(t) => b.extras.insert(String("Tags"), t),
             none => _ = b.extras.remove("Tags"),
         }
-        self.put_body(id, b)
+        if is_part {
+            self.put_part_body(id, b)
+        } else {
+            self.put_body(id, b)
+        }
         return true
     }
 
@@ -6146,6 +6150,16 @@ impl Entities {
     /// 90 of level, its head turned with it, its turns before them the same; or toward `look`,
     /// from its feet or its eyes, `Entity.lookAt`. Whether there's one to turn.
     pub fn command_turn(mut self, id: i32, turn: (f32, bool, f32, bool)?, look: (f64, f64, f64, bool)?) -> bool {
+        // An ender dragon's part, turned as what isn't living is (CAL-892).
+        if not self.at.contains(id) {
+            var pb = self.part_body(id) else return false
+            if pb.removed {
+                return false
+            }
+            turn_unliving(mut pb, turn, look)
+            self.put_part_body(id, pb)
+            return true
+        }
         let b = self.body_at(id) else return false
         if b.removed {
             return false
@@ -6165,17 +6179,7 @@ impl Entities {
             },
             other => {
                 var body = body_of(other)
-                if let (y_rot, y_relative, x_rot, x_relative) = turn {
-                    let (y, x) = forced_turn(body.y_rot, body.x_rot, y_rot, y_relative, x_rot, x_relative)
-                    body.y_rot = y
-                    body.x_rot = x
-                }
-                if let at = look {
-                    let (px, py, pz, eyes) = at
-                    let (pitch, yaw) = look_angles(body, px, py, pz, eyes)
-                    body.x_rot = (pitch % 360.0f32).max(-90.0f32).min(90.0f32)
-                    body.y_rot = yaw
-                }
+                turn_unliving(mut body, turn, look)
                 with_body(other, body)
             },
         })
@@ -6648,9 +6652,8 @@ impl Entities {
 
     /// The ender dragon part `id` as a selector tests it, where it's here (CAL-786): of its
     /// dragon's type, as `EnderDragonPart`'s constructor gives it, where it is, its box its own,
-    /// turned nowhere, as nothing turns it, its eyes `EntityDimensions.scalable`'s, 0.85 of its
-    /// height up, alive till it's killed, with no tags and no name. Its UUID, which vanilla draws
-    /// from a random of its own, is none here, 0.
+    /// its eyes `EntityDimensions.scalable`'s, 0.85 of its height up, alive till it's killed; with
+    /// the UUID, turn, tags and name of its entity, `part_body` (CAL-892).
     pub fn part_picking(self, id: i32) -> Picking? {
         let (owner, i) = self.part_of(id) else return none
         let slot = self.all[self.at[owner]] else return none
@@ -6659,13 +6662,38 @@ impl Entities {
         if m.living.body.removed {
             return none
         }
-        let (x, y, z) = dr.parts[i]
-        let (_, h) = part_size(i)
-        return some(Picking { id: id, kind: String("minecraft:ender_dragon"), uuid: (0i64, 0i64), x: x, y: y, z: z, x_rot: 0.0f32, y_rot: 0.0f32, bounds: dr.boxed(i), eyes: h * 0.85f32, alive: not dr.part_killed(i), tags: List<String>(), name: none })
+        let b = dr.part_body(id, i)
+        let name: Tag? = if b.extras.contains("CustomName") { some(b.extras["CustomName"].copy()) } else { none }
+        return some(Picking { id: id, kind: String("minecraft:ender_dragon"), uuid: b.uuid, x: b.x, y: b.y, z: b.z, x_rot: b.x_rot, y_rot: b.y_rot, bounds: dr.boxed(i), eyes: b.eyes, alive: not dr.part_killed(i), tags: tags_in(b), name: name })
+    }
+
+    /// The entity of the ender dragon part `id`, `EnderDragonPart`'s, as `Dragon.part_body` has it,
+    /// where it's here (CAL-892).
+    pub fn part_body(self, id: i32) -> Body? {
+        let (owner, i) = self.part_of(id) else return none
+        let slot = self.all[self.at[owner]] else return none
+        let Entity.Mob(m) = slot else return none
+        let dr = m.dragon else return none
+        return some(dr.part_body(id, i))
+    }
+
+    /// The entity of the ender dragon part `id` made `b`, where it's here, as `Dragon.set_part_body`
+    /// puts it (CAL-892).
+    pub fn put_part_body(mut self, id: i32, b: own Body) {
+        let (owner, i) = self.part_of(id) else return
+        let lent = self.lend_mob(owner) else return
+        var m = lent
+        if let had = m.dragon.take() {
+            var dr = had
+            dr.set_part_body(id, i, b)
+            m.dragon = some(dr)
+        }
+        self.give_back_mob(m)
     }
 
     /// The ender dragon part `id` killed by a command, `Entity.kill`'s `remove(KILLED)`, no longer
-    /// alive (CAL-786); where it is then, for its `ENTITY_DIE`, none where it's no part here.
+    /// alive (CAL-786), or taken into another level, `removeAfterChangingDimensions` (CAL-892);
+    /// where it is then, for its `ENTITY_DIE`, none where it's no part here.
     pub fn kill_part(mut self, id: i32) -> (f64, f64, f64)? {
         let (owner, i) = self.part_of(id) else return none
         let lent = self.lend_mob(owner) else return none
@@ -6681,24 +6709,58 @@ impl Entities {
         return at
     }
 
-    /// The ender dragon part `id` put at x, y, z, as a teleport in its level puts it, `setPos`,
-    /// till its dragon's next tick puts it back by it, `tickPart` (CAL-786).
-    pub fn put_part(mut self, id: i32, x: f64, y: f64, z: f64) {
-        let (owner, i) = self.part_of(id) else return
-        let lent = self.lend_mob(owner) else return
-        var m = lent
-        if let had = m.dragon.take() {
-            var dr = had
-            dr.parts[i] = (x, y, z)
-            m.dragon = some(dr)
+    /// The ender dragon part `id` teleported within its level (CAL-786), as `command_take` takes
+    /// what isn't living, `teleportSetPosition`: to x, y, z turned `y_rot`, `x_rot`, each the change
+    /// from its own along what `relatives` makes relative, then toward `look` from its feet or eyes,
+    /// `lookAt`, its fall stopped and on the ground, as `performTeleport` has it (CAL-892). Its
+    /// dragon's next tick puts it back by it, `tickPart`. False where it's gone.
+    pub fn take_part(mut self, id: i32, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: (f64, f64, f64, bool)?) -> bool {
+        var b = self.part_body(id) else return false
+        if b.removed {
+            return false
         }
-        self.give_back_mob(m)
+        b.teleport_set(x, y, z, relatives, y_rot, x_rot)
+        if let at = look {
+            let (px, py, pz, eyes) = at
+            let (pitch, yaw) = look_angles(b, px, py, pz, eyes)
+            b.x_rot = (pitch % 360.0f32).max(-90.0f32).min(90.0f32)
+            b.y_rot = yaw
+        }
+        b.vy = b.vy * 0.0
+        b.on_ground = true
+        self.put_part_body(id, b)
+        return true
+    }
+
+    /// What the ender dragon part `id` saves, `saveWithoutId`, with its type first where `with_id`,
+    /// `saveAsPassenger`'s (CAL-892): `Entity`'s alone, as its `addAdditionalSaveData` saves
+    /// nothing; none where it's no part here.
+    pub fn part_saved(self, id: i32, with_id: bool) -> Tag? {
+        var b = self.part_body(id) else return none
+        b.without_id = not with_id
+        var t = JavaHashMap<String, Tag>()
+        b.save_into(mut t, "minecraft:ender_dragon")
+        return some(Tag.Compound(t))
+    }
+
+    /// `Entity.load` of `tag` onto the ender dragon part `id`, as `data` sets it, its UUID put back
+    /// after, `EntityDataAccessor.setData` (CAL-892): its `readAdditionalSaveData` reads nothing.
+    /// False where `load` throws, as `Body.load_from` has it.
+    pub fn load_part(mut self, id: i32, tag: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> bool {
+        var b = self.part_body(id) else return true
+        let kept = b.uuid
+        let read = b.load_from(tag, mut lines)
+        b.uuid = kept
+        if read {
+            self.put_part_body(id, b)
+        }
+        return read
     }
 
     /// The ender dragon part `id` as an entity predicate reads it, where it's here (CAL-751): of
     /// its dragon's type, as `EnderDragonPart`'s constructor gives it, where it is, not living, so
-    /// with no effects, and with nothing it rides, nothing riding it, no target, no tags and no
-    /// team. It never ticks, so it's never on the ground, in water or moved, and its type is fire
+    /// with no effects, and with nothing it rides, nothing riding it, no target and no team, its
+    /// tags its entity's (CAL-892). It never ticks, so it's never on the ground, in water or moved, and its type is fire
     /// immune, so it's never on fire, `isOnFire`.
     pub fn part_looted(self, id: i32) -> LootEntity? {
         let (owner, i) = self.part_of(id) else return none
@@ -6706,7 +6768,7 @@ impl Entities {
         let Entity.Mob(m) = slot else return none
         let dr = m.dragon else return none
         let (x, y, z) = dr.parts[i]
-        return some(LootEntity { kind: String("minecraft:ender_dragon"), living: false, id: some(id), at: some((x, y, z)), name_known: true, in_water: some(false), fall_flying: some(false), sneaking: some(false), sprinting: some(false), swimming: some(false), effects: some(List<(String, i32, i32, bool, bool)>()), tags: some(List<String>()), team_known: true, passengers: some(List<LootEntity>()), target: some(List<LootEntity>()), vehicle: some(List<LootEntity>()) })
+        return some(LootEntity { kind: String("minecraft:ender_dragon"), living: false, id: some(id), at: some((x, y, z)), name_known: true, in_water: some(false), fall_flying: some(false), sneaking: some(false), sprinting: some(false), swimming: some(false), effects: some(List<(String, i32, i32, bool, bool)>()), tags: some(tags_in(dr.part_body(id, i))), team_known: true, passengers: some(List<LootEntity>()), target: some(List<LootEntity>()), vehicle: some(List<LootEntity>()) })
     }
 
     /// The armor stands and mobs whose boxes meet `b`, but `except`, as `getEntitiesOfClass` finds
@@ -14896,6 +14958,37 @@ pub fn forced_turn(own_y_rot: f32, own_x_rot: f32, y_rot: f32, y_relative: bool,
 // The pitch and yaw `Entity.lookAt` turns `b` to, to look at `px`, `py`, `pz` from its feet or its
 // eyes, `eyes`, `EntityAnchorArgument.Anchor.apply` (CAL-165), each wrapped, `Mth.wrapDegrees`, its
 // radians made degrees by `RAD_TO_DEG` as vanilla folds it, not by 180 over pi in doubles.
+// What isn't living, `b`, turned as `command_turn` turns it: by `turn`, `forceSetRotation`, or
+// toward `look`, `Entity.lookAt`.
+fn turn_unliving(b: mut Body, turn: (f32, bool, f32, bool)?, look: (f64, f64, f64, bool)?) {
+    if let (y_rot, y_relative, x_rot, x_relative) = turn {
+        let (y, x) = forced_turn(b.y_rot, b.x_rot, y_rot, y_relative, x_rot, x_relative)
+        b.y_rot = y
+        b.x_rot = x
+    }
+    if let at = look {
+        let (px, py, pz, eyes) = at
+        let (pitch, yaw) = look_angles(b, px, py, pz, eyes)
+        b.x_rot = (pitch % 360.0f32).max(-90.0f32).min(90.0f32)
+        b.y_rot = yaw
+    }
+}
+
+// The tags of `b`, `getTags`, as its `Tags` holds them.
+fn tags_in(b: Body) -> List<String> {
+    var tags = List<String>()
+    if b.extras.contains("Tags") {
+        if let Tag.List(items) = b.extras["Tags"] {
+            for t in items {
+                if let Tag.Str(s) = t {
+                    tags.push(s.copy())
+                }
+            }
+        }
+    }
+    return tags
+}
+
 fn look_angles(b: Body, px: f64, py: f64, pz: f64, eyes: bool) -> (f32, f32) {
     let xd = px - b.x
     let yd = py - (b.y + (if eyes { f64(b.eyes) } else { 0.0 }))
