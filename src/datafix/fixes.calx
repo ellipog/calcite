@@ -17,7 +17,7 @@ import datafix.particle.{unflatten_particle}
 import datafix.text.{empty_component, fix_text, hover_typed, legacy_hovers, reads_whole, strictly_valid, text_json, translate_json, translation_of, unflatten}
 import datafix.trial.{config_in_registry, move_to_config}
 import datafix.typed_fields.{block_entity_span, entity_fields, entity_ids, entity_span, entity_tree_fields, list_fields, map_fields, map_list_fields, player_fields}
-import datafix.util.{block_pos, bool_or, dye_color, inline_block_pos, int_or, namespaced, rename, rename_block_pos, stream_of, string_at, take_compound, take_list}
+import datafix.util.{block_pos, bool_or, copied_as, copied_with, copied_without, copy_map, dye_color, inline_block_pos, int_or, keys_of, namespaced, rename, rename_block_pos, stream_of, string_at, take_compound, take_list}
 import java.number.{parse_int}
 import java.text.{java_trim}
 import nbt.tag.{Tag}
@@ -744,6 +744,7 @@ pub fn upgrade_player_to(given: own JavaHashMap<String, Tag>, version: i32, to: 
             c = stripped
         }
     }
+    copy_map(mut c)
     return Upgrade.Fixed(c)
 }
 
@@ -879,7 +880,7 @@ fn player_parts(r: mut Run, c: mut JavaHashMap<String, Tag>) -> usize {
                         }
                     }
                     r.errors = unwritten
-                    Tag.Compound(ec)
+                    Tag.Compound(written_last_first(ec, equipment_slots()))
                 },
                 other => other,
             })
@@ -942,7 +943,9 @@ fn player_rule(r: mut Run, c: mut JavaHashMap<String, Tag>) {
     } else if k == 43140 {
         inline_block_pos(mut c, "SleepingX", "SleepingY", "SleepingZ", "sleeping_pos")
         player_respawn(mut c)
-        if let pos = c.remove("enteredNetherPosition") {
+        if c.contains("enteredNetherPosition") {
+            let pos = c["enteredNetherPosition"].copy()
+            _ = copied_without(mut c, "enteredNetherPosition")
             var xyz = List<Tag>()
             for axis in ["x", "y", "z"] {
                 var v = 0.0
@@ -956,7 +959,7 @@ fn player_rule(r: mut Run, c: mut JavaHashMap<String, Tag>) {
                 }
                 xyz.push(Tag.Double(v))
             }
-            c.insert(String("entered_nether_pos"), Tag.List(xyz))
+            copied_with(mut c, "entered_nether_pos", Tag.List(xyz))
         }
     } else if k == 44240 {
         if c.contains("locator_bar_icon") {
@@ -967,23 +970,27 @@ fn player_rule(r: mut Run, c: mut JavaHashMap<String, Tag>) {
             c.insert(String("attributes"), map_attributes(v, "id", name_tag_distance))
         }
     } else if k == 45480 {
-        // `PlayerRespawnDataFix`.
-        if let v = c.remove("respawn") {
-            c.insert(String("respawn"), match v {
+        // `PlayerRespawnDataFix`: `update("respawn")`, its `dimension`, `yaw` and `pitch` each `set`
+        // and `angle` `remove`d, each in a copy, then `respawn` `set` in a copy of the player
+        // (CAL-839).
+        if c.contains("respawn") {
+            let fixed = match c["respawn"].copy() {
                 Tag.Compound(rm) => {
                     var rc = rm
                     let dimension = string_at(rc, "dimension") ?? String("minecraft:overworld")
-                    rc.insert(String("dimension"), Tag.Str(dimension))
+                    copied_with(mut rc, "dimension", Tag.Str(dimension))
                     var yaw = 0.0f32
-                    if let angle = rc.remove("angle") {
-                        yaw = angle.number_float() ?? 0.0f32
+                    if rc.contains("angle") {
+                        yaw = rc["angle"].number_float() ?? 0.0f32
                     }
-                    rc.insert(String("yaw"), Tag.Float(yaw))
-                    rc.insert(String("pitch"), Tag.Float(0.0f32))
+                    copied_with(mut rc, "yaw", Tag.Float(yaw))
+                    copied_with(mut rc, "pitch", Tag.Float(0.0f32))
+                    _ = copied_without(mut rc, "angle")
                     Tag.Compound(rc)
                 },
                 other => other,
-            })
+            }
+            copied_with(mut c, "respawn", fixed)
         }
     }
 }
@@ -1230,7 +1237,9 @@ fn forget_read(t: own Tag) -> Tag {
 }
 
 // `InlineBlockPosFormatFix.fixPlayer`'s spawn point: `SpawnX`, `SpawnY` and `SpawnZ` as the
-// position of `respawn`, with the angle, dimension and whether it's forced beside it.
+// position of `respawn`, with the angle, dimension and whether it's forced beside it. `respawn` is
+// `createMap` of its position, a new map, each copied field `set` into a copy of it; the six fields
+// are each `remove`d from a copy, then `respawn` `set` in one (CAL-839).
 fn player_respawn(c: mut JavaHashMap<String, Tag>) {
     var xyz = List<i32>()
     for f in ["SpawnX", "SpawnY", "SpawnZ"] {
@@ -1247,13 +1256,13 @@ fn player_respawn(c: mut JavaHashMap<String, Tag>) {
     respawn.insert(String("pos"), Tag.IntArray(xyz))
     for (from_key, to_key) in [("SpawnAngle", "angle"), ("SpawnDimension", "dimension"), ("SpawnForced", "forced")] {
         if c.contains(from_key) {
-            respawn.insert(String(to_key), c[from_key].copy())
+            copied_with(mut respawn, to_key, c[from_key].copy())
         }
     }
     for f in ["SpawnX", "SpawnY", "SpawnZ", "SpawnAngle", "SpawnDimension", "SpawnForced"] {
-        _ = c.remove(f)
+        _ = copied_without(mut c, f)
     }
-    c.insert(String("respawn"), Tag.Compound(respawn))
+    copied_with(mut c, "respawn", Tag.Compound(respawn))
 }
 
 /// A structure template saved at data version `from`, upgraded as `DataFixTypes.STRUCTURE`
@@ -1425,14 +1434,16 @@ pub fn be_id(t: Tag) -> String {
 
 // The value at `key` of `m`, through `f`, if it's there.
 fn field(r: mut Run, m: mut JavaHashMap<String, Tag>, key: str, f: fn(mut Run, own Tag) -> Tag) {
-    if let v = m.remove(key) {
+    if m.contains(key) {
+        let v = m[key].copy()
         m.insert(String(key), f(mut r, v))
     }
 }
 
 // Each element of the list at `key`, through `f`.
 fn each(r: mut Run, m: mut JavaHashMap<String, Tag>, key: str, f: fn(mut Run, own Tag) -> Tag) {
-    if let v = m.remove(key) {
+    if m.contains(key) {
+        let v = m[key].copy()
         m.insert(String(key), each_of(mut r, v, f))
     }
 }
@@ -2180,7 +2191,7 @@ fn entity(r: mut Run, c: mut JavaHashMap<String, Tag>) {
                     for slot in ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"] {
                         field(mut r, mut ec, slot, item_part)
                     }
-                    Tag.Compound(ec)
+                    Tag.Compound(written_last_first(ec, equipment_slots()))
                 },
                 other => other,
             })
@@ -3167,16 +3178,19 @@ fn banner_patterns(c: mut JavaHashMap<String, Tag>) {
     while let layer = layers_left.pop() {
         match layer {
             Tag.Compound(lm) => {
+                // `renameAndFixField`, `set` and `remove`, each a copy, as `NbtOps` makes them
+                // (CAL-839).
                 var l = lm
-                if let p = l.remove("Pattern") {
-                    l.insert(String("pattern"), match p {
+                if l.contains("Pattern") {
+                    let p = copied_without(mut l, "Pattern") ?? Tag.End
+                    copied_with(mut l, "pattern", match p {
                         Tag.Str(s) => Tag.Str(pattern_id(s)),
                         other => other,
                     })
                 }
                 let color = int_or(l, "Color", 0)
-                l.insert(String("color"), Tag.Str(dye_color(color)))
-                _ = l.remove("Color")
+                copied_with(mut l, "color", Tag.Str(dye_color(color)))
+                _ = copied_without(mut l, "Color")
                 out.push(Tag.Compound(l))
             },
             other => {
@@ -4595,33 +4609,71 @@ fn equipment(c: mut JavaHashMap<String, Tag>) {
     }
     let body = c.remove("body_armor_item")
     let sad = c.remove("saddle")
-    var e = JavaHashMap<String, Tag>()
-    put_slot(mut e, "mainhand", hand, 0)
-    put_slot(mut e, "offhand", hand, 1)
-    put_slot(mut e, "feet", armor, 0)
-    put_slot(mut e, "legs", armor, 1)
-    put_slot(mut e, "chest", armor, 2)
-    put_slot(mut e, "head", armor, 3)
+    var slots = List<(str, Tag)>()
+    put_slot(mut slots, "mainhand", hand, 0)
+    put_slot(mut slots, "offhand", hand, 1)
+    put_slot(mut slots, "feet", armor, 0)
+    put_slot(mut slots, "legs", armor, 1)
+    put_slot(mut slots, "chest", armor, 2)
+    put_slot(mut slots, "head", armor, 3)
     if let b = body {
-        e.insert(String("body"), b)
+        slots.push(("body", b))
     }
     if let s = sad {
-        e.insert(String("saddle"), s)
+        slots.push(("saddle", s))
     }
+    var all = JavaHashMap<String, Tag>()
+    for (slot, item) in slots {
+        all.insert(String(slot), item.copy())
+    }
+    let e = written_last_first(all, equipment_slots())
     if not e.is_empty() {
         c.insert(String("equipment"), Tag.Compound(e))
     }
     restore_remainder(mut c)
 }
 
-fn put_slot(e: mut JavaHashMap<String, Tag>, slot: str, items: List<Tag>, i: usize) {
+// The slots of `ENTITY_EQUIPMENT`'s `equipment`, in the order its type has them.
+fn equipment_slots() -> List<String> {
+    return ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"]
+}
+
+// `m`, a map whose type has the typed fields `fields` and a remainder, as the type's `PairCodec`
+// writes it (CAL-839): the remainder, what isn't among `fields`, first, copied as `NbtOps.remove`
+// left it as the fields were read out of it, then each field of `fields` it has, last first, each
+// with `mergeToMap`, into a new map where the remainder's empty and into a copy after.
+fn written_last_first(m: own JavaHashMap<String, Tag>, fields: List<String>) -> JavaHashMap<String, Tag> {
+    var out = JavaHashMap<String, Tag>()
+    for (k, v) in m {
+        if not fields.contains(k) {
+            out.insert(k.copy(), v.copy())
+        }
+    }
+    if not out.is_empty() {
+        copy_map(mut out)
+    }
+    var i = fields.len()
+    while i > 0 {
+        i -= 1
+        if m.contains(fields[i]) {
+            if out.is_empty() {
+                out.insert(fields[i].copy(), m[fields[i]].copy())
+            } else {
+                copied_with(mut out, fields[i], m[fields[i]].copy())
+            }
+        }
+    }
+    return out
+}
+
+fn put_slot(e: mut List<(str, Tag)>, slot: str, items: List<Tag>, i: usize) {
     if i >= items.len() {
         return
     }
     match items[i] {
         Tag.Compound(m) => {
             if m.contains("id") {
-                e.insert(String(slot), items[i].copy())
+                e.push((slot, items[i].copy()))
             }
         },
         _ => {},
@@ -4991,67 +5043,6 @@ fn componentize(c: mut JavaHashMap<String, Tag>) {
     for (k, v) in result {
         c.insert(k.copy(), v.copy())
     }
-}
-
-// The keys of `m`, in its order.
-fn keys_of(m: JavaHashMap<String, Tag>) -> List<String> {
-    var out = List<String>()
-    for (k, _) in m {
-        out.push(k.copy())
-    }
-    return out
-}
-
-// `m`, whose keys were `order` but for `key`, which it no longer holds, made again as
-// `CompoundTag.shallowCopy` makes it, `new HashMap<>(tags)`: a table of its own sized for all of
-// `order`, each put in that order, so they can come out in another order than in `m`; `key` put
-// in its place with `value`, as `NbtOps.mergeToMap` replaces it in the copy, or after the rest
-// where it wasn't among them, or left out where there's no `value`, as `NbtOps.remove` leaves it
-// (CAL-773).
-fn copied_as(m: mut JavaHashMap<String, Tag>, order: List<String>, key: String?, value: own Tag?) {
-    var out = JavaHashMap<String, Tag>()
-    if not order.is_empty() {
-        out.reserve(order.len())
-    }
-    var put = value
-    for k in order {
-        if key == some(k.copy()) {
-            if let v = put.take() {
-                out.insert(k.copy(), v)
-            }
-            continue
-        }
-        if let v = m.remove(k) {
-            out.insert(k.copy(), v)
-        }
-    }
-    if let k = key {
-        if let v = put.take() {
-            out.insert(k.copy(), v)
-        }
-    }
-    m = out
-}
-
-// `m` made again as `CompoundTag.shallowCopy` makes it, `copied_as`.
-fn copy_map(m: mut JavaHashMap<String, Tag>) {
-    let order = keys_of(m)
-    copied_as(mut m, order, none, none)
-}
-
-// `NbtOps.remove`: `m` a copy without `key`, whether it held it or not, and what it held there.
-fn copied_without(m: mut JavaHashMap<String, Tag>, key: str) -> Tag? {
-    let order = keys_of(m)
-    let gone = m.remove(key)
-    copied_as(mut m, order, some(String(key)), none)
-    return gone
-}
-
-// `Dynamic.set`, `NbtOps.mergeToMap`: `m` a copy with `value` put at `key`.
-fn copied_with(m: mut JavaHashMap<String, Tag>, key: str, value: own Tag) {
-    let order = keys_of(m)
-    _ = m.remove(key)
-    copied_as(mut m, order, some(String(key)), some(value))
 }
 
 // `ItemStackData`: the item's ID, what's left of its tag, and its components so far.
