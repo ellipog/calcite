@@ -61444,7 +61444,7 @@ impl Network {
                 }
             }
             let logged = if named { message } else { none }
-            let died_as = EventSource { id: id, uuid: some(mob.living.body.uuid), living: true }
+            let died_as = EventSource { id: id, uuid: some(mob.living.body.uuid), living: true, consumed: mob.xp_consumed }
             self.mob_dies(mut con, d, es, items, mut mob, source.kind, lf.damage.tags_of(source.kind), died_as, logged)
         }
         if late < sounds.len() or (h.dies and not ink.is_empty()) {
@@ -62211,7 +62211,7 @@ impl Network {
         for stack in stacks {
             self.levels[d].add_dropped(x, y, z, stack.copy())
         }
-        if not caught and killed_by_player and mob.experience_drops() and mob.mob_drops {
+        if not caught and killed_by_player and mob.experience_drops() and mob.mob_drops and not mob.xp_consumed {
             let base = mob.reward_early.take() ?? mob.experience_reward()
             let dying = mob.loot_entity()
             let reward = self.experience_by(d, worn_by(con), mut mob.living.body.random, dying, (x, y, z), base)
@@ -81378,6 +81378,69 @@ impl Network {
         self.connections[slot] = some(con)
     }
 
+    // `CatalystListener.handleGameEvent` of a death the living mob `id` of the level `d` is taken
+    // to have made, as `BlockAttachedEntity.kill` and `ArmorStand.kill` make it by what caused it,
+    // while it lives (CAL-1024): where a catalyst took it, it takes the mob in as the one who
+    // died, then and there, as `catalyst_took_player` takes a player: what it'd drop,
+    // `getExperienceReward`, its base drawn from its own random, as the enchantments of what last
+    // hurt it make it, where that was within 40 ticks, `getLastDamageSource`, in cursors where the
+    // death was, where it drops experience, `shouldDropExperience`; the player who last hurt it,
+    // `getLastHurtByMob`, awarded `kill_mob_near_sculk_catalyst` of it, by its last damage, else
+    // that player's attack; and it drops no experience as it dies, and no catalyst takes its death
+    // in, `skipDropExperience`. A mob that's dying, whose own death this is, its death takes in.
+    fn catalyst_took_mob(mut self, d: usize, id: i32) {
+        if d >= self.entities.len() or self.entities[d] == none {
+            return
+        }
+        var es = self.take_entities(d)
+        if not es.list.is_mob(id) or not es.list.mob(id).living.alive() {
+            self.put_entities(d, es)
+            return
+        }
+        let (cat, at) = self.levels[d].take_catalyst_death_of(id) else {
+            self.put_entities(d, es)
+            return
+        }
+        var base = 0
+        var drops = false
+        var who: (i64, i64)? = none
+        var recent: Damage? = none
+        var recent_tags = 0u32
+        if let lent = es.list.lend_mob(id) {
+            var mob = lent
+            base = mob.experience_reward()
+            drops = mob.experience_drops()
+            who = mob.living.hurt_by_mob
+            recent = mob.living.recent_damage(self.world.game_time)
+            recent_tags = mob.living.last_damage_tags
+            mob.xp_consumed = true
+            es.list.give_back_mob(mob)
+        }
+        self.put_entities(d, es)
+        let killer = match recent {
+            some(dmg) => dmg.player ?? dmg.mob,
+            none => none,
+        }
+        let would = self.killer_experience(d, id, killer, base)
+        if not drops or would <= 0 {
+            return
+        }
+        var blow = Blow {}
+        if let dmg = recent {
+            blow = Blow { known: true, kind: dmg.kind, tags: recent_tags, cause: self.looted_by_id(d, dmg.cause), direct: self.looted_by_id(d, dmg.direct), is_direct: dmg.cause == dmg.direct }
+        } else if let by = who {
+            let attack_kind = match self.living_facts { some(lf) => some((Damage.of(lf.damage, "player_attack").kind, lf.damage.tags_of(Damage.of(lf.damage, "player_attack").kind))), none => none }
+            if let (kind, tags) = attack_kind {
+                if let slot = self.slot_of_uuid(d, by) {
+                    let looted = self.looted_at(slot)
+                    blow = Blow { known: true, kind: kind, tags: tags, cause: looted.copy(), direct: looted, is_direct: true }
+                }
+            }
+        }
+        let victim = self.looted_by_id(d, id)
+        self.catalyst_cursors(d, cat, at, would, who, -1, victim, blow)
+    }
+
     // The experience the mob `id` of the level `d` would drop, `getExperienceReward`, drawn now
     // (CAL-275).
     fn mob_experience(mut self, d: usize, id: i32) -> i32 {
@@ -81538,6 +81601,10 @@ impl Network {
         // (CAL-1017); one out of it, its caller's.
         if by.player and event == "minecraft:entity_die" {
             self.catalyst_took(d, by.id)
+        }
+        // One made by a living mob that isn't dying, the same (CAL-1024).
+        if by.living and not by.player and event == "minecraft:entity_die" {
+            self.catalyst_took_mob(d, by.id)
         }
     }
 
