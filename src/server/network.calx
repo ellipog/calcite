@@ -21985,9 +21985,9 @@ impl Network {
 
     // What the falling block `id` of the level `d` hurts as it lands, `causeFallDamage` (CAL-243):
     // its block written again where it's an anvil that was damaged; then each living thing in its
-    // box, `getEntities` with `NO_CREATIVE_OR_SPECTATOR` and `LIVING_ENTITY_STILL_ALIVE`, the mobs
-    // as `find_living` finds them, then the players but those in creative mode or spectating,
-    // hurt by `hurt.damage` of its kind, caused by the falling block, `DamageSource(type, entity)`,
+    // box, `getEntities` with `NO_CREATIVE_OR_SPECTATOR` and `LIVING_ENTITY_STILL_ALIVE`, mobs and
+    // players but those in creative mode or spectating in the order their sections give them,
+    // all found before any's hurt (CAL-1016), hurt by `hurt.damage` of its kind, caused by the falling block, `DamageSource(type, entity)`,
     // from where it is. An armor stand takes none of it, as its kinds don't break one.
     fn falling_hurts(mut self, given: own LevelEntities, d: usize, id: i32, hurt: FallingHurt) -> LevelEntities {
         var all = given
@@ -22014,42 +22014,55 @@ impl Network {
         let kind = if hurt.kind == 1 { types.id("falling_anvil") } else if hurt.kind == 2 { types.id("falling_stalactite") } else { types.id("falling_block") }
         let shown = self.shown_in_own_team(display_name_typed(String("minecraft:falling_block"), Uuid.new(uuid.0, uuid.1), custom, self.falling_type_name(d, state)), uuid)
         let falling = gone_looted(String("minecraft:falling_block"), some((fx, fy, fz)), named)
-        for target in all.list.find_living(b, -1) {
+        // Mobs and players in one pass, in the order their sections give them (CAL-1016).
+        var targets = List<(i32, usize?)>()
+        for target in all.list.find_living_and_players(b, -1) {
+            if all.list.is_player(target) {
+                let slot = self.player_slot(d, target) else continue
+                let c = self.connections[slot] else continue
+                if c.player.mode == GameType.Spectator or c.player.mode == GameType.Creative or c.player.entity_data.float(HEALTH) <= 0.0f32 or not in_world(c) {
+                    continue
+                }
+                let pb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
+                if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                    targets.push((target, some(slot)))
+                }
+                continue
+            }
             if not all.list.is_mob(target) {
                 continue
             }
             let m = all.list.mob(target)
-            if not m.living.alive() or m.living.body.removed {
+            if m.living.alive() and not m.living.body.removed {
+                targets.push((target, none))
+            }
+        }
+        for (target, at) in targets {
+            if let slot = at {
+                self.put_entities(d, all)
+                if let taken = self.connections[slot].take() {
+                    var con = taken
+                    let source = Damage { kind: kind, cause: id, direct: id, at: some((fx, fy, fz)), knock: some((con.player.x - fx, con.player.z - fz)) }
+                    let blame = Blame { cause: some(shown.copy()), direct: some(shown.copy()) }
+                    if let held = self.living_facts.take() {
+                        _ = self.hurt_player_by(mut con, held, source, hurt.damage, blame)
+                        self.living_facts = some(held)
+                    }
+                    self.connections[slot] = some(con)
+                }
+                all = self.take_entities(d)
                 continue
             }
+            if not all.list.is_mob(target) {
+                continue
+            }
+            let m = all.list.mob(target)
             let (tx, tz) = (m.living.body.x, m.living.body.z)
             let source = Damage { kind: kind, cause: id, direct: id, at: some((fx, fy, fz)), knock: some((tx - fx, tz - fz)), cause_uuid: some(uuid) }
             let (back, _, _) = self.shoot_mob(all, d, target, source, hurt.damage, some(falling.copy()), some(falling.copy()), false, false, none)
             all = back
         }
-        self.put_entities(d, all)
-        var hit = List<usize>()
-        for slot in self.level_slots(d) {
-            let c = self.connections[slot] else continue
-            if c.player.mode == GameType.Spectator or c.player.mode == GameType.Creative or c.player.entity_data.float(HEALTH) <= 0.0f32 or not in_world(c) {
-                continue
-            }
-            let pb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
-            if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                hit.push(slot)
-            }
-        }
-        for slot in hit {
-            var con = self.connections[slot].take() else continue
-            let source = Damage { kind: kind, cause: id, direct: id, at: some((fx, fy, fz)), knock: some((con.player.x - fx, con.player.z - fz)) }
-            let blame = Blame { cause: some(shown.copy()), direct: some(shown.copy()) }
-            if let held = self.living_facts.take() {
-                _ = self.hurt_player_by(mut con, held, source, hurt.damage, blame)
-                self.living_facts = some(held)
-            }
-            self.connections[slot] = some(con)
-        }
-        return self.take_entities(d)
+        return all
     }
 
     // A falling block's type name, `FallingBlockEntity.getTypeName`, of `state` in the level `d`:
@@ -32424,7 +32437,7 @@ impl Network {
                     Attacked.Explode(b) => {
                         if all.list.is_arrow(id) {
                             let arrow = all.list.arrow(id)
-                            self.bursts.push(PendingBurst { b: b.copy(), id: id, at: at, silent: silent, uuid: arrow.body.uuid, living: false })
+                            self.bursts.push(PendingBurst { b: b.copy(), id: id, at: at, silent: silent, uuid: arrow.body.uuid, living: false, wet: arrow.body.in_water })
                         }
                     },
                     Attacked.Function(name) => {
@@ -33619,7 +33632,7 @@ impl Network {
         // A breeze's, `BreezeWindCharge.explode` (CAL-207): 3 across, pushing as hard as it
         // reaches, triggering blocks only where mob griefing's on, its burst its own.
         let breeze = s.kind == BREEZE_WIND_CHARGE
-        let e = Explosion { x: s.x, y: s.y, z: s.z, radius: if breeze { 3.0f32 } else { 1.2f32 }, interaction: interaction, calculator: Calculator.Simple(true, false, if breeze { none } else { some(1.22f32) }, some(immune)), source: some(s.id), wind_charge: not breeze, breeze_charge: breeze, indirect: indirect, by_player: by_player, mob_griefing: self.world.mob_griefing }
+        let e = Explosion { x: s.x, y: s.y, z: s.z, radius: if breeze { 3.0f32 } else { 1.2f32 }, interaction: interaction, calculator: Calculator.Simple(true, false, if breeze { none } else { some(1.22f32) }, some(immune)), source: some(s.id), wind_charge: not breeze, breeze_charge: breeze, indirect: indirect, by_player: by_player, mob_griefing: self.world.mob_griefing, source_wet: s.wet }
         self.put_entities(d, all)
         var look = wind_look()
         if breeze {
@@ -33907,8 +33920,8 @@ impl Network {
     // living thing in any level, knocked back along its motion, its fire as it was where that
     // didn't hurt it: a mob as a flaming arrow hurts one, `shoot_mob`, an armor stand likewise,
     // `shoot_stand`, an ender dragon's part, its dragon through it, and a player, `hurt_player_by`.
-    // What what it hit wears does after, `doPostAttackEffects`, is said to be missing where it
-    // wears anything enchanted. A block, or the world border, which it doesn't bounce off (CAL-491):
+    // What what it hit wears does after, `doPostAttackEffects`, as `fireball_hurts_by` has it. A
+    // block, or the world border, which it doesn't bounce off (CAL-491):
     // what the block does of it its level dealt first, `onProjectileHit`; then, unless a mob shot
     // it and mobs may not grief, the place out of the face it hit, or on the way it went at the
     // border, set alight where it's air, `BaseFireBlock.getState`. Then it's gone, which its level
@@ -33933,23 +33946,6 @@ impl Network {
         return all
     }
 
-    // `LargeFireball.onHit` of what the large fireball `s` struck in the level `d`, whose entities
-    // are `es` (CAL-200): an entity hurt 6 by `fireball`, dealt by the fireball from where it is,
-    // caused by its owner where they're a living thing in any level, knocked back along its
-    // motion, as a small fireball hurts one but not set alight, `onHitEntity`; then, whatever it
-    // hit, its explosion where it is, `level.explode(this, ...)` of its power, with fire where
-    // mobs may grief, doing to blocks what a mob's does, `ExplosionInteraction.MOB`, from it, its
-    // owner behind it, hurting with `explosion(this, owner)`, a player's explosion where it has an
-    // owner, else a plain one. A ghast hit by one a player owns takes 1000 from it whatever its
-    // fire immunity, `isReflectedFireball` (CAL-465).
-    // `WitherSkull.onHitEntity` and `onHit` of what the wither skull `s` struck in the level `d`,
-    // whose entities are `es` (CAL-401). An entity: hurt 8 by `wither_skull`, dealt by the skull
-    // and caused by its owner where that's a living thing in any level, else 5 by `magic`; hurt, a
-    // living one given wither II, 10 seconds on normal and 40 on hard, `addEffect`. What the
-    // enchantments of one still alive do after, and the owner healed 5 of one it killed, are said
-    // to be missing. Then an explosion of 1 where it is, no fire, of mobs', by the skull, its owner
-    // its cause, a blue one's breaking what it may as though it were soft; and it's gone, as
-    // `explode_gone` takes it.
     // Whether what a skull hit, `id`, is alive still, `isAlive`: a mob, an armor stand, a dragon's
     // part's dragon or a player (CAL-401).
     fn hit_alive(self, list: Entities, id: i32) -> bool {
@@ -33975,6 +33971,14 @@ impl Network {
         return false
     }
 
+    // `WitherSkull.onHitEntity` and `onHit` of what the wither skull `s` struck in the level `d`,
+    // whose entities are `es` (CAL-401). An entity: hurt 8 by `wither_skull`, dealt by the skull
+    // and caused by its owner where that's a living thing in any level, else 5 by `magic`; hurt, a
+    // living one given wither II, 10 seconds on normal and 40 on hard, `addEffect`, what it wears
+    // done to one still alive, `doPostAttackEffects`, and its owner healed 5 of one it killed.
+    // Then an explosion of 1 where it is, no fire, of mobs', by the skull, its owner its cause, a
+    // blue one's breaking what it may as though it were soft; and it's gone, as `explode_gone`
+    // takes it.
     fn wither_skull_hit(mut self, es: own LevelEntities, d: usize, s: FireballHit) -> LevelEntities {
         var all = es
         let by = self.shooter_of(d, all.list, s.owner)
@@ -33986,8 +33990,8 @@ impl Network {
             let (back, hurt) = if living_owner { self.fireball_hurts_by(all, d, s.copy(), target, by.copy(), 8.0f32, false, "minecraft:wither_skull", "wither_skull") } else { self.fireball_hurts_by(all, d, s.copy(), target, none, 5.0f32, false, "minecraft:wither_skull", "magic") }
             all = back
             if hurt {
-                // What it hit dead, its owner, a mob, healed 5; what it wears done to it where
-                // alive, `doPostAttackEffects`, as `fireball_hurts_by` has it (CAL-401).
+                // What it hit dead, its owner, a mob or a player, healed 5; what it wears done to
+                // it where alive, `doPostAttackEffects`, as `fireball_hurts_by` has it (CAL-401).
                 if living_owner and not self.hit_alive(all.list, target) {
                     if let o = by {
                         if o.mob and all.list.is_mob(o.id) {
@@ -33998,6 +34002,14 @@ impl Network {
                                     all.list.give_back_mob(m)
                                 }
                                 self.living_facts = some(lf)
+                            }
+                        } else if let slot = o.slot {
+                            // A player owner too, as one given by its `Owner` (CAL-1016).
+                            if let taken = self.connections[slot].take() {
+                                var con = taken
+                                let (max_health, _) = player_maxes(con.player.attributes)
+                                heal(mut con.player.entity_data, 5.0f32, max_health)
+                                self.connections[slot] = some(con)
                             }
                         }
                     }
@@ -34069,12 +34081,21 @@ impl Network {
                 calculator = Calculator.Skull(f.tag_or_empty(String("minecraft:wither_immune")))
             }
         }
-        let e = Explosion { x: s.x, y: s.y, z: s.z, radius: 1.0f32, fire: false, interaction: interaction, calculator: calculator, source: some(s.id), indirect: indirect, by_player: by_player, mob_griefing: griefing }
+        let e = Explosion { x: s.x, y: s.y, z: s.z, radius: 1.0f32, fire: false, interaction: interaction, calculator: calculator, source: some(s.id), indirect: indirect, by_player: by_player, mob_griefing: griefing, source_wet: s.wet }
         self.put_entities(d, all)
         self.explode_gone(d, e, source, plain_look(), s.silent, gone_looted(String("minecraft:wither_skull"), some((s.x, s.y, s.z)), s.name.copy()))
         return self.take_entities(d)
     }
 
+    // `LargeFireball.onHit` of what the large fireball `s` struck in the level `d`, whose entities
+    // are `es` (CAL-200): an entity hurt 6 by `fireball`, dealt by the fireball from where it is,
+    // caused by its owner where they're a living thing in any level, knocked back along its
+    // motion, as a small fireball hurts one but not set alight, `onHitEntity`; then, whatever it
+    // hit, its explosion where it is, `level.explode(this, ...)` of its power, with fire where
+    // mobs may grief, doing to blocks what a mob's does, `ExplosionInteraction.MOB`, from it, its
+    // owner behind it, hurting with `explosion(this, owner)`, a player's explosion where it has an
+    // owner, else a plain one. A ghast hit by one a player owns takes 1000 from it whatever its
+    // fire immunity, `isReflectedFireball` (CAL-465).
     fn large_fireball_hit(mut self, es: own LevelEntities, d: usize, s: FireballHit) -> LevelEntities {
         var all = es
         let by = self.shooter_of(d, all.list, s.owner)
@@ -34109,7 +34130,7 @@ impl Network {
         }
         let griefing = self.world.mob_griefing
         let interaction = self.world.explosions.interaction(Cause.Mob, griefing)
-        let e = Explosion { x: s.x, y: s.y, z: s.z, radius: f32.nearest(s.power), fire: griefing, interaction: interaction, calculator: Calculator.Plain, source: some(s.id), indirect: indirect, by_player: by_player, mob_griefing: griefing }
+        let e = Explosion { x: s.x, y: s.y, z: s.z, radius: f32.nearest(s.power), fire: griefing, interaction: interaction, calculator: Calculator.Plain, source: some(s.id), indirect: indirect, by_player: by_player, mob_griefing: griefing, source_wet: s.wet }
         self.put_entities(d, all)
         self.explode_gone(d, e, source, plain_look(), s.silent, gone_looted(String("minecraft:fireball"), some((s.x, s.y, s.z)), s.name.copy()))
         return self.take_entities(d)
@@ -34593,8 +34614,9 @@ impl Network {
     }
 
     // What the evoker fangs `b` bite in the level `d`, `EvokerFangs.dealDamageTo` (CAL-200): each
-    // living thing in their box grown 0.2 across, `getEntitiesOfClass`, the mobs as `find_living`
-    // finds them, then the players, no spectators; each alive, not invulnerable and not their
+    // living thing in their box grown 0.2 across, `getEntitiesOfClass`, mobs and players but
+    // spectators in the order their sections give them, all found before any is bitten
+    // (CAL-1016), `fangs_bite_player` for a player; each alive, not invulnerable and not their
     // owner, hurt by 6, `indirectMagic(fangs, owner)` where they've an owner the level has, but not
     // where that owner's allied to it, `fangs_ally`, else `magic`, with nothing behind it. An armor
     // stand takes neither, `ArmorStand.hurtServer`, nor what a player in creative mode is.
@@ -34612,7 +34634,37 @@ impl Network {
         let owner = self.shooter_of(d, all.list, b.owner)
         let doser = Doser { id: b.id, uuid: b.uuid, name: none, kind: String("minecraft:evoker_fangs"), owner: b.owner, x: b.x, y: b.y, z: b.z }
         let r = b.reach
-        for id in all.list.find_living(r, -1) {
+        let owner_side = match owner {
+            some(o) => all.list.side_of(o.id),
+            none => none,
+        }
+        // Mobs and players in one pass, in the order their sections give them, all found before
+        // any's bitten, but spectators (CAL-1016).
+        var targets = List<(i32, usize?)>()
+        for id in all.list.find_living_and_players(r, -1) {
+            if all.list.is_player(id) {
+                let slot = self.player_slot(d, id) else continue
+                let c = self.connections[slot] else continue
+                if c.player.mode == GameType.Spectator or not in_world(c) {
+                    continue
+                }
+                let pb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
+                if pb.intersects(r.min_x, r.min_y, r.min_z, r.max_x, r.max_y, r.max_z) {
+                    targets.push((id, some(slot)))
+                }
+                continue
+            }
+            if all.list.is_mob(id) {
+                targets.push((id, none))
+            }
+        }
+        for (id, at) in targets {
+            if let slot = at {
+                self.put_entities(d, all)
+                self.fangs_bite_player(d, b, slot, owner, owner_side, doser.copy(), types.copy())
+                all = self.take_entities(d)
+                continue
+            }
             if not all.list.is_mob(id) {
                 continue
             }
@@ -34650,75 +34702,72 @@ impl Network {
                     }
                 }
             }
-        }
-        let owner_side = match owner {
-            some(o) => all.list.side_of(o.id),
-            none => none,
-        }
-        self.put_entities(d, all)
-        self.run_bursts(d)
-        var bitten = List<usize>()
-        for slot in self.level_slots(d) {
-            let c = self.connections[slot] else continue
-            if c.player.mode == GameType.Spectator or c.player.entity_data.float(HEALTH) <= 0.0f32 or not in_world(c) {
-                continue
-            }
-            if let o = owner {
-                if o.id == c.player.entity_id {
-                    continue
-                }
-                // Not one their owner's allied to, `isAlliedTo` (CAL-517).
-                if let s = owner_side {
-                    if s.allied(self.player_side(c)) {
-                        continue
-                    }
-                }
-            }
-            let pb = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
-            if pb.intersects(r.min_x, r.min_y, r.min_z, r.max_x, r.max_y, r.max_z) {
-                bitten.push(slot)
-            }
-        }
-        for slot in bitten {
-            let (tx, tz) = match self.connections[slot] {
-                some(c) => (c.player.x, c.player.z),
-                none => continue,
-            }
-            var source = Damage { kind: types.id("magic") }
-            var blame = Blame()
-            if owner != none {
-                let es2 = self.take_entities(d)
-                let (s, _, bl) = self.splash_source(d, es2.list, doser.copy(), types.id("indirect_magic"), tx, tz)
-                self.put_entities(d, es2)
-                source = s
-                blame = bl
-            }
-            var con = self.connections[slot].take() else continue
-            var hurt = false
-            if let held = self.living_facts.take() {
-                hurt = self.hurt_player_by(mut con, held, source, 6.0f32, blame)
-                self.living_facts = some(held)
-            }
-            // What they wear does to the mob that owns the fangs, `doPostAttackEffects` (CAL-493).
-            if hurt {
-                if let o = owner {
-                    if o.mob {
-                        var es3 = self.take_entities(d)
-                        if let lent = es3.list.lend_mob(o.id) {
-                            self.put_entities(d, es3)
-                            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief(con.player.dim, lent))
-                            let touched = self.victim_post_attack_by(mut con, d, lent, context, some(b.id))
-                            es3 = self.take_entities(d)
-                            es3.list.give_back_mob(touched)
-                        }
-                        self.put_entities(d, es3)
-                    }
-                }
-            }
-            self.connections[slot] = some(con)
+            self.put_entities(d, all)
             self.run_bursts(d)
+            all = self.take_entities(d)
         }
-        return self.take_entities(d)
+        return all
+    }
+
+    // Whether fangs of `owner`, on its side `owner_side`, spare the player `c`: dead, their owner,
+    // or allied to them (CAL-1016).
+    fn fangs_spare(self, c: Connection, owner: Shooter?, owner_side: Allegiance?) -> bool {
+        if c.player.entity_data.float(HEALTH) <= 0.0f32 {
+            return true
+        }
+        let o = owner else return false
+        if o.id == c.player.entity_id {
+            return true
+        }
+        let s = owner_side else return false
+        return s.allied(self.player_side(c))
+    }
+
+    // What the evoker fangs `b` bite of the player in `slot` in the level `d`, as `fangs_bite`
+    // has it (CAL-1016): nothing of one dead, their owner or one their owner's allied to,
+    // `isAlliedTo` (CAL-517); else hurt by 6, `indirectMagic(fangs, owner)` where they've an
+    // owner, else `magic`, and what they wear done to an owner that's a mob,
+    // `doPostAttackEffects` (CAL-493).
+    fn fangs_bite_player(mut self, d: usize, b: Fanged, slot: usize, owner: Shooter?, owner_side: Allegiance?, doser: Doser, types: DamageTypes) {
+        let (tx, tz, refused) = match self.connections[slot] {
+            some(c) => (c.player.x, c.player.z, self.fangs_spare(c, owner, owner_side)),
+            none => return,
+        }
+        if refused {
+            return
+        }
+        var source = Damage { kind: types.id("magic") }
+        var blame = Blame()
+        if owner != none {
+            let es2 = self.take_entities(d)
+            let (s, _, bl) = self.splash_source(d, es2.list, doser.copy(), types.id("indirect_magic"), tx, tz)
+            self.put_entities(d, es2)
+            source = s
+            blame = bl
+        }
+        var con = self.connections[slot].take() else return
+        var hurt = false
+        if let held = self.living_facts.take() {
+            hurt = self.hurt_player_by(mut con, held, source, 6.0f32, blame)
+            self.living_facts = some(held)
+        }
+        // What they wear does to the mob that owns the fangs, `doPostAttackEffects` (CAL-493).
+        if hurt {
+            if let o = owner {
+                if o.mob {
+                    var es3 = self.take_entities(d)
+                    if let lent = es3.list.lend_mob(o.id) {
+                        self.put_entities(d, es3)
+                        let context = mob_damage_context(con, self.brief_of(con), self.mob_brief(con.player.dim, lent))
+                        let touched = self.victim_post_attack_by(mut con, d, lent, context, some(b.id))
+                        es3 = self.take_entities(d)
+                        es3.list.give_back_mob(touched)
+                    }
+                    self.put_entities(d, es3)
+                }
+            }
+        }
+        self.connections[slot] = some(con)
     }
 
     // The damage a thrown potion or cloud `s` deals what's at tx, tz across in the level `d`,
@@ -35088,6 +35137,11 @@ impl Network {
                     if r.kind == 4 and r.invisible {
                         break
                     }
+                    // What hangs on a block ignores one from something in water, TNT gone off in
+                    // it, `BlockAttachedEntity.ignoreExplosion` (CAL-1016).
+                    if (r.kind == 2048 or r.kind == HANGING) and e.source_wet {
+                        break
+                    }
                     got = blasted_at(f, m, self.levels[d], e, r, false)
                 }
                 let (at, waiting) = self.levels[d].first_unloaded_read(before) else {
@@ -35205,16 +35259,17 @@ impl Network {
             return all
         }
         if b.kind == HANGING {
-            // A hanging entity (CAL-354): hurt, `hurtServer`, killed and dropping all it has, but
-            // a fixed frame, or one a mob caused without `mob_griefing`; else pushed, `push`, the
-            // same where that's anything, but a fixed frame.
+            // A hanging entity (CAL-354): hurt, `hurtServer`, killed and dropping all it has, none
+            // of it where a player in creative mode caused it, `dropItem` of `getEntity` (CAL-1016),
+            // but a fixed frame, or one a mob caused without `mob_griefing`; else pushed, `push`,
+            // the same where that's anything, but a fixed frame.
             let power = knockback_power(b.dist, b.exposure, knockback_multiplier(e, false), b.resistance)
             if damages(e) {
                 if source.mob_cause() and not self.world.mob_griefing {
                     return all
                 }
                 let by = self.cause_source(d, all.list, source)
-                all = self.kill_hanging(all, d, b.id, false, by)
+                all = self.kill_hanging(all, d, b.id, source.creative, by)
             }
             if power != 0.0 {
                 all = self.kill_hanging(all, d, b.id, false, EventSource {})
@@ -35682,7 +35737,7 @@ impl Network {
         let calculator = Calculator.Simple(b.interaction != "none", hurts, b.knockback, immune)
         let from: i32? = if b.to_user { some(q.id) } else { none }
         let indirect: (i64, i64)? = if b.to_user and q.living { some(q.uuid) } else { none }
-        let e = Explosion { x: x, y: y, z: z, radius: b.radius, fire: b.fire, interaction: interaction, calculator: calculator, source: from, indirect: indirect, by_player: indirect != none and q.player != none, mob_griefing: self.world.mob_griefing }
+        let e = Explosion { x: x, y: y, z: z, radius: b.radius, fire: b.fire, interaction: interaction, calculator: calculator, source: from, indirect: indirect, by_player: indirect != none and q.player != none, mob_griefing: self.world.mob_griefing, source_wet: b.to_user and q.wet }
         var shown = List<(String, f32, f32, i32)>()
         var options = List<List<u8>>()
         if let Tag.List(l) = b.block_particles.copy() {
@@ -35743,7 +35798,7 @@ impl Network {
         }
         let source = Damage { kind: kind, cause: id, direct: id, at: some((c.x, c.y, c.z)), living_cause: true, mob: some(c.uuid) }
         let interaction = self.world.explosions.interaction(Cause.Mob, self.world.mob_griefing)
-        let e = Explosion { x: c.x, y: c.y, z: c.z, radius: c.radius, interaction: interaction, calculator: Calculator.Plain, source: some(id), indirect: some(c.uuid), mob_griefing: self.world.mob_griefing }
+        let e = Explosion { x: c.x, y: c.y, z: c.z, radius: c.radius, interaction: interaction, calculator: Calculator.Plain, source: some(id), indirect: some(c.uuid), mob_griefing: self.world.mob_griefing, source_wet: c.wet }
         self.explode(d, e, source, plain_look(), c.silent)
     }
 
@@ -35772,12 +35827,12 @@ impl Network {
                         }
                     }
                 }
-                let e = Explosion { x: c.x, y: c.y, z: c.z, radius: c.radius, fire: c.fire, interaction: interaction, calculator: calculator, source: some(id), indirect: some(c.uuid), mob_griefing: self.world.mob_griefing }
+                let e = Explosion { x: c.x, y: c.y, z: c.z, radius: c.radius, fire: c.fire, interaction: interaction, calculator: calculator, source: some(id), indirect: some(c.uuid), mob_griefing: self.world.mob_griefing, source_wet: c.wet }
                 self.explode(d, e, source, plain_look(), c.silent)
             }
         } else {
             let interaction = self.world.explosions.interaction(Cause.Mob, self.world.mob_griefing)
-            let e = Explosion { x: c.x, y: c.y, z: c.z, radius: c.radius, interaction: interaction, calculator: Calculator.Plain, source: some(id), indirect: some(c.uuid), mob_griefing: self.world.mob_griefing }
+            let e = Explosion { x: c.x, y: c.y, z: c.z, radius: c.radius, interaction: interaction, calculator: Calculator.Plain, source: some(id), indirect: some(c.uuid), mob_griefing: self.world.mob_griefing, source_wet: c.wet }
             self.explode(d, e, source, plain_look(), c.silent)
         }
         if not c.effects.is_empty() {
@@ -35794,7 +35849,7 @@ impl Network {
             var creeper = lent
             let effects = creeper.living.removal_effects(f, self.levels[d], self.world.mob_griefing)
             if not effects.is_empty() {
-                gone = some(Removed { at: (c.x, c.y, c.z), uuid: c.uuid, silent: c.silent, effects: effects })
+                gone = some(Removed { at: (c.x, c.y, c.z), uuid: c.uuid, silent: c.silent, effects: effects, wet: c.wet })
             }
             es.list.give_back_mob(creeper)
         }
@@ -35837,7 +35892,7 @@ impl Network {
         let source = Damage { kind: types.id("player_explosion"), cause: id, direct: id, at: some(r.at), living_cause: not r.player }
         let immune = f.tag_or_empty(String("minecraft:blocks_wind_charge_explosions"))
         let interaction = self.world.explosions.interaction(Cause.Trigger, self.world.mob_griefing)
-        let e = Explosion { x: x, y: y, z: z, radius: strength, interaction: interaction, calculator: Calculator.Simple(true, false, none, some(immune)), source: some(id), indirect: some(r.uuid), by_player: r.player, mob_griefing: self.world.mob_griefing }
+        let e = Explosion { x: x, y: y, z: z, radius: strength, interaction: interaction, calculator: Calculator.Simple(true, false, none, some(immune)), source: some(id), indirect: some(r.uuid), by_player: r.player, mob_griefing: self.world.mob_griefing, source_wet: r.wet }
         let look = BlastLook { small: String("gust_emitter_small"), large: String("gust_emitter_large"), blocks: List<(String, f32, f32, i32)>(), sound: String("entity.breeze.wind_burst") }
         self.explode(d, e.copy(), source, look.copy(), r.silent)
         return some((e, look))
@@ -35957,7 +36012,7 @@ impl Network {
             calculator = Calculator.Rails
         }
         let interaction = self.world.explosions.interaction(Cause.Tnt, self.world.mob_griefing)
-        let e = Explosion { x: b.x, y: b.y, z: b.z, radius: b.power, interaction: interaction, calculator: calculator, source: some(id), indirect: indirect, by_player: by_player, mob_griefing: self.world.mob_griefing }
+        let e = Explosion { x: b.x, y: b.y, z: b.z, radius: b.power, interaction: interaction, calculator: calculator, source: some(id), indirect: indirect, by_player: by_player, mob_griefing: self.world.mob_griefing, source_wet: b.wet }
         let kind = if b.cart { "minecraft:tnt_minecart" } else { "minecraft:tnt" }
         self.explode_gone(d, e, source, plain_look(), b.silent, gone_looted(String(kind), some(b.at), b.name.copy()))
     }
@@ -42458,7 +42513,7 @@ impl Network {
                 let team = if joins { self.mob_team_name(body.uuid) } else { none }
                 self.enchanted_summon(d, x, y, z, kinds, cause, team)
             },
-            Attacked.Explode(b) => self.bursts.push(PendingBurst { b: b.copy(), id: body.id, at: place, silent: silent, uuid: body.uuid, living: false }),
+            Attacked.Explode(b) => self.bursts.push(PendingBurst { b: b.copy(), id: body.id, at: place, silent: silent, uuid: body.uuid, living: false, wet: body.in_water }),
             Attacked.Function(name) => self.bursts.push(PendingBurst { b: empty_burst(), id: body.id, at: place, silent: silent, uuid: body.uuid, living: false, function: some(name.copy()), rot: (body.x_rot, body.y_rot) }),
             Attacked.Disk(_) | Attacked.Block(_) | Attacked.Properties(_) => {
                 let es = self.take_entities(d)
@@ -60719,7 +60774,7 @@ impl Network {
             for p in done {
                 if let Attacked.Explode(b) = p.what.copy() {
                     if p.affected == "victim" {
-                        self.bursts.push(PendingBurst { b: b, id: body.id, at: (body.x, body.y, body.z), silent: silent, uuid: body.uuid, living: false })
+                        self.bursts.push(PendingBurst { b: b, id: body.id, at: (body.x, body.y, body.z), silent: silent, uuid: body.uuid, living: false, wet: body.in_water })
                     } else {
                         self.bursts.push(player_burst(con, b))
                     }
@@ -91592,7 +91647,7 @@ impl Network {
         let silent = con.player.entity_data.flag(SILENT)
         let box = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
         let height = box.max_y - box.min_y
-        let r = Removed { at: (con.player.x, con.player.y, con.player.z), uuid: (who.most, who.least), silent: silent, player: true, effects: List<Removal>() }
+        let r = Removed { at: (con.player.x, con.player.y, con.player.z), uuid: (who.most, who.least), silent: silent, player: true, effects: List<Removal>(), wet: con.player.in_water }
         var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(id))
         var effects = List<Removal>()
         for k in kinds {
@@ -95503,6 +95558,8 @@ struct PendingBurst {
     // done to, turned as that is (CAL-493).
     function: String? = none
     rot: (f32, f32) = (0.0f32, 0.0f32)
+    // Whether it was in water, `isInWater` (CAL-1016).
+    wet: bool = false
 }
 
 // What an enchantment's entity context reads of the projectile `id` of `es`, an arrow, a thrown
@@ -95566,12 +95623,12 @@ fn empty_burst() -> Burst {
 fn player_burst(con: Connection, b: own Burst) -> PendingBurst {
     let who = player_id(con)
     let uuid = (who.most, who.least)
-    return PendingBurst { b: b, id: con.player.entity_id, at: (con.player.x, con.player.y, con.player.z), silent: con.player.entity_data.flag(SILENT), uuid: uuid, player: some(uuid), creative: con.player.abilities.instabuild }
+    return PendingBurst { b: b, id: con.player.entity_id, at: (con.player.x, con.player.y, con.player.z), silent: con.player.entity_data.flag(SILENT), uuid: uuid, player: some(uuid), creative: con.player.abilities.instabuild, wet: con.player.in_water }
 }
 
 // The living entity `living`'s pending `explode` effect `b`, done to it (CAL-182).
 fn living_burst(living: Living, b: own Burst) -> PendingBurst {
-    return PendingBurst { b: b, id: living.body.id, at: (living.body.x, living.body.y, living.body.z), silent: living.data.flag(SILENT), uuid: living.body.uuid }
+    return PendingBurst { b: b, id: living.body.id, at: (living.body.x, living.body.y, living.body.z), silent: living.data.flag(SILENT), uuid: living.body.uuid, wet: living.body.in_water }
 }
 
 // The blocks of the `HolderSet` `set`, as its codec writes it (CAL-182): a block by its ID, a list
