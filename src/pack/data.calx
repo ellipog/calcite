@@ -24,22 +24,27 @@ pub enum Place {
 /// A pack as a lookup of a file walks the packs, `FallbackResourceManager.getResource`
 /// (CAL-803): its ID, its namespaces, whether it decomposes the path it's asked for and logs one
 /// that doesn't, as `PathPackResources` and `FixedPathPackResources` do and an archive's
-/// `FilePackResources` doesn't, and its filter.
+/// `FilePackResources` doesn't, and its filter. A folder's, its `data` folders, its own and
+/// its overlays', the top one first, which a template is looked for in as it's asked for (CAL-966).
 pub struct DataPack {
     pub id: String
     pub namespaces: List<String>
     pub decomposes: bool
     pub filter: List<Block>?
+    pub roots: List<String> = List<String>()
 }
 
 /// The files, sorted by path, and the archives they're in; and the packs they're from, the
-/// bottom one first.
+/// bottom one first. Where `live`, each archive's templates by their paths, with the pack each is
+/// in, so a template's looked for as it's asked for, `getResource`, through every pack (CAL-966).
 pub struct Data {
     zips: List<Zip>
     paths: List<String>
     places: List<Place>
     found: Map<String, usize>
     packs: List<DataPack> = List<DataPack>()
+    live: bool = false
+    archived: Map<String, List<(usize, Place)>> = Map<String, List<(usize, Place)>>()
 }
 
 impl Data {
@@ -63,6 +68,83 @@ impl Data {
         var data = self
         data.packs = packs
         return data
+    }
+
+    /// Its templates looked for as they're asked for, `find_template` (CAL-966): `archived` each
+    /// archive's by its path, with the pack it's in.
+    pub fn with_live_templates(own self, archived: own Map<String, List<(usize, Place)>>) -> Data {
+        var data = self
+        data.live = true
+        data.archived = archived
+        return data
+    }
+
+    /// Where the template file `path`, as `data/<namespace>/structure/<path>.nbt`, is now, as
+    /// `ResourceManagerTemplateSource.load` opens it, `FallbackResourceManager.getResource`
+    /// (CAL-966): from the top pack down, of those with its namespace when the packs were listed
+    /// or a filter that takes it, a folder's file there now, in its top folder first, or an
+    /// archive's; the first whose filter takes the path ends it. So a folder's template added
+    /// after the packs were listed is found, and one deleted from the top pack falls through to
+    /// the one below. A folder's isn't looked for where its path doesn't decompose. Without the
+    /// packs, the file listed.
+    pub fn find_template(self, path: String) -> Place? {
+        if not self.live {
+            let i = self.find(path) else return none
+            return some(self.places[i].copy())
+        }
+        let rest = if path.starts_with("data/") { path[5..] } else { return none }
+        let (namespace, inside) = rest.split_once("/") else return none
+        var listed = List<(usize, Place)>()
+        if let l = self.archived.find(path) {
+            listed = l.copy()
+        }
+        var i = self.packs.len()
+        while i > 0 {
+            i -= 1
+            let p = self.packs[i].copy()
+            let has = p.namespaces.contains(namespace)
+            var filters = false
+            if let f = p.filter {
+                filters = blocks_namespace(f, namespace.copy())
+            }
+            if not has and not filters {
+                continue
+            }
+            if has {
+                if p.roots.is_empty() {
+                    for (pack, place) in listed {
+                        if pack == i {
+                            return some(place.copy())
+                        }
+                    }
+                } else if portable(inside) {
+                    for root in p.roots {
+                        let file = "{root}/{namespace}/{inside}"
+                        if is_file(file) {
+                            return some(Place.File(file))
+                        }
+                    }
+                }
+            }
+            if let f = p.filter {
+                if filters and blocks_path(f, inside.copy()) {
+                    return none
+                }
+            }
+        }
+        return none
+    }
+
+    /// The bytes at `place`, which `find_template` gave, or why there aren't any.
+    pub fn read_place(self, place: Place) -> List<u8> ! String {
+        return match place {
+            Place.Archive(z, entry) => try self.zips[z].read(entry),
+            Place.Bytes(b) => b.copy(),
+            Place.File(on_disk) => match read_path(on_disk) {
+                ok(b) => b,
+                err(e) => fail exception(e, on_disk),
+            },
+        }
     }
 
     /// What `MultiPackResourceManager.getResource` logs looking for the file `path` of
@@ -146,14 +228,7 @@ impl Data {
 
     /// The bytes of the file at `i`.
     pub fn read(self, i: usize) -> List<u8> ! String {
-        return match self.places[i] {
-            Place.Archive(z, entry) => try self.zips[z].read(entry),
-            Place.Bytes(b) => b.copy(),
-            Place.File(on_disk) => match read_path(on_disk) {
-                ok(b) => b,
-                err(e) => fail exception(e, on_disk),
-            },
-        }
+        return try self.read_place(self.places[i])
     }
 
     /// The bytes of the file at `path`, or why there aren't any.
@@ -161,4 +236,21 @@ impl Data {
         let i = self.find(path) else fail "there's no {path}"
         return try self.read(i)
     }
+}
+
+// Whether the path `inside` a namespace decomposes, `FileUtil.decomposePath`: no part of it
+// empty, `.` or `..`, and each of lowercase letters, digits, `-`, `.` and `_`, as
+// `PathPackResources.getResource` looks only for one that does (CAL-966).
+fn portable(inside: String) -> bool {
+    for part in inside.split("/") {
+        if part.is_empty() or part == "." or part == ".." {
+            return false
+        }
+        for c in part.chars() {
+            if not ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-' or c == '.' or c == '_') {
+                return false
+            }
+        }
+    }
+    return true
 }
