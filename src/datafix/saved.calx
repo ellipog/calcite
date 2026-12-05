@@ -9,7 +9,7 @@
 module datafix.saved
 
 import datafix.blocks.{rename_block_between}
-import datafix.chunk.{feature_pool_start}
+import datafix.chunk.{feature_pool_start, new_village_start, reference_count}
 import datafix.chunk_flattening.{igloo_start, renamed_templates}
 import datafix.fixes.{Run, fix_keys, rename_item, reversed, texts_at}
 import datafix.legacy.{legacy_renames, unpack_stat}
@@ -50,9 +50,9 @@ pub fn saved_kind(namespace: String, path: String) -> String? {
 
 /// A saved data file's compound, its `data` and `DataVersion`, saved at data version `from` as the
 /// type `kind` (`saved_kind`), upgraded to `to` as `DataFixTypes.SAVED_DATA_*` upgrades it, its
-/// `DataVersion` kept as vanilla keeps it. `none` where vanilla's fixer throws. Fails as
-/// unimplemented for what Calcite doesn't port.
-pub fn fix_saved_data(kind: String, given: own JavaHashMap<String, Tag>, version: i32, to: i32) -> JavaHashMap<String, Tag>? ! String {
+/// `DataVersion` kept as vanilla keeps it, with what the fixer warns of added to `warned`. `none`
+/// where vanilla's fixer throws. It fails only for a kind `saved_kind` never gives.
+pub fn fix_saved_data(kind: String, given: own JavaHashMap<String, Tag>, version: i32, to: i32, warned: mut List<String>) -> JavaHashMap<String, Tag>? ! String {
     if version >= to {
         return some(given)
     }
@@ -102,7 +102,7 @@ pub fn fix_saved_data(kind: String, given: own JavaHashMap<String, Tag>, version
     } else if kind == "world_border" {
         keys = [46570]
     } else if kind == "structure_feature_indices" {
-        keys = [14880, 14920, 27010]
+        keys = [14880, 14920, 19200, 22110, 27010]
     } else if kind == "scoreboard" {
         keys = merged(fix_keys(), [15140, 27000, 27100, 35660])
     } else if kind == "map_data" or kind == "custom_boss_events" {
@@ -129,6 +129,7 @@ pub fn fix_saved_data(kind: String, given: own JavaHashMap<String, Tag>, version
         }
         var r = Run { key: key }
         data = saved_rule(mut r, kind, data)
+        warned.extend(r.logged())
         if r.throws {
             return none
         }
@@ -173,7 +174,9 @@ fn saved_rule(r: mut Run, kind: String, data: own Tag) -> Tag {
     let k = r.key
     if kind == "raids" {
         if k == 25140 {
-            c = updated(c, "Raids", raids_uuids)
+            if let raids = c.remove("Raids") {
+                c.insert(String("Raids"), raids_uuids(mut r, raids))
+            }
         } else if k == 43090 {
             if let raids = c.remove("Raids") {
                 c.insert(String("raids"), Tag.List(each_dynamic(raids, fix_raid)))
@@ -210,7 +213,9 @@ fn saved_rule(r: mut Run, kind: String, data: own Tag) -> Tag {
             some(Tag.Compound(features)) => {
                 var out = JavaHashMap<String, Tag>()
                 for (name, f) in features {
-                    let fixed = if k == 14880 { igloo_start(f.copy()) } else if k == 14920 { renamed_templates(f.copy()) } else { feature_pool_start(f.copy()) }
+                    // 1920's `NewVillageStartFix` and 2211's `StructureReferenceCountFix` on each
+                    // start, as the server upgrades the starts in its chunks (CAL-1075).
+                    let fixed = if k == 14880 { igloo_start(f.copy()) } else if k == 14920 { renamed_templates(f.copy()) } else if k == 19200 { new_village_start(f.copy()) } else if k == 22110 { reference_count(f.copy()) } else { feature_pool_start(f.copy()) }
                     out.insert(name.copy(), fixed)
                 }
                 c.insert(String("Features"), Tag.Compound(out))
@@ -288,15 +293,6 @@ fn saved_rule(r: mut Run, kind: String, data: own Tag) -> Tag {
     return Tag.Compound(c)
 }
 
-// `Dynamic.update(key, f)`: the value at `key` through `f`, if it's there.
-fn updated(c: own JavaHashMap<String, Tag>, key: str, f: fn(own Tag) -> Tag) -> JavaHashMap<String, Tag> {
-    var out = c
-    if let v = out.remove(key) {
-        out.insert(String(key), f(v))
-    }
-    return out
-}
-
 // `createList(asStream().map(f))`: each element of a list, or of an array as `NbtOps` streams
 // one, through `f`; nothing for anything else.
 fn each_dynamic(t: own Tag, f: fn(own Tag) -> Tag) -> List<Tag> {
@@ -360,28 +356,45 @@ fn longs(t: Tag) -> List<i64> {
 }
 
 // `SavedDataUUIDFix` (2514): each raid's heroes from two longs to four ints, those that have
-// both.
-fn raids_uuids(t: own Tag) -> Tag {
-    return Tag.List(each_dynamic(t, raid_heroes))
+// both; each that hasn't, a map or not, is kept with a warning (CAL-1075).
+fn raids_uuids(r: mut Run, t: own Tag) -> Tag {
+    var out = List<Tag>()
+    for raid in each_dynamic(t, as_it_is) {
+        out.push(raid_heroes(mut r, raid.copy()))
+    }
+    return Tag.List(out)
 }
 
-fn raid_heroes(t: own Tag) -> Tag {
+fn raid_heroes(r: mut Run, t: own Tag) -> Tag {
     let Tag.Compound(m) = t else return t
     var c = m
     if let heroes = c.remove("HeroesOfTheVillage") {
-        c.insert(String("HeroesOfTheVillage"), Tag.List(each_dynamic(heroes, hero_uuid)))
+        var out = List<Tag>()
+        for hero in each_dynamic(heroes, as_it_is) {
+            out.push(hero_uuid(mut r, hero.copy()))
+        }
+        c.insert(String("HeroesOfTheVillage"), Tag.List(out))
     }
     return Tag.Compound(c)
 }
 
-fn hero_uuid(t: own Tag) -> Tag {
-    let Tag.Compound(m) = t else return t
-    let most = if m.contains("UUIDMost") { m["UUIDMost"].number_long() ?? 0 } else { 0 }
-    let least = if m.contains("UUIDLeast") { m["UUIDLeast"].number_long() ?? 0 } else { 0 }
+// `createUUIDFromLongs`, or the hero as it was, with `orElseGet`'s warning.
+fn hero_uuid(r: mut Run, t: own Tag) -> Tag {
+    var most: i64 = 0
+    var least: i64 = 0
+    if let Tag.Compound(m) = t {
+        most = if m.contains("UUIDMost") { m["UUIDMost"].number_long() ?? 0 } else { 0 }
+        least = if m.contains("UUIDLeast") { m["UUIDLeast"].number_long() ?? 0 } else { 0 }
+    }
     if most == 0 or least == 0 {
-        return Tag.Compound(m)
+        r.warnings.push(String("HeroesOfTheVillage contained invalid UUIDs."))
+        return t
     }
     return Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)])
+}
+
+fn as_it_is(t: own Tag) -> Tag {
+    return t
 }
 
 // `RaidRenamesDataFix.fixRaid` (4309).
@@ -662,8 +675,13 @@ fn objective_part(r: mut Run, o: own JavaHashMap<String, Tag>) -> JavaHashMap<St
                         renamed = legacy_renames().renamed("entity", id, r.key - 1, r.key)
                     }
                 } else if kind == "minecraft:custom" {
-                    // `StatsRenameFix` (2710) renames the statistic in objectives too.
-                    if r.key == 27100 and id == "minecraft:play_one_minute" {
+                    // `StatsRenameFix` renames the statistic in objectives too, `createCriteriaRule`:
+                    // 1510's `SwimStatsRenameFix` (CAL-1075) and 2710's.
+                    if r.key == 15100 and id == "minecraft:swim_one_cm" {
+                        renamed = String("minecraft:walk_on_water_one_cm")
+                    } else if r.key == 15100 and id == "minecraft:dive_one_cm" {
+                        renamed = String("minecraft:walk_under_water_one_cm")
+                    } else if r.key == 27100 and id == "minecraft:play_one_minute" {
                         renamed = String("minecraft:play_time")
                     }
                 } else {

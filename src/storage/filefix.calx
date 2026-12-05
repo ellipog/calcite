@@ -33,7 +33,7 @@ import server.log.{Entry}
 import std.c.{CLibrary}
 import std.crypto.{random_bytes}
 import std.env.{os}
-import std.fs.{FsError, Kind, is_file, kind, make_dir, read, read_text, remove_dir, remove_dir_all, remove_file, rename, separator, walk, write, write_text}
+import std.fs.{FsError, Kind, is_file, kind, make_dir, metadata, read, read_text, remove_dir, remove_dir_all, remove_file, rename, separator, set_mode, walk, write, write_text}
 import storage.region.{Compression, ReadError, Stored, encode, file_name, index_of, opened, stored_in, written_into}
 import storage.regions.{unpack_root}
 import storage.world.{WorldFolder, exception, exists, gzipped, join, read_gzipped}
@@ -63,9 +63,9 @@ pub fn needs_file_fixing(data: JavaHashMap<String, Tag>) -> bool {
 /// `DataFixers.getFileFixer().fix` gives it to `Main`: the world moved into 26.3's layout first if
 /// it was saved before it, then upgraded with `DataFixTypes.LEVEL` and given the game's data
 /// version, `now` as `LastPlayed`, in milliseconds since 1970, and the game's version. What it
-/// logs goes into `lines`. It fails with what vanilla throws, which stops the server, as
-/// `net.minecraft.util.filefix.AbortedFileFixException: ...`, or as unimplemented for what
-/// Calcite doesn't port.
+/// logs goes into `lines`. It fails with what vanilla throws, which stops the server:
+/// `net.minecraft.util.filefix.AbortedFileFixException: ...` for an `IOException`, or what a fix
+/// or the NBT threw, as it is.
 pub fn fix_world(folder: mut WorldFolder, unfixed: own JavaHashMap<String, Tag>, now: i64, lines: mut List<Entry>) -> JavaHashMap<String, Tag> ! String {
     var data = unfixed
     var loaded = version_of(data)
@@ -189,11 +189,13 @@ fn cleanup(dir: String, lines: mut List<Entry>) {
 // --- The world as the fixes see it ------------------------------------------------------------
 
 // What's at a path of the tree: a folder, a file of the world at its path there, or a file a fix
-// wrote.
+// wrote, with the path of the world's file it took the place of, if any, whose permission bits it
+// keeps, as `FileNode.ensureCopy` copies the file with its attributes before it's written
+// (CAL-1075).
 enum Node {
     Dir(JavaHashMap<String, Node>)
     Old(String)
-    New(List<u8>)
+    New(List<u8>, String?)
 }
 
 // The world's folder as the fixes change it, vanilla's `CopyOnWriteFileSystem`.
@@ -287,7 +289,7 @@ fn file_at(dir: JavaHashMap<String, Node>, p: List<String>, at: usize) -> Node? 
             return file_at(m, p, at + 1)
         },
         Node.Old(path) => return if at + 1 == p.len() { some(Node.Old(path.copy())) } else { none },
-        Node.New(bytes) => return if at + 1 == p.len() { some(Node.New(bytes.copy())) } else { none },
+        Node.New(bytes, from) => return if at + 1 == p.len() { some(Node.New(bytes.copy(), from.copy())) } else { none },
     }
 }
 
@@ -335,8 +337,10 @@ fn make_dirs_at(dir: mut JavaHashMap<String, Node>, p: List<String>, at: usize) 
 }
 
 impl Tree {
-    // `CopyOnWriteFileSystem.buildFileTreeFrom`: the world's folder, `filefix` left out. A
-    // symbolic link fails, as vanilla's does.
+    // `CopyOnWriteFileSystem.buildFileTreeFrom`: the world's folder, `filefix` left out. Each
+    // file and folder walked, the world's folder and `filefix` among them, is checked as
+    // `checkAttributes` checks it: a symbolic link fails, then one the server can't write to,
+    // as vanilla's do (CAL-1075).
     fn of(world: String) -> Tree ! String {
         var t = Tree { world: world.copy(), root: JavaHashMap<String, Node>(), total: 0, finished: 0 }
         let found = match walk(world) {
@@ -352,19 +356,30 @@ impl Tree {
             while rel.starts_with(sep) or rel.starts_with("/") {
                 rel = rel[1..]
             }
-            if rel.is_empty() {
+            let p = names([], rel.replace(sep, "/"))
+            // What's under `filefix` is skipped, `SKIP_SUBTREE`, unchecked.
+            if p.len() > 1 and p[0] == "filefix" {
                 continue
             }
-            let p = names([], rel.replace(sep, "/"))
-            if p.is_empty() or p[0] == "filefix" {
+            let is_root = p.is_empty()
+            if not is_root {
+                match e.kind {
+                    Kind.Dir => {},
+                    Kind.File => {},
+                    _ => {
+                        fail "net.minecraft.util.filefix.virtualfilesystem.exception.CowFSSymlinkException: Cannot build copy-on-write file system when symlink is present: {e.path}"
+                    },
+                }
+            }
+            if not writable(e.path, e.kind == Kind.Dir or is_root) {
+                fail "net.minecraft.util.filefix.virtualfilesystem.exception.CowFSCreationException: Cannot build copy-on-write file system, missing write access for file: {e.path}"
+            }
+            if is_root or p[0] == "filefix" {
                 continue
             }
             match e.kind {
                 Kind.Dir => _ = make_dirs_at(mut t.root, p, 0),
-                Kind.File => _ = put_at(mut t.root, p, 0, Node.Old(p.join("/"))),
-                _ => {
-                    fail "net.minecraft.util.filefix.virtualfilesystem.exception.CowFSSymlinkException: Cannot build copy-on-write file system when symlink is present: {e.path}"
-                },
+                _ => _ = put_at(mut t.root, p, 0, Node.Old(p.join("/"))),
             }
         }
         return t
@@ -410,13 +425,13 @@ impl Tree {
                     },
                 }
             },
-            some(Node.New(b)) => some(b),
+            some(Node.New(b, _)) => some(b),
             _ => none,
         }
     }
 
-    // A file made to hold `bytes`, with the folders on the way, as `CompressedNbt.writeFile`
-    // writes one.
+    // A file made to hold `bytes`, with the folders on the way, or what it held replaced, as
+    // `Files.createDirectories` and a write through the copy-on-write file system make them.
     fn write(mut self, p: List<String>, bytes: own List<u8>) ! Failure {
         if not make_dirs_at(mut self.root, parent(p), 0) {
             fail Failure.Io("java.nio.file.FileAlreadyExistsException: {shown(parent(p))}")
@@ -424,7 +439,22 @@ impl Tree {
         if self.is_dir(p) {
             fail Failure.Io("net.minecraft.util.filefix.virtualfilesystem.exception.CowFSFileSystemException: {shown(p)}: not a regular file")
         }
-        _ = put_at(mut self.root, p, 0, Node.New(bytes))
+        // A file of the world written keeps its permission bits, `ensureCopy` (CAL-1075).
+        let from = match file_at(self.root, p, 0) {
+            some(Node.Old(rel)) => some(rel),
+            some(Node.New(_, f)) => f,
+            _ => none,
+        }
+        _ = put_at(mut self.root, p, 0, Node.New(bytes, from))
+    }
+
+    // `CompressedNbt.writeFile`: `write`, but what fails, a file on the way or a folder where the
+    // file goes, is logged and the fix carries on without it (CAL-1075).
+    fn write_compressed(mut self, p: List<String>, bytes: own List<u8>, lines: mut List<Entry>) {
+        match self.write(p, bytes) {
+            ok => {},
+            err(_) => lines.push(Entry.error("Failed to write to {shown(p)}")),
+        }
     }
 
     // `FileFixUtil.moveFile`: what's at `from` moved to `to`, both after `base`, if it's there.
@@ -525,12 +555,27 @@ fn stage(dir: JavaHashMap<String, Node>, world: String, to: String, moves: mut L
                 try stage(m, world, target, mut moves)
             },
             Node.Old(rel) => moves.push((join(world, rel), target)),
-            Node.New(bytes) => {
+            Node.New(bytes, from) => {
                 match write(target, bytes) {
                     ok => {},
                     err(e) => {
                         fail exception(e, target)
                     },
+                }
+                // The copy of a file of the world has its permission bits (CAL-1075).
+                if let rel = from {
+                    let original = join(world, rel)
+                    match metadata(original) {
+                        ok(m) => match set_mode(target, m.mode) {
+                            ok => {},
+                            err(e) => {
+                                fail exception(e, target)
+                            },
+                        },
+                        err(e) => {
+                            fail exception(e, original)
+                        },
+                    }
                 }
             },
         }
@@ -637,11 +682,13 @@ fn legacy_structures(tree: mut Tree, now: i32, lines: mut List<Entry>) ! Failure
             let root = match read_gzipped(bytes, mut accounter) {
                 ok(r) => r,
                 err(e) => {
-                    fail Failure.Io(e)
+                    fail read_failure(e)
                 },
             }
             let from = version_of(root)
-            let fixed = match fix_saved_data(String("structure_feature_indices"), root, from, 1493) {
+            var warned = List<String>()
+            // No fix up to 1493 warns, but what one would goes first.
+            let fixed = match fix_saved_data(String("structure_feature_indices"), root, from, 1493, mut warned) {
                 ok(some(f)) => f,
                 // Not reached: no fix of structure features up to 1493 throws, `saved_rule`'s or
                 // vanilla's, nor does vanilla's on the odd files the `legacy-structures-*` cases
@@ -652,6 +699,9 @@ fn legacy_structures(tree: mut Tree, now: i32, lines: mut List<Entry>) ! Failure
                 err(e) => {
                     fail Failure.Other(e)
                 },
+            }
+            for w in warned {
+                lines.push(Entry.warn(w.copy()))
             }
             extract_structures(compound_at(compound_at(fixed, "data"), "Features"), mut structures, mut at)
         }
@@ -867,7 +917,7 @@ fn java_class(simple: String) -> String {
 // `DimensionStorageFileFix`.
 fn dimension_storage(tree: mut Tree, lines: mut List<Entry>) ! Failure {
     let root = List<String>()
-    for d in dimensions(tree) {
+    for d in dimensions(tree, mut lines) {
         let data = child(d, "data")
         try tree.move(data, "chunks.dat", "minecraft/chunk_tickets.dat")
         try tree.move(data, "raids.dat", "minecraft/raids.dat")
@@ -907,10 +957,15 @@ fn dimension_storage(tree: mut Tree, lines: mut List<Entry>) ! Failure {
 }
 
 // `FileRelation.DIMENSIONS`: each folder in each namespace's folder in `dimensions`, or the
-// three of the game if there's none.
-fn dimensions(tree: Tree) -> List<List<String>> {
+// three of the game if there's none. A `dimensions` that's a file can't be listed, which
+// `discoverDimensions` warns of before it takes the three (CAL-1075).
+fn dimensions(tree: Tree, lines: mut List<Entry>) -> List<List<String>> {
+    let top = names([], "dimensions")
+    if tree.exists(top) and not tree.is_dir(top) {
+        lines.push(Entry.warn("Failed to discover dimensions, assuming default: net.minecraft.util.filefix.virtualfilesystem.exception.CowFSNotDirectoryException: {shown(top)} was a file, expected directory"))
+    }
     var found = List<List<String>>()
-    for ns in tree.folders(names([], "dimensions")) {
+    for ns in tree.folders(top) {
         for d in tree.folders(ns) {
             found.push(d.copy())
         }
@@ -967,12 +1022,13 @@ fn regex_move(tree: mut Tree, dir: List<String>, storage: bool) ! Failure {
     }
 }
 
-// A saved-data file as `SavedDataNbt.write` writes it: `{data: tag, DataVersion: version}`.
-fn write_saved(tree: mut Tree, path: String, tag: own Tag, version: i32) ! Failure {
+// A saved-data file as `SavedDataNbt.write` writes it: `{data: tag, DataVersion: version}`, or
+// `Failed to write to` logged.
+fn write_saved(tree: mut Tree, path: String, tag: own Tag, version: i32, lines: mut List<Entry>) {
     var root = JavaHashMap<String, Tag>()
     root.insert(String("data"), tag)
     root.insert(String("DataVersion"), Tag.Int(version))
-    try tree.write(names([], path), gzipped(Tag.Compound(root)))
+    tree.write_compressed(names([], path), gzipped(Tag.Compound(root)), mut lines)
 }
 
 // `LevelDat.read`: level.dat's `Data` upgraded to `target`, or `none`, logged, if there's no
@@ -993,7 +1049,7 @@ fn read_level(tree: Tree, target: i32, lines: mut List<Entry>) -> JavaHashMap<St
     let root = match read_gzipped(bytes, mut accounter) {
         ok(r) => r,
         err(e) => {
-            fail Failure.Io(e)
+            fail read_failure(e)
         },
     }
     let content = compound_at(root, "Data")
@@ -1024,15 +1080,15 @@ fn level_to_saved_data(tree: mut Tree, lines: mut List<Entry>) ! Failure {
         some(c) => c,
         none => return,
     }
-    try extract(mut tree, mut content, "dragon_fight", "dimensions/minecraft/the_end/data/minecraft/ender_dragon_fight.dat")
+    extract(mut tree, mut content, "dragon_fight", "dimensions/minecraft/the_end/data/minecraft/ender_dragon_fight.dat", mut lines)
     if let p = content.remove("Player") {
         let uuid = try player_uuid(mut tree, p, mut lines)
         content.insert(String("singleplayer_uuid"), uuid)
     }
-    try extract(mut tree, mut content, "wandering_trader_migration_data", "data/minecraft/wandering_trader.dat")
-    try extract(mut tree, mut content, "CustomBossEvents", "data/minecraft/custom_boss_events.dat")
-    try extract(mut tree, mut content, "weather_data", "data/minecraft/weather.dat")
-    try extract(mut tree, mut content, "scheduled_events", "data/minecraft/scheduled_events.dat")
+    extract(mut tree, mut content, "wandering_trader_migration_data", "data/minecraft/wandering_trader.dat", mut lines)
+    extract(mut tree, mut content, "CustomBossEvents", "data/minecraft/custom_boss_events.dat", mut lines)
+    extract(mut tree, mut content, "weather_data", "data/minecraft/weather.dat", mut lines)
+    extract(mut tree, mut content, "scheduled_events", "data/minecraft/scheduled_events.dat", mut lines)
     if content.contains("world_border") {
         for (dim, divider) in [("overworld", 1.0), ("the_nether", 8.0), ("the_end", 1.0)] {
             let border = match content["world_border"] {
@@ -1048,11 +1104,11 @@ fn level_to_saved_data(tree: mut Tree, lines: mut List<Entry>) ! Failure {
                 },
                 other => other.copy(),
             }
-            try write_saved(mut tree, "dimensions/minecraft/{dim}/data/minecraft/world_border.dat", border, 4772)
+            write_saved(mut tree, "dimensions/minecraft/{dim}/data/minecraft/world_border.dat", border, 4772, mut lines)
         }
         _ = content.remove("world_border")
     }
-    try extract(mut tree, mut content, "game_rules", "data/minecraft/game_rules.dat")
+    extract(mut tree, mut content, "game_rules", "data/minecraft/game_rules.dat", mut lines)
     if let w = content.remove("world_gen_settings") {
         let from = version_of(content)
         // Where a fix reads settings it can't read as a map with dimensions, DataFixerUpper logs
@@ -1091,10 +1147,10 @@ fn level_to_saved_data(tree: mut Tree, lines: mut List<Entry>) ! Failure {
                 lines.push(Entry.error(error))
             }
         }
-        try write_saved(mut tree, "data/minecraft/world_gen_settings.dat", fixed, 4772)
+        write_saved(mut tree, "data/minecraft/world_gen_settings.dat", fixed, 4772, mut lines)
     }
-    try extract(mut tree, mut content, "world_clocks", "data/minecraft/world_clocks.dat")
-    try write_level(mut tree, content, 4772)
+    extract(mut tree, mut content, "world_clocks", "data/minecraft/world_clocks.dat", mut lines)
+    write_level(mut tree, content, 4772, mut lines)
 }
 
 // World generation settings `m`, saved at data version `from`, upgraded to 4772 as
@@ -1112,19 +1168,19 @@ fn settings_fixed(m: own JavaHashMap<String, Tag>, from: i32) -> Tag ! Failure {
 }
 
 // `extractToFile`: the tag at `key` written as saved data at `path`, and taken out.
-fn extract(tree: mut Tree, content: mut JavaHashMap<String, Tag>, key: String, path: String) ! Failure {
+fn extract(tree: mut Tree, content: mut JavaHashMap<String, Tag>, key: String, path: String, lines: mut List<Entry>) {
     if let tag = content.remove(key) {
-        try write_saved(mut tree, path, tag, 4772)
+        write_saved(mut tree, path, tag, 4772, mut lines)
     }
 }
 
 // `LevelDat.write`: `{Data: content}`, its `DataVersion` the fix's.
-fn write_level(tree: mut Tree, content: own JavaHashMap<String, Tag>, version: i32) ! Failure {
+fn write_level(tree: mut Tree, content: own JavaHashMap<String, Tag>, version: i32, lines: mut List<Entry>) {
     var data = content
     data.insert(String("DataVersion"), Tag.Int(version))
     var root = JavaHashMap<String, Tag>()
     root.insert(String("Data"), Tag.Compound(data))
-    try tree.write(names([], "level.dat"), gzipped(Tag.Compound(root)))
+    tree.write_compressed(names([], "level.dat"), gzipped(Tag.Compound(root)), mut lines)
 }
 
 // `extractPlayerDataToFile`: the singleplayer's UUID, from their data upgraded to 4772, or the
@@ -1177,7 +1233,7 @@ fn player_uuid(tree: mut Tree, p: own Tag, lines: mut List<Entry>) -> Tag ! Fail
     }
     var written = fixed
     written.insert(String("DataVersion"), Tag.Int(4772))
-    try tree.write(names([], "players/data/00000000-0000-0000-0000-000000000000.dat"), gzipped(Tag.Compound(written)))
+    tree.write_compressed(names([], "players/data/00000000-0000-0000-0000-000000000000.dat"), gzipped(Tag.Compound(written)), mut lines)
     return Tag.IntArray([0, 0, 0, 0])
 }
 
@@ -1198,8 +1254,10 @@ fn reenable_spectators(tree: mut Tree, lines: mut List<Entry>) ! Failure {
     if not content.contains("singleplayer_uuid") {
         return
     }
+    // `asBoolean(false)`, NbtOps' `doubleValue() != 0`, so `0.5d` and `4294967296L` are
+    // hardcore (CAL-1075).
     let settings = compound_at(content, "difficulty_settings")
-    let hardcore = if settings.contains("hardcore") { (settings["hardcore"].number_int() ?? 0) != 0 } else { false }
+    let hardcore = if settings.contains("hardcore") { settings["hardcore"].number_bool() ?? false } else { false }
     if not hardcore {
         return
     }
@@ -1218,24 +1276,49 @@ fn reenable_spectators(tree: mut Tree, lines: mut List<Entry>) ! Failure {
     let file = match read_gzipped(bytes, mut accounter) {
         ok(f) => f,
         err(e) => {
-            fail Failure.Io(e)
+            fail read_failure(e)
         },
     }
     // `SavedDataNbt.read`, upgraded first as `SAVED_DATA_GAME_RULES`, which no fix reaches, so as it
-    // is whatever its version (CAL-957).
+    // is whatever its version (CAL-957), and with nothing to warn of.
     let from = version_of(file)
-    let upgraded = match fix_saved_data(String("game_rules"), file, from, 4899) {
+    var warned = List<String>()
+    let upgraded = match fix_saved_data(String("game_rules"), file, from, 4899, mut warned) {
         ok(some(u)) => u,
         ok(none) => return,
         err(e) => {
             fail Failure.Other(e)
         },
     }
-    var rules = compound_at(upgraded, "data")
-    if rules.contains("minecraft:spectators_generate_chunks") {
-        rules.insert(String("minecraft:spectators_generate_chunks"), Tag.Byte(1))
+    // `get("data").orElseEmptyMap()` stands in only for a missing `data`, and `update` leaves
+    // what isn't a map as it is, so it's written back unchanged (CAL-1075).
+    var rules = Tag.Compound(JavaHashMap<String, Tag>())
+    if let data = upgraded.find("data") {
+        rules = data.copy()
     }
-    try write_saved(mut tree, "data/minecraft/game_rules.dat", Tag.Compound(rules), 4899)
+    if let Tag.Compound(m) = mut rules {
+        if m.contains("minecraft:spectators_generate_chunks") {
+            m.insert(String("minecraft:spectators_generate_chunks"), Tag.Byte(1))
+        }
+    }
+    write_saved(mut tree, "data/minecraft/game_rules.dat", rules, 4899, mut lines)
+}
+
+// What reading a gzipped NBT file in the fixes threw, as `fix` throws it on: an `IOException`
+// (the gzip's, or the bytes ending before the root's type and name) aborts the upgrade, but the
+// NBT's own `RuntimeException`s, `NbtAccounterException`, `ReportedNbtException` and the rest,
+// which `fix` doesn't catch, go out as they are (CAL-1075).
+fn read_failure(e: String) -> Failure {
+    let thrown: List<(str, str)> = [("NbtAccounterException", "net.minecraft.nbt"), ("ReportedNbtException", "net.minecraft.nbt"), ("NbtFormatException", "net.minecraft.nbt"), ("IllegalArgumentException", "java.lang")]
+    for (simple, package) in thrown {
+        if e.starts_with("{simple}: ") {
+            return Failure.Other("{package}.{e}")
+        }
+    }
+    if e == "EOFException: " {
+        return Failure.Io(String("java.io.EOFException"))
+    }
+    return Failure.Io(e.copy())
 }
 
 // `writeUpdatedLevelData`: level.dat's `Data` upgraded to the game's version, with its
@@ -1245,7 +1328,7 @@ fn write_updated_level(tree: mut Tree, now: i64, lines: mut List<Entry>) ! Failu
     let bytes = match tree.read(level) {
         ok(some(b)) => b,
         ok(none) => {
-            fail Failure.Io("java.nio.file.NoSuchFileException: {shown(level)}")
+            fail Failure.Io("net.minecraft.util.filefix.virtualfilesystem.exception.CowFSNoSuchFileException: {shown(level)}")
         },
         err(e) => {
             fail e
@@ -1255,7 +1338,7 @@ fn write_updated_level(tree: mut Tree, now: i64, lines: mut List<Entry>) ! Failu
     let root = match read_gzipped(bytes, mut accounter) {
         ok(r) => r,
         err(e) => {
-            fail Failure.Io(e)
+            fail read_failure(e)
         },
     }
     let data = compound_at(root, "Data")
@@ -1623,6 +1706,34 @@ fn hard_links(dir: String) -> bool ! String {
     _ = delete_quietly(source)
     _ = delete_quietly(target)
     return linked
+}
+
+// `Files.isWritable`: `access(path, W_OK)` on Linux and macOS, so as the server's user may write
+// it, owner, group or other, and on Windows a file without the read-only flag, which a folder's
+// doesn't stop writing in. std.fs has no such check yet.
+fn writable(path: String, folder: bool) -> bool {
+    if os() == "windows" {
+        if folder {
+            return true
+        }
+        return match metadata(path) {
+            ok(m) => (m.mode & 0o200) != 0,
+            err(_) => false,
+        }
+    }
+    let name = if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+    let lib = match unsafe { CLibrary.open(name) } {
+        ok(l) => l,
+        err(_) => return true,
+    }
+    var p = path.to_bytes()
+    p.push(0)
+    let got = unsafe {
+        let f = lib.symbol("access").to_fn<extern "C" fn(*const u8, i32) -> i32>()
+        f(p.as_ptr(), 2)
+    }
+    unsafe { lib.close() }
+    return got == 0
 }
 
 // `Files.createLink(link, existing)`: `CreateHardLinkW` on Windows, `link` elsewhere. std.fs has

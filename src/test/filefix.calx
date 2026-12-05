@@ -8,7 +8,7 @@ module test.filefix
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, Tag}
 import server.log.{Entry, Level}
-import std.fs.{list, make_dir_all, read, remove_dir_all, temp_dir, write_text}
+import std.fs.{list, make_dir_all, metadata, read, remove_dir_all, set_mode, temp_dir, write_text}
 import std.time.{DateTime}
 import storage.filefix.{fix_world}
 import storage.world.{WorldFolder, exists, join, read_compressed, write_compressed}
@@ -190,7 +190,68 @@ fn main() {
     settings_shapes()
     resumes()
     unflagged()
+    modes()
     println("ok")
+}
+
+// A 4800 world, hardcore and once singleplayer, its level.dat's and game rules' permission bits
+// `level` and `rules`, upgraded: what it threw or `fixed`, and the permission bits after of each.
+fn upgraded_modes(level: u32, rules: u32) -> (String, u32, u32) {
+    let universe = temp_dir()!
+    let world = join(universe, String("world"))
+    make_dir_all(join(world, String("data/minecraft")))!
+    let level_file = join(world, String("level.dat"))
+    let rules_file = join(world, String("data/minecraft/game_rules.dat"))
+    write_compressed(parse_compound(String(#"{Data:{DataVersion:4800,LevelName:"world",version:19133,difficulty_settings:{difficulty:"hard",hardcore:1b,locked:0b},singleplayer_uuid:[I;1,2,3,4],DataPacks:{Enabled:["vanilla"],Disabled:[]}}}"#))!, level_file.copy())!
+    write_compressed(parse_compound(String(#"{DataVersion:4800,data:{"minecraft:spectators_generate_chunks":0b}}"#))!, rules_file.copy())!
+    set_mode(level_file.copy(), level)!
+    set_mode(rules_file.copy(), rules)!
+    var lines = List<Entry>()
+    var folder = match WorldFolder.open(universe.copy(), String("world"), mut lines) {
+        ok(opened) => opened,
+        err(e) => panic("the world didn't open: {e}"),
+    }
+    let now = DateTime { year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0, milli: 0 }
+    let data = folder.load_level(now, mut lines) ?? panic("level.dat didn't load")
+    let result = match fix_world(mut folder, data, 0, mut lines) {
+        ok(_) => String("fixed"),
+        err(e) => e.replace(world, "<world>").replace("\\", "/"),
+    }
+    var closing = List<Entry>()
+    folder.close(mut closing)
+    let after = (metadata(level_file)!.mode, metadata(rules_file)!.mode)
+    remove_dir_all(universe)!
+    let (l, r) = after
+    return (result, l, r)
+}
+
+// What `FileNode.ensureCopy`'s `COPY_ATTRIBUTES` keeps of a file a fix writes again, its
+// permission bits, and `checkAttributes`' refusal of a world with a file the server can't write,
+// as vanilla's fixer did on the same worlds (CAL-1075). On Windows, where only the read-only flag
+// counts, the bits are compared as the system gives them back.
+fn modes() {
+    let (result, level, rules) = upgraded_modes(0o600, 0o640)
+    check(result, "fixed", "a world with its own permission bits")
+    let (_, want_level, want_rules) = upgraded_modes_wanted(0o600, 0o640)
+    check("{level} {rules}", "{want_level} {want_rules}", "the permission bits kept")
+    let (refused, _, kept) = upgraded_modes(0o644, 0o444)
+    check(refused, "net.minecraft.util.filefix.AbortedFileFixException: net.minecraft.util.filefix.virtualfilesystem.exception.CowFSCreationException: Cannot build copy-on-write file system, missing write access for file: <world>/data/minecraft/game_rules.dat", "a world with a file it can't write")
+    check("{kept & 0o222}", "0", "its read-only file left as it was")
+}
+
+// The permission bits the system gives back for files given `level` and `rules`.
+fn upgraded_modes_wanted(level: u32, rules: u32) -> (String, u32, u32) {
+    let universe = temp_dir()!
+    let a = join(universe, String("a"))
+    let b = join(universe, String("b"))
+    write_text(a.copy(), String("a"))!
+    write_text(b.copy(), String("b"))!
+    set_mode(a.copy(), level)!
+    set_mode(b.copy(), rules)!
+    let got = (metadata(a)!.mode, metadata(b)!.mode)
+    remove_dir_all(universe)!
+    let (l, r) = got
+    return (String(), l, r)
 }
 
 // A world whose only file is the level.dat `snbt`, upgraded: what it logged, what it threw or
