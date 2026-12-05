@@ -6,8 +6,8 @@ module rig.crash_guard
 //     calx run --release src/rig/crash_guard.calx -- [--server EXE] [--runs N] [--seed S] [--out FILE]
 //         [--shipped [--kind kill|panic|entity|stop] [--port P] [--journal-off] [--at MS]] [--summary FILE]
 //
-// The server is Calcite's release build, in a new flat world in build/crash_guard/<platform>/ for
-// each run, in online mode, with encryption and compression on and a stand-in for Mojang's
+// The server is Calcite's release build, in a new flat world without structures in
+// build/crash_guard/<platform>/ for each run, in online mode, with encryption and compression on and a stand-in for Mojang's
 // services on a thread of this program's. Three players join over TCP as a vanilla client does.
 // Once the world is saved (`save-all flush`), the workload starts, each action stamped with its
 // time from that start:
@@ -34,9 +34,10 @@ module rig.crash_guard
 //
 // A kind's rollback is the kill's time less the time its oldest lost action was confirmed, 0
 // where none is: the seconds of play it lost. An action is confirmed when the player is shown it
-// took: a block update for Alice's stone, the chest's slot for Bob's move, Carol's hotbar slot
-// for her drop and the wolf's entity data for its name, and the console's answer for a score or
-// the clock. Bob's place, which the server takes without a word, counts from when it was sent.
+// took: a block update that says stone is at Alice's place (one that says another block is there
+// is a use the server turned down, CAL-1079), the chest's slot for Bob's move, Carol's hotbar
+// slot for her drop and the wolf's entity data for its name, and the console's answer for a score
+// or the clock. Bob's place, which the server takes without a word, counts from when it was sent.
 // One lost that was never confirmed was still on its way, and is counted as in flight. Bob's
 // balance is his cobblestone and the chest's less 36, so more is a duplicate and less a loss, and
 // Carol's her paper and what she dropped less 64. Each run prints a line, and after the last, the
@@ -103,6 +104,8 @@ const WAIT_MS: u64 = 120000
 // chest Bob fills and the line he walks; Carol's platform, her place on it and her wolf's.
 const SURFACE: i32 = -60
 const LINE_Z: i32 = 6
+// `Blocks.STONE`'s default state's ID, as block updates give it.
+const STONE_STATE: i32 = 1
 const ALICE_Z: f64 = 8.5
 const CHEST_X: i32 = -8
 const CHEST_Z: i32 = -8
@@ -191,7 +194,9 @@ fn prepare(world: String, port: u16, unguarded: bool, extra: String) {
     }
     // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42).
     put(path.join(world, "eula.txt"), String("eula=true\n"))
-    put(path.join(world, "server.properties"), "online-mode=true\nwhite-list=false\nenforce-secure-profile=false\nnetwork-compression-threshold=64\nserver-ip=127.0.0.1\nserver-port={port}\nview-distance=4\nsimulation-distance=4\ndifficulty=peaceful\ngamemode=creative\nlevel-type=minecraft:flat\nspawn-protection=0\nmotd=Calcite crash check\n")
+    // No structures: a village's house on Alice's line turns her stones down and puts her back as
+    // she walks into it, and one where Carol's wolf stands suffocates it (CAL-1079).
+    put(path.join(world, "server.properties"), "online-mode=true\nwhite-list=false\nenforce-secure-profile=false\nnetwork-compression-threshold=64\nserver-ip=127.0.0.1\nserver-port={port}\nview-distance=4\nsimulation-distance=4\ndifficulty=peaceful\ngamemode=creative\nlevel-type=minecraft:flat\ngenerate-structures=false\nspawn-protection=0\nmotd=Calcite crash check\n")
     // Unguarded, no supervisor: the rig starts the server again itself (CAL-1038).
     put(path.join(world, "calcite.properties"), "console-dashboard=off\nconsole-style=vanilla\n{if unguarded { "crash-guard=false\n" } else { "" }}{extra}")
 }
@@ -305,7 +310,7 @@ struct Player {
     // The sequence numbers of its uses of blocks.
     sequence: i32 = 0
     // The block state the server last said each place of Alice's line has, by x, 0 for air, as
-    // block updates tell it: which of her stones the server placed.
+    // block updates tell it: which of her stones the server placed, where it's stone.
     line: List<i32> = List<i32>()
     // How many times it was logged in: once as it joined, and again each time a server took it
     // over after a crash.
@@ -316,7 +321,7 @@ struct Player {
     // When each packet came, in ms of the check's clock, for what it confirms.
     at: u64 = 0
     // When the server confirmed each of Alice's stones, by x: the first block update that said
-    // it's there.
+    // stone is there.
     line_at: List<u64?> = List<u64?>()
     // The cobblestone in the first slot of the menu it has open, which Bob's moves fill, and when
     // each came, the n-th count's time at n - 1.
@@ -493,7 +498,7 @@ impl Player {
             self.line_at.push(none)
         }
         self.line[usize.wrap(x)] = state
-        if state != 0 and self.line_at[usize.wrap(x)] == none {
+        if state == STONE_STATE and self.line_at[usize.wrap(x)] == none {
             self.line_at[usize.wrap(x)] = some(self.at)
         }
     }
@@ -1301,9 +1306,9 @@ fn read_back(level: String, w: mut Workload, crash: u64, placed: List<i32>) -> R
     let sent = position.stamps.copy()
     position.confirm_from(sent)
 
-    // Alice's stones: only those the server said it placed count, so a use it turned down isn't
-    // taken for a loss. The first placed and lost one sets the rollback; those kept after it are
-    // holes, as each chunk is saved at its own time.
+    // Alice's stones: only those the server last said are stone count, so a use it turned down,
+    // where a village's block stands, say, isn't taken for a loss. The first placed and lost one
+    // sets the rollback; those kept after it are holes, as each chunk is saved at its own time.
     var blocks_storage = RegionStorage.new(path.join(level.copy(), "dimensions/minecraft/overworld/region"), false)
     var first_lost: usize? = none
     var on_disk: usize = 0
@@ -1313,7 +1318,7 @@ fn read_back(level: String, w: mut Workload, crash: u64, placed: List<i32>) -> R
     var lost_at = String()
     var lines = List<Entry>()
     for n in 0..w.blocks.stamps.len() {
-        if n >= placed.len() or placed[n] == 0 {
+        if n >= placed.len() or placed[n] != STONE_STATE {
             refused += 1
             refused_at.push_str(" {n}")
             continue
