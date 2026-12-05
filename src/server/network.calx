@@ -156,7 +156,7 @@ import world.consumable.{CONSUME_LISTENERS, Consumable, bad_omen, listener_order
 import world.cooldowns.{ItemCooldowns, cooldown_ticks}
 import world.effects.{ActiveEffect, BLINDNESS, OOZING, WIND_CHARGED, DARKNESS, Details, SPEED, SLOWNESS, BAD_OMEN, HERO_OF_THE_VILLAGE, RAID_OMEN, DOLPHINS_GRACE, GLOWING, HUNGER, NAUSEA, POISON, effect_id, effect_names, contents_color, potion_effects, BREATH_OF_THE_NAUTILUS, TRIAL_OMEN, CONDUIT_POWER, FIRE_RESISTANCE, HASTE, INFESTED, INSTANT_DAMAGE, INSTANT_HEALTH, JUMP_BOOST, LEVITATION, MINING_FATIGUE, NO_HURT, REGENERATION, RESISTANCE, SLOW_FALLING, WATER_BREATHING, WITHER, WITHER_HURT, contents_effects, jump_boost_power}
 import world.player_effects.{EffectEvent, PlayerEffects}
-import world.living.{BodyWear, WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, RiderTold, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurter, Stepped, Ward, after_absorb, armor_share, after_magic_absorb, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
+import world.living.{BodyWear, WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, RiderTold, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurt, StandHurter, Stepped, Ward, after_absorb, armor_share, after_magic_absorb, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
 import world.bucket.{Poured, empty_contents, pickup_block}
 import world.clip.{BlockHit, box_within_border, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
 import world.difficulty.{LocalDifficulty, moon_brightness}
@@ -203,7 +203,7 @@ import worldgen.codec.{typed_maps}
 import worldgen.features.{FeatureCheck}
 import worldgen.predicates.{Readers}
 import world.sculk_spread.{add_cursors}
-import world.event_source.{EventSource}
+import world.event_source.{EventSource, Landing}
 import world.warden_tracker.{MOST_WARNINGS, WardenTracker, try_warn}
 import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureKept, AdventurePlace, CAN_PLACE_ON, CAN_BREAK, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, break_block, can_destroy, destroy_progress, durability_change, entity_in_reach, game_master, has_correct_tool, in_reach, java_int, within_range, kept_id, kept_for, may_use_at, projectile_kept, wants_mark, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, item_damage_applied, mends_in, value_effect}
 import world.block_level.{BeaconPulse, Breaker, PistonPush, Released, SOUND_BLOCKS, brush_stage, destroy_block as level_destroy_block, remove_block, update_output_signal}
@@ -18498,9 +18498,12 @@ impl Network {
         var sounds = List<EntitySound>()
         es.list.equip_from_dispenser(id, slot, stack, items, mut sounds)
         self.items = some(items)
+        let posted = es.list.take_game_events_of(id)
         self.put_entities(d, es)
         _ = self.play_until(d, sounds, 0, sounds.len())
         self.send_level_events(d)
+        // Its `EQUIP` or `UNEQUIP`, after its sound (CAL-953).
+        self.post_shown(d, posted)
     }
 
     // `shearOffAllLeashConnections(null)` of the entity `id` of the level `d` by a dispenser's
@@ -19448,8 +19451,8 @@ impl Network {
     // `ENTITY_DISMOUNT` where it was, made by them, unless they're removed (CAL-275); its
     // effects gone for them, `ClientboundRemoveMobEffectPacket`, and what rides it now,
     // `ClientboundSetPassengersPacket`; then, not removed, put where they get off,
-    // `dismountVehicle`, standing, crouching or swimming, the first that fits, `setPose`, sent as
-    // a teleport keeping their motion and turn, `teleportTo`.
+    // `dismountVehicle`, standing, crouching or swimming, the first that fits at their scale,
+    // `setPose`, sent as a teleport keeping their motion and turn, `teleportTo`.
     fn player_off(mut self, d: usize, con: mut Connection, off: own Unseat) {
         self.player_vehicle_gone(d, mut con, off.copy())
         if con.player.removed {
@@ -19466,9 +19469,17 @@ impl Network {
         from.rider_yaw = con.player.y_rot
         let mover = Mover { y: con.player.y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: walks_on_snow(con) }
         let at = (con.player.x, con.player.y, con.player.z)
-        let heights: List<f32> = [1.8f32, 1.5f32, 0.6f32]
+        // Their sizes as their scale has them, `getBbWidth` of their pose now and each dismount
+        // pose's height, `getDimensions`' `EntityDimensions.scale` (CAL-953).
+        let scale = con.player.scale
+        let (width, _) = scaled_pose_size(con.player.entity_data.number(POSE_ID), scale)
+        let (_, stand_h) = scaled_pose_size(STANDING, scale)
+        let (_, crouch_h) = scaled_pose_size(CROUCHING, scale)
+        let (_, swim_h) = scaled_pose_size(SWIMMING, scale)
+        let heights: List<f32> = [stand_h, crouch_h, swim_h]
         let es = self.take_entities(d)
-        let (spot, pose) = es.list.off_spot(f, m, self.levels[d], from, at, 0.6f32, heights, mover)
+        let (_, own_h) = scaled_pose_size(con.player.entity_data.number(POSE_ID), scale)
+        let (spot, pose) = es.list.off_spot(f, m, self.levels[d], from, at, width, heights, (width, own_h), mover)
         self.put_entities(d, es)
         self.movement = some(m)
         if let k = pose {
@@ -19876,6 +19887,23 @@ impl Network {
             let c = self.connections[slot] else continue
             let p = c.profile else continue
             if p.id.most == most and p.id.least == least and c.player.dim == d {
+                return some(slot)
+            }
+        }
+        return none
+    }
+
+    // The slot of the player of the UUID `who` in any level, where they're playing,
+    // `getPlayerInAnyDimension` (CAL-953).
+    fn slot_of_uuid_anywhere(self, who: (i64, i64)) -> usize? {
+        let (most, least) = who
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) {
+                continue
+            }
+            let c = self.connections[slot] else continue
+            let p = c.profile else continue
+            if p.id.most == most and p.id.least == least {
                 return some(slot)
             }
         }
@@ -20834,9 +20862,11 @@ impl Network {
                 self.send_level_events(d)
                 return es
             }
+            // Not placed: gone and dropped where it drops; else it stays and goes on ticking, as
+            // `tick` discards it only then (CAL-953).
             es.list.give_back_falling(p)
-            es = self.falling_gone(es, id)
             if drops {
+                es = self.falling_gone(es, id)
                 self.broken_after_fall(d, f, block, state, (x, y, z), box_center, silent, by)
                 es = self.falling_drop(es, d, block, at)
             }
@@ -21444,6 +21474,8 @@ impl Network {
                 if let target = landed.entity {
                     all = self.pearl_hurts(all, d, landed.copy(), target)
                 }
+                // Its `PROJECTILE_LAND`, `super.onHit`, before its owner's taken (CAL-953).
+                all = self.post_land(all, d, id, landed.land)
                 self.put_entities(d, all)
                 self.pearl_landed(d, landed)
                 return self.take_entities(d)
@@ -21457,6 +21489,8 @@ impl Network {
                     let blaze = all.list.is_mob(target) and all.list.mob(target).species == BLAZE
                     all = self.thrown_hurts(all, d, landed.copy(), target, "minecraft:snowball", if blaze { 3.0f32 } else { 0.0f32 })
                 }
+                // Its `PROJECTILE_LAND`, `super.onHit` (CAL-953).
+                all = self.post_land(all, d, id, landed.land)
                 if all.trackers.contains(id) {
                     self.send_to_seen(all.trackers[id].seen_by, encode_play(ClientboundEntityEvent { entity_id: id, event: i8.wrap(3) }))
                 }
@@ -21470,6 +21504,8 @@ impl Network {
                 if let target = landed.entity {
                     all = self.thrown_hurts(all, d, landed.copy(), target, "minecraft:egg", 0.0f32)
                 }
+                // Its `PROJECTILE_LAND`, `super.onHit`, before it hatches anything (CAL-953).
+                all = self.post_land(all, d, id, landed.land)
                 if count > 0 {
                     self.put_entities(d, all)
                     self.hatch(d, landed.hit_at, y_rot, item, count)
@@ -21487,10 +21523,12 @@ impl Network {
                 self.send_level_events(d)
                 // A wind charge or large fireball it hit sent on first, `onRedirectProjectile`
                 // (CAL-257).
-                let sent = match landed.entity {
+                let redirected = match landed.entity {
                     some(target) => self.redirect(es, d, target, landed.owner, none),
                     none => es,
                 }
+                // Its `PROJECTILE_LAND`, `super.onHit` (CAL-953).
+                let sent = self.post_land(redirected, d, id, landed.land)
                 let (hx, hy, hz) = landed.hit_at
                 let (bx, by, bz) = (i32.saturate(hx.floor()), i32.saturate(hy.floor()), i32.saturate(hz.floor()))
                 self.levels[d].mob_level_event(2002, bx, by, bz, -13083194)
@@ -21507,9 +21545,13 @@ impl Network {
                 // sent those who see it, `broadcastEntityEvent`; then what its explosions hurt,
                 // `dealExplosionDamage`, each in turn, `rocket_hurt`; `EXPLODE` between, where it
                 // is, made by its owner (CAL-275). Its event isn't sent as it bursts again once
-                // it's gone, as no one sees it then (CAL-707).
+                // it's gone, as no one sees it then (CAL-707). A wind charge or large fireball it hit
+                // sent on first, `onRedirectProjectile` (CAL-953).
                 self.send_level_events(d)
-                var all = es
+                var all = match burst.target {
+                    some(target) => self.redirect(es, d, target, burst.owner, none),
+                    none => es,
+                }
                 if burst.seen and all.trackers.contains(id) {
                     self.send_to_seen(all.trackers[id].seen_by, encode_play(ClientboundEntityEvent { entity_id: id, event: i8.wrap(17) }))
                 }
@@ -21558,14 +21600,25 @@ impl Network {
                     some(target) => self.redirect(es, d, target, struck.owner, if struck.kind == SHULKER_BULLET { some(struck.known) } else { none }),
                     none => es,
                 }
+                // Its `PROJECTILE_LAND`, `super.onHit`, where its kind posts it (CAL-953): a wind
+                // charge's after its burst, `onHitEntity` and `onHitBlock` exploding first; a
+                // shulker bullet's after what it hit is hurt, then `destroy`'s `ENTITY_DAMAGE`
+                // where it is, made by it; a small fireball's after its hurt or its fire; a large
+                // fireball's and a wither skull's after their hurt, before their explosion; a
+                // dragon fireball's before its cloud.
                 if wind_kind(struck.kind) {
-                    return self.wind_burst(sent, d, struck)
+                    let burst = self.wind_burst(sent, d, struck.copy())
+                    return self.post_land(burst, d, id, struck.land)
                 }
                 if struck.kind == SHULKER_BULLET {
-                    return self.shulker_bullet_hit(sent, d, struck)
+                    let hit = self.shulker_bullet_hit(sent, d, struck.copy())
+                    let landed = self.post_land(hit, d, id, struck.land)
+                    let l = struck.land else return landed
+                    return self.show_one(landed, d, id, Shown.GameEvent((String("minecraft:entity_damage"), (struck.x, struck.y, struck.z), none, l.by, false)))
                 }
                 if struck.kind == SMALL_FIREBALL {
-                    return self.small_fireball_hit(sent, d, struck)
+                    let hit = self.small_fireball_hit(sent, d, struck.copy())
+                    return self.post_land(hit, d, id, struck.land)
                 }
                 if struck.kind == LARGE_FIREBALL {
                     return self.large_fireball_hit(sent, d, struck)
@@ -21573,7 +21626,8 @@ impl Network {
                 if struck.kind == WITHER_SKULL {
                     return self.wither_skull_hit(sent, d, struck)
                 }
-                return self.fireball_splash(sent, d, struck)
+                let landed = self.post_land(sent, d, id, struck.land)
+                return self.fireball_splash(landed, d, struck)
             },
             Shown.Dosed(dose) => {
                 self.send_level_events(d)
@@ -23146,6 +23200,24 @@ impl Network {
             Shown.Gateway(g) => {
                 let (at, cursor) = g
                 self.gateway_cooled(d, at, cursor)
+            },
+            // An end gateway a thrown ender pearl's inside: its owner's `enter_block`, where they're
+            // a player in any level, `getOwner() instanceof ServerPlayer` (CAL-953).
+            Shown.OwnerInside((at, owner)) => {
+                self.send_level_events(d)
+                let f = self.block_facts(d) else return es
+                let (gx, gy, gz) = at
+                let state = match self.levels[d].state(f, gx, gy, gz) {
+                    ok(s) => s,
+                    err(_) => return es,
+                }
+                let slot = self.slot_of_uuid_anywhere(owner) else return es
+                let taken = self.connections[slot].take() else return es
+                var con = taken
+                self.put_entities(d, es)
+                self.entered_block(mut con, f, state)
+                self.connections[slot] = some(con)
+                return self.take_entities(d)
             },
             // Its way through one within its level, an end gateway's (D594) or an end portal's in
             // the End with the world's spawn in it (CAL-687), `teleportSameDimension`:
@@ -31549,12 +31621,32 @@ impl Network {
 
     // `Projectile.mayInteract` of an arrow of the owner `owner` at the block `x`, `z` of the
     // level `d` (CAL-159): a player owner's own, out of spawn protection and within the world
-    // border, `ServerLevel.mayInteract`; with no owner here, it may; else where mob griefing's on.
+    // border, `ServerLevel.mayInteract`; with no owner in any level, it may; else, whatever else
+    // owns it, a minecart as well as a mob (CAL-953), where mob griefing's on.
     fn may_interact(self, d: usize, list: Entities, owner: (i64, i64)?, x: i32, z: i32) -> bool {
-        let by = self.shooter_of(d, list, owner) else return true
+        let by = self.shooter_of(d, list, owner) else return not self.owned_by_any(d, list, owner) or self.world.mob_griefing
         let slot = by.slot else return self.world.mob_griefing
         let con = self.connections[slot] else return true
         return self.player_may_interact(con, d, x, z)
+    }
+
+    // Whether an entity of the UUID `uuid` is in the level `d`, whose entities are `list`, or any
+    // other, `getEntityInAnyDimension` (CAL-953).
+    fn owned_by_any(self, d: usize, list: Entities, uuid: (i64, i64)?) -> bool {
+        let u = uuid else return false
+        if list.id_with_uuid(u) != none {
+            return true
+        }
+        for k in 0..self.entities.len() {
+            if k == d {
+                continue
+            }
+            let other = self.entities[k] else continue
+            if other.list.id_with_uuid(u) != none {
+                return true
+            }
+        }
+        return false
     }
 
     // `ServerPlayer.mayInteract` of the player at the block `x`, `z` of the level `d`: out of spawn
@@ -31683,34 +31775,51 @@ impl Network {
     }
 
     // What owns the arrow `arrow` of the level `d`, of the UUID `uuid`, among `es`, `getOwner`,
-    // which may be any entity (CAL-718): `shooter_of`'s player, mob or armor stand; else what else
-    // has it, its ID what caused the arrow's hits, `arrow(this, owner)`, named as it shows,
-    // `entity_name_in`, and its type and place to loot, but neither living nor a player's, so no
-    // weapon of its own counts. None where nothing there has it, or the arrow does, which is then
-    // its own attacker.
+    // which may be any entity in any level (CAL-718, CAL-953): `shooter_of`'s player, mob or armor
+    // stand; else what else has it, in its own level first, then in the others,
+    // `getEntityInAnyDimension`, `unliving_owner`. None where nothing has it, or the arrow does,
+    // which is then its own attacker.
     fn hit_owner(self, es: LevelEntities, d: usize, uuid: (i64, i64)?, arrow: i32) -> Shooter? {
         if let s = self.shooter_of(d, es.list, uuid) {
             return some(s)
         }
         let u = uuid else return none
-        let id = es.list.id_with_uuid(u) else return none
-        if id == arrow {
-            return none
+        if let id = es.list.id_with_uuid(u) {
+            if id == arrow {
+                return none
+            }
+            return some(self.unliving_owner(es, d, id))
         }
+        for k in 0..self.entities.len() {
+            if k == d {
+                continue
+            }
+            let other = self.entities[k] else continue
+            if let id = other.list.id_with_uuid(u) {
+                return some(self.unliving_owner(other, k, id))
+            }
+        }
+        return none
+    }
+
+    // A projectile's owner `id` of the level `d`, whose entities are `es`, that's neither living
+    // nor a player (CAL-718): its ID what caused the projectile's hits, `arrow(this, owner)`, named
+    // as it shows, `entity_name_in`, and its type and place to loot, but no weapon of its own.
+    fn unliving_owner(self, es: LevelEntities, d: usize, id: i32) -> Shooter {
         var loot = es.list.loot_entity_of(id)
         if loot.kind.is_empty() {
             if let p = es.list.picking(id) {
                 loot.kind = p.kind.copy()
             }
         }
-        return some(Shooter { id: id, name: self.entity_name_in(es, d, id), loot: some(loot) })
+        return Shooter { id: id, name: self.entity_name_in(es, d, id), loot: some(loot) }
     }
 
-    // What owns an arrow, of the UUID `uuid`, in the level `d`, `getOwner` (CAL-159): a player of
-    // the level, or a mob or armor stand of `list`; none where nothing there has it, or something
-    // else does, which `hit_owner` finds for an arrow's hit (CAL-718). A mob or stand to loot with what the
+    // What owns an arrow, of the UUID `uuid`, in the level `d` alone (CAL-159): a player of the
+    // level, or a mob or armor stand of `list`; none where nothing there has it, or something else
+    // does, which `hit_owner` finds for an arrow's hit (CAL-718). A mob or stand to loot with what the
     // enchantments' requirements ask of it, as the attacker in its arrows' contexts (CAL-825).
-    fn shooter_of(self, d: usize, list: Entities, uuid: (i64, i64)?) -> Shooter? {
+    fn shooter_in(self, d: usize, list: Entities, uuid: (i64, i64)?) -> Shooter? {
         let (most, least) = uuid else return none
         for slot in self.level_slots(d) {
             if let c = self.connections[slot] {
@@ -32118,7 +32227,7 @@ impl Network {
 
     // `AbstractThrownPotion.onHit` of what the thrown potion `s` hit in the level `d` (D527): each
     // by its potion's tags, as the packs have them (CAL-863): of `#douses_fire`, fire, lit candles
-    // and lit campfires about the block it hit put out, `douseFire`; of
+    // and lit campfires about the block it hit put out, `douseFire`; its `PROJECTILE_LAND` (CAL-953); of
     // `#hurts_water_sensitive_entities` or `#extinguishes_entities`, what water hurts about it
     // hurt, or what burns put out, `affectEntitiesAround`, `splash_water`; of
     // `#rehydrates_axolotls`, the axolotls about it given air; its effects, where it has any,
@@ -32163,6 +32272,9 @@ impl Network {
                 }
             }
         }
+        // Its `PROJECTILE_LAND`, `super.onHit`, after `onHitBlock` put out its fire and before
+        // what it does to those about it (CAL-953).
+        all = self.post_land(all, d, s.id, s.land)
         if hurts or puts_out {
             all = self.splash_water(all, d, s.copy(), hurts, puts_out)
         }
@@ -32416,7 +32528,7 @@ impl Network {
         }
         let shared = self.levels[d].shared_env() else return all
         let Env { facts: f, .. } = shared.value
-        let by = self.pearl_shooter(d, all.list, s.owner)
+        let by = self.shooter_of(d, all.list, s.owner)
         if let target = s.target {
             all = self.wind_hurts(all, d, s.copy(), target, by.copy())
         }
@@ -32736,7 +32848,7 @@ impl Network {
     // sent as it took it out.
     fn small_fireball_hit(mut self, es: own LevelEntities, d: usize, s: FireballHit) -> LevelEntities {
         var all = es
-        let by = self.pearl_shooter(d, all.list, s.owner)
+        let by = self.shooter_of(d, all.list, s.owner)
         if let target = s.target {
             return self.fireball_hurts(all, d, s, target, by, 5.0f32, true, "minecraft:small_fireball")
         }
@@ -32798,7 +32910,7 @@ impl Network {
 
     fn wither_skull_hit(mut self, es: own LevelEntities, d: usize, s: FireballHit) -> LevelEntities {
         var all = es
-        let by = self.pearl_shooter(d, all.list, s.owner)
+        let by = self.shooter_of(d, all.list, s.owner)
         if let target = s.target {
             let living_owner = match by {
                 some(o) => o.mob or o.player != none,
@@ -32855,6 +32967,8 @@ impl Network {
                 }
             }
         }
+        // Its `PROJECTILE_LAND`, `super.onHit`, before its explosion (CAL-953).
+        all = self.post_land(all, d, s.id, s.land)
         var kind = -1
         var plain = -1
         if let lf = self.living_facts {
@@ -32896,10 +33010,12 @@ impl Network {
 
     fn large_fireball_hit(mut self, es: own LevelEntities, d: usize, s: FireballHit) -> LevelEntities {
         var all = es
-        let by = self.pearl_shooter(d, all.list, s.owner)
+        let by = self.shooter_of(d, all.list, s.owner)
         if let target = s.target {
             all = self.fireball_hurts(all, d, s.copy(), target, by.copy(), 6.0f32, false, "minecraft:fireball")
         }
+        // Its `PROJECTILE_LAND`, `super.onHit`, before its explosion (CAL-953).
+        all = self.post_land(all, d, s.id, s.land)
         var kind = -1
         var plain = -1
         if let lf = self.living_facts {
@@ -32944,7 +33060,7 @@ impl Network {
     // sent as it took it out.
     fn shulker_bullet_hit(mut self, es: own LevelEntities, d: usize, s: FireballHit) -> LevelEntities {
         var all = es
-        let by = self.pearl_shooter(d, all.list, s.owner)
+        let by = self.shooter_of(d, all.list, s.owner)
         if let target = s.target {
             let owner = match by {
                 some(o) => some(o.id),
@@ -33213,7 +33329,7 @@ impl Network {
             }
         }
         var owner: (i64, i64)? = none
-        match self.pearl_shooter(d, all.list, s.owner) {
+        match self.shooter_of(d, all.list, s.owner) {
             some(_) => owner = s.owner,
             none => {},
         }
@@ -33602,6 +33718,9 @@ impl Network {
         }
         let ward = self.stand_ward(d, mut a, items, lf.damage, source, none, mut missing)
         let h = a.hurt(lf, lf.damage, source, self.world.game_time, by, ward.immune)
+        let at = (a.living.body.x, a.living.body.y, a.living.body.z)
+        let me = a.living.body.event_source(none)
+        let caused = self.cause_source(d, all.list, source)
         if not h.hurt {
             a.living.body.fire = fire
         } else if stuck {
@@ -33632,10 +33751,13 @@ impl Network {
             }
             self.put_entities(d, all)
             self.stand_broken(d, b, kept)
+            self.stand_events(d, h, at, caused, me)
             self.send_to_seen(seen, encode_play(ClientboundRemoveEntities { entity_ids: [target] }))
             return (self.take_entities(d), h.hurt)
         }
-        return (all, h.hurt)
+        self.put_entities(d, all)
+        self.stand_events(d, h, at, caused, me)
+        return (self.take_entities(d), h.hurt)
     }
 
     // The end crystal `target` of the level `d`, in `es`, hurt by a projectile's damage `source`,
@@ -33989,10 +34111,11 @@ impl Network {
                 if source.mob_cause() and not self.world.mob_griefing {
                     return all
                 }
-                all = self.kill_hanging(all, d, b.id, false)
+                let by = self.cause_source(d, all.list, source)
+                all = self.kill_hanging(all, d, b.id, false, by)
             }
             if power != 0.0 {
-                all = self.kill_hanging(all, d, b.id, false)
+                all = self.kill_hanging(all, d, b.id, false, EventSource {})
             }
             return all
         }
@@ -36440,6 +36563,8 @@ impl Network {
             }
         }
         let id = a.living.body.id
+        // Its `EQUIP` or `UNEQUIP` of what it put on, after what's heard of it (CAL-953).
+        let posted = a.living.take_game_events()
         all.list.give_back_stand(a)
         self.put_entities(d, all)
         // What it put on heard as it's put on, before the swing, to the player too.
@@ -36449,6 +36574,7 @@ impl Network {
             }
             self.send_level_events_with(d, mut con)
         }
+        self.post_shown(d, posted)
         if result != INTERACT_PASS {
             if let seen = self.entity_looted(d, id, con) {
                 self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", held.copy(), seen)
@@ -42655,7 +42781,7 @@ impl Network {
         if let h = all.list.hanging_of(id) {
             if h.is_cushion() {
                 // `Cushion.thunderHit` (CAL-469): killed and dropped, its drop unhurt for 20 ticks.
-                return self.kill_hanging_by_bolt(all, d, id)
+                return self.kill_hanging_by_bolt(all, d, id, bolt)
             }
         }
         if all.list.is_stand(id) or all.list.is_knot(id) or all.list.is_hanging(id) {
@@ -43173,7 +43299,7 @@ impl Network {
                 var burnt = h.copy()
                 all.list.give_back_hanging(h)
                 let pitch = 2.0f32 + burnt.body.random.next_float() * 0.4f32
-                all = self.kill_hanging(all, d, id, false)
+                all = self.kill_hanging(all, d, id, false, EventSource {})
                 if not burnt.silent() {
                     self.levels[d].play_sound_from_source(String("entity.generic.burn"), burnt.body.x, burnt.body.y, burnt.body.z, burnt.body.sound_source, 0.4f32, pitch)
                 }
@@ -43181,7 +43307,7 @@ impl Network {
             }
             if self.cushion_in_fire(d, h.body.bounding_box()) {
                 all.list.give_back_hanging(h)
-                return self.kill_hanging(all, d, id, false)
+                return self.kill_hanging(all, d, id, false, EventSource {})
             }
         }
         let lives = self.hanging_survives(d, all.list, h)
@@ -43194,13 +43320,13 @@ impl Network {
         all.list.give_back_hanging(h)
         all = self.gone_now(all, d, id)
         self.put_entities(d, all)
-        let (sounds, made) = self.hanging_loot(mut gone, false, true, drops)
+        let (sounds, made) = self.hanging_loot(mut gone, false, true, drops, false)
         for s in sounds {
             self.play_item_sound(d, s)
         }
         self.cushion_particles(d, gone)
         self.send_level_events(d)
-        _ = self.hanging_dropped(d, gone, made, none, true)
+        _ = self.hanging_dropped(d, gone, made, none, true, EventSource {})
         return self.take_entities(d)
     }
 
@@ -43211,8 +43337,10 @@ impl Network {
     // item where its own random's draw is under its drop chance, each from 0.15 out of its wall,
     // `spawnAtLocation`; a painting's break sound and itself, with drops, but for such a player.
     // Each drop's named as it was. What's heard, and what's dropped, which `hanging_dropped`
-    // makes, as vanilla plays each sound before what comes after it.
-    fn hanging_loot(mut self, h: mut Hanging, creative: bool, whole: bool, drops: bool) -> (List<EntitySound>, List<Tag>) {
+    // makes, as vanilla plays each sound before what comes after it. A frame's map keeps its
+    // marker where only its item was knocked out by something, `caused`, with no drops,
+    // `removeFramedMap` only for `causedBy == null` then (CAL-953).
+    fn hanging_loot(mut self, h: mut Hanging, creative: bool, whole: bool, drops: bool, caused: bool) -> (List<EntitySound>, List<Tag>) {
         var sounds = List<EntitySound>()
         var made = List<Tag>()
         if h.is_cushion() {
@@ -43236,7 +43364,9 @@ impl Network {
                 let item = h.item.copy()
                 h.set_item(none, [0u8])
                 // `removeFramedMap`, as `onKilled` and `dropItem` take it off.
-                self.unframe_map(item.copy(), h.at, h.body.id)
+                if whole or drops or not caused {
+                    self.unframe_map(item.copy(), h.at, h.body.id)
+                }
                 if drops and not creative {
                     if whole {
                         made.push(hanging_item(h))
@@ -43259,9 +43389,6 @@ impl Network {
         return (sounds, made)
     }
 
-    // What the hanging entity `h` dropped, `made`, as `hanging_loot` gives it (CAL-354), each
-    // from 0.15 out of its wall, `after` heard once they're made, and a frame's comparators told,
-    // its entry in its level's frames gone where it's `gone`; the drops' IDs.
     // `Cushion.showBreakingParticles` of a cushion `h` broken in the level `d` (CAL-469): 10 of its
     // colour's wool two thirds up it, a quarter of its size about it, at 0.05, after its break
     // sound and before its drop, `dropItem`; nothing for another hanging entity.
@@ -43277,13 +43404,21 @@ impl Network {
         }
     }
 
-    fn hanging_dropped(mut self, d: usize, h: Hanging, made: List<Tag>, after: EntitySound?, gone: bool) -> List<i32> {
+    // What the hanging entity `h` dropped, `made`, as `hanging_loot` gives it (CAL-354), each
+    // from 0.15 out of its wall; a frame's `BLOCK_CHANGE` where it is, made by what caused it,
+    // `by`, `dropItem`'s or `hurtServer`'s (CAL-953); `after` heard once they're made, and a
+    // frame's comparators told, its entry in its level's frames gone where it's `gone`; the drops'
+    // IDs.
+    fn hanging_dropped(mut self, d: usize, h: Hanging, made: List<Tag>, after: EntitySound?, gone: bool, by: EventSource) -> List<i32> {
         let (px, py, pz) = h.drop_place()
         var ids = List<i32>()
         for stack in made {
             if let id = self.make_drop(d, Dropped.Item(px, py, pz, stack.copy()), none) {
                 ids.push(id)
             }
+        }
+        if h.is_frame() {
+            self.post_by_entity(d, "minecraft:block_change", (h.body.x, h.body.y, h.body.z), by)
         }
         if let s = after {
             self.play_item_sound(d, s)
@@ -43341,8 +43476,8 @@ impl Network {
         if not fixed and holds {
             let remove_sound = h.sound(h.remove_item_sound())
             self.put_entities(d, all)
-            let (_, made) = self.hanging_loot(mut h, creative, false, drops)
-            let dropped = self.hanging_dropped(d, h, made, remove_sound, false)
+            let (_, made) = self.hanging_loot(mut h, creative, false, drops, true)
+            let dropped = self.hanging_dropped(d, h, made, remove_sound, false, event_source_of(con))
             for dropped_id in dropped {
                 self.item_sees(d, dropped_id, mut con)
             }
@@ -43363,13 +43498,15 @@ impl Network {
             self.send(mut con, ClientboundRemoveEntities { entity_ids: [id] }, State.Play)
         }
         self.put_entities(d, all)
-        let (sounds, made) = self.hanging_loot(mut gone, creative, true, drops)
+        // `kill`'s `ENTITY_DIE`, made by them (CAL-953).
+        self.post_by_entity(d, "minecraft:entity_die", (gone.body.x, gone.body.y, gone.body.z), event_source_of(con))
+        let (sounds, made) = self.hanging_loot(mut gone, creative, true, drops, true)
         for s in sounds {
             self.play_item_sound(d, s)
         }
         self.cushion_particles(d, gone)
         self.send_level_events_with(d, mut con)
-        let dropped = self.hanging_dropped(d, gone, made, none, true)
+        let dropped = self.hanging_dropped(d, gone, made, none, true, event_source_of(con))
         for dropped_id in dropped {
             self.item_sees(d, dropped_id, mut con)
         }
@@ -43379,8 +43516,8 @@ impl Network {
     // `BlockAttachedEntity.hurtServer` or `push` of the hanging entity `id` in the level `d` with
     // nothing in its way (CAL-354), `creative` whether a player with infinite materials caused it:
     // where it's there and not a fixed frame or invulnerable, killed, its removal sent, and its
-    // drops, `dropItem`.
-    fn kill_hanging(mut self, es: own LevelEntities, d: usize, id: i32, creative: bool) -> LevelEntities {
+    // drops, `dropItem`, `by` what caused it.
+    fn kill_hanging(mut self, es: own LevelEntities, d: usize, id: i32, creative: bool, by: EventSource) -> LevelEntities {
         var all = es
         let h = all.list.lend_hanging(id) else return all
         let refused = h.body.removed or (h.is_frame() and h.fixed) or (h.body.is_invulnerable() and not creative)
@@ -43388,26 +43525,31 @@ impl Network {
         if refused {
             return all
         }
-        return self.hanging_killed(all, d, id, creative)
+        return self.hanging_killed(all, d, id, creative, by)
     }
 
     // The hanging entity `id` in the level `d` killed, whatever it is, its removal sent, and its
-    // drops, `dropItem`, nothing of it where `creative`, as `kill_hanging` has them (CAL-611).
-    fn hanging_killed(mut self, es: own LevelEntities, d: usize, id: i32, creative: bool) -> LevelEntities {
+    // drops, `dropItem`, nothing of it where `creative`, as `kill_hanging` has them (CAL-611):
+    // `kill`'s `ENTITY_DIE` where it was after its removal, made by what caused it, `by`, else by
+    // itself, and a frame's `BLOCK_CHANGE` made by that cause (CAL-953).
+    fn hanging_killed(mut self, es: own LevelEntities, d: usize, id: i32, creative: bool, by: EventSource) -> LevelEntities {
         var all = es
         let h = all.list.lend_hanging(id) else return all
         var gone = h.copy()
         let drops = self.world.entity_drops
+        let me = all.list.event_source(id)
         all.list.give_back_hanging(h)
         all = self.gone_now(all, d, id)
         self.put_entities(d, all)
-        let (sounds, made) = self.hanging_loot(mut gone, creative, true, drops)
+        let caused = by.id != -1 or by.uuid != none
+        self.post_by_entity(d, "minecraft:entity_die", (gone.body.x, gone.body.y, gone.body.z), if caused { by } else { me })
+        let (sounds, made) = self.hanging_loot(mut gone, creative, true, drops, caused)
         for s in sounds {
             self.play_item_sound(d, s)
         }
         self.cushion_particles(d, gone)
         self.send_level_events(d)
-        _ = self.hanging_dropped(d, gone, made, none, true)
+        _ = self.hanging_dropped(d, gone, made, none, true, by)
         return self.take_entities(d)
     }
 
@@ -43423,23 +43565,27 @@ impl Network {
         }
         var gone = h.copy()
         let drops = self.world.entity_drops
+        let me = all.list.event_source(id)
         all.list.give_back_hanging(h)
         all = self.gone_now(all, d, id)
         self.put_entities(d, all)
-        let (sounds, made) = self.hanging_loot(mut gone, false, true, drops)
+        // `kill(level)`'s `ENTITY_DIE`, made by itself (CAL-953).
+        self.post_by_entity(d, "minecraft:entity_die", (gone.body.x, gone.body.y, gone.body.z), me)
+        let (sounds, made) = self.hanging_loot(mut gone, false, true, drops, false)
         for s in sounds {
             self.play_item_sound(d, s)
         }
         self.cushion_particles(d, gone)
         self.send_level_events(d)
-        _ = self.hanging_dropped(d, gone, made, none, true)
+        _ = self.hanging_dropped(d, gone, made, none, true, EventSource {})
         return self.take_entities(d)
     }
 
     // `Cushion.thunderHit` of the cushion `id` in the level `d` (CAL-469): where it's there and not
     // gone, killed, invulnerable or not, its removal sent, and its drops, `dropItem` caused by
     // lightning, its item unhurt for 20 ticks once it's added, `setInvulnerableTime` (CAL-490).
-    fn kill_hanging_by_bolt(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+    // `kill`'s `ENTITY_DIE` made by the bolt `bolt` (CAL-953).
+    fn kill_hanging_by_bolt(mut self, es: own LevelEntities, d: usize, id: i32, bolt: i32) -> LevelEntities {
         var all = es
         let h = all.list.lend_hanging(id) else return all
         if h.body.removed {
@@ -43448,16 +43594,18 @@ impl Network {
         }
         var gone = h.copy()
         let drops = self.world.entity_drops
+        let by = all.list.event_source(bolt)
         all.list.give_back_hanging(h)
         all = self.gone_now(all, d, id)
         self.put_entities(d, all)
-        let (sounds, made) = self.hanging_loot(mut gone, false, true, drops)
+        self.post_by_entity(d, "minecraft:entity_die", (gone.body.x, gone.body.y, gone.body.z), by)
+        let (sounds, made) = self.hanging_loot(mut gone, false, true, drops, true)
         for s in sounds {
             self.play_item_sound(d, s)
         }
         self.cushion_particles(d, gone)
         self.send_level_events(d)
-        let dropped = self.hanging_dropped(d, gone, made, none, true)
+        let dropped = self.hanging_dropped(d, gone, made, none, true, by)
         var all_back = self.take_entities(d)
         for item in dropped {
             if let lent = all_back.list.lend(item) {
@@ -43751,7 +43899,7 @@ impl Network {
         self.add_hanging_with(d, h, mut con)
         if self.cushion_in_fire(d, b) {
             var es2 = self.take_entities(d)
-            es2 = self.kill_hanging(es2, d, id, false)
+            es2 = self.kill_hanging(es2, d, id, false, EventSource {})
             self.put_entities(d, es2)
         }
         self.levels[d].play_sound_from_source(String("entity.cushion.place"), sx, sy, sz, SOUND_BLOCKS, 0.75f32, 0.8f32)
@@ -44254,13 +44402,10 @@ impl Network {
         let placed = k.sound("item.lead.tied")
         es.list.give_back_knot(k)
         var steps = List<LeashStep>()
-        var riders = List<i32>()
         for m in mine {
             if es.list.tether_may_tie(m, kb, knot) {
-                if es.list.tether_tie(m, held) {
-                    riders.push(m)
-                }
-                steps.push(LeashStep { source: m, dest: knot })
+                let off = es.list.tether_tie(m, held)
+                steps.push(LeashStep { source: m, dest: knot, off: off })
             }
         }
         if steps.is_empty() {
@@ -44272,7 +44417,6 @@ impl Network {
         }
         self.put_entities(d, es)
         self.send_leash_steps(d, steps, mut con)
-        self.leashed_off(d, riders)
         if let s = placed {
             self.play_item_sound(d, s)
         }
@@ -44356,7 +44500,6 @@ impl Network {
         var sounds = List<EntitySound>()
         var used = false
         var wear = 0
-        var riders = List<i32>()
         // Its game event, made by the player where it is (CAL-708): `SHEAR` as it's cut free,
         // `dropAllLeashConnections`, else `BLOCK_ATTACH` as leashes are tied to it or taken from it.
         var knot_event: str? = none
@@ -44378,10 +44521,8 @@ impl Network {
             var attached = false
             for m in all.list.leashed_to(lead_holder.id, true, lead_holder.object, leash_area(kb)) {
                 if all.list.tether_may_tie(m, kb, kid) {
-                    if all.list.tether_tie(m, held_knot) {
-                        riders.push(m)
-                    }
-                    steps.push(LeashStep { source: m, dest: kid })
+                    let off = all.list.tether_tie(m, held_knot)
+                    steps.push(LeashStep { source: m, dest: kid, off: off })
                     attached = true
                 }
             }
@@ -44390,10 +44531,8 @@ impl Network {
                 let player_box = scaled_pose_box(pose, con.player.scale, con.player.x, con.player.y, con.player.z)
                 for m in all.list.leashed_to(kid, false, 0u64, leash_area(kb)) {
                     if all.list.tether_may_tie(m, player_box, lead_holder.id) {
-                        if all.list.tether_tie(m, lead_holder) {
-                            riders.push(m)
-                        }
-                        steps.push(LeashStep { source: m, dest: lead_holder.id, knot: kid })
+                        let off = all.list.tether_tie(m, lead_holder)
+                        steps.push(LeashStep { source: m, dest: lead_holder.id, knot: kid, off: off })
                         moved = true
                     }
                 }
@@ -44410,7 +44549,6 @@ impl Network {
         if not steps.is_empty() {
             self.send_leash_steps(d, steps, mut con)
         }
-        self.leashed_off(d, riders)
         for s in sounds {
             self.play_item_sound(d, s)
         }
@@ -58378,7 +58516,6 @@ impl Network {
         var used = false
         var wear = 0
         var heard = List<EntitySound>()
-        var riders = List<i32>()
         var tied_to_player = false
         // The game event of what it did, made by the player, as a mob's (CAL-708): `ENTITY_ACTION`
         // at the middle of the boat's block, `SHEAR` or `ENTITY_INTERACT` where it is.
@@ -58387,10 +58524,8 @@ impl Network {
             var tied = false
             for other in es.list.leashed_to(lead_holder.id, true, lead_holder.object, leash_area(b)) {
                 if es.list.tether_may_tie(other, b, id) {
-                    if es.list.tether_tie(other, Held { id: id, uuid: buuid }) {
-                        riders.push(other)
-                    }
-                    steps.push(LeashStep { source: other, dest: id })
+                    let off = es.list.tether_tie(other, Held { id: id, uuid: buuid })
+                    steps.push(LeashStep { source: other, dest: id, off: off })
                     tied = true
                 }
             }
@@ -58458,10 +58593,8 @@ impl Network {
                     if let at = es.list.tether_untie(id) {
                         steps.push(LeashStep { source: id, dest: 0, drop: some(at), knot: knot })
                     }
-                    if es.list.tether_tie(id, lead_holder) {
-                        riders.push(id)
-                    }
-                    steps.push(LeashStep { source: id, dest: lead_holder.id })
+                    let off = es.list.tether_tie(id, lead_holder)
+                    steps.push(LeashStep { source: id, dest: lead_holder.id, off: off })
                     result = INTERACT_SERVER
                     used = true
                     tied_to_player = true
@@ -58480,7 +58613,6 @@ impl Network {
         if not steps.is_empty() {
             self.send_leash_steps(d, steps, mut con)
         }
-        self.leashed_off(d, riders)
         if tied_to_player {
             // `item.lead.tied` heard from it once `setLeashedTo` has had it get off what it rode,
             // where it got off (CAL-465).
@@ -59540,11 +59672,27 @@ impl Network {
             }
             self.put_entities(d, es)
             self.stand_broken_with(mut con, d, b, kept)
+            self.stand_events(d, h, (a.living.body.x, a.living.body.y, a.living.body.z), event_source_of(con), a.living.body.event_source(none))
             self.send_to_seen_with(seen, encode_play(ClientboundRemoveEntities { entity_ids: [id] }), mut con)
             return (h.hurt, true)
         }
         self.put_entities(d, es)
+        self.stand_events(d, h, (a.living.body.x, a.living.body.y, a.living.body.z), event_source_of(con), a.living.body.event_source(none))
         return (h.hurt, false)
+    }
+
+    // The game events of an armor stand's hurt `h` in the level `d`, where it is, `at` (CAL-953):
+    // a hit that shook it, or a wear that didn't break it, `ENTITY_DAMAGE` made by what caused it,
+    // `by`, `source.getEntity()`; a breaking, or a killing by what bypasses invulnerability,
+    // `ENTITY_DIE` made by that, or by the stand itself, `me`, where nothing caused it, `kill`.
+    fn stand_events(mut self, d: usize, h: StandHurt, at: (f64, f64, f64), by: EventSource, me: EventSource) {
+        if h.hit or h.damaged {
+            self.post_by_entity(d, "minecraft:entity_damage", at, by)
+        }
+        if h.broken != none or h.killed {
+            let caused = by.id != -1 or by.uuid != none
+            self.post_by_entity(d, "minecraft:entity_die", at, if caused { by } else { me })
+        }
     }
 
     // What the level `d` does of an armor stand's breaking in its own tick, `b`, `kept` what it
@@ -60915,7 +61063,8 @@ impl Network {
     // the player too, as `sendToTrackingPlayers` sends it. The knot a step left, at the last step
     // that leaves it, as all are tied by then, goes where nothing's left tied to it,
     // `notifyLeasheeRemoved`: after the link where the leash was let go, `dropLeash`, before it
-    // where it was tied to another, `setLeashedTo`.
+    // where it was tied to another, `setLeashedTo`; and one that rode something off it after its
+    // link, `leashed_off`, each before the next step (CAL-953).
     fn send_leash_steps(mut self, d: usize, steps: List<LeashStep>, con: mut Connection) {
         let me = con.player.entity_id
         var n = 0usize
@@ -60946,6 +61095,10 @@ impl Network {
             }
             self.put_entities(d, es)
             self.send_to_seen_with(seen, encode_play(ClientboundSetEntityLink { source: s.source, dest: s.dest }), mut con)
+            // Off what it rode, `stopRiding`, before the next mob's tied (CAL-953).
+            if s.off {
+                self.leashed_off(d, [s.source])
+            }
             if last_of_knot and s.dest == 0 {
                 let left = self.take_entities(d)
                 let after = self.knot_left_with(left, d, s.knot, mut con)
@@ -61127,10 +61280,8 @@ impl Network {
             var tied = false
             for other in es.list.leashed_to(lead_holder.id, true, lead_holder.object, leash_area(mob_box)) {
                 if es.list.tether_may_tie(other, mob_box, mob.living.body.id) {
-                    if es.list.tether_tie(other, Held { id: mob.living.body.id, uuid: mob.living.body.uuid }) {
-                        rides_tied.push(other)
-                    }
-                    leash_steps.push(LeashStep { source: other, dest: mob.living.body.id })
+                    let off = es.list.tether_tie(other, Held { id: mob.living.body.id, uuid: mob.living.body.uuid })
+                    leash_steps.push(LeashStep { source: other, dest: mob.living.body.id, off: off })
                     tied = true
                 }
             }
@@ -61208,10 +61359,11 @@ impl Network {
                     if mob.untie() {
                         leash_steps.push(LeashStep { source: mob.living.body.id, dest: 0, drop: some((mx, my, mz)) })
                     }
-                    if mob.tie(lead_holder) {
+                    let off = mob.tie(lead_holder)
+                    if off {
                         rides_tied.push(mob.living.body.id)
                     }
-                    leash_steps.push(LeashStep { source: mob.living.body.id, dest: lead_holder.id })
+                    leash_steps.push(LeashStep { source: mob.living.body.id, dest: lead_holder.id, off: off })
                     var out = Interaction { result: INTERACT_SERVER, used: true }
                     mob.living.play(mut out.sounds, String("item.lead.tied"), 1.0f32, 1.0f32)
                     leash_done = some(out)
@@ -61628,7 +61780,6 @@ impl Network {
         // made and seen by the player too, then the link sent those who see the mob.
         if not leash_steps.is_empty() {
             self.send_leash_steps(d, leash_steps, mut con)
-            self.leashed_off(d, rides_tied.copy())
             // Its `item.lead.tied` heard once `setLeashedTo` has had it get off what it rode,
             // from where it got off (CAL-465).
             if rides_tied.contains(id) {
@@ -67361,9 +67512,12 @@ impl Network {
         var sounds = List<EntitySound>()
         let took = es.list.put_entity_slot(f, id, r.id, stack, items, mut sounds)
         self.items = some(items)
+        let posted = es.list.take_game_events_of(id)
         self.put_entities(d, es)
         _ = self.play_until(d, sounds, 0, sounds.len())
         self.send_level_events(d)
+        // Its `EQUIP` or `UNEQUIP`, after its sound (CAL-953).
+        self.post_shown(d, posted)
         return took
     }
 
@@ -74690,9 +74844,10 @@ impl Network {
         let drops = self.world.entity_drops
         if not fixed and h.is_frame() and h.item != none and not explosion {
             let remove_sound = h.sound(h.remove_item_sound())
+            let by = self.cause_source(d, all.list, source)
             self.put_entities(d, all)
-            let (_, made) = self.hanging_loot(mut h, source.creative, false, drops)
-            _ = self.hanging_dropped(d, h, made, remove_sound, false)
+            let (_, made) = self.hanging_loot(mut h, source.creative, false, drops, by.id != -1 or by.uuid != none)
+            _ = self.hanging_dropped(d, h, made, remove_sound, false, by)
             var back = self.take_entities(d)
             back.list.give_back_hanging(h)
             self.send_level_events(d)
@@ -74702,7 +74857,8 @@ impl Network {
         if mob_refused {
             return (all, false)
         }
-        return (self.hanging_killed(all, d, id, source.creative), true)
+        let killer = self.cause_source(d, all.list, source)
+        return (self.hanging_killed(all, d, id, source.creative, killer), true)
     }
 
     // What `damage` names as dealing or causing its damage, `p`, as its own level finds it
@@ -86354,15 +86510,23 @@ impl Network {
         return self.thrown_hurts(es, d, h, target, "minecraft:ender_pearl", 0.0f32)
     }
 
+    // A projectile's `PROJECTILE_LAND`, `land`, in the level `d`, whose entities are `es`, posted
+    // where its `onHit` posts it, after the hit's own effects (CAL-953): its block's state read
+    // again, as `Shown.GameEvent` reads it. Nothing where it has none.
+    fn post_land(mut self, es: own LevelEntities, d: usize, id: i32, land: Landing?) -> LevelEntities {
+        let l = land else return es
+        return self.show_one(es, d, id, Shown.GameEvent((String("minecraft:projectile_land"), l.at, l.state, l.by, false)))
+    }
+
     // `onHitEntity` of the thrown item `h` of the type `kind`, an ender pearl's or a snowball's
     // (CAL-201), its hit on the entity `target` hurting it by `amount`, as `pearl_hurts` says.
     // `Projectile.onRedirectProjectile` of the wind charge or large fireball `target` of the level
     // `d`, hit by a projectile owned by `owner` (CAL-257): unless it's a wind charge in its first
-    // 5 ticks, `noDeflectTicks`, sent the way the owner looks where there's one, `AIM_DEFLECT`,
-    // or, hit by a shulker bullet, the way the bullet went, `momentum`, `getKnownSpeed`, made a
+    // 5 ticks, `noDeflectTicks`, sent the way the owner looks where there's one, a player in any
+    // level (CAL-953), `AIM_DEFLECT`, or, hit by a shulker bullet, the way the bullet went, `momentum`, `getKnownSpeed`, made a
     // unit long, `MOMENTUM_DEFLECT` (CAL-700); theirs now, `setOwner`, its acceleration 0.1,
     // `onDeflection`.
-    fn redirect(self, es: own LevelEntities, d: usize, target: i32, owner: (i64, i64)?, momentum: (f64, f64, f64)?) -> LevelEntities {
+    fn redirect(self, es: own LevelEntities, _d: usize, target: i32, owner: (i64, i64)?, momentum: (f64, f64, f64)?) -> LevelEntities {
         var all = es
         if not all.list.is_fireball(target) {
             return all
@@ -86373,7 +86537,7 @@ impl Network {
         }
         var look: (f32, f32)? = none
         if let u = owner {
-            if let slot = self.slot_of_uuid(d, u) {
+            if let slot = self.slot_of_uuid_anywhere(u) {
                 if let c = self.connections[slot] {
                     look = some((c.player.x_rot, c.player.y_rot))
                 }
@@ -86420,7 +86584,7 @@ impl Network {
         if kind < 0 {
             return all
         }
-        let by = self.pearl_shooter(d, all.list, h.owner)
+        let by = self.hit_owner(all, d, h.owner, h.id)
         // A llama's spit hurts only where what owns it is living, a player, a mob or an armor
         // stand, `LlamaSpit.onHitEntity`'s `getOwner() instanceof LivingEntity` (CAL-863).
         if kind_name == "minecraft:llama_spit" {
@@ -86518,11 +86682,12 @@ impl Network {
         return self.take_entities(d)
     }
 
-    // What owns an ender pearl, of the UUID `owner`, as `getOwner` finds it in any level,
+    // What owns a projectile, of the UUID `owner`, as `getOwner` finds it in any level,
     // `getEntityInAnyDimension` (D581): in its own level `d`, whose entities are `list`, first,
-    // then in the others, each as `shooter_of` finds it.
-    fn pearl_shooter(self, d: usize, list: Entities, owner: (i64, i64)?) -> Shooter? {
-        if let s = self.shooter_of(d, list, owner) {
+    // then in the others, each as `shooter_in` finds it; a player gone to another level, or a mob
+    // gone through a portal, still owns what they threw or shot (CAL-953).
+    fn shooter_of(self, d: usize, list: Entities, owner: (i64, i64)?) -> Shooter? {
+        if let s = self.shooter_in(d, list, owner) {
             return some(s)
         }
         for k in 0..self.entities.len() {
@@ -86530,7 +86695,7 @@ impl Network {
                 continue
             }
             let es = self.entities[k] else continue
-            if let s = self.shooter_of(k, es.list, owner) {
+            if let s = self.shooter_in(k, es.list, owner) {
                 return some(s)
             }
         }
@@ -87084,7 +87249,7 @@ impl Network {
                 es = self.take_entities(d)
                 if es.list.is_hanging(id) {
                     if not fixed {
-                        es = self.hanging_killed(es, d, id, false)
+                        es = self.hanging_killed(es, d, id, false, EventSource {})
                     }
                 } else if es.list.is_knot(id) {
                     es = self.knot_gone(es, d, id)
@@ -87232,9 +87397,8 @@ impl Network {
     // `Player.stabAttack` of the player's spear in the hand `hand` on the mob `s` names, as
     // `damageEntities` has it (CAL-214): `mob_struck_by`; where it's to be dismounted, it off what
     // it rides, `stab_dismount`; then, where it did any of those, the attack's look,
-    // `follow_looks`, its enchantments' explosions, `stab_bursts`, and the rest, `attack_after`.
-    // A spear in their off hand is said to be missing, as its wear and enchantments are their main
-    // hand's. Whether it did anything.
+    // `follow_looks`, its enchantments' explosions, `stab_bursts`, and the rest, `attack_after`,
+    // each of the hand it's used from, an off hand's too. Whether it did anything.
     fn player_stab_mob(mut self, con: mut Connection, d: usize, s: Stab, hand: i32) -> bool {
         let struck = self.mob_struck_by(mut con, d, s.target, some((s, hand)))
         let (st, _, dealt, was) = struck else return false
@@ -87268,8 +87432,8 @@ impl Network {
     // which shakes or breaks it; its knockback, `stab_knockback`; where it's to be dismounted, it
     // off what it rides, `stab_dismount`; then, where it did any of those, the
     // attack's look, `setLastHurtMob`, the weapon worn, `hurtEnemy`, what enchantments do after a
-    // hurt, on what's left of a broken stand, and the rest, `attack_after`. A spear in their off
-    // hand is said to be missing, as on a mob. Whether it did anything.
+    // hurt, on what's left of a broken stand, and the rest, `attack_after`, as on a mob. Whether
+    // it did anything.
     fn player_stab_stand(mut self, con: mut Connection, d: usize, s: Stab, hand: i32) -> bool {
         let held = held_in(con, hand) else return false
         var es = self.take_entities(d)

@@ -58,7 +58,7 @@ import world.effects.{ABSORBS, ABSORPTION, ActiveEffect, CONDUIT_POWER, HASTE, M
 import world.damage.{DAMAGES_HELMET, ALWAYS_KILLS_ARMOR_STANDS, BURNS_ARMOR_STANDS, BYPASSES_ARMOR, BYPASSES_WOLF_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, CAN_BREAK_ARMOR_STAND, Damage, DamageTypes, IGNITES_ARMOR_STANDS, IS_EXPLOSION, IS_FALL, IS_FIRE, IS_FREEZING, NO_ANGER, NO_IMPACT, NO_KNOCKBACK, WITCH_RESISTANT_TO}
 import world.experience_orb.{Follower}
 import world.entity_data.{AIR_SUPPLY, ARROW_COUNT, STINGER_COUNT, ARMS_FLAG, LIVING_FLAGS, BODY_POSE, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, DYING, EFFECT_AMBIENCE, EFFECT_PARTICLES, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HEAD_POSE, HEALTH, INVISIBLE_FLAG, LEFT_ARM_POSE, LEFT_LEG_POSE, MARKER_FLAG, NO_BASE_PLATE_FLAG, NO_GRAVITY, ON_FIRE_FLAG, POSE_ID, RIGHT_ARM_POSE, RIGHT_LEG_POSE, SHARED_FLAGS, SILENT, SLEEPING, SLEEPING_POS, SMALL_FLAG, STAND_FLAGS, SWIMMING_FLAG, TICKS_FROZEN, Value, armor_stand_data}
-import world.menu.{same_stack}
+import world.menu.{same_components, same_stack}
 import world.goals.{Bred, Grazed, Temptations}
 import world.sulfur.{Archetype}
 import world.infested.{Infested}
@@ -304,6 +304,8 @@ pub enum Shown {
     /// An end gateway it went into, at its place, whose cooldown its level begins, its block
     /// event where the walk's cursor ended; and the way one took it within its level (D594).
     Gateway(((i32, i32, i32), (i32, i32, i32)))
+    /// An end gateway a thrown ender pearl's inside, for its owner, `Acted.OwnerInside` (CAL-953).
+    OwnerInside(((i32, i32, i32), (i64, i64)))
     /// The boxes of an ender dragon's head, neck and body where it would break what it flies
     /// into, which its level checks in turn as it has them then, `checkWalls` (D614).
     Walls(List<Aabb>)
@@ -5358,11 +5360,16 @@ pub struct StandHurter {
 
 /// What an armor stand's hurt did, `ArmorStand.hurt` (D441): whether it was hurt, as
 /// `hurtServer` answers, which a player's attack goes on by; whether it was hit and shaken,
-/// entity event 32; and its breaking, where it broke.
+/// entity event 32; and its breaking, where it broke. Whether it was worn down and not broken,
+/// `causeDamage`, which with a hit posts `ENTITY_DAMAGE` by what caused it; and whether it was
+/// killed outright, by what bypasses invulnerability, which with a breaking posts `ENTITY_DIE`
+/// by what caused it, else by it, `kill` (CAL-953).
 pub struct StandHurt {
     pub hurt: bool = false
     pub hit: bool = false
     pub broken: StandBreak? = none
+    pub damaged: bool = false
+    pub killed: bool = false
 }
 
 /// What's left for its level to do of an armor stand's breaking (D441), it taken out already,
@@ -5621,7 +5628,7 @@ impl ArmorStand {
         }
         if types.is(d.kind, BYPASSES_INVULNERABILITY) {
             self.living.body.removed = true
-            return StandHurt()
+            return StandHurt { killed: true }
         }
         if self.living.invulnerable_to(types, d, self.living.fire_immune, immune) or self.invisible or self.marker() {
             return StandHurt()
@@ -5631,13 +5638,13 @@ impl ArmorStand {
         }
         if types.is(d.kind, IGNITES_ARMOR_STANDS) {
             if self.living.on_fire() {
-                return StandHurt { broken: self.worn_down(lf, d, 0.15f32) }
+                return self.worn_down(lf, d, 0.15f32)
             }
             self.living.ignite_for_ticks(100)
             return StandHurt()
         }
         if types.is(d.kind, BURNS_ARMOR_STANDS) and self.living.health() > 0.5f32 {
-            return StandHurt { broken: self.worn_down(lf, d, 4.0f32) }
+            return self.worn_down(lf, d, 4.0f32)
         }
         let breaks = types.is(d.kind, CAN_BREAK_ARMOR_STAND)
         let kills = types.is(d.kind, ALWAYS_KILLS_ARMOR_STANDS)
@@ -5655,14 +5662,14 @@ impl ArmorStand {
     }
 
     // `causeDamage` of `amount` (D441): its health less it, and broken where no more than half a
-    // point would be left, `brokenByAnything`.
-    fn worn_down(mut self, lf: LivingFacts, d: Damage, amount: f32) -> StandBreak? {
+    // point would be left, `brokenByAnything`; else damaged, `ENTITY_DAMAGE` (CAL-953).
+    fn worn_down(mut self, lf: LivingFacts, d: Damage, amount: f32) -> StandHurt {
         let health = self.living.health() - amount
         if health <= 0.5f32 {
-            return some(self.broken(d, false, true, false))
+            return StandHurt { broken: some(self.broken(d, false, true, false)) }
         }
         self.living.set_health(lf, health)
-        return none
+        return StandHurt { damaged: true }
     }
 
     // Its breaking (D441), `kill` taking it out: what its level's to do of it, itself dropped
@@ -5706,8 +5713,8 @@ impl ArmorStand {
 
     // A hurt of its own of the type named `name`, `heard` of its tick's sounds played (D441): what
     // it wears tested against it among `blocks`, as a mob's is, `ward`, then `hurt`, its
-    // breaking shown for its level to do. What hurts it of its own is never what breaks or kills
-    // armor stands, whose hits alone read the time, so none's given.
+    // breaking shown for its level to do, and its game events (CAL-953). What hurts it of its own
+    // is never what breaks or kills armor stands, whose hits alone read the time, so none's given.
     fn hurt_own<B: Warding, W: Wearing>(mut self, lf: LivingFacts, blocks: B, items: W, name: str, heard: usize) {
         let d = Damage.of(lf.damage, name)
         var missing = List<String>()
@@ -5716,8 +5723,18 @@ impl ArmorStand {
             self.living.show(Shown.Missing(m.copy()), heard)
         }
         let h = self.hurt(lf, lf.damage, d, 0i64, StandHurter(), ward.immune)
+        let at = (self.living.body.x, self.living.body.y, self.living.body.z)
+        let me = self.living.body.event_source(none)
         if let b = h.broken {
             self.living.show(Shown.StandBroken(b.copy()), heard)
+        }
+        // Its `ENTITY_DAMAGE` worn down, by nothing, or its `ENTITY_DIE` broken or killed, by
+        // itself, nothing having caused it, `kill` (CAL-953).
+        if h.damaged {
+            self.living.show(Shown.GameEvent((String("minecraft:entity_damage"), at, none, EventSource {}, false)), heard)
+        }
+        if h.broken != none or h.killed {
+            self.living.show(Shown.GameEvent((String("minecraft:entity_die"), at, none, me, false)), heard)
         }
     }
 
@@ -6056,21 +6073,30 @@ impl ArmorStand {
 
     // `setItemSlot` and `onEquipItem`: where it's another item or has other components, its
     // equippable's sound, `getEquipSound`, unless it's silent, from its sound source, its seed
-    // drawn from its random, at full volume and pitch.
+    // drawn from its random, at full volume and pitch; then its `EQUIP` where what's put on has an
+    // equippable, else its `UNEQUIP`, an emptied slot's too, made by it, `doesEmitEquipEvent`,
+    // shown for its level to post (CAL-953). Another count of the same is no change,
+    // `isSameItemSameComponents`.
     pub fn put_on<W: Wearing>(mut self, items: W, slot: usize, stack: Tag?, sounds: mut List<EntitySound>) {
         let old = self.living.equipment[slot].copy()
         self.living.equipment[slot] = stack.copy()
-        let now = stack else return
-        if same_stack(old, some(now.copy())) {
+        if same_components(old, stack.copy()) {
             return
         }
-        let Tag.Compound(e) = items.worn_component(now.copy(), String("minecraft:equippable")) ?? Tag.End else return
-        let Tag.Str(named) = (if e.contains("slot") { e["slot"].copy() } else { Tag.End }) else return
-        if self.living.silent() or slot_names()[slot] != named {
-            return
+        var equips = false
+        if let now = stack {
+            if let Tag.Compound(e) = items.worn_component(now.copy(), String("minecraft:equippable")) {
+                equips = true
+                let named = if e.contains("slot") { e["slot"].copy() } else { Tag.End }
+                if let Tag.Str(n) = named {
+                    if not self.living.silent() and slot_names()[slot] == n {
+                        let seed = self.living.body.random.next_long()
+                        sounds.push(EntitySound { sound: equip_sound(e), x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, volume: 1.0f32, pitch: 1.0f32, source: self.living.body.sound_source, seed: some(seed) })
+                    }
+                }
+            }
         }
-        let seed = self.living.body.random.next_long()
-        sounds.push(EntitySound { sound: equip_sound(e), x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, volume: 1.0f32, pitch: 1.0f32, source: self.living.body.sound_source, seed: some(seed) })
+        self.living.post(String(if equips { "minecraft:equip" } else { "minecraft:unequip" }), none, sounds.len())
     }
 }
 

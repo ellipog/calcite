@@ -37,7 +37,7 @@ import world.attributes.{Attributes, Wearing, attribute_id, slot_names}
 import world.body.{Body, BodyFacts, EntitySound, push_between}
 import server.log.{Entry}
 import world.uuids.{uuid_of}
-import world.event_source.{EventSource}
+import world.event_source.{EventSource, Landing}
 import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
 import world.clip.{box_within_border, clip_collider, clip_including_border, widest_border}
 import world.collision.{Aabb, CollisionBlocks}
@@ -810,24 +810,22 @@ impl Entities {
     }
 
     /// The mobs whose leashes the entity `holder` holds, a player where `player` is, that one
-    /// object of theirs, whose boxes meet `area`, `leashableInArea`, in the order they came
-    /// (CAL-179).
+    /// object of theirs, whose boxes meet `area`, `leashableInArea` (CAL-179), in the order
+    /// `getEntitiesOfClass` finds them, section by section, `found` (CAL-953).
     pub fn leashed_to(self, holder: i32, player: bool, object: u64, area: Aabb) -> List<i32> {
         var out = List<i32>()
-        for slot in self.all {
-            let e = slot else continue
-            // A mob's, or a boat's (CAL-315).
-            let (leash, b, id) = match e {
-                Entity.Mob(m) => (m.leash.copy(), m.living.body.bounding_box(), m.living.body.id),
-                Entity.Boat(o) => (o.tether.copy(), o.body.bounding_box(), o.body.id),
+        // A mob's, or a boat's (CAL-315).
+        for id in self.found(area, -1, 8 | BOATS) {
+            let e = self.all[self.at[id]] else continue
+            let leash = match e {
+                Entity.Mob(m) => m.leash.copy(),
+                Entity.Boat(o) => o.tether.copy(),
                 _ => continue,
             }
             if let l = leash {
                 if let h = l.holder {
                     if h.id == holder and h.player == player and h.object == object {
-                        if b.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
-                            out.push(id)
-                        }
+                        out.push(id)
                     }
                 }
             }
@@ -1559,6 +1557,31 @@ impl Entities {
     /// Where the entity `id` comes among those here, as `wearers` gives it (CAL-378).
     pub fn order_in_sections(self, id: i32) -> (i32, i64, usize) {
         return self.order_of(id)
+    }
+
+    /// The game events the mob or armor stand `id` showed and hasn't had posted, taken off it, for
+    /// its level to post now, as `onEquipItem` posts its `EQUIP` as it's put on (CAL-953).
+    pub fn take_game_events_of(mut self, id: i32) -> List<(String, (f64, f64, f64), u32?, EventSource, bool)> {
+        var out = List<(String, (f64, f64, f64), u32?, EventSource, bool)>()
+        if not self.at.contains(id) {
+            return out
+        }
+        let i = self.at[id]
+        let e = self.all[i].take() else return out
+        self.all[i] = some(match e {
+            Entity.Mob(m) => {
+                var t = m
+                out = t.living.take_game_events()
+                Entity.Mob(t)
+            },
+            Entity.Stand(a) => {
+                var t = a
+                out = t.living.take_game_events()
+                Entity.Stand(t)
+            },
+            other => other,
+        })
+        return out
     }
 
     /// `dispenseEquipment`'s putting `stack` on the mob or armor stand `id` in the slot `slot`
@@ -5229,7 +5252,31 @@ impl Entities {
             if b.removed or b.vehicle != none {
                 continue
             }
-            let (at, _) = self.off_spot(f, m, blocks, off, (b.x, b.y, b.z), b.width, [b.height], b.mover())
+            // A mob gets off in its standing size, `getDismountPoses`' `STANDING` and
+            // `getLocalBoundsForPose`, and where it's put somewhere by what it rode, it stands,
+            // `setPose(STANDING)`, its size made again (CAL-953).
+            var stood = (b.width, b.height)
+            var stands = false
+            if self.is_mob(off.rider) {
+                let mob = self.mob(off.rider)
+                if mob.living.data.number(POSE_ID) != STANDING {
+                    var standing = mob.copy()
+                    standing.stand()
+                    standing.rescaled(f, m, blocks)
+                    stood = (standing.living.body.width, standing.living.body.height)
+                    stands = true
+                }
+            }
+            let (stood_width, stood_height) = stood
+            let (at, pose) = self.off_spot(f, m, blocks, off, (b.x, b.y, b.z), stood_width, [stood_height], (b.width, b.height), b.mover())
+            if stands and pose != none {
+                if let lent = self.lend_mob(off.rider) {
+                    var t = lent
+                    t.stand()
+                    t.rescaled(f, m, blocks)
+                    self.give_back_mob(t)
+                }
+            }
             // A shulker riding nothing put at its block's middle, `Shulker.setPos`, as `snapTo`'s
             // `reapplyPosition` puts it, and what rides it put by it there (CAL-489).
             if self.is_mob(off.rider) and self.mob(off.rider).species == SHULKER {
@@ -5268,8 +5315,9 @@ impl Entities {
     /// Where what got off as `off` has it, at `at`, `width` wide and as tall in each pose it may
     /// get off in as `heights` has it, first as it is, and `mover` for the blocks whose shapes
     /// depend on it, gets off, as `seat_off` puts it (D708), with the pose it's put in where it's
-    /// put in one, `setPose` (CAL-179).
-    pub fn off_spot<B: CollisionBlocks>(self, f: Facts, m: MovementStates, blocks: B, off: Unseat, at: (f64, f64, f64), width: f32, heights: List<f32>, mover: Mover) -> ((f64, f64, f64), usize?) {
+    /// put in one, `setPose` (CAL-179). Off what's gone or in a portal, it's put out of the blocks
+    /// by its own size now, `size_now`, `getBbWidth` and `getBbHeight` (CAL-953).
+    pub fn off_spot<B: CollisionBlocks>(self, f: Facts, m: MovementStates, blocks: B, off: Unseat, at: (f64, f64, f64), width: f32, heights: List<f32>, size_now: (f32, f32), mover: Mover) -> ((f64, f64, f64), usize?) {
         let border = self.border ?? (-2.9999984e7, -2.9999984e7, 2.9999984e7, 2.9999984e7)
         let vx = i32.saturate(off.x.floor())
         let vy = i32.saturate(off.y.floor())
@@ -5316,13 +5364,13 @@ impl Entities {
         }
         let (x, y, z) = at
         let bottom_y = if y > off.y { y } else { off.y }
-        let height = heights[0]
-        if width > 4.0f32 or height > 4.0f32 {
+        let (own_width, height) = size_now
+        if own_width > 4.0f32 or height > 4.0f32 {
             return ((x, bottom_y, z), none)
         }
         // Its centers in its own box about its center, `AABB.ofSize(center, w, h, w)`, not a
         // portal's flat one a block tall.
-        let w = f64(width)
+        let w = f64(own_width)
         let h = f64(height)
         let half = h / 2.0
         let cy = bottom_y + half
@@ -9571,16 +9619,15 @@ impl Entities {
                         }
                     }
                     // `Projectile.onHit`'s `PROJECTILE_LAND`, then `destroy`'s `ENTITY_DAMAGE` where
-                    // it is, both made by it (CAL-275).
+                    // it is, both made by it (CAL-275), its level's to post after what it hit is
+                    // hurt and given levitation, or its burst's shown (CAL-953).
                     let by = EventSource { id: id, uuid: some(b.body.uuid), owner: b.owner }
-                    b.acted.push(land_event(by, hit, (b.way.bx, b.way.by, b.way.bz), state))
-                    b.acted_after.push(sounds.len())
-                    b.acted.push(Acted.GameEventBy((String("minecraft:entity_damage"), (b.body.x, b.body.y, b.body.z), none, by)))
-                    b.acted_after.push(sounds.len())
+                    var bullet = struck
+                    bullet.land = some(landing(by, hit, (b.way.bx, b.way.by, b.way.bz), state))
                     self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
                     b.acted.clear()
                     b.acted_after.clear()
-                    self.shown.push(Shown.Fireballed(struck))
+                    self.shown.push(Shown.Fireballed(bullet))
                     self.shown_by.push(id)
                     self.shown_after.push(sounds.len())
                     b.body.removed = true
@@ -9647,14 +9694,15 @@ impl Entities {
             }
         }
         // `Projectile.onHit`'s `PROJECTILE_LAND`, made by it (CAL-275): where it hit an entity, at
-        // the hit; else at the middle of the block it hit, of its state.
-        b.acted.push(land_event(EventSource { id: b.body.id, uuid: some(b.body.uuid), owner: b.owner }, hit, (b.way.bx, b.way.by, b.way.bz), state))
-        b.acted_after.push(heard)
+        // the hit; else at the middle of the block it hit, of its state; its level's to post where
+        // its kind's `onHit` does, after what it hit is hurt (CAL-953).
+        var hit_by = struck
+        hit_by.land = some(landing(EventSource { id: b.body.id, uuid: some(b.body.uuid), owner: b.owner }, hit, (b.way.bx, b.way.by, b.way.bz), state))
         let id = b.body.id
         self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
         b.acted.clear()
         b.acted_after.clear()
-        self.shown.push(Shown.Fireballed(struck))
+        self.shown.push(Shown.Fireballed(hit_by))
         self.shown_by.push(id)
         self.shown_after.push(heard)
         b.body.removed = true
@@ -9989,7 +10037,7 @@ impl Entities {
             }
             if p.rocket_end(mut sounds) {
                 let seen = not p.body.removed
-                self.burst(mut p, f, m, blocks, players, seen, sounds.len())
+                self.burst(mut p, f, m, blocks, players, seen, none, sounds.len())
             }
         } else if p.bobber and not p.body.removed {
             // A fishing hook's own tick, `FishingHook.tick` (CAL-214): its owner, a player among
@@ -10213,14 +10261,14 @@ impl Entities {
         let landed = p.snowball_hit(f, hit, state) else return
         let land = land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, hit, (p.way.bx, p.way.by, p.way.bz), state)
         if landed.entity != none {
-            self.burst(mut p, f, m, blocks, players, true, heard)
+            self.burst(mut p, f, m, blocks, players, true, landed.entity, heard)
             p.acted.push(land)
             p.acted_after.push(heard)
             return
         }
         p.rocket_inside(f, state, heard)
         if p.explosions > 0 {
-            self.burst(mut p, f, m, blocks, players, true, heard)
+            self.burst(mut p, f, m, blocks, players, true, none, heard)
         }
         if let s = p.struck(f, state) {
             self.struck_shown(mut p.acted, mut p.acted_after, p.body.id, p.body.bounding_box(), s, heard)
@@ -10232,8 +10280,9 @@ impl Entities {
     // `FireworkRocketEntity.explode` of the rocket `p` (CAL-214): what blocks did that its level's
     // to do first; then its burst, `Shown.Burst`, with what its explosions hurt, `rocket_hurts`,
     // for its level to send and deal, after `heard` of its tick's sounds; and it's gone, `discard`.
-    // Its event 17 is `seen` only while it's here, not as it bursts again gone (CAL-707).
-    fn burst<B: CollisionBlocks>(mut self, p: mut ThrownItem, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, seen: bool, heard: usize) {
+    // Its event 17 is `seen` only while it's here, not as it bursts again gone (CAL-707); the
+    // entity it hit, `target`, redirected first (CAL-953).
+    fn burst<B: CollisionBlocks>(mut self, p: mut ThrownItem, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, seen: bool, target: i32?, heard: usize) {
         let id = p.body.id
         self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
         p.acted.clear()
@@ -10243,7 +10292,7 @@ impl Entities {
             name = some(p.body.extras["CustomName"].copy())
         }
         let hurts = self.rocket_hurts(p, f, m, blocks, players)
-        self.shown.push(Shown.Burst(RocketBurst { id: id, uuid: p.body.uuid, name: name, owner: p.owner, at: (p.body.x, p.body.y, p.body.z), hurts: hurts, seen: seen }))
+        self.shown.push(Shown.Burst(RocketBurst { id: id, uuid: p.body.uuid, name: name, owner: p.owner, at: (p.body.x, p.body.y, p.body.z), hurts: hurts, seen: seen, target: target }))
         self.shown_by.push(id)
         self.shown_after.push(heard)
         p.body.removed = true
@@ -10332,18 +10381,27 @@ impl Entities {
             return
         }
         let state = blocks.collision_state(p.way.bx, p.way.by, p.way.bz) ?? 0
+        // `Projectile.onHit`'s `PROJECTILE_LAND`, made by it (CAL-275): where it hit an entity, at
+        // the hit; else at the middle of the block it hit, of its state; its level's to post after
+        // what it hit is hurt or redirected, or its fire's put out, and before what its `onHit`
+        // does after, as vanilla posts it (CAL-953).
+        let land = some(landing(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, hit, (p.way.bx, p.way.by, p.way.bz), state))
         var shown: Shown? = none
         var block = false
         if p.pearl {
             if let landed = p.pearl_hit(f, hit, state) {
                 block = landed.entity == none
-                shown = some(Shown.Pearled(landed))
+                var h = landed
+                h.land = land
+                shown = some(Shown.Pearled(h))
             }
         } else if p.snowball {
             // A snowball's (CAL-201).
             if let landed = p.snowball_hit(f, hit, state) {
                 block = landed.entity == none
-                shown = some(Shown.Snowballed(landed))
+                var h = landed
+                h.land = land
+                shown = some(Shown.Snowballed(h))
             }
         } else if p.egg {
             // An egg's (CAL-214): what it hit as a snowball's, then the chickens it hatches drawn
@@ -10352,7 +10410,9 @@ impl Entities {
             if let landed = p.snowball_hit(f, hit, state) {
                 block = landed.entity == none
                 let count = p.hatched()
-                shown = some(Shown.Egged((landed, count, p.body.y_rot, p.item.copy())))
+                var h = landed
+                h.land = land
+                shown = some(Shown.Egged((h, count, p.body.y_rot, p.item.copy())))
             }
         } else if p.xp_bottle {
             // A bottle o' enchanting's (CAL-214): what it hit as a snowball's, then the experience
@@ -10362,11 +10422,15 @@ impl Entities {
                 block = landed.entity == none
                 let amount = p.bottled()
                 let rough = if block { face_normal(p.way.face) } else { (p.body.vx * -1.0, p.body.vy * -1.0, p.body.vz * -1.0) }
-                shown = some(Shown.Bottled((landed, amount, rough, p.body.extras.contains("Silent"))))
+                var h = landed
+                h.land = land
+                shown = some(Shown.Bottled((h, amount, rough, p.body.extras.contains("Silent"))))
             }
         } else if let splash = p.hit(f, hit, state) {
             block = splash.block != none
-            shown = some(Shown.Splashed(splash))
+            var s = splash
+            s.land = land
+            shown = some(Shown.Splashed(s))
         }
         let what = shown else return
         // What the block, or the block where it met the world border, does of it first,
@@ -10376,10 +10440,6 @@ impl Entities {
                 self.struck_shown(mut p.acted, mut p.acted_after, p.body.id, p.body.bounding_box(), s, heard)
             }
         }
-        // `Projectile.onHit`'s `PROJECTILE_LAND`, made by it (CAL-275): where it hit an entity, at
-        // the hit; else at the middle of the block it hit, of its state.
-        p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, hit, (p.way.bx, p.way.by, p.way.bz), state))
-        p.acted_after.push(heard)
         let id = p.body.id
         self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
         p.acted.clear()
@@ -13883,6 +13943,7 @@ impl Entities {
                 Acted.GameEventByRider((event, at)) => Shown.GameEvent((event.copy(), at, none, self.rider_source(id), false)),
                 Acted.Travel(way) => Shown.Travel(way.copy()),
                 Acted.Gateway(g) => Shown.Gateway(g),
+                Acted.OwnerInside(o) => Shown.OwnerInside(o),
                 Acted.Moved(m) => Shown.Moved(m),
                 Acted.Doused(at) => Shown.Doused(at),
                 Acted.Emptied(s) => Shown.Emptied(s.copy()),
@@ -15195,11 +15256,18 @@ fn id_of(e: Entity) -> i32 {
 // A projectile's `PROJECTILE_LAND`, made by `by` (CAL-275): at `hit` where it hit an entity, else
 // at the middle of the block `at` of the state `state`.
 fn land_event(by: EventSource, hit: ThrownHit?, at: (i32, i32, i32), state: u32) -> Acted {
+    let l = landing(by, hit, at, state)
+    return Acted.GameEventBy((String("minecraft:projectile_land"), l.at, l.state, l.by))
+}
+
+// A projectile's `PROJECTILE_LAND`, made by `by`, as `land_event` has it, for its level to post
+// where its `onHit` does (CAL-953).
+fn landing(by: EventSource, hit: ThrownHit?, at: (i32, i32, i32), state: u32) -> Landing {
     if let h = hit {
-        return Acted.GameEventBy((String("minecraft:projectile_land"), (h.x, h.y, h.z), none, by))
+        return Landing { at: (h.x, h.y, h.z), state: none, by: by }
     }
     let (bx, ay, bz) = at
-    return Acted.GameEventBy((String("minecraft:projectile_land"), (f64(bx) + 0.5, f64(ay) + 0.5, f64(bz) + 0.5), some(state), by))
+    return Landing { at: (f64(bx) + 0.5, f64(ay) + 0.5, f64(bz) + 0.5), state: some(state), by: by }
 }
 
 fn landed_on_farmland(body: mut Body) -> f64? {
