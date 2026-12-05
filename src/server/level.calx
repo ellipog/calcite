@@ -78,7 +78,7 @@ import storage.regions.{ChunkRead, region_of, unpack_root}
 import world.poi.{LOCATE_RANGE, Occupancy, POI_TYPES, Pois, scan}
 import world.structure_mobs.{LiveMobs}
 import world.portal.{PortalLevel}
-import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, WORLD_SURFACE}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, facing_steps, lid_grown}
 import world.distance.{DistanceManager, Nearby, Ticking}
 import world.entities.{EntityTicking}
@@ -880,10 +880,6 @@ pub struct Level {
     // The lecterns the last placements loaded a book onto, and the signs with op features they
     // loaded, for the server to resolve (CAL-495, CAL-871).
     placed_books: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
-    // Each full chunk's `_WG` heightmaps, world surface then ocean floor, as a placement first
-    // read them, which `LevelChunk.setBlockState` never updates after, so later placements read
-    // them as they were till the chunk unloads (CAL-472).
-    wg_kept: OpenHashMap<i64, (List<i32>, List<i32>)> = OpenHashMap<i64, (List<i32>, List<i32>)>()
     /// What the next placement into the level finalizes its structures' mobs at, as the server
     /// last readied it, the inhabited times of the chunks it reaches put in as it's placed
     /// (CAL-368).
@@ -7861,11 +7857,15 @@ impl Level {
                 let full = self.made_live(k)
                 let (built, quarts) = if full { live_region_chunk(f, self.columns.live[k], self.min_section, self.sections) } else { air_region_chunk(f, self.min_section, self.sections) }
                 var made = built
-                // A full chunk's `_WG` heightmaps as a placement first read them (CAL-472).
-                if full and self.wg_kept.contains(k) {
-                    let (surface, floor) = self.wg_kept[k].copy()
-                    made.filled.world_surface = surface
-                    made.filled.ocean_floor = floor
+                // A full chunk's `_WG` heightmaps as a placement first read them, or its save
+                // held them (CAL-472, CAL-912).
+                if full {
+                    if self.columns.live[k].holds_heightmap(WORLD_SURFACE_WG) {
+                        made.filled.world_surface = self.columns.live[k].heights(WORLD_SURFACE_WG)
+                    }
+                    if self.columns.live[k].holds_heightmap(OCEAN_FLOOR_WG) {
+                        made.filled.ocean_floor = self.columns.live[k].heights(OCEAN_FLOOR_WG)
+                    }
                 }
                 wg_built.push((k, full, made.filled.world_surface.copy(), made.filled.ocean_floor.copy()))
                 chunks.push(made)
@@ -7916,14 +7916,21 @@ impl Level {
         }
         self.random = some(got.random.copy())
         self.place_thrown = got.thrown.copy()
-        // Those it read a `_WG` heightmap of keep it as it was read (CAL-472).
-        for i in got.wg_read {
+        // Those it read a `_WG` heightmap of hold it as it was read, and save it with them
+        // (CAL-472, CAL-912).
+        for (i, surface_read, floor_read) in got.wg_read {
             if i >= wg_built.len() {
                 continue
             }
             let (k, full, surface, floor) = wg_built[i].copy()
-            if full and not self.wg_kept.contains(k) {
-                self.wg_kept.insert(k, (surface, floor))
+            if not full or not self.columns.live.contains(k) {
+                continue
+            }
+            if surface_read and not self.columns.live[k].holds_heightmap(WORLD_SURFACE_WG) {
+                self.columns.live[k].hold_heights(WORLD_SURFACE_WG, surface)
+            }
+            if floor_read and not self.columns.live[k].holds_heightmap(OCEAN_FLOOR_WG) {
+                self.columns.live[k].hold_heights(OCEAN_FLOOR_WG, floor)
             }
         }
         // What vanilla logs as it makes and places it, on the server's thread, as it's placed there.
@@ -9003,8 +9010,6 @@ impl Level {
     // the generator's told nothing wants it, unless a far read does, so it doesn't make it if it
     // hasn't begun to (D243).
     fn unloaded(mut self, k: i64) {
-        // Read again, it primes its `_WG` heightmaps anew (CAL-472).
-        _ = self.wg_kept.remove(k)
         self.drop_proto(k)
         self.full_maybe.push(k)
         self.stop_waiting(k)
