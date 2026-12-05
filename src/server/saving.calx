@@ -6,6 +6,12 @@
 /// waits for the disk only when a player joins while a save is still being written, so their
 /// data is read once it's on the disk.
 ///
+/// With the rescue journal on (CAL-1039, `storage.rescue`), the saver writes it too: the tick
+/// thread hands it a snapshot every second, and every save goes into the journal before its
+/// file. What's been handed over by the time the saver looks is one batch, with one sync, then
+/// each save's file is written, so the journal is never older than the world's files. A full
+/// save that reached the disk starts a new journal, and a clean stop removes it.
+///
 /// What the saver logged is the server's input, as what the IO thread reads is: the link records
 /// it as the server takes it, and a replay, which has no folder and writes nothing, hands it over
 /// in the same place (D189).
@@ -16,6 +22,7 @@ import java.properties.{Properties}
 import java.uuid.{Uuid}
 import json.tree.{Member}
 import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.fs.{write}
@@ -24,8 +31,9 @@ import std.thread.{Task}
 import std.time.{Timestamp}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
+import storage.rescue.{Journal, JournalSetup}
 import storage.saved.{SavedFiles}
-import storage.world.{join, save_level_in}
+import storage.world.{gzipped, join, save_level_in}
 
 /// Something to save.
 pub enum Save {
@@ -45,23 +53,35 @@ pub enum Save {
     /// server.properties, as a setting a command changed writes it back, `settings.update`
     /// (CAL-356).
     Properties(Properties)
-    /// Nothing to save: `true` sent back once what came before is written, for the crash keeper,
-    /// which waits for it (CAL-1044). It isn't counted among the saves handed over.
-    Barrier(Sender<bool>)
 }
 
 /// What the crash keeper holds to ask the saver to finish what it was handed (CAL-1044).
 pub struct SaverFlush {
-    to: Sender<Save>
+    to: Sender<Ask>
 }
 
 impl SaverFlush {
     /// Asks the saver to say once what it was handed before is written: where it says so.
     pub fn ask(mut self) -> Receiver<bool> {
         let reply = Receiver<bool>()
-        self.to.send(Save.Barrier(reply.sender()))
+        self.to.send(Ask.Barrier(reply.sender()))
         return reply
     }
+}
+
+// What the saver's handed: a save, with the tick it was handed on; the journal to open; a
+// snapshot for the journal alone, of a tick; a full save that's to reach the disk, after which
+// the journal starts again; and a clean stop's end, after which it's removed.
+enum Ask {
+    Live(Save, u64)
+    Open(JournalSetup)
+    Snapshot(u64, List<Save>)
+    Base
+    Clean
+    // Nothing to save: `true` sent back once what came before is written, the journal's batch
+    // and the files, for the crash keeper, which waits for it (CAL-1044). It isn't counted among
+    // the saves handed over.
+    Barrier(Sender<bool>)
 }
 
 // The saver: it writes what it's handed, in order, then sends back what each save logged and
@@ -69,46 +89,226 @@ impl SaverFlush {
 struct Saver {
     players: PlayerFiles
     world: String
-    asks: Receiver<Save>
+    asks: Receiver<Ask>
     done: Sender<List<Entry>>
     waker: Waker
+    journal: Journal? = none
+    // Whether a save to a file the journal holds logged a failure since it opened: the journal
+    // is then kept through full saves and stops, as it may hold what the file doesn't.
+    failed: bool = false
 }
 
 impl Task for Saver {
     fn run(own self) {
-        var asks = self.asks
-        var done = self.done
-        while let save = asks.wait() {
-            if let Save.Barrier(to) = save {
-                var reply = to
-                reply.send(true)
-                continue
+        var me = self
+        while let first = me.asks.wait() {
+            var group = Deque<Ask>()
+            group.push_last(first)
+            while let more = me.asks.next() {
+                group.push_last(more)
             }
-            var lines = List<Entry>()
-            match save {
-                Save.Barrier(_) => {},
-                Save.Player(id, name, data) => self.players.save(id, name, data, mut lines),
-                Save.Level(data) => save_level_in(self.world, data, mut lines),
-                Save.Data(id, data) => match SavedFiles.at(join(self.world, "data")).save(id, data, mut lines) {
-                    ok => {},
-                    err(e) => lines.push(Entry.error(e)),
-                },
-                Save.DimensionData(dim, id, data) => match SavedFiles.at(join(join(self.world, "dimensions/{dim.namespace}/{dim.path}"), "data")).save(id, data, mut lines) {
-                    ok => {},
-                    err(e) => lines.push(Entry.error(e)),
-                },
-                Save.Progress(files, path, members) => files.save(path, members, mut lines),
-                Save.Properties(p) => store_properties(p, mut lines),
-            }
-            done.send(lines)
-            self.waker.wake()
+            me.run_group(group)
         }
     }
 }
 
+impl Saver {
+    // Everything handed over by now: the journal's part of each save and snapshot as one batch,
+    // then each save written, in order. An open, a base and a clean end the batch before them.
+    fn run_group(mut self, group: own Deque<Ask>) {
+        var asks = group
+        var entries = List<(String, List<u8>)>()
+        var held = Deque<(Ask, bool)>()
+        var tick: u64 = 0
+        while let ask = asks.pop_first() {
+            match ask {
+                Ask.Live(save, t) => {
+                    var journaled = false
+                    if self.journal != none {
+                        if let e = self.entry(save) {
+                            entries.push(e)
+                            journaled = true
+                        }
+                        tick = t
+                    }
+                    held.push_last((Ask.Live(save, t), journaled))
+                },
+                Ask.Snapshot(t, saves) => {
+                    for s in saves {
+                        if let e = self.entry(s) {
+                            entries.push(e)
+                        }
+                    }
+                    tick = t
+                    held.push_last((Ask.Snapshot(t, []), false))
+                },
+                Ask.Open(setup) => {
+                    self.flush(tick, entries, held)
+                    entries = []
+                    held = Deque<(Ask, bool)>()
+                    var lines = List<Entry>()
+                    self.journal = some(Journal.open(setup, self.world.copy(), mut lines))
+                    self.reply(lines)
+                },
+                Ask.Base => {
+                    self.flush(tick, entries, held)
+                    entries = []
+                    held = Deque<(Ask, bool)>()
+                    var lines = List<Entry>()
+                    if not self.failed {
+                        if let j = self.journal.take() {
+                            var journal = j
+                            journal.base(mut lines)
+                            self.journal = some(journal)
+                        }
+                    }
+                    self.reply(lines)
+                },
+                Ask.Barrier(to) => {
+                    self.flush(tick, entries, held)
+                    entries = []
+                    held = Deque<(Ask, bool)>()
+                    var reply = to
+                    reply.send(true)
+                },
+                Ask.Clean => {
+                    self.flush(tick, entries, held)
+                    entries = []
+                    held = Deque<(Ask, bool)>()
+                    if not self.failed {
+                        if let j = self.journal.take() {
+                            var journal = j
+                            journal.clean()
+                            self.journal = some(journal)
+                        }
+                    }
+                    self.reply([])
+                },
+            }
+        }
+        self.flush(tick, entries, held)
+    }
+
+    // The batch written to the journal, synced, then each save held for it written to its file.
+    fn flush(mut self, tick: u64, entries: own List<(String, List<u8>)>, held: own Deque<(Ask, bool)>) {
+        var journal_lines = List<Entry>()
+        if not entries.is_empty() {
+            if let j = self.journal.take() {
+                var journal = j
+                journal.add(tick, entries, mut journal_lines)
+                self.journal = some(journal)
+            }
+        }
+        var waiting = held
+        while let (ask, journaled) = waiting.pop_first() {
+            var lines = List<Entry>()
+            match ask {
+                Ask.Live(save, _) => {
+                    self.write(save, mut lines)
+                    if journaled and not lines.is_empty() {
+                        self.failed = true
+                    }
+                },
+                _ => {},
+            }
+            for e in journal_lines {
+                lines.push(e.copy())
+            }
+            journal_lines = []
+            self.reply(lines)
+        }
+        // A journal's lines with nothing handed over to send them with.
+        if not journal_lines.is_empty() {
+            self.reply(journal_lines)
+        }
+    }
+
+    fn reply(mut self, lines: own List<Entry>) {
+        self.done.send(lines)
+        self.waker.wake()
+    }
+
+    // Writes `save` to its file.
+    fn write(self, save: own Save, lines: mut List<Entry>) {
+        match save {
+            Save.Player(id, name, data) => self.players.save(id, name, data, mut lines),
+            Save.Level(data) => save_level_in(self.world, data, mut lines),
+            Save.Data(id, data) => match SavedFiles.at(join(self.world, "data")).save(id, data, mut lines) {
+                ok => {},
+                err(e) => lines.push(Entry.error(e)),
+            },
+            Save.DimensionData(dim, id, data) => match SavedFiles.at(dimension_data(self.world, dim)).save(id, data, mut lines) {
+                ok => {},
+                err(e) => lines.push(Entry.error(e)),
+            },
+            Save.Progress(files, path, members) => files.save(path, members, mut lines),
+            Save.Properties(p) => store_properties(p, mut lines),
+        }
+    }
+
+    // The journal's record of `save`: its file's path in the world's folder, and the bytes the
+    // file's written with; `none` for server.properties, which isn't the world's, and for a file
+    // outside the world's folder.
+    fn entry(self, save: Save) -> (String, List<u8>)? {
+        match save {
+            Save.Player(id, _, data) => {
+                let key = inside(self.world, join(self.players.folder, "{id.to_string()}.dat")) else return none
+                return some((key, gzipped(data)))
+            },
+            Save.Level(data) => {
+                var root = JavaHashMap<String, Tag>()
+                root.insert(String("Data"), data.copy())
+                return some((String("level.dat"), gzipped(Tag.Compound(root))))
+            },
+            Save.Data(id, data) => return saved_entry(self.world, join(self.world, "data"), id, data),
+            Save.DimensionData(dim, id, data) => return saved_entry(self.world, dimension_data(self.world, dim), id, data),
+            Save.Progress(files, file, members) => {
+                let key = inside(self.world, file) else return none
+                return some((key, files.text(members.copy()).to_bytes()))
+            },
+            Save.Properties(_) => return none,
+        }
+    }
+}
+
+// The folder of the dimension `dim`'s saved data in the world's folder `world`.
+fn dimension_data(world: String, dim: Identifier) -> String {
+    return join(join(world, "dimensions/{dim.namespace}/{dim.path}"), "data")
+}
+
+// The journal's record of saved data of the type `id` in `folder`, as `SavedFiles.save` writes it.
+fn saved_entry(world: String, folder: String, id: Identifier, data: Tag) -> (String, List<u8>)? {
+    let file = match SavedFiles.at(folder).file(id) {
+        ok(f) => f,
+        err(_) => return none,
+    }
+    let key = inside(world, file) else return none
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("data"), data.copy())
+    root.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    return some((key, gzipped(Tag.Compound(root))))
+}
+
+// `file`'s path in the folder `world`, with `/` between its names, or `none` if it isn't in it.
+fn inside(world: String, file: String) -> String? {
+    let full = file.replace("\\", "/")
+    var top = world.replace("\\", "/")
+    while top.ends_with("/") {
+        top = top[..top.len() - 1].copy()
+    }
+    if not full.starts_with("{top}/") {
+        return none
+    }
+    var rel = full[top.len() + 1..].copy()
+    while rel.starts_with("./") {
+        rel = rel[2..].copy()
+    }
+    return some(rel)
+}
+
 /// The saver, and the queues to and from it.
 pub struct Saving {
-    to: Sender<Save>
+    to: Sender<Ask>
     done: Receiver<List<Entry>>
     // What came back while the tick thread waited, not taken yet, and how many saves were handed
     // over whose lines haven't been taken.
@@ -116,13 +316,17 @@ pub struct Saving {
     pending: usize
     /// The world's folder, whose disk's room `warnOnLowDiskSpace` reads (CAL-505).
     pub world: String = String()
+    /// The tick the saves handed over now are of, for the journal's batches.
+    pub tick: u64 = 0
+    /// Whether the rescue journal's open.
+    pub journaling: bool = false
 }
 
 impl Saving {
     /// Starts the saver, which writes players' data to `players` and `level.dat` to the world's
     /// folder at `world`, and wakes the server's poll with `waker` as each save is written.
     pub fn start(players: own PlayerFiles, world: own String, waker: Waker) -> Saving {
-        let asks = Receiver<Save>()
+        let asks = Receiver<Ask>()
         let to = asks.sender()
         let done = Receiver<List<Entry>>()
         let back = done.sender()
@@ -138,7 +342,43 @@ impl Saving {
 
     /// Hands `save` to the saver.
     pub fn save(mut self, save: own Save) {
-        self.to.send(save)
+        self.to.send(Ask.Live(save, self.tick))
+        self.pending += 1
+    }
+
+    /// Opens the rescue journal as `setup` says, from now on (CAL-1039).
+    pub fn open_journal(mut self, setup: own JournalSetup) {
+        self.to.send(Ask.Open(setup))
+        self.pending += 1
+        self.journaling = true
+    }
+
+    /// Hands the journal `saves`, what's to be saved as the tick `tick` left it, as one batch,
+    /// not to be written to the world's files.
+    pub fn snapshot(mut self, tick: u64, saves: own List<Save>) {
+        if not self.journaling {
+            return
+        }
+        self.to.send(Ask.Snapshot(tick, saves))
+        self.pending += 1
+    }
+
+    /// Everything the journal holds was handed over to save since it last started: once it's
+    /// written, the journal starts again.
+    pub fn base(mut self) {
+        if not self.journaling {
+            return
+        }
+        self.to.send(Ask.Base)
+        self.pending += 1
+    }
+
+    /// A clean stop handed over its saves: once they're written, the journal's removed.
+    pub fn clean(mut self) {
+        if not self.journaling {
+            return
+        }
+        self.to.send(Ask.Clean)
         self.pending += 1
     }
 

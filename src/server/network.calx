@@ -95,6 +95,7 @@ import server.crash.{LevelPlace, culprit_of, frames_in}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, entity_file}
 import server.saving.{Save, Saving}
+import storage.rescue.{JournalSetup}
 import server.waypoints.{Beacon, Told, Waypoints, receives, transmits}
 import std.crypto.{RsaKey, RsaPublicKey}
 import std.bytes.{hex as bytes_hex}
@@ -3001,6 +3002,11 @@ pub struct Network {
     level_name: String = "world"
     saving: Saving? = none
     autosave_in: i32 = AUTOSAVE_TICKS
+    // The rescue journal's batches (CAL-1039): the ticks between them, 0 where it's off, the
+    // ticks to the next, and how many there have been.
+    journal_every: i32 = 0
+    journal_in: i32 = 0
+    journal_batches: u64 = 0
     // The tick rate, `ServerTickRateManager` (CAL-360); the last 100 ticks' times in nanoseconds
     // by the tick's count, `tickTimesNanos`, and their sum, `aggregatedTickTimesNanos`; and
     // whether this tick ran far enough to be counted.
@@ -3313,6 +3319,10 @@ const PREGEN_SAVE_EVERY: u64 = 30000000000
 /// The ticks from one autosave to the next, as `computeNextAutosaveInterval` makes them at 20
 /// ticks a second: 300 seconds' worth, and at least 100.
 pub const AUTOSAVE_TICKS: i32 = 6000
+
+// How often the rescue journal's batches hold the players' statistics and advancements: every
+// 30th, 30 seconds at its default 20 ticks (CAL-1039).
+const JOURNAL_PROGRESS_EVERY: u64 = 30
 
 /// A queue that already holds `key`, for a network whose key pair is made before it starts.
 pub fn key_ready(key: own RsaKey) -> Receiver<RsaKey> {
@@ -3710,6 +3720,7 @@ impl Network {
             self.save_entity_chunks(d)
         }
         self.save_level()
+        self.journal_base()
         self.rpc_notify("server/saved", none)
         self.flush()
     }
@@ -5710,6 +5721,7 @@ impl Network {
             self.stop_entities(d)
         }
         self.save_level()
+        self.journal_clean()
         self.rpc_notify("server/saved", none)
         self.flush()
     }
@@ -5729,6 +5741,7 @@ impl Network {
             self.save_entity_chunks(d)
         }
         self.save_level()
+        self.journal_base()
         self.rpc_notify("server/saved", none)
         self.warn_low_disk()
     }
@@ -5807,6 +5820,7 @@ impl Network {
             self.save_entity_chunks(d)
         }
         self.save_level()
+        self.journal_base()
         self.rpc_notify("server/saved", none)
         self.warn_low_disk()
     }
@@ -5901,8 +5915,19 @@ impl Network {
 
     // `save_player` with `stats` for the player's statistics.
     fn save_player_as(mut self, con: Connection, stats: PlayerStats) {
-        let p = con.profile else return
         var saving = self.saving.take() else return
+        var saves = self.player_saves(con, stats, true)
+        while let s = saves.pop_first() {
+            saving.save(s)
+        }
+        self.saving = some(saving)
+    }
+
+    // What `save_player_as` saves of `con`'s player, in order: their data, then, with
+    // `progress`, their statistics and their advancements.
+    fn player_saves(self, con: Connection, stats: PlayerStats, progress: bool) -> Deque<Save> {
+        var out = Deque<Save>()
+        let p = con.profile else return out
         let dimension = self.world.dims[con.player.dim].id.to_string()
         var tag = player_tag(con.player, p.id, dimension)
         // Their ender pearls, `saveEnderPearls`, where they have any, none kept of those they
@@ -5922,20 +5947,23 @@ impl Network {
         if let shared = self.world.recipes.copy() {
             tag.insert(String("recipeBook"), con.player.recipe_book.pack(shared.value))
         }
-        saving.save(Save.Player(p.id, p.name.copy(), Tag.Compound(tag)))
+        out.push_last(Save.Player(p.id, p.name.copy(), Tag.Compound(tag)))
+        if not progress {
+            return out
+        }
         // Then their statistics, `ServerStatsCounter.save` (CAL-164).
         if let s = self.stats_save(con, stats) {
-            saving.save(s)
+            out.push_last(s)
         }
         // Then their advancements, `PlayerAdvancements.save` (CAL-164).
         if let a = self.world.advancements {
             if let files = self.progress_files {
                 // Each time at the local offset of its own moment (CAL-755).
                 let members = con.player.advancements.to_json(a.value, TimeOffsets.Local)
-                saving.save(Save.Progress(files.copy(), files.file(p.id.to_string()), members))
+                out.push_last(Save.Progress(files.copy(), files.file(p.id.to_string()), members))
             }
         }
-        self.saving = some(saving)
+        return out
     }
 
     // `ServerStatsCounter.save` of `stats`, the statistics of `con`'s player, to the file they
@@ -6058,6 +6086,150 @@ impl Network {
                 self.world.dims[d].fight = some(fight)
             }
         }
+    }
+
+    /// Writes the rescue journal (CAL-1039) as `setup` says, a batch every `every` ticks, from now
+    /// on. Not called, there's none: replaying, and with `rescue-journal=false`.
+    pub fn open_journal(mut self, setup: own JournalSetup, every: i32) {
+        var saving = self.saving.take() else return
+        saving.open_journal(setup)
+        self.saving = some(saving)
+        self.journal_every = if every < 1 { 1 } else { every }
+        self.journal_in = self.journal_every
+    }
+
+    // At a tick's end, every `journal_every` ticks: the journal's batch (CAL-1039).
+    fn journal_tick(mut self) {
+        if self.journal_every <= 0 or self.halted {
+            return
+        }
+        self.journal_in -= 1
+        if self.journal_in > 0 {
+            return
+        }
+        self.journal_in = self.journal_every
+        self.journal_snapshot()
+    }
+
+    // One batch for the rescue journal, all as this tick left it (CAL-1039): each player in the
+    // world as `save_player` saves them, with their statistics and advancements every
+    // `JOURNAL_PROGRESS_EVERY` batches, which change all the time and are big; then `level.dat`
+    // and the saved data that's changed since it was saved, as `save_level` and `save_dimension`
+    // would save them, left marked for them. The saver leaves out what's as it last wrote it.
+    fn journal_snapshot(mut self) {
+        let tick = u64.wrap(self.world.game_time)
+        let progress = self.journal_batches % JOURNAL_PROGRESS_EVERY == 0
+        self.journal_batches += 1
+        var saves = List<Save>()
+        for i in 0..self.connections.len() {
+            if not self.playing(i) {
+                continue
+            }
+            let con = self.connections[i].take() else continue
+            var more = self.player_saves(con, con.player.stats, progress)
+            self.connections[i] = some(con)
+            while let s = more.pop_first() {
+                saves.push(s)
+            }
+        }
+        self.journal_level_saves(mut saves)
+        var saving = self.saving.take() else return
+        saving.tick = tick
+        saving.snapshot(tick, saves)
+        self.saving = some(saving)
+    }
+
+    // What `save_level`, then `save_dimension` for each dimension, would save now, into `out`,
+    // without marking anything saved.
+    fn journal_level_saves(self, out: mut List<Save>) {
+        if let kept = self.level_data {
+            var data = kept.copy()
+            data.time = self.world.game_time
+            out.push(Save.Level(data.write(self.clock.unix_ms)))
+        }
+        if let data = self.world_gen {
+            out.push(Save.Data(world_gen_id(), data.copy()))
+        }
+        if self.world.weather.dirty {
+            out.push(Save.Data(weather_id(), self.world.weather.pack()))
+        }
+        if self.world.clocks.dirty {
+            out.push(Save.Data(clocks_id(), self.world.clocks.pack()))
+        }
+        if self.world.spawners.trader.dirty {
+            out.push(Save.Data(trader_id(), self.world.spawners.trader.pack()))
+        }
+        // The random sequences, where they are now: lent to a level, or the world's.
+        var sequences: Tag? = none
+        if let at = self.sequences_at {
+            if let s = self.levels[at].sequences {
+                if s.dirty {
+                    sequences = some(s.pack())
+                }
+            }
+        } else if let s = self.world.sequences {
+            if s.dirty {
+                sequences = some(s.pack())
+            }
+        }
+        if let packed = sequences {
+            out.push(Save.Data(sequences_id(), packed))
+        }
+        if let packed = self.world.scoreboard.peek_save() {
+            out.push(Save.Data(scoreboard_id(), packed))
+        }
+        for (id, packed) in self.world.storage.peek_saves() {
+            out.push(Save.Data(id.copy(), packed.copy()))
+        }
+        for (id, packed) in self.world.maps.peek_saves() {
+            out.push(Save.Data(id.copy(), packed.copy()))
+        }
+        if self.world.scheduled.dirty {
+            out.push(Save.Data(scheduled_id(), self.world.scheduled.packed()))
+        }
+        if let packed = self.world.boss_bars.peek_save() {
+            out.push(Save.Data(boss_bars_id(), packed))
+        }
+        if self.world.game_rules.dirty {
+            out.push(Save.Data(game_rules_id(), self.world.game_rules.pack()))
+        }
+        if self.world.stopwatches.needs_save() {
+            out.push(Save.Data(stopwatches_id(), self.world.stopwatches.pack(self.clock.unix_ms)))
+        }
+        for d in 0..self.world.dims.len() {
+            let dim = self.world.dims[d].id.copy()
+            if self.world.dims[d].raids.dirty {
+                out.push(Save.DimensionData(dim.copy(), raids_id(), self.world.dims[d].raids.pack()))
+            }
+            if self.world.dims[d].border.dirty {
+                out.push(Save.DimensionData(dim.copy(), border_id(), self.world.dims[d].border.pack()))
+            }
+            if d < self.levels.len() {
+                if let packed = self.levels[d].peek_dirty_tickets() {
+                    out.push(Save.DimensionData(dim.copy(), tickets_id(), packed))
+                }
+            }
+            if let f = self.world.dims[d].fight {
+                if let packed = f.peek_save() {
+                    out.push(Save.DimensionData(dim.copy(), fight_id(), packed))
+                }
+            }
+        }
+    }
+
+    // The journal starts again once what's been handed to save is written: a full save of what it
+    // holds (CAL-1039).
+    fn journal_base(mut self) {
+        var saving = self.saving.take() else return
+        saving.base()
+        self.saving = some(saving)
+    }
+
+    // A clean stop's saves handed over: the journal's removed once they're written (CAL-1039).
+    fn journal_clean(mut self) {
+        var saving = self.saving.take() else return
+        saving.clean()
+        self.saving = some(saving)
     }
 
     // Takes in what the saver's saves logged, recording it as the server's loop hands it over.
@@ -6572,6 +6744,8 @@ impl Network {
         if self.autosave_in <= 0 and not self.halted {
             self.autosave()
         }
+        // Then the rescue journal's batch, as the tick left everything (CAL-1039).
+        self.journal_tick()
         // Counted, `tallying`, with the time the caller says it took, `tick_took` (CAL-360).
         self.tallied = true
         // Who's sent the next tick's sample, as `endMetricsRecordingTick` asks (CAL-465).
@@ -99882,6 +100056,7 @@ impl Network {
             self.stop_entities(d)
         }
         self.save_level()
+        self.journal_clean()
         self.rpc_notify("server/saved", none)
         self.flush()
     }

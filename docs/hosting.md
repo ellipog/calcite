@@ -121,7 +121,7 @@ A setting changed before the restart, or a new build, can mean the new process w
 | Tags, recipes and advancements, from data packs or a new build | The tags, the recipes, the recipe book and the advancements |
 | Anything else in game | The tab list, time, weather, spawn point, tick rate, health, experience, effects, attributes, boss bars, commands and inventory are sent again |
 
-These tell clients nothing and apply from the new process's start: `allow-flight`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; the listeners, `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; and everything in calcite.properties: `console-style`, `console-dashboard`, `chunk-send-cap`, `chunk-send-multiplier`, `chunk-send-boost`, `chunk-send-batches`, `player-chunk-loads`, `chunk-workers`, `hot-restart`, `restart-binary`, `restart-messages`, `restart-timeout`, `restart-into-from-rcon`, `restart-transfer-address`, `level-random-seed`, `rig-gate`.
+These tell clients nothing and apply from the new process's start: `allow-flight`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; the listeners, `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; and everything in calcite.properties: `console-style`, `console-dashboard`, `chunk-send-cap`, `chunk-send-multiplier`, `chunk-send-boost`, `chunk-send-batches`, `player-chunk-loads`, `chunk-workers`, `hot-restart`, `restart-binary`, `restart-messages`, `restart-timeout`, `restart-into-from-rcon`, `restart-transfer-address`, `level-random-seed`, `rig-gate`, `rescue-journal`, `rescue-interval-ticks`, `rescue-journal-max-mb`.
 
 **Kept for the players already connected.** Each connection keeps what it was given as it logged in, and the new value applies to logins after:
 
@@ -238,20 +238,45 @@ When a cookie is turned down, the log says why and the player joins as anyone do
 
 ## After a crash
 
-### What a crash loses
+### The rescue journal
 
-A server that dies without stopping, killed by the system or by a power cut, keeps only what it saved before. Calcite saves the way vanilla does:
+Calcite keeps a rescue journal, so a crash loses about a second of the players and the world's data instead of everything since the last autosave. This is a deliberate improvement over vanilla.
+
+Every second, at the end of a tick, the server writes the players in the world, `level.dat` and the saved data that has changed to `rescue/<level-name>/` in the server's folder, beside the world rather than inside it, all as that one tick left them:
+
+- players: place, inventory, ender chest, XP, effects and what they ride, with their advancements and stats every 30 seconds;
+- `level.dat`;
+- saved data: scores, maps, command storage, raids, the border, the time and the rest.
+
+Each write is one batch with a checksum, synced to the disk. Every normal save goes into the journal before it reaches its file, so the journal is never older than the world. The world folder itself is written exactly as vanilla writes it, and a clean stop removes the journal.
+
+The next start, before the world is read, puts the journal back into the world if every batch in it reads back cleanly: the checksums, every file parsing, each player's file being theirs, this server's data version, and the world's `level.dat` being one the journal saw, so a world restored from a backup isn't written over. A last batch that the crash cut off is left out. If anything fails, the whole journal is moved to `rescue/<level-name>/refused-<time>/`, an error is logged, and the server starts from the world as it was last saved. Files the journal replaces are copied to `rescue/<level-name>/applied-<time>/replaced/` first, and the last 3 applied journals are kept. The log says what came back:
+
+```
+Recovered from an unclean stop with the rescue journal: 3 players, level.dat, 7 saved data files and 3 advancements and stats files, as of tick 800. What they replaced is in ./rescue/world/applied-2026-12-05_16-02-48/replaced
+```
+
+When the [supervisor](#starting-again-after-a-crash) starts the server again, the line names the crash report.
+
+| Setting (calcite.properties) | Default | What it does |
+| --- | --- | --- |
+| `rescue-journal` | `true` | `false` turns the journal off, and a crash loses what vanilla's does |
+| `rescue-interval-ticks` | 20 | Ticks between the journal's writes, from 1 to 1200 |
+| `rescue-journal-max-mb` | 256 | Size in MiB past which the journal is compacted to each file's last copy, from 16 to 65536 |
+
+### What a crash loses
 
 | What | Saved | Lost in a crash, at most |
 | --- | --- | --- |
+| Players: place, inventory, ender chest, XP, effects | the journal, every second | about 1 second |
+| Advancements and stats | the journal, every 30 seconds | 30 seconds |
+| `level.dat` and saved data: scores, maps, command storage, raids, border, time | the journal, every second | about 1 second |
 | Blocks and block entities changed in play, chest contents among them | each chunk about 10 seconds after it changes | about 10 seconds |
-| Players: place, inventory, ender chest, XP, effects, advancements, stats | at autosave, every 5 minutes, and when the player leaves | 5 minutes |
-| Mobs, pets, item frames, minecarts, dropped items | at autosave, and when their chunk unloads | 5 minutes |
-| `level.dat` and saved data: scores, maps, command storage, raids, border, time | at autosave | 5 minutes |
+| Mobs, pets, item frames, minecarts, dropped items | at autosave, every 5 minutes, and when their chunk unloads | 5 minutes |
 
-Because a player's file and their chest's chunk are saved at different times, items moved into a chest in the last few minutes before a crash can come back in both places, and items taken out of one in neither.
+Blocks and entities aren't in the journal yet, so a player's file can now be newer than their chest's chunk or the items they dropped: items moved into a chest in the last 10 seconds before a crash, or dropped in the last 5 minutes, are lost rather than duplicated as in vanilla.
 
-Measured with `src/rig/crash_guard.calx`: three players, SIGKILL 20 to 35 seconds after a save, 20 runs. Blocks lost a median of 7.5 seconds (at most 9.4), chests 6.5 (at most 9.7), and everything else the whole time since the save. A player who moved 36 items into a chest had 15 to 25 of them in both places afterwards.
+Measured with `src/rig/crash_guard.calx`: three players, SIGKILL 20 to 35 seconds after a save, 20 runs. With the journal, players' place lost a median of 0.5 seconds (at most 1.0), their inventory 0.0 (at most 0.3), scores 0.2 (at most 0.7) and the time 0.0 (at most 0.1). Blocks lost 7.3 (most runs at most 9.0) and chests 6.2 (at most 9.7) as before, and entities the whole time since the save. Without it, as vanilla, players, scores and the time lost the whole time since the save, a median of 28 seconds, and a player who moved 36 items into a chest had 15 to 25 of them in both places afterwards.
 
 ### The crash report and the quarantine
 
@@ -312,7 +337,7 @@ A crash is the server ending without `stop` or a stop signal: a panic, an abort,
 
 Players stay connected through it: see [Players through a crash](#players-through-a-crash). With `crash-keep-players=false` they're disconnected and can join again as soon as the server is back, and with `crash-messages=true` each player who joins in the 2 minutes after the restart gets `crash-message-back` in chat. A crash while the server is stopping isn't followed by a start. The supervisor writes the report and ends with status 1.
 
-The world is as the server last saved it: see [What a crash loses](#what-a-crash-loses).
+The new server puts back what the [rescue journal](#the-rescue-journal) kept before it reads the world: see [What a crash loses](#what-a-crash-loses).
 
 ### Panics that don't crash it
 

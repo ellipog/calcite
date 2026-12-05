@@ -1,0 +1,379 @@
+/// Checks the rescue journal (CAL-1039), `storage.rescue`: its format read back as written; a
+/// batch a crash cut off, at every byte of it, leaves the batches before; damage with more after
+/// it refuses the journal; each record read back as the file it names; and recovery, which
+/// applies a journal that reads back cleanly, with what it replaces kept, and sets one aside
+/// whole, the world untouched, where a record doesn't read, the world isn't the journal's, or the
+/// data version isn't this server's. Also the journal's own writing: a file whose bytes haven't
+/// changed isn't written again, a base starts a new journal and removes the old, compaction keeps
+/// each file's last record, and a clean stop removes it all.
+module test.rescue
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.log.{Entry}
+import std.fs.{exists, is_dir, list, make_dir_all, read, remove_dir_all, temp_dir, write}
+import storage.rescue.{FORMAT, Header, Journal, JournalSetup, KIND_FILE, MAGIC, Record, Recovery, file_hash, file_start, frame, journal_files, read_journal, record_problem, recover, target_of}
+import storage.world.{gzipped}
+
+const UUID: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
+const OTHER: str = "11111111-2222-4333-8444-555555555555"
+
+fn check(got: i64, want: i64, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn check_bool(got: bool, want: bool, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries {
+        m.insert(String(k), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+// A player's file of `uuid`, with `health`.
+fn player(uuid: str, health: f32) -> List<u8> {
+    let id = Uuid.parse(String(uuid)) ?? Uuid.new(0, 0)
+    return gzipped(compound([("UUID", Tag.IntArray(id.ints())), ("DataVersion", Tag.Int(DATA_VERSION)), ("Health", Tag.Float(health))]))
+}
+
+fn level(name: str, time: i64) -> List<u8> {
+    return gzipped(compound([("Data", compound([("LevelName", Tag.Str(String(name))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(time))]))]))
+}
+
+fn saved(score: i32) -> List<u8> {
+    return gzipped(compound([("data", compound([("score", Tag.Int(score))])), ("DataVersion", Tag.Int(DATA_VERSION))]))
+}
+
+fn stats() -> List<u8> {
+    return "\{\"stats\":\{\},\"DataVersion\":{DATA_VERSION}\}".to_bytes()
+}
+
+fn file(key: own String, payload: own List<u8>) -> Record {
+    return Record { kind: KIND_FILE, key: key, payload: payload }
+}
+
+fn header(level_hash: own String) -> Header {
+    return Header { level: String("world"), data_version: DATA_VERSION, id: String("00ff"), level_hash: level_hash, started_ms: 1 }
+}
+
+// The format: a header and two batches read back as written.
+fn round_trip() {
+    var bytes = file_start(header(String("ab")))
+    bytes.extend(frame(1, 20, [file(String("level.dat"), level("world", 20)), file("players/data/{UUID}.dat", player(UUID, 20.0))]))
+    bytes.extend(frame(2, 40, [file(String("data/minecraft/scoreboard.dat"), saved(3))]))
+    let r = read_journal(bytes)
+    check_bool(r.problem == none, true, "a whole journal: {r.problem}")
+    check(i64.wrap(r.torn), 0, String("a whole journal's torn bytes"))
+    let h = r.header ?? header(String())
+    check_bool(h.level == "world" and h.level_hash == "ab" and h.data_version == DATA_VERSION and h.id == "00ff", true, String("the header"))
+    check(i64.wrap(r.batches.len()), 2, String("the batches"))
+    check(i64.wrap(r.batches[0].tick), 20, String("the first batch's tick"))
+    check(i64.wrap(r.batches[1].seq), 2, String("the second batch's sequence"))
+    check_bool(r.batches[0].records[1].key == "players/data/{UUID}.dat", true, String("a record's key"))
+    check_bool(r.batches[0].records[1].payload == player(UUID, 20.0), true, String("a record's payload"))
+    check_bool(r.batches[1].records[0].payload == saved(3), true, String("the second batch's payload"))
+    // The magic, then the header's batch.
+    check_bool(bytes[..MAGIC.len()].copy() == MAGIC.to_bytes(), true, String("the magic"))
+    check(i64(FORMAT), 1, String("the format"))
+}
+
+// A last batch cut off at every byte, or its end turned to zeros, leaves the batches before it;
+// a byte changed in a batch with more after it is damage.
+fn torn_tails() {
+    var start = file_start(header(String()))
+    start.extend(frame(1, 20, [file(String("level.dat"), level("world", 20))]))
+    let last = frame(2, 40, [file(String("level.dat"), level("world", 40)), file("players/data/{UUID}.dat", player(UUID, 5.0))])
+    for cut in 0..last.len() {
+        var bytes = start.copy()
+        bytes.extend(last[..cut].copy())
+        let r = read_journal(bytes)
+        check_bool(r.problem == none, true, "cut at {cut}: {r.problem}")
+        check(i64.wrap(r.batches.len()), 1, "cut at {cut}: its batches")
+        check(i64.wrap(r.torn), i64.wrap(cut), "cut at {cut}: its torn bytes")
+        // The rest written as zeros, as a file grown before its bytes reached the disk.
+        var zeroed = start.copy()
+        zeroed.extend(last[..cut].copy())
+        for _ in cut..last.len() {
+            zeroed.push(0)
+        }
+        // Where the bytes left out were zeros already, the batch is whole.
+        var full = start.copy()
+        full.extend(last.copy())
+        let whole = zeroed == full
+        let z = read_journal(zeroed)
+        check_bool(z.problem == none and z.batches.len() == (if whole { 2usize } else { 1usize }), true, "zeros after {cut}: {z.problem}")
+    }
+    // A byte of the first batch changed, the second after it.
+    var damaged = start.copy()
+    damaged.extend(last)
+    let at = MAGIC.len() + 60
+    damaged[at] = damaged[at] ^ 0x40
+    let d = read_journal(damaged)
+    check_bool(d.problem != none, true, String("a damaged batch with more after it"))
+    // A file that isn't a journal.
+    check_bool(read_journal("hello there, world".to_bytes()).problem != none, true, String("not a journal"))
+    // Nothing but part of the magic: a journal killed as it was made.
+    let early = read_journal(MAGIC.to_bytes()[..5].copy())
+    check_bool(early.problem == none and early.batches.is_empty(), true, String("part of the magic"))
+}
+
+// Each record read back as the file it names.
+fn records() {
+    check_bool(record_problem(String("level.dat"), level("world", 1), DATA_VERSION) == none, true, String("level.dat"))
+    check_bool(record_problem("players/data/{UUID}.dat", player(UUID, 1.0), DATA_VERSION) == none, true, String("a player"))
+    check_bool(record_problem(String("data/minecraft/scoreboard.dat"), saved(1), DATA_VERSION) == none, true, String("saved data"))
+    check_bool(record_problem(String("dimensions/minecraft/overworld/data/minecraft/raids.dat"), saved(1), DATA_VERSION) == none, true, String("a dimension's saved data"))
+    check_bool(record_problem("players/stats/{UUID}.json", stats(), DATA_VERSION) == none, true, String("stats"))
+    // Another player's data under this one's name.
+    check_bool(record_problem("players/data/{UUID}.dat", player(OTHER, 1.0), DATA_VERSION) != none, true, String("another's player data"))
+    // Another data version.
+    check_bool(record_problem(String("level.dat"), level("world", 1), DATA_VERSION + 1) != none, true, String("another data version"))
+    check_bool(record_problem("players/stats/{UUID}.json", stats(), DATA_VERSION - 1) != none, true, String("stats of another data version"))
+    // Not NBT, not JSON.
+    check_bool(record_problem(String("data/minecraft/scoreboard.dat"), "nope".to_bytes(), DATA_VERSION) != none, true, String("saved data that isn't NBT"))
+    check_bool(record_problem("players/advancements/{UUID}.json", "\{".to_bytes(), DATA_VERSION) != none, true, String("progress that isn't JSON"))
+    // Keys the journal never writes.
+    for key in ["../level.dat", "/level.dat", "players/data/../../x.dat", "session.lock", "players/data/steve.dat", "region/r.0.0.mca", "data/Scoreboard.dat", "", "level.dat/"] {
+        check_bool(target_of(String(key)) == none, true, "the key {key}")
+    }
+}
+
+// A world in `w` with level.dat, a player and saved data, all as `level("world", 0)`,
+// `player(UUID, 20)` and `saved(0)`.
+fn world(w: String) {
+    make_dir_all("{w}/players/data")!
+    make_dir_all("{w}/data/minecraft")!
+    write("{w}/level.dat", level("world", 0))!
+    write("{w}/players/data/{UUID}.dat", player(UUID, 20.0))!
+    write("{w}/data/minecraft/scoreboard.dat", saved(0))!
+}
+
+fn setup(rescue: own String) -> JournalSetup {
+    return JournalSetup { folder: rescue, level: String("world"), max_bytes: 1 << 30, id: String("0011"), started_ms: 5 }
+}
+
+fn bytes_of(path: String) -> List<u8> {
+    return match read(path) {
+        ok(b) => b,
+        err(_) => List<u8>(),
+    }
+}
+
+// Recovery: a journal applied, with what it replaced kept; then nothing left to apply.
+fn applies(dir: String) {
+    let w = "{dir}/apply/world"
+    let rescue = "{dir}/apply/rescue/world"
+    world(w.copy())
+    var lines = List<Entry>()
+    var j = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+    j.add(20, [(String("level.dat"), level("world", 20)), ("players/data/{UUID}.dat", player(UUID, 15.0)), (String("data/minecraft/scoreboard.dat"), saved(1))], mut lines)
+    // A second batch: the player again, and a new player; the score the same, so left out.
+    j.add(40, [("players/data/{UUID}.dat", player(UUID, 10.0)), ("players/data/{OTHER}.dat", player(OTHER, 7.0)), (String("data/minecraft/scoreboard.dat"), saved(1)), ("players/stats/{UUID}.json", stats())], mut lines)
+    check(i64.wrap(j.batches), 2, String("the batches written"))
+    check(i64.wrap(lines.len()), 0, "what writing logged: {lines.len()}")
+    // Killed here: the journal's left as it is.
+    let r = recover(rescue.copy(), w.copy(), String("world"), String("2026-12-05_10-00-00"), none, mut lines)
+    match r {
+        Recovery.Applied(players, levels, saved_files, progress, tick) => {
+            check(i64.wrap(players), 2, String("players applied"))
+            check(i64.wrap(levels), 1, String("level.dat applied"))
+            check(i64.wrap(saved_files), 1, String("saved data applied"))
+            check(i64.wrap(progress), 1, String("progress applied"))
+            check(i64.wrap(tick), 40, String("the tick applied to"))
+        },
+        _ => panic("not applied: {lines.len()} lines"),
+    }
+    check_bool(bytes_of("{w}/players/data/{UUID}.dat") == player(UUID, 10.0), true, String("the player's last record"))
+    check_bool(bytes_of("{w}/players/data/{OTHER}.dat") == player(OTHER, 7.0), true, String("the new player"))
+    check_bool(bytes_of("{w}/level.dat") == level("world", 20), true, String("level.dat"))
+    check_bool(bytes_of("{w}/data/minecraft/scoreboard.dat") == saved(1), true, String("the scoreboard"))
+    check_bool(bytes_of("{w}/players/stats/{UUID}.json") == stats(), true, String("the stats"))
+    // What it replaced, kept; the journal archived.
+    let applied = "{rescue}/applied-2026-12-05_10-00-00"
+    check_bool(bytes_of("{applied}/replaced/players/data/{UUID}.dat") == player(UUID, 20.0), true, String("the player replaced, kept"))
+    check_bool(bytes_of("{applied}/replaced/level.dat") == level("world", 0), true, String("level.dat replaced, kept"))
+    check_bool(exists("{applied}/replaced/players/data/{OTHER}.dat"), false, String("a file that wasn't there isn't kept"))
+    check_bool(journal_files(rescue.copy()).is_empty(), true, String("the journal moved"))
+    check_bool(exists("{applied}/journal-1.bin"), true, String("the journal archived"))
+    check_bool(lines[lines.len() - 1].message.starts_with("Recovered from an unclean stop with the rescue journal: 2 players, level.dat, 1 saved data file and 1 advancements or stats file, as of tick 40"), true, "the line: {lines[lines.len() - 1].message}")
+    // Again: nothing left.
+    var again = List<Entry>()
+    let r2 = recover(rescue.copy(), w.copy(), String("world"), String("2026-12-05_10-00-01"), some(String("crash-reports/crash.txt")), mut again)
+    check_bool(r2 == Recovery.Nothing, true, String("nothing left to apply"))
+    check_bool(again.len() == 1 and again[0].message.contains("crash-reports/crash.txt"), true, String("after a crash, said so"))
+    // A journal whose files are the world's: matched, removed.
+    var j2 = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+    j2.add(60, [("players/data/{UUID}.dat", player(UUID, 10.0))], mut lines)
+    let r3 = recover(rescue.copy(), w.copy(), String("world"), String("2026-12-05_10-00-02"), none, mut lines)
+    check_bool(r3 == Recovery.Matched, true, String("a journal the world already has"))
+    check_bool(journal_files(rescue.copy()).is_empty(), true, String("a matched journal removed"))
+    // Only the last 3 applied journals are kept.
+    for i in 0..4 {
+        var jn = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+        jn.add(u64.wrap(100 + i), [(String("data/minecraft/scoreboard.dat"), saved(10 + i))], mut lines)
+        _ = recover(rescue.copy(), w.copy(), String("world"), "2026-12-05_11-00-0{i}", none, mut lines)
+    }
+    var kept: i64 = 0
+    for name in list(rescue.copy())! {
+        if name.starts_with("applied-") {
+            kept += 1
+        }
+    }
+    check(kept, 3, String("applied journals kept"))
+    check_bool(exists("{rescue}/applied-2026-12-05_10-00-00"), false, String("the oldest applied journal removed"))
+}
+
+// Recovery refused, the journal set aside whole and the world untouched: a record that doesn't
+// read, a world the journal didn't see, another data version, damage in the middle.
+fn refuses(dir: String) {
+    // A bad record in the second batch: the first, though good, isn't applied either.
+    let w = "{dir}/refuse/world"
+    let rescue = "{dir}/refuse/rescue/world"
+    world(w.copy())
+    var lines = List<Entry>()
+    var j = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+    j.add(20, [("players/data/{UUID}.dat", player(UUID, 15.0))], mut lines)
+    j.add(40, [("players/data/{UUID}.dat", player(OTHER, 1.0))], mut lines)
+    let r = recover(rescue.copy(), w.copy(), String("world"), String("2026-12-05_12-00-00"), none, mut lines)
+    match r {
+        Recovery.Refused(why) => check_bool(why.contains("another player's"), true, "why: {why}"),
+        _ => panic(String("a bad record applied")),
+    }
+    check_bool(bytes_of("{w}/players/data/{UUID}.dat") == player(UUID, 20.0), true, String("the world untouched by a refused journal"))
+    check_bool(exists("{rescue}/refused-2026-12-05_12-00-00/journal-1.bin"), true, String("the journal set aside"))
+    check_bool(journal_files(rescue.copy()).is_empty(), true, String("nothing left to replay"))
+    check_bool(lines[lines.len() - 1].message.contains("wasn't applied"), true, String("the refusal logged"))
+
+    // The world's level.dat isn't one the journal saw: a backup restored.
+    var j2 = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+    j2.add(20, [("players/data/{UUID}.dat", player(UUID, 15.0))], mut lines)
+    write("{w}/level.dat", level("world", 999))!
+    let r2 = recover(rescue.copy(), w.copy(), String("world"), String("2026-12-05_12-00-01"), none, mut lines)
+    match r2 {
+        Recovery.Refused(why) => check_bool(why.contains("isn't one the journal saw"), true, "why: {why}"),
+        _ => panic(String("a journal applied to another world")),
+    }
+    check_bool(bytes_of("{w}/players/data/{UUID}.dat") == player(UUID, 20.0), true, String("the restored world untouched"))
+
+    // A journal of another level, and of another data version.
+    let other = "{dir}/refuse/rescue/other"
+    var j3 = Journal.open(JournalSetup { folder: other.copy(), level: String("other"), max_bytes: 1 << 30, id: String("22"), started_ms: 0 }, w.copy(), mut lines)
+    j3.add(20, [("players/data/{UUID}.dat", player(UUID, 15.0))], mut lines)
+    let r3 = recover(other.copy(), w.copy(), String("world"), String("2026-12-05_12-00-02"), none, mut lines)
+    check_bool(r3 != Recovery.Nothing and r3 != Recovery.Matched, true, String("another level's journal"))
+    var versioned = file_start(Header { level: String("world"), data_version: DATA_VERSION - 1, id: String("33"), level_hash: file_hash("{w}/level.dat"), started_ms: 0 })
+    versioned.extend(frame(1, 20, [file("players/data/{UUID}.dat", player(UUID, 15.0))]))
+    make_dir_all(rescue.copy())!
+    write("{rescue}/journal-7.bin", versioned)!
+    let r4 = recover(rescue.copy(), w.copy(), String("world"), String("2026-12-05_12-00-03"), none, mut lines)
+    match r4 {
+        Recovery.Refused(why) => check_bool(why.contains("data version"), true, "why: {why}"),
+        _ => panic(String("a journal of another data version applied")),
+    }
+
+    // Damage in the middle, a good batch after it.
+    var damaged = file_start(header(file_hash("{w}/level.dat")))
+    let first = frame(1, 20, [file("players/data/{UUID}.dat", player(UUID, 15.0))])
+    let at = damaged.len() + 30
+    damaged.extend(first)
+    damaged.extend(frame(2, 40, [file("players/data/{UUID}.dat", player(UUID, 10.0))]))
+    damaged[at] = damaged[at] ^ 1
+    write("{rescue}/journal-8.bin", damaged)!
+    let r5 = recover(rescue.copy(), w.copy(), String("world"), String("2026-12-05_12-00-04"), none, mut lines)
+    match r5 {
+        Recovery.Refused(why) => check_bool(why.contains("damaged"), true, "why: {why}"),
+        _ => panic(String("a damaged journal applied")),
+    }
+    check_bool(bytes_of("{w}/players/data/{UUID}.dat") == player(UUID, 20.0), true, String("the world untouched by a damaged journal"))
+
+    // A last batch cut off: the batch before it applied.
+    var cut = file_start(header(file_hash("{w}/level.dat")))
+    cut.extend(frame(1, 20, [file("players/data/{UUID}.dat", player(UUID, 15.0))]))
+    let last = frame(2, 40, [file("players/data/{UUID}.dat", player(UUID, 10.0))])
+    cut.extend(last[..last.len() - 3].copy())
+    write("{rescue}/journal-9.bin", cut)!
+    var cut_lines = List<Entry>()
+    let r6 = recover(rescue.copy(), w.copy(), String("world"), String("2026-12-05_12-00-05"), none, mut cut_lines)
+    match r6 {
+        Recovery.Applied(players, _, _, _, tick) => check_bool(players == 1 and tick == 20, true, String("the whole batch applied")),
+        _ => panic("a journal with a torn tail wasn't applied: {cut_lines[0].message}"),
+    }
+    check_bool(bytes_of("{w}/players/data/{UUID}.dat") == player(UUID, 15.0), true, String("the batch before the torn one"))
+    check_bool(cut_lines[0].message.contains("a last batch the crash cut off"), true, "the line: {cut_lines[0].message}")
+}
+
+// The journal's own writing: unchanged files left out, base, compaction and clean.
+fn writing(dir: String) {
+    let w = "{dir}/write/world"
+    let rescue = "{dir}/write/rescue/world"
+    world(w.copy())
+    var lines = List<Entry>()
+    var j = Journal.open(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 4000, id: String("44"), started_ms: 0 }, w.copy(), mut lines)
+    j.add(20, [("players/data/{UUID}.dat", player(UUID, 15.0))], mut lines)
+    let syncs = j.syncs
+    j.add(40, [("players/data/{UUID}.dat", player(UUID, 15.0))], mut lines)
+    check(i64.wrap(j.syncs), i64.wrap(syncs), String("an unchanged file isn't written again"))
+    // A base: a new journal, the old removed, its header's hash the world's level.dat's.
+    j.base(mut lines)
+    let files = journal_files(rescue.copy())
+    check_bool(files.len() == 1 and files[0].0 == 2, true, String("a base's new journal"))
+    let r = read_journal(bytes_of(files[0].1.copy()))
+    check_bool(r.batches.is_empty() and (r.header ?? header(String())).level_hash == file_hash("{w}/level.dat"), true, String("a base's journal is empty"))
+    // After a base, a file is written again.
+    j.add(60, [("players/data/{UUID}.dat", player(UUID, 15.0))], mut lines)
+    check(i64.wrap(read_journal(bytes_of(files[0].1.copy())).batches.len()), 1, String("a file written again after a base"))
+    // Past its size, compacted: each file's last record, in a new journal.
+    for i in 0..40 {
+        j.add(u64.wrap(100 + i), [("players/data/{UUID}.dat", player(UUID, f32.nearest(i))), (String("data/minecraft/scoreboard.dat"), saved(i))], mut lines)
+    }
+    let now = journal_files(rescue.copy())
+    check(i64.wrap(now.len()), 1, String("one journal after compaction"))
+    check_bool(now[0].0 > 2, true, String("compaction starts a new journal"))
+    let c = read_journal(bytes_of(now[0].1.copy()))
+    var last_player: List<u8> = []
+    var last_score: List<u8> = []
+    for b in c.batches {
+        for rec in b.records {
+            if rec.key.starts_with("players/") {
+                last_player = rec.payload.copy()
+            } else {
+                last_score = rec.payload.copy()
+            }
+        }
+    }
+    check_bool(last_player == player(UUID, 39.0) and last_score == saved(39), true, String("compaction keeps each file's last record"))
+    check(i64.wrap(lines.len()), 0, String("nothing logged"))
+    // A clean stop: nothing left.
+    j.clean()
+    check_bool(journal_files(rescue.copy()).is_empty() and is_dir(rescue.copy()), true, String("a clean stop removes the journal"))
+    // A server's first journal leaves one before it, a hot restart's old server's.
+    var old = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+    old.add(20, [("players/data/{UUID}.dat", player(UUID, 1.0))], mut lines)
+    var new = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+    check(i64.wrap(journal_files(rescue.copy()).len()), 2, String("an old server's journal left"))
+    new.base(mut lines)
+    check(i64.wrap(journal_files(rescue.copy()).len()), 1, String("a base removes the old server's journal"))
+    old.clean()
+    new.clean()
+}
+
+fn main() {
+    let dir = temp_dir()!
+    round_trip()
+    torn_tails()
+    records()
+    applies(dir.copy())
+    refuses(dir.copy())
+    writing(dir.copy())
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -1,0 +1,969 @@
+/// The rescue journal (CAL-1039): every second, the players, `level.dat` and the saved data as
+/// one tick left them, written beside the world and synced, so a server killed without stopping
+/// loses about a second of them, where vanilla loses everything since its last autosave. Calcite
+/// does better than vanilla here on purpose.
+///
+/// **Where.** `rescue/<level>/journal-<n>.bin` in the server's folder, beside the world's, never in
+/// it, so the world folder's files and when they're written stay vanilla's.
+///
+/// **Format.** `calcite-rescue\n`, then batches. A batch is `u32 length | u32 crc32c(body) | body`,
+/// little-endian, its body `u64 sequence | u64 tick | u32 count` and then each record,
+/// `u8 kind | u16 key length | key | u32 payload length | payload`. The first batch, sequence 0,
+/// holds one header record: the format, the level's name, the data version, the journal's random
+/// ID, the SHA-256 of `level.dat` as the journal started and when it did, as `name=value` lines.
+/// Each later record is a file of the world: its key is the file's path in the world's folder,
+/// such as `players/data/<uuid>.dat`, and its payload the file's bytes as the server writes them.
+/// A batch is written with one write and one sync, and its checksum is its commit: a batch that's
+/// whole and passes it is in, one cut off by a crash is not.
+///
+/// **Writing.** The saver (`server.saving`) owns the journal. Every save to the world goes into it
+/// first, synced, then to its file, so the last record of a file is never older than the file
+/// and replaying it never rolls a file back. A save that reached the disk for everything the
+/// journal holds starts a new journal, the old one removed, and a clean stop removes them all.
+///
+/// **Recovery**, `recover`, on every start before the world's read: each journal read to its last
+/// whole batch, then refused whole, and moved aside to `refused-<time>/`, unless every batch
+/// before reads back cleanly: its checksum, its header (the level, the data version), each record's
+/// key a file the journal writes, its payload reading as that file (gzipped NBT with this data
+/// version, a player's own UUID, JSON for progress), and the world's `level.dat` one the journal
+/// knows, so a world replaced or restored from a backup isn't written over. Then each file's last
+/// record is written over it with D188's writers, what it replaces copied first to
+/// `applied-<time>/replaced/`, each read back as `calcite --check-world` reads it (CAL-1036), and
+/// the journal moved to `applied-<time>/`. The last 3 are kept.
+module storage.rescue
+
+import hash.crc32c.{crc32c}
+import java.uuid.{Uuid}
+import json.tree.{Json, parse_object}
+import nbt.tag.{Accounter, Tag}
+import protocol.ids.{DATA_VERSION}
+import server.log.{Entry}
+import std.bytes.{hex, put_u16_le, put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
+import std.fs.{File, is_dir, is_file, list, make_dir_all, open, read, remove_dir_all, remove_file, rename, rename_synced, write_parts}
+import std.hash.{sha256}
+import std.path
+import storage.check.{Checked, check_json, check_nbt}
+import storage.world.{join, read_gzipped, replace_file}
+
+/// The journal's format.
+pub const FORMAT: i32 = 1
+
+/// What a journal file starts with.
+pub const MAGIC: str = "calcite-rescue\n"
+
+/// A record's kinds: the header, and a file of the world.
+pub const KIND_HEADER: u8 = 0
+pub const KIND_FILE: u8 = 1
+
+// A batch's length and checksum, and its sequence, tick and count.
+const FRAME_HEAD: usize = 8
+const BATCH_HEAD: usize = 20
+
+/// How many journals that were applied are kept.
+pub const KEEP_APPLIED: usize = 3
+
+/// The folder a level's journals are in: `rescue/<level>` in the server's folder `universe`.
+pub fn rescue_folder(universe: String, level: String) -> String {
+    return join(join(universe, String("rescue")), level)
+}
+
+/// A record: its kind, its key and its payload.
+pub struct Record {
+    pub kind: u8
+    pub key: String
+    pub payload: List<u8>
+}
+
+/// A batch: its sequence in the journal, the tick it's of, and its records.
+pub struct Batch {
+    pub seq: u64
+    pub tick: u64
+    pub records: List<Record>
+}
+
+/// `records` as one batch, framed and checksummed.
+pub fn frame(seq: u64, tick: u64, records: List<Record>) -> List<u8> {
+    var body = List<u8>()
+    put_u64_le(mut body, seq)
+    put_u64_le(mut body, tick)
+    put_u32_le(mut body, u32.wrap(records.len()))
+    for r in records {
+        body.push(r.kind)
+        let key = r.key.to_bytes()
+        put_u16_le(mut body, u16.wrap(key.len()))
+        body.extend(key)
+        put_u32_le(mut body, u32.wrap(r.payload.len()))
+        body.extend(r.payload)
+    }
+    var out = List<u8>()
+    put_u32_le(mut out, u32.wrap(body.len()))
+    put_u32_le(mut out, crc32c(body))
+    out.extend(body)
+    return out
+}
+
+/// A journal's header.
+pub struct Header {
+    /// The level's name, its folder's.
+    pub level: String
+    pub data_version: i32
+    /// The journal's random ID, in hex.
+    pub id: String
+    /// The SHA-256 of the world's `level.dat` as the journal started, in hex, or empty where it
+    /// had none.
+    pub level_hash: String
+    /// When it started, in milliseconds since 1970.
+    pub started_ms: i64
+}
+
+impl Header {
+    fn text(self) -> String {
+        return "format={FORMAT}\nlevel={self.level}\ndata-version={self.data_version}\nid={self.id}\nlevel-sha256={self.level_hash}\nstarted={self.started_ms}\n"
+    }
+}
+
+/// What a journal file starts with: the magic and the header's batch.
+pub fn file_start(header: Header) -> List<u8> {
+    var out = MAGIC.to_bytes()
+    out.extend(frame(0, 0, [Record { kind: KIND_HEADER, key: String(), payload: header.text().to_bytes() }]))
+    return out
+}
+
+/// A journal file read.
+pub struct Read {
+    pub header: Header?
+    /// Its whole batches after the header, in order.
+    pub batches: List<Batch>
+    /// The bytes after the last whole batch: a batch a crash cut off, which isn't applied.
+    pub torn: usize
+    /// Why it can't be trusted, if it can't.
+    pub problem: String?
+}
+
+/// Reads a journal file's `bytes` to its last whole batch.
+///
+/// A batch that's cut short or fails its checksum ends it as a torn tail where it's the last
+/// thing in the file: it reaches the file's end, or only zeros follow it, as a write cut off by
+/// a crash or a power cut leaves the end of a file. One with more after it is damage, which the
+/// journal is refused for: what follows it may be newer than the world's files.
+pub fn read_journal(bytes: List<u8>) -> Read {
+    var out = Read { header: none, batches: [], torn: 0, problem: none }
+    let magic = MAGIC.to_bytes()
+    if bytes.len() < magic.len() {
+        // A journal made and killed before its start was written: nothing in it.
+        if all_zero(bytes, 0) or is_prefix(bytes, magic) {
+            out.torn = bytes.len()
+        } else {
+            out.problem = some(String("it doesn't start as a rescue journal"))
+        }
+        return out
+    }
+    if not is_prefix(magic, bytes) {
+        out.problem = some(String("it doesn't start as a rescue journal"))
+        return out
+    }
+    var at = magic.len()
+    while at < bytes.len() {
+        let left = bytes.len() - at
+        var whole = left >= FRAME_HEAD
+        var size: usize = 0
+        if whole {
+            size = usize(u32_le(bytes, at))
+            whole = size >= BATCH_HEAD and size <= left - FRAME_HEAD
+        }
+        if whole {
+            let crc = u32_le(bytes, at + 4)
+            whole = crc32c(bytes[at + FRAME_HEAD..at + FRAME_HEAD + size].copy()) == crc
+        }
+        if not whole {
+            let end = at + FRAME_HEAD + size
+            if left < FRAME_HEAD or end >= bytes.len() or all_zero(bytes, at) {
+                out.torn = left
+            } else {
+                out.problem = some("the batch at byte {at} is damaged, and more follows it")
+            }
+            return out
+        }
+        let body = bytes[at + FRAME_HEAD..at + FRAME_HEAD + size].copy()
+        let batch = parse_batch(body) else {
+            out.problem = some("the batch at byte {at} passes its checksum but doesn't read")
+            return out
+        }
+        if out.header == none {
+            let h = header_of(batch) else {
+                out.problem = some(String("it has no header"))
+                return out
+            }
+            out.header = some(h)
+        } else {
+            out.batches.push(batch)
+        }
+        at += FRAME_HEAD + size
+    }
+    return out
+}
+
+// The batch `body` holds, or `none` if it doesn't read.
+fn parse_batch(body: List<u8>) -> Batch? {
+    if body.len() < BATCH_HEAD {
+        return none
+    }
+    let seq = u64_le(body, 0)
+    let tick = u64_le(body, 8)
+    let count = usize(u32_le(body, 16))
+    var at = BATCH_HEAD
+    var records = List<Record>()
+    for _ in 0..count {
+        if body.len() - at < 3 {
+            return none
+        }
+        let kind = body[at]
+        let key_len = usize(u16_le(body, at + 1))
+        at += 3
+        if body.len() - at < key_len + 4 {
+            return none
+        }
+        let key = String.from_utf8(body[at..at + key_len].copy()) else return none
+        at += key_len
+        let len = usize(u32_le(body, at))
+        at += 4
+        if body.len() - at < len {
+            return none
+        }
+        records.push(Record { kind: kind, key: key, payload: body[at..at + len].copy() })
+        at += len
+    }
+    if at != body.len() {
+        return none
+    }
+    return some(Batch { seq: seq, tick: tick, records: records })
+}
+
+// The header the first batch holds.
+fn header_of(batch: Batch) -> Header? {
+    if batch.seq != 0 or batch.records.len() != 1 or batch.records[0].kind != KIND_HEADER {
+        return none
+    }
+    let text = String.from_utf8(batch.records[0].payload.copy()) else return none
+    var h = Header { level: String(), data_version: -1, id: String(), level_hash: String(), started_ms: 0 }
+    var format: i32 = -1
+    for line in text.split("\n") {
+        let eq = line.find("=") else continue
+        let name = line[..eq].copy()
+        let value = line[eq + 1..].copy()
+        if name == "format" {
+            format = i32.parse(value) ?? -1
+        } else if name == "level" {
+            h.level = value
+        } else if name == "data-version" {
+            h.data_version = i32.parse(value) ?? -1
+        } else if name == "id" {
+            h.id = value
+        } else if name == "level-sha256" {
+            h.level_hash = value
+        } else if name == "started" {
+            h.started_ms = i64.parse(value) ?? 0
+        }
+    }
+    if format != FORMAT {
+        return none
+    }
+    return some(h)
+}
+
+fn is_prefix(start: List<u8>, of: List<u8>) -> bool {
+    if start.len() > of.len() {
+        return false
+    }
+    for i in 0..start.len() {
+        if start[i] != of[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn all_zero(bytes: List<u8>, from: usize) -> bool {
+    for i in from..bytes.len() {
+        if bytes[i] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Which file of the world a key names.
+pub enum Target {
+    /// `level.dat`.
+    Level
+    /// `players/data/<uuid>.dat`.
+    Player(Uuid)
+    /// Saved data: a `.dat` in `data/`, or in a dimension's `data/`.
+    Saved
+    /// An advancements or stats file, `players/advancements/*.json` or `players/stats/*.json`.
+    Progress
+}
+
+/// The file `key` names, or `none` where it isn't one the journal writes: a path in the world's
+/// folder, each name of it lowercase letters, digits, `-`, `_` and `.`, never `.` or `..`.
+pub fn target_of(key: String) -> Target? {
+    if key.is_empty() or key.len() > 1024 {
+        return none
+    }
+    let parts = key.split("/")
+    for p in parts {
+        if p.is_empty() or p == "." or p == ".." {
+            return none
+        }
+        for c in p.chars() {
+            let fine = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.'
+            if not fine {
+                return none
+            }
+        }
+    }
+    if key == "level.dat" {
+        return some(Target.Level)
+    }
+    if parts.len() == 3 and parts[0] == "players" and parts[1] == "data" and parts[2].ends_with(".dat") {
+        let id = Uuid.parse(parts[2][..parts[2].len() - 4].copy()) else return none
+        return some(Target.Player(id))
+    }
+    if parts.len() == 3 and parts[0] == "players" and (parts[1] == "advancements" or parts[1] == "stats") and parts[2].ends_with(".json") {
+        return some(Target.Progress)
+    }
+    if key.ends_with(".dat") and parts.len() >= 3 and parts[0] == "data" {
+        return some(Target.Saved)
+    }
+    // `dimensions/<namespace>/<path...>/data/<namespace>/<path>.dat`.
+    if key.ends_with(".dat") and parts.len() >= 6 and parts[0] == "dimensions" {
+        for i in 3..parts.len() - 2 {
+            if parts[i] == "data" {
+                return some(Target.Saved)
+            }
+        }
+    }
+    return none
+}
+
+/// Why the record for `key` with `payload` doesn't read back as the file it names, or `none`
+/// where it does: gzipped NBT with the data version `version` for `level.dat`, a player's and
+/// saved data, a player's own UUID, and a JSON object with that version for progress.
+pub fn record_problem(key: String, payload: List<u8>, version: i32) -> String? {
+    let target = target_of(key) else return some("{key}: isn't a file the journal writes")
+    match target {
+        Target.Progress => {
+            let text = String.from_utf8(payload.copy()) else return some("{key}: isn't UTF-8")
+            let members = parse_object(text) else return some("{key}: isn't a JSON object")
+            for m in members {
+                if m.key == "DataVersion" {
+                    match m.value {
+                        Json.Number(n) => {
+                            if n != "{version}" {
+                                return some("{key}: is of data version {n}, not {version}")
+                            }
+                            return none
+                        },
+                        _ => return some("{key}: its DataVersion isn't a number"),
+                    }
+                }
+            }
+            return some("{key}: has no DataVersion")
+        },
+        _ => {},
+    }
+    var accounter = Accounter.unlimited()
+    let root = match read_gzipped(payload, mut accounter) {
+        ok(r) => r,
+        err(e) => return some("{key}: doesn't read as NBT: {e}"),
+    }
+    var data = root.copy()
+    match target {
+        Target.Level => {
+            if not root.contains("Data") {
+                return some("{key}: has no Data")
+            }
+            match root["Data"] {
+                Tag.Compound(d) => data = d.copy(),
+                _ => return some("{key}: its Data isn't a compound"),
+            }
+            if not data.contains("LevelName") {
+                return some("{key}: has no LevelName")
+            }
+        },
+        Target.Player(id) => {
+            if not root.contains("UUID") {
+                return some("{key}: has no UUID")
+            }
+            match root["UUID"] {
+                Tag.IntArray(a) => {
+                    if a.len() != 4 or Uuid.from_ints(a.copy()) != id {
+                        return some("{key}: is another player's")
+                    }
+                },
+                _ => return some("{key}: its UUID isn't 4 ints"),
+            }
+        },
+        Target.Saved => {
+            if not root.contains("data") {
+                return some("{key}: has no data")
+            }
+        },
+        Target.Progress => {},
+    }
+    if not data.contains("DataVersion") {
+        return some("{key}: has no DataVersion")
+    }
+    match data["DataVersion"] {
+        Tag.Int(v) => {
+            if v != version {
+                return some("{key}: is of data version {v}, not {version}")
+            }
+        },
+        _ => return some("{key}: its DataVersion isn't an int"),
+    }
+    return none
+}
+
+/// The SHA-256 of the file at `file` in hex, or empty if it can't be read.
+pub fn file_hash(file: String) -> String {
+    return match read(file) {
+        ok(b) => hex(sha256(b)),
+        err(_) => String(),
+    }
+}
+
+/// The journals in `folder`, `journal-<n>.bin`, by `n`.
+pub fn journal_files(folder: String) -> List<(u64, String)> {
+    var out = List<(u64, String)>()
+    let names = match list(folder.copy()) {
+        ok(n) => n,
+        err(_) => return out,
+    }
+    for name in names {
+        if not name.starts_with("journal-") or not name.ends_with(".bin") {
+            continue
+        }
+        let n = u64.parse(name[8..name.len() - 4].copy()) else continue
+        out.push((n, join(folder.copy(), name)))
+    }
+    // By number: the names sort by their bytes, so journal-10 before journal-9.
+    var i: usize = 1
+    while i < out.len() {
+        var j = i
+        while j > 0 and out[j - 1].0 > out[j].0 {
+            let held = out.remove(j)
+            out.insert(j - 1, held)
+            j -= 1
+        }
+        i += 1
+    }
+    return out
+}
+
+/// What `recover` did.
+pub enum Recovery {
+    /// There was no journal, or none with a batch in it.
+    Nothing
+    /// The journal's files matched the world's.
+    Matched
+    /// It was applied: how many files of each kind it wrote, and the newest batch's tick.
+    Applied(usize, usize, usize, usize, u64)
+    /// It was set aside, with why.
+    Refused(String)
+}
+
+/// The journals in `rescue` replayed into the world in `world`, the level `level`, as the
+/// module's top says, if they read back cleanly; otherwise set aside. `stamp` names the folders
+/// it makes, a time as `file_date` writes it; `after_crash`, where a supervisor started the
+/// server after a crash, is the crash report's path, for the line it logs. It runs before the
+/// world's read, with its folder locked, and never while another server may have the world open.
+pub fn recover(rescue: String, world: String, level: String, stamp: String, after_crash: String?, lines: mut List<Entry>) -> Recovery {
+    let files = journal_files(rescue.copy())
+    if files.is_empty() {
+        if let report = after_crash {
+            lines.push(Entry.warn("There's no rescue journal to recover from after the crash in {report}: the world is as it was last saved"))
+        }
+        return Recovery.Nothing
+    }
+    // Each journal read, its whole batches in order, each key's last record kept.
+    var problem: String? = none
+    var known = Set<String>()
+    var latest = Map<String, List<u8>>()
+    var order = List<String>()
+    var tick: u64 = 0
+    var batches: usize = 0
+    var torn: usize = 0
+    for (_, file) in files {
+        let bytes = match read(file.copy()) {
+            ok(b) => b,
+            err(e) => {
+                problem = some("{file} can't be read: {e}")
+                break
+            },
+        }
+        let r = read_journal(bytes)
+        if let p = r.problem {
+            problem = some("{path.file_name(file.copy()) ?? file.copy()}: {p}")
+            break
+        }
+        torn += r.torn
+        let h = r.header else continue
+        if h.level != level {
+            problem = some("{path.file_name(file.copy()) ?? file.copy()}: it's the level {h.level}'s, not {level}'s")
+            break
+        }
+        if h.data_version != DATA_VERSION {
+            problem = some("{path.file_name(file.copy()) ?? file.copy()}: it was written at data version {h.data_version}, not {DATA_VERSION}")
+            break
+        }
+        if not h.level_hash.is_empty() {
+            known.insert(h.level_hash.copy())
+        }
+        for b in r.batches {
+            batches += 1
+            tick = b.tick
+            for rec in b.records {
+                if rec.kind != KIND_FILE {
+                    problem = some("{rec.key}: a record of kind {rec.kind} past the header")
+                    break
+                }
+                if let p = record_problem(rec.key, rec.payload, DATA_VERSION) {
+                    problem = some(p)
+                    break
+                }
+                if rec.key == "level.dat" {
+                    known.insert(hex(sha256(rec.payload.copy())))
+                }
+                if not latest.contains(rec.key) {
+                    order.push(rec.key.copy())
+                }
+                latest.insert(rec.key.copy(), rec.payload.copy())
+            }
+            if problem != none {
+                break
+            }
+        }
+        if problem != none {
+            break
+        }
+    }
+    if problem == none and batches == 0 {
+        // Nothing but headers, and what a crash cut off: nothing to replay.
+        for (_, file) in files {
+            forget(file.copy())
+        }
+        if let report = after_crash {
+            lines.push(Entry.warn("The rescue journal had nothing to recover after the crash in {report}: the world is as it was last saved"))
+        }
+        return Recovery.Nothing
+    }
+    // The world must be the one the journal was written for: its level.dat one the journal saw.
+    if problem == none {
+        let live = join(world.copy(), String("level.dat"))
+        if not is_file(live.copy()) {
+            problem = some(String("the world has no level.dat"))
+        } else if not known.contains(file_hash(live)) {
+            problem = some(String("the world's level.dat isn't one the journal saw, so the world was replaced or restored from a backup"))
+        }
+    }
+    if let p = problem {
+        let aside = set_aside(rescue, "refused-{stamp}", files)
+        lines.push(Entry.error("The rescue journal wasn't applied, and was moved to {aside}: {p}. The server starts from the world as it was last saved"))
+        return Recovery.Refused(p)
+    }
+    // Applied in a stable order: the order the keys first came in.
+    let applied = join(rescue.copy(), "applied-{stamp}")
+    let replaced = join(applied.copy(), String("replaced"))
+    var written = List<String>()
+    // Each file written, with what it held before, none where it wasn't there.
+    var before = List<(String, List<u8>?)>()
+    var failed: String? = none
+    for key in order {
+        let payload = latest[key].copy()
+        let target = join(world.copy(), key.copy())
+        var old: List<u8>? = none
+        if is_file(target.copy()) {
+            match read(target.copy()) {
+                ok(b) => old = some(b),
+                err(e) => {
+                    failed = some("{key} can't be read: {e}")
+                    break
+                },
+            }
+        }
+        if let o = old {
+            if o == payload {
+                continue
+            }
+            let copy_to = join(replaced.copy(), key.copy())
+            if let err(e) = make_dir_all(path.parent_dir(copy_to.copy()) ?? replaced.copy()) {
+                failed = some("{copy_to} can't be made: {e}")
+                break
+            }
+            if let err(e) = write_parts(copy_to.copy(), [(0u64, o.copy())], true) {
+                failed = some("{copy_to} can't be written: {e}")
+                break
+            }
+        }
+        if let err(e) = make_dir_all(path.parent_dir(target.copy()) ?? world.copy()) {
+            failed = some("{key}'s folder can't be made: {e}")
+            break
+        }
+        before.push((key.copy(), old))
+        if let err(e) = replace_file(target.copy(), payload) {
+            failed = some("{key} can't be written: {e}")
+            break
+        }
+        written.push(key.copy())
+    }
+    // Each file written read back, as `calcite --check-world` reads it, and as the bytes written.
+    if failed == none {
+        var checked = Checked.new()
+        for key in written {
+            let target = join(world.copy(), key.copy())
+            if key.ends_with(".json") {
+                check_json(target.copy(), key.copy(), mut checked)
+            } else {
+                check_nbt(target.copy(), key.copy(), mut checked)
+            }
+            match read(target.copy()) {
+                ok(b) => {
+                    if b != latest[key] {
+                        failed = some("{key} doesn't read back as it was written")
+                    }
+                },
+                err(e) => failed = some("{key} doesn't read back: {e}"),
+            }
+        }
+        if failed == none and not checked.clean() {
+            failed = some(checked.lines()[0].copy())
+        }
+    }
+    if let f = failed {
+        // What was written put back as it was, and the journal set aside.
+        for (key, old) in before {
+            let target = join(world.copy(), key.copy())
+            match old {
+                some(o) => put_back(target, o.copy()),
+                none => forget(target),
+            }
+        }
+        let aside = set_aside(rescue, "refused-{stamp}", files)
+        lines.push(Entry.error("The rescue journal couldn't be applied, so the world's files were put back as they were and it was moved to {aside}: {f}. The server starts from the world as it was last saved"))
+        return Recovery.Refused(f)
+    }
+    if written.is_empty() {
+        forget_dir(applied.copy())
+        for (_, file) in files {
+            forget(file.copy())
+        }
+        if let report = after_crash {
+            lines.push(Entry.info("The rescue journal matched the world after the crash in {report}: nothing was lost"))
+        }
+        return Recovery.Matched
+    }
+    let kept = set_aside(rescue.copy(), "applied-{stamp}", files)
+    prune_applied(rescue)
+    var players: usize = 0
+    var saved: usize = 0
+    var progress: usize = 0
+    var levels: usize = 0
+    for key in written {
+        match target_of(key) {
+            some(Target.Level) => levels += 1,
+            some(Target.Player(_)) => players += 1,
+            some(Target.Saved) => saved += 1,
+            some(Target.Progress) => progress += 1,
+            none => {},
+        }
+    }
+    var what = List<String>()
+    if players > 0 {
+        what.push(if players == 1 { String("1 player") } else { "{players} players" })
+    }
+    if levels > 0 {
+        what.push(String("level.dat"))
+    }
+    if saved > 0 {
+        what.push(if saved == 1 { String("1 saved data file") } else { "{saved} saved data files" })
+    }
+    if progress > 0 {
+        what.push(if progress == 1 { String("1 advancements or stats file") } else { "{progress} advancements and stats files" })
+    }
+    let why = match after_crash {
+        some(report) => "after the crash in {report}",
+        none => String("from an unclean stop"),
+    }
+    let cut = if torn > 0 { String(", leaving out a last batch the crash cut off") } else { String() }
+    lines.push(Entry.warn("Recovered {why} with the rescue journal: {join_words(what)}, as of tick {tick}{cut}. What they replaced is in {kept}/replaced"))
+    return Recovery.Applied(players, levels, saved, progress, tick)
+}
+
+fn join_words(words: List<String>) -> String {
+    var out = String()
+    for i in 0..words.len() {
+        if i > 0 {
+            out.push_str(if i + 1 == words.len() { " and " } else { ", " })
+        }
+        out.push_str(words[i])
+    }
+    return out
+}
+
+// The journal files moved into the folder `name` in `rescue`, made if it's not there, and its
+// path. A file that can't be moved is removed, so it's never replayed again.
+fn set_aside(rescue: String, name: String, files: List<(u64, String)>) -> String {
+    let dir = join(rescue, name)
+    make_quietly(dir.copy())
+    for (_, file) in files {
+        let to = join(dir.copy(), path.file_name(file.copy()) ?? String("journal.bin"))
+        match rename(file.copy(), to) {
+            ok => {},
+            err(_) => forget(file.copy()),
+        }
+    }
+    return dir
+}
+
+// The `applied-*` folders in `rescue` but the newest `KEEP_APPLIED`, removed.
+fn prune_applied(rescue: String) {
+    let names = match list(rescue.copy()) {
+        ok(n) => n,
+        err(_) => return,
+    }
+    var applied = List<String>()
+    for name in names {
+        if name.starts_with("applied-") and is_dir(join(rescue.copy(), name.copy())) {
+            applied.push(name.copy())
+        }
+    }
+    // The names hold the time, so they sort oldest first.
+    if applied.len() <= KEEP_APPLIED {
+        return
+    }
+    for i in 0..applied.len() - KEEP_APPLIED {
+        forget_dir(join(rescue.copy(), applied[i].copy()))
+    }
+}
+
+/// Where a journal goes and how big it may grow.
+pub struct JournalSetup {
+    /// The level's rescue folder, `rescue_folder`.
+    pub folder: String
+    /// The level's name, its folder's.
+    pub level: String
+    /// The size past which a journal's compacted to each file's last record.
+    pub max_bytes: u64
+    /// The journal's random ID, in hex, and when it started.
+    pub id: String
+    pub started_ms: i64
+}
+
+/// The journal the saver writes, as the module's top says.
+pub struct Journal {
+    setup: JournalSetup
+    world: String
+    file: File?
+    size: u64
+    seq: u64
+    // Each key's last payload in this journal file, for compaction, and its checksum, so a file
+    // that hasn't changed isn't written again.
+    latest: Map<String, List<u8>>
+    sums: Map<String, u32>
+    order: List<String>
+    /// What it's written: bytes, syncs and batches.
+    pub bytes: u64 = 0
+    pub syncs: u64 = 0
+    pub batches: u64 = 0
+}
+
+impl Journal {
+    /// A journal in `setup`'s folder for the world in `world`, a new file started, the folder
+    /// made if it's not there.
+    pub fn open(setup: own JournalSetup, world: own String, lines: mut List<Entry>) -> Journal {
+        var j = Journal { setup: setup, world: world, file: none, size: 0, seq: 0, latest: Map<String, List<u8>>(), sums: Map<String, u32>(), order: [] }
+        j.start_file(false, false, mut lines)
+        return j
+    }
+
+    // A new journal file started after the newest there, with its header, synced, and, with
+    // `older`, those before it removed; with `keep`, each key's last record first, as one batch,
+    // so the new file holds what the old did. A server's first journal leaves those before it,
+    // which are a hot restart's old server's, as that server may yet run on (CAL-909); its first
+    // full save removes them.
+    fn start_file(mut self, keep: bool, older: bool, lines: mut List<Entry>) {
+        if let f = self.file.take() {
+            close_quietly(f)
+        }
+        if let err(e) = make_dir_all(self.setup.folder.copy()) {
+            lines.push(Entry.error("Couldn't make the rescue journal's folder {self.setup.folder}: {e}"))
+            return
+        }
+        let old = journal_files(self.setup.folder.copy())
+        var n: u64 = 1
+        for (k, _) in old {
+            if k >= n {
+                n = k + 1
+            }
+        }
+        let header = Header { level: self.setup.level.copy(), data_version: DATA_VERSION, id: self.setup.id.copy(), level_hash: file_hash(join(self.world.copy(), String("level.dat"))), started_ms: self.setup.started_ms }
+        var bytes = file_start(header)
+        var records = List<Record>()
+        if keep {
+            for key in self.order {
+                records.push(Record { kind: KIND_FILE, key: key.copy(), payload: self.latest[key].copy() })
+            }
+        } else {
+            self.latest = Map<String, List<u8>>()
+            self.sums = Map<String, u32>()
+            self.order = []
+        }
+        self.seq = 0
+        if not records.is_empty() {
+            self.seq += 1
+            bytes.extend(frame(self.seq, 0, records))
+            self.batches += 1
+        }
+        let name = join(self.setup.folder.copy(), "journal-{n}.bin")
+        let temp = "{name}.tmp"
+        let made = match write_parts(temp.copy(), [(0u64, bytes.copy())], true) {
+            ok => match rename_synced(temp.copy(), name.copy()) {
+                ok => true,
+                err(_) => false,
+            },
+            err(_) => false,
+        }
+        if not made {
+            forget(temp)
+            lines.push(Entry.error("Couldn't start the rescue journal {name}"))
+            return
+        }
+        self.bytes += u64(bytes.len())
+        self.syncs += 2
+        match open(name.copy()) {
+            ok(f) => self.file = some(f),
+            err(e) => {
+                lines.push(Entry.error("Couldn't open the rescue journal {name}: {e}"))
+                forget(name)
+                return
+            },
+        }
+        self.size = u64(bytes.len())
+        for (k, file) in old {
+            if older and k < n {
+                forget(file.copy())
+            }
+        }
+    }
+
+    /// Adds `entries`, files of the world by their keys and bytes, as one batch of the tick
+    /// `tick`, with one write and one sync. A file whose bytes are what the journal last has for
+    /// it is left out. If the journal can't be written, it's removed, so it's never replayed
+    /// with records missing, and started again with the next batch.
+    pub fn add(mut self, tick: u64, entries: List<(String, List<u8>)>, lines: mut List<Entry>) {
+        if self.file == none {
+            self.start_file(false, true, mut lines)
+        }
+        var records = List<Record>()
+        for (key, bytes) in entries {
+            let sum = crc32c(bytes.copy())
+            if self.sums.contains(key) and self.sums[key] == sum and self.latest[key] == bytes {
+                continue
+            }
+            if not self.latest.contains(key) {
+                self.order.push(key.copy())
+            }
+            self.sums.insert(key.copy(), sum)
+            self.latest.insert(key.copy(), bytes.copy())
+            records.push(Record { kind: KIND_FILE, key: key.copy(), payload: bytes.copy() })
+        }
+        if records.is_empty() {
+            return
+        }
+        self.seq += 1
+        let framed = frame(self.seq, tick, records)
+        var failed = true
+        if let f = self.file.take() {
+            let held = f
+            failed = match held.write_parts([(self.size, framed.copy())], true) {
+                ok => false,
+                err(_) => true,
+            }
+            self.file = some(held)
+        }
+        if failed {
+            lines.push(Entry.error("Couldn't write the rescue journal in {self.setup.folder}, so it was removed and starts again"))
+            self.drop_all()
+            return
+        }
+        self.size += u64(framed.len())
+        self.bytes += u64(framed.len())
+        self.syncs += 1
+        self.batches += 1
+        if self.size > self.setup.max_bytes {
+            self.start_file(true, true, mut lines)
+        }
+    }
+
+    /// A save of everything the journal holds reached the disk: a new journal, the old removed.
+    pub fn base(mut self, lines: mut List<Entry>) {
+        self.start_file(false, true, mut lines)
+    }
+
+    /// A clean stop: every journal removed.
+    pub fn clean(mut self) {
+        self.drop_all()
+    }
+
+    // Every journal file removed and what it held forgotten.
+    fn drop_all(mut self) {
+        if let f = self.file.take() {
+            close_quietly(f)
+        }
+        for (_, file) in journal_files(self.setup.folder.copy()) {
+            forget(file.copy())
+        }
+        self.latest = Map<String, List<u8>>()
+        self.sums = Map<String, u32>()
+        self.order = []
+        self.size = 0
+        self.seq = 0
+    }
+}
+
+// What failed before matters more than these.
+fn forget(file: String) {
+    match remove_file(file) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn forget_dir(dir: String) {
+    match remove_dir_all(dir) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn make_quietly(dir: String) {
+    match make_dir_all(dir) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn put_back(file: String, bytes: own List<u8>) {
+    match replace_file(file, bytes) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn close_quietly(f: own File) {
+    match f.close() {
+        ok => {},
+        err(_) => {},
+    }
+}
