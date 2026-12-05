@@ -112,6 +112,9 @@ pub struct Templates {
     pub data: Shared<Data>? = none
     // How many reloads these have taken in, which a load asked of the service carries (CAL-826).
     reloads: usize = 0
+    // The IDs asked for here, `getOrCreate`, since the last reload, each told the service once
+    // (CAL-967). Reading them again for a reload isn't asking.
+    asked: Set<String> = Set<String>()
 }
 
 impl Templates {
@@ -131,6 +134,16 @@ impl Templates {
     /// loaded it yet, it's loaded here, and given to the service for the rest. What loading it
     /// logs goes in `logged`, by whoever loads it.
     pub fn get_or_create(mut self, zip: Data, facts: Facts, id: String) -> usize ! String {
+        // Asked for, so `structureRepository` holds it from now, an empty one where it's
+        // nowhere, which the service's other askers find (CAL-967).
+        if not self.asked.contains(id) {
+            self.asked.insert(id.copy())
+            if let link = self.service.take() {
+                var to = link
+                to.send(TemplateAsk.Asked(id.copy(), self.reloads))
+                self.service = some(to)
+            }
+        }
         if let i = self.ids.get(id) {
             return i
         }
@@ -175,6 +188,7 @@ impl Templates {
                         },
                     }
                 },
+                some(TemplateAnswer.Asked(_)) => failed = some(String("the structure templates' service answered a load as a question")),
                 none => failed = some(String("the structure templates' service is gone")),
             }
             self.service = some(to)
@@ -199,6 +213,7 @@ impl Templates {
         self.data = some(data.copy())
         self.reloads = reloads
         self.looked = Set<String>()
+        self.asked = Set<String>()
         var held = List<(String, usize)>()
         for (id, i) in self.ids {
             held.push((id.copy(), i))
@@ -265,6 +280,7 @@ impl Templates {
     /// was held keeps its place, so a piece pointed at it is pointed at the saved one; that place
     /// is given back, for what was read of the one held to be let go of.
     pub fn saved(mut self, id: String, t: Shared<Template>?) -> usize? {
+        self.asked.remove(id)
         match t {
             some(held) => {
                 if let i = self.ids.get(id) {
@@ -280,6 +296,23 @@ impl Templates {
         }
         return none
     }
+
+    /// Whether the template `id` was asked for, `getOrCreate`, since it was last saved, let go of
+    /// or reloaded, so `structureRepository` holds it, an empty one where it's nowhere, and a
+    /// lookup finds that, not a miss (CAL-967): as the service has it, where there's one, else as
+    /// these hold it.
+    pub fn made(mut self, id: String) -> bool {
+        let link = self.service.take() else return self.asked.contains(id)
+        var to = link
+        var back = Receiver<TemplateAnswer>()
+        to.send(TemplateAsk.Made(id.copy(), back.sender()))
+        let answer = back.wait()
+        self.service = some(to)
+        return match answer {
+            some(TemplateAnswer.Asked(asked)) => asked,
+            _ => self.asked.contains(id),
+        }
+    }
 }
 
 /// What the templates' service is asked or told: a template, with where its answer goes; the
@@ -289,7 +322,9 @@ impl Templates {
 /// `StructureTemplateManager` hands every worker from then (CAL-833); or to let go of everything,
 /// as `/reload` has the manager read the reloaded packs (CAL-826). A load and its answer carry
 /// how many reloads the asker has taken in, so one read from packs a reload has let go of is
-/// handed to no one else.
+/// handed to no one else. Or that a template was asked for, `getOrCreate`, by an asker that's taken
+/// in so many reloads, `Asked`, or whether one was, `Made`, with where the answer goes
+/// (CAL-967).
 pub enum TemplateAsk {
     Load(String, Sender<TemplateAnswer>, usize)
     Done(String, Shared<Template>, usize)
@@ -297,14 +332,17 @@ pub enum TemplateAsk {
     Forget
     Saved(String, Shared<Template>?)
     Reload
+    Made(String, Sender<TemplateAnswer>)
+    Asked(String, usize)
 }
 
 /// The service's answer: the template, why it couldn't be loaded, or that no one has loaded it
-/// yet, so the asker loads it and tells the service.
+/// yet, so the asker loads it and tells the service; or, to `Made`, whether it was asked for.
 pub enum TemplateAnswer {
     Loaded(Shared<Template>)
     Failed(String)
     Yours
+    Asked(bool)
 }
 
 /// The templates' service: on a thread of its own, it hands every worker that asks for a
@@ -330,6 +368,10 @@ impl Task for TemplateService {
         var loading = Map<String, List<Sender<TemplateAnswer>>>()
         // How many reloads it's been told of (CAL-826).
         var reloads: usize = 0
+        // The templates asked for since the last reload, `getOrCreate`, which keeps an empty one
+        // for one that's nowhere, `structureRepository`, so a lookup finds that after, not a miss,
+        // until it's saved, let go of or reloaded. Not let go of with those loaded (CAL-967).
+        var asked = Set<String>()
         while let ask = asks.wait() {
             match ask {
                 TemplateAsk.Load(id, back, taken_in) => {
@@ -375,8 +417,10 @@ impl Task for TemplateService {
                 TemplateAsk.Forget => loaded = Map<String, Shared<Template>>(),
                 TemplateAsk.Saved(id, t) => {
                     // Let go of either way: one saved is held apart, and one let go of is
-                    // loaded again from where it comes from.
+                    // loaded again from where it comes from, `remove`, an empty one made for it
+                    // with it (CAL-967).
                     _ = loaded.remove(id)
+                    asked.remove(id)
                     match t {
                         some(held) => saved.insert(id, held),
                         none => {
@@ -389,6 +433,7 @@ impl Task for TemplateService {
                 TemplateAsk.Reload => {
                     loaded = Map<String, Shared<Template>>()
                     saved = Map<String, Shared<Template>>()
+                    asked = Set<String>()
                     var ids = List<String>()
                     for (id, _) in loading {
                         ids.push(id.copy())
@@ -401,6 +446,16 @@ impl Task for TemplateService {
                         }
                     }
                     reloads += 1
+                },
+                // One asked for by an asker still on the packs a reload let go of isn't kept.
+                TemplateAsk.Asked(id, taken_in) => {
+                    if taken_in == reloads {
+                        asked.insert(id)
+                    }
+                },
+                TemplateAsk.Made(id, back) => {
+                    var to = back
+                    to.send(TemplateAnswer.Asked(asked.contains(id)))
                 },
             }
         }
