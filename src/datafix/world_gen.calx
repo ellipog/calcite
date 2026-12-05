@@ -8,9 +8,9 @@
 /// DataFixerUpper reads the settings with the schema of the version they were saved at, and only
 /// what that schema types is fixed and namespaced: 1.17's schema (2551) types no multi-noise
 /// biome source, 1.18's (2832) only one with a `preset`. A biome source either can't read is left
-/// as it was by 2832's fix, and read again with 2832's schema after it. A dimension whose
-/// generator neither reads stays as it was: where the settings are first read every other
-/// dimension is lost with it, and where 2832 reads them again only those after it in the map.
+/// as it was by 2832's fix, and read again with 2832's schema after it. A dimension that doesn't
+/// read, one that isn't a compound among them, stays as it was, and those after it in the map are
+/// lost, where the settings are first read and again where 2832 reads them (CAL-999).
 module datafix.world_gen
 
 import datafix.blocks.{rename_block_between}
@@ -66,6 +66,58 @@ pub fn settings_read_error(settings: Tag, from: i32, to: i32) -> String? {
     }
 }
 
+/// What DataFixerUpper logs at ERROR reading the dimensions of world generation settings
+/// `settings` that read as a map with a map of dimensions, saved at `from`, as they're upgraded to
+/// `to`: each dimension's that `CompoundListCodec` can't read, `Not a map: 5`, `No key generator
+/// in MapLike[{...}]`, `No key type in MapLike[{...}]`, `Not a string` or `Unsupported key: foo`,
+/// the last read first, joined with `; `, as `DataResult.apply2stable` joins them (CAL-999).
+/// `none` where they all read, or where `settings_read_error` has a line or none. From 2551 it's
+/// logged once the fixes are done, so not where one throws; at 2550, 2551's `WriteAndReadFix` logs
+/// it as it reads them, before 2833's check throws.
+pub fn dimensions_read_error(settings: Tag, from: i32, to: i32) -> String? {
+    if from < 2550 {
+        return none
+    }
+    if not (from == 2550 and to >= 2551) and not settings_fixed_between(from, to) {
+        return none
+    }
+    let Tag.Compound(m) = settings else return none
+    if not m.contains("dimensions") {
+        return none
+    }
+    let Tag.Compound(dims) = m["dimensions"] else return none
+    var out: String? = none
+    for (_, value) in dims {
+        if let e = dimension_error(value.copy()) {
+            out = some(match out {
+                some(before) => "{e}; {before}",
+                none => e,
+            })
+        }
+    }
+    return out
+}
+
+// Why `CompoundListCodec` can't read the dimension `value` as the schemas'
+// `fields("generator", taggedChoice("type", ...))`, as DataFixerUpper says it, or none where it
+// reads (CAL-999).
+fn dimension_error(value: Tag) -> String? {
+    let Tag.Compound(e) = value else return some("Not a map: {value.to_snbt()}")
+    if not e.contains("generator") {
+        return some("No key generator in MapLike[{value.to_snbt()}]")
+    }
+    let generator = e["generator"].copy()
+    let Tag.Compound(g) = generator else return some("Not a map: {generator.to_snbt()}")
+    if not g.contains("type") {
+        return some("No key type in MapLike[{generator.to_snbt()}]")
+    }
+    let Tag.Str(t) = g["type"] else return some(String("Not a string"))
+    if t == "minecraft:debug" or t == "minecraft:flat" or t == "minecraft:noise" {
+        return none
+    }
+    return some("Unsupported key: {t}")
+}
+
 /// What 2551's `WriteAndReadFix` throws on settings saved at 2550 that its schema can't read,
 /// after `settings_read_error`'s line (CAL-957).
 pub const UNREADABLE_2550: str = "java.lang.RuntimeException: Could not read the new object in add types to WorldGenData"
@@ -118,34 +170,16 @@ pub fn fix_world_gen_settings(given: own JavaHashMap<String, Tag>, from: i32, to
         c.insert(String("has_increased_height_already"), Tag.Byte(0))
     }
     let schema = if from < 2832 { 2551 } else { 2832 }
-    // The dimensions as `CompoundListCodec` reads them: those DataFixerUpper types, by their
-    // namespaced names, if it can read them all; if it can't, only those it can't, as they were,
-    // since the fixer's first read keeps no list from a failed result, only the entries that
-    // failed.
-    var not_compound = false
-    for (_, value) in dims {
-        match value {
-            Tag.Compound(_) => {},
-            _ => not_compound = true,
-        }
+    // Where no fix reaches them DataFixerUpper doesn't read them, and gives them back as they
+    // are (CAL-1020).
+    if from >= 2551 and not settings_fixed_between(from, to) {
+        c.insert(String("dimensions"), Tag.Compound(dims))
+        return some(c)
     }
-    if not_compound {
-        // A dimension that isn't a compound reads in part, with no type, which 2833's and
-        // 2852's check throws for.
-        if from < 2852 {
-            return none
-        }
-        // From 2852 on nothing checks it: with no fix to run the settings stay as they were, and
-        // a fix keeps only the dimensions it couldn't read, as below (CAL-1020).
-        if not settings_fixed_between(from, to) {
-            c.insert(String("dimensions"), Tag.Compound(dims))
-            return some(c)
-        }
-    }
+    // The dimensions as `CompoundListCodec` reads them, its partial value, which the fixes run
+    // on: those DataFixerUpper types before the first it can't, by their namespaced names, and
+    // each it can't, a dimension that isn't a compound among them, as it was (CAL-999).
     var (typed, unread) = read_dims(dims)
-    if not unread.is_empty() {
-        typed = JavaHashMap<String, Tag>()
-    }
     all_strings(mut typed, schema, 0)
     for key in KEYS {
         if key <= from * 10 or key > to * 10 {
@@ -162,8 +196,9 @@ pub fn fix_world_gen_settings(given: own JavaHashMap<String, Tag>, from: i32, to
             all_strings(mut typed, 2832, 0)
         } else if key == 28330 or key == 28520 {
             // `WorldGenSettingsDisallowOldCustomWorldsFix`: "Unable load old custom worlds.", for
-            // a dimension it read with no type.
-            for (_, value) in typed {
+            // a dimension with no type among those it writes, those it read and those it didn't,
+            // one that isn't a compound among them (CAL-999).
+            for (_, value) in merged(typed, unread) {
                 if not has_type(value) {
                     return none
                 }
@@ -224,23 +259,9 @@ fn has_type(value: Tag) -> bool {
 }
 
 // Whether a dimension reads as the schemas' `fields("generator", taggedChoice("type", ...))`:
-// a generator with a type the schemas know.
+// a generator with a type the schemas know, `dimension_error`.
 fn reads(value: Tag) -> bool {
-    match value {
-        Tag.Compound(e) => {
-            if not e.contains("generator") {
-                return false
-            }
-            match e["generator"] {
-                Tag.Compound(g) => {
-                    let t = string_at(g, "type") else return false
-                    return t == "minecraft:debug" or t == "minecraft:flat" or t == "minecraft:noise"
-                },
-                _ => return false,
-            }
-        },
-        _ => return false,
-    }
+    return dimension_error(value) == none
 }
 
 // Each string the schema types in each dimension, as `transform` leaves it for fix `key`, 0
