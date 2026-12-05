@@ -25,7 +25,10 @@ import world.pos.{ChunkPos}
 import worldgen.facts.{Facts}
 import worldgen.generator.{FinishJob, Job, Made, Parked, TerrainJob, parked_data}
 import worldgen.pieces.{Start}
-import worldgen.region.{BlockEntity, RegionChunk}
+import worldgen.region.{BlockEntity, Region, RegionChunk}
+import worldgen.biome_manager.{Zoom}
+import random.any.{AnyRandom}
+import random.legacy.{LegacyRandom}
 import worldgen.references.{chunk_key}
 import worldgen.scheduler.{Retro, Saved, Scheduler}
 import worldgen.structures.{RingSearch, Structure, StructureSet, Structures}
@@ -103,6 +106,23 @@ fn waiting(saved: List<Tag>) -> String {
         out.push("{id}@{x}")
     }
     return out.join(" ")
+}
+
+// A region about the chunk at cx, cz, `middle`, with air in the eight around it (CAL-922).
+fn region_about(f: Facts, middle: own RegionChunk, cx: i32, cz: i32) -> Region {
+    var chunks = List<RegionChunk>()
+    var biomes = List<List<i32>>()
+    var kept: RegionChunk? = some(middle)
+    for i in 0..9 {
+        if i == 4 {
+            chunks.push(kept.take()!)
+        } else {
+            chunks.push(RegionChunk.of(f, air_filled(-64, 384)))
+        }
+        biomes.push(List<i32>())
+    }
+    let zoom = Zoom { chunk_x: cx, chunk_z: cz, min_y: -64, height: 384, seed: 0, chunks: biomes }
+    return Region.around(cx, cz, chunks, zoom, 0, 63, AnyRandom.Legacy(LegacyRandom.new(0)))
 }
 
 // Where a block is in a chunk's states, by its place in the chunk.
@@ -185,17 +205,37 @@ fn reading(f: Facts, format: ChunkFormat) {
     check("{c.block_ticks.len()} {c.block_ticks[0].x} {c.block_ticks[0].z} {c.block_ticks[0].priority} {c.fluid_ticks.len()}", "1 33 -46 -1 0", "the ticks")
     check("{c.entities.len()}", "1", "the entities")
     check("{c.block_entities.len()}", "2", "the block entities")
-    check("{c.block_entities[0].real} {c.block_entities[0].x}", "false 35", "the marker")
+    check("{c.block_entities[0].real} {c.block_entities[0].packed} {c.block_entities[0].x}", "false false 35", "the marker")
+    // The chest kept as it was saved till it's asked for, with what it loads as (CAL-922).
     let loot = c.block_entities[1].fields.contains("LootTable")
-    check("{c.block_entities[1].real} {c.block_entities[1].kind} {loot}", "true minecraft:chest true", "the chest")
-    // As the full chunk made of it holds them: the chest set, and the marker as it was, waiting
-    // till the chunk comes to tick (CAL-921).
+    check("{c.block_entities[1].real} {c.block_entities[1].packed} {c.block_entities[1].kind} {loot}", "false true minecraft:chest true", "the chest")
+    // As the full chunk made of it holds them: each as it was saved, waiting till the chunk comes
+    // to tick (CAL-921, CAL-922).
     var lines = List<Entry>()
     let saved = c.saved_block_entities(f, mut lines)
-    check("{saved.len()} {lines.len()} {waiting(saved)}", "2 0 DUMMY@35", "the block entities saved")
-    // An ore written over both chests, as a `BulkSectionAccess` writes it: the real one isn't
-    // set, `LevelChunk.setBlockEntity`, with vanilla's warning (CAL-851), and the marker still
-    // waits, to fail as its chunk comes to tick (CAL-921).
+    check("{saved.len()} {lines.len()} {waiting(saved)}", "2 0 minecraft:chest@36 DUMMY@35", "the block entities saved")
+    // `WorldGenRegion.getBlockEntity` loads the chest, `loadStatic`, on its chest; and on a
+    // furnace, one written over another chest kept as it was saved, fails to, with vanilla's
+    // lines, and that one stays as it was (CAL-922).
+    var r = region_about(f, c.copy(), 2, -3)
+    let asked = match r.block_entity(f, 36, 70, -44) {
+        ok(k) => k ?? String("none"),
+        err(t) => t.message,
+    }
+    check("{asked} {r.chunks[4].block_entities[1].real} {r.chunks[4].block_entities[1].packed} {r.logged.len()}", "minecraft:chest true false 0", "a chest kept as it was saved, asked for")
+    var other = c.copy()
+    other.filled.states[at(4, 70, 4)] = u16.wrap(named(f, "furnace"))
+    var o = region_about(f, other, 2, -3)
+    let failed = match o.block_entity(f, 36, 70, -44) {
+        ok(k) => k ?? String("none"),
+        err(t) => t.message,
+    }
+    let last = if o.logged.is_empty() { String() } else { o.logged[o.logged.len() - 1].message.copy() }
+    check("{failed} {o.chunks[4].block_entities[1].packed} {o.logged.len()} {o.logged[0].message.starts_with("Failed to create block entity")} {last}", "none true 2 true Tried to access a block entity before it was created. BlockPos\{x=36, y=70, z=-44\}", "a chest kept as it was saved on a furnace, asked for")
+    // An ore written over both chests, as a `BulkSectionAccess` writes it, once the region has
+    // loaded the one: the real one isn't set, `LevelChunk.setBlockEntity`, with vanilla's warning
+    // (CAL-851), and the marker still waits, to fail as its chunk comes to tick (CAL-921).
+    c = r.chunks[4].copy()
     c.filled.states[at(3, 70, 3)] = u16.wrap(stone)
     c.filled.states[at(4, 70, 4)] = u16.wrap(stone)
     var over = List<Entry>()
@@ -416,7 +456,7 @@ fn parking_one(f: Facts, format: ChunkFormat) {
         check("{c.filled.states[at(5, 70, 5)]}", "{named(f, "gold_block")}", "a parked chunk's blocks")
         check("{c.filled.world_surface[7]} {c.filled.ocean_floor[0]} {c.filled.ocean_floor[1]}", "50 30 40", "a parked chunk's _WG heightmaps")
         // In `getBlockEntitiesPos`'s order, by their positions' hashes.
-        check("{c.block_entities.len()} {c.block_entities[0].real != c.block_entities[1].real}", "2 true", "a parked chunk's block entities")
+        check("{c.block_entities.len()} {c.block_entities[0].packed != c.block_entities[1].packed}", "2 true", "a parked chunk's block entities")
         check("{c.block_ticks.len()} {c.filled.marked[8].len()}", "1 1", "a parked chunk's ticks and marks")
     }
 }
