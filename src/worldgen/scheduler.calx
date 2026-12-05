@@ -132,12 +132,14 @@ fn z_of(n: i64) -> i32 {
     return i32.wrap((n & MASK) - OFFSET)
 }
 
-// A job: how many of the nodes it needs aren't done, what it's doing, and the nodes that wait
-// for it.
+// A job: how many of the nodes it needs aren't done, what it's doing, the nodes that wait
+// for it, and where it came among the nodes made, for a decoration that goes in the order it
+// was asked for (CAL-903).
 struct Node {
     missing: u32
     state: u8
     dependents: List<i64>
+    asked: u64 = 0
 }
 
 /// What schedules the generator's jobs, with what they've made so far.
@@ -212,6 +214,22 @@ pub struct Scheduler {
     // vanilla's first `applyBiomeDecoration` adjusts them, which the starts and terrain that go out
     // after read (CAL-500).
     decorated: bool = false
+    /// Whether a decoration waits only for those 2 or less from it asked for before it, as a
+    /// running server's chunks are decorated as they're asked for, `ChunkMap` scheduling each
+    /// `FEATURES` step a ticket needs and no other (CAL-903, CAL-847); else for each 2 or less from
+    /// it of a lower rank, so a chunk is a pure function of where it is (D214).
+    pub by_asking: bool = false
+    // How many nodes it's made, each node's `asked`.
+    made_nodes: u64 = 0
+    /// Whether a decoration waits to be let go, `permit`, as a replay's generator decorates in
+    /// the order the recording's did, which the server recorded (CAL-903).
+    pub scripted: bool = false
+    // The decorations let go, and those waiting to be, in the order they began to wait.
+    permitted: Map<i64, bool> = Map<i64, bool>()
+    held_back: List<i64> = List<i64>()
+    /// The decorations taken in by asking, in the order they were, for the server to record for
+    /// a replay (CAL-903).
+    pub decorations: List<(i32, i32)> = List<(i32, i32)>()
     /// What went wrong making chunks, to be logged, oldest first.
     pub problems: List<Entry>
 }
@@ -295,6 +313,33 @@ impl Scheduler {
         _ = self.need(node(FINISH, x, z))
     }
 
+    /// Lets the decoration of the chunk at `x`, `z` go, in a replay, as the recording's went next
+    /// (CAL-903): it's asked for if it isn't, and goes once the terrain around it is made.
+    pub fn permit(mut self, x: i32, z: i32) {
+        self.permitted.insert(chunk_key(x, z), true)
+        let n = node(DECORATE, x, z)
+        if self.held_back.contains(n) {
+            without(mut self.held_back, n)
+            self.ready_one(n)
+            return
+        }
+        _ = self.need(n)
+    }
+
+    /// Lets the decoration that's waited longest go, in a replay whose recording had no more
+    /// decorations for it to follow; whether there was one.
+    pub fn release_one(mut self) -> bool {
+        if self.held_back.is_empty() {
+            return false
+        }
+        let n = self.held_back.remove(0)
+        self.permitted.insert(chunk_key(x_of(n), z_of(n)), true)
+        if self.nodes.contains(n) {
+            self.ready_one(n)
+        }
+        return true
+    }
+
     /// Withdraws the chunk at `x`, `z`, which nothing asks for any more (D243): its finishing,
     /// and each job it needed that nothing still asked for needs, are dropped, unless they're out
     /// or done. What's out comes back and is kept as before, and what's done stays, until the
@@ -315,6 +360,7 @@ impl Scheduler {
             return
         }
         _ = self.nodes.remove(n)
+        without(mut self.held_back, n)
         if kind_of(n) == FINISH {
             _ = self.refs.remove(chunk_key(x_of(n), z_of(n)))
         }
@@ -468,6 +514,57 @@ impl Scheduler {
         return out
     }
 
+    /// Takes out, where it decorates by asking, each chunk beside one whose terrain it made, as
+    /// vanilla's generation pyramid takes it to `BIOMES` and no further, `NOISE` needing the biomes
+    /// beside it, and saves it as it lets go of it (CAL-903): with its biomes, its starts and its
+    /// references, those of its starts a decoration changed with them, to be saved at
+    /// `minecraft:biomes`. Each with nothing saved with its terrain, as a look found, whose terrain
+    /// isn't made. Taken before `parked_starts`, which saves the starts of the chunks past them,
+    /// held from level 37 to 44 (CAL-832), and `parked`, which takes those with their terrain.
+    pub fn parked_biomes(mut self) -> List<(i32, i32, List<i32>, Tag)> {
+        var out = List<(i32, i32, List<i32>, Tag)>()
+        if not self.by_asking {
+            return out
+        }
+        var made = Map<i64, bool>()
+        for (n, node_of) in self.nodes {
+            if kind_of(n) == TERRAIN and node_of.state == DONE {
+                made.insert(chunk_key(x_of(n), z_of(n)), true)
+            }
+        }
+        var keys = List<i64>()
+        var seen = Map<i64, bool>()
+        for (m, _) in made {
+            let mx = i32.wrap(m)
+            let mz = i32.wrap(m >> 32)
+            for dz in -1..2 {
+                for dx in -1..2 {
+                    let k = chunk_key(mx + dx, mz + dz)
+                    if not made.contains(k) and not seen.contains(k) {
+                        seen.insert(k, true)
+                        keys.push(k)
+                    }
+                }
+            }
+        }
+        keys.sort()
+        for k in keys {
+            let x = i32.wrap(k)
+            let z = i32.wrap(k >> 32)
+            if self.protos.contains(k) or not self.biomes.contains(k) or not self.starts.chunks.contains(k) or not self.seeds.contains(k) or (self.seeds.get(k) ?? SAVED_NOTHING) != SAVED_NOTHING {
+                continue
+            }
+            let finish = node(FINISH, x, z)
+            if self.nodes.contains(finish) and self.nodes[finish].state == DONE {
+                continue
+            }
+            let refs = create_references(self.structures, self.starts, x, z)
+            out.push((x, z, self.biomes[k].copy(), structures_tag(self.structures, refs, self.starts.chunks[k].copy())))
+            _ = self.changed.remove(k)
+        }
+        return out
+    }
+
     /// How many jobs are ready to go out.
     pub fn ready(self) -> usize {
         var n: usize = 0
@@ -511,7 +608,7 @@ impl Scheduler {
     /// again, as vanilla's start keeps what it's placed. As a chunk is a pure function of where it
     /// is, what it makes is what this one would have (D220).
     pub fn renewed(own self) -> Scheduler {
-        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, .. } = self
+        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, made_nodes: made_nodes, .. } = self
         var fresh = Scheduler.new(structures, all)
         var kept = old_starts
         for (k, _) in changed {
@@ -533,6 +630,8 @@ impl Scheduler {
         fresh.blendings = blendings
         fresh.tables = tables
         fresh.decorated = decorated
+        fresh.by_asking = by_asking
+        fresh.made_nodes = made_nodes
         return fresh
     }
 
@@ -930,6 +1029,9 @@ impl Scheduler {
                 }
                 self.merge(x, z, starts)
                 self.noted(problems)
+                if self.by_asking {
+                    self.decorations.push((x, z))
+                }
                 self.done(node(DECORATE, x, z))
             },
             Made.Finished(x, z, chunk, rest, problems) => {
@@ -957,7 +1059,8 @@ impl Scheduler {
         if self.nodes.contains(n) {
             return self.nodes[n].state == DONE
         }
-        self.nodes.insert(n, Node { missing: 0, state: WAITING, dependents: List<i64>() })
+        self.made_nodes += 1
+        self.nodes.insert(n, Node { missing: 0, state: WAITING, dependents: List<i64>(), asked: self.made_nodes })
         if kind_of(n) == PEEK {
             if self.seeds.contains(chunk_key(x_of(n), z_of(n))) {
                 self.nodes[n].state = DONE
@@ -1014,6 +1117,11 @@ impl Scheduler {
         if self.nothing_to_do(n) {
             self.complete(n)
             return true
+        }
+        if self.scripted and kind_of(n) == DECORATE and not self.permitted.contains(chunk_key(x_of(n), z_of(n))) {
+            self.nodes[n].missing = 1
+            self.held_back.push(n)
+            return false
         }
         self.nodes[n].state = READY
         self.queues[usize.wrap(kind_of(n))].push_last(n)
@@ -1238,6 +1346,25 @@ impl Scheduler {
                 }
             }
             if not known {
+                return out
+            }
+            if self.by_asking or self.scripted {
+                // Those 2 or less from it asked for before it and not decorated yet; in a
+                // replay, none, as it goes when it's let go, in the recording's order.
+                let asked = if self.scripted { 0u64 } else { self.nodes[n].asked }
+                for dz in -2..3 {
+                    for dx in -2..3 {
+                        let other = node(DECORATE, x + dx, z + dz)
+                        if (dx != 0 or dz != 0) and self.nodes.contains(other) and self.nodes[other].asked < asked and self.nodes[other].state != DONE {
+                            out.push(other)
+                        }
+                    }
+                }
+                for dz in -1..2 {
+                    for dx in -1..2 {
+                        out.push(node(TERRAIN, x + dx, z + dz))
+                    }
+                }
                 return out
             }
             let order = self.order_of(x, z)
@@ -1506,6 +1633,9 @@ pub struct Generator {
     given: Map<i64, Saved>
     given_starts: Map<i64, Tag> = Map<i64, Tag>()
     given_olds: Map<i64, OldChunk> = Map<i64, OldChunk>()
+    // In a replay, the decorations the recording's generator did, in its order, not yet done
+    // here (CAL-903).
+    scripted: Deque<(i32, i32)> = Deque<(i32, i32)>()
     /// What went wrong making chunks, to be logged, oldest first.
     pub problems: List<Entry>
 }
@@ -1546,6 +1676,13 @@ impl Generator {
         if let o = old {
             self.given_olds.insert(chunk_key(x, z), o)
         }
+    }
+
+    /// The decoration of the chunk at `x`, `z` the recording's generator did next, which this one,
+    /// a replay's, does in its turn, its decorations going in that order and no other (CAL-903).
+    pub fn script(mut self, x: i32, z: i32) {
+        self.s.scripted = true
+        self.scripted.push_last((x, z))
     }
 
     /// The block states' table the chunks are made with.
@@ -1652,7 +1789,19 @@ impl Generator {
                     self.s.peeked_old(px, pz, self.given.remove(chunk_key(px, pz)) ?? Saved.Nothing, self.given_starts.remove(chunk_key(px, pz)), self.given_olds.remove(chunk_key(px, pz)))
                     continue
                 }
-                let job = self.s.next() else fail Thrown { exception: "IllegalStateException", message: "chunk {x}, {z} can't be finished" }
+                let job = self.s.next() else {
+                    // In a replay, the recording's next decoration, then, past its last, the one
+                    // that's waited longest (CAL-903).
+                    if let d = self.scripted.pop_first() {
+                        let (dx, dz) = d
+                        self.s.permit(dx, dz)
+                        continue
+                    }
+                    if self.s.release_one() {
+                        continue
+                    }
+                    fail Thrown { exception: "IllegalStateException", message: "chunk {x}, {z} can't be finished" }
+                }
                 self.s.take(self.worker.run(job))
             }
             while let (fx, fz, chunk, rest) = self.s.take_finished() {

@@ -64,7 +64,7 @@ import world.spawn.{spawn_in}
 import world.variants.{MobFacts}
 import registry.registries.{Registries}
 import worldgen.blending.{OldChunk, old_chunk_of}
-import worldgen.generator.{GenSetup, GenTime, Job, Made, Parked, PlaceBack, PlaceJob, Worker, parked_data, setup_data, started_data}
+import worldgen.generator.{GenSetup, GenTime, Job, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, parked_data, setup_data, started_data}
 import worldgen.locate.{Nearest, Reach, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing}
@@ -288,6 +288,10 @@ pub enum Done {
     /// The chunk read for a status before `FULL`, as `Proto` has it, with what the IO thread
     /// logged and read, and what the worker logged reading it (CAL-526).
     Proto(ChunkPos, List<Entry>, ChunkRead, List<Entry>, Proto)
+    /// The chunk the generator decorated next, as it decorates a running server's chunks in the
+    /// order they're asked for, which the server records for a replay's generator to decorate in
+    /// the same order (CAL-903).
+    Decorated(ChunkPos)
 }
 
 /// A chunk read for `STRUCTURE_STARTS` or `EMPTY`, as vanilla's `ProtoChunk` is read from its
@@ -774,6 +778,8 @@ enum Ask {
     Save(ChunkPos, Whole, LightData?)
     Park(ChunkPos, Parked)
     ParkStarts(ChunkPos, Tag)
+    // A chunk the generator lets go of with only its biomes and structures (CAL-901).
+    ParkBiomes(ChunkPos, List<i32>, Tag)
     Saved(ChunkPos, List<u8>?)
     Close
     /// What's saved of a chunk's structure starts, for the server's thread, which waits for it
@@ -794,6 +800,7 @@ enum Work {
     Peek(ChunkPos, Stored)
     Park(ChunkPos, Parked)
     ParkStarts(ChunkPos, Tag)
+    ParkBiomes(ChunkPos, List<i32>, Tag)
     Proto(ChunkPos, List<Entry>, ChunkRead, bool)
 }
 
@@ -879,6 +886,14 @@ impl Task for IoThread {
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                         s.parking.insert(key)
                         s.saves.send(Work.ParkStarts(pos, structures))
+                    }
+                },
+                Ask.ParkBiomes(pos, biomes, structures) => {
+                    if not s.closed {
+                        let key = chunk_key(pos.x, pos.z)
+                        s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
+                        s.parking.insert(key)
+                        s.saves.send(Work.ParkBiomes(pos, biomes, structures))
                     }
                 },
                 Ask.Saved(pos, bytes) => {
@@ -1180,6 +1195,7 @@ impl Task for ChunkWorker {
                 Work.Save(pos, whole, light) => to_io.send(Ask.Saved(pos, saved_bytes(self.context, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due))),
                 Work.Park(pos, parked) => to_io.send(Ask.Saved(pos, encoded(self.context, parked_data(self.context.format, self.context.table, parked)))),
                 Work.ParkStarts(pos, structures) => to_io.send(Ask.Saved(pos, encoded(self.context, started_data(self.context.format, self.context.table, pos.x, pos.z, self.context.min_section, self.context.sections, structures)))),
+                Work.ParkBiomes(pos, biomes, structures) => to_io.send(Ask.Saved(pos, encoded(self.context, biomes_data(self.context.format, self.context.table, pos.x, pos.z, self.context.min_section, self.context.sections, biomes, structures)))),
                 Work.Proto(pos, io, read, starts) => {
                     var lines = List<Entry>()
                     let made = states.take() ?? LightStates.new()
@@ -1839,6 +1855,8 @@ impl Task for GenThread {
                         sched.set_level(made.level())
                         sched.set_blend_tables(made.blend_tables())
                         sched.set_retained(made.retained_biomes())
+                        // A running server decorates its chunks as they're asked for (CAL-903).
+                        sched.by_asking = true
                         s.sched = some(sched)
                         // Each thread copies the one worker for itself, when it's first handed
                         // something, so the copies are made at once; one after another, the last
@@ -2022,6 +2040,14 @@ impl GenOut {
                     if let g = s.sched.take() {
                         var sched = g
                         sched.take(made)
+                        // Each it decorated, for the server to record (CAL-903).
+                        if not sched.decorations.is_empty() {
+                            for (dx, dz) in sched.decorations {
+                                self.done.send(Done.Decorated(ChunkPos { x: dx, z: dz }))
+                            }
+                            sched.decorations.clear()
+                            self.waker.wake()
+                        }
                         s.sched = some(sched)
                     }
                 }
@@ -2584,7 +2610,14 @@ fn settle(s: mut GenState) {
 // saver encode it and writes it; until it's written, a look at it asks the IO thread. Those saved
 // with their terrain alone are this run's, and decorated ones aren't any more.
 fn park(s: mut GenState, sched: mut Scheduler) {
-    // The chunks with only their starts first, whose starts a decoration changed (CAL-271).
+    // The chunks beside those whose terrain was made, with their biomes, as vanilla's pyramid takes
+    // them (CAL-903).
+    for (x, z, biomes, structures) in sched.parked_biomes() {
+        s.parking.insert(chunk_key(x, z), true)
+        s.to_io.send(Ask.ParkBiomes(ChunkPos { x: x, z: z }, biomes.copy(), structures.copy()))
+    }
+    // The chunks with only their starts, whose starts a decoration changed (CAL-271) or which a
+    // holder past 36 had made (CAL-832).
     for (x, z, structures) in sched.parked_starts() {
         s.parking.insert(chunk_key(x, z), true)
         s.to_io.send(Ask.ParkStarts(ChunkPos { x: x, z: z }, structures.copy()))
@@ -3000,6 +3033,7 @@ impl ChunkJobs {
                 Done.Spawn(_, _) => self.spawn_away -= 1,
                 Done.Closed(_) => self.closing_away -= 1,
                 Done.Look(_, _) => {},
+                Done.Decorated(_) => {},
                 Done.Blended(_, _) => {},
                 Done.Proto(_, _, _, _, _) => self.chunks_away -= 1,
             }
