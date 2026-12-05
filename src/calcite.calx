@@ -53,7 +53,7 @@ import json.tree.{Json, get}
 import worldgen.density.{data_json}
 import nbt.tag.{Tag}
 import pack.data.{Data}
-import pack.repository.{Setup, discover, fingerprint}
+import pack.repository.{Setup, discover, fingerprint, pack_list, selected_found}
 import pack.vanilla.{data_path, vanilla_data, vanilla_language}
 import protocol.ids.{game_version}
 import registry.load.{load_registries}
@@ -551,28 +551,31 @@ fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> Boot? {
 // packs but vanilla's, or they can't be opened again, as they were when they loaded (CAL-92); and
 // its functions and their tags' files, which vanilla's own data has none of (D567). The packs are
 // found and opened again, which a start from the boot cache didn't, and what that logs was logged
-// as they loaded, but for what the functions' files log, which goes in `logs`.
-fn world_data_of(setup: Setup, boot: Boot, allow: mut AllowList, logs: mut List<Entry>) -> (Shared<Data>?, FunctionFiles) {
+// as they loaded, but for what the functions' files log, which goes in `logs`. And the packs on as a
+// crash report lists them, `displayPackList`, which marks those of another format, of which only
+// the world's may be, or `none` where it has none of its own (CAL-958).
+fn world_data_of(setup: Setup, boot: Boot, allow: mut AllowList, logs: mut List<Entry>) -> (Shared<Data>?, FunctionFiles, String?) {
     var owned = false
     for id in boot.selected.enabled {
         owned = owned or id.starts_with("file/")
     }
     if not owned {
-        return (none, FunctionFiles.empty())
+        return (none, FunctionFiles.empty(), none)
     }
     var lines = List<Entry>()
     let zip = match vanilla_data(data_path(), mut lines) {
         ok(z) => z,
-        err(_) => return (none, FunctionFiles.empty()),
+        err(_) => return (none, FunctionFiles.empty(), none),
     }
     let repository = discover(zip, setup, mut allow, mut lines)
     let selection = repository.select(setup, mut lines)
+    let shown = pack_list(selected_found(repository, selection))
     let resources = repository.open(selection, mut lines)
     // With the worldgen tags, which features and `locate` read, else a world with a pack of its
     // own generates flat (CAL-447).
     let dirs: List<(String, String)> = [(String("worldgen"), String(".json")), (String("tags/worldgen"), String(".json")), (String("structure"), String(".nbt")), (String("dimension"), String(".json"))]
     let functions = FunctionFiles.read(resources, mut logs)
-    return (some(Shared(resources.data(dirs))), functions)
+    return (some(Shared(resources.data(dirs))), functions, some(shown))
 }
 
 // The world's dimensions as it runs with them, `WorldDimensions.bake`: each of `stems`, the world's
@@ -1291,10 +1294,10 @@ fn own_pid() -> u64? {
 
 // What a crash report says of the server that doesn't change as it runs, as `fillSystemReport`
 // and `fillServerSystemReport` set it after the system's own: those before `Player Count`, with
-// it as a place to fill, and those after. Each pack's compatible, so none is marked so; the
-// seed is the world's; `Server Id` is `--serverId`'s, where it's given; and Calcite's brand,
+// it as a place to fill, and those after. The packs on, `packs`, as `displayPackList` lists them;
+// the seed is the world's; `Server Id` is `--serverId`'s, where it's given; and Calcite's brand,
 // `calcite`, isn't vanilla's. The world's lifecycle and its suppressed exceptions aren't kept.
-fn report_details(packs: List<String>, features: u32, seed: i64, options: Options) -> (List<(String, String)>, List<(String, String)>) {
+fn report_details(packs: String, features: u32, seed: i64, options: Options) -> (List<(String, String)>, List<(String, String)>) {
     var flags = String()
     for id in feature_ids(features) {
         if not flags.is_empty() {
@@ -1304,7 +1307,7 @@ fn report_details(packs: List<String>, features: u32, seed: i64, options: Option
     }
     let before: List<(String, String)> = [(String("Player Count"), String())]
     var after: List<(String, String)> = [
-        (String("Active Data Packs"), packs.join(", ")),
+        (String("Active Data Packs"), packs.copy()),
         (String("Enabled Feature Flags"), flags),
         (String("World Seed"), "{seed}"),
     ]
@@ -1654,7 +1657,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // What the world generates from: its packs' data, if it has packs of its own (CAL-92), and
     // their functions (D567).
     var function_lines = List<Entry>()
-    let (world_data, function_files) = world_data_of(setup, boot, mut allow, mut function_lines)
+    let (world_data, function_files, packs_shown) = world_data_of(setup, boot, mut allow, mut function_lines)
     // Then what the world generates with, as `getLevelDataAndDimensions` reads it on a worker for
     // a world that has a `level.dat`: its seed and its Overworld's generator are the world's from
     // then on, whatever server.properties says. A new world's are server.properties' (D238).
@@ -1739,7 +1742,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let world_features = boot.features
     // What a crash report says of the server that doesn't change as it runs, `fillSystemReport`'s
     // (CAL-507).
-    let (before_players, after_players) = report_details(boot.selected.enabled, boot.features, seed, options)
+    let (before_players, after_players) = report_details(packs_shown ?? boot.selected.enabled.join(", "), boot.features, seed, options)
     var language = Language.empty()
     var loaded_world: World? = none
     var text_filter: TextFilter? = none
@@ -2462,8 +2465,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     var s = w
                     s.send(Watch.Next(next, f32.nearest(network.tick_nanos()) / 1000000.0f32))
                     if now >= next_details {
-                        let (players, speed) = network.watchdog_details()
-                        s.send(Watch.Details(players, speed))
+                        let (players, speed, packs) = network.watchdog_details()
+                        s.send(Watch.Details(players, speed, packs))
                         next_details = now + 1000000000
                     }
                     watch = some(s)

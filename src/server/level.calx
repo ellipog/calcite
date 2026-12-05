@@ -799,6 +799,11 @@ pub enum Dropped {
     /// A falling block, the block x, y, z falling as `state` (CAL-243), hurting what it lands on
     /// by so much a block fallen and at most, where it does, `setHurtsEntities`.
     Falling(i32, i32, i32, u32, (f32, i32)?)
+    /// What a structure block redstone powered saved or loaded, which the network has: the
+    /// entities its SAVE took, `fillEntityList`, and the lecterns and op signs its LOAD resolves
+    /// and the entities it adds, `placeEntities`, all in the neighbour update, as `trigger` runs
+    /// them (CAL-958).
+    Structure
 }
 
 /// What a dispenser shoots (CAL-378): the item's projectile, made of one of `stack` at x, y, z,
@@ -1034,6 +1039,11 @@ pub struct Level {
     /// The templates this level saved or let go of, none, since the network last took them, for
     /// it to give the others.
     pub templates_changed: List<(String, Shared<Template>?)> = List<(String, Shared<Template>?)>()
+    /// The templates looked up and not found, which `structureRepository` keeps as empty until a
+    /// reload, or until one's saved or let go of (CAL-958); and those this level found missing
+    /// since the network last took them, for it to give the others.
+    pub missing_templates: Set<String> = Set<String>()
+    pub missing_found: List<String> = List<String>()
     /// The server's clock in milliseconds as the tick started, `Util.getMillis`, which seeds a
     /// structure block's randoms where its seed is 0.
     pub millis: i64 = 0
@@ -7949,9 +7959,28 @@ impl Level {
     }
 
     /// The template `tp` names, as `place template` would place it at x, y, z (CAL-362): its size
-    /// and the box it would cover; none where there's no such template, or nothing generates.
+    /// and the box it would cover; none where there's no such template, or nothing generates, or
+    /// where it was looked up and missing, as `get` keeps an empty one in `structureRepository`
+    /// (CAL-958).
     pub fn template_bounds(mut self, tp: own TemplatePlacement, x: i32, y: i32, z: i32, lines: mut List<Entry>) -> ((i32, i32, i32), Bounds)? {
+        return self.template_bounds_kept(tp, x, y, z, mut lines, false)
+    }
+
+    // `template_bounds`, where `keep` says, one not found kept as missing, for no lookup to look
+    // for it again until it's saved, let go of or the packs are reloaded (CAL-958): a lookup that
+    // tried the server's held templates and the `generated` folder first, `held_template`, as a
+    // structure block's does.
+    fn template_bounds_kept(mut self, tp: own TemplatePlacement, x: i32, y: i32, z: i32, lines: mut List<Entry>, keep: bool) -> ((i32, i32, i32), Bounds)? {
+        let looked = tp.made == none
+        let id = tp.id.copy()
+        if looked and self.missing_templates.contains(id) {
+            return none
+        }
         let back = self.placed(Placement.Bounds(tp), x, y, z, x >> 4, z >> 4, 1, mut lines) else return none
+        if keep and looked and back.unread != none {
+            self.missing_templates.insert(id.copy())
+            self.missing_found.push(id)
+        }
         let b = back.bounds else return none
         return some((back.size, b))
     }
@@ -8286,16 +8315,21 @@ impl Level {
     // The template `t` held by `id` in this level, for the network to give the others (CAL-415).
     fn keep_template(mut self, id: String, t: own Shared<Template>) {
         self.templates.insert(id.copy(), t.copy())
+        self.missing_templates.remove(id)
         self.templates_changed.push((id.copy(), some(t)))
     }
 
     // The template the server has by `id` apart from vanilla's data (CAL-415): one it holds, or
     // else one in the world's `generated` folder, `DirectoryTemplateSource`, read, upgraded where
     // it's older, what the fixer warns of logged (CAL-777), and held from then on, as
-    // `StructureTemplateManager.get` keeps what it loads.
+    // `StructureTemplateManager.get` keeps what it loads. None where it was looked up and missing,
+    // `template_bounds`, as `get` keeps that too (CAL-958).
     fn held_template(mut self, f: Facts, id: String) -> Shared<Template>? {
         if let held = self.templates.find(id.copy()) {
             return some(held.copy())
+        }
+        if self.missing_templates.contains(id) {
+            return none
         }
         let folder = self.generated.copy() else return none
         let (namespace, path) = id.split_once(":") else return none
@@ -8375,7 +8409,7 @@ impl Level {
         let (bx, by, bz) = (x + tag_number(m, "posX"), y + tag_number(m, "posY"), z + tag_number(m, "posZ"))
         var lines = List<Entry>()
         var done = 0
-        if let (size, bounds) = self.template_bounds(tp.copy(), bx, by, bz, mut lines) {
+        if let (size, bounds) = self.template_bounds_kept(tp.copy(), bx, by, bz, mut lines, true) {
             let (sx, sy, sz) = size
             let same = sx == tag_number(m, "sizeX") and sy == tag_number(m, "sizeY") and sz == tag_number(m, "sizeZ")
             let author = if let t = made { t.value.author.copy() ?? String("?") } else { String("?") }
@@ -8482,6 +8516,10 @@ impl Level {
     pub fn forget_template(mut self, id: String) {
         if self.templates.contains(id) {
             _ = self.templates.remove(id)
+            self.templates_changed.push((id.copy(), none))
+        } else if self.missing_templates.contains(id) {
+            self.missing_templates.remove(id)
+            // Missing no longer, `remove`, so it's looked for again (CAL-958).
             self.templates_changed.push((id.copy(), none))
         }
     }
@@ -12711,6 +12749,13 @@ impl BlockLevel for Level {
             _ = try self.structure_block_save(f, x, y, z)
         } else if mode == "LOAD" {
             _ = self.structure_block_load(f, x, y, z, false)
+        }
+        // What the network does of it, its entities taken or added and its books and signs
+        // resolved, before the next block tick runs, as a spawn egg's mob is (CAL-958).
+        if not self.entity_fills.is_empty() or not self.placed_entities.is_empty() or not self.placed_books.is_empty() {
+            self.dropped.push(Dropped.Structure)
+            self.dropped_heard.push(self.events.len())
+            self.egg_due = true
         }
     }
 

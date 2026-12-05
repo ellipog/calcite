@@ -6,8 +6,8 @@
 /// A pack is in a zip archive or a folder, and may have overlays, folders in it whose files go
 /// over its own, the last listed on top, as `OverlayedPackResources` stacks them. Vanilla's own
 /// pack and its feature packs are in the archive of Mojang's data; a world's packs are in its
-/// `datapacks` folder, a zip read whole into memory or a folder walked once, as the server
-/// starts. What vanilla logs reading a pack's namespaces is logged when the packs are opened,
+/// `datapacks` folder, a zip read whole into memory or a folder walked as the packs are opened,
+/// its templates read as they're asked for (CAL-958). What vanilla logs reading a pack's namespaces is logged when the packs are opened,
 /// twice as vanilla logs it, and a file whose path can't be an identifier is logged when the
 /// folder it's in is listed, as vanilla logs it then, from a zip as `FilePackResources` and
 /// from a folder as `PathPackResources` logs it.
@@ -68,11 +68,34 @@ struct PackFile {
     layer: usize
     // Its index in the archive, or in the pack's `paths`.
     at: usize
+    // In a folder, the folder of its namespace's it was found through a link to, the deepest
+    // where there are more, or a link to a file, its own path (CAL-958).
+    link: Link? = none
 }
 
 struct Invalid {
     namespace: String
     path: String
+    link: Link? = none
+}
+
+// A link a folder pack's walk went through: its path from its namespace's folder, and whether
+// it's to a file.
+struct Link {
+    path: String
+    file: bool
+}
+
+// Whether a file found through `link` is listed where `directory` is, as `PathPackResources`
+// lists it, `Files.find` from the directory, which follows the links on the way to it and no
+// others, nor a link to a file (CAL-958); and every file is, where `every` is, as
+// `getResource` reads a file through any link.
+fn reaches(link: Link?, directory: String, every: bool) -> bool {
+    let l = link else return true
+    if every {
+        return true
+    }
+    return not l.file and (directory == l.path or directory.starts_with("{l.path}/"))
 }
 
 // Vanilla's order of identifiers, its `compareTo`: by path, then by namespace. Identifiers are
@@ -111,12 +134,12 @@ impl Gathered {
         return Gathered { files: [], paths: [], namespaces: JavaHashSet<String>(), invalid: [], lines: [] }
     }
 
-    // The file at `path` in `namespace`, at `at`, or why it's left out.
-    fn add(mut self, namespace: String, path: String, layer: usize, at: usize) {
+    // The file at `path` in `namespace`, at `at`, found through `link`, or why it's left out.
+    fn add(mut self, namespace: String, path: String, layer: usize, at: usize, link: Link?) {
         if valid_path(path) {
-            self.files.push(PackFile { id: Identifier { namespace: namespace.copy(), path: path.copy() }, layer: layer, at: at })
+            self.files.push(PackFile { id: Identifier { namespace: namespace.copy(), path: path.copy() }, layer: layer, at: at, link: link.copy() })
         } else {
-            self.invalid.push(Invalid { namespace: namespace.copy(), path: path.copy() })
+            self.invalid.push(Invalid { namespace: namespace.copy(), path: path.copy(), link: link.copy() })
         }
     }
 }
@@ -130,7 +153,7 @@ impl Pack {
         for i in 0..zip.len() {
             let name = zip.name(i)
             if name.starts_with("data/minecraft/") and not name.ends_with("/") {
-                g.add(String("minecraft"), name[15..], 0, i)
+                g.add(String("minecraft"), name[15..], 0, i, none)
             }
         }
         return finish(id, known, some(archive), false, g, ["minecraft"], none, [])
@@ -177,7 +200,7 @@ impl Pack {
                 g.namespaces.insert(namespace.copy())
                 if let s = slash {
                     if not name.ends_with("/") {
-                        g.add(namespace, rest[s + 1..], layer, i)
+                        g.add(namespace, rest[s + 1..], layer, i, none)
                     }
                 }
             }
@@ -192,8 +215,9 @@ impl Pack {
     /// A pack in a folder on the disk, read as `PathPackResources` reads one: under each of
     /// `roots`, the folder itself and the folders of its overlays in it, the top layer first. A
     /// namespace is each folder in `data/`, following links, and a file is each regular file
-    /// in one, or in a folder in it, not following links but taking a Windows junction for a
-    /// folder, as `Files.find` finds them (D190).
+    /// in one, or in a folder in it, taking a Windows junction for a folder, as `Files.find` finds
+    /// them (D190). One found through a link is marked so, for a listing to take it only where
+    /// the link is on the way to the directory listed, as `Files.find` starts there (CAL-958).
     pub fn folder(id: own String, roots: List<String>, filter: own List<Block>?, filter_lines: own List<Entry>) -> Pack {
         var g = Gathered.new()
         for layer in 0..roots.len() {
@@ -204,7 +228,7 @@ impl Pack {
                 walk(resolve(data, namespace), String(), 0, mut found)
                 for f in found {
                     let at = g.paths.len()
-                    g.add(namespace, f.relative, layer, at)
+                    g.add(namespace, f.relative, layer, at, f.link.copy())
                     g.paths.push(f.path.copy())
                 }
             }
@@ -288,6 +312,10 @@ pub fn folder_ids(top: String, directory: String, suffix: String, lines: mut Lis
         var found = List<Found>()
         walk(resolve(resolve(top, namespace), directory), String(), 0, mut found)
         for f in found {
+            // Not through a link inside the folder, as `Files.find` doesn't follow one (CAL-958).
+            if f.link != none {
+                continue
+            }
             let path = "{directory}/{f.relative}"
             if not valid_path(path) {
                 lines.push(Entry.error("Invalid path in pack: {namespace}:{path}, ignoring"))
@@ -301,17 +329,29 @@ pub fn folder_ids(top: String, directory: String, suffix: String, lines: mut Lis
     return out
 }
 
-// A regular file a walk found: its path from where the walk started, joined with `/`, and
-// where it is.
+// A regular file a walk found: its path from where the walk started, joined with `/`, where it
+// is, and the link it was found through, if it was (CAL-958).
 struct Found {
     relative: String
     path: String
+    link: Link? = none
 }
 
+// How many links to folders a walk goes through, one inside another, past which it follows no
+// more, as a link back up would otherwise walk the same folders again and again (CAL-958).
+const LINKS_DEEP: usize = 4
+
 // The regular files in the folder `dir` and the folders in it, in the order Java lists each
-// folder and goes into each as it comes to it, not following links but taking a junction for a
-// folder. A folder that can't be listed is passed over.
+// folder and goes into each as it comes to it, taking a junction for a folder. A link to a folder
+// is followed too, up to `LINKS_DEEP` inside one another, and a link to a file taken, each file
+// found through one marked with it, the deepest, for a listing to take only where `Files.find`
+// would follow it, `reaches` (CAL-958). Every file found under `link`, where it's given, is
+// marked with it. A folder that can't be listed is passed over.
 fn walk(dir: String, relative: String, depth: usize, found: mut List<Found>) {
+    walk_through(dir, relative, depth, mut found, none, 0)
+}
+
+fn walk_through(dir: String, relative: String, depth: usize, found: mut List<Found>, link: Link?, crossed: usize) {
     if depth > DEEPEST {
         return
     }
@@ -323,13 +363,19 @@ fn walk(dir: String, relative: String, depth: usize, found: mut List<Found>) {
         let path = resolve(dir, name)
         let below = if relative.is_empty() { name.copy() } else { "{relative}/{name}" }
         match kind(path) {
-            ok(some(Kind.File)) => found.push(Found { relative: below, path: path }),
-            ok(some(Kind.Dir)) => walk(path, below, depth + 1, mut found),
+            ok(some(Kind.File)) => found.push(Found { relative: below, path: path, link: link.copy() }),
+            ok(some(Kind.Dir)) => walk_through(path, below, depth + 1, mut found, link.copy(), crossed),
             ok(some(Kind.Link)) => {
                 match read_link(path) {
-                    ok(some(link)) => {
-                        if link.junction {
-                            walk(path, below, depth + 1, mut found)
+                    ok(some(l)) => {
+                        if l.junction {
+                            walk_through(path, below, depth + 1, mut found, link.copy(), crossed)
+                        } else if is_dir(path) {
+                            if crossed < LINKS_DEEP {
+                                walk_through(path, below.copy(), depth + 1, mut found, some(Link { path: below.copy(), file: false }), crossed + 1)
+                            }
+                        } else if is_file(path) {
+                            found.push(Found { relative: below.copy(), path: path, link: some(Link { path: below, file: true }) })
                         }
                     },
                     _ => {},
@@ -435,8 +481,14 @@ impl Resources {
     /// with `suffix`, from the last pack that has each, in vanilla's order: its `listResources`.
     /// What vanilla logs listing them goes in `logs`.
     pub fn list(self, directory: String, suffix: String, logs: mut List<Entry>) -> List<Resource> {
+        return self.list_every(directory, suffix, mut logs, false)
+    }
+
+    // `list`, every file found through a link in a folder pack taken where `every` is, as
+    // `getResource` reads a template through any link (CAL-958).
+    fn list_every(self, directory: String, suffix: String, logs: mut List<Entry>, every: bool) -> List<Resource> {
         var out = List<Resource>()
-        for s in self.stacks(directory, suffix, mut logs) {
+        for s in self.stacks_every(directory, suffix, mut logs, every) {
             let last = s.resources.len() - 1
             out.push(s.resources[last].copy())
         }
@@ -446,8 +498,13 @@ impl Resources {
     /// The files `list` gives, each with every pack's file of that identifier: vanilla's
     /// `listResourceStacks`. A pack's file is left out if a pack above it has a filter that
     /// takes both its namespace and its path, and `.mcmeta` files, which are other files'
-    /// metadata, aren't listed.
+    /// metadata, aren't listed. A folder pack's file found through a link is listed only where
+    /// the link is on the way to the directory, `reaches` (CAL-958).
     pub fn stacks(self, directory: String, suffix: String, logs: mut List<Entry>) -> List<Stack> {
+        return self.stacks_every(directory, suffix, mut logs, false)
+    }
+
+    fn stacks_every(self, directory: String, suffix: String, logs: mut List<Entry>, every: bool) -> List<Stack> {
         let prefix = "{directory}/"
         // Each namespace's manager lists its packs' files in turn, each layer from the top.
         for n in self.namespaces {
@@ -456,7 +513,7 @@ impl Resources {
                     continue
                 }
                 for bad in p.invalid {
-                    if bad.namespace == n and bad.path.starts_with(prefix) {
+                    if bad.namespace == n and bad.path.starts_with(prefix) and reaches(bad.link, directory, every) {
                         if p.as_zip {
                             logs.push(Entry.warn("Invalid path in datapack: {n}:{bad.path}, ignoring"))
                         } else {
@@ -472,7 +529,7 @@ impl Resources {
             var i = first_at_least(self.packs[p].files, prefix)
             let n = self.packs[p].files.len()
             while i < n and self.packs[p].files[i].id.path.starts_with(prefix) {
-                if self.packs[p].files[i].id.path.ends_with(suffix) and not self.packs[p].files[i].id.path.ends_with(".mcmeta") and not self.hidden(p, self.packs[p].files[i].id) {
+                if self.packs[p].files[i].id.path.ends_with(suffix) and not self.packs[p].files[i].id.path.ends_with(".mcmeta") and not self.hidden(p, self.packs[p].files[i].id) and reaches(self.packs[p].files[i].link, directory, every) {
                     found.push(Resource { id: self.packs[p].files[i].id.copy(), pack: p, file: self.packs[p].files[i].at })
                 }
                 i += 1
@@ -505,16 +562,20 @@ impl Resources {
 
     /// The files under each of `directories` whose paths end with the suffix beside it, from the
     /// last pack that has each, by their paths in a pack, as `data/minecraft/worldgen/...`: what
-    /// worldgen reads (CAL-92). A folder's files are read now, and an archive's as they're asked
-    /// for. What listing them logs is left out, as listing the registries logged it.
+    /// worldgen reads (CAL-92). A folder's files are read now, but its templates, and an archive's
+    /// files, as they're asked for, as `ResourceManagerTemplateSource.load` reads a template the
+    /// first time it's looked up (CAL-958). What listing them logs is left out, as listing the
+    /// registries logged it.
     pub fn data(self, directories: List<(String, String)>) -> Data {
         var files = List<(String, Place)>()
         var ignored = List<Entry>()
         for (directory, suffix) in directories {
-            for r in self.list(directory, suffix, mut ignored) {
+            for r in self.list_every(directory, suffix, mut ignored, directory == "structure") {
                 let path = "data/{r.id.namespace}/{r.id.path}"
                 if let a = self.packs[r.pack].archive {
                     files.push((path, Place.Archive(a, r.file)))
+                } else if directory == "structure" {
+                    files.push((path, Place.File(self.packs[r.pack].paths[r.file].copy())))
                 } else {
                     match self.read(r) {
                         ok(bytes) => files.push((path, Place.Bytes(bytes))),
