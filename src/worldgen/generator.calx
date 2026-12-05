@@ -193,6 +193,16 @@ impl GenSetup {
 
 /// What `setup` generates from: the world's packs' data, or vanilla's, read from the data the
 /// server keeps, with what reading it logs in `lines`.
+/// Starts the templates' service on a thread of its own (D294), which sees each structure
+/// template is loaded once for every worker that asks it. Gives a link to it, which its askers
+/// share.
+pub fn start_template_service() -> Sender<TemplateAsk> {
+    let asks = Receiver<TemplateAsk>()
+    let link = asks.sender()
+    _ = unsafe { Thread.spawn(TemplateService { asks: asks }) }
+    return link
+}
+
 pub fn setup_data(setup: GenSetup, lines: mut List<Entry>) -> Data ! String {
     if let d = setup.data {
         return d.value.copy()
@@ -370,6 +380,10 @@ pub struct TemplatePlacement {
     /// them (CAL-415).
     pub ignore_entities: bool = false
     pub made: Shared<Template>? = none
+    /// Whether it's one the level keeps as missing, `structureRepository`'s `Optional.empty()`,
+    /// so it's found only where worldgen's `getOrCreate` has since put an empty one in its
+    /// place, `made` (CAL-1000).
+    pub only_made: bool = false
 }
 
 /// What to place into the running level and where (CAL-362): the region of chunks it's placed in,
@@ -871,11 +885,21 @@ impl Worker {
     /// worker at it, and so each copy made of it after. Gives a link to the service, which can
     /// tell it to let go of the templates it holds.
     pub fn serve_templates(mut self) -> Sender<TemplateAsk> {
-        let asks = Receiver<TemplateAsk>()
-        let link = asks.sender()
-        self.w.templates.service = some(asks.sender())
-        _ = unsafe { Thread.spawn(TemplateService { asks: asks }) }
+        return self.use_templates(start_template_service())
+    }
+
+    /// Points this worker, and each copy made of it after, at the templates' service `link`, the
+    /// server's one, which every level's generator asks, as the server has one
+    /// `StructureTemplateManager` (CAL-1000). Gives the link back.
+    pub fn use_templates(mut self, link: own Sender<TemplateAsk>) -> Sender<TemplateAsk> {
+        self.w.templates.service = some(link.share())
         return link
+    }
+
+    /// Its templates taken as having taken in `reloads` reloads, as one made after them has
+    /// (CAL-1000).
+    pub fn reloads_taken(mut self, reloads: usize) {
+        self.w.templates.taken_reloads(reloads)
     }
 
     /// The template `id` a structure block saved, or let go of where `t` is none, in this
@@ -1339,6 +1363,9 @@ impl Worker {
         match what {
             Placement.Bounds(tp) => {
                 let shared = if let held = tp.made { held.copy() } else {
+                    if tp.only_made and not self.w.templates.made(tp.id) {
+                        return PlaceBack { placed: false, done: List<Placing>(), random: random }
+                    }
                     let i = self.known_template(tp.id) else return PlaceBack { placed: false, done: List<Placing>(), random: random, unread: some(tp.id.copy()) }
                     self.w.templates.list[i].copy()
                 }

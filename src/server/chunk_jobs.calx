@@ -2153,6 +2153,9 @@ struct GenThread {
     workers: usize
     stage_file: String?
     record_looks: bool
+    // The server's one templates' service, which every level's generator asks, or none for one
+    // of its own (CAL-1000).
+    templates: Sender<TemplateAsk>?
 }
 
 // Where the generator's thread hands back what it made: the queue back, and what wakes the poll.
@@ -2316,7 +2319,7 @@ impl GenState {
 
 impl Task for GenThread {
     fn run(own self) {
-        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, stage_file: stage_file, record_looks: record_looks } = self
+        let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, stage_file: stage_file, record_looks: record_looks, templates: shared_templates } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
         var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, context: some(context.copy()) }
@@ -2327,12 +2330,16 @@ impl Task for GenThread {
                 // kept (D220).
                 match Worker.new(zip, setup) {
                     ok(first) => {
-                        // The templates are loaded once, by a service every copy asks.
+                        // The templates are loaded once, by a service every copy asks, the
+                        // server's one where it has one (CAL-1000).
                         var made = first
                         s.mobs = made.mob_generation
                         s.legacy = made.legacy
                         s.spawn_y = made.spawn_height()
-                        s.to_templates = some(made.serve_templates())
+                        s.to_templates = some(match shared_templates {
+                            some(link) => made.use_templates(link),
+                            none => made.serve_templates(),
+                        })
                         var sched = Scheduler.new(made.structures(), made.ring_searches())
                         sched.set_level(made.level())
                         sched.set_blend_tables(made.blend_tables())
@@ -2657,14 +2664,16 @@ impl GenOut {
             },
             // The service told first, as for a saved one; then the tasks handed out from now
             // carry the packs, and nothing saved before them, as the reload let go of every
-            // template held (CAL-826).
+            // template held (CAL-826). The service is told how many reloads that makes, as every
+            // level's generator tells the server's one of each (CAL-1000).
             GenIn.Reload(data) => {
+                let reloads = s.changes.value.reloads + 1
                 if let held = s.to_templates.take() {
                     var templates = held
-                    templates.send(TemplateAsk.Reload)
+                    templates.send(TemplateAsk.Reload(reloads))
                     s.to_templates = some(templates)
                 }
-                s.changes = Shared(TemplateChanges { reloads: s.changes.value.reloads + 1, data: some(data), retags: s.changes.value.retags, base: s.changes.value.base.copy() })
+                s.changes = Shared(TemplateChanges { reloads: reloads, data: some(data), retags: s.changes.value.retags, base: s.changes.value.base.copy() })
             },
             // The worker made again with the tags bound now, which the tasks handed out from now
             // carry, so each thread copies it in place of the one it holds, taking in the
@@ -3396,6 +3405,9 @@ pub struct ChunkJobs {
     spawn_away: usize
     // Whether the IO thread is closing the region files.
     closing_away: usize = 0
+    // The server's one templates' service, which its generator asks, or none for one of its own
+    // (CAL-1000).
+    templates: Sender<TemplateAsk>? = none
 }
 
 impl ChunkJobs {
@@ -3646,6 +3658,13 @@ impl ChunkJobs {
         self.stage_file = some(path)
     }
 
+    /// Has the generator ask the server's one templates' service, `link`, which every level's
+    /// generator asks, as the server has one `StructureTemplateManager` (CAL-1000). It takes
+    /// effect when the generator starts.
+    pub fn share_templates(mut self, link: own Sender<TemplateAsk>) {
+        self.templates = some(link)
+    }
+
     /// Tells the generator what the server wants of the chunk at `pos` short of full, `what`, as
     /// `GenIn.InitOnly` says, if the world generates (CAL-901): sent before its read's asked for,
     /// it reaches the generator before the read does.
@@ -3771,6 +3790,6 @@ impl ChunkJobs {
         }
         let setup = self.gen.take() else return
         let to_gen = self.to_gen else return
-        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: self.context.copy(), inbox: self.gen_inbox.share(), to_inbox: to_gen.share(), to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, stage_file: self.stage_file.copy(), record_looks: self.record_looks }) }
+        _ = unsafe { Thread.spawn(GenThread { setup: setup, context: self.context.copy(), inbox: self.gen_inbox.share(), to_inbox: to_gen.share(), to_io: self.to_asks.share(), done: self.to_done.share(), waker: self.waker, workers: self.gen_workers, stage_file: self.stage_file.copy(), record_looks: self.record_looks, templates: self.templates.take() }) }
     }
 }

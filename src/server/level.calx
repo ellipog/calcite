@@ -168,7 +168,7 @@ import worldgen.scheduler.{Generator, Saved}
 import worldgen.shapes.{update_from_neighbours, update_shape}
 import worldgen.survive.{Env, can_survive, direction_property}
 import worldgen.temperature.{Temperatures}
-import worldgen.template.{Bounds, EntityInfo, Template, empty_template, template_file_parts, template_from, template_of, tree_report}
+import worldgen.template.{Bounds, EntityInfo, Template, TemplateAsk, empty_template, template_file_parts, template_from, template_of, tree_report}
 import worldgen.terrain.{Filled}
 
 /// How far around the spawn chunk a joining player's spawn ticket loads full chunks,
@@ -915,6 +915,10 @@ pub struct Level {
     // something places (CAL-372).
     place_gen: GenSetup? = none
     placer: Generator? = none
+    // The server's one templates' service, which its own generator and placer ask too, and
+    // how many reloads it's taken in (CAL-1000).
+    templates_link: Sender<TemplateAsk>? = none
+    template_reloads: usize = 0
     // The entities the last placements into the level added, saved, in order, and whether each
     // is to be finalized, for the server to make (CAL-368), whether it's a mob made whole already
     // (CAL-438), and whether a piece made it new, keeping its constructor's turn.
@@ -1691,6 +1695,12 @@ impl Level {
     /// generator (CAL-372), which makes no terrain.
     pub fn place_with(mut self, setup: own GenSetup?) {
         self.place_gen = setup
+    }
+
+    /// Has its own generator and a flat level's placer, once made, ask the server's one
+    /// templates' service, `link`, as its workers do (CAL-1000).
+    pub fn share_templates(mut self, link: own Sender<TemplateAsk>) {
+        self.templates_link = some(link)
     }
 
     /// Has light, run here, take the steps the recording's light took, each as `replay_light`
@@ -8390,10 +8400,13 @@ impl Level {
     pub fn template_bounds_kept(mut self, tp: own TemplatePlacement, x: i32, y: i32, z: i32, lines: mut List<Entry>, keep: bool) -> ((i32, i32, i32), Bounds)? {
         let looked = tp.made == none
         let id = tp.id.copy()
+        var asked = tp
         if looked and self.missing_templates.contains(id) {
-            return none
+            // Kept as missing, unless worldgen's `getOrCreate` has since put an empty one in its
+            // place, which the server's one template service knows (CAL-1000).
+            asked.only_made = true
         }
-        let back = self.placed(Placement.Bounds(tp), x, y, z, x >> 4, z >> 4, 1, mut lines) else return none
+        let back = self.placed(Placement.Bounds(asked), x, y, z, x >> 4, z >> 4, 1, mut lines) else return none
         if keep and looked and back.unread != none {
             self.missing_templates.insert(id.copy())
             self.missing_found.push(id)
@@ -9149,6 +9162,9 @@ impl Level {
                     ok(made_placer) => {
                         var g = made_placer
                         self.held_templates_to(mut g)
+                        if let link = self.templates_link {
+                            g.use_templates(link.share(), self.template_reloads)
+                        }
                         self.placer = some(g)
                     },
                     err(e) => lines.push(Entry.error("Can't place in the flat world: {e}")),
@@ -9171,6 +9187,9 @@ impl Level {
                     ok(made_generator) => {
                         var g = made_generator
                         self.held_templates_to(mut g)
+                        if let link = self.templates_link {
+                            g.use_templates(link.share(), self.template_reloads)
+                        }
                         self.generator = some(g)
                         self.gen = some(setup)
                     },
@@ -11639,6 +11658,13 @@ impl Level {
     /// as `StructureTemplateManager.onResourceManagerReload` swaps the resource manager and
     /// clears what it holds (CAL-826). One made after reads them as it's made.
     pub fn templates_reloaded(mut self, data: Shared<Data>) {
+        self.template_reloads += 1
+        // The server's one service told here, before anything after the reload asks it, as its
+        // generator's thread tells it too, later; it lets go once for each (CAL-1000).
+        if let link = self.templates_link {
+            var to = link.share()
+            to.send(TemplateAsk.Reload(self.template_reloads))
+        }
         if let held = self.jobs.take() {
             var jobs = held
             jobs.templates_reloaded(data)
@@ -11646,12 +11672,12 @@ impl Level {
         }
         if let held = self.generator.take() {
             var g = held
-            g.templates_reloaded(data)
+            g.templates_reloaded(data, self.template_reloads)
             self.generator = some(g)
         }
         if let held = self.placer.take() {
             var g = held
-            g.templates_reloaded(data)
+            g.templates_reloaded(data, self.template_reloads)
             self.placer = some(g)
         }
         if let held = self.gen.take() {
