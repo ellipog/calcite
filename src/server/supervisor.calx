@@ -30,9 +30,9 @@
 ///   `crash-hang-seconds`, and isn't `busy`, is sent SIGQUIT, for its core dump, then SIGKILL
 ///   two seconds later, and crashed: its report is "Watching Server", as the watchdog's is.
 ///
-/// With `crash-keep-players`, this process is the gate too (`server.proxy`, CAL-1041): it holds the
-/// server's port and every client's connection, and passes each on to the server. A crash still
-/// disconnects them.
+/// With `crash-keep-players`, this process is the gate too (`server.proxy`, CAL-1041, CAL-1042): it
+/// holds the server's port and every client's connection, passes each on to the server, and keeps
+/// them through a crash.
 module server.supervisor
 
 import chat.component.{Component}
@@ -202,6 +202,10 @@ struct Supervisor {
     // The gate, where it holds the players' connections, and the address it listens on.
     proxy: Proxy? = none
     host: String = String()
+    // Whether the gate holds the players of the server that's going, and when it last looked
+    // whether the server is writing its core dump.
+    gate_held: bool = false
+    dump_looked: Instant? = none
 }
 
 impl Supervisor {
@@ -318,6 +322,7 @@ impl Supervisor {
         self.dump_seen = none
         self.killed = false
         self.mark = self.tail.len()
+        self.gate_held = false
         let (control, theirs) = match self.net.pair() {
             ok(p) => p,
             err(e) => {
@@ -376,6 +381,7 @@ impl Supervisor {
         self.errors = some(errors)
         self.started = some(unsafe { Instant.now() })
         self.started_ms = unsafe { Timestamp.now() }.unix_ms
+        self.gate_messages()
         return true
     }
 
@@ -415,10 +421,12 @@ impl Supervisor {
             self.pass_signals()
             self.reap_all()
             self.guard_hang()
+            self.gate_on_dump()
             if ended {
                 self.control = none
-                // A server that ended without saying it stops crashed (CAL-1041).
-                if self.exit_code == none and not self.stopping and not self.stop_asked {
+                // A server that ended without saying it stops crashed: the gate holds its
+                // players at once (CAL-1042).
+                if self.exit_code == none and not self.stopping and not self.stop_asked and not self.gate_held {
                     self.gate_died()
                 }
                 break
@@ -797,8 +805,16 @@ impl Supervisor {
         self.proxy = some(g)
     }
 
-    // A server ticked for the first time, and reads its channel: the gate offers it the clients
-    // waiting (CAL-1041).
+    // What the gate tells clients, as calcite.properties says now (CAL-1042).
+    fn gate_messages(mut self) {
+        var g = self.proxy.take() else return
+        g.held_message = if self.config.crash_messages { some(self.config.crash_message_held.copy()) } else { none }
+        g.rejoin_message = self.config.crash_message_rejoin.copy()
+        self.proxy = some(g)
+    }
+
+    // A server ticked for the first time: the gate offers it the clients waiting, and the ones it
+    // held through a crash, which it kept alive till then (CAL-1042).
     fn gate_up(mut self) {
         var g = self.proxy.take() else return
         g.server_up()
@@ -806,16 +822,40 @@ impl Supervisor {
         self.gate_tick()
     }
 
-    // The server crashed: the gate closes its players' connections, as they were before it
-    // (CAL-1041).
+    // The server crashed: the gate holds its players, telling them what calcite.properties says
+    // now (CAL-1042).
     fn gate_died(mut self) {
         var g = self.proxy.take() else return
+        self.gate_held = true
+        let now = settings()
+        g.held_message = if now.crash_messages { some(now.crash_message_held.copy()) } else { none }
+        g.rejoin_message = now.crash_message_rejoin.copy()
         g.server_died()
         self.proxy = some(g)
         self.gate_tick()
     }
 
-    // The gate's turn: offers, its lines to the server, and what it says, logged.
+    // A server writing its core dump, after a fatal signal or the hang guard's SIGQUIT, has had
+    // its threads stopped, and writes nothing more: the gate holds its players then, rather than
+    // after the dump, which can take longer than a client waits (CAL-1042). Looked at every 200 ms.
+    fn gate_on_dump(mut self) {
+        if self.proxy == none or self.gate_held or self.stopping or self.stop_asked {
+            return
+        }
+        if let at = self.dump_looked {
+            if ms_since(at) < 200 {
+                return
+            }
+        }
+        self.dump_looked = some(unsafe { Instant.now() })
+        if core_dumping(self.pid) {
+            self.say(Level.Warn, String("The server is writing its core dump, so its players are held now"))
+            self.gate_died()
+        }
+    }
+
+    // The gate's turn: keep-alives, resumes and offers, its lines to the server, and what it
+    // says, logged.
     fn gate_tick(mut self) {
         var g = self.proxy.take() else return
         g.tick()
@@ -846,11 +886,13 @@ impl Supervisor {
         _ = self.net.drain(2000)
     }
 
-    // Left stopped after a crash loop: the gate closes its connections and lets the port go for
-    // the parked supervisor to answer on.
+    // Left stopped after a crash loop: the gate tells everyone it held why, and lets the port go
+    // for the parked supervisor to answer on.
     fn gate_park(mut self) {
         var g = self.proxy.take() else return
-        g.close_all()
+        let n = self.crashes.len()
+        let minutes = self.config.crash_loop_minutes
+        g.send_all_away(self.config.crash_loop_message.replace("\{count\}", "{n}").replace("\{minutes\}", "{minutes}"))
         g.stop_listening()
         _ = self.net.drain(1000)
         g.forget_all()

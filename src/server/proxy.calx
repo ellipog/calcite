@@ -1,7 +1,10 @@
-/// The gate (CAL-1041): with `crash-guard` and `crash-keep-players` on, on Linux and
+/// The gate (CAL-1041, CAL-1042): with `crash-guard` and `crash-keep-players` on, on Linux and
 /// macOS, the supervisor holds the server's listening socket and every client's connection for as
-/// long as it runs, and passes each on to the server over a local socket, keeping what it needs to
-/// carry each connection on itself.
+/// long as it runs, and passes each on to the server over a local socket. A server that crashes
+/// takes none of them with it: the gate asks each client in play back to configuration, keeps it
+/// there with keep-alives while a new server starts, and hands it over, and the new server
+/// configures it again and logs it in from what was saved. Vanilla has nothing of the kind: a
+/// crash disconnects everyone.
 ///
 /// - **A new client.** The gate accepts it, gives it an ID and a random 16-byte token, and tells
 ///   the server on the supervisor's channel, `client ID TOKEN PEER`. The server connects to the
@@ -19,17 +22,21 @@
 ///   are where the outgoing cipher is, and a copy of what the client sends, decrypted, read as far
 ///   as where each packet ends, which is where the incoming cipher is and what of a packet has
 ///   arrived. Clients send little, so that's cheap. The gate never decrypts what the server sends.
-/// - **When the server dies**, its clients' connections are closed, as they were before the gate,
-///   but for those no server took yet, which wait for the next.
+/// - **When the server dies**, the gate drops what it has of a record that didn't come whole,
+///   so the client's stream ends where a packet does, and goes on from there itself.
 module server.proxy
 
 import protocol.codec.{Decoder, Encoder}
+import protocol.common.{ClientboundDisconnect, ClientboundKeepAlive, ServerboundKeepAlive}
 import protocol.configuration.{ServerboundFinishConfiguration}
+import protocol.frame.{FrameReader}
 import protocol.handshake.{ClientIntent, ClientIntention}
-import protocol.login.{ServerboundKey, ServerboundLoginAcknowledged}
-import protocol.play.{ServerboundConfigurationAcknowledged}
+import protocol.login.{ClientboundLoginDisconnect, ServerboundKey, ServerboundLoginAcknowledged}
+import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, ServerboundConfigurationAcknowledged}
 import protocol.state.{State}
+import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
+import chat.component.{Component}
 import std.bytes.{find_byte, from_hex, hex, put_u32_be, set_u32_be, u32_be}
 import std.crypto.{random_bytes}
 import std.net.{Conn, Event, Net}
@@ -51,6 +58,10 @@ pub const MOST_RECORD: usize = 8388608
 
 /// Where a `Data` record is split, at the next frame's end.
 pub const DATA_SPLIT: usize = 262144
+
+/// What a resume's blob starts with, and its format.
+pub const RESUME_MAGIC: str = "calcite-resume"
+pub const RESUME_FORMAT: i32 = 1
 
 /// A record: its length, the kind's byte and the body's, as 4 bytes big-endian, then the kind,
 /// then the body.
@@ -219,6 +230,62 @@ pub fn threshold_body(t: i32) -> List<u8> {
     return out
 }
 
+/// What a server needs to carry on a connection the gate held through a crash (CAL-1042): where
+/// each direction's stream is, as `Decoder.handed` and `Encoder.handed` write them, the bodies of
+/// the `Profile` and `Info` records the server that crashed sent, the handshake, and the
+/// client's address.
+pub struct Resume {
+    pub decoder: List<u8>
+    pub encoder: List<u8>
+    pub profile: List<u8>
+    pub information: List<u8>
+    pub protocol: i32
+    pub host: String
+    pub port: u16
+    pub transferred: bool
+    pub peer: String
+}
+
+impl Resume {
+    pub fn to_blob(self) -> List<u8> {
+        var w = Writer.new()
+        w.string(String(RESUME_MAGIC), 32)
+        w.i32(RESUME_FORMAT)
+        w.byte_array(self.decoder)
+        w.byte_array(self.encoder)
+        w.byte_array(self.profile)
+        w.byte_array(self.information)
+        w.i32(self.protocol)
+        w.string(self.host.copy(), 32767)
+        w.u16(self.port)
+        w.bool(self.transferred)
+        w.string(self.peer.copy(), 255)
+        return w.into_bytes()
+    }
+
+    pub fn from_blob(blob: own List<u8>) -> Resume ! DecodeError {
+        var r = Reader.new(blob)
+        let magic = try r.string(32)
+        if magic != RESUME_MAGIC {
+            fail DecodeError { message: "not a resume" }
+        }
+        let format = try r.i32()
+        if format != RESUME_FORMAT {
+            fail DecodeError { message: "resume format {format}" }
+        }
+        let decoder = try r.byte_array(16777216)
+        let encoder = try r.byte_array(256)
+        let profile = try r.byte_array(1048576)
+        let information = try r.byte_array(4096)
+        let protocol = try r.i32()
+        let host = try r.string(32767)
+        let port = try r.u16()
+        let transferred = try r.bool()
+        let peer = try r.string(255)
+        return Resume { decoder: decoder, encoder: encoder, profile: profile, information: information, protocol: protocol, host: host, port: port, transferred: transferred, peer: peer }
+    }
+}
+
 /// A packet's ID then its fields.
 pub fn packet_bytes<T: Wire + Packet>(p: T, state: State) -> List<u8> {
     var w = Writer.new()
@@ -243,6 +310,11 @@ pub struct Inbound {
     pub legacy: bool = false
     pub broken: bool = false
     started: bool = false
+    /// What came that the gate answers or watches for: status requests and pings, and keep-alive
+    /// answers in configuration.
+    pub status_requests: u32 = 0
+    pub pings: List<i64> = List<i64>()
+    pub keep_alives: List<i64> = List<i64>()
 }
 
 impl Inbound {
@@ -333,7 +405,16 @@ impl Inbound {
                 self.state = if i.intention == ClientIntent.Status { State.Status } else { State.Login }
                 self.intention = some(i)
             },
-            State.Status => {},
+            State.Status => {
+                if id == ServerboundStatusRequest.id(State.Status) {
+                    self.status_requests += 1
+                } else if id == ServerboundPingRequest.id(State.Status) {
+                    self.pings.push(match r.i64() {
+                        ok(v) => v,
+                        err(_) => 0,
+                    })
+                }
+            },
             State.Login => {
                 if id == ServerboundKey.id(State.Login) {
                     self.key_sent = true
@@ -344,6 +425,11 @@ impl Inbound {
             State.Configuration => {
                 if id == ServerboundFinishConfiguration.id(State.Configuration) {
                     self.state = State.Play
+                } else if id == ServerboundKeepAlive.id(State.Configuration) {
+                    self.keep_alives.push(match r.i64() {
+                        ok(v) => v,
+                        err(_) => 0,
+                    })
                 }
             },
             State.Play => {
@@ -425,6 +511,14 @@ pub enum Stage {
     Waiting
     /// A server has it.
     Bound
+    /// Asked back to configuration after a crash, till the client says it's there.
+    Acking
+    /// In configuration, kept alive, till a server takes it on.
+    Held
+    /// Offered to a new server, which is to connect for it.
+    Resuming
+    /// Answered by the gate itself, the server list's status while no server is up.
+    Answering
     /// Closing: what's queued goes, then it's closed.
     Closing
 }
@@ -438,6 +532,11 @@ pub struct Gated {
     pub server: Conn? = none
     /// What the client sent that's for a server that hasn't connected yet.
     pub waiting: List<u8> = List<u8>()
+    /// What was given to the server while it hadn't answered, to give the next if it dies before
+    /// it does, and whether that's all of it.
+    pub given: List<u8> = List<u8>()
+    pub replayable: bool = true
+    pub answered: bool = false
     pub records: Records
     pub out: Outbound = Outbound()
     pub inbound: Inbound
@@ -450,8 +549,14 @@ pub struct Gated {
     /// When it was last offered to a server, and when its stage last changed.
     pub asked_at: Instant? = none
     pub since: Instant
+    /// The keep-alive the gate sent it that it hasn't answered, and when the gate last sent one.
+    pub keep_alive: i64? = none
+    pub keep_alive_at: Instant? = none
     /// Whether the server said, as it closed it, to wait for the client to close.
     pub linger: bool = false
+    /// How many times it was held, and offered to a server since it was last bound.
+    pub tries: u32 = 0
+    pub resumes: u32 = 0
 }
 
 /// What the gate says of what it did, for the supervisor to log.
@@ -475,18 +580,48 @@ pub struct Proxy {
     pub lines: List<String> = List<String>()
     /// What the gate logs.
     pub said: List<Said> = List<Said>()
+    /// The server list's last status, which the gate answers with while no server's up.
+    status: String? = none
+    /// What clients are told: in the hotbar as they're held, where that's on, and as they're sent
+    /// away because they can't be held.
+    pub held_message: String? = none
+    pub rejoin_message: String
+    /// How many it held through the last crash, and when the crash was.
+    pub held_count: usize = 0
+    pub crashed_at: Instant? = none
+    // The next keep-alive challenge.
+    challenge: i64 = 1
 }
 
 /// How long a client offered to a server waits before it's offered again, in ms: a server in a
 /// hot restart may have read the line and dropped it.
 const ASK_AGAIN_MS: u64 = 2000
 
+/// How long a held client offered to a server that ticks waits for it before it's offered again,
+/// in ms: nothing's sent it meanwhile, so it's well under a client's 30 seconds.
+const RESUME_AGAIN_MS: u64 = 5000
+
+/// How long a client asked back to configuration has to say it's there, in ms.
+const ACK_MS: u64 = 20000
+
+/// How often a held client is sent a keep-alive, in ms, and how long a resume waits for the
+/// answer to one, as a stray answer would end the new server's connection.
+const KEEP_ALIVE_MS: u64 = 10000
+const KEEP_ALIVE_WAIT_MS: u64 = 5000
+
 /// How long a client whose server connection closed without a word, with the server still up,
 /// is kept before it's closed too, in ms.
 const ORPHAN_MS: u64 = 1000
 
+/// How many times a client is held, or offered to a server after it was held, before it's let go.
+const MOST_TRIES: u32 = 3
+
 /// How long a closed connection the server left to its client is waited on, in ms.
 const LINGER_MS: u64 = 5000
+
+/// How much of what a client sent is kept to give a new server, while the one it went to hasn't
+/// answered.
+const MOST_GIVEN: usize = 65536
 
 fn ms_since(t: Instant) -> u64 {
     return unsafe { Instant.now() }.nanos_since(t) / 1000000
@@ -507,7 +642,7 @@ impl Proxy {
                 fail "the local socket: {e}"
             },
         }
-        return Proxy { net: net, port: bound, local: name }
+        return Proxy { net: net, port: bound, local: name, rejoin_message: String("The server restarted. Join again.") }
     }
 
     /// Whether `e` was the gate's, handled.
@@ -607,12 +742,72 @@ impl Proxy {
         match g.stage {
             Stage.Bound => {
                 if let s = g.server {
-                    self.net.write(s, got)
+                    self.net.write(s, got.copy())
+                }
+                if not g.answered and g.replayable {
+                    if g.given.len() + got.len() > MOST_GIVEN {
+                        g.replayable = false
+                        g.given.clear()
+                    } else {
+                        g.given.extend(got)
+                    }
                 }
             },
-            Stage.Waiting => g.waiting.extend(got),
+            Stage.Waiting => {
+                g.waiting.extend(got)
+                // The server list's status, answered here while no server's up.
+                if not self.up and g.inbound.state == State.Status {
+                    g.stage = Stage.Answering
+                }
+            },
+            Stage.Resuming => g.waiting.extend(got),
             _ => {},
         }
+        self.gated[slot] = some(g)
+        self.look(slot)
+    }
+
+    // What the gate answers or watches for in what the client at `slot` sent.
+    fn look(mut self, slot: usize) {
+        var g = self.gated[slot].take() else return
+        if g.stage == Stage.Answering {
+            if g.inbound.legacy or g.inbound.broken {
+                self.net.close(g.client)
+                g.stage = Stage.Closing
+            } else {
+                while g.inbound.status_requests > 0 {
+                    g.inbound.status_requests -= 1
+                    match self.status.copy() {
+                        some(json) => self.write_packet(mut g, packet_bytes(ClientboundStatusResponse { json: json }, State.Status)),
+                        none => {
+                            self.net.close(g.client)
+                            g.stage = Stage.Closing
+                        },
+                    }
+                }
+                let pings = g.inbound.pings.copy()
+                for p in pings {
+                    self.write_packet(mut g, packet_bytes(ClientboundPongResponse { time: p }, State.Status))
+                    self.net.close(g.client)
+                    g.stage = Stage.Closing
+                }
+                g.inbound.pings.clear()
+            }
+        } else {
+            g.inbound.status_requests = 0
+            g.inbound.pings.clear()
+        }
+        if g.stage == Stage.Acking and g.inbound.state == State.Configuration {
+            g.stage = Stage.Held
+            g.phase = State.Configuration
+            g.since = unsafe { Instant.now() }
+        }
+        for k in g.inbound.keep_alives {
+            if g.keep_alive == some(k) {
+                g.keep_alive = none
+            }
+        }
+        g.inbound.keep_alives.clear()
         self.gated[slot] = some(g)
     }
 
@@ -662,12 +857,25 @@ impl Proxy {
         }
         var g = self.gated[slot].take() else return false
         var taken = false
-        if g.client == client and g.token == token and g.server == none and g.stage == Stage.Waiting {
+        if g.client == client and g.token == token and g.server == none and (g.stage == Stage.Waiting or g.stage == Stage.Resuming) {
             taken = true
             g.server = some(conn)
             if not g.waiting.is_empty() {
                 self.net.write(conn, g.waiting.copy())
+                if g.stage == Stage.Waiting and g.replayable {
+                    g.given = g.waiting.copy()
+                    if g.given.len() > MOST_GIVEN {
+                        g.replayable = false
+                        g.given.clear()
+                    }
+                }
                 g.waiting.clear()
+            }
+            if g.stage == Stage.Resuming {
+                // What came before the resume went to the gate, and was read there.
+                g.answered = true
+                g.replayable = false
+                g.resumes = 0
             }
             g.stage = Stage.Bound
             g.since = unsafe { Instant.now() }
@@ -689,12 +897,20 @@ impl Proxy {
             return
         }
         if kind == DATA {
+            if g.inbound.state == State.Status {
+                self.keep_status(body.copy())
+            }
             g.out.wrote(body)
             self.net.write(g.client, body)
+            g.answered = true
+            g.given.clear()
             g.clean = false
         } else if kind == CIPHER {
             g.out.start_encryption(body.copy())
             g.inbound.key(body)
+            self.gated[slot] = some(g)
+            self.look(slot)
+            return
         } else if kind == THRESHOLD and body.len() == 4 {
             let t = i32.wrap(u32_be(body, 0))
             g.out.threshold = if t < 0 { -1 } else { t }
@@ -702,6 +918,10 @@ impl Proxy {
         } else if kind == PHASE and body.len() == 1 {
             g.phase = phase_of(body[0])
             g.clean = true
+            // Back in play: what it went through before counts no more.
+            if g.phase == State.Play {
+                g.tries = 0
+            }
         } else if kind == PROFILE {
             g.profile = body
         } else if kind == INFO {
@@ -715,6 +935,20 @@ impl Proxy {
             }
         }
         self.gated[slot] = some(g)
+    }
+
+    // The status a server sent, kept to answer with while none is up.
+    fn keep_status(mut self, data: List<u8>) {
+        var frames = FrameReader.new()
+        frames.push(data)
+        while let ok(some(body)) = frames.next() {
+            var r = Reader.new(body)
+            if let ok(0) = r.varint() {
+                if let ok(p) = ClientboundStatusResponse.read(mut r) {
+                    self.status = some(p.json)
+                }
+            }
+        }
     }
 
     // The client closed: so does its server's connection.
@@ -761,10 +995,14 @@ impl Proxy {
         }
     }
 
-    /// The server's gone, crashed: the clients it had are closed, as they were before the gate;
-    /// those waiting for it wait for the next.
+    /// The server's gone, crashed: each client in play is asked back to configuration and held;
+    /// one that never heard from it is kept for the next; the rest are told to join again.
     pub fn server_died(mut self) {
         self.up = false
+        self.crashed_at = some(unsafe { Instant.now() })
+        var held: usize = 0
+        var sent_away: usize = 0
+        // Whatever's still to come from a server's connections is the dead server's.
         for slot in 0..self.locals.len() {
             if let (c, _, _) = self.locals[slot] {
                 self.net.close(c)
@@ -773,32 +1011,177 @@ impl Proxy {
         }
         for slot in 0..self.gated.len() {
             var g = self.gated[slot].take() else continue
+            g.server = none
+            g.records.clear()
             g.asked_at = none
-            if g.stage != Stage.Waiting {
-                g.server = none
+            match g.stage {
+                Stage.Waiting => {},
+                Stage.Resuming => {
+                    g.stage = Stage.Held
+                    g.waiting.clear()
+                },
+                Stage.Held => {},
+                Stage.Acking => {},
+                Stage.Answering => {},
+                Stage.Closing => {
+                    self.net.close(g.client)
+                },
+                Stage.Bound => {
+                    if self.lost_server(mut g) {
+                        held += 1
+                    } else if g.stage == Stage.Closing {
+                        sent_away += 1
+                    }
+                },
+            }
+            self.gated[slot] = some(g)
+        }
+        // The server list's status, answered here till a server's up.
+        for slot in 0..self.gated.len() {
+            var g = self.gated[slot].take() else continue
+            if g.stage == Stage.Waiting and g.inbound.state == State.Status {
+                g.stage = Stage.Answering
+            }
+            self.gated[slot] = some(g)
+            self.look(slot)
+        }
+        self.held_count = held
+        if held > 0 or sent_away > 0 {
+            let away = if sent_away > 0 { ", and told {sent_away} who were joining to join again" } else { String() }
+            self.said.push(Said.Info("Holding {held} players through the crash, in configuration till the server's back{away}"))
+        }
+    }
+
+    // A connection whose stream from the server ended without the server saying it closes it, as
+    // its process went, or as a hot restart's new process that had it died: one in play, or in a
+    // configuration nothing of which was sent, is held for a server to carry on, and true; one
+    // that never heard from the server is kept for the next as a new connection; the rest are
+    // told to join again, or closed where the gate can't say where their stream is.
+    fn lost_server(self, g: mut Gated) -> bool {
+        g.server = none
+        g.records.clear()
+        g.asked_at = none
+        if not g.answered and g.replayable {
+            // It never heard from the server: the next one is given what it sent.
+            var all = g.given.copy()
+            all.extend(g.waiting)
+            g.waiting = all
+            g.given.clear()
+            g.stage = Stage.Waiting
+            g.inbound = Inbound.new()
+            g.inbound.push(g.waiting.copy())
+            return false
+        }
+        g.tries += 1
+        if not g.inbound.sound() or g.tries > MOST_TRIES {
+            self.net.close(g.client)
+            g.stage = Stage.Closing
+            return false
+        }
+        if g.phase == State.Play {
+            self.hold(mut g)
+            return true
+        }
+        if g.phase == State.Configuration and g.clean {
+            // Configuration from the start, nothing of it sent: held as it is, once the client's
+            // there.
+            g.stage = if g.inbound.state == State.Configuration { Stage.Held } else { Stage.Acking }
+            g.since = unsafe { Instant.now() }
+            return true
+        }
+        self.send_away(mut g)
+        return false
+    }
+
+    // Asks a client in play back to configuration, after the hotbar message where that's on.
+    fn hold(self, g: mut Gated) {
+        if let m = self.held_message {
+            self.write_packet(mut g, packet_bytes(ClientboundSystemChat { content: Component.literal(m.copy()), overlay: true }, State.Play))
+        }
+        self.write_packet(mut g, packet_bytes(ClientboundStartConfiguration {}, State.Play))
+        g.phase = State.Configuration
+        g.clean = true
+        g.stage = Stage.Acking
+        g.since = unsafe { Instant.now() }
+    }
+
+    // Tells a client it can't be held why, in its state's disconnect, and closes it.
+    fn send_away(self, g: mut Gated) {
+        let reason = Component.literal(self.rejoin_message.copy())
+        if g.phase == State.Login {
+            self.write_packet(mut g, packet_bytes(ClientboundLoginDisconnect { reason_json: reason.to_json() }, State.Login))
+        } else if g.phase == State.Configuration {
+            self.write_packet(mut g, packet_bytes(ClientboundDisconnect { reason: reason }, State.Configuration))
+        } else if g.phase == State.Play {
+            self.write_packet(mut g, packet_bytes(ClientboundDisconnect { reason: reason }, State.Play))
+        }
+        self.net.close(g.client)
+        g.stage = Stage.Closing
+        g.since = unsafe { Instant.now() }
+    }
+
+    // Writes a packet of the gate's own to the client, carrying its stream on.
+    fn write_packet(self, g: mut Gated, packet: own List<u8>) {
+        if let bytes = g.out.encode(packet) {
+            self.net.write(g.client, bytes)
+        }
+    }
+
+    /// Everyone held or waiting is told `message` and closed, as the gate stops for a crash loop.
+    pub fn send_all_away(mut self, message: own String) {
+        let before = self.rejoin_message.copy()
+        self.rejoin_message = message
+        for slot in 0..self.gated.len() {
+            var g = self.gated[slot].take() else continue
+            if g.stage == Stage.Held or g.stage == Stage.Acking or g.stage == Stage.Resuming {
+                self.send_away(mut g)
+            } else {
                 self.net.close(g.client)
                 g.stage = Stage.Closing
             }
             self.gated[slot] = some(g)
         }
+        self.rejoin_message = before
     }
 
-    /// Everyone is closed, as the gate stops for a crash loop.
-    pub fn close_all(mut self) {
-        for slot in 0..self.gated.len() {
-            var g = self.gated[slot].take() else continue
-            self.net.close(g.client)
-            g.stage = Stage.Closing
-            self.gated[slot] = some(g)
-        }
-    }
-
-    /// Run often: clients offered again where a server didn't take them, those whose server let
-    /// them go without a word closed, and the stragglers closed.
+    /// Run often: keep-alives to those held, resumes offered once a server's up and each is
+    /// ready, clients offered again where a server didn't take them, and the stragglers closed.
     pub fn tick(mut self) {
         for slot in 0..self.gated.len() {
             var g = self.gated[slot].take() else continue
             match g.stage {
+                Stage.Held => {
+                    let due = match g.keep_alive_at {
+                        some(at) => ms_since(at) >= KEEP_ALIVE_MS,
+                        none => ms_since(g.since) >= KEEP_ALIVE_MS / 2,
+                    }
+                    let waited = match g.keep_alive_at {
+                        some(at) => ms_since(at) >= KEEP_ALIVE_WAIT_MS,
+                        none => true,
+                    }
+                    if self.up and (g.keep_alive == none or waited) {
+                        if g.resumes >= MOST_TRIES {
+                            // Offered and not taken, over and over: sent away.
+                            self.send_away(mut g)
+                            self.gated[slot] = some(g)
+                            continue
+                        }
+                        g.resumes += 1
+                        self.resume(mut g)
+                    } else if due and g.keep_alive == none {
+                        let k = self.challenge
+                        self.challenge += 1
+                        self.write_packet(mut g, packet_bytes(ClientboundKeepAlive { challenge: k }, State.Configuration))
+                        g.keep_alive = some(k)
+                        g.keep_alive_at = some(unsafe { Instant.now() })
+                    }
+                },
+                Stage.Acking => {
+                    if ms_since(g.since) >= ACK_MS {
+                        self.net.close(g.client)
+                        g.stage = Stage.Closing
+                    }
+                },
                 Stage.Waiting => {
                     if self.up {
                         let again = match g.asked_at {
@@ -812,10 +1195,25 @@ impl Proxy {
                         }
                     }
                 },
+                Stage.Resuming => {
+                    if self.up {
+                        if let at = g.asked_at {
+                            if ms_since(at) >= RESUME_AGAIN_MS {
+                                // Not taken: offered again as it is now.
+                                g.waiting.clear()
+                                self.resume(mut g)
+                            }
+                        }
+                    }
+                },
                 Stage.Bound => {
+                    // Its server connection closed without a word, and a server's still up: as
+                    // when a hot restart's new process that had it died, and the old server took
+                    // the server back. Held as through a crash, for the server that's up.
                     if g.server == none and self.up and ms_since(g.since) >= ORPHAN_MS {
-                        self.net.close(g.client)
-                        g.stage = Stage.Closing
+                        if self.lost_server(mut g) {
+                            self.said.push(Said.Info("Holding a player whose server connection ended, for the server that's up"))
+                        }
                     }
                 },
                 Stage.Closing => {
@@ -824,9 +1222,55 @@ impl Proxy {
                         g.linger = false
                     }
                 },
+                _ => {},
             }
             self.gated[slot] = some(g)
         }
+        // Once every client held through a crash is the new server's, it's said how long it took.
+        if let at = self.crashed_at {
+            let (_, held) = self.counts()
+            if held == 0 and self.up {
+                if self.held_count > 0 {
+                    self.said.push(Said.Info("The {self.held_count} players held through the crash are the new server's, {ms_since(at)} ms after it"))
+                }
+                self.crashed_at = none
+            }
+        }
+    }
+
+    // Offers a held client to the server that's up, with where its streams are.
+    fn resume(mut self, g: mut Gated) {
+        var protocol: i32 = 0
+        var host = String()
+        var port: u16 = 0
+        var transferred = false
+        if let i = g.inbound.intention {
+            protocol = i.protocol_version
+            host = i.host_name.copy()
+            port = i.port
+            transferred = i.intention == ClientIntent.Transfer
+        }
+        let resume = Resume { decoder: g.inbound.decoder.handed(), encoder: g.out.handed(), profile: g.profile.copy(), information: g.information.copy(), protocol: protocol, host: host, port: port, transferred: transferred, peer: g.peer.copy() }
+        g.token = random_bytes(16)
+        self.lines.push("resume {g.client.id()} {hex(g.token)} {hex(resume.to_blob())}")
+        g.stage = Stage.Resuming
+        g.asked_at = some(unsafe { Instant.now() })
+        g.keep_alive = none
+        g.keep_alive_at = none
+    }
+
+    /// How many clients the gate has, and how many of those it's holding.
+    pub fn counts(self) -> (usize, usize) {
+        var all: usize = 0
+        var held: usize = 0
+        for c in self.gated {
+            let g = c else continue
+            all += 1
+            if g.stage == Stage.Held or g.stage == Stage.Acking or g.stage == Stage.Resuming {
+                held += 1
+            }
+        }
+        return (all, held)
     }
 
     /// Forgets every client and server connection, as a parked supervisor's loop takes their
@@ -834,6 +1278,8 @@ impl Proxy {
     pub fn forget_all(mut self) {
         self.gated.clear()
         self.locals.clear()
+        self.held_count = 0
+        self.crashed_at = none
     }
 
     /// Stops listening on its port, as a crash loop leaves the server stopped.
@@ -856,10 +1302,11 @@ impl Proxy {
     }
 }
 
-/// A `client` line from the gate, as a server reads it: the client's ID, the token, and the
-/// client's address.
+/// A `client` or `resume` line from the gate, as a server reads it: the client's ID, the token,
+/// and the client's address, or what it's to carry on.
 pub enum Offer {
     Client { id: u32, token: List<u8>, peer: String }
+    Resume { id: u32, token: List<u8>, blob: List<u8> }
 }
 
 /// The offer a line from the gate makes, or none for any other line.
@@ -870,6 +1317,12 @@ pub fn offer_of(line: String) -> Offer? {
         let token = from_hex(words[2]) else return none
         let peer = if words.len() >= 5 { "{words[3]} {words[4]}" } else { String("-") }
         return some(Offer.Client { id: id, token: token, peer: peer })
+    }
+    if words.len() == 4 and words[0] == "resume" {
+        let id = u32.parse(words[1]) else return none
+        let token = from_hex(words[2]) else return none
+        let blob = from_hex(words[3]) else return none
+        return some(Offer.Resume { id: id, token: token, blob: blob })
     }
     return none
 }

@@ -1,9 +1,10 @@
-/// Checks the gate (CAL-1041): records read the same however the stream is split; the gate's copy
-/// of what a client sends finds the client's state as it changes, decrypted from the key the server
-/// sends late, at every split; the register the gate keeps carries the server's stream on,
-/// compressed and encrypted, so a client would read packets of the gate's own after the server's;
-/// the gate's lines; and a client through the gate, logged in, encrypted and compressed, closed
-/// as the server dies.
+/// Checks the gate (CAL-1041, CAL-1042): records read the same however the stream is split; the
+/// gate's copy of what a client sends finds the client's state as it changes, decrypted from the
+/// key the server sends late, at every split; the register the gate keeps carries the server's
+/// stream on, compressed and encrypted, so a client reads the gate's own packets after the
+/// server's; a resume's blob and the gate's lines through and back; and a client through the
+/// gate: logged in, encrypted and compressed, the server killed, asked back to configuration and
+/// held, then carried on by a new server, a frame it had half sent finished there.
 module test.proxy
 
 import auth.profile.{GameProfile}
@@ -18,7 +19,7 @@ import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, Serv
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
 import chat.component.{Component}
-import server.proxy.{CIPHER, DATA, Enveloped, Inbound, Offer, Outbound, PHASE, PROFILE, Proxy, Records, THRESHOLD, gate_hello, offer_of, packet_bytes, phase_byte, split_offers, threshold_body}
+import server.proxy.{CIPHER, DATA, Enveloped, Inbound, Offer, Outbound, PHASE, PROFILE, Proxy, Records, Resume, THRESHOLD, gate_hello, offer_of, packet_bytes, phase_byte, split_offers, threshold_body}
 import std.crypto.{random_bytes}
 import std.net.{Conn, Event, Net}
 import std.time.{Instant}
@@ -152,7 +153,7 @@ fn inbound() {
         } else {
             check("{i.state}", String("Configuration"), "the state, the key given at {cut}")
         }
-        check("{i.sound()}", String("true"), "the gate's copy at {cut}")
+        check("{i.sound()} {i.keep_alives}", String("true [41]"), "the gate's copy at {cut}")
     }
 }
 
@@ -205,15 +206,24 @@ fn outbound() {
     }
 }
 
-// The gate's lines.
+// A resume's blob and the gate's lines through and back.
 fn lines() {
+    let r = Resume { decoder: [1, 2], encoder: [3], profile: [4, 5, 6], information: [7], protocol: 775, host: "play.example", port: 25566, transferred: true, peer: "10.0.0.2 51234" }
+    let back = Resume.from_blob(r.to_blob())!
+    check("{back.decoder} {back.encoder} {back.profile} {back.information} {back.protocol} {back.host} {back.port} {back.transferred} {back.peer}", String("[1, 2] [3] [4, 5, 6] [7] 775 play.example 25566 true 10.0.0.2 51234"), "the resume")
+    var junk = r.to_blob()
+    junk[2] = 0
+    match Resume.from_blob(junk) {
+        err(_) => {},
+        _ => panic("junk read as a resume"),
+    }
     match offer_of(String("client 7 000102030405060708090a0b0c0d0e0f ::1 4000")) {
         some(Offer.Client { id, token, peer }) => check("{id} {token.len()} {peer}", String("7 16 ::1 4000"), "a client line"),
         _ => panic("a client line didn't read"),
     }
     check("{offer_of(String("client x 00 -")) == none}", String("true"), "a bad client line")
     // Offers taken out of the holder's lines, its signals and a line not yet whole left.
-    var buf = "signal user2\nclient 1 00 - \nclient 2 01 - \nsignal terminate\nsig".to_bytes()
+    var buf = "signal user2\nclient 1 00 - \nresume 2 01 0203\nsignal terminate\nsig".to_bytes()
     let offers = split_offers(mut buf)
     check("{offers.len()} {String.from_utf8(buf) ?? String()}", String("2 signal user2\nsignal terminate\nsig"), "offers split from the holder's lines")
 }
@@ -360,25 +370,49 @@ fn through() {
     run.pump(150)
     check("{run.got}", "[{ClientboundLoginCompression.id(State.Login)}, {ClientboundLoginFinished.id(State.Login)}, {ClientboundFinishConfiguration.id(State.Configuration)}, {ClientboundSystemChat.id(State.Play)}]", "the client's login, configuration and play")
     server.take(other, State.Configuration)
-    // The server dies: the client's connection is closed, as it was before the gate.
+    // The server dies, with half a record sent.
+    other.write(conn, [0u8, 0, 1, 0, DATA, 1, 2])
+    run.pump(50)
     other.close(conn)
     run.gate.server_died()
-    var closed = false
-    let began = unsafe { Instant.now() }
-    var events = List<Event>()
-    while not closed and unsafe { Instant.now() }.nanos_since(began) < 2000000000 {
-        run.gate.net.poll(5, mut events)
-        for e in events {
-            _ = run.gate.handle(e)
-        }
-        run.other.poll(5, mut events)
-        for e in events {
-            if e == Event.Closed(run.client) {
-                closed = true
-            }
-        }
+    run.got.clear()
+    run.pump(150)
+    check("{run.got}", "[{ClientboundStartConfiguration.id(State.Play)}]", "asked back to configuration")
+    run.send(packet_bytes(ServerboundConfigurationAcknowledged {}, State.Play))
+    run.pump(100)
+    check("{run.gate.counts()}", String("(1, 1)"), "held")
+    // Half a keep-alive answer, before a new server.
+    let half = run.codec.encode(packet_bytes(ServerboundKeepAlive { challenge: 77 }, State.Configuration))!
+    run.other.write(run.client, half[..2])
+    run.pump(100)
+    run.gate.server_up()
+    run.gate.tick()
+    var resumed: Offer? = none
+    for line in run.gate.lines {
+        resumed = offer_of(line.copy())
     }
-    check("{closed}", String("true"), "the client closed as the server died")
+    run.gate.lines.clear()
+    let (rid, rtoken, blob) = match resumed {
+        some(Offer.Resume { id: i, token: t, blob: b }) => (i, t, b),
+        _ => panic("the gate offered no resume"),
+    }
+    let resume = Resume.from_blob(blob)!
+    var pr = Reader.new(resume.profile.copy())
+    check(GameProfile.read(mut pr)!.name, String("Alice"), "the profile carried")
+    let conn2 = other.connect_local(run.gate.local.copy())!
+    other.write(conn2, gate_hello(rid, rtoken))
+    var server2 = Server { conn: conn2, decoder: Decoder.from_handed(resume.decoder.copy()) ?? panic("the decoder"), encoder: Encoder.from_handed(resume.encoder.copy()) ?? panic("the encoder") }
+    server2.data(other, packet_bytes(ClientboundKeepAlive { challenge: 5 }, State.Configuration))
+    server2.data(other, packet_bytes(ClientboundSystemChat { content: Component.literal(long_text(500)), overlay: false }, State.Play))
+    run.pump(100)
+    run.other.write(run.client, half[2..])
+    run.pump(100)
+    run.send(packet_bytes(ServerboundKeepAlive { challenge: 5 }, State.Configuration))
+    run.pump(100)
+    check("{run.got}", "[{ClientboundStartConfiguration.id(State.Play)}, {ClientboundKeepAlive.id(State.Configuration)}, {ClientboundSystemChat.id(State.Play)}]", "the client reads the new server")
+    server2.take(other, State.Configuration)
+    check("{server2.keep_alives}", String("[77, 5]"), "the new server reads the client, the half-sent frame finished")
+    check("{run.gate.counts()}", String("(1, 0)"), "carried on")
 }
 
 fn main() {

@@ -85,7 +85,7 @@ import server.pregen.{Choice, Run, Shape, Task as PregenTask, blocks, saved_data
 import server.management.{Job, ToManagement}
 import server.rpc.{Admin, IpBan, Operator, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, restarting, seal, secret_at, token_for, transfer_host, unsigned}
-import server.proxy.{INFO, Offer, PHASE, PROFILE, gate_hello, phase_byte}
+import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte}
 import server.sending.{Outbox, Sending, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter}
@@ -3453,8 +3453,9 @@ impl Network {
         return self.hot.gate != none
     }
 
-    /// A client the gate offers, at `now` (CAL-1041): the server connects to the gate's local socket
-    /// for it and says which it is, and the gate passes the client on.
+    /// A client the gate offers, new or held through a crash, at `now` (CAL-1041, CAL-1042): the
+    /// server connects to the gate's local socket for it and says which it is, and the gate
+    /// passes the client on.
     pub fn gate_offer(mut self, offer: own Offer, now: u64) {
         let name = self.hot.gate.copy() else return
         let c = match self.link.connect_local(name) {
@@ -3469,8 +3470,62 @@ impl Network {
                 self.link.write(c, gate_hello(id, token))
                 self.take_connection(c, peer_address(peer), Outbox.through_gate(), now)
             },
+            Offer.Resume { id, token, blob } => {
+                let resume = match Resume.from_blob(blob) {
+                    ok(r) => r,
+                    err(e) => {
+                        self.logs.push(Entry.warn("A client held through a crash can't be carried on: {e.message}"))
+                        self.link.close(c)
+                        return
+                    },
+                }
+                self.link.write(c, gate_hello(id, token))
+                if not self.resume_held(c, resume, now) {
+                    self.link.close(c)
+                }
+            },
         }
         self.link.flush()
+    }
+
+    // A client the gate held through a crash, in configuration, on the connection `c` to the
+    // gate (CAL-1042): carried on where the gate left its streams, configured as a login is, and
+    // joined without a word where what was saved of them puts them. False where it can't be.
+    fn resume_held(mut self, c: Conn, resume: own Resume, now: u64) -> bool {
+        let decoder = Decoder.from_handed(resume.decoder.copy()) else return false
+        var out = Outbox.from_handed(resume.encoder.copy()) else return false
+        out.set_gated(true)
+        var pr = Reader.new(resume.profile.copy())
+        let profile = match GameProfile.read(mut pr) {
+            ok(p) => p,
+            err(_) => return false,
+        }
+        var ir = Reader.new(resume.information.copy())
+        let information = match ClientInformation.read(mut ir) {
+            ok(i) => i,
+            err(_) => ClientInformation.default(),
+        }
+        self.take_connection(c, peer_address(resume.peer.copy()), out, now)
+        let slot = c.slot()
+        var con = self.connections[slot].take() else return false
+        con.codec = decoder
+        con.started = true
+        con.phase = Phase.Configuration
+        con.outbound = State.Configuration
+        con.login = LoginState.Accepted
+        con.name = some(profile.name.copy())
+        con.profile = some(profile.copy())
+        con.information = information
+        con.transferred = resume.transferred
+        con.rejoin.host = resume.host.copy()
+        con.rejoin.port = resume.port
+        // Back where they were, as a hot restart's players come back, with no word to anyone.
+        con.rejoin.carried = true
+        self.logs.push(Entry.info("{profile.name} is carried on through the crash").calcite(Look.Quiet))
+        self.configure(mut con, now)
+        self.list(mut con)
+        self.connections[slot] = some(con)
+        return true
     }
 
     // Queues the gate's records that follow the packet just queued for `con` (CAL-1041): the
@@ -3494,7 +3549,8 @@ impl Network {
         }
     }
 
-    // Tells the gate what the client said of itself (CAL-1041).
+    // Tells the gate what the client said of itself (CAL-1041), which a server that carries it
+    // on after a crash goes on with.
     fn gate_information(mut self, con: mut Connection) {
         if not con.out.is_gated() {
             return

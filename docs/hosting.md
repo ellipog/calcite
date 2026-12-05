@@ -60,9 +60,9 @@ Hot restarts need Linux or macOS, and are tested on Linux. On Windows, and when 
 
 If the child says it can't run on, or doesn't say it's ready in time, or exits first, or can't be started, the old server kills it, takes its world lock back and runs on with every player still connected. The console says why on a line starting `**** RESTART FAILED`, and players see "Restart failed, the server runs on". In time means within `restart-timeout` seconds of the save being done, and never more than 27 seconds after the clients were last told the time, so they don't time out.
 
-If the child ends, or doesn't say it's running within 60 seconds, after it was told to go, the old server takes the server back: it kills the child, takes the world lock back, listens again and starts RCON and the query listener again. The management server stays off until the next restart. The players' connections had already gone on in the child, and the old server can't carry on from there, so they're closed and the players can join again at once. The console says why on a line starting `**** RESTART FAILED after the new process took over`.
+If the child ends, or doesn't say it's running within 60 seconds, after it was told to go, the old server takes the server back: it kills the child, takes the world lock back, listens again and starts RCON and the query listener again. The management server stays off until the next restart. The players' connections had already gone on in the child, and the old server can't carry on from there, so they're closed and the players can join again at once. With the supervisor holding the connections ([Players through a crash](#players-through-a-crash)), they aren't closed: it holds the players as through a crash, and the old server configures them again and logs them in. The console says why on a line starting `**** RESTART FAILED after the new process took over`.
 
-After the old server lets go, it either exits or, if it is the process that whatever started Calcite is waiting on, becomes a holder (below). The new process goes on writing the same `logs/latest.log`. A new build that crashes after it has said it's running disconnects its players as any crash would.
+After the old server lets go, it either exits or, if it is the process that whatever started Calcite is waiting on, becomes a holder (below). The new process goes on writing the same `logs/latest.log`. A new build that crashes after it has said it's running is a crash like any other: see [Players through a crash](#players-through-a-crash).
 
 ### How long it takes
 
@@ -310,7 +310,7 @@ A crash is the server ending without `stop` or a stop signal: a panic, an abort,
 2. logs `**** The server crashed (<how>). The crash report is at <path>`, with how many crashes that makes;
 3. starts the server again. The new server logs that it was started after a crash, and where the report is.
 
-Players are disconnected by the crash and can join again as soon as the server is back. They aren't told why unless `crash-messages=true`: then each player who joins in the 2 minutes after the restart gets `crash-message-back` in chat. A crash while the server is stopping isn't followed by a start. The supervisor writes the report and ends with status 1.
+Players stay connected through it: see [Players through a crash](#players-through-a-crash). With `crash-keep-players=false` they're disconnected and can join again as soon as the server is back, and with `crash-messages=true` each player who joins in the 2 minutes after the restart gets `crash-message-back` in chat. A crash while the server is stopping isn't followed by a start. The supervisor writes the report and ends with status 1.
 
 The world is as the server last saved it: see [What a crash loses](#what-a-crash-loses).
 
@@ -337,7 +337,34 @@ It costs little. With 8 players walking with view distance 10, the supervisor us
 
 Hot restarts go through the supervisor too: the old server hands the new one its local connections, as it handed sockets before. A client that stops reading during one has what the server sends it wait in the supervisor rather than in the server. If the new process refuses the handoff, the players are sent back through the supervisor's port by transfer, or told to join again.
 
-`crash-keep-players=false` has the server listen on the port itself. It's also off while the server records its inputs (`record-inputs`), and wherever `crash-guard` is off.
+`crash-keep-players=false` has the server listen on the port itself, and a crash disconnects everyone. It's also off while the server records its inputs (`record-inputs`), and wherever `crash-guard` is off.
+
+### Players through a crash
+
+Because the supervisor holds the connections, a crash takes nobody's with it. Vanilla can't do this: a crash disconnects everyone. When the server crashes, the supervisor:
+
+1. asks each player in play back to configuration, the way a server does to send new registries. The client shows its "Reconfiguring" screen, clears its world and keeps its chat. A server that's writing a core dump has its players held as soon as the dump starts, not after it;
+2. keeps those clients alive with keep-alives while it writes the report and starts the server again, as long as that takes;
+3. once the new server has ticked, hands it each one. The new server configures them again and logs them in from their saved data, without join or leave messages.
+
+Players see a loading screen for about as long as the server takes to start, then they're back in the world where the server last saved them. With `crash-messages=true` they also see `crash-message-held` over the hotbar as they're held, and `crash-message-back` in chat once they're back. Measured with two players in a flat world, they were back in play 0.8 seconds after a kill -9, 1.3 seconds after a panic and 2.2 seconds after an abort. A hang takes longer, as the hang guard's SIGQUIT has the system write a core dump first: 23 to 53 seconds here, on a busy machine, with a keep-alive every 10 seconds meanwhile.
+
+Some connections can't be held, because the client is partway into something that can't be restarted:
+
+| Connection | What happens |
+| --- | --- |
+| In play | Held, then logged in again |
+| Logging in or configuring, the server hasn't answered yet | Handed to the new server as a new connection |
+| Logging in or configuring, the server has answered | Told `crash-message-rejoin` and closed. The player can join again at once |
+| Server list ping | Answered from the last status the server sent while no server is up |
+| Connecting while no server is up | Waits, on the client's login screen, until the server is up |
+
+If the server crashes `crash-loop-limit` times and is left stopped, everyone held is told `crash-loop-message` and disconnected. A player held through 3 crashes without getting back into play is let go.
+
+A hang also counts as a crash. The hang guard kills a hung server after `crash-hang-seconds`, 25 by default. Clients have heard nothing from the server for that long, and give up after 30 seconds, so keep it below 28.
+
+If a hot restart's new process dies after it took the players over, the supervisor holds them the same way, and the old server, which takes the server back, configures them again and logs them in.
+
 
 ### Crash loops
 
@@ -365,7 +392,9 @@ In calcite.properties, read when the server starts and again before each start a
 | `crash-messages` | `false` | Tells each player who joins in the 2 minutes after a crash restart, or a hang's, that the server restarted after a crash |
 | `crash-message-back` | `The server restarted after a crash.` | What `crash-messages` tells them |
 | `crash-loop-message` | `The server crashed {count} times in {minutes} minutes and has stopped. The crash reports are in crash-reports/.` | What the server list and logins say while the server is left stopped. `{count}` and `{minutes}` are filled in |
-| `crash-keep-players` | `true` | The supervisor holds the port and the players' connections ([above](#the-supervisor-holds-the-connections)). Read only when the process starts |
+| `crash-keep-players` | `true` | The supervisor holds the port and the players' connections, and keeps players through a crash ([above](#players-through-a-crash)). Read only when the process starts |
+| `crash-message-held` | `Back in a moment` | With `crash-messages`, what players see over the hotbar as they're held through a crash |
+| `crash-message-rejoin` | `The server restarted. Join again.` | What a player who was still joining when the server crashed is told. Always shown |
 
 ### Docker and systemd
 

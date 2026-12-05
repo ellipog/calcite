@@ -74,6 +74,7 @@ import protocol.status.{ClientboundStatusResponse, ServerboundStatusRequest}
 import std.fs.{list, remove_file}
 import std.time.{Instant, Timestamp}
 import storage.world.{read_gzipped}
+import storage.check.{check_world}
 import std.process.{exit}
 
 const PORT: u16 = 25645
@@ -434,13 +435,15 @@ impl Player {
                         self.state = State.Configuration
                         let info = ClientInformation { language: "en_us", view_distance: 8, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
                         self.send(net, packet(ServerboundClientInformation { information: info }, State.Configuration))
-                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.3" }] }, State.Configuration))
                     } else if name == "login_disconnect" {
                         self.kicked = some("turned away at login: {ClientboundLoginDisconnect.read(mut r)!.reason_json}")
                     }
                 },
                 State.Configuration => {
-                    if name == "finish_configuration" {
+                    // The packs it has, when the server asks, as a vanilla client answers.
+                    if name == "select_known_packs" {
+                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.3" }] }, State.Configuration))
+                    } else if name == "finish_configuration" {
                         self.send(net, packet(ServerboundFinishConfiguration {}, State.Configuration))
                         self.state = State.Play
                         self.configurations += 1
@@ -493,7 +496,6 @@ impl Player {
                         self.state = State.Configuration
                         self.placed = false
                         self.walking = false
-                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.3" }] }, State.Configuration))
                     } else if name == "set_chunk_cache_radius" {
                         self.radius = r.varint()!
                     } else if name == "change_difficulty" {
@@ -1461,7 +1463,25 @@ fn rollback_server(program: String, discovery: String, dir: String) {
         once(world.copy(), "die=go:{kind}")
         let from = k.lines.len()
         k.enter(String("restart"))
+        let logins = k.players[who].logins.len()
         k.expect_since(from, "RESTART FAILED after the new process took over")
+        if k.count("Players connect through the supervisor") > 0 {
+            // Behind the gate, whose stream to Frank's client goes on, he's held as through a
+            // crash and the server that ran on configures him again (CAL-1042).
+            k.expect_since(from, "Holding a player whose server connection ended")
+            let began = k.now()
+            while k.players[who].logins.len() <= logins or not k.players[who].placed {
+                if k.now() - began >= WAIT_MS {
+                    k.abort("Frank wasn't carried on by the server that ran on after the {kind}")
+                }
+                k.all_in("as the gate held him")
+                k.pump(20)
+            }
+            k.pump(2000)
+            k.all_in("after the server that ran on took him")
+            println("after go, {kind}: the server ran on, and the gate held Frank and handed him to it, configured again")
+            continue
+        }
         k.pump(3000)
         if not k.players[who].closed and k.players[who].kicked == none {
             k.abort("Frank's connection, whose stream went on in the new process, wasn't closed after it died")
@@ -1642,8 +1662,9 @@ fn status_of(port: u16) -> String? {
 
 // The crash guard (CAL-1038): the process started is a supervisor that runs the server as a
 // process of its own. A panic, an abort, a kill -9 and a hang of the server each bring it back
-// by itself, with a crash report in vanilla's layout that says what happened, and Gina, whom each
-// crash disconnects, joins it again. `stop` ends the supervisor with status 0. Then a server that
+// by itself, with a crash report in vanilla's layout that says what happened, and Gina and Hal stay
+// connected through each: the gate asks them back to configuration, holds them, and the new server
+// configures them again and logs them in, Hal where the last save had him (CAL-1042). `stop` ends the supervisor with status 0. Then a server that
 // panics as soon as it ticks, each time: after 3 crashes the supervisor leaves it stopped, writes
 // the list of reports, and answers the server list and a login with why; SIGUSR2 starts it
 // again, and SIGTERM, once it's stopped again, ends the supervisor with status 1.
@@ -1654,14 +1675,36 @@ fn crash_server(program: String, discovery: String, dir: String) {
     var k = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
     k.expect("Done (")
     let supervisor = k.server.id()
-    var who = k.connect("Gina", false)
-    k.expect("Gina joined the game")
+    let joining = k.lines.len()
+    let gina = k.connect("Gina", false)
+    let hal = k.connect("Hal", false)
+    k.expect_since(joining, "Gina joined the game")
+    k.expect_since(joining, "Hal joined the game")
     // The details a crash report has come every 5 seconds.
     k.pump(5500)
-    k.all_in("as she joined")
+    k.all_in("as they joined")
+    let level = path.join(world.copy(), "world")
     for kind in ["panic", "abort", "kill", "hang"] {
+        // Hal walks, the world's saved, and he walks on: the crash takes him back to the save.
+        k.players[hal].walking = true
+        k.pump(1000)
+        let saving = k.lines.len()
+        k.enter(String("save-all flush"))
+        k.expect_since(saving, "Saved the game")
+        k.pump(1000)
         let pid = first_child(supervisor) ?? k.abort(String("the supervisor runs no server"))
         let before = reports(world.copy())
+        var logins = List<usize>()
+        var configured = List<u64>()
+        var chunks = List<u64>()
+        var told = List<usize>()
+        for i in [gina, hal] {
+            logins.push(k.players[i].logins.len())
+            configured.push(k.players[i].configurations)
+            chunks.push(k.players[i].chunks)
+            told.push(k.players[i].system.len())
+            k.players[i].gap = 0
+        }
         let from = k.lines.len()
         let began = k.now()
         if kind == "kill" {
@@ -1671,19 +1714,59 @@ fn crash_server(program: String, discovery: String, dir: String) {
         } else {
             put(path.join(world.copy(), "crash-test-now.txt"), "{kind}\n")
         }
+        k.expect_since(from, "Holding 2 players through the crash")
         k.expect_since(from, "This crash report has been saved to")
         k.expect_since(from, "Starting the server again")
         k.expect_since(from, "Done (")
-        let back = k.now() - began
         k.expect_since(from, "so it was started again")
+        // Both stay connected, are configured again and logged in by the new server.
+        loop {
+            var all = true
+            for n in 0usize..2 {
+                let i = [gina, hal][n]
+                if k.players[i].logins.len() <= logins[n] or not k.players[i].placed {
+                    all = false
+                }
+            }
+            if all {
+                break
+            }
+            if k.now() - began >= WAIT_MS {
+                k.abort("the players weren't back in play after the {kind}")
+            }
+            k.all_in("through the crash")
+            k.pump(20)
+        }
+        let back = k.now() - began
+        k.expect_since(from, "players held through the crash are the new server's")
+        k.pump(1500)
+        k.all_in("through the crash")
         if first_child(supervisor) == some(pid) {
             k.abort("the server's process {pid} is still the supervisor's after the {kind}")
+        }
+        var gap: u64 = 0
+        for n in 0usize..2 {
+            let i = [gina, hal][n]
+            let p = k.players[i].copy()
+            if p.logins.len() != logins[n] + 1 or p.configurations != configured[n] + 1 {
+                k.abort("{p.name} was logged in {p.logins.len() - logins[n]} times and configured {p.configurations - configured[n]} times through the {kind}, not once each")
+            }
+            if p.chunks <= chunks[n] {
+                k.abort("{p.name} wasn't sent the world again after the {kind}")
+            }
+            gap = gap.max(p.gap)
+        }
+        // Hal is where the save had him, not where he walked to after it.
+        let (saved, _) = saved_place(level.copy(), id_of(String("Hal"))) ?? k.abort(String("Hal's data wasn't saved"))
+        let h = k.players[hal].copy()
+        if (h.x - saved.0).abs() > 0.01 or (h.y - saved.1).abs() > 0.01 or (h.z - saved.2).abs() > 0.01 {
+            k.abort("Hal is at {h.x} {h.y} {h.z} after the {kind}, and was saved at {saved.0} {saved.1} {saved.2}")
         }
         let report = match new_report(world.copy(), before) {
             ok(t) => t,
             err(e) => k.abort("after the {kind}: {e}"),
         }
-        var wanted: List<String> = ["Process ID: {pid}", String("Player Count: 1 / 20"), String("-- System Details --"), String("Minecraft Version: "), String("---- Minecraft Crash Report ----")]
+        var wanted: List<String> = ["Process ID: {pid}", String("Player Count: 2 / 20"), String("-- System Details --"), String("Minecraft Version: "), String("---- Minecraft Crash Report ----")]
         if kind == "panic" {
             wanted.extend([String("Description: Exception in server tick loop"), String("calx.Panic: the check's panic"), String("-- Head --\nThread: Server thread\nStacktrace:\n\tat server.restart."), String("Panic location: "), String("restart.calx:")])
         } else if kind == "abort" {
@@ -1700,27 +1783,25 @@ fn crash_server(program: String, discovery: String, dir: String) {
                 k.abort("the {kind}'s crash report hasn't `{w}`:\n{report}")
             }
         }
-        // Gina was disconnected by the crash, and joins the new server.
-        k.pump(500)
-        if not k.players[who].closed and k.players[who].kicked == none {
-            k.abort("Gina's connection outlived the {kind}")
-        }
-        k.players[who].gone = true
-        who = k.connect("Gina", false)
-        k.expect_since(from, "Gina joined the game")
-        k.pump(5500)
-        k.all_in("as she joined again")
-        // `crash-messages`, on till the hang, tells her in chat in its own words; off, nothing.
-        var notified = false
-        for s in k.players[who].system {
+        // `crash-messages`, on till the hang, shows the hotbar's message as the gate holds them,
+        // and tells them in chat in its own words once they're back; off, nothing.
+        var held_told = false
+        var back_told = false
+        let gs = k.players[gina].system.copy()
+        for s in gs[told[0]..] {
+            if s.contains("Back in a moment") {
+                held_told = true
+            }
             if s.contains("Back after a crash, check") {
-                notified = true
+                back_told = true
             }
         }
-        if notified != (kind != "hang") {
-            k.abort("Gina was told of the crash restart: {notified}, after the {kind}")
+        if held_told != (kind != "hang") or back_told != (kind != "hang") {
+            k.abort("Gina was told she was held: {held_told}, and back: {back_told}, after the {kind}")
         }
-        println("crash, {kind}: the server came back by itself {back} ms after it, with a crash report that says so, and Gina joined it again, told of it in chat: {notified}")
+        println("crash, {kind}: both players stayed connected, configured again and back in play {back} ms after it, the longest without a packet {gap} ms, Hal where the save had him, with a crash report that says so; told of it: {held_told}")
+        // The details the next crash report has, with both players, come every 5 seconds.
+        k.pump(5500)
         if kind == "kill" {
             crash_settings(world.copy(), "crash-loop-limit=10\ncrash-hang-seconds=4\n")
         }
@@ -1731,6 +1812,12 @@ fn crash_server(program: String, discovery: String, dir: String) {
         die("hot_restart: the supervisor ended with {ended.status} after `stop`")
     }
     println("crash, stop: the supervisor ended with status 0")
+    // Every file of the world reads, after the four crashes and the stop.
+    let checked = check_world(level.copy())
+    if not checked.clean() {
+        die("hot_restart: the world's files after the crashes:\n{checked.lines().join("\n")}")
+    }
+    println("crash, files: all {checked.files} of the world's files read, {checked.chunks} chunks")
 
     // A server that panics as soon as it ticks, each time it starts: 3 crashes, the default, and
     // it's left stopped.
