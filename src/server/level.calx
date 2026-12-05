@@ -5224,10 +5224,11 @@ impl Level {
 
     /// `HopperBlockEntity.suckInItems` of the hopper minecart `cart`, its block place x, y, z, from
     /// the container block above that, with `w`, what hoppers reach of the level's entities, the
-    /// cart among them (CAL-388): `w` back, as the pull left it, where the cart's among them, and
-    /// whether it took something in, as `suckInItems` says (CAL-700).
-    pub fn cart_pulls(mut self, x: i32, y: i32, z: i32, cart: i32, w: own HopperWorld) -> (HopperWorld?, bool) {
-        let shared = self.env.copy() else return (none, false)
+    /// cart among them (CAL-388): `w` back, as the pull left it, where the cart's among them;
+    /// whether there was a container to pull from, `getSourceContainer` (CAL-1021); and whether it
+    /// took something in, as `suckInItems` says (CAL-700).
+    pub fn cart_pulls(mut self, x: i32, y: i32, z: i32, cart: i32, w: own HopperWorld) -> (HopperWorld?, bool, bool) {
+        let shared = self.env.copy() else return (none, false, false)
         let Env { facts: f, .. } = shared.value
         var k: usize? = none
         for (n, b) in w.boxes.enumerate() {
@@ -5235,16 +5236,20 @@ impl Level {
                 k = some(n)
             }
         }
-        let at = k else return (none, false)
+        let at = k else return (none, false, false)
         self.hopper_world = some(w)
         let hoppers = self.hoppers.take() ?? Hoppers()
+        var found = false
         var took = false
         match cart_pulls(f, mut self, x, y - 1, z, at, hoppers) {
-            ok((_, pulled)) => took = pulled,
+            ok((there, pulled)) => {
+                found = there
+                took = pulled
+            },
             err(thrown) => self.report(thrown.message),
         }
         self.hoppers = some(hoppers)
-        return (self.hopper_world.take(), took)
+        return (self.hopper_world.take(), found, took)
     }
 
     /// Whether the level has `set_env`'s.
@@ -7358,16 +7363,45 @@ impl Level {
         let removed = kind_of(self.columns.block_entities[k][pos]) ?? String()
         // Its debug views' source, `dropBlockEntity`, before it's `setRemoved` (CAL-505).
         self.debug_block_gone(pos)
-        // `BeaconBlockEntity.setRemoved`: its deactivation heard, on or not (D520).
-        if removed == "minecraft:beacon" {
+        self.set_removed(removed, pos, old)
+        _ = self.columns.block_entities[k].remove(pos)
+    }
+
+    // `BlockEntity.setRemoved` of the block entity of the kind `kind` at `pos`, of the block
+    // `state`, as it's removed or its chunk unloads (CAL-1021). A beacon's deactivation heard, on
+    // or not, `BeaconBlockEntity.setRemoved` (D520). A jukebox's song stopped, playing or not,
+    // `JukeboxBlockEntity.setRemoved`: `JUKEBOX_STOP_PLAY` of its state, then the level event
+    // 1011 for everyone.
+    fn set_removed(mut self, kind: String, pos: BlockPos, state: u32) {
+        if kind == "minecraft:beacon" {
             self.play_sound_at(f64(pos.x) + 0.5, f64(pos.y) + 0.5, f64(pos.z) + 0.5, String("block.beacon.deactivate"), 1.0f32, 1.0f32)
         }
-        // `JukeboxBlockEntity.setRemoved`: its song stopped for everyone, with its game event,
-        // which waits for game events (CAL-197).
-        if removed == "minecraft:jukebox" {
+        if kind == "minecraft:jukebox" {
+            if let shared = self.env.copy() {
+                match post(shared.value.facts, mut self, String("minecraft:jukebox_stop_play"), f64(pos.x) + 0.5, f64(pos.y) + 0.5, f64(pos.z) + 0.5, EventSource {}, some(state)) {
+                    ok => {},
+                    err(thrown) => self.report(thrown.message),
+                }
+            }
             self.level_event(1011, pos.x, pos.y, pos.z, 0)
         }
-        _ = self.columns.block_entities[k].remove(pos)
+    }
+
+    // `ServerLevel.unload`'s `clearAllBlockEntities` of the chunk at `k` (CAL-1021): each of its
+    // block entities `setRemoved`, in the order of its map, fastutil's `Object2ObjectOpenHashMap`,
+    // those still waiting to be promoted not among them, as they're in `pendingBlockEntities`. Of
+    // those, only a beacon's and a jukebox's do anything; the chunk's own blocks give their states.
+    fn removed_on_unload(self, k: i64) -> List<(String, BlockPos, u32)> {
+        var out = List<(String, BlockPos, u32)>()
+        let held = if self.columns.block_entities.contains(k) { self.columns.block_entities[k].copy() } else { block_entity_map(self.columns.rests.block_entities(k)) }
+        for (pos, saved) in held {
+            let kind = kind_of(saved) ?? String()
+            if kind == "minecraft:beacon" or kind == "minecraft:jukebox" {
+                let state = self.own_state(k, pos.x, pos.y, pos.z) ?? 0
+                out.push((kind, pos, state))
+            }
+        }
+        return out
     }
 
     // `preRemoveSideEffects` of the block entity `saved` at `pos`, of the block `old` (CAL-197): a
@@ -9785,6 +9819,8 @@ impl Level {
         if self.opened and self.unsaved.contains(k) {
             self.promote_for_save(k, false)
         }
+        // Its block entities `setRemoved` once it's saved, `ServerLevel.unload` (CAL-1021).
+        let removed = self.removed_on_unload(k)
         if let gone = self.columns.take(k) {
             self.stale(k)
             if self.opened {
@@ -9792,6 +9828,9 @@ impl Level {
                 self.flush_pois(k)
                 let save = self.to_save(k, gone, ticks)
                 self.forget_light(k, save)
+            }
+            for (kind, pos, state) in removed {
+                self.set_removed(kind, pos, state)
             }
         }
         _ = self.spawn_due.remove(k)
