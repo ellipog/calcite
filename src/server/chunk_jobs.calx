@@ -903,7 +903,9 @@ enum Ask {
     ParkStarts(ChunkPos, Tag)
     // A chunk the generator lets go of with only its biomes and structures (CAL-901).
     ParkBiomes(ChunkPos, List<i32>, Tag)
-    Saved(ChunkPos, List<u8>?)
+    // A save encoded, with the place it was asked in among saves, which the newest of a chunk's
+    // goes by.
+    Saved(ChunkPos, u64, List<u8>?)
     Close
     /// Every chunk being saved written once it's encoded, then `true` sent back, for a hot
     /// restart, whose new process reads the region files next (CAL-909).
@@ -932,11 +934,11 @@ enum Ask {
 // to encode (CAL-114).
 enum Work {
     Read(ChunkPos, List<Entry>, ChunkRead)
-    Save(ChunkPos, Whole, LightData?)
+    Save(ChunkPos, u64, Whole, LightData?)
     Peek(ChunkPos, Stored)
-    Park(ChunkPos, Parked)
-    ParkStarts(ChunkPos, Tag)
-    ParkBiomes(ChunkPos, List<i32>, Tag)
+    Park(ChunkPos, u64, Parked)
+    ParkStarts(ChunkPos, u64, Tag)
+    ParkBiomes(ChunkPos, u64, List<i32>, Tag)
     Proto(ChunkPos, List<Entry>, ChunkRead, bool)
 }
 
@@ -973,6 +975,12 @@ struct IoState {
     // The chunks being encoded to save, with how many saves of each are, and the reads that wait
     // for them, in the order they were asked.
     encoding: Map<i64, u32> = Map<i64, u32>()
+    // The saves asked so far, each numbered by its place, and the newest written of each chunk
+    // being encoded: the workers encode them in parallel, so one can be done after a newer one of
+    // the same chunk, and is dropped then, the newest being what's on the disk, as vanilla's
+    // `IOWorker` keeps the last it was asked of each (CAL-1049).
+    asked_saves: u64 = 0
+    written: Map<i64, u64> = Map<i64, u64>()
     held: List<ChunkPos> = List<ChunkPos>()
     held_protos: List<(ChunkPos, bool)> = List<(ChunkPos, bool)>()
     // The chunks whose last save is of one the generator let go of part-way, until it's written,
@@ -1027,7 +1035,8 @@ impl Task for IoThread {
                                 s.need.insert(key, t)
                             }
                         }
-                        s.saves.send(Work.Save(pos, whole, light))
+                        s.asked_saves += 1
+                        s.saves.send(Work.Save(pos, s.asked_saves, whole, light))
                     }
                 },
                 Ask.Park(pos, parked) => {
@@ -1035,7 +1044,8 @@ impl Task for IoThread {
                         let key = chunk_key(pos.x, pos.z)
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                         s.parking.insert(key)
-                        s.saves.send(Work.Park(pos, parked))
+                        s.asked_saves += 1
+                        s.saves.send(Work.Park(pos, s.asked_saves, parked))
                     }
                 },
                 Ask.ParkStarts(pos, structures) => {
@@ -1043,7 +1053,8 @@ impl Task for IoThread {
                         let key = chunk_key(pos.x, pos.z)
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                         s.parking.insert(key)
-                        s.saves.send(Work.ParkStarts(pos, structures))
+                        s.asked_saves += 1
+                        s.saves.send(Work.ParkStarts(pos, s.asked_saves, structures))
                     }
                 },
                 Ask.ParkBiomes(pos, biomes, structures) => {
@@ -1051,17 +1062,23 @@ impl Task for IoThread {
                         let key = chunk_key(pos.x, pos.z)
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
                         s.parking.insert(key)
-                        s.saves.send(Work.ParkBiomes(pos, biomes, structures))
+                        s.asked_saves += 1
+                        s.saves.send(Work.ParkBiomes(pos, s.asked_saves, biomes, structures))
                     }
                 },
-                Ask.Saved(pos, bytes) => {
-                    if let b = bytes {
-                        s.write(pos, some(b))
-                    }
+                Ask.Saved(pos, n, bytes) => {
                     let key = chunk_key(pos.x, pos.z)
+                    // One older than a save of the chunk written already isn't written over it.
+                    if (s.written.get(key) ?? 0) < n {
+                        if let b = bytes {
+                            s.write(pos, some(b))
+                            s.written.insert(key, n)
+                        }
+                    }
                     let left = (s.encoding.get(key) ?? 1) - 1
                     if left == 0 {
                         _ = s.encoding.remove(key)
+                        _ = s.written.remove(key)
                         s.read_held(key)
                     } else {
                         s.encoding.insert(key, left)
@@ -1461,33 +1478,33 @@ impl Task for ChunkWorker {
         let shared = Shared(self.context)
         while let w = work.wait() {
             match w {
-                Work.Save(pos, whole, light) => {
+                Work.Save(pos, n, whole, light) => {
                     let bytes = match isolate_owned(SaveJob { context: shared.copy(), pos: pos, whole: whole, light: light }, saved_job) {
                         ok(b) => b,
                         err(p) => not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker),
                     }
-                    to_io.send(Ask.Saved(pos, bytes))
+                    to_io.send(Ask.Saved(pos, n, bytes))
                 },
-                Work.Park(pos, parked) => {
+                Work.Park(pos, n, parked) => {
                     let bytes = match isolate_owned(ParkJob { context: shared.copy(), pos: pos, parked: parked }, parked_job) {
                         ok(b) => b,
                         err(p) => not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker),
                     }
-                    to_io.send(Ask.Saved(pos, bytes))
+                    to_io.send(Ask.Saved(pos, n, bytes))
                 },
-                Work.ParkStarts(pos, structures) => {
+                Work.ParkStarts(pos, n, structures) => {
                     let bytes = match isolate(|| encoded(shared.value, started_data(shared.value.format, shared.value.table, pos.x, pos.z, shared.value.min_section, shared.value.sections, structures.copy()))) {
                         ok(b) => b,
                         err(p) => not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker),
                     }
-                    to_io.send(Ask.Saved(pos, bytes))
+                    to_io.send(Ask.Saved(pos, n, bytes))
                 },
-                Work.ParkBiomes(pos, biomes, structures) => {
+                Work.ParkBiomes(pos, n, biomes, structures) => {
                     let bytes = match isolate(|| encoded(shared.value, biomes_data(shared.value.format, shared.value.table, pos.x, pos.z, shared.value.min_section, shared.value.sections, biomes.copy(), structures.copy()))) {
                         ok(b) => b,
                         err(p) => not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker),
                     }
-                    to_io.send(Ask.Saved(pos, bytes))
+                    to_io.send(Ask.Saved(pos, n, bytes))
                 },
                 Work.Proto(pos, io, read, starts) => {
                     let made = states.take() ?? LightStates.new()
