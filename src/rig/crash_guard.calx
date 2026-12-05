@@ -4,6 +4,7 @@ module rig.crash_guard
 // and every kind of state read back, each with how many seconds of play it lost.
 //
 //     calx run --release src/rig/crash_guard.calx -- [--server EXE] [--runs N] [--seed S] [--out FILE]
+//         [--shipped [--kind kill|panic|entity|stop] [--port P] [--journal-off] [--at MS]] [--summary FILE]
 //
 // The server is Calcite's release build, in a new flat world in build/crash_guard/<platform>/ for
 // each run, in online mode, with encryption and compression on and a stand-in for Mojang's
@@ -31,11 +32,36 @@ module rig.crash_guard
 // player files, the chest's cobblestone, the wolf's name and the dropped paper in the entity files,
 // the score in `scoreboard.dat` and the clock in `world_clocks.dat`.
 //
-// A kind's rollback is the kill's time less the stamp of its oldest action that's lost, 0 where
-// none is: the seconds of play it lost. Bob's balance is his cobblestone and the chest's less 36,
-// so more is a duplicate and less a loss, and Carol's her paper and what she dropped less 64.
-// Each run prints a line, and after the last, the median and most of each, and each run's line
-// is written to `--out` as it ends.
+// A kind's rollback is the kill's time less the time its oldest lost action was confirmed, 0
+// where none is: the seconds of play it lost. An action is confirmed when the player is shown it
+// took: a block update for Alice's stone, the chest's slot for Bob's move, Carol's hotbar slot
+// for her drop and the wolf's entity data for its name, and the console's answer for a score or
+// the clock. Bob's place, which the server takes without a word, counts from when it was sent.
+// One lost that was never confirmed was still on its way, and is counted as in flight. Bob's
+// balance is his cobblestone and the chest's less 36, so more is a duplicate and less a loss, and
+// Carol's her paper and what she dropped less 64. Each run prints a line, and after the last, the
+// median and most of each, and each run's line is written to `--out` as it ends.
+//
+// `--shipped` (CAL-1043) runs the server as it ships: its supervisor holds the players'
+// connections and starts it again after a crash, and the rescue journal is on, every crash
+// setting at its default, on port 29745 in build/crash_guard/<platform>/shipped/. Each run crashes
+// it one way, `--kind`, or each way in turn:
+//
+// - `kill`: SIGKILL to the server's process, the supervisor's child;
+// - `panic`: a panic on the server thread between ticks (`--crash-test files`);
+// - `entity`: a panic in a pig's tick (`--crash-test entity=crash-check`), the pig being among the
+//   players from the start, so the journal brings it back and the quarantine has to take it out.
+//
+// The players aren't joined again: each has to stay connected, be configured again and logged in
+// by the new server, and its time from the crash to being back in play is taken. Then the server's
+// stopped, `calcite --check-world` reads the world, the crash report is checked, and the files are
+// read as above. `--summary FILE` gives the median and most of each kind of crash's numbers from
+// a file of these runs' lines.
+//
+// `--kind stop`, which isn't one of the turns, stops the server cleanly in place of the crash, so
+// any stone the files lack that Alice was shown is one the server itself didn't keep (CAL-1079).
+// `--journal-off` turns the rescue journal off, and `--at MS` puts the crash or the stop that many
+// milliseconds into the workload.
 
 import java.uuid.{Uuid}
 import auth.profile.{GameProfile}
@@ -57,7 +83,7 @@ import std.bytes.{base64}
 import std.cli.{cli}
 import std.crypto.{RsaKey, RsaPublicKey, random_bytes}
 import std.env.{os}
-import std.fs.{absolute, append_text, exists, list, make_dir_all, read, remove_dir_all, write_text}
+import std.fs.{absolute, append_text, exists, list, make_dir_all, read, read_text, remove_dir_all, remove_file, write_text}
 import std.net.{Conn, Event, Net}
 import std.path
 import std.process.{Child, Command, Stdio, exit}
@@ -132,20 +158,32 @@ fn put(file: String, text: String) {
     }
 }
 
-// The server's folder with a new world in it, and its settings. The vanilla data the server
-// downloads once, in `cache/`, is kept.
-fn prepare(world: String, port: u16) {
+// The server's folder with a new world in it, and its settings: with `unguarded`, no supervisor,
+// otherwise the crash settings as they ship. The vanilla data the server downloads once, in
+// `cache/`, is kept.
+fn prepare(world: String, port: u16, unguarded: bool, extra: String) {
     let level = path.join(world.copy(), "world")
     if exists(level) {
         if let err(e) = remove_dir_all(level) {
             die("crash_guard: removing {level}: {e}")
         }
     }
-    // And the last run's rescue journal, beside it (CAL-1039).
-    let rescue = path.join(world.copy(), "rescue")
-    if exists(rescue) {
-        if let err(e) = remove_dir_all(rescue) {
-            die("crash_guard: removing {rescue}: {e}")
+    // And the last run's rescue journal, beside it (CAL-1039), and what it quarantined.
+    for name in ["rescue", "debug"] {
+        let folder = path.join(world.copy(), name)
+        if exists(folder.copy()) {
+            if let err(e) = remove_dir_all(folder.copy()) {
+                die("crash_guard: removing {folder}: {e}")
+            }
+        }
+    }
+    // And the last run's quarantine and crash directive, which a run that failed can leave.
+    for name in ["calcite-quarantine.json", "crash-test-now.txt"] {
+        let file = path.join(world.copy(), name)
+        if exists(file.copy()) {
+            if let err(e) = remove_file(file.copy()) {
+                die("crash_guard: removing {file}: {e}")
+            }
         }
     }
     if let err(e) = make_dir_all(world) {
@@ -154,8 +192,8 @@ fn prepare(world: String, port: u16) {
     // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42).
     put(path.join(world, "eula.txt"), String("eula=true\n"))
     put(path.join(world, "server.properties"), "online-mode=true\nwhite-list=false\nenforce-secure-profile=false\nnetwork-compression-threshold=64\nserver-ip=127.0.0.1\nserver-port={port}\nview-distance=4\nsimulation-distance=4\ndifficulty=peaceful\ngamemode=creative\nlevel-type=minecraft:flat\nspawn-protection=0\nmotd=Calcite crash check\n")
-    // No supervisor: the rig starts the server again itself (CAL-1038).
-    put(path.join(world, "calcite.properties"), String("console-dashboard=off\nconsole-style=vanilla\ncrash-guard=false\n"))
+    // Unguarded, no supervisor: the rig starts the server again itself (CAL-1038).
+    put(path.join(world, "calcite.properties"), "console-dashboard=off\nconsole-style=vanilla\n{if unguarded { "crash-guard=false\n" } else { "" }}{extra}")
 }
 
 fn id_of(name: String) -> Uuid {
@@ -269,6 +307,29 @@ struct Player {
     // The block state the server last said each place of Alice's line has, by x, 0 for air, as
     // block updates tell it: which of her stones the server placed.
     line: List<i32> = List<i32>()
+    // How many times it was logged in: once as it joined, and again each time a server took it
+    // over after a crash.
+    logins: usize = 0
+    // Whether what the server confirms is taken down: from the workload's start till the crash,
+    // so what a new server sends after it isn't taken for a confirmation.
+    confirming: bool = false
+    // When each packet came, in ms of the check's clock, for what it confirms.
+    at: u64 = 0
+    // When the server confirmed each of Alice's stones, by x: the first block update that said
+    // it's there.
+    line_at: List<u64?> = List<u64?>()
+    // The cobblestone in the first slot of the menu it has open, which Bob's moves fill, and when
+    // each came, the n-th count's time at n - 1.
+    chest: i32 = 0
+    chest_at: List<u64> = List<u64>()
+    // The paper in the first slot of its hotbar, and when the server said each drop took one.
+    paper_at: List<u64> = List<u64>()
+    // The wolf's name's number as the server last said it, and when each came.
+    wolf_name: i32 = 0
+    wolf_name_at: List<u64> = List<u64>()
+    // When the last packet came, and the longest it went without one.
+    last_at: u64 = 0
+    gap: u64 = 0
 }
 
 impl Player {
@@ -278,7 +339,8 @@ impl Player {
         }
     }
 
-    fn handle(mut self, net: Net) {
+    // Answers what came, at `now`, in ms of the check's clock.
+    fn handle(mut self, net: Net, now: u64) {
         loop {
             let body = match self.codec.next() {
                 ok(some(b)) => b,
@@ -289,6 +351,11 @@ impl Player {
                     return
                 },
             }
+            self.at = now
+            if self.last_at > 0 and now > self.last_at and now - self.last_at > self.gap {
+                self.gap = now - self.last_at
+            }
+            self.last_at = now
             var r = Reader.new(body)
             let id = usize.wrap(r.varint()!)
             let name = packet_names(self.state, Bound.Clientbound)[id].copy()
@@ -307,13 +374,16 @@ impl Player {
                         self.state = State.Configuration
                         let info = ClientInformation { language: "en_us", view_distance: 8, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
                         self.send(net, packet(ServerboundClientInformation { information: info }, State.Configuration))
-                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.3" }] }, State.Configuration))
                     } else if name == "login_disconnect" {
                         self.kicked = some(String("turned away at login"))
                     }
                 },
                 State.Configuration => {
-                    if name == "finish_configuration" {
+                    // The packs it has, when the server asks, as a vanilla client answers: at its
+                    // login, and when a server configures it again after a crash.
+                    if name == "select_known_packs" {
+                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.3" }] }, State.Configuration))
+                    } else if name == "finish_configuration" {
                         self.send(net, packet(ServerboundFinishConfiguration {}, State.Configuration))
                         self.state = State.Play
                     } else if name == "keep_alive" {
@@ -323,7 +393,9 @@ impl Player {
                     }
                 },
                 State.Play => {
-                    if name == "keep_alive" {
+                    if name == "login" {
+                        self.logins += 1
+                    } else if name == "keep_alive" {
                         self.send(net, packet(ServerboundKeepAlive { challenge: r.i64()! }, State.Play))
                     } else if name == "player_position" {
                         let teleport = r.varint()!
@@ -363,15 +435,44 @@ impl Player {
                         if container == self.menu {
                             self.menu_state = state
                         }
+                        // The slot it's told of, and its count: the chest's first slot in Bob's
+                        // menu, or the first of the hotbar's in Carol's inventory, 36.
+                        var slot: i32 = -1
+                        var count: i32? = none
+                        if name == "container_set_slot" {
+                            slot = i32(r.i16()!)
+                            count = some(r.varint()!)
+                        } else {
+                            let wanted = if container == self.menu { 0 } else { 36 }
+                            count = nth_count(mut r, wanted)
+                            slot = wanted
+                        }
+                        if let n = count {
+                            if container == self.menu and self.menu > 0 and slot == 0 {
+                                self.chest_now(n)
+                            } else if container == 0 and slot == 36 {
+                                self.paper_now(n)
+                            }
+                        }
+                    } else if name == "set_entity_data" {
+                        let entity = r.varint()!
+                        if entity == self.wolf and self.wolf >= 0 {
+                            if let n = name_number(r.rest()) {
+                                self.name_now(n)
+                            }
+                        }
                     } else if name == "container_close" {
                         self.menu = -1
                     } else if name == "disconnect" {
                         self.kicked = some("disconnected in play: {ClientboundDisconnect.read(mut r)!.reason.to_json()}")
                     } else if name == "start_configuration" {
+                        // Back to configuration, as the supervisor asks it after a crash: it says
+                        // so and stops its play ticks and its walk till it's placed again, as a
+                        // vanilla client does.
                         self.send(net, packet(ServerboundConfigurationAcknowledged {}, State.Play))
                         self.state = State.Configuration
                         self.placed = false
-                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.3" }] }, State.Configuration))
+                        self.walking = false
                     }
                 },
                 _ => {},
@@ -384,10 +485,51 @@ impl Player {
         if y != SURFACE or z != LINE_Z or x < 0 or x > 1000 {
             return
         }
+        if not self.confirming {
+            return
+        }
         while self.line.len() <= usize.wrap(x) {
             self.line.push(0)
+            self.line_at.push(none)
         }
         self.line[usize.wrap(x)] = state
+        if state != 0 and self.line_at[usize.wrap(x)] == none {
+            self.line_at[usize.wrap(x)] = some(self.at)
+        }
+    }
+
+    // The chest's first slot has `n` cobblestone now: each of Bob's moves up to the n-th is
+    // confirmed.
+    fn chest_now(mut self, n: i32) {
+        self.chest = n
+        if not self.confirming {
+            return
+        }
+        while self.chest_at.len() < usize.wrap(n.max(0)) {
+            self.chest_at.push(self.at)
+        }
+    }
+
+    // The first hotbar slot has `n` paper now: each of Carol's drops up to the (64 - n)-th is
+    // confirmed.
+    fn paper_now(mut self, n: i32) {
+        if not self.confirming {
+            return
+        }
+        while self.paper_at.len() < usize.wrap((CAROL_PAPER - n).max(0)) {
+            self.paper_at.push(self.at)
+        }
+    }
+
+    // The wolf is named `n<j>` now: each of Carol's names up to the j-th is confirmed.
+    fn name_now(mut self, j: i32) {
+        self.wolf_name = j
+        if not self.confirming {
+            return
+        }
+        while self.wolf_name_at.len() < usize.wrap(j.max(0)) {
+            self.wolf_name_at.push(self.at)
+        }
     }
 
     // A tick of the client's: a move to where it's walking, if it is, and the tick's end.
@@ -408,6 +550,56 @@ impl Player {
         let used = packet(ServerboundUseItemOn { hand: 0, pos: pos, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: self.sequence }, State.Play)
         self.send(net, used)
     }
+}
+
+// The count of the `wanted`-th stack of a `container_set_content`'s, read on from its state:
+// none if a stack before it has components, which only the registries read.
+fn nth_count(r: mut Reader, wanted: i32) -> i32? {
+    let ok(n) = r.varint() else return none
+    if wanted >= n {
+        return none
+    }
+    for i in 0..wanted + 1 {
+        let ok(count) = r.varint() else return none
+        if i == wanted {
+            return some(count)
+        }
+        if count > 0 {
+            let ok(_) = r.varint() else return none
+            let ok(added) = r.varint() else return none
+            let ok(removed) = r.varint() else return none
+            if added != 0 or removed != 0 {
+                return none
+            }
+        }
+    }
+    return none
+}
+
+// The number of the name `n<j>` in an entity's data: the first string in it that's `n` and
+// digits, as NBT writes a string, its length in two bytes and then it.
+fn name_number(data: List<u8>) -> i32? {
+    var i: usize = 0
+    while i + 3 < data.len() {
+        let length = (usize(data[i]) << 8) | usize(data[i + 1])
+        if length >= 2 and length <= 7 and i + 2 + length <= data.len() and data[i + 2] == 110 {
+            var n: i32 = 0
+            var digits = true
+            for k in i + 3..i + 2 + length {
+                let b = data[k]
+                if b < 48 or b > 57 {
+                    digits = false
+                    break
+                }
+                n = n * 10 + i32(b - 48)
+            }
+            if digits {
+                return some(n)
+            }
+        }
+        i += 1
+    }
+    return none
 }
 
 // The UUID at the start of an added entity's body.
@@ -464,10 +656,10 @@ impl Check {
                     _ => {},
                 }
             }
-            for i in 0..self.players.len() {
-                self.players[i].handle(self.net)
-            }
             let now = self.now()
+            for i in 0..self.players.len() {
+                self.players[i].handle(self.net, now)
+            }
             if now >= self.next_tick {
                 self.next_tick = now + 50
                 for i in 0..self.players.len() {
@@ -581,22 +773,191 @@ fn start_server(program: String, world: String, discovery: String) -> Child {
     }
 }
 
-/// What a kill lost, each kind's actions' stamps and how many of them survived.
+/// What a crash lost of one kind: its actions' stamps, when each was confirmed, and how many of
+/// them survived.
 struct Series {
     // When each action was sent, in ms from the workload's start.
     stamps: List<u64> = List<u64>()
+    // When the player saw each confirmed, or the console's answer came: none where it wasn't
+    // before the crash.
+    confirmed: List<u64?> = List<u64?>()
     // How many, from the first, survived: the rest are lost.
     kept: usize = 0
 }
 
 impl Series {
-    // The seconds of play lost: from the oldest lost action to the kill.
-    fn rollback(self, kill: u64) -> f64 {
-        if self.kept >= self.stamps.len() {
-            return 0.0
+    // The seconds of play lost: from when the oldest lost action was confirmed to the crash. One
+    // lost that was never confirmed was still on its way, which no player saw take.
+    fn rollback(self, crash: u64) -> f64 {
+        for i in self.kept..self.stamps.len() {
+            if i < self.confirmed.len() {
+                if let at = self.confirmed[i] {
+                    return if crash > at { f64.nearest(crash - at) / 1000.0 } else { 0.0 }
+                }
+            }
         }
-        let from = self.stamps[self.kept]
-        return if kill > from { f64.nearest(kill - from) / 1000.0 } else { 0.0 }
+        return 0.0
+    }
+
+    // How many lost actions were never confirmed.
+    fn in_flight(self) -> usize {
+        var n: usize = 0
+        for i in self.kept..self.stamps.len() {
+            if i >= self.confirmed.len() or self.confirmed[i] == none {
+                n += 1
+            }
+        }
+        return n
+    }
+
+    // Each action confirmed when `times` has it, the n-th at `times[n]`.
+    fn confirm_from(mut self, times: List<u64>) {
+        self.confirmed.clear()
+        for i in 0..self.stamps.len() {
+            self.confirmed.push(if i < times.len() { some(times[i]) } else { none })
+        }
+    }
+}
+
+// The players, by their place in the check's list, which is the order they join in.
+const ALICE: usize = 0
+const BOB: usize = 1
+const CAROL: usize = 2
+
+/// The workload: each kind's actions as they're sent, when each is next due, and the console's
+/// answers.
+struct Workload {
+    blocks: Series = Series()
+    moves: Series = Series()
+    names: Series = Series()
+    drops: Series = Series()
+    scores: Series = Series()
+    clocks: Series = Series()
+    next_block: u64 = 0
+    next_move: u64 = 500
+    next_score: u64 = 100
+    next_tag: u64 = 300
+    next_name: u64 = 700
+    next_drop: u64 = 900
+    next_clock: u64 = 2500
+    // What the server has in memory just before the crash, asked on the console, to tell an
+    // action that never took from one that took and was lost: a stone placed a second before,
+    // the items on the ground, and the wolf's name.
+    probed: bool = false
+    probe_from: usize = 0
+    // The server's lines looked through for the console's answers, and when each score and
+    // clock set was answered.
+    read: usize = 0
+    score_at: List<u64> = List<u64>()
+    clock_at: List<u64> = List<u64>()
+}
+
+impl Workload {
+    // Each action that's due at `now`, the crash being due at `crash`.
+    fn act(mut self, c: mut Check, now: u64, crash: u64) {
+        // Where Alice and Bob are now, from the time.
+        c.players[ALICE].x = 0.5 + 4.0 * f64.nearest(now) / 1000.0
+        c.players[BOB].z = BOB_Z0 + BOB_SPEED * f64.nearest(now) / 1000.0
+        if now >= self.next_block {
+            let n = i32.wrap(self.blocks.stamps.len())
+            c.players[ALICE].use_on_top(c.net, BlockPos { x: n, y: SURFACE - 1, z: LINE_Z })
+            self.blocks.stamps.push(now)
+            self.next_block += 250
+        }
+        if now >= self.next_move and self.moves.stamps.len() < usize.wrap(BOB_ITEMS) {
+            // Bob's main inventory first, the menu's slots 27 to 53, then his hotbar, 54 to 62.
+            let slot = i16.wrap(27 + self.moves.stamps.len())
+            let menu = c.players[BOB].menu
+            let state = c.players[BOB].menu_state
+            let empty: List<u8> = [0, 0]
+            c.players[BOB].send(c.net, packet(ServerboundContainerClick { container_id: menu, state_id: state, slot: slot, button: 0, input: 1, rest: empty }, State.Play))
+            self.moves.stamps.push(now)
+            self.next_move += 1000
+        }
+        if now >= self.next_score {
+            self.scores.stamps.push(now)
+            c.enter("scoreboard players set t clock {self.scores.stamps.len()}")
+            self.next_score += 1000
+        }
+        if now >= self.next_tag {
+            c.enter("item replace entity Carol weapon.offhand with minecraft:name_tag[custom_name=\"n{self.names.stamps.len() + 1}\"]")
+            self.next_tag += 1000
+        }
+        if now >= self.next_name {
+            let rest: List<u8> = [0, 0]
+            let used = packet(ServerboundInteract { entity_id: c.players[CAROL].wolf, hand: 1, rest: rest }, State.Play)
+            c.players[CAROL].send(c.net, used)
+            self.names.stamps.push(now)
+            self.next_name += 1000
+        }
+        if now >= self.next_drop {
+            // `DROP_ITEM`, one of the stack: 26.3's sixth action, after `CHANGE_DESTROY_DIRECTION`
+            // came in second, which makes the fifth `DROP_ALL_ITEMS`.
+            c.players[CAROL].send(c.net, packet(ServerboundPlayerAction { action: 5, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 0 }, State.Play))
+            self.drops.stamps.push(now)
+            self.next_drop += 1000
+        }
+        if not self.probed and now + 600 >= crash and self.blocks.stamps.len() > 4 and self.names.stamps.len() > 0 {
+            self.probed = true
+            self.probe_from = c.lines.len()
+            c.enter("execute if block {self.blocks.stamps.len() - 4} {SURFACE} {LINE_Z} minecraft:stone")
+            c.enter(String("execute if entity @e[type=minecraft:item]"))
+            c.enter("execute if entity @e[type=minecraft:wolf,name=n{self.names.stamps.len()}]")
+        }
+        if now >= self.next_clock {
+            self.clocks.stamps.push(now)
+            c.enter("time set {self.clocks.stamps.len() * 1000000}")
+            self.next_clock += 5000
+        }
+        self.answers(c, now)
+    }
+
+    // The console's answers the server wrote since it last looked, taken as come at `now`: `Set
+    // [clock] for t to N` and `Set [minecraft:overworld] to N tick(s)`.
+    fn answers(mut self, c: Check, now: u64) {
+        while self.read < c.lines.len() {
+            let l = c.lines[self.read].copy()
+            self.read += 1
+            if let at = l.find("for t to ") {
+                if let n = i64.parse(l[at + 9..].trim()) {
+                    while i64.wrap(self.score_at.len()) < n {
+                        self.score_at.push(now)
+                    }
+                }
+            } else if let end = l.find(" tick(s)") {
+                if l.contains(": Set ") {
+                    let before = l[..end].copy()
+                    let from = (before.find_last(" ") ?? 0) + 1
+                    if let n = i64.parse(before[from..].copy()) {
+                        while i64.wrap(self.clock_at.len()) < n / 1000000 {
+                            self.clock_at.push(now)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // At the crash, at `crash`: what the players and the console had confirmed, taken down, and
+    // nothing after it. The players stop walking.
+    fn freeze(mut self, c: mut Check, crash: u64) {
+        self.answers(c, crash)
+        for i in 0..c.players.len() {
+            c.players[i].confirming = false
+            c.players[i].walking = false
+        }
+        let line_at = c.players[ALICE].line_at.copy()
+        self.blocks.confirmed.clear()
+        for n in 0..self.blocks.stamps.len() {
+            self.blocks.confirmed.push(if n < line_at.len() { line_at[n] } else { none })
+        }
+        self.moves.confirm_from(c.players[BOB].chest_at.copy())
+        self.names.confirm_from(c.players[CAROL].wolf_name_at.copy())
+        self.drops.confirm_from(c.players[CAROL].paper_at.copy())
+        let score_at = self.score_at.copy()
+        self.scores.confirm_from(score_at)
+        let clock_at = self.clock_at.copy()
+        self.clocks.confirm_from(clock_at)
     }
 }
 
@@ -617,13 +978,22 @@ struct Run {
     rejoin_ms: u64
     // What each kind read back, for the line.
     detail: String
+    // Actions lost that the players were never shown taken, still on their way at the crash.
+    in_flight: usize = 0
+    // With `--shipped`: the crash's kind, each player's time from the crash to being back in
+    // play, the server's to saying it's done again, and the longest a player went without a
+    // packet from the crash on.
+    crash_kind: String = String()
+    back: List<u64> = List<u64>()
+    server_ms: u64 = 0
+    gap: u64 = 0
 }
 
 @cli(name: "crash_guard")
 struct Args {
     /// A server already built, instead of building one.
     server: String?
-    /// How many runs, each in a new world.
+    /// How many runs, each in a new world: with `--shipped`, of each kind of crash.
     runs: u32 = 1
     /// The first run's seed for its kill's time; each next run's is one more. Random if not given.
     seed: u64?
@@ -632,6 +1002,22 @@ struct Args {
     /// Instead of the kills, a run with `--contain-test` panicking in each kind of job whose panics
     /// are contained (CAL-1046).
     contain: bool = false
+    /// The server as it ships, behind its supervisor, with the gate and the rescue journal on, and
+    /// crashed by a panic on its tick thread and by kill -9 of its process (CAL-1043).
+    shipped: bool = false
+    /// With `--shipped`, only this kind of crash: `kill`, `panic` or `entity`; or `stop`, a clean
+    /// stop in place of the crash, after which the world's files hold all the players were shown.
+    kind: String?
+    /// With `--shipped`, the server's port instead of 29745.
+    port: u32?
+    /// With `--shipped`, the rescue journal off.
+    journal_off: bool = false
+    /// With `--shipped`, the crash this many milliseconds into the workload, instead of the seed's
+    /// time.
+    at: u64?
+    /// The median and most of each kind of crash's numbers in a file of `--shipped` lines, and
+    /// nothing run.
+    summary: String?
 }
 
 pub fn main() {
@@ -640,6 +1026,16 @@ pub fn main() {
         return
     }
     let args = Args.parse()
+    if let file = args.summary {
+        let text = match read_text(file.copy()) {
+            ok(some(t)) => t,
+            _ => die("crash_guard: {file} doesn't read"),
+        }
+        for line in shipped_summary(text.split("\n")) {
+            println(line)
+        }
+        return
+    }
     let dir = build_dir()
     if let err(e) = make_dir_all(dir) {
         die("crash_guard: making {dir}: {e}")
@@ -692,6 +1088,38 @@ pub fn main() {
             seed = (seed << 8) | u64(b)
         }
     }
+    if args.shipped {
+        var kinds: List<String> = [String("kill"), String("panic"), String("entity")]
+        if let k = args.kind {
+            if k != "kill" and k != "panic" and k != "entity" and k != "stop" {
+                die("crash_guard: --kind is `kill`, `panic`, `entity` or `stop`, not `{k}`")
+            }
+            kinds = [k.copy()]
+        }
+        let port = u16.try_from(args.port ?? u32(SHIPPED_PORT)) ?? die("crash_guard: --port is past 65535")
+        let extra = if args.journal_off { String("rescue-journal=false\n") } else { String() }
+        var lines = List<String>()
+        for i in 0..args.runs {
+            let s = seed + u64(i)
+            for kind in kinds {
+                let r = shipped_run(program.copy(), discovery.copy(), dir.copy(), s, kind.copy(), port, extra.copy(), args.at)
+                let line = shipped_line(i + 1, s, r)
+                println(line)
+                if let file = args.out {
+                    if let err(e) = append_text(file.copy(), "{line}\n") {
+                        die("crash_guard: writing {file}: {e}")
+                    }
+                }
+                for l in line.split("\n") {
+                    lines.push(l.copy())
+                }
+            }
+        }
+        for line in shipped_summary(lines) {
+            println(line)
+        }
+        return
+    }
     var runs = List<Run>()
     for i in 0..args.runs {
         let s = seed + u64(i)
@@ -726,21 +1154,14 @@ fn kill_time(seed: u64) -> u64 {
     return 20000 + (x >> 33) % 15001
 }
 
-fn one_run(program: String, discovery: String, dir: String, seed: u64) -> Run {
-    let world = path.join(dir, "world")
-    let level = path.join(world, "world")
-    prepare(world.copy(), PORT)
-    let kill = kill_time(seed)
-    var c = Check { net: Net.new()!, server: start_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
-    c.expect("Done (")
+// The players in, and the world set up for the workload: Carol's platform and wolf, Bob's chest,
+// open, each player's items and place, and the world saved.
+fn set_up(c: mut Check) {
     c.run(String("scoreboard objectives add clock dummy"), "Created new objective")
     c.join_all("as they joined")
     // Carol's platform and Bob's chest, in chunks the players have loaded.
     c.run(String("fill 20 -58 -6 22 -58 -4 minecraft:stone"), "Successfully filled")
     c.run("setblock {CHEST_X} {SURFACE} {CHEST_Z} minecraft:chest", "Changed the block")
-    let alice: usize = 0
-    let bob: usize = 1
-    let carol: usize = 2
     c.run("tp Alice 0.5 {SURFACE} {ALICE_Z} -90 0", "Teleported Alice")
     c.run("tp Bob {BOB_X} {SURFACE} {BOB_Z0} 0 0", "Teleported Bob")
     c.run("tp Carol {CAROL_X} {CAROL_Y} {CAROL_Z} -90 0", "Teleported Carol")
@@ -752,100 +1173,49 @@ fn one_run(program: String, discovery: String, dir: String, seed: u64) -> Run {
     let owner = id_of(String("Carol")).ints()
     c.run("summon minecraft:wolf {WOLF_X} {CAROL_Y} {CAROL_Z} \{NoAI:1b,UUID:[I;{WOLF_UUID[0]},{WOLF_UUID[1]},{WOLF_UUID[2]},{WOLF_UUID[3]}],Owner:[I;{owner[0]},{owner[1]},{owner[2]},{owner[3]}],CustomName:\"n0\"\}", "Summoned new")
     c.pump(1000)
-    if c.players[carol].wolf < 0 {
+    if c.players[CAROL].wolf < 0 {
         c.abort(String("Carol was never sent the wolf"))
     }
     // Bob opens the chest.
-    let chest = BlockPos { x: CHEST_X, y: SURFACE, z: CHEST_Z }
-    c.players[bob].use_on_top(c.net, BlockPos { x: chest.x, y: chest.y, z: chest.z })
+    c.players[BOB].use_on_top(c.net, BlockPos { x: CHEST_X, y: SURFACE, z: CHEST_Z })
     c.pump(1000)
-    if c.players[bob].menu < 0 {
+    if c.players[BOB].menu < 0 {
         c.abort(String("Bob's chest didn't open"))
     }
     c.run(String("save-all flush"), "Saved the game")
     c.pump(500)
+}
 
-    // The workload, from now.
+// The workload's start, now: the clock from 0, Alice and Bob walking, and what the server
+// confirms taken down.
+fn begin(c: mut Check) {
     c.start = unsafe { Instant.now() }
     c.next_tick = 0
-    c.players[alice].walking = true
-    c.players[bob].walking = true
-    var blocks = Series()
-    var position = Series()
-    var moves = Series()
-    var names = Series()
-    var drops = Series()
-    var scores = Series()
-    var clocks = Series()
-    var next_block: u64 = 0
-    var next_move: u64 = 500
-    var next_score: u64 = 100
-    var next_tag: u64 = 300
-    var next_name: u64 = 700
-    var next_drop: u64 = 900
-    var next_clock: u64 = 2500
-    // What the server has in memory just before the kill, asked on the console, to tell an action
-    // that never took from one that took and was lost: a stone placed a second before, the items
-    // on the ground, and the wolf's name.
-    var probed = false
-    var probe_from: usize = 0
+    c.players[ALICE].walking = true
+    c.players[BOB].walking = true
+    for i in 0..c.players.len() {
+        c.players[i].confirming = true
+    }
+}
+
+fn one_run(program: String, discovery: String, dir: String, seed: u64) -> Run {
+    let world = path.join(dir, "world")
+    let level = path.join(world, "world")
+    prepare(world.copy(), PORT, true, String())
+    let kill = kill_time(seed)
+    var c = Check { net: Net.new()!, server: start_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    c.expect("Done (")
+    set_up(mut c)
+
+    // The workload, from now.
+    var w = Workload()
+    begin(mut c)
     loop {
         let now = c.now()
         if now >= kill {
             break
         }
-        // Where Alice and Bob are now, from the time.
-        c.players[alice].x = 0.5 + 4.0 * f64.nearest(now) / 1000.0
-        c.players[bob].z = BOB_Z0 + BOB_SPEED * f64.nearest(now) / 1000.0
-        if now >= next_block {
-            let n = i32.wrap(blocks.stamps.len())
-            c.players[alice].use_on_top(c.net, BlockPos { x: n, y: SURFACE - 1, z: LINE_Z })
-            blocks.stamps.push(now)
-            next_block += 250
-        }
-        if now >= next_move and moves.stamps.len() < usize.wrap(BOB_ITEMS) {
-            // Bob's main inventory first, the menu's slots 27 to 53, then his hotbar, 54 to 62.
-            let slot = i16.wrap(27 + moves.stamps.len())
-            let menu = c.players[bob].menu
-            let state = c.players[bob].menu_state
-            let empty: List<u8> = [0, 0]
-            c.players[bob].send(c.net, packet(ServerboundContainerClick { container_id: menu, state_id: state, slot: slot, button: 0, input: 1, rest: empty }, State.Play))
-            moves.stamps.push(now)
-            next_move += 1000
-        }
-        if now >= next_score {
-            scores.stamps.push(now)
-            c.enter("scoreboard players set t clock {scores.stamps.len()}")
-            next_score += 1000
-        }
-        if now >= next_tag {
-            c.enter("item replace entity Carol weapon.offhand with minecraft:name_tag[custom_name=\"n{names.stamps.len() + 1}\"]")
-            next_tag += 1000
-        }
-        if now >= next_name {
-            let rest: List<u8> = [0, 0]
-            let used = packet(ServerboundInteract { entity_id: c.players[carol].wolf, hand: 1, rest: rest }, State.Play)
-            c.players[carol].send(c.net, used)
-            names.stamps.push(now)
-            next_name += 1000
-        }
-        if now >= next_drop {
-            c.players[carol].send(c.net, packet(ServerboundPlayerAction { action: 4, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 0 }, State.Play))
-            drops.stamps.push(now)
-            next_drop += 1000
-        }
-        if not probed and now + 600 >= kill and blocks.stamps.len() > 4 and names.stamps.len() > 0 {
-            probed = true
-            probe_from = c.lines.len()
-            c.enter("execute if block {blocks.stamps.len() - 4} {SURFACE} {LINE_Z} minecraft:stone")
-            c.enter("execute if entity @e[type=minecraft:item]")
-            c.enter("execute if entity @e[type=minecraft:wolf,name=n{names.stamps.len()}]")
-        }
-        if now >= next_clock {
-            clocks.stamps.push(now)
-            c.enter("time set {clocks.stamps.len() * 1000000}")
-            next_clock += 5000
-        }
+        w.act(mut c, now, kill)
         c.pump(5)
     }
     c.all_in("before the kill")
@@ -854,6 +1224,7 @@ fn one_run(program: String, discovery: String, dir: String, seed: u64) -> Run {
         c.abort("couldn't kill the server: {e}")
     }
     let killed_at = c.now()
+    w.freeze(mut c, killed_at)
     let gone = unsafe { Instant.now() }
     while not c.server.ended() {
         if ms_since(gone) > 10000 {
@@ -866,17 +1237,11 @@ fn one_run(program: String, discovery: String, dir: String, seed: u64) -> Run {
     for line in check_world(level.copy()).lines() {
         problems.push("as killed: {line}")
     }
-    // Every player's place along the time: Bob's position is a time, one stamp each 50 ms.
-    var t: u64 = 0
-    while t <= killed_at {
-        position.stamps.push(t)
-        t += 50
-    }
 
     // Which of her stones the server said it placed, before her player goes.
-    let placed = c.players[alice].line.copy()
+    let placed = c.players[ALICE].line.copy()
     var live = String("live before the kill:")
-    for i in probe_from..c.lines.len() {
+    for i in w.probe_from..c.lines.len() {
         let l = c.lines[i].copy()
         if let at = l.find("Test ") {
             live.push_str(" [{l[at..]}]")
@@ -901,22 +1266,40 @@ fn one_run(program: String, discovery: String, dir: String, seed: u64) -> Run {
     }
     c.join_all("after the restart")
     let rejoin_ms = ms_since(gone)
-    var detail = live.copy()
-    detail.push_str(", Bob back at z {c.players[bob].joined_at ?? (0.0, 0.0, 0.0)}")
-    detail.push_str(", recovery: {recovery}")
-    c.enter(String("stop"))
-    let stopping = unsafe { Instant.now() }
-    while not c.server.ended() {
-        if ms_since(stopping) > WAIT_MS {
-            c.abort(String("the server didn't stop"))
-        }
-        c.pump(20)
-    }
+    let bob_back = c.players[BOB].joined_at ?? (0.0, 0.0, 0.0)
+    stop(mut c)
 
     // The world's files checked, then read.
     for line in check_world(level.copy()).lines() {
         problems.push("after the restart: {line}")
     }
+    var r = read_back(level, mut w, killed_at, placed)
+    for p in r.problems {
+        problems.push(p.copy())
+    }
+    r.problems = problems
+    r.back_ms = back_ms
+    r.rejoin_ms = rejoin_ms
+    r.detail = "{live}, Bob back at z {bob_back}, recovery: {recovery}, {r.detail}"
+    return r
+}
+
+// The world's files read after a crash and a stop, against what `w` sent and saw confirmed
+// before the crash at `crash`, and Alice's line as the server last said it then: each kind's
+// rollback, the item balances, and what each kind read back.
+fn read_back(level: String, w: mut Workload, crash: u64, placed: List<i32>) -> Run {
+    var detail = String()
+    var problems = List<String>()
+    // Every player's place along the time: Bob's position is a time, one stamp each 50 ms, each
+    // confirmed as it's sent, as the server takes moves without a word.
+    var position = Series()
+    var t: u64 = 0
+    while t <= crash {
+        position.stamps.push(t)
+        t += 50
+    }
+    let sent = position.stamps.copy()
+    position.confirm_from(sent)
 
     // Alice's stones: only those the server said it placed count, so a use it turned down isn't
     // taken for a loss. The first placed and lost one sets the rollback; those kept after it are
@@ -927,8 +1310,9 @@ fn one_run(program: String, discovery: String, dir: String, seed: u64) -> Run {
     var holes: usize = 0
     var refused: usize = 0
     var refused_at = String()
+    var lost_at = String()
     var lines = List<Entry>()
-    for n in 0..blocks.stamps.len() {
+    for n in 0..w.blocks.stamps.len() {
         if n >= placed.len() or placed[n] == 0 {
             refused += 1
             refused_at.push_str(" {n}")
@@ -940,16 +1324,19 @@ fn one_run(program: String, discovery: String, dir: String, seed: u64) -> Run {
             if first_lost != none {
                 holes += 1
             }
-        } else if first_lost == none {
-            first_lost = some(n)
+        } else {
+            lost_at.push_str(" {n}")
+            if first_lost == none {
+                first_lost = some(n)
+            }
         }
     }
-    blocks.kept = first_lost ?? blocks.stamps.len()
-    detail.push_str(", stones {on_disk} of {blocks.stamps.len() - refused} placed on disk ({refused} uses turned down, at x{refused_at}), first lost {blocks.kept}, {holes} kept after it")
+    w.blocks.kept = first_lost ?? w.blocks.stamps.len()
+    detail.push_str("stones {on_disk} of {w.blocks.stamps.len() - refused} placed on disk ({refused} uses not confirmed, at x{refused_at}), lost at x{lost_at}, first lost {w.blocks.kept}, {holes} kept after it")
 
     // Bob's place, and his cobblestone and Carol's paper.
-    let bob_data = player_data(level, String("Bob")) else return failed(kill, "Bob's player file doesn't read")
-    let carol_data = player_data(level, String("Carol")) else return failed(kill, "Carol's player file doesn't read")
+    let bob_data = player_data(level, String("Bob")) else return failed(crash, "Bob's player file doesn't read")
+    let carol_data = player_data(level, String("Carol")) else return failed(crash, "Carol's player file doesn't read")
     let bob_z = saved_z(bob_data)
     let bob_ms = if bob_z <= BOB_Z0 { 0.0 } else { (bob_z - BOB_Z0) / BOB_SPEED * 1000.0 }
     position.kept = 0
@@ -958,15 +1345,16 @@ fn one_run(program: String, discovery: String, dir: String, seed: u64) -> Run {
     }
     let bob_items = count_in(bob_data, "Inventory", "minecraft:cobblestone")
     let carol_paper = count_in(carol_data, "Inventory", "minecraft:paper")
-    var inventory = moves.copy()
+    var inventory = w.moves.copy()
     inventory.kept = usize.wrap((i64(BOB_ITEMS) - bob_items).max(0))
     detail.push_str(", Bob saved at z {bob_z} with {bob_items} cobblestone")
 
     // The chest's cobblestone.
+    let chest = BlockPos { x: CHEST_X, y: SURFACE, z: CHEST_Z }
     let chest_items = chest_count(mut blocks_storage, chest, mut lines)
-    var chest_kind = moves.copy()
+    var chest_kind = w.moves.copy()
     chest_kind.kept = usize.wrap(chest_items.max(0))
-    detail.push_str(", the chest {chest_items}")
+    detail.push_str(", the chest {chest_items} of {w.moves.stamps.len()} moved")
     blocks_storage.close()!
 
     // The wolf's name and the dropped paper.
@@ -975,24 +1363,514 @@ fn one_run(program: String, discovery: String, dir: String, seed: u64) -> Run {
     entities.close()!
     match wolf_name {
         some(n) => {
-            names.kept = usize.wrap(n)
-            detail.push_str(", the wolf n{n}")
+            w.names.kept = usize.wrap(n)
+            detail.push_str(", the wolf n{n} of n{w.names.stamps.len()}")
         },
         none => {
-            names.kept = 0
+            w.names.kept = 0
             problems.push(String("the wolf isn't in the entity files"))
         },
     }
-    drops.kept = usize.wrap(dropped)
-    detail.push_str(", {dropped} paper dropped, Carol {carol_paper}")
+    w.drops.kept = usize.wrap(dropped)
+    detail.push_str(", {dropped} of {w.drops.stamps.len()} paper dropped, Carol {carol_paper}")
 
     // The score and the clock.
-    scores.kept = usize.wrap(saved_score(level).max(0))
-    clocks.kept = usize.wrap((saved_clock(level) / 1000000).max(0))
-    detail.push_str(", score {scores.kept}, clock {clocks.kept}")
+    w.scores.kept = usize.wrap(saved_score(level).max(0))
+    w.clocks.kept = usize.wrap((saved_clock(level) / 1000000).max(0))
+    detail.push_str(", score {w.scores.kept} of {w.scores.stamps.len()}, clock {w.clocks.kept} of {w.clocks.stamps.len()}")
 
-    let rollbacks: List<f64> = [blocks.rollback(killed_at), position.rollback(killed_at), inventory.rollback(killed_at), chest_kind.rollback(killed_at), names.rollback(killed_at), drops.rollback(killed_at), scores.rollback(killed_at), clocks.rollback(killed_at)]
-    return Run { kill: killed_at, rollbacks: rollbacks, bob: bob_items + chest_items - i64(BOB_ITEMS), carol: carol_paper + dropped - i64(CAROL_PAPER), holes: holes, refused: refused, problems: problems, back_ms: back_ms, rejoin_ms: rejoin_ms, detail: detail }
+    let rollbacks: List<f64> = [w.blocks.rollback(crash), position.rollback(crash), inventory.rollback(crash), chest_kind.rollback(crash), w.names.rollback(crash), w.drops.rollback(crash), w.scores.rollback(crash), w.clocks.rollback(crash)]
+    let in_flight = w.blocks.in_flight() + inventory.in_flight() + w.names.in_flight() + w.drops.in_flight() + w.scores.in_flight() + w.clocks.in_flight()
+    return Run { kill: crash, rollbacks: rollbacks, bob: bob_items + chest_items - i64(BOB_ITEMS), carol: carol_paper + dropped - i64(CAROL_PAPER), holes: holes, refused: refused, problems: problems, back_ms: 0, rejoin_ms: 0, detail: detail, in_flight: in_flight }
+}
+
+// --- As shipped (CAL-1043) ---
+
+// The shipped server's port, past the other checks', so it runs beside them.
+const SHIPPED_PORT: u16 = 29745
+
+// The name of the mob that panics in its tick in the `entity` kind's run, and its UUID: it's a
+// pig called `pig` through the workload, so the journal has it, and is given this name at the
+// crash's time.
+const CRASHING_MOB: str = "crash-check"
+const PIG_UUID: [i32; 4] = [7, 8, 9, 10]
+
+// Starts the server `program` in `world` as it ships, its supervisor first, with the crash
+// rig's directive `test`: `files`, where `crash-test-now.txt` holding `panic` has its tick thread
+// panic within a second, or `entity=NAME`, where an entity named NAME panics in its tick.
+fn start_shipped(program: String, world: String, discovery: String, test: String) -> Child {
+    return match Command.new(program.copy()).args(["-Dminecraft.api.discovery.host={discovery}", String("--crash-test"), test.copy()]).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+        ok(c) => c,
+        err(e) => die("crash_guard: starting the server: {e}"),
+    }
+}
+
+// The process `pid`'s first child's PID, as the system lists them, or none.
+fn first_child(pid: u32) -> u32? {
+    let text = match read_text("/proc/{pid}/task/{pid}/children") {
+        ok(t) => t ?? String(),
+        err(_) => return none,
+    }
+    let pids = text.trim().split(" ")
+    if pids.is_empty() {
+        return none
+    }
+    return u32.parse(pids[0])
+}
+
+// The names in `world`'s crash-reports folder.
+fn reports(world: String) -> List<String> {
+    return match list(path.join(world, "crash-reports")) {
+        ok(n) => n,
+        err(_) => List<String>(),
+    }
+}
+
+// The one server crash report in `world` that isn't among `before`, read.
+fn new_report(world: String, before: List<String>) -> String ! String {
+    var found = List<String>()
+    for name in reports(world.copy()) {
+        if not before.contains(name) and name.ends_with("-server.txt") {
+            found.push(name.copy())
+        }
+    }
+    if found.len() != 1 {
+        fail "{found.len()} new crash reports, not one: {found.join(", ")}"
+    }
+    return match read_text(path.join(world, "crash-reports/{found[0]}")) {
+        ok(some(t)) => t,
+        _ => fail "crash-reports/{found[0]} doesn't read",
+    }
+}
+
+// `calcite --check-world` on `level`, as an admin runs it: what it says is wrong, empty where
+// nothing is, and its summary.
+fn check_files(program: String, world: String, level: String) -> (List<String>, String) {
+    let out = match Command.new(program.copy()).args([String("--check-world"), level.copy()]).dir(world.copy()).output() {
+        ok(o) => o,
+        err(e) => return (["calcite --check-world couldn't run: {e}"], String()),
+    }
+    var printed = List<String>()
+    for l in out.text().split("\n") {
+        if not l.trim().is_empty() {
+            printed.push(l.copy())
+        }
+    }
+    let last = if printed.is_empty() { String() } else { printed[printed.len() - 1].copy() }
+    if out.status.success() {
+        return (List<String>(), last)
+    }
+    var problems = List<String>()
+    for l in printed {
+        problems.push("calcite --check-world: {l}")
+    }
+    return (problems, last)
+}
+
+// A run of the server as it ships, crashed by `kind`, `panic` or `kill`, at a time from `seed`:
+// every player held through it and back in play, the rollback of each kind against what the
+// players had seen confirmed, the items' balances, the crash report, and the world's files as
+// `calcite --check-world` reads them.
+fn shipped_run(program: String, discovery: String, dir: String, seed: u64, kind: String, port: u16, extra: String, at: u64?) -> Run {
+    let world = path.join(dir, "shipped")
+    let level = path.join(world.copy(), "world")
+    prepare(world.copy(), port, false, extra)
+    let crash_at = at ?? kill_time(seed)
+    let test = if kind == "entity" { "entity={CRASHING_MOB}" } else { String("files") }
+    var c = Check { net: Net.new()!, server: start_shipped(program.copy(), world.copy(), discovery.copy(), test), start: unsafe { Instant.now() }, port: port }
+    c.expect("Done (")
+    if not said(c, String("Players connect through the supervisor")) {
+        c.abort(String("the supervisor doesn't hold the players' connections"))
+    }
+    let supervisor = c.server.id()
+    let server = first_child(supervisor) ?? c.abort(String("the supervisor runs no server"))
+    set_up(mut c)
+    let before = reports(world.copy())
+    let pig = Uuid.from_ints(PIG_UUID.to_list()).to_string()
+    if kind == "entity" {
+        c.run("summon minecraft:pig 4.5 {SURFACE} -4.5 \{NoAI:1b,UUID:[I;{PIG_UUID[0]},{PIG_UUID[1]},{PIG_UUID[2]},{PIG_UUID[3]}],CustomName:\"pig\"\}", "Summoned new")
+    }
+
+    // The workload, till the crash: SIGKILL to the server's process, not the supervisor's; a
+    // panic between ticks, as the server thread reads its directive; or the pig among the
+    // players panicking in its tick, given the name that makes it.
+    var w = Workload()
+    begin(mut c)
+    var triggered = false
+    var looked: usize = 0
+    var crash: u64 = 0
+    let sign = if kind == "panic" { String("The check ends this process now: panic") } else { "the entity named {CRASHING_MOB} panics in its tick" }
+    loop {
+        let now = c.now()
+        if kind == "stop" and now >= crash_at {
+            c.all_in("before the stop")
+            crash = now
+            break
+        }
+        if kind == "kill" and now >= crash_at {
+            c.all_in("before the kill")
+            if let err(e) = Command.new(String("kill")).args([String("-KILL"), "{server}"]).run() {
+                c.abort("couldn't kill -9 the server: {e}")
+            }
+            crash = c.now()
+            break
+        }
+        if kind != "kill" {
+            if not triggered and now >= crash_at {
+                c.all_in("before the panic")
+                looked = c.lines.len()
+                if kind == "panic" {
+                    put(path.join(world.copy(), "crash-test-now.txt"), String("panic\n"))
+                } else {
+                    c.enter("data modify entity {pig} CustomName set value \"{CRASHING_MOB}\"")
+                }
+                triggered = true
+            }
+            if triggered {
+                var panicked = false
+                while looked < c.lines.len() {
+                    if c.lines[looked].contains(sign) {
+                        panicked = true
+                    }
+                    looked += 1
+                }
+                if panicked {
+                    crash = now
+                    break
+                }
+                if now > crash_at + 10000 {
+                    c.abort(String("the server didn't panic within 10 seconds of being asked"))
+                }
+            }
+        }
+        w.act(mut c, now, crash_at)
+        c.pump(5)
+    }
+    w.freeze(mut c, crash)
+    let placed = c.players[ALICE].line.copy()
+    // A clean stop: what the players were shown is all in the world's files, with no crash to
+    // lose any of it, so any of it missing is something the server itself didn't keep.
+    if kind == "stop" {
+        c.pump(300)
+        let stopping = unsafe { Instant.now() }
+        c.enter(String("stop"))
+        while not c.server.ended() {
+            if ms_since(stopping) > WAIT_MS {
+                c.abort(String("the supervisor didn't end after `stop`"))
+            }
+            c.pump(20)
+        }
+        var problems = List<String>()
+        let (checked, check_summary) = check_files(program.copy(), world.copy(), level.copy())
+        for p in checked {
+            problems.push(p.copy())
+        }
+        var r = read_back(level.copy(), mut w, crash, placed)
+        for p in r.problems {
+            problems.push(p.copy())
+        }
+        r.problems = problems
+        r.crash_kind = kind.copy()
+        r.detail = "{check_summary}, {r.detail}"
+        return r
+    }
+    let from = c.lines.len()
+    var logins = List<usize>()
+    var back = List<u64?>()
+    for i in 0..c.players.len() {
+        logins.push(c.players[i].logins)
+        back.push(none)
+        c.players[i].gap = 0
+        c.players[i].last_at = crash
+    }
+
+    // Each player held through it, and back in play.
+    var server_ms: u64? = none
+    var scanned = from
+    loop {
+        let now = c.now()
+        while scanned < c.lines.len() {
+            if server_ms == none and c.lines[scanned].contains("Done (") {
+                server_ms = some(now - crash)
+            }
+            scanned += 1
+        }
+        var all = true
+        for i in 0..c.players.len() {
+            if c.players[i].closed or c.players[i].kicked != none {
+                c.abort("{c.players[i].name} was disconnected through the {kind}: {c.players[i].kicked.copy() ?? String("closed")}")
+            }
+            if back[i] == none {
+                if c.players[i].logins > logins[i] and c.players[i].placed {
+                    back[i] = some(now - crash)
+                } else {
+                    all = false
+                }
+            }
+        }
+        if all {
+            break
+        }
+        if now - crash >= WAIT_MS {
+            c.abort("the players weren't back in play {WAIT_MS} ms after the {kind}")
+        }
+        c.pump(5)
+    }
+    c.expect_since(from, "Holding 3 players through the crash")
+    c.expect_since(from, "This crash report has been saved to")
+    c.expect_since(from, "so it was started again")
+    c.expect_since(from, "players held through the crash are the new server's")
+    c.pump(1500)
+    c.all_in("after the crash")
+    let bob_back = c.players[BOB].z
+    var gap: u64 = 0
+    var problems = List<String>()
+    for i in 0..c.players.len() {
+        gap = gap.max(c.players[i].gap)
+        if c.players[i].logins != logins[i] + 1 {
+            problems.push("{c.players[i].name} was logged in {c.players[i].logins - logins[i]} times through the {kind}, not once")
+        }
+    }
+    if first_child(supervisor) == some(server) {
+        problems.push("the server's process {server} is still the supervisor's after the {kind}")
+    }
+    // What the rescue journal's recovery said, and whether it refused (CAL-1039).
+    var recovery = String("no recovery line")
+    for i in from..c.lines.len() {
+        let l = c.lines[i].copy()
+        if l.contains("rescue journal") {
+            recovery = l.copy()
+            if l.contains("wasn't applied") or l.contains("couldn't be applied") {
+                problems.push("the restart: {l}")
+            }
+        }
+    }
+    // After a crash the supervisor started it again from, the line names the crash's report.
+    if not recovery.contains("Recovered after the crash in ") or not recovery.contains("crash-reports/crash-") or not recovery.contains("with the rescue journal: ") {
+        problems.push("the new server didn't recover from the rescue journal: {recovery}")
+    }
+    // The pig that crashed it, which the journal brought back, is taken out of the new server's
+    // world as it loads, and saved aside (CAL-1045).
+    if kind == "entity" {
+        var removed = false
+        for i in from..c.lines.len() {
+            if c.lines[i].contains("Removed minecraft:pig {pig} ") and c.lines[i].contains("which crashed the server; saved to debug/quarantine/entity-{pig}.nbt") {
+                removed = true
+            }
+        }
+        if not removed {
+            problems.push("the new server didn't say it removed the pig that crashed it")
+        }
+        if not exists(path.join(world.copy(), "debug/quarantine/entity-{pig}.nbt")) {
+            problems.push("the pig that crashed the server wasn't saved to debug/quarantine/")
+        }
+    }
+    // The crash report, as the server's crash keeper wrote it for the panic, or the supervisor for
+    // the kill.
+    match new_report(world.copy(), before) {
+        ok(report) => {
+            var wanted: List<String> = [String("---- Minecraft Crash Report ----"), String("-- System Details --"), String("Player Count: 3 / 20")]
+            if kind == "panic" {
+                wanted.extend([String("Description: Exception in server tick loop"), String("calx.Panic: the check's panic"), String("Thread: Server thread")])
+            } else if kind == "entity" {
+                wanted.extend([String("Description: Ticking entity"), "calx.Panic: crash test: the entity named {CRASHING_MOB} panics in its tick", String("-- Entity being ticked --"), String("Thread: Server thread")])
+            } else {
+                wanted.extend([String("Description: Server process died"), String("SIGKILL (9)")])
+            }
+            for want in wanted {
+                if not report.contains(want) {
+                    problems.push("the crash report hasn't `{want}`")
+                }
+            }
+        },
+        err(e) => problems.push("the crash report: {e}"),
+    }
+    let stopping = unsafe { Instant.now() }
+    c.enter(String("stop"))
+    while not c.server.ended() {
+        if ms_since(stopping) > WAIT_MS {
+            c.abort(String("the supervisor didn't end after `stop`"))
+        }
+        c.pump(20)
+    }
+    match c.server.wait_timeout(WAIT_MS) {
+        some(st) => {
+            if not st.success() {
+                problems.push("the supervisor ended with {st} after `stop`")
+            }
+        },
+        none => problems.push(String("the supervisor didn't end after `stop`")),
+    }
+
+    // The world's files checked, then read.
+    let (checked, check_summary) = check_files(program.copy(), world.copy(), level.copy())
+    for p in checked {
+        problems.push(p.copy())
+    }
+    var r = read_back(level.copy(), mut w, crash, placed)
+    for p in r.problems {
+        problems.push(p.copy())
+    }
+    if kind == "entity" and crashing_pig_saved(level.copy()) {
+        problems.push(String("the pig that crashed the server is still in the world's entity files"))
+    }
+    // Bob was put back where his file has him.
+    let saved = match player_data(level.copy(), String("Bob")) {
+        some(d) => saved_z(d),
+        none => 0.0,
+    }
+    if (saved - bob_back).abs() > 0.01 {
+        problems.push("Bob was put back at z {bob_back} after the {kind} and saved at z {saved}")
+    }
+    var times = List<u64>()
+    for b in back {
+        times.push(b ?? 0)
+    }
+    r.problems = problems
+    r.crash_kind = kind.copy()
+    r.back = times
+    r.server_ms = server_ms ?? 0
+    r.gap = gap
+    r.detail = "Bob back at z {bob_back}, recovery: {recovery}, {check_summary}, {r.detail}"
+    return r
+}
+
+// Whether the entity files about the spawn hold the pig that crashed the server, by its UUID.
+fn crashing_pig_saved(level: String) -> bool {
+    var storage = RegionStorage.new(path.join(level, "dimensions/minecraft/overworld/entities"), false)
+    var lines = List<Entry>()
+    var found = false
+    let wanted = PIG_UUID.to_list()
+    for cx in -1..2 {
+        for cz in -2..1 {
+            let chunk = chunk_of(mut storage, ChunkPos { x: cx, z: cz }, mut lines) else continue
+            if not chunk.contains("Entities") {
+                continue
+            }
+            let Tag.List(each) = chunk["Entities"].copy() else continue
+            for t in each {
+                let Tag.Compound(e) = t else continue
+                if not e.contains("UUID") {
+                    continue
+                }
+                if let Tag.IntArray(u) = e["UUID"].copy() {
+                    if u == wanted {
+                        found = true
+                    }
+                }
+            }
+        }
+    }
+    storage.close()!
+    return found
+}
+
+// A `--shipped` run's line, with each problem on a line of its own after it.
+fn shipped_line(n: u32, seed: u64, r: Run) -> String {
+    var line = "shipped run {n} kind {r.crash_kind} seed {seed} crash {seconds(r.kill)}s"
+    for i in 0..r.rollbacks.len() {
+        line.push_str(" | {KINDS[i]} {one_place(r.rollbacks[i])}")
+    }
+    var back = List<String>()
+    for b in r.back {
+        back.push(seconds(b))
+    }
+    line.push_str(" | bob {signed(r.bob)} | carol {signed(r.carol)} | holes {r.holes} | in flight {r.in_flight} | check {r.problems.len()} | back {back.join("/")}s | server {seconds(r.server_ms)}s | gap {seconds(r.gap)}s | {r.detail}")
+    for p in r.problems {
+        line.push_str("\n  problem: {p}")
+    }
+    return line
+}
+
+// The value after `key` in a run's line, between ` | `s.
+fn value_of(line: String, key: String) -> String? {
+    for part in line.split(" | ") {
+        if part.starts_with("{key} ") {
+            var v = part[key.len() + 1..].trim()
+            if v.ends_with("s") {
+                v = v[..v.len() - 1].copy()
+            }
+            if v.starts_with("+") {
+                v = v[1..].copy()
+            }
+            return some(v)
+        }
+    }
+    return none
+}
+
+// The median and most of each number of `--shipped` lines, for each kind of crash, with the
+// problems counted.
+fn shipped_summary(lines: List<String>) -> List<String> {
+    var out = List<String>()
+    for kind in ["kill", "panic", "entity", "stop"] {
+        var runs = List<String>()
+        var problems: usize = 0
+        var mine = false
+        for l in lines {
+            if l.starts_with("shipped run ") {
+                mine = l.contains(" kind {kind} ")
+                if mine {
+                    runs.push(l.copy())
+                }
+            } else if mine and l.starts_with("  problem:") {
+                problems += 1
+            }
+        }
+        if runs.is_empty() {
+            continue
+        }
+        out.push("{kind}: {runs.len()} runs, median / max")
+        var keys: List<String> = List<String>()
+        for k in KINDS {
+            keys.push(String(k))
+        }
+        for k in ["back", "server", "gap", "in flight", "holes"] {
+            keys.push(String(k))
+        }
+        for k in keys {
+            var values = List<f64>()
+            for l in runs {
+                if let v = value_of(l, k) {
+                    // `back` is each player's: the slowest counts.
+                    var m = 0.0
+                    var any = false
+                    for part in v.split("/") {
+                        if let x = f64.parse(part.copy()) {
+                            m = if any { m.max(x) } else { x }
+                            any = true
+                        }
+                    }
+                    if any {
+                        values.push(m)
+                    }
+                }
+            }
+            let unit = if k == "back" or k == "server" or k == "gap" { " s" } else { "" }
+            let rounded = if k == "in flight" or k == "holes" { "{median(values)} / {most(values)}" } else if k == "back" or k == "server" or k == "gap" { "{two_places(median(values))} / {two_places(most(values))}" } else { "{one_place(median(values))} / {one_place(most(values))}" }
+            out.push("  {k}: {rounded}{unit}")
+        }
+        for k in ["bob", "carol"] {
+            var low = 0.0
+            var high = 0.0
+            for l in runs {
+                if let v = value_of(l, k) {
+                    if let x = f64.parse(v) {
+                        low = low.min(x)
+                        high = high.max(x)
+                    }
+                }
+            }
+            out.push("  {k} balance: from {low} to {high}")
+        }
+        out.push("  problems: {problems}")
+    }
+    return out
+}
+
+fn two_places(v: f64) -> String {
+    let hundredths = (v * 100.0 + 0.5).floor()
+    return "{hundredths / 100.0}"
 }
 
 // A run that couldn't be read, with why.
@@ -1392,7 +2270,7 @@ fn contain_run(program: String, discovery: String, dir: String) -> List<String> 
     let world = path.join(dir, "contain")
     let level = path.join(world, "world")
     let region = path.join(level.copy(), "dimensions/minecraft/overworld/region")
-    prepare(world.copy(), CONTAIN_PORT)
+    prepare(world.copy(), CONTAIN_PORT, true, String())
     var problems = List<String>()
 
     // A world with the chunks about the spawn saved.

@@ -238,6 +238,59 @@ When a cookie is turned down, the log says why and the player joins as anyone do
 
 ## After a crash
 
+### What a crash costs a player
+
+With the settings as they ship, on Linux or macOS, a player in the world when the server crashes:
+
+1. sees the game's "Reconfiguring" screen. The connection stays open, because the [supervisor](#the-supervisor-holds-the-connections) holds it, and chat is kept;
+2. is back in the world about a second later, where the server had them a moment before the crash;
+3. has lost at most about a quarter second of what they did, and no item comes back twice or goes missing.
+
+Nobody has to rejoin, start the server again or repair the world. The crash report is in `crash-reports/`, and whatever crashed the server is kept out of the world until an operator lets it back.
+
+Measured with `src/rig/crash_guard.calx --shipped`: three players placing blocks, walking, filling a chest, renaming a pet and dropping items, the console setting a score and the time, and the server crashed 22 to 31 seconds in, 10 times each way. The last column is a kill -9 with the supervisor and the journal off, which save as vanilla does, 20 runs with the last save 20 to 35 seconds before the kill. Vanilla autosaves every 5 minutes, so it can lose up to that. Median / worst, in seconds:
+
+| | Panic on the server thread | Panic in a mob's tick | kill -9 of the server | kill -9, as vanilla |
+| --- | --- | --- | --- | --- |
+| Back in play | 0.93 / 1.54 | 1.02 / 1.76 | 0.64 / 0.93 | Disconnected |
+| Server running again | 0.55 / 0.95 | 0.63 / 1.12 | 0.26 / 0.45 | When something starts it |
+| Longest without a packet | 0.41 / 0.61 | 0.55 / 0.81 | 0.45 / 0.75 | |
+| **Rolled back** | | | | |
+| Blocks placed | 0.0 / 0.2 | 0.1 / 0.2 | 0.0 / 0.1 | 7.5 / 9.4 |
+| A chest a player fills | 0.0 / 0.2 | 0.0 / 0.2 | 0.0 / 0.0 | 6.5 / 9.7 |
+| A player's place | 0.1 / 0.2 | 0.2 / 0.2 | 0.2 / 0.3 | 28.2 / 34.6 |
+| A player's inventory | 0.0 / 0.2 | 0.0 / 0.2 | 0.0 / 0.0 | 27.7 / 34.2 |
+| A pet's name | 0.0 / 0.0 | 0.0 / 0.1 | 0.0 / 0.0 | 27.5 / 34.0 |
+| Dropped items | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 0.0 | 27.3 / 33.8 |
+| A score | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 0.1 | 28.1 / 34.6 |
+| The time | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 0.0 | 25.7 / 32.2 |
+| Items duplicated or lost | None | None | None | 15 to 25 of 36 duplicated |
+
+A rollback runs from when the player saw the action take (the block appear, the chest slot fill, the pet's name change, the console answer) to the crash. An action still on its way to the server when it crashed never showed, so it isn't counted. In every run all three players stayed connected, `calcite --check-world` found nothing wrong and a crash report was written. In the mob's runs the journal brought the mob back and the new server took it out as it loaded.
+
+What each part does, and how to turn it off, in calcite.properties:
+
+| Part | What it does | Turned off |
+| --- | --- | --- |
+| [Supervisor](#starting-again-after-a-crash) | Starts the server again after a crash, and writes the report for a kill or a hang | `crash-guard=false`: a crash ends the process, as vanilla's does, and the parts below that need it go too |
+| [Holding the players](#players-through-a-crash) | Keeps each player's connection through the crash | `crash-keep-players=false`: everyone is disconnected and joins again once the server is back |
+| [Rescue journal](#the-rescue-journal) | Keeps the last quarter second of play | `rescue-journal=false`: a crash loses what vanilla's does |
+| [Hang guard](#hangs) | Kills a server that stopped ticking, and starts it again | `crash-hang-seconds=0` |
+| [Crash-loop guard](#crash-loops) | Leaves the server stopped after 3 crashes in 10 minutes | Can't be off. `crash-loop-limit=100` comes closest |
+| [Quarantine](#the-crash-report-and-the-quarantine) | Keeps what crashed the server out of the world | No setting. `quarantine release <id>` lets one thing back |
+| Messages | Tells held players they're held and why they're back | Off by default. `crash-messages=true` turns them on |
+
+Unlike vanilla:
+
+| | Vanilla 26.3 | Calcite |
+| --- | --- | --- |
+| After a crash | The process ends. Something else has to start it again | The supervisor starts it again, in about a second |
+| Players | Disconnected. They join again once the server is back | Held, and back in play in about a second |
+| Lost to kill -9 or the out-of-memory killer | Blocks about 10 seconds, everything else since the last autosave, up to 5 minutes | About a quarter second |
+| Lost to an exception on the server thread | Nothing: it saves the world after the exception, from whatever state the exception left it in | About a quarter second. Nothing is saved from the world the crashed thread was changing |
+| Items moved into a chest before a kill -9 | Come back in both places | Where they were, once |
+| What crashed it | Loads again at the next start, often crashing it again | Quarantined |
+
 ### The rescue journal
 
 Calcite keeps a rescue journal, so a crash loses a fraction of a second of play instead of everything since the last autosave, and items never come back in two places or in none. This is a deliberate improvement over vanilla.
@@ -278,22 +331,7 @@ What it costs, measured with 20 bots walking and a few chunks changing every sec
 | Entities near a player, or that moved between chunks: pets, dropped items, item frames, minecarts | about a quarter second |
 | Other entities' place and state, such as a mob wandering inside its chunk | 10 seconds |
 
-With `rescue-journal=false` a crash loses what vanilla's does: blocks about 10 seconds, everything else the time since the last autosave (up to 5 minutes), and items moved into a chest in the last minutes come back in both places.
-
-Measured with `src/rig/crash_guard.calx`: three players, SIGKILL 20 to 35 seconds after a save, 20 runs, median / worst in seconds:
-
-| What | Journal on | Journal off, as vanilla |
-| --- | --- | --- |
-| Blocks | 0.0 / 0.4 | 7.5 / 9.4 |
-| A chest a player fills | 0.0 / 0.1 | 6.5 / 9.7 |
-| A player's place | 0.15 / 0.4 | 28.2 / 34.6 |
-| A player's inventory | 0.0 / 0.1 | 27.7 / 34.2 |
-| A pet's name | 0.0 / 0.1 | 27.5 / 34.0 |
-| Dropped items | 0.0 / 0.0 | 27.3 / 33.8 |
-| A score | 0.0 / 0.3 | 28.1 / 34.6 |
-| The time | 0.0 / 0.1 | 25.7 / 32.2 |
-
-With the journal, a player who moved 36 items into a chest had exactly 36 between them afterwards in every run, and every paper another player dropped was there exactly once. Without it, 15 to 25 of the 36 came back in both places.
+With `rescue-journal=false` a crash loses what vanilla's does: blocks about 10 seconds, everything else the time since the last autosave (up to 5 minutes), and items moved into a chest in the last minutes come back in both places. The measured numbers, with and without it, are in [What a crash costs a player](#what-a-crash-costs-a-player).
 
 ### The crash report and the quarantine
 
