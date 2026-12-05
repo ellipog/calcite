@@ -26,7 +26,7 @@ import java.uuid.{Uuid}
 import json.gson.{pretty_plain}
 import json.tree.{Json, Member, parse as parse_json}
 import nbt.snbt.{from_units, units_of}
-import java.character.{is_whitespace}
+import java.character.{is_blank}
 import nbt.path.{NbtPath, PathFailure, compare_nbt, parse as parse_path, too_deep}
 import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
 import nbt.tag.{Accounter, Tag, merge_compound, read_any}
@@ -2193,13 +2193,10 @@ fn book_title(content: Tag?) -> String? {
         },
         _ => return none,
     }
-    // `StringUtil.isBlank`: nothing but what `Character.isWhitespace` takes.
-    for u in units_of(raw.copy()) {
-        if not is_whitespace(u) {
-            return some(raw)
-        }
+    if is_blank(raw.copy()) {
+        return none
     }
-    return none
+    return some(raw)
 }
 
 // The string `key` holds in `m`, where it holds one.
@@ -10561,7 +10558,17 @@ impl Network {
         }
         let rain = self.world.dims[d].weather.rain_level()
         let thunder = self.world.dims[d].weather.thunder_level()
-        let evaporates = self.world.dims[d].environment.flag(water_evaporates(), self.world.clocks, rain, thunder)
+        let evaporating = water_evaporates()
+        let evaporates = self.world.dims[d].environment.flag(evaporating, self.world.clocks, rain, thunder)
+        var evaporates_biomes = List<(i32, bool)>()
+        if d < self.world.mobs.len() {
+            for b in 0..self.world.mobs[d].attributes.len() {
+                if self.world.dims[d].environment.sets(evaporating, self.world.mobs[d].attributes[b]) {
+                    let biome = self.world.mobs[d].attributes[b].copy()
+                    evaporates_biomes.push((i32.wrap(b), self.world.dims[d].environment.value_at(evaporating, biome, self.world.clocks, rain, thunder).flag))
+                }
+            }
+        }
         let at = increased_fire_burnout()
         let burnout = self.world.dims[d].environment.flag(at, self.world.clocks, rain, thunder)
         var burnout_biomes = List<(i32, bool)>()
@@ -10694,6 +10701,7 @@ impl Network {
             swallowable: swallowable,
             fire_radius: self.world.fire_spread_radius,
             evaporates: evaporates,
+            evaporates_biomes: evaporates_biomes,
             difficulty: self.world.settings.difficulty.id(),
             raining: self.world.dims[d].weather.raining(),
             thundering: self.world.dims[d].weather.thundering(),
@@ -16311,11 +16319,7 @@ impl Network {
         }
         let open = con.player.container else return
         let name = open.anvil.name.copy() else return
-        var blank = true
-        for c in name.chars() {
-            blank = blank and is_whitespace(c)
-        }
-        if blank {
+        if is_blank(name.copy()) {
             return
         }
         let items = self.items.copy() else return
@@ -55490,6 +55494,20 @@ impl Network {
     // told and its modifiers taken off as the equipment slot `worn`'s, as `hurtAndBreak` has
     // whatever slot it's given (CAL-676, CAL-680).
     fn wear_at(mut self, con: mut Connection, slot: usize, worn: usize, amount: i32) {
+        self.wear_slot(mut con, slot, worn, amount, true)
+    }
+
+    // `hurtWithoutBreaking(amount, player)` of what the player has in the equipment slot `worn`:
+    // as `wear_worn` wears it, but its damage at most one under its most, so it's never broken
+    // (CAL-954).
+    fn wear_unbroken(mut self, con: mut Connection, worn: usize, amount: i32) {
+        let slot = if worn == 0 { usize.wrap(36 + con.player.selected) } else if worn == 1 { 45usize } else { 10usize - worn }
+        self.wear_slot(mut con, slot, worn, amount, false)
+    }
+
+    // `wear_at`, or where it `breaks` not, `hurtWithoutBreaking`'s wear, its damage at most one
+    // under its most.
+    fn wear_slot(mut self, con: mut Connection, slot: usize, worn: usize, amount: i32, breaks: bool) {
         let held = live_stack(con, slot)
         let stack = held.copy() else return
         let d = con.player.dim
@@ -55509,9 +55527,13 @@ impl Network {
         if change == 0 {
             return
         }
-        self.durability_changed(mut con, stack.copy(), most - (now + change), -change)
+        var damage = now + change
+        if not breaks and damage > most - 1 {
+            damage = most - 1
+        }
+        self.durability_changed(mut con, stack.copy(), most - damage, now - damage)
         let items = self.items.take() else return
-        let damaged = with_damage(stack, now + change, items)
+        let damaged = with_damage(stack, damage, items)
         if broken(damaged, items) {
             set_live_stack(mut con, slot, shrunk(damaged, 1))
             let id = con.player.entity_id
@@ -83581,7 +83603,7 @@ impl Network {
 
     // `TridentItem.releaseUsing` as the player lets go of the trident they ready (CAL-214): held
     // 10 ticks or more, and its next damage not breaking it, it's their `ITEM_USED`, it takes 1
-    // damage, `hurtWithoutBreaking`, `wear_worn`, and one of it, as it is then, is thrown,
+    // damage, `hurtWithoutBreaking`, `wear_unbroken`, and one of it, as it is then, is thrown,
     // `consumeAndReturn`, kept in creative mode: a thrown trident, `ThrownTrident(level, player,
     // item)`, with the next ID, from a tenth below their eyes, its loyalty and glint its item's,
     // theirs to pick up, or only a creative player's where they've infinite materials;
@@ -83608,7 +83630,7 @@ impl Network {
         }
         let sound = self.trident_sound(held.copy())
         con.player.stats.award(String("minecraft:used"), String("minecraft:trident"), 1)
-        self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
+        self.wear_unbroken(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
         let worn = held_in(con, hand) else return
         if riptide > 0.0f32 {
             self.riptide(mut con, riptide, worn.copy(), sound)
