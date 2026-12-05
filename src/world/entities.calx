@@ -5408,7 +5408,10 @@ impl Entities {
                 let (lx, ly, lz) = last_good
                 let reach = (tx - lx).abs() + (ty - ly).abs() + (tz - lz).abs() + 0.5
                 bt.body.others = self.boat_others(lf, f, blocks, bt.body, bt.body.bounding_box().inflate(reach, reach, reach), List<Follower>())
-                let (got, moved) = steered_boat(f, m, t, blocks, bt, to, y_rot, x_rot, ground, first_good, last_good, allow_flight)
+                // And what it collides with where it was and where its client put it, which its
+                // move's checked against, `getEntityCollisions` by `canVehicleCollide` (CAL-948).
+                let checks = self.boat_others(lf, f, blocks, bt.body, checked_area(bt.body, to), List<Follower>())
+                let (got, moved) = steered_boat(f, m, t, blocks, bt, to, y_rot, x_rot, ground, first_good, last_good, allow_flight, checks)
                 var back = moved
                 back.body.others.clear()
                 let (bx, by, bz) = (back.body.x, back.body.y, back.body.z)
@@ -5451,9 +5454,12 @@ impl Entities {
         let (wx, wz) = (tx - it.living.body.x, tz - it.living.body.z)
         let wrong = wx * wx + wz * wz > 0.0625
         let mover = it.living.body.mover()
-        let room = m.colliders(f, blocks, old_box, mover).is_empty()
+        // The boats, living shulkers and solid happy ghasts it collides with where it was and
+        // where its client put it, `getEntityCollisions` by `canCollideWith` (CAL-948).
+        let checks = self.boat_boxes_in(it, checked_area(it.living.body, to))
+        let room = m.colliders(f, blocks, old_box, mover).is_empty() and none_meet(checks, old_box)
         let (yr, xr) = (y_rot % 360.0f32, clamp_f32(x_rot, -90.0f32, 90.0f32) % 360.0f32)
-        if (wrong and room) or meets_new(f, m, blocks, it.living.body, old_box, tx, ty, tz) {
+        if (wrong and room) or meets_new(f, m, blocks, it.living.body, old_box, tx, ty, tz, checks) {
             snap_body(mut it.living, ox, oy, oz, yr, xr)
             it.living.body.forget_move()
             self.all[i] = some(Entity.Mob(it))
@@ -16286,8 +16292,9 @@ fn snap_body(l: mut Living, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32) {
 // `steered_move` for the boat `boat` (CAL-315), as for a mob but for what a boat is: moved
 // `MoverType.PLAYER` by its own `Entity.move`, nothing climbed, stepped or trampled; put
 // where its client says, `absSnapTo`, on the ground as it says and with its own fall after,
-// `checkFallDamage`. What came of it and the boat, to go back.
-fn steered_boat<B: CollisionBlocks>(f: Facts, m: MovementStates, t: BodyFacts, blocks: B, boat: own Boat, to: (f64, f64, f64), y_rot: f32, x_rot: f32, ground: bool, first_good: (f64, f64, f64), last_good: (f64, f64, f64), allow_flight: bool) -> (Steered, Boat) {
+// `checkFallDamage`. What came of it and the boat, to go back. The move's checked against the
+// boxes `checks` of what it collides with too (CAL-948).
+fn steered_boat<B: CollisionBlocks>(f: Facts, m: MovementStates, t: BodyFacts, blocks: B, boat: own Boat, to: (f64, f64, f64), y_rot: f32, x_rot: f32, ground: bool, first_good: (f64, f64, f64), last_good: (f64, f64, f64), allow_flight: bool, checks: List<Aabb>) -> (Steered, Boat) {
     var it = boat
     let (tx, ty, tz) = to
     let (ox, oy, oz) = (it.body.x, it.body.y, it.body.z)
@@ -16310,9 +16317,9 @@ fn steered_boat<B: CollisionBlocks>(f: Facts, m: MovementStates, t: BodyFacts, b
     let (wx, wz) = (tx - it.body.x, tz - it.body.z)
     let wrong = wx * wx + wz * wz > 0.0625
     let mover = it.body.mover()
-    let room = m.colliders(f, blocks, old_box, mover).is_empty()
+    let room = m.colliders(f, blocks, old_box, mover).is_empty() and none_meet(checks, old_box)
     let (yr, xr) = (y_rot % 360.0f32, clamp_f32(x_rot, -90.0f32, 90.0f32) % 360.0f32)
-    if (wrong and room) or meets_new(f, m, blocks, it.body, old_box, tx, ty, tz) {
+    if (wrong and room) or meets_new(f, m, blocks, it.body, old_box, tx, ty, tz, checks) {
         snap_plain(mut it.body, ox, oy, oz, yr, xr)
         it.body.forget_move()
         return (Steered.Refused((ox, oy, oz), yr, xr, wrong), it)
@@ -16339,15 +16346,44 @@ fn snap_plain(b: mut Body, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32) {
     b.x_rot = x_rot
 }
 
+// The area a vehicle's client move is checked in, its box where it is and where its client put
+// it, `to` (CAL-948).
+fn checked_area(b: Body, to: (f64, f64, f64)) -> Aabb {
+    let now = b.bounding_box()
+    let (x, y, z) = to
+    let (ax, ay, az) = (x - b.x, y - b.y, z - b.z)
+    let there = Aabb { min_x: now.min_x + ax, min_y: now.min_y + ay, min_z: now.min_z + az, max_x: now.max_x + ax, max_y: now.max_y + ay, max_z: now.max_z + az }
+    return now.minmax(there).inflate(1.0e-6, 1.0e-6, 1.0e-6)
+}
+
+// `noEntityCollision` of the box `b` among the boxes `others`: none meets it grown by 1.0E-7, as
+// `getEntityCollisions` finds them (CAL-948).
+fn none_meet(others: List<Aabb>, b: Aabb) -> bool {
+    let g = b.inflate(1.0e-7, 1.0e-7, 1.0e-7)
+    for o in others {
+        if o.intersects(g.min_x, g.min_y, g.min_z, g.max_x, g.max_y, g.max_z) {
+            return false
+        }
+    }
+    return true
+}
+
 // `isEntityCollidingWithAnythingNew` for the body `b` its client moved toward x, y, z (CAL-179),
-// as `network`'s for a player: whether a block's shape that its box there, a hair smaller,
-// meets, as its collisions saw them from `old`'s foot, `getPreMoveCollisions`, doesn't meet
-// `old`, a hair smaller too.
-fn meets_new<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, b: Body, old: Aabb, x: f64, y: f64, z: f64) -> bool {
+// as `network`'s for a player: whether a shape that its box there, a hair smaller, meets doesn't
+// meet `old`, a hair smaller too, `getPreMoveCollisions`: first the boxes `others` of what it
+// collides with, `getEntityCollisions` (CAL-948), then the blocks', as its collisions saw them
+// from `old`'s foot.
+fn meets_new<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, b: Body, old: Aabb, x: f64, y: f64, z: f64, others: List<Aabb>) -> bool {
     let now = b.bounding_box()
     let (ax, ay, az) = (x - b.x, y - b.y, z - b.z)
     let there = Aabb { min_x: now.min_x + ax, min_y: now.min_y + ay, min_z: now.min_z + az, max_x: now.max_x + ax, max_y: now.max_y + ay, max_z: now.max_z + az }
     let was = old.deflate(f64(1.0e-5f32))
+    let probe = there.deflate(f64(1.0e-5f32)).inflate(1.0e-7, 1.0e-7, 1.0e-7)
+    for o in others {
+        if o.intersects(probe.min_x, probe.min_y, probe.min_z, probe.max_x, probe.max_y, probe.max_z) and not meets(o, was) {
+            return true
+        }
+    }
     var mover = b.mover()
     mover.y = old.min_y
     mover.placement = true
