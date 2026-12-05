@@ -13,9 +13,10 @@ import json.tree.{Json, Member, as_i32, as_string, parse}
 import pack.data.{Data}
 import random.any.{AnyPositional, AnyRandom}
 import random.legacy.{LegacyRandom}
+import server.log.{Entry}
 import worldgen.interval.{Interval, Thrown}
 import worldgen.noise.{Noise, fbm, fbm_range}
-import worldgen.normal.{NormalNoise, read_parameters}
+import worldgen.normal.{NormalNoise, Normalization, read_parameters}
 import worldgen.sampler.{Axis, ConstOp, Curve, Metric, Program, RoundOp, Sampler, Tiling, UnaryOp, round_to_integer, unary}
 
 /// A function a chunk generator binds to its own: blending's alpha and offset, and the
@@ -121,6 +122,12 @@ pub struct Functions {
     /// `SliceUniformAxes(parent)` of a node, by `node << 3 | parent`.
     sliced: Map<u64, usize> = Map<u64, usize>()
     compiled: Map<usize, usize> = Map<usize, usize>()
+    /// `getSampler`'s samplers, by the function asked for.
+    sampled: Map<usize, usize> = Map<usize, usize>()
+    /// What compiling each function warned, warned again each time a compile reaches it.
+    warns_of: Map<usize, List<String>> = Map<usize, List<String>>()
+    /// What compiling logged, for the caller to log (CAL-1074).
+    logged: List<Entry> = List<Entry>()
     noise_samplers: Map<usize, usize> = Map<usize, usize>()
     legacy: bool
     seed: i64
@@ -829,10 +836,15 @@ impl Functions {
     // The optimizer.
 
     /// `RandomState.getSampler`: the function optimized and compiled. An equal function gets
-    /// the same sampler.
+    /// the same sampler, without compiling it again, `samplers.computeIfAbsent`.
     pub fn sampler(mut self, f: usize) -> usize ! Thrown {
+        if let s = self.sampled.get(f) {
+            return s
+        }
         let optimized = try self.optimize(f)
-        return try self.compile(optimized)
+        let s = try self.compile(optimized)
+        self.sampled.insert(f, s)
+        return s
     }
 
     /// `DensityFunctionCompiler.optimizerRule`: the first pass, then `SLICE_UNIFORM_AXES`.
@@ -1050,11 +1062,191 @@ impl Functions {
     /// `compileSampler`, on an optimized function.
     fn compile(mut self, f: usize) -> usize ! Thrown {
         if let s = self.compiled.get(f) {
+            // Vanilla compiles the function again each time a compile reaches it, so what that
+            // warned is warned again (CAL-1074).
+            var again = List<String>()
+            if let warned = self.warns_of.find(f) {
+                again = warned.copy()
+            }
+            for w in again {
+                self.logged.push(Entry.warn(w.copy()))
+            }
             return s
         }
+        let start = self.logged.len()
         let s = try self.compile_node(f)
         self.compiled.insert(f, s)
+        if self.logged.len() > start {
+            var warned = List<String>()
+            for i in start..self.logged.len() {
+                warned.push(self.logged[i].message.copy())
+            }
+            self.warns_of.insert(f, warned)
+        }
         return s
+    }
+
+    /// `BinaryFunction.warnNonIntersecting`, as a `min` or `max` of inputs whose ranges don't
+    /// meet compiles to the side that wins: the inputs as Java's records print them, and their
+    /// ranges (CAL-1074).
+    fn warn_non_intersecting(mut self, kind: str, left: usize, lr: Interval, right: usize, rr: Interval) {
+        let l = self.java_text(left)
+        let r = self.java_text(right)
+        self.logged.push(Entry.warn("Compiling a {kind} function between two non-overlapping inputs: {l} ({interval_text(lr)}) and {r} ({interval_text(rr)})"))
+    }
+
+    /// What it logged compiling, which the caller logs and clears.
+    pub fn take_logged(mut self) -> List<Entry> {
+        let out = self.logged.copy()
+        self.logged.clear()
+        return out
+    }
+
+    /// The function `f` as its record's `toString` writes it, `Name[field=value, ...]`, as
+    /// vanilla's warning prints it. A spline's `Multipoint` and a prepared cache's sampler print
+    /// what Java gives identity hashes, a float array's `[F@` and a noise sampler's, so those
+    /// can't be what vanilla prints: they're written as `[F@?` and `?` (CAL-1074).
+    pub fn java_text(self, f: usize) -> String {
+        let d = self.nodes[f]
+        return match d {
+            Constant(v) => "ConstantFunction[value={v}]",
+            Ref(r) => {
+                var id = String()
+                for (name, i) in self.ref_ids {
+                    if i == r {
+                        id = name.copy()
+                    }
+                }
+                "HolderHolder[function=Reference\{ResourceKey[minecraft:worldgen/density_function / {id}]={self.java_text(self.refs[r])}\}]"
+            },
+            Simple(m) => String(match m {
+                BlendAlpha => "BLEND_ALPHA",
+                BlendOffset => "BLEND_OFFSET",
+                Beardifier => "BEARDIFIER",
+            }),
+            Noise { noise, xz, ys, sx, sy, sz } => "NoiseFunction[noise={self.noise_text(noise)}, xzScale={xz}, yScale={ys}, shiftX={self.java_text(sx)}, shiftY={self.java_text(sy)}, shiftZ={self.java_text(sz)}]",
+            EndIslands => String("EndIslandFunction[]"),
+            Distance { x, y, z, metric } => {
+                let name = match metric {
+                    Metric.Euclidean => "EUCLIDEAN",
+                    Metric.Squared => "EUCLIDEAN_SQUARED",
+                    Metric.Manhattan => "MANHATTAN",
+                    Metric.Chebyshev => "CHEBYSHEV",
+                }
+                "DistanceToPointFunction[point=Vec3i\{x={x}, y={y}, z={z}\}, metric={name}]"
+            },
+            Gradient { axis, tiling, from, to, from_value, to_value } => {
+                let t = match tiling {
+                    Tiling.Clamp => "CLAMP_TO_EDGE",
+                    Tiling.Repeat => "REPEAT",
+                    Tiling.Mirrored => "MIRRORED_REPEAT",
+                }
+                "GradientFunction[axis={axis_text(axis)}, tiling={t}, fromCoordinate={from}, toCoordinate={to}, fromValue={from_value}, toValue={to_value}]"
+            },
+            Shift { kind, noise } => {
+                let name = match kind {
+                    ShiftKind.A => "ShiftA",
+                    ShiftKind.B => "ShiftB",
+                    ShiftKind.Xyz => "Shift",
+                }
+                "{name}[offsetNoise={self.noise_text(noise)}]"
+            },
+            Unary { op, input } => {
+                let name = match op {
+                    UnaryOp.Abs => "ABS",
+                    UnaryOp.Square => "SQUARE",
+                    UnaryOp.Cube => "CUBE",
+                    UnaryOp.Sqrt => "SQRT",
+                    UnaryOp.HalfNegative => "HALF_NEGATIVE",
+                    UnaryOp.QuarterNegative => "QUARTER_NEGATIVE",
+                    UnaryOp.Reciprocal => "RECIPROCAL",
+                    UnaryOp.Negate => "NEGATE",
+                    UnaryOp.Squeeze => "SQUEEZE",
+                    UnaryOp.Log => "LOG",
+                    UnaryOp.Sign => "SIGN",
+                }
+                "UnaryFunction[type={name}, input={self.java_text(input)}]"
+            },
+            Round { op, input, multiple } => {
+                let name = match op {
+                    RoundOp.Floor => "FLOOR",
+                    RoundOp.Round => "ROUND",
+                    RoundOp.Ceil => "CEIL",
+                    RoundOp.Truncate => "TRUNCATE",
+                }
+                "RoundFunction[type={name}, input={self.java_text(input)}, multiple={self.java_text(multiple)}]"
+            },
+            Binary { op, left, right } => {
+                let name = match op {
+                    BinaryOp.Add => "ADD",
+                    BinaryOp.Sub => "SUB",
+                    BinaryOp.Mul => "MUL",
+                    BinaryOp.Div => "DIV",
+                    BinaryOp.Min => "MIN",
+                    BinaryOp.Max => "MAX",
+                }
+                "BinaryFunction[type={name}, left={self.java_text(left)}, right={self.java_text(right)}]"
+            },
+            Pow { base, exponent } => "PowFunction[base={self.java_text(base)}, exponent={self.java_text(exponent)}]",
+            Spline(s) => self.spline_text(s),
+            Lerp { alpha, first, second } => "LerpFunction[alpha={self.java_text(alpha)}, first={self.java_text(first)}, second={self.java_text(second)}]",
+            Clamp { input, min, max } => "ClampFunction[input={self.java_text(input)}, min={min}, max={max}]",
+            Choice { input, min, max, inside, outside } => "RangeChoiceFunction[input={self.java_text(input)}, minInclusive={min}, maxExclusive={max}, whenInRange={self.java_text(inside)}, whenOutOfRange={self.java_text(outside)}]",
+            Select { input, thresholds, functions } => {
+                var ts = List<String>()
+                for t in self.floats[thresholds] {
+                    ts.push("{t}")
+                }
+                var fs = List<String>()
+                for g in self.lists[functions] {
+                    fs.push(self.java_text(g))
+                }
+                "IntervalSelectFunction[input={self.java_text(input)}, thresholds=[{ts.join(", ")}], functions=[{fs.join(", ")}]]"
+            },
+            Cache(input) => "CacheFunction[input={self.java_text(input)}]",
+            Blend(input) => "BlendDensityFunction[input={self.java_text(input)}]",
+            Interpolated { input, xz, ys } => "InterpolatedFunction[input={self.java_text(input)}, cellSizeXz={xz}, cellSizeY={ys}]",
+            Slice { axis, at, input } => "SliceFunction[axis={axis_text(axis)}, coordinate={at}, input={self.java_text(input)}]",
+            FindTop { density, upper, lower, cell } => "FindTopSurfaceFunction[density={self.java_text(density)}, upperBound={self.java_text(upper)}, lowerBound={lower}, cellHeight={cell}]",
+            Blended { xz_scale, y_scale, xz_factor, y_factor, smear } => "BlendedNoise[xzScale={xz_scale}, yScale={y_scale}, xzFactor={xz_factor}, yFactor={y_factor}, smearScaleMultiplier={smear}]",
+            Prepared(p) => "PreparedCache[id={p}, range={interval_text(self.prepared[p].range)}, domainAxes={self.prepared[p].axes}, cachingSampler=CachingDensitySampler[id={p}, input=?]]",
+        }
+    }
+
+    // The noise holder `h` as `Holder.Reference` or `Holder.Direct` prints it, around
+    // `NormalNoise`'s own `toString` and its parameters' record.
+    fn noise_text(self, h: usize) -> String {
+        let holder = self.holders[h].copy()
+        let p = holder.noise.parameters
+        let normalize = match p.normalize {
+            Normalization.Disabled => "DISABLED",
+            Normalization.Enabled => "ENABLED",
+            Normalization.Legacy => "LEGACY",
+        }
+        var modifiers = List<String>()
+        for m in p.modifiers {
+            modifiers.push("{m}")
+        }
+        let noise = "NormalNoise[parameters=Parameters[baseAmplitude={p.base_amplitude}, baseOctave={p.base_octave}, octaveCount={p.octave_count}, normalize={normalize}, amplitudeModifiers=[{modifiers.join(", ")}]]]"
+        if holder.inline {
+            return "Direct\{{noise}\}"
+        }
+        return "Reference\{ResourceKey[minecraft:worldgen/noise / {holder.id}]={noise}\}"
+    }
+
+    // A `CubicSpline` as its records print it: `Constant`, or `Multipoint` with its coordinate,
+    // `SplineFunction.Coordinate`, whose float arrays print as Java's identity hashes.
+    fn spline_text(self, s: usize) -> String {
+        return match self.splines[s] {
+            SplineNode.Constant(v) => "Constant[value={v}]",
+            SplineNode.Points { coordinate, locations: _, derivatives: _, values } => {
+                var vs = List<String>()
+                for v in self.lists[values] {
+                    vs.push(self.spline_text(v))
+                }
+                "Multipoint[coordinate=Coordinate[function={self.java_text(coordinate)}], locations=[F@?, values=[{vs.join(", ")}], derivatives=[F@?]"
+            },
+        }
     }
 
     fn compile_node(mut self, f: usize) -> usize ! Thrown {
@@ -1249,9 +1441,11 @@ impl Functions {
                 let lr = try self.range(left)
                 let rr = try self.range(right)
                 if lr.max < rr.min {
+                    self.warn_non_intersecting("MIN", left, lr, right, rr)
                     return l
                 }
                 if rr.max < lr.min {
+                    self.warn_non_intersecting("MIN", left, lr, right, rr)
                     return r
                 }
                 if let v = lc {
@@ -1266,9 +1460,11 @@ impl Functions {
                 let lr = try self.range(left)
                 let rr = try self.range(right)
                 if lr.min > rr.max {
+                    self.warn_non_intersecting("MAX", left, lr, right, rr)
                     return l
                 }
                 if rr.min > lr.max {
+                    self.warn_non_intersecting("MAX", left, lr, right, rr)
                     return r
                 }
                 if let v = lc {
@@ -1828,4 +2024,21 @@ fn binary_code(op: BinaryOp) -> u64 {
         Min => 4,
         Max => 5,
     }
+}
+
+// `Interval.toString`: `[min; max]`, or `[NaN]` where it isn't one.
+fn interval_text(i: Interval) -> String {
+    if i.is_nai() {
+        return String("[NaN]")
+    }
+    return "[{i.min}; {i.max}]"
+}
+
+// `Direction.Axis.toString`: its name, `x`, `y` or `z`.
+fn axis_text(a: Axis) -> String {
+    return String(match a {
+        Axis.X => "x",
+        Axis.Y => "y",
+        Axis.Z => "z",
+    })
 }

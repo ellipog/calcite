@@ -12,6 +12,7 @@ import random.source.{RandomSource, position_seed}
 import random.worldgen.{WorldgenRandom}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
+import storage.chunk.{field_error}
 import world.chunk.{WORLD_SURFACE_WG}
 import worldgen.codec.{bool_field, field, int_of, int_range_field, map_of, no_key, type_of}
 import worldgen.density.{data_json}
@@ -22,7 +23,7 @@ import worldgen.pieces.{JigsawPiece, Junction, Piece, PieceData}
 import worldgen.predicates.{list_of}
 import worldgen.providers.{HeightProvider, read_height}
 import worldgen.structure_world.{StructureWorld}
-import worldgen.template.{Bounds, Settings, rotate_direction, transform}
+import worldgen.template.{Bounds, Settings, block_pos, rotate_direction, transform}
 
 /// `Pools.EMPTY`.
 fn empty_pool() -> String {
@@ -83,20 +84,29 @@ pub struct Pools {
     pub list: List<Pool>
     ids: Map<String, usize>
     missing: Set<String>
-    jigsaws: Map<usize, List<List<Jigsaw>>>
+    // Each palette's jigsaws once parsed, by the template's place `<< 32` and the palette's.
+    jigsaws: Map<u64, List<Jigsaw>>
     // The pool of the elements saved jigsaw pieces kept, `adopt`, once there's one.
     adopted: usize? = none
 }
 
 impl Pools {
     pub fn new() -> Pools {
-        return Pools { list: List<Pool>(), ids: Map<String, usize>(), missing: Set<String>(), jigsaws: Map<usize, List<List<Jigsaw>>>() }
+        return Pools { list: List<Pool>(), ids: Map<String, usize>(), missing: Set<String>(), jigsaws: Map<u64, List<Jigsaw>>() }
     }
 
     /// The jigsaws read of the template `t` let go of, as a structure block saved another in its
     /// place (CAL-833).
     pub fn forget_jigsaws(mut self, t: usize) {
-        _ = self.jigsaws.remove(t)
+        var keys = List<u64>()
+        for (k, _) in self.jigsaws {
+            if k >> 32 == u64(t) {
+                keys.push(k)
+            }
+        }
+        for k in keys {
+            _ = self.jigsaws.remove(k)
+        }
     }
 
     /// The registry's pool `id`, read from the data the first time, or none if there's none.
@@ -1105,15 +1115,16 @@ fn element_jigsaws(w: mut StructureWorld, pools: mut Pools, zip: Data, e: Elemen
         _ => {},
     }
     let t = try w.template(zip, e.location.copy())
-    let palettes = try template_jigsaws(w, mut pools, t)
-    if palettes.is_empty() {
+    let count = w.templates.list[t].value.palettes.len()
+    if count == 0 {
         return List<Jigsaw>()
     }
     // `getRandomPalette`, from the position.
     var seeded = LegacyRandom.new(position_seed(x, y, z))
-    let pi = usize.wrap(seeded.next_int_below(i32.wrap(palettes.len())))
+    let pi = usize.wrap(seeded.next_int_below(i32.wrap(count)))
+    let chosen = try palette_jigsaws(mut w, mut pools, t, pi)
     var out = List<Jigsaw>()
-    for j in palettes[pi] {
+    for j in chosen {
         let (rx, ry, rz) = transform(j.x, j.y, j.z, 0, rotation, 0, 0)
         var placed = j.copy()
         placed.x = rx + x
@@ -1140,63 +1151,96 @@ fn element_jigsaws(w: mut StructureWorld, pools: mut Pools, zip: Data, e: Elemen
     return out
 }
 
-// Each palette's jigsaw blocks, in its order, read once for each template.
-fn template_jigsaws(w: StructureWorld, pools: mut Pools, t: usize) -> List<List<Jigsaw>> ! Thrown {
-    if pools.jigsaws.contains(t) {
-        return pools.jigsaws[t].copy()
+// The jigsaw blocks of the template `t`'s palette `pi`, in its order, as `Palette.jigsaws` parses
+// them, `JigsawBlockInfo.parse` on each: only the palette chosen, the first time it's chosen,
+// with what reading their fields logs. One with no data throws `requireNonNull`'s
+// `NullPointerException`, after those before it logged, and nothing is kept, so it's parsed
+// again the next time, as `cachedJigsaws` stays null (CAL-1074).
+fn palette_jigsaws(w: mut StructureWorld, pools: mut Pools, t: usize, pi: usize) -> List<Jigsaw> ! Thrown {
+    let key = (u64(t) << 32) | u64(pi)
+    if let cached = pools.jigsaws.find(key) {
+        return cached.copy()
     }
     let jigsaw_block = w.facts.block_named(String("minecraft:jigsaw")) else fail Thrown { exception: "IllegalStateException", message: "there's no jigsaw block" }
-    var out = List<List<Jigsaw>>()
-    for palette in w.templates.list[t].value.palettes {
-        var list = List<Jigsaw>()
-        for b in palette {
-            if w.facts.block(b.state) != jigsaw_block {
-                continue
-            }
-            let orientation = w.facts.get_name(b.state, String("orientation")) ?? String("north_up")
-            let underscore = orientation.find("_") ?? 0
-            let front = direction_named(orientation[..underscore].copy()) ?? DOWN
-            let top = direction_named(orientation[underscore + 1..].copy()) ?? DOWN
-            let nbt = w.templates.list[t].value.data_of(b) ?? JavaHashMap<String, Tag>()
-            var rollable = not (front != UP and front != DOWN)
-            if let jt = string_tag(nbt, "joint") {
-                if jt == "rollable" {
-                    rollable = true
-                } else if jt == "aligned" {
-                    rollable = false
-                }
-            }
-            list.push(Jigsaw {
-                x: b.x, y: b.y, z: b.z, front: front, top: top, rollable: rollable,
-                name: some(identifier_tag(nbt, "name")), pool: identifier_tag(nbt, "pool"), target: identifier_tag(nbt, "target"),
-                placement: int_tag(nbt, "placement_priority"), selection: int_tag(nbt, "selection_priority"),
-            })
+    var list = List<Jigsaw>()
+    var lines = List<Entry>()
+    var thrown: Thrown? = none
+    for b in w.templates.list[t].value.palettes[pi] {
+        if w.facts.block(b.state) != jigsaw_block {
+            continue
         }
-        out.push(list)
+        let orientation = w.facts.get_name(b.state, String("orientation")) ?? String("north_up")
+        let underscore = orientation.find("_") ?? 0
+        let front = direction_named(orientation[..underscore].copy()) ?? DOWN
+        let top = direction_named(orientation[underscore + 1..].copy()) ?? DOWN
+        let nbt = w.templates.list[t].value.data_of(b) else {
+            thrown = some(Thrown { exception: "NullPointerException", message: "<StructureBlockInfo | {block_pos((b.x, b.y, b.z))} | {w.facts.codec.java_text(b.state)} | null> nbt was null" })
+            break
+        }
+        let (joint, name, pool, target, placement, selection) = jigsaw_fields(nbt, mut lines)
+        list.push(Jigsaw {
+            x: b.x, y: b.y, z: b.z, front: front, top: top, rollable: joint ?? not (front != UP and front != DOWN),
+            name: some(name), pool: pool, target: target, placement: placement, selection: selection,
+        })
     }
-    pools.jigsaws.insert(t, out.copy())
-    return out
+    for e in lines {
+        w.logged.push(e.copy())
+    }
+    if let e = thrown {
+        fail e
+    }
+    pools.jigsaws.insert(key, list.copy())
+    return list
 }
 
-fn string_tag(nbt: JavaHashMap<String, Tag>, key: str) -> String? {
-    if not nbt.contains(key) {
+/// A jigsaw's fields as `JigsawBlockInfo.parse` reads them from its data `nbt`: `getJointType`,
+/// whether it's rollable, or `none` for its facing's default; then `name`, `pool` and `target`,
+/// each read with `CompoundTag.read`, which logs to `lines` what doesn't read and gives
+/// `minecraft:empty`; and the priorities with `getIntOr` (CAL-1074).
+pub fn jigsaw_fields(nbt: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> (bool?, String, String, String, i32, i32) {
+    var joint: bool? = none
+    if let jt = enum_field(mut lines, nbt, "joint", ["rollable", "aligned"]) {
+        joint = some(jt == "rollable")
+    }
+    let name = identifier_field(mut lines, nbt, "name")
+    let pool = identifier_field(mut lines, nbt, "pool")
+    let target = identifier_field(mut lines, nbt, "target")
+    return (joint, name, pool, target, int_tag(nbt, "placement_priority"), int_tag(nbt, "selection_priority"))
+}
+
+// `nbt.read(key, codec)` of an enum's `StringRepresentable` codec: its name, or `none`, with
+// `Failed to read field` logged where it's there and isn't a string or a name the enum has.
+fn enum_field(lines: mut List<Entry>, nbt: JavaHashMap<String, Tag>, key: str, names: List<str>) -> String? {
+    let tag = nbt.find(key) else return none
+    let Tag.Str(s) = tag else {
+        lines.push(Entry.error(field_error(String(key), tag.copy(), String("Not a string"))))
         return none
     }
-    return match nbt[key] {
-        Tag.Str(s) => some(s.copy()),
-        _ => none,
-    }
-}
-
-// An identifier the jigsaw holds, `minecraft:empty` if it holds none or one that won't parse.
-fn identifier_tag(nbt: JavaHashMap<String, Tag>, key: str) -> String {
-    if let text = string_tag(nbt, key) {
-        match Identifier.parse(text) {
-            ok(id) => return id.to_string(),
-            err(_) => {},
+    for n in names {
+        if s == n {
+            return some(s.copy())
         }
     }
-    return empty_pool()
+    lines.push(Entry.error(field_error(String(key), tag.copy(), "Unknown element name:{s}")))
+    return none
+}
+
+// `nbt.read(key, Identifier.CODEC)`, or `ResourceKey.codec`'s, which reads the same: the
+// identifier, or `minecraft:empty`, `orElse`, with `Failed to read field` logged where it's there
+// and isn't a string or a valid identifier.
+fn identifier_field(lines: mut List<Entry>, nbt: JavaHashMap<String, Tag>, key: str) -> String {
+    let tag = nbt.find(key) else return empty_pool()
+    let Tag.Str(s) = tag else {
+        lines.push(Entry.error(field_error(String(key), tag.copy(), String("Not a string"))))
+        return empty_pool()
+    }
+    match Identifier.read_codec(s.copy()) {
+        ok(id) => return id.to_string(),
+        err(e) => {
+            lines.push(Entry.error(field_error(String(key), tag.copy(), e)))
+            return empty_pool()
+        },
+    }
 }
 
 // `getIntOr`: a number's int value, 0 if it isn't a number.

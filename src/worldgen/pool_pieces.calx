@@ -10,6 +10,8 @@ import pack.data.{Data}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource, position_seed}
 import nbt.tag.{Tag}
+import server.log.{Entry}
+import storage.chunk.{field_error}
 import world.chunk.{WORLD_SURFACE_WG}
 import worldgen.facts.{BlockSet, Facts}
 import worldgen.features.{Catalog, Gen, place_placed}
@@ -20,7 +22,7 @@ import worldgen.predicates.{Readers}
 import worldgen.region.{Region}
 import worldgen.structure_world.{StructureWorld}
 import worldgen.survive.{Env}
-import worldgen.template.{Bounds, MIRROR_NONE, Processor, Settings, Template, parse_state, place_in_world, read_processor_list, transform}
+import worldgen.template.{Bounds, MIRROR_NONE, Processor, Settings, Template, filter_blocks, parse_state, place_in_world, read_processor_list, transform}
 
 /// What the elements of the pieces to place need, loaded before decoration: each single
 /// element's template, each processor list by ID, and each feature element's placed feature in
@@ -281,9 +283,46 @@ fn place_element<T: RandomSource>(g: Gen, w: StructureWorld, c: ElementCache, r:
     let processors = try element_processors(f, c, e, keep_jigsaws)
     let waterlogging = if e.liquid >= 0 { e.liquid == 1 } else { not ignore_waterlogging }
     let s = Settings { rotation: rotation, bounds: some(area), known_shape: true, waterlogging: waterlogging, processors: processors, finalize_entities: true }
-    // Data markers are run through the processors too, but a single element does nothing with
-    // them.
-    return try place_in_world(env, mut r, w.templates.list[t].value, x, y, z, ref_x, ref_y, ref_z, s, mut random, 18)
+    if not try place_in_world(env, mut r, w.templates.list[t].value, x, y, z, ref_x, ref_y, ref_z, s, mut random, 18) {
+        return false
+    }
+    // `getDataMarkers`: each structure block of the palette with data has its `mode` read, which
+    // throws where it can't be (CAL-1074). The markers are then run through the processors, but
+    // the structure block's ignore drops each, and a single element does nothing with them.
+    try data_markers(f, mut r, w.templates.list[t].value, x, y, z, rotation)
+    return true
+}
+
+// `SinglePoolElement.getDataMarkers` of the template `t` placed at `x, y, z`: the structure
+// blocks of its palette, `filterBlocks` with no bounds, and each one's `mode`, as
+// `nbt.read("mode", StructureMode.LEGACY_CODEC).orElseThrow()` reads it where it has data. One
+// with none throws `NoSuchElementException`, after `CompoundTag.read`'s line where it's there
+// and isn't a mode's name (CAL-1074).
+fn data_markers(f: Facts, r: mut Region, t: Template, x: i32, y: i32, z: i32, rotation: i32) ! Thrown {
+    let structure_block = try f.named_block(String("structure_block"))
+    let s = Settings { rotation: rotation }
+    for info in filter_blocks(f, t, s, x, y, z, structure_block) {
+        let nbt = t.data_of(info) else continue
+        _ = try structure_mode(nbt, mut r.logged)
+    }
+}
+
+/// A structure block's `mode` as `nbt.read("mode", StructureMode.LEGACY_CODEC).orElseThrow()`
+/// reads it from its data `nbt`, `ExtraCodecs.legacyEnum`'s `valueOf`: one of the enum's names,
+/// or `NoSuchElementException`, after `CompoundTag.read`'s line in `lines` where it's there but
+/// isn't a string or a name the enum has (CAL-1074).
+pub fn structure_mode(nbt: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> String ! Thrown {
+    let tag = nbt.find("mode") else fail Thrown { exception: "NoSuchElementException", message: "No value present" }
+    match tag {
+        Tag.Str(m) => {
+            if m == "SAVE" or m == "LOAD" or m == "CORNER" or m == "DATA" {
+                return m.copy()
+            }
+            lines.push(Entry.error(field_error(String("mode"), tag.copy(), "No value with id: {m}")))
+        },
+        _ => lines.push(Entry.error(field_error(String("mode"), tag.copy(), String("Not a string")))),
+    }
+    fail Thrown { exception: "NoSuchElementException", message: "No value present" }
 }
 
 // The processors of the single or legacy element `e`, in the order `getSettings` adds them:
