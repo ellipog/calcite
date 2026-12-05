@@ -1,0 +1,320 @@
+/// Checks `storage.check` (CAL-1036): a world whose files all read is clean, each kind of damage
+/// is found and named, a save's temporary files are counted apart, and an empty region file is
+/// fine. Also `storage.region`'s order: a kill after a write's sectors and before its header
+/// leaves every chunk as it was, for each chunk of a batch and for a chunk written where another's
+/// old sectors were.
+module test.world_check
+
+import nbt.tag.{Tag}
+import server.log.{Entry}
+import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import storage.check.{Checked, RegionKind, check_region, check_world}
+import storage.region.{Compression, RegionFile}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.world.{gzipped}
+import world.pos.{ChunkPos}
+
+const UUID: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
+
+fn check(got: i64, want: i64, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn check_bool(got: bool, want: bool, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries {
+        m.insert(String(k), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+fn chunk_root(pos: ChunkPos, n: i32) -> Tag {
+    return compound([("xPos", Tag.Int(pos.x)), ("zPos", Tag.Int(pos.z)), ("n", Tag.Int(n))])
+}
+
+fn entity_root(pos: ChunkPos) -> Tag {
+    let at: List<i32> = [pos.x, pos.z]
+    return compound([("Position", Tag.IntArray(at)), ("Entities", Tag.List([]))])
+}
+
+fn put(file: String, bytes: List<u8>) {
+    write(file, bytes)!
+}
+
+fn put_text(file: String, text: String) {
+    write_text(file, text)!
+}
+
+// A world in `w` whose every file reads: level.dat, a player, saved data, progress, and two
+// chunks, an entity section and a POI section in the overworld's region files.
+fn good_world(w: String) {
+    let dim = "{w}/dimensions/minecraft/overworld"
+    for d in ["{w}/players/data", "{w}/players/advancements", "{w}/players/stats", "{w}/data/minecraft", "{dim}/data/minecraft"] {
+        make_dir_all(d)!
+    }
+    put("{w}/level.dat", gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("w")))]))])))
+    put("{w}/level.dat_old", gzipped(compound([("Data", compound([]))])))
+    put("{w}/players/data/{UUID}.dat", gzipped(compound([("Health", Tag.Float(20.0))])))
+    put("{w}/data/minecraft/scoreboard.dat", gzipped(compound([("data", compound([]))])))
+    put("{dim}/data/minecraft/raids.dat", gzipped(compound([("data", compound([]))])))
+    put_text("{w}/players/advancements/{UUID}.json", String("\{\"DataVersion\": 4700\}"))
+    put_text("{w}/players/stats/{UUID}.json", String("\{\"stats\": \{\}, \"DataVersion\": 4700\}"))
+    var lines: List<Entry> = []
+    var blocks = RegionStorage.new("{dim}/region", true)
+    let a = ChunkPos { x: 0, z: 0 }
+    let b = ChunkPos { x: -1, z: 33 }
+    blocks.write([(a, some(encode_tag(chunk_root(a, 1), Compression.Deflate))), (b, some(encode_tag(chunk_root(b, 2), Compression.Lz4)))], 1, mut lines)!
+    blocks.close()!
+    var entities = RegionStorage.new("{dim}/entities", true)
+    entities.write([(a, some(encode_tag(entity_root(a), Compression.Deflate)))], 1, mut lines)!
+    entities.close()!
+    var poi = RegionStorage.new("{dim}/poi", true)
+    poi.write([(a, some(encode_tag(compound([("Sections", compound([]))]), Compression.Deflate)))], 1, mut lines)!
+    poi.close()!
+}
+
+// A new copy of the good world, in `dir`/`name`.
+fn fresh(dir: String, name: str) -> String {
+    let w = "{dir}/{name}"
+    good_world(w)
+    return w
+}
+
+// The world checked has exactly one problem, in `file`, whose text has `has` in it.
+fn one_problem(w: String, file: String, has: str, what: str) {
+    let c = check_world(w)
+    if c.problems.len() != 1 {
+        panic("{what}: {c.problems.len()} problems: {c.lines()}")
+    }
+    let p = c.problems[0].copy()
+    check_bool(p.path == file, true, "{what}: its file, {p.path}")
+    check_bool(p.what.contains(has), true, "{what}: {p.what}")
+}
+
+fn set_int(bytes: mut List<u8>, at: usize, v: i32) {
+    bytes[at] = u8.wrap(v >> 24)
+    bytes[at + 1] = u8.wrap(v >> 16)
+    bytes[at + 2] = u8.wrap(v >> 8)
+    bytes[at + 3] = u8.wrap(v)
+}
+
+fn int_at(bytes: List<u8>, at: usize) -> i32 {
+    return (i32(bytes[at]) << 24) | (i32(bytes[at + 1]) << 16) | (i32(bytes[at + 2]) << 8) | i32(bytes[at + 3])
+}
+
+const REGION: str = "dimensions/minecraft/overworld/region/r.0.0.mca"
+
+fn checks(dir: String) {
+    // All good.
+    let good = fresh(dir, "good")
+    let c = check_world(good)
+    check_bool(c.clean(), true, "the good world: {c.lines()}")
+    // level.dat, level.dat_old, a player, two saved data, two progress, and four region files:
+    // two of blocks, as the chunks are in two regions, one of entities and one of POI.
+    check(i64.wrap(c.files), 11, "files read")
+    check(i64.wrap(c.chunks), 4, "chunks read")
+    check_bool(c.summary() == "Checked 11 files and 4 chunks: no problems", true, c.summary())
+
+    // A save's temporary files, and an empty region file, as vanilla makes one.
+    let leftovers = fresh(dir, "leftovers")
+    put_text("{leftovers}/level.dat-123.tmp", String("half"))
+    put_text("{leftovers}/players/data/{UUID}-456.dat", String("half"))
+    put("{leftovers}/dimensions/minecraft/overworld/region/r.5.5.mca", [])
+    let l = check_world(leftovers)
+    check_bool(l.clean(), true, "leftovers: {l.lines()}")
+    check(i64.wrap(l.leftovers.len()), 2, "leftovers counted")
+    check_bool(l.summary().ends_with(", 2 temporary files left by a save"), true, l.summary())
+
+    // level.dat cut short.
+    let cut = fresh(dir, "cut")
+    let level = read("{cut}/level.dat")!
+    var half = List<u8>()
+    for i in 0..10usize {
+        half.push(level[i])
+    }
+    put("{cut}/level.dat", half)
+    one_problem(cut, "level.dat", "", "level.dat cut")
+
+    // A player's file that isn't gzip.
+    let player = fresh(dir, "player")
+    put_text("{player}/players/data/{UUID}.dat", String("not gzip"))
+    one_problem(player, "players/data/{UUID}.dat", "Not in GZIP format", "player not gzip")
+
+    // Stats that aren't JSON.
+    let stats = fresh(dir, "stats")
+    put_text("{stats}/players/stats/{UUID}.json", String("\{\"stats\": "))
+    one_problem(stats, "players/stats/{UUID}.json", "isn't JSON", "stats")
+
+    // A region file whose header is cut off.
+    let header = fresh(dir, "header")
+    let rf = "{header}/{REGION}"
+    let whole = read(rf)!
+    var short = List<u8>()
+    for i in 0..5000usize {
+        short.push(whole[i])
+    }
+    put(rf, short)
+    one_problem(header, REGION, "header is cut off at 5000 bytes", "header cut")
+
+    // A chunk whose place is in the header.
+    let inside = fresh(dir, "inside")
+    var bytes = read("{inside}/{REGION}")!
+    set_int(mut bytes, 0, (1 << 8) | 1)
+    put("{inside}/{REGION}", bytes)
+    one_problem(inside, REGION, "chunk [0, 0]: its place, sector 1, is in the header", "in the header")
+
+    // A chunk whose place is past the file's end.
+    let past = fresh(dir, "past")
+    bytes = read("{past}/{REGION}")!
+    set_int(mut bytes, 0, (900 << 8) | 1)
+    put("{past}/{REGION}", bytes)
+    one_problem(past, REGION, "past the file's end", "past the end")
+
+    // Two chunks sharing a sector: [1, 0] given [0, 0]'s place.
+    let shared = fresh(dir, "shared")
+    bytes = read("{shared}/{REGION}")!
+    let place = int_at(bytes, 0)
+    set_int(mut bytes, 4, place)
+    put("{shared}/{REGION}", bytes)
+    let s = check_world(shared)
+    // It shares, and says it's [0, 0].
+    check(i64.wrap(s.problems.len()), 2, "shared: {s.lines()}")
+    check_bool(s.problems[0].what == "chunk [1, 0]: shares sectors with chunk [0, 0]", true, s.problems[0].what)
+    check_bool(s.problems[1].what == "chunk [1, 0]: says it's [0, 0]", true, s.problems[1].what)
+
+    // A chunk whose compressed bytes are garbage.
+    let garbage = fresh(dir, "garbage")
+    bytes = read("{garbage}/{REGION}")!
+    let at = usize.wrap((int_at(bytes, 0) >> 8) & 0xFFFFFF) * 4096
+    for k in at + 5..at + 40 {
+        bytes[k] = 0xAB
+    }
+    put("{garbage}/{REGION}", bytes)
+    one_problem(garbage, REGION, "chunk [0, 0]: ", "garbage")
+
+    // A chunk allocated with no stream: a length of 0.
+    let empty = fresh(dir, "empty")
+    bytes = read("{empty}/{REGION}")!
+    let at2 = usize.wrap((int_at(bytes, 0) >> 8) & 0xFFFFFF) * 4096
+    set_int(mut bytes, at2, 0)
+    put("{empty}/{REGION}", bytes)
+    one_problem(empty, REGION, "is allocated, but stream is missing", "no stream")
+
+    // A chunk stored where another belongs.
+    let moved = fresh(dir, "moved")
+    var lines: List<Entry> = []
+    var storage = RegionStorage.new("{moved}/dimensions/minecraft/overworld/region", true)
+    let c3 = ChunkPos { x: 3, z: 0 }
+    storage.write([(c3, some(encode_tag(chunk_root(ChunkPos { x: 4, z: 0 }, 9), Compression.Deflate)))], 1, mut lines)!
+    storage.close()!
+    one_problem(moved, REGION, "chunk [3, 0]: says it's [4, 0]", "wrong place")
+
+    // An entity section with no Position.
+    let entity = fresh(dir, "entity")
+    var es = RegionStorage.new("{entity}/dimensions/minecraft/overworld/entities", true)
+    es.write([(c3, some(encode_tag(compound([("Entities", Tag.List([]))]), Compression.Deflate)))], 1, mut lines)!
+    es.close()!
+    one_problem(entity, "dimensions/minecraft/overworld/entities/r.0.0.mca", "chunk [3, 0]: has no Position", "entity position")
+
+    // A chunk in a file of its own that's gone.
+    let external = fresh(dir, "external")
+    var big = RegionStorage.new("{external}/dimensions/minecraft/overworld/region", true)
+    var longs: List<i64> = []
+    var x: i64 = 1
+    for _ in 0..140000 {
+        x = x * 6364136223846793005 + 1442695040888963407
+        longs.push(x)
+    }
+    let c5 = ChunkPos { x: 5, z: 0 }
+    big.write([(c5, some(encode_tag(compound([("xPos", Tag.Int(5)), ("zPos", Tag.Int(0)), ("noise", Tag.LongArray(longs))]), Compression.Deflate)))], 1, mut lines)!
+    big.close()!
+    let e1 = check_world(external.copy())
+    check_bool(e1.clean(), true, "external, there: {e1.lines()}")
+    put("{external}/dimensions/minecraft/overworld/region/c.5.0.mcc", [0x78, 0x9C, 1, 2])
+    one_problem(external, REGION, "chunk [5, 0]: ", "external garbage")
+}
+
+// The region file `r.0.0.mca` in `folder` read: each of `chunks` there with its `n`.
+fn reads_as(folder: String, chunks: List<(ChunkPos, i32)>, what: str) {
+    var lines: List<Entry> = []
+    var storage = RegionStorage.new(folder, false)
+    for (pos, n) in chunks {
+        let root = match storage.read(pos, mut lines) {
+            ok(some(r)) => r,
+            ok(none) => panic("{what}: [{pos.x}, {pos.z}] not there: {lines.len()} lines"),
+            err(e) => panic("{what}: [{pos.x}, {pos.z}]: {e.exception}: {e.message}"),
+        }
+        let want = chunk_root(pos, n)
+        check_bool(root.to_snbt() == want.to_snbt(), true, "{what}: [{pos.x}, {pos.z}] is {root.to_snbt()}, not n={n}")
+    }
+    storage.close()!
+}
+
+// `RegionFile.write` of `batch` into `r.0.0.mca` in `folder`, then that file as a kill after the
+// write's sectors and before its header would leave it, the header from before, as `r.0.0.mca` in
+// `killed`.
+fn write_killed(folder: String, killed: String, batch: List<(ChunkPos, i32)>) {
+    let file = "{folder}/r.0.0.mca"
+    let before = read(file)!
+    var lines: List<Entry> = []
+    var region = RegionFile.open(file, folder, mut lines)!
+    var chunks: List<(ChunkPos, List<u8>)> = []
+    for (pos, n) in batch {
+        chunks.push((pos, encode_tag(chunk_root(pos, n), Compression.Deflate)))
+    }
+    region.write(chunks, 2, false, mut lines)!
+    region.close()!
+    var after = read(file)!
+    for i in 0..8192usize {
+        after[i] = before[i]
+    }
+    make_dir_all(killed)!
+    put("{killed}/r.0.0.mca", after)
+}
+
+fn kill_between(dir: String) {
+    let folder = "{dir}/kill"
+    make_dir_all(folder)!
+    let a = ChunkPos { x: 0, z: 0 }
+    let b = ChunkPos { x: 1, z: 0 }
+    let c = ChunkPos { x: 2, z: 0 }
+    var lines: List<Entry> = []
+    var region = RegionFile.open("{folder}/r.0.0.mca", folder, mut lines)!
+    region.write([(a, encode_tag(chunk_root(a, 1), Compression.Deflate)), (b, encode_tag(chunk_root(b, 1), Compression.Deflate))], 1, false, mut lines)!
+    region.close()!
+    // A batch rewriting both: killed before the header, both are as they were.
+    write_killed(folder, "{dir}/k1", [(a, 2), (b, 2)])
+    reads_as("{dir}/k1", [(a, 1), (b, 1)], "batch killed")
+    reads_as(folder, [(a, 2), (b, 2)], "batch written")
+    // `a` again, then `c` and `b`, which may go where `a`'s old sectors were, since the header on
+    // the disk no longer points there; killed before that header, `a` is its new self and `b` as
+    // it was.
+    write_killed(folder, "{dir}/k2", [(a, 3)])
+    reads_as("{dir}/k2", [(a, 2), (b, 2)], "a killed")
+    write_killed(folder, "{dir}/k3", [(c, 1), (b, 3)])
+    reads_as("{dir}/k3", [(a, 3), (b, 2)], "c killed")
+    reads_as(folder, [(a, 3), (b, 3), (c, 1)], "c written")
+    // And the check finds nothing wrong in either.
+    var out = Checked.new()
+    for f in ["{folder}/r.0.0.mca", "{dir}/k3/r.0.0.mca"] {
+        check_region(f, f, RegionKind.Blocks, mut out)
+    }
+    check_bool(out.clean(), true, "killed files checked: {out.lines()}")
+    check(i64.wrap(out.chunks), 5, "chunks in the killed files")
+}
+
+fn main() {
+    let dir = temp_dir()!
+    checks(dir.copy())
+    kill_between(dir.copy())
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -1,0 +1,375 @@
+/// A world's files read through, to say which wouldn't read, for an admin after a crash
+/// (`calcite --check-world <folder>`), the crash rig, and the rescue journal's read-back
+/// (CAL-1036). It changes nothing in the folder and doesn't take its lock, so it can look at a
+/// world a server has open, though a file that server is replacing may then read as missing.
+///
+/// - Each region file in `region/`, `entities/` and `poi/`, at any depth: a header that's whole,
+///   each chunk's place after the header and inside the file, no two chunks sharing a sector, and
+///   every chunk, in its own `c.X.Z.mcc` too, inflating and reading as NBT, with its own position:
+///   `xPos` and `zPos` for blocks, `Position` for entities. An empty file is a region with no
+///   chunks, as vanilla makes one.
+/// - Each `.dat` and `.dat_old`, gzipped NBT: `level.dat`, `players/data/*`, and saved data in
+///   `data/` and each dimension's.
+/// - Each advancement and stats file, `players/advancements/*.json` and `players/stats/*.json`.
+///
+/// The temporary files a save leaves when it's killed part-way, `*.tmp` and a player's
+/// `<uuid>-<n>.dat`, are counted apart: nothing reads them, so they aren't problems. `datapacks/`
+/// isn't looked in.
+module storage.check
+
+import json.tree.{parse as parse_json}
+import nbt.tag.{Accounter, Tag}
+import server.log.{Entry}
+import std.fs.{FsError, Kind, is_file, read, read_text, walk}
+import std.path
+import storage.region.{External, show, stored_in}
+import storage.regions.{unpack_root}
+import storage.world.{read_gzipped}
+import world.pos.{ChunkPos}
+
+// A region file's header: where each chunk is, then when it was saved, 1,024 ints each.
+const HEADER: usize = 8192
+const SECTOR: usize = 4096
+
+/// A file that doesn't read, by its path in the world's folder, and why.
+pub struct Problem {
+    pub path: String
+    pub what: String
+}
+
+/// What a check found.
+pub struct Checked {
+    /// The files read: region files, NBT files and JSON files.
+    pub files: usize
+    /// The chunks read from the region files.
+    pub chunks: usize
+    /// Temporary files a save left, by their paths in the world's folder.
+    pub leftovers: List<String>
+    pub problems: List<Problem>
+}
+
+impl Checked {
+    pub fn new() -> Checked {
+        return Checked { files: 0, chunks: 0, leftovers: [], problems: [] }
+    }
+
+    /// Whether every file read.
+    pub fn clean(self) -> bool {
+        return self.problems.is_empty()
+    }
+
+    /// One line per problem, `path: what`.
+    pub fn lines(self) -> List<String> {
+        var out = List<String>()
+        for p in self.problems {
+            out.push("{p.path}: {p.what}")
+        }
+        return out
+    }
+
+    /// One line for the whole check.
+    pub fn summary(self) -> String {
+        var text = "Checked {self.files} files and {self.chunks} chunks: "
+        if self.problems.is_empty() {
+            text.push_str("no problems")
+        } else if self.problems.len() == 1 {
+            text.push_str("1 problem")
+        } else {
+            text.push_str("{self.problems.len()} problems")
+        }
+        if not self.leftovers.is_empty() {
+            text.push_str(", {self.leftovers.len()} temporary files left by a save")
+        }
+        return text
+    }
+
+    fn problem(mut self, file: String, what: String) {
+        self.problems.push(Problem { path: file.copy(), what: what.copy() })
+    }
+}
+
+/// Which kind of region file, by its folder.
+pub enum RegionKind {
+    /// `region/`: chunks, each with its `xPos` and `zPos`.
+    Blocks
+    /// `entities/`: entity sections, each with its `Position`.
+    Entities
+    /// `poi/`: points of interest, which don't say where they are.
+    Poi
+}
+
+/// Reads every file of the world in `folder`, as the module's top says.
+pub fn check_world(folder: String) -> Checked {
+    var out = Checked.new()
+    let entries = match walk(folder.copy()) {
+        ok(e) => e,
+        err(e) => {
+            out.problem(folder.copy(), "can't be listed: {fs_text(e)}")
+            return out
+        },
+    }
+    for e in entries {
+        if e.kind != Kind.File {
+            continue
+        }
+        let rel = relative(folder, e.path)
+        if rel.starts_with("datapacks/") {
+            continue
+        }
+        let name = path.file_name(rel.copy()) ?? rel.copy()
+        let parent = parent_name(rel)
+        if name.ends_with(".tmp") {
+            out.leftovers.push(rel)
+            continue
+        }
+        if name.ends_with(".mca") {
+            let kind = if parent == "region" { RegionKind.Blocks } else if parent == "entities" { RegionKind.Entities } else if parent == "poi" { RegionKind.Poi } else { continue }
+            check_region(e.path, rel, kind, mut out)
+            continue
+        }
+        if name.ends_with(".dat") or name.ends_with(".dat_old") {
+            // A player's file is `<uuid>.dat`; `<uuid>-<n>.dat` is one a save wrote and hadn't
+            // moved into place yet.
+            if rel.starts_with("players/data/") and name.ends_with(".dat") and name.len() != 40 {
+                out.leftovers.push(rel)
+                continue
+            }
+            check_nbt(e.path, rel, mut out)
+            continue
+        }
+        if name.ends_with(".json") and (rel.starts_with("players/advancements/") or rel.starts_with("players/stats/")) {
+            check_json(e.path, rel, mut out)
+        }
+    }
+    return out
+}
+
+/// Reads a gzipped NBT file, as `NbtIo.readCompressed` reads it.
+pub fn check_nbt(file: String, rel: String, out: mut Checked) {
+    out.files += 1
+    let bytes = match read(file.copy()) {
+        ok(b) => b,
+        err(e) => {
+            out.problem(rel, "can't be read: {fs_text(e)}")
+            return
+        },
+    }
+    var accounter = Accounter.unlimited()
+    match read_gzipped(bytes, mut accounter) {
+        ok(_) => {},
+        // An exception with no message is given with a bare `: ` after it.
+        err(e) => out.problem(rel, if e.ends_with(": ") { e[..e.len() - 2].copy() } else { e.copy() }),
+    }
+}
+
+/// Reads a JSON file.
+pub fn check_json(file: String, rel: String, out: mut Checked) {
+    out.files += 1
+    let text = match read_text(file.copy()) {
+        ok(some(t)) => t,
+        ok(none) => {
+            out.problem(rel, String("isn't UTF-8"))
+            return
+        },
+        err(e) => {
+            out.problem(rel, "can't be read: {fs_text(e)}")
+            return
+        },
+    }
+    if parse_json(text) == none {
+        out.problem(rel, String("isn't JSON"))
+    }
+}
+
+/// Reads a region file and every chunk in it, as the module's top says. `rel` is the path the
+/// problems are given under.
+pub fn check_region(file: String, rel: String, kind: RegionKind, out: mut Checked) {
+    out.files += 1
+    let bytes = match read(file.copy()) {
+        ok(b) => b,
+        err(e) => {
+            out.problem(rel, "can't be read: {fs_text(e)}")
+            return
+        },
+    }
+    if bytes.is_empty() {
+        return
+    }
+    if bytes.len() < HEADER {
+        out.problem(rel, "its header is cut off at {bytes.len()} bytes")
+        return
+    }
+    let region = region_of_name(path.file_name(rel.copy()) ?? String()) else {
+        out.problem(rel, String("isn't named r.X.Z.mca"))
+        return
+    }
+    let folder = path.parent_dir(file.copy()) ?? String(".")
+    let sectors = (bytes.len() + SECTOR - 1) / SECTOR
+    // Which chunk has each sector, by its index, or -1.
+    var owner: List<i32> = [-1; sectors]
+    for i in 0..1024usize {
+        let offset = int_at(bytes, i * 4)
+        if offset == 0 {
+            continue
+        }
+        let pos = ChunkPos { x: region.x * 32 + i32.wrap(i % 32), z: region.z * 32 + i32.wrap(i / 32) }
+        let sector = usize.wrap((offset >> 8) & 0xFFFFFF)
+        let count = usize.wrap(offset & 0xFF)
+        if sector < 2 {
+            out.problem(rel.copy(), "chunk {show(pos)}: its place, sector {sector}, is in the header")
+            continue
+        }
+        if count == 0 {
+            out.problem(rel.copy(), "chunk {show(pos)}: its place has no sectors")
+            continue
+        }
+        if sector * SECTOR > bytes.len() {
+            out.problem(rel.copy(), "chunk {show(pos)}: its place, sector {sector}, is past the file's end")
+            continue
+        }
+        var shared: i32 = -1
+        for s in sector..sector + count {
+            if s >= sectors {
+                break
+            }
+            if owner[s] >= 0 {
+                if shared < 0 {
+                    shared = owner[s]
+                }
+            } else {
+                owner[s] = i32.wrap(i)
+            }
+        }
+        if shared >= 0 {
+            let k = usize.wrap(shared)
+            let other = ChunkPos { x: region.x * 32 + i32.wrap(k % 32), z: region.z * 32 + i32.wrap(k / 32) }
+            out.problem(rel.copy(), "chunk {show(pos)}: shares sectors with chunk {show(other)}")
+        }
+        check_chunk(bytes, i, pos, folder, rel, kind, mut out)
+    }
+}
+
+// Reads the chunk at `index` of the region file `bytes`, with its own file in `folder` if it has one.
+fn check_chunk(bytes: List<u8>, index: usize, pos: ChunkPos, folder: String, rel: String, kind: RegionKind, out: mut Checked) {
+    out.chunks += 1
+    var stored = stored_in(bytes, index) else return
+    match stored.external {
+        External.Missing(_) => {
+            let own_file = path.join(folder.copy(), "c.{pos.x}.{pos.z}.mcc")
+            if is_file(own_file.copy()) {
+                match read(own_file.copy()) {
+                    ok(b) => stored.external = External.Bytes(b),
+                    err(e) => {
+                        out.problem(rel, "chunk {show(pos)}: its own file can't be read: {fs_text(e)}")
+                        return
+                    },
+                }
+            } else {
+                stored.external = External.Missing(own_file)
+            }
+        },
+        _ => {},
+    }
+    var lines = List<Entry>()
+    let root = match unpack_root(pos, stored, mut lines) {
+        ok(r) => r,
+        err(e) => {
+            out.problem(rel, "chunk {show(pos)}: {e.exception}: {e.message}")
+            return
+        },
+    }
+    for l in lines {
+        out.problem(rel.copy(), "chunk {show(pos)}: {l.message}")
+    }
+    let found = root else return
+    let m = match found {
+        Tag.Compound(m) => m,
+        _ => {
+            out.problem(rel, "chunk {show(pos)}: isn't a compound")
+            return
+        },
+    }
+    match kind {
+        RegionKind.Blocks => {
+            let x = int_in(m, "xPos")
+            let z = int_in(m, "zPos")
+            if x == none or z == none {
+                out.problem(rel, "chunk {show(pos)}: has no xPos and zPos")
+            } else if x != some(pos.x) or z != some(pos.z) {
+                out.problem(rel, "chunk {show(pos)}: says it's [{x ?? 0}, {z ?? 0}]")
+            }
+        },
+        RegionKind.Entities => {
+            var said: List<i32>? = none
+            if m.contains("Position") {
+                match m["Position"] {
+                    Tag.IntArray(a) => said = some(a.copy()),
+                    _ => {},
+                }
+            }
+            match said {
+                some(a) => {
+                    if a.len() != 2 {
+                        out.problem(rel, "chunk {show(pos)}: its Position has {a.len()} ints")
+                    } else if a[0] != pos.x or a[1] != pos.z {
+                        out.problem(rel, "chunk {show(pos)}: says it's [{a[0]}, {a[1]}]")
+                    }
+                },
+                none => out.problem(rel, "chunk {show(pos)}: has no Position"),
+            }
+        },
+        RegionKind.Poi => {},
+    }
+}
+
+fn int_in(m: JavaHashMap<String, Tag>, key: str) -> i32? {
+    if not m.contains(key) {
+        return none
+    }
+    return match m[key] {
+        Tag.Int(v) => some(v),
+        _ => none,
+    }
+}
+
+// The region `r.X.Z.mca` names.
+fn region_of_name(name: String) -> ChunkPos? {
+    if not name.starts_with("r.") or not name.ends_with(".mca") {
+        return none
+    }
+    let middle = name[2..name.len() - 4].copy()
+    let parts = middle.split(".")
+    if parts.len() != 2 {
+        return none
+    }
+    let x = i32.parse(parts[0]) else return none
+    let z = i32.parse(parts[1]) else return none
+    return some(ChunkPos { x: x, z: z })
+}
+
+// `full`'s path in `folder`, with `/` between its names.
+fn relative(folder: String, full: String) -> String {
+    var rel = full.copy()
+    if full.starts_with(folder) {
+        rel = full[folder.len()..].copy()
+    }
+    rel = rel.replace("\\", "/")
+    while rel.starts_with("/") {
+        rel = rel[1..].copy()
+    }
+    return rel
+}
+
+// The name of the folder `rel` is in, or "" at the top.
+fn parent_name(rel: String) -> String {
+    let up = path.parent_dir(rel.copy()) else return String()
+    return path.file_name(up) ?? String()
+}
+
+fn int_at(bytes: List<u8>, at: usize) -> i32 {
+    return (i32(bytes[at]) << 24) | (i32(bytes[at + 1]) << 16) | (i32(bytes[at + 2]) << 8) | i32(bytes[at + 3])
+}
+
+fn fs_text(e: FsError) -> String {
+    return "{e}"
+}

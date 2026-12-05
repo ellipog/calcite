@@ -233,3 +233,34 @@ A login asks for the cookie only when the player came by transfer and the server
 - it isn't a token at all.
 
 When a cookie is turned down, the log says why and the player joins as anyone does. The cookie never replaces authentication: in online mode every player is still checked with Mojang's session server, and the cookie's UUID has to match the authenticated profile. It only decides whether the join is quiet, and where a player whose saved data has no place lands. Their inventory and everything else come from their saved data.
+
+## After a crash
+
+### What a crash loses
+
+A server that dies without stopping, killed by the system or by a power cut, keeps only what it saved before. Calcite saves the way vanilla does:
+
+| What | Saved | Lost in a crash, at most |
+| --- | --- | --- |
+| Blocks and block entities changed in play, chest contents among them | each chunk about 10 seconds after it changes | about 10 seconds |
+| Players: place, inventory, ender chest, XP, effects, advancements, stats | at autosave, every 5 minutes, and when the player leaves | 5 minutes |
+| Mobs, pets, item frames, minecarts, dropped items | at autosave, and when their chunk unloads | 5 minutes |
+| `level.dat` and saved data: scores, maps, command storage, raids, border, time | at autosave | 5 minutes |
+
+Because a player's file and their chest's chunk are saved at different times, items moved into a chest in the last few minutes before a crash can come back in both places, and items taken out of one in neither.
+
+Measured with `src/rig/crash_guard.calx`: three players, SIGKILL 20 to 35 seconds after a save, 20 runs. Blocks lost a median of 7.5 seconds (at most 9.4), chests 6.5 (at most 9.7), and everything else the whole time since the save. A player who moved 36 items into a chest had 15 to 25 of them in both places afterwards.
+
+### Checking the world's files
+
+```
+calcite --check-world <folder>
+```
+
+reads every file of the world in `<folder>`, the folder that holds `level.dat`, and prints a line for each one that doesn't read, then a summary. It ends with status 1 if any file didn't read, 0 if all did. It checks:
+
+- region, entity and POI files: the header, where each chunk is, that no two chunks share space, and that every chunk reads and is the chunk its place says;
+- `level.dat`, player data and saved data, `.dat_old` copies included;
+- advancement and stats files.
+
+It changes nothing and doesn't lock the world. Run it with the server stopped: a file the server is writing at that moment can read as missing. Temporary files that a save left behind (`*.tmp`) are counted but aren't problems.

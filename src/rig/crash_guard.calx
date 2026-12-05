@@ -1,0 +1,1257 @@
+module rig.crash_guard
+
+// What a crash loses (CAL-1035): a server killed with SIGKILL while players play, started again,
+// and every kind of state read back, each with how many seconds of play it lost.
+//
+//     calx run --release src/rig/crash_guard.calx -- [--server EXE] [--runs N] [--seed S] [--out FILE]
+//
+// The server is Calcite's release build, in a new flat world in build/crash_guard/<platform>/ for
+// each run, in online mode, with encryption and compression on and a stand-in for Mojang's
+// services on a thread of this program's. Three players join over TCP as a vanilla client does.
+// Once the world is saved (`save-all flush`), the workload starts, each action stamped with its
+// time from that start:
+//
+// - Alice walks east at 4 blocks a second and places stone every 250 ms along z = 6, the n-th at
+//   x = n, through `use_item_on`.
+// - Bob walks north at 0.2 blocks a second beside a chest whose menu he has open, so his place
+//   tells the time, and every second moves one cobblestone from his inventory into the chest
+//   through the menu, a shift-click (`container_click`, QUICK_MOVE). He starts with 36, one in
+//   each slot, so his and the chest's are 36 between them.
+// - Carol stands on a platform above the ground beside her wolf, which has no AI. Every second
+//   she is given a name tag named `n<j>` in her off hand and uses it on the wolf (`interact`), and
+//   every second she drops one paper of the 64 she holds, which falls off the platform, out of
+//   her reach.
+// - The console sets `t`'s score in `clock` to the second, every second, and the overworld's
+//   clock to 1,000,000 times the count, every 5 seconds.
+//
+// At a time picked at random from 20 to 35 seconds in (Bob's moves end at 36), the server is sent
+// SIGKILL, and the world's files are checked with `storage.check`, the check `calcite --check-world`
+// runs. It's started again, the three join again, it's stopped, and the files are checked again and
+// read: Alice's stones in the region files, Bob's place and cobblestone and Carol's paper in their
+// player files, the chest's cobblestone, the wolf's name and the dropped paper in the entity files,
+// the score in `scoreboard.dat` and the clock in `world_clocks.dat`.
+//
+// A kind's rollback is the kill's time less the stamp of its oldest action that's lost, 0 where
+// none is: the seconds of play it lost. Bob's balance is his cobblestone and the chest's less 36,
+// so more is a duplicate and less a loss, and Carol's her paper and what she dropped less 64.
+// Each run prints a line, and after the last, the median and most of each, and each run's line
+// is written to `--out` as it ends.
+
+import java.uuid.{Uuid}
+import auth.profile.{GameProfile}
+import nbt.tag.{Accounter, Tag}
+import pack.resources.{KnownPack}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
+import protocol.login.{ClientboundHello, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged}
+import protocol.play.{ClientboundAddEntity, ClientboundBlockUpdate, ClientboundOpenScreen, ClientboundSectionBlocksUpdate, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundConfigurationAcknowledged, ServerboundContainerClick, ServerboundInteract, ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundUseItemOn, ON_GROUND}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import server.log.{Entry}
+import std.bytes.{base64}
+import std.cli.{cli}
+import std.crypto.{RsaKey, RsaPublicKey, random_bytes}
+import std.env.{os}
+import std.fs.{absolute, append_text, exists, make_dir_all, read, remove_dir_all, write_text}
+import std.net.{Conn, Event, Net}
+import std.path
+import std.process.{Child, Command, Stdio, exit}
+import std.thread.{Task}
+import std.time.{Instant}
+import storage.check.{check_world}
+import storage.regions.{RegionStorage}
+import storage.world.{read_gzipped}
+import world.pos.{BlockPos, ChunkPos}
+
+const PORT: u16 = 25661
+
+// How long the server has to start, and to answer.
+const WAIT_MS: u64 = 120000
+
+// The workload's places: Alice's line of stone, at y = -60 on the flat world's grass, z = 6; the
+// chest Bob fills and the line he walks; Carol's platform, her place on it and her wolf's.
+const SURFACE: i32 = -60
+const LINE_Z: i32 = 6
+const ALICE_Z: f64 = 8.5
+const CHEST_X: i32 = -8
+const CHEST_Z: i32 = -8
+const BOB_X: f64 = -6.5
+const BOB_Z0: f64 = -12.0
+const BOB_SPEED: f64 = 0.2
+const CAROL_X: f64 = 22.5
+const CAROL_Y: f64 = -57.0
+const CAROL_Z: f64 = -4.5
+const WOLF_X: f64 = 21.5
+
+// The wolf's UUID, which the summon gives it, so its entity is known as it's added.
+const WOLF_UUID: [i32; 4] = [1131, 2262, 3393, 4524]
+
+// Each kind's actions: Alice's every 250 ms; Bob's 36 moves, the first at 500 ms; Carol's names
+// and drops and the score every second; the clock every 5 seconds.
+const BOB_ITEMS: i32 = 36
+const CAROL_PAPER: i32 = 64
+
+// The kinds, in the report's order.
+const KINDS: [str; 8] = ["blocks", "position", "inventory", "chest", "pet name", "dropped", "scoreboard", "time"]
+
+fn die(message: String) -> never {
+    eprintln(message)
+    exit(1)
+}
+
+// The repository's root: the nearest folder up from here that holds oracle/versions.json.
+fn root() -> String {
+    var dir = match absolute(String(".")) {
+        ok(a) => a,
+        err(_) => String("."),
+    }
+    loop {
+        if exists(path.join(dir.copy(), "oracle/versions.json")) {
+            return dir
+        }
+        let up = path.parent_dir(dir.copy()) else return String(".")
+        if up == dir {
+            return String(".")
+        }
+        dir = up
+    }
+}
+
+fn build_dir() -> String {
+    return path.join(root(), "build/crash_guard/{os()}")
+}
+
+fn put(file: String, text: String) {
+    if let err(e) = write_text(file, text) {
+        die("crash_guard: writing {file}: {e}")
+    }
+}
+
+// The server's folder with a new world in it, and its settings. The vanilla data the server
+// downloads once, in `cache/`, is kept.
+fn prepare(world: String) {
+    let level = path.join(world.copy(), "world")
+    if exists(level) {
+        if let err(e) = remove_dir_all(level) {
+            die("crash_guard: removing {level}: {e}")
+        }
+    }
+    if let err(e) = make_dir_all(world) {
+        die("crash_guard: making {world}: {e}")
+    }
+    // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42).
+    put(path.join(world, "eula.txt"), String("eula=true\n"))
+    put(path.join(world, "server.properties"), "online-mode=true\nwhite-list=false\nenforce-secure-profile=false\nnetwork-compression-threshold=64\nserver-ip=127.0.0.1\nserver-port={PORT}\nview-distance=4\nsimulation-distance=4\ndifficulty=peaceful\ngamemode=creative\nlevel-type=minecraft:flat\nspawn-protection=0\nmotd=Calcite crash check\n")
+    put(path.join(world, "calcite.properties"), String("console-dashboard=off\nconsole-style=vanilla\n"))
+}
+
+fn id_of(name: String) -> Uuid {
+    return GameProfile.offline(name).id
+}
+
+/// A stand-in for Mojang's services, on a thread of its own: the discovery document, the keys,
+/// and the session server, which knows every player.
+struct Services {
+    net: Net
+    port: u16
+    certificate: String
+}
+
+impl Task for Services {
+    fn run(own self) {
+        var conns = List<Conn>()
+        var requests = List<List<u8>>()
+        var events = List<Event>()
+        loop {
+            self.net.poll(1000, mut events)
+            for e in events {
+                match e {
+                    Event.Accepted(c) => {
+                        conns.push(c)
+                        requests.push(List<u8>())
+                    },
+                    Event.Received(c) => {
+                        for i in 0..conns.len() {
+                            if conns[i] == c {
+                                _ = self.net.read(c, mut requests[i])
+                                let text = String.from_utf8(requests[i].copy()) ?? String()
+                                if text.contains("\r\n\r\n") {
+                                    requests[i].clear()
+                                    self.answer(c, text)
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+}
+
+impl Services {
+    fn url(self, p: str) -> String {
+        return "http://127.0.0.1:{self.port}{p}"
+    }
+
+    fn answer(self, c: Conn, request: String) {
+        let end = request.find(" HTTP/") ?? 4
+        let p = request[4..end]
+        var body = String()
+        var status = 200
+        if p == "/discovery" {
+            let session = "\"session\":\{\"endpoints\":\{\"verify\":\{\"uri\":\"{self.url("/hasJoined")}\"\}\}\}"
+            let keys = "\"authentication\":\{\"endpoints\":\{\"getPublicKeys\":\{\"uri\":\"{self.url("/keys")}\",\"validUris\":[]\}\}\}"
+            body = "\{\"environment\":\"test\",\"discovery\":\{{session},{keys},\"player\":null\}\}"
+        } else if p == "/keys" {
+            body = "\{\"profilePropertyKeys\":[],\"playerCertificateKeys\":[\{\"publicKey\":\"{self.certificate}\"\}]\}"
+        } else if p.starts_with("/hasJoined?") {
+            let name = p[(p.find("username=") ?? 0) + 9..]
+            let id = id_of(name.copy()).to_string().replace("-", "")
+            body = "\{\"id\":\"{id}\",\"name\":\"{name}\",\"properties\":[],\"profileActions\":[]\}"
+        } else {
+            status = 404
+        }
+        self.net.write(c, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n{body}".to_bytes())
+        self.net.close(c)
+    }
+}
+
+fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn ms_since(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+/// A player, as a vanilla client joins and plays: it logs in, encrypted, configures, accepts its
+/// teleports and chunks, answers keep-alives and ends a tick every 50 ms, and keeps what the check
+/// looks at: where it was put, the menu it has open and the wolf's entity.
+struct Player {
+    name: String
+    conn: Conn
+    codec: Codec
+    state: State = State.Login
+    secret: List<u8>
+    closed: bool = false
+    kicked: String? = none
+    placed: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    // Where it was put first as it joined.
+    joined_at: (f64, f64, f64)? = none
+    // Where it's walking: set each tick by the check, sent as a move where `walking`.
+    walking: bool = false
+    // The menu it has open, and the menu's state as last sent.
+    menu: i32 = -1
+    menu_state: i32 = 0
+    // The wolf's entity ID, once it's added.
+    wolf: i32 = -1
+    // The sequence numbers of its uses of blocks.
+    sequence: i32 = 0
+    // The block state the server last said each place of Alice's line has, by x, 0 for air, as
+    // block updates tell it: which of her stones the server placed.
+    line: List<i32> = List<i32>()
+}
+
+impl Player {
+    fn send(mut self, net: Net, p: own List<u8>) {
+        if not self.closed {
+            net.write(self.conn, self.codec.encode(p)!)
+        }
+    }
+
+    fn handle(mut self, net: Net) {
+        loop {
+            let body = match self.codec.next() {
+                ok(some(b)) => b,
+                ok(none) => return,
+                err(e) => {
+                    self.kicked = some("a packet that didn't decode: {e.message}")
+                    self.closed = true
+                    return
+                },
+            }
+            var r = Reader.new(body)
+            let id = usize.wrap(r.varint()!)
+            let name = packet_names(self.state, Bound.Clientbound)[id].copy()
+            match self.state {
+                State.Login => {
+                    if name == "hello" {
+                        let hello = ClientboundHello.read(mut r)!
+                        let key = RsaPublicKey.from_der(hello.public_key.copy()) ?? die("crash_guard: the server's key doesn't read")
+                        let answer = packet(ServerboundKey { key_bytes: key.encrypt(self.secret.copy())!, encrypted_challenge: key.encrypt(hello.challenge.copy())! }, State.Login)
+                        self.send(net, answer)
+                        self.codec.start_encryption(self.secret.copy())
+                    } else if name == "login_compression" {
+                        self.codec.start_compression(r.varint()!)
+                    } else if name == "login_finished" {
+                        self.send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+                        self.state = State.Configuration
+                        let info = ClientInformation { language: "en_us", view_distance: 8, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+                        self.send(net, packet(ServerboundClientInformation { information: info }, State.Configuration))
+                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.3" }] }, State.Configuration))
+                    } else if name == "login_disconnect" {
+                        self.kicked = some(String("turned away at login"))
+                    }
+                },
+                State.Configuration => {
+                    if name == "finish_configuration" {
+                        self.send(net, packet(ServerboundFinishConfiguration {}, State.Configuration))
+                        self.state = State.Play
+                    } else if name == "keep_alive" {
+                        self.send(net, packet(ServerboundKeepAlive { challenge: r.i64()! }, State.Configuration))
+                    } else if name == "disconnect" {
+                        self.kicked = some("disconnected in configuration: {ClientboundDisconnect.read(mut r)!.reason.to_json()}")
+                    }
+                },
+                State.Play => {
+                    if name == "keep_alive" {
+                        self.send(net, packet(ServerboundKeepAlive { challenge: r.i64()! }, State.Play))
+                    } else if name == "player_position" {
+                        let teleport = r.varint()!
+                        self.x = r.f64()!
+                        self.y = r.f64()!
+                        self.z = r.f64()!
+                        let accept = packet(ServerboundAcceptTeleportation { teleport_id: teleport, x: self.x, y: self.y, z: self.z, y_rot: 0.0, x_rot: 0.0 }, State.Play)
+                        self.send(net, accept)
+                        if self.joined_at == none {
+                            self.joined_at = some((self.x, self.y, self.z))
+                        }
+                        self.placed = true
+                    } else if name == "chunk_batch_finished" {
+                        self.send(net, packet(ServerboundChunkBatchReceived { desired_chunks_per_tick: 25.0f32 }, State.Play))
+                    } else if name == "add_entity" {
+                        let added = ClientboundAddEntity.read(mut r)!
+                        if added.body.len() >= 16 and Uuid.from_ints(WOLF_UUID.to_list()) == uuid_at(added.body) {
+                            self.wolf = added.entity_id
+                        }
+                    } else if name == "block_update" {
+                        let u = ClientboundBlockUpdate.read(mut r)!
+                        self.seen(u.pos.x, u.pos.y, u.pos.z, u.state)
+                    } else if name == "section_blocks_update" {
+                        let u = ClientboundSectionBlocksUpdate.read(mut r)!
+                        let sx = i32.wrap(u.section >> 42)
+                        let sy = i32.wrap((u.section << 44) >> 44)
+                        let sz = i32.wrap((u.section << 22) >> 42)
+                        for b in u.blocks {
+                            let local = i32.wrap(b & 0xFFF)
+                            self.seen(sx * 16 + ((local >> 8) & 15), sy * 16 + (local & 15), sz * 16 + ((local >> 4) & 15), i32.wrap(b >> 12))
+                        }
+                    } else if name == "open_screen" {
+                        self.menu = ClientboundOpenScreen.read(mut r)!.container_id
+                    } else if name == "container_set_content" or name == "container_set_slot" {
+                        let container = r.varint()!
+                        let state = r.varint()!
+                        if container == self.menu {
+                            self.menu_state = state
+                        }
+                    } else if name == "container_close" {
+                        self.menu = -1
+                    } else if name == "disconnect" {
+                        self.kicked = some("disconnected in play: {ClientboundDisconnect.read(mut r)!.reason.to_json()}")
+                    } else if name == "start_configuration" {
+                        self.send(net, packet(ServerboundConfigurationAcknowledged {}, State.Play))
+                        self.state = State.Configuration
+                        self.placed = false
+                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.3" }] }, State.Configuration))
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // The block at (x, y, z) is `state` now, as the server says: kept where it's on Alice's line.
+    fn seen(mut self, x: i32, y: i32, z: i32, state: i32) {
+        if y != SURFACE or z != LINE_Z or x < 0 or x > 1000 {
+            return
+        }
+        while self.line.len() <= usize.wrap(x) {
+            self.line.push(0)
+        }
+        self.line[usize.wrap(x)] = state
+    }
+
+    // A tick of the client's: a move to where it's walking, if it is, and the tick's end.
+    fn tick(mut self, net: Net) {
+        if not self.placed or self.closed {
+            return
+        }
+        if self.walking {
+            let step = packet(ServerboundMovePlayerPos { x: self.x, y: self.y, z: self.z, flags: ON_GROUND }, State.Play)
+            self.send(net, step)
+        }
+        self.send(net, packet(ServerboundClientTickEnd {}, State.Play))
+    }
+
+    // Uses what its main hand holds on the top of the block at `pos`.
+    fn use_on_top(mut self, net: Net, pos: BlockPos) {
+        self.sequence += 1
+        let used = packet(ServerboundUseItemOn { hand: 0, pos: pos, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: self.sequence }, State.Play)
+        self.send(net, used)
+    }
+}
+
+// The UUID at the start of an added entity's body.
+fn uuid_at(body: List<u8>) -> Uuid {
+    var high: i64 = 0
+    var low: i64 = 0
+    for i in 0..8usize {
+        high = (high << 8) | i64(body[i])
+        low = (low << 8) | i64(body[i + 8])
+    }
+    return Uuid.new(high, low)
+}
+
+/// The check's state for one server process: the server, its lines, the players, and when the
+/// workload started.
+struct Check {
+    net: Net
+    server: Child
+    lines: List<String> = List<String>()
+    players: List<Player> = List<Player>()
+    start: Instant
+    next_tick: u64 = 0
+}
+
+impl Check {
+    fn now(self) -> u64 {
+        return ms_since(self.start)
+    }
+
+    // Runs the players and reads the server's lines for `ms` milliseconds.
+    fn pump(mut self, ms: u64) {
+        let until = self.now() + ms
+        var events = List<Event>()
+        loop {
+            self.net.poll(2, mut events)
+            for e in events {
+                match e {
+                    Event.Received(c) => {
+                        for i in 0..self.players.len() {
+                            if self.players[i].conn == c {
+                                _ = self.players[i].codec.read_from(self.net, c)
+                            }
+                        }
+                    },
+                    Event.Closed(c) => {
+                        for i in 0..self.players.len() {
+                            if self.players[i].conn == c {
+                                self.players[i].closed = true
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            for i in 0..self.players.len() {
+                self.players[i].handle(self.net)
+            }
+            let now = self.now()
+            if now >= self.next_tick {
+                self.next_tick = now + 50
+                for i in 0..self.players.len() {
+                    self.players[i].tick(self.net)
+                }
+            }
+            while let line = self.server.read_line(0) {
+                self.lines.push(line)
+            }
+            if self.now() >= until {
+                return
+            }
+        }
+    }
+
+    // Runs until the server says something holding `text` after its line `from`, failing after
+    // WAIT_MS or if it ends.
+    fn expect_since(mut self, from: usize, text: str) {
+        let began = self.now()
+        loop {
+            for i in from..self.lines.len() {
+                if self.lines[i].contains(text) {
+                    return
+                }
+            }
+            if self.now() - began >= WAIT_MS or self.server.ended() {
+                self.abort("never said {text}")
+            }
+            self.pump(20)
+        }
+    }
+
+    fn expect(mut self, text: str) {
+        self.expect_since(0, text)
+    }
+
+    // Types `command` on the server's console.
+    fn enter(self, command: String) {
+        if let err(e) = self.server.write_text("{command}\n") {
+            self.abort("took no `{command}`: {e}")
+        }
+    }
+
+    // Types `command`, and runs until the server answers with `answer`.
+    fn run(mut self, command: String, answer: str) {
+        let from = self.lines.len()
+        self.enter(command)
+        self.expect_since(from, answer)
+    }
+
+    // Connects a player called `name`.
+    fn connect(mut self, name: str) -> usize {
+        let conn = self.net.connect("127.0.0.1", PORT)!
+        var p = Player { name: String(name), conn: conn, codec: Codec.new(), secret: random_bytes(16) }
+        p.send(self.net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: PORT, intention: ClientIntent.Login }, State.Handshake))
+        p.send(self.net, packet(ServerboundHello { name: String(name), profile_id: id_of(String(name)) }, State.Login))
+        self.players.push(p)
+        return self.players.len() - 1
+    }
+
+    // Every player connected and placed.
+    fn all_in(self, why: str) {
+        for p in self.players {
+            if p.closed or p.kicked != none or not p.placed {
+                self.abort("{p.name} isn't in {why}: {p.kicked.copy() ?? String(if p.closed { "closed" } else { "not placed" })}")
+            }
+        }
+    }
+
+    // Alice, Bob and Carol connected, in that order, and in play.
+    fn join_all(mut self, why: str) {
+        for name in ["Alice", "Bob", "Carol"] {
+            _ = self.connect(name)
+        }
+        let began = self.now()
+        loop {
+            self.pump(50)
+            var placed = true
+            for p in self.players {
+                placed = placed and p.placed
+            }
+            if placed {
+                break
+            }
+            if self.now() - began >= WAIT_MS {
+                self.all_in(why)
+                self.abort("players never placed {why}")
+            }
+        }
+        self.pump(1000)
+        self.all_in(why)
+    }
+
+    fn abort(self, why: String) -> never {
+        if not self.server.ended() {
+            self.server.kill_tree()
+        }
+        var tail = String()
+        let from = if self.lines.len() > 40 { self.lines.len() - 40 } else { 0 }
+        for line in self.lines[from..] {
+            tail.push_str("{line}\n")
+        }
+        die("crash_guard: {why}\n{tail}")
+    }
+}
+
+fn start_server(program: String, world: String, discovery: String) -> Child {
+    return match Command.new(program.copy()).args(["-Dminecraft.api.discovery.host={discovery}"]).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+        ok(c) => c,
+        err(e) => die("crash_guard: starting the server: {e}"),
+    }
+}
+
+/// What a kill lost, each kind's actions' stamps and how many of them survived.
+struct Series {
+    // When each action was sent, in ms from the workload's start.
+    stamps: List<u64> = List<u64>()
+    // How many, from the first, survived: the rest are lost.
+    kept: usize = 0
+}
+
+impl Series {
+    // The seconds of play lost: from the oldest lost action to the kill.
+    fn rollback(self, kill: u64) -> f64 {
+        if self.kept >= self.stamps.len() {
+            return 0.0
+        }
+        let from = self.stamps[self.kept]
+        return if kill > from { f64.nearest(kill - from) / 1000.0 } else { 0.0 }
+    }
+}
+
+/// One run's result.
+struct Run {
+    kill: u64
+    rollbacks: List<f64>
+    // Bob's cobblestone and the chest's less 36; Carol's paper and the dropped paper less 64.
+    bob: i64
+    carol: i64
+    // Alice's stones kept after one lost, as chunks saved at different times leave them.
+    holes: usize
+    // Alice's uses the server turned down, which aren't counted.
+    refused: usize
+    problems: List<String>
+    // From the kill to the started server saying it's done, and to the players being in again.
+    back_ms: u64
+    rejoin_ms: u64
+    // What each kind read back, for the line.
+    detail: String
+}
+
+@cli(name: "crash_guard")
+struct Args {
+    /// A server already built, instead of building one.
+    server: String?
+    /// How many runs, each in a new world.
+    runs: u32 = 1
+    /// The first run's seed for its kill's time; each next run's is one more. Random if not given.
+    seed: u64?
+    /// A file each run's line is added to as it ends.
+    out: String?
+}
+
+pub fn main() {
+    if os() != "linux" and os() != "macos" {
+        println("skipped: the crash check sends SIGKILL, which needs Linux or macOS")
+        return
+    }
+    let args = Args.parse()
+    let dir = build_dir()
+    if let err(e) = make_dir_all(dir) {
+        die("crash_guard: making {dir}: {e}")
+    }
+    var program = String()
+    if let s = args.server {
+        program = match absolute(s.copy()) {
+            ok(a) => a,
+            err(e) => die("crash_guard: {s}: {e}"),
+        }
+    } else {
+        program = path.join(dir, "calcite")
+        match Command.new(String("calx")).args(["build", "--release", "src/calcite.calx", "-o", program.copy()]).dir(root()).run() {
+            ok => {},
+            err(e) => die("crash_guard: building the server: {e}"),
+        }
+    }
+    let mojang = RsaKey.generate(1024)
+    let web = Net.new()!
+    let web_port = web.listen("127.0.0.1", 0)!
+    let services = Services { net: web, port: web_port, certificate: base64(mojang.public_der()) }
+    let discovery = services.url("/discovery")
+    _ = unsafe { Thread.spawn(services) }
+    var seed: u64 = 0
+    if let s = args.seed {
+        seed = s
+    } else {
+        for b in random_bytes(4) {
+            seed = (seed << 8) | u64(b)
+        }
+    }
+    var runs = List<Run>()
+    for i in 0..args.runs {
+        let s = seed + u64(i)
+        let r = one_run(program.copy(), discovery.copy(), dir.copy(), s)
+        let line = run_line(i + 1, s, r)
+        println(line)
+        if let file = args.out {
+            if let err(e) = append_text(file.copy(), "{line}\n") {
+                die("crash_guard: writing {file}: {e}")
+            }
+        }
+        runs.push(r)
+    }
+    for line in summary(runs) {
+        println(line)
+    }
+    if let file = args.out {
+        var text = String()
+        for line in summary(runs) {
+            text.push_str("{line}\n")
+        }
+        if let err(e) = append_text(file.copy(), text) {
+            die("crash_guard: writing {file}: {e}")
+        }
+    }
+}
+
+// The kill's time for `seed`, from 20 to 35 seconds into the workload, by a 64-bit LCG.
+fn kill_time(seed: u64) -> u64 {
+    var x = seed * 6364136223846793005 + 1442695040888963407
+    x = x * 6364136223846793005 + 1442695040888963407
+    return 20000 + (x >> 33) % 15001
+}
+
+fn one_run(program: String, discovery: String, dir: String, seed: u64) -> Run {
+    let world = path.join(dir, "world")
+    let level = path.join(world, "world")
+    prepare(world.copy())
+    let kill = kill_time(seed)
+    var c = Check { net: Net.new()!, server: start_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    c.expect("Done (")
+    c.run(String("scoreboard objectives add clock dummy"), "Created new objective")
+    c.join_all("as they joined")
+    // Carol's platform and Bob's chest, in chunks the players have loaded.
+    c.run(String("fill 20 -58 -6 22 -58 -4 minecraft:stone"), "Successfully filled")
+    c.run("setblock {CHEST_X} {SURFACE} {CHEST_Z} minecraft:chest", "Changed the block")
+    let alice: usize = 0
+    let bob: usize = 1
+    let carol: usize = 2
+    c.run("tp Alice 0.5 {SURFACE} {ALICE_Z} -90 0", "Teleported Alice")
+    c.run("tp Bob {BOB_X} {SURFACE} {BOB_Z0} 0 0", "Teleported Bob")
+    c.run("tp Carol {CAROL_X} {CAROL_Y} {CAROL_Z} -90 0", "Teleported Carol")
+    c.run(String("item replace entity Alice weapon.mainhand with minecraft:stone"), "slot(s) on")
+    for slot in 0..BOB_ITEMS {
+        c.run("item replace entity Bob container.{slot} with minecraft:cobblestone", "slot(s) on")
+    }
+    c.run("item replace entity Carol weapon.mainhand with minecraft:paper {CAROL_PAPER}", "slot(s) on")
+    let owner = id_of(String("Carol")).ints()
+    c.run("summon minecraft:wolf {WOLF_X} {CAROL_Y} {CAROL_Z} \{NoAI:1b,UUID:[I;{WOLF_UUID[0]},{WOLF_UUID[1]},{WOLF_UUID[2]},{WOLF_UUID[3]}],Owner:[I;{owner[0]},{owner[1]},{owner[2]},{owner[3]}],CustomName:\"n0\"\}", "Summoned new")
+    c.pump(1000)
+    if c.players[carol].wolf < 0 {
+        c.abort(String("Carol was never sent the wolf"))
+    }
+    // Bob opens the chest.
+    let chest = BlockPos { x: CHEST_X, y: SURFACE, z: CHEST_Z }
+    c.players[bob].use_on_top(c.net, BlockPos { x: chest.x, y: chest.y, z: chest.z })
+    c.pump(1000)
+    if c.players[bob].menu < 0 {
+        c.abort(String("Bob's chest didn't open"))
+    }
+    c.run(String("save-all flush"), "Saved the game")
+    c.pump(500)
+
+    // The workload, from now.
+    c.start = unsafe { Instant.now() }
+    c.next_tick = 0
+    c.players[alice].walking = true
+    c.players[bob].walking = true
+    var blocks = Series()
+    var position = Series()
+    var moves = Series()
+    var names = Series()
+    var drops = Series()
+    var scores = Series()
+    var clocks = Series()
+    var next_block: u64 = 0
+    var next_move: u64 = 500
+    var next_score: u64 = 100
+    var next_tag: u64 = 300
+    var next_name: u64 = 700
+    var next_drop: u64 = 900
+    var next_clock: u64 = 2500
+    // What the server has in memory just before the kill, asked on the console, to tell an action
+    // that never took from one that took and was lost: a stone placed a second before, the items
+    // on the ground, and the wolf's name.
+    var probed = false
+    var probe_from: usize = 0
+    loop {
+        let now = c.now()
+        if now >= kill {
+            break
+        }
+        // Where Alice and Bob are now, from the time.
+        c.players[alice].x = 0.5 + 4.0 * f64.nearest(now) / 1000.0
+        c.players[bob].z = BOB_Z0 + BOB_SPEED * f64.nearest(now) / 1000.0
+        if now >= next_block {
+            let n = i32.wrap(blocks.stamps.len())
+            c.players[alice].use_on_top(c.net, BlockPos { x: n, y: SURFACE - 1, z: LINE_Z })
+            blocks.stamps.push(now)
+            next_block += 250
+        }
+        if now >= next_move and moves.stamps.len() < usize.wrap(BOB_ITEMS) {
+            // Bob's main inventory first, the menu's slots 27 to 53, then his hotbar, 54 to 62.
+            let slot = i16.wrap(27 + moves.stamps.len())
+            let menu = c.players[bob].menu
+            let state = c.players[bob].menu_state
+            let empty: List<u8> = [0, 0]
+            c.players[bob].send(c.net, packet(ServerboundContainerClick { container_id: menu, state_id: state, slot: slot, button: 0, input: 1, rest: empty }, State.Play))
+            moves.stamps.push(now)
+            next_move += 1000
+        }
+        if now >= next_score {
+            scores.stamps.push(now)
+            c.enter("scoreboard players set t clock {scores.stamps.len()}")
+            next_score += 1000
+        }
+        if now >= next_tag {
+            c.enter("item replace entity Carol weapon.offhand with minecraft:name_tag[custom_name=\"n{names.stamps.len() + 1}\"]")
+            next_tag += 1000
+        }
+        if now >= next_name {
+            let rest: List<u8> = [0, 0]
+            let used = packet(ServerboundInteract { entity_id: c.players[carol].wolf, hand: 1, rest: rest }, State.Play)
+            c.players[carol].send(c.net, used)
+            names.stamps.push(now)
+            next_name += 1000
+        }
+        if now >= next_drop {
+            c.players[carol].send(c.net, packet(ServerboundPlayerAction { action: 4, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 0 }, State.Play))
+            drops.stamps.push(now)
+            next_drop += 1000
+        }
+        if not probed and now + 600 >= kill and blocks.stamps.len() > 4 and names.stamps.len() > 0 {
+            probed = true
+            probe_from = c.lines.len()
+            c.enter("execute if block {blocks.stamps.len() - 4} {SURFACE} {LINE_Z} minecraft:stone")
+            c.enter("execute if entity @e[type=minecraft:item]")
+            c.enter("execute if entity @e[type=minecraft:wolf,name=n{names.stamps.len()}]")
+        }
+        if now >= next_clock {
+            clocks.stamps.push(now)
+            c.enter("time set {clocks.stamps.len() * 1000000}")
+            next_clock += 5000
+        }
+        c.pump(5)
+    }
+    c.all_in("before the kill")
+    // SIGKILL to the server's group.
+    if let err(e) = c.server.signal(9) {
+        c.abort("couldn't kill the server: {e}")
+    }
+    let killed_at = c.now()
+    let gone = unsafe { Instant.now() }
+    while not c.server.ended() {
+        if ms_since(gone) > 10000 {
+            c.abort(String("the server didn't end on SIGKILL"))
+        }
+        c.pump(10)
+    }
+    // The files as the kill left them, before anything reads them.
+    var problems = List<String>()
+    for line in check_world(level.copy()).lines() {
+        problems.push("as killed: {line}")
+    }
+    // Every player's place along the time: Bob's position is a time, one stamp each 50 ms.
+    var t: u64 = 0
+    while t <= killed_at {
+        position.stamps.push(t)
+        t += 50
+    }
+
+    // Which of her stones the server said it placed, before her player goes.
+    let placed = c.players[alice].line.copy()
+    var live = String("live before the kill:")
+    for i in probe_from..c.lines.len() {
+        let l = c.lines[i].copy()
+        if let at = l.find("Test ") {
+            live.push_str(" [{l[at..]}]")
+        }
+    }
+
+    // Started again, and the players in again.
+    c.players.clear()
+    c.lines.clear()
+    c.server = start_server(program.copy(), world.copy(), discovery.copy())
+    c.expect("Done (")
+    let back_ms = ms_since(gone)
+    c.join_all("after the restart")
+    let rejoin_ms = ms_since(gone)
+    var detail = live.copy()
+    detail.push_str(", Bob back at z {c.players[bob].joined_at ?? (0.0, 0.0, 0.0)}")
+    c.enter(String("stop"))
+    let stopping = unsafe { Instant.now() }
+    while not c.server.ended() {
+        if ms_since(stopping) > WAIT_MS {
+            c.abort(String("the server didn't stop"))
+        }
+        c.pump(20)
+    }
+
+    // The world's files checked, then read.
+    for line in check_world(level.copy()).lines() {
+        problems.push("after the restart: {line}")
+    }
+
+    // Alice's stones: only those the server said it placed count, so a use it turned down isn't
+    // taken for a loss. The first placed and lost one sets the rollback; those kept after it are
+    // holes, as each chunk is saved at its own time.
+    var blocks_storage = RegionStorage.new(path.join(level.copy(), "dimensions/minecraft/overworld/region"), false)
+    var first_lost: usize? = none
+    var on_disk: usize = 0
+    var holes: usize = 0
+    var refused: usize = 0
+    var refused_at = String()
+    var lines = List<Entry>()
+    for n in 0..blocks.stamps.len() {
+        if n >= placed.len() or placed[n] == 0 {
+            refused += 1
+            refused_at.push_str(" {n}")
+            continue
+        }
+        let there = block_name(mut blocks_storage, i32.wrap(n), SURFACE, LINE_Z, mut lines) == "minecraft:stone"
+        if there {
+            on_disk += 1
+            if first_lost != none {
+                holes += 1
+            }
+        } else if first_lost == none {
+            first_lost = some(n)
+        }
+    }
+    blocks.kept = first_lost ?? blocks.stamps.len()
+    detail.push_str(", stones {on_disk} of {blocks.stamps.len() - refused} placed on disk ({refused} uses turned down, at x{refused_at}), first lost {blocks.kept}, {holes} kept after it")
+
+    // Bob's place, and his cobblestone and Carol's paper.
+    let bob_data = player_data(level, String("Bob")) else return failed(kill, "Bob's player file doesn't read")
+    let carol_data = player_data(level, String("Carol")) else return failed(kill, "Carol's player file doesn't read")
+    let bob_z = saved_z(bob_data)
+    let bob_ms = if bob_z <= BOB_Z0 { 0.0 } else { (bob_z - BOB_Z0) / BOB_SPEED * 1000.0 }
+    position.kept = 0
+    while position.kept < position.stamps.len() and f64.nearest(position.stamps[position.kept]) <= bob_ms + 25.0 {
+        position.kept += 1
+    }
+    let bob_items = count_in(bob_data, "Inventory", "minecraft:cobblestone")
+    let carol_paper = count_in(carol_data, "Inventory", "minecraft:paper")
+    var inventory = moves.copy()
+    inventory.kept = usize.wrap((i64(BOB_ITEMS) - bob_items).max(0))
+    detail.push_str(", Bob saved at z {bob_z} with {bob_items} cobblestone")
+
+    // The chest's cobblestone.
+    let chest_items = chest_count(mut blocks_storage, chest, mut lines)
+    var chest_kind = moves.copy()
+    chest_kind.kept = usize.wrap(chest_items.max(0))
+    detail.push_str(", the chest {chest_items}")
+    blocks_storage.close()!
+
+    // The wolf's name and the dropped paper.
+    var entities = RegionStorage.new(path.join(level.copy(), "dimensions/minecraft/overworld/entities"), false)
+    let (wolf_name, dropped) = entities_read(mut entities, mut lines)
+    entities.close()!
+    match wolf_name {
+        some(n) => {
+            names.kept = usize.wrap(n)
+            detail.push_str(", the wolf n{n}")
+        },
+        none => {
+            names.kept = 0
+            problems.push(String("the wolf isn't in the entity files"))
+        },
+    }
+    drops.kept = usize.wrap(dropped)
+    detail.push_str(", {dropped} paper dropped, Carol {carol_paper}")
+
+    // The score and the clock.
+    scores.kept = usize.wrap(saved_score(level).max(0))
+    clocks.kept = usize.wrap((saved_clock(level) / 1000000).max(0))
+    detail.push_str(", score {scores.kept}, clock {clocks.kept}")
+
+    let rollbacks: List<f64> = [blocks.rollback(killed_at), position.rollback(killed_at), inventory.rollback(killed_at), chest_kind.rollback(killed_at), names.rollback(killed_at), drops.rollback(killed_at), scores.rollback(killed_at), clocks.rollback(killed_at)]
+    return Run { kill: killed_at, rollbacks: rollbacks, bob: bob_items + chest_items - i64(BOB_ITEMS), carol: carol_paper + dropped - i64(CAROL_PAPER), holes: holes, refused: refused, problems: problems, back_ms: back_ms, rejoin_ms: rejoin_ms, detail: detail }
+}
+
+// A run that couldn't be read, with why.
+fn failed(kill: u64, why: str) -> Run {
+    return Run { kill: kill, rollbacks: [], bob: 0, carol: 0, holes: 0, refused: 0, problems: [String(why)], back_ms: 0, rejoin_ms: 0, detail: String() }
+}
+
+fn player_data(level: String, name: String) -> JavaHashMap<String, Tag>? {
+    let bytes = match read(path.join(level, "players/data/{id_of(name).to_string()}.dat")) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    var accounter = Accounter.unlimited()
+    return match read_gzipped(bytes, mut accounter) {
+        ok(m) => some(m),
+        err(_) => none,
+    }
+}
+
+fn saved_z(data: JavaHashMap<String, Tag>) -> f64 {
+    if not data.contains("Pos") {
+        return 0.0
+    }
+    let Tag.List(items) = data["Pos"].copy() else return 0.0
+    if items.len() != 3 {
+        return 0.0
+    }
+    let Tag.Double(z) = items[2].copy() else return 0.0
+    return z
+}
+
+// How many of the item `id` the list `key` of `data` holds, its stacks' counts summed.
+fn count_in(data: JavaHashMap<String, Tag>, key: str, id: str) -> i64 {
+    if not data.contains(key) {
+        return 0
+    }
+    let Tag.List(items) = data[key].copy() else return 0
+    var n: i64 = 0
+    for t in items {
+        if let Tag.Compound(m) = t {
+            n += stack_count(m, id)
+        }
+    }
+    return n
+}
+
+// A stack's count if it's of the item `id`, else 0.
+fn stack_count(m: JavaHashMap<String, Tag>, id: str) -> i64 {
+    if not m.contains("id") or not m.contains("count") {
+        return 0
+    }
+    let Tag.Str(item) = m["id"].copy() else return 0
+    if item != id {
+        return 0
+    }
+    return i64(m["count"].number_int() ?? 0)
+}
+
+// The chunk at `pos`'s NBT, or none.
+fn chunk_of(storage: mut RegionStorage, pos: ChunkPos, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? {
+    return match storage.read(pos, mut lines) {
+        ok(some(Tag.Compound(m))) => some(m),
+        _ => none,
+    }
+}
+
+// The block at (x, y, z)'s name, from its chunk's section's palette, or "" if it can't be read.
+fn block_name(storage: mut RegionStorage, x: i32, y: i32, z: i32, lines: mut List<Entry>) -> String {
+    let chunk = chunk_of(mut storage, ChunkPos { x: x >> 4, z: z >> 4 }, mut lines) else return String()
+    if not chunk.contains("sections") {
+        return String()
+    }
+    let Tag.List(sections) = chunk["sections"].copy() else return String()
+    for s in sections {
+        let Tag.Compound(section) = s else continue
+        if not section.contains("Y") or section["Y"].number_int() != some(y >> 4) or not section.contains("block_states") {
+            continue
+        }
+        let Tag.Compound(states) = section["block_states"].copy() else return String()
+        if not states.contains("palette") {
+            return String()
+        }
+        let Tag.List(palette) = states["palette"].copy() else return String()
+        var index: usize = 0
+        if palette.len() > 1 {
+            if not states.contains("data") {
+                return String()
+            }
+            let Tag.LongArray(data) = states["data"].copy() else return String()
+            var bits: usize = 4
+            while (1usize << bits) < palette.len() {
+                bits += 1
+            }
+            let per_long = 64 / bits
+            let at = usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))
+            let word = at / per_long
+            if word >= data.len() {
+                return String()
+            }
+            let shift = u64((at % per_long) * bits)
+            index = usize.wrap((u64.wrap(data[word]) >> shift) & ((1u64 << u64(bits)) - 1))
+        }
+        if index >= palette.len() {
+            return String()
+        }
+        // A state with no properties is its name alone; one with them, a compound with its `Name`.
+        return match palette[index].copy() {
+            Tag.Str(name) => name,
+            Tag.Compound(entry) => if entry.contains("Name") { match entry["Name"].copy() { Tag.Str(name) => name, _ => String() } } else { String() },
+            _ => String(),
+        }
+    }
+    return String()
+}
+
+// The cobblestone in the chest at `pos`, from its chunk's block entities.
+fn chest_count(storage: mut RegionStorage, pos: BlockPos, lines: mut List<Entry>) -> i64 {
+    let chunk = chunk_of(mut storage, ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }, mut lines) else return 0
+    if not chunk.contains("block_entities") {
+        return 0
+    }
+    let Tag.List(each) = chunk["block_entities"].copy() else return 0
+    for t in each {
+        let Tag.Compound(m) = t else continue
+        if int_of(m, "x") == some(pos.x) and int_of(m, "y") == some(pos.y) and int_of(m, "z") == some(pos.z) {
+            return count_in(m, "Items", "minecraft:cobblestone")
+        }
+    }
+    return 0
+}
+
+fn int_of(m: JavaHashMap<String, Tag>, key: str) -> i32? {
+    if not m.contains(key) {
+        return none
+    }
+    return m[key].number_int()
+}
+
+// The wolf's name's number, `n<j>`, and the paper on the ground, from the entity files around
+// Carol's platform.
+fn entities_read(storage: mut RegionStorage, lines: mut List<Entry>) -> (i64?, i64) {
+    var name: i64? = none
+    var paper: i64 = 0
+    let wolf = Uuid.from_ints(WOLF_UUID.to_list()).ints()
+    for cx in 0..3 {
+        for cz in -2..1 {
+            let chunk = chunk_of(mut storage, ChunkPos { x: cx, z: cz }, mut lines) else continue
+            if not chunk.contains("Entities") {
+                continue
+            }
+            let Tag.List(each) = chunk["Entities"].copy() else continue
+            for t in each {
+                let Tag.Compound(e) = t else continue
+                if not e.contains("id") {
+                    continue
+                }
+                let Tag.Str(id) = e["id"].copy() else continue
+                if id == "minecraft:item" and e.contains("Item") {
+                    if let Tag.Compound(item) = e["Item"].copy() {
+                        paper += stack_count(item, "minecraft:paper")
+                    }
+                } else if id == "minecraft:wolf" and e.contains("UUID") {
+                    let Tag.IntArray(u) = e["UUID"].copy() else continue
+                    if u == wolf and e.contains("CustomName") {
+                        let text = match e["CustomName"].copy() {
+                            Tag.Str(s) => s,
+                            Tag.Compound(c) => if c.contains("text") { match c["text"].copy() { Tag.Str(s) => s, _ => String() } } else { String() },
+                            _ => String(),
+                        }
+                        if text.starts_with("n") {
+                            name = i64.parse(text[1..].copy())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return (name, paper)
+}
+
+// A saved data file's `data` compound.
+fn saved_data(level: String, file: str) -> JavaHashMap<String, Tag>? {
+    let bytes = match read(path.join(level, file)) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    var accounter = Accounter.unlimited()
+    let top = match read_gzipped(bytes, mut accounter) {
+        ok(m) => m,
+        err(_) => return none,
+    }
+    if not top.contains("data") {
+        return none
+    }
+    let Tag.Compound(data) = top["data"].copy() else return none
+    return some(data)
+}
+
+// `t`'s score in `clock`, or -1.
+fn saved_score(level: String) -> i64 {
+    let data = saved_data(level, "data/minecraft/scoreboard.dat") else return -1
+    if not data.contains("PlayerScores") {
+        return -1
+    }
+    let Tag.List(each) = data["PlayerScores"].copy() else return -1
+    for t in each {
+        let Tag.Compound(m) = t else continue
+        let Tag.Str(owner) = (if m.contains("Name") { m["Name"].copy() } else { Tag.End }) else continue
+        let Tag.Str(objective) = (if m.contains("Objective") { m["Objective"].copy() } else { Tag.End }) else continue
+        if owner == "t" and objective == "clock" and m.contains("Score") {
+            return i64(m["Score"].number_int() ?? -1)
+        }
+    }
+    return -1
+}
+
+// The overworld's clock's ticks, or -1.
+fn saved_clock(level: String) -> i64 {
+    let data = saved_data(level, "data/minecraft/world_clocks.dat") else return -1
+    if not data.contains("minecraft:overworld") {
+        return -1
+    }
+    let Tag.Compound(clock) = data["minecraft:overworld"].copy() else return -1
+    if not clock.contains("total_ticks") {
+        return -1
+    }
+    return clock["total_ticks"].number_long() ?? -1
+}
+
+fn seconds(ms: u64) -> String {
+    return "{f64.nearest(ms) / 1000.0}"
+}
+
+fn one_place(v: f64) -> String {
+    let tenths = (v * 10.0 + 0.5).floor()
+    return "{tenths / 10.0}"
+}
+
+fn run_line(n: u32, seed: u64, r: Run) -> String {
+    var line = "run {n} seed {seed} kill {seconds(r.kill)}s"
+    for i in 0..r.rollbacks.len() {
+        line.push_str(" | {KINDS[i]} {one_place(r.rollbacks[i])}")
+    }
+    line.push_str(" | bob {signed(r.bob)} | carol {signed(r.carol)} | holes {r.holes} | refused {r.refused} | check {r.problems.len()} | back {seconds(r.back_ms)}s | rejoined {seconds(r.rejoin_ms)}s | {r.detail}")
+    for p in r.problems {
+        line.push_str("\n  problem: {p}")
+    }
+    return line
+}
+
+fn signed(v: i64) -> String {
+    return if v > 0 { "+{v}" } else { "{v}" }
+}
+
+fn median(values: List<f64>) -> f64 {
+    if values.is_empty() {
+        return 0.0
+    }
+    var sorted = values.copy()
+    sorted.sort_by(|a, b| a.total_cmp(b))
+    let m = sorted.len() / 2
+    return if sorted.len() % 2 == 1 { sorted[m] } else { (sorted[m - 1] + sorted[m]) / 2.0 }
+}
+
+fn most(values: List<f64>) -> f64 {
+    var m = 0.0
+    for v in values {
+        m = m.max(v)
+    }
+    return m
+}
+
+// The median and most of each kind's rollback, the balances and the check, over `runs`.
+fn summary(runs: List<Run>) -> List<String> {
+    var out = List<String>()
+    out.push("{runs.len()} runs: rollback in seconds, median / max")
+    for k in 0..KINDS.len() {
+        var values = List<f64>()
+        for r in runs {
+            if k < r.rollbacks.len() {
+                values.push(r.rollbacks[k])
+            }
+        }
+        out.push("  {KINDS[k]}: {one_place(median(values))} / {one_place(most(values))}")
+    }
+    var bob = List<f64>()
+    var carol = List<f64>()
+    var back = List<f64>()
+    var problems: usize = 0
+    for r in runs {
+        bob.push(f64.nearest(r.bob))
+        carol.push(f64.nearest(r.carol))
+        back.push(f64.nearest(r.back_ms) / 1000.0)
+        problems += r.problems.len()
+    }
+    var bob_min = 0.0
+    var carol_min = 0.0
+    for v in bob {
+        bob_min = bob_min.min(v)
+    }
+    for v in carol {
+        carol_min = carol_min.min(v)
+    }
+    out.push("  Bob's cobblestone and the chest's less 36: median {median(bob)}, from {bob_min} to {most(bob)}")
+    out.push("  Carol's paper and the dropped paper less 64: median {median(carol)}, from {carol_min} to {most(carol)}")
+    out.push("  kill to the server done again: median {one_place(median(back))} s, max {one_place(most(back))} s")
+    out.push("  world check problems: {problems}")
+    return out
+}
