@@ -21826,7 +21826,7 @@ impl Network {
                 // What hangs or a leash knot a push moved, broken there and then among what the
                 // rest of the push shows, `BlockAttachedEntity.move` (CAL-790).
                 self.send_level_events(d)
-                return if knot { self.knot_gone(es, d, id) } else { self.moved_hanging(es, d, id) }
+                return if knot { self.knot_gone(es, d, id, EventSource {}) } else { self.moved_hanging(es, d, id) }
             },
             Shown.Knotted(at) => {
                 self.send_level_events(d)
@@ -34144,11 +34144,22 @@ impl Network {
     fn blast_entity(mut self, es: own LevelEntities, d: usize, e: Explosion, source: Damage, b: Blasted) -> LevelEntities {
         var all = es
         if b.kind == 2048 {
-            // A leash knot, killed by its hurt, `hurtServer`, or else by its push, `push`, where
-            // that's anything (CAL-179).
+            // A leash knot, killed by its hurt, `hurtServer`, its `ENTITY_DIE` made by what caused
+            // the explosion, but where it's invulnerable to it or a mob caused it without
+            // `mob_griefing`; or else by its push, `push`, where that's anything, made by itself
+            // (CAL-179, CAL-961).
             let power = knockback_power(b.dist, b.exposure, knockback_multiplier(e, false), b.resistance)
-            if damages(e) or power != 0.0 {
-                return self.knot_gone(all, d, b.id)
+            if damages(e) {
+                let k = all.list.lend_knot(b.id) else return all
+                let refused = (k.body.is_invulnerable() and not source.creative) or (source.mob_cause() and not self.world.mob_griefing)
+                all.list.give_back_knot(k)
+                if not refused {
+                    let by = self.cause_source(d, all.list, source)
+                    return self.knot_gone(all, d, b.id, by)
+                }
+            }
+            if power != 0.0 {
+                return self.knot_gone(all, d, b.id, EventSource {})
             }
             return all
         }
@@ -44622,25 +44633,31 @@ impl Network {
 
     // `BlockAttachedEntity.hurtServer` or `push` of the knot `knot` of the level `d`, in `es`, as a
     // player's attack or an explosion takes it (CAL-179): killed, `kill`, its removal sent at
-    // once, then its `item.lead.untied` heard, `dropItem`.
-    fn knot_gone(mut self, es: own LevelEntities, d: usize, knot: i32) -> LevelEntities {
+    // once, its `ENTITY_DIE` where it was, made by what caused it, `by`, else by itself (CAL-961),
+    // then its `item.lead.untied` heard, `dropItem`.
+    fn knot_gone(mut self, es: own LevelEntities, d: usize, knot: i32, by: EventSource) -> LevelEntities {
         var all = es
         var k = all.list.lend_knot(knot) else return all
         let heard = k.untie()
+        let at = (k.body.x, k.body.y, k.body.z)
         all.list.give_back_knot(k)
+        let me = all.list.event_source(knot)
         all = self.gone_now(all, d, knot)
+        self.put_entities(d, all)
+        self.post_by_entity(d, "minecraft:entity_die", at, knot_killer(by, me))
         if let s = heard {
             self.play_item_sound(d, s)
         }
-        return all
+        return self.take_entities(d)
     }
 
-    // `knot_gone` while the player `con` is out of the connections, its removal sent them too and
-    // its sound heard by them with the rest.
+    // `knot_gone` while the player `con` is out of the connections, killed by their hit, its
+    // removal sent them too and its sound heard by them with the rest.
     fn knot_gone_with(mut self, es: own LevelEntities, d: usize, knot: i32, con: mut Connection) -> LevelEntities {
         var all = es
         var k = all.list.lend_knot(knot) else return all
         let heard = k.untie()
+        let at = (k.body.x, k.body.y, k.body.z)
         all.list.give_back_knot(k)
         var seen = List<i32>()
         if all.trackers.contains(knot) {
@@ -44651,10 +44668,13 @@ impl Network {
         if seen.contains(con.player.entity_id) {
             self.send(mut con, ClientboundRemoveEntities { entity_ids: [knot] }, State.Play)
         }
+        self.put_entities(d, all)
+        // `kill(level, source.getEntity())`'s `ENTITY_DIE`, made by them (CAL-961).
+        self.post_by_entity(d, "minecraft:entity_die", at, event_source_of(con))
         if let s = heard {
             self.play_item_sound(d, s)
         }
-        return all
+        return self.take_entities(d)
     }
 
     // `addFreshEntity` of the end crystal `c` in the level `d`, as `add_cloud` adds a cloud (D589),
@@ -74893,8 +74913,10 @@ impl Network {
             if refused {
                 return (all, false)
             }
-            // Its sound goes out as it's played, before what the command says, `playSound`.
-            let back = self.knot_gone(all, d, id)
+            // Its sound goes out as it's played, before what the command says, `playSound`; its
+            // `ENTITY_DIE` made by what caused it (CAL-961).
+            let by = self.cause_source(d, all.list, source)
+            let back = self.knot_gone(all, d, id, by)
             self.send_level_events(d)
             return (back, true)
         }
@@ -87333,7 +87355,7 @@ impl Network {
                         es = self.hanging_killed(es, d, id, false, EventSource {})
                     }
                 } else if es.list.is_knot(id) {
-                    es = self.knot_gone(es, d, id)
+                    es = self.knot_gone(es, d, id, EventSource {})
                 } else {
                     es.list.push_entity(id, f64(-sin * power), 0.1, f64(cos * power))
                 }
@@ -91850,6 +91872,12 @@ fn player_burning(con: Connection, ticks: i32) -> i32 {
 fn event_source_of(con: Connection) -> EventSource {
     let uuid = match con.profile { some(prof) => some((prof.id.most, prof.id.least)), none => none }
     return EventSource { id: con.player.entity_id, uuid: uuid, player: true, careful: con.player.shift, spectator: con.player.mode == GameType.Spectator, responsible: uuid }
+}
+
+// Who a killed knot's `ENTITY_DIE` is made by, `kill`'s `attributedTo != null ? attributedTo :
+// this` (CAL-961): what caused it, `by`, where that's anything, else the knot itself, `me`.
+fn knot_killer(by: EventSource, me: EventSource) -> EventSource {
+    return if by.id != -1 or by.uuid != none { by } else { me }
 }
 
 fn body_back(con: mut Connection, l: own Living) {
