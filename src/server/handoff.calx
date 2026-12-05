@@ -10,7 +10,8 @@
 /// player's client holds and the saved world doesn't: their connection's encryption, mid-stream,
 /// and compression, what they sent that wasn't read, the keep-alive, the entity ID they are, the
 /// chunks they have, the teleport and block-change acks they wait on, the containers' IDs, their
-/// chat session and the chain and signatures their client keeps. The world itself is saved first,
+/// chat session and the chain and signatures their client keeps, and the block they're breaking.
+/// The world itself is saved first,
 /// as `stop` saves it, and the child loads it.
 ///
 /// The control channel carries messages, each its length in 4 bytes and then it: the blob, then
@@ -31,10 +32,15 @@ import std.net.{Conn, Event, Net}
 import std.process.{exit, reap}
 import std.signal.{Signal, handle, take}
 import std.time.{Instant}
+import world.digging.{Digging}
 
 /// The handoff's format: what a blob of this version holds, field by field. A change to what's
-/// handed over is a new version.
-pub const FORMAT: i32 = 3
+/// handed over is a new version. Format 4 added each player's block breaking (CAL-1037).
+pub const FORMAT: i32 = 4
+
+/// The oldest format a child reads: format 3 is format 4 without each player's block breaking,
+/// which they then have none of, so a server of the build before can restart into this one.
+pub const OLDEST_FORMAT: i32 = 3
 
 /// What a blob starts with.
 pub const MAGIC: str = "calcite-handoff"
@@ -130,6 +136,15 @@ pub struct HandedPlayer {
     pub cooldowns: List<u8>
     /// Whether their login said secure chat is enforced, which their connection keeps.
     pub secure: bool
+    /// The block they're breaking and the one they let go of before it was broken far enough, as
+    /// their game mode keeps them, `ServerPlayerGameMode`'s, with its ticks, which the breaking's
+    /// progress counts from (CAL-1037).
+    pub digging: Digging = Digging()
+    /// The ticks left till their client counts as loaded, `clientLoadedTimeoutTimer`, 0 once it
+    /// said so, which a client says once, and whether they're dead and waiting to respawn: till
+    /// then nothing they do is taken (CAL-1037).
+    pub load_timer: i32 = 0
+    pub waiting_for_respawn: bool = false
 }
 
 fn write_count(w: mut Writer, n: usize) {
@@ -200,9 +215,26 @@ impl HandedPlayer {
         }
         w.byte_array(self.cooldowns)
         w.bool(self.secure)
+        let d = self.digging
+        w.i32(d.ticks)
+        w.bool(d.destroying)
+        w.i32(d.start)
+        w.i32(d.x)
+        w.i32(d.y)
+        w.i32(d.z)
+        w.i32(d.direction)
+        w.bool(d.delayed)
+        w.i32(d.delayed_x)
+        w.i32(d.delayed_y)
+        w.i32(d.delayed_z)
+        w.i32(d.delayed_start)
+        w.i32(d.last_sent)
+        w.i32(self.load_timer)
+        w.bool(self.waiting_for_respawn)
     }
 
-    fn read(r: mut Reader) -> HandedPlayer ! DecodeError {
+    // A player of a blob of the format `format`.
+    fn read(r: mut Reader, format: i32) -> HandedPlayer ! DecodeError {
         let socket = try r.i64()
         let unsent = try read_bytes(mut r)
         let decoder = try read_bytes(mut r)
@@ -252,7 +284,17 @@ impl HandedPlayer {
         }
         let cooldowns = try read_bytes(mut r)
         let secure = try r.bool()
-        return HandedPlayer { socket: socket, unsent: unsent, decoder: decoder, encoder: encoder, accepted: accepted, transferred: transferred, profile: profile, information: information, keep_alive_challenge: challenge, keep_alive_age: keep_age, keep_alive_pending: pending, latency: latency, times_sent: times_sent, times_read: times_read, entity_id: entity_id, joined: joined, tick_count: tick_count, teleport_id: teleport_id, awaiting: awaiting, awaiting_time: awaiting_time, awaiting_x: ax, awaiting_y: ay, awaiting_z: az, ack: ack, container_counter: counter, menu_state: menu_state, asked: asked, action_age: action_age, sender: sender, session: session, chain: chain, last_seen: last_seen, signatures: signatures, next_chat_index: next_chat_index, entities: entities, bars: bars, cooldowns: cooldowns, secure: secure }
+        // A player of format 3 had loaded, as one handed over all but always has, and wasn't
+        // waiting to respawn.
+        var digging = Digging()
+        var load_timer = 0
+        var waiting_for_respawn = false
+        if format >= 4 {
+            digging = Digging { ticks: try r.i32(), destroying: try r.bool(), start: try r.i32(), x: try r.i32(), y: try r.i32(), z: try r.i32(), direction: try r.i32(), delayed: try r.bool(), delayed_x: try r.i32(), delayed_y: try r.i32(), delayed_z: try r.i32(), delayed_start: try r.i32(), last_sent: try r.i32() }
+            load_timer = try r.i32()
+            waiting_for_respawn = try r.bool()
+        }
+        return HandedPlayer { socket: socket, unsent: unsent, decoder: decoder, encoder: encoder, accepted: accepted, transferred: transferred, profile: profile, information: information, keep_alive_challenge: challenge, keep_alive_age: keep_age, keep_alive_pending: pending, latency: latency, times_sent: times_sent, times_read: times_read, entity_id: entity_id, joined: joined, tick_count: tick_count, teleport_id: teleport_id, awaiting: awaiting, awaiting_time: awaiting_time, awaiting_x: ax, awaiting_y: ay, awaiting_z: az, ack: ack, container_counter: counter, menu_state: menu_state, asked: asked, action_age: action_age, sender: sender, session: session, chain: chain, last_seen: last_seen, signatures: signatures, next_chat_index: next_chat_index, entities: entities, bars: bars, cooldowns: cooldowns, secure: secure, digging: digging, load_timer: load_timer, waiting_for_respawn: waiting_for_respawn }
     }
 }
 
@@ -331,11 +373,11 @@ pub fn from_blob(blob: own List<u8>) -> Received {
             return Received.Refused(refusal)
         },
     }
-    if format != FORMAT {
-        refusal.reason = "the old server handed over format {format}, and this one reads format {FORMAT}"
+    if format < OLDEST_FORMAT or format > FORMAT {
+        refusal.reason = "the old server handed over format {format}, and this one reads formats {OLDEST_FORMAT} to {FORMAT}"
         return Received.Refused(refusal)
     }
-    return match read_rest(mut r, refusal.listener, refusal.port, refusal.sockets.len()) {
+    return match read_rest(mut r, format, refusal.listener, refusal.port, refusal.sockets.len()) {
         ok(s) => Received.Handed(s),
         err(e) => {
             refusal.reason = "the handoff doesn't read: {e.message}"
@@ -355,7 +397,7 @@ fn read_sockets(r: mut Reader) -> (i64, u16, List<i64>) ! DecodeError {
     return (listener, port, sockets)
 }
 
-fn read_rest(r: mut Reader, listener: i64, port: u16, n: usize) -> HandedServer ! DecodeError {
+fn read_rest(r: mut Reader, format: i32, listener: i64, port: u16, n: usize) -> HandedServer ! DecodeError {
     let protocol = try r.i32()
     let contract = try read_bytes(mut r)
     let frozen = try r.i64()
@@ -370,7 +412,7 @@ fn read_rest(r: mut Reader, listener: i64, port: u16, n: usize) -> HandedServer 
     }
     var players = List<HandedPlayer>()
     for _ in 0..n {
-        players.push(try HandedPlayer.read(mut r))
+        players.push(try HandedPlayer.read(mut r, format))
     }
     if r.left() != 0 {
         fail DecodeError { message: "{r.left()} bytes after the handoff" }

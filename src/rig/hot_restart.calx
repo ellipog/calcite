@@ -54,9 +54,9 @@ import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelect
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.login.{ClientboundHello, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged}
-import protocol.play.{ADD_PLAYER, ClientboundAddEntity, ClientboundLogin, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, INITIALIZE_CHAT, PlayerInfo, ClientboundSetActionBarText, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundConfigurationAcknowledged, ServerboundMovePlayerPos, ClientboundSetPassengers, ON_GROUND}
+import protocol.play.{ADD_PLAYER, ClientboundAddEntity, ClientboundBlockChangedAck, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundForgetLevelChunk, ClientboundLevelChunkWithLight, ClientboundLogin, ClientboundSectionBlocksUpdate, ServerboundPlayerAction, ServerboundUseItemOn, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, INITIALIZE_CHAT, PlayerInfo, ClientboundSetActionBarText, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundConfigurationAcknowledged, ServerboundMovePlayerPos, ServerboundPlayerLoaded, ClientboundSetPassengers, ON_GROUND}
 import protocol.state.{Bound, State}
-import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
 import server.chat.{MessageBody, key_payload, signed_payload}
 import std.bytes.{base64}
 import std.cli.{cli}
@@ -65,6 +65,7 @@ import std.env.{os, variable}
 import std.fs.{Kind, absolute, exists, make_dir_all, metadata, read, read_text, remove_dir_all, walk, write_text}
 import std.hash.{Algorithm}
 import std.net.{Conn, Event, Net}
+import std.palette.{BitStorage}
 import std.path
 import std.process.{Child, Command, Stdio}
 import std.thread.{Task}
@@ -75,13 +76,28 @@ import std.fs.{list, remove_file}
 import std.time.{Instant, Timestamp}
 import storage.world.{read_gzipped}
 import storage.check.{check_world}
+import world.digging.{START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
+import world.pos.{BlockPos}
 import std.process.{exit}
 
-const PORT: u16 = 25645
+// The check's ports, from `HOT_RESTART_PORT`, 25645 where it isn't set, so two checks on one
+// machine can run apart: the server's, the PID namespace's server's 2 on, the management
+// server's 3 on, and the rollback server's 4 on.
+fn server_port() -> u16 {
+    return u16.try_from(i32.parse(variable(String("HOT_RESTART_PORT")) ?? String()) ?? 25645) ?? 25645
+}
 
-// The PID namespace's server's port, and the management server's.
-const PORT2: u16 = 25647
-const MANAGEMENT_PORT: u16 = 25648
+fn port2() -> u16 {
+    return server_port() + 2
+}
+
+fn management_port() -> u16 {
+    return server_port() + 3
+}
+
+fn port3() -> u16 {
+    return server_port() + 4
+}
 
 // The management server's secret: 40 letters and digits.
 const SECRET: str = "calcitehotrestartcheck0123456789abcdefgh"
@@ -163,7 +179,7 @@ struct Props {
 fn properties(world: String, p: Props) {
     var text = "online-mode=true\nwhite-list=false\nenforce-secure-profile=true\nnetwork-compression-threshold={p.compression}\nserver-ip=127.0.0.1\nserver-port={p.port}\nview-distance={p.view}\nsimulation-distance={p.simulation}\ndifficulty={p.difficulty}\nmax-players={p.max_players}\naccepts-transfers={p.transfers}\ngamemode=creative\nlevel-type=minecraft:flat\nspawn-protection=0\nmotd=Calcite hot restart check\n"
     if let s = p.secret {
-        text.push_str("management-server-enabled=true\nmanagement-server-host=127.0.0.1\nmanagement-server-port={MANAGEMENT_PORT}\nmanagement-server-secret={s}\nmanagement-server-tls-enabled=false\n")
+        text.push_str("management-server-enabled=true\nmanagement-server-host=127.0.0.1\nmanagement-server-port={management_port()}\nmanagement-server-secret={s}\nmanagement-server-tls-enabled=false\n")
     }
     put(path.join(world, "server.properties"), text)
 }
@@ -244,6 +260,20 @@ fn first_child(pid: u32) -> u32? {
 // calcite.properties with `restart-timeout` at `seconds`, which a restart reads again.
 fn restart_timeout(world: String, seconds: i32) {
     put(path.join(world, "calcite.properties"), "console-dashboard=off\nconsole-style=vanilla\nrestart-timeout={seconds}\n")
+}
+
+// What the player `p`'s client saw of the spot at `x`, `z`: each line of its log of the spots
+// about it, or about the chunk it's in.
+fn spot_story(p: Player, x: i32, z: i32) -> String {
+    let at = "{x}, {z}:"
+    let chunk = "chunk {x >> 4}, {z >> 4} "
+    var out = String()
+    for line in p.spot_log {
+        if line.starts_with(at) or line.starts_with(chunk) {
+            out.push_str("  {line}\n")
+        }
+    }
+    return out
 }
 
 // A player's UUID, as the stand-in session server gives it.
@@ -388,6 +418,157 @@ struct Player {
     enforced: bool = false
     next_global: i32 = 0
     shown: List<String?> = List<String?>()
+    // The world's blocks as its client has them, `ClientLevel`'s, a new one with each login: each
+    // chunk it was sent, changed by each block update it's sent since; the blocks it set ahead of
+    // the server, each with the sequence it last did so and the state the server last told it
+    // there, which that sequence's ack puts back, `BlockStatePredictionHandler`; and the sequence
+    // it last sent.
+    seen: List<SeenChunk> = List<SeenChunk>()
+    predicted: List<Predicted> = List<Predicted>()
+    sequence: i32 = 0
+    // What it does across the restarts while `busy_on`, `busy`, a step a tick: `PLACING`, in
+    // creative, places stone from its off hand on a spot it hasn't touched, the next of `spot`
+    // in rows of `SPOTS_ACROSS` from `SPOTS_X`, `SPOTS_Z`, in turn with breaking one it placed
+    // the restart before, `older`, so no block's touched twice in one restart and none healed
+    // by the next; `FEEDING` uses bone meal from its off hand on the grass block at `busy_at`,
+    // every fourth tick. Each as a vanilla client predicts it. And the state of stone, which it
+    // learns from an update.
+    busy: i32 = 0
+    busy_on: bool = false
+    busy_at: (i32, i32) = (0, 0)
+    busy_step: i32 = 0
+    busy_ticks: i32 = 0
+    spot: i32 = 0
+    fresh: List<(i32, i32)> = List<(i32, i32)>()
+    older: List<(i32, i32)> = List<(i32, i32)>()
+    broken: List<(i32, i32)> = List<(i32, i32)>()
+    // Each placing, `true`, or breaking it sent and the server hasn't acked, by its sequence, which
+    // goes into `fresh` or `broken` once acked: one the server dropped with a level the client
+    // left, as after a configuration again, isn't to be done.
+    pending: List<(i32, i32, i32, bool)> = List<(i32, i32, i32, bool)>()
+    // Whether it's said its level's loaded since it last logged in, `ServerboundPlayerLoaded`, as a
+    // vanilla client does once it's placed, before which it does nothing, nor would the server
+    // take it, `hasClientLoaded`.
+    loaded: bool = false
+    stone: u32 = 0
+    // The block it's breaking in survival, the ticks it's given it, and the ticks its client takes
+    // to break it, after which it says it stopped, `STOP_DESTROY_BLOCK`, as its own breaking's done.
+    digging: (i32, i32, i32)? = none
+    dug_for: i32 = 0
+    dig_ticks: i32 = 0
+    // What its client saw of the spots, in order, as the check that a placing or a breaking was
+    // done says where it wasn't: each one it sent and its sequence, each block the server told it
+    // there, and each ack.
+    spot_log: List<String> = List<String>()
+}
+
+// The dimension's sections, from the lowest, as the overworld has them.
+const SECTIONS: usize = 24
+const MIN_SECTION: i32 = -4
+// The flat world's grass, and the height just above it, where what's placed on it goes.
+const GROUND_Y: i32 = -61
+const ON_GROUND_Y: i32 = -60
+// What a player does across the restarts.
+const PLACING: i32 = 1
+const FEEDING: i32 = 2
+// Where the stone's placed, away from the mobs and the players, in their view and, with the
+// placer's reach made 64, in its reach from wherever they spawn, within 10.5 blocks of the
+// world's spawn.
+const SPOTS_X: i32 = 12
+const SPOTS_Z: i32 = -26
+const SPOTS_ACROSS: i32 = 24
+// `InteractionHand.OFF_HAND` and `Direction.UP`, by their places.
+const OFF_HAND: i32 = 1
+const FACE_UP: i32 = 1
+// Where the check sets stone, so each client learns its state from the update.
+const STONE_X: i32 = 4
+const STONE_Z: i32 = 12
+
+/// A chunk as a client has it: each section's states, by `y << 8 | z << 4 | x`, from the lowest,
+/// one state alone for a section of only it; and its block entities, each as it was last sent.
+struct SeenChunk {
+    x: i32
+    z: i32
+    sections: List<List<u32>>
+    entities: List<SeenEntity>
+}
+
+/// A block entity as a client was last sent it: where, its type, and its data as SNBT.
+struct SeenEntity {
+    x: i32
+    y: i32
+    z: i32
+    kind: i32
+    data: String
+}
+
+/// A block a client set ahead of the server, `ServerVerifiedState`: the sequence it last did so
+/// with, and the state the server last told it there.
+struct Predicted {
+    x: i32
+    y: i32
+    z: i32
+    sequence: i32
+    server: u32
+}
+
+// A section's block states as a chunk packet sends them, `LevelChunkSection.read`: the blocks
+// that aren't air and the fluids, then the block states' container and the biomes'.
+fn read_section(r: mut Reader) -> List<u32> ! DecodeError {
+    _ = try r.i16()
+    _ = try r.i16()
+    let blocks = try read_container(mut r, 4096, 8, 4)
+    _ = try read_container(mut r, 64, 3, 1)
+    return blocks
+}
+
+// A paletted container as `PalettedContainer.read` reads it, of `size` values: its bits; with
+// none, its one value; up to `most_indexed`, its palette, then the values, stored in at least
+// `least` bits, as indices into it; past that, the values themselves. One value where it holds
+// only one.
+fn read_container(r: mut Reader, size: usize, most_indexed: i32, least: i32) -> List<u32> ! DecodeError {
+    let bits = i32(try r.u8())
+    if bits == 0 {
+        return [u32.wrap(try r.varint())]
+    }
+    let indexed = bits <= most_indexed
+    var palette = List<u32>()
+    if indexed {
+        let n = try r.varint()
+        for _ in 0..n {
+            palette.push(u32.wrap(try r.varint()))
+        }
+    }
+    let width = if indexed and bits < least { least } else { bits }
+    let per = usize.wrap(64 / width)
+    var longs = List<i64>()
+    for _ in 0..(size + per - 1) / per {
+        longs.push(try r.i64())
+    }
+    let storage = match BitStorage.from_longs(width, size, longs) {
+        ok(s) => s,
+        err(_) => fail DecodeError { message: "a container of {bits} bits that doesn't unpack" },
+    }
+    let values = storage.values()
+    if not indexed {
+        return values
+    }
+    var out = List<u32>()
+    for v in values {
+        if usize(v) >= palette.len() {
+            fail DecodeError { message: "a value past its palette of {palette.len()}" }
+        }
+        out.push(palette[usize(v)])
+    }
+    return out
+}
+
+// What a block entity's data shows as, for comparing.
+fn snbt_of(data: Tag?) -> String {
+    return match data {
+        some(t) => t.to_snbt(),
+        none => String("none"),
+    }
 }
 
 /// A player in a client's tab list, as vanilla's `PlayerInfo` keeps them: the chat session it was
@@ -556,6 +737,15 @@ impl Player {
                         self.next_global = 0
                         self.session = none
                         self.index = 0
+                        // And a new `ClientLevel`: no chunks, nothing set ahead of the server, its
+                        // sequences from 0, no block being broken, and what it sent unacked gone
+                        // with the level it left, as the server drops it, `isAcceptingMessages`.
+                        self.seen.clear()
+                        self.predicted.clear()
+                        self.sequence = 0
+                        self.digging = none
+                        self.pending.clear()
+                        self.loaded = false
                     } else if name == "player_info_update" {
                         self.tab_list(ClientboundPlayerInfoUpdate.read(mut r)!.info)
                     } else if name == "player_info_remove" {
@@ -574,9 +764,38 @@ impl Player {
                         let accept = packet(ServerboundAcceptTeleportation { teleport_id: teleport, x: self.x, y: self.y, z: self.z, y_rot: 0.0, x_rot: 0.0 }, State.Play)
                         self.send(net, accept)
                         self.placed = true
+                        if not self.loaded {
+                            self.send(net, packet(ServerboundPlayerLoaded {}, State.Play))
+                            self.loaded = true
+                        }
                         self.teleports += 1
                     } else if name == "level_chunk_with_light" {
                         self.chunks += 1
+                        self.chunk_sent(ClientboundLevelChunkWithLight.read(mut r)!)
+                    } else if name == "forget_level_chunk" {
+                        let pos = ClientboundForgetLevelChunk.read(mut r)!.pos
+                        if let i = self.seen_at(pos.x, pos.z) {
+                            _ = self.seen.remove(i)
+                        }
+                    } else if name == "block_update" {
+                        let u = ClientboundBlockUpdate.read(mut r)!
+                        self.server_block(u.pos.x, u.pos.y, u.pos.z, u32.wrap(u.state))
+                    } else if name == "section_blocks_update" {
+                        // The section's place, `SectionPos.asLong`, and each block's, `x << 8 | z << 4
+                        // | y`, under its state.
+                        let u = ClientboundSectionBlocksUpdate.read(mut r)!
+                        let sx = i32.wrap(u.section >> 42)
+                        let sy = i32.wrap(u.section << 44 >> 44)
+                        let sz = i32.wrap(u.section << 22 >> 42)
+                        for b in u.blocks {
+                            let at = i32.wrap(b & 4095)
+                            self.server_block(sx * 16 + (at >> 8 & 15), sy * 16 + (at & 15), sz * 16 + (at >> 4 & 15), u32.wrap(b >>> 12))
+                        }
+                    } else if name == "block_changed_ack" {
+                        self.acked(ClientboundBlockChangedAck.read(mut r)!.sequence)
+                    } else if name == "block_entity_data" {
+                        let u = ClientboundBlockEntityData.read(mut r)!
+                        self.entity_sent(u.pos.x, u.pos.y, u.pos.z, u.kind, u.tag.to_snbt())
                     } else if name == "chunk_batch_finished" {
                         self.send(net, packet(ServerboundChunkBatchReceived { desired_chunks_per_tick: 25.0f32 }, State.Play))
                     } else if name == "add_entity" {
@@ -625,6 +844,226 @@ impl Player {
         }
     }
 
+    // The place of the chunk at `x`, `z` among those it has.
+    fn seen_at(self, x: i32, z: i32) -> usize? {
+        for i in 0..self.seen.len() {
+            if self.seen[i].x == x and self.seen[i].z == z {
+                return some(i)
+            }
+        }
+        return none
+    }
+
+    // The state its client has at `x`, `y`, `z`, or none where it hasn't the chunk.
+    fn block(self, x: i32, y: i32, z: i32) -> u32? {
+        let i = self.seen_at(x >> 4, z >> 4) else return none
+        let s = (y >> 4) - MIN_SECTION
+        if s < 0 or usize.wrap(s) >= SECTIONS {
+            return none
+        }
+        let states = self.seen[i].sections[usize.wrap(s)].copy()
+        if states.len() == 1 {
+            return some(states[0])
+        }
+        return some(states[usize.wrap((y & 15) << 8 | (z & 15) << 4 | (x & 15))])
+    }
+
+    // Its client sets `state` at `x`, `y`, `z`, where it has the chunk: a block that changes leaves
+    // its block entity behind, as one there's sent again where the new block has one.
+    fn set_block(mut self, x: i32, y: i32, z: i32, state: u32) {
+        let i = self.seen_at(x >> 4, z >> 4) else return
+        let s = (y >> 4) - MIN_SECTION
+        if s < 0 or usize.wrap(s) >= SECTIONS {
+            return
+        }
+        let k = usize.wrap(s)
+        let at = usize.wrap((y & 15) << 8 | (z & 15) << 4 | (x & 15))
+        if self.seen[i].sections[k].len() == 1 {
+            let one = self.seen[i].sections[k][0]
+            if one == state {
+                return
+            }
+            self.seen[i].sections[k] = [one; 4096]
+        }
+        if self.seen[i].sections[k][at] == state {
+            return
+        }
+        self.seen[i].sections[k][at] = state
+        var e: usize = 0
+        while e < self.seen[i].entities.len() {
+            let b = self.seen[i].entities[e].copy()
+            if b.x == x and b.y == y and b.z == z {
+                _ = self.seen[i].entities.remove(e)
+            } else {
+                e += 1
+            }
+        }
+    }
+
+    // A block the server sends, `setServerVerifiedBlockState`: where its client set the block ahead
+    // of the server, it only keeps the state for the ack, `updateKnownServerState`.
+    fn server_block(mut self, x: i32, y: i32, z: i32, state: u32) {
+        // Stone's state, from the block the check sets, alone or among others in its section.
+        if self.stone == 0 and x == STONE_X and y == ON_GROUND_Y and z == STONE_Z {
+            self.stone = state
+        }
+        let spot = y == ON_GROUND_Y and x >= SPOTS_X and x < SPOTS_X + SPOTS_ACROSS and z >= SPOTS_Z and z < SPOTS_Z + 24
+        for i in 0..self.predicted.len() {
+            if self.predicted[i].x == x and self.predicted[i].y == y and self.predicted[i].z == z {
+                if spot {
+                    self.spot_log.push("{x}, {z}: the server says {state} while it's set ahead in sequence {self.predicted[i].sequence}")
+                }
+                self.predicted[i].server = state
+                return
+            }
+        }
+        if spot {
+            self.spot_log.push("{x}, {z}: the server says {state}")
+        }
+        self.set_block(x, y, z, state)
+    }
+
+    // Its client sets `state` at `x`, `y`, `z` ahead of the server, in its current sequence,
+    // `retainKnownServerState`: the state it had there, the server's, kept the first time.
+    fn predict(mut self, x: i32, y: i32, z: i32, state: u32) {
+        var known = false
+        for i in 0..self.predicted.len() {
+            if self.predicted[i].x == x and self.predicted[i].y == y and self.predicted[i].z == z {
+                self.predicted[i].sequence = self.sequence
+                known = true
+            }
+        }
+        if not known {
+            let was = self.block(x, y, z) else return
+            self.predicted.push(Predicted { x: x, y: y, z: z, sequence: self.sequence, server: was })
+        }
+        self.set_block(x, y, z, state)
+    }
+
+    // The server's ack of the sequences up to `sequence`, `endPredictionsUpTo`: each block set
+    // ahead of it in one of them goes back to the state the server last told; and each placing
+    // or breaking in one of them is one the server's to have done.
+    fn acked(mut self, sequence: i32) {
+        var i: usize = 0
+        while i < self.predicted.len() {
+            let p = self.predicted[i]
+            if p.sequence <= sequence {
+                self.set_block(p.x, p.y, p.z, p.server)
+                _ = self.predicted.remove(i)
+            } else {
+                i += 1
+            }
+        }
+        var k: usize = 0
+        while k < self.pending.len() {
+            let (s, x, z, placing) = self.pending[k]
+            if s <= sequence {
+                self.spot_log.push("{x}, {z}: sequence {s} acked, by the ack of {sequence}, showing {self.block(x, ON_GROUND_Y, z)}")
+                if placing {
+                    self.fresh.push((x, z))
+                } else {
+                    self.broken.push((x, z))
+                }
+                _ = self.pending.remove(k)
+            } else {
+                k += 1
+            }
+        }
+    }
+
+    // A chunk it's sent, in place of the one it had there.
+    fn chunk_sent(mut self, p: ClientboundLevelChunkWithLight) {
+        var r = Reader.new(p.chunk.sections.copy())
+        var sections = List<List<u32>>()
+        for _ in 0..SECTIONS {
+            match read_section(mut r) {
+                ok(states) => sections.push(states),
+                err(e) => {
+                    self.kicked = some("the chunk at {p.x}, {p.z} didn't read: {e.message}")
+                    return
+                },
+            }
+        }
+        var entities = List<SeenEntity>()
+        for e in p.chunk.block_entities {
+            entities.push(SeenEntity { x: p.x * 16 + (i32(e.packed_xz) >> 4), y: i32(e.y), z: p.z * 16 + (i32(e.packed_xz) & 15), kind: e.kind, data: snbt_of(e.data.copy()) })
+        }
+        if p.x * 16 + 15 >= SPOTS_X and p.x * 16 < SPOTS_X + SPOTS_ACROSS and p.z * 16 + 15 >= SPOTS_Z and p.z * 16 < SPOTS_Z + 24 {
+            self.spot_log.push("chunk {p.x}, {p.z} sent")
+        }
+        let chunk = SeenChunk { x: p.x, z: p.z, sections: sections, entities: entities }
+        match self.seen_at(p.x, p.z) {
+            some(i) => self.seen[i] = chunk,
+            none => self.seen.push(chunk),
+        }
+    }
+
+    // A block entity's data it's sent, which its client loads, `handleBlockEntityData`.
+    fn entity_sent(mut self, x: i32, y: i32, z: i32, kind: i32, data: own String) {
+        let i = self.seen_at(x >> 4, z >> 4) else return
+        for e in 0..self.seen[i].entities.len() {
+            let b = self.seen[i].entities[e].copy()
+            if b.x == x and b.y == y and b.z == z {
+                self.seen[i].entities[e] = SeenEntity { x: x, y: y, z: z, kind: kind, data: data.copy() }
+                return
+            }
+        }
+        self.seen[i].entities.push(SeenEntity { x: x, y: y, z: z, kind: kind, data: data })
+    }
+
+    // A step of what it does across the restarts. Each is its client's own sequence, which the
+    // server acks. A vanilla client clicks only a block it has, so a step whose block's chunk it
+    // hasn't, as after it's logged in again and before the chunk's come, waits.
+    fn act(mut self, net: Net) {
+        let (bx, bz) = self.busy_at
+        let (tx, tz) = if self.busy != PLACING { (bx, bz) } else if self.busy_step % 2 == 1 and not self.older.is_empty() { self.older[0] } else { (SPOTS_X + self.spot % SPOTS_ACROSS, SPOTS_Z + self.spot / SPOTS_ACROSS) }
+        if self.block(tx, GROUND_Y, tz) == none {
+            return
+        }
+        self.sequence += 1
+        let sequence = self.sequence
+        if self.busy == PLACING {
+            if self.busy_step % 2 == 1 and not self.older.is_empty() {
+                let (x, z) = self.older.remove(0)
+                self.spot_log.push("{x}, {z}: breaking sent in sequence {sequence}")
+                self.pending.push((sequence, x, z, false))
+                let dig = packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: x, y: ON_GROUND_Y, z: z }, direction: u8.wrap(FACE_UP), sequence: sequence }, State.Play)
+                self.send(net, dig)
+                self.predict(x, ON_GROUND_Y, z, 0)
+            } else {
+                let (x, z) = (SPOTS_X + self.spot % SPOTS_ACROSS, SPOTS_Z + self.spot / SPOTS_ACROSS)
+                self.spot += 1
+                self.spot_log.push("{x}, {z}: placing sent in sequence {sequence}")
+                self.pending.push((sequence, x, z, true))
+                let place = packet(ServerboundUseItemOn { hand: OFF_HAND, pos: BlockPos { x: x, y: GROUND_Y, z: z }, direction: FACE_UP, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play)
+                self.send(net, place)
+                let stone = self.stone
+                self.predict(x, ON_GROUND_Y, z, stone)
+            }
+        } else {
+            // Bone meal grows what it grows on the server alone: its client sets nothing ahead.
+            let feed = packet(ServerboundUseItemOn { hand: OFF_HAND, pos: BlockPos { x: bx, y: GROUND_Y, z: bz }, direction: FACE_UP, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play)
+            self.send(net, feed)
+        }
+        self.busy_step += 1
+    }
+
+    // Starts breaking the block at `x`, `y`, `z` in survival, which its client takes `ticks` to
+    // break: `START_DESTROY_BLOCK`, then, once those ticks have gone, `STOP_DESTROY_BLOCK` with the
+    // block set to air ahead of the server.
+    fn start_digging(mut self, net: Net, x: i32, y: i32, z: i32, ticks: i32) {
+        // Where it stands, on the ground, as a vanilla client says each second, without which the
+        // server takes it as off the ground, where breaking's five times slower.
+        let stand = packet(ServerboundMovePlayerPos { x: self.x, y: self.y, z: self.z, flags: ON_GROUND }, State.Play)
+        self.send(net, stand)
+        self.sequence += 1
+        let start = packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: x, y: y, z: z }, direction: u8.wrap(FACE_UP), sequence: self.sequence }, State.Play)
+        self.send(net, start)
+        self.digging = some((x, y, z))
+        self.dug_for = 0
+        self.dig_ticks = ticks
+    }
+
     // A tick of the client's: a step east while it walks, and the tick's end.
     fn tick(mut self, net: Net) {
         if not self.placed or self.closed {
@@ -634,6 +1073,23 @@ impl Player {
             self.x += 0.1
             let step = packet(ServerboundMovePlayerPos { x: self.x, y: self.y, z: self.z, flags: ON_GROUND }, State.Play)
             self.send(net, step)
+        }
+        if self.busy_on and self.busy != 0 and self.loaded {
+            self.busy_ticks += 1
+            if self.busy == PLACING or self.busy_ticks % 4 == 0 {
+                self.act(net)
+            }
+        }
+        if let dug = self.digging {
+            let (x, y, z) = dug
+            self.dug_for += 1
+            if self.dug_for >= self.dig_ticks {
+                self.sequence += 1
+                let stop = packet(ServerboundPlayerAction { action: STOP_DESTROY_BLOCK, pos: BlockPos { x: x, y: y, z: z }, direction: u8.wrap(FACE_UP), sequence: self.sequence }, State.Play)
+                self.send(net, stop)
+                self.predict(x, y, z, 0)
+                self.digging = none
+            }
         }
         self.send(net, packet(ServerboundClientTickEnd {}, State.Play))
     }
@@ -685,6 +1141,45 @@ struct Check {
     players: List<Player> = List<Player>()
     start: Instant
     next_tick: u64 = 0
+    // The server's line the last restart began at.
+    restart_from: usize = 0
+    // The world's rescue journals' folder, `rescue/world` beside it (CAL-1039).
+    rescue: String = String()
+}
+
+// The random IDs of the rescue journals in `folder` (CAL-1039), each file's from its header's
+// `id=` line, the saver's and the entity threads' alike.
+fn journal_ids(folder: String) -> List<String> {
+    var out = List<String>()
+    let names = match list(folder.copy()) {
+        ok(n) => n,
+        err(_) => return out,
+    }
+    for name in names {
+        if not name.ends_with(".bin") {
+            continue
+        }
+        let bytes = match read(path.join(folder.copy(), name.copy())) {
+            ok(b) => b,
+            err(_) => continue,
+        }
+        var i: usize = 1
+        while i + 3 < bytes.len() and i < 4096 {
+            if bytes[i - 1] == 10 and bytes[i] == 105 and bytes[i + 1] == 100 and bytes[i + 2] == 61 {
+                var j = i + 3
+                while j < bytes.len() and bytes[j] != 10 {
+                    j += 1
+                }
+                let id = String.from_utf8(bytes[i + 3..j].copy()) ?? String()
+                if not id.is_empty() and not out.contains(id) {
+                    out.push(id)
+                }
+                break
+            }
+            i += 1
+        }
+    }
+    return out
 }
 
 impl Check {
@@ -911,6 +1406,163 @@ impl Check {
         }
     }
 
+    // Nothing a client has of the world differs from the server's (CAL-1037). Since the last
+    // restart began, no player moved wrongly, no breaking a client stopped was one the server
+    // hadn't, and none waited for its chunks till the new process read what it sent anyway.
+    // Then a client that joins now, the server's world as it sends it, has each block and block
+    // entity every client still here has, in each chunk both have, and none has a block it set
+    // ahead of the server still waiting for its ack. A difference may be an update one client has
+    // read and another not yet, so it's looked at again twice, half a second apart. And no
+    // process, since the first started, found a chunk's save somewhere else than its region
+    // file's header says, or couldn't read one, as when two processes wrote one file (CAL-1054).
+    fn blocks_match(mut self, why: str) {
+        for i in self.restart_from..self.lines.len() {
+            if self.lines[i].contains("moved wrongly") or self.lines[i].contains("Mismatch in destroy block pos") or self.lines[i].contains("weren't all in 100 ticks") {
+                self.abort("{why}: {self.lines[i]}")
+            }
+        }
+        for i in 0..self.lines.len() {
+            if self.lines[i].contains("is in the wrong location") or self.lines[i].contains("Failed to load chunk") or self.lines[i].contains("Failed to read chunk") {
+                self.abort("{why}: {self.lines[i]}")
+            }
+        }
+        let from = self.lines.len()
+        let v = self.connect("Viewer", false)
+        self.expect_since(from, "Viewer joined the game")
+        // Its chunks, till none has come for 600 ms.
+        var had: u64 = 0
+        var quiet: u64 = 0
+        while quiet < 600 {
+            self.pump(100)
+            let now = self.players[v].chunks
+            quiet = if now == had { quiet + 100 } else { 0 }
+            had = now
+        }
+        var tries = 0
+        loop {
+            let found = self.differences(v)
+            if found.is_empty() {
+                break
+            }
+            tries += 1
+            if tries == 3 {
+                self.abort("{why}, a client's world differs from the server's:\n  {found.join("\n  ")}")
+            }
+            self.pump(500)
+        }
+        // And what each player placed and broke since this restart began, and the server acked,
+        // was done, none of it lost: stone where they placed it and air where they broke it, as
+        // the server has it (CAL-1037), once the new client has the chunks they're in, however
+        // long a loaded machine takes to send them.
+        let began = self.now()
+        loop {
+            var missing = false
+            for p in self.players {
+                if p.gone or p.busy != PLACING {
+                    continue
+                }
+                for (x, z) in p.fresh {
+                    if self.players[v].block(x, ON_GROUND_Y, z) == none {
+                        missing = true
+                    }
+                }
+                for (x, z) in p.broken {
+                    if self.players[v].block(x, ON_GROUND_Y, z) == none {
+                        missing = true
+                    }
+                }
+            }
+            if not missing or self.now() - began >= WAIT_MS {
+                break
+            }
+            self.pump(100)
+        }
+        let world = self.players[v].copy()
+        for i in 0..self.players.len() {
+            let p = self.players[i].copy()
+            if i == v or p.gone or p.busy != PLACING {
+                continue
+            }
+            for (x, z) in p.fresh {
+                if world.block(x, ON_GROUND_Y, z) != some(p.stone) {
+                    self.abort("{why}, {p.name}'s placing at {x}, {ON_GROUND_Y}, {z} wasn't done: the server has {world.block(x, ON_GROUND_Y, z)}; {p.name}'s client saw:\n{spot_story(p, x, z)}")
+                }
+            }
+            for (x, z) in p.broken {
+                if world.block(x, ON_GROUND_Y, z) != some(0u32) {
+                    self.abort("{why}, {p.name}'s breaking at {x}, {ON_GROUND_Y}, {z} wasn't done: the server has {world.block(x, ON_GROUND_Y, z)}; {p.name}'s client saw:\n{spot_story(p, x, z)}")
+                }
+            }
+        }
+        let left = self.lines.len()
+        self.net.close(self.players[v].conn)
+        self.players[v].gone = true
+        self.expect_since(left, "Viewer left the game")
+    }
+
+    // How each client still here differs from the server's world as the client at `v` was sent it,
+    // up to 12 differences.
+    fn differences(self, v: usize) -> List<String> {
+        var out = List<String>()
+        let fresh = self.players[v].copy()
+        for i in 0..self.players.len() {
+            let p = self.players[i].copy()
+            if i == v or p.gone or p.closed or not p.placed {
+                continue
+            }
+            for w in p.predicted {
+                out.push("{p.name}'s client still waits for the ack of sequence {w.sequence} at ({w.x}, {w.y}, {w.z})")
+            }
+            var shared = 0
+            for c in fresh.seen {
+                let k = p.seen_at(c.x, c.z) else continue
+                shared += 1
+                let mine = p.seen[k].copy()
+                for s in 0..SECTIONS {
+                    let a = c.sections[s].copy()
+                    let b = mine.sections[s].copy()
+                    if a == b {
+                        continue
+                    }
+                    for at in 0usize..4096 {
+                        let want = if a.len() == 1 { a[0] } else { a[at] }
+                        let got = if b.len() == 1 { b[0] } else { b[at] }
+                        if want != got and out.len() < 12 {
+                            let (x, y, z) = (c.x * 16 + i32.wrap(at & 15), (i32.wrap(s) + MIN_SECTION) * 16 + i32.wrap(at >> 8), c.z * 16 + i32.wrap(at >> 4 & 15))
+                            out.push("{p.name}'s client has state {got} at ({x}, {y}, {z}), the server {want}")
+                        }
+                    }
+                }
+                for e in c.entities {
+                    var same = false
+                    for o in mine.entities {
+                        if o.x == e.x and o.y == e.y and o.z == e.z and o.kind == e.kind and o.data == e.data {
+                            same = true
+                        }
+                    }
+                    if not same and out.len() < 12 {
+                        out.push("{p.name}'s client hasn't the block entity at ({e.x}, {e.y}, {e.z}) as the server sends it: {e.kind} {e.data}")
+                    }
+                }
+                for o in mine.entities {
+                    var there = false
+                    for e in c.entities {
+                        if o.x == e.x and o.y == e.y and o.z == e.z {
+                            there = true
+                        }
+                    }
+                    if not there and out.len() < 12 {
+                        out.push("{p.name}'s client has a block entity at ({o.x}, {o.y}, {o.z}) the server hasn't: {o.kind} {o.data}")
+                    }
+                }
+            }
+            if shared == 0 {
+                out.push("{p.name}'s client has no chunk the new client has")
+            }
+        }
+        return out
+    }
+
     fn abort(self, why: String) -> never {
         if not self.server.ended() {
             self.server.kill_tree()
@@ -934,9 +1586,14 @@ impl Check {
         for i in 0..self.players.len() {
             self.players[i].gap = 0
         }
+        self.busy_from(true)
         let from = self.lines.len()
+        self.restart_from = from
+        let journals = journal_ids(self.rescue.copy())
         self.enter(command)
-        return self.taken_over(what, n, from)
+        let took = self.taken_over(what, n, from)
+        self.journals_new(journals, what)
+        return took
     }
 
     // `restart` with `n` players to take over.
@@ -944,9 +1601,72 @@ impl Check {
         for i in 0..self.players.len() {
             self.players[i].gap = 0
         }
+        self.busy_from(true)
         let from = self.lines.len()
+        self.restart_from = from
+        let journals = journal_ids(self.rescue.copy())
         run(self)
-        return self.taken_over(what, n, from)
+        let took = self.taken_over(what, n, from)
+        self.journals_new(journals, what)
+        return took
+    }
+
+    // The rescue journals once the restart `what` took over, `before` the IDs there before it:
+    // none of the old server's left, and the new process's there (CAL-1054).
+    fn journals_new(mut self, before: List<String>, what: str) {
+        let now = self.journals_there(before.is_empty())
+        for id in now {
+            if before.contains(id) {
+                self.abort("after the {what}, the old server's rescue journal {id} is still there")
+            }
+        }
+    }
+
+    // The rescue journals once the restart `what` failed and the server ran on, `before` the IDs
+    // there before it: the server's opened again, and none the new process wrote left (CAL-1054).
+    fn journals_kept(mut self, before: List<String>, what: str) {
+        let now = self.journals_there(before.is_empty())
+        for id in now {
+            if not before.contains(id) {
+                self.abort("after the {what}, the failed new process's rescue journal {id} is still there")
+            }
+        }
+    }
+
+    // The rescue journals' IDs, once there's one, which the saver writes a moment after it's
+    // asked; where `none_before`, at once.
+    fn journals_there(mut self, none_before: bool) -> List<String> {
+        let began = self.now()
+        var now = journal_ids(self.rescue.copy())
+        while now.is_empty() and not none_before {
+            if self.now() - began >= 2000 {
+                self.abort(String("there's no rescue journal"))
+            }
+            self.pump(50)
+            now = journal_ids(self.rescue.copy())
+        }
+        return now
+    }
+
+    // Those who do something across the restarts, about where they are now, set going, `on`, or
+    // stopped.
+    fn busy_from(mut self, on: bool) {
+        for i in 0..self.players.len() {
+            let p = self.players[i].copy()
+            if p.busy == 0 or p.gone {
+                continue
+            }
+            if on and not p.busy_on {
+                let (px, pz) = (i32.saturate(p.x.floor()), i32.saturate(p.z.floor()))
+                self.players[i].busy_at = (px - 2, pz - 2)
+                self.players[i].busy_step = 0
+                // What it placed the restart before it breaks in this one.
+                self.players[i].older = p.fresh.copy()
+                self.players[i].fresh.clear()
+                self.players[i].broken.clear()
+            }
+            self.players[i].busy_on = on
+        }
     }
 
     // Runs until the new process says it took over `n` players, since the server's line `from`:
@@ -974,6 +1694,9 @@ impl Check {
         // The old process lets go once the new one has run a while, and reads the console till then.
         self.expect_since(from, "is running, so this one")
         self.pump(500)
+        // What the players did across it stops, and what the server says of it comes.
+        self.busy_from(false)
+        self.pump(800)
         self.all_in("by the restart")
         var line = String()
         for l in self.lines[from..] {
@@ -1006,9 +1729,6 @@ struct Args {
     /// Only the crash guard's phases, `crash`.
     only: String?
 }
-
-// The rollback server's port.
-const PORT3: u16 = 25649
 
 // Writes the check's directives for the next restart alone, `hot-test-once.txt`, which a server
 // started with `--hot-test files` reads and removes as the restart begins.
@@ -1106,11 +1826,12 @@ pub fn main() {
 fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) {
     let world = path.join(dir, "world")
     let level = path.join(world, "world")
-    var props = Props { port: PORT, secret: some(SECRET) }
+    var props = Props { port: server_port(), secret: some(SECRET) }
     prepare(world.copy(), props)
     let server = start_server(program.copy(), world.copy(), discovery.copy())
     let started = server.id()
-    var c = Check { net: Net.new()!, slow_net: Net.new()!, port: PORT, server: server, start: unsafe { Instant.now() } }
+    var c = Check { net: Net.new()!, slow_net: Net.new()!, port: server_port(), server: server, start: unsafe { Instant.now() } }
+    c.rescue = path.join(path.join(world.copy(), "rescue"), "world")
     c.expect("Done (")
     let alice = c.connect("Alice", false)
     let bob = c.connect("Bob", true)
@@ -1122,12 +1843,53 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
             c.abort("{c.players[i].name} didn't join: {c.players[i].logins.len()} logins, {c.players[i].chunks} chunks")
         }
     }
-    if not answers(MANAGEMENT_PORT) {
+    if not answers(management_port()) {
         c.abort(String("the management server doesn't answer"))
     }
+    // No monsters but the check's own: the flat world's ground is under y 40, where slimes spawn
+    // in slime chunks, and one standing on a spot keeps Alice's stone from being placed there,
+    // as vanilla's `isUnobstructed` does (CAL-1037).
+    c.enter(String("gamerule spawn_monsters false"))
+    // Those about already are killed till none's left: one of size 2 or more splits once it's
+    // died, its 20 ticks after, `Slime.remove`, so it takes a kill a size, each a second and more
+    // after the last.
+    var slimes_gone = false
+    for round in 0..5 {
+        if slimes_gone {
+            continue
+        }
+        if round > 0 {
+            c.pump(1500)
+        }
+        let from = c.lines.len()
+        c.enter(String("kill @e[type=minecraft:slime]"))
+        let began = c.now()
+        var said = false
+        while not said {
+            for i in from..c.lines.len() {
+                if c.lines[i].contains("No entity was found") {
+                    slimes_gone = true
+                    said = true
+                } else if c.lines[i].contains("Killed") {
+                    said = true
+                }
+            }
+            if not said {
+                if c.now() - began >= WAIT_MS {
+                    c.abort(String("the slimes' kill said nothing"))
+                }
+                c.pump(20)
+            }
+        }
+    }
+    if not slimes_gone {
+        c.abort(String("slimes were still about after five kills"))
+    }
     // Mobs about, whose entities each restart saves and loads, and a minecart Alice rides later.
+    // The mobs start 30 blocks and more from the spots, which they'd stand on otherwise as they
+    // wander, keeping Alice's stone from being placed there (CAL-1037).
     for i in 0..16 {
-        c.enter("summon minecraft:{if i % 2 == 0 { "cow" } else { "sheep" }} {i % 4 * 3 - 4} -60 {i / 4 * 3 - 4}")
+        c.enter("summon minecraft:{if i % 2 == 0 { "cow" } else { "sheep" }} {i % 4 * 3 - 20} -60 {i / 4 * 3 + 8}")
     }
     c.enter(String("summon minecraft:minecart 3 -60 3 \{UUID:[I;1,2,3,4]\}"))
     c.pump(1000)
@@ -1143,7 +1905,26 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
         c.abort("Bob wasn't sent Alice's signed message before the restart")
     }
     c.chat_holds("before the restart", "before the restart")
-    println("joined: Alice and Bob in online mode, encrypted and compressed, Alice's signed message checks, each client has both with their chat sessions and shows it, 16 mobs and a minecart about")
+    // Each client keeps the world's blocks as a vanilla client does. Across each restart Alice
+    // places stone from her off hand and breaks it, and Bob uses bone meal from his; first each
+    // learns stone's state from a block the console sets.
+    c.enter(String("item replace entity Alice weapon.offhand with minecraft:stone 64"))
+    c.enter(String("attribute Alice minecraft:block_interaction_range base set 64"))
+    c.enter(String("item replace entity Bob weapon.offhand with minecraft:bone_meal 64"))
+    let stone_from = c.lines.len()
+    c.enter("setblock {STONE_X} {ON_GROUND_Y} {STONE_Z} minecraft:stone")
+    c.expect_since(stone_from, "Changed the block")
+    let stone_at = c.now()
+    while c.players[alice].stone == 0 and c.now() - stone_at < WAIT_MS {
+        c.pump(50)
+    }
+    if c.players[alice].stone == 0 {
+        c.abort("Alice's client wasn't sent the stone set at {STONE_X}, {ON_GROUND_Y}, {STONE_Z}")
+    }
+    c.players[alice].busy = PLACING
+    c.players[bob].busy = FEEDING
+    c.blocks_match("as they joined")
+    println("joined: Alice and Bob in online mode, encrypted and compressed, Alice's signed message checks, each client has both with their chat sessions and shows it, and has the world's blocks as the server has them, 16 mobs and a minecart about")
 
     // The restart, after a fresh start, with nothing changed.
     let chunks_before = [c.players[alice].chunks, c.players[bob].chunks]
@@ -1202,9 +1983,10 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     println("restart: after a fresh start, nothing changed and nothing refused; both stayed connected; no login, chunk or teleport again; diamonds kept; the walk and the signed chain go on, each client keeping both chat sessions, its own too, and showing the message; the server took {took}, the longest gap a player saw {gap} ms")
     // The new process says it's running after 3 seconds, and only then does the old one let go.
     c.expect_since(fresh_from, "running")
-    if not answers(MANAGEMENT_PORT) {
+    if not answers(management_port()) {
         c.abort(String("the management server doesn't answer after the restart"))
     }
+    c.blocks_match("after a restart that changed nothing")
     println("management: the new process started its management server, which the old one closed as it said go")
 
     // `/restart into` from an operator: refused, as it starts a program as the server's user.
@@ -1230,6 +2012,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     // process shares the holder's channel, which the failures leave as it was.
     let broken = path.join(dir.copy(), "ends-at-once.sh")
     script(broken.copy(), "exit 3")
+    let rollback_journals = journal_ids(c.rescue.copy())
     c.enter("restart into {broken}")
     c.expect("RESTART FAILED")
     c.pump(1500)
@@ -1242,11 +2025,13 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     c.pump(1500)
     restart_timeout(world.copy(), 10)
     c.all_in("by the restart that timed out")
+    c.journals_kept(rollback_journals, "restarts that failed")
     c.players[alice].say(c.net, "after the failed restarts")
     let after_failed = c.heard(bob, "after the failed restarts")
     if not checks(c.players[bob].chats[after_failed], c.players[alice], "after the failed restarts", 2) {
         c.abort("Alice's chat didn't go on after the failed restarts")
     }
+    c.blocks_match("after the restarts that failed")
     println("rollback: a program that ends at once and one that never says it's ready each fail, and the players play on")
 
     // A restart into the real build, which loads the world, then can't start its management
@@ -1255,6 +2040,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     properties(world.copy(), props)
     let starts = c.count("Done (")
     let from = c.lines.len()
+    let real_journals = journal_ids(c.rescue.copy())
     c.enter(String("restart"))
     c.expect_since(from, "Handed 2 players")
     let saved = snapshot(level.copy())
@@ -1280,6 +2066,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     }
     c.pump(1500)
     c.all_in("by the failed restart into the real build")
+    c.journals_kept(real_journals, "failed restart into the real build")
     let level_dat = path.join(level.copy(), "level.dat")
     let before_save = changed_at(level_dat.copy()) else {
         c.abort(String("the world has no level.dat after the failed restart"))
@@ -1311,6 +2098,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
         c.abort("Alice's chat didn't go on after the second restart")
     }
     c.chat_holds("after the restart by SIGUSR2", "after the second restart")
+    c.blocks_match("after the restart by SIGUSR2")
     println("sigusr2: the holder passed it on, and the server restarted again in {took2}, the longest gap {gap2} ms")
 
     // Bob stops reading, and is sent more than the system's buffers hold, then the restart: what
@@ -1359,6 +2147,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
         c.abort("Bob's stream didn't go on after what waited for him")
     }
     c.chat_holds("after the restart with a slow client", "after the slow restart")
+    c.blocks_match("after the restart with a slow client")
     let backlog = if gated { String("in the gate") } else { "in the server, {queued} bytes handed to the new process" }
     println("slow client: what Bob hadn't read waited {backlog}, and he got all 500 messages in order, in {took3}")
 
@@ -1395,6 +2184,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
         c.abort("Alice's chat didn't go on after the settings changed")
     }
     c.chat_holds("after settings applied in game", "after the settings changed")
+    c.blocks_match("after settings applied in game")
     println("in game: view distance 4 to 6, simulation distance 4 to 5 and difficulty easy to hard applied to both, who stayed, with the new radius and {c.players[alice].chunks - game_chunks[alice]} more chunks for Alice, in {took4}")
 
     // Settings the connections already here keep: the compression threshold and the most players.
@@ -1418,6 +2208,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     c.net.close(c.players[carol].conn)
     c.players[carol].gone = true
     c.expect("Carol left the game")
+    c.blocks_match("after settings kept for the connections here")
     println("kept: compression 64 to 256 and max players 20 to 30; Alice and Bob kept their streams as they negotiated them, and Carol, joining after, was given 256, in {took5}")
 
     // Registries changed by a data pack: each player configured again on their connection, and
@@ -1433,6 +2224,18 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     let border_from = c.lines.len()
     c.enter(String("worldborder set 4321"))
     c.expect_since(border_from, "Set the world border to 4321")
+    // Bob, in survival, starts breaking the grass block beside him as the restart's asked for,
+    // which his client, by hand, takes 18 ticks to break: the start, as like as not read and
+    // waiting for the old server's next tick as it freezes, is run then, and the new process takes
+    // the stop, which breaks it as vanilla's would, at once or once its time's up, and nothing of
+    // it is a breaking the server didn't know of (CAL-1037).
+    let survival_from = c.lines.len()
+    c.enter(String("gamemode survival Bob"))
+    c.expect_since(survival_from, "Set Bob's game mode to Survival Mode")
+    c.players[bob].busy = 0
+    let (gx, gz) = (i32.saturate(c.players[bob].x.floor()) + 1, i32.saturate(c.players[bob].z.floor()) + 1)
+    c.players[bob].start_digging(c.slow_net, gx, GROUND_Y, gz, 18)
+    c.pump(10)
     // A restart that changes nothing while she rides: she's seated on the minecart the new process
     // loaded, which isn't added again.
     _ = c.restart("restart while Alice rides", |k: Check| k.enter(String("restart")))
@@ -1443,6 +2246,20 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     let border_after = c.lines.len()
     c.enter(String("worldborder get"))
     c.expect_since(border_after, "The world border is currently 4321 block")
+    var dig_wait = 0
+    while c.players[bob].block(gx, GROUND_Y, gz) != some(0u32) and dig_wait < 30 {
+        c.pump(100)
+        dig_wait += 1
+    }
+    if c.players[bob].block(gx, GROUND_Y, gz) != some(0u32) {
+        c.abort("Bob's breaking of the grass at {gx}, {GROUND_Y}, {gz} across the restart didn't break it: his client has {c.players[bob].block(gx, GROUND_Y, gz)}")
+    }
+    let creative_from = c.lines.len()
+    c.enter(String("gamemode creative Bob"))
+    c.expect_since(creative_from, "Set Bob's game mode to Creative Mode")
+    c.players[bob].busy = FEEDING
+    c.blocks_match("after a restart with Alice riding and Bob breaking a block across it")
+    println("dig: Bob's breaking a block in survival, started before a restart and stopped after it, broke it as vanilla's would, and each client has the world's blocks as the server has them")
     // Where she was last put, as she got on: the minecart, pushed about by the mobs, can carry her
     // on from there by the freeze without a teleport.
     let (ax, ay, az) = (c.players[alice].x, c.players[alice].y, c.players[alice].z)
@@ -1500,6 +2317,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     c.pump(800)
     c.all_in("after the data pack")
     c.chat_holds("after the configuration again for a data pack", "after the data pack")
+    c.blocks_match("after the configuration again for a data pack")
     println("reconfigured: a data pack's new painting variant had both configured again on their connections, back where the old server saved them as it froze, Alice on her minecart, which had gone {rolled} blocks since she got on, with her diamonds, nothing said, each client with both new chat sessions and showing the message after, in {took6}")
 
     // A build whose registries differ, as `restart into` another build's would.
@@ -1520,6 +2338,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     c.players[alice].say(c.net, "after the other build")
     c.pump(800)
     c.chat_holds("after the configuration again for another build", "after the other build")
+    c.blocks_match("after the configuration again for another build")
     println("other build: `restart into` a build with other registries configured both again, each client with both new chat sessions and showing the message after, in {took7}")
 
     // The handoff in a format the new process can't read: it refuses, takes the listener, and the
@@ -1603,10 +2422,11 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
 // start, then a wider view distance: the player stays, with the new radius.
 fn rollback_server(program: String, discovery: String, dir: String) {
     let world = path.join(dir, "world-rollback")
-    var props = Props { port: PORT3 }
+    var props = Props { port: port3() }
     prepare(world.copy(), props)
     let server = start_server(program.copy(), world.copy(), discovery.copy())
-    var k = Check { net: Net.new()!, slow_net: Net.new()!, port: PORT3, server: server, start: unsafe { Instant.now() } }
+    var k = Check { net: Net.new()!, slow_net: Net.new()!, port: port3(), server: server, start: unsafe { Instant.now() } }
+    k.rescue = path.join(path.join(world.copy(), "rescue"), "world")
     k.expect("Done (")
     let frank = k.connect("Frank", false)
     k.expect("Frank joined the game")
@@ -1629,9 +2449,11 @@ fn rollback_server(program: String, discovery: String, dir: String) {
     for kind in ["abort", "panic"] {
         once(world.copy(), "die=go:{kind}")
         let from = k.lines.len()
+        let go_journals = journal_ids(k.rescue.copy())
         k.enter(String("restart"))
         let logins = k.players[who].logins.len()
         k.expect_since(from, "RESTART FAILED after the new process took over")
+        k.journals_kept(go_journals, "new process that died after go")
         if k.count("Players connect through the supervisor") > 0 {
             // Behind the gate, whose stream to Frank's client goes on, he's held as through a
             // crash and the server that ran on configures him again (CAL-1042).
@@ -1664,8 +2486,10 @@ fn rollback_server(program: String, discovery: String, dir: String) {
     // One that ends right after `cold`: the player, whom the server hadn't sent on, stays.
     once(world.copy(), String("die=cold:exit"))
     let from = k.lines.len()
+    let cold_journals = journal_ids(k.rescue.copy())
     k.enter(String("restart transfer"))
     k.expect_since(from, "RESTART FAILED after the new process took over")
+    k.journals_kept(cold_journals, "new process's exit after cold")
     k.pump(2000)
     k.all_in("after the new process died after cold")
     let told = k.players[who].system.len()
@@ -1701,12 +2525,12 @@ fn pid_one(program: String, discovery: String, dir: String) {
         },
     }
     let world = path.join(dir, "world-pid1")
-    prepare(world.copy(), Props { port: PORT2 })
+    prepare(world.copy(), Props { port: port2() })
     let server = match Command.new(String("unshare")).args(["--user", "--map-root-user", "--pid", "--fork", program.copy(), "-Dminecraft.api.discovery.host={discovery}", "--hot-test", "slow-save=25000"]).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
         ok(c) => c,
         err(e) => die("hot_restart: starting the server in a PID namespace: {e}"),
     }
-    var k = Check { net: Net.new()!, slow_net: Net.new()!, port: PORT2, server: server, start: unsafe { Instant.now() } }
+    var k = Check { net: Net.new()!, slow_net: Net.new()!, port: port2(), server: server, start: unsafe { Instant.now() } }
     k.expect("Done (")
     // PID 1 inside, as the system outside numbers it: unshare's child.
     let pid1 = first_child(k.server.id()) ?? k.abort(String("the PID namespace's first process wasn't found"))

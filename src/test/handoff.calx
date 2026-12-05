@@ -2,7 +2,8 @@
 /// format or isn't one, with the sockets still read; the streams carried on mid-flight, encrypted
 /// and compressed, both ways, with what arrived and wasn't read; the chat chain, window and
 /// signature cache, and the chunks a client has, through and back; the contract's parts that
-/// differ; a player's item cooldowns, through and back; and the signals a holder passes on.
+/// differ; a player's item cooldowns and the block they're breaking, through and back, and a blob of
+/// the format before read without the latter; and the signals a holder passes on.
 module test.handoff
 
 import auth.profile.{GameProfile, ProfileProperty}
@@ -12,10 +13,11 @@ import protocol.codec.{Decoder, Encoder}
 import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus}
 import server.chat.{Chain, LastSeenValidator, SignatureCache}
 import server.chunks.{ChunkSender, Chunks, Next, Spiral}
-import server.handoff.{FORMAT, HandedPlayer, HandedServer, Received, Tier, change_tier, contract_changes, contract_detail, contract_differs, exit_line, from_blob, holder_signals, needs_configuring}
+import server.handoff.{FORMAT, HandedPlayer, OLDEST_FORMAT, HandedServer, Received, Tier, change_tier, contract_changes, contract_detail, contract_differs, exit_line, from_blob, holder_signals, needs_configuring}
 import std.crypto.{RsaKey, random_bytes}
 import std.signal.{Signal}
 import world.cooldowns.{ItemCooldowns}
+import world.digging.{Digging}
 import world.pos.{ChunkPos}
 
 fn check(got: String, want: String, what: str) {
@@ -50,7 +52,7 @@ fn player(socket: i64, entity_id: i32) -> HandedPlayer {
     let profile = GameProfile { id: Uuid.new(1, 2), name: "Alice", properties: [ProfileProperty { name: "textures", value: "abc", signature: some(String("c2ln")) }] }
     var cooldowns = ItemCooldowns()
     cooldowns.add(String("minecraft:ender_pearl"), 20)
-    return HandedPlayer { socket: socket, unsent: [200, 201, 202, 203], decoder: [1, 2, 3], encoder: [4, 5], accepted: 7, transferred: true, profile: profile, information: information(), keep_alive_challenge: 99887766, keep_alive_age: 4321, keep_alive_pending: true, latency: 42, times_sent: 3, times_read: 2, entity_id: entity_id, joined: 5, tick_count: 600, teleport_id: 9, awaiting: true, awaiting_time: 590, awaiting_x: 1.5, awaiting_y: -60.0, awaiting_z: 2.25, ack: 17, container_counter: 4, menu_state: 33, asked: 7, action_age: 1500, sender: [6, 6], session: some(session), chain: [7], last_seen: [8], signatures: [9], next_chat_index: 12, entities: [3, 4, 5], bars: [Uuid.new(5, 6)], cooldowns: cooldowns.handed(), secure: true }
+    return HandedPlayer { socket: socket, unsent: [200, 201, 202, 203], decoder: [1, 2, 3], encoder: [4, 5], accepted: 7, transferred: true, profile: profile, information: information(), keep_alive_challenge: 99887766, keep_alive_age: 4321, keep_alive_pending: true, latency: 42, times_sent: 3, times_read: 2, entity_id: entity_id, joined: 5, tick_count: 600, teleport_id: 9, awaiting: true, awaiting_time: 590, awaiting_x: 1.5, awaiting_y: -60.0, awaiting_z: 2.25, ack: 17, container_counter: 4, menu_state: 33, asked: 7, action_age: 1500, sender: [6, 6], session: some(session), chain: [7], last_seen: [8], signatures: [9], next_chat_index: 12, entities: [3, 4, 5], bars: [Uuid.new(5, 6)], cooldowns: cooldowns.handed(), secure: true, digging: Digging { ticks: 812, destroying: true, start: 790, x: 175, y: 98, z: -140, direction: 2, delayed: true, delayed_x: 1, delayed_y: -61, delayed_z: 3, delayed_start: 700, last_sent: 6 }, load_timer: 23, waiting_for_respawn: true }
 }
 
 fn blob() {
@@ -72,15 +74,32 @@ fn blob() {
             check("{p.ack} {p.container_counter} {p.menu_state} {p.asked} {p.action_age} {p.sender} {p.chain} {p.last_seen} {p.signatures} {p.next_chat_index} {p.entities} {p.bars.len()}", "17 4 33 7 1500 [6, 6] [7] [8] [9] 12 [3, 4, 5] 1", "what the client holds")
             let session = p.session.copy() ?? panic("no session")
             check("{session.session_id.to_string()} {session.expires_at} {session.key_signature}", "00000000-0000-0003-0000-000000000004 1234567 [9, 8, 7]", "the chat session")
+            let d = p.digging
+            check("{d.ticks} {d.destroying} {d.start} {d.x} {d.y} {d.z} {d.direction} {d.delayed} {d.delayed_x} {d.delayed_y} {d.delayed_z} {d.delayed_start} {d.last_sent}", "812 true 790 175 98 -140 2 true 1 -61 3 700 6", "the block being broken")
+            check("{p.load_timer} {p.waiting_for_respawn}", "23 true", "whether the client had loaded")
         },
         Received.Refused(r) => panic("refused: {r.reason}"),
+    }
+    // Format 3, the build before's, which hasn't the block a player's breaking nor whether their
+    // client loaded, the last 51 bytes of a player's: read, with none being broken and the client
+    // loaded.
+    let one = HandedServer { protocol: 777, contract: "protocol=ab\n".to_bytes(), frozen_ms: 1700000000000, entity_ids: 345, joins: 6, accepts: 9, listener: 5, port: 25565, players: [player(11, 1)], used_nonces: [] }
+    var older = one.to_blob()
+    older.truncate(older.len() - 51)
+    older[1 + 15 + 3] = 3
+    match from_blob(older) {
+        Received.Handed(back) => {
+            let d = back.players[0].digging
+            check("{back.players.len()} {back.players[0].secure} {d.destroying} {d.delayed} {d.ticks} {d.last_sent} {back.players[0].load_timer} {back.players[0].waiting_for_respawn}", "1 true false false 0 -1 0 false", "format 3")
+        },
+        Received.Refused(r) => panic("format 3 refused: {r.reason}"),
     }
     // Another format: refused, the sockets still read, so the listener's taken and the rest closed.
     var other = s.to_blob()
     let at: usize = 1 + 15 + 3
     other[at] = 0x7F
     match from_blob(other) {
-        Received.Refused(r) => check("{r.reason.contains("format {FORMAT}")} {r.listener} {r.port} {r.sockets}", "true 5 25565 [11, 12]", "another format"),
+        Received.Refused(r) => check("{r.reason.contains("formats {OLDEST_FORMAT} to {FORMAT}")} {r.listener} {r.port} {r.sockets}", "true 5 25565 [11, 12]", "another format"),
         Received.Handed(_) => panic("another format was taken"),
     }
     match from_blob("not a handoff".to_bytes()) {
