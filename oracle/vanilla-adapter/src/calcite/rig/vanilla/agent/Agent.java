@@ -56,6 +56,9 @@ import java.security.ProtectionDomain;
  * {@code InsideBrownianWalk}'s {@code Collections.shuffle}, which draws from a random of its own
  * vanilla seeds from the clock, is {@link Entities#shuffle} instead, with the mob it walks, and so
  * is {@code LongJumpToRandomPos}'s shuffle of its jump's angles, with the mob that jumps (CAL-207).
+ * {@code AcquirePoi} gathers the points it may take with {@link #ordered}, a {@code LinkedHashSet},
+ * nearest first, where vanilla's {@code HashSet} orders them by their type's identity hash
+ * (CAL-1082).
  * The dragon fight's respawn builds each spike again with {@link Levels#pillars}' random, seeded
  * from the game time, where vanilla's is unseeded (D672), each {@code Raid}'s random is
  * {@link Levels#raid}'s, seeded by how many raids came before it, where vanilla's is unseeded
@@ -91,6 +94,7 @@ public final class Agent {
     private static final String SHUFFLING = "net/minecraft/world/entity/ai/behavior/ShufflingList";
     private static final String INSIDE = "net/minecraft/world/entity/ai/behavior/InsideBrownianWalk";
     private static final String LONG_JUMP = "net/minecraft/world/entity/ai/behavior/LongJumpToRandomPos";
+    private static final String ACQUIRE = "net/minecraft/world/entity/ai/behavior/AcquirePoi";
     private static final String PILLARS = "net/minecraft/world/level/dimension/end/DragonRespawnStage$3";
     private static final String CHUNKS = "net/minecraft/server/level/ChunkMap";
     private static final String RAID = "net/minecraft/world/entity/raid/Raid";
@@ -116,6 +120,15 @@ public final class Agent {
      */
     public static <K, V> java.util.Map<K, V> linked(java.util.Map<K, V> from) {
         return new java.util.LinkedHashMap<>(from);
+    }
+
+    /**
+     * The collector {@code AcquirePoi} gathers the points it may take with, where vanilla's is
+     * {@code Collectors.toSet()} (CAL-1082): a {@code LinkedHashSet}, so they go in the stream's
+     * order, nearest first.
+     */
+    public static <T> java.util.stream.Collector<T, ?, java.util.Set<T>> ordered() {
+        return java.util.stream.Collectors.toCollection(java.util.LinkedHashSet::new);
     }
 
     public static void premain(String arguments, Instrumentation inst) {
@@ -166,7 +179,7 @@ public final class Agent {
         @Override
         public byte[] transform(ClassLoader loader, String name, Class<?> redefined, ProtectionDomain domain, byte[] bytes) {
             if (!LEVEL.equals(name) && !LEGACY.equals(name) && !ENTITY.equals(name) && !PLAYER.equals(name)
-                    && !PROVIDER.equals(name) && !SHUFFLING.equals(name) && !INSIDE.equals(name) && !LONG_JUMP.equals(name) && !PILLARS.equals(name)
+                    && !PROVIDER.equals(name) && !SHUFFLING.equals(name) && !INSIDE.equals(name) && !LONG_JUMP.equals(name) && !ACQUIRE.equals(name) && !PILLARS.equals(name)
                     && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name) && !REGION.equals(name)
                     && !SERVER.equals(name) && !COMMON.equals(name) && !GAME.equals(name) && !LIGHT.equals(name)
                     && !STEPS.equals(name) && !PROTO.equals(name) && !ATTRIBUTES.equals(name) && !IO.equals(name)
@@ -181,6 +194,7 @@ public final class Agent {
                         : PLAYER.equals(name) ? player(cf, bytes) : PROVIDER.equals(name) ? provider(cf, bytes)
                         : SHUFFLING.equals(name) ? shuffling(cf, bytes) : INSIDE.equals(name) ? inside(cf, bytes, "net.minecraft.world.entity.PathfinderMob", "InsideBrownianWalk")
                         : LONG_JUMP.equals(name) ? inside(cf, bytes, "net.minecraft.world.entity.Mob", "LongJumpToRandomPos")
+                        : ACQUIRE.equals(name) ? acquire(cf, bytes)
                         : PILLARS.equals(name) ? pillars(cf, bytes) : CHUNKS.equals(name) ? chunks(cf, bytes)
                         : RAID.equals(name) ? raid(cf, bytes) : LIVING.equals(name) ? living(cf, bytes)
                         : REGION.equals(name) ? region(cf, bytes) : SERVER.equals(name) ? server(cf, bytes)
@@ -423,6 +437,34 @@ public final class Agent {
         byte[] out = cf.transformClass(cf.parse(bytes), each);
         if (hooked[0] != 1) {
             throw new IllegalStateException(owner + " calls Collections.shuffle " + hooked[0] + " times, not once");
+        }
+        return out;
+    }
+
+    // AcquirePoi's Collectors.toSet(), which gathers the points of interest a mob may take, the
+    // nearest 5 it can, into a HashSet of Pair(type, place), is Agent.ordered() instead, a
+    // LinkedHashSet in the stream's order, nearest first (CAL-1082). Where no path reaches one of
+    // them, each it hadn't tried is put off by a delay drawn in the set's order. A Pair's hash is
+    // Objects.hashCode(type, place), and Holder.Reference has no hashCode of its own, so that
+    // order went by the type's identity hash, which differs from run to run even where every
+    // point is of one type: village-cats' fifth villager put off its four beds in another order
+    // in some runs, and claimed its bed 35 ticks early. Calcite puts them off nearest first.
+    private static byte[] acquire(ClassFile cf, byte[] bytes) {
+        ClassDesc collectors = ClassDesc.of("java.util.stream.Collectors");
+        MethodTypeDesc ordered = MethodTypeDesc.of(ClassDesc.of("java.util.stream.Collector"));
+        int[] hooked = {0};
+        CodeTransform swap = (b, e) -> {
+            if (e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESTATIC && i.owner().asSymbol().equals(collectors)
+                    && i.name().equalsString("toSet") && i.typeSymbol().parameterCount() == 0) {
+                b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Agent"), "ordered", ordered);
+                hooked[0]++;
+                return;
+            }
+            b.with(e);
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethodBodies(swap));
+        if (hooked[0] != 1) {
+            throw new IllegalStateException("AcquirePoi calls Collectors.toSet " + hooked[0] + " times, not once");
         }
         return out;
     }
