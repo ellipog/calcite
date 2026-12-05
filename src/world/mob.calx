@@ -858,6 +858,14 @@ pub fn schooling_kind(species: i32) -> bool {
     return species == COD or species == SALMON or species == TROPICAL_FISH
 }
 
+// Whether a villager with the brain `b` wants an iron golem at the game time `now`,
+// `wantsToSpawnGolem` (CAL-201): it slept within the last day of the game and hasn't seen a golem
+// lately.
+fn golem_wanted(b: Brain, now: i64) -> bool {
+    let slept = b.long(MEMORY_LAST_SLEPT) else return false
+    return now - slept < 24000 and not b.has(MEMORY_GOLEM_DETECTED_RECENTLY)
+}
+
 // A tropical fish's patterns' names, `TropicalFish.Pattern`, in its order, the small ones then
 // the large, each's ID its base's, 0 small, 1 large, and its place among them 8 bits up (CAL-201).
 fn tropical_patterns() -> List<str> {
@@ -1552,11 +1560,11 @@ pub struct Mob {
     /// When a villager last gossiped with another, `lastGossipTime`, which isn't saved; and what
     /// its behaviors did to others this tick, which the level does once it's done (CAL-160).
     pub last_gossip: i64 = 0
-    /// Where a villager was as its brain ticked, its box and its block, where it gossips, which an
-    /// iron golem it asks for is summoned from, `spawnGolemIfNeeded`, as its movement after is
-    /// still to come (CAL-201).
-    pub golem_from: (Aabb, (i32, i32, i32))? = none
     pub told: List<Told> = List<Told>()
+    /// A villager's: each villager near it, as `near` has them, by ID, with when it last gossiped
+    /// and what it's heard, as its level says before it ticks, which it reads as it gossips with
+    /// one in its brain's tick, `Villager.gossip` (CAL-1022).
+    pub gossip_near: List<(i32, i64, Gossips)> = List<(i32, i64, Gossips)>()
     /// The player a villager's trading with, `tradingPlayer`, and the one it last traded with,
     /// whose trade it hears of as its AI steps, `lastTradedPlayer`, neither saved (CAL-160).
     pub trading: Trader? = none
@@ -16535,11 +16543,10 @@ impl Mob {
     }
 
     // `TradeWithVillager.tick`: within about 2 of the villager it's interacting with, 5 squared,
-    // their gazes locked again, the two gossiping, `gossip`, which the level does once its tick is
-    // done; then half a stack thrown to the other, `throwHalfStack`: of its food, where it has
-    // more than it needs, `hasExcessFood`, and is a farmer or the other wants more,
-    // `wantsMoreFood`; of a farmer's wheat, past half a stack; and of what it's willing to throw,
-    // `keep.trades`.
+    // their gazes locked again, the two gossiping, `gossip`, there and then (CAL-1022); then half
+    // a stack thrown to the other, `throwHalfStack`: of its food, where it has more than it needs,
+    // `hasExcessFood`, and is a farmer or the other wants more, `wantsMoreFood`; of a farmer's
+    // wheat, past half a stack; and of what it's willing to throw, `keep.trades`.
     fn trade_with_villager_tick(mut self, brain: mut Brain, keep: Keep, now: i64, f: Facts, sounds: List<EntitySound>) {
         let id = brain.entity(MEMORY_INTERACTION_TARGET) else return
         let n = self.near_of(id) else return
@@ -16547,8 +16554,7 @@ impl Mob {
             return
         }
         self.lock_gaze(mut brain, id)
-        self.told.push(Told.Gossip((self.living.body.id, id, now)))
-        self.golem_from = some(self.golem_place())
+        self.gossip_with(brain, id, now, sounds.len())
         self.ready_inventory(f)
         let (_, profession, _) = self.living.data.villager(OWN + 1)
         let farmer = profession == FARMER
@@ -16626,27 +16632,34 @@ impl Mob {
         self.living.show(Shown.Tossed(thrown), sounds.len())
     }
 
-    /// `Villager.gossip` of it with the villager `other` at the game time `now` (CAL-160): where
-    /// neither gossiped in the 1200 ticks before, what the other's heard passed on, 10 picked from
-    /// its random, `transferFrom`; both gossiped now; an iron golem summoned where five villagers
-    /// near want one, `spawnGolemIfNeeded`, asked of its level where it wants one; and where it
-    /// heard anything, its offers priced again for the player trading with it, sent them.
-    pub fn gossip_with(mut self, other: mut Mob, now: i64, heard: usize) {
-        let mine = now < self.last_gossip or now >= self.last_gossip + 1200
-        let theirs = now < other.last_gossip or now >= other.last_gossip + 1200
-        if not mine or not theirs {
+    /// `Villager.gossip` of it, ticking with `brain`, with the villager `other` at the game time
+    /// `now`, in its brain's tick (CAL-160, CAL-1022): where neither gossiped in the 1200 ticks
+    /// before, what the other's heard, as its level said before it ticked, `gossip_near`, passed
+    /// on, 10 picked from its random, `transferFrom`; both gossiped now, the other's done by its
+    /// level once its tick is, as nothing in the rest of the tick reads it; an iron golem summoned
+    /// from where it is where five villagers near want one, `spawnGolemIfNeeded`, asked of its
+    /// level where it wants one; and where it heard anything, its offers priced again for the
+    /// player trading with it, sent them.
+    fn gossip_with(mut self, brain: Brain, other: i32, now: i64, heard: usize) {
+        var found: (i64, Gossips)? = none
+        for (id, last, gossips) in self.gossip_near {
+            if id == other {
+                found = some((last, gossips.copy()))
+            }
+        }
+        let (last, theirs) = found else return
+        if not (now < self.last_gossip or now >= self.last_gossip + 1200) or not (now < last or now >= last + 1200) {
             return
         }
         var known = self.gossips.copy()
-        let fresh = known.transfer_from(other.gossips, mut self.living.body.random, 10)
+        let fresh = known.transfer_from(theirs, mut self.living.body.random, 10)
         self.gossips = known
         self.last_gossip = now
-        other.last_gossip = now
-        if self.wants_golem_at(now) {
-            let from = self.golem_from ?? self.golem_place()
+        self.told.push(Told.Gossiped((other, now)))
+        if golem_wanted(brain, now) {
+            let from = self.golem_place()
             self.living.show(Shown.CallGolem((5, from)), heard)
         }
-        self.golem_from = none
         if fresh > 0 and self.reprice() {
             self.living.show(Shown.Repriced, heard)
         }
@@ -16664,8 +16677,7 @@ impl Mob {
             return false
         }
         let b = self.brain else return false
-        let slept = b.long(MEMORY_LAST_SLEPT) else return false
-        return now - slept < 24000 and not b.has(MEMORY_GOLEM_DETECTED_RECENTLY)
+        return golem_wanted(b, now)
     }
 
     /// Where it is for an iron golem it asks for (CAL-201): its box and its block, `blockPosition`.
@@ -17306,13 +17318,9 @@ impl Mob {
                 // Every 100 ticks of the game, an iron golem summoned where three villagers near
                 // want one, `spawnGolemIfNeeded`, asked of its level; one wants one only where it
                 // slept in the last day and hasn't seen a golem lately.
-                if now % 100 == 0 {
-                    if let slept = brain.long(MEMORY_LAST_SLEPT) {
-                        if now - slept < 24000 and not brain.has(MEMORY_GOLEM_DETECTED_RECENTLY) {
-                            let from = self.golem_place()
-                            self.living.show(Shown.CallGolem((3, from)), sounds.len())
-                        }
-                    }
+                if now % 100 == 0 and golem_wanted(brain, now) {
+                    let from = self.golem_place()
+                    self.living.show(Shown.CallGolem((3, from)), sounds.len())
                 }
             },
             Behavior.ShowTrades(_) => self.show_trades_tick(mut brain, mut keep, sounds),
