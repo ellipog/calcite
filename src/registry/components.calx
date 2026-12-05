@@ -13,7 +13,7 @@ import nbt.tag.{Accounter, Tag, copied_map, read_any}
 import protocol.wire.{DecodeError, Reader}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codec.{Codec, Codecs, Dispatched, Field, FloatRange, HolderCodec, HolderKind, IntRange, Kinds, Many, MapOf, Need, Read, Refs, Then, same}
-import registry.codecs.{bool_codec, by_name, def, f32_codec, f64_codec, field, i32_codec, i64_codec, id, inline, item_stack_template, non_negative_int, not_air, opt, positive_float, positive_int, profile, read_compound_tag, registry_codec, req, rgb_int, sound, string, string_within, text, text_raw, uuid, vec3i}
+import registry.codecs.{bool_codec, by_name, def, f32_codec, f64_codec, field, i32_codec, i64_codec, id, inline, int_interval, int_tag, item_stack_template, non_negative_int, not_air, opt, positive_float, positive_int, profile, read_compound_tag, registry_codec, req, rgb_int, sound, string, string_within, text, text_raw, uuid, vec3i}
 import registry.predicates.{block, holder_set, item, predicate_types, snbt_compound}
 import registry.registries.{Registries}
 import registry.songs.{JukeboxSong, Songs}
@@ -206,6 +206,7 @@ impl ItemCodecs {
         let effect = effect_instance(mut c)
         let effects = c.add(Codec.ListOf(Many { of: effect }))
         entity_fields(mut c)
+        block_entity_fields(mut c)
         _ = predicate_types(mut c)
         return ItemCodecs {
             codecs: c,
@@ -343,6 +344,15 @@ impl ItemCodecs {
     /// `locator_bar_icon`, `drop_chances` and `leash`.
     pub fn entity_field_error(self, key: str, t: Tag) -> String? {
         let at = self.codecs.find("entity field {key}") else return none
+        return self.parsed_reporting(at, t).1
+    }
+
+    /// The message of the error the codec a block entity reads its field `key` with reads `t`
+    /// with, as `TagValueInput.read` reports it, or none where it reads whole, or where `key` is
+    /// none of those `block_entity_fields` has (CAL-959): `SpawnData`, `SpawnPotentials`,
+    /// `RecipesUsed`, `data` and `errors`.
+    pub fn block_entity_field_error(self, key: str, t: Tag) -> String? {
+        let at = self.codecs.find("block entity field {key}") else return none
         return self.parsed_reporting(at, t).1
     }
 
@@ -1887,6 +1897,89 @@ fn player_fields(c: mut Codecs) {
     let compound = c.add(Codec.Custom(read_compound_tag))
     c.name(String("entity field ShoulderEntityLeft"), compound)
     c.name(String("entity field ShoulderEntityRight"), compound)
+}
+
+// The codecs block entities read these fields of theirs with, named `block entity field <key>`
+// (CAL-959): a spawner's `SpawnData`, `SpawnData.CODEC`, and `SpawnPotentials`, its
+// `LIST_CODEC`, `WeightedList.codec`; a furnace's `RecipesUsed`, `unboundedMap(Recipe.KEY_CODEC,
+// Codec.INT)`; a test instance's `data`, `TestInstanceBlockEntity.Data.CODEC`, and `errors`,
+// `ErrorMarker.LIST_CODEC`.
+fn block_entity_fields(c: mut Codecs) {
+    // `CustomSpawnRules.CODEC`: each light limit `InclusiveRange.INT`, `lenientOptionalFieldOf`
+    // with [0, 15], then `validate`d within it.
+    let range = int_interval(mut c, i32.MIN, i32.MAX)
+    let full: List<Tag> = [Tag.Int(0), Tag.Int(15)]
+    let limit_fields: List<Field> = [
+        Field { name: String("block_light_limit"), of: range, need: Need.Lenient(Tag.List(full.copy())) },
+        Field { name: String("sky_light_limit"), of: range, need: Need.Lenient(Tag.List(full)) },
+    ]
+    let limits = c.add(Codec.Record(limit_fields))
+    let rules = c.add(Codec.Then(Then { of: limits, then: light_limits, with: Tag.End }))
+    // `EquipmentTable.CODEC`: its loot table's key and its drop chances, `DROP_CHANCES_CODEC`,
+    // one float for every slot or a map of slots to floats.
+    let slots = c.add(Codec.Names(["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"]))
+    let chance = f32_codec(mut c)
+    let chances = c.add(Codec.MapOf(MapOf { key: slots, value: chance }))
+    let drops = c.add(Codec.Either(chance, chances))
+    let table_fields: List<Field> = [
+        req("loot_table", id(mut c)),
+        def("slot_drop_chances", drops, Tag.Compound(JavaHashMap<String, Tag>())),
+    ]
+    let table = c.add(Codec.Record(table_fields))
+    let compound = c.add(Codec.Custom(read_compound_tag))
+    let spawn_fields: List<Field> = [req("entity", compound), opt("custom_spawn_rules", rules), opt("equipment", table)]
+    let spawn = c.add(Codec.Record(spawn_fields))
+    c.name(String("block entity field SpawnData"), spawn)
+    // `Weighted.codec`: each entry's data and its weight, `NON_NEGATIVE_INT`, in a list that may
+    // be empty, `entryToListCodec`.
+    let weighted_fields: List<Field> = [req("data", spawn), req("weight", non_negative_int(mut c))]
+    let weighted = c.add(Codec.Record(weighted_fields))
+    block_entity_field(mut c, "SpawnPotentials", Codec.ListOf(Many { of: weighted }))
+    let recipe = id(mut c)
+    let count = i32_codec(mut c)
+    block_entity_field(mut c, "RecipesUsed", Codec.MapOf(MapOf { key: recipe, value: count }))
+    let place = vec3i(mut c)
+    let message = text(mut c)
+    let rotations = c.add(Codec.Names(["none", "clockwise_90", "180", "counterclockwise_90"]))
+    let statuses = c.add(Codec.Names(["cleared", "running", "finished"]))
+    let data_fields: List<Field> = [
+        opt("test", id(mut c)),
+        req("size", place),
+        req("rotation", rotations),
+        req("ignore_entities", bool_codec(mut c)),
+        req("status", statuses),
+        opt("error_message", message),
+    ]
+    block_entity_field(mut c, "data", Codec.Record(data_fields))
+    let marker_fields: List<Field> = [req("pos", place), req("text", message)]
+    let marker = c.add(Codec.Record(marker_fields))
+    block_entity_field(mut c, "errors", Codec.ListOf(Many { of: marker }))
+}
+
+// `CustomSpawnRules.checkLightBoundaries` on each limit, a `validate` after its lenient field:
+// within [0, 15], else `Light values must be withing range [0, 15]`, once for each that isn't.
+fn light_limits(_c: Codecs, value: Tag, _with: Tag) -> Read {
+    var errors = List<String>()
+    for key in ["block_light_limit", "sky_light_limit"] {
+        let (min, max) = match field(value, String(key)) {
+            Tag.Int(v) => (v, v),
+            Tag.List(ends) => (int_tag(ends[0]), int_tag(ends[1])),
+            _ => (0, 15),
+        }
+        if min < 0 or max > 15 {
+            errors.push(String("Light values must be withing range [0, 15]"))
+        }
+    }
+    if errors.is_empty() {
+        return Read.ok(value.copy())
+    }
+    return Read.bad(errors.join("; "))
+}
+
+// `codec` added to `c`, named `block entity field <key>` (CAL-959).
+fn block_entity_field(c: mut Codecs, key: str, codec: own Codec) {
+    let at = c.add(codec)
+    c.name("block entity field {key}", at)
 }
 
 // `codec` added to `c`, named `entity field <key>` (CAL-830).
