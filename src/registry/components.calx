@@ -13,7 +13,7 @@ import nbt.tag.{Accounter, Tag, copied_map, read_any}
 import protocol.wire.{DecodeError, Reader}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codec.{Codec, Codecs, Dispatched, Field, FloatRange, HolderCodec, HolderKind, IntRange, Kinds, Many, MapOf, Need, Read, Refs, Then, same}
-import registry.codecs.{bool_codec, by_name, def, f32_codec, f64_codec, field, i32_codec, i64_codec, id, inline, item_stack_template, non_negative_int, not_air, opt, positive_float, positive_int, profile, read_compound_tag, registry_codec, req, rgb_int, sound, string, string_within, text, text_raw, vec3i}
+import registry.codecs.{bool_codec, by_name, def, f32_codec, f64_codec, field, i32_codec, i64_codec, id, inline, item_stack_template, non_negative_int, not_air, opt, positive_float, positive_int, profile, read_compound_tag, registry_codec, req, rgb_int, sound, string, string_within, text, text_raw, uuid, vec3i}
 import registry.predicates.{block, holder_set, item, predicate_types, snbt_compound}
 import registry.registries.{Registries}
 import registry.songs.{JukeboxSong, Songs}
@@ -205,6 +205,7 @@ impl ItemCodecs {
         let offers = merchant_offers(mut c)
         let effect = effect_instance(mut c)
         let effects = c.add(Codec.ListOf(Many { of: effect }))
+        entity_fields(mut c)
         _ = predicate_types(mut c)
         return ItemCodecs {
             codecs: c,
@@ -334,6 +335,15 @@ impl ItemCodecs {
     /// entity's `active_effects`, or none where it reads whole (CAL-830).
     pub fn effects_error(self, t: Tag) -> String? {
         return self.parsed_reporting(self.effects_at, t).1
+    }
+
+    /// The message of the error the codec a living entity or a mob reads its field `key` with
+    /// reads `t` with, as `TagValueInput.read` reports it, or none where it reads whole, or where
+    /// `key` is none of those `entity_fields` has (CAL-830): `attributes`, `Brain`, `equipment`,
+    /// `locator_bar_icon`, `drop_chances` and `leash`.
+    pub fn entity_field_error(self, key: str, t: Tag) -> String? {
+        let at = self.codecs.find("entity field {key}") else return none
+        return self.parsed_reporting(at, t).1
     }
 
     /// `identifier` of `t`, with the message of the error it reads with (CAL-906).
@@ -1747,6 +1757,213 @@ fn icon_follows_particles(_c: Codecs, value: Tag, _with: Tag) -> Read {
         }
     }
     return Read.ok(Tag.Compound(out))
+}
+
+// The codecs a living entity's and a mob's load reads their fields with, each named
+// `entity field <key>` for `entity_field_error` (CAL-830): `LivingEntity.readAdditionalSaveData`'s
+// `attributes`, `AttributeInstance.Packed.LIST_CODEC`, `Brain`, `Brain.Packed.CODEC`,
+// `equipment`, `EntityEquipment.CODEC`, and `locator_bar_icon`, `Waypoint.Icon.CODEC`; and
+// `Mob.readAdditionalSaveData`'s `drop_chances`, `DropChances.CODEC`, and `leash`,
+// `Leashable.LeashData.CODEC`.
+fn entity_fields(c: mut Codecs) {
+    let slots = c.add(Codec.Names(["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"]))
+    // `AttributeModifier.CODEC`, and `Packed.CODEC`, the attribute by its name, its base always
+    // there, as `optionalAlwaysPresentFieldOf` reads it, and its modifiers.
+    let operations = c.add(Codec.Names(["add_value", "add_multiplied_base", "add_multiplied_total"]))
+    let modifier_fields: List<Field> = [
+        req("id", id(mut c)),
+        req("amount", f64_codec(mut c)),
+        req("operation", operations),
+    ]
+    let modifier = c.add(Codec.Record(modifier_fields))
+    let modifiers = c.add(Codec.ListOf(Many { of: modifier }))
+    let attribute = by_name(mut c, String("minecraft:attribute"))
+    let base = f64_codec(mut c)
+    let packed_fields: List<Field> = [
+        req("id", attribute),
+        Field { name: String("base"), of: base, need: Need.Always(Tag.Double(0.0)) },
+        def("modifiers", modifiers, Tag.List(List<Tag>())),
+    ]
+    let packed = c.add(Codec.Record(packed_fields))
+    entity_field(mut c, "attributes", Codec.ListOf(Many { of: packed }))
+    // `MemoryMap.CODEC`: each memory a module that saves, `SERIALIZABLE_MEMORY_MODULE_CODEC`,
+    // with its codec's `ExpirableValue`.
+    let modules = by_name(mut c, String("minecraft:memory_module_type"))
+    var saved = List<Tag>()
+    var values = List<(String, usize)>()
+    for (name, kind) in memory_codecs() {
+        let value = memory_value(mut c, kind)
+        let ttl = i64_codec(mut c)
+        let expirable_fields: List<Field> = [
+            req("value", value),
+            Field { name: String("ttl"), of: ttl, need: Need.Loose },
+        ]
+        let expirable = c.add(Codec.Record(expirable_fields))
+        values.push(("minecraft:{name}", expirable))
+        saved.push(Tag.Str("minecraft:{name}"))
+    }
+    let key = c.add(Codec.Then(Then { of: modules, then: memory_saves, with: Tag.List(saved) }))
+    let memories = c.add(Codec.Dispatched(Dispatched { key: key, values: values }))
+    let brain_fields: List<Field> = [req("memories", memories)]
+    entity_field(mut c, "Brain", Codec.Record(brain_fields))
+    // `EntityEquipment.CODEC`: an `unboundedMap` of the slots' `ItemStack.CODEC`.
+    let stack = item_stack(mut c)
+    entity_field(mut c, "equipment", Codec.MapOf(MapOf { key: slots, value: stack }))
+    // `Waypoint.Icon.CODEC`: its style's key and its color, `RGB_COLOR_CODEC`.
+    let icon_fields: List<Field> = [
+        req("style", id(mut c)),
+        opt("color", rgb_int(mut c)),
+    ]
+    entity_field(mut c, "locator_bar_icon", Codec.Record(icon_fields))
+    // `DropChances.CODEC`: an `unboundedMap` of the slots' `NON_NEGATIVE_FLOAT`.
+    let chance = non_negative_float(mut c)
+    entity_field(mut c, "drop_chances", Codec.MapOf(MapOf { key: slots, value: chance }))
+    // `LeashData.CODEC`: `Codec.xor` of the UUID of what holds it, `UUIDUtil.CODEC.fieldOf("UUID")`,
+    // and the knot's place, `BlockPos.CODEC`.
+    let holder_fields: List<Field> = [req("UUID", uuid(mut c))]
+    let holder = c.add(Codec.Record(holder_fields))
+    let knot = vec3i(mut c)
+    entity_field(mut c, "leash", Codec.Xor(holder, knot))
+    player_fields(mut c)
+}
+
+// The codecs a player's load reads their own fields with, `Player.readAdditionalSaveData`'s and
+// `ServerPlayer`'s, named as `entity_fields` names its (CAL-830): `abilities`,
+// `Abilities.Packed.CODEC`; `LastDeathLocation`, `GlobalPos.CODEC`; `warden_spawn_tracker`,
+// `WardenSpawnTracker.CODEC`; `recipeBook`, `ServerRecipeBook.Packed.CODEC`; `respawn`,
+// `RespawnConfig.CODEC`; their game modes, `GameType.LEGACY_ID_CODEC`; `post_effects`,
+// `Codec.list(Identifier.CODEC)`; and what sits on their shoulders, `CompoundTag.CODEC`.
+fn player_fields(c: mut Codecs) {
+    let flag = bool_codec(mut c)
+    let speed = f32_codec(mut c)
+    let ability_fields: List<Field> = [
+        Field { name: String("invulnerable"), of: flag, need: Need.Always(Tag.Byte(0i8)) },
+        Field { name: String("flying"), of: flag, need: Need.Always(Tag.Byte(0i8)) },
+        Field { name: String("mayfly"), of: flag, need: Need.Always(Tag.Byte(0i8)) },
+        Field { name: String("instabuild"), of: flag, need: Need.Always(Tag.Byte(0i8)) },
+        Field { name: String("mayBuild"), of: flag, need: Need.Always(Tag.Byte(1i8)) },
+        Field { name: String("flySpeed"), of: speed, need: Need.Always(Tag.Float(0.05f32)) },
+        Field { name: String("walkSpeed"), of: speed, need: Need.Always(Tag.Float(0.1f32)) },
+    ]
+    entity_field(mut c, "abilities", Codec.Record(ability_fields))
+    // `GlobalPos.CODEC`: a dimension's key and a block's place.
+    let dimension = id(mut c)
+    let place = vec3i(mut c)
+    let global_fields: List<Field> = [req("dimension", dimension), req("pos", place)]
+    entity_field(mut c, "LastDeathLocation", Codec.Record(global_fields))
+    let ticks = non_negative_int(mut c)
+    let tracker_fields: List<Field> = [
+        Field { name: String("ticks_since_last_warning"), of: ticks, need: Need.Always(Tag.Int(0)) },
+        Field { name: String("warning_level"), of: ticks, need: Need.Always(Tag.Int(0)) },
+        Field { name: String("cooldown_ticks"), of: ticks, need: Need.Always(Tag.Int(0)) },
+    ]
+    entity_field(mut c, "warden_spawn_tracker", Codec.Record(tracker_fields))
+    // `ServerRecipeBook.Packed.CODEC`: `RecipeBookSettings.MAP_CODEC`, each tab's two flags,
+    // `recipes` and `toBeDisplayed`, each a list of `Recipe.KEY_CODEC`.
+    var settings_fields = List<Field>()
+    for name in ["isGuiOpen", "isFilteringCraftable", "isFurnaceGuiOpen", "isFurnaceFilteringCraftable", "isBlastingFurnaceGuiOpen", "isBlastingFurnaceFilteringCraftable", "isSmokerGuiOpen", "isSmokerFilteringCraftable"] {
+        settings_fields.push(def(String(name), flag, Tag.Byte(0i8)))
+    }
+    let settings = c.add(Codec.Record(settings_fields))
+    let keys = c.add(Codec.ListOf(Many { of: dimension }))
+    let book_fields: List<Field> = [inline(settings), req("recipes", keys), req("toBeDisplayed", keys)]
+    entity_field(mut c, "recipeBook", Codec.Record(book_fields))
+    // `RespawnConfig.CODEC`: `RespawnData.MAP_CODEC`, `GlobalPos.MAP_CODEC` and its angles, each
+    // `Codec.floatRange`, then whether it's forced.
+    let yaw = c.add(Codec.Float(FloatRange { min: -180.0f32, max: 180.0f32, checked: true, before: String("Value "), after: String(" outside of range [-180.0:180.0]") }))
+    let pitch = c.add(Codec.Float(FloatRange { min: -90.0f32, max: 90.0f32, checked: true, before: String("Value "), after: String(" outside of range [-90.0:90.0]") }))
+    let respawn_fields: List<Field> = [
+        req("dimension", dimension),
+        req("pos", place),
+        req("yaw", yaw),
+        req("pitch", pitch),
+        def("forced", flag, Tag.Byte(0i8)),
+    ]
+    entity_field(mut c, "respawn", Codec.Record(respawn_fields))
+    let mode = i32_codec(mut c)
+    c.name(String("entity field playerGameType"), mode)
+    c.name(String("entity field previousPlayerGameType"), mode)
+    c.name(String("entity field post_effects"), keys)
+    let compound = c.add(Codec.Custom(read_compound_tag))
+    c.name(String("entity field ShoulderEntityLeft"), compound)
+    c.name(String("entity field ShoulderEntityRight"), compound)
+}
+
+// `codec` added to `c`, named `entity field <key>` (CAL-830).
+fn entity_field(c: mut Codecs, key: str, codec: own Codec) {
+    let at = c.add(codec)
+    c.name("entity field {key}", at)
+}
+
+// Each memory module `MemoryModuleType` registers with a codec, so its memories save, and the
+// kind of its codec: `GlobalPos.CODEC` (`pos`), a list of them (`positions`), `Codec.BOOL`,
+// `Codec.LONG`, `Codec.INT`, `Unit.CODEC` (`unit`), `UUIDUtil.CODEC` (`uuid`) or `BlockPos.CODEC`
+// (`block`). Those registered with none can't be encoded.
+fn memory_codecs() -> List<(str, str)> {
+    return [
+        ("home", "pos"), ("job_site", "pos"), ("potential_job_site", "pos"), ("meeting_point", "pos"),
+        ("golem_detected_recently", "bool"), ("danger_detected_recently", "bool"),
+        ("last_slept", "long"), ("last_woken", "long"), ("last_worked_at_poi", "long"),
+        ("play_dead_ticks", "int"), ("temptation_cooldown_ticks", "int"), ("gaze_cooldown_ticks", "int"),
+        ("long_jump_cooling_down", "int"), ("has_hunting_cooldown", "bool"), ("ram_cooldown_ticks", "int"),
+        ("is_in_water", "unit"), ("is_pregnant", "unit"), ("is_panicking", "bool"),
+        ("charge_cooldown_ticks", "int"), ("attack_target_cooldown", "int"), ("angry_at", "uuid"),
+        ("universal_anger", "bool"), ("admiring_item", "bool"), ("admiring_disabled", "bool"),
+        ("hunted_recently", "bool"), ("recent_projectile", "unit"), ("is_sniffing", "unit"),
+        ("is_emerging", "unit"), ("roar_sound_delay", "unit"), ("dig_cooldown", "unit"),
+        ("roar_sound_cooldown", "unit"), ("sniff_cooldown", "unit"), ("touch_cooldown", "unit"),
+        ("vibration_cooldown", "unit"), ("sonic_boom_cooldown", "unit"), ("sonic_boom_sound_cooldown", "unit"),
+        ("sonic_boom_sound_delay", "unit"), ("liked_player", "uuid"), ("liked_noteblock", "pos"),
+        ("liked_noteblock_cooldown_ticks", "int"), ("item_pickup_cooldown_ticks", "int"),
+        ("sniffer_explored_positions", "positions"), ("breeze_jump_cooldown", "unit"), ("breeze_shoot", "unit"),
+        ("breeze_shoot_charging", "unit"), ("breeze_shoot_recover", "unit"), ("breeze_shoot_cooldown", "unit"),
+        ("breeze_jump_inhaling", "unit"), ("breeze_jump_target", "block"), ("breeze_leaving_water", "unit"),
+    ]
+}
+
+// The codec of a memory of the kind `kind`, as `memory_codecs` names them.
+fn memory_value(c: mut Codecs, kind: str) -> usize {
+    if kind == "pos" or kind == "positions" {
+        let fields: List<Field> = [req("dimension", id(mut c)), req("pos", vec3i(mut c))]
+        let pos = c.add(Codec.Record(fields))
+        if kind == "pos" {
+            return pos
+        }
+        return c.add(Codec.ListOf(Many { of: pos }))
+    }
+    if kind == "bool" {
+        return bool_codec(mut c)
+    }
+    if kind == "long" {
+        return i64_codec(mut c)
+    }
+    if kind == "int" {
+        return i32_codec(mut c)
+    }
+    if kind == "uuid" {
+        return uuid(mut c)
+    }
+    if kind == "block" {
+        return vec3i(mut c)
+    }
+    return unit(mut c)
+}
+
+// `SERIALIZABLE_MEMORY_MODULE_CODEC`'s `validate`: a module whose memories save, one of `with`,
+// else `Memory module <its key> cannot be encoded`.
+fn memory_saves(_c: Codecs, value: Tag, with: Tag) -> Read {
+    if let Tag.List(saved) = with {
+        for s in saved {
+            if s == value {
+                return Read.ok(value.copy())
+            }
+        }
+    }
+    let name = match value {
+        Tag.Str(s) => s.copy(),
+        other => other.to_snbt(),
+    }
+    return Read.bad("Memory module {name} cannot be encoded")
 }
 
 // `ConsumeEffect.CODEC`: what eating or drinking an item does, by its type.

@@ -114,7 +114,7 @@ import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYE
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{BOATS, body_looted, dismounts_underwater, CARTS, HANGING, Related, Entities, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
-import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, across_enough, bool_or, entity_base_problems, insecure_uuid, int_or, living_base_problems, mob_base_problems, on_pos_of, push_between, rotated_delta, splash_draws, stood_on_at, support_of}
+import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, across_enough, bool_or, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, mob_base_problems, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
@@ -3142,6 +3142,9 @@ pub struct Network {
     // the one being read, `begin_reading` (CAL-853).
     read_problems: Problems? = none
     reading_at: usize = 0
+    // What the joining player's load reported, till `PrepareSpawnTask.spawn`'s collector closes
+    // (CAL-830).
+    joining_problems: Problems? = none
     // The attack a player's packet asked for, by their connection's slot and the entity ID of what
     // they attack, made once their connection's back among the others, `attack_deferred`, so
     // the players it hurts are heard by them as by everyone (CAL-162).
@@ -12273,6 +12276,10 @@ impl Network {
         kept.update(mode)
         self.joins += 1
         con.player = Player { entity_id: id, x: con.prepare.x, y: con.prepare.y, z: con.prepare.z, y_rot: y_rot, x_rot: x_rot, last_seen: LastSeenValidator.new(), chat_spam: chat_spam, command_spam: command_spam, data: saved_data, mode: mode, previous_mode: previous, abilities: kept, level: self.access.level(profile.id), joined: self.joins, sender: ChunkSender.with_rate(self.world.settings.chunk_send_cap, self.world.settings.chunk_send_multiplier, self.world.settings.chunk_send_boost).in_batches(self.world.settings.chunk_send_batches), dim: con.prepare.dim, selected: selected, inventory: inventory, ender: ender, attributes: attributes, worn: unworn(), old_attributes: old_attributes, entity_data: player_data(), random: some(random) }
+        // What their load reports, `ServerPlayer.load` with `PrepareSpawnTask.spawn`'s collector,
+        // which reports what their pearls and vehicle report too and logs it all as it closes
+        // (CAL-830).
+        self.joining_problems = some(self.player_load_problems(con.player.data.copy()))
         con.player.last_action = millis(self.now)
         // Their stacks decoded, as `readAdditionalSaveData` reads their inventory and ender
         // chest, their predicates new, which the halves of one they split before they act share
@@ -12530,6 +12537,7 @@ impl Network {
         }
         self.level_info(mut con)
         if self.duplicate_refused(mut con, profile.id) {
+            self.close_join_problems(con)
             return false
         }
         self.enter_level(mut con)
@@ -12543,8 +12551,13 @@ impl Network {
         self.init_inventory(mut con)
         // Then, placed, their ender pearls, `loadAndSpawnEnderPearls` (D580), and what they rode,
         // `loadAndSpawnParentVehicle` (CAL-328).
+        self.read_problems = self.joining_problems.take()
+        self.reading_at = 0
         self.spawn_saved_pearls(mut con)
         self.spawn_saved_vehicle(mut con)
+        self.joining_problems = self.read_problems.take()
+        self.reading_at = 0
+        self.close_join_problems(con)
         // `placeNewPlayer` ends with `resumeFlushing`, which flushes the channel: the join's
         // packets are written as it's handled, not once a codec thread has them, so the
         // client's accept of its teleport comes before the next tick's tracker pass pairs it
@@ -12618,22 +12631,46 @@ impl Network {
     // entity there has its UUID, `addWithUUID`, among the player's pearls, as `setOwner` has it;
     // then its ticket put about its chunk, `placeEnderPearlTicket`, and the player shown it where
     // it's in their level. One of a level the server hasn't, or that isn't added, is logged as
-    // vanilla logs it.
+    // vanilla logs it. What reading them reports goes to the reporter reading, the player's,
+    // each pearl's under `.ender_pearls[i]`, as `childrenListOrEmpty` reports them (CAL-830): what
+    // isn't a list, an element that isn't a compound, and a dimension that doesn't read.
     fn spawn_saved_pearls(mut self, con: mut Connection) {
         let data = con.player.data.copy() else return
         if not data.contains("ender_pearls") {
             return
         }
-        let Tag.List(saved) = data["ender_pearls"].copy() else return
-        for each in saved {
-            let Tag.Compound(m) = each else continue
+        var problems = List<Entry>()
+        let Tag.List(saved) = data["ender_pearls"].copy() else {
+            self.reading_problem("Expected field 'ender_pearls' to contain value of type LIST, but got {data["ender_pearls"].type_name()}", mut problems)
+            self.logs.extend(problems)
+            return
+        }
+        let reading = self.reading_at
+        for i in 0..saved.len() {
+            self.reading_at = reading
+            let Tag.Compound(m) = saved[i].copy() else {
+                self.reading_problem("Expected list 'ender_pearls' to contain at index {i} value of type COMPOUND, but got {saved[i].type_name()}", mut problems)
+                continue
+            }
+            if m.is_empty() {
+                continue
+            }
+            self.reading_at = self.reading_child(Step.IndexedField { name: String("ender_pearls"), index: i32.wrap(i) })
             if not m.contains("ender_pearl_dimension") {
                 continue
+            }
+            // `Level.RESOURCE_KEY_CODEC`'s message, where it doesn't read.
+            var dimension_error: String? = none
+            if let codecs = self.items {
+                dimension_error = codecs.identifier_reporting(m["ender_pearl_dimension"].copy()).1
+            }
+            if let e = dimension_error {
+                self.reading_problem("Failed to decode value '{m["ender_pearl_dimension"].to_snbt()}' from field 'ender_pearl_dimension': {e}", mut problems)
             }
             let Tag.Str(name) = m["ender_pearl_dimension"].copy() else continue
             let key = "ResourceKey[minecraft:dimension / {name}]"
             let id = match Identifier.parse(name.copy()) {
-                ok(i) => i,
+                ok(parsed) => parsed,
                 err(_) => continue,
             }
             let d = self.world.dimension_of(id) else {
@@ -12668,6 +12705,41 @@ impl Network {
             if not added {
                 self.logs.push(Entry.warn("Failed to spawn player ender pearl in level ({key}), skipping"))
             }
+        }
+        self.reading_at = reading
+        self.logs.extend(problems)
+    }
+
+    // What `ServerPlayer.load` reports reading the joining player's saved data `data`, none for
+    // one new to the world, in its order (CAL-830): `Entity.load`'s, `LivingEntity`'s, then
+    // `Player`'s and `ServerPlayer`'s own, `player_problems`, each codec's message as the
+    // registries' codecs give it. Their root is written as the collector closes,
+    // `close_join_problems`.
+    fn player_load_problems(self, data: JavaHashMap<String, Tag>?) -> Problems {
+        var out = Problems.new(Step.Empty)
+        let saved = data else return out
+        var errors = FieldErrors()
+        if let codecs = self.items {
+            errors = player_field_errors(codecs, saved)
+        }
+        var all = entity_base_problems(saved, errors.copy())
+        all.extend(living_base_problems(saved, errors.copy()))
+        all.extend(player_problems(saved, errors))
+        for p in all {
+            out.report(0, p.copy())
+        }
+        return out
+    }
+
+    // What the joining player `con`'s load reported logged, as `PrepareSpawnTask.spawn`'s
+    // `ScopedCollector` logs it as it closes, under `ServerPlayer.problemPath`, them as they are
+    // then, placed and on what they rode (CAL-830).
+    fn close_join_problems(mut self, con: Connection) {
+        let held = self.joining_problems.take() else return
+        var problems = held
+        problems.set_root(Step.Root("ServerPlayer['{player_name(con)}'/{con.player.entity_id}, l='ServerLevel[{self.level_name}]', x={format_fixed(con.player.x, 2)}, y={format_fixed(con.player.y, 2)}, z={format_fixed(con.player.z, 2)}]"))
+        if let line = problems.close(String("net.minecraft.server.network.config.PrepareSpawnTask")) {
+            self.logs.push(line)
         }
     }
 
@@ -12735,21 +12807,43 @@ impl Network {
         if not data.contains("RootVehicle") {
             return
         }
-        let Tag.Compound(root) = data["RootVehicle"].copy() else return
+        // What reading it reports goes to the reporter reading, the player's, `child`'s
+        // `.RootVehicle` and its `.Entity`: what isn't a compound, and an `Attach` that doesn't
+        // read, `UUIDUtil.CODEC` (CAL-830).
+        var lines = List<Entry>()
+        let Tag.Compound(root) = data["RootVehicle"].copy() else {
+            self.reading_problem("Expected field 'RootVehicle' to contain value of type COMPOUND, but got {data["RootVehicle"].type_name()}", mut lines)
+            self.logs.extend(lines)
+            return
+        }
         let d = con.player.dim
         if d >= self.entities.len() or self.entities[d] == none {
             return
         }
+        let reading = self.reading_at
+        let vehicle_at = if root.is_empty() { reading } else { self.reading_child(Step.Field(String("RootVehicle"))) }
+        self.reading_at = vehicle_at
         var entity = JavaHashMap<String, Tag>()
         if root.contains("Entity") {
-            if let Tag.Compound(m) = root["Entity"] {
-                entity = m.copy()
+            match root["Entity"] {
+                Tag.Compound(m) => entity = m.copy(),
+                other => self.reading_problem("Expected field 'Entity' to contain value of type COMPOUND, but got {other.type_name()}", mut lines),
             }
         }
-        var lines = List<Entry>()
+        if not entity.is_empty() {
+            self.reading_at = self.reading_child(Step.Field(String("Entity")))
+        }
         self.vehicle_seen = some(List<(i64, i64)>())
         let group = self.entities_with_riders(d, entity, mut lines)
         self.vehicle_seen = none
+        self.reading_at = vehicle_at
+        // `Attach`, read once there's a vehicle.
+        if not group.is_empty() {
+            if let problem = uuid_problem(root, "Attach") {
+                self.reading_problem(problem, mut lines)
+            }
+        }
+        self.reading_at = reading
         for e in lines {
             self.logs.push(e.copy())
         }
@@ -38558,25 +38652,19 @@ impl Network {
         // type there is, which `EntityType.create` makes and loads; then, of a living one, what
         // `LivingEntity.readAdditionalSaveData` does, before a mob's own (CAL-830).
         var read_type: i32? = none
-        var name_error: String? = none
-        var effects_error: String? = none
+        var errors = FieldErrors()
         if let codecs = self.items {
             read_type = codecs.builtin_id("entity_type", type_id.copy())
-            if tag.contains("CustomName") {
-                name_error = codecs.name_text_reporting(tag["CustomName"]).1
-            }
-            if tag.contains("active_effects") {
-                effects_error = codecs.effects_error(tag["active_effects"])
-            }
+            errors = field_errors(codecs, tag)
         }
         if let k = read_type {
-            var problems = entity_base_problems(tag, name_error)
+            var problems = entity_base_problems(tag, errors.copy())
             if living_types().contains(u32.wrap(k)) {
-                problems.extend(living_base_problems(tag, effects_error.copy()))
+                problems.extend(living_base_problems(tag, errors.copy()))
                 // Then a mob's, `Mob.readAdditionalSaveData`, which an armor stand and a
                 // mannequin, living but no mobs, haven't.
                 if type_id != "minecraft:armor_stand" and type_id != "minecraft:mannequin" {
-                    problems.extend(mob_base_problems(tag))
+                    problems.extend(mob_base_problems(tag, errors.copy()))
                 }
             }
             for problem in problems {
@@ -96310,4 +96398,61 @@ impl NameLookup for Network {
     fn wait(mut self, ns: u64) {
         unsafe { thread.sleep(ns) }
     }
+}
+
+// What the codecs an entity's load reads its fields with report of `tag`, as `codecs` read them,
+// `FieldErrors` (CAL-830): its name, `ComponentSerialization.CODEC`, its custom data,
+// `CustomData.CODEC`, its effects, `MobEffectInstance.CODEC.listOf()`, and the living entity's and
+// the mob's fields `entity_field_error` reads.
+fn field_errors(codecs: ItemCodecs, tag: JavaHashMap<String, Tag>) -> FieldErrors {
+    var out = FieldErrors { read: true }
+    if tag.contains("CustomName") {
+        if let e = codecs.name_text_reporting(tag["CustomName"]).1 {
+            out.by_key.push((String("CustomName"), e))
+        }
+    }
+    if tag.contains("data") {
+        if let e = codecs.component_error(String("minecraft:custom_data"), tag["data"].copy()) {
+            out.by_key.push((String("data"), e))
+        }
+    }
+    if tag.contains("active_effects") {
+        if let e = codecs.effects_error(tag["active_effects"]) {
+            out.by_key.push((String("active_effects"), e))
+        }
+    }
+    for key in ["attributes", "Brain", "equipment", "locator_bar_icon", "drop_chances", "leash"] {
+        if tag.contains(key) {
+            if let e = codecs.entity_field_error(key, tag[key].copy()) {
+                out.by_key.push((String(key), e))
+            }
+        }
+    }
+    return out
+}
+
+// `field_errors` of a player's saved data `tag`, with what the codecs of their own fields report,
+// `player_problems`'s (CAL-830): each `entity field` codec of `Player` and `ServerPlayer`, and
+// each element of `Inventory` and `EnderItems` that `ItemStackWithSlot.CODEC` doesn't read whole.
+fn player_field_errors(codecs: ItemCodecs, tag: JavaHashMap<String, Tag>) -> FieldErrors {
+    var out = field_errors(codecs, tag)
+    for key in ["abilities", "LastDeathLocation", "warden_spawn_tracker", "recipeBook", "respawn", "playerGameType", "previousPlayerGameType", "post_effects", "ShoulderEntityLeft", "ShoulderEntityRight"] {
+        if tag.contains(key) {
+            if let e = codecs.entity_field_error(key, tag[key].copy()) {
+                out.by_key.push((String(key), e))
+            }
+        }
+    }
+    for key in ["Inventory", "EnderItems"] {
+        if not tag.contains(key) {
+            continue
+        }
+        let Tag.List(items) = tag[key] else continue
+        for i in 0..items.len() {
+            if let e = codecs.slotted_reporting(items[i].copy()).1 {
+                out.by_index.push((String(key), i, e))
+            }
+        }
+    }
+    return out
 }

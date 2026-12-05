@@ -1782,14 +1782,68 @@ fn floats(tag: JavaHashMap<String, Tag>, key: str) -> List<f32>? {
     return some(all)
 }
 
+/// The messages of the errors the codecs an entity's load reads its fields with give, by the
+/// field's key, from the caller's registries, for the fields the problems below can't work out
+/// alone (CAL-830): a name, custom data, effects, attributes, a brain, equipment, a locator bar
+/// icon, drop chances, a leash, and a player's own; and, by the list's key and the element's
+/// index, the elements of a list read with a codec, `listOrEmpty`'s, such as a player's
+/// `Inventory`. Where `read` is false the codecs weren't there, and a field they'd read is
+/// checked only as far as it can be without them.
+pub struct FieldErrors {
+    pub read: bool = false
+    pub by_key: List<(String, String)> = List<(String, String)>()
+    pub by_index: List<(String, usize, String)> = List<(String, usize, String)>()
+}
+
+impl FieldErrors {
+    // The list `key`'s problems, as `TagValueInput.listOrEmpty` reports them: what isn't a list,
+    // `UnexpectedTypeProblem`; each element that doesn't read, with its codec's message,
+    // `DecodeFromListFailedProblem`, in order.
+    fn report_list(self, out: mut List<String>, tag: JavaHashMap<String, Tag>, key: str) {
+        if not tag.contains(key) {
+            return
+        }
+        let Tag.List(items) = tag[key] else {
+            out.push("Expected field '{key}' to contain value of type LIST, but got {tag[key].type_name()}")
+            return
+        }
+        for (k, i, e) in self.by_index {
+            if k == key and i < items.len() {
+                out.push("Failed to decode value '{items[i].to_snbt()}' from field '{key}' at index {i}': {e}")
+            }
+        }
+    }
+
+    /// The message of the error the field `key` read with; none where it read whole or wasn't
+    /// read.
+    pub fn of(self, key: str) -> String? {
+        for (k, e) in self.by_key {
+            if k == key {
+                return some(e.copy())
+            }
+        }
+        return none
+    }
+
+    // The field `key`'s problem, with its codec's message, `DecodeFromFieldFailedProblem`.
+    fn report(self, out: mut List<String>, tag: JavaHashMap<String, Tag>, key: str) {
+        if not tag.contains(key) {
+            return
+        }
+        if let e = self.of(key) {
+            out.push(decode_problem(tag, key, e))
+        }
+    }
+}
+
 /// What `Entity.load` reports to its `TagValueInput`'s reporter reading `tag`, before the type's
 /// own `readAdditionalSaveData`, in the order it reads them (CAL-830): `Pos`, `Motion` and
 /// `Rotation` that don't read as `Vec3.CODEC` and `Vec2.CODEC` read them, each getter's field
 /// that isn't a number, `UnexpectedNonNumberProblem`, a `UUID` that `UUIDUtil.CODEC` doesn't read,
-/// a `CustomName` that doesn't read, with `name_error` the message the caller's codecs give, its
-/// `data` that's neither a compound nor a string, `Tags` that `Codec.STRING.sizeLimitedListOf(1024)`
+/// a `CustomName` that doesn't read and `data` that `CustomData.CODEC` doesn't, each with the
+/// message the caller's codecs give in `errors`, `Tags` that `Codec.STRING.sizeLimitedListOf(1024)`
 /// doesn't read, and a `Team` that isn't a string, `UnexpectedTypeProblem`.
-pub fn entity_base_problems(tag: JavaHashMap<String, Tag>, name_error: String?) -> List<String> {
+pub fn entity_base_problems(tag: JavaHashMap<String, Tag>, errors: FieldErrors) -> List<String> {
     var out = List<String>()
     vec_problem(mut out, tag, "Pos", 3)
     vec_problem(mut out, tag, "Motion", 3)
@@ -1799,16 +1853,16 @@ pub fn entity_base_problems(tag: JavaHashMap<String, Tag>, name_error: String?) 
     }
     ints_problem(mut out, tag, "UUID", 4)
     // Its name, `ComponentSerialization.CODEC`, whose message the caller's codecs give (CAL-830).
-    if let e = name_error {
-        out.push(decode_problem(tag, "CustomName", e))
-    }
+    errors.report(mut out, tag, "CustomName")
     for key in ["CustomNameVisible", "Silent", "NoGravity", "Glowing", "TicksFrozen", "HasVisualFire"] {
         number_problem(mut out, tag, key)
     }
     // Its custom data, `CustomData.CODEC`: a compound, or SNBT in a string,
-    // `Codec.withAlternative`'s either; what's neither fails both. Not yet a string that isn't
-    // SNBT, whose message is `TagParser`'s.
-    if tag.contains("data") {
+    // `Codec.withAlternative`'s either, whose message the caller's codecs give, a string that
+    // isn't SNBT failing as `TagParser` fails; without them, what's neither fails both.
+    if errors.read {
+        errors.report(mut out, tag, "data")
+    } else if tag.contains("data") {
         match tag["data"] {
             Tag.Compound(_) | Tag.Str(_) => {},
             other => out.push(decode_problem(tag, "data", "Failed to parse either. First: Not a compound tag: {other.to_snbt()}; Second: Not a string")),
@@ -1860,38 +1914,46 @@ pub fn entity_base_problems(tag: JavaHashMap<String, Tag>, name_error: String?) 
 /// `entity_base_problems` and before a mob's own (CAL-830): each getter's field that isn't a
 /// number; `sleeping_pos`, `BlockPos.CODEC`, and the entities that last hurt it,
 /// `EntityReference.read`'s `UUIDUtil.CODEC`, that don't read as ints; an impact position
-/// that doesn't as `Vec3.CODEC`; and its effects, with `effects_error` the message the caller's
-/// codecs give. Not yet its attributes, brain, equipment or locator bar icon, which need their
-/// codecs.
-pub fn living_base_problems(tag: JavaHashMap<String, Tag>, effects_error: String?) -> List<String> {
+/// that doesn't as `Vec3.CODEC`; and its attributes, effects, brain, equipment and locator bar
+/// icon, with the messages the caller's codecs give in `errors`.
+pub fn living_base_problems(tag: JavaHashMap<String, Tag>, errors: FieldErrors) -> List<String> {
     var out = List<String>()
     number_problem(mut out, tag, "AbsorptionAmount")
-    // Its effects, `MobEffectInstance.CODEC.listOf()`, whose message the caller's codecs give.
-    if let e = effects_error {
-        out.push(decode_problem(tag, "active_effects", e))
-    }
+    // Its attributes, `AttributeInstance.Packed.LIST_CODEC`, read on a server's level, and its
+    // effects, `MobEffectInstance.CODEC.listOf()`.
+    errors.report(mut out, tag, "attributes")
+    errors.report(mut out, tag, "active_effects")
     for key in ["Health", "HurtTime", "DeathTime", "FallFlying"] {
         number_problem(mut out, tag, key)
     }
     ints_problem(mut out, tag, "sleeping_pos", 3)
+    // Its brain, `Brain.Packed.CODEC`.
+    errors.report(mut out, tag, "Brain")
     ints_problem(mut out, tag, "last_hurt_by_player", 4)
     number_problem(mut out, tag, "last_hurt_by_player_memory_time")
     ints_problem(mut out, tag, "last_hurt_by_mob", 4)
     number_problem(mut out, tag, "ticks_since_last_hurt_by_mob")
+    // Its equipment, `EntityEquipment.CODEC`, and its icon, `Waypoint.Icon.CODEC`.
+    errors.report(mut out, tag, "equipment")
+    errors.report(mut out, tag, "locator_bar_icon")
     number_problem(mut out, tag, "current_impulse_context_reset_grace_time")
     vec_problem(mut out, tag, "current_explosion_impact_pos", 3)
     return out
 }
 
 /// What `Mob.readAdditionalSaveData` reports reading `tag`, in its order, after
-/// `living_base_problems` (CAL-830): each getter's field that isn't a number; `home_pos`,
-/// `BlockPos.CODEC`, read only where `home_radius` is 0 or more; and `DeathLootTable`,
-/// `LootTable.KEY_CODEC`, an ID. Not yet its `drop_chances` or `leash`, which need their codecs.
-pub fn mob_base_problems(tag: JavaHashMap<String, Tag>) -> List<String> {
+/// `living_base_problems` (CAL-830): each getter's field that isn't a number; its drop chances,
+/// `DropChances.CODEC`, and its leash, `Leashable.LeashData.CODEC`, with the messages the
+/// caller's codecs give in `errors`; `home_pos`, `BlockPos.CODEC`, read only where `home_radius`
+/// is 0 or more; and `DeathLootTable`, `LootTable.KEY_CODEC`, an ID.
+pub fn mob_base_problems(tag: JavaHashMap<String, Tag>, errors: FieldErrors) -> List<String> {
     var out = List<String>()
-    for key in ["CanPickUpLoot", "PersistenceRequired", "home_radius"] {
+    for key in ["CanPickUpLoot", "PersistenceRequired"] {
         number_problem(mut out, tag, key)
     }
+    errors.report(mut out, tag, "drop_chances")
+    errors.report(mut out, tag, "leash")
+    number_problem(mut out, tag, "home_radius")
     if int_or(tag, "home_radius", -1) >= 0 {
         ints_problem(mut out, tag, "home_pos", 3)
     }
@@ -1910,6 +1972,48 @@ pub fn mob_base_problems(tag: JavaHashMap<String, Tag>) -> List<String> {
         number_problem(mut out, tag, key)
     }
     return out
+}
+
+/// What a player's load reports reading `tag` beyond a living entity's, after
+/// `living_base_problems`, in its order (CAL-830): `Player.readAdditionalSaveData`'s `Inventory`
+/// and `EnderItems`, `listOrEmpty` of `ItemStackWithSlot.CODEC`, its getters, `FoodData`'s, its
+/// `abilities` and `LastDeathLocation`; then `ServerPlayer`'s, its warden tracker, the places it
+/// entered the Nether and was last hit by an explosion, `Vec3.CODEC`, its recipe book, respawn,
+/// raid omen place, `BlockPos.CODEC`, game modes, post effects and shoulder entities. The codecs'
+/// messages are the caller's, in `errors`.
+pub fn player_problems(tag: JavaHashMap<String, Tag>, errors: FieldErrors) -> List<String> {
+    var out = List<String>()
+    errors.report_list(mut out, tag, "Inventory")
+    for key in ["SelectedItemSlot", "SleepTimer", "XpP", "XpLevel", "XpTotal", "XpSeed", "Score", "foodLevel", "foodTickTimer", "foodSaturationLevel", "foodExhaustionLevel"] {
+        number_problem(mut out, tag, key)
+    }
+    errors.report(mut out, tag, "abilities")
+    errors.report_list(mut out, tag, "EnderItems")
+    errors.report(mut out, tag, "LastDeathLocation")
+    errors.report(mut out, tag, "warden_spawn_tracker")
+    vec_problem(mut out, tag, "entered_nether_pos", 3)
+    vec_problem(mut out, tag, "last_explosion_impact_pos", 3)
+    number_problem(mut out, tag, "seenCredits")
+    errors.report(mut out, tag, "recipeBook")
+    errors.report(mut out, tag, "respawn")
+    number_problem(mut out, tag, "spawn_extra_particles_on_fall")
+    ints_problem(mut out, tag, "raid_omen_position", 3)
+    for key in ["playerGameType", "previousPlayerGameType", "post_effects", "ShoulderEntityLeft", "ShoulderEntityRight"] {
+        errors.report(mut out, tag, key)
+    }
+    return out
+}
+
+/// The problem of a UUID saved as `key` in `tag` that `UUIDUtil.CODEC` doesn't read whole, as
+/// `TagValueInput.read` reports it, `DecodeFromFieldFailedProblem`; none where it reads or isn't
+/// there (CAL-830).
+pub fn uuid_problem(tag: JavaHashMap<String, Tag>, key: str) -> String? {
+    var out = List<String>()
+    ints_problem(mut out, tag, key, 4)
+    if out.is_empty() {
+        return none
+    }
+    return some(out[0].copy())
 }
 
 // A field of `n` ints, `BlockPos.CODEC`'s or `UUIDUtil.CODEC`'s, that doesn't read whole, as its
