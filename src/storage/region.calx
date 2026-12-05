@@ -264,14 +264,57 @@ pub fn region_of(chunks: List<(usize, List<u8>)>) -> List<u8> {
     return out
 }
 
+/// The region file `bytes` as `RegionFile`'s constructor reads it, opened as `path` (CAL-1026):
+/// each chunk whose place can't be right dropped from the header, with `open`'s warning in
+/// `lines`, and a header shorter than two sectors warned of. An empty file is none of that.
+pub fn opened(bytes: List<u8>, path: String, lines: mut List<Entry>) -> List<u8> {
+    var out = bytes.copy()
+    if out.is_empty() {
+        return out
+    }
+    if out.len() < HEADER {
+        lines.push(Entry.warn("Region file {path} has truncated header: {out.len()}"))
+    }
+    let size = i64.wrap(out.len())
+    for i in 0..1024usize {
+        if i * 4 + 4 > out.len() {
+            break
+        }
+        let offset = int_at(out, i * 4)
+        if offset == 0 {
+            continue
+        }
+        let sector = sector_of(offset)
+        let count = count_of(offset)
+        var bad = true
+        if sector < 2 {
+            lines.push(Entry.warn("Region file {path} has invalid sector at index: {i}; sector {sector} overlaps with header"))
+        } else if count == 0 {
+            lines.push(Entry.warn("Region file {path} has an invalid sector at index: {i}; size has to be > 0"))
+        } else if i64(sector) * SECTOR > size {
+            lines.push(Entry.warn("Region file {path} has an invalid sector at index: {i}; sector {sector} is out of bounds"))
+        } else {
+            bad = false
+        }
+        if bad {
+            for k in 0..4usize {
+                out[i * 4 + k] = 0
+            }
+        }
+    }
+    return out
+}
+
 /// The region file `bytes` once `RegionFile` has opened it, written `chunks` one after another,
-/// each its place in the header and its bytes as `encode` gives them, with `now` their time in
-/// seconds since 1970, and closed, as a file fix's `SimpleRegionStorage.write` leaves it: each
-/// chunk goes into the first free sectors that fit it while its old ones are taken, which are
-/// freed after it, the other chunks' sectors stay where they were, the header is written with the
-/// places `open` finds can't be right dropped, and the file is padded to whole sectors. A chunk
-/// of 256 sectors or more is written here as well, not in a file of its own.
-pub fn written_into(bytes: List<u8>, chunks: List<(usize, List<u8>)>, now: i32) -> List<u8> {
+/// each its position and its bytes as `encode` gives them, with `now` their time in seconds since
+/// 1970, and closed, as a file fix's `SimpleRegionStorage.write` leaves it: each chunk goes into
+/// the first free sectors that fit it while its old ones are taken, which are freed after it, the
+/// other chunks' sectors stay where they were, the header is written with the places `open`
+/// finds can't be right dropped, and the file is padded to whole sectors. A chunk of 256 sectors
+/// or more goes in a file of its own in `folder`, `c.X.Z.mcc`, its compressed bytes, as `lines`
+/// says, with a stub of one sector here (CAL-1026). Gives the bytes, and each chunk's own file,
+/// what it holds, or none where a chunk written here has it deleted if it's there.
+pub fn written_into(bytes: List<u8>, chunks: List<(ChunkPos, List<u8>)>, now: i32, folder: String, lines: mut List<Entry>) -> (List<u8>, List<(ChunkPos, List<u8>?)>) {
     var region = RegionFile { path: String(), folder: String(), offsets: [0; 1024], timestamps: [0; 1024], used: [], size: i64.wrap(bytes.len()) }
     region.take(0, 2)
     var out = bytes.copy()
@@ -298,9 +341,24 @@ pub fn written_into(bytes: List<u8>, chunks: List<(usize, List<u8>)>, now: i32) 
             }
         }
     }
-    for (index, data) in chunks {
+    var outside = List<(ChunkPos, List<u8>?)>()
+    for (pos, given) in chunks {
+        let index = index_of(pos)
         let old = region.offsets[index]
-        let count = sectors_for(data.len())
+        var data = given.copy()
+        var count = sectors_for(data.len())
+        if count >= EXTERNAL_SECTORS {
+            lines.push(Entry.warn("Saving oversized chunk {show(pos)} ({data.len()} bytes\} to external file {folder}/c.{pos.x}.{pos.z}.mcc"))
+            var own_file = List<u8>()
+            for k in 5..data.len() {
+                own_file.push(data[k])
+            }
+            outside.push((pos, some(own_file)))
+            data = [0, 0, 0, 1, given[4] | EXTERNAL_FLAG]
+            count = 1
+        } else {
+            outside.push((pos, none))
+        }
         let at = region.allocate(i32.wrap(count))
         let start = usize.wrap(i64(at) * SECTOR)
         while out.len() < start + data.len() {
@@ -332,7 +390,7 @@ pub fn written_into(bytes: List<u8>, chunks: List<(usize, List<u8>)>, now: i32) 
     while i64.wrap(out.len()) % SECTOR != 0 {
         out.push(0)
     }
-    return out
+    return (out, outside)
 }
 
 /// One region file: its header, and which of its sectors are taken, and the file, kept open from

@@ -34,7 +34,7 @@ import std.c.{CLibrary}
 import std.crypto.{random_bytes}
 import std.env.{os}
 import std.fs.{FsError, Kind, is_file, kind, make_dir, read, read_text, remove_dir, remove_dir_all, remove_file, rename, separator, walk, write, write_text}
-import storage.region.{Compression, ReadError, Stored, encode, file_name, index_of, stored_in, written_into}
+import storage.region.{Compression, ReadError, Stored, encode, file_name, index_of, opened, stored_in, written_into}
 import storage.regions.{unpack_root}
 import storage.world.{WorldFolder, exception, exists, gzipped, join, read_gzipped}
 import world.pos.{ChunkPos}
@@ -740,7 +740,7 @@ fn store_structures(tree: mut Tree, folder: List<String>, structures: List<Legac
     for file in files {
         let p = child(folder, file)
         let entries = by_file[file].copy()
-        let bytes = match try tree.read(p) {
+        let read_bytes = match try tree.read(p) {
             some(b) => b,
             none => {
                 for _ in entries {
@@ -749,8 +749,11 @@ fn store_structures(tree: mut Tree, folder: List<String>, structures: List<Legac
                 continue
             },
         }
+        // Opened as `RegionFile`'s constructor opens it, the chunks whose places can't be right
+        // dropped, as it warns, before its first chunk is read (CAL-1026).
+        let bytes = opened(read_bytes, shown(p), mut lines)
         // Each chunk as `IOWorker` writes it, in the order they were read.
-        var written = List<(usize, List<u8>)>()
+        var written = List<(ChunkPos, List<u8>)>()
         for i in entries {
             let data = structures[i].copy()
             let index = index_of(data.pos)
@@ -802,7 +805,7 @@ fn store_structures(tree: mut Tree, folder: List<String>, structures: List<Legac
                     root.insert(String("Level"), Tag.Compound(level))
                     var raw = List<u8>()
                     Tag.Compound(root).write_unnamed(mut raw)
-                    written.push((index, encode(raw, Compression.Deflate)))
+                    written.push((data.pos, encode(raw, Compression.Deflate)))
                 }
             }
             tree.finish(mut lines)
@@ -810,8 +813,18 @@ fn store_structures(tree: mut Tree, folder: List<String>, structures: List<Legac
         if written.is_empty() {
             continue
         }
-        // `RegionFile.write` on the copy: each chunk into free sectors, the rest left where it was.
-        try tree.write(p, written_into(bytes, written, now))
+        // `RegionFile.write` on the copy: each chunk into free sectors, the rest left where it was,
+        // one of 256 sectors or more in a file of its own beside it, and that file deleted for
+        // the rest, where it's there (CAL-1026).
+        let (made, outside) = written_into(bytes, written, now, shown(folder), mut lines)
+        try tree.write(p, made)
+        for (pos, own_file) in outside {
+            let name = "c.{pos.x}.{pos.z}.mcc"
+            match own_file {
+                some(b) => try tree.write(child(folder, name), b.copy()),
+                none => tree.delete(folder, name, mut lines),
+            }
+        }
     }
 }
 

@@ -1,12 +1,13 @@
 /// Checks `storage.region`: chunks written in each compression and read back, where vanilla's
 /// order puts them in the file, chunks that grow, move and go in files of their own, clearing,
-/// a header read again, and one whose places can't be right. The rig's `region` probe checks the
-/// bytes against vanilla's `RegionFile`.
+/// a header read again, and one whose places can't be right, as the constructor and as `opened`
+/// reads them, and written into a file's bytes as the file fixer writes them (CAL-1026). The rig's
+/// `region` probe checks the bytes against vanilla's `RegionFile`.
 module test.region
 
 import server.log.{Entry}
 import std.fs.{is_file, metadata, read, remove_dir_all, temp_dir, write_parts}
-import storage.region.{Compression, RegionFile, encode, file_name, index_of, written_into}
+import storage.region.{Compression, RegionFile, encode, file_name, index_of, opened, written_into}
 import world.pos.{ChunkPos}
 
 fn check(got: i64, want: i64, what: String) {
@@ -188,8 +189,8 @@ fn main() {
     _ = RegionFile.open(short, dir, mut lines)!
     check_bool(lines[0].message == "Region file {short} has truncated header: 8", true, "truncated header line")
     check_bool(read(short)!.len() == 8, true, "a short file left alone")
-    var opened = RegionFile.open(short, dir, mut lines)!
-    opened.close()!
+    var reopened = RegionFile.open(short, dir, mut lines)!
+    reopened.close()!
     check_bool(read(short)!.len() == 4096, true, "a short file padded when it's closed")
 
 
@@ -207,14 +208,49 @@ fn main() {
     let before = read(seven)!
     let grown = encode(noise(3, 10000), Compression.Stored)
     let shrunk = encode(text(10), Compression.Deflate)
-    let into: List<(usize, List<u8>)> = [(index_of(q), grown.copy()), (index_of(p), shrunk.copy())]
-    let made = written_into(before, into, 9)
+    let into: List<(ChunkPos, List<u8>)> = [(q, grown.copy()), (p, shrunk.copy())]
+    let (made, outside) = written_into(before, into, 9, dir, mut lines)
     var rewritten = RegionFile.open(seven, dir, mut lines)!
     rewritten.write(one(q, grown), 9, false, mut lines)!
     rewritten.write(one(p, shrunk), 9, false, mut lines)!
     rewritten.close()!
     check_bool(same(made, read(seven)!), true, "written into a region file's bytes")
     check(i64.wrap(made.len()), 9 * 4096, "q past the end, p in q's old sector")
+    check(i64.wrap(outside.len()), 2, "each chunk's own file asked about")
+    check_bool(outside[0].1 == none and outside[1].1 == none, true, "no chunk of its own")
+
+    // `opened`, the bytes as the constructor reads them (CAL-1026): the damaged header's places
+    // dropped with the same warnings as `open` gives, and a short header warned of.
+    var warned = List<Entry>()
+    let cleaned = opened(read(bad)!, bad, mut warned)
+    check(i64.wrap(warned.len()), 3, "opened's lines for a damaged header")
+    check_bool(warned[0].message == "Region file {bad} has invalid sector at index: 0; sector 1 overlaps with header" and warned[2].message == "Region file {bad} has an invalid sector at index: 2; sector 9 is out of bounds", true, "opened's lines")
+    check_bool(cleaned[3] == 0 and cleaned[6] == 0 and cleaned[11] == 0 and cleaned[15] == 1, true, "bad places dropped, the good one kept")
+    warned.clear()
+    _ = opened([0, 0, 0, 0, 0, 0, 0, 0], short, mut warned)
+    check_bool(warned.len() == 1 and warned[0].message == "Region file {short} has truncated header: 8", true, "opened's short header")
+    warned.clear()
+    _ = opened(List<u8>(), short, mut warned)
+    check(i64.wrap(warned.len()), 0, "an empty file opened says nothing")
+
+    // A chunk of 256 sectors or more, written into the bytes as `RegionFile.write` writes it: a
+    // one-sector stub here and its compressed bytes in `c.X.Z.mcc`, warned of (CAL-1026).
+    let big = encode(noise(4, 1100000), Compression.Stored)
+    let before_big = read(seven)!
+    let bigs: List<(ChunkPos, List<u8>)> = [(r, big.copy())]
+    var big_lines = List<Entry>()
+    let (with_big, big_outside) = written_into(before_big, bigs, 10, dir, mut big_lines)
+    var real_lines = List<Entry>()
+    var real = RegionFile.open(seven, dir, mut real_lines)!
+    real.write(one(r, big.copy()), 10, false, mut real_lines)!
+    real.close()!
+    check_bool(same(with_big, read(seven)!), true, "an oversized chunk's stub written as the region file writes it")
+    check_bool(big_lines.len() == 1 and real_lines.len() == 1 and big_lines[0].message == real_lines[0].message, true, "the oversized chunk's warning")
+    let external = read("{dir}/c.{r.x}.{r.z}.mcc")!
+    match big_outside[0].1 {
+        some(own_bytes) => check_bool(same(own_bytes, external), true, "the oversized chunk's own file"),
+        none => panic("no file of its own for an oversized chunk"),
+    }
 
     remove_dir_all(dir)!
     println("ok")
