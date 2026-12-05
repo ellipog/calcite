@@ -896,6 +896,9 @@ enum Ask {
     ParkBiomes(ChunkPos, List<i32>, Tag)
     Saved(ChunkPos, List<u8>?)
     Close
+    /// Every chunk being saved written once it's encoded, then `true` sent back, for a hot
+    /// restart, whose new process reads the region files next (CAL-909).
+    Flush(Sender<bool>)
     /// What's saved of a chunk's structure starts, for the server's thread, which waits for it
     /// (CAL-451).
     Starts(ChunkPos, Sender<Tag?>)
@@ -960,6 +963,8 @@ struct IoState {
     held_peeks: List<ChunkPos> = List<ChunkPos>()
     close_asked: bool = false
     closed: bool = false
+    // The flushes waiting for the chunks being encoded (CAL-909).
+    flushes: List<Sender<bool>> = List<Sender<bool>>()
 }
 
 impl Task for IoThread {
@@ -1028,6 +1033,9 @@ impl Task for IoThread {
                     } else {
                         s.encoding.insert(key, left)
                     }
+                    if s.encoding.is_empty() and not s.flushes.is_empty() {
+                        s.flushed()
+                    }
                     if s.close_asked and s.encoding.is_empty() {
                         s.close()
                     }
@@ -1037,6 +1045,12 @@ impl Task for IoThread {
                         s.close()
                     } else {
                         s.close_asked = true
+                    }
+                },
+                Ask.Flush(to) => {
+                    s.flushes.push(to)
+                    if s.encoding.is_empty() {
+                        s.flushed()
                     }
                 },
                 Ask.Region(region) => {
@@ -1102,6 +1116,17 @@ impl IoState {
         self.writes.push((pos, bytes))
         if self.writes.len() >= WRITE_BATCH {
             self.write_out()
+        }
+    }
+
+    // Writes what's held, then tells each flush waiting that it's done (CAL-909).
+    fn flushed(mut self) {
+        if not self.writes.is_empty() {
+            self.write_out()
+        }
+        while let to = self.flushes.pop() {
+            var reply = to
+            reply.send(true)
         }
     }
 
@@ -3373,6 +3398,18 @@ impl ChunkJobs {
             }
         }
         self.to_asks.send(Ask.Close)
+    }
+
+    /// Has the IO thread, if it's started, write every chunk it's been handed, once each is encoded,
+    /// and waits till it has, for a hot restart, whose new process reads the region files next
+    /// (CAL-909). The files stay open.
+    pub fn flush(mut self) {
+        if self.storage != none {
+            return
+        }
+        var reply = Receiver<bool>()
+        self.to_asks.send(Ask.Flush(reply.sender()))
+        _ = reply.wait()
     }
 
     /// Whether the IO thread is still closing the region files.

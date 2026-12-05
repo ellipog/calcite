@@ -1,0 +1,243 @@
+module rig.entity_census
+
+// What a world's entity chunks hold (CAL-909, CAL-917): each entity, its passengers too, by UUID,
+// and those saved more than once, with the chunks that hold them, as vanilla would log "UUID of
+// added entity already exists" loading them; and the vehicles players' files say they ride.
+//
+//     calx src/rig/entity_census.calx WORLD [--list]
+//
+// WORLD is a world's folder, the one with level.dat. It prints a line `entities N, uuids U,
+// duplicated D` for each dimension, then each UUID saved more than once and where; `--list`
+// prints every entity.
+
+import nbt.tag.{Accounter, Tag, read_unnamed}
+import server.log.{Entry}
+import std.cli.{cli}
+import std.fs.{exists, is_dir, is_file, list, read}
+import std.path
+import std.process.{exit}
+import storage.region.{RegionFile}
+import storage.world.{read_gzipped}
+import world.pos.{ChunkPos}
+
+/// A world's entities, by dimension, and the duplicates among them.
+@cli(name: "entity_census")
+struct Args {
+    /// The world's folder.
+    world: String
+    /// Every entity, not only the duplicates.
+    list: bool = false
+}
+
+// An entity found: its UUID, its type, the chunk it's saved in and its place.
+struct Found {
+    uuid: String
+    kind: String
+    chunk: ChunkPos
+    place: String
+}
+
+fn die(message: String) -> never {
+    eprintln(message)
+    exit(1)
+}
+
+// The UUID of an entity's `UUID` field, as four ints, or none.
+fn uuid_of(fields: JavaHashMap<String, Tag>) -> String? {
+    if not fields.contains("UUID") {
+        return none
+    }
+    return match fields["UUID"] {
+        Tag.IntArray(ints) => if ints.len() == 4 { some("{ints[0]}/{ints[1]}/{ints[2]}/{ints[3]}") } else { none },
+        _ => none,
+    }
+}
+
+fn text_of(fields: JavaHashMap<String, Tag>, key: str) -> String {
+    if not fields.contains(key) {
+        return String("?")
+    }
+    return match fields[key] {
+        Tag.Str(s) => s.copy(),
+        _ => String("?"),
+    }
+}
+
+fn place_of(fields: JavaHashMap<String, Tag>) -> String {
+    if not fields.contains("Pos") {
+        return String("?")
+    }
+    return match fields["Pos"] {
+        Tag.List(items) => {
+            var parts = List<String>()
+            for t in items {
+                if let Tag.Double(d) = t {
+                    parts.push("{d}")
+                }
+            }
+            parts.join(", ")
+        },
+        _ => String("?"),
+    }
+}
+
+// The entity `fields` and its passengers, at any depth, into `out`.
+fn collect(fields: JavaHashMap<String, Tag>, chunk: ChunkPos, out: mut List<Found>) {
+    if let u = uuid_of(fields) {
+        out.push(Found { uuid: u, kind: text_of(fields, "id"), chunk: chunk, place: place_of(fields) })
+    }
+    if fields.contains("Passengers") {
+        if let Tag.List(riders) = fields["Passengers"] {
+            for r in riders {
+                if let Tag.Compound(f) = r {
+                    collect(f, chunk, mut out)
+                }
+            }
+        }
+    }
+}
+
+// Every entity saved in the region files in `folder`.
+fn census(folder: String) -> List<Found> {
+    var out = List<Found>()
+    if not is_dir(folder) {
+        return out
+    }
+    let names = match list(folder.copy()) {
+        ok(n) => n,
+        err(e) => die("entity_census: {folder}: {e}"),
+    }
+    for name in names {
+        if not name.ends_with(".mca") {
+            continue
+        }
+        let parts = name.split(".")
+        if parts.len() != 4 {
+            continue
+        }
+        let rx = i32.parse(parts[1]) else continue
+        let rz = i32.parse(parts[2]) else continue
+        let file = path.join(folder.copy(), name.copy())
+        if not is_file(file) {
+            continue
+        }
+        var lines = List<Entry>()
+        let region = match RegionFile.open(file.copy(), folder.copy(), mut lines) {
+            ok(r) => r,
+            err(e) => die("entity_census: {file}: {e}"),
+        }
+        for i in 0..1024 {
+            let pos = ChunkPos { x: rx * 32 + i % 32, z: rz * 32 + i / 32 }
+            if not region.has_chunk(pos) {
+                continue
+            }
+            let bytes = match region.read(pos, mut lines) {
+                ok(some(b)) => b,
+                _ => continue,
+            }
+            var at: usize = 0
+            var accounter = Accounter.with_quota(104857600)
+            let root = match read_unnamed(bytes, mut at, mut accounter) {
+                ok(Tag.Compound(m)) => m,
+                _ => continue,
+            }
+            if not root.contains("Entities") {
+                continue
+            }
+            if let Tag.List(items) = root["Entities"] {
+                for item in items {
+                    if let Tag.Compound(fields) = item {
+                        collect(fields, pos, mut out)
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// What each player's file says they ride: their name or UUID file, and the vehicle's UUID.
+fn ridden(world: String) -> List<(String, String)> {
+    var out = List<(String, String)>()
+    let folder = path.join(world, "players/data")
+    if not is_dir(folder) {
+        return out
+    }
+    let names = match list(folder.copy()) {
+        ok(n) => n,
+        err(_) => return out,
+    }
+    for name in names {
+        if not name.ends_with(".dat") {
+            continue
+        }
+        let bytes = match read(path.join(folder.copy(), name.copy())) {
+            ok(b) => b,
+            err(_) => continue,
+        }
+        var accounter = Accounter.with_quota(104857600)
+        let root = match read_gzipped(bytes, mut accounter) {
+            ok(r) => r,
+            err(_) => continue,
+        }
+        if not root.contains("RootVehicle") {
+            continue
+        }
+        if let Tag.Compound(rv) = root["RootVehicle"] {
+            if rv.contains("Entity") {
+                if let Tag.Compound(e) = rv["Entity"] {
+                    out.push((name.copy(), uuid_of(e) ?? String("?")))
+                }
+            }
+        }
+    }
+    return out
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if not exists(path.join(args.world.copy(), "level.dat")) {
+        die("entity_census: {args.world} has no level.dat")
+    }
+    // 26.3's layout, each dimension in a folder of its own.
+    let dims = [("overworld", String("dimensions/minecraft/overworld/entities")), ("the_nether", String("dimensions/minecraft/the_nether/entities")), ("the_end", String("dimensions/minecraft/the_end/entities"))]
+    var all_dup: usize = 0
+    var all: usize = 0
+    for (name, rel) in dims {
+        let found = census(path.join(args.world.copy(), rel))
+        var by = Map<String, List<usize>>()
+        for i in 0..found.len() {
+            var at = by.remove(found[i].uuid.copy()) ?? List<usize>()
+            at.push(i)
+            by.insert(found[i].uuid.copy(), at)
+        }
+        var dup: usize = 0
+        var lines = List<String>()
+        for (u, at) in by {
+            if at.len() > 1 {
+                dup += 1
+                var where = List<String>()
+                for i in at {
+                    where.push("{found[i].kind} in chunk [{found[i].chunk.x}, {found[i].chunk.z}] at ({found[i].place})")
+                }
+                lines.push("  {u}: {where.join("; ")}")
+            }
+        }
+        all += found.len()
+        all_dup += dup
+        println("{name}: entities {found.len()}, uuids {by.len()}, duplicated {dup}")
+        lines.sort()
+        for l in lines {
+            println(l)
+        }
+        if args.list {
+            for f in found {
+                println("  {f.uuid} {f.kind} [{f.chunk.x}, {f.chunk.z}] ({f.place})")
+            }
+        }
+    }
+    for (file, vehicle) in ridden(args.world.copy()) {
+        println("player {file} rides {vehicle}")
+    }
+    println("total: entities {all}, duplicated {all_dup}")
+}

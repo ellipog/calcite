@@ -1,0 +1,201 @@
+/// Checks the `calcite:restart` token of a restart by transfer (CAL-910): one made with the secret
+/// opens again with all it says; one with any byte changed, made with another secret, run out,
+/// made too far ahead, or of another version doesn't. The secret's file is made only the server's
+/// user can read, kept once made, and a file anyone may read, or of the wrong size, isn't used.
+/// And the addresses a transfer goes to: the handshake's host, cut at a NUL, and
+/// `restart-transfer-address`.
+module test.restart_token
+
+import java.uuid.{Uuid}
+import server.restart_transfer.{LIFETIME_MS, NONCE_LEN, Place, Rejection, SECRET_LEN, SKEW_MS, Secret, open, parse_address, read_secret, seal, secret_at, token_for, transfer_host}
+import std.fs.{make_dir_all, metadata, read, remove_dir_all, separator, set_mode, write}
+
+fn check(got: String, want: String) {
+    if got != want {
+        panic("got {got}, want {want}")
+    }
+}
+
+fn steve() -> Uuid {
+    return Uuid.new(0x069a79f444e94726, i64.wrap(0xa5befca90e38aaf5u64))
+}
+
+fn place() -> Place {
+    return Place { dimension: "minecraft:the_nether", x: 12.25, y: -59.0, z: -3.5, y_rot: 91.5f32, x_rot: -12.0f32, vehicle: some(Uuid.new(1, 2)) }
+}
+
+fn secret(seed: u8) -> List<u8> {
+    var out = List<u8>()
+    for i in 0..SECRET_LEN {
+        out.push(seed ^ u8.wrap(i * 7))
+    }
+    return out
+}
+
+fn nonce() -> List<u8> {
+    var out = List<u8>()
+    for i in 0..NONCE_LEN {
+        out.push(u8.wrap(200 + i))
+    }
+    return out
+}
+
+fn rejected(got: Rejection) -> String {
+    return got.text()
+}
+
+fn verdict(s: List<u8>, bytes: List<u8>, now: i64) -> String {
+    return match open(s, bytes, now) {
+        ok(t) => {
+            var out = "{t.player.to_string()} {t.issued_ms} {t.expires_ms} {t.nonce.len()}"
+            if let p = t.place {
+                out.push_str(" {p.dimension} {p.x} {p.y} {p.z} {p.y_rot} {p.x_rot}")
+                if let v = p.vehicle {
+                    out.push_str(" riding {v.to_string()}")
+                }
+            } else {
+                out.push_str(" configuring")
+            }
+            out
+        },
+        err(r) => "rejected: {rejected(r)}",
+    }
+}
+
+fn tokens() {
+    let now: i64 = 1764870000000
+    let s = secret(1)
+    let sealed = seal(s, token_for(steve(), now, nonce(), some(place())))
+    check(verdict(s, sealed, now + 1000), "069a79f4-44e9-4726-a5be-fca90e38aaf5 1764870000000 1764870060000 16 minecraft:the_nether 12.25 -59.0 -3.5 91.5 -12.0 riding 00000000-0000-0001-0000-000000000002")
+    // A player still in configuration has no place.
+    let configuring = seal(s, token_for(steve(), now, nonce(), none))
+    check(verdict(s, configuring, now), "069a79f4-44e9-4726-a5be-fca90e38aaf5 1764870000000 1764870060000 16 configuring")
+    // One that rode nothing.
+    var walking = place()
+    walking.vehicle = none
+    check(verdict(s, seal(s, token_for(steve(), now, nonce(), some(walking))), now), "069a79f4-44e9-4726-a5be-fca90e38aaf5 1764870000000 1764870060000 16 minecraft:the_nether 12.25 -59.0 -3.5 91.5 -12.0")
+
+    // Every byte changed, one at a time, is caught: the version's as a version this build
+    // doesn't read, the rest by the signature.
+    for i in 0..sealed.len() {
+        var changed = sealed.copy()
+        changed[i] = changed[i] ^ 0x20
+        let v = verdict(s, changed, now)
+        let want = if i == 0 { "rejected: it's a version this server doesn't read" } else { "rejected: its signature doesn't match this server's secret" }
+        check(v, want)
+    }
+    // Made with another secret, cut short, or with a byte added.
+    check(verdict(secret(2), sealed, now), "rejected: its signature doesn't match this server's secret")
+    check(verdict(s, sealed[..sealed.len() - 1], now), "rejected: its signature doesn't match this server's secret")
+    check(verdict(s, sealed[..20], now), "rejected: it isn't a restart token")
+    check(verdict(s, [], now), "rejected: it isn't a restart token")
+    var longer = sealed.copy()
+    longer.push(0)
+    check(verdict(s, longer, now), "rejected: its signature doesn't match this server's secret")
+
+    // It's good till it runs out, and from a little before it was made, for two machines' clocks.
+    check(verdict(s, sealed, now + LIFETIME_MS)[..8], "069a79f4")
+    check(verdict(s, sealed, now + LIFETIME_MS + 1), "rejected: it expired")
+    check(verdict(s, sealed, now - SKEW_MS)[..8], "069a79f4")
+    check(verdict(s, sealed, now - SKEW_MS - 1), "rejected: it was made later than this server's clock allows")
+    // A token that says it lasts longer than tokens do was made by none of this server's builds,
+    // even signed.
+    var long_lived = token_for(steve(), now, nonce(), none)
+    long_lived.expires_ms = now + LIFETIME_MS + 1
+    check(verdict(s, seal(s, long_lived), now), "rejected: it expired")
+    // Its codes for the link's record come back as they were.
+    for r in [Rejection.Malformed, Rejection.Version, Rejection.Signature, Rejection.Expired, Rejection.Early, Rejection.Player, Rejection.Replayed] {
+        check(Rejection.of_code(r.code()).text(), r.text())
+    }
+    println("ok tokens")
+}
+
+fn secrets() {
+    let root = String("build/test/restart_token")
+    match remove_dir_all(root) {
+        ok => {},
+        err(_) => {},
+    }
+    make_dir_all(root)!
+    let path = "{root}/calcite-restart.secret"
+    match read_secret(path) {
+        Secret.Missing => {},
+        _ => panic("a secret was found where there's no file"),
+    }
+    let made = secret_at(path)!
+    check("{made.len()}", "{SECRET_LEN}")
+    check("{read(path)!.len()}", "{SECRET_LEN}")
+    if separator() != "\\" {
+        check("{metadata(path)!.mode}", "{0o600}")
+    }
+    // Once made, it's kept.
+    let again = secret_at(path)!
+    assert(again == made, "the secret changed once made")
+    // A second file, made elsewhere, is another secret.
+    let other = secret_at("{root}/other.secret")!
+    assert(other != made, "two secrets were the same")
+    if separator() != "\\" {
+        // One other users may read isn't used, nor replaced.
+        set_mode(path, 0o644)!
+        match secret_at(path) {
+            ok(_) => panic("a secret others can read was used"),
+            err(why) => assert(why.contains("can be read by other users"), "the wrong reason: {why}"),
+        }
+        assert(read(path)! == made, "a secret others can read was replaced")
+        set_mode(path, 0o600)!
+    }
+    // Nor one of the wrong size.
+    write("{root}/short.secret", [1, 2, 3])!
+    set_mode("{root}/short.secret", 0o600)!
+    match secret_at("{root}/short.secret") {
+        ok(_) => panic("a short secret was used"),
+        err(why) => assert(why.contains("isn't a restart secret (3 bytes, not 32)"), "the wrong reason: {why}"),
+    }
+    // Nor a folder.
+    make_dir_all("{root}/folder.secret")!
+    match read_secret("{root}/folder.secret") {
+        Secret.Unusable(why) => assert(why.contains("isn't a file"), "the wrong reason: {why}"),
+        _ => panic("a folder was taken as a secret"),
+    }
+    remove_dir_all(root)!
+    println("ok secrets")
+}
+
+fn addresses() {
+    check(transfer_host("play.example.com") ?? "none", "play.example.com")
+    check(transfer_host("play.example.com.") ?? "none", "play.example.com")
+    check(transfer_host("127.0.0.1") ?? "none", "127.0.0.1")
+    // What a proxy's forwarding or a mod puts after a NUL.
+    check(transfer_host("example.org\u{0}FML3\u{0}") ?? "none", "example.org")
+    check(transfer_host("example.org\u{0}10.0.0.5\u{0}abc") ?? "none", "example.org")
+    check(transfer_host("") ?? "none", "none")
+    check(transfer_host("\u{0}x") ?? "none", "none")
+    check(transfer_host("a b") ?? "none", "none")
+    check(transfer_host("a\nb") ?? "none", "none")
+    check(shown(parse_address("example.org")), "example.org 25565")
+    check(shown(parse_address(" example.org:25570 ")), "example.org 25570")
+    check(shown(parse_address("10.0.0.2:1")), "10.0.0.2 1")
+    check(shown(parse_address("[::1]:25566")), "::1 25566")
+    check(shown(parse_address("[2001:db8::1]")), "2001:db8::1 25565")
+    check(shown(parse_address("2001:db8::1")), "2001:db8::1 25565")
+    check(shown(parse_address("")), "none")
+    check(shown(parse_address("example.org:")), "none")
+    check(shown(parse_address("example.org:0")), "none")
+    check(shown(parse_address("example.org:65536")), "none")
+    check(shown(parse_address("example.org:12a")), "none")
+    check(shown(parse_address("[::1]x")), "none")
+    check(shown(parse_address(":25565")), "none")
+    println("ok addresses")
+}
+
+fn shown(a: (String, u16)?) -> String {
+    let (host, port) = a else return String("none")
+    return "{host} {port}"
+}
+
+fn main() {
+    tokens()
+    secrets()
+    addresses()
+    println("ok")
+}

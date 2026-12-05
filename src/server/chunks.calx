@@ -16,6 +16,7 @@ module server.chunks
 
 import java.long_set.{LongOpenHashSet}
 import java.top_k.{by_rank, least}
+import protocol.wire.{DecodeError, Reader, Writer}
 import world.pos.{ChunkPos}
 
 /// Whether the chunk at `x`, `z` is tracked by a player whose view is `view` chunks around
@@ -255,6 +256,30 @@ impl Spiral {
         }
         return lo
     }
+}
+
+// What `ChunkSender.handed` wrote, into `s` (CAL-909).
+fn read_handed(r: mut Reader, s: mut ChunkSender) ! DecodeError {
+    let width = try r.i32()
+    let words = try r.varint()
+    if width < 0 or width > 4096 or words < 0 or i64(words) * 64 < i64(width) * i64(width) or words > 262144 {
+        fail DecodeError { message: "a chunk view {width} wide in {words} words" }
+    }
+    var sent = List<u64>()
+    for _ in 0..words {
+        sent.push(u64.wrap(try r.i64()))
+    }
+    s.width = width
+    s.sent = sent
+    s.count = usize.wrap(try r.i64())
+    s.center_x = try r.i32()
+    s.center_z = try r.i32()
+    s.view = try r.i32()
+    s.from = try r.i64()
+    s.desired_chunks_per_tick = try r.f32()
+    s.batch_quota = try r.f32()
+    s.unacknowledged_batches = try r.i32()
+    s.max_unacknowledged_batches = try r.i32()
 }
 
 /// The chunks waiting to be sent to a player, and how many may go, vanilla's `PlayerChunkSender`.
@@ -515,6 +540,49 @@ impl ChunkSender {
                 }
             }
         }
+    }
+
+    /// What the client has and asked for, for a new process to carry on in a hot restart
+    /// (CAL-909): the chunks it has, how many of the view's wait, the view's center and distance,
+    /// where the next batch starts looking, and the rate it asked for with the batches it hasn't
+    /// acked. The cap, multiplier and boost are the server's settings, which the new process has.
+    pub fn handed(self) -> List<u8> {
+        var w = Writer.new()
+        w.i32(self.width)
+        w.varint(i32.wrap(self.sent.len()))
+        for word in self.sent {
+            w.i64(i64.wrap(word))
+        }
+        w.i64(i64.wrap(self.count))
+        w.i32(self.center_x)
+        w.i32(self.center_z)
+        w.i32(self.view)
+        w.i64(self.from)
+        w.f32(self.desired_chunks_per_tick)
+        w.f32(self.batch_quota)
+        w.i32(self.unacknowledged_batches)
+        w.i32(self.max_unacknowledged_batches)
+        return w.into_bytes()
+    }
+
+    /// This sender, with its settings, carrying on what `handed` gave: the chunks the client has
+    /// stay sent, and those of its view that wait and that `chunks` says are ready wait among the
+    /// chunks ready, as they did. None where the bytes don't read.
+    pub fn carried<C: Chunks>(self, bytes: own List<u8>, chunks: C) -> ChunkSender? {
+        var r = Reader.new(bytes)
+        var s = self.copy()
+        match read_handed(mut r, mut s) {
+            ok => {},
+            err(_) => return none,
+        }
+        s.pending = LongOpenHashSet()
+        s.repend(chunks)
+        return some(s)
+    }
+
+    /// The view's center, `x` and `z`, and its distance.
+    pub fn placed(self) -> (i32, i32, i32) {
+        return (self.center_x, self.center_z, self.view)
     }
 
     /// Whether `pos` is within `NEAR` of the view's center on both axes.

@@ -10,7 +10,7 @@ module protocol.codec
 
 import protocol.compression.{compress, decompress}
 import protocol.frame.{FrameReader, frame}
-import protocol.wire.{DecodeError}
+import protocol.wire.{DecodeError, Reader, Writer}
 import std.crypto.{Cfb8}
 import std.net.{Net, Conn}
 
@@ -90,6 +90,45 @@ impl Decoder {
             self.frames.push(rest)
         }
     }
+
+    /// Where the stream is, for a new process to carry it on in a hot restart (CAL-909): whether
+    /// it's encrypted and the cipher's state, `Cfb8.state`, the threshold, and the bytes that
+    /// arrived and aren't taken as frames yet, decrypted. It holds the key.
+    pub fn handed(self) -> List<u8> {
+        var w = Writer.new()
+        w.bool(self.encrypted)
+        w.byte_array(if self.encrypted { self.decrypter.state() } else { List<u8>() })
+        w.i32(self.threshold)
+        w.byte_array(self.frames.peek())
+        return w.into_bytes()
+    }
+
+    /// The decoder `handed` gave, carrying on where it was, or none where the bytes don't read.
+    pub fn from_handed(bytes: own List<u8>) -> Decoder? {
+        var r = Reader.new(bytes)
+        return match handed_decoder(mut r) {
+            ok(d) => some(d),
+            err(_) => none,
+        }
+    }
+}
+
+fn handed_decoder(r: mut Reader) -> Decoder ! DecodeError {
+    let encrypted = try r.bool()
+    let state = try r.byte_array(32)
+    let threshold = try r.i32()
+    let waiting = try r.byte_array(16777216)
+    var d = Decoder.new()
+    if encrypted {
+        if state.len() != 32 {
+            fail DecodeError { message: "a cipher's state of {state.len()} bytes" }
+        }
+        d.decrypter = Cfb8.restore(state)
+        d.encrypted = true
+    }
+    d.threshold = threshold
+    d.frames.push(waiting)
+    return d
 }
 
 /// What a connection sends: each packet compressed, framed and encrypted, as compression and
@@ -147,6 +186,43 @@ impl Encoder {
     pub fn start_encryption(mut self, secret: List<u8>) {
         self.encrypter = Cfb8.new(secret, secret)
         self.encrypted = true
+    }
+
+    /// Where the stream is, for a new process to carry it on in a hot restart (CAL-909): whether
+    /// it's encrypted and the cipher's state, and the threshold. It holds the key.
+    pub fn handed(self) -> List<u8> {
+        var w = Writer.new()
+        w.bool(self.encrypted)
+        w.byte_array(if self.encrypted { self.encrypter.state() } else { List<u8>() })
+        w.i32(self.threshold)
+        return w.into_bytes()
+    }
+
+    /// The encoder `handed` gave, carrying on where it was, or none where the bytes don't read.
+    pub fn from_handed(bytes: own List<u8>) -> Encoder? {
+        var r = Reader.new(bytes)
+        let encrypted = match r.bool() {
+            ok(b) => b,
+            err(_) => return none,
+        }
+        let state = match r.byte_array(32) {
+            ok(s) => s,
+            err(_) => return none,
+        }
+        let threshold = match r.i32() {
+            ok(t) => t,
+            err(_) => return none,
+        }
+        var e = Encoder.new()
+        if encrypted {
+            if state.len() != 32 {
+                return none
+            }
+            e.encrypter = Cfb8.restore(state)
+            e.encrypted = true
+        }
+        e.threshold = threshold
+        return some(e)
     }
 }
 

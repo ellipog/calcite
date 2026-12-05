@@ -79,6 +79,11 @@ pub struct Outbox {
     // Whether the connection is to close once everything is sent, and whether it has.
     ending: bool
     ended: bool
+    // Whether, once everything is sent, the connection stays open till the client closes it,
+    // what it sends read and dropped, rather than being closed here: a socket closed with input
+    // unread resets the connection, which can drop what was sent last, a transfer or a
+    // disconnect's reason, before the client has it (CAL-910).
+    linger: bool = false
     // Whether what's queued is to be encoded here and written at its next dispatch, not
     // handed to a codec thread (CAL-227).
     now: bool = false
@@ -139,9 +144,42 @@ impl Outbox {
         self.ending = true
     }
 
+    /// Ends the connection as `end` does, but leaves it open, once everything queued is sent, for
+    /// the client to close (`linger`).
+    pub fn end_lingering(mut self) {
+        self.ending = true
+        self.linger = true
+    }
+
+    /// Whether everything is sent and the connection waits, open, for the client to close it.
+    pub fn lingers(self) -> bool {
+        return self.linger and self.ended
+    }
+
     /// Whether a flush has anything to do: packets queued, or a close once they're sent (D576).
     pub fn waiting(self) -> bool {
         return not self.steps.is_empty() or (self.ending and not self.ended)
+    }
+
+    /// Whether everything queued is encoded and handed to the network, its encoder back from the
+    /// codec threads, so the encoder's state is where the stream the client has reached
+    /// (CAL-909).
+    pub fn settled(self) -> bool {
+        return self.encoder != none and self.steps.is_empty()
+    }
+
+    /// The encoder's state, as `Encoder.handed` writes it, for a hot restart (CAL-909), or none
+    /// while it's away on a codec thread.
+    pub fn handed(self) -> List<u8>? {
+        let e = self.encoder else return none
+        return some(e.handed())
+    }
+
+    /// An empty outbox whose encoder carries on from `encoder`, as `handed` gave it, or none where
+    /// that doesn't read (CAL-909).
+    pub fn from_handed(encoder: own List<u8>) -> Outbox? {
+        let e = Encoder.from_handed(encoder) else return none
+        return some(Outbox { encoder: some(e), steps: Deque<Step>(), bytes: 0, ending: false, ended: false })
     }
 
     // Whether a packet queued is to be compressed, by the threshold the connection compresses
@@ -334,7 +372,9 @@ impl Sending {
         }
         if out.ending and not out.ended {
             out.ended = true
-            link.close(conn)
+            if not out.linger {
+                link.close(conn)
+            }
         }
     }
 

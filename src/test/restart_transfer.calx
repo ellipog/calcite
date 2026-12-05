@@ -1,0 +1,902 @@
+/// Checks a restart by transfer (CAL-910) over real TCP on 127.0.0.1, with online mode's
+/// encryption and compression on, a web server standing in for Mojang's: two players on one
+/// server, one in a boat, are sent a `calcite:restart` cookie and a transfer to a second server on
+/// the same world; they come back with the cookie, their login still authenticated, and join
+/// without a word where they were, the one in the boat back in it. Cookies that were changed, run
+/// out, used before or are another player's are turned down, and those players join as anyone
+/// does. With `accepts-transfers` off, or nothing answering where they'd go, players are told the
+/// server's restarting. A login is told so, and one being configured is sent on in configuration.
+/// A secret other users can read isn't used: players are sent on without a cookie, and why is
+/// logged once.
+/// `send_restart_transfers`, which a hot restart's fallback calls, sends each player back to the
+/// address they connected to and saves nothing. Each server records what it's handed, and one
+/// made the same way replays it, sending and logging the same, without the secret (D21).
+module test.restart_transfer
+
+import auth.profile.{GameProfile}
+import auth.services.{Environment, Services}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag}
+import pack.resources.{KnownPack}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
+import protocol.login.{ClientboundHello, ServerboundCookieResponse, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged}
+import protocol.play.{ServerboundAcceptTeleportation, ServerboundMovePlayerPosRot, ServerboundPlayerLoaded, ON_GROUND}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import registry.registries.{Registries}
+import resources.identifier.{Identifier}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.network.{LoginSettings, Network, StatusInfo, key_ready}
+import server.play.{World}
+import server.restart_transfer.{Place, Secret, read_secret, seal, secret_at, token_for}
+import server.status.{ServerStatus}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, metadata, remove_dir_all, separator, set_mode, write}
+import std.net.{Conn, Event, Net}
+import std.time.{Timestamp}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.world.{read_compressed}
+import world.pos.{BlockPos}
+
+fn check(got: String, want: String) {
+    if got != want {
+        panic("got {got}, want {want}")
+    }
+}
+
+fn hex(bytes: List<u8>) -> String {
+    let digits: [rune; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    var out = String()
+    for b in bytes {
+        out.push(digits[usize(b / 16)])
+        out.push(digits[usize(b % 16)])
+    }
+    return out
+}
+
+fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn core() -> KnownPack {
+    return KnownPack { namespace: "minecraft", id: "core", version: "26.3" }
+}
+
+fn information() -> ClientInformation {
+    return ClientInformation { language: "en_us", view_distance: 2, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+}
+
+// The UUID Mojang's stand-in gives `name`, its offline one, so each player has their own.
+fn id_of(name: String) -> Uuid {
+    return GameProfile.offline(name).id
+}
+
+// A web server standing in for Mojang's services: the discovery document, the keys, and a
+// session server that knows every player, each by their own UUID.
+struct Web {
+    net: Net
+    port: u16
+    conns: List<Conn>
+    requests: List<List<u8>>
+}
+
+impl Web {
+    fn new() -> Web {
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        return Web { net: net, port: port, conns: List<Conn>(), requests: List<List<u8>>() }
+    }
+
+    fn url(self, path: String) -> String {
+        return "http://127.0.0.1:{self.port}{path}"
+    }
+
+    fn serve(mut self, ms: i64) {
+        var events = List<Event>()
+        self.net.poll(ms, mut events)
+        for e in events {
+            match e {
+                Event.Accepted(c) => {
+                    self.conns.push(c)
+                    self.requests.push(List<u8>())
+                },
+                Event.Received(c) => {
+                    for i in 0..self.conns.len() {
+                        if self.conns[i] == c {
+                            var got = List<u8>()
+                            _ = self.net.read(c, mut got)
+                            for b in got {
+                                self.requests[i].push(b)
+                            }
+                            self.answer(i)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn answer(mut self, i: usize) {
+        let text = String.from_utf8(self.requests[i].copy())!
+        if not text.contains("\r\n\r\n") {
+            return
+        }
+        self.requests[i].clear()
+        let end = text.find(" HTTP/")!
+        let path = text[4..end]
+        let c = self.conns[i]
+        if path == "/discovery" {
+            let session = "\"session\":\{\"endpoints\":\{\"verify\":\{\"uri\":\"{self.url("/hasJoined")}\"\}\}\}"
+            let keys = "\"authentication\":\{\"endpoints\":\{\"getPublicKeys\":\{\"uri\":\"{self.url("/keys")}\",\"validUris\":[]\}\}\}"
+            self.respond(c, 200, "\{\"environment\":\"test\",\"discovery\":\{{session},{keys},\"player\":null\}\}")
+        } else if path == "/keys" {
+            self.respond(c, 200, "\{\"profilePropertyKeys\":[],\"playerCertificateKeys\":[]\}")
+        } else if path.starts_with("/hasJoined?") {
+            let name = path[path.find("username=")! + 9..]
+            let id = id_of(name).to_string().replace("-", "")
+            self.respond(c, 200, "\{\"id\":\"{id}\",\"name\":\"{name}\",\"properties\":[]\}")
+        } else {
+            self.respond(c, 404, "")
+        }
+    }
+
+    fn respond(self, c: Conn, status: i32, body: String) {
+        self.net.write(c, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n{body}".to_bytes())
+        self.net.close(c)
+    }
+}
+
+// What a server's made with, which its replay is made with too.
+struct Made {
+    accepts_transfers: bool
+    target: String
+    folder: String
+    secret: String
+}
+
+fn settings(m: Made) -> LoginSettings {
+    return LoginSettings { online_mode: true, accepts_transfers: m.accepts_transfers, compression_threshold: 256, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, restart_transfer_address: m.target.copy() }
+}
+
+fn flat_spawn() -> Spawn {
+    return Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }
+}
+
+// An online server on the world in `m.folder`, its restart secret at `m.secret`, its players'
+// data read from and saved to the world's `players/data`. A replay saves nothing.
+fn new_server(link: own Link, m: Made, discovery: String, key: RsaKey, replay: bool) -> Network {
+    let packs: List<KnownPack?> = [some(core())]
+    let configuration = Configuration.new("calcite", [], [Identifier { namespace: "minecraft", path: "vanilla" }], Registries { synced: [], builtin: [] }, packs)
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
+    var lang = Language.empty()
+    lang.add("multiplayer.player.joined", "%s joined the game")
+    lang.add("multiplayer.player.left", "%s left the game")
+    let services = Services.new(Environment.from_properties(none, some(discovery.copy())))
+    var network = Network.new(link, status, settings(m), lang, services, key_ready(key.copy()), configuration, World.defaults())
+    let players = "{m.folder}/players/data"
+    network.set_spawn(flat_spawn(), 0, some(PlayerFiles { folder: players.copy() }))
+    network.set_restart_secret_path(m.secret.copy())
+    if not replay {
+        network.open_saving(PlayerFiles { folder: players.copy() }, m.folder.copy())
+    }
+    return network
+}
+
+// A client: its connection, codec and state, and what it keeps of what it's sent.
+struct Client {
+    conn: Conn
+    codec: Codec
+    closed: bool
+    state: State
+    name: String
+    // The cookies the server asked it to keep, by key, as vanilla's client keeps them through a
+    // transfer.
+    cookies: List<(String, List<u8>)>
+    // Where a transfer sends it.
+    transfer: (String, u16)?
+    // Its entity's ID, from the login packet.
+    entity: i32
+    // The packets it was sent, by name, each after a space.
+    seen: String
+    // The vehicles it was told it rides, from `set_passengers`.
+    riding: List<i32>
+    // The place and look of its last teleport.
+    teleport: String
+    // How many system chat messages it was sent.
+    chat: usize
+}
+
+impl Client {
+    fn send(mut self, net: Net, p: own List<u8>) {
+        net.write(self.conn, self.codec.encode(p)!)
+    }
+
+    // The next packet it was sent, by name with its body; `nothing` or `closed` when there's
+    // none.
+    fn next(mut self) -> (String, List<u8>) {
+        let body = match self.codec.next()! {
+            some(b) => b,
+            none => return (if self.closed { String("closed") } else { String("nothing") }, List<u8>()),
+        }
+        var r = Reader.new(body)
+        let id = usize.wrap(r.varint()!)
+        let names = packet_names(self.state, Bound.Clientbound)
+        let name = names[id].copy()
+        let rest = r.rest()
+        self.seen.push_str(" {name}")
+        self.take(name, rest)
+        return (name, rest)
+    }
+
+    // What the client keeps of a packet: its cookies, a transfer, its entity, what it rides, its
+    // teleport and its chat.
+    fn take(mut self, name: String, body: List<u8>) {
+        var r = Reader.new(body.copy())
+        if name == "store_cookie" {
+            let key = r.string(32767)!
+            let payload = r.byte_array(5120)!
+            var kept = List<(String, List<u8>)>()
+            for (k, v) in self.cookies {
+                if k != key {
+                    kept.push((k.copy(), v.copy()))
+                }
+            }
+            kept.push((key, payload))
+            self.cookies = kept
+        } else if name == "transfer" {
+            let host = r.string(32767)!
+            let port = r.varint()!
+            self.transfer = some((host, u16.wrap(port)))
+        } else if name == "login" and self.state == State.Play {
+            self.entity = r.i32()!
+        } else if name == "set_passengers" {
+            let vehicle = r.varint()!
+            let n = r.varint()!
+            for _ in 0..n {
+                if r.varint()! == self.entity {
+                    self.riding.push(vehicle)
+                }
+            }
+        } else if name == "player_position" {
+            _ = r.varint()!
+            let x = r.f64()!
+            let y = r.f64()!
+            let z = r.f64()!
+            _ = r.f64()!
+            _ = r.f64()!
+            _ = r.f64()!
+            let y_rot = r.f32()!
+            let x_rot = r.f32()!
+            self.teleport = "{x} {y} {z} {y_rot} {x_rot}"
+        } else if name == "system_chat" {
+            self.chat += 1
+        }
+    }
+
+    // Reads everything it was sent.
+    fn drain(mut self) {
+        loop {
+            let (name, _) = self.next()
+            if name == "nothing" or name == "closed" {
+                return
+            }
+        }
+    }
+
+    fn cookie(self, key: String) -> List<u8>? {
+        for (k, v) in self.cookies {
+            if k == key {
+                return some(v.copy())
+            }
+        }
+        return none
+    }
+}
+
+// A server, its address, and its clients.
+struct Side {
+    net: Net
+    server: Network
+    port: u16
+    key: RsaKey
+    made: Made
+    clients: List<Client>
+    now: u64
+}
+
+impl Side {
+    fn new(m: Made, discovery: String) -> Side {
+        let net = Net.new()!
+        let key = RsaKey.generate(1024)
+        let server = new_server(Link.record(net), m.copy(), discovery, key.copy(), false)
+        let port = server.listen("127.0.0.1", 0)!
+        return Side { net: net, server: server, port: port, key: key, made: m.copy(), clients: List<Client>(), now: 0 }
+    }
+
+    // Polls, and serves the web server, until nothing comes for 50 ms and the server's threads
+    // have handed back all they were asked for.
+    fn settle(mut self, web: mut Web) {
+        var quiet = 0
+        loop {
+            web.serve(0)
+            var events = List<Event>()
+            self.net.poll(25, mut events)
+            if events.is_empty() {
+                quiet += 1
+                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 2400 {
+                    return
+                }
+                continue
+            }
+            quiet = 0
+            for e in events {
+                if self.server.handle(e, self.now) {
+                    continue
+                }
+                for i in 0..self.clients.len() {
+                    match e {
+                        Event.Received(c) => {
+                            if c == self.clients[i].conn {
+                                _ = self.clients[i].codec.read_from(self.net, c)
+                            }
+                        },
+                        Event.Closed(c) => {
+                            if c == self.clients[i].conn {
+                                self.clients[i].closed = true
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+
+    fn tick(mut self, web: mut Web, ms: u64) {
+        self.now += ms * 1000000
+        self.server.tick(self.now)
+        self.settle(mut web)
+    }
+
+    fn send(mut self, web: mut Web, client: usize, p: own List<u8>) {
+        let net = self.net
+        self.clients[client].send(net, p)
+        self.settle(mut web)
+    }
+
+    fn logs(mut self) -> String {
+        var out = String()
+        for e in self.server.take_logs() {
+            out.push_str("{e.message}|")
+        }
+        return out
+    }
+
+    // A client that connects and sends its handshake, with `intent`, and its hello as `name`.
+    fn connect(mut self, web: mut Web, name: String, intent: ClientIntent) -> usize {
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, name: name.copy(), cookies: List<(String, List<u8>)>(), transfer: none, entity: -1, seen: String(), riding: List<i32>(), teleport: String(), chat: 0 })
+        let at = self.clients.len() - 1
+        self.settle(mut web)
+        let intention = ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: intent }
+        let net = self.net
+        self.clients[at].send(net, packet(intention, State.Handshake))
+        self.send(mut web, at, packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        return at
+    }
+
+    // Answers the server's encryption request as a client does, with a secret of its own, and
+    // encrypts from then on.
+    fn encrypt(mut self, web: mut Web, at: usize) {
+        let (name, body) = self.clients[at].next()
+        check(name, "hello")
+        var r = Reader.new(body)
+        let hello = ClientboundHello.read(mut r)!
+        check(hex(hello.public_key), hex(self.key.public_der()))
+        var secret = List<u8>()
+        for i in 0usize..16 {
+            secret.push(u8.wrap(at * 31 + i * 7 + 1))
+        }
+        let net = self.net
+        self.clients[at].send(net, packet(ServerboundKey { key_bytes: self.key.encrypt(secret)!, encrypted_challenge: self.key.encrypt(hello.challenge)! }, State.Login))
+        self.clients[at].codec.start_encryption(secret)
+        self.settle(mut web)
+    }
+
+    // Ticks till the client's sent something, as Mojang's stand-in answers for it, and gives
+    // back what came first.
+    fn next_after_auth(mut self, web: mut Web, at: usize) -> (String, List<u8>) {
+        for _ in 0..400 {
+            let (name, body) = self.clients[at].next()
+            if name != "nothing" {
+                return (name, body)
+            }
+            web.serve(5)
+            self.tick(mut web, 50)
+        }
+        panic("the login of {self.clients[at].name} never moved on")
+    }
+
+    // A login, as `connect` and `encrypt` started it: where `expect_ask`, the cookie's asked
+    // for, and answered with `cookie`; then compression starts and the profile comes, which is
+    // acknowledged; then configuration, and the join in the next tick.
+    fn finish_join(mut self, web: mut Web, at: usize, cookie: List<u8>?, expect_ask: bool) {
+        var (name, body) = self.next_after_auth(mut web, at)
+        if expect_ask {
+            check(name, "cookie_request")
+            var asked = Reader.new(body)
+            check(asked.string(32767)!, "calcite:restart")
+            self.send(mut web, at, packet(ServerboundCookieResponse { key: Identifier { namespace: "calcite", path: "restart" }, payload: cookie.copy() }, State.Login))
+            let (n2, b2) = self.next_after_auth(mut web, at)
+            name = n2
+            body = b2
+        }
+        check(name, "login_compression")
+        var r = Reader.new(body)
+        check("{r.varint()!}", "256")
+        self.clients[at].codec.start_compression(256)
+        let (finished, _) = self.clients[at].next()
+        check(finished, "login_finished")
+        self.send(mut web, at, packet(ServerboundLoginAcknowledged {}, State.Login))
+        self.clients[at].state = State.Configuration
+        self.send(mut web, at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
+        self.send(mut web, at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+        self.tick(mut web, 50)
+        self.clients[at].drain()
+        self.clients[at].state = State.Play
+        self.send(mut web, at, packet(ServerboundFinishConfiguration {}, State.Configuration))
+        self.tick(mut web, 50)
+        self.clients[at].drain()
+    }
+
+    // A player who joins as anyone does.
+    fn join(mut self, web: mut Web, name: String) -> usize {
+        let at = self.connect(mut web, name, ClientIntent.Login)
+        self.encrypt(mut web, at)
+        self.finish_join(mut web, at, none, false)
+        return at
+    }
+
+    // A player back from a transfer, who answers the cookie request with `cookie`.
+    fn come_back(mut self, web: mut Web, name: String, cookie: List<u8>?, expect_ask: bool) -> usize {
+        let at = self.connect(mut web, name, ClientIntent.Transfer)
+        self.encrypt(mut web, at)
+        self.finish_join(mut web, at, cookie, expect_ask)
+        return at
+    }
+
+    // A player who leaves, their client closing the connection.
+    fn leave(mut self, web: mut Web, at: usize) {
+        self.net.close(self.clients[at].conn)
+        self.settle(mut web)
+        self.tick(mut web, 50)
+        _ = self.logs()
+    }
+
+    // Settles till everything the saver was handed is written.
+    fn saved(mut self, web: mut Web) {
+        for _ in 0..2000 {
+            if self.server.saves_away() == 0 {
+                return
+            }
+            self.settle(mut web)
+        }
+        panic("the saves never finished")
+    }
+
+    // Replays what the server was handed into another made the same way, without its world or
+    // its secret, which must send and log what this one did.
+    fn replays(mut self, discovery: String) {
+        _ = self.server.take_logs()
+        var replay = new_server(Link.replay(self.server.take_log())!, self.made.copy(), discovery, RsaKey.generate(1024), true)
+        replay.set_restart_secret_path(String("build/test/restart_transfer/no-such.secret"))
+        let report = replay.replay_all()
+        assert(report.same(), "the replay differs: {report.to_string()}")
+    }
+}
+
+fn fresh(root: String) {
+    match remove_dir_all(root) {
+        ok => {},
+        err(_) => {},
+    }
+    make_dir_all("{root}/world/players/data")!
+}
+
+fn read_nbt(path: String) -> JavaHashMap<String, Tag> {
+    var accounter = Accounter.unlimited()
+    return read_compressed(path, mut accounter)!
+}
+
+// Where the player's saved data says they are and look, and whether it saved what they ride.
+fn saved_place(folder: String, name: String) -> String {
+    let data = read_nbt("{folder}/players/data/{id_of(name).to_string()}.dat")
+    let pos = data["Pos"].doubles() ?? List<f64>()
+    let rot = data["Rotation"].floats() ?? List<f32>()
+    return "{pos[0]} {pos[1]} {pos[2]} {rot[0]} {rot[1]} {data.contains("RootVehicle")}"
+}
+
+// Where the log says `name` logged in.
+fn logged_place(log: String, name: String) -> String {
+    let start = log.find("{name}[") else panic("{name} didn't log in: {log}")
+    let rest = log[start..]
+    let line_end = rest.find("|") ?? rest.len()
+    let line = rest[..line_end]
+    let open = line.find(" at (") else panic("no place in {line}")
+    return line[open + 5..line.len() - 1].replace(",", "")
+}
+
+// A player who's joined, their teleport accepted, moved to `x`, `y`, `z`, looking `y_rot`,
+// `x_rot`.
+fn place_player(side: mut Side, web: mut Web, at: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32) {
+    side.send(mut web, at, packet(ServerboundPlayerLoaded {}, State.Play))
+    side.send(mut web, at, packet(ServerboundAcceptTeleportation { teleport_id: 1, x: 0.5, y: -60.0, z: 0.5, y_rot: 0.0, x_rot: 0.0 }, State.Play))
+    side.send(mut web, at, packet(ServerboundMovePlayerPosRot { x: x, y: y, z: z, y_rot: y_rot, x_rot: x_rot, flags: ON_GROUND }, State.Play))
+    side.tick(mut web, 50)
+    side.clients[at].drain()
+}
+
+fn the_secret(path: String) -> List<u8> {
+    return match read_secret(path) {
+        Secret.Found(s) => s,
+        _ => panic("no secret at {path}"),
+    }
+}
+
+fn nonce(seed: mut u8) -> List<u8> {
+    seed += 1
+    var out = List<u8>()
+    for i in 0u8..16 {
+        out.push(seed ^ i)
+    }
+    return out
+}
+
+fn says(body: List<u8>, text: str) -> bool {
+    return hex(body).contains(hex(text.to_bytes()))
+}
+
+// The full round: Steve, in a boat, and Alex are sent from A to B, which runs on the same world,
+// and come back there quietly.
+fn fallback(web: mut Web) {
+    let root = String("build/test/restart_transfer/fallback")
+    fresh(root)
+    let world = "{root}/world"
+    let secret = "{root}/calcite-restart.secret"
+    let discovery = web.url("/discovery")
+    // B first, as the new process accepts before the players are sent to it.
+    var b = Side.new(Made { accepts_transfers: true, target: String(), folder: world.copy(), secret: secret.copy() }, discovery.copy())
+    var a = Side.new(Made { accepts_transfers: true, target: "127.0.0.1:{b.port}", folder: world.copy(), secret: secret.copy() }, discovery.copy())
+
+    let steve = a.join(mut web, "Steve")
+    let alex = a.join(mut web, "Alex")
+    a.clients[steve].drain()
+    place_player(mut a, mut web, steve, 3.5, -60.0, 1.5, 33.0f32, 12.0f32)
+    place_player(mut a, mut web, alex, -2.5, -60.0, 4.25, -120.5f32, -30.0f32)
+    a.server.rcon(String("summon minecraft:oak_boat 3.5 -60 1.5 \{UUID:[I;1,2,3,4],NoGravity:1b\}"))
+    check(a.server.rcon_reply(), "commands.summon.success")
+    a.server.rcon(String("ride Steve mount 00000001-0000-0002-0000-000300000004"))
+    check(a.server.rcon_reply(), "commands.ride.mount.success")
+    a.tick(mut web, 50)
+    a.clients[steve].drain()
+    a.clients[alex].drain()
+    a.clients[steve].chat = 0
+    a.clients[alex].chat = 0
+    _ = a.logs()
+
+    // A has no secret yet; the restart makes it, which only the server's user may read.
+    a.server.restart_by_transfer(String("an update"))
+    a.settle(mut web)
+    assert(a.server.stopping(), "the restart didn't stop the server")
+    if separator() != "\\" {
+        check("{metadata(secret)!.mode}", "{0o600}")
+    }
+    let log = a.logs()
+    check(log, "Stopping server|Saving players|Restart by transfer (an update): sent 2 back to 127.0.0.1:{b.port}|Saving worlds|Saving chunks for level 'ServerLevel[world]'/minecraft:overworld|Saving chunks for level 'ServerLevel[world]'/minecraft:the_end|Saving chunks for level 'ServerLevel[world]'/minecraft:the_nether|")
+    for at in [steve, alex] {
+        a.clients[at].drain()
+        // The cookie, then the transfer; the server leaves the connection open for the client to
+        // close once it has the transfer in, so it isn't reset with what the client sent unread,
+        // which can drop the transfer before the client reads it.
+        let seen = a.clients[at].seen.copy()
+        assert(seen.ends_with(" store_cookie transfer"), "{a.clients[at].name} was sent{seen}")
+        assert(not a.clients[at].closed, "{a.clients[at].name} was closed before it had the transfer in")
+        let (host, port) = a.clients[at].transfer.copy() ?? panic("no transfer")
+        check("{host}:{port}", "127.0.0.1:{b.port}")
+        assert(a.clients[at].cookie(String("calcite:restart")) != none, "no cookie")
+        // No one heard anyone leave.
+        check("{a.clients[at].chat}", "0")
+    }
+    // Each closes it, as vanilla's client does as it takes the transfer, and the server's side goes
+    // with it.
+    check("{a.server.seeing_off()}", "2")
+    for at in [steve, alex] {
+        a.net.close(a.clients[at].conn)
+    }
+    a.settle(mut web)
+    check("{a.server.seeing_off()}", "0")
+    a.saved(mut web)
+    let steve_saved = saved_place(world, "Steve")
+    let alex_saved = saved_place(world, "Alex")
+    check(alex_saved, "-2.5 -60.0 4.25 -120.5 -30.0 false")
+    assert(steve_saved.ends_with(" true"), "Steve's boat wasn't saved with him: {steve_saved}")
+    _ = b.logs()
+
+    // Alex comes back first, with the cookie, encrypted, and joins quietly where he was.
+    let alex_cookie = a.clients[alex].cookie(String("calcite:restart"))
+    let alex_back = b.come_back(mut web, "Alex", alex_cookie, true)
+    let b_log = b.logs()
+    check(logged_place(b_log, "Alex"), "-2.5 -60.0 4.25")
+    assert(b_log.contains("Alex is back after the restart|"), "Alex wasn't welcomed back: {b_log}")
+    assert(not b_log.contains("joined the game"), "Alex's join was said: {b_log}")
+    check(b.clients[alex_back].teleport, "-2.5 -60.0 4.25 -120.5 -30.0")
+    // His cookie is emptied as he's configured, so no server is shown it again.
+    check(hex(b.clients[alex_back].cookie(String("calcite:restart")) ?? [1]), "")
+    // Then Steve, in his boat again, and Alex hears nothing of it.
+    let steve_cookie = a.clients[steve].cookie(String("calcite:restart"))
+    let steve_back = b.come_back(mut web, "Steve", steve_cookie.copy(), true)
+    b.tick(mut web, 50)
+    b.clients[steve_back].drain()
+    b.clients[alex_back].drain()
+    let b_log2 = b.logs()
+    assert(b_log2.contains("Steve is back after the restart|"), "Steve wasn't welcomed back: {b_log2}")
+    assert(not b_log2.contains("joined the game"), "Steve's join was said: {b_log2}")
+    let parts = steve_saved.split(" ")
+    check(logged_place(b_log2, "Steve"), "{parts[0]} {parts[1]} {parts[2]}")
+    check("{b.clients[alex_back].chat}", "0")
+    check("{b.clients[steve_back].chat}", "0")
+    check("{b.clients[steve_back].riding.len()}", "1")
+    b.server.rcon(String("ride Steve dismount"))
+    check(b.server.rcon_reply(), "commands.ride.dismount.success")
+
+    // The same cookie again is turned down: Steve leaves and comes back with it, and joins as
+    // anyone does.
+    b.leave(mut web, steve_back)
+    let again = b.come_back(mut web, "Steve", steve_cookie.copy(), true)
+    let b_log3 = b.logs()
+    assert(b_log3.contains("Ignored the restart cookie of Steve (/127.0.0.1:"), "a used cookie wasn't turned down: {b_log3}")
+    assert(b_log3.contains("): it was used already|"), "the wrong reason: {b_log3}")
+    assert(b_log3.contains("System chat: Steve joined the game|"), "Steve didn't join as anyone does: {b_log3}")
+    b.clients[again].drain()
+    // The token's bytes are never logged.
+    assert(not b_log3.contains(hex(steve_cookie ?? List<u8>())), "the token was logged")
+
+    a.replays(discovery.copy())
+    b.replays(discovery.copy())
+    println("ok fallback")
+}
+
+// Cookies the server turns down, each logged with why, the player joining as anyone does; and a
+// good one for a player with no saved data, put where it says, on the boat it names.
+fn turned_down(web: mut Web) {
+    let root = String("build/test/restart_transfer/turned_down")
+    fresh(root)
+    let world = "{root}/world"
+    let secret = "{root}/calcite-restart.secret"
+    let discovery = web.url("/discovery")
+    var b = Side.new(Made { accepts_transfers: true, target: String(), folder: world.copy(), secret: secret.copy() }, discovery.copy())
+    // No secret yet: a transferred login isn't asked for a cookie, as vanilla's isn't.
+    let first = b.come_back(mut web, "Steve", none, false)
+    b.clients[first].drain()
+    let plain = b.logs()
+    assert(plain.contains("System chat: Steve joined the game|"), "Steve didn't join: {plain}")
+    b.leave(mut web, first)
+
+    // A secret made, as the old process makes it.
+    _ = secret_at(secret)!
+    let s = the_secret(secret)
+    let now: i64 = 1764870000000
+    b.server.set_clock(Timestamp { unix_ms: now })
+    let place = Place { dimension: "minecraft:overworld", x: 7.5, y: -60.0, z: 7.5, y_rot: 45.0f32, x_rot: 5.0f32, vehicle: none }
+    var seed: u8 = 0
+    var cases = List<(String, List<u8>?, String)>()
+    // Changed: its last byte, in its MAC.
+    var changed = seal(s, token_for(id_of("Steve"), now, nonce(mut seed), some(place.copy())))
+    let last = changed.len() - 1
+    changed[last] = changed[last] ^ 1
+    cases.push((String("Steve"), some(changed), String("its signature doesn't match this server's secret")))
+    // Made with another secret.
+    var other = s.copy()
+    other[0] = other[0] ^ 1
+    cases.push((String("Steve"), some(seal(other, token_for(id_of("Steve"), now, nonce(mut seed), some(place.copy())))), String("its signature doesn't match this server's secret")))
+    // Run out: made two minutes ago.
+    cases.push((String("Steve"), some(seal(s, token_for(id_of("Steve"), now - 120000, nonce(mut seed), some(place.copy())))), String("it expired")))
+    // Made for Steve, shown by Alex.
+    cases.push((String("Alex"), some(seal(s, token_for(id_of("Steve"), now, nonce(mut seed), some(place.copy())))), String("it was made for another player")))
+    // Not a token at all.
+    let junk: List<u8> = [1, 2, 3]
+    cases.push((String("Alex"), some(junk), String("it isn't a restart token")))
+    for (name, cookie, why) in cases {
+        let at = b.come_back(mut web, name.copy(), cookie, true)
+        b.clients[at].drain()
+        let log = b.logs()
+        assert(log.contains("Ignored the restart cookie of {name} (/127.0.0.1:"), "{name}'s cookie wasn't turned down: {log}")
+        assert(log.contains("): {why}|"), "the wrong reason, not {why}: {log}")
+        assert(log.contains("System chat: {name} joined the game|"), "{name} didn't join as anyone does: {log}")
+        assert(not log.contains("is back after the restart"), "a turned-down cookie let {name} in quietly: {log}")
+        b.leave(mut web, at)
+    }
+    // No cookie at all: the player just joins.
+    let none_at = b.come_back(mut web, "Alex", none, true)
+    b.clients[none_at].drain()
+    let log = b.logs()
+    assert(not log.contains("Ignored the restart cookie"), "no cookie was taken as a bad one: {log}")
+    assert(log.contains("System chat: Alex joined the game|"), "Alex didn't join: {log}")
+    b.leave(mut web, none_at)
+
+    // A good token for a player with no saved data, riding a boat the new server has: they're
+    // put where it says, and on the boat.
+    b.server.rcon(String("summon minecraft:oak_boat 7.5 -60 7.5 \{UUID:[I;9,8,7,6],NoGravity:1b\}"))
+    check(b.server.rcon_reply(), "commands.summon.success")
+    var riding = place.copy()
+    riding.vehicle = some(Uuid.new(0x0000000900000008, 0x0000000700000006))
+    let good = seal(s, token_for(id_of("Notch"), now, nonce(mut seed), some(riding)))
+    let notch = b.come_back(mut web, "Notch", some(good), true)
+    b.tick(mut web, 50)
+    b.clients[notch].drain()
+    let log2 = b.logs()
+    assert(log2.contains("came back from the restart with no saved place, so they're put where their restart token says|"), "Notch wasn't put where the token says: {log2}")
+    check(logged_place(log2, "Notch"), "7.5 -60.0 7.5")
+    assert(log2.contains("Notch is back after the restart|"), "Notch wasn't let in quietly: {log2}")
+    check("{b.clients[notch].riding.len()}", "1")
+    b.replays(discovery.copy())
+    println("ok turned down")
+}
+
+// Players who can't be sent back are told the server's restarting: with `accepts-transfers`
+// off, and with nowhere that answers. And `send_restart_transfers`, as a hot restart's fallback
+// calls it: each player in the world or being configured sent back to the address they
+// connected to, a login told to join again, nothing said or saved.
+fn told_instead(web: mut Web) {
+    let root = String("build/test/restart_transfer/told")
+    fresh(root)
+    let world = "{root}/world"
+    let secret = "{root}/calcite-restart.secret"
+    let discovery = web.url("/discovery")
+    let restarting = "\"The server is restarting. Join again in a moment.\""
+    var b = Side.new(Made { accepts_transfers: true, target: String(), folder: world.copy(), secret: secret.copy() }, discovery.copy())
+
+    // accepts-transfers off: the server would refuse them, so they're told instead.
+    var off = Side.new(Made { accepts_transfers: false, target: "127.0.0.1:{b.port}", folder: world.copy(), secret: secret.copy() }, discovery.copy())
+    let steve = off.join(mut web, "Steve")
+    off.clients[steve].drain()
+    _ = off.logs()
+    off.server.restart_by_transfer(String("an update"))
+    off.settle(mut web)
+    let (name, body) = off.clients[steve].next()
+    check(name, "disconnect")
+    assert(says(body, "The server is restarting. Join again in a moment."), "the wrong reason")
+    assert(off.clients[steve].transfer == none, "a player was sent where they'd be refused")
+    let log = off.logs()
+    assert(log.contains("Restart by transfer (an update): sent 0 back to 127.0.0.1:{b.port}, told 1 to join again, as accepts-transfers is off in server.properties, and the server would refuse them|"), "the wrong line: {log}")
+    off.saved(mut web)
+    off.replays(discovery.copy())
+
+    // Nothing answers where they'd go: it's a stop, each told the server's restarting.
+    var nowhere = Side.new(Made { accepts_transfers: true, target: String("127.0.0.1:1"), folder: world.copy(), secret: secret.copy() }, discovery.copy())
+    let alex = nowhere.join(mut web, "Alex")
+    nowhere.clients[alex].drain()
+    _ = nowhere.logs()
+    nowhere.server.restart_by_transfer(String("an update"))
+    nowhere.settle(mut web)
+    let (n1, b1) = nowhere.clients[alex].next()
+    check(n1, "disconnect")
+    assert(says(b1, "The server is restarting. Join again in a moment."), "the wrong reason")
+    let log2 = nowhere.logs()
+    assert(log2.contains("Restarting (an update): nothing answers at 127.0.0.1:1, restart-transfer-address, so the players are told to join again|"), "the wrong line: {log2}")
+    assert(log2.contains("Stopping server|"), "it didn't stop: {log2}")
+    nowhere.saved(mut web)
+    nowhere.replays(discovery.copy())
+
+    // An address that isn't one is said to be, and taken as empty.
+    var typo = Side.new(Made { accepts_transfers: true, target: String("backup.example.org:255650"), folder: world.copy(), secret: secret.copy() }, discovery.copy())
+    let typo_at = typo.join(mut web, "Alex")
+    typo.clients[typo_at].drain()
+    _ = typo.logs()
+    typo.server.restart_by_transfer(String("an update"))
+    typo.settle(mut web)
+    let log_typo = typo.logs()
+    assert(log_typo.contains("Restarting (an update): restart-transfer-address in calcite.properties, `backup.example.org:255650`, isn't host or host:port, so it's taken as empty|"), "the bad address wasn't said: {log_typo}")
+    let (nt, bt) = typo.clients[typo_at].next()
+    check(nt, "disconnect")
+    assert(says(bt, "The server is restarting. Join again in a moment."), "the wrong reason")
+    typo.saved(mut web)
+    typo.replays(discovery.copy())
+
+    // A secret other users can read isn't used: the players are sent on without a cookie, the
+    // log says why, once, and the replay, which has no secret, logs the same.
+    let open_secret = "{root}/open.secret"
+    write(open_secret, [7; 32])!
+    set_mode(open_secret, 0o644)!
+    var exposed = Side.new(Made { accepts_transfers: true, target: "127.0.0.1:{b.port}", folder: world.copy(), secret: open_secret.copy() }, discovery.copy())
+    let notch = exposed.join(mut web, "Notch")
+    exposed.clients[notch].drain()
+    _ = exposed.logs()
+    exposed.server.restart_by_transfer(String("an update"))
+    exposed.settle(mut web)
+    exposed.clients[notch].drain()
+    assert(exposed.clients[notch].transfer != none, "Notch wasn't sent on")
+    assert(exposed.clients[notch].cookie(String("calcite:restart")) == none, "a secret others can read was used")
+    let log_exposed = exposed.logs()
+    if separator() != "\\" {
+        assert(log_exposed.contains("Restart cookies are off: {open_secret} can be read by other users of this machine."), "the secret wasn't refused: {log_exposed}")
+        assert(log_exposed.contains("Restart by transfer (an update): sent 1 back to 127.0.0.1:{b.port}, without restart cookies, so they join as anyone does|"), "the wrong line: {log_exposed}")
+    }
+    exposed.saved(mut web)
+    exposed.replays(discovery.copy())
+
+    // `send_restart_transfers`, once the new process accepts.
+    var hot = Side.new(Made { accepts_transfers: true, target: String(), folder: world.copy(), secret: secret.copy() }, discovery.copy())
+    let p1 = hot.join(mut web, "Steve")
+    hot.clients[p1].drain()
+    let configuring = hot.connect(mut web, "Alex", ClientIntent.Login)
+    hot.encrypt(mut web, configuring)
+    let (c1, _) = hot.next_after_auth(mut web, configuring)
+    check(c1, "login_compression")
+    hot.clients[configuring].codec.start_compression(256)
+    let (c2, _) = hot.clients[configuring].next()
+    check(c2, "login_finished")
+    hot.send(mut web, configuring, packet(ServerboundLoginAcknowledged {}, State.Login))
+    hot.clients[configuring].state = State.Configuration
+    hot.clients[configuring].drain()
+    let logging_in = hot.connect(mut web, "Notch", ClientIntent.Login)
+    hot.encrypt(mut web, logging_in)
+    _ = hot.logs()
+    let sent = hot.server.send_restart_transfers(String("the new process can't read this state"))
+    hot.settle(mut web)
+    check("{sent}", "2")
+    hot.clients[p1].drain()
+    let (h1, port1) = hot.clients[p1].transfer.copy() ?? panic("no transfer")
+    check("{h1}:{port1}", "localhost:25565")
+    assert(hot.clients[p1].cookie(String("calcite:restart")) != none, "no cookie")
+    hot.clients[configuring].drain()
+    let (h2, port2) = hot.clients[configuring].transfer.copy() ?? panic("the one being configured wasn't sent on")
+    check("{h2}:{port2}", "localhost:25565")
+    assert(hot.clients[configuring].cookie(String("calcite:restart")) != none, "no cookie in configuration")
+    let (n3, b3) = hot.clients[logging_in].next()
+    check(n3, "login_disconnect")
+    var r = Reader.new(b3)
+    check(r.string(262144)!, restarting)
+    let log3 = hot.logs()
+    assert(log3.contains("Restart by transfer (the new process can't read this state): sent 2 back to the address each connected to, told 1 to join again|"), "the wrong line: {log3}")
+    // The server stops, saving nothing over the new process's world.
+    assert(hot.server.stopping(), "the server went on after sending its players away")
+    hot.tick(mut web, 50)
+    let log4 = hot.logs()
+    assert(not log4.contains("left the game") and not log4.contains("Saving"), "something was said or saved: {log4}")
+    hot.replays(discovery.copy())
+
+    // Alex, who was still being configured, comes back to the new process with his cookie: he
+    // was never said to have joined, so he is now.
+    let alex_cookie = hot.clients[configuring].cookie(String("calcite:restart"))
+    let alex_back = b.come_back(mut web, "Alex", alex_cookie, true)
+    b.clients[alex_back].drain()
+    let log5 = b.logs()
+    assert(log5.contains("System chat: Alex joined the game|"), "Alex's join wasn't said: {log5}")
+    assert(not log5.contains("Ignored the restart cookie"), "his cookie was turned down: {log5}")
+    b.replays(discovery.copy())
+    println("ok told instead")
+}
+
+fn main() {
+    var web = Web.new()
+    fallback(mut web)
+    turned_down(mut web)
+    told_instead(mut web)
+    match remove_dir_all("build/test/restart_transfer") {
+        ok => {},
+        err(_) => {},
+    }
+    println("ok")
+}

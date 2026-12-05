@@ -1,0 +1,229 @@
+/// Checks a hot restart's handoff (CAL-909): the blob through and back, refused where it's another
+/// format or isn't one, with the sockets still read; the streams carried on mid-flight, encrypted
+/// and compressed, both ways, with what arrived and wasn't read; the chat chain, window and
+/// signature cache, and the chunks a client has, through and back; the contract's parts that
+/// differ; a player's item cooldowns, through and back; and the signals a holder passes on.
+module test.handoff
+
+import auth.profile.{GameProfile, ProfileProperty}
+import java.uuid.{Uuid}
+import protocol.chat.{ChatSession, MessageSignature}
+import protocol.codec.{Decoder, Encoder}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus}
+import server.chat.{Chain, LastSeenValidator, SignatureCache}
+import server.chunks.{ChunkSender, Chunks, Next, Spiral}
+import server.handoff.{FORMAT, HandedPlayer, HandedServer, Received, Tier, change_tier, contract_changes, contract_detail, contract_differs, exit_line, from_blob, holder_signals, needs_configuring}
+import std.crypto.{RsaKey, random_bytes}
+import std.signal.{Signal}
+import world.cooldowns.{ItemCooldowns}
+import world.pos.{ChunkPos}
+
+fn check(got: String, want: String, what: str) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+// Every chunk ready, as a world that has them all loaded.
+struct AllReady {}
+
+impl Chunks for AllReady {
+    fn next(mut self, pos: ChunkPos, near: bool) -> Next {
+        _ = pos
+        _ = near
+        return Next.Send
+    }
+
+    fn ready(self, pos: ChunkPos) -> bool {
+        _ = pos
+        return true
+    }
+}
+
+fn information() -> ClientInformation {
+    return ClientInformation { language: "nb_no", view_distance: 7, chat_visibility: ChatVisibility.System, chat_colors: false, model_customisation: 21, main_hand: HumanoidArm.Left, text_filtering_enabled: true, allows_listing: false, particle_status: ParticleStatus.Minimal }
+}
+
+fn player(socket: i64, entity_id: i32) -> HandedPlayer {
+    let key = RsaKey.generate(1024)
+    let session = ChatSession { session_id: Uuid.new(3, 4), expires_at: 1234567, key: key.public_key(), key_signature: [9, 8, 7] }
+    let profile = GameProfile { id: Uuid.new(1, 2), name: "Alice", properties: [ProfileProperty { name: "textures", value: "abc", signature: some(String("c2ln")) }] }
+    var cooldowns = ItemCooldowns()
+    cooldowns.add(String("minecraft:ender_pearl"), 20)
+    return HandedPlayer { socket: socket, unsent: [200, 201, 202, 203], decoder: [1, 2, 3], encoder: [4, 5], accepted: 7, transferred: true, profile: profile, information: information(), keep_alive_challenge: 99887766, keep_alive_age: 4321, keep_alive_pending: true, latency: 42, times_sent: 3, times_read: 2, entity_id: entity_id, joined: 5, tick_count: 600, teleport_id: 9, awaiting: true, awaiting_time: 590, awaiting_x: 1.5, awaiting_y: -60.0, awaiting_z: 2.25, ack: 17, container_counter: 4, menu_state: 33, asked: 7, action_age: 1500, sender: [6, 6], session: some(session), chain: [7], last_seen: [8], signatures: [9], next_chat_index: 12, entities: [3, 4, 5], bars: [Uuid.new(5, 6)], cooldowns: cooldowns.handed(), secure: true }
+}
+
+fn blob() {
+    let s = HandedServer { protocol: 777, contract: "protocol=ab\n".to_bytes(), frozen_ms: 1700000000000, entity_ids: 345, joins: 6, accepts: 9, listener: 5, port: 25565, players: [player(11, 1), player(12, 2)], used_nonces: [(String("bm9uY2U"), 1700000060000), (String("b3RoZXI"), 1700000061000)] }
+    match from_blob(s.to_blob()) {
+        Received.Handed(back) => {
+            check("{back.protocol} {back.frozen_ms} {back.entity_ids} {back.joins} {back.accepts} {back.listener} {back.port} {back.players.len()}", "777 1700000000000 345 6 9 5 25565 2", "the server")
+            check(String.from_utf8(back.contract.copy()) ?? String(), "protocol=ab\n", "the contract")
+            check("{back.used_nonces.len()} {back.used_nonces[1].0} {back.used_nonces[1].1}", "2 b3RoZXI 1700000061000", "the restart tokens used")
+            let p = back.players[1].copy()
+            check("{p.unsent}", "[200, 201, 202, 203]", "what the connection had still to send")
+            check("{p.secure}", "true", "what the login said of secure chat")
+            let cooldowns = ItemCooldowns.from_handed(p.cooldowns.copy()) ?? panic("the cooldowns don't read back")
+            check("{cooldowns.entries.len()} {cooldowns.entries[0].group} {cooldowns.entries[0].end} {cooldowns.on_cooldown(String("minecraft:ender_pearl"))}", "1 minecraft:ender_pearl 20 true", "the item cooldowns")
+            check("{p.socket} {p.decoder} {p.encoder} {p.accepted} {p.transferred} {p.profile.name} {p.profile.id.to_string()} {p.profile.properties[0].signature.copy() ?? String()}", "12 [1, 2, 3] [4, 5] 7 true Alice 00000000-0000-0001-0000-000000000002 c2ln", "the connection")
+            check("{p.information.language} {p.information.view_distance} {p.information.main_hand == HumanoidArm.Left} {p.information.particle_status == ParticleStatus.Minimal}", "nb_no 7 true true", "the client's information")
+            check("{p.keep_alive_challenge} {p.keep_alive_age} {p.keep_alive_pending} {p.latency} {p.times_sent} {p.times_read}", "99887766 4321 true 42 3 2", "the keep-alive")
+            check("{p.entity_id} {p.joined} {p.tick_count} {p.teleport_id} {p.awaiting} {p.awaiting_time} {p.awaiting_x} {p.awaiting_y} {p.awaiting_z}", "2 5 600 9 true 590 1.5 -60.0 2.25", "the player")
+            check("{p.ack} {p.container_counter} {p.menu_state} {p.asked} {p.action_age} {p.sender} {p.chain} {p.last_seen} {p.signatures} {p.next_chat_index} {p.entities} {p.bars.len()}", "17 4 33 7 1500 [6, 6] [7] [8] [9] 12 [3, 4, 5] 1", "what the client holds")
+            let session = p.session.copy() ?? panic("no session")
+            check("{session.session_id.to_string()} {session.expires_at} {session.key_signature}", "00000000-0000-0003-0000-000000000004 1234567 [9, 8, 7]", "the chat session")
+        },
+        Received.Refused(r) => panic("refused: {r.reason}"),
+    }
+    // Another format: refused, the sockets still read, so the listener's taken and the rest closed.
+    var other = s.to_blob()
+    let at: usize = 1 + 15 + 3
+    other[at] = 0x7F
+    match from_blob(other) {
+        Received.Refused(r) => check("{r.reason.contains("format {FORMAT}")} {r.listener} {r.port} {r.sockets}", "true 5 25565 [11, 12]", "another format"),
+        Received.Handed(_) => panic("another format was taken"),
+    }
+    match from_blob("not a handoff".to_bytes()) {
+        Received.Refused(r) => check("{r.reason} {r.listener} {r.sockets.len()}", "the handoff isn't one -1 0", "no handoff"),
+        Received.Handed(_) => panic("garbage was taken"),
+    }
+    var cut = s.to_blob()
+    cut.truncate(cut.len() - 10)
+    match from_blob(cut) {
+        Received.Refused(r) => check("{r.reason.starts_with("the handoff doesn't read")} {r.sockets}", "true [11, 12]", "a cut handoff"),
+        Received.Handed(_) => panic("a cut handoff was taken"),
+    }
+}
+
+// What a client encodes, as it'd go on the wire, decoded by `d` as it arrives.
+fn through(d: mut Decoder, bytes: List<u8>) -> List<List<u8>> {
+    d.push(bytes)
+    var out = List<List<u8>>()
+    while let p = d.next()! {
+        out.push(p)
+    }
+    return out
+}
+
+fn streams() {
+    let secret = random_bytes(16)
+    // The server's side of a connection, encrypted and compressed, and the client's.
+    var server_in = Decoder.new()
+    var server_out = Encoder.new()
+    var client_in = Decoder.new()
+    var client_out = Encoder.new()
+    server_in.start_encryption(secret.copy())
+    server_out.start_encryption(secret.copy())
+    client_in.start_encryption(secret.copy())
+    client_out.start_encryption(secret.copy())
+    server_in.start_compression(64)
+    server_out.start_compression(64)
+    client_in.start_compression(64)
+    client_out.start_compression(64)
+    let big: List<u8> = [3; 300]
+    // Some each way, then half a packet from the client, which arrives before the handoff.
+    _ = through(mut server_in, client_out.encode([1, 2, 3])!)
+    _ = through(mut client_in, server_out.encode(big.copy())!)
+    let next = client_out.encode([9, 8, 7, 6, 5])!
+    let half = next.len() / 2
+    _ = through(mut server_in, next[..half])
+    // Handed over: the rest of that packet, then more, reach the new decoder, and what the new
+    // encoder sends reaches the client, which never knew.
+    var carried_in = Decoder.from_handed(server_in.handed()) ?? panic("the decoder doesn't read back")
+    var carried_out = Encoder.from_handed(server_out.handed()) ?? panic("the encoder doesn't read back")
+    var got = through(mut carried_in, next[half..])
+    for p in through(mut carried_in, client_out.encode(big.copy())!) {
+        got.push(p.copy())
+    }
+    check("{got.len()} {got[0]} {got[1].len()}", "2 [9, 8, 7, 6, 5] 300", "what the client sent across the handoff")
+    let back = through(mut client_in, carried_out.encode([4, 4, 4])!)
+    check("{back}", "[[4, 4, 4]]", "what the new process sent")
+    // A connection that isn't encrypted carries on as it was.
+    var plain = Decoder.new()
+    plain.push([3, 0, 1])
+    var plain_carried = Decoder.from_handed(plain.handed()) ?? panic("a plain decoder doesn't read back")
+    plain_carried.push([2])
+    check("{plain_carried.next()!}", "some([0, 1, 2])", "a plain stream")
+    check("{Decoder.from_handed([1, 2]) == none} {Encoder.from_handed([]) == none}", "true true", "bytes that aren't a codec")
+}
+
+fn chat() {
+    var chain = Chain.start()
+    check("{Chain.from_handed(chain.handed()) != none}", "true", "a chain")
+    chain.set_broken()
+    check("{Chain.from_handed(chain.handed())?.handed() == some(chain.handed())}", "true", "a broken chain")
+    var window = LastSeenValidator.new()
+    let a = MessageSignature { bytes: [1; 256] }
+    let b = MessageSignature { bytes: [2; 256] }
+    window.add_pending(a.copy())
+    window.add_pending(b.copy())
+    let window_back = LastSeenValidator.from_handed(window.handed()) ?? panic("the window doesn't read back")
+    check("{window_back.tracked_count()} {window_back.handed() == window.handed()}", "22 true", "a window")
+    var cache = SignatureCache()
+    cache.push([a.copy()], some(b.copy()))
+    let cache_back = SignatureCache.from_handed(cache.handed()) ?? panic("the cache doesn't read back")
+    check("{cache_back.find(a)} {cache_back.find(b)} {cache_back.find(MessageSignature { bytes: [3; 256] })}", "1 0 -1", "a signature cache")
+    check("{SignatureCache.from_handed([5]) == none}", "true", "a cache too long")
+}
+
+fn chunks() {
+    // A view nothing of which is sent yet: carried on, each chunk waits, the near ones among the
+    // chunks ready.
+    var sender = ChunkSender.with_rate(64, 1.0f32, 1.0f32)
+    sender.move_to(ChunkPos { x: 3, z: -2 }, 4)
+    sender.mark_all()
+    let fresh = ChunkSender.with_rate(32, 2.0f32, 1.0f32)
+    let waiting = fresh.carried(sender.handed(), AllReady {}) ?? panic("the sender doesn't read back")
+    let (cx, cz, view) = waiting.placed()
+    check("{cx} {cz} {view} {waiting.has(ChunkPos { x: 4, z: -2 })} {waiting.waiting(ChunkPos { x: 4, z: -2 })} {waiting.is_pending(ChunkPos { x: 4, z: -2 })}", "3 -2 4 false true true", "a view to send")
+    // Then all of it sent, batch by batch, as the client acks each: carried on, the client has
+    // every chunk, and none waits.
+    var spiral = Spiral()
+    spiral.fit(4)
+    var world = AllReady {}
+    sender.moved(ChunkPos { x: 0, z: 0 }, -1, world)
+    for _ in 0..200 {
+        _ = sender.next_batch(mut spiral, mut world)
+        sender.batch_received(64.0f32)
+    }
+    let sent = fresh.carried(sender.handed(), AllReady {}) ?? panic("the sender doesn't read back")
+    var all = true
+    for c in sent.view_chunks() {
+        if not sent.has(c) or sent.waiting(c) or sent.is_pending(c) {
+            all = false
+        }
+    }
+    check("{sent.view_chunks().len()} {all}", "117 true", "a view sent")
+    check("{fresh.carried([1, 2, 3], AllReady {}) == none}", "true", "bytes that aren't a sender")
+}
+
+fn contract() {
+    let a = "protocol=1\nregistries and tags=aa\nrecipes=bb\n".to_bytes()
+    let b = "protocol=1\nregistries and tags=ab\nrecipes=bb\nlogin settings=cc\n".to_bytes()
+    check("{contract_differs(a.copy(), a.copy()) == none} {contract_differs(a.copy(), b.copy()) ?? String()}", "true registries and tags, login settings", "the contract")
+    // Each change applied as its tier has it: a new view distance in game, so nothing's configured
+    // again, and said as it was and is; a part this build doesn't know, as another build's, and
+    // changed registries are configured again; online mode is kept.
+    let old = "protocol=1\nview distance=10\nonline mode=true\nregistries=aaaa\n".to_bytes()
+    let viewed = "protocol=1\nview distance=32\nonline mode=true\nregistries=aaaa\n".to_bytes()
+    check("{contract_changes(old.copy(), viewed.copy())} {needs_configuring(contract_changes(old.copy(), viewed.copy()))} {contract_detail(old.copy(), viewed.copy())}", "[view distance] false [view distance 10 to 32]", "a view distance change")
+    let packed = "protocol=1\nview distance=10\nonline mode=false\nregistries=bbbb\nnew part=x\n".to_bytes()
+    check("{needs_configuring(contract_changes(old.copy(), packed.copy()))} {change_tier(String("online mode")) == Tier.Kept} {change_tier(String("new part")) == Tier.Configure} {change_tier(String("tags")) == Tier.Game}", "true true true true", "the tiers")
+}
+
+fn holder() {
+    var buf = "signal terminate\nsignal user2\nsignal nothing\nsignal hang".to_bytes()
+    let got = holder_signals(mut buf)
+    check("{got.len()} {got[0] == Signal.Terminate} {got[1] == Signal.User2} {String.from_utf8(buf.copy()) ?? String()}", "2 true true signal hang", "a holder's signals")
+    check(String.from_utf8(exit_line(3)) ?? String(), "exit 3\n", "the exit line")
+}
+
+fn main() {
+    blob()
+    streams()
+    chat()
+    chunks()
+    contract()
+    holder()
+    println("ok")
+}

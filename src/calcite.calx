@@ -80,6 +80,9 @@ import server.eula.{EULA_LINK, read_eula}
 import server.options.{HELP, Options, parse, split}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
+import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, program_path, receive}
+import server.handoff.{hold}
+import server.commands.{RestartAsk}
 import server.status.{ServerStatus, check_icon}
 import server.crash.{CrashReport, ReportKind, crash_file}
 import server.watchdog.{Watch, Watchdog}
@@ -91,10 +94,10 @@ import std.fs.{absolute, append, is_file, make_dir_all, read, write}
 import std.net.{Net, Event, NetError, Udp, Waker}
 import std.term.{cooked, raw}
 import std.process.{processors}
-import std.signal.{handle, take}
-import std.thread.{Task}
+import std.signal.{Signal, handle, take}
+import std.thread.{Task, sleep as thread_sleep}
 import std.time.{Instant, Timestamp}
-import storage.filefix.{fix_world}
+import storage.filefix.{fix_world, needs_file_fixing}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
@@ -243,6 +246,70 @@ struct Managing {
 // of its own that wakes the game's `Net` with its clients' requests. None where it can't start,
 // which is logged, as vanilla's start fails: a secret that isn't 40 letters and digits, a port
 // out of range, TLS, which Calcite can't serve, or an address it can't listen on.
+// Why the management server can't start with the settings `written`, as `start_management`
+// finds before it listens, or none: for a hot restart's program, which checks before it takes
+// the players, so the old server runs on rather than hand them to one that stops (CAL-909).
+fn management_problem(written: Properties) -> String? {
+    if not valid_secret(written.get(String("management-server-secret")) ?? String()) {
+        return some(String("the management server's secret isn't 40 letters and digits"))
+    }
+    let wanted = i32.parse(written.get(String("management-server-port")) ?? String("0")) ?? 0
+    if u16.try_from(wanted) == none {
+        return some("the management server's port {wanted} isn't from 0 to 65535")
+    }
+    if written.get(String("management-server-tls-enabled")) != some(String("false")) {
+        return some(String("the management server has TLS on, which Calcite can't serve yet"))
+    }
+    return none
+}
+
+// Reads the console from now on, on a thread of its own, sending what's typed to `to`. The
+// dashboard set in `dashboard` reads it a key at a time instead, on a terminal it can draw on, and
+// is drawn from here on, so the log's other threads draw through it too. Whether it's drawn.
+fn start_console(n: Net, dashboard: String, to: own Sender<ConsoleInput>, start: Instant, out: mut Log) -> bool {
+    if let place = place_of(dashboard) {
+        if unsafe { can_draw() } and raw() {
+            match n.waker() {
+                ok(waker) => {
+                    unsafe { out.draw(place, start, to, waker) }
+                    return true
+                },
+                err(_) => cooked(),
+            }
+        }
+    }
+    match n.waker() {
+        ok(waker) => _ = unsafe { Thread.spawn(ConsoleReader { to: to, waker: waker }) },
+        err(e) => out.log("ServerMain", Level.Warn, "Failed to read the console: {bind_error(e)}"),
+    }
+    return false
+}
+
+// Waits, up to 5 seconds, until `host` and `port` can be listened on, as a hot restart's
+// program does for the ports the old server listened on (CAL-909). Port 0, any port, needs no
+// wait.
+fn wait_for_port(host: String, port: u16) {
+    if port == 0 {
+        return
+    }
+    let began = unsafe { Instant.now() }
+    loop {
+        let probe = match Net.new() {
+            ok(n) => n,
+            err(_) => return,
+        }
+        let free = match probe.listen(host.copy(), port) {
+            ok(_) => true,
+            err(_) => false,
+        }
+        probe.free()
+        if free or unsafe { Instant.now() }.nanos_since(began) >= 5000000000 {
+            return
+        }
+        unsafe { thread_sleep(20000000) }
+    }
+}
+
 fn start_management(written: Properties, game: Net, out: mut Log) -> Managing? {
     let secret = written.get(String("management-server-secret")) ?? String()
     if not valid_secret(secret) {
@@ -316,7 +383,7 @@ fn start_management(written: Properties, game: Net, out: mut Log) -> Managing? {
     let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
     let origins = origins_of(written.get(String("management-server-allowed-origins")) ?? String())
     let threads = usize(unsafe { processors() }) * 2
-    let thread = unsafe { Thread.spawn(Management { net: n, secret: secret, origins: origins, heartbeat: heartbeat, log: out.share(), jobs: jobs.sender(), game: game_waker, told: told, threads: threads }) }
+    let thread = unsafe { Thread.spawn(Management { net: n, secret: secret, origins: origins, heartbeat: heartbeat, log: out.share(), jobs: jobs.sender(), game: game_waker, told: told, threads: threads, port: bound }) }
     return some(Managing { thread: thread, jobs: jobs, to: to, waker: waker })
 }
 
@@ -1261,8 +1328,16 @@ fn main() ! String {
     // Calcite's own options, and the rest, which are vanilla's (CAL-507).
     let parts = split(args())
     let arguments = parts.calcite
+    // The holder a hot restart leaves in the server's place, which opens no log (CAL-909).
+    if let fd = flag(arguments, "--hold") {
+        hold(i64.parse(fd) ?? -1)
+    }
     let replaying = flag(arguments, "--replay")
-    var out = if replaying == none { unsafe { Log.open("logs", started) } } else { Log.console() }
+    // A hot restart's new process goes on in the old server's latest.log, which it doesn't archive
+    // as a start archives one left from before: one run to the players is one log, and a new
+    // process that fails leaves it whole (CAL-909).
+    let log_from = if flag(arguments, "--handoff") == none { started } else { Timestamp { unix_ms: 0 } }
+    var out = if replaying == none { unsafe { Log.open("logs", log_from) } } else { Log.console() }
     let failed: String? = match serve(arguments, parts.vanilla, replaying, mut out) {
         ok => none,
         err(e) => some(e),
@@ -1448,6 +1523,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // Everything from outside goes through the link (D21): the network's, or the input log's
     // when replaying, with no network.
     let start = unsafe { Instant.now() }
+    // What a hot restart needs, and in a program one started, its handoff (CAL-909).
+    let holder_fd = i64.parse(flag(arguments, "--holder") ?? String("-1")) ?? -1
+    var restarter = Restarter.new(program_path(flag(arguments, "--program")), args(), holder_fd)
+    var adoption: Adoption? = none
     var net: Net? = none
     var recorder: Sender<List<u8>>? = none
     var recorder_thread: Thread? = none
@@ -1468,29 +1547,28 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // stop the server as `stop` does, as vanilla's shutdown hook halts it, from here on: one
         // that comes before the loop runs waits for it (CAL-571).
         handle()
+        // And SIGUSR2, a hot restart (CAL-909).
+        handle([Signal.User2])
         if let err(e) = n.wake_on_signal() {
             out.log("ServerMain", Level.Warn, "Failed to handle stop signals: {bind_error(e)}")
         }
-        // Vanilla reads the console on a thread of its own from the start, and runs what's typed
-        // once its loop runs. The dashboard reads it a key at a time instead, on a terminal it can
-        // draw on, and is drawn from here on, so the log's other threads draw through it too.
-        var drawing = false
-        if let place = place_of(config.console_dashboard) {
-            if unsafe { can_draw() } and raw() {
-                match n.waker() {
-                    ok(waker) => {
-                        unsafe { out.draw(place, start, typed.sender(), waker) }
-                        drawing = true
-                    },
-                    err(_) => cooked(),
-                }
+        // A program a hot restart started takes the handoff first, as the old server sends it at
+        // once (CAL-909).
+        if let fd = flag(arguments, "--handoff") {
+            adoption = receive(i64.parse(fd) ?? -1, holder_fd)
+            if adoption == none {
+                out.log("ServerMain", Level.Error, "Failed to start the minecraft server: there's no handoff to take on the control channel")
+                return
             }
         }
-        if not drawing {
-            match n.waker() {
-                ok(waker) => _ = unsafe { Thread.spawn(ConsoleReader { to: typed.sender(), waker: waker }) },
-                err(e) => out.log("ServerMain", Level.Warn, "Failed to read the console: {bind_error(e)}"),
-            }
+        // Vanilla reads the console on a thread of its own from the start, and runs what's typed
+        // once its loop runs. A hot restart's program starts reading it once the old server, which
+        // reads it till then and passes on what's typed, has gone: two reading it at once would
+        // each take parts of lines (CAL-909).
+        if adoption == none {
+            _ = start_console(n, config.console_dashboard.copy(), typed.sender(), start, mut out)
+        } else {
+            restarter.console_later(config.console_dashboard.copy())
         }
         made = some(if config.record_inputs { record_link(n, mut recorder, mut recorder_thread, mut out) } else { Link.live(n) })
         net = some(n)
@@ -1516,7 +1594,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // replay has the requests its clients sent in its log instead.
     let managed = written.get(String("management-server-enabled")) == some(String("true"))
     var management: Managing? = none
-    if managed and replaying == none {
+    // A hot restart's program starts it once the old server, which has its port, has gone
+    // (CAL-909).
+    if managed and replaying == none and adoption == none {
         if let n = net {
             let started = start_management(written, n, mut out) else return
             management = some(started)
@@ -1557,18 +1637,29 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var found = FileRead.Absent
     // Why the server stops before it reads the world: the line vanilla logs, and its level.
     var stop: (Level, String)? = none
+    // A hot restart's program refuses a world it would upgrade on disk, which the old server, as
+    // it may yet run on, still has open, before it touches it (CAL-909).
+    let adopting = match adoption {
+        some(_) => true,
+        none => false,
+    }
     if let held = folder.take() {
         var f = held
         if f.has_level() {
             let now = unsafe { Timestamp.now() }
             found = match f.load_level(now.date_time(unsafe { now.local_offset() }), mut level_lines) {
                 some(data) => match openable(data) {
-                    ok(Openable.Yes) => match fix_world(mut f, data, now.unix_ms, mut level_lines) {
-                        ok(fixed) => FileRead.Read(fixed),
-                        err(message) => {
-                            stop = some((Level.Error, "Failed to start the minecraft server: {message}"))
-                            FileRead.Absent
-                        },
+                    ok(Openable.Yes) => if adopting and needs_file_fixing(data) {
+                        stop = some((Level.Error, String("This build would upgrade the world's files, which the old server still has open: stop the server and start this build to upgrade them")))
+                        FileRead.Absent
+                    } else {
+                        match fix_world(mut f, data, now.unix_ms, mut level_lines) {
+                            ok(fixed) => FileRead.Read(fixed),
+                            err(message) => {
+                                stop = some((Level.Error, "Failed to start the minecraft server: {message}"))
+                                FileRead.Absent
+                            },
+                        }
                     },
                     ok(Openable.Old) => {
                         stop = some((Level.Info, String("This world must be opened in an older version (like 1.6.4) to be safely converted")))
@@ -1592,6 +1683,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         let (level, line) = s
         for e in level_lines {
             main_log(mut out, e)
+        }
+        // A hot restart's old server runs on, told why.
+        if let a = adoption.take() {
+            a.give_up(line.copy())
         }
         out.log("ServerMain", level, line)
         return
@@ -1835,6 +1930,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         velocity_secret: if config.velocity_forwarding { some(config.velocity_secret.copy()) } else { none },
         rate_limit: props.rate_limit,
         login_throttle: config.login_throttle,
+        restart_transfer_address: config.restart_transfer_address.copy(),
     }
     // Vanilla makes the key pair here, before it listens. Calcite starts making it, and lets the
     // first online login wait for it. A replay has the recording's.
@@ -1866,6 +1962,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     let world_kind = language.get_or_default("generator.minecraft.{preset}", String(preset))
     var network = Network.new(link, status_info(props, none), settings, language, services, keys, configuration, world)
+    network.set_restart_into_from_rcon(config.restart_into_from_rcon)
+    // A hot restart's program goes on counting entity IDs from the old server's, before anything's
+    // loaded, so no ID a client knows is given again (CAL-909).
+    if let a = adoption {
+        if let s = a.handed() {
+            network.continue_counts(s)
+        }
+    }
     var players: PlayerFiles? = none
     if let f = folder {
         players = some(PlayerFiles.open(f))
@@ -1904,6 +2008,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     if let base = parse_seed(config.level_random_seed) {
         network.seed_entities(base)
         network.save_by_ticks()
+    } else {
+        network.seed_entities_at_random()
     }
     if let text = flag(arguments, "--rng-reseed") {
         let parts = text.split(",")
@@ -1965,15 +2071,23 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         failed_to_start(mut out)
         return
     }
-    match network.listen(props.server_ip, port) {
-        ok(_) => {},
-        err(e) => {
-            say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on {place}: {bind_words(e)}"))
-            say(mut out, Level.Warn, "The exception was: {bind_error(e)}", Look.Quiet)
-            say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
-            failed_to_start(mut out)
-            return
-        },
+    // A hot restart's program takes the old server's listening socket over instead, once it lets go
+    // (CAL-909).
+    restarter.port = port
+    if adoption == none {
+        match network.listen(props.server_ip, port) {
+            ok(bound) => {
+                restarter.port = bound
+                network.set_listen_port(bound)
+            },
+            err(e) => {
+                say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on {place}: {bind_words(e)}"))
+                say(mut out, Level.Warn, "The exception was: {bind_error(e)}", Look.Quiet)
+                say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
+                failed_to_start(mut out)
+                return
+            },
+        }
     }
     if config.velocity_forwarding {
         say(mut out, Level.Info, "Velocity modern forwarding is on: players are let in only through the Velocity proxy, which authenticates them", Look.Quiet)
@@ -2067,6 +2181,63 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     let took = unsafe { Instant.now() }.nanos_since(start)
     say(mut out, Level.Info, "Done ({seconds(took - level_from)})! For help, type \"help\"", Look.Quiet)
+    // A hot restart's program: the players readied and taken over, then the management server,
+    // whose port the old one freed as it said go (CAL-909).
+    if let a = adoption.take() {
+        var taking = a
+        // Settings the management server can't start with fail the restart before the players
+        // are taken, as the old server, whose own runs, carries on.
+        let unmanageable = if managed { management_problem(written) } else { none }
+        restarter.port = taking.port()
+        if let n = net {
+            let listening = taking.take_over(n, mut network, start, i64(config.restart_timeout) * 1000, config.restart_messages, unmanageable, props.server_ip.copy(), restarter.test_once(), mut out)
+            if listening != 0 {
+                restarter.port = listening
+            }
+            // server-port changed: the players here keep their connections, and what connects
+            // from now on comes to the new port, as a start would listen there.
+            let wanted = u16.try_from(props.server_port) ?? 0
+            if listening != 0 and wanted != 0 and wanted != listening {
+                match network.listen(props.server_ip.copy(), wanted) {
+                    ok(bound) => {
+                        network.stop_listening_on(listening)
+                        restarter.port = bound
+                        network.set_listen_port(bound)
+                        say(mut out, Level.Info, "server-port changed: listening on {bound} from now on, where it was {listening}", Look.Plain)
+                    },
+                    err(e) => say(mut out, Level.Warn, "server-port changed to {wanted}, which can't be listened on ({bind_words(e)}), so the server stays on {listening}", Look.Plain),
+                }
+            }
+        }
+        // The control channel, which the server's loop says `running` on once it has run a while,
+        // which lets the old server go.
+        restarter.took_over_with(taking.into_control(), unsafe { Instant.now() })
+        // The old server's management and RCON listeners close as it says go, a moment before
+        // this program listens there, so they're waited for.
+        if managed {
+            let management_host = written.get(String("management-server-host")) ?? String("localhost")
+            let management_port = u16.try_from(i32.parse(written.get(String("management-server-port")) ?? String("0")) ?? 0) ?? 0
+            wait_for_port(if management_host.to_lower_root() == "localhost" { String("127.0.0.1") } else { management_host.copy() }, management_port)
+        }
+        if props.enable_rcon {
+            wait_for_port(props.server_ip.copy(), u16.try_from(props.rcon_port) ?? 0)
+        }
+        if managed and replaying == none {
+            if let n = net {
+                // The players are this server's now: one that can't start it runs on without it.
+                match start_management(written, n, mut out) {
+                    some(started) => {
+                        let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
+                        let hide = written.get(String("hide-online-players")) == some(String("true"))
+                        let range = i32.parse(written.get(String("entity-broadcast-range-percentage")) ?? String("100")) ?? 100
+                        network.set_management(some(started.to.copy()), some(started.waker), heartbeat, hide, range, props.gamemode)
+                        management = some(started)
+                    },
+                    none => out.log("ServerMain", Level.Error, String("The management server didn't start after the restart, so the server runs on without it")),
+                }
+            }
+        }
+    }
     // Then the query and RCON listeners, as `initServer` starts them once it's done (CAL-508).
     // A replay has neither.
     var query: Query? = none
@@ -2085,6 +2256,11 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                 err(_) => say(mut out, Level.Warn, "Unable to initialise RCON on {props.server_ip}:{props.rcon_port}", Look.Plain),
             }
         }
+        // Where they are, for a hot restart that takes the server back after it stopped them
+        // (CAL-909).
+        let rcon_place = if props.enable_rcon { some(RconPlace { ip: props.server_ip.copy(), port: props.rcon_port, password: props.rcon_password.copy() }) } else { none }
+        let query_place = if props.enable_query { some(QueryPlace { ip: props.server_ip.copy(), port: props.query_port, info: QueryInfo { server_name: props.motd.copy(), world_name: level_id.copy(), max_players: props.max_players, server_port: props.server_port, host_ip: String(), version: game_version() } }) } else { none }
+        restarter.listeners(rcon_place, query_place)
     }
     // Then everything's saved, as `initServer` ends, so what was made afresh is written from
     // the start (CAL-170).
@@ -2128,7 +2304,18 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         management_thread = some(t)
         jobs = some(j)
     }
-    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut out)
+    // The world's lock is the restarter's while the server runs, as a hot restart hands it on
+    // (CAL-909), and its holder, where there is one, hears its signals.
+    restarter.folder = folder.take()
+    restarter.watch_holder(net!)
+    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut restarter, mut out)
+    // A hot restart's program that stops while the old server waits to see it run tells it so, so
+    // it lets go rather than take the server back (CAL-909).
+    restarter.say_stopping()
+    // Connections a restart by transfer sent on and whose clients haven't closed yet are closed,
+    // what they sent read off first, so they close rather than reset (CAL-910).
+    network.see_off_now()
+    folder = restarter.folder.take()
     // The last of the input log is written before the server ends.
     recorder = none
     if let t = recorder_thread.take() {
@@ -2155,6 +2342,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         network.close_management()
         t.join()
     }
+    // The holder, where one holds the server's place, ends with it (CAL-909).
+    restarter.say_exit(net!, 0)
 }
 
 // Runs RCON's commands that came, one at a time, between ticks, as vanilla's server thread runs
@@ -2348,11 +2537,11 @@ const DRAIN_NS: u64 = 3000000000
 // for the bar and the benchmark alone: nothing the server does depends on them. With
 // `--rng-tape FILE`, what the levels' randoms drew is written to the file as it ends (D312), and
 // with `--entity-trace FILE`, each mob's state as each of its ticks was done (CAL-159).
-fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, out: mut Log) {
+fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, restarter: mut Restarter, out: mut Log) {
     var console = typed
     var rpc_jobs = jobs
     var bar = dashboard
-    let timed = match bar {
+    var timed = match bar {
         some(_) => true,
         none => tick_times != none,
     }
@@ -2393,11 +2582,31 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             wait = 10
         }
         net.poll(wait, mut events)
+        // A hot restart's program says it's running once it has run a while, and takes a stop signal
+        // the old server had (CAL-909).
+        let handed_input = restarter.probation(mut out)
+        // Once the old server's gone, a hot restart's program reads the console itself.
+        if let setting = restarter.console_to_start() {
+            if start_console(net, setting, console.sender(), start, mut out) and bar == none {
+                bar = out.dashboard()
+                timed = true
+            }
+        }
         // Every stop signal that came is taken, so one that comes while the server is stopping
-        // waits for nothing and changes nothing: the saves run to their end (CAL-571).
+        // waits for nothing and changes nothing: the saves run to their end (CAL-571). SIGUSR2
+        // asks for a hot restart, and the holder in the server's place passes its own on
+        // (CAL-909).
         var signalled = false
-        while let _ = take() {
-            signalled = true
+        var signals = restarter.take_signals()
+        while let s = take() {
+            signals.push(s)
+        }
+        for s in signals {
+            if s == Signal.User2 {
+                network.ask_restart(RestartAsk.Here)
+            } else if s != Signal.User1 {
+                signalled = true
+            }
         }
         let now = unsafe { Instant.now() }.nanos_since(start)
         network.set_clock(unsafe { Timestamp.now() })
@@ -2407,11 +2616,20 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     continue
                 }
             }
+            if restarter.takes(net, e) {
+                continue
+            }
             _ = network.handle(e, now)
         }
         var ticked = false
         if not network.stopping() {
             serve_rcon(mut rcon, mut network)
+            for input in handed_input {
+                match input {
+                    ConsoleInput.Line(line) => network.command(line.copy()),
+                    ConsoleInput.Halt => network.halt(),
+                }
+            }
             while let input = console.next() {
                 match input {
                     ConsoleInput.Line(line) => network.command(line),
@@ -2432,6 +2650,22 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 rpc_jobs = some(queue)
             }
             network.management_turn()
+            // A hot restart asked for runs between ticks, the watchdog told it's no stuck tick; where
+            // the server runs on after it, its next tick's a tick from then (CAL-909). One asked for
+            // while this server is still the new process of the last, and the old one is still there
+            // to take it back, waits till the old one's gone.
+            if not restarter.can_restart() {
+                // Kept asked for.
+            } else if let ask = network.take_restart() {
+                if let w = watch.take() {
+                    var s = w
+                    s.send(Watch.Next(now + 120000000000, f32.nearest(network.tick_nanos()) / 1000000.0f32))
+                    watch = some(s)
+                }
+                restarter.restart(ask, net, mut network, mut rcon, mut query, start, mut console, mut out)
+                next = unsafe { Instant.now() }.nanos_since(start) + network.tick_nanos()
+                last_warning = next
+            }
             // With `rig-gate`, a due tick waits till the levels' chunk work is done, up to a cap,
             // and each player's client has said it's read the time packets and chunk batches' ends
             // it was sent (CAL-501, CAL-539).

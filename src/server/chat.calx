@@ -8,8 +8,8 @@ module server.chat
 
 import chat.component.{Component}
 import java.uuid.{Uuid}
-import protocol.chat.{ChatSession, FilterMask, LastSeenUpdate, MessageSignature, PackedSignature}
-import protocol.wire.{Writer}
+import protocol.chat.{ChatSession, FilterMask, LastSeenUpdate, MessageSignature, PackedSignature, SIGNATURE_BYTES}
+import protocol.wire.{DecodeError, Reader, Writer}
 import server.log.{Entry}
 import std.crypto.{RsaPublicKey}
 import std.hash.{Algorithm}
@@ -181,6 +181,41 @@ impl Chain {
     pub fn set_broken(mut self) {
         self.next = none
     }
+
+    /// Where the chain is, for a new process to carry it on in a hot restart (CAL-909).
+    pub fn handed(self) -> List<u8> {
+        var w = Writer.new()
+        match self.next {
+            some(n) => {
+                w.bool(true)
+                w.i32(n)
+            },
+            none => w.bool(false),
+        }
+        w.i64(self.last_time_stamp)
+        return w.into_bytes()
+    }
+
+    /// The chain `handed` gave, or none where the bytes don't read.
+    pub fn from_handed(bytes: own List<u8>) -> Chain? {
+        var r = Reader.new(bytes)
+        let linked = match r.bool() {
+            ok(b) => b,
+            err(_) => return none,
+        }
+        var next: i32? = none
+        if linked {
+            next = match r.i32() {
+                ok(n) => some(n),
+                err(_) => return none,
+            }
+        }
+        let stamp = match r.i64() {
+            ok(t) => t,
+            err(_) => return none,
+        }
+        return some(Chain { next: next, last_time_stamp: stamp })
+    }
 }
 
 /// The signatures a client keeps of the signed messages it was sent, as both sides' vanilla
@@ -240,6 +275,37 @@ impl SignatureCache {
             }
             i += 1
         }
+    }
+
+    /// The signatures kept, in their order, for a new process to keep on in a hot restart, as the
+    /// client keeps them (CAL-909).
+    pub fn handed(self) -> List<u8> {
+        var w = Writer.new()
+        w.varint(i32.wrap(self.entries.len()))
+        for e in self.entries {
+            w.raw(e.bytes)
+        }
+        return w.into_bytes()
+    }
+
+    /// The cache `handed` gave, or none where the bytes don't read.
+    pub fn from_handed(bytes: own List<u8>) -> SignatureCache? {
+        var r = Reader.new(bytes)
+        let n = match r.varint() {
+            ok(n) => n,
+            err(_) => return none,
+        }
+        if n < 0 or usize.wrap(n) > SIGNATURE_CACHE {
+            return none
+        }
+        var entries = List<MessageSignature>()
+        for _ in 0..n {
+            match r.bytes(SIGNATURE_BYTES) {
+                ok(b) => entries.push(MessageSignature { bytes: b }),
+                err(_) => return none,
+            }
+        }
+        return some(SignatureCache { entries: entries })
     }
 }
 
@@ -347,6 +413,39 @@ impl LastSeenValidator {
         return self.tracked.len()
     }
 
+    /// The window and the messages after it, and the last sent, for a new process to carry on in
+    /// a hot restart, as the client counts them (CAL-909).
+    pub fn handed(self) -> List<u8> {
+        var w = Writer.new()
+        w.varint(i32.wrap(self.tracked.len()))
+        for i in 0..self.tracked.len() {
+            match self.tracked[i] {
+                some(t) => {
+                    w.u8(if t.pending { 2 } else { 1 })
+                    w.raw(t.signature.bytes)
+                },
+                none => w.u8(0),
+            }
+        }
+        match self.last_pending {
+            some(s) => {
+                w.bool(true)
+                w.raw(s.bytes)
+            },
+            none => w.bool(false),
+        }
+        return w.into_bytes()
+    }
+
+    /// The window `handed` gave, or none where the bytes don't read.
+    pub fn from_handed(bytes: own List<u8>) -> LastSeenValidator? {
+        var r = Reader.new(bytes)
+        return match handed_window(mut r) {
+            ok(v) => some(v),
+            err(_) => none,
+        }
+    }
+
     /// Moves the window on by `offset` messages, as vanilla's `applyOffset`, or says why it
     /// can't: it can't go back, nor past the last message sent.
     pub fn apply_offset(mut self, offset: i32) ! String {
@@ -401,6 +500,28 @@ impl LastSeenValidator {
         }
         return seen
     }
+}
+
+// What `LastSeenValidator.handed` wrote (CAL-909).
+fn handed_window(r: mut Reader) -> LastSeenValidator ! DecodeError {
+    let n = try r.varint()
+    if n < 0 or n > 65536 {
+        fail DecodeError { message: "a last-seen window of {n}" }
+    }
+    var tracked = Deque<Tracked?>()
+    for _ in 0..n {
+        let kind = try r.u8()
+        if kind == 0 {
+            tracked.push_last(none)
+        } else {
+            tracked.push_last(some(Tracked { signature: MessageSignature { bytes: try r.bytes(SIGNATURE_BYTES) }, pending: kind == 2 }))
+        }
+    }
+    var last: MessageSignature? = none
+    if try r.bool() {
+        last = some(MessageSignature { bytes: try r.bytes(SIGNATURE_BYTES) })
+    }
+    return LastSeenValidator { tracked: tracked, last_pending: last }
 }
 
 // Whether the update's bit `i` is set, the first in the low bit of its first byte.

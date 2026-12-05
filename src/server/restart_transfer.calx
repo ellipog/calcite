@@ -1,0 +1,587 @@
+/// The `calcite:restart` cookie of a restart by transfer (CAL-910). A restart that can't hand its
+/// players' connections to the new process sends each player back to the server with vanilla's
+/// transfer packet, after a `store_cookie` holding a token: who they are, when it was made and
+/// till when it's good, a nonce, and where they were. The token is signed with HMAC-SHA256 under a
+/// secret only this server's user can read, kept in `calcite-restart.secret` in the server's
+/// folder, made the first time a restart needs it. As the player comes back, the login asks for
+/// the cookie, and a token that's good for their profile has them join quietly, where they were.
+///
+/// A token is bytes: its version, 1; the player's UUID; when it was made and when it runs out, in
+/// milliseconds since 1970; its nonce, 16 bytes; what follows, 1 where the player was in the world
+/// and 3 where they rode something too, 0 where they weren't yet; then, for a player in the world,
+/// their dimension's ID, their place and look, and the UUID of what they sat on; and last the
+/// HMAC-SHA256 of all that before it, with `calcite:restart/1` and a line end put first.
+module server.restart_transfer
+
+import chat.component.{Component}
+import java.uuid.{Uuid}
+import protocol.wire.{DecodeError, Reader, Writer}
+import std.crypto.{compare_digest, random_bytes}
+import std.fs.{File, FsError, Kind, create_new, kind, metadata, read, remove_file, separator}
+import std.hash.{hmac_sha256}
+import std.net.{Event, Net}
+import std.time.{Instant}
+
+/// The cookie's key.
+pub const COOKIE_KEY: str = "calcite:restart"
+/// How long a token is good for once it's made, in milliseconds.
+pub const LIFETIME_MS: i64 = 60000
+/// How far past this server's clock a token's making may be, for the clocks of two machines.
+pub const SKEW_MS: i64 = 5000
+/// The secret's file, in the server's folder.
+pub const SECRET_FILE: str = "calcite-restart.secret"
+/// How many bytes a nonce is.
+pub const NONCE_LEN: usize = 16
+/// How many bytes the secret is.
+pub const SECRET_LEN: usize = 32
+/// The most a cookie holds, `ClientboundStoreCookiePacket`'s `MAX_PAYLOAD_SIZE`, 5 KiB.
+pub const MOST_COOKIE: usize = 5120
+
+const MAC_LEN: usize = 32
+const VERSION: u8 = 1
+// What the MAC covers before the token, so the secret signs nothing else the same way.
+const LABEL: str = "calcite:restart/1\n"
+// The longest dimension ID a token holds, as an identifier's longest.
+const MOST_DIMENSION: i32 = 32767
+const IN_WORLD: u8 = 1
+const RIDING: u8 = 2
+
+/// What a player who can't be sent back is told, and one logging in as the server restarts.
+pub const RESTARTING: str = "The server is restarting. Join again in a moment."
+
+/// Where a player was as the server restarted, and what they sat on.
+pub struct Place {
+    pub dimension: String
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub y_rot: f32
+    pub x_rot: f32
+    pub vehicle: Uuid?
+}
+
+impl Place {
+    pub fn copy(self) -> Place {
+        return Place { dimension: self.dimension.copy(), x: self.x, y: self.y, z: self.z, y_rot: self.y_rot, x_rot: self.x_rot, vehicle: self.vehicle }
+    }
+}
+
+/// What a token says.
+pub struct Token {
+    pub player: Uuid
+    pub issued_ms: i64
+    pub expires_ms: i64
+    pub nonce: List<u8>
+    /// Where they were, for a player in the world; `none` for one who was still being configured.
+    pub place: Place?
+}
+
+impl Token {
+    pub fn copy(self) -> Token {
+        var place: Place? = none
+        if let p = self.place {
+            place = some(p.copy())
+        }
+        return Token { player: self.player, issued_ms: self.issued_ms, expires_ms: self.expires_ms, nonce: self.nonce.copy(), place: place }
+    }
+}
+
+/// Why a token was turned down.
+pub enum Rejection {
+    /// It isn't a token: too short, too long, or its fields don't read.
+    Malformed
+    /// It's a version this build doesn't read.
+    Version
+    /// Its MAC isn't the secret's for it: it was changed, or made with another secret.
+    Signature
+    /// It ran out.
+    Expired
+    /// It says it was made later than this server's clock allows for.
+    Early
+    /// It's another player's.
+    Player
+    /// It was used already.
+    Replayed
+}
+
+impl Rejection {
+    /// What the log says of it.
+    pub fn text(self) -> String {
+        return match self {
+            Rejection.Malformed => String("it isn't a restart token"),
+            Rejection.Version => String("it's a version this server doesn't read"),
+            Rejection.Signature => String("its signature doesn't match this server's secret"),
+            Rejection.Expired => String("it expired"),
+            Rejection.Early => String("it was made later than this server's clock allows"),
+            Rejection.Player => String("it was made for another player"),
+            Rejection.Replayed => String("it was used already"),
+        }
+    }
+
+    /// The rejection as one byte, for the link's record, and back.
+    pub fn code(self) -> u8 {
+        return match self {
+            Rejection.Malformed => 1,
+            Rejection.Version => 2,
+            Rejection.Signature => 3,
+            Rejection.Expired => 4,
+            Rejection.Early => 5,
+            Rejection.Player => 6,
+            Rejection.Replayed => 7,
+        }
+    }
+
+    pub fn of_code(code: u8) -> Rejection {
+        return match code {
+            2 => Rejection.Version,
+            3 => Rejection.Signature,
+            4 => Rejection.Expired,
+            5 => Rejection.Early,
+            6 => Rejection.Player,
+            7 => Rejection.Replayed,
+            _ => Rejection.Malformed,
+        }
+    }
+}
+
+/// A token made for `player` at `now_ms`, good for `LIFETIME_MS`, with `nonce` and `place`.
+pub fn token_for(player: Uuid, now_ms: i64, nonce: List<u8>, place: own Place?) -> Token {
+    return Token { player: player, issued_ms: now_ms, expires_ms: now_ms + LIFETIME_MS, nonce: nonce.copy(), place: place }
+}
+
+/// The token's bytes, signed with `secret`.
+pub fn seal(secret: List<u8>, t: Token) -> List<u8> {
+    var w = Writer.new()
+    w.u8(VERSION)
+    w.uuid(t.player)
+    w.i64(t.issued_ms)
+    w.i64(t.expires_ms)
+    w.raw(t.nonce)
+    match t.place {
+        some(p) => {
+            w.u8(if p.vehicle == none { IN_WORLD } else { IN_WORLD | RIDING })
+            w.string(p.dimension, MOST_DIMENSION)
+            w.f64(p.x)
+            w.f64(p.y)
+            w.f64(p.z)
+            w.f32(p.y_rot)
+            w.f32(p.x_rot)
+            if let v = p.vehicle {
+                w.uuid(v)
+            }
+        },
+        none => w.u8(0),
+    }
+    var body = w.into_bytes()
+    let mac = mac_of(secret, body)
+    for b in mac {
+        body.push(b)
+    }
+    return body
+}
+
+/// The token `bytes` say, where `secret` signed it and it's good at `now_ms`; else why not. Its
+/// player and nonce are the caller's to check.
+pub fn open(secret: List<u8>, bytes: List<u8>, now_ms: i64) -> Token ! Rejection {
+    // The version, a UUID, two times, a nonce, the flags and the MAC at the least.
+    if bytes.len() < 1 + 16 + 8 + 8 + NONCE_LEN + 1 + MAC_LEN {
+        fail Rejection.Malformed
+    }
+    if bytes[0] != VERSION {
+        fail Rejection.Version
+    }
+    let body = bytes[..bytes.len() - MAC_LEN]
+    let mac = bytes[bytes.len() - MAC_LEN..]
+    if not compare_digest(mac_of(secret, body), mac) {
+        fail Rejection.Signature
+    }
+    var r = Reader.new(body[1..])
+    let t = match read_token(mut r) {
+        ok(t) => t,
+        err(_) => fail Rejection.Malformed,
+    }
+    if r.left() != 0 {
+        fail Rejection.Malformed
+    }
+    if t.issued_ms > now_ms + SKEW_MS {
+        fail Rejection.Early
+    }
+    if now_ms > t.expires_ms or t.expires_ms - t.issued_ms > LIFETIME_MS {
+        fail Rejection.Expired
+    }
+    return t
+}
+
+// The token's fields after its version. Flags this version doesn't have are a token it can't
+// read.
+fn read_token(r: mut Reader) -> Token ! DecodeError {
+    let player = try r.uuid()
+    let issued = try r.i64()
+    let expires = try r.i64()
+    let nonce = try r.bytes(NONCE_LEN)
+    let flags = try r.u8()
+    if flags == 0 {
+        return Token { player: player, issued_ms: issued, expires_ms: expires, nonce: nonce, place: none }
+    }
+    if flags != IN_WORLD and flags != IN_WORLD | RIDING {
+        fail DecodeError { message: "flags {flags}" }
+    }
+    let dimension = try r.string(MOST_DIMENSION)
+    let x = try r.f64()
+    let y = try r.f64()
+    let z = try r.f64()
+    let y_rot = try r.f32()
+    let x_rot = try r.f32()
+    var vehicle: Uuid? = none
+    if flags & RIDING != 0 {
+        vehicle = some(try r.uuid())
+    }
+    let place = Place { dimension: dimension, x: x, y: y, z: z, y_rot: y_rot, x_rot: x_rot, vehicle: vehicle }
+    return Token { player: player, issued_ms: issued, expires_ms: expires, nonce: nonce, place: some(place) }
+}
+
+fn mac_of(secret: List<u8>, body: List<u8>) -> List<u8> {
+    var message = LABEL.to_bytes()
+    for b in body {
+        message.push(b)
+    }
+    return hmac_sha256(secret, message)
+}
+
+/// What became of reading the secret.
+pub enum Secret {
+    /// The secret.
+    Found(List<u8>)
+    /// There's no secret file.
+    Missing
+    /// There's a file, but it can't be used, and why.
+    Unusable(String)
+}
+
+/// The secret in the file at `path`, without making one. A file other users may read, or one
+/// that isn't the secret's size, isn't used: the operator's told to remove it, so the next restart
+/// makes a new one.
+pub fn read_secret(path: String) -> Secret {
+    let found = match kind(path) {
+        ok(k) => k,
+        err(e) => return Secret.Unusable("{path} can't be looked at: {e}"),
+    }
+    let k = found else return Secret.Missing
+    match k {
+        Kind.File => {},
+        _ => return Secret.Unusable("{path} isn't a file"),
+    }
+    // On Windows a file's mode says nothing of who may read it; the folder's permissions do.
+    if separator() != "\\" {
+        match metadata(path) {
+            ok(m) => {
+                if m.mode & 0o077 != 0 {
+                    return Secret.Unusable("{path} can be read by other users of this machine. Remove it, and the next restart makes a new one only the server's user can read")
+                }
+            },
+            err(e) => return Secret.Unusable("{path} can't be looked at: {e}"),
+        }
+    }
+    let bytes = match read(path) {
+        ok(b) => b,
+        err(e) => return Secret.Unusable("{path} can't be read: {e}"),
+    }
+    if bytes.len() != SECRET_LEN {
+        return Secret.Unusable("{path} isn't a restart secret ({bytes.len()} bytes, not {SECRET_LEN}). Remove it, and the next restart makes a new one")
+    }
+    return Secret.Found(bytes)
+}
+
+/// The secret in the file at `path`, made first where there's none: 32 bytes from the system's
+/// generator, in a file made only where nothing is there (O_EXCL, never following a link), only
+/// the server's user may read, written and synced. Of two processes making one at once, one makes
+/// it and the other reads it. A crash between the making and the write leaves a file too short,
+/// which isn't used, and the log says to remove it.
+pub fn secret_at(path: String) -> List<u8> ! String {
+    match read_secret(path) {
+        Secret.Found(s) => return s,
+        Secret.Unusable(why) => fail why,
+        Secret.Missing => {},
+    }
+    var made: File? = none
+    match create_new(path, 0o600) {
+        ok(f) => made = some(f),
+        err(e) => {
+            match e {
+                FsError.Exists => {},
+                _ => fail "{path} can't be made: {e}",
+            }
+        },
+    }
+    if let file = made.take() {
+        var problem: FsError? = none
+        match file.write_parts([(0u64, random_bytes(SECRET_LEN))], true) {
+            ok => {},
+            err(e) => problem = some(e),
+        }
+        match file.close() {
+            ok => {},
+            err(e) => {
+                if problem == none {
+                    problem = some(e)
+                }
+            },
+        }
+        if let e = problem {
+            forget(path)
+            fail "{path} can't be written: {e}"
+        }
+    }
+    match read_secret(path) {
+        Secret.Found(s) => return s,
+        Secret.Unusable(why) => fail why,
+        Secret.Missing => fail "{path} went as it was made",
+    }
+}
+
+// Removes the file this module made at `path`, which a failed write leaves.
+fn forget(path: String) {
+    match remove_file(path) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn hex_byte(b: u8) -> String {
+    let digits: [rune; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    var out = String()
+    out.push(digits[usize(b / 16)])
+    out.push(digits[usize(b % 16)])
+    return out
+}
+
+/// The nonce as text, for the set of those used.
+pub fn nonce_text(nonce: List<u8>) -> String {
+    var out = String()
+    for b in nonce {
+        out.push_str(hex_byte(b))
+    }
+    return out
+}
+
+/// The host a player's handshake named, as a transfer back sends them to it: up to a NUL, which
+/// a proxy's forwarding or a mod adds after it, without a dot at its end. `none` for one that's
+/// empty or has a space or control character in it, which no client sent.
+pub fn transfer_host(handshake: String) -> String? {
+    var host = String()
+    for c in handshake.runes() {
+        if c == '\u{0}' {
+            break
+        }
+        if u32(c) <= 32 or u32(c) == 127 {
+            return none
+        }
+        host.push(c)
+    }
+    while host.ends_with(".") {
+        host = host[..host.len() - 1]
+    }
+    if host.is_empty() {
+        return none
+    }
+    return some(host)
+}
+
+/// The host and port `text` names, as `restart-transfer-address` is written: `host`, `host:port`
+/// or `[v6]:port`, the port 25565 where it's left out. `none` for empty text or a port that isn't
+/// one.
+pub fn parse_address(text: String) -> (String, u16)? {
+    let t = text.trim()
+    if t.is_empty() {
+        return none
+    }
+    if t.starts_with("[") {
+        let close = t.find("]") else return none
+        let host = t[1..close]
+        let rest = t[close + 1..]
+        if host.is_empty() {
+            return none
+        }
+        if rest.is_empty() {
+            return some((host, 25565u16))
+        }
+        if not rest.starts_with(":") {
+            return none
+        }
+        let port = port_of(rest[1..]) else return none
+        return some((host, port))
+    }
+    let colon = t.find(":") else {
+        let host = transfer_host(t) else return none
+        return some((host, 25565u16))
+    }
+    // A second colon is an IPv6 address without its brackets, which has no port.
+    if t[colon + 1..].contains(":") {
+        return some((t, 25565u16))
+    }
+    let host = transfer_host(t[..colon]) else return none
+    let port = port_of(t[colon + 1..]) else return none
+    return some((host, port))
+}
+
+fn port_of(text: String) -> u16? {
+    if text.is_empty() or text.len() > 5 {
+        return none
+    }
+    var n: u32 = 0
+    for c in text.runes() {
+        if c < '0' or c > '9' {
+            return none
+        }
+        n = n * 10 + (u32(c) - 48)
+    }
+    if n == 0 or n > 65535 {
+        return none
+    }
+    return some(u16.wrap(n))
+}
+
+/// What a player who can't be sent back is told.
+pub fn restarting() -> Component {
+    return Component.literal(RESTARTING)
+}
+
+/// What a connection keeps for a restart by transfer.
+pub struct Rejoin {
+    /// The host and port its handshake named, which a transfer back sends it to.
+    pub host: String = String()
+    pub port: u16 = 0
+    /// Whether its login asked for the cookie.
+    pub asked: bool = false
+    /// The token its cookie held, where it was good: the player joins quietly, where it says.
+    pub token: Token? = none
+    /// Where the player was as a restart took them out, which their token is to hold.
+    pub place: Place? = none
+    /// Whether a restart has sent it on, or told it why not, so a second pass leaves it.
+    pub sent: bool = false
+    /// What the player sat on, which they get on once it's loaded, and how many ticks are left to
+    /// wait for it.
+    pub remount: Uuid? = none
+    pub remount_ticks: i32 = 0
+    /// Whether its login was handed a restart cookie, good or not, which configuration clears so
+    /// it isn't shown again.
+    pub clear: bool = false
+    /// Whether a hot restart carried the player on and asked them back to configuration, as what
+    /// their client was told at login changed (CAL-909): they join again without a word.
+    pub carried: bool = false
+}
+
+impl Rejoin {
+    /// Whether the player joins without a word: their token was good, and they were in the world
+    /// as the server restarted, where the others saw them.
+    pub fn quiet(self) -> bool {
+        if self.carried {
+            return true
+        }
+        if let t = self.token {
+            return t.place != none
+        }
+        return false
+    }
+}
+
+/// How many ticks a player who came back waits for what they sat on to load, 10 seconds.
+pub const REMOUNT_TICKS: i32 = 200
+/// How far from a player what they sat on may be for them to get on it again.
+pub const REMOUNT_REACH: f64 = 16.0
+
+/// What the server keeps for restarts by transfer.
+pub struct Restarts {
+    /// The secret's file, or empty for `SECRET_FILE` in the server's folder.
+    pub path: String = ""
+    /// The secret, once it's read or made.
+    pub secret: List<u8>? = none
+    /// Whether why the secret can't be used was logged, so it's logged once.
+    pub warned: bool = false
+    /// The nonces of the tokens used, each with when its token runs out.
+    pub used: List<(String, i64)> = List<(String, i64)>()
+    /// Whether the players are told the server's restarting as it stops, not that it closed.
+    pub restarting: bool = false
+}
+
+impl Restarts {
+    /// Whether the token with `nonce` was used, its use kept where it wasn't, till it runs out at
+    /// `expires_ms`; those run out by `now_ms` forgotten first.
+    pub fn use_nonce(mut self, nonce: List<u8>, expires_ms: i64, now_ms: i64) -> bool {
+        var kept = List<(String, i64)>()
+        for (n, until) in self.used {
+            if until >= now_ms {
+                kept.push((n.copy(), until))
+            }
+        }
+        self.used = kept
+        let text = nonce_text(nonce)
+        for (n, _) in self.used {
+            if n == text {
+                return true
+            }
+        }
+        self.used.push((text, expires_ms))
+        return false
+    }
+}
+
+/// The token's fields, unsigned, for the link's record of a cookie that was let in.
+pub fn unsigned(t: Token) -> List<u8> {
+    let sealed = seal(List<u8>(), t)
+    return sealed[1..sealed.len() - MAC_LEN]
+}
+
+/// The token `unsigned` wrote, or `none`.
+pub fn from_unsigned(bytes: List<u8>) -> Token? {
+    var r = Reader.new(bytes.copy())
+    return match read_token(mut r) {
+        ok(t) => some(t),
+        err(_) => none,
+    }
+}
+
+/// Whether something accepts a connection at `host` and `port` within `timeout_ms`, as a restart
+/// checks the address it would send its players to before it sends them: a transfer to where
+/// nothing answers shows them "Failed to connect to the server", which a vanilla client doesn't
+/// retry.
+pub fn answers(host: String, port: u16, timeout_ms: i64) -> bool {
+    let net = match Net.new() {
+        ok(n) => n,
+        err(_) => return false,
+    }
+    let conn = match net.connect(host, port) {
+        ok(c) => c,
+        err(_) => {
+            net.free()
+            return false
+        },
+    }
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    loop {
+        let spent = i64.wrap(unsafe { Instant.now() }.nanos_since(start) / 1000000)
+        if spent >= timeout_ms {
+            net.free()
+            return false
+        }
+        net.poll(timeout_ms - spent, mut events)
+        for e in events {
+            match e {
+                Event.Connected(c) => {
+                    if c == conn {
+                        net.free()
+                        return true
+                    }
+                },
+                Event.Closed(c) => {
+                    if c == conn {
+                        net.free()
+                        return false
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}

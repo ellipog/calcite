@@ -1,0 +1,1545 @@
+module rig.hot_restart
+
+// The hot restart's check (CAL-909): players stay connected across a restart into a new process,
+// with encryption and compression on, and play on.
+//
+//     calx src/rig/hot_restart.calx [--server EXE]
+//
+// The server is Calcite's release build, in a new flat world in build/hot_restart/<platform>/,
+// in online mode, with a stand-in for Mojang's services on a thread of this program's, whose key
+// signs the players' chat sessions. Two players, Alice and Bob, join over TCP as a vanilla client
+// does, encrypted and compressed. Alice is given diamonds, both start chat sessions, and Alice
+// sends a signed message. Then:
+//
+// - `restart` on the console: both stay connected, are sent no login, no chunk again and no
+//   teleport, Bob is sent Alice's entity again under the ID she had, Alice still has her diamonds
+//   and her place, walks on, and her next signed message goes on in her chain and checks with her
+//   key, as Bob is sent it. Both are told the restart's coming and how long it took.
+//   The management server, on from the start, answers again once the old server has gone.
+// - `/restart into` from Alice, an operator: refused, as it's the console's alone.
+// - `restart into` a program that ends at once, and one that never says it's ready: each fails,
+//   the server says so and runs on with both players, who chat on. The holder's channel, which
+//   the failed new processes shared, still works: SIGUSR2 reaches the server through it below.
+// - `restart` into a real build that loads the world, then can't start, as its management
+//   server's secret is wrong: the server runs on with both players, nothing in the world's
+//   folder changed after the old server saved it, and it saves again.
+// - SIGUSR2 to the process the check started, which holds the server's place after the first
+//   restart: a restart again.
+// - Bob stops reading, his client's buffers fill with 500 long messages and the rest waits in the
+//   server, and `restart`: once he reads again he gets every message in order, then the rest.
+// - `restart` with the simulation distance changed, which the clients were told as they joined:
+//   the new process refuses to carry them on, and they're sent to it by transfer or told to join
+//   again; it takes the next player in.
+// - `restart transfer`: the players are sent on, by transfer or told to join again, and the new
+//   process takes the next player in.
+// - `stop`: the process the check started ends with status 0.
+//
+// Then, where the system has user namespaces, a server in a PID namespace of its own, as PID 1 is
+// in a container, whose saves take 25 seconds (`--hot-test slow-save=25000`), with Erin in it:
+// `restart`, and Erin isn't left 15 seconds without a packet; then SIGTERM to its PID 1 from
+// outside, as `docker stop` sends it, at once: the server stops and the namespace's PID 1 ends
+// with status 0.
+//
+// It prints what it measured: each restart's time, from the server's freeze to the new process
+// having the players, and the gap the players saw.
+
+import auth.profile.{GameProfile}
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag}
+import pack.resources.{KnownPack}
+import protocol.chat.{ChatSession, ClientboundPlayerChat, LastSeenUpdate, MessageSignature, ServerboundChat, ServerboundChatCommand, ServerboundChatSessionUpdate}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
+import protocol.login.{ClientboundHello, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged}
+import protocol.play.{ClientboundAddEntity, ClientboundLogin, ClientboundRemoveEntities, ClientboundSetActionBarText, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundConfigurationAcknowledged, ServerboundMovePlayerPos, ClientboundSetPassengers, ON_GROUND}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import server.chat.{MessageBody, key_payload, signed_payload}
+import std.bytes.{base64}
+import std.cli.{cli}
+import std.crypto.{RsaKey, RsaPublicKey, random_bytes}
+import std.env.{os}
+import std.fs.{Kind, absolute, exists, make_dir_all, metadata, read, read_text, remove_dir_all, walk, write_text}
+import std.hash.{Algorithm}
+import std.net.{Conn, Event, Net}
+import std.path
+import std.process.{Child, Command, Stdio}
+import std.thread.{Task}
+import std.time.{Instant, Timestamp}
+import storage.world.{read_gzipped}
+import std.process.{exit}
+
+const PORT: u16 = 25645
+
+// The PID namespace's server's port, and the management server's.
+const PORT2: u16 = 25647
+const MANAGEMENT_PORT: u16 = 25648
+
+// The management server's secret: 40 letters and digits.
+const SECRET: str = "calcitehotrestartcheck0123456789abcdefgh"
+
+// How long the server has to start, and to answer.
+const WAIT_MS: u64 = 120000
+
+// SIGUSR2's number.
+fn usr2() -> i32 {
+    return if os() == "macos" { 31 } else { 12 }
+}
+
+// Stops the check with `message`.
+fn die(message: String) -> never {
+    eprintln(message)
+    exit(1)
+}
+
+// The repository's root: the nearest folder up from here that holds oracle/versions.json.
+fn root() -> String {
+    var dir = match absolute(String(".")) {
+        ok(a) => a,
+        err(_) => String("."),
+    }
+    loop {
+        if exists(path.join(dir.copy(), "oracle/versions.json")) {
+            return dir
+        }
+        let up = path.parent_dir(dir.copy()) else return String(".")
+        if up == dir {
+            return String(".")
+        }
+        dir = up
+    }
+}
+
+fn build_dir() -> String {
+    return path.join(root(), "build/hot_restart/{os()}")
+}
+
+fn put(file: String, text: String) {
+    if let err(e) = write_text(file, text) {
+        die("hot_restart: writing {file}: {e}")
+    }
+}
+
+/// A new world folder, with the server's settings `props` in it.
+fn prepare(world: String, props: Props) {
+    if exists(world) {
+        if let err(e) = remove_dir_all(world) {
+            die("hot_restart: removing {world}: {e}")
+        }
+    }
+    if let err(e) = make_dir_all(world) {
+        die("hot_restart: making {world}: {e}")
+    }
+    // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42).
+    put(path.join(world, "eula.txt"), String("eula=true\n"))
+    properties(world.copy(), props)
+    restart_timeout(world, 10)
+}
+
+/// What a check's server.properties says, which a restart's new process reads again: the port,
+/// the view and simulation distances, the difficulty, compression from `compression` bytes, the
+/// most players, whether it takes transfers, and the management server on with `secret` where
+/// there is one.
+struct Props {
+    port: u16
+    view: i32 = 4
+    simulation: i32 = 4
+    difficulty: str = "easy"
+    compression: i32 = 64
+    max_players: i32 = 20
+    transfers: bool = false
+    secret: str? = none
+}
+
+// server.properties as `p` says.
+fn properties(world: String, p: Props) {
+    var text = "online-mode=true\nwhite-list=false\nenforce-secure-profile=true\nnetwork-compression-threshold={p.compression}\nserver-ip=127.0.0.1\nserver-port={p.port}\nview-distance={p.view}\nsimulation-distance={p.simulation}\ndifficulty={p.difficulty}\nmax-players={p.max_players}\naccepts-transfers={p.transfers}\ngamemode=creative\nlevel-type=minecraft:flat\nspawn-protection=0\nmotd=Calcite hot restart check\n"
+    if let s = p.secret {
+        text.push_str("management-server-enabled=true\nmanagement-server-host=127.0.0.1\nmanagement-server-port={MANAGEMENT_PORT}\nmanagement-server-secret={s}\nmanagement-server-tls-enabled=false\n")
+    }
+    put(path.join(world, "server.properties"), text)
+}
+
+// Whether something accepts a connection on `port` within 2 seconds.
+fn answers(port: u16) -> bool {
+    let net = Net.new()!
+    let conn = match net.connect("127.0.0.1", port) {
+        ok(c) => c,
+        err(_) => {
+            net.free()
+            return false
+        },
+    }
+    let began = unsafe { Instant.now() }
+    var events = List<Event>()
+    while ms_since(began) < 2000 {
+        net.poll(10, mut events)
+        for e in events {
+            if e == Event.Connected(conn) {
+                net.free()
+                return true
+            }
+            if e == Event.Closed(conn) {
+                net.free()
+                return false
+            }
+        }
+    }
+    net.free()
+    return false
+}
+
+// Each file in the folder `dir`, at any depth, with its size and when it last changed, but the
+// world's lock, which a process that opens the world writes. One that went between the listing
+// and its look, as a save replacing it takes it away a moment, is listed as gone, so the
+// comparison of two says it changed.
+fn snapshot(dir: String) -> List<String> {
+    var out = List<String>()
+    let found = match walk(dir.copy()) {
+        ok(f) => f,
+        err(e) => die("hot_restart: walking {dir}: {e}"),
+    }
+    for e in found {
+        if e.kind != Kind.File or e.path.ends_with("session.lock") {
+            continue
+        }
+        match metadata(e.path.copy()) {
+            ok(m) => out.push("{e.path} {m.size} {m.modified.unix_ms}"),
+            err(problem) => out.push("{e.path} gone: {problem}"),
+        }
+    }
+    return out
+}
+
+// When the file at `file` last changed, in milliseconds since 1970; none while it isn't there,
+// as for the moment a save replacing it, as vanilla's `safeReplaceFile` does, has moved it aside.
+fn changed_at(file: String) -> i64? {
+    return match metadata(file.copy()) {
+        ok(m) => some(m.modified.unix_ms),
+        err(_) => none,
+    }
+}
+
+// The process `pid`'s first child's PID, as the system lists them, or none.
+fn first_child(pid: u32) -> u32? {
+    let text = match read_text("/proc/{pid}/task/{pid}/children") {
+        ok(t) => t ?? String(),
+        err(_) => return none,
+    }
+    let pids = text.trim().split(" ")
+    if pids.is_empty() {
+        return none
+    }
+    return u32.parse(pids[0])
+}
+
+// calcite.properties with `restart-timeout` at `seconds`, which a restart reads again.
+fn restart_timeout(world: String, seconds: i32) {
+    put(path.join(world, "calcite.properties"), "console-dashboard=off\nconsole-style=vanilla\nrestart-timeout={seconds}\n")
+}
+
+// A player's UUID, as the stand-in session server gives it.
+fn id_of(name: String) -> Uuid {
+    return GameProfile.offline(name).id
+}
+
+/// A stand-in for Mojang's services, on a thread of its own: the discovery document, the keys,
+/// whose player certificate key is `mojang`'s, and the session server, which knows every player.
+struct Services {
+    net: Net
+    port: u16
+    certificate: String
+}
+
+impl Task for Services {
+    fn run(own self) {
+        var conns = List<Conn>()
+        var requests = List<List<u8>>()
+        var events = List<Event>()
+        loop {
+            self.net.poll(1000, mut events)
+            for e in events {
+                match e {
+                    Event.Accepted(c) => {
+                        conns.push(c)
+                        requests.push(List<u8>())
+                    },
+                    Event.Received(c) => {
+                        for i in 0..conns.len() {
+                            if conns[i] == c {
+                                _ = self.net.read(c, mut requests[i])
+                                let text = String.from_utf8(requests[i].copy()) ?? String()
+                                if text.contains("\r\n\r\n") {
+                                    requests[i].clear()
+                                    self.answer(c, text)
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+}
+
+impl Services {
+    fn url(self, p: str) -> String {
+        return "http://127.0.0.1:{self.port}{p}"
+    }
+
+    fn answer(self, c: Conn, request: String) {
+        let end = request.find(" HTTP/") ?? 4
+        let p = request[4..end]
+        var body = String()
+        var status = 200
+        if p == "/discovery" {
+            let session = "\"session\":\{\"endpoints\":\{\"verify\":\{\"uri\":\"{self.url("/hasJoined")}\"\}\}\}"
+            let keys = "\"authentication\":\{\"endpoints\":\{\"getPublicKeys\":\{\"uri\":\"{self.url("/keys")}\",\"validUris\":[]\}\}\}"
+            body = "\{\"environment\":\"test\",\"discovery\":\{{session},{keys},\"player\":null\}\}"
+        } else if p == "/keys" {
+            body = "\{\"profilePropertyKeys\":[],\"playerCertificateKeys\":[\{\"publicKey\":\"{self.certificate}\"\}]\}"
+        } else if p.starts_with("/hasJoined?") {
+            let name = p[(p.find("username=") ?? 0) + 9..]
+            let id = id_of(name.copy()).to_string().replace("-", "")
+            body = "\{\"id\":\"{id}\",\"name\":\"{name}\",\"properties\":[],\"profileActions\":[]\}"
+        } else {
+            status = 404
+        }
+        self.net.write(c, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n{body}".to_bytes())
+        self.net.close(c)
+    }
+}
+
+fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn ms_since(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+/// A player, as a vanilla client joins and plays: it logs in, encrypted, configures, accepts its
+/// teleports and chunks, answers keep-alives and ends a tick every 50 ms, and keeps what it was
+/// sent that the check looks at.
+struct Player {
+    name: String
+    conn: Conn
+    codec: Codec
+    state: State = State.Login
+    secret: List<u8>
+    closed: bool = false
+    kicked: String? = none
+    // What it was sent: its entity ID, from each login packet; chunks; teleports; the entities
+    // added and taken away; the hotbar's texts and system messages; and the signed messages.
+    logins: List<i32> = List<i32>()
+    chunks: u64 = 0
+    teleports: u64 = 0
+    added: List<i32> = List<i32>()
+    removed: List<i32> = List<i32>()
+    hotbar: List<(u64, String)> = List<(u64, String)>()
+    system: List<String> = List<String>()
+    chats: List<ClientboundPlayerChat> = List<ClientboundPlayerChat>()
+    // Packets by name, and when the last came.
+    counts: List<(String, u64)> = List<(String, u64)>()
+    last_at: u64 = 0
+    // The longest it went without a packet, and from when.
+    gap: u64 = 0
+    gap_from: u64 = 0
+    placed: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    walking: bool = false
+    // Whether it was sent a transfer.
+    transferred: bool = false
+    // Its chat session and the next message's place in its chain.
+    key: RsaKey
+    session: ChatSession? = none
+    index: i32 = 0
+    // Whether it's on the check's slow `Net`, which stops being polled while it's paused, so what
+    // the server sends fills the system's buffers and then waits in the server.
+    slow: bool = false
+    // The compression threshold its login set; how many times it was configured, the first at
+    // login and each after it as a server asked it back; the view radius and difficulty it was
+    // last told; and the entity it rides, by ID, as passengers packets said.
+    // Whether the check let it go, or saw it sent away, as it meant to.
+    gone: bool = false
+    compression: i32 = -1
+    configurations: u64 = 0
+    radius: i32 = 0
+    difficulty: i32 = -1
+    riding: i32? = none
+}
+
+impl Player {
+    fn send(mut self, net: Net, p: own List<u8>) {
+        if not self.closed {
+            net.write(self.conn, self.codec.encode(p)!)
+        }
+    }
+
+    fn count(mut self, name: String) {
+        for i in 0..self.counts.len() {
+            if self.counts[i].0 == name {
+                self.counts[i].1 += 1
+                return
+            }
+        }
+        self.counts.push((name.copy(), 1))
+    }
+
+    // Answers what came, at `now`, in milliseconds since the check started.
+    fn handle(mut self, net: Net, now: u64) {
+        loop {
+            let body = match self.codec.next() {
+                ok(some(b)) => b,
+                ok(none) => return,
+                err(e) => {
+                    self.kicked = some("a packet that didn't decode: {e.message}")
+                    self.closed = true
+                    return
+                },
+            }
+            if self.last_at > 0 and now - self.last_at > self.gap {
+                self.gap = now - self.last_at
+                self.gap_from = self.last_at
+            }
+            self.last_at = now
+            var r = Reader.new(body)
+            let id = usize.wrap(r.varint()!)
+            let name = packet_names(self.state, Bound.Clientbound)[id].copy()
+            match self.state {
+                State.Login => {
+                    if name == "hello" {
+                        let hello = ClientboundHello.read(mut r)!
+                        let key = RsaPublicKey.from_der(hello.public_key.copy()) ?? die("hot_restart: the server's key doesn't read")
+                        let answer = packet(ServerboundKey { key_bytes: key.encrypt(self.secret.copy())!, encrypted_challenge: key.encrypt(hello.challenge.copy())! }, State.Login)
+                        self.send(net, answer)
+                        self.codec.start_encryption(self.secret.copy())
+                    } else if name == "login_compression" {
+                        self.compression = r.varint()!
+                        self.codec.start_compression(self.compression)
+                    } else if name == "login_finished" {
+                        self.send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+                        self.state = State.Configuration
+                        let info = ClientInformation { language: "en_us", view_distance: 8, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+                        self.send(net, packet(ServerboundClientInformation { information: info }, State.Configuration))
+                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.3" }] }, State.Configuration))
+                    } else if name == "login_disconnect" {
+                        self.kicked = some(String("turned away at login"))
+                    }
+                },
+                State.Configuration => {
+                    if name == "finish_configuration" {
+                        self.send(net, packet(ServerboundFinishConfiguration {}, State.Configuration))
+                        self.state = State.Play
+                        self.configurations += 1
+                    } else if name == "keep_alive" {
+                        self.send(net, packet(ServerboundKeepAlive { challenge: r.i64()! }, State.Configuration))
+                    } else if name == "disconnect" {
+                        self.kicked = some("disconnected in configuration: {ClientboundDisconnect.read(mut r)!.reason.to_json()}")
+                    }
+                },
+                State.Play => {
+                    self.count(name.copy())
+                    if name == "login" {
+                        self.logins.push(ClientboundLogin.read(mut r)!.player_id)
+                    } else if name == "keep_alive" {
+                        self.send(net, packet(ServerboundKeepAlive { challenge: r.i64()! }, State.Play))
+                    } else if name == "player_position" {
+                        let teleport = r.varint()!
+                        self.x = r.f64()!
+                        self.y = r.f64()!
+                        self.z = r.f64()!
+                        let accept = packet(ServerboundAcceptTeleportation { teleport_id: teleport, x: self.x, y: self.y, z: self.z, y_rot: 0.0, x_rot: 0.0 }, State.Play)
+                        self.send(net, accept)
+                        self.placed = true
+                        self.teleports += 1
+                    } else if name == "level_chunk_with_light" {
+                        self.chunks += 1
+                    } else if name == "chunk_batch_finished" {
+                        self.send(net, packet(ServerboundChunkBatchReceived { desired_chunks_per_tick: 25.0f32 }, State.Play))
+                    } else if name == "add_entity" {
+                        self.added.push(ClientboundAddEntity.read(mut r)!.entity_id)
+                    } else if name == "remove_entities" {
+                        for e in ClientboundRemoveEntities.read(mut r)!.entity_ids {
+                            self.removed.push(e)
+                        }
+                    } else if name == "set_action_bar_text" {
+                        self.hotbar.push((now, ClientboundSetActionBarText.read(mut r)!.text.to_json()))
+                    } else if name == "system_chat" {
+                        self.system.push(ClientboundSystemChat.read(mut r)!.content.to_json())
+                    } else if name == "player_chat" {
+                        self.chats.push(ClientboundPlayerChat.read(mut r)!)
+                    } else if name == "transfer" {
+                        self.transferred = true
+                    } else if name == "disconnect" {
+                        self.kicked = some("disconnected in play: {ClientboundDisconnect.read(mut r)!.reason.to_json()}")
+                    } else if name == "start_configuration" {
+                        // Back to configuration, as a server asks: it says so, and stops its play
+                        // ticks till it's placed again, as a vanilla client does, then says which
+                        // packs it has, as it does after a login.
+                        self.send(net, packet(ServerboundConfigurationAcknowledged {}, State.Play))
+                        self.state = State.Configuration
+                        self.placed = false
+                        self.walking = false
+                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.3" }] }, State.Configuration))
+                    } else if name == "set_chunk_cache_radius" {
+                        self.radius = r.varint()!
+                    } else if name == "change_difficulty" {
+                        self.difficulty = i32(r.u8()!)
+                    } else if name == "set_passengers" {
+                        let p = ClientboundSetPassengers.read(mut r)!
+                        let me = if self.logins.is_empty() { -1 } else { self.logins[self.logins.len() - 1] }
+                        if p.passengers.contains(me) {
+                            self.riding = some(p.vehicle)
+                        } else if self.riding == some(p.vehicle) {
+                            self.riding = none
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // A tick of the client's: a step east while it walks, and the tick's end.
+    fn tick(mut self, net: Net) {
+        if not self.placed or self.closed {
+            return
+        }
+        if self.walking {
+            self.x += 0.1
+            let step = packet(ServerboundMovePlayerPos { x: self.x, y: self.y, z: self.z, flags: ON_GROUND }, State.Play)
+            self.send(net, step)
+        }
+        self.send(net, packet(ServerboundClientTickEnd {}, State.Play))
+    }
+
+    // Starts its chat session, its key signed by `mojang`, as Mojang signs a player's key.
+    fn start_session(mut self, net: Net, mojang: RsaKey) {
+        let expires = unsafe { Timestamp.now() }.unix_ms + 3600000
+        var session = ChatSession { session_id: Uuid.new(7, expires), expires_at: expires, key: self.key.public_key(), key_signature: [] }
+        session.key_signature = mojang.sign(Algorithm.Sha1, key_payload(id_of(self.name.copy()), session))
+        self.send(net, packet(ServerboundChatSessionUpdate { session: session.copy() }, State.Play))
+        self.session = some(session)
+        // A new session's chain starts again.
+        self.index = 0
+    }
+
+    // Says `text` in chat, signed as the next in its chain, with nothing seen.
+    fn say(mut self, net: Net, text: str) {
+        let session = self.session.copy() ?? die("hot_restart: {self.name} has no chat session")
+        let stamp = unsafe { Timestamp.now() }.unix_ms
+        let salt = 4242 + i64(self.index)
+        let body = MessageBody { content: String(text), time_stamp: stamp, salt: salt, last_seen: [] }
+        let signature = MessageSignature { bytes: self.key.sign(Algorithm.Sha256, signed_payload(id_of(self.name.copy()), session.session_id, self.index, body)) }
+        self.send(net, packet(ServerboundChat { message: String(text), time_stamp: stamp, salt: salt, signature: some(signature), last_seen: LastSeenUpdate.empty() }, State.Play))
+        self.index += 1
+    }
+}
+
+/// Whether `chat`, a signed message sent `to` someone, is `from`'s, with the content `text` at the
+/// place `index` in their chain, and checks with their key, as a vanilla client checks it.
+fn checks(chat: ClientboundPlayerChat, from: Player, text: str, index: i32) -> bool {
+    let session = from.session.copy() else return false
+    let signature = chat.signature.copy() else return false
+    if chat.sender != id_of(from.name.copy()) or chat.index != index or chat.body.content != text {
+        return false
+    }
+    let body = MessageBody { content: chat.body.content.copy(), time_stamp: chat.body.time_stamp, salt: chat.body.salt, last_seen: [] }
+    return session.key.verify(Algorithm.Sha256, signed_payload(chat.sender, session.session_id, chat.index, body), signature.bytes)
+}
+
+/// The check's state: the server, the port it listens on, its lines, the players, the `Net` they
+/// play over and the slow one, and when it started.
+struct Check {
+    net: Net
+    slow_net: Net
+    slow_paused: bool = false
+    port: u16
+    server: Child
+    lines: List<String> = List<String>()
+    players: List<Player> = List<Player>()
+    start: Instant
+    next_tick: u64 = 0
+}
+
+impl Check {
+    fn now(self) -> u64 {
+        return ms_since(self.start)
+    }
+
+    // The `Net` the player at `i` plays over.
+    fn net_of(self, i: usize) -> Net {
+        return if self.players[i].slow { self.slow_net } else { self.net }
+    }
+
+    // What arrived and closed in `events`, from the slow `Net` where `slow`, else the usual one,
+    // taken to the players on it. Two `Net`s' connections can be equal, as each counts its own.
+    fn take_events(mut self, slow: bool, events: List<Event>) {
+        let net = if slow { self.slow_net } else { self.net }
+        for e in events {
+            match e {
+                Event.Received(c) => {
+                    for i in 0..self.players.len() {
+                        if self.players[i].slow == slow and self.players[i].conn == c {
+                            _ = self.players[i].codec.read_from(net, c)
+                        }
+                    }
+                },
+                Event.Closed(c) => {
+                    for i in 0..self.players.len() {
+                        if self.players[i].slow == slow and self.players[i].conn == c {
+                            self.players[i].closed = true
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Runs the players and reads the server's lines for `ms` milliseconds. The slow `Net` isn't
+    // polled while it's paused.
+    fn pump(mut self, ms: u64) {
+        let until = self.now() + ms
+        var events = List<Event>()
+        while self.now() < until {
+            self.net.poll(if self.slow_paused { 5 } else { 2 }, mut events)
+            self.take_events(false, events)
+            if not self.slow_paused {
+                self.slow_net.poll(3, mut events)
+                self.take_events(true, events)
+            }
+            let now = self.now()
+            for i in 0..self.players.len() {
+                if self.players[i].slow and self.slow_paused {
+                    continue
+                }
+                let net = self.net_of(i)
+                self.players[i].handle(net, now)
+            }
+            if now >= self.next_tick {
+                self.next_tick = now + 50
+                for i in 0..self.players.len() {
+                    let net = self.net_of(i)
+                    self.players[i].tick(net)
+                }
+            }
+            while let line = self.server.read_line(0) {
+                self.lines.push(line)
+            }
+        }
+    }
+
+    // Runs until the server says something holding one of `texts`, which it gives, failing after
+    // WAIT_MS.
+    fn expect_any(mut self, texts: List<str>) -> usize {
+        let from = self.lines.len()
+        let began = self.now()
+        loop {
+            for i in from..self.lines.len() {
+                for t in 0..texts.len() {
+                    if self.lines[i].contains(texts[t]) {
+                        return t
+                    }
+                }
+            }
+            if self.now() - began >= WAIT_MS or self.server.ended() {
+                self.abort("never said {texts[0]}")
+            }
+            self.pump(20)
+        }
+    }
+
+    fn expect(mut self, text: str) {
+        _ = self.expect_any([text])
+    }
+
+    // Runs until the server has said something holding `text` since its line `from`, failing after
+    // WAIT_MS.
+    fn expect_since(mut self, from: usize, text: str) {
+        let began = self.now()
+        loop {
+            for i in from..self.lines.len() {
+                if self.lines[i].contains(text) {
+                    return
+                }
+            }
+            if self.now() - began >= WAIT_MS or self.server.ended() {
+                self.abort("never said {text}")
+            }
+            self.pump(20)
+        }
+    }
+
+    // Runs until the player at `i` has been sent a transfer, told why it's disconnected, or seen
+    // its connection close, failing after WAIT_MS: what came before a close is read with it.
+    fn until_gone(mut self, i: usize) {
+        let began = self.now()
+        while not self.players[i].transferred and self.players[i].kicked == none and not self.players[i].closed {
+            if self.now() - began >= WAIT_MS {
+                self.abort("{self.players[i].name} was neither sent on nor disconnected")
+            }
+            self.pump(20)
+        }
+        self.pump(200)
+    }
+
+    // How many of the server's lines hold `text`.
+    fn count(self, text: str) -> usize {
+        var n: usize = 0
+        for line in self.lines {
+            if line.contains(text) {
+                n += 1
+            }
+        }
+        return n
+    }
+
+    // Types `command` on the server's console.
+    fn enter(self, command: String) {
+        if let err(e) = self.server.write_text("{command}\n") {
+            self.abort("took no `{command}`: {e}")
+        }
+    }
+
+    // The line the server said last holding `text`.
+    fn said(self, text: str) -> String? {
+        var i = self.lines.len()
+        while i > 0 {
+            i -= 1
+            if self.lines[i].contains(text) {
+                return some(self.lines[i].copy())
+            }
+        }
+        return none
+    }
+
+    // Connects a player called `name`, on the slow `Net` where `slow`.
+    fn connect(mut self, name: str, slow: bool) -> usize {
+        let net = if slow { self.slow_net } else { self.net }
+        let conn = net.connect("127.0.0.1", self.port)!
+        var p = Player { name: String(name), conn: conn, codec: Codec.new(), secret: random_bytes(16), key: RsaKey.generate(2048), slow: slow }
+        p.send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: self.port, intention: ClientIntent.Login }, State.Handshake))
+        p.send(net, packet(ServerboundHello { name: String(name), profile_id: id_of(String(name)) }, State.Login))
+        self.players.push(p)
+        return self.players.len() - 1
+    }
+
+    // Both players connected and playing, as they were.
+    fn all_in(self, why: str) {
+        for p in self.players {
+            if p.gone {
+                continue
+            }
+            if p.closed or p.kicked != none {
+                self.abort("{p.name} was disconnected {why}: {p.kicked.copy() ?? String("closed")}")
+            }
+        }
+    }
+
+    fn abort(self, why: String) -> never {
+        if not self.server.ended() {
+            self.server.kill_tree()
+        }
+        var tail = String()
+        let from = if self.lines.len() > 40 { self.lines.len() - 40 } else { 0 }
+        for line in self.lines[from..] {
+            tail.push_str("{line}\n")
+        }
+        die("hot_restart: {why}\n{tail}")
+    }
+
+    // A restart, run by `run`, through to the new process having the players: what the server
+    // said its time was, in ms, and the longest gap a player saw.
+    fn restart(mut self, what: str, run: fn(Check)) -> (String, u64) {
+        return self.restart_n(what, 2, run)
+    }
+
+    // A restart by the console command `command`, with `n` players to take over.
+    fn restart_with(mut self, what: str, n: usize, command: String) -> (String, u64) {
+        for i in 0..self.players.len() {
+            self.players[i].gap = 0
+        }
+        let from = self.lines.len()
+        self.enter(command)
+        return self.taken_over(what, n, from)
+    }
+
+    // `restart` with `n` players to take over.
+    fn restart_n(mut self, what: str, n: usize, run: fn(Check)) -> (String, u64) {
+        for i in 0..self.players.len() {
+            self.players[i].gap = 0
+        }
+        let from = self.lines.len()
+        run(self)
+        return self.taken_over(what, n, from)
+    }
+
+    // Runs until the new process says it took over `n` players, since the server's line `from`:
+    // what it said its time was, and the longest gap a player saw.
+    fn taken_over(mut self, what: str, n: usize, from: usize) -> (String, u64) {
+        let took_over = "Took over {n} players"
+        let began = self.now()
+        loop {
+            var done = false
+            for i in from..self.lines.len() {
+                if self.lines[i].contains(took_over) {
+                    done = true
+                } else if self.lines[i].contains("RESTART FAILED") {
+                    self.abort("couldn't restart by {what}")
+                }
+            }
+            if done {
+                break
+            }
+            if self.now() - began >= WAIT_MS or self.server.ended() {
+                self.abort("never said {took_over} after {what}")
+            }
+            self.pump(20)
+        }
+        // The old process lets go once the new one has run a while, and reads the console till then.
+        self.expect_since(from, "is running, so this one")
+        self.pump(500)
+        self.all_in("by the restart")
+        var line = String()
+        for l in self.lines[from..] {
+            if l.contains(took_over) {
+                line = l.copy()
+            }
+        }
+        let took = line[(line.find("players, ") ?? 0) + 9..]
+        var gap: u64 = 0
+        for p in self.players {
+            gap = gap.max(p.gap)
+        }
+        return (took, gap)
+    }
+}
+
+// Writes an executable script at `file`.
+fn script(file: String, body: str) {
+    put(file.copy(), "#!/bin/sh\n{body}\n")
+    if let err(e) = Command.new(String("chmod")).args([String("755"), file.copy()]).run() {
+        die("hot_restart: chmod {file}: {e}")
+    }
+}
+
+/// Checks that players stay connected across a hot restart, and that a failed one leaves them be.
+@cli(name: "hot_restart")
+struct Args {
+    /// A server already built, instead of building one.
+    server: String?
+}
+
+// The rollback server's port.
+const PORT3: u16 = 25649
+
+// Writes the check's directives for the next restart alone, `hot-test-once.txt`, which a server
+// started with `--hot-test files` reads and removes as the restart begins.
+fn once(world: String, directives: String) {
+    put(path.join(world, "hot-test-once.txt"), "{directives}\n")
+}
+
+// A data pack in the world `level`'s datapacks folder, which adds a painting variant, a registry
+// every client is sent, so a server that loads it tells clients other registries.
+fn datapack(level: String) {
+    let pack = path.join(level, "datapacks/rigtest")
+    if let err(e) = make_dir_all(path.join(pack.copy(), "data/rigtest/painting_variant")) {
+        die("hot_restart: making the data pack: {e}")
+    }
+    put(path.join(pack.copy(), "pack.mcmeta"), String("\{\"pack\":\{\"description\":\"hot restart check\",\"min_format\":121,\"max_format\":121\}\}\n"))
+    put(path.join(pack.copy(), "data/rigtest/painting_variant/rig.json"), String("\{\"asset_id\":\"minecraft:kebab\",\"width\":1,\"height\":1\}\n"))
+}
+
+// Where the player `id` was saved in the world `level`, their `players/data` file's `Pos`, and
+// whether what they rode was saved with them, `RootVehicle`.
+fn saved_place(level: String, id: Uuid) -> ((f64, f64, f64), bool)? {
+    let bytes = match read(path.join(level, "players/data/{id.to_string()}.dat")) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    var accounter = Accounter.with_quota(104857600)
+    let data = match read_gzipped(bytes, mut accounter) {
+        ok(r) => r,
+        err(_) => return none,
+    }
+    if not data.contains("Pos") {
+        return none
+    }
+    let Tag.List(items) = data["Pos"].copy() else return none
+    var at = List<f64>()
+    for t in items {
+        if let Tag.Double(d) = t {
+            at.push(d)
+        }
+    }
+    if at.len() != 3 {
+        return none
+    }
+    return some(((at[0], at[1], at[2]), data.contains("RootVehicle")))
+}
+
+// Starts the server `program` in `world`, with the check's directives on and the stand-in for
+// Mojang's services at `discovery`.
+fn start_server(program: String, world: String, discovery: String) -> Child {
+    return match Command.new(program.copy()).args(["-Dminecraft.api.discovery.host={discovery}", "--hot-test", "files"]).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+        ok(c) => c,
+        err(e) => die("hot_restart: starting the server: {e}"),
+    }
+}
+
+pub fn main() {
+    if os() == "windows" {
+        println("skipped: a hot restart needs Linux or macOS")
+        return
+    }
+    let args = Args.parse()
+    let dir = build_dir()
+    if let err(e) = make_dir_all(dir) {
+        die("hot_restart: making {dir}: {e}")
+    }
+    var program = String()
+    if let s = args.server {
+        program = match absolute(s.copy()) {
+            ok(a) => a,
+            err(e) => die("hot_restart: {s}: {e}"),
+        }
+    } else {
+        program = path.join(dir, "calcite")
+        match Command.new(String("calx")).args(["build", "--release", "src/calcite.calx", "-o", program.copy()]).dir(root()).run() {
+            ok => {},
+            err(e) => die("hot_restart: building the server: {e}"),
+        }
+    }
+    let mojang = RsaKey.generate(1024)
+    let web = Net.new()!
+    let web_port = web.listen("127.0.0.1", 0)!
+    let services = Services { net: web, port: web_port, certificate: base64(mojang.public_der()) }
+    let discovery = services.url("/discovery")
+    _ = unsafe { Thread.spawn(services) }
+    main_server(program.copy(), discovery.copy(), dir.copy(), mojang)
+    rollback_server(program.copy(), discovery.copy(), dir.copy())
+    pid_one(program, discovery, dir)
+    println("same: players stay connected across a hot restart")
+}
+
+// The main server: two players, Alice and Bob, through restarts of every kind.
+fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) {
+    let world = path.join(dir, "world")
+    let level = path.join(world, "world")
+    var props = Props { port: PORT, secret: some(SECRET) }
+    prepare(world.copy(), props)
+    let server = start_server(program.copy(), world.copy(), discovery.copy())
+    let started = server.id()
+    var c = Check { net: Net.new()!, slow_net: Net.new()!, port: PORT, server: server, start: unsafe { Instant.now() } }
+    c.expect("Done (")
+    let alice = c.connect("Alice", false)
+    let bob = c.connect("Bob", true)
+    c.expect("Bob joined the game")
+    c.pump(2000)
+    c.all_in("as they joined")
+    for i in [alice, bob] {
+        if c.players[i].logins.len() != 1 or not c.players[i].placed or c.players[i].chunks == 0 {
+            c.abort("{c.players[i].name} didn't join: {c.players[i].logins.len()} logins, {c.players[i].chunks} chunks")
+        }
+    }
+    if not answers(MANAGEMENT_PORT) {
+        c.abort(String("the management server doesn't answer"))
+    }
+    // Mobs about, whose entities each restart saves and loads, and a minecart Alice rides later.
+    for i in 0..16 {
+        c.enter("summon minecraft:{if i % 2 == 0 { "cow" } else { "sheep" }} {i % 4 * 3 - 4} -60 {i / 4 * 3 - 4}")
+    }
+    c.enter(String("summon minecraft:minecart 3 -60 3 \{UUID:[I;1,2,3,4]\}"))
+    c.pump(1000)
+    let alice_id = c.players[alice].logins[0]
+    c.players[alice].start_session(c.net, mojang)
+    c.players[bob].start_session(c.slow_net, mojang)
+    c.pump(500)
+    c.enter(String("give Alice minecraft:diamond 5"))
+    c.expect("Gave 5 [Diamond] to Alice")
+    c.players[alice].say(c.net, "before the restart")
+    c.pump(500)
+    if c.players[bob].chats.len() != 1 or not checks(c.players[bob].chats[0], c.players[alice], "before the restart", 0) {
+        c.abort("Bob wasn't sent Alice's signed message before the restart")
+    }
+    println("joined: Alice and Bob in online mode, encrypted and compressed, Alice's signed message checks, 16 mobs and a minecart about")
+
+    // The restart, after a fresh start, with nothing changed.
+    let chunks_before = [c.players[alice].chunks, c.players[bob].chunks]
+    let teleports_before = [c.players[alice].teleports, c.players[bob].teleports]
+    let bob_added = c.players[bob].added.len()
+    let bob_removed = c.players[bob].removed.len()
+    let fresh_from = c.lines.len()
+    let (took, gap) = c.restart("restart", |k: Check| k.enter(String("restart")))
+    for i in fresh_from..c.lines.len() {
+        if c.lines[i].contains("Changed since the clients joined") or c.lines[i].contains("by transfer") {
+            c.abort("the restart after a fresh start, with nothing changed, found a change: {c.lines[i]}")
+        }
+    }
+    for i in [alice, bob] {
+        let p = c.players[i].copy()
+        if p.logins.len() != 1 {
+            c.abort("{p.name} was sent a login again: the client reloaded")
+        }
+        if p.chunks != chunks_before[i] {
+            c.abort("{p.name} was sent {p.chunks - chunks_before[i]} chunks again")
+        }
+        if p.teleports != teleports_before[i] {
+            c.abort("{p.name} was teleported by the restart")
+        }
+        var told = String()
+        for h in p.hotbar {
+            told.push_str(h.1)
+        }
+        if not told.contains("Restarting") or not told.contains("Back! (restart took") {
+            c.abort("{p.name} wasn't told of the restart over the hotbar: {told}")
+        }
+    }
+    if not c.players[bob].removed[bob_removed..].contains(alice_id) or not c.players[bob].added[bob_added..].contains(alice_id) {
+        c.abort("Bob wasn't sent Alice's entity again as {alice_id}")
+    }
+    c.enter(String("clear Alice minecraft:diamond 0"))
+    c.expect("Found 5 matching item")
+    c.players[alice].walking = true
+    c.pump(1000)
+    c.players[alice].walking = false
+    c.players[alice].say(c.net, "after the restart")
+    c.pump(800)
+    c.all_in("after the restart")
+    if c.players[alice].teleports != teleports_before[alice] {
+        c.abort("Alice's walk after the restart was taken back")
+    }
+    let last = c.players[bob].chats.len() - 1
+    if not checks(c.players[bob].chats[last], c.players[alice], "after the restart", 1) {
+        c.abort("Alice's message after the restart didn't go on in her chain")
+    }
+    for s in c.players[alice].system {
+        if s.contains("chat.disabled") or s.contains("chat_validation") {
+            c.abort("Alice's chat was refused after the restart: {s}")
+        }
+    }
+    println("restart: after a fresh start, nothing changed and nothing refused; both stayed connected; no login, chunk or teleport again; diamonds kept; the walk and the signed chain go on; the server took {took}, the longest gap a player saw {gap} ms")
+    // The new process says it's running after 3 seconds, and only then does the old one let go.
+    c.expect_since(fresh_from, "running")
+    if not answers(MANAGEMENT_PORT) {
+        c.abort(String("the management server doesn't answer after the restart"))
+    }
+    println("management: the new process started its management server, which the old one closed as it said go")
+
+    // `/restart into` from an operator: refused, as it starts a program as the server's user.
+    c.enter(String("op Alice"))
+    c.expect("Made Alice a server operator")
+    let restarts = c.count("Restarting into")
+    let told_from = c.players[alice].system.len()
+    c.players[alice].send(c.net, packet(ServerboundChatCommand { command: String("restart into /bin/true") }, State.Play))
+    c.pump(1000)
+    var refused = false
+    for s in c.players[alice].system[told_from..] {
+        if s.contains("console only") {
+            refused = true
+        }
+    }
+    if not refused or c.count("Restarting into") != restarts {
+        c.abort(String("`/restart into` from an operator wasn't refused"))
+    }
+    c.all_in("by the refused `/restart into`")
+    println("restart into: refused from an operator, as it's the console's alone")
+
+    // A restart into a program that ends at once, then one that never says it's ready. Each new
+    // process shares the holder's channel, which the failures leave as it was.
+    let broken = path.join(dir.copy(), "ends-at-once.sh")
+    script(broken.copy(), "exit 3")
+    c.enter("restart into {broken}")
+    c.expect("RESTART FAILED")
+    c.pump(1500)
+    c.all_in("by the failed restart")
+    restart_timeout(world.copy(), 2)
+    let stuck = path.join(dir.copy(), "never-ready.sh")
+    script(stuck.copy(), "exec sleep 30")
+    c.enter("restart into {stuck}")
+    c.expect("didn't say it was ready in 2 seconds")
+    c.pump(1500)
+    restart_timeout(world.copy(), 10)
+    c.all_in("by the restart that timed out")
+    c.players[alice].say(c.net, "after the failed restarts")
+    c.pump(800)
+    let after_failed = c.players[bob].chats.len() - 1
+    if not checks(c.players[bob].chats[after_failed], c.players[alice], "after the failed restarts", 2) {
+        c.abort("Alice's chat didn't go on after the failed restarts")
+    }
+    println("rollback: a program that ends at once and one that never says it's ready each fail, and the players play on")
+
+    // A restart into the real build, which loads the world, then can't start its management
+    // server: the server runs on, and nothing in the world's folder changed after it saved.
+    props.secret = some("too-short")
+    properties(world.copy(), props)
+    let starts = c.count("Done (")
+    let from = c.lines.len()
+    c.enter(String("restart"))
+    c.expect_since(from, "Handed 2 players")
+    let saved = snapshot(level.copy())
+    c.expect_since(from, "RESTART FAILED")
+    let after = snapshot(level.copy())
+    props.secret = some(SECRET)
+    properties(world.copy(), props)
+    let why = c.said("RESTART FAILED") ?? String()
+    if not why.contains("management server's secret") {
+        c.abort("the real build's restart failed for another reason: {why}")
+    }
+    if c.count("Done (") != starts + 1 {
+        c.abort(String("the real build didn't load the world before it failed"))
+    }
+    if saved != after {
+        var changed = String()
+        for line in after {
+            if not saved.contains(line) {
+                changed.push_str("\n  {line}")
+            }
+        }
+        c.abort("the failed new process changed the world's files:{changed}")
+    }
+    c.pump(1500)
+    c.all_in("by the failed restart into the real build")
+    let level_dat = path.join(level.copy(), "level.dat")
+    let before_save = changed_at(level_dat.copy()) else {
+        c.abort(String("the world has no level.dat after the failed restart"))
+    }
+    c.enter(String("save-all flush"))
+    c.expect("Saved the game")
+    // The saving thread writes it just after, taking it away a moment as it replaces it.
+    var waited = 0
+    var saved_at = changed_at(level_dat.copy()) ?? before_save
+    while saved_at <= before_save and waited < 100 {
+        c.pump(100)
+        waited += 1
+        saved_at = changed_at(level_dat.copy()) ?? before_save
+    }
+    if saved_at <= before_save {
+        c.abort(String("the server didn't save level.dat after the failed restart"))
+    }
+    println("rollback into a real build: it loaded the world, refused for its management server, wrote nothing in the world's folder ({saved.len()} files), and the server runs on and saves")
+
+    // SIGUSR2 to the process the check started, which holds the server's place now.
+    let (took2, gap2) = c.restart("SIGUSR2", |k: Check| {
+        if let err(e) = k.server.signal(usr2()) {
+            k.abort("couldn't be sent SIGUSR2: {e}")
+        }
+    })
+    c.players[alice].say(c.net, "after the second restart")
+    c.pump(800)
+    let after_second = c.players[bob].chats.len() - 1
+    if not checks(c.players[bob].chats[after_second], c.players[alice], "after the second restart", 3) {
+        c.abort("Alice's chat didn't go on after the second restart")
+    }
+    println("sigusr2: the holder passed it on, and the server restarted again in {took2}, the longest gap {gap2} ms")
+
+    // Bob stops reading, and is sent more than the system's buffers hold, then the restart: what
+    // waited in the old server goes on from the new one, first.
+    c.slow_paused = true
+    let told_bob = c.players[bob].system.len()
+    var flood = String()
+    for i in 0..500 {
+        flood.push_str("tellraw Bob \"[m{i}] {base64(random_bytes(22500))}\"\n")
+    }
+    if let err(e) = c.server.write_text(flood) {
+        c.abort("took no messages for Bob: {e}")
+    }
+    c.pump(3000)
+    let (took3, _) = c.restart("restart with a slow client", |k: Check| k.enter(String("restart")))
+    let handed = c.said("Handed 2 players") ?? String()
+    var queued: u64 = 0
+    if let at = handed.find(", with ") {
+        if let end = handed.find(" bytes") {
+            queued = u64.parse(handed[at + 7..end]) ?? 0
+        }
+    }
+    if queued == 0 {
+        c.abort("Bob's messages never backed up into the server: {handed}")
+    }
+    c.slow_paused = false
+    c.pump(5000)
+    c.all_in("once Bob read again")
+    var next = 0
+    for s in c.players[bob].system[told_bob..] {
+        if s.contains("[m{next}]") {
+            next += 1
+        } else if s.contains("[m") {
+            c.abort("Bob was sent message {next} out of order")
+        }
+    }
+    if next != 500 {
+        c.abort("Bob got {next} of the 500 messages")
+    }
+    c.players[alice].say(c.net, "after the slow restart")
+    c.pump(800)
+    let after_slow = c.players[bob].chats.len() - 1
+    if not checks(c.players[bob].chats[after_slow], c.players[alice], "after the slow restart", 4) {
+        c.abort("Bob's stream didn't go on after what waited for him")
+    }
+    println("slow client: {queued} bytes Bob hadn't read yet went on from the new process, all 500 messages in order, in {took3}")
+
+    // Settings applied in game: the view distance, the simulation distance and the difficulty.
+    // The players stay, are told the new radius and sent the chunks the wider view needs, and the
+    // new difficulty, and aren't configured again.
+    props.view = 6
+    props.simulation = 5
+    props.difficulty = "hard"
+    properties(world.copy(), props)
+    let game_chunks = [c.players[alice].chunks, c.players[bob].chunks]
+    let game_from = c.lines.len()
+    let (took4, _) = c.restart("restart with settings applied in game", |k: Check| k.enter(String("restart")))
+    c.pump(2000)
+    c.expect_since(game_from, "view distance 4 to 6")
+    for i in [alice, bob] {
+        let p = c.players[i].copy()
+        if p.logins.len() != 1 or p.configurations != 1 {
+            c.abort("{p.name} was logged in or configured again for settings applied in game")
+        }
+        if p.radius != 6 {
+            c.abort("{p.name} was told a view radius of {p.radius}, not the new 6")
+        }
+        if p.chunks <= game_chunks[i] {
+            c.abort("{p.name} wasn't sent the chunks the wider view needs")
+        }
+        if p.difficulty != 3 {
+            c.abort("{p.name} was told difficulty {p.difficulty}, not hard")
+        }
+    }
+    c.players[alice].say(c.net, "after the settings changed")
+    c.pump(800)
+    let after_game = c.players[bob].chats.len() - 1
+    if not checks(c.players[bob].chats[after_game], c.players[alice], "after the settings changed", 5) {
+        c.abort("Alice's chat didn't go on after the settings changed")
+    }
+    println("in game: view distance 4 to 6, simulation distance 4 to 5 and difficulty easy to hard applied to both, who stayed, with the new radius and {c.players[alice].chunks - game_chunks[alice]} more chunks for Alice, in {took4}")
+
+    // Settings the connections already here keep: the compression threshold and the most players.
+    // The players' streams go on as they were; one who joins after gets the new threshold.
+    props.compression = 256
+    props.max_players = 30
+    properties(world.copy(), props)
+    let (took5, _) = c.restart("restart with settings kept for the connections here", |k: Check| k.enter(String("restart")))
+    c.players[alice].say(c.net, "after the compression changed")
+    c.pump(800)
+    let after_kept = c.players[bob].chats.len() - 1
+    if not checks(c.players[bob].chats[after_kept], c.players[alice], "after the compression changed", 6) {
+        c.abort("Alice's stream didn't go on after the compression threshold changed")
+    }
+    let carol = c.connect("Carol", false)
+    c.expect("Carol joined the game")
+    c.pump(1500)
+    if c.players[carol].compression != 256 or c.players[alice].compression != 64 {
+        c.abort("Carol was given compression from {c.players[carol].compression} bytes, and Alice has {c.players[alice].compression}")
+    }
+    c.net.close(c.players[carol].conn)
+    c.players[carol].gone = true
+    c.expect("Carol left the game")
+    println("kept: compression 64 to 256 and max players 20 to 30; Alice and Bob kept their streams as they negotiated them, and Carol, joining after, was given 256, in {took5}")
+
+    // Registries changed by a data pack: each player configured again on their connection, and
+    // in again where they were, with what they had, on what they rode, without a word.
+    c.enter(String("ride Alice mount 00000001-0000-0002-0000-000300000004"))
+    c.expect("started riding")
+    c.pump(1500)
+    if c.players[alice].riding == none {
+        c.abort(String("Alice wasn't told she rides the minecart"))
+    }
+    // The world border, a level's saved data, which the freeze saves with the level, as
+    // `saveLevelData` saves it before its chunks: the new process has it as it was.
+    let border_from = c.lines.len()
+    c.enter(String("worldborder set 4321"))
+    c.expect_since(border_from, "Set the world border to 4321")
+    // A restart that changes nothing while she rides: she's seated on the minecart the new process
+    // loaded, which isn't added again.
+    _ = c.restart("restart while Alice rides", |k: Check| k.enter(String("restart")))
+    c.pump(1000)
+    if c.players[alice].riding == none {
+        c.abort(String("Alice came off the minecart in a restart that changed nothing"))
+    }
+    let border_after = c.lines.len()
+    c.enter(String("worldborder get"))
+    c.expect_since(border_after, "The world border is currently 4321 block")
+    // Where she was last put, as she got on: the minecart, pushed about by the mobs, can carry her
+    // on from there by the freeze without a teleport.
+    let (ax, ay, az) = (c.players[alice].x, c.players[alice].y, c.players[alice].z)
+    datapack(level.copy())
+    let pack_from = c.lines.len()
+    let (took6, _) = c.restart("restart with a new data pack", |k: Check| k.enter(String("restart")))
+    // Where the old server saved each as it froze, and Alice with her minecart; the new process
+    // saves players only as it saves the world.
+    var froze_at = List<(f64, f64, f64)>()
+    for i in [alice, bob] {
+        let place = saved_place(level.copy(), id_of(c.players[i].name.copy())) else {
+            c.abort("{c.players[i].name}'s data, saved as the old server froze, doesn't read")
+        }
+        let (at, rode) = place
+        if rode != (i == alice) {
+            c.abort("{c.players[i].name}'s data, saved as the old server froze, has a vehicle: {rode}")
+        }
+        froze_at.push(at)
+    }
+    c.pump(3000)
+    c.expect_since(pack_from, "Changed since the clients joined")
+    if not (c.said("Changed since the clients joined") ?? String()).contains("registries") {
+        c.abort(String("the data pack's registries weren't among what changed"))
+    }
+    for i in [alice, bob] {
+        let p = c.players[i].copy()
+        if p.configurations != 2 or p.logins.len() != 2 or not p.placed {
+            c.abort("{p.name} wasn't configured again and back in: {p.configurations} configurations, {p.logins.len()} logins")
+        }
+    }
+    for i in pack_from..c.lines.len() {
+        if c.lines[i].contains("joined the game") or c.lines[i].contains("left the game") {
+            c.abort("the players' configuration again was said: {c.lines[i]}")
+        }
+    }
+    for (k, i) in [alice, bob].enumerate() {
+        let (sx, sy, sz) = froze_at[k]
+        let p = c.players[i].copy()
+        let off = (p.x - sx).abs() + (p.y - sy).abs() + (p.z - sz).abs()
+        if off > 0.01 {
+            c.abort("{p.name} came back at ({p.x}, {p.y}, {p.z}), {off} blocks from where the old server saved them as it froze, ({sx}, {sy}, {sz})")
+        }
+    }
+    let (sx, sy, sz) = froze_at[0]
+    let rolled = (sx - ax).abs() + (sy - ay).abs() + (sz - az).abs()
+    if c.players[alice].riding == none {
+        c.abort(String("Alice came back off the minecart she rode"))
+    }
+    c.enter(String("clear Alice minecraft:diamond 0"))
+    c.expect("Found 5 matching item")
+    c.players[alice].start_session(c.net, mojang)
+    c.players[bob].start_session(c.slow_net, mojang)
+    c.pump(500)
+    c.players[alice].say(c.net, "after the data pack")
+    c.pump(800)
+    c.all_in("after the data pack")
+    println("reconfigured: a data pack's new painting variant had both configured again on their connections, back where the old server saved them as it froze, Alice on her minecart, which had gone {rolled} blocks since she got on, with her diamonds, nothing said, in {took6}")
+
+    // A build whose registries differ, as `restart into` another build's would.
+    once(world.copy(), String("registries-differ"))
+    let (took7, _) = c.restart_with("restart into a build with other registries", 2, "restart into {program}")
+    c.pump(3000)
+    for i in [alice, bob] {
+        let p = c.players[i].copy()
+        if p.configurations != 3 or p.logins.len() != 3 {
+            c.abort("{p.name} wasn't configured again for the other build's registries")
+        }
+    }
+    c.all_in("after the other build")
+    println("other build: `restart into` a build with other registries configured both again, in {took7}")
+
+    // The handoff in a format the new process can't read: it refuses, takes the listener, and the
+    // old server, once it's running, tells the players to join again, as it takes no transfers.
+    // The sockets the refusal frees are taken by others meanwhile, as a thread looking a name up
+    // takes them, and none is closed under it.
+    props.transfers = true
+    properties(world.copy(), props)
+    once(world.copy(), String("format\nfd-check"))
+    let cold_from = c.lines.len()
+    c.enter(String("restart"))
+    c.expect_since(cold_from, "fd check: 0 of")
+    c.expect_since(cold_from, "join again")
+    // Each is told why before their connection closes: the old server leaves it open for the
+    // client to close, so the reason isn't lost to a reset, however long the client takes.
+    for i in [alice, bob] {
+        c.until_gone(i)
+        let told = c.players[i].kicked.copy() ?? String()
+        if not told.contains("Join again") {
+            c.abort("{c.players[i].name} wasn't told to join again by the refusing new process: {told}")
+        }
+        c.players[i].gone = true
+    }
+    let dave = c.connect("Dave", false)
+    c.expect("Dave joined the game")
+    c.pump(1500)
+    println("refused: an unreadable handoff had the new process refuse; no socket closed under it; the players were told to join again, and Dave joined it")
+
+    // `restart transfer`, where the server takes transfers: Dave's sent on, and the next joins.
+    // The world border set just before is saved with its level as the world is, and the new
+    // process reads it.
+    let border_set = c.lines.len()
+    c.enter(String("worldborder set 4567"))
+    c.expect_since(border_set, "Set the world border to 4567")
+    let transfer_from = c.lines.len()
+    c.enter(String("restart transfer"))
+    c.expect_since(transfer_from, "transfer asked for it")
+    c.expect_since(transfer_from, "Sent 1 players to the new process")
+    c.until_gone(dave)
+    if not c.players[dave].transferred {
+        c.abort(String("Dave wasn't sent a transfer by `restart transfer`"))
+    }
+    c.players[dave].gone = true
+    let eve = c.connect("Eve", false)
+    c.expect("Eve joined the game")
+    c.pump(1500)
+    if c.players[eve].logins.len() != 1 or not c.players[eve].placed or c.players[eve].kicked != none {
+        c.abort("Eve couldn't join the new process after `restart transfer`")
+    }
+    let border_read = c.lines.len()
+    c.enter(String("worldborder get"))
+    c.expect_since(border_read, "The world border is currently 4567 block")
+    println("transfer: `restart transfer` sends Dave on, as the server takes transfers, and the new process takes Eve in, with the world border as it was set")
+
+    // No entity added twice in all those restarts, and none saved twice.
+    let warned = c.count("UUID of added entity already exists")
+    c.enter(String("save-all flush"))
+    c.expect("Saved the game")
+    c.pump(2000)
+    let counted = match Command.new(String("calx")).args(["run", "--release", "src/rig/entity_census.calx", "--", "--world", level.copy()]).dir(root()).stdout(Stdio.Pipe).stderr(Stdio.Stdout).output() {
+        ok(o) => o.text(),
+        err(e) => c.abort("the entity census didn't run: {e}"),
+    }
+    let total_line = counted[counted.find("total:") ?? 0..].trim()
+    if warned != 0 or not total_line.starts_with("total: entities") or not total_line.ends_with("duplicated 0") or total_line.starts_with("total: entities 0") {
+        c.abort("entities were added or saved twice: {warned} warnings\n{counted}")
+    }
+    let total = counted[(counted.find("total: entities ") ?? 0) + 16..].trim()
+    println("entities: no UUID added twice across the restarts, and the world saves {total}")
+
+    c.enter(String("stop"))
+    let ended = c.server.wait()
+    if not ended.status.success() {
+        die("hot_restart: the process the check started ended with {ended.status}")
+    }
+    println("stop: the process the check started ({started}) ended with status 0")
+}
+
+// A server whose new processes fail after they took over: after `go` it runs on and the player
+// joins it again; after `cold` it runs on with the player. First, as Elliot found it, a fresh
+// start, then a wider view distance: the player stays, with the new radius.
+fn rollback_server(program: String, discovery: String, dir: String) {
+    let world = path.join(dir, "world-rollback")
+    var props = Props { port: PORT3 }
+    prepare(world.copy(), props)
+    let server = start_server(program.copy(), world.copy(), discovery.copy())
+    var k = Check { net: Net.new()!, slow_net: Net.new()!, port: PORT3, server: server, start: unsafe { Instant.now() } }
+    k.expect("Done (")
+    let frank = k.connect("Frank", false)
+    k.expect("Frank joined the game")
+    k.pump(2000)
+    k.all_in("as he joined")
+    props.view = 8
+    properties(world.copy(), props)
+    let view_from = k.lines.len()
+    _ = k.restart_n("restart after a fresh start with a wider view", 1, |c: Check| c.enter(String("restart")))
+    k.pump(2000)
+    k.expect_since(view_from, "view distance 4 to 8")
+    if k.players[frank].radius != 8 or k.players[frank].logins.len() != 1 {
+        k.abort("Frank wasn't kept on with the wider view: radius {k.players[frank].radius}, {k.players[frank].logins.len()} logins")
+    }
+    k.expect_since(view_from, "running")
+    println("fresh start: a wider view distance right after a fresh start kept Frank on, told radius 8")
+
+    // New processes that end right after `go`: an abort and a panic.
+    var who = frank
+    for kind in ["abort", "panic"] {
+        once(world.copy(), "die=go:{kind}")
+        let from = k.lines.len()
+        k.enter(String("restart"))
+        k.expect_since(from, "RESTART FAILED after the new process took over")
+        k.pump(3000)
+        if not k.players[who].closed and k.players[who].kicked == none {
+            k.abort("Frank's connection, whose stream went on in the new process, wasn't closed after it died")
+        }
+        k.players[who].gone = true
+        who = k.connect("Frank", false)
+        k.expect_since(from, "Frank joined the game")
+        k.pump(2000)
+        k.all_in("as he joined again")
+        println("after go, {kind}: the server ran on and Frank joined it again")
+    }
+
+    // One that ends right after `cold`: the player, whom the server hadn't sent on, stays.
+    once(world.copy(), String("die=cold:exit"))
+    let from = k.lines.len()
+    k.enter(String("restart transfer"))
+    k.expect_since(from, "RESTART FAILED after the new process took over")
+    k.pump(2000)
+    k.all_in("after the new process died after cold")
+    let told = k.players[who].system.len()
+    k.enter(String("tellraw Frank \"still here\""))
+    k.pump(1000)
+    var heard = false
+    for s in k.players[who].system[told..] {
+        if s.contains("still here") {
+            heard = true
+        }
+    }
+    if not heard or k.players[who].transferred {
+        k.abort(String("Frank wasn't kept by the server after its new process died after cold"))
+    }
+    println("after cold, exit: the server ran on with Frank, who wasn't sent on")
+    k.enter(String("stop"))
+    let ended = k.server.wait()
+    if not ended.status.success() {
+        die("hot_restart: the rollback server ended with {ended.status}")
+    }
+}
+
+// The server as PID 1 of a PID namespace, as in a container, whose saves take 25 seconds: Erin
+// isn't left long without a packet by the slow save, and SIGTERM to PID 1 from outside the
+// namespace at once after the restart stops the server, and PID 1 ends with status 0. Skipped
+// where the system has no user namespaces.
+fn pid_one(program: String, discovery: String, dir: String) {
+    match Command.new(String("unshare")).args(["--user", "--map-root-user", "--pid", "--fork", "true"]).stdout(Stdio.Null).stderr(Stdio.Null).run() {
+        ok => {},
+        err(_) => {
+            println("pid1: skipped, as the system has no user namespaces")
+            return
+        },
+    }
+    let world = path.join(dir, "world-pid1")
+    prepare(world.copy(), Props { port: PORT2 })
+    let server = match Command.new(String("unshare")).args(["--user", "--map-root-user", "--pid", "--fork", program.copy(), "-Dminecraft.api.discovery.host={discovery}", "--hot-test", "slow-save=25000"]).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+        ok(c) => c,
+        err(e) => die("hot_restart: starting the server in a PID namespace: {e}"),
+    }
+    var k = Check { net: Net.new()!, slow_net: Net.new()!, port: PORT2, server: server, start: unsafe { Instant.now() } }
+    k.expect("Done (")
+    // PID 1 inside, as the system outside numbers it: unshare's child.
+    let pid1 = first_child(k.server.id()) ?? k.abort(String("the PID namespace's first process wasn't found"))
+    let erin = k.connect("Erin", false)
+    k.expect("Erin joined the game")
+    k.pump(2000)
+    k.all_in("as she joined")
+    k.players[erin].gap = 0
+    k.enter(String("restart"))
+    k.expect("has the players")
+    // `docker stop`: SIGTERM to PID 1, from outside its namespace, at once.
+    match Command.new(String("kill")).args([String("-TERM"), "{pid1}"]).run() {
+        ok => {},
+        err(e) => k.abort("couldn't send PID 1 SIGTERM: {e}"),
+    }
+    let line = k.said("has the players") ?? String()
+    var took: u64 = 0
+    if let at = line.find("players, ") {
+        if let end = line.find(" ms after") {
+            took = u64.parse(line[at + 9..end]) ?? 0
+        }
+    }
+    let gap = k.players[erin].gap
+    if took < 25000 {
+        k.abort("the save didn't take the 25 seconds the check asked for: {line}")
+    }
+    if gap >= 15000 {
+        k.abort("Erin went {gap} ms without a packet during the slow save")
+    }
+    k.expect("Stopping server")
+    let status = k.server.wait_timeout(60000) ?? k.abort(String("PID 1 didn't end after SIGTERM"))
+    if not status.success() {
+        die("hot_restart: PID 1 ended with {status} after SIGTERM")
+    }
+    println("pid1: as PID 1, a restart of {took} ms, 25 s of it the save, left Erin at most {gap} ms without a packet, and SIGTERM to PID 1 at once after the restart stopped the server, PID 1 ending with status 0")
+}

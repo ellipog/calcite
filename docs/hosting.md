@@ -32,3 +32,204 @@ Elliot Strand Aaen, trading as Aaen Studios (org.nr. 932 997 932), grants every 
 7. **Law.** These terms are governed by Norwegian law.
 
 Questions go to elliot@aaenz.no.
+
+## Hot restarts
+
+A hot restart replaces the running server with a new process, a new build or the same one, and the players stay connected. They don't see a loading screen and aren't sent their chunks again. The world stops for a moment, about as long as a lag spike, and then play goes on.
+
+Ways to start one:
+
+- `restart` in the console, or `/restart` for an operator at level 4;
+- `restart into <path>` in the console, which starts the program at that path in place of `restart-binary`. RCON can use it only with `restart-into-from-rcon=true`, and players can't;
+- `restart transfer`, which sends the players to the new process by transfer instead, as happens when they can't be carried over (below);
+- SIGUSR2, as in `kill -USR2 <pid>` or `docker kill --signal USR2 <container>`.
+
+SIGTERM, SIGINT and SIGHUP still stop the server.
+
+Hot restarts need Linux or macOS, and are tested on Linux. On Windows, and when the server records its inputs (`record-inputs`), `restart` restarts by transfer instead (below).
+
+### What happens
+
+1. Players are told over their hotbar: "Restarting… back in a moment".
+2. The server stops ticking and stops reading what players send, which waits unread in the system's buffers. It stops accepting connections too, so new ones wait in the system's backlog for whichever process carries on. Each player's open screen is closed, so what was on their cursor or in their crafting grid goes back into their inventory. Connections still logging in are told to join again in a moment.
+3. The world is saved as `stop` saves it, but nothing is unloaded: players, chunks, entities, points of interest, the world's data and `level.dat`. The server waits until all of it is on the disk, and tells the clients the time every 10 seconds meanwhile, so a slow save doesn't make them time out. Then it tells them the time once more.
+4. The server starts the new program as its child. The child inherits the listening socket, each player's socket and a private control channel. Over that channel it is sent each player's connection state: the encryption state in both directions, mid-stream, the compression threshold, packets that arrived and weren't read, bytes already sent to the player's connection that the system hadn't taken yet, which the child sends first, the keep-alive, the player's entity ID, the chunks their client has, the teleport and block-change acknowledgements still pending, container IDs, the chat session and signing chain, the chat signatures their client keeps, and item cooldowns.
+5. The child loads the world as any start does, readies each player's chunks, and says it's ready. If it can't run on, for example because its management server's settings are wrong or it would have to upgrade the world's files, it says why instead, before it has written anything. Until then nothing reads from or writes to a player's socket except the old server.
+6. The old server stops RCON, the query listener and the management server, so the child can listen on their ports, and tells the child to go. The child takes over the sockets and joins each player as their client already has them, sending nothing they already have. The client gets fresh copies of the entities around it, its boss bars, the command tree and its inventory, and whatever changed since it joined (below). Players see "Back! (restart took 312 ms)".
+7. The child says it's running once it has run for 3 seconds. Until then the old server waits, without ticking, and keeps reading the console, passing on what's typed for the child to run, commands typed during the save too. The child reads the console itself once the old server has gone, so they never both read it. A restart asked for in those seconds waits until the old server has gone. A stop stops the child, and the old server lets go.
+
+If the child says it can't run on, or doesn't say it's ready in time, or exits first, or can't be started, the old server kills it, takes its world lock back and runs on with every player still connected. The console says why on a line starting `**** RESTART FAILED`, and players see "Restart failed, the server runs on". In time means within `restart-timeout` seconds of the save being done, and never more than 27 seconds after the clients were last told the time, so they don't time out.
+
+If the child ends, or doesn't say it's running within 60 seconds, after it was told to go, the old server takes the server back: it kills the child, takes the world lock back, listens again and starts RCON and the query listener again. The management server stays off until the next restart. The players' connections had already gone on in the child, and the old server can't carry on from there, so they're closed and the players can join again at once. The console says why on a line starting `**** RESTART FAILED after the new process took over`.
+
+After the old server lets go, it either exits or, if it is the process that whatever started Calcite is waiting on, becomes a holder (below). The new process goes on writing the same `logs/latest.log`. A new build that crashes after it has said it's running disconnects its players as any crash would.
+
+### How long it takes
+
+Measured on Linux with an i9-13900K that other builds were also using, in a new flat world with view distance 4. "Freeze to handover" is from when the old server stopped ticking to when the new process had the players, as the server logs it. "Gap" is the longest a client went without a packet.
+
+| Players | Mode | Freeze to handover | Gap a client saw |
+| --- | --- | --- | --- |
+| 2 | online, encrypted, compressed (`src/rig/hot_restart.calx`), `restart` | 347 ms | 296 ms |
+| 2 | the same, SIGUSR2 through the holder | 254 ms | 184 ms |
+| 2 | the same, one player not reading, with 11 MB queued for that player (the server waits up to 1 s for it to drain) | 1280 ms | |
+| 2 | the same, after `view-distance`, `simulation-distance` and `difficulty` changed, applied in game | 427 ms | |
+| 2 | the same, after a data pack changed the registries, both players configured again | 400 ms | |
+| 1 | as PID 1, with the save made to take 25 s | 25297 ms | 10002 ms |
+| 8 | offline, compressed, walking (`src/rig/swarm.calx`), first `restart` | 446 ms | |
+| 8 | the same, a second `restart` 10 s later | 366 ms | |
+
+Most of the time is the new process starting: reading the data packs, building the registries and loading the world. A bigger world, more data packs or more players' chunks to load make it longer. A client gives up on a server it hears nothing from for 30 seconds, so the wait for the new process counts from when the clients were last told the time, after the save.
+
+While the new process loads the world, the old one still holds its own, so for those seconds the machine needs memory for two servers. In a container with a memory limit, leave room for both, or the kernel's OOM killer may end one. If it ends the new process, the old one runs on with its players. If it ends the old one first, its players are disconnected.
+
+### Settings
+
+In calcite.properties:
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `hot-restart` | `true` | `false` makes `restart` send players to the new process by transfer instead |
+| `restart-binary` | empty | The program a restart starts. It's read again at each restart. Empty means the program the server was started as, at the same path |
+| `restart-into-from-rcon` | `false` | Lets RCON use `restart into <path>`. It's read when the server starts |
+| `restart-messages` | `true` | The hotbar messages before and after |
+| `restart-timeout` | 15 | Seconds to wait for the new process to be ready before taking the players back, from 1 to 25 |
+
+### Upgrading
+
+Put the new build at the path the server was started from, or wherever `restart-binary` names, then `restart`. Linux won't let you write over a program that's running ("Text file busy"), so copy the new build next to it and rename it into place: `cp calcite-new /srv/mc/calcite.tmp && mv /srv/mc/calcite.tmp /srv/mc/calcite`. The running process keeps the old file open, and the restart starts the new one. A restart starts the path itself, not the file a link pointed to when the server started, so moving a link to the new build works too. To try a build without replacing anything, use `restart into /path/to/calcite`. If it fails to start, the old server runs on.
+
+A build that would have to upgrade the world's files on disk can't take over while the old server has them open, so the old server runs on and says so: stop the server and start the new build instead.
+
+### What changed since the players joined
+
+A setting changed before the restart, or a new build, can mean the new process would tell clients something else than they were told as they joined. It says what changed on a line starting `Changed since the clients joined`, and applies each change in one of three ways. None of them disconnects anyone.
+
+**In game.** The new process sends the packets vanilla sends when the same thing changes on a running server:
+
+| What changed | What the players get |
+| --- | --- |
+| `view-distance`, `force-view-distance` | The new radius, then the chunks a wider view needs; a narrower one drops those beyond it |
+| `simulation-distance` | The new simulation distance |
+| `difficulty` | The new difficulty |
+| `op-permission-level`, operators | Their permission level and the command tree |
+| The `reduced_debug_info`, `immediate_respawn` and `limited_crafting` game rules | Their entity event and game events |
+| `motd`, `server-icon.png` | The server's data |
+| `bug-report-link` | The server's links |
+| `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | The old pack taken away and the new one offered. Declining a required pack disconnects, as it does at login |
+| `max-world-size`, the world border | The world border |
+| Tags, recipes and advancements, from data packs or a new build | The tags, the recipes, the recipe book and the advancements |
+| Anything else in game | The tab list, time, weather, spawn point, tick rate, health, experience, effects, attributes, boss bars, commands and inventory are sent again |
+
+These tell clients nothing and apply from the new process's start: `allow-flight`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; the listeners, `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; and everything in calcite.properties: `console-style`, `console-dashboard`, `chunk-send-cap`, `chunk-send-multiplier`, `chunk-send-boost`, `chunk-send-batches`, `player-chunk-loads`, `chunk-workers`, `hot-restart`, `restart-binary`, `restart-messages`, `restart-timeout`, `restart-into-from-rcon`, `restart-transfer-address`, `level-random-seed`, `rig-gate`.
+
+**Kept for the players already connected.** Each connection keeps what it was given as it logged in, and the new value applies to logins after:
+
+| What changed | For the players already connected |
+| --- | --- |
+| `network-compression-threshold` | Each keeps the threshold it was given |
+| `enforce-secure-profile` | Each keeps what its login said, and its chat is checked by that |
+| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `accepts-transfers` | Nothing: they're past their login |
+| `max-players` | Nobody connected is sent away |
+| `white-list`, `enforce-whitelist` | Nobody connected is sent away |
+| `gamemode`, `force-gamemode` | Nothing: they apply as players join |
+| `enable-code-of-conduct` and its texts | Nothing: they apply as players join |
+| `server-port` | They stay; new connections go to the new port |
+| `server-ip` | They stay. The new process keeps listening where it was handed the socket, and the new address applies at the next stop and start |
+| The server's key pair, made at each start | Each keeps the encryption it set up |
+| The brand, which names the build | It shows in the debug screen of players who join after, or are configured again |
+
+**Configured again.** What only configuration and a new login tell a client. Each player is asked back to configuration, runs it again on the same connection with what the new process tells clients, then logs in again: a moment's loading screen, no disconnect, and nobody's told they left or joined. They come back at the place, with the inventory and on the vehicle they had, from what the old server saved as it froze. Their open screen was closed, as in any hot restart.
+
+| What changed |
+| --- |
+| `hardcore` |
+| The dimensions, as a data pack that adds or removes one |
+| The registries, as a data pack that changes a painting variant, a biome or a dimension type, or a new build with other registries |
+| The enabled features, as a feature pack |
+| `level-name`, another world |
+| Something the old build told clients that this build doesn't know of |
+
+`level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` and `initial-disabled-packs` are used only when a world is made, so they change nothing for a world that exists. `use-native-transport` and `enable-jmx-monitoring` do nothing in Calcite.
+
+Players are sent away only when the new process can't carry their connections at all: the clients speak a protocol it doesn't (a new game version), it can't read the handoff's format, `restart transfer` asked for it, the server runs on Windows, or it records its inputs (`record-inputs`). The console says which on the restart's lines, and the players are sent back by transfer, or told to join again where `accepts-transfers` is off (below).
+
+### The holder
+
+The first hot restart's old server can't simply exit if something is waiting on its process: PID 1 in a container, a systemd service, or a shell running it in a terminal. So it replaces itself with a small process under the same PID, which:
+
+- passes SIGTERM, SIGINT, SIGHUP and SIGUSR2 on to the current server, so `docker stop`, `systemctl stop` and Ctrl+C stop it as before, and SIGUSR2 restarts it;
+- passes on a stop signal that arrives while a restart hands over, too: one the old server got first goes to the new one with the handoff, and one that comes as the holder takes its place waits for it;
+- reaps processes that end, as PID 1 has to;
+- exits when the last server does, with the status that server exited with.
+
+It uses about 6 MB, opens no log and writes nothing. Later restarts reuse it, so there is only ever one. If the holder is killed, the server sees its channel close and stops cleanly.
+
+### Docker
+
+Nothing extra is needed for a container where Calcite is PID 1, with `restart: unless-stopped`:
+
+- the holder keeps PID 1 alive across restarts, and `docker stop` reaches the server through it;
+- a restart writes nothing a normal start doesn't, and nothing outside the server's folder, so a read-only root filesystem works;
+- with the build on a volume, for example `restart-binary=/data/calcite`, copy the new build there and `docker kill --signal USR2 calcite`;
+- give `docker stop` time to save, as before: `--stop-timeout 60`.
+
+### Security
+
+The control channel is a socket pair, not a file or a named socket, so no other process can connect to it. The handoff, including connection keys, never touches the disk, and no key, cipher state or chat key is ever logged. Client sockets are open only in the old server and the new process. The holder keeps only its own channel. `restart into` runs the program at that path as the server's user, which is why only the console can use it, and RCON only with `restart-into-from-rcon=true`. Paths are made absolute against the server's folder before they're checked, so the file checked is the one started.
+
+### What a hot restart doesn't carry over
+
+- Open containers are closed, as on any disconnect. Their contents are saved.
+- Things vanilla doesn't save reset as they would on a stop and start: an item being used, such as a bow being drawn or food being eaten, block-breaking progress, `/tick freeze`. Clients are told the new process's tick rate and that it isn't frozen.
+- Entities other than the players get new IDs, since the world is loaded fresh, so clients are sent them again. They may jump back to their exact position.
+- Connections that are still logging in or configuring are told to join again.
+
+## Restarting by transfer
+
+When a restart can't hand the players' connections to the new process, Calcite sends each player back to the server with vanilla's transfer packet instead of disconnecting them. That happens when a hot restart's new build can't read the old one's state or speak the clients' protocol, with `restart transfer`, on Windows, and while recording inputs. Anything else that changed is applied to the players carried on (above). A new process that fails or can't start doesn't lead to a transfer: the old server takes its players back and runs on. In a hot restart, the old server sends its players on only once the new process has run for 3 seconds; if it fails first, the old server still has them. Players see the "Connecting to the server" screen for a moment and come back where they were. They don't see "joined the game" or "left the game", and nobody else does either.
+
+What happens:
+
+1. Each player's open screen is closed as if they had closed it, so what was on their cursor or in their crafting grid goes back into their inventory. Sleeping players are woken.
+2. The world is saved: by the hot restart before it starts the new process, or by the restart itself when there's no new process.
+3. Each player in the world, or still being configured, gets a `calcite:restart` cookie and then a transfer to the host and port they connected to, or to `restart-transfer-address` if it's set. The server keeps each connection open until the client has read the transfer and closed it, for up to 5 seconds, reading and dropping what the client sends meanwhile. A connection closed with input unread would be reset, which can lose the transfer before the client reads it.
+4. They connect again and are authenticated as usual. The login then asks for the cookie. With a valid cookie, the player joins quietly, at the place and look they had, back on what they were riding.
+
+What it needs:
+
+- `accepts-transfers=true` in server.properties. With it off, the server would refuse players who come back by transfer, so each player is told "The server is restarting. Join again in a moment." instead.
+- Something must already be accepting connections at that address when the transfer goes out. A vanilla client connects once, straight away, and shows "Failed to connect to the server" if nothing answers. A hot restart's new process already holds the listening socket by then. A restart with no new process, such as one where the new process couldn't be started, only transfers players when `restart-transfer-address` names a server that answers. Otherwise it stops the server with the message above, and whatever runs Calcite starts it again: Docker's `restart: unless-stopped`, or a systemd unit with `Restart=always`.
+
+Who gets the message instead of a transfer:
+
+- players still logging in, because the login protocol has no transfer packet;
+- everyone, when `accepts-transfers` is off;
+- everyone, behind a Velocity proxy (`velocity-forwarding=true`), because a transfer would take them around the proxy.
+
+### restart-transfer-address
+
+`restart-transfer-address` in calcite.properties is where players are sent instead of the address they connected to, as `host` or `host:port`. The port defaults to 25565, and an IPv6 address goes in brackets: `[2001:db8::1]:25565`. Set it when the server comes back somewhere else, or when the address players type isn't one the server can send them back to. Before sending anyone there, a restart with no new process stops listening and then checks that the address accepts a connection, so an address that points back at this server fails the check instead of answering for a server that's stopping.
+
+The server at that address needs the same `calcite-restart.secret` to let players in quietly. Without it they join as anyone does. Keep the two machines' clocks within a few seconds of each other.
+
+### The cookie and the secret
+
+The cookie holds a token with:
+
+- the player's UUID;
+- when it was made, and when it expires (60 seconds later);
+- a random nonce;
+- where the player was: dimension, position, look, and the UUID of what they sat on.
+
+It's signed with HMAC-SHA256 under a 32-byte secret in `calcite-restart.secret` in the server's folder. That file is made the first time a restart needs it, readable only by the server's user (mode 0600), and kept from then on. Calcite won't use a secret file that other users can read. It says so in the log, and if you delete the file, the next restart makes a new one. Neither the secret nor a token is ever written to the log. With `record-inputs` on, the input recording holds the tokens sent, as it already holds the server's private key, so keep it as private as the secret.
+
+A login asks for the cookie only when the player came by transfer and the server has a secret. A cookie is turned down if:
+
+- its signature doesn't match;
+- it has expired, or says it was made more than 5 seconds in the future;
+- it was made for another player;
+- it was used before (each token works once, and a hot restart carries the used ones over);
+- it isn't a token at all.
+
+When a cookie is turned down, the log says why and the player joins as anyone does. The cookie never replaces authentication: in online mode every player is still checked with Mojang's session server, and the cookie's UUID has to match the authenticated profile. It only decides whether the join is quiet, and where a player whose saved data has no place lands. Their inventory and everything else come from their saved data.
