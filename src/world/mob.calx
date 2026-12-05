@@ -1543,6 +1543,9 @@ pub struct Mob {
     pub villager_xp: i32 = 0
     pub cure_time: i32 = 0
     villager_type: i32 = 2
+    /// A zombie villager's gossip, `gossips`: the villager's `copy` where it was one, what
+    /// `GossipContainer.CODEC` read where it was saved, none where neither (CAL-1034).
+    pub zombie_gossips: Gossips? = none
     /// A villager's (CAL-160): its gossip; its food, `foodLevel`; when it last restocked, how often
     /// today, and when its gossip last decayed; and the overworld's day it last looked at as it
     /// restocked, `lastRestockCheckDay`, which isn't saved.
@@ -36316,8 +36319,9 @@ impl Mob {
         let (kind, profession, level) = zv.living.data.villager(MONSTER_OWN + 4)
         self.living.data.set(OWN + 2, Value.Bool(zv.living.data.flag(MONSTER_OWN + 5)))
         self.living.data.set(OWN + 1, Value.Villager(kind, profession, level))
-        if zv.kept.contains("Gossips") {
-            self.gossips = Gossips.read(zv.kept["Gossips"].copy())
+        if let g = zv.zombie_gossips {
+            // `setGossips`, `putAll` of the zombie's container (CAL-1034).
+            self.gossips.put_all(g)
         }
         if zv.kept.contains("Offers") {
             self.kept.insert(String("Offers"), zv.kept["Offers"].copy())
@@ -36464,7 +36468,7 @@ impl Mob {
     pub fn villager_kept(mut self, v: Mob) {
         let (kind, profession, level) = v.living.data.villager(OWN + 1)
         self.living.data.set(MONSTER_OWN + 4, Value.Villager(kind, profession, level))
-        self.kept.insert(String("Gossips"), v.gossips.saved())
+        self.zombie_gossips = some(v.gossips.copied())
         if v.kept.contains("Offers") {
             self.kept.insert(String("Offers"), v.kept["Offers"].copy())
         }
@@ -39474,6 +39478,10 @@ impl Mob {
         if not mob.load_onto(lf, tag, mut lines) {
             return none
         }
+        // What its load broadcast, such as a zombie villager's cure starting, reaches no one, as
+        // it isn't in a level yet (CAL-1034).
+        mob.living.shown.clear()
+        mob.living.shown_after.clear()
         return some((mob, turn))
     }
 
@@ -39568,7 +39576,7 @@ impl Mob {
         let species = self.species
         let seed = self.seed
         // What it keeps as it was saved, taken again from the tag (D823).
-        for key in ["drop_chances", "DeathLootTable", "DeathLootTableSeed", "LoveCause", "stew_effects", "Owner", "Items", "angry_at", "RaidId", "Offers", "Gossips", "ConversionPlayer", "Inventory"] {
+        for key in ["drop_chances", "DeathLootTable", "DeathLootTableSeed", "LoveCause", "stew_effects", "Owner", "Items", "angry_at", "RaidId", "Offers", "ConversionPlayer", "Inventory"] {
             _ = self.kept.remove(key)
         }
         if cube_kind(species) {
@@ -40293,7 +40301,7 @@ impl Mob {
         if radius >= 0 {
             self.home = some((block_pos_at(tag, "home_pos") ?? (0, 0, 0), radius))
         }
-        for key in ["drop_chances", "DeathLootTable", "DeathLootTableSeed", "LoveCause", "stew_effects", "Owner", "Items", "angry_at", "RaidId", "Offers", "Gossips", "ConversionPlayer", "Inventory"] {
+        for key in ["drop_chances", "DeathLootTable", "DeathLootTableSeed", "LoveCause", "stew_effects", "Owner", "Items", "angry_at", "RaidId", "Offers", "ConversionPlayer", "Inventory"] {
             if tag.contains(key) {
                 self.kept.insert(String(key), tag[key].copy())
             }
@@ -40336,10 +40344,15 @@ impl Mob {
             let (kind, profession, level) = data
             self.living.data.set(MONSTER_OWN + 4, Value.Villager(kind, profession, level))
         }
+        // The container `GossipContainer.CODEC` read, none where it didn't (CAL-1034).
+        self.zombie_gossips = if tag.contains("Gossips") { Gossips.decoded(tag["Gossips"].copy()) } else { none }
         let time = int_or(tag, "ConversionTime", -1)
         if time != -1 {
             var unheard = List<EntitySound>()
             self.start_curing(lf, none, time, false, mut unheard)
+            // `startConverting` broadcasts event 16 as it loads, which those watching it hear
+            // where `data` changes it; a fresh one's, `loaded`, no one does (CAL-1034).
+            self.living.show(Shown.Event(16), 0)
         }
         self.villager_xp = int_or(tag, "Xp", 0)
     }
@@ -40359,9 +40372,13 @@ impl Mob {
             self.living.data.set(OWN + 1, Value.Villager(kind, profession, level))
         }
         self.food_level = i32(i8.wrap(int_or(tag, "FoodLevel", 0)))
-        self.gossips = Gossips()
+        // `clear`, which keeps its map's table as it was, then `ifPresent(putAll)` of what it
+        // read (CAL-1034).
+        self.gossips.of.clear()
         if tag.contains("Gossips") {
-            self.gossips = Gossips.read(tag["Gossips"].copy())
+            if let parsed = Gossips.decoded(tag["Gossips"].copy()) {
+                self.gossips.put_all(parsed)
+            }
         }
         self.villager_xp = int_or(tag, "Xp", 0)
         self.last_restock = long_at(tag, "LastRestock") ?? 0i64
@@ -40520,7 +40537,9 @@ impl Mob {
                 t.insert(String("VillagerData"), Tag.Compound(v))
                 t.insert(String("VillagerDataFinalized"), flag_tag(self.living.data.flag(MONSTER_OWN + 5)))
                 self.put_offers(mut t)
-                self.put_kept(mut t, "Gossips")
+                if let g = self.zombie_gossips {
+                    t.insert(String("Gossips"), g.saved())
+                }
                 t.insert(String("ConversionTime"), Tag.Int(if self.living.data.flag(MONSTER_OWN + 3) { self.cure_time } else { -1 }))
                 self.put_kept(mut t, "ConversionPlayer")
                 t.insert(String("Xp"), Tag.Int(self.villager_xp))
