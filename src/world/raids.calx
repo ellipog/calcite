@@ -72,7 +72,7 @@ pub struct Raid {
     pub groups: i32 = 0
     pub status: i32 = ONGOING
     pub center: (i32, i32, i32) = (0, 0, 0)
-    pub heroes: List<(i64, i64)> = List<(i64, i64)>()
+    pub heroes: JavaHashSet<Uuid> = JavaHashSet<Uuid>()
     pub random: LegacyRandom
     pub bar: BossBar
     pub celebration: i32 = 0
@@ -295,11 +295,20 @@ impl Raid {
         return false
     }
 
-    /// `addHeroOfTheVillage` of the player `uuid`, where they aren't one.
+    /// `addHeroOfTheVillage` of the player `uuid`, into its `HashSet`, which is saved and
+    /// rewarded in Java's order, by `UUID.hashCode` (CAL-1071).
     pub fn add_hero(mut self, uuid: (i64, i64)) {
-        if not self.heroes.contains(uuid) {
-            self.heroes.push(uuid)
+        let (most, least) = uuid
+        self.heroes.insert(Uuid.new(most, least))
+    }
+
+    /// Its heroes in their set's order.
+    pub fn hero_list(self) -> List<(i64, i64)> {
+        var out = List<(i64, i64)>()
+        for h in self.heroes {
+            out.push((h.most, h.least))
         }
+        return out
     }
 
     /// `removeLeader` of the wave `wave`.
@@ -330,7 +339,7 @@ impl Raid {
         let (x, y, z) = self.center
         m.insert(String("center"), Tag.IntArray([x, y, z]))
         var heroes = List<Tag>()
-        for h in self.heroes {
+        for h in self.hero_list() {
             heroes.push(uuid_tag(h))
         }
         m.insert(String("heroes_of_the_village"), Tag.List(heroes))
@@ -383,14 +392,18 @@ fn status_named(name: String) -> i32? {
     return none
 }
 
-/// A level's raids: each raid, in the order its `Int2ObjectOpenHashMap` gives them, the next
-/// raid's ID and the ticks counted, its `tick`.
+/// A level's raids: each raid, in the order its `Int2ObjectOpenHashMap`'s iterator gives them,
+/// `values().iterator()`, which `tick` and `getNearbyRaid` go in; the next raid's ID and the
+/// ticks counted, its `tick`.
 pub struct Raids {
     pub raids: List<Raid> = List<Raid>()
     pub next_id: i32 = 1
     pub ticks: i32 = 0
     /// Whether they've changed since they were saved, as `setDirty` marks them.
     pub dirty: bool = false
+    /// The raids' IDs where `raidMap`, made with fastutil's defaults, keeps its keys (CAL-1071):
+    /// a table of 32 till it holds more than 24, iterated down it and streamed up it.
+    pub table: OpenHashSet<i32> = OpenHashSet<i32>()
 }
 
 impl Raids {
@@ -457,30 +470,53 @@ impl Raids {
     }
 
     /// `raidMap.put` of `raid`, where its `Int2ObjectOpenHashMap` keeps it: by its ID's hash,
-    /// `HashCommon.mix`, in a table of the size its count needs.
+    /// `HashCommon.mix`, in fastutil's table, `table`; one whose ID's there already takes that
+    /// one's place.
     pub fn put(mut self, raid: own Raid) {
+        if let k = self.index_of(raid.id) {
+            self.raids[k] = raid
+            return
+        }
+        self.table.insert(raid.id)
         self.raids.push(raid)
         self.order()
     }
 
-    // The raids in the order their map iterates them.
-    fn order(mut self) {
-        var n = 1usize
-        while n * 3 < self.raids.len() * 4 + 4 {
-            n *= 2
-        }
-        n = n.max(2)
-        let mask = i32.wrap(n - 1)
-        var i = 1usize
-        while i < self.raids.len() {
-            var j = i
-            while j > 0 and slot_of(self.raids[j].id, mask) < slot_of(self.raids[j - 1].id, mask) {
-                let t = self.raids.remove(j)
-                self.raids.insert(j - 1, t)
-                j -= 1
+    /// The raids put in the order their map's iterator goes in, down its table, as `table` has
+    /// them now.
+    pub fn order(mut self) {
+        var ordered = List<Raid>()
+        for id in self.table {
+            if let k = self.index_of(id) {
+                ordered.push(self.raids.remove(k))
             }
-            i += 1
         }
+        // None's left but where the table lost track of one, which keeps its place after.
+        for r in self.raids {
+            ordered.push(r.copy())
+        }
+        self.raids = ordered
+    }
+
+    /// The raids' places in `raids` in the order the codec's getter streams them,
+    /// `int2ObjectEntrySet().stream()`: the raid with ID 0 first, which fastutil keeps apart, as
+    /// its iterator does, then up the table, the other way to the iterator.
+    pub fn saved_order(self) -> List<usize> {
+        var out = List<usize>()
+        var rest = List<usize>()
+        for (k, r) in self.raids.enumerate() {
+            if r.id == 0 {
+                out.push(k)
+            } else {
+                rest.push(k)
+            }
+        }
+        var i = rest.len()
+        while i > 0 {
+            i -= 1
+            out.push(rest[i])
+        }
+        return out
     }
 
     /// `Raids.tick`'s count, the raids' own ticks left to their server: saved every 200.
@@ -535,8 +571,8 @@ impl Raids {
         var fields = JavaHashMap<String, Tag>()
         if not self.raids.is_empty() {
             var list = List<Tag>()
-            for r in self.raids {
-                list.push(r.pack())
+            for k in self.saved_order() {
+                list.push(self.raids[k].pack())
             }
             fields.insert(String("raids"), Tag.List(list))
         }
@@ -554,13 +590,6 @@ pub fn dist_sqr(a: (i32, i32, i32), b: (i32, i32, i32)) -> f64 {
     let dy = f64(ay) - f64(by)
     let dz = f64(az) - f64(bz)
     return dx * dx + dy * dy + dz * dz
-}
-
-// The slot of the key `id` in an open hash table of `mask + 1` slots, `HashCommon.mix(id) & mask`;
-// collisions, which take the next free slot, are left to the order they came in.
-fn slot_of(id: i32, mask: i32) -> i32 {
-    let h = id * -1640531527
-    return (h ^ (h >>> 16)) & mask
 }
 
 /// The seeds of the raids made since the server started, as the rig's agent seeds vanilla's
@@ -616,7 +645,9 @@ fn read_raid(m: JavaHashMap<String, Tag>, seeds: mut RaidSeeds) -> Raid? {
     if c.len() != 3 {
         return none
     }
-    var heroes = List<(i64, i64)>()
+    // `UUIDUtil.CODEC_SET`'s `Sets.newHashSet` of the list, `new HashSet<>(c)`, which the raid's
+    // own set takes in, `addAll`, in its order (CAL-1071).
+    var listed = List<Uuid>()
     if not m.contains("heroes_of_the_village") {
         return none
     }
@@ -624,10 +655,19 @@ fn read_raid(m: JavaHashMap<String, Tag>, seeds: mut RaidSeeds) -> Raid? {
         for t in l {
             if let Tag.IntArray(a) = t {
                 if a.len() == 4 {
-                    heroes.push(((i64(a[0]) << 32) | (i64(a[1]) & 4294967295), (i64(a[2]) << 32) | (i64(a[3]) & 4294967295)))
+                    listed.push(Uuid.new((i64(a[0]) << 32) | (i64(a[1]) & 4294967295), (i64(a[2]) << 32) | (i64(a[3]) & 4294967295)))
                 }
             }
         }
+    }
+    var read = JavaHashSet<Uuid>()
+    read.reserve(listed.len().max(12))
+    for u in listed {
+        read.insert(u)
+    }
+    var heroes = JavaHashSet<Uuid>()
+    for u in read {
+        heroes.insert(u)
     }
     var random = LegacyRandom.new(seeds.next())
     let bar = raid_bar(mut random)

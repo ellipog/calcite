@@ -261,7 +261,7 @@ import world.maps.{Carrier, MapData, MapLoan, decoration_name, filled_map, index
 import world.boss_bars.{BossBar, BossSent, Viewer as BarViewer, color_named, overlay_named, same_text, saved_id as boss_bars_id}
 import world.scheduled.{Scheduled as ScheduledRun, saved_id as scheduled_id}
 import world.game_rule_map.{game_rules_id, rule_is_number, rule_range}
-import world.raids.{RaidView, LOSS, MAX_OMEN, ONGOING, PRE_RAID_TICKS, Raid, Raids, STOPPED, VICTORY, dist_sqr as raid_dist, raider_types, raid_name, raid_name_remaining, raid_over_name, raids_id}
+import world.raids.{RaidView, raid_at, LOSS, MAX_OMEN, ONGOING, PRE_RAID_TICKS, Raid, Raids, STOPPED, VICTORY, dist_sqr as raid_dist, raider_types, raid_name, raid_name_remaining, raid_over_name, raids_id}
 import world.stopwatches.{Watch, stopwatches_id}
 import world.scoreboard.{ALLY_TAME, Allegiance, Change, Objective, RULE_ALWAYS, RULE_OTHER_TEAMS, RULE_OWN_TEAM, ScoreSent, Team, collision_name, color_name, color_rgb, format_on_wire, read_only, saved_id as scoreboard_id, slot_name, team_pushes, visibility_name}
 import world.random_ticks.{TickPlace, Viewer}
@@ -8001,10 +8001,10 @@ impl Network {
     // tick of its environment's attributes; its border, then its weather, if it can have any;
     // the night passed where enough of its players sleep (D574); its sky's light, as
     // `updateSkyBrightness` sets it (D313); its time, the Overworld's, as `tickTime` moves the
-    // game time on; its block and fluid ticks, then its raids, of which Calcite runs none yet but
-    // counts the ticks (CAL-170); then its chunks, as its `ServerChunkCache.tick` runs them, with
-    // the custom spawners (D314); its block events, entities and block entities; and last its
-    // entity chunks, loaded, unloaded and saved (CAL-148). A frozen game's level runs only what
+    // game time on; its block and fluid ticks, then its raids, `Raids.tick`, each ticked in
+    // their map's order (CAL-170, CAL-167); then its chunks, as its `ServerChunkCache.tick` runs
+    // them, with the custom spawners (D314); its block events, entities and block entities; and
+    // last its entity chunks, loaded, unloaded and saved (CAL-148). A frozen game's level runs only what
     // `runsNormally` doesn't keep back (CAL-360): not its border, weather, time, block and fluid
     // ticks, raids, stale tickets' purge, chunks' own ticks, block events, empty time, dragon
     // fight, block entities, or entities but players and what carries one.
@@ -11449,18 +11449,24 @@ impl Network {
             self.play_item_sound(d, s)
         }
         // Its two llamas, `tryToSpawnLlamaFor`: each at a place within 4 of it, spawned there for
-        // the event and leashed to it, `setLeashedTo`, which those who see it come to see.
+        // the event, `EntityType.spawn`, added and its ambient sound played; then leashed to it,
+        // `setLeashedTo`, its link sent to those who see it (CAL-1071).
         let llama_kind_id = self.entity_type("minecraft:trader_llama")
         for _ in 0..2 {
             let near = self.trader_place(d, players.copy(), tx, tz, 4) else continue
             let (lx, ly, lz) = near
-            let (llama_made, heard) = self.event_mob(d, TRADER_LLAMA, llama_kind_id, lx, ly, lz) else continue
-            var llama = llama_made
-            _ = llama.tie(holder)
+            let (llama, heard) = self.event_mob(d, TRADER_LLAMA, llama_kind_id, lx, ly, lz) else continue
+            let llama_id = llama.living.body.id
             self.add_mob(d, llama)
             for s in heard {
                 self.play_item_sound(d, s)
             }
+            var es = self.take_entities(d)
+            _ = es.list.tether_tie(llama_id, holder)
+            if es.trackers.contains(llama_id) {
+                self.send_to_seen(es.trackers[llama_id].seen_by, encode_play(ClientboundSetEntityLink { source: llama_id, dest: holder.id }))
+            }
+            self.put_entities(d, es)
         }
         // Then its delay, 48000, where it wanders to and where it's kept to, `setHomeTo`.
         var es = self.take_entities(d)
@@ -23828,7 +23834,7 @@ impl Network {
             },
             Shown.RaidRecruit(b) => {
                 // A raider's `recruitNearby` (CAL-167): the raiders in `b` that may join a raid
-                // and are in none, in the level's order, joined to its raid.
+                // and are in no active one (CAL-1071), in the level's order, joined to its raid.
                 self.send_level_events(d)
                 let raid_id = es.list.mob(id).raid
                 let near = es.list.in_box_order(b)
@@ -24753,8 +24759,8 @@ impl Network {
                 }
                 return self.take_entities(d)
             },
-            Shown.RaidHurt(health) => {
-                let sent = self.raider_hurt_bar(d, es, id, health)
+            Shown.RaidHurt((raid, health)) => {
+                let sent = self.raider_hurt_bar(d, es, id, some(raid), health)
                 self.send_boss(sent)
             },
             Shown.RaidJoin((raid, wave, health)) => {
@@ -30818,20 +30824,35 @@ impl Network {
         self.send_level_events(d)
     }
 
-    // `Raids.tick` of the level `d` (CAL-167): counted, then each raid in their order stopped
-    // where the game rule `raids` is off, taken out where it's stopped, else its tick,
-    // `tick_raid`; marked to be saved every 200 ticks.
+    // `Raids.tick` of the level `d` (CAL-167): counted, then each raid in their map's order,
+    // `values().iterator()`, stopped where the game rule `raids` is off, taken out with the
+    // iterator where it's stopped, else its tick, `tick_raid`; marked to be saved every 200 ticks.
+    // Which are taken out is known before the first's ticked, as no raid's tick stops another, and
+    // the iterator's order, which one taken out can change, `remove_marked` gives (CAL-1071).
     fn tick_raids(mut self, d: usize) {
         self.world.dims[d].raids.ticks = self.world.dims[d].raids.ticks.wrapping_add(1)
         let on = self.world.game_rules.flag("raids")
-        var k: usize = 0
-        while k < self.world.dims[d].raids.raids.len() {
+        var ids = List<i32>()
+        for id in self.world.dims[d].raids.table {
+            ids.push(id)
+        }
+        var marks = List<bool>()
+        for id in ids {
+            let stopped = match self.world.dims[d].raids.index_of(id) {
+                some(k) => self.world.dims[d].raids.raids[k].status == STOPPED,
+                none => true,
+            }
+            marks.push(not on or stopped)
+        }
+        let visits = self.world.dims[d].raids.table.remove_marked(marks.copy())
+        for v in visits {
+            let k = self.world.dims[d].raids.index_of(ids[v]) else continue
             var raid = self.world.dims[d].raids.raids.remove(k)
             var sent = List<BossSent>()
             if not on {
                 raid.stop(mut sent)
             }
-            if raid.status == STOPPED {
+            if marks[v] {
                 self.send_boss(sent)
                 self.world.dims[d].raids.dirty = true
                 continue
@@ -30839,8 +30860,8 @@ impl Network {
             self.tick_raid(d, mut raid, k, mut sent)
             self.send_boss(sent)
             self.world.dims[d].raids.raids.insert(k, raid)
-            k += 1
         }
+        self.world.dims[d].raids.order()
         if self.world.dims[d].raids.ticks % 200 == 0 {
             self.world.dims[d].raids.dirty = true
         }
@@ -31040,11 +31061,15 @@ impl Network {
                 }
                 if let at = spot {
                     raid.started = true
+                    // The bar's sent as it changes, `ServerBossEvent.setProgress`: its cooldown's
+                    // last before the wave's mobs are added and seen (CAL-1071), what the wave
+                    // changes before the horn.
+                    self.send_boss(sent.copy())
+                    sent.clear()
                     if not self.spawn_raid_group(d, mut raid, at, mut sent) {
                         break
                     }
                     if not heard {
-                        // The bar's sent as it changes, before the horn.
                         self.send_boss(sent.copy())
                         sent.clear()
                         self.raid_horn(d, mut raid, at)
@@ -31063,10 +31088,11 @@ impl Network {
                     raid.post_ticks += 1
                 } else {
                     raid.status = VICTORY
-                    // Its heroes in the level, not spectating, given hero of the village for
-                    // 48000 ticks at its omen's level less one, its particles hidden, and a player
-                    // `raid_win`, the stat and the trigger.
-                    for h in raid.heroes.copy() {
+                    // Its heroes, in their set's order (CAL-1071), in the level and not
+                    // spectating, given hero of the village for 48000 ticks at its omen's level
+                    // less one, its particles hidden, and a player `raid_win`, the stat and the
+                    // trigger.
+                    for h in raid.hero_list() {
                         let slot = self.slot_of_uuid(d, h) else continue
                         var con = self.connections[slot].take() else continue
                         if con.player.mode != GameType.Spectator {
@@ -31105,10 +31131,12 @@ impl Network {
     // raiders and their health counted, placed a block over the middle of `at`, finalized with
     // the difficulty there, its raid's buffs given, on the ground, and added. A ravager in the
     // fifth wave, normal's last, ridden by a pillager, and from the seventh, hard's, by an evoker,
-    // the first of the wave's, else a vindicator: made and joined as the ravager was, then put at
-    // the bottom middle of `at` and riding it, `startRiding`, added after it. Then no place for the next
-    // wave, a wave more come, its bar's progress its raiders' health over the total, and the
-    // raids marked to be saved. False where the mobs' facts aren't there.
+    // the first of the wave's, else a vindicator: made, joined and added as the ravager was, after
+    // it, riding nothing; then put at the bottom middle of `at`, turned to 0, and on the ravager,
+    // `startRiding`, so those who see them are sent its riders as their tracker next runs
+    // (CAL-1071). Then no place for the next wave, a wave more come, its bar's progress its
+    // raiders' health over the total, and the raids marked to be saved. False where the mobs'
+    // facts aren't there.
     fn spawn_raid_group(mut self, d: usize, raid: mut Raid, at: (i32, i32, i32), sent: mut List<BossSent>) -> bool {
         if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
             self.levels[d].unimplemented(String("A raid's wave without its mobs' facts (CAL-167)"))
@@ -31127,6 +31155,8 @@ impl Network {
             kinds.push(self.entity_type(t))
         }
         var leader_set = false
+        // Each rider made with what it rides, which it gets on once both are added.
+        var mounts = List<(i32, i32)>()
         var maker = self.level_making(d)
         maker.ids = self.entity_ids
         maker.seeds = self.entity_seeds
@@ -31153,26 +31183,30 @@ impl Network {
                 _ = mob.finalize_spawn(none, o, mut maker, mut random)
                 mob.apply_raid_buffs(wave, raid.enchant_odds(), local.special(), maker.world_loot())
                 mob.living.body.on_ground = true
-                if mob.species == RAVAGER {
+                let ravager = if mob.species == RAVAGER { some(mob.living.body.id) } else { none }
+                maker.add(mob)
+                if let vehicle = ravager {
                     let rider = if wave == 5 { 2 } else if wave >= 7 { if ravagers == 0 { 1 } else { 0 } } else { -1 }
                     ravagers += 1
                     if rider >= 0 {
+                        // Joined as the ravager was, `joinRaid`, a block up and turned as it was
+                        // made, and added riding nothing; then put at the bottom middle of `at`,
+                        // turned to 0, and on the ravager, once both are in the level (CAL-1071).
                         if let made_rider = maker.make(kinds[usize.wrap(rider)], 0.0, 0.0, 0.0) {
                             var r = made_rider
                             r.join_raid(raid.id, wave, false)
                             raid.raiders.push((wave, r.living.body.id))
                             raid.total_health += r.living.health()
-                            r.living.snap_to(f64(sx) + 0.5, f64(sy) + 1.0, f64(sz) + 0.5, 0.0f32, 0.0f32)
+                            let (r_turned, r_tilted) = (r.living.body.y_rot, r.living.body.x_rot)
+                            r.living.snap_to(f64(sx) + 0.5, f64(sy) + 1.0, f64(sz) + 0.5, r_turned, r_tilted)
                             _ = r.finalize_spawn(none, o, mut maker, mut random)
                             r.apply_raid_buffs(wave, raid.enchant_odds(), local.special(), maker.world_loot())
                             r.living.body.on_ground = true
-                            r.living.snap_to(f64(sx) + 0.5, f64(sy), f64(sz) + 0.5, 0.0f32, 0.0f32)
-                            mount_rider(mut r, mut mob)
-                            maker.add_passenger(r)
+                            mounts.push((r.living.body.id, vehicle))
+                            maker.add(r)
                         }
                     }
                 }
-                maker.add(mob)
             }
         }
         self.levels[d].give_back_random(random)
@@ -31181,7 +31215,20 @@ impl Network {
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
         for m in maker.made {
+            let id = m.living.body.id
             self.add_mob(d, m.copy())
+            for (r, vehicle) in mounts {
+                if r == id {
+                    var es = self.take_entities(d)
+                    if let lent = es.list.lend_mob(r) {
+                        var on = lent
+                        on.living.snap_to(f64(sx) + 0.5, f64(sy), f64(sz) + 0.5, 0.0f32, 0.0f32)
+                        es.list.give_back_mob(on)
+                    }
+                    _ = es.list.start_riding(r, vehicle, false)
+                    self.put_entities(d, es)
+                }
+            }
         }
         raid.wave_spawn = none
         raid.groups_spawned += 1
@@ -31191,23 +31238,20 @@ impl Network {
     }
 
     // `Raider.hurtServer`'s start (CAL-397): where the raider `id` of the level `d`, of `health`
-    // before its hurt, is in a raid that's active, `hasActiveRaid`, the raid's bar's progress
-    // again, `updateBossbar`, the others' healths read from `es`, which needn't hold it.
-    fn raider_hurt_bar(mut self, d: usize, es: LevelEntities, id: i32, health: f32) -> List<BossSent> {
+    // before its hurt, is in a raid that's active, `hasActiveRaid`, its own, `raid` (CAL-1071),
+    // the raid's bar's progress again, `updateBossbar`, the others' healths read from `es`, which
+    // needn't hold it.
+    fn raider_hurt_bar(mut self, d: usize, es: LevelEntities, id: i32, raid: i32?, health: f32) -> List<BossSent> {
         var sent = List<BossSent>()
-        for k in 0..self.world.dims[d].raids.raids.len() {
-            if self.world.dims[d].raids.raids[k].wave_of(id) == none {
-                continue
-            }
-            if not self.world.dims[d].raids.raids[k].active {
-                return sent
-            }
-            let total = raid_health(es.list, self.world.dims[d].raids.raids[k], some((id, health)))
-            let p = total / self.world.dims[d].raids.raids[k].total_health
-            let progress = if p < 0.0f32 { 0.0f32 } else { p.min(1.0f32) }
-            self.world.dims[d].raids.raids[k].bar.set_progress(progress, mut sent)
+        let r = raid else return sent
+        let k = self.world.dims[d].raids.index_of(r) else return sent
+        if not self.world.dims[d].raids.raids[k].active {
             return sent
         }
+        let total = raid_health(es.list, self.world.dims[d].raids.raids[k], some((id, health)))
+        let p = total / self.world.dims[d].raids.raids[k].total_health
+        let progress = if p < 0.0f32 { 0.0f32 } else { p.min(1.0f32) }
+        self.world.dims[d].raids.raids[k].bar.set_progress(progress, mut sent)
         return sent
     }
 
@@ -31225,30 +31269,50 @@ impl Network {
         }
     }
 
-    // `Raider.die`'s part of the raider `id` of the level `d` (CAL-167), for the raid it's in: its
-    // wave's leader gone where it's a patrol leader, `leader`, whether it's the one the wave
-    // recorded or not, `removeLeader` (CAL-956); the player whose damage killed it, by their UUID,
-    // a hero of the village, `addHeroOfTheVillage`; then out of the raid, `removeFromRaid`, its
-    // total health kept, the bar's progress again and the raids marked.
-    fn raider_died(mut self, d: usize, id: i32, leader: bool, by_player: (i64, i64)?) {
-        for k in 0..self.world.dims[d].raids.raids.len() {
-            let wave = self.world.dims[d].raids.raids[k].wave_of(id) else continue
-            var raid = self.world.dims[d].raids.raids.remove(k)
-            if leader {
-                raid.drop_leader(wave)
-            }
-            if let p = by_player {
-                raid.add_hero(p)
-            }
-            var sent = List<BossSent>()
-            if raid.take_raider(id) {
-                self.update_raid_bar(d, mut raid, mut sent)
-                self.world.dims[d].raids.dirty = true
-            }
-            self.world.dims[d].raids.raids.insert(k, raid)
-            self.send_boss(sent)
-            return
+    // `Raider.die`'s part of the raider `id` of the level `d` (CAL-167), for the raid it's in,
+    // `getCurrentRaid`, `raid` its ID and the raider's wave: its wave's leader gone where it's a
+    // patrol leader, `leader`, whether it's the one the wave recorded or not, `removeLeader`
+    // (CAL-956); the player whose damage killed it, by their UUID, a hero of the village,
+    // `addHeroOfTheVillage`; then out of the raid, `removeFromRaid`, its total health kept, the
+    // bar's progress again and the raids marked. Whether it's still in that raid after, which it
+    // is only where the raid didn't hold it (CAL-1071); one stopped and gone from the level's
+    // raids still holds it, and lets it go.
+    fn raider_died(mut self, d: usize, id: i32, leader: bool, raid: (i32, i32)?, by_player: (i64, i64)?) -> bool {
+        let (raid_id, wave) = raid else return false
+        let k = self.world.dims[d].raids.index_of(raid_id) else return false
+        var held = self.world.dims[d].raids.raids.remove(k)
+        if leader {
+            held.drop_leader(wave)
         }
+        if let p = by_player {
+            held.add_hero(p)
+        }
+        var sent = List<BossSent>()
+        let left = held.take_raider(id)
+        if left {
+            self.update_raid_bar(d, mut held, mut sent)
+            self.world.dims[d].raids.dirty = true
+        }
+        self.world.dims[d].raids.raids.insert(k, held)
+        self.send_boss(sent)
+        return not left
+    }
+
+    // What loot and its killer's triggers read of the dying raider `this`, at x, y, z in the level
+    // `d`, `in_raid` whether it's still in its raid after it left it (CAL-1071): `Raider.hasRaid`,
+    // that raid, or one active within 96 of the block it died at, `getRaidAt`.
+    fn raider_looted(self, d: usize, this: own LootEntity?, in_raid: bool, x: f64, y: f64, z: f64) -> LootEntity? {
+        let e = this else return none
+        var out = e
+        if let (_, captain) = out.raider {
+            var views = List<RaidView>()
+            for r in self.world.dims[d].raids.raids {
+                views.push(r.view())
+            }
+            let at = (mth_floor(x), mth_floor(y), mth_floor(z))
+            out.raider = some((in_raid or raid_at(views, at) != none, captain))
+        }
+        return some(out)
     }
 
     // `Raid.updateRaiders` of `raid` in the level `d` (CAL-167): each of its raiders gone from the
@@ -31588,8 +31652,13 @@ impl Network {
                 self.tell_effects(mut con)
                 continue
             }
-            let (kept, hurt, amount) = con.player.effects.act(lf, i, con.player.attributes, mut con.player.entity_data, mut con.player.status, con.player.own_ticks, con.player.abilities.invulnerable, spectator)
+            let omen_at = con.player.raid_omen_at != none
+            let (acted, hurt, amount) = con.player.effects.act(lf, i, con.player.attributes, mut con.player.entity_data, mut con.player.status, con.player.own_ticks, con.player.abilities.invulnerable, spectator)
             self.tell_effects(mut con)
+            // A raid omen that started or extended a raid where it was given, as it ran out,
+            // `RaidOmenMobEffect.applyEffectTick`, is taken off whole, the one it hid with it
+            // (CAL-1071).
+            let kept = acted and not (e.id == RAID_OMEN and omen_at and con.player.raid_omen_at == none)
             if hurt != NO_HURT {
                 let name = if hurt == WITHER_HURT { "wither" } else { "magic" }
                 _ = self.hurt_player(mut con, lf, Damage.of(lf.damage, name), amount)
@@ -33947,7 +34016,7 @@ impl Network {
         }
         if mob.raid != none {
             // `Raider.hurtServer`: its raid's bar first (CAL-397).
-            let sent = self.raider_hurt_bar(d, all, target, mob.living.health())
+            let sent = self.raider_hurt_bar(d, all, target, mob.raid, mob.living.health())
             self.send_boss(sent)
         }
         // A sleeper got up first, `hurtServer`'s `stopSleeping` (CAL-205).
@@ -37091,13 +37160,16 @@ impl Network {
     // they're queued, `ExperienceOrb.award`; all made in order and seen; then its entity event 3
     // to those who see it. A slime's splitting and death loot table seeds come with them, said to
     // be missing.
-    fn died(mut self, d: usize, id: i32, death: Death) {
+    fn died(mut self, d: usize, id: i32, given: Death) {
+        var death = given.copy()
         let (x, y, z) = (death.x, death.y, death.z)
         // A villager gives back its points of interest first, `Villager.die`'s `releaseAllPois`,
         // so one a zombie turns gives back its bed too (CAL-167).
         self.villager_died(d, id, death)
-        // A raider's raid told first, `Raider.die` (CAL-167).
-        self.raider_died(d, id, death.patrol_leader, death.by_player)
+        // A raider's raid told first, `Raider.die` (CAL-167), which it leaves before what its
+        // death reads of it, so it's in a raid then only where one's about it (CAL-1071).
+        let in_raid = self.raider_died(d, id, death.patrol_leader, death.raid, death.by_player)
+        death.this = self.raider_looted(d, death.this.take(), in_raid, x, y, z)
         // A tame wolf's death told its owner first, `TamableAnimal.die` (CAL-201).
         if let owner = death.owner {
             if let c = death.combat.copy() {
@@ -62259,7 +62331,7 @@ impl Network {
         }
         if mob.raid != none {
             // `Raider.hurtServer`: its raid's bar first (CAL-397).
-            let sent = self.raider_hurt_bar(d, es, mob.living.body.id, mob.living.health())
+            let sent = self.raider_hurt_bar(d, es, mob.living.body.id, mob.raid, mob.living.health())
             self.send_boss_with(sent, mut con)
         }
         // The hero of the village of the player hurting it, which a villager trading with them

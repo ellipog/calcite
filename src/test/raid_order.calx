@@ -1,0 +1,199 @@
+/// A level's raids in the orders vanilla keeps them in (CAL-1071): `Raids.raidMap`, a fastutil
+/// `Int2ObjectOpenHashMap` of 32 slots till it holds more than 24, iterated down its table by
+/// `tick` and `getNearbyRaid` and streamed up it as it's saved; a tick taking stopped raids out
+/// with its iterator, one of them wrapping a key past the table's end; a raid read twice under one
+/// ID, the second in the first's place; and a raid's heroes, a `HashSet<UUID>`, added and read.
+/// Each order is as a Java program run with fastutil 8.5.18 printed it.
+module test.raid_order
+
+import nbt.tag.{Tag}
+import server.log.{Entry}
+import world.raids.{Raid, RaidSeeds, Raids}
+
+fn check(got: String, want: str, what: str) {
+    if got != String(want) {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+// Raids holding a raid of each ID in `ids`, put in that order.
+fn raids_of(ids: List<i32>) -> Raids {
+    var out = Raids()
+    for id in ids {
+        out.put(Raid.new(id, (id * 200, 64, 0), 2, 11))
+    }
+    return out
+}
+
+// The raids' IDs as their iterator goes, `values().iterator()`.
+fn iterated(r: Raids) -> String {
+    var out = String()
+    for raid in r.raids {
+        if not out.is_empty() {
+            out.push_str(" ")
+        }
+        out.push_str("{raid.id}")
+    }
+    return out
+}
+
+// The raids' IDs as they're saved, `int2ObjectEntrySet().stream()`, read back from what's packed.
+fn saved(r: Raids) -> String {
+    var out = String()
+    let Tag.Compound(data) = r.pack() else return out
+    if not data.contains("raids") {
+        return out
+    }
+    let Tag.List(list) = data["raids"] else return out
+    for t in list {
+        let Tag.Compound(m) = t else continue
+        if not out.is_empty() {
+            out.push_str(" ")
+        }
+        out.push_str("{m["id"].number_int() ?? -1}")
+    }
+    return out
+}
+
+// `Raids.tick`'s sweep: the raids whose IDs are in `stopped` taken out with the iterator, as
+// `tick_raids` marks them; the order it went in.
+fn swept(r: mut Raids, stopped: List<i32>) -> String {
+    var ids = List<i32>()
+    for id in r.table {
+        ids.push(id)
+    }
+    var marks = List<bool>()
+    for id in ids {
+        marks.push(stopped.contains(id))
+    }
+    var went = String()
+    for v in r.table.remove_marked(marks.copy()) {
+        if not went.is_empty() {
+            went.push_str(" ")
+        }
+        went.push_str("{ids[v]}")
+        if marks[v] {
+            if let k = r.index_of(ids[v]) {
+                _ = r.raids.remove(k)
+            }
+        }
+    }
+    r.order()
+    return went
+}
+
+// Hero `i`'s UUID, `(i * -7046029254386353131, i * 1000003 + 7)`.
+fn hero(i: i64) -> (i64, i64) {
+    return (i.wrapping_mul(-7046029254386353131), i * 1000003 + 7)
+}
+
+fn heroes_of(r: Raid) -> String {
+    var out = String()
+    for (_, least) in r.hero_list() {
+        if not out.is_empty() {
+            out.push_str(" ")
+        }
+        out.push_str("{(least - 7) / 1000003}")
+    }
+    return out
+}
+
+// A saved raid's fields, of the ID `id` and the heroes `heroes`.
+fn saved_raid(id: i32, center: i32, heroes: List<i64>) -> Tag {
+    var raid = JavaHashMap<String, Tag>()
+    raid.insert(String("id"), Tag.Int(id))
+    raid.insert(String("started"), Tag.Byte(1i8))
+    raid.insert(String("active"), Tag.Byte(1i8))
+    raid.insert(String("ticks_active"), Tag.Long(40))
+    raid.insert(String("raid_omen_level"), Tag.Int(1))
+    raid.insert(String("groups_spawned"), Tag.Int(1))
+    raid.insert(String("cooldown_ticks"), Tag.Int(300))
+    raid.insert(String("post_raid_ticks"), Tag.Int(0))
+    raid.insert(String("total_health"), Tag.Float(48.0f32))
+    raid.insert(String("group_count"), Tag.Int(5))
+    raid.insert(String("status"), Tag.Str(String("ongoing")))
+    raid.insert(String("center"), Tag.IntArray([center, 64, 0]))
+    var list = List<Tag>()
+    for i in heroes {
+        let (most, least) = hero(i)
+        list.push(Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)]))
+    }
+    raid.insert(String("heroes_of_the_village"), Tag.List(list))
+    return Tag.Compound(raid)
+}
+
+fn map_order() {
+    // Two raids, in slots 28 and 13 of 32: ticked 2 first, saved 3 first.
+    let two = raids_of([2, 3])
+    check("{iterated(two)} | {saved(two)}", "2 3 | 3 2", "two raids")
+    let three = raids_of([2, 3, 4])
+    check("{iterated(three)} | {saved(three)}", "2 4 3 | 3 4 2", "three raids")
+    // Thirty, past the table's 24, which grows to 64.
+    var ids = List<i32>()
+    for k in 2..32 {
+        ids.push(k)
+    }
+    var many = raids_of(ids)
+    check("{iterated(many)} | {saved(many)}", "29 25 4 12 13 8 9 30 28 24 18 26 16 17 19 23 20 22 21 2 27 6 15 14 31 11 10 3 7 5 | 5 7 3 10 11 31 14 15 6 27 2 21 22 20 23 19 17 16 26 18 24 28 30 9 8 13 12 4 25 29", "thirty raids")
+    // A tick taking every third out with the iterator, which doesn't shrink the table.
+    check(swept(mut many, [3, 6, 9, 12, 15, 18, 21, 24, 27, 30]), "29 25 4 12 13 8 9 30 28 24 18 26 16 17 19 23 20 22 21 2 27 6 15 14 31 11 10 3 7 5", "the sweep")
+    check("{iterated(many)} | {saved(many)}", "29 25 4 13 8 28 26 16 17 19 23 22 20 2 14 31 11 10 7 5 | 5 7 10 11 31 14 2 20 22 23 19 17 16 26 28 8 13 4 25 29", "what the sweep left")
+}
+
+fn wrapped_sweep() {
+    // 33, 66 and 99 hash to slot 31 of 32, so 66 and 99 wrap to 0 and 1, and 755, 776 and 797
+    // to slot 0 go on to 2, 3 and 4. Taking 33 out moves 66 back past the table's end to 31,
+    // which the iterator has gone by, so it goes over 66 last.
+    var wrap = raids_of([33, 66, 99, 755, 776, 797])
+    check("{iterated(wrap)} | {saved(wrap)}", "33 797 776 755 99 66 | 66 99 755 776 797 33", "a run that wraps")
+    check(swept(mut wrap, [33]), "33 797 776 755 99 66", "the sweep that wraps")
+    check("{iterated(wrap)} | {saved(wrap)}", "66 797 776 755 99 | 99 755 776 797 66", "what it left")
+}
+
+fn read_order() {
+    // Read in the list's order, each put in the map; a second raid of ID 3 takes the first's place.
+    var saved_data = JavaHashMap<String, Tag>()
+    saved_data.insert(String("raids"), Tag.List([saved_raid(4, 0, List<i64>()), saved_raid(2, 400, List<i64>()), saved_raid(3, 800, List<i64>()), saved_raid(3, 1200, List<i64>())]))
+    saved_data.insert(String("next_id"), Tag.Int(4))
+    saved_data.insert(String("tick"), Tag.Int(5000))
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("data"), Tag.Compound(saved_data))
+    var lines = List<Entry>()
+    var seeds = RaidSeeds { seed: 7 }
+    let read = Raids.load(root, mut lines, mut seeds)
+    var centers = String()
+    for r in read.raids {
+        let (x, _, _) = r.center
+        centers.push_str(" {r.id}@{x}")
+    }
+    check("{iterated(read)} | {saved(read)} |{centers}", "2 4 3 | 3 4 2 | 2@400 4@0 3@1200", "raids read")
+}
+
+fn hero_order() {
+    // Added in the order 5, 1, 4, 2, 3, kept in `UUID.hashCode`'s.
+    var raid = Raid.new(2, (0, 64, 0), 2, 11)
+    for i in [5i64, 1, 4, 2, 3] {
+        raid.add_hero(hero(i))
+    }
+    raid.add_hero(hero(4))
+    check(heroes_of(raid), "2 1 3 4 5", "heroes added")
+    // Thirteen read, `new HashSet<>(list)`, then taken into the raid's own set, `addAll`.
+    var saved_data = JavaHashMap<String, Tag>()
+    saved_data.insert(String("raids"), Tag.List([saved_raid(2, 0, [13i64, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1])]))
+    saved_data.insert(String("next_id"), Tag.Int(2))
+    saved_data.insert(String("tick"), Tag.Int(0))
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("data"), Tag.Compound(saved_data))
+    var lines = List<Entry>()
+    var seeds = RaidSeeds { seed: 7 }
+    let read = Raids.load(root, mut lines, mut seeds)
+    check(heroes_of(read.raids[0]), "11 13 4 5 8 2 10 1 12 6 3 7 9", "heroes read")
+}
+
+fn main() {
+    map_order()
+    wrapped_sweep()
+    read_order()
+    hero_order()
+    println("ok")
+}
