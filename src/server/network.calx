@@ -4206,6 +4206,16 @@ impl Network {
                 }
                 self.levels[d].decorated_in_recording(pos)
             },
+            Input.GenPois(d, changes) => {
+                // The points of interest the recording's generator's decoration changed, as it
+                // was handed them (CAL-960).
+                if d >= self.levels.len() {
+                    self.link.diverged("a decoration changed points of interest in dimension {d}, which the server doesn't have")
+                    return
+                }
+                self.levels[d].generated_pois(changes)
+                self.level_lines()
+            },
             Input.Look(d, pos, got) => {
                 // What the recording's generator found saved there first, for this one's to find
                 // as it looks (CAL-114).
@@ -22457,7 +22467,7 @@ impl Network {
                 }
                 return all
             },
-            Shown.ReleasePoi((dimension, at, kinds)) => self.release_poi_in(dimension, at, kinds),
+            Shown.ReleasePoi((dimension, at, kinds, told)) => self.release_poi_in(dimension, at, kinds, told),
             // What it met as the blocks it was inside acted on it, sent as it met them (CAL-604).
             Shown.Intersected(met) => self.debug_intersections_of(d, met),
             // Its listeners registered again as its move put it in another section, after what
@@ -35025,8 +35035,8 @@ impl Network {
         var kept_after = List<usize>()
         for k in 0..villager.living.shown.len() {
             if k >= had {
-                if let Shown.ReleasePoi((dimension, at, kinds)) = villager.living.shown[k] {
-                    self.release_poi_in(dimension.copy(), at, kinds)
+                if let Shown.ReleasePoi((dimension, at, kinds, told)) = villager.living.shown[k] {
+                    self.release_poi_in(dimension.copy(), at, kinds, told)
                     continue
                 }
             }
@@ -35080,8 +35090,9 @@ impl Network {
     // `Villager.releasePoi` of a point of interest in another dimension (CAL-488): where that
     // dimension's level is, its point of interest at `at` of one of the types `kinds` holds, as
     // `world.poi`'s bits, given a ticket back, `release`, its chunk's points of interest read
-    // first where they're not known, `getOrLoad` (CAL-696).
-    fn release_poi_in(mut self, dimension: String, at: (i32, i32, i32), kinds: u32) {
+    // first where they're not known, `getOrLoad` (CAL-696); then, where `told`, that level's
+    // debug view `pois` told, `updatePoi` on `poiLevel` (CAL-960).
+    fn release_poi_in(mut self, dimension: String, at: (i32, i32, i32), kinds: u32, told: bool) {
         for d in 0..self.world.dims.len() {
             if self.world.dims[d].id.to_string() != dimension or d >= self.levels.len() {
                 continue
@@ -35090,10 +35101,14 @@ impl Network {
             let pos = BlockPos { x: x, y: y, z: z }
             self.levels[d].read_pois_now(pos.chunk())
             var pois = self.levels[d].lend_pois()
-            if pois.exists(pos, types_of(kinds)) {
+            let released = pois.exists(pos, types_of(kinds))
+            if released {
                 _ = pois.release(pos)
             }
             self.levels[d].give_back_pois(pois)
+            if released and told {
+                self.levels[d].debug_poi_told(pos)
+            }
             return
         }
     }
@@ -49797,8 +49812,19 @@ impl Network {
     }
 
     // `StructureUtils.findTestBlocks` (CAL-365): where the test instance blocks within `radius` of
-    // `center` in the level `d` are, as its points of interest find them.
+    // `center` in the level `d` are, as its points of interest find them. Up to 250 away, past
+    // D53's bound, so the points of each chunk of `getInSquare`'s square not known yet are read
+    // first, in its order, x fastest, `getOrLoad` (CAL-960).
     fn test_blocks_near(mut self, d: usize, center: BlockPos, radius: i32) -> List<BlockPos> {
+        let reach = radius.floor_div(16) + 1
+        let c = center.chunk()
+        var square = List<ChunkPos>()
+        for z in (c.z - reach)..(c.z + reach + 1) {
+            for x in (c.x - reach)..(c.x + reach + 1) {
+                square.push(ChunkPos { x: x, z: z })
+            }
+        }
+        self.levels[d].read_pois_now_of(square)
         let pois = self.levels[d].lend_pois()
         let records = pois.in_range(types_of(1u32 << u32.wrap(TEST_INSTANCE)), center, radius, Occupancy.Any)
         self.levels[d].give_back_pois(pois)
@@ -89451,14 +89477,24 @@ impl Network {
     }
 
     // `ensureLoadedAndValid`'s reads at `EMPTY` about the chunk `center` of the level `d`, `r`
-    // each way (CAL-526): as `aroundChunk`'s sections come, x fastest, then up, then z, each chunk
-    // with one whose points of interest aren't valid, and that it hasn't read so before,
-    // `poi_empty_due`, read on the server's thread at `EMPTY`'s level, `read_at`. Whether each
-    // got there.
+    // each way (CAL-526): each chunk with a section whose points of interest aren't valid, and
+    // that it hasn't read so before, `poi_empty_due`, read on the server's thread at `EMPTY`'s
+    // level, `read_at`, as `aroundChunk`'s sections come, x fastest, then up, then z: in each row
+    // of z, the chunk whose first such section is lowest first, then by x (CAL-960). Whether
+    // each got there.
     fn poi_empty_reads(mut self, d: usize, center: ChunkPos, r: i32) -> bool {
+        let x0 = center.x - r
         for cz in center.z - r..center.z + r + 1 {
-            for cx in center.x - r..center.x + r + 1 {
-                let c = ChunkPos { x: cx, z: cz }
+            var met = List<i64>()
+            for cx in x0..center.x + r + 1 {
+                let first = self.levels[d].poi_first_invalid(ChunkPos { x: cx, z: cz })
+                if first >= 0 {
+                    met.push((i64(first) << 32) | i64(cx - x0))
+                }
+            }
+            met.sort()
+            for k in met {
+                let c = ChunkPos { x: x0 + i32.wrap(k & 0xFFFFFFFF), z: cz }
                 if self.levels[d].poi_empty_due(c) and not self.read_at(d, c, EMPTY_STATUS_LEVEL, false) {
                     return false
                 }
@@ -89664,7 +89700,7 @@ impl Network {
     // way.
     fn pass_given(mut self, input: own Input) {
         match input {
-            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Decorated(_, _) | Input.Proto(_, _, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.Spawn(_) | Input.Saved(_) => self.given(input),
+            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Decorated(_, _) | Input.GenPois(_, _) | Input.Proto(_, _, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.Spawn(_) | Input.Saved(_) => self.given(input),
             _ => self.link.diverged(String("the server was handed something its loop hands it in a main-thread pass in its tick")),
         }
     }
@@ -90270,9 +90306,21 @@ impl Network {
                     }
                     self.link.chunk_looked(dim, pos, found)
                 },
-                // Only recording: for the replay's generator to decorate in this one's order
-                // (CAL-903).
-                Done.Decorated(pos) => self.link.chunk_decorated(dim, pos),
+                // Recorded for the replay's generator to decorate in this one's order (CAL-903);
+                // then the points of interest it changed, added or taken out, as vanilla's
+                // `updatePOIOnBlockStateChange` tasks, which the replay takes from the log
+                // (CAL-960).
+                Done.Decorated(pos, changes) => {
+                    self.link.chunk_decorated(dim, pos)
+                    if not changes.is_empty() {
+                        var given = List<(BlockPos, i32, i32)>()
+                        for c in changes {
+                            given.push((BlockPos { x: c.x, y: c.y, z: c.z }, c.old, c.new))
+                        }
+                        self.link.generated_pois(dim, given.copy())
+                        self.levels[dim].generated_pois(given)
+                    }
+                },
                 // Not recorded: it changes only what an old chunk's next save writes, which a
                 // replay's chunks don't read back different (CAL-502).
                 Done.Blended(pos, blending) => self.levels[dim].blended(pos, blending.copy()),

@@ -75,7 +75,7 @@ import storage.world.{read_gzipped}
 import std.fs.{is_file, read as read_file}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
 import storage.regions.{ChunkRead, region_of, unpack_root}
-import world.poi.{LOCATE_RANGE, Occupancy, POI_TYPES, Pois, scan}
+import world.poi.{LOCATE_RANGE, Occupancy, POI_TYPES, Pois, Scanned, scan}
 import world.structure_mobs.{LiveMobs}
 import world.portal.{PortalLevel}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
@@ -932,7 +932,7 @@ pub struct Level {
     poi_asked: Set<i64> = Set<i64>()
     poi_asks: List<ChunkPos> = List<ChunkPos>()
     poi_held: Map<i64, List<HeldRead>> = Map<i64, List<HeldRead>>()
-    poi_waiting: List<(i64, Shared<Chunk>, bool)> = List<(i64, Shared<Chunk>, bool)>()
+    poi_waiting: List<(i64, Shared<Chunk>, List<bool>?, bool)> = List<(i64, Shared<Chunk>, List<bool>?, bool)>()
     // Light, once chunks are read (D264): the queue to its thread and the steps back, or, in a
     // replay or a test, light itself, run here. The asks not yet handed over, or, run here, not
     // yet taken; whether light here steps as the level settles, as a test's does, rather than as
@@ -2315,7 +2315,7 @@ impl Level {
             self.lines.push(e.copy())
         }
         if let chunk = proto.chunk {
-            self.check_pois(k, chunk.copy(), false)
+            self.check_pois(k, chunk.copy(), proto.listed.copy(), false)
         }
         if self.dm.chunk_level(k, false) > PROTO_LEVEL or self.columns.slots.contains(k) {
             return true
@@ -2427,6 +2427,15 @@ impl Level {
         return due
     }
 
+    /// Which of the chunk at `pos`'s point of interest sections from the bottom is the first not
+    /// valid, `Pois.first_invalid`, or -1 where all are (CAL-960).
+    pub fn poi_first_invalid(mut self, pos: ChunkPos) -> i32 {
+        let pois = self.lend_pois()
+        let i = pois.first_invalid(pos)
+        self.give_back_pois(pois)
+        return i
+    }
+
     // Notes the chunks a map search read at `STRUCTURE_STARTS`, `reads`, after those noted
     // before (CAL-526).
     fn note_structure_reads(mut self, reads: List<(i32, i32)>) {
@@ -2495,7 +2504,7 @@ impl Level {
     // `saved_pois`.
     fn nearest_saved_poi(mut self, wanted: List<bool>, center: BlockPos) -> PoiRecord? {
         let format = self.poi_format.copy() else return none
-        let saved = self.saved_pois()
+        let saved = self.saved_pois(none)
         let pois = self.lend_pois()
         var best: PoiRecord? = none
         var best_d = i64.MAX
@@ -2525,8 +2534,8 @@ impl Level {
     // The chunks saved in the `poi` folder with a point of interest in them, each with its NBT,
     // read on the server's thread (CAL-450): from the folder's thread, which the server waits
     // for, or, replaying, what the recording read, `pois_answers`; kept for the link to record,
-    // `take_saved_pois_read`.
-    fn saved_pois(mut self) -> List<(ChunkPos, Tag)> {
+    // `take_saved_pois_read`. Those of `only` alone where it's given (CAL-960).
+    fn saved_pois(mut self, only: List<ChunkPos>?) -> List<(ChunkPos, Tag)> {
         var got = List<(ChunkPos, Tag)>()
         if self.starts_from_log {
             if let g = self.pois_answers.pop_first() {
@@ -2534,7 +2543,10 @@ impl Level {
             }
         } else if let held = self.poi_jobs.take() {
             var jobs = held
-            got = jobs.recorded()
+            got = match only {
+                some(chunks) => jobs.read_now(chunks),
+                none => jobs.recorded(),
+            }
             self.poi_jobs = some(jobs)
         }
         self.saved_pois_read.push(got.copy())
@@ -2562,26 +2574,83 @@ impl Level {
     /// `SectionStorage.getOrLoad` reads them on the server's thread (CAL-696): what the `poi`
     /// folder has saved of it, `saved_pois`, or none where it has nothing.
     pub fn read_pois_now(mut self, pos: ChunkPos) {
+        var one = List<ChunkPos>()
+        one.push(pos)
+        self.read_pois_now_of(one)
+    }
+
+    /// `read_pois_now` of each chunk of `chunks` in turn, from one read of the `poi` folder, for
+    /// a search that `getOrLoad`s every chunk of a square (CAL-960).
+    pub fn read_pois_now_of(mut self, chunks: List<ChunkPos>) {
         let pois = self.lend_pois()
-        let known = pois.knows(pos)
-        self.give_back_pois(pois)
-        if known {
-            return
-        }
-        var chunk: PoiChunk? = none
-        if let format = self.poi_format.copy() {
-            for (at, t) in self.saved_pois() {
-                if at.pack() != pos.pack() {
-                    continue
-                }
-                let Tag.Compound(m) = t else continue
-                var ignored = List<Entry>()
-                chunk = some(PoiChunk.read(format, self.min_section, self.sections, m.copy(), mut ignored))
+        var wanted = List<ChunkPos>()
+        for c in chunks {
+            if not pois.knows(c) {
+                wanted.push(c)
             }
         }
+        self.give_back_pois(pois)
+        if wanted.is_empty() {
+            return
+        }
+        let saved = self.saved_poi_chunks(wanted.copy())
         var back = self.lend_pois()
-        back.load(pos, chunk)
+        for pos in wanted {
+            let chunk = if saved.contains(pos.pack()) { saved[pos.pack()].copy() } else { none }
+            back.load(pos, chunk)
+        }
         self.give_back_pois(back)
+    }
+
+    // What the `poi` folder has saved of each of `chunks` with a point of interest in it, as
+    // `PoiChunk.read` reads it, from one read of the folder, `saved_pois` (CAL-960).
+    fn saved_poi_chunks(mut self, chunks: List<ChunkPos>) -> Map<i64, PoiChunk?> {
+        var out = Map<i64, PoiChunk?>()
+        let format = self.poi_format.copy() else return out
+        for (at, t) in self.saved_pois(some(chunks.copy())) {
+            let Tag.Compound(m) = t else continue
+            var ignored = List<Entry>()
+            out.insert(at.pack(), some(PoiChunk.read(format, self.min_section, self.sections, m.copy(), mut ignored)))
+        }
+        return out
+    }
+
+    /// `WorldGenRegion.setBlock`'s `updatePOIOnBlockStateChange` tasks for the blocks a
+    /// decoration set whose points of interest changed, `changes`, by place and old and new
+    /// type, -1 none, in the order it set them, as the server runs them once it's handed them
+    /// (CAL-960): in any chunk the decoration wrote, full or not, so a chunk left below full
+    /// saves the points its neighbours' features gave it. Each change's chunk's points of
+    /// interest are read first where they're not known, `getOrLoad`, as `PoiManager.remove` and
+    /// `add` read them, all from one read of the `poi` folder; then the old type's point is taken
+    /// out and the new type's added, `poi_changed`, each marking its chunk to be saved.
+    pub fn generated_pois(mut self, changes: List<(BlockPos, i32, i32)>) {
+        let pois = self.lend_pois()
+        var unknown = List<ChunkPos>()
+        var seen = Set<i64>()
+        for (at, _, _) in changes {
+            let c = at.chunk()
+            if not seen.contains(c.pack()) {
+                seen.insert(c.pack())
+                if not pois.knows(c) {
+                    unknown.push(c)
+                }
+            }
+        }
+        self.give_back_pois(pois)
+        var saved = Map<i64, PoiChunk?>()
+        if not unknown.is_empty() {
+            saved = self.saved_poi_chunks(unknown)
+        }
+        for (at, was, is) in changes {
+            let c = at.chunk()
+            var held = self.lend_pois()
+            if not held.knows(c) {
+                let chunk = if saved.contains(c.pack()) { saved[c.pack()].copy() } else { none }
+                held.load(c, chunk)
+            }
+            self.give_back_pois(held)
+            self.poi_changed(at, was, is)
+        }
     }
 
     /// The type of the point of interest at `pos`, `getType`, if there's one in a section that's
@@ -3249,8 +3318,8 @@ impl Level {
         // The points of interest of the chunks that came before, in the order they came.
         let came = self.poi_waiting.copy()
         self.poi_waiting.clear()
-        for (k, chunk, generated_now) in came {
-            self.check_pois(k, chunk, generated_now)
+        for (k, chunk, listed, generated_now) in came {
+            self.check_pois(k, chunk, listed, generated_now)
         }
         let moving = self.moving_waiting.copy()
         self.moving_waiting.clear()
@@ -7727,13 +7796,15 @@ impl Level {
     }
 
     // The points of interest of `chunk`, the chunk at `k` as it's taken in, which it's known
-    // the points of: those the generator made it with added, as its blocks were set, where it's
-    // `generated_now`; else, as it's read from its file, `checkConsistencyWithBlocks`. Before
-    // the block facts are here, they're looked for once they are.
-    fn check_pois(mut self, k: i64, chunk: Shared<Chunk>, generated_now: bool) {
+    // the points of: as it's read from its file, `checkConsistencyWithBlocks`, of the sections
+    // its save lists, `listed`, alone (CAL-960). One the generator made, `generated_now`, is
+    // looked at no more: its decorations' blocks added or took out their points as they were
+    // handed back, `generated_pois`, as vanilla's `WorldGenRegion.setBlock` does (CAL-960).
+    // Before the block facts are here, they're looked for once they are.
+    fn check_pois(mut self, k: i64, chunk: Shared<Chunk>, listed: List<bool>?, generated_now: bool) {
         let some_env = self.env.copy()
         let shared = some_env else {
-            self.poi_waiting.push((k, chunk.copy(), generated_now))
+            self.poi_waiting.push((k, chunk.copy(), listed.copy(), generated_now))
             return
         }
         let Env { facts: f, .. } = shared.value
@@ -7742,16 +7813,19 @@ impl Level {
         if not pois.knows(pos) {
             pois.load(pos, none)
         }
-        let found = scan(f, chunk.value, pos)
         var lines = List<Entry>()
-        if generated_now {
-            for s in found {
-                for r in s.points {
-                    _ = pois.add(r.pos, i32.wrap(r.kind), mut lines)
+        if not generated_now {
+            let found = scan(f, chunk.value, pos)
+            var checked = List<Scanned>()
+            for i in 0..found.len() {
+                if let l = listed {
+                    if i >= l.len() or not l[i] {
+                        continue
+                    }
                 }
+                checked.push(found[i].copy())
             }
-        } else {
-            pois.check(pos, found, mut lines)
+            pois.check(pos, checked, mut lines)
         }
         self.give_back_pois(pois)
         for e in lines {
@@ -7777,6 +7851,23 @@ impl Level {
         if let format = some_format {
             var pois = self.lend_pois()
             for pos in pois.take_dirty() {
+                jobs.write(pos, some(pois.chunk(pos).write(format)))
+            }
+            self.give_back_pois(pois)
+        }
+        self.poi_jobs = some(jobs)
+    }
+
+    /// `SectionStorage.flush` of the chunk at `k`, as `ChunkMap.save` begins as it's saved or
+    /// unloads: its points of interest written where they changed since they last were, and no
+    /// longer to be written with the rest (CAL-960).
+    fn flush_pois(mut self, k: i64) {
+        let held = self.poi_jobs.take() else return
+        var jobs = held
+        if let format = self.poi_format.copy() {
+            let pos = unpacked(k)
+            var pois = self.lend_pois()
+            if pois.take_dirty_at(pos) {
                 jobs.write(pos, some(pois.chunk(pos).write(format)))
             }
             self.give_back_pois(pois)
@@ -7844,6 +7935,8 @@ impl Level {
             self.promote_for_save(k, false)
             if let gone = self.columns.take(k) {
                 _ = self.came_at.remove(k)
+                // `ChunkMap.save` flushes its points of interest first (CAL-960).
+                self.flush_pois(k)
                 if let whole = self.to_save(k, gone, ticks) {
                     self.save_lit(k, whole, false)
                 }
@@ -9274,6 +9367,8 @@ impl Level {
         if let gone = self.columns.take(k) {
             self.stale(k)
             if self.opened {
+                // `ChunkMap.save` flushes its points of interest first (CAL-960).
+                self.flush_pois(k)
                 let save = self.to_save(k, gone, ticks)
                 self.forget_light(k, save)
             }
@@ -9659,6 +9754,8 @@ impl Level {
                 continue
             }
             self.eager.remove(k)
+            // `ChunkMap.save` flushes its points of interest first (CAL-960).
+            self.flush_pois(k)
             // What waits in it promoted, as its save reads each place (CAL-913).
             self.promote_for_save(k, true)
             let whole = self.snapshot(k) else continue
@@ -9908,7 +10005,7 @@ impl Level {
                 } else {
                     _ = self.spawn_due.remove(k)
                 }
-                self.check_pois(k, saved.chunk.copy(), saved.fresh)
+                self.check_pois(k, saved.chunk.copy(), saved.listed.copy(), saved.fresh)
                 // What the generator made isn't on the disk until it's let go of (D258); one saved
                 // lit is saved again once it's full, as vanilla marks the chunk it makes of one
                 // unsaved (D584).

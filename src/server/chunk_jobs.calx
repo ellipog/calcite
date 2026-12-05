@@ -67,7 +67,7 @@ import worldgen.blending.{OldChunk, old_chunk_of}
 import worldgen.generator.{GenSetup, GenTime, Job, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, parked_data, setup_data, started_data}
 import worldgen.locate.{Nearest, Reach, Wanted, reads_after}
 import worldgen.references.{chunk_key}
-import worldgen.region.{Placing}
+import worldgen.region.{Placing, PoiChange}
 import worldgen.scheduler.{Retro, Saved, Scheduler}
 import worldgen.structures.{Rings}
 import worldgen.template.{Template, TemplateAsk}
@@ -167,6 +167,10 @@ pub struct SavedChunk {
     /// The chunk, shared, as nothing changes it once it's made: what saves it and what reads it
     /// share it too, and copying a `SavedChunk` doesn't copy it.
     pub chunk: Shared<Chunk>
+    /// Which of its sections, from the bottom, its save lists, which its points of interest are
+    /// checked against as it's read, `SerializableChunkData.read` (CAL-960); none for one the
+    /// generator made.
+    pub listed: List<bool>? = none
     /// Its sky's sources, until light takes them with the chunk (D264).
     pub sources: SkySources?
     /// The light saved for each section, from the one below the world to the one above, or
@@ -290,8 +294,9 @@ pub enum Done {
     Proto(ChunkPos, List<Entry>, ChunkRead, List<Entry>, Proto)
     /// The chunk the generator decorated next, as it decorates a running server's chunks in the
     /// order they're asked for, which the server records for a replay's generator to decorate in
-    /// the same order (CAL-903).
-    Decorated(ChunkPos)
+    /// the same order (CAL-903); with the blocks it set whose points of interest changed, in
+    /// its order, for the server to add or take out, `updatePOIOnBlockStateChange` (CAL-960).
+    Decorated(ChunkPos, List<PoiChange>)
 }
 
 /// A chunk read for `STRUCTURE_STARTS` or `EMPTY`, as vanilla's `ProtoChunk` is read from its
@@ -300,6 +305,8 @@ pub struct Proto {
     /// Its blocks, where it was saved with its terrain, which its points of interest are checked
     /// against as it's read, `checkConsistencyWithBlocks`.
     pub chunk: Shared<Chunk>? = none
+    /// Which of its sections its save lists, `SavedChunk.listed`, where `chunk` is there (CAL-960).
+    pub listed: List<bool>? = none
     /// Its starts, its `structures.starts`, as saved, or as the generator made them.
     pub starts: Tag? = none
     /// Whether it's at `STRUCTURE_STARTS` or past it.
@@ -311,8 +318,14 @@ pub struct Proto {
 pub fn proto_of(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: LightStates, lines: mut List<Entry>) -> Proto {
     var p = Proto()
     match prepare(pos, read, context, light, mut lines) {
-        Loaded.Saved(s) => p.chunk = some(s.chunk.copy()),
-        Loaded.Lit(s) => p.chunk = some(s.chunk.copy()),
+        Loaded.Saved(s) => {
+            p.chunk = some(s.chunk.copy())
+            p.listed = s.listed.copy()
+        },
+        Loaded.Lit(s) => {
+            p.chunk = some(s.chunk.copy())
+            p.listed = s.listed.copy()
+        },
         Loaded.Generate => {},
     }
     p.started = p.chunk != none
@@ -331,8 +344,9 @@ pub fn proto_of(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: Li
             // of, for its points of interest to be checked against, as `SerializableChunkData.read`
             // checks each section it reads.
             if p.chunk == none {
-                let (blocks, past) = saved_part(context, pos, stored)
+                let (blocks, listed, past) = saved_part(context, pos, stored)
                 p.chunk = blocks
+                p.listed = listed
                 if past {
                     p.started = true
                 }
@@ -344,28 +358,29 @@ pub fn proto_of(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: Li
 }
 
 // The blocks of the chunk at `pos` as `stored` saves it part-way, none where it can't be read,
-// was saved at another position or has no sections, and whether it was saved at
-// `minecraft:structure_starts` or after it (CAL-526).
-fn saved_part(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Shared<Chunk>?, bool) {
+// was saved at another position or has no sections, with the sections it lists, `listed_of`
+// (CAL-960), and whether it was saved at `minecraft:structure_starts` or after it (CAL-526).
+fn saved_part(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Shared<Chunk>?, List<bool>?, bool) {
     var io = List<Entry>()
     let fields = match unpack_root(pos, stored, mut io) {
         ok(some(Tag.Compound(f))) => f,
-        _ => return (none, false),
+        _ => return (none, none, false),
     }
     var lines = List<Entry>()
     let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut lines) {
         ok(d) => d,
-        err(_) => return (none, false),
+        err(_) => return (none, none, false),
     }
-    let data = parsed else return (none, false)
+    let data = parsed else return (none, none, false)
     if data.pos.x != pos.x or data.pos.z != pos.z {
-        return (none, false)
+        return (none, none, false)
     }
     let past = context.format.has_starts(data.status)
     if data.sections.is_empty() {
-        return (none, past)
+        return (none, none, past)
     }
-    return (some(blocks_of(context, data).into_shared()), past)
+    let listed = listed_of(context, data)
+    return (some(blocks_of(context, data).into_shared()), some(listed), past)
 }
 
 // The blocks of `data`, a chunk saved part-way, as a chunk, each section as `prepare` places it,
@@ -506,6 +521,7 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
         return Loaded.Generate
     }
     let count = usize.wrap(context.sections)
+    let listed = listed_of(context, data)
     let light_count = count + 2
     var placed = List<Section?>()
     for _ in 0..count {
@@ -602,11 +618,27 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
         }
         rest = some(PackedRest.of(kept))
     }
-    let saved = SavedChunk { chunk: chunk.into_shared(), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: whole, rest: rest, old: whole and data.blending != none, inhabited: data.inhabited_time, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(data.status), upgrade: if here { data.upgrade.take() } else { none } }
+    let saved = SavedChunk { chunk: chunk.into_shared(), listed: some(listed), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: whole, rest: rest, old: whole and data.blending != none, inhabited: data.inhabited_time, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(data.status), upgrade: if here { data.upgrade.take() } else { none } }
     if lit_only {
         return Loaded.Lit(saved)
     }
     return Loaded.Saved(saved)
+}
+
+// Which of the sections of a chunk `context` holds, from the bottom, `data` lists, each it reads
+// at its height, which `SerializableChunkData.read` checks the points of interest of (CAL-960).
+fn listed_of(context: ChunkContext, data: ChunkData) -> List<bool> {
+    var listed = List<bool>()
+    for _ in 0..context.sections {
+        listed.push(false)
+    }
+    for s in data.sections {
+        let i = s.y - context.min_section
+        if i >= 0 and i < context.sections {
+            listed[usize.wrap(i)] = true
+        }
+    }
+    return listed
 }
 
 // Whether the chunk marked any block for post-processing (D329).
@@ -2040,12 +2072,16 @@ impl GenOut {
                     if let g = s.sched.take() {
                         var sched = g
                         sched.take(made)
-                        // Each it decorated, for the server to record (CAL-903).
+                        // Each it decorated, for the server to record (CAL-903), with the points of
+                        // interest it changed (CAL-960).
                         if not sched.decorations.is_empty() {
-                            for (dx, dz) in sched.decorations {
-                                self.done.send(Done.Decorated(ChunkPos { x: dx, z: dz }))
+                            for i in 0..sched.decorations.len() {
+                                let (dx, dz) = sched.decorations[i]
+                                let changes = if i < sched.decoration_pois.len() { sched.decoration_pois[i].copy() } else { List<PoiChange>() }
+                                self.done.send(Done.Decorated(ChunkPos { x: dx, z: dz }, changes))
                             }
                             sched.decorations.clear()
+                            sched.decoration_pois.clear()
                             self.waker.wake()
                         }
                         s.sched = some(sched)
@@ -3033,7 +3069,7 @@ impl ChunkJobs {
                 Done.Spawn(_, _) => self.spawn_away -= 1,
                 Done.Closed(_) => self.closing_away -= 1,
                 Done.Look(_, _) => {},
-                Done.Decorated(_) => {},
+                Done.Decorated(_, _) => {},
                 Done.Blended(_, _) => {},
                 Done.Proto(_, _, _, _, _) => self.chunks_away -= 1,
             }
