@@ -79,6 +79,22 @@ pub struct Run {
     /// What it logs as the data is first read, which `Type.readAndWrite` does whole before any fix
     /// runs, so before `warnings` (CAL-737).
     pub read_warnings: List<String> = List<String>()
+    /// Whether this is the last fix run on the data, after which `Type.readAndWrite` writes it
+    /// with the type's codecs, which make some of its maps again: an entity's, `written_entity`
+    /// (CAL-907).
+    pub writes: bool = false
+}
+
+/// The last of `keys` at or before `to`'s, the fix after which DataFixerUpper writes the data
+/// (`Run.writes`), or 0 where none is.
+pub fn last_key(keys: List<i32>, to: i32) -> i32 {
+    var last = 0
+    for k in keys {
+        if k <= to * 10 and k > last {
+            last = k
+        }
+    }
+    return last
 }
 
 /// The mark on an entity or a block entity whose ID the schema of its data's version hasn't, so
@@ -699,13 +715,14 @@ pub fn upgrade_player_to(given: own JavaHashMap<String, Tag>, version: i32, to: 
         }
         keys.push(key)
     }
+    let last = last_key(keys, to)
     var first = true
     var marked = false
     for key in keys {
         if key <= from * 10 or key > to * 10 {
             continue
         }
-        var r = Run { key: key, from: from, first: first, to: to }
+        var r = Run { key: key, from: from, first: first, to: to, writes: key == last }
         first = false
         let written = player_parts(mut r, mut c)
         player_rule(mut r, mut c)
@@ -1275,13 +1292,14 @@ pub fn fix_structure(given: own JavaHashMap<String, Tag>, version: i32, warned: 
     let from = schema_version(version)
     let original = given.copy()
     var root = given
+    let last = last_key(fix_keys(), DATA_VERSION)
     var first = true
     var marked = false
     for key in fix_keys() {
         if key <= from * 10 {
             continue
         }
-        var r = Run { key: key, from: from, first: first }
+        var r = Run { key: key, from: from, first: first, writes: key == last }
         first = false
         if let blocks = root.remove("blocks") {
             root.insert(String("blocks"), structure_blocks(mut r, blocks))
@@ -1792,6 +1810,9 @@ pub fn block_entity(r: mut Run, t: own Tag) -> Tag {
                 }
             }
             be_rule(mut r, id, mut c)
+            if r.writes {
+                written_choice(mut c, ["components"])
+            }
             return Tag.Compound(c)
         },
         _ => return t,
@@ -1822,12 +1843,13 @@ fn old_bee(r: mut Run, t: own Tag) -> Tag {
     }
 }
 
-// A bee in a beehive or a `bees` component: `entity_data`.
+// A bee in a beehive or a `bees` component: `entity_data`, a field of its record, `written_record`.
 fn bee(r: mut Run, t: own Tag) -> Tag {
     match t {
         Tag.Compound(m) => {
             var c = m
             field(mut r, mut c, "entity_data", entity_tree)
+            written_record(r, mut c, ["entity_data"])
             return Tag.Compound(c)
         },
         _ => return t,
@@ -1979,6 +2001,7 @@ fn spawn_data(r: mut Run, t: own Tag) -> Tag {
         Tag.Compound(m) => {
             var c = m
             field(mut r, mut c, "entity", entity_tree)
+            written_record(r, mut c, ["entity"])
             return Tag.Compound(c)
         },
         _ => return t,
@@ -1990,6 +2013,7 @@ fn spawn_entry(r: mut Run, t: own Tag) -> Tag {
         Tag.Compound(m) => {
             var c = m
             field(mut r, mut c, "data", spawn_data)
+            written_record(r, mut c, ["data"])
             return Tag.Compound(c)
         },
         _ => return t,
@@ -2072,6 +2096,9 @@ pub fn entity_tree(r: mut Run, t: own Tag) -> Tag {
                     r.errors.truncate(at)
                     r.errors.extend(its)
                 }
+                if r.writes {
+                    written_entity(mut c)
+                }
                 return Tag.Compound(c)
             }
             // `V99`'s tree: the entity it rides, `Riding`, which the entity's remainder keeps as
@@ -2091,6 +2118,63 @@ pub fn entity_tree(r: mut Run, t: own Tag) -> Tag {
     }
 }
 
+/// An entity's map as `ENTITY_TREE`'s codec writes it once the last fix is done (CAL-907).
+/// `TaggedChoice`'s `KeyDispatchCodec` puts its keys, in its order, into a new map,
+/// `NbtRecordBuilder`'s `new CompoundTag()`, a table of 16 that grows as `HashMap` grows, and puts
+/// its `id` again where it is. Then `ENTITY`'s `CustomName` and `equipment` and the tree's
+/// `Passengers`, each a field the type reads, write onto it through `RecordBuilder.build`, which
+/// makes a `CompoundTag.shallowCopy` of it, a table sized for its keys, wherever one of them is
+/// there; one that isn't writes nothing, `EmptyPart`'s `unitCodec` merging nothing. So a parrot
+/// with a name and three other keys ends in a table of 8, and a chicken with none of the three
+/// in a table of 16, as vanilla writes them. The fixes in between change the keys and their order,
+/// which this write keeps, but not where the map ends. Calcite's own marks are put back after.
+pub fn written_entity(c: mut JavaHashMap<String, Tag>) {
+    written_choice(mut c, ["CustomName", "equipment", "Passengers"])
+}
+
+/// A map a `TaggedChoice` writes, as `written_entity` writes an entity's: a new map in its
+/// order, copied where one of the fields `fields` the type reads around the choice is there. A
+/// block entity's is `components` (`V704`'s `BLOCK_ENTITY`).
+pub fn written_choice(c: mut JavaHashMap<String, Tag>, fields: List<str>) {
+    var fresh = JavaHashMap<String, Tag>()
+    var marks = List<(String, Tag)>()
+    for k in keys_of(c) {
+        let v = c.remove(k.copy()) else continue
+        if k.starts_with("calcite:") {
+            marks.push((k.copy(), v))
+        } else {
+            fresh.insert(k.copy(), v)
+        }
+    }
+    for k in fields {
+        if fresh.contains(k) {
+            copy_map(mut fresh)
+            break
+        }
+    }
+    for (k, v) in marks {
+        fresh.insert(k.copy(), v.copy())
+    }
+    c = fresh
+}
+
+
+/// A record's map as its codec writes it once the last fix is done, `r.writes` (CAL-907): where
+/// one of the fields `keys` the type reads is there, it writes onto the record through
+/// `RecordBuilder.build`, a `CompoundTag.shallowCopy`, so the map ends in a table sized for its
+/// keys, as an item stack with its `id` or `components`, a hive's bee with its `entity_data` and
+/// a spawner's `SpawnData` and entries do.
+fn written_record(r: Run, c: mut JavaHashMap<String, Tag>, keys: List<str>) {
+    if not r.writes {
+        return
+    }
+    for k in keys {
+        if c.contains(k) {
+            copy_map(mut c)
+            return
+        }
+    }
+}
 // The mark keeping an entity's `Riding` as it was read, for 135's fix.
 const RIDING_READ: str = "calcite:riding"
 
@@ -2536,6 +2620,7 @@ pub fn item_part(r: mut Run, t: own Tag) -> Tag {
                 field(mut r, mut c, "components", components)
             }
             item_rule(r, mut c)
+            written_record(r, mut c, ["id", "components"])
             return Tag.Compound(c)
         },
         _ => return t,
