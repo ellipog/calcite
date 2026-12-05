@@ -89,6 +89,9 @@ import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter}
 import server.play.{environment_with, World, WorldState, component_of as text_of, damage_types_of, entity_tag_kinds, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{EntityDone, EntityJobs}
+import server.crash.{LevelPlace, culprit_of, frames_in}
+import server.crash_keeper.{Flush, Keep}
+import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, entity_file}
 import server.saving.{Save, Saving}
 import server.waypoints.{Beacon, Told, Waypoints, receives, transmits}
 import std.crypto.{RsaKey, RsaPublicKey}
@@ -97,6 +100,7 @@ import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.thread
 import std.time.{Instant, Timestamp}
+import std.panic.{pop_context, push_context_values}
 import storage.entities.{EntityChunk, logger as entity_logger, write_entities}
 import storage.problems.{Problems, Step}
 import storage.level.{LevelData, MINECART_IMPROVEMENTS, REDSTONE_EXPERIMENTS, Spawn, data_version_or}
@@ -106,9 +110,9 @@ import storage.players.{PlayerFiles, SavedPosition, saved_position}
 import storage.progress.{ProgressFiles}
 import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
-import std.fs.{disk_usage, is_dir, is_file, make_dir, make_dir_all, write as write_bytes}
+import std.fs.{disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, write as write_bytes}
 import std.zip.{Writer as ZipWriter}
-import storage.world.{join as join_path, write_compressed}
+import storage.world.{join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
 import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, part_size}
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
@@ -2822,6 +2826,13 @@ pub struct Network {
     // last entity ID given out, and the server's ticks.
     world: World
     levels: List<Level>
+    // What crashed the server before, kept from running (CAL-1045); the crash keeper's queue, and
+    // when it's next told how things are (CAL-1044); and with `--crash-test entity=NAME`, the
+    // custom name of an entity that panics in its tick.
+    quarantine: Quarantine = Quarantine()
+    keeper: Sender<Keep>? = none
+    next_keep: i64 = 0
+    crash_test_entity: String? = none
     travels: List<Travel> = List<Travel>()
     // Every player's chunks nearest first, for the widest view yet.
     spiral: Spiral
@@ -5229,6 +5240,219 @@ impl Network {
         return ("{n} / {self.max_players()}; [{players_shown}]", "{self.world.random_tick_speed}", self.packs_line.copy())
     }
 
+    /// The crash keeper's queue, which `tell_keeper` tells how the server is (CAL-1044).
+    pub fn keep_crashes(mut self, to: own Sender<Keep>) {
+        self.keeper = some(to)
+        self.next_keep = 0
+    }
+
+    /// Tells the crash keeper, every 5 seconds, what its report would say of the server, the levels
+    /// and functions its frames of context name by place, and how to ask each saving thread to
+    /// finish what it was handed, those started since too (CAL-1044).
+    pub fn tell_keeper(mut self) {
+        if self.clock.unix_ms < self.next_keep {
+            return
+        }
+        let held = self.keeper.take() else return
+        var to = held
+        self.next_keep = self.clock.unix_ms + 5000
+        let (players, speed, packs) = self.watchdog_details()
+        to.send(Keep.Details(players, speed, packs))
+        var levels = List<LevelPlace>()
+        for d in 0..self.levels.len() {
+            let dim = self.world.dims[d].copy()
+            levels.push(LevelPlace { name: dim.id.to_string(), min_y: dim.min_y, max_y: dim.min_y + dim.height - 1 })
+            let (chunks, pois) = self.levels[d].flushers()
+            if let c = chunks {
+                to.send(Keep.Flusher("chunks of {dim.id}", Flush.Chunks(c)))
+            }
+            if let p = pois {
+                to.send(Keep.Flusher("points of interest of {dim.id}", Flush.Entities(p)))
+            }
+            if d < self.entities.len() {
+                if let es = self.entities[d] {
+                    if let j = es.jobs {
+                        if let e = j.flusher() {
+                            to.send(Keep.Flusher("entities of {dim.id}", Flush.Entities(e)))
+                        }
+                    }
+                }
+            }
+        }
+        to.send(Keep.Levels(levels))
+        var functions = List<String>()
+        for f in self.functions {
+            functions.push(f.id.to_string())
+        }
+        to.send(Keep.Functions(functions))
+        if let s = self.saving {
+            to.send(Keep.Flusher(String("the saver"), Flush.Saver(s.flusher())))
+        }
+        self.keeper = some(to)
+    }
+
+    /// With `--crash-test entity=NAME`, an entity with the custom name `name` panics as its tick
+    /// begins, for the crash rig (CAL-1045).
+    pub fn set_crash_test_entity(mut self, name: own String) {
+        self.crash_test_entity = some(name)
+    }
+
+    /// Reads the quarantine list, `calcite-quarantine.json` (CAL-1045), and, after a crash whose
+    /// report `after` the supervisor gives, adds what that report's frames of context name, where
+    /// the server that crashed couldn't add it itself; then keeps each level's places from ticking.
+    /// What's quarantined is logged, as each start finds it.
+    pub fn load_quarantine(mut self, after: String?) {
+        var q = match Quarantine.load(String(QUARANTINE_FILE)) {
+            ok(q) => q,
+            err(e) => {
+                self.logs.push(Entry.error("The quarantine list can't be read, so nothing is quarantined: {e}"))
+                Quarantine()
+            },
+        }
+        if let report = after {
+            if let ok(some(text)) = read_text(report.copy()) {
+                if let c = culprit_of(frames_in(text)) {
+                    var level = String()
+                    if let l = c.level {
+                        if l < self.levels.len() {
+                            level = self.world.dims[l].id.to_string()
+                        }
+                    }
+                    var function = String()
+                    if c.kind == "function" and c.values.len() == 1 and c.values[0] >= 0 and usize.wrap(c.values[0]) < self.functions.len() {
+                        function = self.functions[usize.wrap(c.values[0])].id.to_string()
+                    }
+                    let now = self.clock.date_time(unsafe { self.clock.local_offset() })
+                    if let id = q.add(c, level, function, report.copy(), "{now.year}-{two_digits(now.month)}-{two_digits(now.day)} {two_digits(now.hour)}:{two_digits(now.minute)}:{two_digits(now.second)}") {
+                        match q.save() {
+                            ok => {},
+                            err(e) => self.logs.push(Entry.error("The quarantine list can't be written: {e}")),
+                        }
+                        self.logs.push(Entry.warn("Quarantined what crashed the server, as its crash report names it: {id}").calcite(Look.Quiet))
+                    }
+                }
+            }
+        }
+        for h in q.held {
+            self.logs.push(Entry.warn("Quarantined after crashing the server: {describe_held(h)}. `quarantine release {h.id}` lets it back").calcite(Look.Words("Quarantined after a crash: {describe_held(h)}. `quarantine release {h.id}` lets it back")))
+        }
+        self.quarantine = q
+        self.quarantine_places()
+    }
+
+    // Each level's places quarantined, from the list.
+    fn quarantine_places(mut self) {
+        for d in 0..self.levels.len() {
+            var places = Set<i64>()
+            for p in self.quarantine.places(self.world.dims[d].id.to_string()) {
+                places.insert(p)
+            }
+            self.levels[d].quarantined = places
+        }
+    }
+
+    // Whether the entity `tag` read in the level `d` is quarantined (CAL-1045): if so, it's kept out
+    // of the level, its NBT saved to `debug/quarantine/entity-<uuid>.nbt` the first time, and that
+    // logged.
+    fn quarantined_entity(mut self, d: usize, tag: JavaHashMap<String, Tag>) -> bool {
+        if not self.quarantine.has_entities() {
+            return false
+        }
+        let (most, least) = uuid_of(tag, "UUID") else return false
+        let uuid = Uuid.new(most, least).to_string()
+        let h = self.quarantine.entity(uuid.copy()) else return false
+        if h.saved.is_empty() {
+            let path = entity_file(uuid.copy())
+            var kind = String("an entity")
+            if let Tag.Str(s) = tag.find("id") {
+                kind = s.copy()
+            }
+            match make_dir_all(String("debug/quarantine")) {
+                ok => {},
+                err(_) => {},
+            }
+            match write_compressed(Tag.Compound(tag.copy()), path.copy()) {
+                ok => {
+                    self.quarantine.saved_to(uuid.copy(), path.copy())
+                    match self.quarantine.save() {
+                        ok => {},
+                        err(e) => self.logs.push(Entry.error("The quarantine list can't be written: {e}")),
+                    }
+                    self.logs.push(Entry.warn("Removed {kind} {uuid} at {h.x} {h.y} {h.z} in {self.world.dims[d].id.to_string()}, which crashed the server; saved to {path}").calcite(Look.Words("Removed {kind} {uuid}, which crashed the server; it's saved to {path}")))
+                },
+                err(e) => {
+                    // Kept out all the same, and saved the next time it's read.
+                    self.logs.push(Entry.error("Couldn't save the quarantined entity {uuid} to {path}: {e}"))
+                },
+            }
+        }
+        return true
+    }
+
+    /// `quarantine list`: what's quarantined, a line each, or that nothing is (CAL-1045).
+    pub fn quarantine_lines(self) -> List<String> {
+        var out = List<String>()
+        if self.quarantine.held.is_empty() {
+            out.push(String("Nothing is quarantined"))
+            return out
+        }
+        out.push("{self.quarantine.held.len()} quarantined after crashing the server:")
+        for h in self.quarantine.held {
+            out.push(describe_held(h))
+        }
+        return out
+    }
+
+    /// `quarantine release <id>`: `id` off the list, its place ticking again, and an entity added
+    /// back to its level from its saved NBT, where its chunk's entities are loaded; what's said of
+    /// it, and whether it was released (CAL-1045).
+    pub fn quarantine_release(mut self, id: u32) -> (String, bool) {
+        var found: QuarantineHeld? = none
+        for h in self.quarantine.held {
+            if h.id == id {
+                found = some(h.copy())
+            }
+        }
+        let h = found else return ("Nothing is quarantined as {id}", false)
+        if h.kind == "entity" and not h.saved.is_empty() {
+            var level: usize? = none
+            for d in 0..self.levels.len() {
+                if self.world.dims[d].id.to_string() == h.level {
+                    level = some(d)
+                }
+            }
+            let d = level else return ("The level {h.level} isn't there, so {id} stays quarantined", false)
+            let k = ChunkPos { x: h.x >> 4, z: h.z >> 4 }.pack()
+            let es = self.take_entities(d)
+            let loaded = es.loads.contains(k) and es.loads[k]
+            self.put_entities(d, es)
+            if not loaded {
+                return ("The chunk at {h.x} {h.z} isn't loaded, so {id} stays quarantined: load it, as with forceload, and release it again", false)
+            }
+            var accounter = Accounter.unlimited()
+            let tag = match read_compressed(h.saved.copy(), mut accounter) {
+                ok(t) => t,
+                err(e) => return ("{h.saved} can't be read, so {id} stays quarantined: {e}", false),
+            }
+            _ = self.quarantine.release(id)
+            var lines = List<Entry>()
+            for e in self.entities_with_riders(d, tag, mut lines) {
+                self.add_read(d, e)
+            }
+            for e in lines {
+                self.logs.push(e.copy())
+            }
+        } else {
+            _ = self.quarantine.release(id)
+        }
+        match self.quarantine.save() {
+            ok => {},
+            err(e) => self.logs.push(Entry.error("The quarantine list can't be written: {e}")),
+        }
+        self.quarantine_places()
+        return ("Released {describe_held(h)}", true)
+    }
+
     pub fn players_online(self) -> usize {
         var n: usize = 0
         for slot in 0..self.connections.len() {
@@ -7179,7 +7403,11 @@ impl Network {
         // before they tick (CAL-705).
         self.update_effective_respawn()
         for d in self.all_levels() {
+            // The thread's panic context names the level, as `tickChildren` fills a crash
+            // report's `Affected level` (CAL-1044).
+            push_context_values("level", [i64.wrap(d)])
             self.tick_level(d)
+            pop_context()
             // What the codec threads have encoded goes as the tick goes on (D576).
             self.send_encoded()
         }
@@ -7492,6 +7720,9 @@ impl Network {
                 // A trial spawner's and a vault's in their places too (CAL-458), and a creaking
                 // heart's (CAL-752).
                 let ticker = self.levels[d].ticker_kind_at(sx, sy, sz)
+                // The thread's panic context names it as the level's own block entities' does
+                // (CAL-1044).
+                push_context_values("block_entity", [BlockPos { x: sx, y: sy, z: sz }.pack()])
                 if ticker == TRIAL_SPAWNER_TICKER {
                     self.trial_spawner_tick(d, sx, sy, sz)
                 } else if ticker == VAULT_TICKER {
@@ -7506,6 +7737,7 @@ impl Network {
                 } else if ticker == SPAWNER_TICKER {
                     self.spawner_tick(d, sx, sy, sz)
                 }
+                pop_context()
                 // A shrieker that heard a vibration shrieks in its own tick, and what the
                 // entities' listeners heard as it ticked is told them, before the next block
                 // entity ticks, as vanilla's `post` has each handle it there (CAL-1017).
@@ -21326,6 +21558,7 @@ impl Network {
         es.list.away = away
         es.list.players_now = players.copy()
         es.list.frozen = not self.tick_rate.runs
+        es.list.crash_test = self.crash_test_entity.copy()
         self.put_entities(d, es)
         loop {
             let (going, attacked) = self.tick_one(d, before, f, players)
@@ -29460,7 +29693,16 @@ impl Network {
         }
         let y_rot = if facing == 2 { 180.0f32 } else if facing == 3 { 0.0f32 } else if facing == 4 { 90.0f32 } else { 270.0f32 }
         let source = Source { output: Output.Block(d, x, y, z), entity: none, x: f64(x) + 0.5, y: f64(y) + 0.5, z: f64(z) + 0.5, x_rot: 0.0f32, y_rot: y_rot, dim: d, level: GAMEMASTERS }
-        return self.perform_held(source)
+        // One quarantined doesn't run; the thread's panic context names the one that does, as
+        // vanilla's `Executing command block` report does (CAL-1044, CAL-1045).
+        let p = BlockPos { x: x, y: y, z: z }.pack()
+        if self.levels[d].quarantined.contains(p) {
+            return false
+        }
+        push_context_values("command_block", [p])
+        let performed = self.perform_held(source)
+        pop_context()
+        return performed
     }
 
     // `BaseCommandBlock.performCommand` of what `base`'s output is, a command block or a command
@@ -39860,6 +40102,10 @@ impl Network {
             // reports is logged with the chunk's problems (CAL-853).
             self.read_problems = some(chunk.problems.copy())
             for saved in chunk.entities {
+                // One that crashed the server is kept out, quarantined (CAL-1045).
+                if self.quarantined_entity(d, saved.tag) {
+                    continue
+                }
                 if let u = uuid_of(saved.tag, "UUID") {
                     if added.contains(u) {
                         continue
@@ -64632,6 +64878,22 @@ impl Network {
     // source's permission level lets it use, then run, or its failure told to the source.
     // `signed` is the messages the player signed for its message arguments (CAL-165).
     fn run_command(mut self, source: Source, input: String, signed: List<(String, ChatMessage)>) {
+        // The thread's panic context says who ran it: 0 the console, 1 RCON, 2 a player, 3 a
+        // function's trace, 4 a command block, 5 a command block minecart (CAL-1044).
+        let kind: i64 = match source.output {
+            Output.Console => 0,
+            Output.Rcon => 1,
+            Output.Player(_) => 2,
+            Output.Trace => 3,
+            Output.Block(_, _, _, _) => 4,
+            Output.Cart(_, _) => 5,
+        }
+        push_context_values("command", [kind])
+        self.run_command_in(source, input, signed)
+        pop_context()
+    }
+
+    fn run_command_in(mut self, source: Source, input: String, signed: List<(String, ChatMessage)>) {
         self.ready_commands()
         let set = self.commands.take() else return
         let level = source.level
@@ -64783,6 +65045,23 @@ impl Network {
                     }), true)
                     self.ask_restart(ask)
                     result = 1
+                }
+            },
+            // Calcite's own: what crashed the server, kept out of the world (CAL-1045).
+            Parsed.QuarantineList => {
+                let lines = self.quarantine_lines()
+                for line in lines {
+                    self.success(source, Component.literal(line.copy()), false)
+                }
+                result = i32.wrap(self.quarantine.held.len())
+            },
+            Parsed.QuarantineRelease(id) => {
+                let (said, released) = self.quarantine_release(id)
+                if released {
+                    self.success(source, Component.literal(said), true)
+                    result = 1
+                } else {
+                    done = some(Failure.alone(Component.literal(said)))
                 }
             },
             Parsed.GameMode(mode, targets) => {
@@ -66073,6 +66352,8 @@ impl Network {
     }
 
     // `ServerFunctionManager.execute` (D567): the function `f` run by the game loop's source.
+    // While it runs, the thread's panic context names it by its place among the functions,
+    // `function N` (CAL-1044); one quarantined doesn't run (CAL-1045).
     fn run_function(mut self, f: usize) {
         if self.functions[f].is_macro() {
             return
@@ -66081,7 +66362,12 @@ impl Network {
         sender.level = GAMEMASTERS
         sender.silent = true
         let id = self.functions[f].id.copy()
+        if self.quarantine.has_function(id.to_string()) {
+            return
+        }
+        push_context_values("function", [i64.wrap(f)])
         self.in_context(sender, Action.Call(f, sender, 0, false), 0, some(id))
+        pop_context()
     }
 
     // The blocks whose default states have block entities, `hasBlockEntity`, as `block_state`

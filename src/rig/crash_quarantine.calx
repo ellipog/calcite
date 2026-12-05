@@ -1,0 +1,301 @@
+module rig.crash_quarantine
+
+// The crash keeper and the quarantine, end to end (CAL-1044, CAL-1045): an entity whose tick
+// panics leaves a crash report naming it, the server started again without it runs on, and
+// `quarantine release` puts it back.
+//
+//     calx run --release src/rig/crash_quarantine.calx -- [--server EXE]
+//
+// The server is Calcite's release build, in a new flat world in build/crash_quarantine/<platform>/,
+// offline, run three times:
+//
+// 1. With `--crash-test entity=panic-me`: a pig is summoned in a force-loaded chunk, named
+//    `panic-later`, and saved (`save-all flush`); then it's named `panic-me`, so its next tick
+//    panics. The server must end with status 101 and say where its crash report is, and the report
+//    must be `Ticking entity`, with `-- Entity being ticked --` naming the pig's UUID, the level
+//    and the `-- Head --` part; and `calcite-quarantine.json` must hold the pig.
+// 2. With `--after-crash <report>` and `--crash-test entity=panic-me` still on: the server must say
+//    it removed the pig and saved it to `debug/quarantine/entity-<uuid>.nbt`, which must be there,
+//    tick on for 10 seconds without it, and `quarantine list` must name it. Then it's stopped.
+// 3. With neither: `quarantine release 1` must put the pig back, so `execute if entity` finds it,
+//    and `quarantine list` must say nothing is quarantined. Then it's stopped.
+//
+// Each check prints a line; the first that fails ends the run with status 1.
+
+import java.uuid.{Uuid}
+import std.cli.{cli}
+import std.env.{os}
+import std.fs.{absolute, exists, make_dir_all, read_text, remove_dir_all, write_text}
+import std.path
+import std.process.{Child, Command, Stdio, exit}
+import std.time.{Instant}
+
+const PORT: u16 = 25662
+const WAIT_MS: u64 = 120000
+
+fn die(message: String) -> never {
+    eprintln(message)
+    exit(1)
+}
+
+// The repository's root: the nearest folder up from here that holds oracle/versions.json.
+fn root() -> String {
+    var dir = match absolute(String(".")) {
+        ok(a) => a,
+        err(_) => String("."),
+    }
+    loop {
+        if exists(path.join(dir.copy(), "oracle/versions.json")) {
+            return dir
+        }
+        let up = path.parent_dir(dir.copy()) else return String(".")
+        if up == dir {
+            return String(".")
+        }
+        dir = up
+    }
+}
+
+fn put(file: String, text: String) {
+    if let err(e) = write_text(file, text) {
+        die("crash_quarantine: writing {file}: {e}")
+    }
+}
+
+// The server's folder with a new world in it, and its settings. The vanilla data the server
+// downloads once, in `cache/`, is kept.
+fn prepare(world: String) {
+    for name in ["world", "crash-reports", "debug", "calcite-quarantine.json", "logs"] {
+        let p = path.join(world.copy(), name)
+        if exists(p.copy()) {
+            if name.ends_with(".json") {
+                put(p.copy(), String(#"{"held":[],"next":1}"#))
+            } else if let err(e) = remove_dir_all(p.copy()) {
+                die("crash_quarantine: removing {p}: {e}")
+            }
+        }
+    }
+    if let err(e) = make_dir_all(world.copy()) {
+        die("crash_quarantine: making {world}: {e}")
+    }
+    // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42).
+    put(path.join(world.copy(), "eula.txt"), String("eula=true\n"))
+    put(path.join(world.copy(), "server.properties"), "online-mode=false\nserver-ip=127.0.0.1\nserver-port={PORT}\nview-distance=4\nsimulation-distance=4\ndifficulty=peaceful\nlevel-type=minecraft:flat\nspawn-protection=0\nmotd=Calcite quarantine check\n")
+    put(path.join(world, "calcite.properties"), String("console-dashboard=off\nconsole-style=vanilla\ncrash-guard=false\n"))
+}
+
+struct Server {
+    child: Child
+    lines: List<String> = List<String>()
+    began: Instant
+    phase: String
+}
+
+impl Server {
+    fn start(program: String, world: String, extra: List<String>, phase: str) -> Server {
+        let child = match Command.new(program.copy()).args(extra).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+            ok(c) => c,
+            err(e) => die("crash_quarantine: starting the server: {e}"),
+        }
+        return Server { child: child, began: unsafe { Instant.now() }, phase: String(phase) }
+    }
+
+    fn ms(self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.began) / 1000000
+    }
+
+    // Reads the server's lines for up to `ms` milliseconds, or until it ends.
+    fn pump(mut self, ms: u64) {
+        let until = self.ms() + ms
+        loop {
+            while let line = self.child.read_line(20) {
+                self.lines.push(line)
+            }
+            if self.ms() >= until or self.child.ended() {
+                return
+            }
+        }
+    }
+
+    // The first line from `from` on that holds `text`, waiting up to WAIT_MS for it.
+    fn expect_since(mut self, from: usize, text: String) -> String {
+        let began = self.ms()
+        loop {
+            for i in from..self.lines.len() {
+                if self.lines[i].contains(text) {
+                    return self.lines[i].copy()
+                }
+            }
+            if self.ms() - began >= WAIT_MS or self.child.ended() {
+                self.abort("never said `{text}`")
+            }
+            self.pump(50)
+        }
+    }
+
+    fn expect(mut self, text: String) -> String {
+        return self.expect_since(0, text)
+    }
+
+    fn enter(self, command: String) {
+        if let err(e) = self.child.write_text("{command}\n") {
+            self.abort("took no `{command}`: {e}")
+        }
+    }
+
+    // Types `command` and waits for an answer holding `answer`, which it gives.
+    fn run(mut self, command: String, answer: String) -> String {
+        let from = self.lines.len()
+        self.enter(command)
+        return self.expect_since(from, answer)
+    }
+
+    // Waits for the server to end, up to WAIT_MS: its status code, none for a signal.
+    fn ended(mut self) -> i32? {
+        let began = self.ms()
+        loop {
+            self.pump(50)
+            if let st = self.child.try_wait() {
+                self.pump(0)
+                return st.code
+            }
+            if self.ms() - began >= WAIT_MS {
+                self.abort(String("never ended"))
+            }
+        }
+    }
+
+    fn abort(self, why: String) -> never {
+        self.child.kill_tree()
+        var tail = String()
+        let from = if self.lines.len() > 60 { self.lines.len() - 60 } else { 0 }
+        for line in self.lines[from..] {
+            tail.push_str("{line}\n")
+        }
+        die("crash_quarantine: {self.phase}: {why}\n{tail}")
+    }
+}
+
+fn pass(what: String) {
+    println("pass: {what}")
+}
+
+@cli(name: "crash_quarantine")
+struct Args {
+    /// A server already built, instead of building one.
+    server: String?
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let dir = path.join(root(), "build/crash_quarantine/{os()}")
+    if let err(e) = make_dir_all(dir.copy()) {
+        die("crash_quarantine: making {dir}: {e}")
+    }
+    var program = String()
+    if let s = args.server {
+        program = match absolute(s.copy()) {
+            ok(a) => a,
+            err(e) => die("crash_quarantine: {s}: {e}"),
+        }
+    } else {
+        program = path.join(dir.copy(), "calcite")
+        match Command.new(String("calx")).args(["build", "--release", "src/calcite.calx", "-o", program.copy()]).dir(root()).run() {
+            ok => {},
+            err(e) => die("crash_quarantine: building the server: {e}"),
+        }
+    }
+    let world = path.join(dir, "server")
+    prepare(world.copy())
+
+    // 1. The pig's tick panics.
+    var s = Server.start(program.copy(), world.copy(), [String("--crash-test"), String("entity=panic-me")], "the crash")
+    _ = s.expect("Done (")
+    _ = s.run(String("forceload add 0 0"), "force loaded")
+    _ = s.run(String("summon minecraft:pig 0 -60 0 \{CustomName:\"panic-later\",NoAI:1b,PersistenceRequired:1b\}"), "Summoned new")
+    let data = s.run(String("data get entity @e[type=minecraft:pig,limit=1] UUID"), "has the following entity data")
+    let uuid = uuid_in(data) ?? s.abort("no UUID in `{data}`")
+    _ = s.run(String("save-all flush"), "Saved the game")
+    s.enter(String("data merge entity @e[type=minecraft:pig,limit=1] \{CustomName:\"panic-me\"\}"))
+    let code = s.ended()
+    if code != some(101) {
+        s.abort("ended with {code}, not 101")
+    }
+    pass("the server ended with status 101")
+    let saved_line = s.expect("This crash report has been saved to: ")
+    let at = saved_line.find("saved to: ") ?? 0
+    let report_path = saved_line[at + 10..].trim()
+    let report = match read_text(report_path.copy()) {
+        ok(some(t)) => t,
+        _ => s.abort("no report at {report_path}"),
+    }
+    let wanted: List<String> = ["Description: Ticking entity", "calx.Panic: crash test: the entity named panic-me panics in its tick", "while: entity ", "-- Head --", "Thread: Server thread", "-- Entity being ticked --", "Entity's UUID: {uuid}", "Entity's Block location: World: (0,-60,0)", "-- Affected level --", "Level dimension: minecraft:overworld", "-- System Details --"]
+    for want in wanted {
+        if not report.contains(want) {
+            s.abort("the report has no `{want}`:\n{report}")
+        }
+    }
+    pass("the report names the pig {uuid}")
+    _ = s.expect("Quarantined what crashed the server")
+    let list = match read_text(path.join(world.copy(), "calcite-quarantine.json")) {
+        ok(some(t)) => t,
+        _ => s.abort(String("no calcite-quarantine.json")),
+    }
+    if not list.contains(uuid.copy()) {
+        s.abort("calcite-quarantine.json doesn't hold the pig: {list}")
+    }
+    pass("the pig is quarantined")
+
+    // 2. Started again after the crash, with the panic still armed: the pig mustn't load.
+    s = Server.start(program.copy(), world.copy(), [String("--after-crash"), report_path.copy(), String("--crash-test"), String("entity=panic-me")], "the start after the crash")
+    _ = s.expect("Done (")
+    _ = s.expect("Removed minecraft:pig {uuid}")
+    let nbt = path.join(world.copy(), "debug/quarantine/entity-{uuid}.nbt")
+    if not exists(nbt.copy()) {
+        s.abort("no {nbt}")
+    }
+    pass("the pig was removed as it loaded, saved to debug/quarantine/")
+    s.pump(10000)
+    if s.child.try_wait() != none {
+        s.abort(String("ended"))
+    }
+    _ = s.run(String("execute if entity @e[type=minecraft:pig]"), "Test failed")
+    _ = s.run(String("quarantine list"), uuid.copy())
+    pass("the server ran on for 10 seconds without it")
+    s.enter(String("stop"))
+    let stopped = s.ended()
+    if stopped != some(0) {
+        s.abort("stopped with {stopped}")
+    }
+
+    // 3. Released.
+    s = Server.start(program, world, List<String>(), "the release")
+    _ = s.expect("Done (")
+    _ = s.run(String("quarantine release 1"), "Released")
+    s.pump(1000)
+    _ = s.run(String("execute if entity @e[type=minecraft:pig,name=panic-later]"), "Test passed")
+    _ = s.run(String("quarantine list"), "Nothing is quarantined")
+    pass("quarantine release put the pig back")
+    s.enter(String("stop"))
+    let last = s.ended()
+    if last != some(0) {
+        s.abort("stopped with {last}")
+    }
+    println("ok")
+}
+
+// The UUID in `data get`'s answer, `... has the following entity data: [I; a, b, c, d]`.
+fn uuid_in(line: String) -> String? {
+    let open = line.find("[I; ") else return none
+    let rest = line[open + 4..]
+    let close = rest.find("]") else return none
+    var ints = List<i32>()
+    for part in rest[..close].split(", ") {
+        let v = i32.parse(part.trim()) else return none
+        ints.push(v)
+    }
+    if ints.len() != 4 {
+        return none
+    }
+    return some(Uuid.from_ints(ints).to_string())
+}

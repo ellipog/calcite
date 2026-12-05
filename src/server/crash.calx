@@ -15,6 +15,9 @@ import protocol.ids.{game_version}
 import std.env.{arch, os}
 import std.fs.{absolute, make_dir_all, write}
 import std.time.{DateTime}
+import java.uuid.{Uuid}
+import std.panic.{Context, Panic}
+import world.pos.{BlockPos}
 
 /// What kind of report it is, `ReportType`: its header and the comments one is picked from.
 pub enum ReportKind {
@@ -218,4 +221,187 @@ pub fn sanitize_name(name: String) -> String {
 
 fn two(n: i32) -> String {
     return if n < 10 { "0{n}" } else { "{n}" }
+}
+
+/// A level as a crash report names it (CAL-1044): its dimension's ID, and its lowest and highest
+/// block, which `formatLocation` reads.
+pub struct LevelPlace {
+    pub name: String
+    pub min_y: i32
+    pub max_y: i32
+}
+
+/// What a panic's frames of context say the server thread was doing (CAL-1044): the innermost of
+/// the frames Calcite pushes, and the level it was in. The frames and their numbers:
+///
+/// - `level`: the level's place among the server's, around everything a level's tick does;
+/// - `entity`: its UUID, most then least significant bits, and its block position, packed;
+/// - `block_entity`, `block_tick`, `fluid_tick`, `random_tick` and `command_block`: the block's
+///   position, packed;
+/// - `function`: the function's place among the server's;
+/// - `command`: who ran it, 0 the console, 1 RCON, 2 a player, 3 a function's trace, 4 a command
+///   block and 5 a command block minecart.
+pub struct Culprit {
+    pub kind: String
+    pub values: List<i64>
+    pub level: usize?
+}
+
+/// The frames of Calcite's that name something to quarantine, `command` aside, which names who
+/// ran a command but not what to keep from running.
+pub const CULPRITS: [str; 7] = ["entity", "block_entity", "block_tick", "fluid_tick", "random_tick", "command_block", "function"]
+
+/// The innermost frame of `frames` that names what the server thread was doing, with the level it
+/// was in, or none where none does.
+pub fn culprit_of(frames: List<Context>) -> Culprit? {
+    var level: usize? = none
+    for c in frames {
+        if c.what == "level" and c.values.len() == 1 and c.values[0] >= 0 {
+            level = some(usize.wrap(c.values[0]))
+            break
+        }
+    }
+    for c in frames {
+        var known = c.what == "command"
+        for k in CULPRITS {
+            known = known or c.what == k
+        }
+        if known {
+            return some(Culprit { kind: c.what.copy(), values: c.values.copy(), level: level })
+        }
+    }
+    if let l = level {
+        return some(Culprit { kind: String("level"), values: [i64.wrap(l)], level: some(l) })
+    }
+    return none
+}
+
+/// The frames of context in `text`, a panic as Calx writes it or a crash report with one in it:
+/// each line `while: WHAT N N...`, innermost first, its numbers those of its last words that are
+/// numbers, up to 4.
+pub fn frames_in(text: String) -> List<Context> {
+    var out = List<Context>()
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if not line.starts_with("while: ") {
+            continue
+        }
+        let words = line[7..].split(" ")
+        var values = List<i64>()
+        var n = words.len()
+        while n > 1 and values.len() < 4 {
+            let v = i64.parse(words[n - 1].copy()) else break
+            values.insert(0, v)
+            n -= 1
+        }
+        var what = String()
+        for i in 0..n {
+            if i > 0 {
+                what.push(' ')
+            }
+            what.push_str(words[i])
+        }
+        out.push(Context { what: what, values: values })
+    }
+    return out
+}
+
+/// The report on the panic `p` on the server's thread, as vanilla's `onServerCrash` writes one on
+/// an exception (CAL-1044): its description and its category from its frames of context, as
+/// `guardEntityTick`, `BoundTickingBlockEntity.tick` and `BaseCommandBlock.performCommand` write
+/// theirs, then the level's, `Affected level`; the exception `calx.Panic: MESSAGE`, or
+/// `calx.FatalSignal: MESSAGE` for a crash on a signal, its frames
+/// as Calx writes them, `while: ...`, and its trace in Java's form, `\tat ...`, which is the
+/// `-- Head --` part's too. `levels` are the server's levels in their places, `functions` its
+/// functions' IDs. Vanilla's details that need the world, as an entity's type and name, aren't
+/// there: the hook that writes it can't read what the panicking thread was changing.
+pub fn panic_report(p: Panic, levels: List<LevelPlace>, functions: List<String>, processors: u32) -> CrashReport {
+    var head = List<String>()
+    for line in p.trace.split("\n") {
+        let frame = line.trim()
+        if not frame.is_empty() {
+            head.push(frame)
+        }
+    }
+    // A crash on a signal, which calx gives the hook as a panic at `<signal>`, is a fatal signal.
+    let kind = if p.location == "<signal>" { "calx.FatalSignal" } else { "calx.Panic" }
+    var exception = "{kind}: {p.message}"
+    for c in p.context {
+        exception.push_str("\nwhile: {c}")
+    }
+    for frame in head {
+        exception.push_str("\n\t{frame}")
+    }
+    let found = culprit_of(p.context)
+    var place: LevelPlace? = none
+    if let c = found {
+        if let l = c.level {
+            if l < levels.len() {
+                place = some(levels[l].copy())
+            }
+        }
+    }
+    var title = String("Exception in server tick loop")
+    var category: (String, List<(String, String)>)? = none
+    if let c = found {
+        let v = c.values.copy()
+        if c.kind == "entity" and v.len() == 3 {
+            title = String("Ticking entity")
+            category = some((String("Entity being ticked"), [
+                (String("Entity's UUID"), Uuid.new(v[0], v[1]).to_string()),
+                (String("Entity's Block location"), format_location(place, BlockPos.unpack(v[2]))),
+            ]))
+        } else if c.kind == "block_entity" and v.len() == 1 {
+            title = String("Ticking block entity")
+            category = some((String("Block entity being ticked"), [(String("Block location"), format_location(place, BlockPos.unpack(v[0])))]))
+        } else if (c.kind == "block_tick" or c.kind == "fluid_tick" or c.kind == "random_tick") and v.len() == 1 {
+            title = String("Exception ticking world")
+            let what = if c.kind == "block_tick" { "Block tick" } else if c.kind == "fluid_tick" { "Fluid tick" } else { "Random tick" }
+            category = some((String("Block being ticked"), [(String("Tick"), String(what)), (String("Block location"), format_location(place, BlockPos.unpack(v[0])))]))
+        } else if c.kind == "command_block" and v.len() == 1 {
+            title = String("Executing command block")
+            category = some((String("Command to be executed"), [(String("Block location"), format_location(place, BlockPos.unpack(v[0])))]))
+        } else if c.kind == "function" and v.len() == 1 {
+            title = String("Running function")
+            let name = if v[0] >= 0 and usize.wrap(v[0]) < functions.len() { functions[usize.wrap(v[0])].copy() } else { "#{v[0]}" }
+            category = some((String("Function being run"), [(String("Function"), name)]))
+        } else if c.kind == "command" and v.len() == 1 {
+            title = String("Running command")
+            let who = match v[0] {
+                0 => "Console",
+                1 => "RCON",
+                2 => "Player",
+                3 => "Function trace",
+                4 => "Command block",
+                5 => "Command block minecart",
+                _ => "Unknown",
+            }
+            category = some((String("Command being run"), [(String("Source"), String(who))]))
+        } else if c.kind == "level" {
+            title = String("Exception ticking world")
+        }
+    }
+    var report = CrashReport.new(title, exception, processors)
+    report.thread = p.thread.copy()
+    report.head = head
+    if let (t, details) = category {
+        report.add_category(t, details)
+    }
+    if let l = place {
+        report.add_category(String("Affected level"), [(String("Level dimension"), l.name.copy())])
+    }
+    return report
+}
+
+/// A block's place as `CrashReportCategory.formatLocation` writes it: the block, its section's and
+/// its region's, the level's height from `level`; the block alone where the level isn't known.
+pub fn format_location(level: LevelPlace?, pos: BlockPos) -> String {
+    let (x, y, z) = (pos.x, pos.y, pos.z)
+    var out = "World: ({x},{y},{z})"
+    let l = level else return out
+    let (sx, sy, sz) = (x >> 4, y >> 4, z >> 4)
+    out.push_str(", Section: (at {x & 15},{y & 15},{z & 15} in {sx},{sy},{sz}; chunk contains blocks {sx << 4},{l.min_y},{sz << 4} to {((sx + 1) << 4) - 1},{l.max_y},{((sz + 1) << 4) - 1})")
+    let (rx, rz) = (x >> 9, z >> 9)
+    out.push_str(", Region: ({rx},{rz}; contains chunks {rx << 5},{rz << 5} to {((rx + 1) << 5) - 1},{((rz + 1) << 5) - 1}, blocks {rx << 9},{l.min_y},{rz << 9} to {((rx + 1) << 9) - 1},{l.max_y},{((rz + 1) << 9) - 1})")
+    return out
 }

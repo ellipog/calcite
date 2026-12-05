@@ -1,0 +1,253 @@
+/// What crashed the server, kept from running again (CAL-1045), deliberately unlike vanilla, which
+/// loads it again and crashes again. A panic's frames of context name what the server thread was
+/// doing (`server.crash.culprit_of`); the crash keeper, or the next start from the report the
+/// supervisor gives it (`--after-crash`), adds it to `calcite-quarantine.json`, beside
+/// `server.properties`, and each start applies the list as the world loads:
+///
+/// - an entity with the UUID isn't added to its level; its NBT goes to
+///   `debug/quarantine/entity-<uuid>.nbt`, and `quarantine release` adds it back from there;
+/// - a block entity at the place doesn't tick, and the place's block, fluid and random ticks are
+///   dropped;
+/// - a command block at the place doesn't run, nor does the function.
+///
+/// What's quarantined stays so, across restarts and new builds, until an operator releases it with
+/// `quarantine release <id>`.
+module server.quarantine
+
+import server.crash.{Culprit}
+import java.uuid.{Uuid}
+import std.fs.{is_file, read_text, rename, write_text}
+import std.json.{json, from_text}
+import world.pos.{BlockPos}
+
+/// The list's file, beside `server.properties`.
+pub const QUARANTINE_FILE: str = "calcite-quarantine.json"
+
+/// What's quarantined, as the list keeps it.
+@json
+pub struct Held {
+    /// Its number, which `quarantine release` takes.
+    pub id: u32
+    /// What it is: `entity`, `block_entity`, `block_tick`, `fluid_tick`, `random_tick`,
+    /// `command_block` or `function`.
+    pub kind: String
+    /// Its level's dimension, as `minecraft:overworld`; empty for a function.
+    pub level: String = String()
+    /// An entity's UUID.
+    pub uuid: String = String()
+    /// A block's place, or where an entity was.
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i32 = 0
+    /// A function's ID.
+    pub function: String = String()
+    /// The crash report that named it, and when it was added.
+    pub report: String = String()
+    pub since: String = String()
+    /// Where a removed entity's NBT was saved, once it's been taken out of its level.
+    pub saved: String = String()
+}
+
+@json
+struct ListFile {
+    held: List<Held>
+    next: u32 = 1
+}
+
+/// The list, as it's read from and written to its file.
+pub struct Quarantine {
+    pub held: List<Held> = List<Held>()
+    pub next: u32 = 1
+    /// The file it's kept in, empty for one that isn't kept.
+    pub path: String = String()
+}
+
+impl Quarantine {
+    /// The list in the file at `path`: empty where there's none, or an error where it isn't the
+    /// list.
+    pub fn load(path: own String) -> Quarantine ! String {
+        if not is_file(path.copy()) {
+            return Quarantine { path: path }
+        }
+        let text = match read_text(path.copy()) {
+            ok(some(t)) => t,
+            ok(none) => return Quarantine { path: path },
+            err(e) => fail "{path}: {e}",
+        }
+        let file = match from_text<ListFile>(text) {
+            ok(f) => f,
+            err(e) => fail "{path}: {e}",
+        }
+        var next = file.next
+        for h in file.held {
+            if h.id >= next {
+                next = h.id + 1
+            }
+        }
+        return Quarantine { held: file.held, next: next, path: path }
+    }
+
+    /// Writes the list to its file, whole or not at all: to a file beside it, then moved over it.
+    pub fn save(self) ! String {
+        if self.path.is_empty() {
+            return
+        }
+        let text = ListFile { held: self.held.copy(), next: self.next }.to_json_text()
+        let temp = "{self.path}.tmp"
+        match write_text(temp.copy(), "{text}\n") {
+            ok => {},
+            err(e) => fail "{temp}: {e}",
+        }
+        match rename(temp, self.path.copy()) {
+            ok => {},
+            err(e) => fail "{self.path}: {e}",
+        }
+    }
+
+    /// Adds what `culprit` names, in the level `level` where it's in one, the function `function`
+    /// where it's one, with the report `report` that named it at `since`: its number, or none
+    /// where it names nothing to quarantine or that's quarantined already.
+    pub fn add(mut self, culprit: Culprit, level: own String, function: own String, report: own String, since: own String) -> u32? {
+        let v = culprit.values.copy()
+        var h = Held { id: self.next, kind: culprit.kind.copy(), report: report, since: since }
+        if culprit.kind == "entity" and v.len() == 3 {
+            h.uuid = Uuid.new(v[0], v[1]).to_string()
+            h.level = level
+            let p = BlockPos.unpack(v[2])
+            h.x = p.x
+            h.y = p.y
+            h.z = p.z
+        } else if culprit.kind == "function" {
+            if function.is_empty() {
+                return none
+            }
+            h.function = function
+        } else if (culprit.kind == "block_entity" or culprit.kind == "block_tick" or culprit.kind == "fluid_tick" or culprit.kind == "random_tick" or culprit.kind == "command_block") and v.len() == 1 {
+            if level.is_empty() {
+                return none
+            }
+            h.level = level
+            let p = BlockPos.unpack(v[0])
+            h.x = p.x
+            h.y = p.y
+            h.z = p.z
+        } else {
+            return none
+        }
+        for o in self.held {
+            if same(o, h) {
+                return none
+            }
+        }
+        self.held.push(h)
+        self.next += 1
+        return some(self.next - 1)
+    }
+
+    /// Takes `id` off the list: what it was, or none where it isn't on it.
+    pub fn release(mut self, id: u32) -> Held? {
+        for i in 0..self.held.len() {
+            if self.held[i].id == id {
+                return some(self.held.remove(i))
+            }
+        }
+        return none
+    }
+
+    /// Whether the function `id` is quarantined.
+    pub fn has_function(self, id: String) -> bool {
+        for h in self.held {
+            if h.kind == "function" and h.function == id {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The entity with the UUID `uuid` that's quarantined, where it is.
+    pub fn entity(self, uuid: String) -> Held? {
+        for h in self.held {
+            if h.kind == "entity" and h.uuid == uuid {
+                return some(h.copy())
+            }
+        }
+        return none
+    }
+
+    /// Whether any entity is quarantined, so loading entities need look at none where none is.
+    pub fn has_entities(self) -> bool {
+        for h in self.held {
+            if h.kind == "entity" {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The places quarantined in the level `level`, packed: those of block entities, block ticks
+    /// and command blocks.
+    pub fn places(self, level: String) -> List<i64> {
+        var out = List<i64>()
+        for h in self.held {
+            if h.kind != "entity" and h.kind != "function" and h.level == level {
+                out.push(BlockPos { x: h.x, y: h.y, z: h.z }.pack())
+            }
+        }
+        return out
+    }
+
+    /// Notes where the entity `uuid`'s NBT was saved as it was taken out of its level.
+    pub fn saved_to(mut self, uuid: String, path: String) {
+        for i in 0..self.held.len() {
+            if self.held[i].kind == "entity" and self.held[i].uuid == uuid {
+                self.held[i].saved = path.copy()
+            }
+        }
+    }
+}
+
+/// `h` as `quarantine list` says it: its number, then what and where it is.
+pub fn describe(h: Held) -> String {
+    let what = if h.kind == "entity" {
+        "entity {h.uuid} at {h.x} {h.y} {h.z} in {h.level}"
+    } else if h.kind == "function" {
+        "function {h.function}"
+    } else {
+        "{words(h.kind)} at {h.x} {h.y} {h.z} in {h.level}"
+    }
+    let removed = if h.kind == "entity" and not h.saved.is_empty() { ", removed, saved to {h.saved}" } else { String() }
+    return "{h.id}: {what}{removed}, since {h.since}"
+}
+
+/// Where a removed entity's NBT goes, `debug/quarantine/entity-<uuid>.nbt`.
+pub fn entity_file(uuid: String) -> String {
+    return "debug/quarantine/entity-{uuid}.nbt"
+}
+
+// The kind in words, as the list says it.
+fn words(kind: String) -> String {
+    return if kind == "block_entity" {
+        String("block entity")
+    } else if kind == "block_tick" {
+        String("block ticks")
+    } else if kind == "fluid_tick" {
+        String("fluid ticks")
+    } else if kind == "random_tick" {
+        String("random ticks")
+    } else if kind == "command_block" {
+        String("command block")
+    } else {
+        kind.copy()
+    }
+}
+
+// Whether `a` and `b` quarantine the same thing.
+fn same(a: Held, b: Held) -> bool {
+    if a.kind == "entity" or b.kind == "entity" {
+        return a.kind == b.kind and a.uuid == b.uuid
+    }
+    if a.kind == "function" or b.kind == "function" {
+        return a.kind == b.kind and a.function == b.function
+    }
+    return a.level == b.level and a.x == b.x and a.y == b.y and a.z == b.z
+}

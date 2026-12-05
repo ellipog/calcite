@@ -63,16 +63,17 @@ import random.source.{RandomSource}
 import random.taped.{TapedRandom}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, decorated_saved, gen_thread, generated, lit_as_saved, prepare, proto_of, saved_of, with_read_light}
+import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, decorated_saved, gen_thread, generated, lit_as_saved, prepare, proto_of, saved_of, with_read_light}
 import server.chunks.{Chunks, Next}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightService, LightThread}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.log.{Entry}
 import server.pregen.{Holds}
-import server.entity_io.{EntityDone, EntityJobs}
+import server.entity_io.{EntityDone, EntityFlush, EntityJobs}
 import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, Upgrade, held_start}
 import storage.world.{read_gzipped}
 import std.fs.{is_file, read as read_file}
+import std.panic.{pop_context, push_context_values}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
 import storage.problems.{Problems, Step}
 import storage.regions.{ChunkRead, region_of, unpack_root}
@@ -1422,6 +1423,13 @@ pub struct Level {
     ticker_at: usize = 0
     tickers_kept: List<Ticker> = List<Ticker>()
     tickers_run: bool = false
+    // Whether `resume_block_entities_in` pushed a frame of panic context for the block entity
+    // ticking now, which `resume_block_entities` pops (CAL-1044).
+    ticker_framed: bool = false
+    /// The places, packed, whose block entity doesn't tick and whose block and fluid ticks, random
+    /// ticks included, are dropped, as they crashed the server: `calcite-quarantine.json`'s for
+    /// this level (CAL-1045).
+    pub quarantined: Set<i64> = Set<i64>()
     ticker_ids: Map<i64, u64> = Map<i64, u64>()
     next_ticker: u64 = 1
     ticker_kinds: Map<i64, i32> = Map<i64, i32>()
@@ -3185,10 +3193,16 @@ impl Level {
         let some_env = self.env.copy()
         let shared = some_env else return
         let state = self.state_here(x, y, z) ?? AIR_STATE
+        let p = BlockPos { x: x, y: y, z: z }.pack()
+        if not self.quarantined.is_empty() and self.quarantined.contains(p) {
+            return
+        }
+        push_context_values("random_tick", [p])
         match ticks.tick(shared.value, mut self, state, x, y, z) {
             ok => {},
             err(thrown) => self.report(thrown.message),
         }
+        pop_context()
     }
 
     /// Precipitation in the column at `x`, `z`, as `tickPrecipitation` brings it, `p`'s own,
@@ -3301,13 +3315,19 @@ impl Level {
             while self.running_at < self.running.len() {
                 let t = self.running[self.running_at]
                 self.running_at += 1
+                let p = BlockPos { x: t.x, y: t.y, z: t.z }.pack()
                 if not self.to_run.is_empty() {
-                    self.to_run.remove((BlockPos { x: t.x, y: t.y, z: t.z }.pack(), t.kind))
+                    self.to_run.remove((p, t.kind))
                 }
+                if not self.quarantined.is_empty() and self.quarantined.contains(p) {
+                    continue
+                }
+                push_context_values("block_tick", [p])
                 match tick_block(shared.value, mut self, t.kind, t.x, t.y, t.z) {
                     ok => {},
                     err(thrown) => self.report(thrown.message),
                 }
+                pop_context()
                 if let (x, y, z) = self.command_due.take() {
                     return some(TickStop.Command(x, y, z))
                 }
@@ -3332,10 +3352,16 @@ impl Level {
         let some_env = self.env.copy()
         let shared = some_env else return
         for t in ticks {
+            let p = BlockPos { x: t.x, y: t.y, z: t.z }.pack()
+            if not self.quarantined.is_empty() and self.quarantined.contains(p) {
+                continue
+            }
+            push_context_values("fluid_tick", [p])
             match tick_fluid(shared.value, mut self, t.kind, t.x, t.y, t.z) {
                 ok => {},
                 err(thrown) => self.report(thrown.message),
             }
+            pop_context()
         }
     }
 
@@ -5650,7 +5676,19 @@ impl Level {
     /// A shrieker that heard a vibration stops it there too, for its server to have it shriek in
     /// its own tick, `onReceiveVibration`, and any block entity whose tick an entity's listener
     /// heard, for its server to tell the entity then, as `post` has it handle it there (CAL-1017).
+    /// While each ticks, the thread's panic context says which, `block_entity BLOCK_POS`, as
+    /// vanilla's `BoundTickingBlockEntity.tick` names it in its crash report (CAL-1044). One
+    /// quarantined doesn't tick (CAL-1045).
     pub fn resume_block_entities(mut self) -> (i32, i32, i32)? {
+        let at = self.resume_block_entities_in()
+        if self.ticker_framed {
+            pop_context()
+            self.ticker_framed = false
+        }
+        return at
+    }
+
+    fn resume_block_entities_in(mut self) -> (i32, i32, i32)? {
         let some_env = self.env.copy()
         let shared = some_env else {
             self.ticking_entities = false
@@ -5668,7 +5706,7 @@ impl Level {
             if (self.ticker_ids.get(p) ?? 0) != t.id {
                 continue
             }
-            if not runs or not self.ticks_block_entity(t.pos) {
+            if not runs or not self.ticks_block_entity(t.pos) or (not self.quarantined.is_empty() and self.quarantined.contains(p)) {
                 kept.push(t)
                 continue
             }
@@ -5684,6 +5722,11 @@ impl Level {
                 continue
             }
             kept.push(Ticker { pos: t.pos, id: t.id, kind: t.kind, first: false })
+            if self.ticker_framed {
+                pop_context()
+            }
+            push_context_values("block_entity", [p])
+            self.ticker_framed = true
             let ticker = self.ticker_kinds.get(p) ?? NO_TICKER
             if ticker == FURNACE_TICKER {
                 // `AbstractFurnaceBlockEntity.serverTick` (CAL-336), apart from the other tickers
@@ -8204,6 +8247,20 @@ impl Level {
     /// How many chunks saved wait for their light before they go to the IO thread (CAL-909).
     pub fn saves_lighting(self) -> usize {
         return self.saving.len()
+    }
+
+    /// What the crash keeper holds to ask the chunks' and the points of interest's IO threads to
+    /// write what they were handed, those started (CAL-1044).
+    pub fn flushers(self) -> (ChunkFlush?, EntityFlush?) {
+        var chunks: ChunkFlush? = none
+        if let j = self.jobs {
+            chunks = j.flusher()
+        }
+        var pois: EntityFlush? = none
+        if let j = self.poi_jobs {
+            pois = j.flusher()
+        }
+        return (chunks, pois)
     }
 
     /// Has the IO threads write every chunk and point of interest they've been handed, and waits

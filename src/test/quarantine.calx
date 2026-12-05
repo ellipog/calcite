@@ -1,0 +1,138 @@
+/// Checks server.crash's report on a panic, from its frames of context, against the layout of
+/// vanilla's `Ticking entity` and `Ticking block entity` reports (CAL-1044), and server.quarantine's
+/// list: what it adds, what it skips, its file read back and what's released (CAL-1045).
+module test.quarantine
+
+import server.crash.{LevelPlace, ReportKind, culprit_of, format_location, frames_in, panic_report}
+import server.quarantine.{Quarantine, describe}
+import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir}
+import std.panic.{Context, Panic}
+import std.path
+import std.time.{DateTime}
+import world.pos.{BlockPos}
+import java.uuid.{Uuid}
+
+fn check(got: String, want: String, what: str) {
+    if got != want {
+        panic("{what}: got\n{got}\nwant\n{want}")
+    }
+}
+
+fn frame(what: str, values: own List<i64>) -> Context {
+    return Context { what: String(what), values: values }
+}
+
+fn levels() -> List<LevelPlace> {
+    return [LevelPlace { name: String("minecraft:overworld"), min_y: -64, max_y: 319 }, LevelPlace { name: String("minecraft:the_nether"), min_y: 0, max_y: 255 }]
+}
+
+fn panic_in(context: own List<Context>) -> Panic {
+    return Panic {
+        message: String("index 3 is out of bounds for length 3"),
+        location: String("src/world/entities.calx:7741:13"),
+        trace: String("\tat world.entities.Entities.enter(src/world/entities.calx:7741)\n\tat server.network.Network.tick_one(src/server/network.calx:21650)\n"),
+        thread: String("Server thread"),
+        context: context,
+    }
+}
+
+fn main() {
+    let time = DateTime.new(2026, 12, 5, 16, 30, 9)!
+    let pos = BlockPos { x: 3, y: -60, z: -517 }
+    let u = Uuid.parse(String("c1462b2c-9d5c-4932-8590-75b6a8a51100")) ?? panic("not a UUID")
+
+    // A block's place as `formatLocation` writes it, and without the level's height.
+    check(format_location(some(levels()[0].copy()), pos), String("World: (3,-60,-517), Section: (at 3,4,11 in 0,-4,-33; chunk contains blocks 0,-64,-528 to 15,319,-513), Region: (0,-2; contains chunks 0,-64 to 31,-33, blocks 0,-64,-1024 to 511,319,-513)"), "a block's place")
+    check(format_location(none, pos), String("World: (3,-60,-517)"), "a block's place in no level")
+
+    // An entity's tick: `Ticking entity`, its category, then the level's.
+    let entity = panic_in([frame("entity", [u.most, u.least, pos.pack()]), frame("level", [0])])
+    let report = panic_report(entity, levels(), List<String>(), 8)
+    let text = report.friendly(ReportKind.Crash, time, 0)
+    let want = "---- Minecraft Crash Report ----\n// Who set us up the TNT?\n\nTime: 2026-12-05 16:30:09\nDescription: Ticking entity\n\ncalx.Panic: index 3 is out of bounds for length 3\nwhile: entity {u.most} {u.least} {pos.pack()}\nwhile: level 0\n\tat world.entities.Entities.enter(src/world/entities.calx:7741)\n\tat server.network.Network.tick_one(src/server/network.calx:21650)\n\n\nA detailed walkthrough of the error, its code path and all known details is as follows:\n---------------------------------------------------------------------------------------\n\n-- Head --\nThread: Server thread\nStacktrace:\n\tat world.entities.Entities.enter(src/world/entities.calx:7741)\n\tat server.network.Network.tick_one(src/server/network.calx:21650)\n\n-- Entity being ticked --\nDetails:\n\tEntity's UUID: c1462b2c-9d5c-4932-8590-75b6a8a51100\n\tEntity's Block location: World: (3,-60,-517), Section: (at 3,4,11 in 0,-4,-33; chunk contains blocks 0,-64,-528 to 15,319,-513), Region: (0,-2; contains chunks 0,-64 to 31,-33, blocks 0,-64,-1024 to 511,319,-513)\n\n-- Affected level --\nDetails:\n\tLevel dimension: minecraft:overworld\n\n-- System Details --\nDetails:"
+    if not text.starts_with(want) {
+        var at: usize = 0
+        let (a, b) = (text.to_bytes(), want.to_bytes())
+        while at < a.len() and at < b.len() and a[at] == b[at] {
+            at += 1
+        }
+        panic("an entity's report differs at byte {at}: got\n{text[at..]}\nwant\n{want[at..]}")
+    }
+
+    // A block entity's, in the Nether.
+    let block_entity = panic_report(panic_in([frame("block_entity", [pos.pack()]), frame("level", [1])]), levels(), List<String>(), 8)
+    check(block_entity.title.copy(), String("Ticking block entity"), "a block entity's description")
+    check(block_entity.categories[0].title.copy(), String("Block entity being ticked"), "a block entity's category")
+    check(block_entity.categories[1].details[0].1.copy(), String("minecraft:the_nether"), "a block entity's level")
+
+    // A command a command block ran: the command block names it, not the command.
+    let command = panic_report(panic_in([frame("command", [4]), frame("command_block", [pos.pack()]), frame("level", [0])]), levels(), List<String>(), 8)
+    check(command.title.copy(), String("Running command"), "a command block's command's description")
+    let culprit = culprit_of([frame("command", [4]), frame("command_block", [pos.pack()]), frame("level", [0])]) ?? panic("no culprit")
+    check(culprit.kind.copy(), String("command"), "the innermost frame")
+
+    // A function, by its place among the functions.
+    let function = panic_report(panic_in([frame("function", [1])]), levels(), [String("pack:a"), String("pack:tick")], 8)
+    check(function.categories[0].details[0].1.copy(), String("pack:tick"), "a function's name")
+
+    // A crash on a signal, which calx gives the hook as a panic at `<signal>`.
+    var aborted = panic_in(List<Context>())
+    aborted.location = String("<signal>")
+    aborted.message = String("SIGABRT, the program aborted")
+    let signalled = panic_report(aborted, levels(), List<String>(), 8)
+    if not signalled.exception.starts_with("calx.FatalSignal: SIGABRT, the program aborted\n\tat ") {
+        panic("a signal's exception: {signalled.exception}")
+    }
+
+    // No frames: vanilla's description for a crash in the tick loop.
+    check(panic_report(panic_in(List<Context>()), levels(), List<String>(), 8).title.copy(), String("Exception in server tick loop"), "a panic with no frames")
+
+    // Frames read back from a report's text, as a start after a crash reads them.
+    let read = frames_in(text)
+    check("{read.len()}", String("2"), "frames read back")
+    check("{read[0]}", "entity {u.most} {u.least} {pos.pack()}", "the entity's frame read back")
+    check("{read[1]}", String("level 0"), "the level's frame read back")
+
+    // The list: an entity and a block entity added, a second add of either skipped, a command
+    // typed and a function not known skipped.
+    let dir = path.join(temp_dir()!, "calcite-quarantine-test")
+    match remove_dir_all(dir.copy()) { ok => {}, err(_) => {} }
+    make_dir_all(dir.copy())!
+    let file = path.join(dir.copy(), "calcite-quarantine.json")
+    var q = Quarantine.load(file.copy())!
+    let e = culprit_of(read) ?? panic("no culprit read back")
+    check("{q.add(e, String("minecraft:overworld"), String(), String("crash-reports/a.txt"), String("2026-12-05 16:30:09"))}", String("some(1)"), "an entity added")
+    check("{q.add(e, String("minecraft:overworld"), String(), String("crash-reports/b.txt"), String("2026-12-05 16:31:00"))}", String("none"), "the entity again")
+    let be = culprit_of([frame("block_entity", [pos.pack()]), frame("level", [1])]) ?? panic("no block entity")
+    check("{q.add(be, String("minecraft:the_nether"), String(), String("crash-reports/c.txt"), String("2026-12-05 16:32:00"))}", String("some(2)"), "a block entity added")
+    let typed = culprit_of([frame("command", [0])]) ?? panic("no command")
+    check("{q.add(typed, String(), String(), String(), String())}", String("none"), "a typed command")
+    let unknown = culprit_of([frame("function", [9])]) ?? panic("no function")
+    check("{q.add(unknown, String(), String(), String(), String())}", String("none"), "a function not known")
+    q.saved_to(String("c1462b2c-9d5c-4932-8590-75b6a8a51100"), String("debug/quarantine/entity-c1462b2c-9d5c-4932-8590-75b6a8a51100.nbt"))
+    q.save()!
+
+    // Read back from its file.
+    var back = Quarantine.load(file.copy())!
+    check("{back.held.len()} {back.next}", String("2 3"), "the list read back")
+    check(describe(back.held[0]), String("1: entity c1462b2c-9d5c-4932-8590-75b6a8a51100 at 3 -60 -517 in minecraft:overworld, removed, saved to debug/quarantine/entity-c1462b2c-9d5c-4932-8590-75b6a8a51100.nbt, since 2026-12-05 16:30:09"), "an entity as the list says it")
+    check(describe(back.held[1]), String("2: block entity at 3 -60 -517 in minecraft:the_nether, since 2026-12-05 16:32:00"), "a block entity as the list says it")
+    check("{back.places(String("minecraft:the_nether")).len()} {back.places(String("minecraft:overworld")).len()}", String("1 0"), "the places quarantined")
+    if back.entity(String("c1462b2c-9d5c-4932-8590-75b6a8a51100")) == none {
+        panic("the entity isn't found by its UUID")
+    }
+
+    // Released: off the list, and the next number isn't given again.
+    let gone = back.release(1) ?? panic("1 isn't released")
+    check(gone.kind.copy(), String("entity"), "what was released")
+    check("{back.release(1) == none}", String("true"), "released twice")
+    back.save()!
+    let again = Quarantine.load(file.copy())!
+    check("{again.held.len()} {again.next}", String("1 3"), "the list after a release")
+    let raw = read_text(file.copy())! ?? String()
+    if not raw.contains("\"kind\":\"block_entity\"") {
+        panic("the file: {raw}")
+    }
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+    println("ok")
+}

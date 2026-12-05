@@ -97,7 +97,8 @@ import std.net.{Net, Event, NetError, Udp, Waker}
 import std.term.{cooked, raw}
 import std.process.{exit, processors}
 import std.signal.{Signal, handle, take}
-import std.thread.{Task, sleep as thread_sleep}
+import std.thread.{Task, set_name as thread_name, sleep as thread_sleep}
+import server.crash_keeper.{start_keeper}
 import std.time.{Instant, Timestamp}
 import storage.check.{check_world}
 import storage.filefix.{fix_world, needs_file_fixing}
@@ -1994,6 +1995,24 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let world_kind = language.get_or_default("generator.minecraft.{preset}", String(preset))
     var network = Network.new(link, status_info(props, none), settings, language, services, keys, configuration, world)
     network.set_restart_into_from_rcon(config.restart_into_from_rcon)
+    // What crashed the server before is kept out of the world as it loads, and after a crash
+    // what its report names is added first (CAL-1045). The crash rig's `--crash-test
+    // entity=NAME` has the entity named that panic in its tick.
+    network.load_quarantine(flag(arguments, "--after-crash"))
+    if let test = flag(arguments, "--crash-test") {
+        if test.starts_with("entity=") {
+            network.set_crash_test_entity(test[7..])
+        }
+    }
+    // The crash keeper, the server's panic hook on a thread of its own, which writes the crash
+    // report, lets the saving threads finish what they were handed and quarantines what crashed
+    // it (CAL-1044). This thread is the server's, as a report's `-- Head --` names it. A replay
+    // has none, as it saves nothing.
+    if replaying == none {
+        thread_name("Server thread")
+        network.keep_crashes(unsafe { start_keeper(out.share(), before_players.copy(), after_players.copy(), processors(), own_pid() ?? 0) })
+        network.tell_keeper()
+    }
     // A hot restart's program goes on counting entity IDs from the old server's, before anything's
     // loaded, so no ID a client knows is given again (CAL-909).
     if let a = adoption {
@@ -2749,6 +2768,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 }
                 network.tick(now)
                 network.sweep(now)
+                // The crash keeper told how the server is, every 5 seconds (CAL-1044).
+                network.tell_keeper()
                 let done = unsafe { Instant.now() }.nanos_since(start)
                 network.tick_took(done - now)
                 if step == 0 {

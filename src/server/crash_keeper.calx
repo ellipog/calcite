@@ -1,0 +1,272 @@
+/// The crash keeper (CAL-1044): the server's panic hook, calx's `std.panic.on_panic`, which runs
+/// on a thread of its own when the server first panics, or crashes on a signal, while the thread
+/// that panicked stays stopped where it was. Vanilla's `runServer` catches the exception, writes
+/// its crash report and then saves the world from whatever state the exception left. The keeper
+/// does the first and, on purpose, not the second:
+///
+/// 1. it writes vanilla's report to `crash-reports/crash-<time>-server.txt`, its description and
+///    category from the panic's frames of context (`server.crash.panic_report`), with the system
+///    details the watchdog's has;
+/// 2. it asks each thread that saves, the saver and each level's chunk, entity and point of
+///    interest IO threads, to finish what it was handed, and waits for them, at most 7 seconds:
+///    each of those is a whole snapshot the server thread handed over before it panicked, so
+///    writing it is as sound as any save. Nothing is read from the world the server thread was
+///    changing, which the keeper can't reach anyway;
+/// 3. it quarantines what the frames name (`server.quarantine`), so the next start doesn't load it
+///    and crash the same way;
+/// 4. the program ends with status 101, as after a panic. A supervisor (`crash-guard`) finds the
+///    report the keeper wrote and starts the server again with it, `--after-crash`.
+///
+/// The server thread tells the keeper what it needs through its queue as the server runs: the
+/// details a report gives, the levels and functions its frames name by place, and how to ask each
+/// saving thread to finish.
+module server.crash_keeper
+
+import server.chunk_jobs.{ChunkFlush}
+import server.crash.{Culprit, LevelPlace, ReportKind, crash_file, culprit_of, file_time, panic_report}
+import server.entity_io.{EntityFlush}
+import server.log.{Level, Log, Look}
+import server.quarantine.{QUARANTINE_FILE, Quarantine, describe}
+import server.saving.{SaverFlush}
+import std.fs.{is_file}
+import std.panic.{Panic, PanicHook, on_panic}
+import std.thread.{Task}
+import std.time.{Instant, Timestamp}
+
+/// How long the keeper has from the panic to end the program, in milliseconds, after which the
+/// runtime ends it, and how long of that it waits for the saving threads.
+pub const KEEPER_DEADLINE_MS: u32 = 10000
+const DRAIN_MS: u64 = 7000
+
+/// A saving thread the keeper can ask to finish what it was handed.
+pub enum Flush {
+    Saver(SaverFlush)
+    Chunks(ChunkFlush)
+    Entities(EntityFlush)
+}
+
+impl Flush {
+    fn ask(self) -> Receiver<bool> {
+        return match self {
+            Flush.Saver(s) => {
+                var f = s.copy()
+                f.ask()
+            },
+            Flush.Chunks(c) => {
+                var f = c.copy()
+                f.ask()
+            },
+            Flush.Entities(e) => {
+                var f = e.copy()
+                f.ask()
+            },
+        }
+    }
+}
+
+/// What the server thread tells the keeper as it runs.
+pub enum Keep {
+    /// What the report says of the server now, as the watchdog's `Watch.Details`: its `Player
+    /// Count`, its game rule `random_tick_speed`, and its `Active Data Packs` where they changed.
+    Details(String, String, String?)
+    /// The levels in their places, which a frame of context names by place.
+    Levels(List<LevelPlace>)
+    /// The functions' IDs in their places, the same.
+    Functions(List<String>)
+    /// A saving thread, by a name the keeper keeps the newest of each by, as `chunks 0`.
+    Flusher(String, Flush)
+    /// What's been told, asked for by the hook as it runs.
+    Give(Sender<Kept>)
+}
+
+/// The newest of what the server thread told the keeper.
+pub struct Kept {
+    pub players: String = "0 / 0; []"
+    pub tick_speed: String = "3"
+    pub packs: String? = none
+    pub levels: List<LevelPlace> = List<LevelPlace>()
+    pub functions: List<String> = List<String>()
+    pub flushers: List<(String, Flush)> = List<(String, Flush)>()
+}
+
+// The thread that holds the newest of what the server thread tells the keeper, so its queue never
+// grows while the hook waits for a panic, and gives it to the hook when it asks. It ends once the
+// server thread and the hook have both let go of its queue.
+struct Notes {
+    notes: Receiver<Keep>
+}
+
+impl Task for Notes {
+    fn run(own self) {
+        var notes = self.notes
+        var kept = Kept()
+        while let n = notes.wait() {
+            match n {
+                Keep.Details(pl, t, on) => {
+                    kept.players = pl
+                    kept.tick_speed = t
+                    kept.packs = on
+                },
+                Keep.Levels(l) => kept.levels = l,
+                Keep.Functions(f) => kept.functions = f,
+                Keep.Flusher(name, f) => {
+                    var flushers = List<(String, Flush)>()
+                    for (k, v) in kept.flushers {
+                        if k != name {
+                            flushers.push((k.copy(), v.copy()))
+                        }
+                    }
+                    flushers.push((name, f))
+                    kept.flushers = flushers
+                },
+                Keep.Give(to) => {
+                    var reply = to
+                    reply.send(kept.copy())
+                },
+            }
+        }
+    }
+}
+
+/// Starts the keeper: the thread that holds what the server thread tells it, and the hook,
+/// `on_panic`'s, with the server's details that don't change, `before_players` and
+/// `after_players`, as the watchdog has them, and this process's ID, `pid`, 0 where it isn't
+/// known. Gives where the server thread tells it how things are. Once a program, as `on_panic`
+/// is.
+pub unsafe fn start_keeper(out: own Log, before_players: own List<(String, String)>, after_players: own List<(String, String)>, processors: u32, pid: u64) -> Sender<Keep> {
+    let notes = Receiver<Keep>()
+    let to = notes.sender()
+    let asks = notes.sender()
+    unsafe {
+        _ = Thread.spawn(Notes { notes: notes })
+        on_panic(CrashKeeper { notes: asks, out: out, before_players: before_players, after_players: after_players, processors: processors, pid: pid }, KEEPER_DEADLINE_MS)
+    }
+    return to
+}
+
+// The hook, moved to its own thread by `on_panic`.
+struct CrashKeeper {
+    notes: Sender<Keep>
+    out: Log
+    before_players: List<(String, String)>
+    after_players: List<(String, String)>
+    processors: u32
+    // This process's ID, 0 where it isn't known.
+    pid: u64
+}
+
+impl PanicHook for CrashKeeper {
+    fn run(own self, p: Panic) {
+        var notes = self.notes
+        var out = self.out
+        // What the server thread told the keeper last; nothing where its thread doesn't answer
+        // within a second, as where it panicked itself.
+        let answer = Receiver<Kept>()
+        notes.send(Keep.Give(answer.sender()))
+        var waiting = answer
+        let kept = unsafe { waiting.wait_for(1000000000) } ?? Kept()
+        let Kept { players, tick_speed, packs, levels, functions, flushers } = kept
+        let thread = String("Server thread")
+        var report = panic_report(p, levels, functions, self.processors)
+        out.write(thread.copy(), Level.Error, "Encountered an unexpected exception\n{report.exception}", Look.Words("The server crashed: {p.message}"))
+        report.system_detail(String("Server Running"), String("true"))
+        for (k, v) in self.before_players {
+            if k == "Player Count" {
+                report.system_detail(k.copy(), players.copy())
+            } else {
+                report.system_detail(k.copy(), v.copy())
+            }
+        }
+        for (k, v) in self.after_players {
+            if k == "Active Data Packs" and packs != none {
+                report.system_detail(k.copy(), packs.copy() ?? String())
+            } else {
+                report.system_detail(k.copy(), v.copy())
+            }
+        }
+        // The process, as the supervisor's report has it (CAL-1038).
+        report.add_category(String("Server process"), [(String("Process ID"), "{self.pid}"), (String("Panic location"), p.location.copy())])
+        report.add_category(String("Performance stats"), [(String("Random tick rate"), tick_speed.copy())])
+        let now = unsafe { Timestamp.now() }
+        let time = now.date_time(unsafe { now.local_offset() })
+        let nanos = u64.wrap(now.unix_ms) * 1000000
+        var name = crash_file(time)
+        var n = 2
+        while is_file("crash-reports/{name}") {
+            name = "crash-{file_time(time)}-{n}-server.txt"
+            n += 1
+        }
+        let saved = report.save("crash-reports/{name}", String("crash-reports"), ReportKind.Crash, time, nanos)
+        match saved {
+            some(path) => out.log(thread.copy(), Level.Error, "This crash report has been saved to: {path}"),
+            none => out.log(thread.copy(), Level.Error, String("We were unable to save this crash report to disk.")),
+        }
+        out.flush()
+        // What the saving threads were handed, written.
+        let began = unsafe { Instant.now() }
+        var asked = List<(String, Receiver<bool>)>()
+        for (k, f) in flushers {
+            asked.push((k.copy(), f.ask()))
+        }
+        var late = List<String>()
+        while let item = asked.pop() {
+            let (k, r) = item
+            let spent = unsafe { Instant.now() }.nanos_since(began) / 1000000
+            let left = if spent < DRAIN_MS { DRAIN_MS - spent } else { 0 }
+            var reply = r
+            let answered = if left == 0 { reply.next() } else { unsafe { reply.wait_for(left * 1000000) } }
+            if answered == none {
+                late.push(k.copy())
+            }
+        }
+        if late.is_empty() {
+            out.write(thread.copy(), Level.Info, String("The saves handed out before the crash are written"), Look.Quiet)
+        } else {
+            out.write(thread.copy(), Level.Warn, "These didn't finish their saves in time: {late.join(", ")}", Look.Words("Some saves from before the crash may be missing: {late.join(", ")} didn't finish in time"))
+        }
+        // What crashed it, kept from running at the next start.
+        if let c = culprit_of(p.context) {
+            var level = String()
+            if let l = c.level {
+                if l < levels.len() {
+                    level = levels[l].name.copy()
+                }
+            }
+            var function = String()
+            if c.kind == "function" and c.values.len() == 1 and c.values[0] >= 0 and usize.wrap(c.values[0]) < functions.len() {
+                function = functions[usize.wrap(c.values[0])].copy()
+            }
+            quarantine(c, level, function, saved.copy() ?? String(), "{time.year}-{two(time.month)}-{two(time.day)} {two(time.hour)}:{two(time.minute)}:{two(time.second)}", mut out)
+        }
+        out.flush()
+    }
+}
+
+// Adds what the panic's frames name to the quarantine list, and says so.
+fn quarantine(c: Culprit, level: own String, function: own String, report: own String, since: own String, out: mut Log) {
+    let thread = String("Server thread")
+    var q = match Quarantine.load(String(QUARANTINE_FILE)) {
+        ok(q) => q,
+        err(e) => {
+            out.log(thread, Level.Error, "Couldn't read the quarantine list, so nothing was quarantined: {e}")
+            return
+        },
+    }
+    let id = q.add(c, level, function, report, since) else return
+    match q.save() {
+        ok => {},
+        err(e) => {
+            out.log(thread, Level.Error, "Couldn't write the quarantine list, so nothing was quarantined: {e}")
+            return
+        },
+    }
+    for h in q.held {
+        if h.id == id {
+            out.write(thread.copy(), Level.Warn, "Quarantined what crashed the server, {describe(h)}. It stays out of the world until `quarantine release {id}`", Look.Words("Quarantined {describe(h)}: it stays out of the world until `quarantine release {id}`"))
+        }
+    }
+}
+
+fn two(n: i32) -> String {
+    return if n < 10 { "0{n}" } else { "{n}" }
+}

@@ -253,6 +253,33 @@ Because a player's file and their chest's chunk are saved at different times, it
 
 Measured with `src/rig/crash_guard.calx`: three players, SIGKILL 20 to 35 seconds after a save, 20 runs. Blocks lost a median of 7.5 seconds (at most 9.4), chests 6.5 (at most 9.7), and everything else the whole time since the save. A player who moved 36 items into a chest had 15 to 25 of them in both places afterwards.
 
+### The crash report and the quarantine
+
+When the server panics, or crashes on a signal such as SIGSEGV or SIGABRT, a thread of its own runs before it ends:
+
+1. It writes `crash-reports/crash-<time>-server.txt` in vanilla's layout and logs `This crash report has been saved to: <path>`. The description and category say what the server was doing: "Ticking entity" with the entity's UUID and place, "Ticking block entity" with its place, "Executing command block", a block, fluid or random tick, a function, or a command and who ran it, with the level. The exception is the panic's message and the Calx stack trace as Java's `at` lines.
+2. It lets the saving threads finish what the server had already handed them (players, `level.dat`, saved data, chunks, entities, points of interest), for up to 7 seconds. Nothing is saved from the world the crashed thread was changing, since it may be half changed. Vanilla saves the whole world after a crash; Calcite doesn't, on purpose.
+3. It quarantines what the report names, and the server ends with status 101.
+
+Vanilla loads what crashed it again at the next start, and crashes again. Calcite keeps it out:
+
+| What crashed | At the next start |
+| --- | --- |
+| An entity | Not loaded. Its data is saved to `debug/quarantine/entity-<uuid>.nbt` and the removal is logged |
+| A block entity | Loaded, but doesn't tick |
+| A block, fluid or random tick | Dropped at that place |
+| A command block | Doesn't run |
+| A function | Doesn't run |
+
+The list is `calcite-quarantine.json`, beside `server.properties`. It stays across restarts and new builds until an entry is released:
+
+- `quarantine list` lists it, each entry with its number.
+- `quarantine release <id>` takes an entry off. A released entity is put back from its saved data, once its chunk is loaded (`forceload add`, or a player nearby).
+
+Both need permission level 4, as `stop` does. A command a player or the console typed isn't quarantined; the report says who ran it.
+
+A kill -9, the out-of-memory killer, or a crash before the world starts loading doesn't run that thread. A server started with `--after-crash <report>`, as a supervisor starts it, quarantines what the report's `while:` lines name.
+
 ### Checking the world's files
 
 ```
@@ -279,7 +306,7 @@ Vanilla ends when it crashes, and whatever started it has to start it again. Cal
 
 A crash is the server ending without `stop` or a stop signal: a panic, an abort, a kill -9, the out-of-memory killer, or the [hang guard](#hangs). The supervisor then:
 
-1. writes a crash report in vanilla's layout to `crash-reports/crash-<time>-server.txt`, and logs `This crash report has been saved to: <path>`. For a panic, the report has the panic's message and the Calx stack trace as Java's `at` lines, in the exception and in the `-- Head --` part. For a signal, it says which, with the last 20 lines the server wrote to standard error. Both have the details the server last sent, every 5 seconds: the player count, the data packs, the feature flags and the seed. A report the server wrote itself, as its watchdog does for `max-tick-time`, is used as it is;
+1. writes a crash report in vanilla's layout to `crash-reports/crash-<time>-server.txt`, and logs `This crash report has been saved to: <path>`. For a panic, the report has the panic's message and the Calx stack trace as Java's `at` lines, in the exception and in the `-- Head --` part. For a signal, it says which, with the last 20 lines the server wrote to standard error. Both have the details the server last sent, every 5 seconds: the player count, the data packs, the feature flags and the seed. A report the server wrote itself is used as it is: its crash keeper writes one for a panic or a crash on a signal it catches ([The crash report and the quarantine](#the-crash-report-and-the-quarantine)), and its watchdog one for `max-tick-time`;
 2. logs `**** The server crashed (<how>). The crash report is at <path>`, with how many crashes that makes;
 3. starts the server again. The new server logs that it was started after a crash, and where the report is.
 
