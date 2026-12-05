@@ -233,6 +233,13 @@ pub struct Scheduler {
     /// The blocks each of `decorations` set whose points of interest changed, in its order, for
     /// the server to add or take out (CAL-960).
     pub decoration_pois: List<List<PoiChange>> = List<List<PoiChange>>()
+    // The chunks the server holds decorated short of full, as vanilla's level-34 holder takes its
+    // chunk to `INITIALIZE_LIGHT` and no further (CAL-901), and those of them to hand back as they
+    // are now: each once it's decorated, and again as each decoration beside it changes it.
+    init_wanted: Map<i64, bool> = Map<i64, bool>()
+    // Those of them the server has as they are, not to hand back till a decoration changes them.
+    init_quiet: Map<i64, bool> = Map<i64, bool>()
+    snapshots_due: List<i64> = List<i64>()
     /// What went wrong making chunks, to be logged, oldest first.
     pub problems: List<Entry>
 }
@@ -314,6 +321,94 @@ impl Scheduler {
     /// Asks for the chunk at `x`, `z` finished, with every job it needs.
     pub fn want(mut self, x: i32, z: i32) {
         _ = self.need(node(FINISH, x, z))
+    }
+
+    /// Asks for the chunk at `x`, `z` decorated, and no further, as vanilla's level-34 holder takes
+    /// its chunk to `INITIALIZE_LIGHT` (CAL-901): it's handed back, `take_snapshot`, once it is,
+    /// unless not `hand`, as the server has it already, and again as each decoration beside it
+    /// changes it, till it's finished.
+    pub fn want_decorated(mut self, x: i32, z: i32, hand: bool) {
+        let k = chunk_key(x, z)
+        self.init_wanted.insert(k, true)
+        if not hand {
+            self.init_quiet.insert(k, true)
+        }
+        if self.need(node(DECORATE, x, z)) {
+            self.snapshot_due(k)
+        }
+    }
+
+    /// Whether the chunk at `x`, `z` is wanted decorated, `want_decorated`.
+    pub fn wants_decorated(self, x: i32, z: i32) -> bool {
+        return self.init_wanted.contains(chunk_key(x, z))
+    }
+
+    /// Withdraws the chunk at `x`, `z` asked for decorated (CAL-901), as `unwant` withdraws a
+    /// finished one: its decoration, and what only it needed, are dropped unless they're out or
+    /// done.
+    pub fn unwant_decorated(mut self, x: i32, z: i32) {
+        let k = chunk_key(x, z)
+        _ = self.init_wanted.remove(k)
+        _ = self.init_quiet.remove(k)
+        without(mut self.snapshots_due, k)
+        self.drop_node(node(DECORATE, x, z))
+    }
+
+    // The chunk at `k`, wanted decorated, is to be handed back as it is now, unless the server has
+    // it as it is.
+    fn snapshot_due(mut self, k: i64) {
+        if self.init_quiet.remove(k) != none {
+            return
+        }
+        if not self.snapshots_due.contains(k) {
+            self.snapshots_due.push(k)
+        }
+    }
+
+    /// The next chunk wanted decorated to hand back as it is now (CAL-901): its terrain as the
+    /// decorations about it left it, its biomes, its structures, and whether it's old, as
+    /// `parked` gives a chunk, to be saved part-way at `minecraft:initialize_light`. One being
+    /// finished, or finished, isn't; one whose terrain is out in a decoration waits for it.
+    pub fn take_snapshot(mut self) -> Parked? {
+        var waiting = List<i64>()
+        var found: Parked? = none
+        while not self.snapshots_due.is_empty() {
+            let k = self.snapshots_due.remove(0)
+            let x = i32.wrap(k)
+            let z = i32.wrap(k >> 32)
+            let finish = node(FINISH, x, z)
+            if not self.init_wanted.contains(k) or (self.nodes.contains(finish) and self.nodes[finish].state >= RUNNING) {
+                continue
+            }
+            if not self.protos.contains(k) or not self.biomes.contains(k) {
+                waiting.push(k)
+                continue
+            }
+            found = self.snapshot_of(x, z)
+            break
+        }
+        for k in waiting {
+            self.snapshots_due.push(k)
+        }
+        return found
+    }
+
+    /// The chunk at `x`, `z` as it is now, decorated, as `take_snapshot` hands it back; none where
+    /// its terrain or biomes aren't here (CAL-901).
+    pub fn snapshot_of(self, x: i32, z: i32) -> Parked? {
+        let k = chunk_key(x, z)
+        if not self.protos.contains(k) or not self.biomes.contains(k) {
+            return none
+        }
+        let refs = if self.refs.contains(k) { self.refs[k].copy() } else { create_references(self.structures, self.starts, x, z) }
+        let starts = if self.starts.chunks.contains(k) { self.starts.chunks[k].copy() } else { List<Start>() }
+        return some(Parked { x: x, z: z, made: self.protos[k].copy(), biomes: self.biomes[k].copy(), structures: structures_tag(self.structures, refs, starts), decorated: true, blending: self.blending_kept(x, z) })
+    }
+
+    /// Whether the chunk at `x`, `z` is decorated.
+    pub fn is_decorated(self, x: i32, z: i32) -> bool {
+        let n = node(DECORATE, x, z)
+        return self.nodes.contains(n) and self.nodes[n].state == DONE
     }
 
     /// Lets the decoration of the chunk at `x`, `z` go, in a replay, as the recording's went next
@@ -1021,7 +1116,7 @@ impl Scheduler {
             Made.Decorated(job, problems) => {
                 let DecorateJob { x: x, z: z, chunks: chunks, starts: starts, refs: refs, pois: pois, .. } = job
                 // Its references, which its finishing saves, if it's to be finished (D288).
-                if self.nodes.contains(node(FINISH, x, z)) {
+                if self.nodes.contains(node(FINISH, x, z)) or self.init_wanted.contains(chunk_key(x, z)) {
                     self.refs.insert(chunk_key(x, z), refs)
                 }
                 var rest = chunks
@@ -1037,6 +1132,20 @@ impl Scheduler {
                     self.decoration_pois.push(pois)
                 }
                 self.done(node(DECORATE, x, z))
+                // Each wanted decorated that it changed, or that it decorated, is handed back as
+                // it is now (CAL-901).
+                if not self.init_wanted.is_empty() {
+                    for dz in -1..2 {
+                        for dx in -1..2 {
+                            let k = chunk_key(x + dx, z + dz)
+                            let d = node(DECORATE, x + dx, z + dz)
+                            if self.init_wanted.contains(k) and self.nodes.contains(d) and self.nodes[d].state == DONE {
+                                _ = self.init_quiet.remove(k)
+                                self.snapshot_due(k)
+                            }
+                        }
+                    }
+                }
             },
             Made.Finished(x, z, chunk, rest, problems) => {
                 self.finished.push_last((x, z, chunk, rest))
@@ -1169,6 +1278,10 @@ impl Scheduler {
     // again with none.
     fn complete(mut self, n: i64) {
         self.nodes[n].state = DONE
+        // A chunk wanted decorated is handed back once it is, however it came to be (CAL-901).
+        if kind_of(n) == DECORATE and self.init_wanted.contains(chunk_key(x_of(n), z_of(n))) {
+            self.snapshot_due(chunk_key(x_of(n), z_of(n)))
+        }
         let waiting = self.nodes[n].dependents.copy()
         self.nodes[n].dependents = List<i64>()
         for d in waiting {
@@ -1780,6 +1893,44 @@ impl Generator {
     /// The biome source's biomes at the quarts `quarts`, as `Worker.noise_biomes` (CAL-167).
     pub fn noise_biomes(mut self, quarts: List<(i32, i32, i32)>) -> List<i32> {
         return self.worker.noise_biomes(quarts)
+    }
+
+    /// The chunk at `x`, `z` decorated and no further, as the generator's thread hands one back
+    /// for a level-34 holder (CAL-901), once every decoration the recording's generator did by
+    /// now is done here too, in its order, for a replay.
+    pub fn decorated(mut self, x: i32, z: i32) -> Parked ! Thrown {
+        self.s.want_decorated(x, z, true)
+        loop {
+            if let at = self.s.next_peek() {
+                let (px, pz) = at
+                self.s.peeked_old(px, pz, self.given.remove(chunk_key(px, pz)) ?? Saved.Nothing, self.given_starts.remove(chunk_key(px, pz)), self.given_olds.remove(chunk_key(px, pz)))
+                continue
+            }
+            if let job = self.s.next() {
+                self.s.take(self.worker.run(job))
+                continue
+            }
+            if let d = self.scripted.pop_first() {
+                let (dx, dz) = d
+                self.s.permit(dx, dz)
+                continue
+            }
+            if self.s.is_decorated(x, z) {
+                break
+            }
+            if not self.s.release_one() {
+                fail Thrown { exception: "IllegalStateException", message: "chunk {x}, {z} can't be decorated" }
+            }
+        }
+        while let (fx, fz, chunk, rest) = self.s.take_finished() {
+            self.finished.insert(chunk_key(fx, fz), (chunk, rest))
+        }
+        for p in self.s.problems {
+            self.problems.push(p.copy())
+        }
+        self.s.problems.clear()
+        let p = self.s.snapshot_of(x, z) else fail Thrown { exception: "IllegalStateException", message: "chunk {x}, {z} has no terrain to hand back" }
+        return p
     }
 
     /// The chunk at `x`, `z` finished, as the server's chunk, with the rest of what it saves.

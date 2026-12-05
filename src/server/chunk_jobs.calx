@@ -64,7 +64,7 @@ import world.spawn.{spawn_in}
 import world.variants.{MobFacts}
 import registry.registries.{Registries}
 import worldgen.blending.{OldChunk, old_chunk_of}
-import worldgen.generator.{GenSetup, GenTime, Job, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, parked_data, setup_data, started_data}
+import worldgen.generator.{GenSetup, GenTime, Job, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_parts, parked_data, setup_data, started_data}
 import worldgen.locate.{Nearest, Reach, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange}
@@ -203,6 +203,11 @@ pub struct SavedChunk {
     /// legacy random source, which the region's random is made from (CAL-161).
     pub spawn_due: bool = false
     pub legacy: bool = false
+    /// Whether it's the generator's chunk decorated and no further, which a level-34 holder holds,
+    /// as vanilla takes it to `INITIALIZE_LIGHT` (CAL-901), with what it saves, part-way, at
+    /// `minecraft:initialize_light`.
+    pub init_only: bool = false
+    pub part_way: Shared<ChunkData>? = none
     /// Whether it was saved lit before it was full, so it's to be saved again once it's full, as
     /// vanilla's `LevelChunk` made from a `ProtoChunk` is marked unsaved; and whether it was saved
     /// before `minecraft:spawn`, so its mobs are still to spawn where what generates the world
@@ -246,6 +251,9 @@ pub struct Whole {
     /// Whether the light it's saved with is on, `isLightOn`, where it's saved with the engine's
     /// light (CAL-855).
     pub light_on: bool = true
+    /// What it saves where it's held decorated and no further, part-way, at
+    /// `minecraft:initialize_light`, with the engine's light put in (CAL-901).
+    pub part_way: Shared<ChunkData>? = none
 }
 
 impl Whole {
@@ -297,6 +305,9 @@ pub enum Done {
     /// the same order (CAL-903); with the blocks it set whose points of interest changed, in
     /// its order, for the server to add or take out, `updatePOIOnBlockStateChange` (CAL-960).
     Decorated(ChunkPos, List<PoiChange>)
+    /// The chunk the server holds decorated and no further as a decoration beside it changed it,
+    /// which takes the place of what it holds (CAL-901).
+    Redecorated(ChunkPos, SavedChunk)
 }
 
 /// A chunk read for `STRUCTURE_STARTS` or `EMPTY`, as vanilla's `ProtoChunk` is read from its
@@ -425,6 +436,77 @@ pub fn generated(chunk: own Chunk, rest: own ChunkRest, light: LightStates, sect
     let kept_upgrade = r.upgrade.take()
     let upgrading = r.upgrading
     return SavedChunk { chunk: chunk.into_shared(), sources: some(sources), sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(r)), upgrade: kept_upgrade, upgrading: upgrading }
+}
+
+/// The chunk `p`, wanted decorated and no further, as the server holds it for a level-34 holder,
+/// which vanilla takes to `INITIALIZE_LIGHT` (CAL-901): `generated`'s, made by the generator and
+/// not on the disk, with what it saves part-way, at `minecraft:initialize_light`.
+pub fn decorated_saved(context: ChunkContext, light: LightStates, p: own Parked) -> SavedChunk {
+    let (chunk, rest, data) = decorated_parts(context.format, context.table, p)
+    var saved = generated(chunk, rest, light, context.sections)
+    saved.init_only = true
+    saved.part_way = some(Shared(data))
+    return saved
+}
+
+/// `saved`, the chunk at `pos` decorated and no further, with the light its read, `read`, found
+/// saved, as `SerializableChunkData.read` queues each section's saved light whatever the chunk's
+/// status (CAL-901): one saved at `minecraft:initialize_light` as its holder let it go keeps what
+/// the chunks lit beside it spread into it, which no light step spreads again where they're read
+/// lit. Its read is this version's, as the server saved it; any other's light isn't taken.
+pub fn with_read_light(pos: ChunkPos, saved: own SavedChunk, read: ChunkRead, context: ChunkContext) -> SavedChunk {
+    var out = saved
+    if not out.init_only {
+        return out
+    }
+    let ChunkRead.Stored(stored) = read else return out
+    var ignored = List<Entry>()
+    let unpacked: Tag? = match unpack_root(pos, stored, mut ignored) {
+        ok(t) => t,
+        err(_) => none,
+    }
+    let root = unpacked else return out
+    let Tag.Compound(fields) = root else return out
+    if not this_version(fields) {
+        return out
+    }
+    let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut ignored) {
+        ok(d) => d,
+        err(_) => none,
+    }
+    var data = parsed else return out
+    let light_count = usize.wrap(context.sections) + 2
+    var sky = List<List<u8>?>()
+    var block = List<List<u8>?>()
+    for _ in 0..light_count {
+        sky.push(none)
+        block.push(none)
+    }
+    var any = false
+    while let popped = data.sections.pop() {
+        let l = popped.y - context.min_section + 1
+        if l < 0 or usize.wrap(l) >= light_count {
+            continue
+        }
+        let at_l = usize.wrap(l)
+        if block[at_l] == none {
+            if let layer = popped.block_light {
+                block[at_l] = some(nibbles(layer))
+                any = true
+            }
+        }
+        if context.sky_light and sky[at_l] == none {
+            if let layer = popped.sky_light {
+                sky[at_l] = some(nibbles(layer))
+                any = true
+            }
+        }
+    }
+    if any {
+        out.sky = sky
+        out.block = block
+    }
+    return out
 }
 
 /// What a chunk read from its region file comes to, as vanilla's `ChunkMap.scheduleChunkLoad`
@@ -900,7 +982,13 @@ impl Task for IoThread {
                     if not s.closed {
                         let key = chunk_key(pos.x, pos.z)
                         s.encoding.insert(key, (s.encoding.get(key) ?? 0) + 1)
-                        s.parking.remove(key)
+                        // One held decorated and no further is saved part-way, so a look at it
+                        // waits for it to be written and reads it, as one parked (CAL-901).
+                        if whole.part_way != none {
+                            s.parking.insert(key)
+                        } else {
+                            s.parking.remove(key)
+                        }
                         s.saves.send(Work.Save(pos, whole, light))
                     }
                 },
@@ -1224,7 +1312,7 @@ impl Task for ChunkWorker {
         var states: LightStates? = none
         while let w = work.wait() {
             match w {
-                Work.Save(pos, whole, light) => to_io.send(Ask.Saved(pos, saved_bytes(self.context, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due))),
+                Work.Save(pos, whole, light) => to_io.send(Ask.Saved(pos, saved_bytes(self.context, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy()))),
                 Work.Park(pos, parked) => to_io.send(Ask.Saved(pos, encoded(self.context, parked_data(self.context.format, self.context.table, parked)))),
                 Work.ParkStarts(pos, structures) => to_io.send(Ask.Saved(pos, encoded(self.context, started_data(self.context.format, self.context.table, pos.x, pos.z, self.context.min_section, self.context.sections, structures)))),
                 Work.ParkBiomes(pos, biomes, structures) => to_io.send(Ask.Saved(pos, encoded(self.context, biomes_data(self.context.format, self.context.table, pos.x, pos.z, self.context.min_section, self.context.sections, biomes, structures)))),
@@ -1361,10 +1449,21 @@ fn starts_in(structures: Tag) -> Tag? {
 /// the generator finished it, unlit, if it's `none`, saved at the game time `last_update` with
 /// its inhabited time; where its mobs are still to spawn, `spawn_due`, at `minecraft:light`,
 /// which vanilla and Calcite spawn them in as
-/// it's next loaded, lighting it first where its light isn't on. None if it can't be encoded
-/// (D258, D288, CAL-145, CAL-161).
-pub fn saved_bytes(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own LightData?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool) -> List<u8>? {
+/// it's next loaded, lighting it first where its light isn't on; or, held decorated and no
+/// further, `part_way`, as that saves, with the engine's light, at `minecraft:initialize_light`,
+/// its light not on (CAL-901). None if it can't be encoded (D258, D288, CAL-145, CAL-161).
+pub fn saved_bytes(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own LightData?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?) -> List<u8>? {
     let count = usize.wrap(context.sections) + 2
+    if let p = part_way {
+        var data = p.value.copy()
+        if let l = light {
+            data.add_light(per_section(l.sky_mask, l.sky, count), per_section(l.block_mask, l.block, count))
+        }
+        data.light_correct = false
+        data.last_update = last_update
+        data.inhabited_time = inhabited
+        return encoded(context, data)
+    }
     var data = match light {
         some(l) => ChunkData.lit(context.format, pos, chunk, rest, per_section(l.sky_mask, l.sky, count), per_section(l.block_mask, l.block, count)),
         none => ChunkData.generated(context.format, pos, chunk, rest),
@@ -1452,7 +1551,16 @@ enum GenIn {
     // The registries whose tags `/reload` bound again, and the variants structures' mobs are
     // made with from them, which the generator's made again with (CAL-880).
     Retag(Shared<Registries>, MobFacts?)
+    // What the server wants of a chunk short of full (CAL-901): `INIT_WANT`, decorated and no
+    // further, as its level-34 holder's read comes; `INIT_FINISH`, finished after all, as its
+    // holder comes to be full; `INIT_GONE`, nothing, as it let it go and saved it itself.
+    InitOnly(ChunkPos, u8)
 }
+
+// What `GenIn.InitOnly` says the server wants of a chunk (CAL-901).
+pub const INIT_WANT: u8 = 0
+pub const INIT_FINISH: u8 = 1
+pub const INIT_GONE: u8 = 2
 
 // A chunk read for `STRUCTURE_STARTS` whose starts are to be made, with what the IO thread logged
 // and read, what the worker logged, and what it made of the read (CAL-526).
@@ -1473,6 +1581,8 @@ struct GenWork {
     // The chunk as it was saved lit, which is handed back as it is, its mobs to spawn as the
     // generator spawns them (D584).
     lit: SavedChunk? = none
+    // Whether the server wants it decorated and no further, for a level-34 holder (CAL-901).
+    init: bool = false
 }
 
 // What a generator worker is handed: jobs to do in order, with their scheduler's epoch, or the
@@ -1805,6 +1915,16 @@ struct GenState {
     close_sent: bool = false
     parking: Map<i64, bool> = Map<i64, bool>()
     full_unwritten: Map<i64, bool> = Map<i64, bool>()
+    // The chunks the server wants decorated and no further, as its level-34 holders hold them
+    // (CAL-901), as their reads come; those it holds so, each handed back again as a decoration
+    // beside it changes it, and carried on in memory by a scheduler started again; and those it
+    // let go of and saved itself, part-way with its light, which aren't parked. And what a chunk
+    // handed back so is made of: the format, the block states and the sky's sources' states.
+    init_asks: Map<i64, bool> = Map<i64, bool>()
+    init_held: Map<i64, bool> = Map<i64, bool>()
+    init_saved: Map<i64, bool> = Map<i64, bool>()
+    context: ChunkContext? = none
+    light: LightStates? = none
     own_terrain: Map<i64, bool> = Map<i64, bool>()
     // Whether the server records its input, so each chunk's first look is handed back for it,
     // and the chunks looked at (CAL-114).
@@ -1869,7 +1989,7 @@ impl Task for GenThread {
         let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, stage_file: stage_file, record_looks: record_looks } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
-        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks }
+        var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, context: some(context.copy()) }
         match setup_data(setup, mut s.lines) {
             ok(zip) => {
                 // One worker is made, and each thread gets a copy: reading vanilla's data on
@@ -1959,8 +2079,11 @@ impl GenOut {
             s.busy()
         }
         match m {
-            GenIn.Make(w) => {
+            GenIn.Make(given) => {
+                var w = given
                 let key = chunk_key(w.pos.x, w.pos.z)
+                // For a level-34 holder, decorated and no further (CAL-901).
+                w.init = s.init_asks.contains(key)
                 let x = w.pos.x
                 let z = w.pos.z
                 let was_dropped = s.dropped.remove(key) != none
@@ -1982,6 +2105,14 @@ impl GenOut {
                 } else if was_dropped and not spawn_tries(s, x, z) {
                     self.withdraw(w)
                 } else if s.asked.contains(key) {
+                    // Wanted finished, where it may have been wanted only decorated (CAL-901).
+                    if not w.init {
+                        if let g = s.sched.take() {
+                            var sched = g
+                            sched.want(x, z)
+                            s.sched = some(sched)
+                        }
+                    }
                     s.asked[key].push(w)
                 } else if written(s, x, z) and not s.reread.contains(key) {
                     // Read before it was written: read again, and it's there.
@@ -1991,6 +2122,7 @@ impl GenOut {
                     s.reread.insert(key, true)
                     s.to_io.send(Ask.Chunk(w.pos))
                 } else {
+                    let init = w.init
                     s.asked.insert(key, [w])
                     if s.reread.contains(key) {
                         // Not there when it was read again: it's made again from nothing, by a
@@ -2001,12 +2133,17 @@ impl GenOut {
                         s.renew_due = true
                     } else if let g = s.sched.take() {
                         var sched = g
-                        sched.want(x, z)
+                        if init {
+                            sched.want_decorated(x, z, true)
+                        } else {
+                            sched.want(x, z)
+                        }
                         s.sched = some(sched)
                     }
                     wanted(mut s, x, z)
                 }
             },
+            GenIn.InitOnly(pos, what) => GenOut.init_only(mut s, pos, what),
             GenIn.Drop(pos) => self.drop_chunk(mut s, pos),
             GenIn.Locate(ask) => {
                 // Where nothing generates, nothing's found (D599).
@@ -2278,7 +2415,7 @@ impl GenOut {
         if holding and sched.chunk_jobs_out() == 0 {
             if s.closing {
                 if not s.close_sent {
-                    park(mut s, mut sched)
+                    _ = park(mut s, mut sched)
                     s.to_io.send(Ask.Close)
                     s.close_sent = true
                     progressed = true
@@ -2378,6 +2515,9 @@ impl GenOut {
             sched.blended.clear()
             self.waker.wake()
         }
+        if self.hand_snapshots(mut s, mut sched) {
+            progressed = true
+        }
         s.sched = some(sched)
         return progressed
     }
@@ -2447,6 +2587,9 @@ impl GenOut {
     // would look for it, and kept until it's written; one made again after it was handed back, by
     // a scheduler that started again, goes.
     fn finished(mut self, s: mut GenState, epoch: u32, x: i32, z: i32, saved: own SavedChunk) {
+        // Full now, it's no longer held decorated, nor the server's save alone (CAL-901).
+        _ = s.init_held.remove(chunk_key(x, z))
+        _ = s.init_saved.remove(chunk_key(x, z))
         if epoch == s.epoch {
             if let g = s.sched.take() {
                 var sched = g
@@ -2502,6 +2645,7 @@ impl GenOut {
     // it. Not yet come, it's handed back unmade when it comes. Finished, it goes back as it is.
     fn drop_chunk(mut self, s: mut GenState, pos: ChunkPos) {
         let key = chunk_key(pos.x, pos.z)
+        _ = s.init_asks.remove(key)
         if s.finished.contains(key) {
             return
         }
@@ -2521,8 +2665,86 @@ impl GenOut {
         if let g = s.sched.take() {
             var sched = g
             sched.unwant(pos.x, pos.z)
+            sched.unwant_decorated(pos.x, pos.z)
             s.sched = some(sched)
         }
+    }
+
+    // What the server wants of the chunk at `pos` short of full, as `GenIn.InitOnly` says
+    // (CAL-901). Wanted finished after all, it's wanted so, if its read's still to be handed back,
+    // and isn't handed back decorated again; let go, the server's save of it is what's saved, so
+    // it isn't parked, and a look at it waits for that save to be written.
+    fn init_only(s: mut GenState, pos: ChunkPos, what: u8) {
+        let key = chunk_key(pos.x, pos.z)
+        if what == INIT_WANT {
+            s.init_asks.insert(key, true)
+            return
+        }
+        _ = s.init_asks.remove(key)
+        // Wanted finished, it's still handed back as each decoration beside it changes it till
+        // its finishing starts, as vanilla's light sees what they put in its `ProtoChunk`.
+        if what == INIT_FINISH {
+            if s.asked.contains(key) {
+                if let g = s.sched.take() {
+                    var sched = g
+                    sched.want(pos.x, pos.z)
+                    s.sched = some(sched)
+                }
+            }
+            return
+        }
+        _ = s.init_held.remove(key)
+        s.init_saved.insert(key, true)
+        s.parking.insert(key, true)
+        if let g = s.sched.take() {
+            var sched = g
+            sched.unwant_decorated(pos.x, pos.z)
+            s.sched = some(sched)
+        }
+    }
+
+    // Hands back each chunk wanted decorated as it is now (CAL-901): to each read for a level-34
+    // holder that waits for it, the server holding it from then on, or, where the server holds
+    // it, as `Done.Redecorated`, as a decoration beside it changed it.
+    fn hand_snapshots(mut self, s: mut GenState, sched: mut Scheduler) -> bool {
+        var any = false
+        while let p = sched.take_snapshot() {
+            let context = s.context.copy() else return any
+            if s.light == none {
+                s.light = some(LightStates.new())
+            }
+            let light = s.light.copy() else return any
+            let pos = ChunkPos { x: p.x, z: p.z }
+            let key = chunk_key(p.x, p.z)
+            let saved = decorated_saved(context, light, p)
+            any = true
+            if s.asked.contains(key) {
+                var waiting = List<GenWork>()
+                var handed = false
+                let works = s.asked.remove(key) ?? List<GenWork>()
+                for w in works {
+                    if w.init {
+                        let lit = with_read_light(pos, saved.copy(), w.read.copy(), context.copy())
+                        self.hand_back(mut s, w.copy(), Loaded.Saved(lit))
+                        handed = true
+                    } else {
+                        waiting.push(w.copy())
+                    }
+                }
+                if not waiting.is_empty() {
+                    s.asked.insert(key, waiting)
+                }
+                if handed {
+                    s.init_held.insert(key, true)
+                    continue
+                }
+            }
+            if s.init_held.contains(key) {
+                self.done.send(Done.Redecorated(pos, saved))
+                self.waker.wake()
+            }
+        }
+        return any
     }
 
     // Hands back the chunk `w` asked for unmade, as nothing wants it (D243). What the generator
@@ -2578,7 +2800,7 @@ impl GenOut {
 // so what it makes is what the old one would have.
 fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
     var parting = old
-    park(mut s, mut parting)
+    let held = park(mut s, mut parting)
     for p in parting.problems {
         s.lines.push(p.copy().on(gen_thread()))
     }
@@ -2588,6 +2810,19 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
     for (k, _) in s.full_unwritten {
         fresh.peeked(i32.wrap(k), i32.wrap(k >> 32), Saved.Full)
     }
+    // Those the server holds decorated and no further are carried on from what this one had of
+    // them, as they're saved, the server having them as they are; and those it let go of and
+    // saved are read from its save (CAL-901).
+    if let context = s.context {
+        for p in held {
+            let (x, z) = (p.x, p.z)
+            var data = parked_data(context.format, context.table, p.copy())
+            data.status = context.format.init_light_status()
+            fresh.peeked(x, z, Saved.Decorated(data))
+            fresh.want_decorated(x, z, false)
+        }
+    }
+    s.init_saved = Map<i64, bool>()
     var keys = List<i64>()
     for (k, _) in s.asked {
         keys.push(k)
@@ -2645,7 +2880,8 @@ fn settle(s: mut GenState) {
 // (CAL-114): each chunk with its terrain, but a full one's, goes to the IO thread, which has a
 // saver encode it and writes it; until it's written, a look at it asks the IO thread. Those saved
 // with their terrain alone are this run's, and decorated ones aren't any more.
-fn park(s: mut GenState, sched: mut Scheduler) {
+fn park(s: mut GenState, sched: mut Scheduler) -> List<Parked> {
+    var held = List<Parked>()
     // The chunks beside those whose terrain was made, with their biomes, as vanilla's pyramid takes
     // them (CAL-903).
     for (x, z, biomes, structures) in sched.parked_biomes() {
@@ -2661,6 +2897,15 @@ fn park(s: mut GenState, sched: mut Scheduler) {
     var parked = sched.parked()
     while let p = parked.pop() {
         let key = chunk_key(p.x, p.z)
+        // One the server holds decorated and no further, or let go of and saved, isn't: what it
+        // saves has the light (CAL-901). One it holds is carried on in memory, `renewed`.
+        if s.init_held.contains(key) {
+            held.push(p)
+            continue
+        }
+        if s.init_saved.contains(key) {
+            continue
+        }
         if p.decorated {
             _ = s.own_terrain.remove(key)
         } else {
@@ -2669,6 +2914,7 @@ fn park(s: mut GenState, sched: mut Scheduler) {
         s.parking.insert(key, true)
         s.to_io.send(Ask.Park(ChunkPos { x: p.x, z: p.z }, p))
     }
+    return held
 }
 
 // Has the templates' service let go of the templates it loaded. The workers have let go of their
@@ -3048,6 +3294,18 @@ impl ChunkJobs {
         self.stage_file = some(path)
     }
 
+    /// Tells the generator what the server wants of the chunk at `pos` short of full, `what`, as
+    /// `GenIn.InitOnly` says, if the world generates (CAL-901): sent before its read's asked for,
+    /// it reaches the generator before the read does.
+    pub fn init_only(mut self, pos: ChunkPos, what: u8) {
+        self.start()
+        if let held = self.to_gen.take() {
+            var g = held
+            g.send(GenIn.InitOnly(pos, what))
+            self.to_gen = some(g)
+        }
+    }
+
     /// Tells the generator nothing wants the chunk at `pos` any more, if the world generates: it
     /// comes back as `Done.Withdrawn` if it wasn't made (D243).
     pub fn drop_chunk(mut self, pos: ChunkPos) {
@@ -3070,6 +3328,7 @@ impl ChunkJobs {
                 Done.Closed(_) => self.closing_away -= 1,
                 Done.Look(_, _) => {},
                 Done.Decorated(_, _) => {},
+                Done.Redecorated(_, _) => {},
                 Done.Blended(_, _) => {},
                 Done.Proto(_, _, _, _, _) => self.chunks_away -= 1,
             }

@@ -63,14 +63,14 @@ import random.source.{RandomSource}
 import random.taped.{TapedRandom}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, Proto, SavedChunk, Whole, gen_thread, generated, lit_as_saved, prepare, proto_of, saved_of}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, decorated_saved, gen_thread, generated, lit_as_saved, prepare, proto_of, saved_of, with_read_light}
 import server.chunks.{Chunks, Next}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightService, LightThread}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.log.{Entry}
 import server.pregen.{Holds}
 import server.entity_io.{EntityDone, EntityJobs}
-import storage.chunk.{Blending, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, Upgrade, held_start}
+import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, Upgrade, held_start}
 import storage.world.{read_gzipped}
 import std.fs.{is_file, read as read_file}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
@@ -549,6 +549,8 @@ enum Ask {
     Drop(ChunkPos)
     // A chunk read for a status before `FULL`, its starts made where it's to have them (CAL-526).
     Proto(ChunkPos, bool)
+    // What the generator's to make of a chunk short of full, as `GenIn.InitOnly` says (CAL-901).
+    Init(ChunkPos, u8)
 }
 
 // The chunks being read for their holders, and those full but not yet lit, which aren't ready
@@ -868,6 +870,16 @@ pub struct Level {
     // Each holder's chunk, and those of them still being read.
     columns: Columns = Columns()
     reading: Reading = Reading()
+    // The chunks of holders at 34 read for light, which the generator takes to their decoration
+    // and no further, as vanilla's level-34 holder takes its chunk to `INITIALIZE_LIGHT`
+    // (CAL-901): those asked for so, those held so, and those of them asked for finished again as
+    // their holders came to be full, each to take the place of what's held as it comes.
+    init_asked: OpenHashSet<i64> = OpenHashSet<i64>()
+    init_bodies: OpenHashSet<i64> = OpenHashSet<i64>()
+    finish_asked: OpenHashSet<i64> = OpenHashSet<i64>()
+    // In a replay, the chunks whose next read the recording's generator handed back decorated and
+    // no further (CAL-901).
+    init_replayed: OpenHashSet<i64> = OpenHashSet<i64>()
     // The far chunks read for players, and how many each player has being read.
     far: OpenHashMap<i64, Far> = OpenHashMap<i64, Far>()
     far_loads: OpenHashMap<i32, i32> = OpenHashMap<i32, i32>()
@@ -7986,6 +7998,7 @@ impl Level {
                 Ask.Chunk(p) => jobs.ask_chunk(p),
                 Ask.Drop(p) => jobs.drop_chunk(p),
                 Ask.Proto(p, starts) => jobs.ask_proto(p, starts),
+                Ask.Init(p, what) => jobs.init_only(p, what),
             }
         }
         self.jobs = some(jobs)
@@ -8859,7 +8872,17 @@ impl Level {
             }
         }
         match loaded {
-            Loaded.Generate => return self.generate_here(pos, mut lines),
+            Loaded.Generate => {
+                // Decorated and no further, with the light its read found saved (CAL-901).
+                let made = self.generate_here(pos, mut lines)
+                if let Loaded.Saved(s) = made {
+                    if let context = self.context {
+                        return Loaded.Saved(with_read_light(pos, s, read, context))
+                    }
+                    return Loaded.Saved(s)
+                }
+                return made
+            },
             Loaded.Lit(s) => return self.lit_here(s, mut lines),
             other => return other,
         }
@@ -8934,6 +8957,28 @@ impl Level {
         var loaded = Loaded.Generate
         let due = g.mob_generation()
         let legacy = g.legacy()
+        // Decorated and no further, for a level-34 holder, as the recording's generator handed it
+        // back (CAL-901).
+        if self.init_replayed.contains(pos.pack()) {
+            self.init_replayed.remove(pos.pack())
+            if let f = self.columns.flat {
+                if let context = self.context {
+                    loaded = match g.decorated(pos.x, pos.z) {
+                        ok(p) => Loaded.Saved(decorated_saved(context, f.states, p)),
+                        err(t) => {
+                            lines.push(Entry.warn("Couldn't generate chunk [{pos.x}, {pos.z}], so it's flat: {t.exception}: {t.message}").on(gen_thread()))
+                            Loaded.Generate
+                        },
+                    }
+                }
+            }
+            for p in g.problems {
+                lines.push(p.copy().on(gen_thread()))
+            }
+            g.problems.clear()
+            self.generator = some(g)
+            return loaded
+        }
         if let f = self.columns.flat {
             loaded = match g.full(pos.x, pos.z) {
                 ok(made) => {
@@ -9009,6 +9054,17 @@ impl Level {
         for e in made {
             self.lines.push(e.copy())
         }
+        // Asked for finished again as its holder came to be full, it takes the place of what was
+        // held decorated and no further (CAL-901).
+        if self.finish_asked.contains(k) and self.init_bodies.contains(k) and not self.reading.chunks.contains(k) {
+            if self.held(k) {
+                self.swap_body(k, loaded)
+                self.pump()
+            } else {
+                self.let_go(k, loaded)
+            }
+            return true
+        }
         if self.reading.chunks.contains(k) {
             self.reading.chunks.remove(k)
             if self.held(k) {
@@ -9037,6 +9093,133 @@ impl Level {
         return true
     }
 
+    // The chunk at `k`, held or read decorated and no further, is asked for finished as its holder
+    // comes to be full (CAL-901): the generator's told, and one held is read again, to take the
+    // place of what's held as it comes.
+    fn ask_finished(mut self, k: i64) {
+        self.finish_asked.insert(k)
+        self.asks.push(Ask.Init(unpacked(k), INIT_FINISH))
+        if self.init_bodies.contains(k) {
+            self.read_again(k)
+        }
+    }
+
+    // Reads the chunk at `k` again, held as it is till what's read comes (CAL-901).
+    fn read_again(mut self, k: i64) {
+        self.asked.insert(k, (self.asked.get(k) ?? 0) + 1)
+        self.asks.push(Ask.Chunk(unpacked(k)))
+    }
+
+    // The chunk at `k`, held decorated and no further, takes `loaded` in its place, as the
+    // generator finished it or a decoration beside it changed it (CAL-901): each block that
+    // changed is set in light's copy, as `ProtoChunk.setBlockState` has light check it from
+    // `INITIALIZE_LIGHT` on, and one finished is taken in as a chunk read is, but for light, which
+    // has it already.
+    fn swap_body(mut self, k: i64, loaded: own Loaded) {
+        let Loaded.Saved(s) = loaded else {
+            return
+        }
+        var saved = s
+        var old: Shared<Chunk>? = none
+        match self.columns.slots[k] {
+            Body.Saved(o) => old = some(o.chunk.copy()),
+            _ => {},
+        }
+        let was = old else return
+        if self.lighting {
+            let at = unpacked(k)
+            let fresh = saved.chunk.copy()
+            let low = fresh.value.min_y()
+            for i in 0..fresh.value.section_count() {
+                if i >= was.value.section_count() or (fresh.value.section_only_air(i) and was.value.section_only_air(i)) {
+                    continue
+                }
+                let base = low + i32.wrap(i) * 16
+                for y in base..base + 16 {
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            let state = fresh.value.block(x, y, z)
+                            if state != was.value.block(x, y, z) {
+                                self.send_light(LightAsk.Block { k: k, x: at.x * 16 + x, y: y, z: at.z * 16 + z, state: state })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ = self.columns.live.remove(k)
+        saved.sources = none
+        saved.sky = []
+        saved.block = []
+        if saved.init_only {
+            self.columns.put(k, Body.Saved(saved))
+            self.marked_unsaved(k)
+            return
+        }
+        self.init_bodies.remove(k)
+        self.init_asked.remove(k)
+        self.finish_asked.remove(k)
+        self.starts_came(k, saved.fresh)
+        if saved.fresh and saved.spawn_due {
+            self.spawn_due.insert(k, saved.legacy)
+        } else {
+            _ = self.spawn_due.remove(k)
+        }
+        self.check_pois(k, saved.chunk.copy(), saved.listed.copy(), saved.fresh)
+        if saved.fresh and saved.whole {
+            self.marked_unsaved(k)
+        }
+        self.columns.put(k, Body.Saved(saved))
+        self.full_maybe.push(k)
+        // Lit already as it was held, its mobs spawn now, as light won't say it's lit again.
+        self.spawn_maybe(k)
+        if self.opened {
+            let now_full = self.dm.chunk_level(k, false) <= FULL
+            self.tell_full(k, now_full)
+        }
+    }
+
+    /// Has the next read of the chunk at `pos` made decorated and no further, as the recording's
+    /// generator handed it back, for a replay (CAL-901).
+    pub fn init_read_next(mut self, pos: ChunkPos) {
+        self.init_replayed.insert(pos.pack())
+    }
+
+    /// The chunk at `pos` held decorated and no further, made again here as it is now, as the
+    /// recording's generator handed it back as a decoration beside it changed it, for a replay
+    /// (CAL-901). What making it logs waits for the next chunk made, as the recording's did.
+    pub fn redecorated_here(mut self, pos: ChunkPos) {
+        var lines = List<Entry>()
+        self.make_generator(mut lines)
+        for e in lines {
+            self.lines.push(e.copy())
+        }
+        var g = self.generator.take() else return
+        var saved: SavedChunk? = none
+        if let f = self.columns.flat {
+            if let context = self.context {
+                match g.decorated(pos.x, pos.z) {
+                    ok(p) => saved = some(decorated_saved(context, f.states, p)),
+                    err(_) => {},
+                }
+            }
+        }
+        self.generator = some(g)
+        if let s = saved {
+            self.redecorated(pos, s)
+        }
+    }
+
+    /// Takes in the chunk at `pos` the generator holds decorated and no further, as a decoration
+    /// beside it changed it, in place of what's held, where it's still held so (CAL-901).
+    pub fn redecorated(mut self, pos: ChunkPos, saved: own SavedChunk) {
+        let k = pos.pack()
+        if not self.init_bodies.contains(k) {
+            return
+        }
+        self.swap_body(k, Loaded.Saved(saved))
+    }
+
     // The chunk at `k`, read, goes with nothing to take it: if the generator made it, it isn't on
     // the disk, so it's saved, unlit, to be read, not made again, when it's next asked for (D258).
     fn let_go(mut self, k: i64, loaded: own Loaded) {
@@ -9055,10 +9238,15 @@ impl Level {
         match gone {
             Body.Saved(s) => {
                 if s.fresh and s.whole {
-                    let SavedChunk { chunk: chunk, rest: rest, spawn_due: due, upgrade: upgrade_left, .. } = s
+                    let SavedChunk { chunk: chunk, rest: rest, spawn_due: due, upgrade: upgrade_left, part_way: part_way, .. } = s
                     let r = rest else return
                     var jobs = self.jobs.take() else return
-                    jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, spawn_due: due, upgrade: upgrade_left }, none)
+                    let part = part_way != none
+                    jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, spawn_due: due, upgrade: upgrade_left, part_way: part_way }, none)
+                    // Decorated and no further, its save is what's saved of it (CAL-901).
+                    if part {
+                        jobs.init_only(unpacked(k), INIT_GONE)
+                    }
                     self.jobs = some(jobs)
                 }
             },
@@ -9202,14 +9390,28 @@ impl Level {
             if self.opened {
                 self.columns.put(k, Body.Loading)
                 self.reading.chunks.insert(k)
+                // At 34, decorated and no further, as vanilla's holder takes it to
+                // `INITIALIZE_LIGHT` (CAL-901).
+                if level > FULL and self.gen != none {
+                    self.init_asked.insert(k)
+                    self.asks.push(Ask.Init(unpacked(k), INIT_WANT))
+                }
                 self.ask(k)
             } else {
                 self.columns.put(k, Body.Flat)
                 self.came_loaded(k)
             }
         }
+        // Come to be full, one held, or read, decorated and no further is asked for finished
+        // (CAL-901).
+        if self.opened and level <= FULL and self.init_asked.contains(k) and not self.finish_asked.contains(k) {
+            self.ask_finished(k)
+        }
+        // One held, or read, decorated and no further is full to light only once it's finished,
+        // as vanilla lights a chunk only as its neighbours' features are done (CAL-901).
         if self.opened {
-            self.tell_full(k, level <= FULL)
+            let now_full = level <= FULL and not self.init_asked.contains(k)
+            self.tell_full(k, now_full)
         }
         if self.opened and level <= FULL and not self.lit.contains(k) {
             self.reading.unlit.insert(k)
@@ -9408,6 +9610,10 @@ impl Level {
     // hasn't begun to (D243).
     fn unloaded(mut self, k: i64) {
         self.drop_proto(k)
+        // Held decorated and no further, it's so no more (CAL-901).
+        self.init_bodies.remove(k)
+        self.init_asked.remove(k)
+        self.finish_asked.remove(k)
         self.full_maybe.push(k)
         self.stop_waiting(k)
         let ticks = self.drop_ticks(k)
@@ -9500,7 +9706,7 @@ impl Level {
         _ = self.next_save.remove(k)
         match gone {
             Body.Saved(s) => {
-                let SavedChunk { chunk: chunk, whole: whole, rest: rest, old: old, upgrade: upgrade_left, .. } = s
+                let SavedChunk { chunk: chunk, whole: whole, rest: rest, old: old, upgrade: upgrade_left, part_way: part_way, .. } = s
                 if whole {
                     let kept = rest else return none
                     let r = if old { self.with_blending(k, kept) } else { kept }
@@ -9508,9 +9714,9 @@ impl Level {
                     let due = self.spawn_due.contains(k)
                     if let t = ticks {
                         let (block, fluid) = t
-                        return some(Whole { chunk: chunk, rest: r.with_ticks(block, fluid), last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left })
+                        return some(Whole { chunk: chunk, rest: r.with_ticks(block, fluid), last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way })
                     }
-                    return some(Whole { chunk: chunk, rest: r, last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left })
+                    return some(Whole { chunk: chunk, rest: r, last_update: self.game_time, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way })
                 }
             },
             _ => {},
@@ -9537,7 +9743,13 @@ impl Level {
             var jobs = held
             var w = whole
             w.light_on = on
+            // One held decorated and no further, let go of: its save is what's saved of it, which
+            // the generator's told after it's handed over (CAL-901).
+            let gone = w.part_way != none and not self.init_bodies.contains(k)
             jobs.save_chunk(unpacked(k), w, light)
+            if gone {
+                jobs.init_only(unpacked(k), INIT_GONE)
+            }
             self.jobs = some(jobs)
         }
         let left = self.saves_waiting.get(k) ?? 0
@@ -9851,6 +10063,7 @@ impl Level {
         }
         var rest = self.columns.rests.copied(k)
         var upgrade_left: Upgrade? = none
+        var part_way: Shared<ChunkData>? = none
         match self.columns.slots[k] {
             Body.Saved(s) => {
                 if not s.whole {
@@ -9860,6 +10073,7 @@ impl Level {
                     chunk = some(s.chunk.copy())
                 }
                 upgrade_left = s.upgrade.copy()
+                part_way = s.part_way.copy()
             },
             Body.Flat => {
                 if rest == none {
@@ -9880,7 +10094,7 @@ impl Level {
         if self.old_chunk(k) {
             r = self.with_blending(k, r)
         }
-        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited.get(k) ?? 0, spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left })
+        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited.get(k) ?? 0, spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left, part_way: part_way })
     }
 
     /// The chunk at `pos` had a tick where mobs may spawn in it, `incrementInhabitedTime`, which
@@ -10094,6 +10308,9 @@ impl Level {
         self.stale(k)
         match loaded {
             Loaded.Generate => {
+                self.init_bodies.remove(k)
+                self.init_asked.remove(k)
+                self.finish_asked.remove(k)
                 _ = self.spawn_due.remove(k)
                 self.columns.put(k, Body.Flat)
                 self.came(k, LightBody.Flat, [], [], false)
@@ -10101,6 +10318,27 @@ impl Level {
             Loaded.Lit(s) => self.accept(k, Loaded.Saved(s)),
             Loaded.Saved(s) => {
                 var saved = s
+                // Decorated and no further, for a level-34 holder, it's held so; asked for
+                // finished already, as its holder came to be full while it was read, it's read
+                // again (CAL-901).
+                if saved.init_only {
+                    self.init_bodies.insert(k)
+                    if self.finish_asked.contains(k) {
+                        self.read_again(k)
+                    }
+                } else if self.init_asked.contains(k) {
+                    self.init_bodies.remove(k)
+                    self.init_asked.remove(k)
+                    self.finish_asked.remove(k)
+                    // Finished, it's full to light now, where its holder is (CAL-901).
+                    if self.opened {
+                        let now_full = self.dm.chunk_level(k, false) <= FULL
+                        self.tell_full(k, now_full)
+                    }
+                } else {
+                    self.init_bodies.remove(k)
+                    self.finish_asked.remove(k)
+                }
                 self.starts_came(k, saved.fresh)
                 var waiting = JavaHashMap<BlockPos, Tag>()
                 if not saved.fresh {
@@ -10114,7 +10352,10 @@ impl Level {
                 } else {
                     _ = self.spawn_due.remove(k)
                 }
-                self.check_pois(k, saved.chunk.copy(), saved.listed.copy(), saved.fresh)
+                // One held decorated and no further has its points of interest as it's finished.
+                if not saved.init_only {
+                    self.check_pois(k, saved.chunk.copy(), saved.listed.copy(), saved.fresh)
+                }
                 // What the generator made isn't on the disk until it's let go of (D258); one saved
                 // lit is saved again once it's full, as vanilla marks the chunk it makes of one
                 // unsaved (D584).
@@ -10690,7 +10931,8 @@ impl Level {
     // Whether the chunk at `k` is full: lit, if chunks are read, or there, if they're all flat.
     fn loaded(self, k: i64) -> bool {
         if self.opened {
-            return self.lit.contains(k) and not self.spawn_due.contains(k)
+            // One held decorated and no further isn't, till it's finished (CAL-901).
+            return self.lit.contains(k) and not self.spawn_due.contains(k) and not self.init_bodies.contains(k)
         }
         return self.columns.slots.contains(k)
     }
