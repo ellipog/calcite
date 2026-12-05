@@ -54,7 +54,7 @@ import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelect
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.login.{ClientboundHello, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged}
-import protocol.play.{ClientboundAddEntity, ClientboundLogin, ClientboundRemoveEntities, ClientboundSetActionBarText, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundConfigurationAcknowledged, ServerboundMovePlayerPos, ClientboundSetPassengers, ON_GROUND}
+import protocol.play.{ADD_PLAYER, ClientboundAddEntity, ClientboundLogin, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, INITIALIZE_CHAT, PlayerInfo, ClientboundSetActionBarText, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundConfigurationAcknowledged, ServerboundMovePlayerPos, ClientboundSetPassengers, ON_GROUND}
 import protocol.state.{Bound, State}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import server.chat.{MessageBody, key_payload, signed_payload}
@@ -380,9 +380,99 @@ struct Player {
     radius: i32 = 0
     difficulty: i32 = -1
     riding: i32? = none
+    // Its tab list as a vanilla client keeps it, a new one with each login, and whether that login
+    // said secure chat is enforced; the place the next signed message it's sent must have,
+    // `nextChatIndex`; and for each signed message it was sent, in `chats`' order, none where its
+    // client shows it, else why it shows a chat validation error instead.
+    known: List<Known> = List<Known>()
+    enforced: bool = false
+    next_global: i32 = 0
+    shown: List<String?> = List<String?>()
+}
+
+/// A player in a client's tab list, as vanilla's `PlayerInfo` keeps them: the chat session it was
+/// told, as `initializeChatSession` sets or clears it, and what its messages' validator, made
+/// again with each, has seen, `SignedMessageValidator.KeyBased`: the last message that checked,
+/// by session and place, and whether the chain still holds.
+struct Known {
+    id: Uuid
+    session: ChatSession? = none
+    last: (Uuid, i32)? = none
+    good: bool = true
 }
 
 impl Player {
+    // The place of the player `id` in its tab list.
+    fn known_at(self, id: Uuid) -> usize? {
+        for i in 0..self.known.len() {
+            if self.known[i].id == id {
+                return some(i)
+            }
+        }
+        return none
+    }
+
+    // A tab list update, as `handlePlayerInfoUpdate` takes it: each added that it hasn't already,
+    // `putIfAbsent`, with no chat session; then each one's chat session set, or cleared where
+    // there's none, which makes its validator again either way, `initializeChatSession`.
+    fn tab_list(mut self, info: PlayerInfo) {
+        if info.actions & ADD_PLAYER != 0 {
+            for e in info.entries {
+                if self.known_at(e.id) == none {
+                    self.known.push(Known { id: e.id })
+                }
+            }
+        }
+        if info.actions & INITIALIZE_CHAT != 0 {
+            for e in info.entries {
+                if let k = self.known_at(e.id) {
+                    self.known[k] = Known { id: e.id, session: e.chat_session.copy() }
+                }
+            }
+        }
+    }
+
+    // Whether its client shows the signed message `chat`, as `handlePlayerChat` checks it: none
+    // where it does, else why not. Its place must be the next, or the client ends the connection;
+    // its sender must be in the tab list; and with secure chat enforced, they must have a chat
+    // session there, `REJECT_ALL` else, whose key its signature checks with, after the last of
+    // theirs in the chain, which once broken stays so.
+    fn check_chat(mut self, chat: ClientboundPlayerChat) -> String? {
+        let expected = self.next_global
+        self.next_global += 1
+        if chat.global_index != expected {
+            return some("its place {chat.global_index} isn't the next, {expected}, so the client ends the connection")
+        }
+        let k = self.known_at(chat.sender) else return some(String("its sender isn't in the tab list"))
+        let session = self.known[k].session.copy() else {
+            return if self.enforced { some(String("its sender has no chat session in the tab list, and secure chat is enforced")) } else { none }
+        }
+        if not self.known[k].good {
+            return some(String("its sender's chain broke before"))
+        }
+        var why: String? = none
+        match chat.signature.copy() {
+            some(signature) => {
+                let body = MessageBody { content: chat.body.content.copy(), time_stamp: chat.body.time_stamp, salt: chat.body.salt, last_seen: [] }
+                if not session.key.verify(Algorithm.Sha256, signed_payload(chat.sender, session.session_id, chat.index, body), signature.bytes) {
+                    why = some(String("its signature doesn't check with the chat session its sender has in the tab list"))
+                } else if let last = self.known[k].last {
+                    let (was, at) = last
+                    if was != session.session_id or chat.index <= at {
+                        why = some("it's at {chat.index}, which doesn't follow {at}")
+                    }
+                }
+            },
+            none => why = some(String("it isn't signed")),
+        }
+        if let w = why {
+            self.known[k].good = false
+            return some(w)
+        }
+        self.known[k].last = some((session.session_id, chat.index))
+        return none
+    }
+
     fn send(mut self, net: Net, p: own List<u8>) {
         if not self.closed {
             net.write(self.conn, self.codec.encode(p)!)
@@ -456,7 +546,24 @@ impl Player {
                 State.Play => {
                     self.count(name.copy())
                     if name == "login" {
-                        self.logins.push(ClientboundLogin.read(mut r)!.player_id)
+                        let login = ClientboundLogin.read(mut r)!
+                        self.logins.push(login.player_id)
+                        // A login makes a new `ClientPacketListener`: an empty tab list, the chat's
+                        // places from 0, and its own chat session gone till it makes another,
+                        // `handleLogin`.
+                        self.known.clear()
+                        self.enforced = login.enforces_secure_chat
+                        self.next_global = 0
+                        self.session = none
+                        self.index = 0
+                    } else if name == "player_info_update" {
+                        self.tab_list(ClientboundPlayerInfoUpdate.read(mut r)!.info)
+                    } else if name == "player_info_remove" {
+                        for gone in ClientboundPlayerInfoRemove.read(mut r)!.profile_ids {
+                            if let k = self.known_at(gone) {
+                                _ = self.known.remove(k)
+                            }
+                        }
                     } else if name == "keep_alive" {
                         self.send(net, packet(ServerboundKeepAlive { challenge: r.i64()! }, State.Play))
                     } else if name == "player_position" {
@@ -483,7 +590,10 @@ impl Player {
                     } else if name == "system_chat" {
                         self.system.push(ClientboundSystemChat.read(mut r)!.content.to_json())
                     } else if name == "player_chat" {
-                        self.chats.push(ClientboundPlayerChat.read(mut r)!)
+                        let chat = ClientboundPlayerChat.read(mut r)!
+                        let shown = self.check_chat(chat.copy())
+                        self.shown.push(shown)
+                        self.chats.push(chat)
                     } else if name == "transfer" {
                         self.transferred = true
                     } else if name == "disconnect" {
@@ -752,6 +862,55 @@ impl Check {
         }
     }
 
+    // As a vanilla client keeps its tab list, each player still here has each one with a chat
+    // session, themself too, with the session that player's client has: the one it had, where a
+    // restart kept their connection in game, or the one it made after it logged in again. And
+    // each shows `text`, a signed message sent since, rather than a chat validation error.
+    fn chat_holds(mut self, why: str, text: str) {
+        for i in 0..self.players.len() {
+            if self.players[i].gone or self.players[i].closed {
+                continue
+            }
+            let at = self.heard(i, text)
+            let p = self.players[i].copy()
+            if let problem = p.shown[at].copy() {
+                self.abort("{p.name}'s client shows \"{text}\" as a chat validation error {why}: {problem}")
+            }
+            for q in self.players {
+                if q.gone or q.closed {
+                    continue
+                }
+                let theirs = q.session.copy() else continue
+                let k = p.known_at(id_of(q.name.copy())) else {
+                    self.abort("{p.name}'s client has no tab list entry for {q.name} {why}")
+                }
+                let held = p.known[k].session.copy() else {
+                    self.abort("{p.name}'s client has {q.name} in its tab list with no chat session {why}, so it shows each of their messages as a chat validation error")
+                }
+                if held.session_id != theirs.session_id {
+                    self.abort("{p.name}'s client has {q.name} in its tab list with another chat session than theirs {why}")
+                }
+            }
+        }
+    }
+
+    // Runs until the player at `i` has been sent a signed message holding `text`, failing after
+    // WAIT_MS, however long a loaded machine takes it there: its place among those they were sent.
+    fn heard(mut self, i: usize, text: str) -> usize {
+        let began = self.now()
+        loop {
+            for k in 0..self.players[i].chats.len() {
+                if self.players[i].chats[k].body.content == text {
+                    return k
+                }
+            }
+            if self.now() - began >= WAIT_MS or self.server.ended() {
+                self.abort("{self.players[i].name} was never sent \"{text}\"")
+            }
+            self.pump(20)
+        }
+    }
+
     fn abort(self, why: String) -> never {
         if not self.server.ended() {
             self.server.kill_tree()
@@ -979,11 +1138,12 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     c.enter(String("give Alice minecraft:diamond 5"))
     c.expect("Gave 5 [Diamond] to Alice")
     c.players[alice].say(c.net, "before the restart")
-    c.pump(500)
-    if c.players[bob].chats.len() != 1 or not checks(c.players[bob].chats[0], c.players[alice], "before the restart", 0) {
+    let first = c.heard(bob, "before the restart")
+    if first != 0 or not checks(c.players[bob].chats[first], c.players[alice], "before the restart", 0) {
         c.abort("Bob wasn't sent Alice's signed message before the restart")
     }
-    println("joined: Alice and Bob in online mode, encrypted and compressed, Alice's signed message checks, 16 mobs and a minecart about")
+    c.chat_holds("before the restart", "before the restart")
+    println("joined: Alice and Bob in online mode, encrypted and compressed, Alice's signed message checks, each client has both with their chat sessions and shows it, 16 mobs and a minecart about")
 
     // The restart, after a fresh start, with nothing changed.
     let chunks_before = [c.players[alice].chunks, c.players[bob].chunks]
@@ -1025,21 +1185,21 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     c.pump(1000)
     c.players[alice].walking = false
     c.players[alice].say(c.net, "after the restart")
-    c.pump(800)
+    let last = c.heard(bob, "after the restart")
     c.all_in("after the restart")
     if c.players[alice].teleports != teleports_before[alice] {
         c.abort("Alice's walk after the restart was taken back")
     }
-    let last = c.players[bob].chats.len() - 1
     if not checks(c.players[bob].chats[last], c.players[alice], "after the restart", 1) {
         c.abort("Alice's message after the restart didn't go on in her chain")
     }
+    c.chat_holds("after a restart that changed nothing", "after the restart")
     for s in c.players[alice].system {
         if s.contains("chat.disabled") or s.contains("chat_validation") {
             c.abort("Alice's chat was refused after the restart: {s}")
         }
     }
-    println("restart: after a fresh start, nothing changed and nothing refused; both stayed connected; no login, chunk or teleport again; diamonds kept; the walk and the signed chain go on; the server took {took}, the longest gap a player saw {gap} ms")
+    println("restart: after a fresh start, nothing changed and nothing refused; both stayed connected; no login, chunk or teleport again; diamonds kept; the walk and the signed chain go on, each client keeping both chat sessions, its own too, and showing the message; the server took {took}, the longest gap a player saw {gap} ms")
     // The new process says it's running after 3 seconds, and only then does the old one let go.
     c.expect_since(fresh_from, "running")
     if not answers(MANAGEMENT_PORT) {
@@ -1083,8 +1243,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     restart_timeout(world.copy(), 10)
     c.all_in("by the restart that timed out")
     c.players[alice].say(c.net, "after the failed restarts")
-    c.pump(800)
-    let after_failed = c.players[bob].chats.len() - 1
+    let after_failed = c.heard(bob, "after the failed restarts")
     if not checks(c.players[bob].chats[after_failed], c.players[alice], "after the failed restarts", 2) {
         c.abort("Alice's chat didn't go on after the failed restarts")
     }
@@ -1147,11 +1306,11 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
         }
     })
     c.players[alice].say(c.net, "after the second restart")
-    c.pump(800)
-    let after_second = c.players[bob].chats.len() - 1
+    let after_second = c.heard(bob, "after the second restart")
     if not checks(c.players[bob].chats[after_second], c.players[alice], "after the second restart", 3) {
         c.abort("Alice's chat didn't go on after the second restart")
     }
+    c.chat_holds("after the restart by SIGUSR2", "after the second restart")
     println("sigusr2: the holder passed it on, and the server restarted again in {took2}, the longest gap {gap2} ms")
 
     // Bob stops reading, and is sent more than the system's buffers hold, then the restart: what
@@ -1195,11 +1354,11 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
         c.abort("Bob got {next} of the 500 messages")
     }
     c.players[alice].say(c.net, "after the slow restart")
-    c.pump(800)
-    let after_slow = c.players[bob].chats.len() - 1
+    let after_slow = c.heard(bob, "after the slow restart")
     if not checks(c.players[bob].chats[after_slow], c.players[alice], "after the slow restart", 4) {
         c.abort("Bob's stream didn't go on after what waited for him")
     }
+    c.chat_holds("after the restart with a slow client", "after the slow restart")
     let backlog = if gated { String("in the gate") } else { "in the server, {queued} bytes handed to the new process" }
     println("slow client: what Bob hadn't read waited {backlog}, and he got all 500 messages in order, in {took3}")
 
@@ -1231,11 +1390,11 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
         }
     }
     c.players[alice].say(c.net, "after the settings changed")
-    c.pump(800)
-    let after_game = c.players[bob].chats.len() - 1
+    let after_game = c.heard(bob, "after the settings changed")
     if not checks(c.players[bob].chats[after_game], c.players[alice], "after the settings changed", 5) {
         c.abort("Alice's chat didn't go on after the settings changed")
     }
+    c.chat_holds("after settings applied in game", "after the settings changed")
     println("in game: view distance 4 to 6, simulation distance 4 to 5 and difficulty easy to hard applied to both, who stayed, with the new radius and {c.players[alice].chunks - game_chunks[alice]} more chunks for Alice, in {took4}")
 
     // Settings the connections already here keep: the compression threshold and the most players.
@@ -1245,11 +1404,11 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     properties(world.copy(), props)
     let (took5, _) = c.restart("restart with settings kept for the connections here", |k: Check| k.enter(String("restart")))
     c.players[alice].say(c.net, "after the compression changed")
-    c.pump(800)
-    let after_kept = c.players[bob].chats.len() - 1
+    let after_kept = c.heard(bob, "after the compression changed")
     if not checks(c.players[bob].chats[after_kept], c.players[alice], "after the compression changed", 6) {
         c.abort("Alice's stream didn't go on after the compression threshold changed")
     }
+    c.chat_holds("after settings kept for the connections here", "after the compression changed")
     let carol = c.connect("Carol", false)
     c.expect("Carol joined the game")
     c.pump(1500)
@@ -1340,7 +1499,8 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     c.players[alice].say(c.net, "after the data pack")
     c.pump(800)
     c.all_in("after the data pack")
-    println("reconfigured: a data pack's new painting variant had both configured again on their connections, back where the old server saved them as it froze, Alice on her minecart, which had gone {rolled} blocks since she got on, with her diamonds, nothing said, in {took6}")
+    c.chat_holds("after the configuration again for a data pack", "after the data pack")
+    println("reconfigured: a data pack's new painting variant had both configured again on their connections, back where the old server saved them as it froze, Alice on her minecart, which had gone {rolled} blocks since she got on, with her diamonds, nothing said, each client with both new chat sessions and showing the message after, in {took6}")
 
     // A build whose registries differ, as `restart into` another build's would.
     once(world.copy(), String("registries-differ"))
@@ -1353,7 +1513,14 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
         }
     }
     c.all_in("after the other build")
-    println("other build: `restart into` a build with other registries configured both again, in {took7}")
+    // Logged in again, each client made a new chat session, as `handleLogin` has it do.
+    c.players[alice].start_session(c.net, mojang)
+    c.players[bob].start_session(c.slow_net, mojang)
+    c.pump(500)
+    c.players[alice].say(c.net, "after the other build")
+    c.pump(800)
+    c.chat_holds("after the configuration again for another build", "after the other build")
+    println("other build: `restart into` a build with other registries configured both again, each client with both new chat sessions and showing the message after, in {took7}")
 
     // The handoff in a format the new process can't read: it refuses, takes the listener, and the
     // old server, once it's running, tells the players to join again, as it takes no transfers.
