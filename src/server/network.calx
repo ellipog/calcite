@@ -269,7 +269,7 @@ import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancemen
 import world.recipes.{RecipeBook, Recipes, Stonecutting}
 import world.sources.{hook_placed, lectern_page, take_lectern_book, turn_lectern_page}
 import world.spawners.{SpawnerPlayer, SpawnerView, Spawners, patrol_offset, trader_id}
-import world.structure_mobs.{BRAIN_READ, CHANGED_AS_DEFINED, LiveMobs, made_on, made_on_named}
+import world.structure_mobs.{BRAIN_READ, CHANGED_AS_DEFINED, LiveMobs, made_on, made_on_named, with_registry_structure_tags}
 import world.spawn.{BORDER_HALF, Candidate, DEFAULT_RESPAWN_RADIUS, SpawnSearch, candidate_count, fits, fixup_height, search_radius}
 import world.stats.{PlayerStats, stat_ids}
 
@@ -1765,6 +1765,8 @@ struct MobMaking {
     // The moon's brightness in the level, `getMoonBrightness`, which a mob made with no more
     // known of where it is picks its variant by (CAL-696).
     moon: f32? = none
+    // Whether the world's on peaceful, where a type not allowed there isn't made (CAL-1067).
+    peaceful: bool = false
 }
 
 impl MobMaking {
@@ -1878,6 +1880,8 @@ impl MobMaker for MobMaking {
 }
 
 impl Making for MobMaking {
+    // `EntityType.create`, as a mob's finalizing makes its jockey: none on peaceful of a type not
+    // allowed there, `canSpawn` (CAL-1067).
     fn make_kind(mut self, species: i32, x: f64, y: f64, z: f64, biome: i32) -> Mob? {
         var type_id: i32? = none
         for (t, s) in self.kinds {
@@ -1886,6 +1890,9 @@ impl Making for MobMaking {
             }
         }
         let id = type_id else return none
+        if self.peaceful and type_facts()[usize.wrap(id)].flags & PEACEFUL == 0 {
+            return none
+        }
         var mob = self.make(id, x, y, z) else return none
         self.spawning_in(mut mob, biome)
         return some(mob)
@@ -11607,7 +11614,8 @@ impl Network {
             let (mx, my, mz) = (i32.saturate(mob.living.body.x.floor()), i32.saturate(mob.living.body.y.floor()), i32.saturate(mob.living.body.z.floor()))
             let biome = self.levels[d].biome(mx, my, mz)
             let moon = self.moon_at(d)
-            maker.spawning_at(mut mob, SpawnAt { biome: biome, moon: some(moon) })
+            let context = self.finalize_context(d, maker, mob, biome, moon)
+            maker.spawning_at(mut mob, context)
             var drawing = self.levels[d].lend_random()
             _ = mob.finalize_spawn(none, o, mut maker, mut drawing)
             self.levels[d].give_back_random(drawing)
@@ -12003,7 +12011,20 @@ impl Network {
         }
         let loot = self.loot_of()
         let moon = self.moon_at(d)
-        return MobMaking { kinds: kinds, base: self.entity_base, now: self.now, blocking: blocking, hard: hard, loot: loot, dimension: self.world.dims[d].id.to_string(), moon: some(moon) }
+        return MobMaking { kinds: kinds, base: self.entity_base, now: self.now, blocking: blocking, hard: hard, loot: loot, dimension: self.world.dims[d].id.to_string(), moon: some(moon), peaceful: self.world.settings.difficulty == Difficulty.Peaceful }
+    }
+
+    // `SpawnContext.create(level, blockPosition())` of `mob`, made by `maker` in the level `d`, as
+    // its finalizing reads it: the biome `biome` there, the moon's brightness `moon`, and, where
+    // its kind's variants ask, `StructureCheck`, the structures with a piece at its block,
+    // `getStructureWithPieceAt`, as a cat's in a swamp hut is all black from an egg, `summon`, a
+    // spawner, a trial spawner or an event as much as from worldgen (CAL-1067).
+    fn finalize_context(self, d: usize, maker: MobMaking, mob: Mob, biome: i32, moon: f32) -> SpawnAt {
+        var at = SpawnAt { biome: biome, moon: some(moon) }
+        if maker.reads_structures(mob) {
+            at.inside = self.levels[d].pieces_at(mth_floor(mob.living.body.x), mth_floor(mob.living.body.y), mth_floor(mob.living.body.z))
+        }
+        return at
     }
 
     // `mob_making` for the level `d` where what it makes is in the level as it's made, natural
@@ -12044,8 +12065,10 @@ impl Network {
         var facts = MobFacts.vanilla(0, List<i32>(), List<i32>())
         var problem: String? = none
         if let shared = self.world.registries {
+            // Their structure conditions' tags as the registry binds them, which a cat's in a
+            // swamp hut reads as it's finalized (CAL-1067).
             match mob_facts_of(shared.value) {
-                ok(f) => facts = f,
+                ok(f) => facts = with_registry_structure_tags(f, shared.copy()),
                 err(e) => problem = some(e),
             }
         }
@@ -12600,9 +12623,13 @@ impl Network {
             }
         }
         self.gen_time_told = some((total, base))
+        // Whether it's Halloween, which a structure's zombie or skeleton is finalized on as a new
+        // chunk's decorated, `SpecialDates.isHalloween` (CAL-1067).
+        let today = self.clock.date_time(unsafe { self.clock.local_offset() })
+        let halloween = today.month == 10 and today.day == 31
         for d in 0..self.levels.len() {
             let moon = self.moon_at(d)
-            self.levels[d].set_gen_time(GenTime { base: base, total: total, moon: moon })
+            self.levels[d].set_gen_time(GenTime { base: base, total: total, moon: moon, halloween: halloween })
         }
     }
 
@@ -28866,7 +28893,8 @@ impl Network {
                 let o = Occasion { monsters: self.world.spawn_rules.enemies(), local: local, halloween: today.month == 10 and today.day == 31, natural: false, game_time: self.levels[d].game_time }
                 let moon = self.moon_at(d)
                 if entity.len() == 1 {
-                    maker.spawning_at(mut mob, SpawnAt { biome: biome, moon: some(moon) })
+                    let context = self.finalize_context(d, maker, mob, biome, moon)
+                    maker.spawning_at(mut mob, context)
                     _ = mob.finalize_spawn(none, o, mut maker, mut random)
                 }
                 mob.persistence_required = true
@@ -30577,7 +30605,8 @@ impl Network {
                     let moon = self.moon_at(d)
                     // Finalized only where its data is just its type.
                     if entity.len() == 1 {
-                        maker.spawning_at(mut mob, SpawnAt { biome: biome, moon: some(moon) })
+                        let context = self.finalize_context(d, maker, mob, biome, moon)
+                        maker.spawning_at(mut mob, context)
                         _ = mob.finalize_spawn(none, o, mut maker, mut random)
                     }
                     for m in maker.made {
@@ -33210,7 +33239,8 @@ impl Network {
         mob.living.y_body_rot = turn
         let biome = self.levels[d].biome(bx, by, bz)
         let moon = self.moon_at(d)
-        maker.spawning_at(mut mob, SpawnAt { biome: biome, moon: some(moon) })
+        let context = self.finalize_context(d, maker, mob, biome, moon)
+        maker.spawning_at(mut mob, context)
         var drawing = self.levels[d].lend_random()
         _ = mob.finalize_spawn(none, o, mut maker, mut drawing)
         self.levels[d].give_back_random(drawing)
@@ -79242,10 +79272,11 @@ impl Network {
             maker.seeds = self.entity_seeds
             maker.lf = self.living_facts.take()
             maker.facts = self.mob_facts.take()
-            // A cat's variants by the moon there too, `SpawnContext`; the structures there come later
-            // (CAL-201).
+            // A cat's variants by the moon and the structures there too, `SpawnContext` (CAL-201,
+            // CAL-1067).
             let moon = self.moon_at(d)
-            maker.spawning_at(mut mob, SpawnAt { biome: biome, moon: some(moon) })
+            let context = self.finalize_context(d, maker, mob, biome, moon)
+            maker.spawning_at(mut mob, context)
             var random = self.levels[d].lend_random()
             _ = mob.finalize_spawn(none, o, mut maker, mut random)
             self.levels[d].give_back_random(random)
@@ -79457,7 +79488,8 @@ impl Network {
                 maker.lf = self.living_facts.take()
                 maker.facts = self.mob_facts.take()
                 let moon = self.moon_at(d)
-                maker.spawning_at(mut mob, SpawnAt { biome: biome, moon: some(moon) })
+                let context = self.finalize_context(d, maker, mob, biome, moon)
+                maker.spawning_at(mut mob, context)
                 var random = self.levels[d].lend_random()
                 _ = mob.finalize_spawn(none, o, mut maker, mut random)
                 self.levels[d].give_back_random(random)
@@ -87728,11 +87760,13 @@ impl Network {
             mob.living.y_body_rot = turn
             self.levels[d].give_back_random(random)
             // What it may spawn as where it now is, `SpawnContext.create(level, blockPosition())`:
-            // its biome's variants, and a cat's by the moon too, as a summoned mob's.
+            // its biome's variants, and a cat's by the moon and the structures there too, as a summoned
+            // mob's (CAL-1067).
             let (mx, my, mz) = (i32.saturate(mob.living.body.x.floor()), i32.saturate(mob.living.body.y.floor()), i32.saturate(mob.living.body.z.floor()))
             let biome = self.levels[d].biome(mx, my, mz)
             let moon = self.moon_at(d)
-            maker.spawning_at(mut mob, SpawnAt { biome: biome, moon: some(moon) })
+            let context = self.finalize_context(d, maker, mob, biome, moon)
+            maker.spawning_at(mut mob, context)
             var drawing = self.levels[d].lend_random()
             _ = mob.finalize_spawn(none, o, mut maker, mut drawing)
             self.levels[d].give_back_random(drawing)
