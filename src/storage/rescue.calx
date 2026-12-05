@@ -1,35 +1,49 @@
-/// The rescue journal (CAL-1039): every second, the players, `level.dat` and the saved data as
-/// one tick left them, written beside the world and synced, so a server killed without stopping
-/// loses about a second of them, where vanilla loses everything since its last autosave. Calcite
-/// does better than vanilla here on purpose.
+/// The rescue journal (CAL-1039, CAL-1040): every second, the players, `level.dat`, the saved
+/// data, and the chunks and entities changed in play, as one tick left them, written beside the
+/// world and synced, so a server killed without stopping loses about a second of play, where
+/// vanilla loses everything since its last autosave and comes back with items in two places.
+/// Calcite does better than vanilla here on purpose.
 ///
 /// **Where.** `rescue/<level>/journal-<n>.bin` in the server's folder, beside the world's, never in
-/// it, so the world folder's files and when they're written stay vanilla's.
+/// it, so the world folder's files and when they're written stay vanilla's; and each dimension's
+/// entity thread's log, `entities-<dimension>-<n>.bin`.
 ///
 /// **Format.** `calcite-rescue\n`, then batches. A batch is `u32 length | u32 crc32c(body) | body`,
 /// little-endian, its body `u64 sequence | u64 tick | u32 count` and then each record,
-/// `u8 kind | u16 key length | key | u32 payload length | payload`. The first batch, sequence 0,
-/// holds one header record: the format, the level's name, the data version, the journal's random
-/// ID, the SHA-256 of `level.dat` as the journal started and when it did, as `name=value` lines.
-/// Each later record is a file of the world: its key is the file's path in the world's folder,
-/// such as `players/data/<uuid>.dat`, and its payload the file's bytes as the server writes them.
-/// A batch is written with one write and one sync, and its checksum is its commit: a batch that's
-/// whole and passes it is in, one cut off by a crash is not.
+/// `u8 kind | u64 tick | u16 key length | key | u32 payload length | payload`. The first batch,
+/// sequence 0, holds one header record: the format, the level's name, the data version, the
+/// journal's random ID, the SHA-256 of `level.dat` as the journal started and when it did, as
+/// `name=value` lines. Each later record is a file of the world, its key the file's path in the
+/// world's folder, such as `players/data/<uuid>.dat`, its payload the file's bytes as the server
+/// writes them; or a chunk of a region file, keyed `<folder>/c.<x>.<z>.chunk`, its payload the
+/// chunk as a region file stores it: none clears an entity chunk, and leaves a chunk as saved,
+/// one the journal couldn't take, which it leaves to its saves. A batch is written with one write and one
+/// sync, and its checksum is its commit: a batch that's whole and passes it is in, one cut off by
+/// a crash is not.
 ///
-/// **Writing.** The saver (`server.saving`) owns the journal. Every save to the world goes into it
-/// first, synced, then to its file, so the last record of a file is never older than the file
-/// and replaying it never rolls a file back. A save that reached the disk for everything the
-/// journal holds starts a new journal, the old one removed, and a clean stop removes them all.
+/// **Writing.** The saver (`server.saving`) owns the journal. Every save of a file goes into it
+/// first, synced, then to its file, so a file's last record is never older than the file and
+/// replaying it never rolls one back. Chunks are saved on the chunk threads, eagerly and at
+/// autosaves, when they would be without the journal, but each level's IO thread writes a chunk
+/// only once the saver says a batch after its save is synced (`ChunkGate`), so no chunk on the disk
+/// is ahead of the journal; every chunk changed in play is in the batch after the change, so a
+/// saved chunk newer than its last record holds nothing that record lacks, and is put back to it,
+/// as the players are, so what moved between a player and a chest is in one place, not two or
+/// none. Entity chunks are saved on each dimension's entity thread, which logs each batch to a
+/// journal of its own, synced, before it writes it, so a chunk's newest record, by tick, is never
+/// older than the region file's. A full save starts a new journal, the old one removed, keeping the
+/// chunks' records until the chunk threads say it's on the disk; a clean stop removes them all.
 ///
 /// **Recovery**, `recover`, on every start before the world's read: each journal read to its last
 /// whole batch, then refused whole, and moved aside to `refused-<time>/`, unless every batch
 /// before reads back cleanly: its checksum, its header (the level, the data version), each record's
 /// key a file the journal writes, its payload reading as that file (gzipped NBT with this data
-/// version, a player's own UUID, JSON for progress), and the world's `level.dat` one the journal
-/// knows, so a world replaced or restored from a backup isn't written over. Then each file's last
-/// record is written over it with D188's writers, what it replaces copied first to
-/// `applied-<time>/replaced/`, each read back as `calcite --check-world` reads it (CAL-1036), and
-/// the journal moved to `applied-<time>/`. The last 3 are kept.
+/// version, a player's own UUID, JSON for progress, a chunk with its own place), and the world's
+/// `level.dat` one the journal knows, so a world replaced or restored from a backup isn't written
+/// over. Then each file's last record and each chunk's newest is written over it with D188's
+/// writers and the region writer, what it replaces copied first to `applied-<time>/replaced/`, each
+/// read back as `calcite --check-world` reads it (CAL-1036), and the journal moved to
+/// `applied-<time>/`. The last 3 are kept.
 module storage.rescue
 
 import hash.crc32c.{crc32c}
@@ -42,22 +56,30 @@ import std.bytes.{hex, put_u16_le, put_u32_le, put_u64_le, u16_le, u32_le, u64_l
 import std.fs.{File, is_dir, is_file, list, make_dir_all, open, read, remove_dir_all, remove_file, rename, rename_synced, write_parts}
 import std.hash.{sha256}
 import std.path
-import storage.check.{Checked, check_json, check_nbt}
+import std.time.{Timestamp}
+import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
+import storage.region.{file_name as region_file, index_of, region_of, stored_in}
+import storage.regions.{RegionStorage, unpack_root}
 import storage.world.{join, read_gzipped, replace_file}
+import world.pos.{ChunkPos}
 
 /// The journal's format.
-pub const FORMAT: i32 = 1
+pub const FORMAT: i32 = 2
 
 /// What a journal file starts with.
 pub const MAGIC: str = "calcite-rescue\n"
 
-/// A record's kinds: the header, and a file of the world.
+/// A record's kinds: the header, and a file or chunk of the world.
 pub const KIND_HEADER: u8 = 0
 pub const KIND_FILE: u8 = 1
 
-// A batch's length and checksum, and its sequence, tick and count.
+/// The saver's journals' prefix.
+pub const SAVER: str = "journal"
+
+// A batch's length and checksum, and its sequence, tick and count; and the least a record takes.
 const FRAME_HEAD: usize = 8
 const BATCH_HEAD: usize = 20
+const RECORD_HEAD: usize = 15
 
 /// How many journals that were applied are kept.
 pub const KEEP_APPLIED: usize = 3
@@ -67,9 +89,10 @@ pub fn rescue_folder(universe: String, level: String) -> String {
     return join(join(universe, String("rescue")), level)
 }
 
-/// A record: its kind, its key and its payload.
+/// A record: its kind, the tick it's of, its key and its payload.
 pub struct Record {
     pub kind: u8
+    pub tick: u64
     pub key: String
     pub payload: List<u8>
 }
@@ -89,6 +112,7 @@ pub fn frame(seq: u64, tick: u64, records: List<Record>) -> List<u8> {
     put_u32_le(mut body, u32.wrap(records.len()))
     for r in records {
         body.push(r.kind)
+        put_u64_le(mut body, r.tick)
         let key = r.key.to_bytes()
         put_u16_le(mut body, u16.wrap(key.len()))
         body.extend(key)
@@ -125,7 +149,7 @@ impl Header {
 /// What a journal file starts with: the magic and the header's batch.
 pub fn file_start(header: Header) -> List<u8> {
     var out = MAGIC.to_bytes()
-    out.extend(frame(0, 0, [Record { kind: KIND_HEADER, key: String(), payload: header.text().to_bytes() }]))
+    out.extend(frame(0, 0, [Record { kind: KIND_HEADER, tick: 0, key: String(), payload: header.text().to_bytes() }]))
     return out
 }
 
@@ -162,6 +186,8 @@ pub fn read_journal(bytes: List<u8>) -> Read {
         out.problem = some(String("it doesn't start as a rescue journal"))
         return out
     }
+    // The sequence the next batch has.
+    var next: u64 = 0
     var at = magic.len()
     while at < bytes.len() {
         let left = bytes.len() - at
@@ -176,11 +202,10 @@ pub fn read_journal(bytes: List<u8>) -> Read {
             whole = crc32c(bytes[at + FRAME_HEAD..at + FRAME_HEAD + size].copy()) == crc
         }
         if not whole {
-            let end = at + FRAME_HEAD + size
-            if left < FRAME_HEAD or end >= bytes.len() or all_zero(bytes, at) {
-                out.torn = left
-            } else {
+            if whole_batch_after(bytes, at + 1, next) {
                 out.problem = some("the batch at byte {at} is damaged, and more follows it")
+            } else {
+                out.torn = left
             }
             return out
         }
@@ -189,6 +214,7 @@ pub fn read_journal(bytes: List<u8>) -> Read {
             out.problem = some("the batch at byte {at} passes its checksum but doesn't read")
             return out
         }
+        next = batch.seq + 1
         if out.header == none {
             let h = header_of(batch) else {
                 out.problem = some(String("it has no header"))
@@ -203,6 +229,26 @@ pub fn read_journal(bytes: List<u8>) -> Read {
     return out
 }
 
+// Whether a whole batch, one that passes its checksum, starts anywhere in `bytes` from `from`, with
+// a sequence from `next` on: then what's before it was damaged, not cut off by a crash, which ends
+// a file. A batch is written with one write and one sync, so a crash cuts off at most the last.
+fn whole_batch_after(bytes: List<u8>, from: usize, next: u64) -> bool {
+    var p = from
+    while p + FRAME_HEAD + BATCH_HEAD <= bytes.len() {
+        let size = usize(u32_le(bytes, p))
+        if size >= BATCH_HEAD and p + FRAME_HEAD + size <= bytes.len() {
+            let seq = u64_le(bytes, p + FRAME_HEAD)
+            if seq >= next and seq - next < 1000000 {
+                if crc32c(bytes[p + FRAME_HEAD..p + FRAME_HEAD + size].copy()) == u32_le(bytes, p + 4) {
+                    return true
+                }
+            }
+        }
+        p += 1
+    }
+    return false
+}
+
 // The batch `body` holds, or `none` if it doesn't read.
 fn parse_batch(body: List<u8>) -> Batch? {
     if body.len() < BATCH_HEAD {
@@ -214,12 +260,13 @@ fn parse_batch(body: List<u8>) -> Batch? {
     var at = BATCH_HEAD
     var records = List<Record>()
     for _ in 0..count {
-        if body.len() - at < 3 {
+        if body.len() - at < RECORD_HEAD {
             return none
         }
         let kind = body[at]
-        let key_len = usize(u16_le(body, at + 1))
-        at += 3
+        let t = u64_le(body, at + 1)
+        let key_len = usize(u16_le(body, at + 9))
+        at += 11
         if body.len() - at < key_len + 4 {
             return none
         }
@@ -230,7 +277,7 @@ fn parse_batch(body: List<u8>) -> Batch? {
         if body.len() - at < len {
             return none
         }
-        records.push(Record { kind: kind, key: key, payload: body[at..at + len].copy() })
+        records.push(Record { kind: kind, tick: t, key: key, payload: body[at..at + len].copy() })
         at += len
     }
     if at != body.len() {
@@ -292,7 +339,7 @@ fn all_zero(bytes: List<u8>, from: usize) -> bool {
     return true
 }
 
-/// Which file of the world a key names.
+/// Which file of the world, or chunk of which region files, a key names.
 pub enum Target {
     /// `level.dat`.
     Level
@@ -302,10 +349,19 @@ pub enum Target {
     Saved
     /// An advancements or stats file, `players/advancements/*.json` or `players/stats/*.json`.
     Progress
+    /// A chunk in the region files of the folder given, a dimension's `region/`.
+    Chunk(String, ChunkPos)
+    /// An entity chunk in the region files of the folder given, a dimension's `entities/`.
+    Entities(String, ChunkPos)
 }
 
-/// The file `key` names, or `none` where it isn't one the journal writes: a path in the world's
-/// folder, each name of it lowercase letters, digits, `-`, `_` and `.`, never `.` or `..`.
+/// The key of the chunk at `pos` in the region files of `folder`, a folder in the world's.
+pub fn spatial_key(folder: String, pos: ChunkPos) -> String {
+    return "{folder}/c.{pos.x}.{pos.z}.chunk"
+}
+
+/// The file or chunk `key` names, or `none` where it isn't one the journal writes: a path in the
+/// world's folder, each name of it lowercase letters, digits, `-`, `_` and `.`, never `.` or `..`.
 pub fn target_of(key: String) -> Target? {
     if key.is_empty() or key.len() > 1024 {
         return none
@@ -325,19 +381,41 @@ pub fn target_of(key: String) -> Target? {
     if key == "level.dat" {
         return some(Target.Level)
     }
-    if parts.len() == 3 and parts[0] == "players" and parts[1] == "data" and parts[2].ends_with(".dat") {
+    let n = parts.len()
+    let last = parts[n - 1].copy()
+    if last.starts_with("c.") and last.ends_with(".chunk") and n >= 2 {
+        let at = last[2..last.len() - 6].split(".")
+        if at.len() != 2 {
+            return none
+        }
+        let x = i32.parse(at[0].copy()) else return none
+        let z = i32.parse(at[1].copy()) else return none
+        // `region` or `entities` at the top, or in a dimension's folder.
+        if n != 2 and not (n >= 5 and parts[0] == "dimensions") {
+            return none
+        }
+        let folder = key[..key.len() - last.len() - 1].copy()
+        if parts[n - 2] == "region" {
+            return some(Target.Chunk(folder, ChunkPos { x: x, z: z }))
+        }
+        if parts[n - 2] == "entities" {
+            return some(Target.Entities(folder, ChunkPos { x: x, z: z }))
+        }
+        return none
+    }
+    if n == 3 and parts[0] == "players" and parts[1] == "data" and parts[2].ends_with(".dat") {
         let id = Uuid.parse(parts[2][..parts[2].len() - 4].copy()) else return none
         return some(Target.Player(id))
     }
-    if parts.len() == 3 and parts[0] == "players" and (parts[1] == "advancements" or parts[1] == "stats") and parts[2].ends_with(".json") {
+    if n == 3 and parts[0] == "players" and (parts[1] == "advancements" or parts[1] == "stats") and parts[2].ends_with(".json") {
         return some(Target.Progress)
     }
-    if key.ends_with(".dat") and parts.len() >= 3 and parts[0] == "data" {
+    if key.ends_with(".dat") and n >= 3 and parts[0] == "data" {
         return some(Target.Saved)
     }
     // `dimensions/<namespace>/<path...>/data/<namespace>/<path>.dat`.
-    if key.ends_with(".dat") and parts.len() >= 6 and parts[0] == "dimensions" {
-        for i in 3..parts.len() - 2 {
+    if key.ends_with(".dat") and n >= 6 and parts[0] == "dimensions" {
+        for i in 3..n - 2 {
             if parts[i] == "data" {
                 return some(Target.Saved)
             }
@@ -346,9 +424,52 @@ pub fn target_of(key: String) -> Target? {
     return none
 }
 
-/// Why the record for `key` with `payload` doesn't read back as the file it names, or `none`
-/// where it does: gzipped NBT with the data version `version` for `level.dat`, a player's and
-/// saved data, a player's own UUID, and a JSON object with that version for progress.
+/// Whether `key` names a chunk of region files, whose newest record by tick is applied, not its
+/// last.
+pub fn spatial(key: String) -> bool {
+    return match target_of(key) {
+        some(Target.Chunk(_, _)) => true,
+        some(Target.Entities(_, _)) => true,
+        _ => false,
+    }
+}
+
+/// A chunk's NBT from `payload`, its bytes as a region file stores them, at `pos`.
+pub fn chunk_root(pos: ChunkPos, payload: List<u8>) -> JavaHashMap<String, Tag> ! String {
+    let index = index_of(pos)
+    let image = region_of([(index, payload.copy())])
+    let stored = stored_in(image, index) else fail String("isn't a chunk")
+    var lines = List<Entry>()
+    let root = match unpack_root(pos, stored, mut lines) {
+        ok(r) => r,
+        err(e) => fail "{e.exception}: {e.message}",
+    }
+    if not lines.is_empty() {
+        fail lines[0].message.copy()
+    }
+    let found = root else fail String("is empty")
+    match found {
+        Tag.Compound(m) => return m.copy(),
+        _ => fail String("isn't a compound"),
+    }
+}
+
+/// A chunk's `LastUpdate`, the game time it was saved at, or `none` where it has none.
+pub fn last_update(root: JavaHashMap<String, Tag>) -> i64? {
+    if not root.contains("LastUpdate") {
+        return none
+    }
+    return match root["LastUpdate"] {
+        Tag.Long(v) => some(v),
+        _ => none,
+    }
+}
+
+/// Why the record for `key` with `payload` doesn't read back as the file or chunk it names, or
+/// `none` where it does: gzipped NBT with the data version `version` for `level.dat`, a player's
+/// and saved data, a player's own UUID, a JSON object with that version for progress, and a chunk
+/// with its own place and that version, or nothing for an entity chunk that's cleared or a chunk left
+/// as saved.
 pub fn record_problem(key: String, payload: List<u8>, version: i32) -> String? {
     let target = target_of(key) else return some("{key}: isn't a file the journal writes")
     match target {
@@ -369,6 +490,44 @@ pub fn record_problem(key: String, payload: List<u8>, version: i32) -> String? {
                 }
             }
             return some("{key}: has no DataVersion")
+        },
+        Target.Chunk(_, pos) => {
+            // Nothing: the chunk was left to its saves.
+            if payload.is_empty() {
+                return none
+            }
+            let root = match chunk_root(pos, payload) {
+                ok(r) => r,
+                err(e) => return some("{key}: {e}"),
+            }
+            if int_in(root, "xPos") != some(pos.x) or int_in(root, "zPos") != some(pos.z) {
+                return some("{key}: isn't the chunk at [{pos.x}, {pos.z}]")
+            }
+            if last_update(root) == none {
+                return some("{key}: has no LastUpdate")
+            }
+            return version_problem(key, root, version)
+        },
+        Target.Entities(_, pos) => {
+            if payload.is_empty() {
+                return none
+            }
+            let root = match chunk_root(pos, payload) {
+                ok(r) => r,
+                err(e) => return some("{key}: {e}"),
+            }
+            if not root.contains("Position") {
+                return some("{key}: has no Position")
+            }
+            match root["Position"] {
+                Tag.IntArray(a) => {
+                    if a.len() != 2 or a[0] != pos.x or a[1] != pos.z {
+                        return some("{key}: isn't the chunk at [{pos.x}, {pos.z}]")
+                    }
+                },
+                _ => return some("{key}: its Position isn't 2 ints"),
+            }
+            return version_problem(key, root, version)
         },
         _ => {},
     }
@@ -409,8 +568,12 @@ pub fn record_problem(key: String, payload: List<u8>, version: i32) -> String? {
                 return some("{key}: has no data")
             }
         },
-        Target.Progress => {},
+        _ => {},
     }
+    return version_problem(key, data, version)
+}
+
+fn version_problem(key: String, data: JavaHashMap<String, Tag>, version: i32) -> String? {
     if not data.contains("DataVersion") {
         return some("{key}: has no DataVersion")
     }
@@ -425,6 +588,16 @@ pub fn record_problem(key: String, payload: List<u8>, version: i32) -> String? {
     return none
 }
 
+fn int_in(m: JavaHashMap<String, Tag>, key: str) -> i32? {
+    if not m.contains(key) {
+        return none
+    }
+    return match m[key] {
+        Tag.Int(v) => some(v),
+        _ => none,
+    }
+}
+
 /// The SHA-256 of the file at `file` in hex, or empty if it can't be read.
 pub fn file_hash(file: String) -> String {
     return match read(file) {
@@ -433,25 +606,43 @@ pub fn file_hash(file: String) -> String {
     }
 }
 
-/// The journals in `folder`, `journal-<n>.bin`, by `n`.
-pub fn journal_files(folder: String) -> List<(u64, String)> {
+/// The journals in `folder` whose names start with `prefix`, `<prefix>-<n>.bin`, by `n`.
+pub fn journal_files(folder: String, prefix: String) -> List<(u64, String)> {
     var out = List<(u64, String)>()
+    for (p, n, file) in all_journals(folder) {
+        if p == prefix {
+            out.push((n, file.copy()))
+        }
+    }
+    return out
+}
+
+// Every journal in `folder`, `<prefix>-<n>.bin`, each with its prefix and number: the entity
+// threads' logs first, then the saver's, each by its number.
+fn all_journals(folder: String) -> List<(String, u64, String)> {
+    var out = List<(String, u64, String)>()
     let names = match list(folder.copy()) {
         ok(n) => n,
         err(_) => return out,
     }
     for name in names {
-        if not name.starts_with("journal-") or not name.ends_with(".bin") {
+        if not name.ends_with(".bin") {
             continue
         }
-        let n = u64.parse(name[8..name.len() - 4].copy()) else continue
-        out.push((n, join(folder.copy(), name)))
+        let dash = name.find_last("-") else continue
+        let n = u64.parse(name[dash + 1..name.len() - 4].copy()) else continue
+        let prefix = name[..dash].copy()
+        if prefix != SAVER and not prefix.starts_with("entities-") {
+            continue
+        }
+        out.push((prefix, n, join(folder.copy(), name)))
     }
-    // By number: the names sort by their bytes, so journal-10 before journal-9.
+    // The logs before the saver's, so a chunk's record of the same tick is the saver's; by number
+    // in each.
     var i: usize = 1
     while i < out.len() {
         var j = i
-        while j > 0 and out[j - 1].0 > out[j].0 {
+        while j > 0 and later(out[j - 1], out[j]) {
             let held = out.remove(j)
             out.insert(j - 1, held)
             j -= 1
@@ -461,16 +652,49 @@ pub fn journal_files(folder: String) -> List<(u64, String)> {
     return out
 }
 
+// Whether the journal `a` goes after `b`.
+fn later(a: (String, u64, String), b: (String, u64, String)) -> bool {
+    let a_saver = a.0 == SAVER
+    let b_saver = b.0 == SAVER
+    if a_saver != b_saver {
+        return a_saver
+    }
+    if a.0 != b.0 {
+        return a.0 > b.0
+    }
+    return a.1 > b.1
+}
+
+/// What `recover` applied.
+pub struct Applied {
+    pub players: usize = 0
+    pub levels: usize = 0
+    pub saved: usize = 0
+    pub progress: usize = 0
+    pub chunks: usize = 0
+    pub entities: usize = 0
+    /// The chunks saved after the journal's last batch, put back to it.
+    pub newer: usize = 0
+    /// The newest batch's tick.
+    pub tick: u64 = 0
+}
+
 /// What `recover` did.
 pub enum Recovery {
     /// There was no journal, or none with a batch in it.
     Nothing
     /// The journal's files matched the world's.
     Matched
-    /// It was applied: how many files of each kind it wrote, and the newest batch's tick.
-    Applied(usize, usize, usize, usize, u64)
+    /// It was applied.
+    Done(Applied)
     /// It was set aside, with why.
     Refused(String)
+}
+
+// What a record of a key that's applied is: its tick and payload.
+struct Latest {
+    tick: u64
+    payload: List<u8>
 }
 
 /// The journals in `rescue` replayed into the world in `world`, the level `level`, as the
@@ -479,57 +703,71 @@ pub enum Recovery {
 /// server after a crash, is the crash report's path, for the line it logs. It runs before the
 /// world's read, with its folder locked, and never while another server may have the world open.
 pub fn recover(rescue: String, world: String, level: String, stamp: String, after_crash: String?, lines: mut List<Entry>) -> Recovery {
-    let files = journal_files(rescue.copy())
+    var files = List<(u64, String)>()
+    let journals = all_journals(rescue.copy())
+    for (_, n, file) in journals {
+        files.push((n, file.copy()))
+    }
     if files.is_empty() {
         if let report = after_crash {
             lines.push(Entry.warn("There's no rescue journal to recover from after the crash in {report}: the world is as it was last saved"))
         }
         return Recovery.Nothing
     }
-    // Each journal read, its whole batches in order, each key's last record kept.
+    // Each journal read, its whole batches in order: each file's last record kept, and each
+    // chunk's newest by tick, the saver's where two are of a tick.
     var problem: String? = none
     var known = Set<String>()
-    var latest = Map<String, List<u8>>()
+    var latest = Map<String, Latest>()
     var order = List<String>()
     var tick: u64 = 0
     var batches: usize = 0
     var torn: usize = 0
-    for (_, file) in files {
+    for (prefix, _, file) in journals {
+        let name = path.file_name(file.copy()) ?? file.copy()
         let bytes = match read(file.copy()) {
             ok(b) => b,
             err(e) => {
-                problem = some("{file} can't be read: {e}")
+                problem = some("{name} can't be read: {e}")
                 break
             },
         }
         let r = read_journal(bytes)
         if let p = r.problem {
-            problem = some("{path.file_name(file.copy()) ?? file.copy()}: {p}")
+            problem = some("{name}: {p}")
             break
         }
         torn += r.torn
         let h = r.header else continue
         if h.level != level {
-            problem = some("{path.file_name(file.copy()) ?? file.copy()}: it's the level {h.level}'s, not {level}'s")
+            problem = some("{name}: it's the level {h.level}'s, not {level}'s")
             break
         }
         if h.data_version != DATA_VERSION {
-            problem = some("{path.file_name(file.copy()) ?? file.copy()}: it was written at data version {h.data_version}, not {DATA_VERSION}")
+            problem = some("{name}: it was written at data version {h.data_version}, not {DATA_VERSION}")
             break
         }
         if not h.level_hash.is_empty() {
             known.insert(h.level_hash.copy())
         }
+        let saver = prefix == SAVER
         for b in r.batches {
             batches += 1
-            tick = b.tick
+            if b.tick > tick {
+                tick = b.tick
+            }
             for rec in b.records {
                 if rec.kind != KIND_FILE {
-                    problem = some("{rec.key}: a record of kind {rec.kind} past the header")
+                    problem = some("{name}: {rec.key}: a record of kind {rec.kind} past the header")
                     break
                 }
                 if let p = record_problem(rec.key, rec.payload, DATA_VERSION) {
-                    problem = some(p)
+                    problem = some("{name}: {p}")
+                    break
+                }
+                let chunk = spatial(rec.key)
+                if not saver and not chunk {
+                    problem = some("{name}: {rec.key}: an entity thread's log holds a file")
                     break
                 }
                 if rec.key == "level.dat" {
@@ -537,8 +775,10 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
                 }
                 if not latest.contains(rec.key) {
                     order.push(rec.key.copy())
+                } else if chunk and latest[rec.key].tick > rec.tick {
+                    continue
                 }
-                latest.insert(rec.key.copy(), rec.payload.copy())
+                latest.insert(rec.key.copy(), Latest { tick: rec.tick, payload: rec.payload.copy() })
             }
             if problem != none {
                 break
@@ -572,19 +812,64 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
         lines.push(Entry.error("The rescue journal wasn't applied, and was moved to {aside}: {p}. The server starts from the world as it was last saved"))
         return Recovery.Refused(p)
     }
-    // Applied in a stable order: the order the keys first came in.
     let applied = join(rescue.copy(), "applied-{stamp}")
     let replaced = join(applied.copy(), String("replaced"))
-    var written = List<String>()
+    var done = Applied()
+    done.tick = tick
+    var failed: String? = none
     // Each file written, with what it held before, none where it wasn't there.
     var before = List<(String, List<u8>?)>()
-    var failed: String? = none
+    var written = List<String>()
+    // The chunks to write, by their folder, in the order the keys came.
+    var folders = List<String>()
+    var chunks = Map<String, List<(ChunkPos, List<u8>?)>>()
     for key in order {
-        let payload = latest[key].copy()
-        let target = join(world.copy(), key.copy())
+        let payload = latest[key].payload.copy()
+        let target = target_of(key) else continue
+        match target {
+            Target.Chunk(folder, pos) => {
+                // One the journal left to its saves stays as saved.
+                if payload.is_empty() {
+                    continue
+                }
+                // Every change in play is in the batch after it, so a saved chunk newer than its record
+                // holds what changed after the last batch: it's put back to the batch, as the players
+                // are, so what moved between them is in one place.
+                let journaled = match chunk_root(pos, payload) {
+                    ok(r) => last_update(r) ?? 0,
+                    err(_) => 0,
+                }
+                var storage = RegionStorage.new(join(world.copy(), folder.copy()), false)
+                var ignored = List<Entry>()
+                var saved: i64? = none
+                match storage.read(pos, mut ignored) {
+                    ok(some(Tag.Compound(m))) => saved = last_update(m),
+                    _ => {},
+                }
+                match storage.close() {
+                    ok => {},
+                    err(_) => {},
+                }
+                if let s = saved {
+                    if s > journaled {
+                        done.newer += 1
+                    }
+                }
+                add_chunk(mut folders, mut chunks, folder, pos, some(payload))
+                done.chunks += 1
+                continue
+            },
+            Target.Entities(folder, pos) => {
+                add_chunk(mut folders, mut chunks, folder, pos, if payload.is_empty() { none } else { some(payload) })
+                done.entities += 1
+                continue
+            },
+            _ => {},
+        }
+        let file = join(world.copy(), key.copy())
         var old: List<u8>? = none
-        if is_file(target.copy()) {
-            match read(target.copy()) {
+        if is_file(file.copy()) {
+            match read(file.copy()) {
                 ok(b) => old = some(b),
                 err(e) => {
                     failed = some("{key} can't be read: {e}")
@@ -596,45 +881,104 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
             if o == payload {
                 continue
             }
-            let copy_to = join(replaced.copy(), key.copy())
-            if let err(e) = make_dir_all(path.parent_dir(copy_to.copy()) ?? replaced.copy()) {
-                failed = some("{copy_to} can't be made: {e}")
-                break
-            }
-            if let err(e) = write_parts(copy_to.copy(), [(0u64, o.copy())], true) {
-                failed = some("{copy_to} can't be written: {e}")
+            if let e = keep_copy(replaced, key, o) {
+                failed = some(e)
                 break
             }
         }
-        if let err(e) = make_dir_all(path.parent_dir(target.copy()) ?? world.copy()) {
+        if let err(e) = make_dir_all(path.parent_dir(file.copy()) ?? world.copy()) {
             failed = some("{key}'s folder can't be made: {e}")
             break
         }
         before.push((key.copy(), old))
-        if let err(e) = replace_file(target.copy(), payload) {
+        if let err(e) = replace_file(file.copy(), payload) {
             failed = some("{key} can't be written: {e}")
             break
         }
         written.push(key.copy())
+        match target {
+            Target.Level => done.levels += 1,
+            Target.Player(_) => done.players += 1,
+            Target.Saved => done.saved += 1,
+            _ => done.progress += 1,
+        }
+    }
+    // The chunks, each region file they're in copied first, then written by the region writer.
+    var regions_written = List<(String, RegionKind)>()
+    if failed == none {
+        for folder in folders {
+            let list_of = chunks[folder].copy()
+            var seen = Set<String>()
+            for (pos, _) in list_of {
+                let rel = "{folder}/{region_file(pos)}"
+                if seen.contains(rel) {
+                    continue
+                }
+                seen.insert(rel.copy())
+                let file = join(world.copy(), rel.copy())
+                var old: List<u8>? = none
+                if is_file(file.copy()) {
+                    match read(file.copy()) {
+                        ok(b) => old = some(b),
+                        err(e) => {
+                            failed = some("{rel} can't be read: {e}")
+                            break
+                        },
+                    }
+                }
+                if let o = old {
+                    if let e = keep_copy(replaced, rel, o) {
+                        failed = some(e)
+                        break
+                    }
+                }
+                before.push((rel.copy(), old))
+                regions_written.push((rel.copy(), if folder.ends_with("/entities") or folder == "entities" { RegionKind.Entities } else { RegionKind.Blocks }))
+            }
+            if failed != none {
+                break
+            }
+            var storage = RegionStorage.new(join(world.copy(), folder.copy()), true)
+            var logged = List<Entry>()
+            let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
+            match storage.write(list_of, now, mut logged) {
+                ok => {},
+                err(e) => failed = some("{folder} can't be written: {e}"),
+            }
+            match storage.close() {
+                ok => {},
+                err(e) => {
+                    if failed == none {
+                        failed = some("{folder} can't be closed: {e}")
+                    }
+                },
+            }
+            if failed != none {
+                break
+            }
+        }
     }
     // Each file written read back, as `calcite --check-world` reads it, and as the bytes written.
     if failed == none {
         var checked = Checked.new()
         for key in written {
-            let target = join(world.copy(), key.copy())
+            let file = join(world.copy(), key.copy())
             if key.ends_with(".json") {
-                check_json(target.copy(), key.copy(), mut checked)
+                check_json(file.copy(), key.copy(), mut checked)
             } else {
-                check_nbt(target.copy(), key.copy(), mut checked)
+                check_nbt(file.copy(), key.copy(), mut checked)
             }
-            match read(target.copy()) {
+            match read(file.copy()) {
                 ok(b) => {
-                    if b != latest[key] {
+                    if b != latest[key].payload {
                         failed = some("{key} doesn't read back as it was written")
                     }
                 },
                 err(e) => failed = some("{key} doesn't read back: {e}"),
             }
+        }
+        for (rel, kind) in regions_written {
+            check_region(join(world.copy(), rel.copy()), rel.copy(), kind, mut checked)
         }
         if failed == none and not checked.clean() {
             failed = some(checked.lines()[0].copy())
@@ -643,17 +987,17 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
     if let f = failed {
         // What was written put back as it was, and the journal set aside.
         for (key, old) in before {
-            let target = join(world.copy(), key.copy())
+            let file = join(world.copy(), key.copy())
             match old {
-                some(o) => put_back(target, o.copy()),
-                none => forget(target),
+                some(o) => put_back(file, o.copy()),
+                none => forget(file),
             }
         }
         let aside = set_aside(rescue, "refused-{stamp}", files)
         lines.push(Entry.error("The rescue journal couldn't be applied, so the world's files were put back as they were and it was moved to {aside}: {f}. The server starts from the world as it was last saved"))
         return Recovery.Refused(f)
     }
-    if written.is_empty() {
+    if written.is_empty() and regions_written.is_empty() {
         forget_dir(applied.copy())
         for (_, file) in files {
             forget(file.copy())
@@ -665,31 +1009,24 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
     }
     let kept = set_aside(rescue.copy(), "applied-{stamp}", files)
     prune_applied(rescue)
-    var players: usize = 0
-    var saved: usize = 0
-    var progress: usize = 0
-    var levels: usize = 0
-    for key in written {
-        match target_of(key) {
-            some(Target.Level) => levels += 1,
-            some(Target.Player(_)) => players += 1,
-            some(Target.Saved) => saved += 1,
-            some(Target.Progress) => progress += 1,
-            none => {},
-        }
-    }
     var what = List<String>()
-    if players > 0 {
-        what.push(if players == 1 { String("1 player") } else { "{players} players" })
+    if done.players > 0 {
+        what.push(if done.players == 1 { String("1 player") } else { "{done.players} players" })
     }
-    if levels > 0 {
+    if done.levels > 0 {
         what.push(String("level.dat"))
     }
-    if saved > 0 {
-        what.push(if saved == 1 { String("1 saved data file") } else { "{saved} saved data files" })
+    if done.saved > 0 {
+        what.push(if done.saved == 1 { String("1 saved data file") } else { "{done.saved} saved data files" })
     }
-    if progress > 0 {
-        what.push(if progress == 1 { String("1 advancements or stats file") } else { "{progress} advancements and stats files" })
+    if done.progress > 0 {
+        what.push(if done.progress == 1 { String("1 advancements or stats file") } else { "{done.progress} advancements and stats files" })
+    }
+    if done.chunks > 0 {
+        what.push(if done.chunks == 1 { String("1 chunk") } else { "{done.chunks} chunks" })
+    }
+    if done.entities > 0 {
+        what.push(if done.entities == 1 { String("1 entity chunk") } else { "{done.entities} entity chunks" })
     }
     let why = match after_crash {
         some(report) => "after the crash in {report}",
@@ -697,7 +1034,27 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
     }
     let cut = if torn > 0 { String(", leaving out a last batch the crash cut off") } else { String() }
     lines.push(Entry.warn("Recovered {why} with the rescue journal: {join_words(what)}, as of tick {tick}{cut}. What they replaced is in {kept}/replaced"))
-    return Recovery.Applied(players, levels, saved, progress, tick)
+    return Recovery.Done(done)
+}
+
+fn add_chunk(folders: mut List<String>, chunks: mut Map<String, List<(ChunkPos, List<u8>?)>>, folder: String, pos: ChunkPos, bytes: own List<u8>?) {
+    if not chunks.contains(folder) {
+        folders.push(folder.copy())
+        chunks.insert(folder.copy(), List<(ChunkPos, List<u8>?)>())
+    }
+    chunks[folder].push((pos, bytes))
+}
+
+// The file `key` held, `bytes`, copied to `key` in the folder `replaced`; why not if it can't be.
+fn keep_copy(replaced: String, key: String, bytes: List<u8>) -> String? {
+    let to = join(replaced.copy(), key.copy())
+    if let err(e) = make_dir_all(path.parent_dir(to.copy()) ?? replaced.copy()) {
+        return some("{to} can't be made: {e}")
+    }
+    if let err(e) = write_parts(to.copy(), [(0u64, bytes.copy())], true) {
+        return some("{to} can't be written: {e}")
+    }
+    return none
 }
 
 fn join_words(words: List<String>) -> String {
@@ -753,23 +1110,33 @@ pub struct JournalSetup {
     pub folder: String
     /// The level's name, its folder's.
     pub level: String
-    /// The size past which a journal's compacted to each file's last record.
+    /// The size past which a journal's compacted to each key's last record.
     pub max_bytes: u64
     /// The journal's random ID, in hex, and when it started.
     pub id: String
     pub started_ms: i64
+    /// Its files' names' start: the saver's, or an entity thread's log's.
+    pub prefix: String
 }
 
-/// The journal the saver writes, as the module's top says.
+// What a new journal file keeps of the one before: nothing; the chunks' records newer than a
+// tick; or every key's last record.
+enum Keep {
+    Nothing
+    Spatial(u64)
+    All
+}
+
+/// The journal the saver, or an entity thread, writes, as the module's top says.
 pub struct Journal {
     setup: JournalSetup
     world: String
     file: File?
     size: u64
     seq: u64
-    // Each key's last payload in this journal file, for compaction, and its checksum, so a file
-    // that hasn't changed isn't written again.
-    latest: Map<String, List<u8>>
+    // Each key's last record in this journal file, for compaction and to keep the chunks' through
+    // a full save, and its checksum, so a key whose bytes haven't changed isn't written again.
+    latest: Map<String, Latest>
     sums: Map<String, u32>
     order: List<String>
     /// What it's written: bytes, syncs and batches.
@@ -779,20 +1146,19 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// A journal in `setup`'s folder for the world in `world`, a new file started, the folder
-    /// made if it's not there.
+    /// A journal in `setup`'s folder for the world in `world`, empty for an entity thread's log,
+    /// whose header doesn't hash `level.dat`; a new file started, the folder made if it's not
+    /// there. A server's first journal leaves those before it, a hot restart's old server's, as
+    /// that server may yet run on (CAL-909); its first full save removes them.
     pub fn open(setup: own JournalSetup, world: own String, lines: mut List<Entry>) -> Journal {
-        var j = Journal { setup: setup, world: world, file: none, size: 0, seq: 0, latest: Map<String, List<u8>>(), sums: Map<String, u32>(), order: [] }
-        j.start_file(false, false, mut lines)
+        var j = Journal { setup: setup, world: world, file: none, size: 0, seq: 0, latest: Map<String, Latest>(), sums: Map<String, u32>(), order: [] }
+        j.start_file(Keep.Nothing, false, mut lines)
         return j
     }
 
-    // A new journal file started after the newest there, with its header, synced, and, with
-    // `older`, those before it removed; with `keep`, each key's last record first, as one batch,
-    // so the new file holds what the old did. A server's first journal leaves those before it,
-    // which are a hot restart's old server's, as that server may yet run on (CAL-909); its first
-    // full save removes them.
-    fn start_file(mut self, keep: bool, older: bool, lines: mut List<Entry>) {
+    // A new journal file started after the newest of its prefix, with its header and what `keep`
+    // keeps as one batch, synced; and, with `older`, those before it removed.
+    fn start_file(mut self, keep: Keep, older: bool, lines: mut List<Entry>) {
         if let f = self.file.take() {
             close_quietly(f)
         }
@@ -800,32 +1166,46 @@ impl Journal {
             lines.push(Entry.error("Couldn't make the rescue journal's folder {self.setup.folder}: {e}"))
             return
         }
-        let old = journal_files(self.setup.folder.copy())
+        let old = journal_files(self.setup.folder.copy(), self.setup.prefix.copy())
         var n: u64 = 1
         for (k, _) in old {
             if k >= n {
                 n = k + 1
             }
         }
-        let header = Header { level: self.setup.level.copy(), data_version: DATA_VERSION, id: self.setup.id.copy(), level_hash: file_hash(join(self.world.copy(), String("level.dat"))), started_ms: self.setup.started_ms }
+        let level_hash = if self.world.is_empty() { String() } else { file_hash(join(self.world.copy(), String("level.dat"))) }
+        let header = Header { level: self.setup.level.copy(), data_version: DATA_VERSION, id: self.setup.id.copy(), level_hash: level_hash, started_ms: self.setup.started_ms }
         var bytes = file_start(header)
+        // What's kept, and the rest forgotten.
         var records = List<Record>()
-        if keep {
-            for key in self.order {
-                records.push(Record { kind: KIND_FILE, key: key.copy(), payload: self.latest[key].copy() })
+        var order = List<String>()
+        var most: u64 = 0
+        for key in self.order {
+            let l = self.latest[key].copy()
+            let kept = match keep {
+                Keep.Nothing => false,
+                Keep.Spatial(above) => spatial(key) and l.tick > above,
+                Keep.All => true,
             }
-        } else {
-            self.latest = Map<String, List<u8>>()
-            self.sums = Map<String, u32>()
-            self.order = []
+            if kept {
+                if l.tick > most {
+                    most = l.tick
+                }
+                records.push(Record { kind: KIND_FILE, tick: l.tick, key: key.copy(), payload: l.payload.copy() })
+                order.push(key.copy())
+            } else {
+                _ = self.latest.remove(key)
+                _ = self.sums.remove(key)
+            }
         }
+        self.order = order
         self.seq = 0
         if not records.is_empty() {
             self.seq += 1
-            bytes.extend(frame(self.seq, 0, records))
+            bytes.extend(frame(self.seq, most, records))
             self.batches += 1
         }
-        let name = join(self.setup.folder.copy(), "journal-{n}.bin")
+        let name = join(self.setup.folder.copy(), "{self.setup.prefix}-{n}.bin")
         let temp = "{name}.tmp"
         let made = match write_parts(temp.copy(), [(0u64, bytes.copy())], true) {
             ok => match rename_synced(temp.copy(), name.copy()) {
@@ -857,26 +1237,26 @@ impl Journal {
         }
     }
 
-    /// Adds `entries`, files of the world by their keys and bytes, as one batch of the tick
-    /// `tick`, with one write and one sync. A file whose bytes are what the journal last has for
-    /// it is left out. If the journal can't be written, it's removed, so it's never replayed
-    /// with records missing, and started again with the next batch.
-    pub fn add(mut self, tick: u64, entries: List<(String, List<u8>)>, lines: mut List<Entry>) {
+    /// Adds `entries`, files and chunks of the world by their keys, ticks and bytes, as one batch
+    /// of the tick `tick`, with one write and one sync. A key whose bytes are what the journal last
+    /// has for it is left out. If the journal can't be written, it's removed, so it's never
+    /// replayed with records missing, and started again with the next batch.
+    pub fn add(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>) {
         if self.file == none {
-            self.start_file(false, true, mut lines)
+            self.start_file(Keep.Nothing, true, mut lines)
         }
         var records = List<Record>()
-        for (key, bytes) in entries {
+        for (key, t, bytes) in entries {
             let sum = crc32c(bytes.copy())
-            if self.sums.contains(key) and self.sums[key] == sum and self.latest[key] == bytes {
+            if self.sums.contains(key) and self.sums[key] == sum and self.latest[key].payload == bytes {
                 continue
             }
             if not self.latest.contains(key) {
                 self.order.push(key.copy())
             }
             self.sums.insert(key.copy(), sum)
-            self.latest.insert(key.copy(), bytes.copy())
-            records.push(Record { kind: KIND_FILE, key: key.copy(), payload: bytes.copy() })
+            self.latest.insert(key.copy(), Latest { tick: t, payload: bytes.copy() })
+            records.push(Record { kind: KIND_FILE, tick: t, key: key.copy(), payload: bytes.copy() })
         }
         if records.is_empty() {
             return
@@ -902,33 +1282,57 @@ impl Journal {
         self.syncs += 1
         self.batches += 1
         if self.size > self.setup.max_bytes {
-            self.start_file(true, true, mut lines)
+            self.start_file(Keep.All, true, mut lines)
         }
     }
 
-    /// A save of everything the journal holds reached the disk: a new journal, the old removed.
+    /// A save of every file the journal holds reached the disk: a new journal, the old removed,
+    /// keeping the chunks' records, which the chunk threads may not have written yet.
     pub fn base(mut self, lines: mut List<Entry>) {
-        self.start_file(false, true, mut lines)
+        self.start_file(Keep.Spatial(0), true, mut lines)
     }
 
-    /// A clean stop: every journal removed.
+    /// The chunk threads have written every chunk saved at the tick `tick` and before: their
+    /// records of then and before let go of, in a new journal, where there are any.
+    pub fn prune(mut self, tick: u64, lines: mut List<Entry>) {
+        var any = false
+        for key in self.order {
+            if self.latest[key].tick <= tick {
+                any = true
+                break
+            }
+        }
+        if any {
+            self.start_file(Keep.Spatial(tick), true, mut lines)
+        }
+    }
+
+    /// A clean stop: every journal of its prefix removed.
     pub fn clean(mut self) {
         self.drop_all()
     }
 
-    // Every journal file removed and what it held forgotten.
+    // Every journal file of its prefix removed and what it held forgotten.
     fn drop_all(mut self) {
         if let f = self.file.take() {
             close_quietly(f)
         }
-        for (_, file) in journal_files(self.setup.folder.copy()) {
+        for (_, file) in journal_files(self.setup.folder.copy(), self.setup.prefix.copy()) {
             forget(file.copy())
         }
-        self.latest = Map<String, List<u8>>()
+        self.latest = Map<String, Latest>()
         self.sums = Map<String, u32>()
         self.order = []
         self.size = 0
         self.seq = 0
+    }
+}
+
+/// Every journal in `folder` removed, the entity threads' logs too: a clean stop's, once they've
+/// written all they were handed.
+pub fn remove_journals(folder: String) {
+    for (_, _, file) in all_journals(folder) {
+        forget(file.copy())
     }
 }
 

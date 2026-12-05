@@ -240,43 +240,60 @@ When a cookie is turned down, the log says why and the player joins as anyone do
 
 ### The rescue journal
 
-Calcite keeps a rescue journal, so a crash loses about a second of the players and the world's data instead of everything since the last autosave. This is a deliberate improvement over vanilla.
+Calcite keeps a rescue journal, so a crash loses a fraction of a second of play instead of everything since the last autosave, and items never come back in two places or in none. This is a deliberate improvement over vanilla.
 
-Every second, at the end of a tick, the server writes the players in the world, `level.dat` and the saved data that has changed to `rescue/<level-name>/` in the server's folder, beside the world rather than inside it, all as that one tick left them:
+Every quarter second, at the end of a tick, the server writes what changed to `rescue/<level-name>/` in the server's folder, beside the world rather than inside it, all as that one tick left it:
 
 - players: place, inventory, ender chest, XP, effects and what they ride, with their advancements and stats every 30 seconds;
-- `level.dat`;
-- saved data: scores, maps, command storage, raids, the border, the time and the rest.
+- `level.dat`, and the saved data that changed: scores, maps, command storage, raids, the border, the time and the rest;
+- every chunk changed in play: blocks placed or broken, chests and other block entities changed;
+- the entities around each player, those that moved from one chunk to another, and every loaded entity every 10 seconds.
 
-Each write is one batch with a checksum, synced to the disk. Every normal save goes into the journal before it reaches its file, so the journal is never older than the world. The world folder itself is written exactly as vanilla writes it, and a clean stop removes the journal.
+Each write is one batch with a checksum, synced to the disk. Because a player and the chest or the dropped items they handed items to are in the same batch, a crash brings them back together. Every normal save of a player or the world's data goes into the journal before it reaches its file, and each dimension's entity saves are logged to a journal of their own first, so the journal is never older than the world. The world folder itself is written exactly as vanilla writes it, and a clean stop removes the journal.
 
-The next start, before the world is read, puts the journal back into the world if every batch in it reads back cleanly: the checksums, every file parsing, each player's file being theirs, this server's data version, and the world's `level.dat` being one the journal saw, so a world restored from a backup isn't written over. A last batch that the crash cut off is left out. If anything fails, the whole journal is moved to `rescue/<level-name>/refused-<time>/`, an error is logged, and the server starts from the world as it was last saved. Files the journal replaces are copied to `rescue/<level-name>/applied-<time>/replaced/` first, and the last 3 applied journals are kept. The log says what came back:
+The next start, before the world is read, puts the journal back into the world if every batch in it reads back cleanly: the checksums, every file and chunk parsing, each player's file being theirs, each chunk being where it says, this server's data version, and the world's `level.dat` being one the journal saw, so a world restored from a backup isn't written over. A last batch that the crash cut off is left out. If anything fails, the whole journal is moved to `rescue/<level-name>/refused-<time>/`, an error is logged, and the server starts from the world as it was last saved. Files and region files the journal replaces are copied to `rescue/<level-name>/applied-<time>/replaced/` first, and the last 3 applied journals are kept. Chunks come back without their light, which is worked out again as they load. The log says what came back:
 
 ```
-Recovered from an unclean stop with the rescue journal: 3 players, level.dat, 7 saved data files and 3 advancements and stats files, as of tick 800. What they replaced is in ./rescue/world/applied-2026-12-05_16-02-48/replaced
+Recovered from an unclean stop with the rescue journal: 3 players, level.dat, 7 saved data files, 3 advancements and stats files, 9 chunks and 105 entity chunks, as of tick 800, 3 of the chunks put back from a save after the last batch. What they replaced is in ./rescue/world/applied-2026-12-05_16-19-52/replaced
 ```
 
-When the [supervisor](#starting-again-after-a-crash) starts the server again, the line names the crash report.
+A chunk saved after the last batch is put back to that batch, so it matches the players. When the [supervisor](#starting-again-after-a-crash) starts the server again, the line names the crash report.
 
 | Setting (calcite.properties) | Default | What it does |
 | --- | --- | --- |
 | `rescue-journal` | `true` | `false` turns the journal off, and a crash loses what vanilla's does |
-| `rescue-interval-ticks` | 20 | Ticks between the journal's writes, from 1 to 1200 |
-| `rescue-journal-max-mb` | 256 | Size in MiB past which the journal is compacted to each file's last copy, from 16 to 65536 |
+| `rescue-interval-ticks` | 5 | Ticks between the journal's writes, from 1 to 1200. 5 is a quarter second |
+| `rescue-journal-max-mb` | 256 | Size in MiB past which the journal is compacted to each file's and chunk's last copy, from 16 to 65536 |
+
+What it costs, measured with 20 bots walking and a few chunks changing every second: at the default quarter second, about 110 KiB/s written and 3.5 syncs a second; at a second (`rescue-interval-ticks=20`), about 45 KiB/s and 1 sync. Each write takes the server's tick about a millisecond at the default with 20 players, and about 5 at a second, where it holds more. Chunks are saved to the world when vanilla saves them, and each is written to the disk once the journal's next write is, a quarter second later at most, so the world is never ahead of the journal.
 
 ### What a crash loses
 
-| What | Saved | Lost in a crash, at most |
+| What | Lost in a crash, at most |
+| --- | --- |
+| Players: place, inventory, ender chest, XP, effects | about a quarter second |
+| Advancements and stats | 30 seconds |
+| `level.dat` and saved data | about a quarter second |
+| Blocks and block entities changed in play, chest contents among them | about a quarter second |
+| Entities near a player, or that moved between chunks: pets, dropped items, item frames, minecarts | about a quarter second |
+| Other entities' place and state, such as a mob wandering inside its chunk | 10 seconds |
+
+With `rescue-journal=false` a crash loses what vanilla's does: blocks about 10 seconds, everything else the time since the last autosave (up to 5 minutes), and items moved into a chest in the last minutes come back in both places.
+
+Measured with `src/rig/crash_guard.calx`: three players, SIGKILL 20 to 35 seconds after a save, 20 runs, median / worst in seconds:
+
+| What | Journal on | Journal off, as vanilla |
 | --- | --- | --- |
-| Players: place, inventory, ender chest, XP, effects | the journal, every second | about 1 second |
-| Advancements and stats | the journal, every 30 seconds | 30 seconds |
-| `level.dat` and saved data: scores, maps, command storage, raids, border, time | the journal, every second | about 1 second |
-| Blocks and block entities changed in play, chest contents among them | each chunk about 10 seconds after it changes | about 10 seconds |
-| Mobs, pets, item frames, minecarts, dropped items | at autosave, every 5 minutes, and when their chunk unloads | 5 minutes |
+| Blocks | 0.0 / 0.4 | 7.5 / 9.4 |
+| A chest a player fills | 0.0 / 0.1 | 6.5 / 9.7 |
+| A player's place | 0.15 / 0.4 | 28.2 / 34.6 |
+| A player's inventory | 0.0 / 0.1 | 27.7 / 34.2 |
+| A pet's name | 0.0 / 0.1 | 27.5 / 34.0 |
+| Dropped items | 0.0 / 0.0 | 27.3 / 33.8 |
+| A score | 0.0 / 0.3 | 28.1 / 34.6 |
+| The time | 0.0 / 0.1 | 25.7 / 32.2 |
 
-Blocks and entities aren't in the journal yet, so a player's file can now be newer than their chest's chunk or the items they dropped: items moved into a chest in the last 10 seconds before a crash, or dropped in the last 5 minutes, are lost rather than duplicated as in vanilla.
-
-Measured with `src/rig/crash_guard.calx`: three players, SIGKILL 20 to 35 seconds after a save, 20 runs. With the journal, players' place lost a median of 0.5 seconds (at most 1.0), their inventory 0.0 (at most 0.3), scores 0.2 (at most 0.7) and the time 0.0 (at most 0.1). Blocks lost 7.3 (most runs at most 9.0) and chests 6.2 (at most 9.7) as before, and entities the whole time since the save. Without it, as vanilla, players, scores and the time lost the whole time since the save, a median of 28 seconds, and a player who moved 36 items into a chest had 15 to 25 of them in both places afterwards.
+With the journal, a player who moved 36 items into a chest had exactly 36 between them afterwards in every run, and every paper another player dropped was there exactly once. Without it, 15 to 25 of the 36 came back in both places.
 
 ### The crash report and the quarantine
 
@@ -337,7 +354,7 @@ A crash is the server ending without `stop` or a stop signal: a panic, an abort,
 
 Players stay connected through it: see [Players through a crash](#players-through-a-crash). With `crash-keep-players=false` they're disconnected and can join again as soon as the server is back, and with `crash-messages=true` each player who joins in the 2 minutes after the restart gets `crash-message-back` in chat. A crash while the server is stopping isn't followed by a start. The supervisor writes the report and ends with status 1.
 
-The new server puts back what the [rescue journal](#the-rescue-journal) kept before it reads the world: see [What a crash loses](#what-a-crash-loses).
+The new server puts back what the [rescue journal](#the-rescue-journal) kept before it reads the world, so a fraction of a second of play is lost.
 
 ### Panics that don't crash it
 

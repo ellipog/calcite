@@ -918,6 +918,12 @@ enum Ask {
     /// bytes are kept, or one whose generation panicked, which is made again at the next start
     /// (CAL-1046).
     Hold(ChunkPos)
+    /// With the rescue journal: from now on, a chunk saved at a game time is written only once the
+    /// journal has said, `Durable`, that a batch after that time is on the disk, unless something
+    /// asks for it first (CAL-1040).
+    Gate
+    /// The rescue journal's batches up to this game time are on the disk.
+    Durable(u64)
 }
 
 // What a chunk worker is handed: a chunk the IO thread read, with what it logged, or a chunk to
@@ -980,6 +986,11 @@ struct IoState {
     flushes: List<Sender<bool>> = List<Sender<bool>>()
     // The chunks never written while the server runs, `Ask.Hold` (CAL-1046).
     kept: Set<i64> = Set<i64>()
+    // With the rescue journal: whether writes wait for it, the game time its batches are on the
+    // disk up to, and each chunk's game time its batches must reach before it's written (CAL-1040).
+    gated: bool = false
+    durable: u64 = 0
+    need: Map<i64, u64> = Map<i64, u64>()
 }
 
 impl Task for IoThread {
@@ -989,8 +1000,8 @@ impl Task for IoThread {
         loop {
             var got = asks.next()
             if got == none {
-                if not s.writes.is_empty() {
-                    s.write_out()
+                if s.ready() {
+                    s.write_ready()
                     continue
                 }
                 got = asks.wait()
@@ -1008,6 +1019,13 @@ impl Task for IoThread {
                             s.parking.insert(key)
                         } else {
                             s.parking.remove(key)
+                        }
+                        // Written once the journal has a batch after its game time (CAL-1040).
+                        if s.gated {
+                            let t = u64.wrap(whole.last_update) + 1
+                            if t > (s.need.get(key) ?? 0) {
+                                s.need.insert(key, t)
+                            }
                         }
                         s.saves.send(Work.Save(pos, whole, light))
                     }
@@ -1066,6 +1084,15 @@ impl Task for IoThread {
                     s.flushes.push(to)
                     if s.encoding.is_empty() {
                         s.flushed()
+                    }
+                },
+                Ask.Gate => s.gated = true,
+                Ask.Durable(t) => {
+                    if t > s.durable {
+                        s.durable = t
+                    }
+                    if s.ready() {
+                        s.write_ready()
                     }
                 },
                 Ask.Region(region) => {
@@ -1138,7 +1165,7 @@ impl IoState {
         self.pending.insert(key)
         self.writes.push((pos, bytes))
         if self.writes.len() >= WRITE_BATCH {
-            self.write_out()
+            self.write_ready()
         }
     }
 
@@ -1171,6 +1198,54 @@ impl IoState {
         }
     }
 
+    // Whether any write held may go: any, without the rescue journal; with it, one whose chunk's
+    // batch is on the disk (CAL-1040).
+    fn ready(self) -> bool {
+        if self.writes.is_empty() {
+            return false
+        }
+        if not self.gated {
+            return true
+        }
+        for (pos, _) in self.writes {
+            if (self.need.get(chunk_key(pos.x, pos.z)) ?? 0) <= self.durable {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Writes the writes held that may go, keeping the rest: all, without the rescue journal; with
+    // it, those whose chunk's batch is on the disk, so no chunk on the disk is ahead of the journal,
+    // which puts the chunks back to its last batch with the players (CAL-1040). A read, a flush or
+    // closing writes them all, `write_out`.
+    fn write_ready(mut self) {
+        if not self.gated {
+            self.write_out()
+            return
+        }
+        var go = List<(ChunkPos, List<u8>?)>()
+        var wait = List<(ChunkPos, List<u8>?)>()
+        while self.writes.len() > 0 {
+            let w = self.writes.remove(0)
+            if (self.need.get(chunk_key(w.0.x, w.0.z)) ?? 0) <= self.durable {
+                go.push(w)
+            } else {
+                wait.push(w)
+            }
+        }
+        if go.is_empty() {
+            self.writes = wait
+            return
+        }
+        self.writes = go
+        self.write_out()
+        for (pos, _) in wait {
+            self.pending.insert(chunk_key(pos.x, pos.z))
+        }
+        self.writes = wait
+    }
+
     fn write_out(mut self) {
         // What's parked and not being saved again is on the disk after this (CAL-114).
         for (pos, _) in self.writes {
@@ -1178,6 +1253,9 @@ impl IoState {
             if not self.encoding.contains(key) {
                 self.parking.remove(key)
             }
+        }
+        for (pos, _) in self.writes {
+            _ = self.need.remove(chunk_key(pos.x, pos.z))
         }
         write_out(mut self.storage, mut self.writes, mut self.gen, self.report)
         self.pending.clear()
@@ -1701,6 +1779,12 @@ fn starts_in(structures: Tag) -> Tag? {
 /// it's next loaded, lighting it first where its light isn't on; or, held decorated and no
 /// further, `part_way`, as that saves, with the engine's light, at `minecraft:initialize_light`,
 /// its light not on (CAL-901). None if it can't be encoded (D258, D288, CAL-145, CAL-161).
+/// The chunk `whole` at `pos` as the rescue journal keeps it (CAL-1040): as a save writes it, but
+/// without light, so it's lit again as it's read, `isLightOn` false.
+pub fn journal_bytes(context: ChunkContext, pos: ChunkPos, whole: Whole) -> List<u8>? {
+    return saved_bytes(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy())
+}
+
 pub fn saved_bytes(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, light: own LightData?, light_on: bool, last_update: i64, inhabited: i64, spawn_due: bool, part_way: own Shared<ChunkData>?) -> List<u8>? {
     let count = usize.wrap(context.sections) + 2
     if let p = part_way {
@@ -3370,6 +3454,19 @@ impl ChunkFlush {
     }
 }
 
+/// What the rescue journal's saver holds to tell a level's IO thread how far its batches are on the
+/// disk, so it writes no chunk ahead of them (CAL-1040).
+pub struct ChunkGate {
+    to: Sender<Ask>
+}
+
+impl ChunkGate {
+    /// The journal's batches up to the game time `tick` are on the disk.
+    pub fn durable(mut self, tick: u64) {
+        self.to.send(Ask.Durable(tick))
+    }
+}
+
 /// The IO thread and the chunk workers, and the generator's thread if the world generates, and
 /// the queues to and from them, which start with the first thing asked.
 pub struct ChunkJobs {
@@ -3760,6 +3857,14 @@ impl ChunkJobs {
         _ = reply.wait()
     }
 
+    /// Has the IO thread, started now if it hasn't, write no chunk ahead of the rescue journal, and
+    /// what the journal's saver tells it with (CAL-1040).
+    pub fn gate(mut self) -> ChunkGate {
+        self.start()
+        self.to_asks.send(Ask.Gate)
+        return ChunkGate { to: self.to_asks.copy() }
+    }
+
     /// What the crash keeper holds to ask the IO thread to write every chunk it was handed, once
     /// it's started (CAL-1044).
     pub fn flusher(self) -> ChunkFlush? {
@@ -3767,6 +3872,23 @@ impl ChunkJobs {
             return none
         }
         return some(ChunkFlush { to: self.to_asks.copy() })
+    }
+
+    /// Asks the IO thread, if it's started, to say once it's written all it's been handed, without
+    /// waiting: what the rescue journal looks for before it lets go of the chunks it holds
+    /// (CAL-1040). `none` where it hasn't started, with nothing to write.
+    pub fn flush_probe(mut self) -> Receiver<bool>? {
+        if self.storage != none {
+            return none
+        }
+        let reply = Receiver<bool>()
+        self.to_asks.send(Ask.Flush(reply.sender()))
+        return some(reply)
+    }
+
+    /// What the chunks are saved with, for the rescue journal (CAL-1040).
+    pub fn saved_with(self) -> ChunkContext {
+        return self.context.copy()
     }
 
     /// Whether the IO thread is still closing the region files.

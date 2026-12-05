@@ -31,9 +31,13 @@ import std.thread.{Task}
 import std.time.{Timestamp}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
-import storage.rescue.{Journal, JournalSetup}
+import server.chunk_jobs.{ChunkContext, ChunkGate, Whole, journal_bytes}
+import storage.region.{Compression}
+import storage.regions.{encode_tag}
+import storage.rescue.{Journal, JournalSetup, remove_journals, spatial_key}
 import storage.saved.{SavedFiles}
 import storage.world.{gzipped, join, save_level_in}
+import world.pos.{ChunkPos}
 
 /// Something to save.
 pub enum Save {
@@ -53,6 +57,13 @@ pub enum Save {
     /// server.properties, as a setting a command changed writes it back, `settings.update`
     /// (CAL-356).
     Properties(Properties)
+    /// For the rescue journal alone (CAL-1040): a chunk changed in play, by the key of its
+    /// region folder in the world's, `dimensions/minecraft/overworld/region`, as it is now; or
+    /// none for one left to its saves from now on.
+    Chunk(String, ChunkPos, Whole?)
+    /// For the rescue journal alone: an entity chunk, by the key of its folder, its NBT as
+    /// `storage.entities` makes it, or none where it has no entities.
+    Entities(String, ChunkPos, Tag?)
 }
 
 /// What the crash keeper holds to ask the saver to finish what it was handed (CAL-1044).
@@ -82,6 +93,12 @@ enum Ask {
     // and the files, for the crash keeper, which waits for it (CAL-1044). It isn't counted among
     // the saves handed over.
     Barrier(Sender<bool>)
+    // How the chunks of the region folder named are saved, for the journal's chunks; and the
+    // chunks' records of the tick given and before to let go of, as they're on the disk.
+    Context(String, ChunkContext)
+    Prune(u64)
+    // A level's chunk IO thread, told after each batch how far the journal is on the disk.
+    Gate(ChunkGate)
 }
 
 // The saver: it writes what it's handed, in order, then sends back what each save logged and
@@ -93,6 +110,13 @@ struct Saver {
     done: Sender<List<Entry>>
     waker: Waker
     journal: Journal? = none
+    // The journal's folder, and how each region folder's chunks are saved (CAL-1040).
+    rescue: String = String()
+    contexts: Map<String, ChunkContext> = Map<String, ChunkContext>()
+    // The levels' chunk IO threads, which write no chunk ahead of the journal, and the game time
+    // they were last told its batches are on the disk up to (CAL-1040).
+    gates: List<ChunkGate> = List<ChunkGate>()
+    told: u64 = 0
     // Whether a save to a file the journal holds logged a failure since it opened: the journal
     // is then kept through full saves and stops, as it may hold what the file doesn't.
     failed: bool = false
@@ -117,7 +141,7 @@ impl Saver {
     // then each save written, in order. An open, a base and a clean end the batch before them.
     fn run_group(mut self, group: own Deque<Ask>) {
         var asks = group
-        var entries = List<(String, List<u8>)>()
+        var entries = List<(String, u64, List<u8>)>()
         var held = Deque<(Ask, bool)>()
         var tick: u64 = 0
         while let ask = asks.pop_first() {
@@ -125,7 +149,7 @@ impl Saver {
                 Ask.Live(save, t) => {
                     var journaled = false
                     if self.journal != none {
-                        if let e = self.entry(save) {
+                        if let e = self.entry(save, t) {
                             entries.push(e)
                             journaled = true
                         }
@@ -135,7 +159,7 @@ impl Saver {
                 },
                 Ask.Snapshot(t, saves) => {
                     for s in saves {
-                        if let e = self.entry(s) {
+                        if let e = self.entry(s, t) {
                             entries.push(e)
                         }
                     }
@@ -147,6 +171,7 @@ impl Saver {
                     entries = []
                     held = Deque<(Ask, bool)>()
                     var lines = List<Entry>()
+                    self.rescue = setup.folder.copy()
                     self.journal = some(Journal.open(setup, self.world.copy(), mut lines))
                     self.reply(lines)
                 },
@@ -171,6 +196,26 @@ impl Saver {
                     var reply = to
                     reply.send(true)
                 },
+                Ask.Gate(g) => {
+                    self.gates.push(g)
+                    self.reply([])
+                },
+                Ask.Context(key, context) => {
+                    self.contexts.insert(key, context)
+                    self.reply([])
+                },
+                Ask.Prune(t) => {
+                    self.flush(tick, entries, held)
+                    entries = []
+                    held = Deque<(Ask, bool)>()
+                    var lines = List<Entry>()
+                    if let j = self.journal.take() {
+                        var journal = j
+                        journal.prune(t, mut lines)
+                        self.journal = some(journal)
+                    }
+                    self.reply(lines)
+                },
                 Ask.Clean => {
                     self.flush(tick, entries, held)
                     entries = []
@@ -181,16 +226,32 @@ impl Saver {
                             journal.clean()
                             self.journal = some(journal)
                         }
+                        remove_journals(self.rescue.copy())
                     }
+                    // Nothing more is journaled: every chunk may be written.
+                    self.tell_gates(u64.wrap(-1i64))
                     self.reply([])
                 },
             }
         }
         self.flush(tick, entries, held)
+        self.tell_gates(tick)
+    }
+
+    // Tells each level's chunk IO thread the journal's batches are on the disk up to `tick`, once
+    // what came before it is written: called after a group's batch is synced (CAL-1040).
+    fn tell_gates(mut self, tick: u64) {
+        if tick <= self.told {
+            return
+        }
+        self.told = tick
+        for i in 0..self.gates.len() {
+            self.gates[i].durable(tick)
+        }
     }
 
     // The batch written to the journal, synced, then each save held for it written to its file.
-    fn flush(mut self, tick: u64, entries: own List<(String, List<u8>)>, held: own Deque<(Ask, bool)>) {
+    fn flush(mut self, tick: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool)>) {
         var journal_lines = List<Entry>()
         if not entries.is_empty() {
             if let j = self.journal.take() {
@@ -243,30 +304,50 @@ impl Saver {
             },
             Save.Progress(files, path, members) => files.save(path, members, mut lines),
             Save.Properties(p) => store_properties(p, mut lines),
+            Save.Chunk(_, _, _) => {},
+            Save.Entities(_, _, _) => {},
         }
     }
 
     // The journal's record of `save`: its file's path in the world's folder, and the bytes the
     // file's written with; `none` for server.properties, which isn't the world's, and for a file
     // outside the world's folder.
-    fn entry(self, save: Save) -> (String, List<u8>)? {
+    fn entry(self, save: Save, tick: u64) -> (String, u64, List<u8>)? {
         match save {
             Save.Player(id, _, data) => {
                 let key = inside(self.world, join(self.players.folder, "{id.to_string()}.dat")) else return none
-                return some((key, gzipped(data)))
+                return some((key, tick, gzipped(data)))
             },
             Save.Level(data) => {
                 var root = JavaHashMap<String, Tag>()
                 root.insert(String("Data"), data.copy())
-                return some((String("level.dat"), gzipped(Tag.Compound(root))))
+                return some((String("level.dat"), tick, gzipped(Tag.Compound(root))))
             },
-            Save.Data(id, data) => return saved_entry(self.world, join(self.world, "data"), id, data),
-            Save.DimensionData(dim, id, data) => return saved_entry(self.world, dimension_data(self.world, dim), id, data),
+            Save.Data(id, data) => return saved_entry(self.world, join(self.world, "data"), id, data, tick),
+            Save.DimensionData(dim, id, data) => return saved_entry(self.world, dimension_data(self.world, dim), id, data, tick),
             Save.Progress(files, file, members) => {
                 let key = inside(self.world, file) else return none
-                return some((key, files.text(members.copy()).to_bytes()))
+                return some((key, tick, files.text(members.copy()).to_bytes()))
             },
             Save.Properties(_) => return none,
+            // Encoded here, as the chunk workers encode a save, but without light (CAL-1040).
+            Save.Chunk(folder, pos, whole) => {
+                // One that can't be encoded is left to its saves too: nothing, which recovery skips.
+                var bytes = List<u8>()
+                if let w = whole {
+                    if self.contexts.contains(folder) {
+                        bytes = journal_bytes(self.contexts[folder].copy(), pos, w.copy()) ?? List<u8>()
+                    }
+                }
+                return some((spatial_key(folder, pos), tick, bytes))
+            },
+            Save.Entities(folder, pos, tag) => {
+                let bytes = match tag {
+                    some(t) => encode_tag(t, Compression.Deflate),
+                    none => List<u8>(),
+                }
+                return some((spatial_key(folder, pos), tick, bytes))
+            },
         }
     }
 }
@@ -277,7 +358,7 @@ fn dimension_data(world: String, dim: Identifier) -> String {
 }
 
 // The journal's record of saved data of the type `id` in `folder`, as `SavedFiles.save` writes it.
-fn saved_entry(world: String, folder: String, id: Identifier, data: Tag) -> (String, List<u8>)? {
+fn saved_entry(world: String, folder: String, id: Identifier, data: Tag, tick: u64) -> (String, u64, List<u8>)? {
     let file = match SavedFiles.at(folder).file(id) {
         ok(f) => f,
         err(_) => return none,
@@ -286,7 +367,7 @@ fn saved_entry(world: String, folder: String, id: Identifier, data: Tag) -> (Str
     var root = JavaHashMap<String, Tag>()
     root.insert(String("data"), data.copy())
     root.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
-    return some((key, gzipped(Tag.Compound(root))))
+    return some((key, tick, gzipped(Tag.Compound(root))))
 }
 
 // `file`'s path in the folder `world`, with `/` between its names, or `none` if it isn't in it.
@@ -360,6 +441,35 @@ impl Saving {
             return
         }
         self.to.send(Ask.Snapshot(tick, saves))
+        self.pending += 1
+    }
+
+    /// How the chunks of the region folder `key` are saved, for the journal's records of them
+    /// (CAL-1040).
+    pub fn context(mut self, key: own String, context: own ChunkContext) {
+        if not self.journaling {
+            return
+        }
+        self.to.send(Ask.Context(key, context))
+        self.pending += 1
+    }
+
+    /// A level's chunk IO thread, to be told after each batch how far the journal is on the disk, so
+    /// it writes no chunk ahead of it (CAL-1040).
+    pub fn gate(mut self, g: own ChunkGate) {
+        if not self.journaling {
+            return
+        }
+        self.to.send(Ask.Gate(g))
+        self.pending += 1
+    }
+
+    /// The chunks' records of `tick` and before let go of: the chunk threads have written them.
+    pub fn prune(mut self, tick: u64) {
+        if not self.journaling {
+            return
+        }
+        self.to.send(Ask.Prune(tick))
         self.pending += 1
     }
 

@@ -19,6 +19,7 @@ import std.thread.{Task}
 import std.time.{Timestamp}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, encode_tag}
+import storage.rescue.{Journal, JournalSetup, spatial_key}
 import world.pos.{ChunkPos}
 import worldgen.references.{chunk_key}
 
@@ -31,8 +32,15 @@ enum Ask {
     Read(ChunkPos)
     Recorded(Sender<List<(ChunkPos, Tag)>>)
     ReadNow(List<ChunkPos>, Sender<List<(ChunkPos, Tag)>>)
-    Write(ChunkPos, Tag?)
+    /// A chunk's NBT to write, or none to clear it, with the tick it was handed on, for the
+    /// rescue journal's log (CAL-1040).
+    Write(ChunkPos, Tag?, u64)
     Close
+    /// From now on, each batch written is first added to a rescue journal of its own, as `setup`
+    /// says, its chunks' keys in the folder given (CAL-1040).
+    Journal(JournalSetup, String)
+    /// The rescue journal's writes of the tick given and before let go of: they're on the disk.
+    Prune(u64)
     /// What it holds to write written, then `true` sent back, for a hot restart, whose new process
     /// reads the files next (CAL-909).
     Flush(Sender<bool>)
@@ -64,11 +72,16 @@ impl Task for EntityIoThread {
         var writes = List<(ChunkPos, List<u8>?)>()
         var pending = Set<i64>()
         var closed = false
+        // The rescue journal's log of what's written, the key of the folder's chunks in it, and
+        // the tick each write held was handed on (CAL-1040).
+        var wal: Journal? = none
+        var folder_key = String()
+        var ticks = List<u64>()
         loop {
             var got = asks.next()
             if got == none {
                 if not writes.is_empty() {
-                    write_out(mut storage, mut writes, mut pending, mut done, self.waker)
+                    write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
                     continue
                 }
                 got = asks.wait()
@@ -77,7 +90,7 @@ impl Task for EntityIoThread {
             match ask {
                 Ask.Read(pos) => {
                     if pending.contains(chunk_key(pos.x, pos.z)) {
-                        write_out(mut storage, mut writes, mut pending, mut done, self.waker)
+                        write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
                     }
                     var logged = List<Entry>()
                     let read = storage.read_chunk(pos, mut logged)
@@ -88,26 +101,26 @@ impl Task for EntityIoThread {
                 },
                 Ask.Recorded(to) => {
                     if not writes.is_empty() {
-                        write_out(mut storage, mut writes, mut pending, mut done, self.waker)
+                        write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
                     }
                     var reply = to
                     reply.send(recorded(mut storage))
                 },
                 Ask.ReadNow(chunks, to) => {
                     if not writes.is_empty() {
-                        write_out(mut storage, mut writes, mut pending, mut done, self.waker)
+                        write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
                     }
                     var reply = to
                     reply.send(recorded_of(mut storage, chunks))
                 },
                 Ask.Flush(to) => {
                     if not writes.is_empty() {
-                        write_out(mut storage, mut writes, mut pending, mut done, self.waker)
+                        write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
                     }
                     var reply = to
                     reply.send(true)
                 },
-                Ask.Write(pos, tag) => {
+                Ask.Write(pos, tag, tick) => {
                     if not closed {
                         let bytes: List<u8>? = match tag {
                             some(t) => some(encode_tag(t, self.compression)),
@@ -115,14 +128,36 @@ impl Task for EntityIoThread {
                         }
                         pending.insert(chunk_key(pos.x, pos.z))
                         writes.push((pos, bytes))
+                        ticks.push(tick)
                         if writes.len() >= WRITE_BATCH {
-                            write_out(mut storage, mut writes, mut pending, mut done, self.waker)
+                            write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
+                        }
+                    }
+                },
+                Ask.Journal(setup, key) => {
+                    var logged = List<Entry>()
+                    wal = some(Journal.open(setup, String(), mut logged))
+                    folder_key = key
+                    if not logged.is_empty() {
+                        done.send(EntityDone.Wrote(logged))
+                        self.waker.wake()
+                    }
+                },
+                Ask.Prune(tick) => {
+                    if let j = wal.take() {
+                        var journal = j
+                        var logged = List<Entry>()
+                        journal.prune(tick, mut logged)
+                        wal = some(journal)
+                        if not logged.is_empty() {
+                            done.send(EntityDone.Wrote(logged))
+                            self.waker.wake()
                         }
                     }
                 },
                 Ask.Close => {
                     if not writes.is_empty() {
-                        write_out(mut storage, mut writes, mut pending, mut done, self.waker)
+                        write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
                     }
                     var logged = List<Entry>()
                     match storage.close() {
@@ -201,8 +236,24 @@ fn has_records(t: Tag) -> bool {
 }
 
 // Writes the chunks held, each that fails logging vanilla's `Failed to store entity chunk` line.
-fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>, pending: mut Set<i64>, done: mut Sender<EntityDone>, waker: Waker) {
+fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>, pending: mut Set<i64>, done: mut Sender<EntityDone>, waker: Waker, wal: mut Journal?, folder_key: String, ticks: mut List<u64>) {
     var logged = List<Entry>()
+    // The rescue journal's log first, synced, so it's never older than the files (CAL-1040).
+    if let j = wal.take() {
+        var journal = j
+        var entries = List<(String, u64, List<u8>)>()
+        var most: u64 = 0
+        for i in 0..writes.len() {
+            let t = if i < ticks.len() { ticks[i] } else { 0 }
+            if t > most {
+                most = t
+            }
+            entries.push((spatial_key(folder_key, writes[i].0), t, writes[i].1.copy() ?? List<u8>()))
+        }
+        journal.add(most, entries, mut logged)
+        wal = some(journal)
+    }
+    ticks.clear()
     let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
     match storage.write(writes, now, mut logged) {
         ok => {},
@@ -283,8 +334,39 @@ impl EntityJobs {
 
     /// Writes `tag` as the chunk at `pos`, or clears it if it's `none`.
     pub fn write(mut self, pos: ChunkPos, tag: own Tag?) {
+        self.write_at(pos, tag, 0)
+    }
+
+    /// `write`, handed on the tick `tick`, which the rescue journal's log keeps (CAL-1040).
+    pub fn write_at(mut self, pos: ChunkPos, tag: own Tag?, tick: u64) {
         self.start()
-        self.to_asks.send(Ask.Write(pos, tag))
+        self.to_asks.send(Ask.Write(pos, tag, tick))
+    }
+
+    /// Logs each batch it writes to a rescue journal of its own first, as `setup` says, its
+    /// chunks' keys in the folder `key` (CAL-1040). It starts the thread.
+    pub fn journal(mut self, setup: own JournalSetup, key: own String) {
+        self.start()
+        self.to_asks.send(Ask.Journal(setup, key))
+    }
+
+    /// Lets the rescue journal's log go of the writes of `tick` and before (CAL-1040).
+    pub fn prune(mut self, tick: u64) {
+        if self.storage != none {
+            return
+        }
+        self.to_asks.send(Ask.Prune(tick))
+    }
+
+    /// Asks the thread, if it's started, to say once it's written all it holds, without waiting
+    /// (CAL-1040). `none` where it hasn't started.
+    pub fn flush_probe(mut self) -> Receiver<bool>? {
+        if self.storage != none {
+            return none
+        }
+        let reply = Receiver<bool>()
+        self.to_asks.send(Ask.Flush(reply.sender()))
+        return some(reply)
     }
 
     /// Every chunk saved in the folder with a point of interest in it, and its NBT, read on the

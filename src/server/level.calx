@@ -63,7 +63,7 @@ import random.source.{RandomSource}
 import random.taped.{TapedRandom}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, decorated_saved, gen_thread, generated, lit_as_saved, prepare, proto_of, saved_of, with_read_light}
+import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, decorated_saved, gen_thread, generated, lit_as_saved, prepare, proto_of, saved_of, with_read_light}
 import server.chunks.{Chunks, Next}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightService, LightThread}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
@@ -1042,6 +1042,11 @@ pub struct Level {
     // it last was, as `chunksToEagerlySave` and `nextChunkSaveTime` have them (CAL-145).
     eager: OpenHashSet<i64> = OpenHashSet<i64>()
     eager_order: Deque<i64> = Deque<i64>()
+    // With the rescue journal, the chunks changed in play since its last batch, in the order they
+    // changed first (CAL-1040).
+    journaling: bool = false
+    journal_dirty: OpenHashSet<i64> = OpenHashSet<i64>()
+    journal_order: Deque<i64> = Deque<i64>()
     next_save: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
     // Whether the chunks unsaved without a change in play are to be saved soon too (CAL-261).
     eager_all: bool = false
@@ -10240,6 +10245,10 @@ impl Level {
         }
         self.unsaved.insert(k)
         self.save_soon(k)
+        if self.journaling and not self.journal_dirty.contains(k) {
+            self.journal_dirty.insert(k)
+            self.journal_order.push_last(k)
+        }
     }
 
     /// The chunk at `pos`, handed to be saved, panicked as it was encoded, so it wasn't saved: one
@@ -10325,6 +10334,68 @@ impl Level {
             saved += 1
         }
         self.eager_order = left
+    }
+
+    /// Keeps the chunks changed in play for the rescue journal from now on (CAL-1040).
+    pub fn journal_chunks(mut self) {
+        self.journaling = true
+    }
+
+    /// The chunks changed in play since this was last asked, each as it is now, for the rescue
+    /// journal (CAL-1040), as `save_eagerly` would save it but changing nothing: none is marked
+    /// saved, and its points of interest and block entities waiting to be promoted are left. One
+    /// with block entities waiting, or that can't be held whole now, is given as none: the journal
+    /// leaves it to its saves from then on.
+    pub fn journal_snapshots(mut self) -> List<(ChunkPos, Whole?)> {
+        var out = List<(ChunkPos, Whole?)>()
+        while let k = self.journal_order.pop_first() {
+            if not self.saves_whole(k) {
+                // Gone, or not held whole: what was saved of it is what it is.
+                self.journal_dirty.remove(k)
+                continue
+            }
+            // One with block entities waiting to be promoted, or that can't be snapshotted now, is
+            // left to its saves, as without the journal, and the journal told so, so an older record
+            // of it isn't put back: keeping it would hold its eager save too.
+            if not self.waiting_places(k).is_empty() {
+                self.journal_dirty.remove(k)
+                out.push((unpacked(k), none))
+                continue
+            }
+            let whole = self.snapshot(k) else {
+                self.journal_dirty.remove(k)
+                out.push((unpacked(k), none))
+                continue
+            }
+            self.journal_dirty.remove(k)
+            out.push((unpacked(k), some(whole)))
+        }
+        return out
+    }
+
+    /// How this level's chunks are saved, for the rescue journal (CAL-1040).
+    pub fn chunks_saved_with(self) -> ChunkContext? {
+        let jobs = self.jobs else return none
+        return some(jobs.saved_with())
+    }
+
+    /// Has the chunk IO thread write no chunk ahead of the rescue journal, and what the journal's
+    /// saver tells it with (CAL-1040).
+    pub fn chunk_gate(mut self) -> ChunkGate? {
+        let held = self.jobs.take() else return none
+        var jobs = held
+        let g = jobs.gate()
+        self.jobs = some(jobs)
+        return some(g)
+    }
+
+    /// Asks the chunk thread to say when it's written all it's been handed (CAL-1040).
+    pub fn chunk_flush_probe(mut self) -> Receiver<bool>? {
+        let held = self.jobs.take() else return none
+        var jobs = held
+        let probe = jobs.flush_probe()
+        self.jobs = some(jobs)
+        return probe
     }
 
     // The chunk at `k` as it's saved now it's held whole, with its rest as it is: its block
