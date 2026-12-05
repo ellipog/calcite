@@ -810,8 +810,10 @@ public final class Agent {
 
     // How long the wait for the levels' chunk work to settle goes on at most, so a server whose
     // work never ends still ticks (CAL-541); once a wait's reached it, the rest wait 50 ms at most,
-    // so a session doesn't take that long a tick.
-    private static final long SETTLE_CAP_NANOS = 5_000_000_000L;
+    // so a session doesn't take that long a tick. 15 s, under the bot's 20 s for a step: with the
+    // rig's batches filling the machine, `chunk-spawns`' worldgen after its teleport took over the
+    // 5 s it was, and its chunks came to tick a tick late (CAL-1028).
+    private static final long SETTLE_CAP_NANOS = 15_000_000_000L;
     private static final long SETTLE_CAPPED_NANOS = 50_000_000L;
 
     // Whether a wait's reached the cap, which is told once.
