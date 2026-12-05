@@ -61,13 +61,17 @@ import server.chat.{MessageBody, key_payload, signed_payload}
 import std.bytes.{base64}
 import std.cli.{cli}
 import std.crypto.{RsaKey, RsaPublicKey, random_bytes}
-import std.env.{os}
+import std.env.{os, variable}
 import std.fs.{Kind, absolute, exists, make_dir_all, metadata, read, read_text, remove_dir_all, walk, write_text}
 import std.hash.{Algorithm}
 import std.net.{Conn, Event, Net}
 import std.path
 import std.process.{Child, Command, Stdio}
 import std.thread.{Task}
+// The crash guard's phases' (CAL-1038).
+import protocol.login.{ClientboundLoginDisconnect}
+import protocol.status.{ClientboundStatusResponse, ServerboundStatusRequest}
+import std.fs.{list, remove_file}
 import std.time.{Instant, Timestamp}
 import storage.world.{read_gzipped}
 import std.process.{exit}
@@ -432,7 +436,7 @@ impl Player {
                         self.send(net, packet(ServerboundClientInformation { information: info }, State.Configuration))
                         self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.3" }] }, State.Configuration))
                     } else if name == "login_disconnect" {
-                        self.kicked = some(String("turned away at login"))
+                        self.kicked = some("turned away at login: {ClientboundLoginDisconnect.read(mut r)!.reason_json}")
                     }
                 },
                 State.Configuration => {
@@ -838,6 +842,8 @@ fn script(file: String, body: str) {
 struct Args {
     /// A server already built, instead of building one.
     server: String?
+    /// Only the crash guard's phases, `crash`.
+    only: String?
 }
 
 // The rollback server's port.
@@ -926,10 +932,13 @@ pub fn main() {
     let services = Services { net: web, port: web_port, certificate: base64(mojang.public_der()) }
     let discovery = services.url("/discovery")
     _ = unsafe { Thread.spawn(services) }
-    main_server(program.copy(), discovery.copy(), dir.copy(), mojang)
-    rollback_server(program.copy(), discovery.copy(), dir.copy())
-    pid_one(program, discovery, dir)
-    println("same: players stay connected across a hot restart")
+    if args.only != some(String("crash")) {
+        main_server(program.copy(), discovery.copy(), dir.copy(), mojang)
+        rollback_server(program.copy(), discovery.copy(), dir.copy())
+        pid_one(program.copy(), discovery.copy(), dir.copy())
+    }
+    crash_server(program, discovery, dir)
+    println("same: players stay connected across a hot restart, and a crash comes back by itself")
 }
 
 // The main server: two players, Alice and Bob, through restarts of every kind.
@@ -1542,4 +1551,248 @@ fn pid_one(program: String, discovery: String, dir: String) {
         die("hot_restart: PID 1 ended with {status} after SIGTERM")
     }
     println("pid1: as PID 1, a restart of {took} ms, 25 s of it the save, left Erin at most {gap} ms without a packet, and SIGTERM to PID 1 at once after the restart stopped the server, PID 1 ending with status 0")
+}
+
+// The crash guard's server's port (CAL-1038): 6 past `HOT_RESTART_PORT`, 25645 where it isn't set, past
+// the other servers' ports, so two checks on other bases don't share it.
+fn crash_port() -> u16 {
+    let base = u16.try_from(i32.parse(variable(String("HOT_RESTART_PORT")) ?? String()) ?? 25645) ?? 25645
+    return base + 6
+}
+
+// calcite.properties for the crash guard's server, with the settings `extra`.
+fn crash_settings(world: String, extra: str) {
+    put(path.join(world, "calcite.properties"), "console-dashboard=off\nconsole-style=vanilla\n{extra}")
+}
+
+// Starts the server `program` in `world` as `start_server` does, with the crash rig's
+// directives on: `crash-test-now.txt` and `crash-test-always.txt` say how it's to fail.
+fn start_crash_server(program: String, world: String, discovery: String) -> Child {
+    return match Command.new(program.copy()).args(["-Dminecraft.api.discovery.host={discovery}", "--crash-test", "files"]).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+        ok(c) => c,
+        err(e) => die("hot_restart: starting the crash guard's server: {e}"),
+    }
+}
+
+// The names in `world`'s crash-reports folder.
+fn reports(world: String) -> List<String> {
+    return match list(path.join(world, "crash-reports")) {
+        ok(n) => n,
+        err(_) => List<String>(),
+    }
+}
+
+// The one server crash report in `world` that isn't among `before`, read.
+fn new_report(world: String, before: List<String>) -> String ! String {
+    var found = List<String>()
+    for name in reports(world.copy()) {
+        if not before.contains(name) and name.ends_with("-server.txt") {
+            found.push(name.copy())
+        }
+    }
+    if found.len() != 1 {
+        fail "{found.len()} new crash reports, not one: {found.join(", ")}"
+    }
+    return match read_text(path.join(world, "crash-reports/{found[0]}")) {
+        ok(some(t)) => t,
+        _ => fail "crash-reports/{found[0]} doesn't read",
+    }
+}
+
+// The server list's status of what listens on `port`, as a client asks for it: its JSON.
+fn status_of(port: u16) -> String? {
+    let net = Net.new()!
+    let conn = match net.connect("127.0.0.1", port) {
+        ok(c) => c,
+        err(_) => {
+            net.free()
+            return none
+        },
+    }
+    var codec = Codec.new()
+    net.write(conn, codec.encode(packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Status }, State.Handshake))!)
+    net.write(conn, codec.encode(packet(ServerboundStatusRequest {}, State.Status))!)
+    let began = unsafe { Instant.now() }
+    var events = List<Event>()
+    while ms_since(began) < 5000 {
+        net.poll(20, mut events)
+        for e in events {
+            if e == Event.Received(conn) {
+                _ = codec.read_from(net, conn)
+            }
+        }
+        if let ok(some(body)) = codec.next() {
+            var r = Reader.new(body)
+            _ = r.varint()!
+            let json = match ClientboundStatusResponse.read(mut r) {
+                ok(p) => some(p.json),
+                err(_) => none,
+            }
+            net.free()
+            return json
+        }
+    }
+    net.free()
+    return none
+}
+
+// The crash guard (CAL-1038): the process started is a supervisor that runs the server as a
+// process of its own. A panic, an abort, a kill -9 and a hang of the server each bring it back
+// by itself, with a crash report in vanilla's layout that says what happened, and Gina, whom each
+// crash disconnects, joins it again. `stop` ends the supervisor with status 0. Then a server that
+// panics as soon as it ticks, each time: after 3 crashes the supervisor leaves it stopped, writes
+// the list of reports, and answers the server list and a login with why; SIGUSR2 starts it
+// again, and SIGTERM, once it's stopped again, ends the supervisor with status 1.
+fn crash_server(program: String, discovery: String, dir: String) {
+    let world = path.join(dir, "world-crash")
+    prepare(world.copy(), Props { port: crash_port() })
+    crash_settings(world.copy(), "crash-loop-limit=10\ncrash-hang-seconds=4\ncrash-messages=true\ncrash-message-back=Back after a crash, check\n")
+    var k = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    k.expect("Done (")
+    let supervisor = k.server.id()
+    var who = k.connect("Gina", false)
+    k.expect("Gina joined the game")
+    // The details a crash report has come every 5 seconds.
+    k.pump(5500)
+    k.all_in("as she joined")
+    for kind in ["panic", "abort", "kill", "hang"] {
+        let pid = first_child(supervisor) ?? k.abort(String("the supervisor runs no server"))
+        let before = reports(world.copy())
+        let from = k.lines.len()
+        let began = k.now()
+        if kind == "kill" {
+            if let err(e) = Command.new(String("kill")).args([String("-KILL"), "{pid}"]).run() {
+                k.abort("couldn't kill -9 the server: {e}")
+            }
+        } else {
+            put(path.join(world.copy(), "crash-test-now.txt"), "{kind}\n")
+        }
+        k.expect_since(from, "This crash report has been saved to")
+        k.expect_since(from, "Starting the server again")
+        k.expect_since(from, "Done (")
+        let back = k.now() - began
+        k.expect_since(from, "so it was started again")
+        if first_child(supervisor) == some(pid) {
+            k.abort("the server's process {pid} is still the supervisor's after the {kind}")
+        }
+        let report = match new_report(world.copy(), before) {
+            ok(t) => t,
+            err(e) => k.abort("after the {kind}: {e}"),
+        }
+        var wanted: List<String> = ["Process ID: {pid}", String("Player Count: 1 / 20"), String("-- System Details --"), String("Minecraft Version: "), String("---- Minecraft Crash Report ----")]
+        if kind == "panic" {
+            wanted.extend([String("Description: Exception in server tick loop"), String("calx.Panic: the check's panic"), String("-- Head --\nThread: Server thread\nStacktrace:\n\tat server.restart."), String("Panic location: "), String("restart.calx:")])
+        } else if kind == "abort" {
+            wanted.extend([String("Description: Server process died"), String("SIGABRT (6)")])
+        } else if kind == "kill" {
+            wanted.extend([String("Description: Server process died"), String("SIGKILL (9)")])
+        } else {
+            wanted.extend([String("Description: Watching Server"), String("calx.Hang: no tick for 4 seconds")])
+        }
+        for w in wanted {
+            if not report.contains(w) {
+                k.abort("the {kind}'s crash report hasn't `{w}`:\n{report}")
+            }
+        }
+        // Gina was disconnected by the crash, and joins the new server.
+        k.pump(500)
+        if not k.players[who].closed and k.players[who].kicked == none {
+            k.abort("Gina's connection outlived the {kind}")
+        }
+        k.players[who].gone = true
+        who = k.connect("Gina", false)
+        k.expect_since(from, "Gina joined the game")
+        k.pump(5500)
+        k.all_in("as she joined again")
+        // `crash-messages`, on till the hang, tells her in chat in its own words; off, nothing.
+        var notified = false
+        for s in k.players[who].system {
+            if s.contains("Back after a crash, check") {
+                notified = true
+            }
+        }
+        if notified != (kind != "hang") {
+            k.abort("Gina was told of the crash restart: {notified}, after the {kind}")
+        }
+        println("crash, {kind}: the server came back by itself {back} ms after it, with a crash report that says so, and Gina joined it again, told of it in chat: {notified}")
+        if kind == "kill" {
+            crash_settings(world.copy(), "crash-loop-limit=10\ncrash-hang-seconds=4\n")
+        }
+    }
+    k.enter(String("stop"))
+    let ended = k.server.wait()
+    if not ended.status.success() {
+        die("hot_restart: the supervisor ended with {ended.status} after `stop`")
+    }
+    println("crash, stop: the supervisor ended with status 0")
+
+    // A server that panics as soon as it ticks, each time it starts: 3 crashes, the default, and
+    // it's left stopped.
+    crash_settings(world.copy(), "crash-loop-message=Down after \{count\} crashes in \{minutes\} minutes, check.\n")
+    let always = path.join(world.copy(), "crash-test-always.txt")
+    put(always.copy(), String("panic\n"))
+    let before_loop = reports(world.copy())
+    var l = Check { net: Net.new()!, slow_net: Net.new()!, port: crash_port(), server: start_crash_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    l.expect("The server's port answers with why")
+    if l.count("This crash report has been saved to") != 3 {
+        l.abort("the supervisor stopped after {l.count("This crash report has been saved to")} crashes, not 3")
+    }
+    let said = status_of(crash_port()) ?? l.abort(String("the stopped server's port didn't answer the server list"))
+    if not said.contains("Down after 3 crashes in 10 minutes, check.") {
+        l.abort("the server list was told {said}")
+    }
+    let ivy = l.connect("Ivy", false)
+    l.until_gone(ivy)
+    let told = l.players[ivy].kicked.copy() ?? String()
+    if not told.contains("Down after 3 crashes in 10 minutes, check.") {
+        l.abort("Ivy's login was told {told}")
+    }
+    l.players[ivy].gone = true
+    var listed = String()
+    for name in reports(world.copy()) {
+        if name.starts_with("crash-loop-") and not before_loop.contains(name) {
+            listed = match read_text(path.join(world.copy(), "crash-reports/{name}")) {
+                ok(some(t)) => t,
+                _ => String(),
+            }
+        }
+    }
+    if listed.split("-server.txt").len() != 4 {
+        l.abort("the crash loop's list doesn't name 3 reports:\n{listed}")
+    }
+    println("crash loop: 3 crashes and the supervisor left the server stopped, wrote the list, and told the server list and Ivy's login why")
+
+    // SIGUSR2 starts it again.
+    match remove_file(always.copy()) {
+        ok => {},
+        err(e) => l.abort("couldn't remove {always}: {e}"),
+    }
+    let from = l.lines.len()
+    if let err(e) = l.server.signal(usr2()) {
+        l.abort("couldn't send the supervisor SIGUSR2: {e}")
+    }
+    l.expect_since(from, "Done (")
+    let jan = l.connect("Jan", false)
+    l.expect_since(from, "Jan joined the game")
+    l.pump(1500)
+    l.all_in("as he joined")
+    l.players[jan].gone = true
+    println("crash loop, SIGUSR2: the server started again, and Jan joined it")
+
+    // Left stopped again, then SIGTERM: the supervisor ends with status 1.
+    put(always.copy(), String("exit\n"))
+    let from2 = l.lines.len()
+    l.expect_since(from2, "The server's port answers with why")
+    match remove_file(always.copy()) {
+        ok => {},
+        err(_) => {},
+    }
+    if let err(e) = l.server.signal(15) {
+        l.abort("couldn't send the supervisor SIGTERM: {e}")
+    }
+    let status = l.server.wait_timeout(30000) ?? l.abort(String("the stopped supervisor didn't end on SIGTERM"))
+    if status.code != some(1) {
+        die("hot_restart: the stopped supervisor ended with {status} on SIGTERM, not status 1")
+    }
+    println("crash loop, SIGTERM: stopped again after 3 exits, the supervisor ended with status 1")
 }

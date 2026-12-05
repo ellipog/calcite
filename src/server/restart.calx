@@ -132,7 +132,31 @@ pub struct Restarter {
     // has gone, and whether it has.
     console_due: String? = none
     old_gone: bool = false
+    // Where a supervisor started this server, `--gated` (CAL-1038): the holder's channel is the
+    // supervisor's, which is told this process's ID, its ticks, its crash report's details and
+    // when it stops. `report_before` and `report_after` are the report's details that don't
+    // change as it runs, `Player Count` between them.
+    gated: bool = false
+    pid: u32 = 0
+    last_beat: Instant? = none
+    last_details: Instant? = none
+    told_stopping: bool = false
+    report_before: List<(String, String)> = List<(String, String)>()
+    report_after: List<(String, String)> = List<(String, String)>()
+    // `--crash-test files`, the crash rig's: `crash-test-now.txt`, read and removed, or
+    // `crash-test-always.txt`, read and kept, each second, says how this process is to fail.
+    crash_testing: bool = false
+    crash_test_at: Instant? = none
 }
+
+/// How often a server a supervisor started tells it it's ticking, in milliseconds, and its crash
+/// report's details (CAL-1038).
+const BEAT_MS: u64 = 1000
+const DETAILS_MS: u64 = 5000
+
+/// How long, in seconds, a server a supervisor started says a restart may keep it from ticking:
+/// the save's 30 seconds, the new program's 25 to say it's ready and its 60 to say it's running.
+const RESTART_BUSY_S: i64 = 150
 
 /// The program a server restarts into by default: `given`, the `--program` a hot restart passes
 /// on, else the path it was started as, made whole on the folder it runs in, or found on PATH
@@ -165,9 +189,12 @@ impl Restarter {
         var i: usize = 0
         while i < arguments.len() {
             let a = arguments[i].copy()
-            if a == "--handoff" or a == "--holder" or a == "--program" {
+            if a == "--handoff" or a == "--holder" or a == "--program" or a == "--gated" or a == "--after-crash" {
                 i += 2
                 continue
+            }
+            if a == "--crash-test" and i + 1 < arguments.len() and arguments[i + 1] == "files" {
+                r.crash_testing = true
             }
             if a == "--hot-test-once" {
                 if i + 1 < arguments.len() {
@@ -291,6 +318,111 @@ impl Restarter {
         _ = net.drain(2000)
     }
 
+    /// This server was started by a supervisor (`--gated`, CAL-1038), whose channel is the
+    /// holder's: it's this process `pid`, and its crash report's details that don't change are
+    /// `before` and `after`, `Player Count` between them, as the watchdog's are.
+    pub fn gated_as(mut self, pid: u32, before: List<(String, String)>, after: List<(String, String)>) {
+        self.gated = true
+        self.pid = pid
+        self.report_before = before.copy()
+        self.report_after = after.copy()
+    }
+
+    // A line to the supervisor, where a supervisor started this server.
+    fn tell(self, net: Net, line: String) {
+        if not self.gated {
+            return
+        }
+        let c = self.holder_conn else return
+        net.write(c, "{line}\n".to_bytes())
+    }
+
+    /// A tick ran: the supervisor is told, at most once a second, with this process's ID and the
+    /// players in play, which its hang guard watches; and every 5 seconds what a crash report
+    /// would say of the server, as the watchdog is told (CAL-1038).
+    pub fn beat(mut self, net: Net, network: Network) {
+        if not self.gated {
+            return
+        }
+        let now = unsafe { Instant.now() }
+        if let at = self.last_beat {
+            if now.nanos_since(at) / 1000000 < BEAT_MS {
+                return
+            }
+        }
+        self.last_beat = some(now)
+        self.tell(net, "beat {self.pid} {network.players_online()}")
+        net.flush()
+        if let at = self.last_details {
+            if now.nanos_since(at) / 1000000 < DETAILS_MS {
+                return
+            }
+        }
+        self.last_details = some(now)
+        let (players, speed, packs) = network.watchdog_details()
+        var line = String("details")
+        var pairs: List<(String, String)> = [(String("Server Running"), String("true"))]
+        for (k, v) in self.report_before {
+            pairs.push((k.copy(), if k == "Player Count" { players.copy() } else { v.copy() }))
+        }
+        for (k, v) in self.report_after {
+            pairs.push((k.copy(), if k == "Active Data Packs" and packs != none { packs.copy() ?? String() } else { v.copy() }))
+        }
+        pairs.push((String("Random tick rate"), speed.copy()))
+        for (k, v) in pairs {
+            line.push_str("\u{1E}{detail_part(k)}\u{1F}{detail_part(v)}")
+        }
+        self.tell(net, line)
+    }
+
+    /// The server's stopping, as `stop` or a signal asked: the supervisor is told once, so it
+    /// doesn't start it again as it ends (CAL-1038).
+    pub fn stopping(mut self, net: Net) {
+        if self.told_stopping {
+            return
+        }
+        self.told_stopping = true
+        self.tell(net, String("stopping"))
+        net.flush()
+    }
+
+    /// The crash rig's directive, each second, where `--crash-test files` asks: `panic`, `abort`,
+    /// `exit` or `hang`, from `crash-test-now.txt`, which is removed as it's read, or from
+    /// `crash-test-always.txt`, which stays, so each new process fails the same (CAL-1038).
+    pub fn crash_test(mut self, out: mut Log) {
+        if not self.crash_testing {
+            return
+        }
+        let now = unsafe { Instant.now() }
+        if let at = self.crash_test_at {
+            if now.nanos_since(at) / 1000000 < 1000 {
+                return
+            }
+        }
+        self.crash_test_at = some(now)
+        var kind = String()
+        if let ok(some(t)) = read_text(String("crash-test-now.txt")) {
+            kind = t.trim()
+            match remove_file(String("crash-test-now.txt")) {
+                ok => {},
+                err(_) => {},
+            }
+        } else if let ok(some(t)) = read_text(String("crash-test-always.txt")) {
+            kind = t.trim()
+        }
+        if kind.is_empty() {
+            return
+        }
+        if kind == "hang" {
+            say(mut out, Level.Warn, String("The check hangs the server thread now"))
+            out.flush()
+            loop {
+                unsafe { thread.sleep(1000000000) }
+            }
+        }
+        die_for_check(kind, mut out)
+    }
+
     /// In a program a restart started, once it has taken over at `at`: the control channel the
     /// old server waits on for `running`.
     pub fn took_over_with(mut self, control: own Control, at: Instant) {
@@ -392,6 +524,10 @@ impl Restarter {
             }
         }
         let ready_ms = i64(config.restart_timeout) * 1000
+        // A supervisor's hang guard waits out the restart: the new process's ticks, or this one's
+        // again, tell it the server's back (CAL-1038).
+        self.tell(net, "busy {RESTART_BUSY_S}")
+        net.flush()
         let frozen_ms = unsafe { Timestamp.now() }.unix_ms
         let frozen = unsafe { Instant.now() }
         say(mut out, Level.Info, "Restarting into {program}")
@@ -466,8 +602,10 @@ impl Restarter {
         for d in theirs_once {
             command = command.args([String("--hot-test-once"), d.copy()])
         }
+        // A supervisor's channel is the holder's, and the new program is told it's a supervisor's,
+        // so it tells it of its ticks in turn (CAL-1038).
         if holder_child >= 0 {
-            command = command.arg(String("--holder")).arg("{holder_child}").pass(holder_child)
+            command = command.arg(String(if self.gated { "--gated" } else { "--holder" })).arg("{holder_child}").pass(holder_child)
         }
         if listener >= 0 {
             command = command.pass(listener)
@@ -907,6 +1045,12 @@ impl Restarter {
         }
         return taken
     }
+}
+
+// A crash report detail's name or value as a `details` line to the supervisor carries it: on
+// one line, without the separators, 0x1E before each detail and 0x1F between its name and value.
+fn detail_part(text: String) -> String {
+    return text.replace("\n", " ").replace("\r", " ").replace("\u{1F}", " ").replace("\u{1E}", " ")
 }
 
 // Logs a line on the server thread.

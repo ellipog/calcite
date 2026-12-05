@@ -86,6 +86,7 @@ import server.handoff.{hold}
 import server.commands.{RestartAsk}
 import server.status.{ServerStatus, check_icon}
 import server.crash.{CrashReport, ReportKind, crash_file}
+import server.supervisor.{supervise, supervises}
 import server.watchdog.{Watch, Watchdog}
 import server.text_filter.{TextFilter, from_config as text_filter_of}
 import std.crypto.{RsaKey}
@@ -1350,6 +1351,11 @@ fn main() ! String {
         println(checked.summary())
         exit(if checked.clean() { 0 } else { 1 })
     }
+    // With `crash-guard`, the process started supervises the server, which it starts as a
+    // process of its own and starts again after a crash (CAL-1038).
+    if supervises(arguments) {
+        supervise(program_path(none), args())
+    }
     let replaying = flag(arguments, "--replay")
     // A hot restart's new process goes on in the old server's latest.log, which it doesn't archive
     // as a start archives one left from before: one run to the players is one log, and a new
@@ -1444,7 +1450,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             return
         },
     }
-    if let path = pid_path {
+    // A supervisor's server leaves it to the supervisor, the process that stays (CAL-1038).
+    if let path = if flag(arguments, "--gated") == none { pid_path } else { none } {
         let pid = own_pid() else {
             out.log("ServerMain", Level.Error, "Failed to start the minecraft server\njava.lang.UnsupportedOperationException: the process's ID isn't known")
             return
@@ -1527,6 +1534,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             return
         },
     }
+    // A server its supervisor started again after a crash says so first (CAL-1038).
+    if let report = flag(arguments, "--after-crash") {
+        out.write("ServerMain", Level.Warn, "The server crashed, so it was started again. The crash report is at {report}", Look.Words("Started again after a crash. The crash report is at {report}"))
+    }
     let had_config = is_file("calcite.properties")
     let config = calcite_config(mut out) else return
     if not had_config and is_file("calcite.properties") {
@@ -1542,7 +1553,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // when replaying, with no network.
     let start = unsafe { Instant.now() }
     // What a hot restart needs, and in a program one started, its handoff (CAL-909).
-    let holder_fd = i64.parse(flag(arguments, "--holder") ?? String("-1")) ?? -1
+    // A supervisor's channel is the holder's (CAL-1038).
+    let gated_fd = i64.parse(flag(arguments, "--gated") ?? String("-1")) ?? -1
+    let holder_fd = if gated_fd >= 0 { gated_fd } else { i64.parse(flag(arguments, "--holder") ?? String("-1")) ?? -1 }
     var restarter = Restarter.new(program_path(flag(arguments, "--program")), args(), holder_fd)
     var adoption: Adoption? = none
     var net: Net? = none
@@ -2309,6 +2322,15 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // The watchdog, as `initServer` starts it last where `max-tick-time` is more than 0
     // (CAL-507).
     var watching: Sender<Watch>? = none
+    // A supervisor is told what a crash report says of the server as the watchdog is (CAL-1038).
+    if gated_fd >= 0 {
+        restarter.gated_as(u32.wrap(own_pid() ?? 0), before_players.copy(), after_players.copy())
+        // With `crash-messages`, players who join in the next 2 minutes are told the server was
+        // started again after a crash.
+        if config.crash_messages and flag(arguments, "--after-crash") != none {
+            network.notice_after_crash(Component.literal(config.crash_message_back.copy()), unsafe { Timestamp.now() }.unix_ms + 120000)
+        }
+    }
     if props.max_tick_time > 0 {
         let watch = Receiver<Watch>()
         watching = some(watch.sender())
@@ -2579,12 +2601,14 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
     var watch = watchdog
     var next_details: u64 = 0
     loop {
-        // A stopping server's watchdog ends, as vanilla's does once the server isn't running.
+        // A stopping server's watchdog ends, as vanilla's does once the server isn't running, and
+        // its supervisor's told, so it doesn't start it again (CAL-1038).
         if network.stopping() {
             if let w = watch.take() {
                 var s = w
                 s.send(Watch.Stop)
             }
+            restarter.stopping(net)
         }
         let before = unsafe { Instant.now() }.nanos_since(start)
         let until = if network.stopping() { deadline } else { next }
@@ -2731,6 +2755,10 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     network.end_tick_work(done)
                 }
                 ticked = true
+                // The supervisor's hang guard hears the server ticks (CAL-1038), and the crash
+                // rig's directives are read.
+                restarter.beat(net, network)
+                restarter.crash_test(mut out)
                 // A stop typed into the console stops the server in the tick that runs it (D432).
                 if network.stopping() {
                     deadline = now + DRAIN_NS

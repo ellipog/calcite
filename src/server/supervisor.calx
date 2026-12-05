@@ -1,0 +1,1100 @@
+/// The supervisor (CAL-1038): with `crash-guard` on, on Linux and macOS, the process started is
+/// a supervisor that keeps the server's process ID, so PID 1 in a container, a service manager
+/// and a terminal go on waiting on it, and runs the server as a process of its own, `calcite
+/// --gated FD`, with the same arguments. Vanilla has nothing of the kind: a crash ends it.
+///
+/// - **The channel.** FD is one end of a socket pair, which is the server's holder's channel
+///   (`server.handoff`): the supervisor passes SIGTERM, SIGINT, SIGHUP, SIGUSR1 and SIGUSR2 on
+///   over it, as the holder does, and the server tells it, a line each, `beat PID PLAYERS` at
+///   most once a second as it ticks, `details` every 5 seconds with what a crash report says of
+///   it, `busy SECONDS` before a restart, `stopping` as it stops and `exit CODE` as it ends. A hot
+///   restart's new process inherits the channel, so the supervisor is the holder, and the server
+///   it watches is whichever said `beat` last. The channel closes once every server is gone.
+/// - **Standard error** is the other end of a second pair, which every server inherits: the
+///   supervisor writes what comes on to its own standard error, line by line, and keeps the last
+///   256 KB, which a crash report reads the panic from. Standard input and output are the
+///   supervisor's, so the console works as it would.
+/// - **A clean end.** A server that said `exit CODE` stopped: the supervisor ends with that code.
+///   One that ended before it ticked, without a panic or a signal, as one whose world wouldn't
+///   load or whose EULA isn't agreed to does, ends it with the server's code.
+/// - **A crash** is any other end. The supervisor writes a crash report in vanilla's layout to
+///   `crash-reports/`: the Calx panic's message and trace from what the server wrote last, as
+///   Java's exception and `\tat` lines, or the signal that killed it, with the details the server
+///   last sent; a report the server wrote itself, as its watchdog does, is used instead. Then it
+///   starts the server again, `--after-crash REPORT`, unless it was asked to stop.
+/// - **The crash-loop guard.** After `crash-loop-limit` crashes in `crash-loop-minutes` it starts
+///   no more: it writes `crash-reports/crash-loop-TIME.txt`, listens on the server's port, and
+///   answers the server list and each login with why. SIGUSR2 tries again; SIGTERM, SIGINT and
+///   SIGHUP end it with status 1.
+/// - **The hang guard.** A server with players in play that hasn't said `beat` for
+///   `crash-hang-seconds`, and isn't `busy`, is sent SIGQUIT, for its core dump, then SIGKILL
+///   two seconds later, and crashed: its report is "Watching Server", as the watchdog's is.
+///
+/// Players are disconnected by a crash, as the server's sockets go with it. The gate (A6) keeps
+/// them: it's this process, holding the listener and the connections too.
+module server.supervisor
+
+import chat.component.{Component}
+import java.properties.{Properties}
+import protocol.frame.{FrameReader, frame}
+import protocol.handshake.{ClientIntent, HandshakeIn}
+import protocol.login.{ClientboundLoginDisconnect}
+import protocol.state.{State}
+import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, StatusIn}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import server.config.{CalciteConfig}
+import server.crash.{CrashReport, ReportKind, crash_file, file_time}
+import server.handoff.{signal_line}
+import server.log.{Entry, Level, Log, Look, Style}
+import server.options.{parse, split}
+import server.properties.{ServerProperties, load}
+import server.status.{ServerStatus}
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{absolute, is_file, list, make_dir_all, metadata, read_text, write}
+import std.net.{Conn, Event, Net, close_socket}
+import std.process.{Child, Command, Status, exit, processors, reap}
+import std.signal.{Signal, handle, take}
+import std.text.utf8.{decode_lossy}
+import std.thread
+import std.time.{Instant, Timestamp}
+
+/// The thread name the supervisor's lines are logged under.
+const THREAD: str = "Server Supervisor"
+
+/// How much of what the server wrote to standard error is kept for a crash report.
+const TAIL_BYTES: usize = 262144
+
+/// The status a Calx program exits with after a panic.
+const PANIC_STATUS: i32 = 101
+
+/// How long after SIGQUIT a hung server is sent SIGKILL.
+const QUIT_MS: u64 = 2000
+
+/// How long after SIGQUIT a hung server writing its core dump is let write it before SIGKILL.
+const DUMP_MS: u64 = 60000
+
+/// How long a parked supervisor waits for a client it answered to close its connection.
+const LINGER_MS: u64 = 5000
+
+/// The most connections a parked supervisor answers at once.
+const MOST_PARKED: usize = 64
+
+/// Whether this start is the supervisor's: `crash-guard` on in calcite.properties, which a
+/// server that has none has on, on Linux or macOS, and not a server a supervisor or a hot
+/// restart started, the holder, a replay or a world check. `calcite` holds Calcite's own options.
+pub fn supervises(calcite: List<String>) -> bool {
+    if os() != "linux" and os() != "macos" {
+        return false
+    }
+    for a in calcite {
+        if a == "--replay" or a == "--hold" or a == "--holder" or a == "--handoff" or a == "--gated" or a == "--check-world" {
+            return false
+        }
+    }
+    return settings().crash_guard
+}
+
+// calcite.properties as it is now, every setting at its default where there's none or it can't
+// be read: the server that starts says what's wrong with it.
+fn settings() -> CalciteConfig {
+    var problem: Entry? = none
+    return match load(String("calcite.properties"), mut problem) {
+        ok(p) => CalciteConfig.from(p),
+        err(_) => CalciteConfig.defaults(),
+    }
+}
+
+/// Runs the supervisor, which starts `program` with the command line `all` this program was
+/// started with, till the server stops, or it's told to end while parked. It never returns.
+pub fn supervise(program: String, all: List<String>) -> never {
+    handle()
+    handle([Signal.User1, Signal.User2])
+    let net = match Net.new() {
+        ok(n) => n,
+        err(e) => {
+            eprintln("The crash guard couldn't start: {e}")
+            exit(1)
+        },
+    }
+    var out = Log.console()
+    let config = settings()
+    if config.console_style == "calcite" {
+        out.set_style(Style.Calcite)
+    } else if config.console_style == "vanilla" {
+        out.set_style(Style.Vanilla)
+    }
+    if let err(e) = net.wake_on_signal() {
+        out.log(String(THREAD), Level.Warn, "Signals can't be passed on to the server: {e}")
+    }
+    let libc = Libc.open()
+    // On Linux the servers a hot restart starts, which its old server leaves as it ends, become
+    // this process's children, so it learns how each ended.
+    if let l = libc {
+        l.subreaper()
+    }
+    var s = Supervisor { program: program.copy(), arguments: all.copy(), net: net, out: out, config: config, libc: libc }
+    s.pid_file()
+    s.run()
+}
+
+/// The supervisor's state: the server it runs, and the crashes it has seen.
+struct Supervisor {
+    program: String
+    arguments: List<String>
+    net: Net
+    out: Log
+    config: CalciteConfig
+    libc: Libc?
+    // The server: the control channel and its standard error, the process this one started while
+    // it hasn't ended, and the one that said `beat` last, which is it or a hot restart's.
+    control: Conn? = none
+    errors: Conn? = none
+    child: Child? = none
+    pid: u32 = 0
+    started: Instant? = none
+    started_ms: i64 = 0
+    // What the server said: whether it has ticked, when it last did and with how many players in
+    // play, how long it said it would be busy and from when, whether it's stopping, the code it
+    // said it ends with, its crash report's details, and a report it wrote itself.
+    ticked: bool = false
+    beat_at: Instant? = none
+    players: i32 = 0
+    busy_from: Instant? = none
+    busy_s: i64 = 0
+    stopping: bool = false
+    exit_code: u8? = none
+    details: List<(String, String)> = List<(String, String)>()
+    reported: String? = none
+    control_buf: List<u8> = List<u8>()
+    // What it wrote to standard error: the last `TAIL_BYTES`, where in that this server's output
+    // starts, and a line not yet written on.
+    tail: List<u8> = List<u8>()
+    mark: usize = 0
+    partial: List<u8> = List<u8>()
+    // The hang guard's SIGQUIT and SIGKILL.
+    quit_at: Instant? = none
+    dump_seen: Instant? = none
+    killed: bool = false
+    // Asked to stop: a crash then isn't started again.
+    stop_asked: bool = false
+    // How processes ended, as the system told it.
+    statuses: List<(u32, Status)> = List<(u32, Status)>()
+    // The crashes counted toward the guard: when, and their reports.
+    crashes: List<(Instant, String)> = List<(Instant, String)>()
+    after_crash: bool = false
+}
+
+impl Supervisor {
+    // Writes `--pidFile`'s file with this process's ID, as the server would write its own: this
+    // is the process that stays. A server a supervisor started doesn't write it.
+    fn pid_file(mut self) {
+        let parts = split(self.arguments.copy())
+        let options = match parse(parts.vanilla) {
+            ok(o) => o,
+            err(_) => return,
+        }
+        let path = match options.value("pidFile") {
+            ok(some(p)) => p,
+            _ => return,
+        }
+        let pid = match self.libc {
+            some(l) => l.getpid(),
+            none => return,
+        }
+        if let err(e) = write(path.copy(), "{pid}".to_bytes()) {
+            self.say(Level.Error, "Failed to start the minecraft server: can't write the process ID to {path}: {e}")
+            exit(1)
+        }
+    }
+
+    // Logs a line as the supervisor's.
+    fn say(mut self, level: Level, message: String) {
+        self.out.write(String(THREAD), level, message, Look.Plain)
+        self.out.flush()
+    }
+
+    // Starts servers, again after each crash, till one stops cleanly or it's parked and told to
+    // end.
+    fn run(mut self) -> never {
+        var after: String? = none
+        loop {
+            self.config = settings()
+            if not self.start(after.copy()) {
+                exit(1)
+            }
+            self.watch()
+            let status = self.end_status()
+            if let code = self.exit_code {
+                // It stopped.
+                self.out.flush()
+                exit(code)
+            }
+            if not self.ticked and not self.after_crash and not self.stopping {
+                // It ended before it ran, on its own: a world that wouldn't load, a EULA not
+                // agreed to, `--help`. That's its to say, not a crash.
+                if let st = status {
+                    if let code = st.code {
+                        if code != PANIC_STATUS {
+                            exit(u8.wrap(code))
+                        }
+                    }
+                }
+            }
+            let how = ended_words(status)
+            let report = self.report(status)
+            let place = report.copy() ?? String("nowhere, as it couldn't be written")
+            if self.stopping or self.stop_asked {
+                self.say(Level.Error, "The server crashed as it stopped ({how}). The crash report is at {place}")
+                exit(1)
+            }
+            let now = unsafe { Instant.now() }
+            let window = u64.wrap(self.config.crash_loop_minutes) * 60000
+            var kept = List<(Instant, String)>()
+            for (at, path) in self.crashes {
+                if now.nanos_since(at) / 1000000 < window {
+                    kept.push((at, path.copy()))
+                }
+            }
+            kept.push((now, report.copy() ?? String()))
+            self.crashes = kept
+            let n = self.crashes.len()
+            let limit = usize.wrap(self.config.crash_loop_limit)
+            let minutes = self.config.crash_loop_minutes
+            self.say(Level.Error, "**** The server crashed ({how}). The crash report is at {place}. That's {n} of the {limit} crashes in {minutes} minutes after which it's left stopped")
+            if n >= limit {
+                self.park()
+                self.crashes.clear()
+                after = none
+                self.after_crash = false
+                continue
+            }
+            after = report
+            self.after_crash = true
+            self.say(Level.Info, String("Starting the server again"))
+        }
+    }
+
+    // Starts a server, `--after-crash` the report of the crash before it where there is one.
+    // False where it can't be.
+    fn start(mut self, after: String?) -> bool {
+        self.control = none
+        self.errors = none
+        self.child = none
+        self.ticked = false
+        self.beat_at = none
+        self.players = 0
+        self.busy_from = none
+        self.stopping = false
+        self.exit_code = none
+        self.details.clear()
+        self.reported = none
+        self.control_buf.clear()
+        self.quit_at = none
+        self.dump_seen = none
+        self.killed = false
+        self.mark = self.tail.len()
+        let (control, theirs) = match self.net.pair() {
+            ok(p) => p,
+            err(e) => {
+                self.say(Level.Error, "Can't start the server: its channel couldn't be made: {e}")
+                return false
+            },
+        }
+        let (errors, their_errors) = match self.net.pair() {
+            ok(p) => p,
+            err(e) => {
+                close_socket(theirs)
+                self.say(Level.Error, "Can't start the server: its standard error couldn't be made: {e}")
+                return false
+            },
+        }
+        var command = Command.new(self.program.copy()).args(self.arguments.copy()).args([String("--gated"), "{theirs}"]).pass(theirs)
+        if let report = after {
+            command = command.args([String("--after-crash"), report.copy()])
+        }
+        // Its standard error is the pair's other end: this process's, for the moment it starts.
+        var saved: i32 = -1
+        if let l = self.libc {
+            saved = l.dup(2)
+            if saved >= 0 {
+                _ = l.dup2(i32.wrap(their_errors), 2)
+            }
+        }
+        var failed = String()
+        let spawned: Child? = match command.spawn() {
+            ok(c) => some(c),
+            err(e) => {
+                failed = "{e}"
+                none
+            },
+        }
+        if let l = self.libc {
+            if saved >= 0 {
+                _ = l.dup2(saved, 2)
+                l.close(saved)
+            }
+        }
+        close_socket(theirs)
+        close_socket(their_errors)
+        let child = spawned else {
+            let program = self.program.copy()
+            self.say(Level.Error, "Can't start the server: {program} couldn't be started: {failed}")
+            return false
+        }
+        self.pid = child.id()
+        self.child = some(child)
+        self.control = some(control)
+        self.errors = some(errors)
+        self.started = some(unsafe { Instant.now() })
+        self.started_ms = unsafe { Timestamp.now() }.unix_ms
+        return true
+    }
+
+    // Watches the server till every server's gone, which closes the channel: passes signals on,
+    // keeps what it says and writes, reaps, and guards against a hang.
+    fn watch(mut self) {
+        var events = List<Event>()
+        loop {
+            self.net.poll(250, mut events)
+            var ended = false
+            for e in events {
+                match e {
+                    Event.Received(c) => {
+                        if self.control == some(c) {
+                            self.read_control()
+                        } else if self.errors == some(c) {
+                            self.read_errors()
+                        }
+                    },
+                    Event.Closed(c) => {
+                        if self.control == some(c) {
+                            self.read_control()
+                            ended = true
+                        } else if self.errors == some(c) {
+                            self.read_errors()
+                            self.errors = none
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            self.pass_signals()
+            self.reap_all()
+            self.guard_hang()
+            if ended {
+                self.control = none
+                break
+            }
+        }
+        // The rest of what it wrote: its standard error closes as the last server goes.
+        let began = unsafe { Instant.now() }
+        while self.errors != none and ms_since(began) < 1000 {
+            self.net.poll(50, mut events)
+            for e in events {
+                match e {
+                    Event.Received(c) => {
+                        if self.errors == some(c) {
+                            self.read_errors()
+                        }
+                    },
+                    Event.Closed(c) => {
+                        if self.errors == some(c) {
+                            self.read_errors()
+                            self.errors = none
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if self.errors != none {
+            self.read_errors()
+        }
+        if let c = self.errors.take() {
+            self.net.close(c)
+        }
+        if not self.partial.is_empty() {
+            eprintln(decode_lossy(self.partial, 0, self.partial.len()))
+            self.partial.clear()
+        }
+    }
+
+    // What came on the channel, a line at a time.
+    fn read_control(mut self) {
+        let c = self.control else return
+        _ = self.net.read(c, mut self.control_buf)
+        loop {
+            var end: usize? = none
+            for i in 0..self.control_buf.len() {
+                if self.control_buf[i] == 10 {
+                    end = some(i)
+                    break
+                }
+            }
+            let at = end else return
+            let line = decode_lossy(self.control_buf, 0, at)
+            self.control_buf = self.control_buf[at + 1..]
+            self.heard(line)
+        }
+    }
+
+    // A line the server said.
+    fn heard(mut self, line: String) {
+        let words = line.split(" ")
+        if words.is_empty() {
+            return
+        }
+        let what = words[0].copy()
+        if what == "beat" and words.len() >= 3 {
+            let pid = u32.parse(words[1]) ?? self.pid
+            if pid != self.pid {
+                // A hot restart's new process: what it writes from here is its own.
+                self.pid = pid
+                self.mark = self.tail.len()
+            }
+            self.ticked = true
+            self.beat_at = some(unsafe { Instant.now() })
+            self.players = i32.parse(words[2]) ?? 0
+            self.busy_from = none
+        } else if what.starts_with("details") {
+            self.details.clear()
+            let parts = line.split("\u{1E}")
+            for i in 1..parts.len() {
+                let kv = parts[i].split("\u{1F}")
+                if kv.len() == 2 {
+                    self.details.push((kv[0].copy(), kv[1].copy()))
+                }
+            }
+        } else if what == "busy" and words.len() >= 2 {
+            self.busy_from = some(unsafe { Instant.now() })
+            self.busy_s = i64.parse(words[1]) ?? 0
+        } else if what == "stopping" {
+            self.stopping = true
+        } else if what == "exit" and words.len() >= 2 {
+            self.exit_code = some(u8.parse(words[1]) ?? 1)
+        } else if what == "crashed" and words.len() >= 2 {
+            self.reported = some(line[8..])
+        }
+    }
+
+    // What the server wrote to standard error: written on, line by line, and the last
+    // `TAIL_BYTES` kept.
+    fn read_errors(mut self) {
+        let c = self.errors else return
+        var got = List<u8>()
+        _ = self.net.read(c, mut got)
+        if got.is_empty() {
+            return
+        }
+        self.tail.extend(got.copy())
+        if self.tail.len() > TAIL_BYTES {
+            let cut = self.tail.len() - TAIL_BYTES
+            self.tail = self.tail[cut..]
+            self.mark = if self.mark > cut { self.mark - cut } else { 0 }
+        }
+        self.partial.extend(got)
+        var last: usize? = none
+        for i in 0..self.partial.len() {
+            if self.partial[i] == 10 {
+                last = some(i)
+            }
+        }
+        if let at = last {
+            eprint(decode_lossy(self.partial, 0, at + 1))
+            self.partial = self.partial[at + 1..]
+        } else if self.partial.len() > 4096 {
+            eprint(decode_lossy(self.partial, 0, self.partial.len()))
+            self.partial.clear()
+        }
+    }
+
+    // Each signal that came, passed on to the server as the holder passes them; one to stop
+    // means a crash from here on isn't started again.
+    fn pass_signals(mut self) {
+        while let s = take() {
+            if s == Signal.Terminate or s == Signal.Interrupt or s == Signal.Hangup {
+                self.stop_asked = true
+            }
+            if let c = self.control {
+                self.net.write(c, signal_line(s))
+            }
+        }
+        self.net.flush()
+    }
+
+    // How each process that ended did, as the system says.
+    fn reap_all(mut self) {
+        if let c = self.child.take() {
+            let running = c
+            match running.try_wait() {
+                some(st) => self.keep_status(running.id(), st),
+                none => self.child = some(running),
+            }
+        }
+        while let (pid, st) = reap() {
+            self.keep_status(pid, st)
+        }
+    }
+
+    fn keep_status(mut self, pid: u32, st: Status) {
+        self.statuses.push((pid, st))
+        if self.statuses.len() > 32 {
+            self.statuses = self.statuses[self.statuses.len() - 32..]
+        }
+    }
+
+    // How the server that said `beat` last ended, waiting up to 3 seconds to learn it: none where
+    // the system doesn't say, as for a hot restart's new process on macOS, which isn't this one's
+    // child.
+    fn end_status(mut self) -> Status? {
+        let began = unsafe { Instant.now() }
+        loop {
+            self.reap_all()
+            for (pid, st) in self.statuses {
+                if pid == self.pid {
+                    return some(st)
+                }
+            }
+            if ms_since(began) >= 3000 {
+                return none
+            }
+            unsafe { thread.sleep(20000000) }
+        }
+    }
+
+    // Whether the C library opened, without which no signal can be sent.
+    fn has_libc(self) -> bool {
+        return match self.libc {
+            some(_) => true,
+            none => false,
+        }
+    }
+
+    // Sends the server that said `beat` last the signal `n`.
+    fn kill(self, n: i32) {
+        if let l = self.libc {
+            _ = l.kill(self.pid, n)
+        }
+    }
+
+    // The hang guard: a server with players in play that hasn't ticked for `crash-hang-seconds`
+    // and didn't say it would be busy is sent SIGQUIT, then SIGKILL.
+    fn guard_hang(mut self) {
+        let limit = self.config.crash_hang_seconds
+        if limit <= 0 or self.stopping or self.stop_asked or self.killed {
+            return
+        }
+        if not self.has_libc() {
+            return
+        }
+        // A process seen writing its core dump, after a fatal signal or the SIGQUIT here, is
+        // ending: it's left to finish, so the dump is kept, and killed only `DUMP_MS` after it was
+        // first seen at it. Once the dump's written it's still ending, so it isn't taken for hung.
+        if self.dump_seen == none and core_dumping(self.pid) {
+            self.dump_seen = some(unsafe { Instant.now() })
+        }
+        if let seen = self.dump_seen {
+            if ms_since(seen) >= DUMP_MS {
+                self.kill(9)
+                self.killed = true
+            }
+            return
+        }
+        if let quit = self.quit_at {
+            if ms_since(quit) >= QUIT_MS {
+                self.kill(9)
+                self.killed = true
+            }
+            return
+        }
+        let at = self.beat_at else return
+        if self.players <= 0 {
+            return
+        }
+        if let busy = self.busy_from {
+            if ms_since(busy) < u64.wrap(self.busy_s) * 1000 {
+                return
+            }
+        }
+        let since = ms_since(at)
+        if since < u64.wrap(limit) * 1000 {
+            return
+        }
+        let players = self.players
+        self.say(Level.Error, "The server hasn't ticked for {since / 1000} seconds with {players} players in play, so it's killed and started again")
+        self.kill(3)
+        self.quit_at = some(unsafe { Instant.now() })
+    }
+
+    // The crash report: the one the server wrote itself as it crashed, else one written here from
+    // what it wrote last, in vanilla's layout. Its path, or none where it couldn't be written.
+    fn report(mut self, status: Status?) -> String? {
+        if let path = self.reported {
+            return some(path.copy())
+        }
+        if self.quit_at == none {
+            if let path = report_since(self.started_ms) {
+                self.say(Level.Error, "The server wrote its own crash report: {path}")
+                return some(path)
+            }
+        }
+        let text = decode_lossy(self.tail, self.mark, self.tail.len())
+        let found = panic_in(text.copy())
+        var title = String("Server process died")
+        var exception = String()
+        var head = List<String>()
+        // Hung, where it ended by the hang guard's SIGQUIT or SIGKILL, not a signal of its own.
+        let own_signal = match status {
+            some(st) => match st.signal {
+                some(n) => n != 3 and n != 9,
+                none => false,
+            },
+            none => false,
+        }
+        if self.quit_at != none and not own_signal {
+            title = String("Watching Server")
+            exception = "calx.Hang: no tick for {self.config.crash_hang_seconds} seconds while {self.players} players played, so the supervisor killed the server"
+        } else if let p = found {
+            title = String("Exception in server tick loop")
+            exception = "calx.Panic: {p.message}"
+            for f in p.frames {
+                exception.push_str("\n\t{f}")
+            }
+            head = p.frames.copy()
+        } else {
+            exception = match status {
+                some(st) => match st.signal {
+                    some(n) => "calx.FatalSignal: the server process was killed by {signal_name(n)} ({n})",
+                    none => "calx.Exit: the server process exited with status {st.code ?? -1} without stopping",
+                },
+                none => String("calx.Exit: the server process ended without stopping"),
+            }
+        }
+        var report = CrashReport.new(title, exception, unsafe { processors() })
+        report.head = head
+        var process: List<(String, String)> = [
+            (String("Process ID"), "{self.pid}"),
+            (String("Ended"), ended_words(status)),
+        ]
+        if let at = self.started {
+            process.push((String("Running for"), "{ms_since(at) / 1000} seconds"))
+        }
+        if let p = found {
+            process.push((String("Panic location"), p.location.copy()))
+        }
+        report.add_category(String("Server process"), process)
+        if found == none {
+            var lines = List<(String, String)>()
+            let all = text.trim().split("\n")
+            let from = if all.len() > 20 { all.len() - 20 } else { 0 }
+            for i in from..all.len() {
+                if not all[i].is_empty() {
+                    lines.push(("Line {i + 1 - from}", all[i].copy()))
+                }
+            }
+            if not lines.is_empty() {
+                report.add_category(String("Last error output"), lines)
+            }
+        }
+        for (k, v) in self.details {
+            if k == "Random tick rate" {
+                report.add_category(String("Performance stats"), [(k.copy(), v.copy())])
+            } else {
+                report.system_detail(k.copy(), v.copy())
+            }
+        }
+        let now = unsafe { Timestamp.now() }
+        let time = now.date_time(unsafe { now.local_offset() })
+        let nanos = u64.wrap(now.unix_ms) * 1000000
+        var name = crash_file(time)
+        var n = 2
+        while is_file("crash-reports/{name}") {
+            name = "crash-{file_time(time)}-{n}-server.txt"
+            n += 1
+        }
+        let saved = report.save("crash-reports/{name}", String("crash-reports"), ReportKind.Crash, time, nanos)
+        if let path = saved {
+            self.say(Level.Error, "This crash report has been saved to: {path}")
+        } else {
+            self.say(Level.Error, String("We were unable to save this crash report to disk."))
+        }
+        return saved
+    }
+
+    // Left stopped after too many crashes: `crash-loop-TIME.txt` written, and the server's port
+    // answered with why, till SIGUSR2 says to try again; SIGTERM, SIGINT or SIGHUP end it with
+    // status 1.
+    fn park(mut self) {
+        let n = self.crashes.len()
+        let minutes = self.config.crash_loop_minutes
+        // `crash-loop-message`: told always, as no one can join, in the admin's words.
+        let message = self.config.crash_loop_message.replace("\{count\}", "{n}").replace("\{minutes\}", "{minutes}")
+        let now = unsafe { Timestamp.now() }
+        let time = now.date_time(unsafe { now.local_offset() })
+        var text = "The server crashed {n} times in {minutes} minutes, so the supervisor stopped starting it again.\n\nCrash reports:\n"
+        for (_, path) in self.crashes {
+            text.push_str("{if path.is_empty() { String("(not written)") } else { path.copy() }}\n")
+        }
+        let pid = match self.libc {
+            some(l) => "{l.getpid()}",
+            none => String("the supervisor's"),
+        }
+        text.push_str("\nSend SIGUSR2 to process {pid} to start the server again.\n")
+        let loop_file = "crash-reports/crash-loop-{file_time(time)}.txt"
+        match make_dir_all(String("crash-reports")) {
+            ok => {},
+            err(_) => {},
+        }
+        let written = match write(loop_file.copy(), text.to_bytes()) {
+            ok => match absolute(loop_file.copy()) {
+                ok(a) => a,
+                err(_) => loop_file.copy(),
+            },
+            err(_) => String("nowhere"),
+        }
+        self.say(Level.Error, "**** The server crashed {n} times in {minutes} minutes, so it's left stopped. The list of reports is at {written}. The server's port answers with why: {message} Send SIGUSR2 to process {pid} to start it again, or SIGTERM to end")
+        var problem: Entry? = none
+        let props = match load(String("server.properties"), mut problem) {
+            ok(p) => ServerProperties.from(p),
+            err(_) => ServerProperties.from(Properties.new()),
+        }
+        var port = u16.wrap(props.server_port)
+        let parts = split(self.arguments.copy())
+        if let ok(o) = parse(parts.vanilla) {
+            if let ok(some(p)) = o.value("port") {
+                if let given = i32.parse(p) {
+                    if given > 0 and given < 65536 {
+                        port = u16.wrap(given)
+                    }
+                }
+            }
+        }
+        var listening = false
+        match self.net.listen(props.server_ip.copy(), port) {
+            ok(_) => listening = true,
+            err(e) => self.say(Level.Warn, "Can't listen on port {port} to say why the server's stopped: {e}"),
+        }
+        let status = ServerStatus.starting(Component.literal(message.copy()), props.max_players, none).to_json()
+        let refusal = Component.literal(message.copy()).to_json()
+        var conns = List<Parked>()
+        var events = List<Event>()
+        loop {
+            self.net.poll(1000, mut events)
+            for e in events {
+                match e {
+                    Event.Accepted(c) => {
+                        if conns.len() >= MOST_PARKED {
+                            self.net.close(c)
+                        } else {
+                            conns.push(Parked { conn: c, frames: FrameReader.new() })
+                        }
+                    },
+                    Event.Received(c) => {
+                        for i in 0..conns.len() {
+                            if conns[i].conn == c {
+                                conns[i].read(self.net, status, refusal)
+                            }
+                        }
+                    },
+                    Event.Closed(c) => {
+                        var left = List<Parked>()
+                        for p in conns {
+                            if p.conn != c {
+                                left.push(p.copy())
+                            }
+                        }
+                        conns = left
+                    },
+                    _ => {},
+                }
+            }
+            // Those answered and not closed by their clients in time.
+            var open = List<Parked>()
+            for p in conns {
+                if let at = p.done_at {
+                    if ms_since(at) >= LINGER_MS {
+                        self.net.close(p.conn)
+                        continue
+                    }
+                }
+                open.push(p.copy())
+            }
+            conns = open
+            self.reap_all()
+            while let s = take() {
+                if s == Signal.User2 {
+                    for p in conns {
+                        self.net.close(p.conn)
+                    }
+                    if listening {
+                        _ = self.net.stop_listening(port)
+                    }
+                    _ = self.net.drain(1000)
+                    self.say(Level.Info, String("SIGUSR2: starting the server again"))
+                    return
+                }
+                if s == Signal.Terminate or s == Signal.Interrupt or s == Signal.Hangup {
+                    self.say(Level.Info, "Ending on {s}, with the server stopped after crashing")
+                    _ = self.net.drain(1000)
+                    exit(1)
+                }
+            }
+        }
+    }
+}
+
+/// A connection to a parked supervisor: its frames, whether it asked for the status, and when
+/// it was answered.
+struct Parked {
+    conn: Conn
+    frames: FrameReader
+    status: bool = false
+    done_at: Instant? = none
+}
+
+impl Parked {
+    // What came: a handshake, then a status request and a ping, answered with `status`, or a
+    // login, answered with `refusal`. What comes once it's answered is dropped.
+    fn read(mut self, net: Net, status: String, refusal: String) {
+        _ = self.frames.read_from(net, self.conn)
+        loop {
+            if self.done_at != none {
+                _ = self.frames.take_waiting()
+                return
+            }
+            let body = match self.frames.next() {
+                ok(some(b)) => b,
+                ok(none) => return,
+                err(_) => {
+                    self.done_at = some(unsafe { Instant.now() })
+                    return
+                },
+            }
+            var r = Reader.new(body)
+            if not self.status {
+                let intention = match HandshakeIn.read(mut r) {
+                    ok(HandshakeIn.Intention(p)) => p,
+                    err(_) => {
+                        self.done_at = some(unsafe { Instant.now() })
+                        return
+                    },
+                }
+                if intention.intention == ClientIntent.Status {
+                    self.status = true
+                } else {
+                    send(net, self.conn, ClientboundLoginDisconnect { reason_json: refusal.copy() }, State.Login)
+                    self.done_at = some(unsafe { Instant.now() })
+                }
+                continue
+            }
+            match StatusIn.read(mut r) {
+                ok(StatusIn.StatusRequest(_)) => send(net, self.conn, ClientboundStatusResponse { json: status.copy() }, State.Status),
+                ok(StatusIn.PingRequest(ping)) => {
+                    send(net, self.conn, ClientboundPongResponse { time: ping.time }, State.Status)
+                    self.done_at = some(unsafe { Instant.now() })
+                },
+                err(_) => self.done_at = some(unsafe { Instant.now() }),
+            }
+        }
+    }
+}
+
+// Sends `p` on `c`, framed, with neither compression nor encryption.
+fn send<T: Wire + Packet>(net: Net, c: Conn, p: T, state: State) {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    if let ok(bytes) = frame(w.into_bytes()) {
+        net.write(c, bytes)
+    }
+}
+
+/// A Calx panic in what a server wrote: where, its message, and its trace's lines, `at ...`.
+pub struct PanicText {
+    pub location: String
+    pub message: String
+    pub frames: List<String>
+}
+
+// The last panic in `text`, which a Calx program writes as `panic at PLACE: MESSAGE`, the message
+// perhaps on more lines, then a line `\tat module.fn(file:line)` a frame.
+pub fn panic_in(text: String) -> PanicText? {
+    let lines = text.split("\n")
+    var start: usize? = none
+    for i in 0..lines.len() {
+        if lines[i].starts_with("panic at ") {
+            start = some(i)
+        }
+    }
+    let at = start else return none
+    let first = lines[at][9..]
+    let colon = first.find(": ") else return none
+    var message = first[colon + 2..]
+    var frames = List<String>()
+    var i = at + 1
+    while i < lines.len() and not lines[i].starts_with("\t") {
+        if lines[i].is_empty() and i + 1 >= lines.len() {
+            break
+        }
+        message.push_str("\n{lines[i]}")
+        i += 1
+    }
+    while i < lines.len() and lines[i].starts_with("\t") {
+        frames.push(lines[i][1..].trim_end())
+        i += 1
+    }
+    return some(PanicText { location: first[..colon], message: message.trim_end(), frames: frames })
+}
+
+// The newest server crash report in `crash-reports/` written since `since_ms`, as the server's
+// watchdog writes one before it ends the server, or none.
+fn report_since(since_ms: i64) -> String? {
+    let names = match list(String("crash-reports")) {
+        ok(n) => n,
+        err(_) => return none,
+    }
+    var best: (String, i64)? = none
+    for name in names {
+        if not name.starts_with("crash-") or not name.ends_with("-server.txt") {
+            continue
+        }
+        let path = "crash-reports/{name}"
+        let modified = match metadata(path.copy()) {
+            ok(m) => m.modified.unix_ms,
+            err(_) => continue,
+        }
+        if modified < since_ms {
+            continue
+        }
+        if let (_, t) = best {
+            if t >= modified {
+                continue
+            }
+        }
+        best = some((path, modified))
+    }
+    let (path, _) = best else return none
+    return match absolute(path.copy()) {
+        ok(a) => some(a),
+        err(_) => some(path),
+    }
+}
+
+// How a server ended, in words.
+fn ended_words(status: Status?) -> String {
+    let st = status else return String("it ended without saying it stopped")
+    if let n = st.signal {
+        return "killed by {signal_name(n)} ({n})"
+    }
+    return "exited with status {st.code ?? -1}"
+}
+
+// A signal's name by its number, as the system numbers it.
+fn signal_name(n: i32) -> String {
+    let mac = os() == "macos"
+    return String(match n {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => if mac { "SIGEMT" } else { "SIGBUS" },
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        10 => if mac { "SIGBUS" } else { "SIGUSR1" },
+        11 => "SIGSEGV",
+        12 => if mac { "SIGSYS" } else { "SIGUSR2" },
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        24 => "SIGXCPU",
+        25 => "SIGXFSZ",
+        30 => if mac { "SIGUSR1" } else { "SIGPWR" },
+        31 => if mac { "SIGUSR2" } else { "SIGSYS" },
+        _ => "signal",
+    })
+}
+
+// Whether the process `pid` is writing its core dump, as Linux's `/proc/PID/status` says with
+// `CoreDumping: 1`: it got a fatal signal and is ending, however long the dump takes. False
+// elsewhere.
+fn core_dumping(pid: u32) -> bool {
+    if pid == 0 or os() != "linux" {
+        return false
+    }
+    return match read_text("/proc/{pid}/status") {
+        ok(some(t)) => t.contains("CoreDumping:\t1"),
+        _ => false,
+    }
+}
+
+fn ms_since(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+// The C library's functions the supervisor needs that std doesn't give: a descriptor put on
+// standard error for a moment, the subreaper flag, a signal to a process it has no `Child` for,
+// and its own ID.
+struct Libc {
+    lib: CLibrary
+}
+
+impl Libc {
+    fn open() -> Libc? {
+        let name = if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+        return match unsafe { CLibrary.open(String(name)) } {
+            ok(l) => some(Libc { lib: l }),
+            err(_) => none,
+        }
+    }
+
+    fn dup(self, fd: i32) -> i32 {
+        return unsafe {
+            let f = self.lib.symbol(String("dup")).to_fn<extern "C" fn(i32) -> i32>()
+            f(fd)
+        }
+    }
+
+    fn dup2(self, from: i32, to: i32) -> i32 {
+        return unsafe {
+            let f = self.lib.symbol(String("dup2")).to_fn<extern "C" fn(i32, i32) -> i32>()
+            f(from, to)
+        }
+    }
+
+    fn close(self, fd: i32) {
+        unsafe {
+            let f = self.lib.symbol(String("close")).to_fn<extern "C" fn(i32) -> i32>()
+            _ = f(fd)
+        }
+    }
+
+    fn kill(self, pid: u32, signal: i32) -> bool {
+        if pid == 0 {
+            return false
+        }
+        return unsafe {
+            let f = self.lib.symbol(String("kill")).to_fn<extern "C" fn(i32, i32) -> i32>()
+            f(i32.wrap(pid), signal) == 0
+        }
+    }
+
+    fn getpid(self) -> u32 {
+        return unsafe {
+            let f = self.lib.symbol(String("getpid")).to_fn<extern "C" fn() -> i32>()
+            u32.wrap(f())
+        }
+    }
+
+    // Linux's `PR_SET_CHILD_SUBREAPER`: orphans of this process's children come to it.
+    fn subreaper(self) {
+        if os() != "linux" or not self.lib.has(String("prctl")) {
+            return
+        }
+        unsafe {
+            let f = self.lib.symbol(String("prctl")).to_fn<extern "C" fn(i32, u64, u64, u64, u64) -> i32>()
+            _ = f(36, 1, 0, 0, 0)
+        }
+    }
+}

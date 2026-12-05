@@ -156,7 +156,9 @@ Players are sent away only when the new process can't carry their connections at
 
 ### The holder
 
-The first hot restart's old server can't simply exit if something is waiting on its process: PID 1 in a container, a systemd service, or a shell running it in a terminal. So it replaces itself with a small process under the same PID, which:
+With `crash-guard` on, which is the default on Linux and macOS, the supervisor (see [Starting again after a crash](#starting-again-after-a-crash)) is the holder from the start: it passes the signals on, reaps, and ends with the last server, so none of what follows is needed.
+
+With `crash-guard=false`, the first hot restart's old server can't simply exit if something is waiting on its process: PID 1 in a container, a systemd service, or a shell running it in a terminal. So it replaces itself with a small process under the same PID, which:
 
 - passes SIGTERM, SIGINT, SIGHUP and SIGUSR2 on to the current server, so `docker stop`, `systemctl stop` and Ctrl+C stop it as before, and SIGUSR2 restarts it;
 - passes on a stop signal that arrives while a restart hands over, too: one the old server got first goes to the new one with the handoff, and one that comes as the holder takes its place waits for it;
@@ -264,3 +266,54 @@ reads every file of the world in `<folder>`, the folder that holds `level.dat`, 
 - advancement and stats files.
 
 It changes nothing and doesn't lock the world. Run it with the server stopped: a file the server is writing at that moment can read as missing. Temporary files that a save left behind (`*.tmp`) are counted but aren't problems.
+
+## Starting again after a crash
+
+Vanilla ends when it crashes, and whatever started it has to start it again. Calcite starts itself again. With `crash-guard=true`, the default on Linux and macOS, the process you start is a supervisor: it runs the server as a process of its own and starts it again after a crash. It keeps its process ID the whole time, so PID 1 in a container, a systemd service or a terminal goes on waiting on it, and it is the [holder](#the-holder) for hot restarts.
+
+- **Signals** go through it: SIGTERM, SIGINT and SIGHUP stop the server, SIGUSR2 restarts it, and the supervisor ends with the status the server stopped with.
+- **The console** is the server's, as before. The supervisor writes the server's standard error on to its own, and keeps the last 256 KB of it.
+- **`--pidFile`** gets the supervisor's process ID, since that's the one that stays.
+
+### When the server crashes
+
+A crash is the server ending without `stop` or a stop signal: a panic, an abort, a kill -9, the out-of-memory killer, or the [hang guard](#hangs). The supervisor then:
+
+1. writes a crash report in vanilla's layout to `crash-reports/crash-<time>-server.txt`, and logs `This crash report has been saved to: <path>`. For a panic, the report has the panic's message and the Calx stack trace as Java's `at` lines, in the exception and in the `-- Head --` part. For a signal, it says which, with the last 20 lines the server wrote to standard error. Both have the details the server last sent, every 5 seconds: the player count, the data packs, the feature flags and the seed. A report the server wrote itself, as its watchdog does for `max-tick-time`, is used as it is;
+2. logs `**** The server crashed (<how>). The crash report is at <path>`, with how many crashes that makes;
+3. starts the server again. The new server logs that it was started after a crash, and where the report is.
+
+Players are disconnected by the crash and can join again as soon as the server is back. They aren't told why unless `crash-messages=true`: then each player who joins in the 2 minutes after the restart gets `crash-message-back` in chat. A crash while the server is stopping isn't followed by a start. The supervisor writes the report and ends with status 1.
+
+The world is as the server last saved it: see [What a crash loses](#what-a-crash-loses).
+
+### Crash loops
+
+If the server crashes `crash-loop-limit` times within `crash-loop-minutes`, 3 in 10 by default, the supervisor stops starting it. It keeps running instead of ending, so a container or a service manager doesn't restart it in a loop. It:
+
+- writes `crash-reports/crash-loop-<time>.txt`, which lists the reports;
+- listens on the server's port, where the server list shows `crash-loop-message` and each login is turned away with it. By default that's "The server crashed 3 times in 10 minutes and has stopped. The crash reports are in crash-reports/." This can't be turned off, since nobody can join, but the words can be changed;
+- starts the server again on SIGUSR2 (`kill -USR2 <pid>`, `docker kill --signal USR2 <container>`), with the count reset;
+- ends with status 1 on SIGTERM, SIGINT or SIGHUP.
+
+### Hangs
+
+A server that hasn't ticked for `crash-hang-seconds`, 25 by default, while players are in play, is killed: SIGQUIT first, so the system can keep a core dump, then SIGKILL 2 seconds later. Its report is "Watching Server", as the watchdog's is, and it's started again like any crash. Clients give up on a server after 30 seconds of silence. A hot restart tells the supervisor it may take up to 150 seconds, so a slow save isn't taken for a hang. With no players in play, or with `crash-hang-seconds=0`, hangs are left to `max-tick-time`, as in vanilla.
+
+### Settings
+
+In calcite.properties, read when the server starts and again before each start after a crash:
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `crash-guard` | `true` | `false` runs the server in the process you start, as vanilla does, with no restart after a crash. Read only when the process starts |
+| `crash-loop-limit` | 3 | How many crashes within `crash-loop-minutes` stop the server being started again, from 1 to 100 |
+| `crash-loop-minutes` | 10 | The minutes those crashes are counted over, from 1 to 1440 |
+| `crash-hang-seconds` | 25 | How long the server may go without a tick while players play before it's killed and started again, from 3 to 600. 0 is off |
+| `crash-messages` | `false` | Tells each player who joins in the 2 minutes after a crash restart, or a hang's, that the server restarted after a crash |
+| `crash-message-back` | `The server restarted after a crash.` | What `crash-messages` tells them |
+| `crash-loop-message` | `The server crashed {count} times in {minutes} minutes and has stopped. The crash reports are in crash-reports/.` | What the server list and logins say while the server is left stopped. `{count}` and `{minutes}` are filled in |
+
+### Docker and systemd
+
+Keep `restart: unless-stopped` or `Restart=on-failure`. The supervisor handles crashes itself. It ends only when the server stops, with the server's status, or with status 1 when it's told to stop while it's left the server stopped. Give `docker stop` time to save, as before: `--stop-timeout 60`.
