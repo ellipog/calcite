@@ -1,0 +1,391 @@
+/// Checks the gate (CAL-1041): records read the same however the stream is split; the gate's copy
+/// of what a client sends finds the client's state as it changes, decrypted from the key the server
+/// sends late, at every split; the register the gate keeps carries the server's stream on,
+/// compressed and encrypted, so a client would read packets of the gate's own after the server's;
+/// the gate's lines; and a client through the gate, logged in, encrypted and compressed, closed
+/// as the server dies.
+module test.proxy
+
+import auth.profile.{GameProfile}
+import java.uuid.{Uuid}
+import protocol.codec.{Codec, Decoder, Encoder}
+import protocol.common.{ChatVisibility, ClientInformation, ClientboundKeepAlive, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive}
+import protocol.configuration.{ClientboundFinishConfiguration, ServerboundFinishConfiguration}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.login.{ClientboundLoginCompression, ClientboundLoginFinished, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged}
+import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, ServerboundConfigurationAcknowledged}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer}
+import chat.component.{Component}
+import server.proxy.{CIPHER, DATA, Enveloped, Inbound, Offer, Outbound, PHASE, PROFILE, Proxy, Records, THRESHOLD, gate_hello, offer_of, packet_bytes, phase_byte, split_offers, threshold_body}
+import std.crypto.{random_bytes}
+import std.net.{Conn, Event, Net}
+import std.time.{Instant}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn info() -> ClientInformation {
+    return ClientInformation { language: "en_us", view_distance: 8, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+}
+
+// A long text, so its packet is compressed.
+fn long_text(n: usize) -> String {
+    var s = String()
+    for i in 0..n {
+        s.push_str("{i % 10}")
+    }
+    return s
+}
+
+// Records split at every byte read back as they were written, and an empty `Data` record isn't
+// written.
+fn records() {
+    var e = Enveloped.new(true)
+    e.frames([3u8, 1, 2, 3])
+    e.frames([1u8, 9])
+    e.record(CIPHER, [7u8; 16])
+    e.record(THRESHOLD, threshold_body(256))
+    e.frames([2u8, 5, 6])
+    e.record(PHASE, [phase_byte(State.Play)])
+    let bytes = e.finish()
+    let want = "1:6 2:16 3:4 1:3 4:1"
+    for cut in 0..bytes.len() + 1 {
+        var r = Records.new()
+        var got = List<String>()
+        r.push(bytes[..cut])
+        while let ok(some((k, b))) = r.next() {
+            got.push("{k}:{b.len()}")
+        }
+        r.push(bytes[cut..])
+        while let ok(some((k, b))) = r.next() {
+            got.push("{k}:{b.len()}")
+        }
+        check(got.join(" "), String(want), "records cut at {cut}")
+        check("{r.waiting()}", String("0"), "records left at {cut}")
+    }
+    // Byte by byte.
+    var r = Records.new()
+    var n = 0
+    for b in bytes {
+        r.push([b])
+        while let ok(some(_)) = r.next() {
+            n += 1
+        }
+    }
+    check("{n}", String("5"), "records byte by byte")
+    // Not gated: the bytes alone.
+    var plain = Enveloped.new(false)
+    plain.frames([3u8, 1, 2, 3])
+    plain.record(CIPHER, [7u8; 16])
+    plain.frames([1u8, 9])
+    check("{plain.finish()}", String("[3, 1, 2, 3, 1, 9]"), "not gated")
+    // A record too long is refused.
+    var bad = Records.new()
+    bad.push([0x7Fu8, 0, 0, 0, 1])
+    match bad.next() {
+        err(_) => {},
+        _ => panic("a long record was taken"),
+    }
+}
+
+// What a client sends to log in, configure and play, as bytes, with where its key packet ends;
+// encrypted after it, and compressed after the threshold's set.
+fn client_stream(secret: List<u8>) -> (List<u8>, usize) {
+    var c = Codec.new()
+    var out = List<u8>()
+    out.extend(c.encode(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))!)
+    out.extend(c.encode(packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(1, 2) }, State.Login))!)
+    out.extend(c.encode(packet_bytes(ServerboundKey { key_bytes: [1, 2, 3], encrypted_challenge: [4, 5] }, State.Login))!)
+    let key_end = out.len()
+    c.start_encryption(secret.copy())
+    c.start_compression(64)
+    out.extend(c.encode(packet_bytes(ServerboundLoginAcknowledged {}, State.Login))!)
+    out.extend(c.encode(packet_bytes(ServerboundClientInformation { information: info() }, State.Configuration))!)
+    out.extend(c.encode(packet_bytes(ServerboundKeepAlive { challenge: 41 }, State.Configuration))!)
+    out.extend(c.encode(packet_bytes(ServerboundFinishConfiguration {}, State.Configuration))!)
+    out.extend(c.encode(packet_bytes(ServerboundConfigurationAcknowledged {}, State.Play))!)
+    return (out, key_end)
+}
+
+// The gate's copy of what a client sends: its states in order, the key given as it would come,
+// after the key packet and before or after more arrived, at every split.
+fn inbound() {
+    let secret = random_bytes(16)
+    let (stream, key_end) = client_stream(secret.copy())
+    for cut in 0..stream.len() + 1 {
+        var i = Inbound.new()
+        var states = List<String>()
+        var keyed = false
+        for at in 0..stream.len() {
+            i.push([stream[at]])
+            // The server's key and threshold, once the server would have read the key packet,
+            // and a split's worth later.
+            if not keyed and at + 1 >= key_end and at >= cut {
+                i.threshold(64)
+                i.key(secret.copy())
+                keyed = true
+            }
+            let s = "{i.state}"
+            if states.is_empty() or states[states.len() - 1] != s {
+                states.push(s)
+            }
+        }
+        if not keyed {
+            i.threshold(64)
+            i.key(secret.copy())
+            states.push("{i.state}")
+        }
+        var seen = List<String>()
+        for s in states {
+            if seen.is_empty() or seen[seen.len() - 1] != s {
+                seen.push(s.copy())
+            }
+        }
+        // Given late, the key lets several packets be read at once, so only the last state shows.
+        if cut < key_end {
+            check(seen.join(" "), String("Handshake Login Configuration Play Configuration"), "states, the key given at {cut}")
+        } else {
+            check("{i.state}", String("Configuration"), "the state, the key given at {cut}")
+        }
+        check("{i.sound()}", String("true"), "the gate's copy at {cut}")
+    }
+}
+
+// The register the gate keeps carries the server's stream on: the client reads what the server
+// encoded, then what the gate encoded after it, at whatever sizes the server's bytes came.
+fn outbound() {
+    let secret = random_bytes(16)
+    for piece in [1usize, 3, 15, 16, 17, 100] {
+        var server = Encoder.new()
+        var gate = Outbound()
+        var e = Enveloped.new(true)
+        e.record(CIPHER, secret.copy())
+        server.start_encryption(secret.copy())
+        e.record(THRESHOLD, threshold_body(64))
+        server.start_compression(64)
+        e.frames(server.encode(packet_bytes(ClientboundSystemChat { content: Component.literal(long_text(300)), overlay: false }, State.Play))!)
+        e.frames(server.encode(packet_bytes(ClientboundKeepAlive { challenge: 5 }, State.Play))!)
+        let bytes = e.finish()
+        var stream = Records.new()
+        stream.push(bytes)
+        var to_client = List<u8>()
+        while let ok(some((kind, body))) = stream.next() {
+            if kind == CIPHER {
+                gate.start_encryption(body)
+            } else if kind == THRESHOLD {
+                gate.threshold = 64
+            } else if kind == DATA {
+                // Written in pieces.
+                var at: usize = 0
+                while at < body.len() {
+                    let to = (at + piece).min(body.len())
+                    gate.wrote(body[at..to])
+                    to_client.extend(body[at..to])
+                    at = to
+                }
+            }
+        }
+        to_client.extend(gate.encode(packet_bytes(ClientboundStartConfiguration {}, State.Play)) ?? panic("the gate couldn't encode"))
+        to_client.extend(gate.encode(packet_bytes(ClientboundKeepAlive { challenge: 6 }, State.Configuration)) ?? panic("the gate couldn't encode"))
+        var client = Codec.new()
+        client.start_encryption(secret.copy())
+        client.start_compression(64)
+        client.push(to_client)
+        var ids = List<i32>()
+        while let ok(some(body)) = client.next() {
+            var r = Reader.new(body)
+            ids.push(r.varint()!)
+        }
+        check("{ids}", "[{ClientboundSystemChat.id(State.Play)}, {ClientboundKeepAlive.id(State.Play)}, {ClientboundStartConfiguration.id(State.Play)}, {ClientboundKeepAlive.id(State.Configuration)}]", "the stream carried on in pieces of {piece}")
+    }
+}
+
+// The gate's lines.
+fn lines() {
+    match offer_of(String("client 7 000102030405060708090a0b0c0d0e0f ::1 4000")) {
+        some(Offer.Client { id, token, peer }) => check("{id} {token.len()} {peer}", String("7 16 ::1 4000"), "a client line"),
+        _ => panic("a client line didn't read"),
+    }
+    check("{offer_of(String("client x 00 -")) == none}", String("true"), "a bad client line")
+    // Offers taken out of the holder's lines, its signals and a line not yet whole left.
+    var buf = "signal user2\nclient 1 00 - \nclient 2 01 - \nsignal terminate\nsig".to_bytes()
+    let offers = split_offers(mut buf)
+    check("{offers.len()} {String.from_utf8(buf) ?? String()}", String("2 signal user2\nsignal terminate\nsig"), "offers split from the holder's lines")
+}
+
+// The test's server, on the other side of the gate: its connection, its codec's two halves, and
+// what it read.
+struct Server {
+    conn: Conn
+    decoder: Decoder
+    encoder: Encoder
+    read: List<i32> = List<i32>()
+    keep_alives: List<i64> = List<i64>()
+}
+
+impl Server {
+    // A frame of `packet` in a `Data` record.
+    fn data(mut self, net: Net, packet: own List<u8>) {
+        var e = Enveloped.new(true)
+        e.frames(self.encoder.encode(packet)!)
+        net.write(self.conn, e.finish())
+    }
+
+    fn record(self, net: Net, kind: u8, body: List<u8>) {
+        var e = Enveloped.new(true)
+        e.record(kind, body)
+        net.write(self.conn, e.finish())
+    }
+
+    // The packets that came, by ID, keep-alives' challenges kept.
+    fn take(mut self, net: Net, state: State) {
+        var got = List<u8>()
+        _ = net.read(self.conn, mut got)
+        self.decoder.push(got)
+        while let ok(some(body)) = self.decoder.next() {
+            var r = Reader.new(body)
+            let id = r.varint()!
+            self.read.push(id)
+            if id == ServerboundKeepAlive.id(state) {
+                self.keep_alives.push(r.i64()!)
+            }
+        }
+    }
+}
+
+// The client, the gate and the servers, run till `done` says or 5 seconds pass.
+struct Run {
+    gate: Proxy
+    other: Net
+    client: Conn
+    codec: Codec
+    got: List<i32> = List<i32>()
+    state: State = State.Login
+}
+
+impl Run {
+    fn pump(mut self, ms: u64) {
+        let began = unsafe { Instant.now() }
+        var events = List<Event>()
+        while unsafe { Instant.now() }.nanos_since(began) / 1000000 < ms {
+            self.gate.net.poll(1, mut events)
+            for e in events {
+                _ = self.gate.handle(e)
+            }
+            self.gate.tick()
+            self.other.poll(1, mut events)
+            for e in events {
+                if e == Event.Received(self.client) {
+                    _ = self.codec.read_from(self.other, self.client)
+                }
+            }
+            while let ok(some(body)) = self.codec.next() {
+                var r = Reader.new(body)
+                let id = r.varint()!
+                self.got.push(id)
+                // Compression from the packet that starts it, as a client starts it.
+                if self.state == State.Login and id == ClientboundLoginCompression.id(State.Login) {
+                    self.codec.start_compression(r.varint()!)
+                    self.state = State.Configuration
+                }
+            }
+        }
+    }
+
+    fn send(mut self, packet: own List<u8>) {
+        self.other.write(self.client, self.codec.encode(packet)!)
+    }
+}
+
+// A client through the gate: it logs in, encrypted and compressed, the server dies, the gate asks
+// it back to configuration and holds it, and a new server carries it on.
+fn through() {
+    let gate_net = Net.new()!
+    var gate = Proxy.open(gate_net, String("127.0.0.1"), 0)!
+    gate.up = true
+    let other = Net.new()!
+    let client = other.connect(String("127.0.0.1"), gate.port)!
+    var run = Run { gate: gate, other: other, client: client, codec: Codec.new() }
+    let secret = random_bytes(16)
+    run.send(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+    run.send(packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(1, 2) }, State.Login))
+    run.send(packet_bytes(ServerboundKey { key_bytes: [1, 2, 3], encrypted_challenge: [4, 5] }, State.Login))
+    run.codec.start_encryption(secret.copy())
+    run.pump(100)
+    // The server's offered the client, connects and says so.
+    var offered: Offer? = none
+    for line in run.gate.lines {
+        offered = offer_of(line.copy())
+    }
+    run.gate.lines.clear()
+    let (id, token) = match offered {
+        some(Offer.Client { id, token, peer }) => {
+            check(String(if peer.starts_with("127.0.0.1 ") { "local" } else { "?" }), String("local"), "the client's address")
+            (id, token)
+        },
+        _ => panic("the gate offered no client"),
+    }
+    let conn = other.connect_local(run.gate.local.copy())!
+    other.write(conn, gate_hello(id, token))
+    var server = Server { conn: conn, decoder: Decoder.new(), encoder: Encoder.new() }
+    run.pump(100)
+    server.take(other, State.Login)
+    check("{server.read}", "[0, {ServerboundHello.id(State.Login)}, {ServerboundKey.id(State.Login)}]", "what the server read before the key")
+    // Encryption, compression, the login's end and configuration's.
+    server.decoder.start_encryption(secret.copy())
+    server.record(other, CIPHER, secret.copy())
+    server.encoder.start_encryption(secret.copy())
+    server.data(other, packet_bytes(ClientboundLoginCompression { threshold: 64 }, State.Login))
+    server.record(other, THRESHOLD, threshold_body(64))
+    server.encoder.start_compression(64)
+    server.decoder.start_compression(64)
+    let profile = GameProfile { id: Uuid.new(1, 2), name: "Alice", properties: [] }
+    server.data(other, packet_bytes(ClientboundLoginFinished { profile: profile.copy(), session_id: Uuid.new(9, 9) }, State.Login))
+    var pw = Writer.new()
+    profile.write(mut pw)
+    server.record(other, PROFILE, pw.into_bytes())
+    server.record(other, PHASE, [phase_byte(State.Configuration)])
+    run.pump(100)
+    run.send(packet_bytes(ServerboundLoginAcknowledged {}, State.Login))
+    server.data(other, packet_bytes(ClientboundFinishConfiguration {}, State.Configuration))
+    server.record(other, PHASE, [phase_byte(State.Play)])
+    run.pump(100)
+    run.send(packet_bytes(ServerboundFinishConfiguration {}, State.Configuration))
+    server.data(other, packet_bytes(ClientboundSystemChat { content: Component.literal(long_text(400)), overlay: false }, State.Play))
+    run.pump(150)
+    check("{run.got}", "[{ClientboundLoginCompression.id(State.Login)}, {ClientboundLoginFinished.id(State.Login)}, {ClientboundFinishConfiguration.id(State.Configuration)}, {ClientboundSystemChat.id(State.Play)}]", "the client's login, configuration and play")
+    server.take(other, State.Configuration)
+    // The server dies: the client's connection is closed, as it was before the gate.
+    other.close(conn)
+    run.gate.server_died()
+    var closed = false
+    let began = unsafe { Instant.now() }
+    var events = List<Event>()
+    while not closed and unsafe { Instant.now() }.nanos_since(began) < 2000000000 {
+        run.gate.net.poll(5, mut events)
+        for e in events {
+            _ = run.gate.handle(e)
+        }
+        run.other.poll(5, mut events)
+        for e in events {
+            if e == Event.Closed(run.client) {
+                closed = true
+            }
+        }
+    }
+    check("{closed}", String("true"), "the client closed as the server died")
+}
+
+fn main() {
+    records()
+    inbound()
+    outbound()
+    lines()
+    through()
+    println("ok")
+}

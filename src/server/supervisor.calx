@@ -30,8 +30,9 @@
 ///   `crash-hang-seconds`, and isn't `busy`, is sent SIGQUIT, for its core dump, then SIGKILL
 ///   two seconds later, and crashed: its report is "Watching Server", as the watchdog's is.
 ///
-/// Players are disconnected by a crash, as the server's sockets go with it. The gate (A6) keeps
-/// them: it's this process, holding the listener and the connections too.
+/// With `crash-keep-players`, this process is the gate too (`server.proxy`, CAL-1041): it holds the
+/// server's port and every client's connection, and passes each on to the server. A crash still
+/// disconnects them.
 module server.supervisor
 
 import chat.component.{Component}
@@ -48,6 +49,7 @@ import server.handoff.{signal_line}
 import server.log.{Entry, Level, Log, Look, Style}
 import server.options.{parse, split}
 import server.properties.{ServerProperties, load}
+import server.proxy.{Proxy, Said}
 import server.status.{ServerStatus}
 import std.c.{CLibrary}
 import std.env.{os}
@@ -133,8 +135,22 @@ pub fn supervise(program: String, all: List<String>) -> never {
     if let l = libc {
         l.subreaper()
     }
-    var s = Supervisor { program: program.copy(), arguments: all.copy(), net: net, out: out, config: config, libc: libc }
+    var s = Supervisor { program: program.copy(), arguments: all.copy(), net: net, out: out, config: config.copy(), libc: libc }
     s.pid_file()
+    // The gate (CAL-1041): the port is this process's, and so is every client's connection, which
+    // a crash then takes no one's with it. Not while the server records its inputs, which
+    // can't be played back from what came through a gate.
+    if config.crash_keep_players and not config.record_inputs {
+        let (host, port) = s.address()
+        match Proxy.open(net, host.copy(), port) {
+            ok(p) => {
+                s.say(Level.Info, "Players connect through the supervisor on port {p.port}, so a crash doesn't disconnect them")
+                s.proxy = some(p)
+                s.host = host
+            },
+            err(e) => s.say(Level.Warn, "The gate can't listen on port {port} ({e}), so players aren't kept through a crash: the server listens itself"),
+        }
+    }
     s.run()
 }
 
@@ -183,6 +199,9 @@ struct Supervisor {
     // The crashes counted toward the guard: when, and their reports.
     crashes: List<(Instant, String)> = List<(Instant, String)>()
     after_crash: bool = false
+    // The gate, where it holds the players' connections, and the address it listens on.
+    proxy: Proxy? = none
+    host: String = String()
 }
 
 impl Supervisor {
@@ -228,6 +247,7 @@ impl Supervisor {
             if let code = self.exit_code {
                 // It stopped.
                 self.out.flush()
+                self.gate_drain()
                 exit(code)
             }
             if not self.ticked and not self.after_crash and not self.stopping {
@@ -236,6 +256,7 @@ impl Supervisor {
                 if let st = status {
                     if let code = st.code {
                         if code != PANIC_STATUS {
+                            self.gate_drain()
                             exit(u8.wrap(code))
                         }
                     }
@@ -246,6 +267,7 @@ impl Supervisor {
             let place = report.copy() ?? String("nowhere, as it couldn't be written")
             if self.stopping or self.stop_asked {
                 self.say(Level.Error, "The server crashed as it stopped ({how}). The crash report is at {place}")
+                self.gate_drain()
                 exit(1)
             }
             let now = unsafe { Instant.now() }
@@ -263,7 +285,9 @@ impl Supervisor {
             let minutes = self.config.crash_loop_minutes
             self.say(Level.Error, "**** The server crashed ({how}). The crash report is at {place}. That's {n} of the {limit} crashes in {minutes} minutes after which it's left stopped")
             if n >= limit {
+                self.gate_park()
                 self.park()
+                self.gate_unpark()
                 self.crashes.clear()
                 after = none
                 self.after_crash = false
@@ -310,6 +334,10 @@ impl Supervisor {
             },
         }
         var command = Command.new(self.program.copy()).args(self.arguments.copy()).args([String("--gated"), "{theirs}"]).pass(theirs)
+        // Behind the gate, it listens on no port, and connects to the gate for each client.
+        if let p = self.proxy {
+            command = command.args([String("--gate-socket"), p.local.copy(), String("--gate-port"), "{p.port}"])
+        }
         if let report = after {
             command = command.args([String("--after-crash"), report.copy()])
         }
@@ -365,6 +393,8 @@ impl Supervisor {
                             self.read_control()
                         } else if self.errors == some(c) {
                             self.read_errors()
+                        } else {
+                            self.gate_event(e)
                         }
                     },
                     Event.Closed(c) => {
@@ -374,16 +404,23 @@ impl Supervisor {
                         } else if self.errors == some(c) {
                             self.read_errors()
                             self.errors = none
+                        } else {
+                            self.gate_event(e)
                         }
                     },
-                    _ => {},
+                    _ => self.gate_event(e),
                 }
             }
+            self.gate_tick()
             self.pass_signals()
             self.reap_all()
             self.guard_hang()
             if ended {
                 self.control = none
+                // A server that ended without saying it stops crashed (CAL-1041).
+                if self.exit_code == none and not self.stopping and not self.stop_asked {
+                    self.gate_died()
+                }
                 break
             }
         }
@@ -396,17 +433,22 @@ impl Supervisor {
                     Event.Received(c) => {
                         if self.errors == some(c) {
                             self.read_errors()
+                        } else {
+                            self.gate_event(e)
                         }
                     },
                     Event.Closed(c) => {
                         if self.errors == some(c) {
                             self.read_errors()
                             self.errors = none
+                        } else {
+                            self.gate_event(e)
                         }
                     },
-                    _ => {},
+                    _ => self.gate_event(e),
                 }
             }
+            self.gate_tick()
         }
         if self.errors != none {
             self.read_errors()
@@ -447,6 +489,8 @@ impl Supervisor {
         }
         let what = words[0].copy()
         if what == "beat" and words.len() >= 3 {
+            // Its first tick: it reads its channel, so the gate offers it its clients (CAL-1041).
+            let first = not self.ticked
             let pid = u32.parse(words[1]) ?? self.pid
             if pid != self.pid {
                 // A hot restart's new process: what it writes from here is its own.
@@ -457,6 +501,9 @@ impl Supervisor {
             self.beat_at = some(unsafe { Instant.now() })
             self.players = i32.parse(words[2]) ?? 0
             self.busy_from = none
+            if first {
+                self.gate_up()
+            }
         } else if what.starts_with("details") {
             self.details.clear()
             let parts = line.split("\u{1E}")
@@ -720,6 +767,104 @@ impl Supervisor {
             self.say(Level.Error, String("We were unable to save this crash report to disk."))
         }
         return saved
+    }
+
+    // Where the server listens, as server.properties and `--port` say: the address and the port.
+    fn address(self) -> (String, u16) {
+        var problem: Entry? = none
+        let props = match load(String("server.properties"), mut problem) {
+            ok(p) => ServerProperties.from(p),
+            err(_) => ServerProperties.from(Properties.new()),
+        }
+        var port = u16.wrap(props.server_port)
+        let parts = split(self.arguments.copy())
+        if let ok(o) = parse(parts.vanilla) {
+            if let ok(some(p)) = o.value("port") {
+                if let given = i32.parse(p) {
+                    if given > 0 and given < 65536 {
+                        port = u16.wrap(given)
+                    }
+                }
+            }
+        }
+        return (props.server_ip.copy(), port)
+    }
+
+    // The gate's event, where there's a gate (CAL-1041).
+    fn gate_event(mut self, e: Event) {
+        var g = self.proxy.take() else return
+        _ = g.handle(e)
+        self.proxy = some(g)
+    }
+
+    // A server ticked for the first time, and reads its channel: the gate offers it the clients
+    // waiting (CAL-1041).
+    fn gate_up(mut self) {
+        var g = self.proxy.take() else return
+        g.server_up()
+        self.proxy = some(g)
+        self.gate_tick()
+    }
+
+    // The server crashed: the gate closes its players' connections, as they were before it
+    // (CAL-1041).
+    fn gate_died(mut self) {
+        var g = self.proxy.take() else return
+        g.server_died()
+        self.proxy = some(g)
+        self.gate_tick()
+    }
+
+    // The gate's turn: offers, its lines to the server, and what it says, logged.
+    fn gate_tick(mut self) {
+        var g = self.proxy.take() else return
+        g.tick()
+        let lines = g.lines.copy()
+        g.lines.clear()
+        let said = g.said.copy()
+        g.said.clear()
+        self.proxy = some(g)
+        if let c = self.control {
+            for line in lines {
+                self.net.write(c, "{line}\n".to_bytes())
+            }
+        }
+        for s in said {
+            match s {
+                Said.Info(m) => self.say(Level.Info, m.copy()),
+                Said.Warn(m) => self.say(Level.Warn, m.copy()),
+            }
+        }
+        self.net.flush()
+    }
+
+    // What the gate has queued for its clients goes, as the supervisor ends.
+    fn gate_drain(self) {
+        if self.proxy == none {
+            return
+        }
+        _ = self.net.drain(2000)
+    }
+
+    // Left stopped after a crash loop: the gate closes its connections and lets the port go for
+    // the parked supervisor to answer on.
+    fn gate_park(mut self) {
+        var g = self.proxy.take() else return
+        g.close_all()
+        g.stop_listening()
+        _ = self.net.drain(1000)
+        g.forget_all()
+        self.proxy = some(g)
+    }
+
+    // Started again after a crash loop: the gate listens on the port again.
+    fn gate_unpark(mut self) {
+        var g = self.proxy.take() else return
+        let (host, port) = self.address()
+        if not g.listen_again(host, port) {
+            self.say(Level.Warn, "The gate can't listen on port {port} again, so the server's players can't join through it")
+        }
+        self.proxy = some(g)
     }
 
     // Left stopped after too many crashes: `crash-loop-TIME.txt` written, and the server's port

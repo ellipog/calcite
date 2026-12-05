@@ -329,6 +329,16 @@ Some panics fail only the one thing they were in, and the server goes on. That's
 
 Each writes a report to `crash-reports/contained-<time>-<where>.txt`, or for a chunk to `debug/`, and logs where it is. More than 20 of them in a minute in one place is a crash. A panic anywhere else, light among them, is a crash.
 
+### The supervisor holds the connections
+
+With `crash-keep-players=true`, the default, the supervisor also holds the server's port and every player's connection. It accepts each connection and passes it to the server over a private local socket, and passes the server's bytes back. The server still does the encryption and compression. The supervisor reads a copy of what each client sends, which is little, so it knows where each packet ends and where both directions' encryption is. It never decrypts what the server sends. RCON, the query port and the management server stay the server's own.
+
+It costs little. With 8 players walking with view distance 10, the supervisor used about 0.12 % of a core per player, and a server list ping took 13 to 17 µs longer.
+
+Hot restarts go through the supervisor too: the old server hands the new one its local connections, as it handed sockets before. A client that stops reading during one has what the server sends it wait in the supervisor rather than in the server. If the new process refuses the handoff, the players are sent back through the supervisor's port by transfer, or told to join again.
+
+`crash-keep-players=false` has the server listen on the port itself. It's also off while the server records its inputs (`record-inputs`), and wherever `crash-guard` is off.
+
 ### Crash loops
 
 If the server crashes `crash-loop-limit` times within `crash-loop-minutes`, 3 in 10 by default, the supervisor stops starting it. It keeps running instead of ending, so a container or a service manager doesn't restart it in a loop. It:
@@ -355,6 +365,7 @@ In calcite.properties, read when the server starts and again before each start a
 | `crash-messages` | `false` | Tells each player who joins in the 2 minutes after a crash restart, or a hang's, that the server restarted after a crash |
 | `crash-message-back` | `The server restarted after a crash.` | What `crash-messages` tells them |
 | `crash-loop-message` | `The server crashed {count} times in {minutes} minutes and has stopped. The crash reports are in crash-reports/.` | What the server list and logins say while the server is left stopped. `{count}` and `{minutes}` are filled in |
+| `crash-keep-players` | `true` | The supervisor holds the port and the players' connections ([above](#the-supervisor-holds-the-connections)). Read only when the process starts |
 
 ### Docker and systemd
 

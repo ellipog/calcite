@@ -1,0 +1,244 @@
+module rig.gate_cost
+
+// What the gate costs (CAL-1041): the same server, with `crash-keep-players` on, where the
+// supervisor passes every connection on, and off, where the server has them itself.
+//
+//     calx run --release src/rig/gate_cost.calx -- --server EXE [--bots 8] [--seconds 60] [--view 10] [--port 29660]
+//
+// For each, in a new flat world in build/gate_cost/, offline, compressing from 256 bytes: the
+// server list's ping, 300 times, each its round trip from the ping to the pong; then the swarm's
+// bots (`src/rig/swarm.calx`) join and walk for the seconds given, and the supervisor's and the
+// server's processor time over that are read from /proc, with the bytes the bots were sent. It
+// prints a line for each, and what the gate added.
+
+import protocol.codec.{Codec}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.state.{State}
+import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
+import protocol.wire.{Packet, Wire, Writer, write_packet}
+import std.cli.{cli}
+import std.env.{os}
+import std.fs.{absolute, exists, make_dir_all, read_text, remove_dir_all, write_text}
+import std.net.{Event, Net}
+import std.path
+import std.process.{Child, Command, Stdio, exit}
+import std.time.{Instant}
+
+/// Measures what the gate costs.
+@cli(name: "gate_cost")
+struct Args {
+    /// The server's release build.
+    server: String
+    /// How many bots join.
+    bots: u32 = 8
+    /// How long they play, in seconds.
+    seconds: u32 = 60
+    /// The server's view distance.
+    view: u32 = 10
+    /// The port the server listens on.
+    port: u16 = 29660
+}
+
+fn die(message: String) -> never {
+    eprintln(message)
+    exit(1)
+}
+
+fn us_since(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000
+}
+
+fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn put(file: String, text: String) {
+    if let err(e) = write_text(file.copy(), text) {
+        die("gate_cost: writing {file}: {e}")
+    }
+}
+
+// A new world at `world`, the gate on or off.
+fn prepare(world: String, a: Args, gate: bool) {
+    if exists(world.copy()) {
+        if let err(e) = remove_dir_all(world.copy()) {
+            die("gate_cost: removing {world}: {e}")
+        }
+    }
+    if let err(e) = make_dir_all(world.copy()) {
+        die("gate_cost: making {world}: {e}")
+    }
+    // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42).
+    put(path.join(world.copy(), "eula.txt"), String("eula=true\n"))
+    put(path.join(world.copy(), "server.properties"), "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={a.port}\nview-distance={a.view}\nsimulation-distance=4\nnetwork-compression-threshold=256\nmax-players=200\nlevel-type=minecraft:flat\ngamemode=creative\nspawn-protection=0\n")
+    put(path.join(world.copy(), "calcite.properties"), "console-dashboard=off\nconsole-style=vanilla\ncrash-keep-players={gate}\n")
+}
+
+// Runs the server's lines till one holds `text`.
+fn expect(server: Child, text: str) {
+    let began = unsafe { Instant.now() }
+    while us_since(began) < 120000000 {
+        if let line = server.read_line(100) {
+            if line.contains(text) {
+                return
+            }
+        }
+        if server.ended() {
+            die(String("gate_cost: the server ended"))
+        }
+    }
+    die("gate_cost: the server never said {text}")
+}
+
+// The server list's ping, `n` times: each round trip, in microseconds, sorted.
+fn pings(port: u16, n: u32) -> List<u64> {
+    var out = List<u64>()
+    let net = Net.new()!
+    var events = List<Event>()
+    for i in 0..n {
+        let conn = net.connect(String("127.0.0.1"), port)!
+        var codec = Codec.new()
+        net.write(conn, codec.encode(packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Status }, State.Handshake))!)
+        net.write(conn, codec.encode(packet(ServerboundStatusRequest {}, State.Status))!)
+        var stage = 0
+        var sent = unsafe { Instant.now() }
+        let began = unsafe { Instant.now() }
+        while stage < 2 and us_since(began) < 5000000 {
+            net.poll(5, mut events)
+            for e in events {
+                if e == Event.Received(conn) {
+                    _ = codec.read_from(net, conn)
+                }
+            }
+            while let ok(some(_)) = codec.next() {
+                if stage == 0 {
+                    sent = unsafe { Instant.now() }
+                    net.write(conn, codec.encode(packet(ServerboundPingRequest { time: i64(i) }, State.Status))!)
+                    net.flush()
+                    stage = 1
+                } else {
+                    out.push(us_since(sent))
+                    stage = 2
+                }
+            }
+        }
+        net.close(conn)
+    }
+    _ = net.drain(1000)
+    net.free()
+    out.sort()
+    return out
+}
+
+// A process's processor time so far, user and system, in ms, from /proc.
+fn cpu_ms(pid: u32) -> u64 {
+    let text = match read_text("/proc/{pid}/stat") {
+        ok(some(t)) => t,
+        _ => return 0,
+    }
+    let close = text.find_last(")") ?? 0
+    let fields = text[close + 2..].split(" ")
+    if fields.len() < 13 {
+        return 0
+    }
+    let user = u64.parse(fields[11]) ?? 0
+    let system = u64.parse(fields[12]) ?? 0
+    // Clock ticks of 10 ms.
+    return (user + system) * 10
+}
+
+fn first_child(pid: u32) -> u32? {
+    let text = match read_text("/proc/{pid}/task/{pid}/children") {
+        ok(t) => t ?? String(),
+        err(_) => return none,
+    }
+    return u32.parse(text.trim().split(" ")[0])
+}
+
+// The value at `percent` of the way through `sorted`.
+fn at(sorted: List<u64>, percent: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0
+    }
+    return sorted[(sorted.len() - 1) * percent / 100]
+}
+
+// One run: what was measured, in words, and the gate's processor time per bot per second.
+fn run(a: Args, program: String, root: String, gate: bool) -> (String, u64, u64, u64) {
+    let world = path.join(root.copy(), if gate { "gate" } else { "direct" })
+    prepare(world.copy(), a, gate)
+    let server = match Command.new(program.copy()).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+        ok(c) => c,
+        err(e) => die("gate_cost: starting the server: {e}"),
+    }
+    expect(server, "Done (")
+    let supervisor = server.id()
+    let child = first_child(supervisor) ?? die(String("gate_cost: no server under the supervisor"))
+    let ping = pings(a.port, 300)
+    let gate_before = cpu_ms(supervisor)
+    let server_before = cpu_ms(child)
+    let swarm = match Command.new(String("calx")).args(["run", "--release", "src/rig/swarm.calx", "--", "{a.port}", "{a.bots}", "4", "{a.seconds}", "{a.view}"]).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn() {
+        ok(c) => c,
+        err(e) => die("gate_cost: starting the swarm: {e}"),
+    }
+    var report = String()
+    let s = swarm
+    loop {
+        if let line = s.read_line(500) {
+            if line.starts_with("\{") {
+                report = line
+            }
+        }
+        if s.ended() {
+            while let line = s.read_line(0) {
+                if line.starts_with("\{") {
+                    report = line
+                }
+            }
+            break
+        }
+        while let _ = server.read_line(0) {
+        }
+    }
+    let gate_ms = cpu_ms(supervisor) - gate_before
+    let server_ms = cpu_ms(child) - server_before
+    match server.write_text("stop\n") {
+        ok => {},
+        err(_) => {},
+    }
+    _ = server.wait_timeout(60000)
+    // In microseconds of processor a bot a second.
+    let per = gate_ms * 1000 / u64(a.bots) / u64(a.seconds)
+    let line = "{if gate { "gate on " } else { "gate off" }}: ping median {at(ping, 50)} µs, p99 {at(ping, 99)} µs; supervisor {gate_ms} ms of processor, server {server_ms} ms, over the swarm's {a.seconds} s; swarm {report}"
+    return (line, at(ping, 50), per, server_ms)
+}
+
+pub fn main() {
+    if os() != "linux" {
+        println("skipped: reads /proc")
+        return
+    }
+    let a = Args.parse()
+    let program = match absolute(a.server.copy()) {
+        ok(p) => p,
+        err(e) => die("gate_cost: {a.server}: {e}"),
+    }
+    let root = match absolute(String("build/gate_cost")) {
+        ok(p) => p,
+        err(e) => die("gate_cost: {e}"),
+    }
+    // Twice each, off and on in turn, as the machine's load changes.
+    for round in 0..2 {
+        let first = round == 1
+        let (one, one_ping, one_per, one_server) = run(a.copy(), program.copy(), root.copy(), first)
+        println(one)
+        let (two, two_ping, two_per, two_server) = run(a.copy(), program.copy(), root.copy(), not first)
+        println(two)
+        let (on_ping, off_ping, on_per, off_per, on_server, off_server) = if first { (one_ping, two_ping, one_per, two_per, one_server, two_server) } else { (two_ping, one_ping, two_per, one_per, two_server, one_server) }
+        let added = i64.wrap(on_ping) - i64.wrap(off_ping)
+        println("round {round + 1}: the gate added {added} µs to the ping's median; the supervisor used {on_per} µs of processor a bot a second with it, {off_per} without; the server used {on_server} ms with it, {off_server} ms without")
+    }
+}

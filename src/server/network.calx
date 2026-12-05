@@ -85,6 +85,7 @@ import server.pregen.{Choice, Run, Shape, Task as PregenTask, blocks, saved_data
 import server.management.{Job, ToManagement}
 import server.rpc.{Admin, IpBan, Operator, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, restarting, seal, secret_at, token_for, transfer_host, unsigned}
+import server.proxy.{INFO, Offer, PHASE, PROFILE, gate_hello, phase_byte}
 import server.sending.{Outbox, Sending, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter}
@@ -3436,9 +3437,74 @@ struct HotRestart {
     // and whether `restart into` may come from RCON, calcite.properties' `restart-into-from-rcon`.
     port: u16 = 0
     rcon_into: bool = false
+    // The gate's local socket, where the server runs behind one (CAL-1041).
+    gate: String? = none
 }
 
 impl Network {
+    /// Runs the server behind the gate whose local socket is `name` (CAL-1041): it listens on no
+    /// port itself, and takes each client the gate offers.
+    pub fn set_gate(mut self, name: String) {
+        self.hot.gate = some(name.copy())
+    }
+
+    /// Whether the server runs behind the gate.
+    pub fn behind_gate(self) -> bool {
+        return self.hot.gate != none
+    }
+
+    /// A client the gate offers, at `now` (CAL-1041): the server connects to the gate's local socket
+    /// for it and says which it is, and the gate passes the client on.
+    pub fn gate_offer(mut self, offer: own Offer, now: u64) {
+        let name = self.hot.gate.copy() else return
+        let c = match self.link.connect_local(name) {
+            ok(c) => c,
+            err(e) => {
+                self.logs.push(Entry.warn("Couldn't connect to the gate for a client: {e}"))
+                return
+            },
+        }
+        match offer {
+            Offer.Client { id, token, peer } => {
+                self.link.write(c, gate_hello(id, token))
+                self.take_connection(c, peer_address(peer), Outbox.through_gate(), now)
+            },
+        }
+        self.link.flush()
+    }
+
+    // Queues the gate's records that follow the packet just queued for `con` (CAL-1041): the
+    // state the client is in once it's read it, with the profile at the login's end.
+    fn gate_records(con: mut Connection) {
+        if not con.out.is_gated() {
+            return
+        }
+        let (state, id) = con.last_sent
+        if state == State.Login and id == ClientboundLoginFinished.id(State.Login) {
+            if let p = con.profile.copy() {
+                var w = Writer.new()
+                p.write(mut w)
+                con.out.record(PROFILE, w.into_bytes())
+            }
+            con.out.record(PHASE, [phase_byte(State.Configuration)])
+        } else if state == State.Configuration and id == ClientboundFinishConfiguration.id(State.Configuration) {
+            con.out.record(PHASE, [phase_byte(State.Play)])
+        } else if state == State.Play and id == ClientboundStartConfiguration.id(State.Play) {
+            con.out.record(PHASE, [phase_byte(State.Configuration)])
+        }
+    }
+
+    // Tells the gate what the client said of itself (CAL-1041).
+    fn gate_information(mut self, con: mut Connection) {
+        if not con.out.is_gated() {
+            return
+        }
+        var w = Writer.new()
+        con.information.write(mut w)
+        con.out.record(INFO, w.into_bytes())
+        self.list(mut con)
+    }
+
     /// Asks for a restart, as `restart` and SIGUSR2 do (CAL-909). The server's loop takes it
     /// between ticks, `take_restart`. One asked for while another waits is the same restart.
     pub fn ask_restart(mut self, ask: own RestartAsk) {
@@ -3854,6 +3920,8 @@ impl Network {
                 // does, with what this process tells clients; then it joins again, without a word,
                 // where its data, saved as the old server froze, puts it, on what it rode.
                 con.out = outbox ?? Outbox.new()
+                // Behind the gate, its stream to it goes on in records (CAL-1041).
+                con.out.set_gated(self.behind_gate())
                 con.codec = decoder ?? Decoder.new()
                 con.task = none
                 con.tasks = List<Task>()
@@ -3882,6 +3950,8 @@ impl Network {
             con.carried.adopting = false
             // What the join queued goes, and the stream carries on where it was.
             con.out = outbox ?? Outbox.new()
+            // Behind the gate, its stream to it goes on in records (CAL-1041).
+            con.out.set_gated(self.behind_gate())
             con.codec = decoder ?? Decoder.new()
             con.listed = false
             if not entered {
@@ -5990,24 +6060,29 @@ impl Network {
         return kept
     }
 
+    // A new connection `c`, from `peer`, sending through `out`, at `now`.
+    fn take_connection(mut self, c: Conn, peer: Address?, out: own Outbox, now: u64) {
+        let slot = c.slot()
+        while self.connections.len() <= slot {
+            self.connections.push(none)
+        }
+        // One the client closed that the tick hasn't found yet, whose slot this one has,
+        // is gone now (CAL-151).
+        if let old = self.connections[slot].take() {
+            self.lost(old)
+        }
+        let address = if self.settings.log_ips { java_address(peer) } else { String("IP hidden") }
+        let accepted = self.accepts
+        self.accepts += 1
+        self.connections[slot] = some(Connection { conn: c, codec: Decoder.new(), out: out, listed: false, phase: Phase.Handshake, started: false, status_requested: false, last_read: now, accepted: accepted, closing: false, peer: peer, address: address, ban_ip: ban_ip(java_address(peer)), ip: addr_string(peer), login: LoginState.Hello, login_ticks: 0, transferred: false, challenge: List<u8>(), query_id: 0, name: none, profile: none, reason: none, tasks: List<Task>(), task: none, information: ClientInformation.default(), keep_alive_time: 0, keep_alive_pending: false, latency: 0, outbound: State.Login, player: Player() })
+    }
+
     fn handled(mut self, e: Event, now: u64) -> bool {
         match e {
             Event.Accepted(c) => {
                 self.link.accepted(c, now)
-                let slot = c.slot()
-                while self.connections.len() <= slot {
-                    self.connections.push(none)
-                }
-                // One the client closed that the tick hasn't found yet, whose slot this one has,
-                // is gone now (CAL-151).
-                if let old = self.connections[slot].take() {
-                    self.lost(old)
-                }
                 let peer = self.link.peer(c)
-                let address = if self.settings.log_ips { java_address(peer) } else { String("IP hidden") }
-                let accepted = self.accepts
-                self.accepts += 1
-                self.connections[slot] = some(Connection { conn: c, codec: Decoder.new(), out: Outbox.new(), listed: false, phase: Phase.Handshake, started: false, status_requested: false, last_read: now, accepted: accepted, closing: false, peer: peer, address: address, ban_ip: ban_ip(java_address(peer)), ip: addr_string(peer), login: LoginState.Hello, login_ticks: 0, transferred: false, challenge: List<u8>(), query_id: 0, name: none, profile: none, reason: none, tasks: List<Task>(), task: none, information: ClientInformation.default(), keep_alive_time: 0, keep_alive_pending: false, latency: 0, outbound: State.Login, player: Player() })
+                self.take_connection(c, peer, Outbox.new(), now)
                 return true
             },
             Event.Received(c) => {
@@ -13357,6 +13432,7 @@ impl Network {
         match p {
             ConfigurationIn.ClientInformation(c) => {
                 con.information = c.information.copy()
+                self.gate_information(mut con)
                 return true
             },
             ConfigurationIn.CookieResponse(_) => {
@@ -57727,6 +57803,7 @@ impl Network {
             PlayIn.ClientInformation(c) => {
                 let hat_was = con.information.model_customisation & 64 != 0
                 con.information = c.information.copy()
+                self.gate_information(mut con)
                 update_options(mut con.player.entity_data, c.information)
                 self.track(mut con, false)
                 // Their hat shown or hidden, everyone told, `UPDATE_HAT` (CAL-506).
@@ -93371,6 +93448,7 @@ impl Network {
         self.link.sent(con.conn, packet)
         con.last_sent = (con.outbound, leading_varint(packet))
         con.out.packet(packet)
+        Network.gate_records(mut con)
         self.list(mut con)
     }
 
@@ -96266,6 +96344,17 @@ fn decode_exception(message: String) -> String {
 
 // The address as Java's `InetSocketAddress.toString` writes a connection's: `/127.0.0.1:50412`,
 // or `/[0:0:0:0:0:0:0:1]:50412`, with all eight groups of an IPv6 address.
+// The address a `client` line from the gate gives, `IP PORT`, or none for `-` (CAL-1041).
+fn peer_address(text: String) -> Address? {
+    let words = text.split(" ")
+    if words.len() != 2 {
+        return none
+    }
+    let ip = Ip.parse(words[0].copy()) else return none
+    let port = u16.parse(words[1]) else return none
+    return some(Address { ip: ip, port: port })
+}
+
 fn java_address(a: Address?) -> String {
     let addr = a else return String("local")
     return socket_text(addr.ip, addr.port)

@@ -22,8 +22,8 @@
 module server.sending
 
 import protocol.codec.{Encoder}
-import protocol.wire.{Writer}
 import server.contain.{CODEC_MARKER}
+import server.proxy.{CIPHER, CLOSE, Enveloped, THRESHOLD, record, threshold_body}
 import server.link.{Link}
 import std.net.{Conn, Waker}
 import std.pool.{workers}
@@ -59,6 +59,8 @@ enum Step {
     Shared { packet: List<u8>, key: i64, version: u64 }
     /// A frame's body, compressed already with this threshold.
     Body(List<u8>, i32)
+    /// A record for the gate, of the kind and with the body, for a gated connection (CAL-1041).
+    Record(u8, List<u8>)
 }
 
 /// A packet kept for other players, as a connection's encoder compressed it on the way: the key
@@ -92,6 +94,8 @@ pub struct Outbox {
     /// A panic as its packets were encoded, which lost its encoder, so the connection's closed
     /// with nothing more sent, for the server to take (CAL-1046).
     pub panicked: Panic? = none
+    // Whether the connection is the gate's, whose bytes go in records (CAL-1041).
+    gated: bool = false
 }
 
 impl Outbox {
@@ -142,6 +146,32 @@ impl Outbox {
     /// Encrypts what's queued after this, with `secret` as the key and the IV.
     pub fn start_encryption(mut self, secret: List<u8>) {
         self.steps.push_last(Step.Encrypt(secret.copy()))
+    }
+
+    /// An empty outbox for a connection through the gate (CAL-1041): what it sends goes in the
+    /// gate's records.
+    pub fn through_gate() -> Outbox {
+        var o = Outbox.new()
+        o.gated = true
+        return o
+    }
+
+    /// Has what's queued go in the gate's records, or not.
+    pub fn set_gated(mut self, on: bool) {
+        self.gated = on
+    }
+
+    /// Whether the connection is the gate's.
+    pub fn is_gated(self) -> bool {
+        return self.gated
+    }
+
+    /// Queues a record for the gate, after what was queued before it, for a gated connection;
+    /// nothing for another.
+    pub fn record(mut self, kind: u8, body: own List<u8>) {
+        if self.gated {
+            self.steps.push_last(Step.Record(kind, body))
+        }
     }
 
     /// Closes the connection once everything queued is sent.
@@ -205,6 +235,7 @@ struct Batch {
     encoder: Encoder
     steps: Deque<Step>
     size: usize
+    gated: bool
     // Whether `--contain-test codec` is on (CAL-1046).
     test: bool = false
 }
@@ -258,20 +289,20 @@ impl Task for CodecThread {
 
 // A batch encoded, for `isolate_owned` (CAL-1046).
 fn encode_batch(b: own Batch) -> Encoded {
-    let Batch { conn: conn, encoder: given, steps: taken, size: size, test: test } = b
+    let Batch { conn: conn, encoder: given, steps: taken, size: size, gated: gated, test: test } = b
     var encoder = given
     var steps = taken
     var problems = List<String>()
     var compressed = List<Compressed>()
-    let bytes = encode(mut encoder, mut steps, mut problems, mut compressed, test)
+    let bytes = encode(mut encoder, mut steps, gated, mut problems, mut compressed, test)
     return Encoded { conn: conn, encoder: some(encoder), bytes: bytes, problems: problems, compressed: compressed, size: size }
 }
 
 // The steps, taken in order, as the bytes to send through `encoder`. A packet that can't be
 // sent, such as one too big, is left out, with why in `problems`. The shared packets compressed
 // on the way go in `compressed`.
-fn encode(encoder: mut Encoder, steps: mut Deque<Step>, problems: mut List<String>, compressed: mut List<Compressed>, test: bool) -> List<u8> {
-    var w = Writer.new()
+fn encode(encoder: mut Encoder, steps: mut Deque<Step>, gated: bool, problems: mut List<String>, compressed: mut List<Compressed>, test: bool) -> List<u8> {
+    var w = Enveloped.new(gated)
     while let s = steps.pop_first() {
         match s {
             Step.Packet(body) => {
@@ -279,13 +310,20 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, problems: mut List<Strin
                     panic("--contain-test: a packet panics as it's encoded")
                 }
                 match encoder.encode(body) {
-                    ok(bytes) => w.raw(bytes),
+                    ok(bytes) => w.frames(bytes),
                     err(message) => problems.push(message),
                 }
             },
-            Step.Raw(bytes) => w.raw(bytes),
-            Step.Compress(threshold) => encoder.start_compression(threshold),
-            Step.Encrypt(secret) => encoder.start_encryption(secret),
+            Step.Raw(bytes) => w.frames(bytes),
+            Step.Compress(threshold) => {
+                encoder.start_compression(threshold)
+                w.record(THRESHOLD, threshold_body(threshold))
+            },
+            Step.Encrypt(secret) => {
+                w.record(CIPHER, secret.copy())
+                encoder.start_encryption(secret)
+            },
+            Step.Record(kind, body) => w.record(kind, body),
             Step.Shared { packet, key, version } => {
                 match encoder.body(packet) {
                     ok(body) => {
@@ -294,7 +332,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, problems: mut List<Strin
                             compressed.push(Compressed { key: key, version: version, body: body.copy(), threshold: threshold })
                         }
                         match encoder.encode_body(body) {
-                            ok(bytes) => w.raw(bytes),
+                            ok(bytes) => w.frames(bytes),
                             err(message) => problems.push(message),
                         }
                     },
@@ -307,14 +345,14 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, problems: mut List<Strin
                     problems.push("A packet compressed from {threshold} bytes can't go where they're compressed from {encoder.compression()}")
                 } else {
                     match encoder.encode_body(body) {
-                        ok(bytes) => w.raw(bytes),
+                        ok(bytes) => w.frames(bytes),
                         err(message) => problems.push(message),
                     }
                 }
             },
         }
     }
-    return w.into_bytes()
+    return w.finish()
 }
 
 /// The codec threads, and the queues to and from them.
@@ -378,7 +416,7 @@ impl Sending {
                 let size = out.bytes
                 out.bytes = 0
                 out.largest = 0
-                let batch = Batch { conn: conn, encoder: encoder, steps: steps, size: size, test: self.contain_test }
+                let batch = Batch { conn: conn, encoder: encoder, steps: steps, size: size, gated: out.gated, test: self.contain_test }
                 if size <= SMALL_BATCH {
                     self.to_small.send(batch)
                 } else {
@@ -393,7 +431,7 @@ impl Sending {
             while let s = out.steps.pop_first() {
                 steps.push_last(s)
             }
-            let batch = Batch { conn: conn, encoder: out.encoder.take()!, steps: steps, size: out.bytes, test: self.contain_test }
+            let batch = Batch { conn: conn, encoder: out.encoder.take()!, steps: steps, size: out.bytes, gated: out.gated, test: self.contain_test }
             // A panic is contained, and the connection, whose encoder it lost, closed
             // (CAL-1046).
             let e = match isolate_owned(batch, encode_batch) {
@@ -403,6 +441,11 @@ impl Sending {
                     out.bytes = 0
                     out.largest = 0
                     out.ended = true
+                    // The gate is told the server closes it, so it doesn't take the close for a
+                    // crash (CAL-1041).
+                    if out.gated {
+                        link.write(conn, record(CLOSE, [0u8]))
+                    }
                     link.close(conn)
                     return
                 },
@@ -422,6 +465,12 @@ impl Sending {
         }
         if out.ending and not out.ended {
             out.ended = true
+            // The gate is told the server closes it, so it doesn't take the close for a crash
+            // (CAL-1041), and whether it waits for the client to close.
+            if out.gated {
+                let linger: List<u8> = [if out.linger { 1u8 } else { 0 }]
+                link.write(conn, record(CLOSE, linger))
+            }
             if not out.linger {
                 link.close(conn)
             }
@@ -517,6 +566,11 @@ pub fn written(e: own Encoded, out: mut Outbox, problems: mut List<String>, link
     if e.encoder == none {
         out.panicked = e.panic
         out.ended = true
+        // The gate is told the server closes it, so it doesn't take the close for a crash
+        // (CAL-1041).
+        if out.gated {
+            link.write(e.conn, record(CLOSE, [0u8]))
+        }
         link.close(e.conn)
         return
     }

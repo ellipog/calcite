@@ -1,0 +1,906 @@
+/// The gate (CAL-1041): with `crash-guard` and `crash-keep-players` on, on Linux and
+/// macOS, the supervisor holds the server's listening socket and every client's connection for as
+/// long as it runs, and passes each on to the server over a local socket, keeping what it needs to
+/// carry each connection on itself.
+///
+/// - **A new client.** The gate accepts it, gives it an ID and a random 16-byte token, and tells
+///   the server on the supervisor's channel, `client ID TOKEN PEER`. The server connects to the
+///   gate's local socket, whose name it was started with (`--gate-socket NAME`), and says `Hello`
+///   with the ID and the token. From then on the gate passes what the client sends to the server
+///   as it comes, and what the server sends to the client, so the server still decrypts, encrypts
+///   and compresses. No socket crosses between the two processes.
+/// - **What the server sends** comes in records: its length in 4 bytes, its kind, then its body.
+///   `Data` is bytes for the client, and always ends where a frame ends. The others say what the
+///   gate needs to carry the connection on by itself: the encryption's key where encryption
+///   starts in the stream, the compression threshold where it starts, the state the client is in
+///   once it's read what came before (login, configuration or play), the profile the server let it
+///   in with, what it said of itself, and that the server closes it.
+/// - **What the gate keeps** of each connection: the last 16 bytes of ciphertext it wrote, which
+///   are where the outgoing cipher is, and a copy of what the client sends, decrypted, read as far
+///   as where each packet ends, which is where the incoming cipher is and what of a packet has
+///   arrived. Clients send little, so that's cheap. The gate never decrypts what the server sends.
+/// - **When the server dies**, its clients' connections are closed, as they were before the gate,
+///   but for those no server took yet, which wait for the next.
+module server.proxy
+
+import protocol.codec.{Decoder, Encoder}
+import protocol.configuration.{ServerboundFinishConfiguration}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.login.{ServerboundKey, ServerboundLoginAcknowledged}
+import protocol.play.{ServerboundConfigurationAcknowledged}
+import protocol.state.{State}
+import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
+import std.bytes.{find_byte, from_hex, hex, put_u32_be, set_u32_be, u32_be}
+import std.crypto.{random_bytes}
+import std.net.{Conn, Event, Net}
+import std.time.{Instant}
+
+/// A record's kinds.
+pub const DATA: u8 = 1
+pub const CIPHER: u8 = 2
+pub const THRESHOLD: u8 = 3
+pub const PHASE: u8 = 4
+pub const PROFILE: u8 = 5
+pub const INFO: u8 = 6
+pub const CLOSE: u8 = 7
+pub const HELLO: u8 = 8
+
+/// The most a record may hold: a `Data` record is split where a frame ends once it's past
+/// `DATA_SPLIT`, and a frame is at most 2 MiB, so this is room to spare.
+pub const MOST_RECORD: usize = 8388608
+
+/// Where a `Data` record is split, at the next frame's end.
+pub const DATA_SPLIT: usize = 262144
+
+/// A record: its length, the kind's byte and the body's, as 4 bytes big-endian, then the kind,
+/// then the body.
+pub fn record(kind: u8, body: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(body.len() + 5)
+    put_u32_be(mut out, u32.wrap(body.len() + 1))
+    out.push(kind)
+    out.extend(body)
+    return out
+}
+
+/// A state as a `Phase` record says it.
+pub fn phase_byte(s: State) -> u8 {
+    return match s {
+        State.Handshake => 0,
+        State.Status => 1,
+        State.Login => 2,
+        State.Configuration => 3,
+        State.Play => 4,
+    }
+}
+
+/// The state a `Phase` record's byte says, the handshake's for one that isn't any.
+pub fn phase_of(b: u8) -> State {
+    return match b {
+        1 => State.Status,
+        2 => State.Login,
+        3 => State.Configuration,
+        4 => State.Play,
+        _ => State.Handshake,
+    }
+}
+
+/// The records of a connection's stream, as they arrive: whole records are taken off the front.
+pub struct Records {
+    data: List<u8> = List<u8>()
+    at: usize = 0
+}
+
+impl Records {
+    pub fn new() -> Records {
+        return Records {}
+    }
+
+    /// Adds bytes as they arrived.
+    pub fn push(mut self, bytes: List<u8>) {
+        self.data.extend(bytes)
+    }
+
+    /// The bytes of a record that hasn't come whole yet.
+    pub fn waiting(self) -> usize {
+        return self.data.len() - self.at
+    }
+
+    /// Drops the record that hasn't come whole, as the gate does once the server that sent it
+    /// has gone.
+    pub fn clear(mut self) {
+        self.data.clear()
+        self.at = 0
+    }
+
+    /// The next whole record, its kind and its body, or none till it's all arrived. A length of 0
+    /// or more than `MOST_RECORD` fails, after which the stream is broken.
+    pub fn next(mut self) -> (u8, List<u8>)? ! DecodeError {
+        let left = self.data.len() - self.at
+        if left < 4 {
+            self.compact()
+            return none
+        }
+        let n = usize(u32_be(self.data, self.at))
+        if n == 0 or n > MOST_RECORD {
+            fail DecodeError { message: "a record of {n} bytes" }
+        }
+        if left < 4 + n {
+            self.compact()
+            return none
+        }
+        let kind = self.data[self.at + 4]
+        let body = self.data[self.at + 5..self.at + 4 + n]
+        self.at += 4 + n
+        if self.at == self.data.len() {
+            self.data.clear()
+            self.at = 0
+        }
+        return some((kind, body))
+    }
+
+    // Drops what's been taken once it's most of the buffer.
+    fn compact(mut self) {
+        if self.at == 0 or self.at < self.data.len() - self.at {
+            return
+        }
+        self.data = self.data[self.at..]
+        self.at = 0
+    }
+}
+
+/// What a batch of a gated connection's steps encodes to: the bytes, with each run of frames in
+/// `Data` records and the other records between them, in order. For a connection that isn't
+/// gated, the bytes alone.
+pub struct Enveloped {
+    pub bytes: List<u8> = List<u8>()
+    gated: bool = false
+    // Where the `Data` record being filled starts, if one is.
+    data_at: usize? = none
+}
+
+impl Enveloped {
+    pub fn new(gated: bool) -> Enveloped {
+        return Enveloped { gated: gated }
+    }
+
+    /// Frames, or bytes that go as they are, which end where a frame ends.
+    pub fn frames(mut self, b: own List<u8>) {
+        if not self.gated {
+            self.bytes.extend(b)
+            return
+        }
+        if self.data_at == none {
+            self.data_at = some(self.bytes.len())
+            self.bytes.extend([0u8, 0, 0, 0, DATA])
+        }
+        self.bytes.extend(b)
+        if let at = self.data_at {
+            if self.bytes.len() - at >= DATA_SPLIT {
+                self.seal()
+            }
+        }
+    }
+
+    /// A record other than `Data`, after what's been framed. For a connection that isn't gated,
+    /// nothing.
+    pub fn record(mut self, kind: u8, body: List<u8>) {
+        if not self.gated {
+            return
+        }
+        self.seal()
+        self.bytes.extend(record(kind, body))
+    }
+
+    /// The bytes, the last `Data` record ended.
+    pub fn finish(own self) -> List<u8> {
+        var s = self
+        s.seal()
+        return s.bytes
+    }
+
+    // Ends the `Data` record being filled, writing its length.
+    fn seal(mut self) {
+        let at = self.data_at.take() else return
+        let n = self.bytes.len() - at - 4
+        if n == 1 {
+            // Empty: taken back.
+            self.bytes.truncate(at)
+            return
+        }
+        set_u32_be(mut self.bytes, at, u32.wrap(n))
+    }
+}
+
+/// A threshold as a `Threshold` record's body.
+pub fn threshold_body(t: i32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_be(mut out, u32.wrap(t))
+    return out
+}
+
+/// A packet's ID then its fields.
+pub fn packet_bytes<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+/// What a client sends, as the gate reads its copy of it: decrypted, its packets taken as they
+/// end, and the few that change the client's state, or that the gate answers itself, looked at.
+pub struct Inbound {
+    pub decoder: Decoder
+    /// The state the client sends in, as its own packets say it changed.
+    pub state: State = State.Handshake
+    /// The handshake, once it's come.
+    pub intention: ClientIntention? = none
+    /// Whether the client sent its key, after which what it sends is encrypted, and whether the
+    /// gate has the key yet, from the server's `Cipher` record.
+    key_sent: bool = false
+    keyed: bool = false
+    /// Whether it's the old server list ping, which isn't framed, and whether what came didn't
+    /// read, after which nothing more is looked at.
+    pub legacy: bool = false
+    pub broken: bool = false
+    started: bool = false
+}
+
+impl Inbound {
+    pub fn new() -> Inbound {
+        return Inbound { decoder: Decoder.new() }
+    }
+
+    /// Takes bytes the client sent, and reads what packets they end.
+    pub fn push(mut self, bytes: List<u8>) {
+        if not self.started and not bytes.is_empty() {
+            self.started = true
+            if bytes[0] == 0xFE {
+                self.legacy = true
+            }
+        }
+        if self.legacy or self.broken {
+            return
+        }
+        self.decoder.push(bytes)
+        self.read()
+    }
+
+    /// The key encryption starts with, which the server sends as it starts it.
+    pub fn key(mut self, key: List<u8>) {
+        if self.keyed or self.legacy or self.broken or key.len() != 16 {
+            return
+        }
+        self.keyed = true
+        // What came after the client's key packet is ciphertext, and is decrypted now.
+        self.decoder.start_encryption(key)
+        self.read()
+    }
+
+    /// The compression threshold, from the packet that starts compression on.
+    pub fn threshold(mut self, t: i32) {
+        self.decoder.start_compression(t)
+    }
+
+    /// Whether the gate can say where the client's stream is: it read every packet so far.
+    pub fn sound(self) -> bool {
+        return not self.legacy and not self.broken and (not self.key_sent or self.keyed)
+    }
+
+    // Reads the whole packets that came, up to the client's key while the gate hasn't its own.
+    fn read(mut self) {
+        loop {
+            if self.key_sent and not self.keyed {
+                return
+            }
+            let body = match self.decoder.next() {
+                ok(some(b)) => b,
+                ok(none) => return,
+                err(_) => {
+                    self.broken = true
+                    return
+                },
+            }
+            self.look(body)
+            if self.broken {
+                return
+            }
+        }
+    }
+
+    // A packet the client sent: its state's changes, and what the gate answers.
+    fn look(mut self, body: own List<u8>) {
+        var r = Reader.new(body)
+        let id = match r.varint() {
+            ok(i) => i,
+            err(_) => {
+                self.broken = true
+                return
+            },
+        }
+        match self.state {
+            State.Handshake => {
+                if id != 0 {
+                    self.broken = true
+                    return
+                }
+                let i = match ClientIntention.read(mut r) {
+                    ok(i) => i,
+                    err(_) => {
+                        self.broken = true
+                        return
+                    },
+                }
+                self.state = if i.intention == ClientIntent.Status { State.Status } else { State.Login }
+                self.intention = some(i)
+            },
+            State.Status => {},
+            State.Login => {
+                if id == ServerboundKey.id(State.Login) {
+                    self.key_sent = true
+                } else if id == ServerboundLoginAcknowledged.id(State.Login) {
+                    self.state = State.Configuration
+                }
+            },
+            State.Configuration => {
+                if id == ServerboundFinishConfiguration.id(State.Configuration) {
+                    self.state = State.Play
+                }
+            },
+            State.Play => {
+                if id == ServerboundConfigurationAcknowledged.id(State.Play) {
+                    self.state = State.Configuration
+                }
+            },
+        }
+    }
+}
+
+/// Where the outgoing stream is, as the gate wrote it: whether it's encrypted, the key and the
+/// last 16 bytes of ciphertext, which are the cipher's register, and the threshold.
+pub struct Outbound {
+    pub encrypted: bool = false
+    key: List<u8> = List<u8>()
+    register: List<u8> = List<u8>()
+    pub threshold: i32 = -1
+}
+
+impl Outbound {
+    /// Encryption starts here, with `key`, which is also the IV.
+    pub fn start_encryption(mut self, key: List<u8>) {
+        if key.len() != 16 {
+            return
+        }
+        self.encrypted = true
+        self.key = key.copy()
+        self.register = key.copy()
+    }
+
+    /// Bytes written to the client: the register moves on by them where they're ciphertext.
+    pub fn wrote(mut self, bytes: List<u8>) {
+        if not self.encrypted {
+            return
+        }
+        let n = bytes.len()
+        if n >= 16 {
+            self.register = bytes[n - 16..]
+        } else if n > 0 {
+            var r = self.register[n..]
+            r.extend(bytes)
+            self.register = r
+        }
+    }
+
+    /// The stream as `Encoder.handed` writes it.
+    pub fn handed(self) -> List<u8> {
+        var w = Writer.new()
+        w.bool(self.encrypted)
+        if self.encrypted {
+            var state = self.key.copy()
+            state.extend(self.register)
+            w.byte_array(state)
+        } else {
+            w.byte_array(List<u8>())
+        }
+        w.i32(self.threshold)
+        return w.into_bytes()
+    }
+
+    /// `packet`, its ID then its fields, as the bytes that carry the stream on: compressed if it
+    /// is, as a short packet is, uncompressed, framed and encrypted. The register moves on by
+    /// them.
+    pub fn encode(mut self, packet: own List<u8>) -> List<u8>? {
+        var e = Encoder.from_handed(self.handed()) else return none
+        let bytes = match e.encode(packet) {
+            ok(b) => b,
+            err(_) => return none,
+        }
+        self.wrote(bytes)
+        return some(bytes)
+    }
+}
+
+/// Where a connection is, as the gate has it.
+pub enum Stage {
+    /// Waiting for a server to take it: the bytes it sent are kept for it.
+    Waiting
+    /// A server has it.
+    Bound
+    /// Closing: what's queued goes, then it's closed.
+    Closing
+}
+
+/// A client's connection, as the gate holds it.
+pub struct Gated {
+    pub client: Conn
+    pub token: List<u8>
+    pub peer: String
+    pub stage: Stage = Stage.Waiting
+    pub server: Conn? = none
+    /// What the client sent that's for a server that hasn't connected yet.
+    pub waiting: List<u8> = List<u8>()
+    pub records: Records
+    pub out: Outbound = Outbound()
+    pub inbound: Inbound
+    /// The state the client is in once it's read what was written to it, as the server's `Phase`
+    /// records said, and whether nothing's been written since the last.
+    pub phase: State = State.Handshake
+    pub clean: bool = true
+    pub profile: List<u8> = List<u8>()
+    pub information: List<u8> = List<u8>()
+    /// When it was last offered to a server, and when its stage last changed.
+    pub asked_at: Instant? = none
+    pub since: Instant
+    /// Whether the server said, as it closed it, to wait for the client to close.
+    pub linger: bool = false
+}
+
+/// What the gate says of what it did, for the supervisor to log.
+pub enum Said {
+    Info(String)
+    Warn(String)
+}
+
+/// The gate's connections, and what it tells the server.
+pub struct Proxy {
+    pub net: Net
+    /// The port it listens on, 0 while it doesn't, and the local socket servers connect to.
+    pub port: u16
+    pub local: String
+    gated: List<Gated?> = List<Gated?>()
+    // The server's connections, by their slot: the client's ID each said in its `Hello`, or none
+    // till it's said one, and its records till then.
+    locals: List<(Conn, u32?, Records)?> = List<(Conn, u32?, Records)?>()
+    /// Whether a server is up to take clients, and the lines to tell it.
+    pub up: bool = false
+    pub lines: List<String> = List<String>()
+    /// What the gate logs.
+    pub said: List<Said> = List<Said>()
+}
+
+/// How long a client offered to a server waits before it's offered again, in ms: a server in a
+/// hot restart may have read the line and dropped it.
+const ASK_AGAIN_MS: u64 = 2000
+
+/// How long a client whose server connection closed without a word, with the server still up,
+/// is kept before it's closed too, in ms.
+const ORPHAN_MS: u64 = 1000
+
+/// How long a closed connection the server left to its client is waited on, in ms.
+const LINGER_MS: u64 = 5000
+
+fn ms_since(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+impl Proxy {
+    /// A gate on `net`, listening on `host` and `port` and on a new local socket.
+    pub fn open(net: Net, host: String, port: u16) -> Proxy ! String {
+        let bound = match net.listen(host.copy(), port) {
+            ok(p) => p,
+            err(e) => fail "{e}",
+        }
+        let name = "calcite-gate-{hex(random_bytes(12))}"
+        match net.listen_local(name.copy()) {
+            ok => {},
+            err(e) => {
+                _ = net.stop_listening(bound)
+                fail "the local socket: {e}"
+            },
+        }
+        return Proxy { net: net, port: bound, local: name }
+    }
+
+    /// Whether `e` was the gate's, handled.
+    pub fn handle(mut self, e: Event) -> bool {
+        match e {
+            Event.Accepted(c) => {
+                if self.net.peer(c) == none {
+                    let slot = c.slot()
+                    while self.locals.len() <= slot {
+                        self.locals.push(none)
+                    }
+                    self.locals[slot] = some((c, none, Records.new()))
+                } else {
+                    self.accepted(c)
+                }
+                return true
+            },
+            Event.Received(c) => {
+                if self.is_client(c) {
+                    self.from_client(c)
+                    return true
+                }
+                if self.is_local(c) {
+                    self.from_server(c)
+                    return true
+                }
+                return false
+            },
+            Event.Closed(c) => {
+                if self.is_client(c) {
+                    self.client_closed(c)
+                    return true
+                }
+                if self.is_local(c) {
+                    self.from_server(c)
+                    self.local_closed(c)
+                    return true
+                }
+                return false
+            },
+            _ => return false,
+        }
+    }
+
+    fn is_client(self, c: Conn) -> bool {
+        let slot = c.slot()
+        if slot >= self.gated.len() {
+            return false
+        }
+        let g = self.gated[slot] else return false
+        return g.client == c
+    }
+
+    fn is_local(self, c: Conn) -> bool {
+        let slot = c.slot()
+        if slot >= self.locals.len() {
+            return false
+        }
+        let (l, _, _) = self.locals[slot] else return false
+        return l == c
+    }
+
+    // A new client.
+    fn accepted(mut self, c: Conn) {
+        let slot = c.slot()
+        while self.gated.len() <= slot {
+            self.gated.push(none)
+        }
+        let peer = match self.net.peer(c) {
+            some(a) => "{a.ip.to_string()} {a.port}",
+            none => String("-"),
+        }
+        self.gated[slot] = some(Gated { client: c, token: random_bytes(16), peer: peer, records: Records.new(), inbound: Inbound.new(), since: unsafe { Instant.now() } })
+        self.offer(slot)
+    }
+
+    // Offers the client at `slot` to the server, where one is up.
+    fn offer(mut self, slot: usize) {
+        if not self.up {
+            return
+        }
+        var g = self.gated[slot].take() else return
+        if g.stage == Stage.Waiting {
+            self.lines.push("client {g.client.id()} {hex(g.token)} {g.peer}")
+            g.asked_at = some(unsafe { Instant.now() })
+        }
+        self.gated[slot] = some(g)
+    }
+
+    // What the client sent: to the server, or kept for one, and read in the gate's copy.
+    fn from_client(mut self, c: Conn) {
+        var got = List<u8>()
+        _ = self.net.read(c, mut got)
+        let slot = c.slot()
+        var g = self.gated[slot].take() else return
+        g.inbound.push(got.copy())
+        match g.stage {
+            Stage.Bound => {
+                if let s = g.server {
+                    self.net.write(s, got)
+                }
+            },
+            Stage.Waiting => g.waiting.extend(got),
+            _ => {},
+        }
+        self.gated[slot] = some(g)
+    }
+
+    // What came from a server's connection: its `Hello`, then records for its client.
+    fn from_server(mut self, c: Conn) {
+        let slot = c.slot()
+        let (conn, id, kept) = self.locals[slot].take() else return
+        var records = kept
+        var got = List<u8>()
+        _ = self.net.read(conn, mut got)
+        records.push(got)
+        var bound = id
+        loop {
+            let (kind, body) = match records.next() {
+                ok(some(r)) => r,
+                ok(none) => break,
+                err(_) => {
+                    self.net.close(conn)
+                    break
+                },
+            }
+            match bound {
+                none => {
+                    if kind != HELLO or body.len() != 20 {
+                        self.net.close(conn)
+                        break
+                    }
+                    let client_id = u32_be(body, 0)
+                    if not self.bind(conn, client_id, body[4..]) {
+                        self.net.close(conn)
+                        break
+                    }
+                    bound = some(client_id)
+                },
+                some(cid) => self.apply(cid, kind, body),
+            }
+        }
+        self.locals[slot] = some((conn, bound, records))
+    }
+
+    // A server's connection for the client `id`, whose token it said: the client's from now on.
+    fn bind(mut self, conn: Conn, id: u32, token: List<u8>) -> bool {
+        let client = Conn.from_id(id)
+        let slot = client.slot()
+        if slot >= self.gated.len() {
+            return false
+        }
+        var g = self.gated[slot].take() else return false
+        var taken = false
+        if g.client == client and g.token == token and g.server == none and g.stage == Stage.Waiting {
+            taken = true
+            g.server = some(conn)
+            if not g.waiting.is_empty() {
+                self.net.write(conn, g.waiting.copy())
+                g.waiting.clear()
+            }
+            g.stage = Stage.Bound
+            g.since = unsafe { Instant.now() }
+        }
+        self.gated[slot] = some(g)
+        return taken
+    }
+
+    // A record from the server for the client `id`.
+    fn apply(mut self, id: u32, kind: u8, body: own List<u8>) {
+        let client = Conn.from_id(id)
+        let slot = client.slot()
+        if slot >= self.gated.len() {
+            return
+        }
+        var g = self.gated[slot].take() else return
+        if g.client != client {
+            self.gated[slot] = some(g)
+            return
+        }
+        if kind == DATA {
+            g.out.wrote(body)
+            self.net.write(g.client, body)
+            g.clean = false
+        } else if kind == CIPHER {
+            g.out.start_encryption(body.copy())
+            g.inbound.key(body)
+        } else if kind == THRESHOLD and body.len() == 4 {
+            let t = i32.wrap(u32_be(body, 0))
+            g.out.threshold = if t < 0 { -1 } else { t }
+            g.inbound.threshold(t)
+        } else if kind == PHASE and body.len() == 1 {
+            g.phase = phase_of(body[0])
+            g.clean = true
+        } else if kind == PROFILE {
+            g.profile = body
+        } else if kind == INFO {
+            g.information = body
+        } else if kind == CLOSE {
+            g.linger = not body.is_empty() and body[0] == 1
+            g.stage = Stage.Closing
+            g.since = unsafe { Instant.now() }
+            if not g.linger {
+                self.net.close(g.client)
+            }
+        }
+        self.gated[slot] = some(g)
+    }
+
+    // The client closed: so does its server's connection.
+    fn client_closed(mut self, c: Conn) {
+        let slot = c.slot()
+        let g = self.gated[slot].take() else return
+        if let s = g.server {
+            self.net.close(s)
+        }
+    }
+
+    // A server's connection closed. One that said it closes was the server's own doing; any
+    // other is its process going, which `server_died` takes up.
+    fn local_closed(mut self, c: Conn) {
+        let slot = c.slot()
+        let (_, id, _) = self.locals[slot].take() else return
+        let cid = id else return
+        let client = Conn.from_id(cid)
+        let cs = client.slot()
+        if cs >= self.gated.len() {
+            return
+        }
+        var g = self.gated[cs].take() else return
+        if g.client == client and g.server == some(c) {
+            g.server = none
+            if g.stage == Stage.Closing {
+                if g.linger {
+                    self.net.close(g.client)
+                }
+            } else {
+                // Closed without a word: the server's going, or it let the client go without
+                // saying so, which `tick` takes up if it's still running a moment later.
+                g.since = unsafe { Instant.now() }
+            }
+        }
+        self.gated[cs] = some(g)
+    }
+
+    /// A server is up and reading its channel: the clients waiting are offered to it.
+    pub fn server_up(mut self) {
+        self.up = true
+        for slot in 0..self.gated.len() {
+            self.offer(slot)
+        }
+    }
+
+    /// The server's gone, crashed: the clients it had are closed, as they were before the gate;
+    /// those waiting for it wait for the next.
+    pub fn server_died(mut self) {
+        self.up = false
+        for slot in 0..self.locals.len() {
+            if let (c, _, _) = self.locals[slot] {
+                self.net.close(c)
+            }
+            self.locals[slot] = none
+        }
+        for slot in 0..self.gated.len() {
+            var g = self.gated[slot].take() else continue
+            g.asked_at = none
+            if g.stage != Stage.Waiting {
+                g.server = none
+                self.net.close(g.client)
+                g.stage = Stage.Closing
+            }
+            self.gated[slot] = some(g)
+        }
+    }
+
+    /// Everyone is closed, as the gate stops for a crash loop.
+    pub fn close_all(mut self) {
+        for slot in 0..self.gated.len() {
+            var g = self.gated[slot].take() else continue
+            self.net.close(g.client)
+            g.stage = Stage.Closing
+            self.gated[slot] = some(g)
+        }
+    }
+
+    /// Run often: clients offered again where a server didn't take them, those whose server let
+    /// them go without a word closed, and the stragglers closed.
+    pub fn tick(mut self) {
+        for slot in 0..self.gated.len() {
+            var g = self.gated[slot].take() else continue
+            match g.stage {
+                Stage.Waiting => {
+                    if self.up {
+                        let again = match g.asked_at {
+                            some(at) => ms_since(at) >= ASK_AGAIN_MS,
+                            none => true,
+                        }
+                        if again {
+                            self.gated[slot] = some(g)
+                            self.offer(slot)
+                            continue
+                        }
+                    }
+                },
+                Stage.Bound => {
+                    if g.server == none and self.up and ms_since(g.since) >= ORPHAN_MS {
+                        self.net.close(g.client)
+                        g.stage = Stage.Closing
+                    }
+                },
+                Stage.Closing => {
+                    if g.linger and ms_since(g.since) >= LINGER_MS {
+                        self.net.close(g.client)
+                        g.linger = false
+                    }
+                },
+            }
+            self.gated[slot] = some(g)
+        }
+    }
+
+    /// Forgets every client and server connection, as a parked supervisor's loop takes their
+    /// last events.
+    pub fn forget_all(mut self) {
+        self.gated.clear()
+        self.locals.clear()
+    }
+
+    /// Stops listening on its port, as a crash loop leaves the server stopped.
+    pub fn stop_listening(mut self) {
+        if self.port != 0 {
+            _ = self.net.stop_listening(self.port)
+            self.port = 0
+        }
+    }
+
+    /// Listens on `host` and `port` again, after a crash loop.
+    pub fn listen_again(mut self, host: String, port: u16) -> bool {
+        return match self.net.listen(host, port) {
+            ok(p) => {
+                self.port = p
+                true
+            },
+            err(_) => false,
+        }
+    }
+}
+
+/// A `client` line from the gate, as a server reads it: the client's ID, the token, and the
+/// client's address.
+pub enum Offer {
+    Client { id: u32, token: List<u8>, peer: String }
+}
+
+/// The offer a line from the gate makes, or none for any other line.
+pub fn offer_of(line: String) -> Offer? {
+    let words = line.split(" ")
+    if words.len() >= 3 and words[0] == "client" {
+        let id = u32.parse(words[1]) else return none
+        let token = from_hex(words[2]) else return none
+        let peer = if words.len() >= 5 { "{words[3]} {words[4]}" } else { String("-") }
+        return some(Offer.Client { id: id, token: token, peer: peer })
+    }
+    return none
+}
+
+/// A server's `Hello` on its connection to the gate for the client `id`, with its token.
+pub fn gate_hello(id: u32, token: List<u8>) -> List<u8> {
+    var body = List<u8>()
+    put_u32_be(mut body, id)
+    body.extend(token)
+    return record(HELLO, body)
+}
+
+/// The gate's offers among the whole lines at the start of `buf`, taken out of it; the other
+/// lines, and what's after the last whole line, are left as they were, for the holder's signals.
+pub fn split_offers(buf: mut List<u8>) -> List<Offer> {
+    var out = List<Offer>()
+    var kept = List<u8>()
+    var from: usize = 0
+    loop {
+        let end = find_byte(buf, 10, from) else break
+        let line = String.from_utf8(buf[from..end]) ?? String()
+        match offer_of(line) {
+            some(o) => out.push(o),
+            none => kept.extend(buf[from..end + 1]),
+        }
+        from = end + 1
+    }
+    if out.is_empty() {
+        return out
+    }
+    kept.extend(buf[from..])
+    buf = kept
+    return out
+}
