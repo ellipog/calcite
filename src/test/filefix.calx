@@ -6,12 +6,12 @@
 module test.filefix
 
 import nbt.snbt.{parse_compound}
-import nbt.tag.{Tag}
+import nbt.tag.{Accounter, Tag}
 import server.log.{Entry, Level}
 import std.fs.{list, make_dir_all, read, remove_dir_all, temp_dir}
 import std.time.{DateTime}
 import storage.filefix.{fix_world}
-import storage.world.{WorldFolder, exists, join, write_compressed}
+import storage.world.{WorldFolder, exists, join, read_compressed, write_compressed}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -185,5 +185,101 @@ fn main() {
     thrown()
     icons()
     unresolved()
+    fixer_warnings()
+    old_rules()
+    settings_shapes()
     println("ok")
+}
+
+// A world whose only file is the level.dat `snbt`, upgraded: what it logged, what it threw or
+// `fixed`, and the `data` of the world generation settings it saved, or `none`.
+fn fixed_settings(snbt: String) -> (String, String, String) {
+    let universe = temp_dir()!
+    let world = join(universe, String("world"))
+    make_dir_all(world.copy())!
+    write_compressed(parse_compound(snbt)!, join(world, String("level.dat")))!
+    var lines = List<Entry>()
+    var folder = match WorldFolder.open(universe.copy(), String("world"), mut lines) {
+        ok(opened) => opened,
+        err(e) => panic("the world didn't open: {e}"),
+    }
+    let now = DateTime { year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0, milli: 0 }
+    let data = folder.load_level(now, mut lines) ?? panic("level.dat didn't load")
+    let result = match fix_world(mut folder, data, 0, mut lines) {
+        ok(_) => String("fixed"),
+        err(e) => e,
+    }
+    var closing = List<Entry>()
+    folder.close(mut closing)
+    let path = join(world, String("data/minecraft/world_gen_settings.dat"))
+    var settings = String("none")
+    if exists(path.copy()) {
+        var accounter = Accounter.unlimited()
+        let file = read_compressed(path, mut accounter)!
+        settings = file["data"].to_snbt()
+    }
+    remove_dir_all(universe)!
+    return (shown(lines), result, settings)
+}
+
+// World generation settings in level.dat that `LevelDatToSavedDataFileFix` can't read as a map
+// with dimensions, as vanilla's `DataFixTypes.WORLD_GEN_SETTINGS.update` gives them (CAL-957).
+// Before 2550, whose fix builds them from level.dat's old fields, settings that aren't a map are
+// the default settings of seed 0, with nothing logged; at 2550, 2551's `WriteAndReadFix` logs why
+// it can't read them and throws, and the world is left as it was; later, a fix logs why and they
+// are kept as they are.
+fn settings_shapes() {
+    let defaults = #"{bonus_chest:0b,dimensions:{"minecraft:overworld":{generator:{biome_source:{preset:"minecraft:overworld",type:"minecraft:multi_noise"},seed:0L,settings:"minecraft:overworld",type:"minecraft:noise"},type:"minecraft:overworld"},"minecraft:the_end":{generator:{biome_source:{seed:0L,type:"minecraft:the_end"},seed:0L,settings:"minecraft:end",type:"minecraft:noise"},type:"minecraft:the_end"},"minecraft:the_nether":{generator:{biome_source:{preset:"minecraft:nether",seed:0L,type:"minecraft:multi_noise"},seed:0L,settings:"minecraft:nether",type:"minecraft:noise"},type:"minecraft:the_nether"}},generate_features:1b,seed:0L}"#
+    let start = "[INFO Starting upgrade for world \"world\"]"
+    let cases: List<(str, str, str, str)> = [
+        (#"{Data:{DataVersion:2545,LevelName:"x",WorldGenSettings:"x"}}"#, "", "fixed", defaults),
+        (#"{Data:{DataVersion:2537,LevelName:"x",RandomSeed:7L,WorldGenSettings:[1,2]}}"#, "", "fixed", defaults),
+        (#"{Data:{DataVersion:2550,LevelName:"x",WorldGenSettings:"x"}}"#, #"[ERROR Not a map: "x"]"#, "java.lang.RuntimeException: Could not read the new object in add types to WorldGenData", "none"),
+        (#"{Data:{DataVersion:2550,LevelName:"x",WorldGenSettings:{seed:3L}}}"#, #"[ERROR No key dimensions in MapLike[{seed:3L}]]"#, "java.lang.RuntimeException: Could not read the new object in add types to WorldGenData", "none"),
+        (#"{Data:{DataVersion:2550,LevelName:"x",WorldGenSettings:{dimensions:5}}}"#, "[ERROR Not a map: 5]", "java.lang.RuntimeException: Could not read the new object in add types to WorldGenData", "none"),
+        (#"{Data:{DataVersion:2700,LevelName:"x",WorldGenSettings:{seed:3L}}}"#, #"[ERROR No key dimensions in MapLike[{seed:3L}]]"#, "fixed", #"{seed:3L}"#),
+        (#"{Data:{DataVersion:4000,LevelName:"x",WorldGenSettings:{dimensions:"a"}}}"#, #"[ERROR Not a map: "a"]"#, "fixed", #"{dimensions:"a"}"#),
+    ]
+    for (level, logged, want, saved) in cases {
+        let (lines, result, settings) = fixed_settings(String(level))
+        check("{lines.contains("{start}{logged}")} {logged == "" and lines.contains("ERROR")}", "true false", "the lines for {level}: {lines}")
+        check(result, String(want), "the result for {level}")
+        check(settings, String(saved), "the settings saved for {level}")
+    }
+}
+
+// A 1.15 world whose boss bar has a player that isn't a UUID: 2514's `LevelUUIDFix` warns of it as
+// the file fixer upgrades its level.dat (CAL-957).
+fn fixer_warnings() {
+    let (lines, _, _) = upgraded_level(String(#"{Data:{DataVersion:2230,LevelName:"x",CustomBossEvents:{"minecraft:a":{Name:'{"text":"Boss"}',Players:[{M:1L,L:2L},{M:"x"}]}}}}"#))
+    check("{lines.contains("[WARN CustomBossEvents contains invalid UUIDs.]")}", "true", "the fixer's warning, in {lines}")
+}
+
+// A hardcore world once played in singleplayer whose game rules were saved before 4658: 4899's fix
+// upgrades them, as `SavedDataNbt.read` does, then lets spectators generate chunks (CAL-957).
+fn old_rules() {
+    let universe = temp_dir()!
+    let world = join(universe, String("world"))
+    make_dir_all(join(world, String("data/minecraft")))!
+    write_compressed(parse_compound(String(#"{Data:{DataVersion:4800,LevelName:"world",version:19133,difficulty_settings:{difficulty:"hard",hardcore:1b,locked:0b},singleplayer_uuid:[I;1,2,3,4],DataPacks:{Enabled:["vanilla"],Disabled:[]}}}"#))!, join(world, String("level.dat")))!
+    let rules = join(world, String("data/minecraft/game_rules.dat"))
+    write_compressed(parse_compound(String(#"{DataVersion:4000,data:{"minecraft:spectators_generate_chunks":0b}}"#))!, rules.copy())!
+    var lines = List<Entry>()
+    var folder = match WorldFolder.open(universe.copy(), String("world"), mut lines) {
+        ok(opened) => opened,
+        err(e) => panic("the world didn't open: {e}"),
+    }
+    let now = DateTime { year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0, milli: 0 }
+    let data = folder.load_level(now, mut lines) ?? panic("level.dat didn't load")
+    let result = match fix_world(mut folder, data, 0, mut lines) {
+        ok(_) => String("fixed"),
+        err(e) => e,
+    }
+    var closing = List<Entry>()
+    folder.close(mut closing)
+    check(result, "fixed", "a world with old game rules")
+    var accounter = Accounter.unlimited()
+    let saved = Tag.Compound(read_compressed(rules, mut accounter)!).to_snbt()
+    check(if saved.contains(#""minecraft:spectators_generate_chunks":1b"#) { String("set") } else { saved }, "set", "its rule")
+    remove_dir_all(universe)!
 }

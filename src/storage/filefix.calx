@@ -20,10 +20,10 @@
 module storage.filefix
 
 import datafix.chunk.{ChunkContext, upgrade_chunk_to}
-import datafix.fixes.{Upgrade, cast_error, fix_level, upgrade_level_to, upgrade_player_to}
+import datafix.fixes.{LevelUpgrade, Upgrade, cast_error, upgrade_level_to, upgrade_player_to}
 import datafix.saved.{fix_saved_data}
 import datafix.util.{string_at}
-import datafix.world_gen.{fix_world_gen_settings, settings_fixed_between}
+import datafix.world_gen.{UNREADABLE_2550, fix_world_gen_settings, settings_read_error}
 import nbt.tag.{Accounter, Tag}
 import protocol.ids.{DATA_VERSION, game_version}
 import server.log.{Entry}
@@ -100,10 +100,16 @@ pub fn fix_world(folder: mut WorldFolder, unfixed: own JavaHashMap<String, Tag>,
         data = compound_at(root, "Data")
         loaded = version_of(data)
     }
-    let fixed = match fix_level(data, loaded) {
-        some(f) => f,
-        none => {
-            fail "Unimplemented: a level.dat from data version {loaded}, which vanilla's data fixer upgrades and Calcite doesn't"
+    var warned = List<String>()
+    let upgraded = upgrade_level_to(data, loaded, DATA_VERSION, mut warned)
+    for w in warned {
+        lines.push(Entry.warn(w.copy()))
+    }
+    // What a fix throws goes out as it is, as `level_fixed` lets it through (CAL-957).
+    let fixed = match upgraded {
+        LevelUpgrade.Fixed(f) => f,
+        LevelUpgrade.Threw(_, e) => {
+            fail e
         },
     }
     return add_versions(fixed, now)
@@ -572,7 +578,7 @@ fn apply_fixes(tree: mut Tree, loaded: i32, now: i64, lines: mut List<Entry>) ! 
     }
     try reenable_spectators(mut tree, mut lines)
     tree.finish(mut lines)
-    try write_updated_level(mut tree, now)
+    try write_updated_level(mut tree, now, mut lines)
     _ = take_at(mut tree.root, names([], "level.dat_old"), 0)
     _ = take_at(mut tree.root, names([], "session.lock"), 0)
 }
@@ -974,20 +980,22 @@ fn read_level(tree: Tree, target: i32, lines: mut List<Entry>) -> JavaHashMap<St
     }
     let content = compound_at(root, "Data")
     let from = version_of(content)
-    return some(try level_fixed(content, from, target))
+    return some(try level_fixed(content, from, target, mut lines))
 }
 
 // level.dat's `Data` upgraded from `from` to `to` by `DataFixers.getDataFixer().update`. What a
 // fix throws goes through `fix`, which lets it through, and the upgrade stops with the world as it
-// was (CAL-726).
-fn level_fixed(data: own JavaHashMap<String, Tag>, from: i32, to: i32) -> JavaHashMap<String, Tag> ! Failure {
-    return match upgrade_level_to(data, from, to) {
-        Upgrade.Fixed(c) => c,
-        Upgrade.Threw(_, e) => {
+// was (CAL-726). What a fix warns of is logged to `lines` (CAL-957).
+fn level_fixed(data: own JavaHashMap<String, Tag>, from: i32, to: i32, lines: mut List<Entry>) -> JavaHashMap<String, Tag> ! Failure {
+    var warned = List<String>()
+    let upgraded = upgrade_level_to(data, from, to, mut warned)
+    for w in warned {
+        lines.push(Entry.warn(w.copy()))
+    }
+    return match upgraded {
+        LevelUpgrade.Fixed(c) => c,
+        LevelUpgrade.Threw(_, e) => {
             fail Failure.Other(e)
-        },
-        Upgrade.Logged(error, _) => {
-            fail Failure.Other("Unimplemented: a level.dat vanilla's data fixer can't write, logging {error}")
         },
     }
 }
@@ -1029,33 +1037,47 @@ fn level_to_saved_data(tree: mut Tree, lines: mut List<Entry>) ! Failure {
     try extract(mut tree, mut content, "game_rules", "data/minecraft/game_rules.dat")
     if let w = content.remove("world_gen_settings") {
         let from = version_of(content)
+        // Where a fix reads settings it can't read as a map with dimensions, DataFixerUpper logs
+        // why (CAL-740, CAL-957).
+        if let error = settings_read_error(w, from, 4772) {
+            lines.push(Entry.error(error))
+        }
+        // `DataFixTypes.WORLD_GEN_SETTINGS.update` on a `Dynamic` doesn't cast. Before 2550,
+        // whose fix builds the settings from level.dat's old fields, settings that aren't a map
+        // have none of them, as an empty map has none (CAL-957).
         let fixed = match w {
-            Tag.Compound(m) => match fix_world_gen_settings(m, from, 4772) {
-                ok(some(f)) => Tag.Compound(f),
-                ok(none) => {
-                    fail Failure.Other(String("net.minecraft.nbt.NbtFormatException: Unable load old custom worlds."))
-                },
-                err(e) => {
-                    fail Failure.Other(e)
-                },
-            },
+            Tag.Compound(m) => try settings_fixed(m, from),
             other => {
-                // `DataFixTypes.WORLD_GEN_SETTINGS.update` on a `Dynamic` doesn't cast: where a
-                // fix reaches the settings, DataFixerUpper can't read them as a map, logs why and
-                // gives them back, and they're written as they are (CAL-740).
-                if from < 2551 {
-                    fail Failure.Other(String("Unimplemented: world generation settings that aren't a compound, saved before 2551, which vanilla's file fixer upgrades"))
+                if from < 2550 {
+                    try settings_fixed(JavaHashMap<String, Tag>(), from)
+                } else {
+                    // From 2550 they're given back as they are, and written so, but where
+                    // 2551's fix reads them first (CAL-740).
+                    if from == 2550 {
+                        fail Failure.Other(String(UNREADABLE_2550))
+                    }
+                    other
                 }
-                if settings_fixed_between(from, 4772) {
-                    lines.push(Entry.error("Not a map: {other.to_snbt()}"))
-                }
-                other
             },
         }
         try write_saved(mut tree, "data/minecraft/world_gen_settings.dat", fixed, 4772)
     }
     try extract(mut tree, mut content, "world_clocks", "data/minecraft/world_clocks.dat")
     try write_level(mut tree, content, 4772)
+}
+
+// World generation settings `m`, saved at data version `from`, upgraded to 4772 as
+// `extractWorldGenSettingsToFile` upgrades them, or what the fixer throws.
+fn settings_fixed(m: own JavaHashMap<String, Tag>, from: i32) -> Tag ! Failure {
+    return match fix_world_gen_settings(m, from, 4772) {
+        ok(some(f)) => Tag.Compound(f),
+        ok(none) => {
+            fail Failure.Other(String("net.minecraft.nbt.NbtFormatException: Unable load old custom worlds."))
+        },
+        err(e) => {
+            fail Failure.Other(e)
+        },
+    }
 }
 
 // `extractToFile`: the tag at `key` written as saved data at `path`, and taken out.
@@ -1168,10 +1190,17 @@ fn reenable_spectators(tree: mut Tree, lines: mut List<Entry>) ! Failure {
             fail Failure.Io(e)
         },
     }
-    if version_of(file) < 4658 {
-        fail Failure.Other(String("Unimplemented: game rules saved before data version 4658 in a world vanilla's file fixer upgrades"))
+    // `SavedDataNbt.read`, upgraded first as `SAVED_DATA_GAME_RULES`, which no fix reaches, so as it
+    // is whatever its version (CAL-957).
+    let from = version_of(file)
+    let upgraded = match fix_saved_data(String("game_rules"), file, from, 4899) {
+        ok(some(u)) => u,
+        ok(none) => return,
+        err(e) => {
+            fail Failure.Other(e)
+        },
     }
-    var rules = compound_at(file, "data")
+    var rules = compound_at(upgraded, "data")
     if rules.contains("minecraft:spectators_generate_chunks") {
         rules.insert(String("minecraft:spectators_generate_chunks"), Tag.Byte(1))
     }
@@ -1180,7 +1209,7 @@ fn reenable_spectators(tree: mut Tree, lines: mut List<Entry>) ! Failure {
 
 // `writeUpdatedLevelData`: level.dat's `Data` upgraded to the game's version, with its
 // versions and the time.
-fn write_updated_level(tree: mut Tree, now: i64) ! Failure {
+fn write_updated_level(tree: mut Tree, now: i64, lines: mut List<Entry>) ! Failure {
     let level = names([], "level.dat")
     let bytes = match tree.read(level) {
         ok(some(b)) => b,
@@ -1200,7 +1229,7 @@ fn write_updated_level(tree: mut Tree, now: i64) ! Failure {
     }
     let data = compound_at(root, "Data")
     let from = version_of(data)
-    let fixed = try level_fixed(data, from, DATA_VERSION)
+    let fixed = try level_fixed(data, from, DATA_VERSION, mut lines)
     var out = JavaHashMap<String, Tag>()
     out.insert(String("Data"), Tag.Compound(add_versions(fixed, now)))
     try tree.write(level, gzipped(Tag.Compound(out)))
