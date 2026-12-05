@@ -4139,6 +4139,69 @@ impl Entities {
         return some((b.known_dx, b.known_dy, b.known_dz))
     }
 
+    /// `Entity.getKnownSpeed` of the entity `id`, a tick's (CAL-1013): where it's alive and a
+    /// player among `players` steers it, `getControllingPassenger`, their client's last movement,
+    /// `lastKnownClientMovement`; else its own, `known_speed_of`.
+    pub fn entity_known_speed(self, id: i32, players: List<Follower>) -> (f64, f64, f64)? {
+        if let p = self.steering_player(id, players) {
+            return some((p.known_dx, p.known_dy, p.known_dz))
+        }
+        return self.known_speed_of(id)
+    }
+
+    // The player among `players` who steers the entity `id`, alive, `getControllingPassenger` a
+    // player (CAL-1013): a mob's, `player_controller`; a boat's first passenger.
+    fn steering_player(self, id: i32, players: List<Follower>) -> Follower? {
+        if id < 0 or not self.at.contains(id) {
+            return none
+        }
+        let e = self.all[self.at[id]] else return none
+        match e {
+            Entity.Mob(m) => {
+                if not m.living.alive() or m.living.body.removed {
+                    return none
+                }
+                return m.player_controller(players)
+            },
+            Entity.Boat(b) => {
+                if b.body.removed or b.body.passengers.is_empty() {
+                    return none
+                }
+                let first = b.body.passengers[0]
+                for p in players {
+                    if p.id == first {
+                        return some(p.copy())
+                    }
+                }
+                return none
+            },
+            _ => return none,
+        }
+    }
+
+    /// `KineticWeapon.getMotion` of the entity `id`, no player, that rides `vehicle`, a tick's
+    /// (CAL-1013): where it rides, its root vehicle's `getKnownSpeed`, else its own,
+    /// `entity_known_speed`.
+    pub fn kinetic_known(self, id: i32, vehicle: i32?, players: List<Follower>) -> (f64, f64, f64)? {
+        let at = match vehicle {
+            some(v) => self.root_vehicle(v),
+            none => id,
+        }
+        return self.entity_known_speed(at, players)
+    }
+
+    // `KineticWeapon.getMotion` of the player `p`, `ServerPlayer.getKnownSpeed` (CAL-1013): their
+    // own where they ride nothing or steer what they ride; else what they ride's,
+    // `entity_known_speed`, theirs where it isn't here.
+    fn player_kinetic_known(self, p: Follower, players: List<Follower>) -> (f64, f64, f64) {
+        let theirs = (p.known_dx, p.known_dy, p.known_dz)
+        let v = self.player_vehicle(p.id) else return theirs
+        if let s = self.steering_player(v, players) {
+            return if s.id == p.id { theirs } else { (s.known_dx, s.known_dy, s.known_dz) }
+        }
+        return self.known_speed_of(v) ?? theirs
+    }
+
     /// The `chargeSpeedModifier` of what a mob of `species` riding `vehicle` rides at the bottom,
     /// `getRootVehicle`, where that's a mob (CAL-713): a zombie horse's 1.4, a camel husk's 4,
     /// else 1; its own where it rides nothing, and 1 where it rides no mob.
@@ -11886,7 +11949,21 @@ impl Entities {
     fn stabs_of<B: CollisionBlocks>(self, a: mut Mob, due: StabDue, f: Facts, m: MovementStates, blocks: B, players: List<Follower>) -> List<Stab> {
         let me = Stabber { id: a.living.body.id, vehicle: a.living.body.vehicle, mover: a.living.body.mover(), factor: f64(0.2f32), whole: true }
         var unliving = List<i32>()
-        return self.stabs_along(me, mut a.living.recent_stabs, mut unliving, due, f, m, blocks, players)
+        // Its speed, `getMotion`: where it rides, its root vehicle's `getKnownSpeed`, else where a
+        // player steers it, theirs (CAL-1013); else its own, as its use asked.
+        var asked = due
+        var known: (f64, f64, f64)? = none
+        if let v = a.living.body.vehicle {
+            known = self.entity_known_speed(self.root_vehicle(v), players)
+        } else if a.living.alive() {
+            if let p = a.player_controller(players) {
+                known = some((p.known_dx, p.known_dy, p.known_dz))
+            }
+        }
+        if let (kx, ky, kz) = known {
+            asked.speed = (kx * 20.0, ky * 20.0, kz * 20.0)
+        }
+        return self.stabs_along(me, mut a.living.recent_stabs, mut unliving, asked, f, m, blocks, players)
     }
 
     /// `stabs_of` of a spear used by `me`, a mob or a player, who keeps what it hit as `kept`
@@ -11931,7 +12008,7 @@ impl Entities {
                     }
                     let b = p.bounds else continue
                     if b.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
-                        found.push((p.id, b, true, (p.known_dx, p.known_dy, p.known_dz), true, false))
+                        found.push((p.id, b, true, self.player_kinetic_known(p.copy(), players), true, false))
                     }
                 }
                 continue
@@ -11940,17 +12017,17 @@ impl Entities {
             match slot {
                 Entity.Stand(s) => {
                     if not s.living.body.removed and s.living.alive() and not s.marker() and not s.living.body.invulnerable and s.living.invulnerable_time <= 0 {
-                        found.push((id, s.living.body.bounding_box(), false, (s.living.body.known_dx, s.living.body.known_dy, s.living.body.known_dz), true, false))
+                        found.push((id, s.living.body.bounding_box(), false, self.kinetic_known(id, s.living.body.vehicle, players) ?? (s.living.body.known_dx, s.living.body.known_dy, s.living.body.known_dz), true, false))
                     }
                 },
                 Entity.Mob(o) => {
                     if not o.living.body.removed and o.living.alive() and o.pickable() and not o.living.body.invulnerable and o.living.invulnerable_time <= 0 {
-                        found.push((id, o.living.body.bounding_box(), false, (o.living.body.known_dx, o.living.body.known_dy, o.living.body.known_dz), true, false))
+                        found.push((id, o.living.body.bounding_box(), false, self.kinetic_known(id, o.living.body.vehicle, players) ?? (o.living.body.known_dx, o.living.body.known_dy, o.living.body.known_dz), true, false))
                     }
                 },
                 other => {
                     if let (b, interaction) = stab_unliving(other) {
-                        found.push((id, b.bounding_box(), false, (b.known_dx, b.known_dy, b.known_dz), false, interaction))
+                        found.push((id, b.bounding_box(), false, self.kinetic_known(id, b.vehicle, players) ?? (b.known_dx, b.known_dy, b.known_dz), false, interaction))
                     }
                 },
             }
@@ -11968,7 +12045,7 @@ impl Entities {
             if dragon == me.id or not self.at.contains(dragon) or not part.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
                 continue
             }
-            let known = self.known_speed_of(dragon) ?? (0.0, 0.0, 0.0)
+            let known = self.kinetic_known(dragon, self.vehicle_of(dragon), players) ?? (0.0, 0.0, 0.0)
             found.push((if me.whole { dragon } else { dragon + nth }, part, false, known, me.whole, false))
         }
         let k = due.kinetic

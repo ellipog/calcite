@@ -56923,10 +56923,15 @@ impl Network {
     }
 
     // `hurtAndBreak(amount, player, MAINHAND)` of what's in the player's main hand (D376, D416),
-    // `wear_worn`.
+    // `wear_worn`; in a stab from the off hand, what's in that, but its break still told and its
+    // modifiers taken off as the main hand's, `postHurtEnemy`'s `MAINHAND`, which takes the main
+    // hand's weapon's off too where they share their IDs (CAL-1013).
     fn damage_held(mut self, con: mut Connection, amount: i32) {
-        let slot = if con.player.stab_hand == 1 { 1usize } else { 0usize }
-        self.wear_worn(mut con, slot, amount)
+        if con.player.stab_hand == 1 {
+            self.wear_at(mut con, 45, 0, amount)
+            return
+        }
+        self.wear_worn(mut con, 0, amount)
     }
 
     // `hurtAndBreak(amount, player, MAINHAND)` of `stack`, which the player's death took from their
@@ -57057,6 +57062,13 @@ impl Network {
         let damaged = with_damage(stack, damage, items)
         if broken(damaged, items) {
             set_live_stack(mut con, slot, shrunk(damaged, 1))
+            // What they use is their hand's stack itself, `useItem`, so broken in the hand they
+            // use, a spear's in its stab, it's air, which they go on using till they let go
+            // (D599, CAL-1013).
+            let used_slot = if used_hand(con) == 1 { 45usize } else { usize.wrap(36 + con.player.selected) }
+            if using_item(con) and slot == used_slot {
+                con.player.use_item = none
+            }
             let id = con.player.entity_id
             let events: List<i8> = [47i8, 48i8, 52i8, 51i8, 50i8, 49i8]
             self.send_seen_and_self(mut con, encode_play(ClientboundEntityEvent { entity_id: id, event: events[worn] }))
@@ -58383,12 +58395,26 @@ impl Network {
                 damageable = items.component(stack.copy(), String("minecraft:max_damage")) != none and items.component(stack, String("minecraft:damage")) != none
             }
             if damageable and not self.spin_wear(mut con, amount) {
-                missing.push(String("An enchantment's change_item_damage of a spinning trident out of its player's inventory and cursor"))
+                // Worn as last seen, `spin_wear_away` (CAL-1013).
+                self.spin_wear_away(mut con, amount)
+                missing.push(String("An enchantment's change_item_damage of a spinning trident on the item or container slot it went to"))
             }
             return
         }
-        let hand: usize = if con.player.stab_hand == 0 { 0 } else { 1 }
-        self.located_wear(mut con, hand, amount)
+        if con.player.stab_hand == 0 {
+            self.located_wear(mut con, 0, amount)
+            return
+        }
+        // The off hand's in a stab from it, its break told as the main hand's,
+        // `runIterationOnItem(source, MAINHAND, ..)` (CAL-1013).
+        let stack = worn_in(con, 1) else return
+        var damageable = false
+        if let items = self.items {
+            damageable = items.component(stack.copy(), String("minecraft:max_damage")) != none and items.component(stack, String("minecraft:damage")) != none
+        }
+        if damageable {
+            self.wear_at(mut con, 45, 0, amount)
+        }
     }
 
     // A riptide spin's trident worn by `amount` where it is, `autoSpinAttackItemStack`'s
@@ -58413,6 +58439,47 @@ impl Network {
         }
         self.wear_at(mut con, at, 0usize, amount)
         return true
+    }
+
+    // A riptide spin's trident that isn't followed worn by `amount` as it was last seen,
+    // `spin_item`, as `wear_slot` wears one in a slot (CAL-1013): its damage drawn, its
+    // `ITEM_DURABILITY_CHANGED`, and where it breaks, the main hand's break told, its modifiers
+    // taken off and location-based effects stopped as the main hand's, and `ITEM_BROKEN`; kept as
+    // it's worn, emptied where it broke.
+    fn spin_wear_away(mut self, con: mut Connection, amount: i32) {
+        let stack = con.player.spin_item.copy() else return
+        let d = con.player.dim
+        let taken = self.items.take() else return
+        let change = self.durability_in(d, stack.copy(), amount, taken, con.player.abilities.instabuild)
+        let now = match taken.component(stack, String("minecraft:damage")) {
+            some(t) => t.number_int() ?? 0,
+            none => 0,
+        }
+        let most = match taken.component(stack, String("minecraft:max_damage")) {
+            some(t) => t.number_int() ?? 0,
+            none => 0,
+        }
+        self.items = some(taken)
+        if change == 0 {
+            return
+        }
+        let damage = now + change
+        self.durability_changed(mut con, stack.copy(), most - damage, now - damage)
+        let items = self.items.take() else return
+        let damaged = with_damage(stack, damage, items)
+        if broken(damaged, items) {
+            con.player.spin_slot = SPIN_GONE
+            let id = con.player.entity_id
+            self.send_seen_and_self(mut con, encode_play(ClientboundEntityEvent { entity_id: id, event: 47i8 }))
+            for (a, m) in stack_modifiers(damaged, 0, items) {
+                con.player.attributes.take_off(a, m.id)
+            }
+            self.location_stop(mut con, 0, damaged)
+            con.player.stats.award(String("minecraft:broken"), stack_item(some(stack.copy())), 1)
+        } else {
+            con.player.spin_item = some(damaged)
+        }
+        self.items = some(items)
     }
 
     // What a sweep of the attack `s` by the player in the slot `slot` reaches in the level `d`,
@@ -59116,8 +59183,9 @@ impl Network {
     // where there's any, full at a strength past 0.9, then sprinting at full a knockback attack,
     // its sound; a sweep where it's whole, on the ground, not a knockback attack, their known
     // movement across within 2.5 times their speed, and their main hand's in `#swords`,
-    // `isSweepAttack` (D417). At full strength, falling, off the ground, not on what's climbable,
-    // in water, blind, riding or sprinting, a critical hit, half again as much, which doesn't sweep,
+    // `isSweepAttack` (D417), what's in it, not a riptide spin's trident (CAL-1013). At full
+    // strength, falling, off the ground, not on what's climbable, in water, blind, riding or
+    // sprinting, a critical hit, half again as much, which doesn't sweep,
     // `canCriticalAttack` (D418). Their weapon's enchantments add their damage to it,
     // `getEnchantedDamage`, at the attack's strength, past the damage it scales, which hurts with
     // it, a magic boost, where there's any to do (D438). A mace's smash, where they can smash,
@@ -59208,7 +59276,7 @@ impl Network {
         }
         let most = f64(con.player.speed) * 2.5
         let across = con.player.known_x * con.player.known_x + con.player.known_z * con.player.known_z
-        let sweep = full and not crit and not knockback_attack and con.player.on_ground and across < most * most and lf.swords.contains(item)
+        let sweep = full and not crit and not knockback_attack and con.player.on_ground and across < most * most and lf.swords.contains(stack_item(held_in(con, 0)))
         self.living_facts = some(lf)
         return some(Struck { hurt: false, dies: false, full: full, knockback_attack: knockback_attack, sweep: sweep, crit: crit, target: body.id, per: none, old_health: old_health, base: base, strength: strength, source: source, enchanted: enchanted, magic: magic, armored: armored })
     }
@@ -61891,8 +61959,11 @@ impl Network {
                 // it's gone since, `getWeaponItem`'s `autoSpinAttackItemStack`, nowhere once it's
                 // been emptied, and its break told as the main hand's, `hurtAndBreak(.., MAINHAND)`
                 // (CAL-214, CAL-676, CAL-680).
+                // One that's gone out of the inventory and cursor is worn as last seen, but its
+                // wear isn't put on the item or container slot it went to (CAL-1013).
                 if not self.spin_wear(mut con, n) {
-                    self.levels[d].unimplemented(String("A riptide spin's trident worn out of its player's inventory and cursor"))
+                    self.spin_wear_away(mut con, n)
+                    self.levels[d].unimplemented(String("A riptide spin's trident's wear on the item or container slot it went to"))
                 }
             } else {
                 self.damage_held(mut con, n)
@@ -88195,18 +88266,6 @@ impl Network {
         con.player.use_item = some(held.copy())
         self.item_trigger(mut con, "minecraft:using_item", held.copy())
         let remaining = con.player.use_remaining
-        if stack_item(some(held.copy())) == "minecraft:crossbow" {
-            self.crossbow_use_tick(mut con, held.copy(), remaining)
-        }
-        if is_bundle(stack_item(some(held.copy()))) {
-            self.bundle_use_tick(mut con, held.copy(), remaining)
-        }
-        if stack_item(some(held.copy())) == "minecraft:brush" {
-            self.brush_use_tick(mut con, held.copy(), remaining)
-            if not using_item(con) {
-                return
-            }
-        }
         if let tag = self.stack_component(held.copy(), String("minecraft:consumable")) {
             if let c = read_consumable(tag) {
                 if c.emits(remaining) {
@@ -88214,9 +88273,20 @@ impl Network {
                 }
             }
         }
-        // A spear's use, `KineticWeapon.damageEntities`, as `onUseTick` has it (CAL-214).
+        // A spear's use, `KineticWeapon.damageEntities`, as `onUseTick` has it (CAL-214), in
+        // place of the item's own, `Item.onUseTick`, a crossbow's, bundle's or brush's, which one
+        // given `kinetic_weapon` doesn't do (CAL-1013).
         if let tag = self.stack_component(held.copy(), String("minecraft:kinetic_weapon")) {
             self.player_kinetic(mut con, held.copy(), kinetic_of(tag), remaining)
+        } else if stack_item(some(held.copy())) == "minecraft:crossbow" {
+            self.crossbow_use_tick(mut con, held.copy(), remaining)
+        } else if is_bundle(stack_item(some(held.copy()))) {
+            self.bundle_use_tick(mut con, held.copy(), remaining)
+        } else if stack_item(some(held.copy())) == "minecraft:brush" {
+            self.brush_use_tick(mut con, held.copy(), remaining)
+            if not using_item(con) {
+                return
+            }
         }
         con.player.use_remaining -= 1
         if con.player.use_remaining == 0 {
@@ -88330,10 +88400,9 @@ impl Network {
     // `PiercingWeapon.attack` of the player's main hand, `held`, its component `p`, as their
     // `STAB` action asks (CAL-214): what its way meets, `player_stabs`, each hurt by their attack
     // damage, knocked back where it `deals_knockback`, as it does but where it says not, and
-    // dismounted where it `dismounts`; each mob met stabbed, `player_stab_mob`, a player or an
-    // armor stand said to be missing. Then their attack's strength from 0, `onAttack`; their
-    // enchantments' post-piercing effects, lunge's, said to be missing where it's enchanted; where
-    // it hit any, its `hit_sound` heard by all near, theirs among them; its `sound` heard by all
+    // dismounted where it `dismounts`; each stabbed, `player_stab`, a mob, player, armor stand,
+    // dragon's part or what isn't living. Then their attack's strength from 0, `onAttack`; their
+    // enchantments' post-piercing effects, lunge's, `piercing_effects` (CAL-1013); where it hit any, its `hit_sound` heard by all near, theirs among them; its `sound` heard by all
     // near but them; and their main hand swung with its `attack_animation`, shown to those who
     // see them, `swingAndResetAttackStrength`.
     fn piercing_attack(mut self, con: mut Connection, held: Tag, p: Tag) {
@@ -90340,7 +90409,7 @@ impl Network {
             }
         }
         if warded > 0.0f32 and not lf.damage.is(source.kind, IS_PROJECTILE) and direct_living {
-            if self.ravager_blocked(d, mut con, source.direct) {
+            if self.ravager_blocked(d, mut con, lf, source.direct) {
                 // A ravager's own, `Ravager.blockedByItem`.
             } else if self.hoglin_blocked(d, mut con, source.direct) {
                 // A hoglin's or zoglin's own.
@@ -90395,11 +90464,12 @@ impl Network {
     // `Ravager.blockedByItem` of the ravager `direct`, whose hit the player `con` in the level `d`
     // blocked, lent out as it's `striking` (CAL-214): not while it roars; by a draw from its
     // random under a half, stunned 40 ticks, `RAVAGER_STUNNED` heard from it, entity event 39 shown
-    // to those who see it, and pushed apart from them as their boxes push, `Entity.push`, it the
-    // other way where it carries no one; else they're knocked hard from it, `strongKnockback`; then
-    // their motion's sent, `syncVelocity`. Whether it was a ravager's, in place of a mob's
-    // knockback of them.
-    fn ravager_blocked(mut self, d: usize, con: mut Connection, direct: i32) -> bool {
+    // to those who see it, and pushed apart from them as their boxes push, `Entity.push`: not
+    // where they ride the same, `isPassengerOfSameVehicle`, and each only where it carries no one
+    // and is pushable, `isPushable`, alive, no spectator and not on what's climbable (CAL-1013);
+    // else they're knocked hard from it, `strongKnockback`; then their motion's sent,
+    // `syncVelocity`. Whether it was a ravager's, in place of a mob's knockback of them.
+    fn ravager_blocked(mut self, d: usize, con: mut Connection, lf: LivingFacts, direct: i32) -> bool {
         let held = self.striking.take() else return self.unlent_ravager(d, direct)
         var r = held
         if r.living.body.id != direct or r.species != RAVAGER {
@@ -90420,18 +90490,38 @@ impl Network {
                     seen = es.trackers[direct].seen_by.copy()
                 }
                 let carries = not r.living.body.passengers.is_empty()
+                // Their root vehicles, `getRootVehicle`, the ravager's lent out of `es`.
+                let me = con.player.entity_id
+                let ravager_root = match r.living.body.vehicle {
+                    some(v) => es.list.root_vehicle(v),
+                    none => direct,
+                }
+                let player_root = match es.list.player_vehicle(me) {
+                    some(v) => if v == direct { ravager_root } else { es.list.root_vehicle(v) },
+                    none => me,
+                }
                 self.put_entities(d, es)
                 self.send_to_seen_with(seen, encode_play(ClientboundEntityEvent { entity_id: direct, event: 39i8 }), mut con)
                 let way_x = x - con.player.x
                 let way_z = z - con.player.z
                 let most = way_x.abs().max(way_z.abs())
-                if most >= f64(0.01f32) {
+                if ravager_root != player_root and most >= f64(0.01f32) {
                     let root = most.sqrt()
                     let pow = (1.0 / root).min(1.0)
                     let twentieth = f64(0.05f32)
                     let (px, pz) = (way_x / root * pow * twentieth, way_z / root * pow * twentieth)
-                    player_push(mut con, -px, 0.0, -pz)
-                    if not carries {
+                    if con.player.entity_data.float(HEALTH) > 0.0f32 and con.player.mode != GameType.Spectator and not self.player_climbing(con, lf) {
+                        player_push(mut con, -px, 0.0, -pz)
+                    }
+                    // Its `onClimbable` looked at only here, as it keeps where it last climbed.
+                    var pushable = not carries and r.living.alive()
+                    if pushable {
+                        if let shared = self.levels[d].shared_env() {
+                            let Env { facts: f, .. } = shared.value
+                            pushable = not r.living.on_climbable(lf, f, self.levels[d])
+                        }
+                    }
+                    if pushable {
                         r.living.body.push(px, 0.0, pz)
                     }
                 }
