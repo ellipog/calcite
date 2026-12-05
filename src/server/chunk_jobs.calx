@@ -910,6 +910,15 @@ enum Ask {
     /// Every chunk being saved written once it's encoded, then `true` sent back, for a hot
     /// restart, whose new process reads the region files next (CAL-909).
     Flush(Sender<bool>)
+    /// What's held to write written and the files closed, then `true` sent back, and nothing
+    /// read or written after till `Unseal`: a hot restart's new process has the files from here.
+    /// Each process keeps a region file's header as it last read or wrote it, so a write from
+    /// this one, such as the generator's as it lets go of what it kept, would put its header
+    /// over the other's, which then points at what isn't there or at another chunk (CAL-1054).
+    Seal(Sender<bool>)
+    /// What was asked since `Seal` done, in order, each file opened again as it's next used, its
+    /// header read again, as the new process may have written it since (CAL-1054).
+    Unseal
     /// What's saved of a chunk's structure starts, for the server's thread, which waits for it
     /// (CAL-451).
     Starts(ChunkPos, Sender<Tag?>)
@@ -999,6 +1008,10 @@ struct IoState {
     gated: bool = false
     durable: u64 = 0
     need: Map<i64, u64> = Map<i64, u64>()
+    // Whether the files are sealed, for a hot restart's new process, and what's been asked
+    // since, which waits, in order, till they aren't (CAL-1054).
+    sealed: bool = false
+    deferred: Deque<Ask> = Deque<Ask>()
 }
 
 impl Task for IoThread {
@@ -1006,16 +1019,29 @@ impl Task for IoThread {
         var asks = self.asks
         var s = IoState { storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker }
         loop {
-            var got = asks.next()
+            // What waited while the files were sealed goes first, in the order it was asked.
+            var got: Ask? = none
+            if not s.sealed {
+                got = s.deferred.pop_first()
+            }
             if got == none {
-                if s.ready() {
+                got = asks.next()
+            }
+            if got == none {
+                if not s.sealed and s.ready() {
                     s.write_ready()
                     continue
                 }
                 got = asks.wait()
             }
             let ask = got else return
+            if s.sealed {
+                s.while_sealed(ask)
+                continue
+            }
             match ask {
+                Ask.Seal(to) => s.seal(to),
+                Ask.Unseal => {},
                 Ask.Write(pos, bytes) => s.write(pos, some(bytes)),
                 Ask.Save(pos, whole, light) => {
                     if not s.closed {
@@ -1103,7 +1129,12 @@ impl Task for IoThread {
                         s.flushed()
                     }
                 },
-                Ask.Gate => s.gated = true,
+                // Gated by a journal from its first batch, one opened again after a hot restart
+                // that failed among them, whose clean let every chunk go (CAL-1054).
+                Ask.Gate => {
+                    s.gated = true
+                    s.durable = 0
+                },
                 Ask.Durable(t) => {
                     if t > s.durable {
                         s.durable = t
@@ -1401,6 +1432,52 @@ impl IoState {
         self.held = left
         for pos in now {
             self.read(pos)
+        }
+    }
+
+    // Writes what's held and closes the files, then reads and writes nothing till `Unseal`, and
+    // says so: a hot restart's new process has the files from here (CAL-1054). Saves being
+    // encoded come back to wait with the rest, so their reads are still held for them.
+    fn seal(mut self, to: own Sender<bool>) {
+        if not self.writes.is_empty() {
+            self.write_out()
+        }
+        var logged = List<Entry>()
+        match self.storage.close() {
+            ok => {},
+            err(e) => logged.push(Entry.error("Failed to close the region files: {e}")),
+        }
+        if not logged.is_empty() {
+            // Logged as a failed write's lines are.
+            var lines = List<Entry>()
+            on(logged, io_thread(), mut lines)
+            self.gen.send(GenIn.Written(List<i64>(), lines))
+        }
+        self.sealed = true
+        var reply = to
+        reply.send(true)
+    }
+
+    // What's asked while the files are sealed (CAL-1054): `Unseal` lifts it, and the rest waits
+    // for it, in order. The server's thread, frozen, asks nothing it waits for; what comes anyway
+    // is answered as though nothing were saved, rather than waiting for the seal that same
+    // thread lifts.
+    fn while_sealed(mut self, ask: own Ask) {
+        match ask {
+            Ask.Unseal => self.sealed = false,
+            Ask.Seal(to) => {
+                var reply = to
+                reply.send(true)
+            },
+            Ask.Flush(to) => {
+                var reply = to
+                reply.send(true)
+            },
+            Ask.Starts(_, to) => {
+                var reply = to
+                reply.send(none)
+            },
+            other => self.deferred.push_last(other),
         }
     }
 
@@ -3910,6 +3987,29 @@ impl ChunkJobs {
     /// What the chunks are saved with, for the rescue journal (CAL-1040).
     pub fn saved_with(self) -> ChunkContext {
         return self.context.copy()
+    }
+
+    /// Has the IO thread, if it's started, write what it holds and close the region files, then
+    /// read and write nothing till `unseal`, and waits till it has, for a hot restart, whose new
+    /// process has the files from here (CAL-1054). What the generator saves meanwhile, as it
+    /// lets go of what it kept, waits with the rest.
+    pub fn seal(mut self) {
+        if self.storage != none {
+            return
+        }
+        var reply = Receiver<bool>()
+        self.to_asks.send(Ask.Seal(reply.sender()))
+        _ = reply.wait()
+    }
+
+    /// Has the IO thread read and write again, what was asked since `seal` first, each region
+    /// file's header read again, for a restart that failed, whose new process may have written
+    /// them (CAL-1054).
+    pub fn unseal(mut self) {
+        if self.storage != none {
+            return
+        }
+        self.to_asks.send(Ask.Unseal)
     }
 
     /// Whether the IO thread is still closing the region files.

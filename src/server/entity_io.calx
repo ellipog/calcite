@@ -44,6 +44,13 @@ enum Ask {
     /// What it holds to write written, then `true` sent back, for a hot restart, whose new process
     /// reads the files next (CAL-909).
     Flush(Sender<bool>)
+    /// What it holds to write written and the files closed, then `true` sent back, and nothing
+    /// read or written after till `Unseal`, for a hot restart, whose new process has the files
+    /// from here: each process keeps a region file's header as it last had it (CAL-1054).
+    Seal(Sender<bool>)
+    /// What was asked since `Seal` done, in order, each file's header read again as it's next
+    /// used, as the new process may have written it since (CAL-1054).
+    Unseal
 }
 
 /// What the thread hands back.
@@ -77,17 +84,73 @@ impl Task for EntityIoThread {
         var wal: Journal? = none
         var folder_key = String()
         var ticks = List<u64>()
+        // Whether the files are sealed, for a hot restart's new process, and what's been asked
+        // since, which waits, in order, till they aren't (CAL-1054).
+        var sealed = false
+        var deferred = Deque<Ask>()
         loop {
-            var got = asks.next()
+            var got: Ask? = none
+            if not sealed {
+                got = deferred.pop_first()
+            }
             if got == none {
-                if not writes.is_empty() {
+                got = asks.next()
+            }
+            if got == none {
+                if not sealed and not writes.is_empty() {
                     write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
                     continue
                 }
                 got = asks.wait()
             }
             let ask = got else return
+            if sealed {
+                // The server's thread, frozen, asks nothing it waits for; what comes anyway is
+                // answered as though nothing were saved, rather than waiting for the seal that
+                // same thread lifts.
+                match ask {
+                    Ask.Unseal => sealed = false,
+                    Ask.Seal(to) => {
+                        var reply = to
+                        reply.send(true)
+                    },
+                    Ask.Flush(to) => {
+                        var reply = to
+                        reply.send(true)
+                    },
+                    Ask.Recorded(to) => {
+                        var reply = to
+                        reply.send(List<(ChunkPos, Tag)>())
+                    },
+                    Ask.ReadNow(_, to) => {
+                        var reply = to
+                        reply.send(List<(ChunkPos, Tag)>())
+                    },
+                    other => deferred.push_last(other),
+                }
+                continue
+            }
             match ask {
+                Ask.Seal(to) => {
+                    if not writes.is_empty() {
+                        write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
+                    }
+                    var logged = List<Entry>()
+                    match storage.close() {
+                        ok => {},
+                        err(e) => logged.push(Entry.error("Failed to close the entity region files: {e}")),
+                    }
+                    if not logged.is_empty() {
+                        var lines = List<Entry>()
+                        on_io(logged, mut lines)
+                        done.send(EntityDone.Wrote(lines))
+                        self.waker.wake()
+                    }
+                    sealed = true
+                    var reply = to
+                    reply.send(true)
+                },
+                Ask.Unseal => {},
                 Ask.Read(pos) => {
                     if pending.contains(chunk_key(pos.x, pos.z)) {
                         write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
@@ -418,6 +481,28 @@ impl EntityJobs {
             return none
         }
         return some(EntityFlush { to: self.to_asks.copy() })
+    }
+
+    /// Has the thread, if it's started, write what it holds and close the files, then read and
+    /// write nothing till `unseal`, and waits till it has, for a hot restart, whose new process
+    /// has the files from here (CAL-1054).
+    pub fn seal(mut self) {
+        if self.storage != none {
+            return
+        }
+        var reply = Receiver<bool>()
+        self.to_asks.send(Ask.Seal(reply.sender()))
+        _ = reply.wait()
+    }
+
+    /// Has the thread read and write again, what was asked since `seal` first, each file's
+    /// header read again, for a restart that failed, whose new process may have written them
+    /// (CAL-1054).
+    pub fn unseal(mut self) {
+        if self.storage != none {
+            return
+        }
+        self.to_asks.send(Ask.Unseal)
     }
 
     /// Whether the thread is still closing the files.

@@ -95,7 +95,7 @@ import server.crash.{LevelPlace, culprit_of, frames_in}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, entity_file}
 import server.saving.{Save, Saving}
-import storage.rescue.{JournalSetup}
+import storage.rescue.{JournalSetup, remove_journals}
 import server.waypoints.{Beacon, Told, Waypoints, receives, transmits}
 import std.crypto.{RsaKey, RsaPublicKey}
 import std.bytes.{hex as bytes_hex}
@@ -3022,6 +3022,10 @@ pub struct Network {
     journal_probe_due: u64? = none
     journal_probes: (u64, List<Receiver<bool>>)? = none
     journal_clean_due: bool = false
+    // The journal as it was opened, and its batches' ticks while a hot restart has it removed,
+    // to open it again where the restart fails (CAL-1054).
+    journal_setup: JournalSetup? = none
+    journal_sealed: i32 = 0
     // The tick rate, `ServerTickRateManager` (CAL-360); the last 100 ticks' times in nanoseconds
     // by the tick's count, `tickTimesNanos`, and their sum, `aggregatedTickTimesNanos`; and
     // whether this tick ran far enough to be counted.
@@ -3795,6 +3799,65 @@ impl Network {
             self.put_entities(d, es)
         }
         return true
+    }
+
+    /// Once what the freeze saved is on the disk, before the new process starts: each level's IO
+    /// threads, chunks', points of interest' and entities', write what they hold and close their
+    /// files, and write and read nothing more till `unseal_world` (CAL-1054). Each process keeps
+    /// a region file's header as it last had it, so a write from this one after the new one
+    /// opened the file, such as the generator's as it lets go of what it kept, would put its
+    /// header over the other's, which then points at a chunk as it was before, or at another.
+    /// Its rescue journal goes first, as a clean stop's does, the world being whole on the disk,
+    /// and it journals nothing more (CAL-1039): the new process starts its own, from the files the
+    /// freeze saved, and this one's, behind them, would put a chunk changed since its last batch
+    /// back to that batch if the new one crashed before its first full save (CAL-1054).
+    pub fn seal_world(mut self) {
+        if self.journal_every > 0 {
+            if let held = self.saving.take() {
+                var saving = held
+                saving.clean()
+                saving.wait()
+                self.saving = some(saving)
+            }
+            self.journal_sealed = self.journal_every
+            self.journal_every = 0
+        }
+        for d in self.all_levels() {
+            self.levels[d].seal_saves()
+            var es = self.take_entities(d)
+            if let held = es.jobs.take() {
+                var jobs = held
+                jobs.seal()
+                es.jobs = some(jobs)
+            }
+            self.put_entities(d, es)
+        }
+    }
+
+    /// After a restart that failed, this server running on: its IO threads read and write again,
+    /// what they were asked since `seal_world` first, each file's header read again as the new
+    /// process may have written it (CAL-1054). Its rescue journal starts again, as the server
+    /// started it, what the new process journaled removed first: it ran on from the freeze, which
+    /// this one's world goes on from instead.
+    pub fn unseal_world(mut self) {
+        for d in self.all_levels() {
+            self.levels[d].unseal_saves()
+            var es = self.take_entities(d)
+            if let held = es.jobs.take() {
+                var jobs = held
+                jobs.unseal()
+                es.jobs = some(jobs)
+            }
+            self.put_entities(d, es)
+        }
+        if self.journal_sealed > 0 {
+            let every = self.journal_sealed
+            self.journal_sealed = 0
+            if let setup = self.journal_setup.copy() {
+                remove_journals(setup.folder.copy())
+                self.open_journal(setup, every)
+            }
+        }
     }
 
     /// What every client was told as it configured and joined (CAL-909), part by part, each a line
@@ -6135,6 +6198,7 @@ impl Network {
     /// changed, the saver's told how each level's are saved, and each dimension's entity thread
     /// logs what it writes to a journal of its own first. It's called once the world is open.
     pub fn open_journal(mut self, setup: own JournalSetup, every: i32) {
+        self.journal_setup = some(setup.copy())
         var saving = self.saving.take() else return
         let entity_setups = self.entity_journal_setups(setup)
         saving.open_journal(setup)
