@@ -1695,12 +1695,10 @@ pub struct Mob {
     /// The happy ghast holding it by four points that its leash told this tick,
     /// `notifyLeashHolder`, which its level sets holding a leash once its tick's done (CAL-488).
     pub notifies_holder: i32? = none
-    /// Whether a happy ghast saw a player above it in its last tick, `scanPlayerAboveGhast`,
-    /// which a rider's boarding goes by (CAL-384).
-    pub player_was_above: bool = false
     /// Where the players of its level not spectating are by their root vehicles, `getRootVehicle`,
     /// leaving out those whose root vehicle is a happy ghast, as its level tells a happy ghast
-    /// before it ticks, which `scanPlayerAboveGhast` looks through (CAL-488).
+    /// before it ticks and as it's boarded (CAL-950), which `scanPlayerAboveGhast` looks through
+    /// (CAL-488).
     pub player_roots: List<(f64, f64, f64)> = List<(f64, f64, f64)>()
     /// Whether a mob steers it, `getControllingPassenger() instanceof Mob`: it has AI, and what
     /// rides it first is a mob that may steer, not of `#non_controlling_rider`, as its level says
@@ -5775,7 +5773,7 @@ impl Mob {
             // A camel sitting, done sitting down and with room, stands up, `Camel.onElasticLeashPull`
             // (CAL-207).
             if self.camel_sitting() and not self.camel_in_transition() and self.camel_may_change_pose(f, m, blocks) {
-                self.stand_up(mut sounds)
+                self.stand_up(blocks, mut sounds)
             }
             // A happy ghast's move control waits, `HappyGhast.onElasticLeashPull` (CAL-488).
             if self.species == HAPPY_GHAST {
@@ -6473,7 +6471,7 @@ impl Mob {
     // across, its pitch a fiftieth of the way toward -90. A glow squid's dark ticks count down,
     // then its glow's place drawn, `getRandomX`, `getRandomY` and `getRandomZ`, which only
     // clients show.
-    fn squid_step(mut self, heard: usize) {
+    fn squid_step(mut self, lf: LivingFacts, heard: usize) {
         self.squid.x_rot_o = self.squid.x_rot
         self.squid.tentacles = self.squid.tentacles + self.squid.tentacle_speed
         if f64(self.squid.tentacles) > 6.283185307179586 {
@@ -6519,7 +6517,7 @@ impl Mob {
                 yd -= self.living.body.gravity_now()
             }
             self.living.body.vx = 0.0
-            self.living.body.vy = yd * f64(0.98f32)
+            self.living.body.vy = yd * f64(self.living.air_drag(lf))
             self.living.body.vz = 0.0
             self.squid.x_rot = self.squid.x_rot + (-90.0f32 - self.squid.x_rot) * 0.02f32
         }
@@ -8407,7 +8405,7 @@ impl Mob {
             self.living.y_body_rot = self.living.body.y_rot
         }
         if self.species == SNIFFER {
-            self.sniffer_tick(mut sounds)
+            self.sniffer_tick(blocks, mut sounds)
         }
         if self.species == BREEZE {
             self.breeze_tick_start()
@@ -9560,13 +9558,15 @@ impl Mob {
         }
         if camel_kind(self.species) {
             // `Camel.handleStartJump` (CAL-207), saddled and able to, `canJump`, not while it won't
-            // move: its dash heard, `makeSound`, and dashing. Its dash is its rider's client's.
+            // move: its dash heard, `makeSound`, `ENTITY_ACTION` (CAL-950), for its level to post as the
+            // jump comes, and dashing. Its dash is its rider's client's.
             if self.living.equipment[7] == none or data <= 0 or self.refuse_to_move() {
                 return false
             }
             let pitch = self.voice_pitch()
             let dash = self.camel_sound("dash")
             self.living.play(mut sounds, dash, self.sound_volume, pitch)
+            self.living.post(String("minecraft:entity_action"), none, sounds.len())
             self.set_camel_dashing(true)
             return true
         }
@@ -9770,7 +9770,7 @@ impl Mob {
         if entered {
             if self.squid.push_due {
                 self.squid.push_due = false
-                self.squid_step(sounds.len())
+                self.squid_step(lf, sounds.len())
             }
             let horse = self.equine()
             self.animal_step()
@@ -10033,7 +10033,7 @@ impl Mob {
             }
         }
         if camel_kind(self.species) {
-            self.camel_tick(mut sounds)
+            self.camel_tick(blocks, mut sounds)
         }
         return false
     }
@@ -10042,7 +10042,7 @@ impl Mob {
     // liquid or riding, `setDashing(false)`; its dash's cooldown counted down, heard at 0 from its
     // block, `getDashReadySound`; its head kept within 30 of its body while it won't move,
     // `clampHeadRotationToBody`; and, sitting in water, up at once, `standUpInstantly`.
-    fn camel_tick(mut self, sounds: mut List<EntitySound>) {
+    fn camel_tick<B: CollisionBlocks>(mut self, blocks: B, sounds: mut List<EntitySound>) {
         if self.living.data.flag(CAMEL_DASH) and self.dash_cooldown < 50 and (self.living.body.on_ground or self.in_liquid() or self.living.body.vehicle != none) {
             self.set_camel_dashing(false)
         }
@@ -10057,7 +10057,7 @@ impl Mob {
             self.clamp_head()
         }
         if self.camel_sitting() and self.living.body.in_water {
-            self.stand_up_instantly()
+            self.stand_up_instantly(blocks, sounds.len())
         }
     }
 
@@ -12402,15 +12402,23 @@ impl Mob {
         }
     }
 
-    // `Sniffer.tick`'s, before the rest (CAL-207): digging, what it dug up dropped at its head's
-    // block as its tick's the one it was to, `dropSeed`: `gameplay/sniffer_digging` rolled, its
-    // gift, each stack dropped at the block's corner with its pickup delay, then heard. Its
-    // digging's particles and sound are its clients', and its game events every 10 ticks Calcite
-    // doesn't have.
-    fn sniffer_tick(mut self, sounds: mut List<EntitySound>) {
+    // `Sniffer.tick`'s, before the rest (CAL-207): digging, `emitDiggingParticles`'s
+    // `ENTITY_ACTION` at the middle of its head's block every 10th tick (CAL-950), its particles
+    // and sound its clients'; then what it dug up dropped at its head's block as its tick's the one
+    // it was to, `dropSeed`: `gameplay/sniffer_digging` rolled, its gift, each stack dropped at the
+    // block's corner with its pickup delay, then heard.
+    fn sniffer_tick<B: CollisionBlocks>(mut self, blocks: B, sounds: mut List<EntitySound>) {
+        if self.sniffer_state() != SNIFF_DIGGING {
+            return
+        }
         // Its count a tick on already, as `Entity.commonTick` counts it before `tick`; Calcite's
         // counts it after this.
-        if self.sniffer_state() != SNIFF_DIGGING or self.living.data.number(SNIFFER_SEED_AT) != self.living.body.tick_count + 1 {
+        let count = self.living.body.tick_count + 1
+        if count % 10 == 0 {
+            let (ex, ey, ez) = self.sniffer_head_block()
+            self.living.post_at_now(blocks, String("minecraft:entity_action"), (f64(ex) + 0.5, f64(ey) + 0.5, f64(ez) + 0.5), none, sounds.len())
+        }
+        if self.living.data.number(SNIFFER_SEED_AT) != count {
             return
         }
         let (hx, hy, hz) = self.sniffer_head_block()
@@ -12487,9 +12495,9 @@ impl Mob {
         self.refresh_size()
     }
 
-    // `Camel.sitDown`: where it stands, its sitting heard, `makeSound`, sitting, and its pose
-    // changed now, below 0 as it sits.
-    fn sit_down(mut self, sounds: mut List<EntitySound>) {
+    // `Camel.sitDown`: where it stands, its sitting heard, `makeSound`, sitting, `ENTITY_ACTION`
+    // (CAL-950), and its pose changed now, below 0 as it sits.
+    fn sit_down<B: CollisionBlocks>(mut self, blocks: B, sounds: mut List<EntitySound>) {
         if self.camel_sitting() {
             return
         }
@@ -12497,12 +12505,14 @@ impl Mob {
         let pitch = self.voice_pitch()
         self.living.play(mut sounds, sit, self.sound_volume, pitch)
         self.camel_pose(CAMEL_SITTING)
+        self.living.post_now(blocks, String("minecraft:entity_action"), none, sounds.len())
         let now = self.game_time
         self.set_camel_pose_tick(-now)
     }
 
-    // `Camel.standUp`: where it sits, its standing heard, standing, and its pose changed now.
-    fn stand_up(mut self, sounds: mut List<EntitySound>) {
+    // `Camel.standUp`: where it sits, its standing heard, standing, `ENTITY_ACTION` (CAL-950), and
+    // its pose changed now.
+    fn stand_up<B: CollisionBlocks>(mut self, blocks: B, sounds: mut List<EntitySound>) {
         if not self.camel_sitting() {
             return
         }
@@ -12510,12 +12520,23 @@ impl Mob {
         let pitch = self.voice_pitch()
         self.living.play(mut sounds, stand, self.sound_volume, pitch)
         self.camel_pose(STANDING)
+        self.living.post_now(blocks, String("minecraft:entity_action"), none, sounds.len())
         let now = self.game_time
         self.set_camel_pose_tick(now)
     }
 
-    // `Camel.standUpInstantly`: standing, its pose counted as having stood up fully.
-    fn stand_up_instantly(mut self) {
+    // `Camel.standUpInstantly`: standing, `ENTITY_ACTION` (CAL-950), sitting or not, and its pose
+    // counted as having stood up fully.
+    fn stand_up_instantly<B: CollisionBlocks>(mut self, blocks: B, heard: usize) {
+        self.camel_pose(STANDING)
+        self.living.post_now(blocks, String("minecraft:entity_action"), none, heard)
+        let now = self.game_time
+        self.reset_pose_to_full_stand(now)
+    }
+
+    // `standUpInstantly`'s pose, standing and counted as having stood up fully, its game event
+    // aside: a hurt's, which `actuallyHurt` posts, `stands_on_hurt` (CAL-950).
+    fn camel_full_stand(mut self) {
         self.camel_pose(STANDING)
         let now = self.game_time
         self.reset_pose_to_full_stand(now)
@@ -12839,7 +12860,8 @@ impl Mob {
             } else if pick == PICK_ADULT {
                 fits = e.species == self.species and not e.baby
             } else if pick == PICK_FRIENDLY_ADULT {
-                fits = followable_friendly(e.species) and not e.baby
+                // Of `#followable_friendly_mobs`, as the packs have it (CAL-950), `AdultSensorAnyType`.
+                fits = e.followable and not e.baby
             } else {
                 fits = e.species == self.species and self.in_love > 0 and e.in_love and not e.panicking
                 // A camel's, both able to parent, `Camel.canMate` (CAL-207).
@@ -13573,16 +13595,13 @@ impl Mob {
                 fits = e.frog_food and not unreachable and d < 100.0 and self.attackable_near(a) and self.targetable(brain, f, m, blocks, a)
             } else if pick == PICK_AXOLOTL_PREY {
                 // Within 8, in water, always hostile, `#axolotl_always_hostiles`, or off its
-                // hunting's cooldown its prey, `#axolotl_hunt_targets`, and attackable,
-                // `Sensor.isEntityAttackable` (CAL-207).
+                // hunting's cooldown its prey, `#axolotl_hunt_targets`, as the packs have them
+                // (CAL-950), and attackable, `Sensor.isEntityAttackable` (CAL-207).
                 var a = e
                 if brain.entity(MEMORY_ATTACK_TARGET) == some(e.id) {
                     a.visibility = 1.0
                 }
-                let s = e.species
-                let hostile = s == DROWNED or s == GUARDIAN or s == ELDER_GUARDIAN
-                let prey = s == TROPICAL_FISH or s == PUFFERFISH or s == SALMON or s == COD or s == SQUID or s == GLOW_SQUID or s == TADPOLE
-                fits = d <= 64.0 and e.in_water and (hostile or (prey and not brain.has(MEMORY_HAS_HUNTING_COOLDOWN))) and self.attackable_near(a) and self.targetable(brain, f, m, blocks, a)
+                fits = d <= 64.0 and e.in_water and (e.axolotl_hostile or (e.axolotl_prey and not brain.has(MEMORY_HAS_HUNTING_COOLDOWN))) and self.attackable_near(a) and self.targetable(brain, f, m, blocks, a)
             } else if pick == PICK_NEMESIS {
                 fits = e.species == WITHER_SKELETON or e.species == WITHER_BOSS
             } else if pick == PICK_TARGET {
@@ -15811,7 +15830,7 @@ impl Mob {
                 }
                 // `CamelPanic.start`: up at once first, `standUpInstantly` (CAL-207).
                 if camel_kind(self.species) {
-                    self.stand_up_instantly()
+                    self.stand_up_instantly(blocks, sounds.len())
                 }
                 brain.set(MEMORY_IS_PANICKING, Memo.Flag(true))
                 brain.erase(MEMORY_WALK_TARGET)
@@ -15841,9 +15860,9 @@ impl Mob {
                 // `RandomSitting.start` (CAL-207): sitting, it stands up; else, not panicking, it
                 // sits down.
                 if self.camel_sitting() {
-                    self.stand_up(mut sounds)
+                    self.stand_up(blocks, mut sounds)
                 } else if not brain.has(MEMORY_IS_PANICKING) {
-                    self.sit_down(mut sounds)
+                    self.sit_down(blocks, mut sounds)
                 }
             },
             Behavior.VillagerPanic(_) => {
@@ -17163,7 +17182,7 @@ impl Mob {
             Behavior.BreezeJump(_) => self.breeze_jump_tick(mut brain, lf, f, m, blocks, mut sounds),
             Behavior.LongJump(_) => self.leap_tick(mut brain, mut keep, now, mut random, lf, f, m, blocks, mut cache, min_y, mut sounds),
             Behavior.PrepareRam(_) => self.prepare_ram_tick(mut brain, mut keep, now, lf, f, m, blocks, min_y, mut sounds),
-            Behavior.Ram(_) => self.ram_tick(mut brain, keep, mut random, f, blocks, mut sounds),
+            Behavior.Ram(_) => self.ram_tick(mut brain, keep, mut random, lf, f, blocks, mut sounds),
             Behavior.RaidCelebrate(_) => {
                 // `CelebrateVillagersSurvivedRaid.tick` (CAL-167): one in 100, drawn from its
                 // random, its celebrating sound; one in 200, open to the sky, a firework of a dye
@@ -17779,9 +17798,10 @@ impl Mob {
         return self.living.data.flag(MONSTER_OWN)
     }
 
-    // `setDancing` (CAL-275): it starts only where it isn't panicking.
+    // `setDancing` (CAL-275): only with its AI, `isEffectiveAi` (CAL-950), and it starts only where
+    // it isn't panicking.
     fn set_dancing(mut self, on: bool) {
-        if not on or not self.panicking() {
+        if not self.no_ai() and (not on or not self.panicking()) {
             self.living.data.set(MONSTER_OWN, Value.Bool(on))
         }
     }
@@ -17801,7 +17821,7 @@ impl Mob {
     // vibrations' `VibrationSystem.Ticker.tick`. With none on its way, the one its selector
     // chose is sent on its way to its eyes, its particle sent, `trySelectAndScheduleVibration`;
     // then the one on its way, its particle sent again where it was read back,
-    // `tryReloadVibrationParticle`, as though a player saw it, comes a tick nearer, and is heard
+    // `tryReloadVibrationParticle`, till a player gets it (CAL-950), comes a tick nearer, and is heard
     // once it's there, a note block's liked, `hearNoteblock`. Then, panicking, it stops dancing.
     fn allay_tick_end(mut self, heard: usize) {
         if let v = self.vibration_step(ALLAY_EYES, heard) {
@@ -17814,11 +17834,27 @@ impl Mob {
         }
     }
 
+    // Whether `ServerLevel.sendParticles` sends a particle at x, y, z to any player of its level, as
+    // the players near it, all its level's, are: the middle of their block nearer than 32,
+    // `closerToCenterThan` (CAL-950).
+    fn particle_seen(self, x: f64, y: f64, z: f64) -> bool {
+        for n in self.near {
+            if n.species != PLAYER {
+                continue
+            }
+            let (dx, dy, dz) = (n.x.floor() + 0.5 - x, n.y.floor() + 0.5 - y, n.z.floor() + 0.5 - z)
+            if dx * dx + dy * dy + dz * dz < 1024.0 {
+                return true
+            }
+        }
+        return false
+    }
+
     // `VibrationSystem.Ticker.tick` of its listener, `eyes` up, `heard` the sounds of its tick so
     // far (CAL-275, CAL-207): with none on its way, the one its selector chose sent on its way to
     // its eyes, its particle sent, `trySelectAndScheduleVibration`; then the one on its way, its
-    // particle sent again where it was read back, `tryReloadVibrationParticle`, as though a player
-    // saw it, comes a tick nearer; the one that's there, `receiveVibration`.
+    // particle sent again where it was read back, `tryReloadVibrationParticle`, each tick till a
+    // player gets it (CAL-950), comes a tick nearer; the one that's there, `receiveVibration`.
     fn vibration_step(mut self, eyes: f32, heard: usize) -> Vibration? {
         var c = self.allay_listener.copy()
         if c.current == none {
@@ -17837,7 +17873,10 @@ impl Mob {
                 let ty = self.living.body.y + f64(eyes)
                 let (nx, ny, nz) = (v.x + alpha * (self.living.body.x - v.x), v.y + alpha * (ty - v.y), v.z + alpha * (self.living.body.z - v.z))
                 self.living.show(Shown.Vibration((nx, ny, nz, eyes, c.travel)), heard)
-                c.reload_particle = false
+                // Sent again each tick till a player gets it, `particleWasSent` (CAL-950).
+                if self.particle_seen(nx, ny, nz) {
+                    c.reload_particle = false
+                }
             }
             c.count_down()
             if c.travel <= 0 {
@@ -18217,13 +18256,14 @@ impl Mob {
         return b.uuid(MEMORY_LIKED_PLAYER) == some(p)
     }
 
-    // `AllayAi.getLikedPlayer` (CAL-207): the player it likes, where they're here, in survival or
-    // creative mode, and nearer than 64.
+    // `AllayAi.getLikedPlayer` (CAL-207): the player it likes, where they're here, not spectating,
+    // in survival, adventure or creative mode, `isSurvival` holding adventure (CAL-950), and
+    // nearer than 64.
     fn allay_liked_player(self, brain: Brain) -> Near? {
         let who = brain.uuid(MEMORY_LIKED_PLAYER) else return none
         for n in self.near {
             if n.species == PLAYER and n.uuid == who {
-                if n.spectator or n.adventure {
+                if n.spectator {
                     return none
                 }
                 let (dx, dy, dz) = (n.x - self.living.body.x, n.y - self.living.body.y, n.z - self.living.body.z)
@@ -18838,7 +18878,7 @@ impl Mob {
     // heard, a horn dropped, `Goat.dropHorn`, and where it was its horn's snap heard too, and its
     // ram done; else, with its walk or ram target gone, done. A player who blocks it is knocked
     // back half as far, which their level works out.
-    fn ram_tick<B: CollisionBlocks>(mut self, brain: mut Brain, keep: Keep, random: mut TapedRandom, f: Facts, blocks: B, sounds: mut List<EntitySound>) {
+    fn ram_tick<B: CollisionBlocks>(mut self, brain: mut Brain, keep: Keep, random: mut TapedRandom, lf: LivingFacts, f: Facts, blocks: B, sounds: mut List<EntitySound>) {
         let b = self.living.body.bounding_box()
         for n in self.near.copy() {
             if n.id == self.living.body.id or not may_ram(n, self.mob_griefing, self.border ?? widest_border()) or self.allied_near(n) {
@@ -18863,7 +18903,7 @@ impl Mob {
         if self.rammed_horn_snapper(f, blocks) {
             let impact = if self.screaming_goat() { "entity.goat.screaming.ram_impact" } else { "entity.goat.ram_impact" }
             sounds.push(EntitySound { sound: String(impact), x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, volume: 1.0f32, pitch: 1.0f32, source: NEUTRAL_SOURCE, from_entity: some(self.living.body.id) })
-            if self.drop_horn(sounds.len()) {
+            if self.drop_horn(lf, sounds.len()) {
                 sounds.push(EntitySound { sound: String("entity.goat.horn_break"), x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, volume: 1.0f32, pitch: 1.0f32, source: NEUTRAL_SOURCE, from_entity: some(self.living.body.id) })
             }
             self.finish_ram(mut brain, mut random, sounds.len())
@@ -18891,7 +18931,7 @@ impl Mob {
     // `Goat.dropHorn` (CAL-207): a grown one with a horn left loses one, its only one, else either
     // drawn from its own random, and drops it where it is, `createHorn`, moving 0.2 either way
     // across and 0.3 to 0.7 up, drawn from its own random too; whether it did.
-    fn drop_horn(mut self, heard: usize) -> bool {
+    fn drop_horn(mut self, lf: LivingFacts, heard: usize) -> bool {
         if self.baby() {
             return false
         }
@@ -18902,7 +18942,7 @@ impl Mob {
         }
         let lost = if not left { OWN + 2 } else if not right { OWN + 1 } else if self.living.body.random.next_boolean() { OWN + 1 } else { OWN + 2 }
         self.living.data.set(lost, Value.Bool(false))
-        let stack = self.goat_horn()
+        let stack = self.goat_horn(lf)
         let dx = f64(self.living.body.random.next_float() * (0.2f32 - -0.2f32) + -0.2f32)
         let dy = f64(self.living.body.random.next_float() * (0.7f32 - 0.3f32) + 0.3f32)
         let dz = f64(self.living.body.random.next_float() * (0.2f32 - -0.2f32) + -0.2f32)
@@ -18912,25 +18952,10 @@ impl Mob {
     }
 
     // `Goat.createHorn` (CAL-207): a goat horn of one of `#regular_goat_horns`, a screaming goat's
-    // `#screaming_goat_horns`, picked by a random seeded with its UUID's hash, the same each time;
-    // ponder, the horn's own, needs no component.
-    fn goat_horn(self) -> Tag {
-        let (most, least) = self.living.body.uuid
-        let mixed = most ^ least
-        let hash = i32.wrap(mixed >> 32) ^ i32.wrap(mixed)
-        var picker = LegacyRandom.new(i64(hash))
-        let regular: List<str> = ["ponder", "sing", "seek", "feel"]
-        let screaming: List<str> = ["admire", "call", "yearn", "dream"]
-        let at = usize.wrap(picker.next_int_below(4))
-        let name = if self.screaming_goat() { screaming[at] } else { regular[at] }
-        let Tag.Compound(base) = item_stack(String("minecraft:goat_horn")) else return Tag.End
-        var out = base.copy()
-        if name != "ponder" {
-            var parts = JavaHashMap<String, Tag>()
-            parts.insert(String("minecraft:instrument"), Tag.Str("minecraft:{name}_goat_horn"))
-            out.insert(String("components"), Tag.Compound(parts))
-        }
-        return Tag.Compound(out)
+    // `#screaming_goat_horns`, as the packs have them (CAL-950), `goat_horn_of`.
+    fn goat_horn(self, lf: LivingFacts) -> Tag {
+        let horns = if self.screaming_goat() { lf.screaming_goat_horns.copy() } else { lf.regular_goat_horns.copy() }
+        return goat_horn_of(horns, self.living.body.uuid)
     }
 
     // `RamTarget.finishRam` (CAL-207): its head up, event 59, its ram's cooldown drawn from its
@@ -19086,15 +19111,15 @@ impl Mob {
         return true
     }
 
-    // `TryFindLandNearLiquid` within `range` at `speed`, for water (CAL-207): only out of water,
-    // and only from its next time to try, 40 ticks on each time; the first by Manhattan distance
-    // across from it with nothing to collide with there, over something to collide with, beside,
-    // north, east, south or west, air over water, looked and walked to, all the way. The tag,
-    // `#frog_tries_to_find_land_near`, holds `minecraft:water` alone, a source's fluid, not
-    // flowing water's, both where it stands and beside (CAL-713).
+    // `TryFindLandNearLiquid` within `range` at `speed`, for `#frog_tries_to_find_land_near`
+    // (CAL-207), as the packs have it now (CAL-950), vanilla's source water alone (CAL-713): only
+    // out of it, and only from its next time to try, 40 ticks on each time; the first by Manhattan
+    // distance across from it with nothing to collide with there, over something to collide with,
+    // beside, north, east, south or west, air over the tag's fluid, looked and walked to, all the
+    // way.
     fn find_land_near<B: CollisionBlocks>(self, brain: mut Brain, keep: mut Keep, now: i64, range: i32, speed: f32, f: Facts, blocks: B) -> bool {
         let (bx, by, bz) = self.block_position()
-        if f.fluid(state_at(blocks, bx, by, bz)) == WATER_FLUID {
+        if f.fluid_in(state_at(blocks, bx, by, bz), String("minecraft:frog_tries_to_find_land_near")) {
             return false
         }
         if now < keep.next_ok {
@@ -19115,8 +19140,8 @@ impl Mob {
                 continue
             }
             for (dx, dz) in sides {
-                let under = f.fluid(state_at(blocks, x + dx, y - 1, z + dz))
-                if f.is_air(state_at(blocks, x + dx, y, z + dz)) and under == WATER_FLUID {
+                let under = state_at(blocks, x + dx, y - 1, z + dz)
+                if f.is_air(state_at(blocks, x + dx, y, z + dz)) and f.fluid_in(under, String("minecraft:frog_tries_to_find_land_near")) {
                     brain.set(MEMORY_LOOK_TARGET, Memo.Look(Tracker.Block(Spot.of_block(x, y, z))))
                     brain.set(MEMORY_WALK_TARGET, Memo.Walk(Walk { target: Tracker.Block(Spot.of_block(x, y, z)), speed: speed, close_enough: 0 }))
                     found = true
@@ -19128,16 +19153,15 @@ impl Mob {
         return true
     }
 
-    // `TryFindLiquid` within `range` at `speed`, for water, `#axolotl_tries_to_find` (CAL-207): only out
-    // of water, and only from its next time to try, 22 ticks on each time before it; of the water
-    // source blocks by Manhattan distance across from it, the first with air over it, else the
-    // first not within 1.5 of it, looked and walked to, all the way; its next time 40 ticks on.
-    // The tag holds `minecraft:water` alone, a source's fluid, not flowing water's, both where it
-    // stands and where it looks (CAL-530).
+    // `TryFindLiquid` within `range` at `speed`, for `#axolotl_tries_to_find` (CAL-207), as the
+    // packs have it now (CAL-950), vanilla's source water alone (CAL-530): only out of it, and only
+    // from its next time to try, 22 ticks on each time before it; of the liquid blocks of the tag's
+    // fluid by Manhattan distance across from it, the first with air over it, else the first not
+    // within 1.5 of it, looked and walked to, all the way; its next time 40 ticks on.
     fn find_liquid<B: CollisionBlocks>(self, brain: mut Brain, keep: mut Keep, now: i64, range: i32, speed: f32, f: Facts, blocks: B) -> bool {
         let (bx, by, bz) = self.block_position()
-        let fl = f.fluid(state_at(blocks, bx, by, bz))
-        if fl == WATER_FLUID {
+        let here = state_at(blocks, bx, by, bz)
+        if f.fluid_in(here, String("minecraft:axolotl_tries_to_find")) {
             return false
         }
         if now < keep.next_ok {
@@ -19154,7 +19178,7 @@ impl Mob {
                 continue
             }
             let state = state_at(blocks, x, y, z)
-            if not f.is_liquid(state) or f.fluid(state) != WATER_FLUID {
+            if not f.is_liquid(state) or not f.fluid_in(state, String("minecraft:axolotl_tries_to_find")) {
                 continue
             }
             if f.is_air(state_at(blocks, x, y + 1, z)) {
@@ -22019,7 +22043,7 @@ impl Mob {
         if camel_kind(self.species) and self.moves.operation == MOVE_TO and self.leash == none and self.camel_sitting() and not self.camel_in_transition() and self.camel_may_change_pose(f, m, blocks) {
             // `CamelMoveControl.tick` (CAL-207): told to move while it sits, not leashed, done
             // sitting down and with room, it stands up first.
-            self.stand_up(mut sounds)
+            self.stand_up(blocks, mut sounds)
         }
         if self.species == BEE or self.species == PARROT or self.species == WITHER_BOSS or self.species == ALLAY or (self.species == HAPPY_GHAST and self.baby()) {
             // `FlyingMoveControl(this, 20, true)`: it hovers in place (CAL-177); a parrot's
@@ -22514,8 +22538,7 @@ impl Mob {
             let n = self.still_timeout
             self.set_still_timeout(n)
         }
-        self.player_was_above = self.player_above()
-        if self.player_was_above {
+        if self.player_above() {
             self.set_still_timeout(10)
         }
     }
@@ -22588,13 +22611,13 @@ impl Mob {
 
     /// `HappyGhast.addPassenger` (CAL-384): where nothing rode it, `was_empty`, its goggles heard
     /// going down, `HARNESS_GOGGLES_DOWN`; then, with no player above it, off its still timeout,
-    /// else at most 10 of it. Calcite looks for players above it only as it ticks, so this goes
-    /// by what it saw in its last tick.
+    /// else at most 10 of it, the players above it looked for as it's boarded, by the places its
+    /// level gave it then, `player_roots` (CAL-950).
     pub fn happy_ghast_boarded(mut self, was_empty: bool, sounds: mut List<EntitySound>) {
         if was_empty {
             self.living.play(mut sounds, String("entity.happy_ghast.harness_goggles_down"), 1.0f32, 1.0f32)
         }
-        if not self.player_was_above {
+        if not self.player_above() {
             self.set_still_timeout(0)
         } else if self.still_timeout > 10 {
             self.set_still_timeout(10)
@@ -38020,6 +38043,8 @@ impl Mob {
             let by_living = d.player != none or d.living_cause
             self.living.still_on_hurt = by_living and not self.no_ai() and not self.scared() and self.can_stay_rolled_up()
         }
+        // A camel's `actuallyHurt` stands it up at once, its `ENTITY_ACTION` first (CAL-950).
+        self.living.stands_on_hurt = camel_kind(self.species)
         // Its `actuallyHurt` tests its immunity again and works out its armor's wear, the weapon's
         // armor effectiveness and its protection, drawing from the level's random it's lent;
         // where none is, from one whose draws are said to be missing (CAL-807).
@@ -38036,6 +38061,7 @@ impl Mob {
             }
         }
         self.living.still_on_hurt = false
+        self.living.stands_on_hurt = false
         if h.actually and self.species == ARMADILLO {
             // Its rolling up's sound, in `actuallyHurt`, before its damage event.
             self.armadillo_hurt(types, d, h.stilled, h.still_draws, mut sounds)
@@ -38050,8 +38076,9 @@ impl Mob {
         }
         if h.actually and camel_kind(self.species) {
             // `Camel.actuallyHurt`: up at once, `standUpInstantly`, which nothing it's hurt by
-            // reads (CAL-207).
-            self.stand_up_instantly()
+            // reads (CAL-207), its `ENTITY_ACTION` posted as `actually_hurt` began, `stands_on_hurt`
+            // (CAL-950).
+            self.camel_full_stand()
         }
         if self.species == VILLAGER and h.hurt and self.living.angered_by(lf, types, d) {
             // `resolveMobResponsibleForDamage`, its `setLastHurtByMob`: a villager hears 25 minor
@@ -44146,11 +44173,28 @@ fn java_ceil(v: f64) -> i32 {
     return if v > f64(i) { i + 1 } else { i }
 }
 
-// Whether a mob of `species` is of `#followable_friendly_mobs`, which a ghastling follows, of those
-// Calcite has (CAL-384).
-fn followable_friendly(species: i32) -> bool {
-    let kinds: List<i32> = [ARMADILLO, BEE, CAMEL, CAT, CHICKEN, COW, DONKEY, FOX, GOAT, HAPPY_GHAST, HORSE, SKELETON_HORSE, LLAMA, MULE, OCELOT, PANDA, PARROT, PIG, POLAR_BEAR, RABBIT, SHEEP, SNIFFER, STRIDER, VILLAGER, WOLF]
-    return kinds.contains(species)
+/// `Goat.createHorn` of a goat of the UUID `uuid` drawing from the instruments `horns`, a tag's in
+/// its order (CAL-950): `getRandomElementOf` with a random seeded with the UUID's hash, `hashCode`,
+/// the same each time, which draws nothing from an empty tag and makes a plain goat horn; else a
+/// goat horn of the one drawn, `InstrumentItem.create`, ponder, the horn's own, needing no
+/// component.
+pub fn goat_horn_of(horns: List<String>, uuid: (i64, i64)) -> Tag {
+    let Tag.Compound(base) = item_stack(String("minecraft:goat_horn")) else return Tag.End
+    var out = base.copy()
+    if horns.is_empty() {
+        return Tag.Compound(out)
+    }
+    let (most, least) = uuid
+    let mixed = most ^ least
+    let hash = i32.wrap(mixed >> 32) ^ i32.wrap(mixed)
+    var picker = LegacyRandom.new(i64(hash))
+    let name = horns[usize.wrap(picker.next_int_below(i32.wrap(horns.len())))].copy()
+    if name != "minecraft:ponder_goat_horn" {
+        var parts = JavaHashMap<String, Tag>()
+        parts.insert(String("minecraft:instrument"), Tag.Str(name))
+        out.insert(String("components"), Tag.Compound(parts))
+    }
+    return Tag.Compound(out)
 }
 
 // An allay's eyes, `eyeHeight`, where its vibrations' position source is (CAL-275).

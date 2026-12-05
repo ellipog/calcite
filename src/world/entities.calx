@@ -74,7 +74,7 @@ import world.hopper.{container_block}
 import world.menu.{count_of, same_components, with_count}
 import world.living.{Living, RiderTold, Warding}
 import world.raids.{RaidView, raid_at}
-import world.mob.{OWN, illager_kind, squid_kind, SHULKER, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, SLIME, MAGMA_CUBE, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name, VINDICATOR}
+import world.mob.{OWN, illager_kind, squid_kind, SHULKER, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name, VINDICATOR}
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
 import world.navigation.{MoveControl, NavLevel}
@@ -503,6 +503,10 @@ pub struct Entities {
     /// where they are there, as vanilla keeps the object. Set by the server before each tick
     /// (CAL-172).
     pub away: List<Follower> = List<Follower>()
+    /// The players in this level, where they are, which a happy ghast boarded looks for above it,
+    /// `scanPlayerAboveGhast` (CAL-950). Set by the server before each tick and before it boards
+    /// anything.
+    pub players_now: List<Follower> = List<Follower>()
     /// Whether the game's frozen this tick, `!runsNormally`, so only players and what carries one
     /// tick. Set by the server before each tick (CAL-360).
     pub frozen: bool = false
@@ -4814,8 +4818,9 @@ impl Entities {
     }
 
     /// The horse `vehicle` jumped by its rider with the strength `data`, `ride_jump` (CAL-179),
-    /// its sounds in `sounds`. Whether it jumped.
-    pub fn ride_jump(mut self, vehicle: i32, data: i32, sounds: mut List<EntitySound>) -> bool {
+    /// its sounds in `sounds`, what it showed, a camel's game event (CAL-950), in `shown` for its
+    /// level to do. Whether it jumped.
+    pub fn ride_jump(mut self, vehicle: i32, data: i32, sounds: mut List<EntitySound>, shown: mut List<Shown>) -> bool {
         if not self.at.contains(vehicle) {
             return false
         }
@@ -4825,7 +4830,13 @@ impl Entities {
         self.all[i] = some(match taken {
             Entity.Mob(mob) => {
                 var it = mob
+                let had = it.living.shown.len()
                 jumped = it.ride_jump(data, mut sounds)
+                for k in had..it.living.shown.len() {
+                    shown.push(it.living.shown[k].copy())
+                }
+                it.living.shown.truncate(had)
+                it.living.shown_after.truncate(had)
                 Entity.Mob(it)
             },
             other => other,
@@ -4971,11 +4982,13 @@ impl Entities {
     }
 
     // The happy ghast `vehicle` boarded, `HappyGhast.addPassenger`, where nothing rode it before
-    // where `was_empty`; else got off, `removePassenger` (CAL-384).
+    // where `was_empty`, the players above it looked for then, `scanPlayerAboveGhast`, among
+    // `players_now` (CAL-950); else got off, `removePassenger` (CAL-384).
     fn ghast_rides(mut self, vehicle: i32, boarded: bool, was_empty: bool) {
-        if not self.at.contains(vehicle) {
+        if not self.is_mob(vehicle) or self.mob(vehicle).species != HAPPY_GHAST {
             return
         }
+        let roots = if boarded { self.ghast_player_roots(vehicle, self.players_now) } else { List<(f64, f64, f64)>() }
         let i = self.at[vehicle]
         let held = self.all[i].take() else return
         var heard = List<EntitySound>()
@@ -4984,6 +4997,7 @@ impl Entities {
                 var t = m
                 if t.species == HAPPY_GHAST {
                     if boarded {
+                        t.player_roots = roots
                         t.happy_ghast_boarded(was_empty, mut heard)
                     } else {
                         let empty = t.living.body.passengers.is_empty()
@@ -4995,6 +5009,30 @@ impl Entities {
             other => other,
         })
         self.said.extend(heard)
+    }
+
+    // The players of `players` a happy ghast, `id`, looks for above it by their root vehicles,
+    // `scanPlayerAboveGhast` (CAL-488): those not spectating, where what they ride at the bottom,
+    // `getRootVehicle`, isn't a happy ghast, at where it is.
+    fn ghast_player_roots(self, id: i32, players: List<Follower>) -> List<(f64, f64, f64)> {
+        var out = List<(f64, f64, f64)>()
+        for p in players {
+            if p.spectator {
+                continue
+            }
+            let root = self.root_of(p.id)
+            if root == p.id {
+                out.push((p.x, p.y, p.z))
+                continue
+            }
+            if root == id or (self.is_mob(root) and self.mob(root).species == HAPPY_GHAST) {
+                continue
+            }
+            if let at = self.place(root) {
+                out.push(at)
+            }
+        }
+        return out
     }
 
     // The mob `vehicle` told of the first player riding it, by their UUID, or that none does, as
@@ -11223,27 +11261,8 @@ impl Entities {
                 }
             }
         }
-        // A happy ghast's players by their root vehicles, `scanPlayerAboveGhast` (CAL-488): those
-        // not spectating, where what they ride at the bottom, `getRootVehicle`, isn't a happy
-        // ghast, at where it is.
         if a.species == HAPPY_GHAST {
-            a.player_roots.clear()
-            for p in players {
-                if p.spectator {
-                    continue
-                }
-                let root = self.root_of(p.id)
-                if root == p.id {
-                    a.player_roots.push((p.x, p.y, p.z))
-                    continue
-                }
-                if root == id or (self.is_mob(root) and self.mob(root).species == HAPPY_GHAST) {
-                    continue
-                }
-                if let at = self.place(root) {
-                    a.player_roots.push(at)
-                }
-            }
+            a.player_roots = self.ghast_player_roots(id, players)
         }
         if a.wants_kin() {
             a.kin = self.kin_near(a)
@@ -13004,7 +13023,8 @@ impl Entities {
                     panicking: e.panicking(),
                     in_love: e.in_love > 0,
                     variant: e.breed_variant(),
-                    horse_parent: e.equine() and e.horse_parent(), sniffer_mates: e.species == SNIFFER and e.sniffer_mates(), frog_food: (e.species == SLIME or e.species == MAGMA_CUBE) and e.slime_size() == 1, last_player: e.living.last_player(),
+                    horse_parent: e.equine() and e.horse_parent(), sniffer_mates: e.species == SNIFFER and e.sniffer_mates(), frog_food: lf.frog_food.contains(e.living.kind) and not (e.living.cube and e.slime_size() != 1), last_player: e.living.last_player(),
+                    axolotl_hostile: lf.axolotl_hostiles.contains(e.living.kind), axolotl_prey: lf.axolotl_prey.contains(e.living.kind), followable: lf.followable_friendly.contains(e.living.kind),
                     category: e.category,
                     profession: profession,
                     villager_xp: xp,
@@ -13037,6 +13057,10 @@ impl Entities {
                     bounds: s.living.body.bounding_box(),
                     alive: s.living.alive() and not s.living.body.removed,
                     side: self.stand_side(s.living.body.uuid),
+                    axolotl_hostile: lf.axolotl_hostiles.contains(s.living.kind),
+                    axolotl_prey: lf.axolotl_prey.contains(s.living.kind),
+                    frog_food: lf.frog_food.contains(s.living.kind),
+                    followable: lf.followable_friendly.contains(s.living.kind),
                 }),
                 _ => {},
             }
@@ -13057,7 +13081,6 @@ impl Entities {
                 visibility: p.visibility(kind),
                 spectator: p.spectator,
                 sprinting: p.sprinting,
-                adventure: p.adventure,
                 tempts: p.tempts,
                 main_hand: p.main_hand,
                 enemy: p.enemy,
@@ -13066,6 +13089,10 @@ impl Entities {
                 hero: p.effects.contains(HERO_OF_THE_VILLAGE),
                 in_water: p.in_water,
                 creative: p.creative,
+                axolotl_hostile: lf.axolotl_hostiles.contains(lf.player_kind),
+                axolotl_prey: lf.axolotl_prey.contains(lf.player_kind),
+                frog_food: lf.frog_food.contains(lf.player_kind),
+                followable: lf.followable_friendly.contains(lf.player_kind),
                 head_y_rot: p.y_rot,
                 side: p.side,
             })
