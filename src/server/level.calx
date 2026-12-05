@@ -237,6 +237,11 @@ struct Columns {
     // holds in place of the shared one it came as (D330).
     stand_in: Shared<Chunk>? = none
     block_entities: Map<i64, OpenHashMap<BlockPos, Tag>> = Map<i64, OpenHashMap<BlockPos, Tag>>()
+    // The block entities each chunk keeps as they were saved till they're needed,
+    // `pendingBlockEntities` (CAL-913): one saved with `keepPacked`, or each of a chunk saved
+    // before it was full, by place, in its `HashMap`'s order. They're in neither its map nor its
+    // rest till they're promoted.
+    pending: OpenHashMap<i64, JavaHashMap<BlockPos, Tag>> = OpenHashMap<i64, JavaHashMap<BlockPos, Tag>>()
     // The places of each chunk's block entities that listen for game events, a sculk sensor's,
     // calibrated sensor's, shrieker's or catalyst's, `GameEventListener.Provider` (CAL-275), in
     // the order vanilla registers them: as the chunk loaded, in its map's order, then each as it
@@ -302,6 +307,7 @@ impl Columns {
     fn put(mut self, k: i64, given: own Body) {
         _ = self.live.remove(k)
         _ = self.block_entities.remove(k)
+        _ = self.pending.remove(k)
         self.stale.insert(k)
         self.reload_chunks.insert(k)
         var again = List<i64>()
@@ -337,12 +343,14 @@ impl Columns {
     }
 
     // Takes out the body of the column at `k`, if it has one, with its rest back in it, with the
-    // block entities it has now where a block set changed them.
+    // block entities it has now where a block set changed them, and those still waiting as they
+    // were saved (CAL-913).
     fn take(mut self, k: i64) -> Body? {
         let gone = self.slots.remove(k) else return none
         let rest = self.rests.take(k)
         let changed = self.live.remove(k)
         let entities = self.block_entities.remove(k)
+        let waiting = self.pending.remove(k)
         _ = self.listening.remove(k)
         self.stale.remove(k)
         self.reload_chunks.remove(k)
@@ -350,11 +358,23 @@ impl Columns {
             Body.Saved(s) => {
                 var saved = s
                 if let r = rest {
+                    var kept = r
                     if let m = entities {
-                        saved.rest = some(r.with_block_entities(saved_block_entities(m)))
-                    } else {
-                        saved.rest = some(r)
+                        kept = kept.with_block_entities(saved_block_entities(m))
                     }
+                    // One waiting at a place it holds a block entity in isn't saved, as
+                    // `getBlockEntityNbtForSaving` finds that first.
+                    if let w = waiting {
+                        var all = kept.block_entities()
+                        let held = block_entity_map(all.copy())
+                        for (pos, t) in w {
+                            if not held.contains(pos) {
+                                all.push(t.copy())
+                            }
+                        }
+                        kept = kept.with_block_entities(all)
+                    }
+                    saved.rest = some(kept)
                 }
                 if let c = changed {
                     saved.chunk = c.into_shared()
@@ -3641,7 +3661,7 @@ impl Level {
         let pos = BlockPos { x: x, y: y, z: z }
         // Loaded from its input, its vibration's particle's sent again, as its codec reads it (CAL-275).
         self.columns.reloaded.remove(pos.pack())
-        self.columns.own_block_entities(k)
+        self.own_block_entity(k, pos)
         if not self.columns.block_entities[k].contains(pos) {
             return false
         }
@@ -3740,7 +3760,7 @@ impl Level {
     /// `block_entity_data` where `op` or its type lets anyone set it, loaded, its items with
     /// `items`, `load_block_entity_input`. An error for a type that has no block entity.
     pub fn take_item_components(mut self, x: i32, y: i32, z: i32, stack: Tag, items: Shared<ItemCodecs>?, op: bool) ! String {
-        let saved = self.block_entity_tag(x, y, z) else return
+        let saved = self.read_block_entity_at(x, y, z) else return
         let Tag.Compound(m) = saved else return
         let kind = kind_of(Tag.Compound(m.copy())) else return
         let Tag.Compound(item) = stack else return
@@ -4010,7 +4030,7 @@ impl Level {
     pub fn bee_back(mut self, bee: Released) {
         let kept = bee.kept.copy() else return
         let (x, y, z) = bee.hive
-        let saved = self.block_entity_tag(x, y, z) else return
+        let saved = self.read_block_entity_at(x, y, z) else return
         let Tag.Compound(tags) = saved else return
         let id = if tags.contains("id") { tags["id"].copy() } else { Tag.End }
         if id != Tag.Str(String("minecraft:beehive")) and id != Tag.Str(String("minecraft:bee_nest")) {
@@ -5758,7 +5778,7 @@ impl Level {
     fn set_motion(mut self, pos: BlockPos, m: MovingPiston) {
         self.motions.insert(pos.pack(), m)
         let k = pos.chunk().pack()
-        self.columns.own_block_entities(k)
+        self.own_block_entity(k, pos)
         if not self.columns.block_entities[k].contains(pos) {
             return
         }
@@ -5785,26 +5805,34 @@ impl Level {
         let Env { facts: f, sky_light: sky, .. } = shared.value
         let map = self.columns.block_entities_of(k)
         for (pos, saved) in map {
-            let kind = kind_of(saved) ?? String()
             let state = self.block_state(pos.x, pos.y, pos.z) ?? f.ids.air_state
-            if (f.block_entity_kind(f.block(state)) ?? String()) != kind {
-                continue
-            }
-            self.debug_listener_came(pos, kind.copy())
-            let ticker = ticker_of(f, sky, kind, state)
-            if ticker == NO_TICKER {
-                continue
-            }
-            let p = pos.pack()
-            if ticker == PISTON_TICKER {
-                let m = moving_of(f, saved) else continue
-                self.motions.insert(p, m)
-            }
-            if self.ticker_ids.contains(p) {
-                self.ticker_kinds.insert(p, ticker)
-            } else {
-                self.add_ticker(pos, f.block_entity_type(f.block(state)), ticker)
-            }
+            self.register_loaded(f, sky, pos, saved, state)
+        }
+    }
+
+    // The block entity `saved` at `pos`, on `state`, read from the disk, registered as
+    // `addAndRegisterBlockEntity` registers it in a full chunk: its listener for game events, and
+    // the ticker its block gives it, a moving piston's with what it moves (CAL-130). One whose
+    // block isn't of its type isn't made, as `loadStatic` makes none.
+    fn register_loaded(mut self, f: Facts, sky: bool, pos: BlockPos, saved: Tag, state: u32) {
+        let kind = kind_of(saved) ?? String()
+        if (f.block_entity_kind(f.block(state)) ?? String()) != kind {
+            return
+        }
+        self.debug_listener_came(pos, kind.copy())
+        let ticker = ticker_of(f, sky, kind, state)
+        if ticker == NO_TICKER {
+            return
+        }
+        let p = pos.pack()
+        if ticker == PISTON_TICKER {
+            let m = moving_of(f, saved) else return
+            self.motions.insert(p, m)
+        }
+        if self.ticker_ids.contains(p) {
+            self.ticker_kinds.insert(p, ticker)
+        } else {
+            self.add_ticker(pos, f.block_entity_type(f.block(state)), ticker)
         }
     }
 
@@ -5935,7 +5963,7 @@ impl Level {
     /// and have none, `adventure_marked`, as its block entity decoded them as it loaded, so a
     /// copy `item` takes of one shares them; its chunk not made unsaved by it (CAL-764).
     pub fn mark_container_stacks(mut self, x: i32, y: i32, z: i32) {
-        let Tag.Compound(m) = self.block_entity_tag(x, y, z) ?? Tag.End else return
+        let Tag.Compound(m) = self.read_block_entity_at(x, y, z) ?? Tag.End else return
         if not m.contains("Items") {
             return
         }
@@ -6673,6 +6701,9 @@ impl Level {
             var made: List<u8>? = none
             if self.opened {
                 let light = self.light_for(k, keep)
+                // A chunk sent ticks, so `postProcessGeneration` promoted what waited in it, though
+                // its light may have kept its post-processing waiting here (CAL-913).
+                self.promote_all_waiting(k)
                 let entities = self.columns.block_entities_of(k)
                 if self.columns.live.contains(k) {
                     let infos = self.infos(entities, self.columns.live[k])
@@ -6768,10 +6799,10 @@ impl Level {
         if not sends_update_packet(kind.copy()) {
             return none
         }
-        var tag = self.block_entity_at(k, pos)
+        var tag = self.read_block_entity(k, pos)
         if tag == none {
             self.make_block_entity(f, k, pos, state)
-            tag = self.block_entity_at(k, pos)
+            tag = self.read_block_entity(k, pos)
         }
         let saved = tag else return none
         let tags = match saved {
@@ -6798,7 +6829,7 @@ impl Level {
     /// entity at x, y, z, where there's one (CAL-503): its type and what it saves of its own,
     /// without its ID, place or components.
     pub fn custom_only_packet(mut self, x: i32, y: i32, z: i32) -> ClientboundBlockEntityData? {
-        let saved = self.block_entity_tag(x, y, z) else return none
+        let saved = self.read_block_entity_at(x, y, z) else return none
         let Tag.Compound(m) = saved else return none
         let kind = kind_of(Tag.Compound(m.copy())) else return none
         if self.block_entity_ids.is_empty() {
@@ -6818,6 +6849,14 @@ impl Level {
     /// `data` reads it (CAL-165).
     pub fn saved_block_entity(self, x: i32, y: i32, z: i32) -> Tag? {
         return self.block_entity_at(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), BlockPos { x: x, y: y, z: z })
+    }
+
+    /// `Level.getBlockEntity` of x, y, z on the server, as `data` finds its target block,
+    /// `BlockDataAccessor`: the one waiting there promoted, else a fresh one made where the block
+    /// has one and there's none, `EntityCreationType.IMMEDIATE` (CAL-913); then as it saves.
+    pub fn found_block_entity(mut self, x: i32, y: i32, z: i32) -> Tag? {
+        self.get_block_entity(x, y, z)
+        return self.saved_block_entity(x, y, z)
     }
 
     /// Which block entity is at x, y, z, its turn of making there (CAL-430), none for one the
@@ -6856,8 +6895,6 @@ impl Level {
         return self.full(pos) and self.dm.chunk_level(pos.pack(), false) <= ENTITY_TICKING
     }
 
-    // The block entity at `pos` in the chunk at `k`, as it saves, if it has one: in its map where a
-    // block set changed them, else as its rest saved it, the last saved there.
     // The block entities of the chunk `k`, each with where it is (CAL-415).
     fn block_entities_of(self, k: i64) -> List<(BlockPos, Tag)> {
         var out = List<(BlockPos, Tag)>()
@@ -6875,7 +6912,10 @@ impl Level {
         return out
     }
 
-    fn block_entity_at(self, k: i64, pos: BlockPos) -> Tag? {
+    // The block entity the chunk at `k` holds at `pos`, as it saves, if it has one: in its map
+    // where a block set changed them, else as its rest saved it, the last saved there. One still
+    // waiting isn't held (CAL-913).
+    fn held_block_entity(self, k: i64, pos: BlockPos) -> Tag? {
         if self.columns.block_entities.contains(k) {
             if self.columns.block_entities[k].contains(pos) {
                 return some(self.columns.block_entities[k][pos].copy())
@@ -6889,6 +6929,138 @@ impl Level {
             }
         }
         return found
+    }
+
+    // The block entity at `pos` in the chunk at `k`, as it saves, if it has one, where what reads
+    // it can't change the level: the one the chunk holds, or the one waiting there as it would be
+    // promoted, though it stays waiting and what promoting it logs waits with it (CAL-913).
+    fn block_entity_at(self, k: i64, pos: BlockPos) -> Tag? {
+        let held = self.held_block_entity(k, pos)
+        if held != none or not self.waits(k, pos) {
+            return held
+        }
+        let some_env = self.env.copy()
+        let shared = some_env else return none
+        let Env { facts: f, .. } = shared.value
+        // The chunk's own `getBlockState`, which asks the chunk cache nothing.
+        let state = self.state_here(pos.x, pos.y, pos.z) ?? f.ids.air_state
+        var lines = List<Entry>()
+        var missing = List<String>()
+        let ids = if self.block_entity_ids.is_empty() { block_entity_ids() } else { self.block_entity_ids.copy() }
+        return self.promoted(f, ids, self.columns.pending[k][pos], pos, state, mut lines, mut missing)
+    }
+
+    // Whether a block entity waits at `pos` in the chunk at `k` to be promoted (CAL-913).
+    fn waits(self, k: i64, pos: BlockPos) -> bool {
+        let w = self.columns.pending.find(k) else return false
+        return w.contains(pos)
+    }
+
+    // `LevelChunk.getBlockEntity`: the block entity at `pos` in the chunk at `k`, as it saves, if
+    // it has one, the one waiting there promoted first (CAL-913). What changes a block entity, or
+    // reads it where it can change the level, reads it here.
+    fn read_block_entity(mut self, k: i64, pos: BlockPos) -> Tag? {
+        self.promote_waiting(k, pos, true)
+        return self.held_block_entity(k, pos)
+    }
+
+    // `read_block_entity` of the block entity at x, y, z.
+    fn read_block_entity_at(mut self, x: i32, y: i32, z: i32) -> Tag? {
+        return self.read_block_entity(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), BlockPos { x: x, y: y, z: z })
+    }
+
+    // The chunk at `k`'s map of its block entities made its own for the one at `pos` to change, as
+    // `getBlockEntity` finds that one, promoting the one waiting there (CAL-913).
+    fn own_block_entity(mut self, k: i64, pos: BlockPos) {
+        self.promote_waiting(k, pos, true)
+        self.columns.own_block_entities(k)
+    }
+
+    // `getBlockEntity`'s `promotePendingBlockEntity` of the block entity waiting at `pos` in the
+    // chunk at `k`, where the chunk holds none there (CAL-913): what `promoted` makes of it, with
+    // what vanilla logs, put in the chunk's map, `addAndRegisterBlockEntity`; its listener and
+    // ticker registered where the chunk is `in_level`, as `isInLevel` has it. One the chunk holds
+    // a block entity in place of keeps waiting, as `getBlockEntity` finds that first. A level
+    // without its block facts yet promotes nothing.
+    fn promote_waiting(mut self, k: i64, pos: BlockPos, in_level: bool) {
+        if not self.waits(k, pos) or self.held_block_entity(k, pos) != none {
+            return
+        }
+        let some_env = self.env.copy()
+        let shared = some_env else return
+        let Env { facts: f, sky_light: sky, .. } = shared.value
+        let t = self.columns.pending[k].remove(pos) ?? Tag.End
+        if self.columns.pending[k].is_empty() {
+            _ = self.columns.pending.remove(k)
+        }
+        // The chunk's own `getBlockState`, which asks the chunk cache nothing.
+        let state = self.state_here(pos.x, pos.y, pos.z) ?? f.ids.air_state
+        if self.block_entity_ids.is_empty() {
+            self.block_entity_ids = block_entity_ids()
+        }
+        var lines = List<Entry>()
+        var missing = List<String>()
+        let promoted = self.promoted(f, self.block_entity_ids, t, pos, state, mut lines, mut missing)
+        for e in lines {
+            self.lines.push(e.copy())
+        }
+        for m in missing {
+            self.report(m)
+        }
+        let made = promoted else return
+        self.columns.own_block_entities(k)
+        self.columns.block_entities[k].insert(pos, made.copy())
+        if not in_level {
+            return
+        }
+        // `onBlockEntityAdded`: a beehive's debug view's source (CAL-505).
+        if (kind_of(made.copy()) ?? String()) == "minecraft:beehive" {
+            self.debug_views.register_hive(pos)
+        }
+        self.register_loaded(f, sky, pos, made, state)
+    }
+
+    // `postProcessGeneration`'s promotion of each block entity waiting in the chunk at `k`, in
+    // its `HashMap`'s order; those the chunk holds a block entity in place of let go (CAL-913).
+    fn promote_all_waiting(mut self, k: i64) {
+        if self.env == none {
+            return
+        }
+        for pos in self.waiting_places(k) {
+            self.promote_waiting(k, pos, true)
+        }
+        _ = self.columns.pending.remove(k)
+    }
+
+    // The chunk at `k`'s save's promotion of each block entity waiting in it, as
+    // `getBlockEntityNbtForSaving` reads each of `getBlockEntitiesPos`, a `HashSet` of the places
+    // waiting and then those it holds; registered where the chunk is `in_level`, which it isn't
+    // as it unloads (CAL-913).
+    fn promote_for_save(mut self, k: i64, in_level: bool) {
+        let waiting = self.waiting_places(k)
+        if waiting.is_empty() {
+            return
+        }
+        var places = JavaHashMap<BlockPos, bool>()
+        for pos in waiting {
+            places.insert(pos, true)
+        }
+        for (pos, _) in self.columns.block_entities_of(k) {
+            places.insert(pos, true)
+        }
+        for (pos, _) in places {
+            self.promote_waiting(k, pos, in_level)
+        }
+    }
+
+    // The places block entities wait at in the chunk at `k`, in its `HashMap`'s order (CAL-913).
+    fn waiting_places(self, k: i64) -> List<BlockPos> {
+        var places = List<BlockPos>()
+        let waiting = self.columns.pending.find(k) else return places
+        for (pos, _) in waiting {
+            places.push(pos)
+        }
+        return places
     }
 
     // `removeBlockEntity`: the block entity at `pos` in the chunk at `k` taken away, if it has one;
@@ -6910,7 +7082,7 @@ impl Level {
         self.trial_displays.remove(pos.pack())
         _ = self.ticker_ids.remove(pos.pack())
         _ = self.ticker_kinds.remove(pos.pack())
-        self.columns.own_block_entities(k)
+        if effects { self.own_block_entity(k, pos) } else { self.columns.own_block_entities(k) }
         if not self.columns.block_entities[k].contains(pos) {
             return
         }
@@ -7140,7 +7312,7 @@ impl Level {
     // (CAL-124).
     fn make_block_entity(mut self, f: Facts, k: i64, pos: BlockPos, state: u32) {
         let kind = f.block_entity_kind(f.block(state)) else return
-        self.columns.own_block_entities(k)
+        self.own_block_entity(k, pos)
         if self.columns.block_entities[k].contains(pos) {
             if (kind_of(self.columns.block_entities[k][pos]) ?? String()) == kind {
                 // `setBlockState` and `updateBlockEntityTicker` (CAL-130).
@@ -7660,6 +7832,9 @@ impl Level {
         }
         for k in keys {
             let ticks = self.ticks_now(k)
+            // What waits in it promoted, as its save reads each place; nothing ticks after, so
+            // nothing's registered (CAL-913).
+            self.promote_for_save(k, false)
             if let gone = self.columns.take(k) {
                 _ = self.came_at.remove(k)
                 if let whole = self.to_save(k, gone, ticks) {
@@ -7953,7 +8128,7 @@ impl Level {
                 // that isn't air (CAL-772).
                 Placing.Neighbours(bx, by, bz, block) => self.update_neighbours(bx, by, bz, block),
                 Placing.Changed(bx, by, bz) => {
-                    if self.block_entity_tag(bx, by, bz) != none {
+                    if self.read_block_entity_at(bx, by, bz) != none {
                         self.block_entity_changed(bx, by, bz)
                         let state = self.block_state(bx, by, bz) ?? f.ids.air_state
                         if not f.is_air(state) {
@@ -8037,7 +8212,7 @@ impl Level {
         self.random = some(random.copy())
         for step in done {
             if let Placing.Destroy(bx, by, bz, state, _) = step {
-                let be = if f.has_block_entity(state) { self.block_entity_tag(bx, by, bz) } else { none }
+                let be = if f.has_block_entity(state) { self.read_block_entity_at(bx, by, bz) } else { none }
                 out.push(i32.wrap(get_drops(f, mut self, state, bx, by, bz, be, none, none).len()))
             }
         }
@@ -8055,7 +8230,7 @@ impl Level {
     /// author too (CAL-710). The template kept, for a save to disk to write, or none where it
     /// names none.
     pub fn structure_block_save(mut self, f: Facts, x: i32, y: i32, z: i32) -> Shared<Template>? ! Thrown {
-        let saved = self.block_entity_tag(x, y, z) else return none
+        let saved = self.read_block_entity_at(x, y, z) else return none
         let Tag.Compound(m) = saved else return none
         let id = tag_text(m, "name")
         if id.is_empty() {
@@ -8097,7 +8272,7 @@ impl Level {
                         continue
                     }
                     var data: JavaHashMap<String, Tag>? = none
-                    if let Tag.Compound(tags) = self.block_entity_tag(px, py, pz) ?? Tag.End {
+                    if let Tag.Compound(tags) = self.read_block_entity_at(px, py, pz) ?? Tag.End {
                         var kept = tags.copy()
                         for key in ["x", "y", "z", "keepPacked"] {
                             _ = kept.remove(key)
@@ -8187,7 +8362,7 @@ impl Level {
     /// flags 2, and 816 more where strict. 0 where there's no template, 1 where it's placed, and
     /// 2 where only its size and author are given.
     pub fn structure_block_load(mut self, f: Facts, x: i32, y: i32, z: i32, same_size: bool) -> i32 {
-        let saved = self.block_entity_tag(x, y, z) else return 0
+        let saved = self.read_block_entity_at(x, y, z) else return 0
         let Tag.Compound(m) = saved else return 0
         let id = tag_text(m, "name")
         if id.is_empty() {
@@ -8233,7 +8408,7 @@ impl Level {
     /// `StructureBlockEntity.isStructureLoadable` of the structure block at x, y, z (CAL-415):
     /// whether it's in LOAD mode and names a template the server has, or vanilla's data does.
     pub fn structure_block_loadable(mut self, f: Facts, x: i32, y: i32, z: i32) -> bool {
-        let saved = self.block_entity_tag(x, y, z) else return false
+        let saved = self.read_block_entity_at(x, y, z) else return false
         let Tag.Compound(m) = saved else return false
         let id = tag_text(m, "name")
         if tag_text(m, "mode") != "LOAD" or id.is_empty() {
@@ -8251,7 +8426,7 @@ impl Level {
     /// offset and size where that's more than 1 every way. Whether it was. Its server reads the
     /// chunks it looks in first, as `findBlocksIn` loads them (CAL-710).
     pub fn structure_block_scan(mut self, f: Facts, x: i32, y: i32, z: i32) -> bool {
-        let saved = self.block_entity_tag(x, y, z) else return false
+        let saved = self.read_block_entity_at(x, y, z) else return false
         let Tag.Compound(m) = saved else return false
         if tag_text(m, "mode") != "SAVE" {
             return false
@@ -8403,7 +8578,7 @@ impl Level {
         let Tag.Compound(given) = tag else return
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
-        self.columns.own_block_entities(k)
+        self.own_block_entity(k, pos)
         if not self.columns.block_entities[k].contains(pos) {
             return
         }
@@ -8918,9 +9093,13 @@ impl Level {
     // The chunk at `k`, come to tick, post-processed once the level has its light, which what it
     // does reads, as a chunk vanilla ticks is lit (D329): at once if the light's here or there's
     // none to wait for, else once light gives it, which is asked for. One that marked nothing,
-    // with no upgrade from before 1.13 left, has nothing to do.
+    // with no upgrade from before 1.13 left, has only its waiting block entities to promote,
+    // which read no light (CAL-913).
     fn post_process_lit(mut self, k: i64) {
         if not self.columns.rests.marked(k) and not self.columns.upgrading(k) {
+            if self.columns.pending.contains(k) {
+                self.post_process_chunk(k)
+            }
             return
         }
         if self.lighting and not self.light_data.contains(k) and not self.flat_around(unpacked(k)) {
@@ -8939,10 +9118,11 @@ impl Level {
     // The chunk at `k`, coming to tick, post-processed as `postProcessGeneration` does it before
     // `startTickingChunk` and before it's sent (D329): each block its generation marked, in each
     // section from the bottom and in the order marked, done as `world.post_process` has it, and
-    // the marks cleared from its rest, as vanilla clears each list, so it's done once; then what
-    // its upgrade from before 1.13 left, `UpgradeData.upgrade`, done as `world.upgrade_data` has
-    // it and let go of (CAL-74). A level without the block facts yet keeps the chunk waiting for
-    // them. What isn't in Calcite yet is reported.
+    // the marks cleared from its rest, as vanilla clears each list, so it's done once; then its
+    // block entities still waiting promoted (CAL-913); then what its upgrade from before 1.13
+    // left, `UpgradeData.upgrade`, done as `world.upgrade_data` has it and let go of (CAL-74). A
+    // level without the block facts yet keeps the chunk waiting for them. What isn't in Calcite
+    // yet is reported.
     fn post_process_chunk(mut self, k: i64) {
         let some_env = self.env.copy()
         let shared = some_env else {
@@ -8968,6 +9148,8 @@ impl Level {
             }
             section_y += 1
         }
+        // Each block entity still waiting promoted, each place's `getBlockEntity` (CAL-913).
+        self.promote_all_waiting(k)
         if let upgrade = self.columns.take_upgrade(k) {
             let (bottom, height) = (self.min_section * 16, self.sections * 16)
             match upgrade_chunk(shared.value, mut self, pos.x, pos.z, bottom, height, upgrade) {
@@ -9048,6 +9230,11 @@ impl Level {
             if not self.claimed.contains(start) {
                 self.claimed.push(start.copy())
             }
+        }
+        // What waits in it promoted where it's saved, as `getBlockEntityNbtForSaving` reads each
+        // place, after `setLoaded(false)`, so nothing's registered (CAL-913).
+        if self.opened and self.unsaved.contains(k) {
+            self.promote_for_save(k, false)
         }
         if let gone = self.columns.take(k) {
             self.stale(k)
@@ -9260,7 +9447,7 @@ impl Level {
     pub fn forget_block_entity_value(mut self, x: i32, y: i32, z: i32, key: str) {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
-        self.columns.own_block_entities(k)
+        self.own_block_entity(k, pos)
         if not self.columns.block_entities[k].contains(pos) {
             return
         }
@@ -9279,7 +9466,7 @@ impl Level {
     pub fn drop_block_entity_value(mut self, x: i32, y: i32, z: i32, key: str) {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
-        self.columns.own_block_entities(k)
+        self.own_block_entity(k, pos)
         if not self.columns.block_entities[k].contains(pos) {
             return
         }
@@ -9335,7 +9522,7 @@ impl Level {
     pub fn lead_block_entity_values(mut self, x: i32, y: i32, z: i32, first: List<(str, Tag?)>) {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
-        self.columns.own_block_entities(k)
+        self.own_block_entity(k, pos)
         if not self.columns.block_entities[k].contains(pos) {
             return
         }
@@ -9437,6 +9624,8 @@ impl Level {
                 continue
             }
             self.eager.remove(k)
+            // What waits in it promoted, as its save reads each place (CAL-913).
+            self.promote_for_save(k, true)
             let whole = self.snapshot(k) else continue
             self.unsaved.remove(k)
             self.next_save.insert(k, now + EAGER_COOLDOWN_MS)
@@ -9513,22 +9702,28 @@ impl Level {
     }
 
     // The block entities a chunk read from the disk, `saved`, saved, as its `LevelChunk` loads them,
-    // `postLoadChunk`, or promotes those that waited, `promotePendingBlockEntity` (CAL-751): one
-    // `loadStatic` can't make is left out with its error, so it isn't sent, doesn't tick or
-    // listen, and isn't saved again; one whose `id` has no namespace is kept with it. Its place is
-    // read as `getPosFromTag` reads it, moved into the chunk where it was saved outside, and a
-    // waiting `DUMMY` is made afresh (CAL-817). Each it makes is loaded by its type,
-    // `loadWithComponents`, and kept as it saves then, `loaded_from_disk` (CAL-869).
-    fn load_block_entities(mut self, k: i64, saved: mut SavedChunk) {
+    // `postLoadChunk` (CAL-751): one `loadStatic` can't make is left out with its error, so it
+    // isn't sent, doesn't tick or listen, and isn't saved again; one whose `id` has no namespace
+    // is kept with it. Its place is read as `getPosFromTag` reads it, moved into the chunk where
+    // it was saved outside (CAL-817). Each it makes is loaded by its type, `loadWithComponents`,
+    // and kept as it saves then, `loaded_from_disk` (CAL-869). One saved with `keepPacked`, or
+    // each of a chunk saved before it was full, waits to be promoted, `setBlockEntityNbt`: taken
+    // out of its rest and given back by place, a later one at a place in place of an earlier
+    // (CAL-913).
+    fn load_block_entities(mut self, k: i64, saved: mut SavedChunk) -> JavaHashMap<BlockPos, Tag> {
+        var waiting = JavaHashMap<BlockPos, Tag>()
         let some_env = self.env.copy()
-        let shared = some_env else return
+        let shared = some_env else return waiting
         let Env { facts: f, .. } = shared.value
+        if self.block_entity_ids.is_empty() {
+            self.block_entity_ids = block_entity_ids()
+        }
         var all = List<Tag>()
         if let r = saved.rest {
             all = r.block_entities()
         }
         if all.is_empty() {
-            return
+            return waiting
         }
         let chunk = saved.chunk.copy()
         let low = chunk.value.min_y()
@@ -9545,6 +9740,11 @@ impl Level {
             if t != read {
                 changed = true
             }
+            if saved.lit_only or kept_packed(t) {
+                changed = true
+                waiting.insert(pos, t)
+                continue
+            }
             let state = if pos.y >= low and pos.y < high { chunk.value.block(pos.x & 15, pos.y, pos.z & 15) } else { f.ids.air_state }
             let made = f.block_entity_kind(f.block(state))
             if made != none and kind_of(t) == made {
@@ -9553,29 +9753,7 @@ impl Level {
                 kept.push(normal)
                 continue
             }
-            let pending = saved.lit_only or kept_packed(t)
-            // A waiting one whose `id` is `DUMMY`, as a chunk the generator didn't finish saves a
-            // block that has a block entity, made afresh of its block's type, or, where its block
-            // has none, left out with vanilla's warning, `promotePendingBlockEntity` (CAL-817).
-            if pending and is_dummy(t) {
-                changed = true
-                let state_text = f.codec.java_text(state)
-                // With none made, `promotePendingBlockEntity` warns that it failed too (CAL-851).
-                let kind = made else {
-                    let place = "BlockPos\{x={pos.x}, y={pos.y}, z={pos.z}\}"
-                    lines.push(Entry.warn("Tried to load a DUMMY block entity @ {place} but found not block entity block {state_text} at location"))
-                    lines.push(Entry.warn("Tried to load a block entity for block {state_text} but failed at location {place}"))
-                    continue
-                }
-                let data = fresh_data(f, kind.copy(), state) else {
-                    self.report("A fresh {kind}")
-                    kept.push(t.copy())
-                    continue
-                }
-                kept.push(made_block_entity(kind, data, pos))
-                continue
-            }
-            match load_static(t, pos, f.codec.java_text(state), made, self.block_entity_ids, pending, mut lines) {
+            match load_static(t, pos, f.codec.java_text(state), made, self.block_entity_ids, false, mut lines) {
                 some((loaded, rewritten)) => {
                     let normal = self.loaded_from_disk(f, loaded.copy(), state, pos, mut lines)
                     changed = changed or rewritten or normal != loaded
@@ -9588,13 +9766,53 @@ impl Level {
             self.lines.push(e.copy())
         }
         if not changed {
-            return
+            return waiting
         }
         var redone: PackedRest? = none
         if let r = saved.rest {
             redone = some(r.with_block_entities(kept))
         }
         saved.rest = redone
+        return waiting
+    }
+
+    // The chunk at `k` keeps `waiting`, the block entities `load_block_entities` left waiting,
+    // till each is promoted (CAL-913).
+    fn wait_to_promote(mut self, k: i64, waiting: own JavaHashMap<BlockPos, Tag>) {
+        if waiting.len() == 0 {
+            return
+        }
+        self.columns.pending.insert(k, waiting)
+    }
+
+    // What `promotePendingBlockEntity` makes of the block entity `t` that waited at `pos`, where
+    // the block is `state`. One whose `id` is `DUMMY`, as a chunk the generator didn't finish
+    // saves a block that has a block entity, is made afresh of its block's type, or, where its
+    // block has none, is none with vanilla's warnings (CAL-817, CAL-851). Any other is
+    // `loadStatic`'s, none where it can't make one, loaded by its type as `loaded_from_disk` has
+    // it (CAL-869). What vanilla logs goes in `lines`; a fresh one Calcite can't make yet is kept
+    // as it was saved, and named in `missing`.
+    fn promoted(self, f: Facts, ids: OpenHashMap<String, i32>, t: Tag, pos: BlockPos, state: u32, lines: mut List<Entry>, missing: mut List<String>) -> Tag? {
+        let made = f.block_entity_kind(f.block(state))
+        if made != none and kind_of(t) == made {
+            return some(self.loaded_from_disk(f, t.copy(), state, pos, mut lines))
+        }
+        if is_dummy(t) {
+            let state_text = f.codec.java_text(state)
+            let kind = made else {
+                let place = "BlockPos\{x={pos.x}, y={pos.y}, z={pos.z}\}"
+                lines.push(Entry.warn("Tried to load a DUMMY block entity @ {place} but found not block entity block {state_text} at location"))
+                lines.push(Entry.warn("Tried to load a block entity for block {state_text} but failed at location {place}"))
+                return none
+            }
+            let data = fresh_data(f, kind.copy(), state) else {
+                missing.push("A fresh {kind}")
+                return some(t.copy())
+            }
+            return some(made_block_entity(kind, data, pos))
+        }
+        let (loaded, _) = load_static(t, pos, f.codec.java_text(state), made, ids, true, mut lines) else return none
+        return some(self.loaded_from_disk(f, loaded.copy(), state, pos, mut lines))
     }
 
     // A block entity a chunk read from the disk saved, `saved`, whose block is `state`, as it
@@ -9645,8 +9863,9 @@ impl Level {
             Loaded.Saved(s) => {
                 var saved = s
                 self.starts_came(k, saved.fresh)
+                var waiting = JavaHashMap<BlockPos, Tag>()
                 if not saved.fresh {
-                    self.load_block_entities(k, mut saved)
+                    waiting = self.load_block_entities(k, mut saved)
                 }
                 // As the generator made it, or as it was saved lit, waiting for its mobs (D584).
                 if (saved.fresh or saved.lit_only) and saved.spawn_due {
@@ -9668,6 +9887,7 @@ impl Level {
                 }
                 if not self.lighting {
                     self.columns.put(k, Body.Saved(saved))
+                    self.wait_to_promote(k, waiting)
                     return
                 }
                 let sky = saved.sky
@@ -9678,6 +9898,7 @@ impl Level {
                 let shape = LightBody.Saved(saved.chunk.copy(), sources)
                 let lighted = saved.lighted
                 self.columns.put(k, Body.Saved(saved))
+                self.wait_to_promote(k, waiting)
                 self.came(k, shape, sky, block, lighted)
             },
         }
@@ -11653,8 +11874,8 @@ impl BlockLevel for Level {
 
     // `ChestBlockEntity.swapContents`: the two chests' items swapped, each as it saves them.
     fn swap_chest_items(mut self, x: i32, y: i32, z: i32, ox: i32, oy: i32, oz: i32) {
-        let one = items_of(self.block_entity_tag(x, y, z))
-        let two = items_of(self.block_entity_tag(ox, oy, oz))
+        let one = items_of(self.read_block_entity_at(x, y, z))
+        let two = items_of(self.read_block_entity_at(ox, oy, oz))
         self.set_block_entity_value(x, y, z, "Items", two)
         self.set_block_entity_value(ox, oy, oz, "Items", one)
     }
@@ -12183,7 +12404,7 @@ impl BlockLevel for Level {
 
     fn touch_block_entity(mut self, x: i32, y: i32, z: i32) {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
-        self.columns.own_block_entities(k)
+        self.own_block_entity(k, BlockPos { x: x, y: y, z: z })
         if self.columns.block_entities[k].contains(BlockPos { x: x, y: y, z: z }) {
             self.touched(k)
         }
@@ -12458,7 +12679,7 @@ impl BlockLevel for Level {
     fn keep_block_entity_value(mut self, x: i32, y: i32, z: i32, key: str, value: own Tag) {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
-        self.columns.own_block_entities(k)
+        self.own_block_entity(k, pos)
         if not self.columns.block_entities[k].contains(pos) {
             return
         }
@@ -12484,7 +12705,7 @@ impl BlockLevel for Level {
     }
 
     fn structure_block_triggered(mut self, f: Facts, x: i32, y: i32, z: i32) ! Thrown {
-        let saved = self.block_entity_tag(x, y, z) else return
+        let saved = self.read_block_entity_at(x, y, z) else return
         let Tag.Compound(m) = saved else return
         let mode = tag_text(m, "mode")
         // Its name an ID or empty, as its block entity keeps it.
@@ -12999,7 +13220,7 @@ impl BlockLevel for Level {
     fn remove_block_entity_value(mut self, x: i32, y: i32, z: i32, key: str) {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
-        self.columns.own_block_entities(k)
+        self.own_block_entity(k, pos)
         if not self.columns.block_entities[k].contains(pos) {
             return
         }
@@ -13212,7 +13433,7 @@ impl BlockAccess for Level {
     // `emptyAllLivingFromHive(null, state, EMERGENCY)` of the beehive `state` at x, y, z, as fire
     // comes beside it (CAL-465), `empty_hive`.
     fn hive_fire(mut self, facts: Facts, state: u32, x: i32, y: i32, z: i32) ! Thrown {
-        let saved = self.block_entity_tag(x, y, z) else return
+        let saved = self.read_block_entity_at(x, y, z) else return
         let Tag.Compound(m) = saved else return
         try empty_hive(facts, mut self, state, x, y, z, m, none, EMERGENCY)
     }
