@@ -74,6 +74,7 @@ import storage.chunk.{Blending, ChunkRest, HeldStart, PackedRest, RestStore, Sav
 import storage.world.{read_gzipped}
 import std.fs.{is_file, read as read_file}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
+import storage.problems.{Problems, Step}
 import storage.regions.{ChunkRead, region_of, unpack_root}
 import world.poi.{LOCATE_RANGE, Occupancy, POI_TYPES, Pois, Scanned, scan}
 import world.structure_mobs.{LiveMobs}
@@ -90,7 +91,7 @@ import world.vibrations.{EntityListener, Hearing}
 import world.warden_tracker.{MOST_WARNINGS}
 import world.flat.{FlatChunk, FlatWorld}
 import world.flowing.{tick_fluid}
-import world.brewing.{BrewingState, brewing_tick}
+import world.brewing.{BrewingState, brewing_tick, loaded_ingredient}
 import world.furnace.{campfire_tick, furnace_tick}
 import world.hopper.{Hoppers, cart_pulls, container_slots, crafter_puts, distribute_to_container, hopper_inside, hopper_tick, replace_container_slot, set_container_slot}
 import world.infested.{Infested}
@@ -152,7 +153,7 @@ import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.blending.{OldChunk}
 import worldgen.predicates.{PredAccess}
 import worldgen.biome_manager.{corner}
-import worldgen.block_entities.{fresh_of, front_across, loaded as loaded_block_entity, loaded_reporting, test_instance_reads}
+import worldgen.block_entities.{fresh_of, front_across, kept_next_spawn, loaded_reporting, test_instance_reads}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
@@ -3682,13 +3683,6 @@ impl Level {
         return true
     }
 
-    /// `BlockInput.place`'s block entity (D592): the one at x, y, z, where there's one, loaded
-    /// from `tag`, `loadWithComponents`, as `worldgen.block_entities.loaded` has its type read it,
-    /// its items with `items`, and its components; where what it saves then isn't what it saved,
-    /// `setChanged`, its chunk changed and the comparators by it told, and the block sent again,
-    /// `blockChanged`; with `always`, as `data` sets a block entity's data,
-    /// `BlockDataAccessor.setData`, all that even where it saves what it did (CAL-165). Whether it
-    /// changed; an error for a type that has no block entity.
     /// `LevelChunk.setBlockEntity` of a block entity saved as `tag` at x, y, z, put back in place
     /// of any there, as a command block edited into another keeps its own (CAL-410).
     pub fn put_block_entity_tag(mut self, x: i32, y: i32, z: i32, tag: own Tag) {
@@ -3724,7 +3718,15 @@ impl Level {
         }
     }
 
-    pub fn load_block_entity_input(mut self, x: i32, y: i32, z: i32, tag: JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?, always: bool) -> bool ! String {
+    /// `BlockInput.place`'s block entity (D592): the one at x, y, z, where there's one, loaded
+    /// from `tag`, `loadWithComponents`, as `worldgen.block_entities.loaded` has its type read it,
+    /// its items with `items`, and its components, what its `TagValueInput` reports put in
+    /// `problems` for the caller's collector to log (CAL-952); where what it saves then isn't what
+    /// it saved, `setChanged`, its chunk changed and the comparators by it told, and the block
+    /// sent again, `blockChanged`; with `always`, as `data` sets a block entity's data,
+    /// `BlockDataAccessor.setData`, all that even where it saves what it did (CAL-165). Whether it
+    /// changed; an error for a type that has no block entity.
+    pub fn load_block_entity_input(mut self, x: i32, y: i32, z: i32, tag: JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?, always: bool, problems: mut List<String>) -> bool ! String {
         let some_env = self.env.copy()
         let shared = some_env else return false
         let Env { facts: f, .. } = shared.value
@@ -3743,7 +3745,7 @@ impl Level {
         if let state = self.block_state(x, y, z) {
             across = front_across(f.codec, state)
         }
-        var after = try loaded_block_entity(kind, tag, items, across)
+        var after = try loaded_reporting(kind.copy(), tag, items, across, mut problems)
         var components = JavaHashMap<String, Tag>()
         if tag.contains("components") {
             if let Tag.Compound(m) = tag["components"] {
@@ -3763,6 +3765,11 @@ impl Level {
         // A trial spawner's config that names one the registry hasn't is the default (CAL-747).
         if kind == "minecraft:trial_spawner" {
             self.drop_unnamed_trial_configs(mut after)
+        }
+        // A mob spawner keeps its next spawn where the data has none that reads,
+        // `BaseSpawner.load`'s `ifPresent` (CAL-952).
+        if kind == "minecraft:mob_spawner" {
+            kept_next_spawn(tag, before, mut after)
         }
         // A test instance block given data that doesn't read keeps its own, `ifPresent(this::set)`
         // (CAL-871).
@@ -3807,7 +3814,36 @@ impl Level {
                 self.hearts.insert(p, h)
             }
         }
-        self.columns.block_entities[k].insert(pos, Tag.Compound(after))
+        // A brewing stand brewing brews what its reagent slot now holds, `loadAdditional`'s
+        // `ingredient` (CAL-952).
+        if kind == "minecraft:brewing_stand" {
+            if let item = loaded_ingredient(after) {
+                let p = pos.pack()
+                var kept = self.brewing.remove(p) ?? BrewingState()
+                kept.ingredient = some(item)
+                self.brewing.insert(p, kept)
+            }
+        }
+        self.columns.block_entities[k].insert(pos, Tag.Compound(after.copy()))
+        // A structure block's block takes the mode it loaded, `updateBlockState`, set with flags
+        // 2, its block entity kept as loaded (CAL-952).
+        if kind == "minecraft:structure_block" {
+            if let now = self.block_state(x, y, z) {
+                if f.codec.blocks.name(f.block(now)) == "minecraft:structure_block" {
+                    var mode = "data"
+                    if let Tag.Str(m) = after.find("mode") {
+                        mode = if m == "SAVE" { "save" } else if m == "LOAD" { "load" } else if m == "CORNER" { "corner" } else { "data" }
+                    }
+                    if let ok(moded) = f.with_name(now, String("mode"), String(mode)) {
+                        if moded != now {
+                            _ = self.set_block(x, y, z, moded, 2)
+                            self.columns.own_block_entities(k)
+                            self.columns.block_entities[k].insert(pos, Tag.Compound(after.copy()))
+                        }
+                    }
+                }
+            }
+        }
         let state = self.block_state(x, y, z) ?? f.ids.air_state
         // A command block newly always active ticks, `setAutomatic` (CAL-410).
         match command_block_automatic(f, mut self, state, x, y, z, was_auto) {
@@ -3825,11 +3861,43 @@ impl Level {
         return not same
     }
 
+    /// The block entity at x, y, z as its `problemPath` names it, `getNameForReporting` and its
+    /// place; empty where there's none.
+    pub fn block_entity_path(self, x: i32, y: i32, z: i32) -> String {
+        let saved = self.block_entity_tag(x, y, z) else return String()
+        let kind = kind_of(saved) else return String()
+        return "{kind} // {block_entity_class(kind.copy())}@BlockPos\{x={x}, y={y}, z={z}\}"
+    }
+
+    /// `ScopedCollector.close` of what the load of the block entity at x, y, z reported,
+    /// `problems`, on the logger `logger` (CAL-952): under the block entity's own path with
+    /// `under_own`, as `BlockDataAccessor.setData`, `TypedEntityData.loadInto` and a landed falling
+    /// block collect them, else at the root of a collector made without one, as `BlockInput.place`
+    /// does.
+    pub fn log_load_problems(mut self, x: i32, y: i32, z: i32, problems: List<String>, logger: str, under_own: bool) {
+        if problems.is_empty() {
+            return
+        }
+        var collected = Problems.new(if under_own { Step.Root(self.block_entity_path(x, y, z)) } else { Step.Empty })
+        for p in problems {
+            collected.report(0, p.copy())
+        }
+        self.log_problems(collected, logger)
+    }
+
+    /// `ScopedCollector.close` of `collected` on the logger `logger`, logged where it holds any.
+    pub fn log_problems(mut self, collected: Problems, logger: str) {
+        if let line = collected.close(String(logger)) {
+            self.lines.push(line)
+        }
+    }
+
     /// `BlockItem.place`'s `updateCustomBlockEntityTag` and `updateBlockEntityComponents` of the
     /// block entity at x, y, z, where there's one, placed from `stack` (CAL-399): what it saves
     /// once it's taken the stack's components, `implicit_components.with_item_components`, its
     /// `block_entity_data` where `op` or its type lets anyone set it, loaded, its items with
-    /// `items`, `load_block_entity_input`. An error for a type that has no block entity.
+    /// `items`, `load_block_entity_input`, what that reported logged as `TypedEntityData.loadInto`'s
+    /// collector logs it (CAL-952). An error for a type that has no block entity.
     pub fn take_item_components(mut self, x: i32, y: i32, z: i32, stack: Tag, items: Shared<ItemCodecs>?, op: bool) ! String {
         let saved = self.read_block_entity_at(x, y, z) else return
         let Tag.Compound(m) = saved else return
@@ -3837,7 +3905,9 @@ impl Level {
         let Tag.Compound(item) = stack else return
         let Tag.Compound(components) = if item.contains("components") { item["components"].copy() } else { Tag.Compound(JavaHashMap<String, Tag>()) } else return
         let tag = with_item_components(kind, m, components, op)
-        _ = try self.load_block_entity_input(x, y, z, tag, items, false)
+        var problems = List<String>()
+        _ = try self.load_block_entity_input(x, y, z, tag, items, false, mut problems)
+        self.log_load_problems(x, y, z, problems, "net.minecraft.world.item.component.TypedEntityData", true)
     }
 
     /// `EndPlatformFeature.createEndPlatform` about x, y, z, which an end portal makes for what it
@@ -9951,8 +10021,8 @@ impl Level {
     // saves once its type has loaded it, `loadWithComponents` then `saveWithFullMetadata`
     // (CAL-869): what its type reads, `worldgen.block_entities.loaded`, its items with the codecs
     // the server lends, a trial spawner's configs that the registry hasn't named left out; its
-    // components, type, place and `keepPacked` as it saved them. One of a type, or with a field,
-    // Calcite doesn't load yet, or read before the server lends its codecs, is kept as saved.
+    // components, type, place and `keepPacked` as it saved them. One read before the server lends
+    // its codecs, or a jigsaw whose block's facing isn't known, is kept as saved (CAL-952).
     // What its `TagValueInput` reported, the block entity at `pos`, is logged as `loadStatic`'s
     // `ScopedCollector` logs it, under the block entity's `problemPath` (CAL-851).
     fn loaded_from_disk(self, f: Facts, saved: own Tag, state: u32, pos: BlockPos, lines: mut List<Entry>) -> Tag {

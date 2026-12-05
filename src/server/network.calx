@@ -20896,11 +20896,14 @@ impl Network {
         if let set = self.commands {
             items = set.tree.items.copy()
         }
-        match self.levels[d].load_block_entity_input(x, y, z, merged, items, false) {
+        // What the load reported logged under the block entity's path (CAL-952).
+        var problems = List<String>()
+        match self.levels[d].load_block_entity_input(x, y, z, merged, items, false, mut problems) {
             // A sign's lines and a lectern's book resolved as they're loaded in a level (CAL-871).
             ok(_) => self.resolve_loaded(d, x, y, z),
             err(what) => self.levels[d].unimplemented("A falling block's data loaded into {what}"),
         }
+        self.levels[d].log_load_problems(x, y, z, problems, "net.minecraft.world.entity.item.FallingBlockEntity", true)
     }
 
     // `discard` of the falling block `id` (CAL-243): gone from its level's entities, and, as its
@@ -39011,11 +39014,12 @@ impl Network {
             return none
         }
         if is_minecart_kind(type_id.copy()) {
-            // A minecart (CAL-315).
+            // A minecart (CAL-315), a container's items read with `ItemStackWithSlot.CODEC`,
+            // `ContainerHelper.loadAllItems` (CAL-952).
             self.entity_ids += 1
             let id = self.entity_ids
             let seed = self.entity_seed(id)
-            if let c = Minecart.loaded(id, seed, type_id.copy(), tag, mut lines) {
+            if let c = Minecart.loaded(id, seed, type_id.copy(), if codecs_ready { self.stacks_read(tag.copy()) } else { tag.copy() }, mut lines) {
                 var cart = c
                 self.cart_display(mut cart)
                 return some(ReadEntity.Cart(cart))
@@ -39023,11 +39027,11 @@ impl Network {
             return none
         }
         if is_boat_kind(type_id.copy()) {
-            // A boat or a raft (CAL-315).
+            // A boat or a raft (CAL-315), a chest boat's items read as a minecart's are (CAL-952).
             self.entity_ids += 1
             let id = self.entity_ids
             let seed = self.entity_seed(id)
-            if let b = Boat.loaded(id, seed, type_id.copy(), tag, mut lines) {
+            if let b = Boat.loaded(id, seed, type_id.copy(), if codecs_ready { self.stacks_read(tag.copy()) } else { tag.copy() }, mut lines) {
                 return some(ReadEntity.Boat(b))
             }
             return none
@@ -65211,7 +65215,8 @@ impl Network {
     // `setData` (CAL-165): a storage compound stored, or taken away where it's empty; another
     // entity's loaded onto it, `entity_data_set` (D823); a block entity's loaded onto it,
     // `loadWithComponents`, then changed and its block sent again, `BlockDataAccessor.setData`,
-    // where Calcite loads its type and fields. A player's can't be, `commands.data.entity.invalid`.
+    // what the load reported logged under the block entity's path as its `ScopedCollector` logs
+    // it (CAL-952). A player's can't be, `commands.data.entity.invalid`.
     fn data_write(mut self, a: Accessor, data: own Tag) ! Failure {
         match a {
             Accessor.Player(_) => fail Failure.alone(Component.translatable("commands.data.entity.invalid", [])),
@@ -65222,7 +65227,8 @@ impl Network {
                 if let set = self.commands {
                     items = set.tree.items.copy()
                 }
-                match self.levels[d].load_block_entity_input(x, y, z, tag, items, true) {
+                var problems = List<String>()
+                match self.levels[d].load_block_entity_input(x, y, z, tag, items, true, mut problems) {
                     // A lectern's book and a sign's lines resolved as they're loaded, `resolveBook`
                     // and `resolveLines` (CAL-495, CAL-871).
                     // What the load made heard, a jukebox stopped, sent at once, as `levelEvent`
@@ -65230,7 +65236,10 @@ impl Network {
                     ok(_) => {
                         self.resolve_loaded(d, x, y, z)
                         self.send_level_events(d)
+                        self.levels[d].log_load_problems(x, y, z, problems, "net.minecraft.server.commands.data.BlockDataAccessor", true)
                     },
+                    // Only where the server hasn't lent the item codecs, or for a jigsaw whose
+                    // block's facing isn't known: every type and field loads (CAL-952).
                     err(what) => fail Failure.alone(Component.literal("Calcite can't change the data of {what} yet")),
                 }
             },
@@ -69261,14 +69270,24 @@ impl Network {
         if let set = self.commands {
             items = set.tree.items.copy()
         }
+        // What each load reports, under its block entity's path, in the command's one collector,
+        // made without a path of its own (CAL-952).
+        var reported = Problems.new(Step.Empty)
         for (x, y, z, state, data, _) in with_entities {
             if let Tag.Compound(tag) = data.copy() ?? Tag.End {
                 if self.levels[td].saved_block_entity(x, y, z) != none {
-                    match self.levels[td].load_block_entity_input(x, y, z, tag, items.copy(), false) {
+                    var problems = List<String>()
+                    match self.levels[td].load_block_entity_input(x, y, z, tag, items.copy(), false, mut problems) {
                         // A lectern's book and a sign's lines resolved as they're loaded, `resolveBook`
                         // and `resolveLines` (CAL-495, CAL-871).
                         ok(_) => self.resolve_loaded(td, x, y, z),
                         err(what) => self.levels[td].unimplemented("A block entity clone copied: {what}"),
+                    }
+                    if not problems.is_empty() {
+                        let at = reported.child(0, Step.Root(self.levels[td].block_entity_path(x, y, z)))
+                        for p in problems {
+                            reported.report(at, p.copy())
+                        }
                     }
                 }
             }
@@ -69286,6 +69305,8 @@ impl Network {
         }
         let ticks = self.levels[fd].block_ticks_in((min_x, min_y, min_z), (max_x, max_y, max_z))
         self.levels[td].copy_block_ticks(ticks, ox, oy, oz)
+        // The collector closed, `reporter.close()` (CAL-952).
+        self.levels[td].log_problems(reported, "net.minecraft.server.commands.CloneCommands")
         if count == 0 {
             fail Failure.alone(Component.translatable("commands.clone.failed", []))
         }
@@ -75974,7 +75995,10 @@ impl Network {
             if let set = self.commands {
                 items = set.tree.items.copy()
             }
-            match self.levels[d].load_block_entity_input(x, y, z, tag, items, false) {
+            // What the load reports, at the root of `BlockInput.place`'s collector, which has no
+            // path, as it reads with that reporter, not the block entity's child (CAL-952).
+            var problems = List<String>()
+            match self.levels[d].load_block_entity_input(x, y, z, tag, items, false, mut problems) {
                 ok(changed) => {
                     placed = placed or changed
                     // A lectern's book and a sign's lines resolved as they're loaded, `resolveBook`
@@ -75983,6 +76007,7 @@ impl Network {
                 },
                 err(what) => self.levels[d].unimplemented("A block entity loaded from the NBT given to setblock or fill: {what}"),
             }
+            self.levels[d].log_load_problems(x, y, z, problems, "net.minecraft.commands.arguments.blocks.BlockInput", false)
         }
         self.heard_now(d)
         return placed

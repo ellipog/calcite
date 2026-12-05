@@ -11,7 +11,9 @@ import registry.registries.{Registries, builtin_registries}
 import world.block_entity_updates.{loaded_crafter, loaded_gateway}
 import world.trial_spawner.{full_numbers}
 import world.vault.{VaultConfig, loaded_vault, reloaded_vault}
-import worldgen.block_entities.{loaded, test_instance_reads}
+import world.boat.{chest_read}
+import world.brewing.{loaded_ingredient}
+import worldgen.block_entities.{kept_next_spawn, loaded, loaded_reporting, test_instance_reads}
 
 fn check(got: String, want: String, what: str) {
     if got != want {
@@ -141,6 +143,8 @@ fn main() {
     listeners()
     vaults_and_locks()
     partial_loads()
+    audit_round_5()
+    empty_structure_name()
     println("ok")
 }
 
@@ -385,4 +389,113 @@ fn partial_loads() {
     let infinite = loaded(String("minecraft:sculk_sensor"), compound([("listener", Tag.Compound(given))]), none, none)!
     let Tag.Compound(i) = infinite["listener"] else panic("no listener")
     check("{i.contains("event")}", "false", "an infinite distance")
+}
+
+// What audit round 5's blockentities-5 found (CAL-952): a container's loot table read as an ID,
+// `LootTable.KEY_CODEC`, written in full, and one that isn't an ID failing, its items loaded
+// instead, its seed read either way; a spawn's drop chances as `EquipmentTable.DROP_CHANCES_CODEC`
+// reads and writes them; an ominous drop's table read as an ID; a sculk cursor's facings an
+// `EnumSet`; a spawner's next spawn kept where new data has none; a brewing stand's reagent; and a
+// chest vehicle's loot table, seed and items.
+fn audit_round_5() {
+    var problems = List<String>()
+    let bare = loaded_reporting(String("minecraft:chest"), snbt_map("\{LootTable:\"chests/x\",LootTableSeed:5,Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}"), none, none, mut problems)!
+    check("{shown(bare["LootTable"])} {shown(bare["LootTableSeed"])} {bare.contains("Items")} {problems.len()}", "\"minecraft:chests/x\" 5L false 0", "a bare loot table")
+    let not_id = loaded_reporting(String("minecraft:barrel"), snbt_map("\{LootTable:\"Not An ID\",LootTableSeed:\"x\",Items:[]\}"), none, none, mut problems)!
+    check("{not_id.contains("LootTable")} {shown(not_id["Items"])}", "false []", "a loot table that isn't an ID")
+    check(problems.join("|"), "Failed to decode value '\"Not An ID\"' from field 'LootTable': Not a valid resource location: Not An ID Non [a-z0-9/._-] character in path of location: minecraft:Not An ID|Expected field 'LootTableSeed' to contain number, but got STRING", "a loot table and seed that don't read")
+    var more = List<String>()
+    let numbered = loaded_reporting(String("minecraft:decorated_pot"), snbt_map("\{LootTable:5\}"), none, none, mut more)!
+    check("{numbered.contains("LootTable")} {more.join("|")}", "false Failed to decode value '5' from field 'LootTable': Not a string", "a loot table that isn't a string")
+    var brushed = List<String>()
+    let brush = loaded_reporting(String("minecraft:brushable_block"), snbt_map("\{LootTable:\"archaeology/desert_pyramid\",LootTableSeed:3b\}"), none, none, mut brushed)!
+    check("{shown(brush["LootTable"])} {shown(brush["LootTableSeed"])}", "\"minecraft:archaeology/desert_pyramid\" 3L", "a brushable block's table and a seed of another number type")
+
+    // Drop chances: a map's slots that read, as floats, the rest left out; all eight the same, one
+    // float; one number, a float; none that read, or an empty map, left out.
+    let mapped = trial_spawn_equipment("\{loot_table:\"rig:gear\",slot_drop_chances:\{head:1,feet:0.5d,tail:1.0f,legs:\"x\"\}\}")
+    let Tag.Compound(chances) = mapped["slot_drop_chances"] else panic("no chances")
+    check("{chances.len()} {shown(chances["head"])} {shown(chances["feet"])}", "2 1.0f 0.5f", "a map of chances with slots and values that don't read")
+    let all = trial_spawn_equipment("\{loot_table:\"rig:gear\",slot_drop_chances:\{mainhand:0.25f,offhand:0.25f,feet:0.25f,legs:0.25f,chest:0.25f,head:0.25f,body:0.25f,saddle:0.25f\}\}")
+    check(shown(all["slot_drop_chances"]), "0.25f", "every slot at the same chance")
+    let uneven = trial_spawn_equipment("\{loot_table:\"rig:gear\",slot_drop_chances:\{mainhand:0.25f,offhand:0.25f,feet:0.25f,legs:0.25f,chest:0.25f,head:0.25f,body:0.25f,saddle:0.5f\}\}")
+    let Tag.Compound(eight) = uneven["slot_drop_chances"] else panic("no chances")
+    check("{eight.len()}", "8", "every slot, not at the same chance")
+    let one = trial_spawn_equipment("\{loot_table:\"rig:gear\",slot_drop_chances:2\}")
+    check(shown(one["slot_drop_chances"]), "2.0f", "one chance as an int")
+    let empty = trial_spawn_equipment("\{loot_table:\"rig:gear\",slot_drop_chances:\{\}\}")
+    check("{empty.contains("slot_drop_chances")}", "false", "no chances")
+    // A trial spawner's next spawn, a lenient field, is left out whole where a chance fails.
+    let lenient = loaded(String("minecraft:trial_spawner"), snbt_map("\{spawn_data:\{entity:\{id:\"minecraft:husk\"\},equipment:\{loot_table:\"rig:gear\",slot_drop_chances:\{tail:1.0f\}\}\}\}"), none, none)!
+    check("{lenient.contains("spawn_data")}", "false", "a next spawn whose chances don't read")
+    let whole = loaded(String("minecraft:trial_spawner"), snbt_map("\{spawn_data:\{entity:\{id:\"minecraft:husk\"\},equipment:\{loot_table:\"rig:gear\",slot_drop_chances:\{head:1b\}\}\}\}"), none, none)!
+    check("{whole.contains("spawn_data")}", "true", "a next spawn whose chances read")
+
+    // An ominous drop's table, an ID: the default left out, a bare one in full, one that isn't
+    // an ID its default.
+    let ominous = loaded(String("minecraft:trial_spawner"), snbt_map("\{normal_config:\{items_to_drop_when_ominous:\"spawners/trial_chamber/items_to_drop_when_ominous\"\},ominous_config:\{items_to_drop_when_ominous:\"rig/drops\"\}\}"), none, none)!
+    check("{ominous.contains("normal_config")} {shown(ominous["ominous_config"])}", "false \{items_to_drop_when_ominous:\"minecraft:rig/drops\"\}", "an ominous drop's table")
+    let unread = loaded(String("minecraft:trial_spawner"), snbt_map("\{normal_config:\{items_to_drop_when_ominous:\"Not An ID\"\}\}"), none, none)!
+    check("{unread.contains("normal_config")}", "false", "an ominous drop's table that isn't an ID")
+
+    // A sculk cursor's facings once each, in `Direction`'s order.
+    let catalyst = loaded(String("minecraft:sculk_catalyst"), snbt_map("\{cursors:[\{pos:[I;1,2,3],facings:[\"east\",\"down\",\"east\"]\}]\}"), none, none)!
+    let Tag.List(cursors) = catalyst["cursors"] else panic("no cursors")
+    let Tag.Compound(cursor) = cursors[0] else panic("no cursor")
+    check(shown(cursor["facings"]), "[\"down\",\"east\"]", "a cursor's facings")
+
+    // A spawner given data without a next spawn that reads keeps its own, its potentials that one
+    // where none read; new data with one takes it.
+    let had = loaded(String("minecraft:mob_spawner"), compound([("SpawnData", spider())]), none, none)!
+    let given = snbt_map("\{Delay:5\}")
+    var after = loaded(String("minecraft:mob_spawner"), given, none, none)!
+    kept_next_spawn(given, had, mut after)
+    check("{shown(after["SpawnData"])} {shown(after["SpawnPotentials"])} {shown(after["Delay"])}", "{shown(spider())} [\{data:{shown(spider())},weight:1\}] 5s", "a spawner given data without a next spawn")
+    let listed = snbt_map("\{SpawnPotentials:[\{data:\{entity:\{id:\"minecraft:pig\"\}\},weight:2\}]\}")
+    var kept_list = loaded(String("minecraft:mob_spawner"), listed, none, none)!
+    kept_next_spawn(listed, had, mut kept_list)
+    check("{shown(kept_list["SpawnData"])} {shown(kept_list["SpawnPotentials"])}", "{shown(spider())} [\{data:\{entity:\{id:\"minecraft:pig\"\}\},weight:2\}]", "a spawner given potentials but no next spawn")
+    let pig = snbt_map("\{SpawnData:\{entity:\{id:\"pig\"\}\}\}")
+    var replaced = loaded(String("minecraft:mob_spawner"), pig, none, none)!
+    kept_next_spawn(pig, had, mut replaced)
+    check(shown(replaced["SpawnData"]), "\{entity:\{id:\"minecraft:pig\"\}\}", "a spawner given a next spawn")
+
+    // A spawner's counts that aren't numbers reported, in the order it reads them.
+    var counted = List<String>()
+    _ = loaded_reporting(String("minecraft:mob_spawner"), snbt_map("\{Delay:\"x\",SpawnRange:[1]\}"), none, none, mut counted)!
+    check(counted.join("|"), "Expected field 'Delay' to contain number, but got STRING|Expected field 'SpawnRange' to contain number, but got LIST", "a spawner's counts that aren't numbers")
+    // A campfire's times that aren't int arrays.
+    var timed = List<String>()
+    _ = loaded_reporting(String("minecraft:campfire"), snbt_map("\{CookingTimes:[1,2]\}"), none, none, mut timed)!
+    check(timed.join("|"), "Expected field 'CookingTimes' to contain value of type INT[], but got LIST", "a campfire's times that aren't an int array")
+
+    // A brewing stand brewing brews its reagent slot's item; one not brewing keeps what it had.
+    check(loaded_ingredient(snbt_map("\{BrewTime:5,Items:[\{Slot:3b,id:\"minecraft:sugar\",count:1\}]\}")) ?? String("none"), "minecraft:sugar", "a brewing stand's reagent")
+    check("{loaded_ingredient(snbt_map("\{BrewTime:0,Items:[\{Slot:3b,id:\"minecraft:sugar\",count:1\}]\}")) == none}", "true", "a brewing stand not brewing")
+
+    // A chest vehicle's table in full, a table that isn't an ID none and its items read, a seed
+    // of any number type.
+    let (_, table, seed) = chest_read(snbt_map("\{LootTable:\"chests/x\",LootTableSeed:7\}"), 27)
+    check("{table ?? String("none")} {seed}", "minecraft:chests/x 7", "a chest vehicle's table and seed")
+    let (slots, no_table, _) = chest_read(snbt_map("\{LootTable:\"Not An ID\",Items:[\{Slot:2b,id:\"minecraft:stone\",count:1\}]\}"), 27)
+    check("{no_table == none} {slots[2] != none}", "true true", "a chest vehicle whose table isn't an ID")
+}
+
+// The equipment of a trial spawner config's one spawn, given as SNBT.
+fn trial_spawn_equipment(equipment: str) -> JavaHashMap<String, Tag> {
+    let Tag.Compound(given) = parse_compound("\{normal_config:\{spawn_potentials:[\{data:\{entity:\{id:\"minecraft:husk\"\},equipment:{equipment}\},weight:1\}]\}\}")! else panic("not a compound")
+    let saved = loaded(String("minecraft:trial_spawner"), given, none, none)!
+    let Tag.Compound(config) = saved["normal_config"] else panic("no config")
+    let Tag.List(spawns) = config["spawn_potentials"] else panic("no spawns")
+    let Tag.Compound(spawn) = spawns[0] else panic("no spawn")
+    let Tag.Compound(data) = spawn["data"] else panic("no data")
+    let Tag.Compound(table) = data["equipment"] else panic("no equipment")
+    return table.copy()
+}
+
+// A structure block's empty name stays empty, `setStructureName`'s `isNullOrEmpty` (CAL-952).
+fn empty_structure_name() {
+    let unnamed = loaded(String("minecraft:structure_block"), snbt_map("\{name:\"\",mode:\"LOAD\"\}"), none, none)!
+    let named = loaded(String("minecraft:structure_block"), snbt_map("\{name:\"rig\"\}"), none, none)!
+    check("{shown(unnamed["name"])} {shown(named["name"])}", "\"\" \"minecraft:rig\"", "a structure block's name")
 }

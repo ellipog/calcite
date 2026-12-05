@@ -3,8 +3,8 @@
 /// loads what it places and a chunk read from a region file does (CAL-869). A field read with a
 /// default is written back with its type, and what a type keeps through a codec as the codec
 /// writes it, its partial value where `TagValueInput.read` takes one. Items are read with
-/// vanilla's codecs, `registry.components.ItemCodecs` (D367). A type, or a part of one, Calcite
-/// doesn't know yet is `none`.
+/// vanilla's codecs, `registry.components.ItemCodecs` (D367). Every vanilla type has a `fresh`
+/// entry; `fresh_of` is `none` only for a moving piston, which makes none (CAL-952).
 module worldgen.block_entities
 
 import chat.component.{Component}
@@ -333,11 +333,10 @@ pub fn trial_config(tag: Tag) -> Tag? {
             }
         }
     }
-    if m.contains("items_to_drop_when_ominous") {
-        if let Tag.Str(table) = m["items_to_drop_when_ominous"] {
-            if table != "minecraft:spawners/trial_chamber/items_to_drop_when_ominous" {
-                out.insert("items_to_drop_when_ominous", Tag.Str(table.copy()))
-            }
+    // `LootTable.KEY_CODEC`: an ID, in full, left out where it's the default or isn't one (CAL-952).
+    if let table = loot_key(m, "items_to_drop_when_ominous") {
+        if table != "minecraft:spawners/trial_chamber/items_to_drop_when_ominous" {
+            out.insert("items_to_drop_when_ominous", Tag.Str(table))
         }
     }
     return some(Tag.Compound(out))
@@ -377,26 +376,58 @@ fn list_weight(w: JavaHashMap<String, Tag>) -> i32? {
     return if weight < 0 { none } else { some(weight) }
 }
 
-// A spawn's `equipment`, `EquipmentTable.CODEC`, where it reads: a map whose `loot_table` is an
-// ID, written in full, its `slot_drop_chances` kept where it's a number or a map and left out
-// where it isn't, as its `optionalFieldOf` default takes it; none where it isn't a map or its
-// loot table isn't an ID.
-fn equipment_table(tag: Tag) -> Tag? {
-    let Tag.Compound(m) = tag else return none
-    let table = loot_key(m, "loot_table") else return none
+// A spawn's `equipment`, `EquipmentTable.CODEC`, as `TagValueInput.read` takes it, with its
+// partial value, and whether it failed at all: a map whose `loot_table` is an ID, written in full;
+// its `slot_drop_chances`, `DROP_CHANCES_CODEC`, one number for every slot or a map of slots to
+// numbers, `unboundedMap(EquipmentSlot.CODEC, FLOAT)`, each entry whose slot or number doesn't
+// read left out and failing it, the rest its partial value, written back as floats, as the one
+// float where it has all eight slots at the same, and left out where it's empty, its default, or
+// doesn't read at all (CAL-952). None where it isn't a map or its loot table isn't an ID.
+fn equipment_table(tag: Tag) -> (Tag?, bool) {
+    let Tag.Compound(m) = tag else return (none, true)
+    let table = loot_key(m, "loot_table") else return (none, true)
     var out = JavaHashMap<String, Tag>()
     out.insert(String("loot_table"), Tag.Str(table))
+    var failed = false
     if m.contains("slot_drop_chances") {
         match m["slot_drop_chances"] {
-            Tag.Compound(_) => out.insert(String("slot_drop_chances"), m["slot_drop_chances"].copy()),
+            Tag.Compound(given) => {
+                let slots: List<str> = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"]
+                var kept = JavaHashMap<String, Tag>()
+                var first: f32? = none
+                var same = true
+                for (slot, value) in given {
+                    let chance = value.number_float()
+                    if let c = chance {
+                        if one_of(slot.copy(), slots) {
+                            kept.insert(slot.copy(), Tag.Float(c))
+                            if let f = first {
+                                if f.to_bits() != c.to_bits() {
+                                    same = false
+                                }
+                            } else {
+                                first = some(c)
+                            }
+                            continue
+                        }
+                    }
+                    failed = true
+                }
+                if kept.len() == slots.len() and same {
+                    out.insert(String("slot_drop_chances"), Tag.Float(first ?? 0.0f32))
+                } else if not kept.is_empty() {
+                    out.insert(String("slot_drop_chances"), Tag.Compound(kept))
+                }
+            },
             other => {
-                if let chance = other.number_float() {
-                    out.insert(String("slot_drop_chances"), Tag.Float(chance))
+                match other.number_float() {
+                    some(chance) => out.insert(String("slot_drop_chances"), Tag.Float(chance)),
+                    none => failed = true,
                 }
             },
         }
     }
-    return some(Tag.Compound(out))
+    return (some(Tag.Compound(out)), failed)
 }
 
 // A trial spawner config's loot tables to eject, `tag`, each `{data, weight}`, written back, and
@@ -638,11 +669,14 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
                 _ => {},
             }
         }
-        // `tryLoadLootTable`, else the items.
-        if let table = string(data, "LootTable") {
+        // `tryLoadLootTable`, else the items: its loot table, `LootTable.KEY_CODEC`, an ID written
+        // in full, none where it isn't one, then its seed whether it has a table or not, each
+        // reporting what doesn't read (CAL-952).
+        let table = loot_table_in(mut problems, data)
+        let seed = long_in(mut problems, data, "LootTableSeed", 0)
+        if let name = table {
             _ = t.remove("Items")
-            t.insert("LootTable", Tag.Str(table))
-            let seed = long_in(mut problems, data, "LootTableSeed", 0)
+            t.insert("LootTable", Tag.Str(name))
             if seed != 0 {
                 t.insert("LootTableSeed", Tag.Long(seed))
             }
@@ -699,7 +733,8 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
                             four[i] = a[i]
                         }
                     },
-                    _ => {},
+                    // `getIntArray`'s `UnexpectedTypeProblem` (CAL-952).
+                    other => problems.push("Expected field '{key}' to contain value of type INT[], but got {other.type_name()}"),
                 }
             }
             t.insert(String(key), Tag.IntArray(four))
@@ -963,12 +998,20 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
         return t
     }
     if kind == "minecraft:banner" {
+        // Its name first, then its layers, as its `loadAdditional` reads them (CAL-952).
+        custom_name(mut t, data, "CustomName", items, mut problems)
         // `BannerPatternLayers.CODEC` with `items`' codecs, the layers that read as the list's
-        // partial value has them, none where none do, which isn't saved (CAL-869); without them,
-        // the layers as given.
+        // partial value has them, none where none do, which isn't saved (CAL-869), a failed
+        // decode reported (CAL-952); without them, the layers as given.
         if data.contains("patterns") {
             let read = match items {
-                some(c) => c.value.banner_patterns(data["patterns"]),
+                some(c) => {
+                    let (layers, error) = c.value.component_reporting(String("minecraft:banner_patterns"), data["patterns"])
+                    if let e = error {
+                        failed_field(mut problems, data, "patterns", e)
+                    }
+                    layers
+                },
                 none => some(data["patterns"].copy()),
             }
             if let p = read {
@@ -981,7 +1024,6 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
                 }
             }
         }
-        custom_name(mut t, data, "CustomName", items, mut problems)
         return t
     }
     if kind == "minecraft:skull" {
@@ -1136,7 +1178,7 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
         return t
     }
     if kind == "minecraft:mob_spawner" {
-        return spawner(data)
+        return spawner(data, mut problems)
     }
     if kind == "minecraft:beehive" {
         // The bees `Occupant.LIST_CODEC` reads, a bee that doesn't left out as the list's partial
@@ -1450,6 +1492,25 @@ fn joined_errors(errors: List<String>) -> String {
     return out
 }
 
+// A container's loot table, `read("LootTable", LootTable.KEY_CODEC)`: the ID in full, or none,
+// with the failed decode reported where it isn't a string or an ID (CAL-952).
+fn loot_table_in(problems: mut List<String>, data: JavaHashMap<String, Tag>) -> String? {
+    if not data.contains("LootTable") {
+        return none
+    }
+    let Tag.Str(s) = data["LootTable"] else {
+        failed_field(mut problems, data, "LootTable", String("Not a string"))
+        return none
+    }
+    return match Identifier.read_codec(s.copy()) {
+        ok(i) => some(i.to_string()),
+        err(e) => {
+            failed_field(mut problems, data, "LootTable", e)
+            none
+        },
+    }
+}
+
 // `TagValueInput.read`'s `DecodeFromFieldFailedProblem` for `data`'s field `key`, with the
 // codec's message `e` (CAL-894).
 fn failed_field(problems: mut List<String>, data: JavaHashMap<String, Tag>, key: str, e: String) {
@@ -1503,8 +1564,11 @@ fn charge_cursor(t: Tag) -> Tag? {
         out.insert("update_delay", Tag.Int(update))
     }
     if m.contains("facings") {
+        // `Direction.CODEC.listOf()` made an `EnumSet`, `lenientOptionalFieldOf`: written back
+        // once each, in `Direction`'s order, where every one reads, else left out (CAL-952).
         let directions: List<str> = ["down", "up", "north", "south", "west", "east"]
         var all = false
+        var held: List<bool> = [false, false, false, false, false, false]
         match m["facings"] {
             Tag.List(l) => {
                 all = true
@@ -1512,9 +1576,10 @@ fn charge_cursor(t: Tag) -> Tag? {
                     var known = false
                     match f {
                         Tag.Str(s) => {
-                            for d in directions {
-                                if s == String(d) {
+                            for i in 0..directions.len() {
+                                if s == String(directions[i]) {
                                     known = true
+                                    held[i] = true
                                 }
                             }
                         },
@@ -1528,7 +1593,13 @@ fn charge_cursor(t: Tag) -> Tag? {
             _ => {},
         }
         if all {
-            out.insert("facings", m["facings"].copy())
+            var facings = List<Tag>()
+            for i in 0..directions.len() {
+                if held[i] {
+                    facings.push(Tag.Str(String(directions[i])))
+                }
+            }
+            out.insert("facings", Tag.List(facings))
         }
     }
     return some(Tag.Compound(out))
@@ -1542,10 +1613,14 @@ fn charge_cursor(t: Tag) -> Tag? {
 fn structure_block(data: JavaHashMap<String, Tag>, problems: mut List<String>) -> JavaHashMap<String, Tag> {
     var t = JavaHashMap<String, Tag>()
     var name = String()
+    // `setStructureName`: none where it's empty, `StringUtil.isNullOrEmpty`, which `tryParse`
+    // would read as `minecraft:` (CAL-952); else the ID, none where it isn't one.
     if let given = string_in(mut problems, data, "name") {
-        match Identifier.parse(given) {
-            ok(i) => name = i.to_string(),
-            err(_) => {},
+        if not given.is_empty() {
+            match Identifier.parse(given) {
+                ok(i) => name = i.to_string(),
+                err(_) => {},
+            }
         }
     }
     t.insert("name", Tag.Str(name))
@@ -1660,15 +1735,43 @@ fn block_pos(tag: Tag) -> Tag? {
 /// What `BaseSpawner.load` reads of `data` as `save` writes it back, as a spawner minecart keeps
 /// it (CAL-388).
 pub fn spawner_fields(data: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
-    return spawner(data)
+    var problems = List<String>()
+    return spawner(data, mut problems)
 }
 
-fn spawner(data: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+/// What `spawner_fields` read of `data`, `after`, as `BaseSpawner.load` leaves a spawner that
+/// saved `before`, as `/data` and a block item's data load one in a level, and a spawner
+/// minecart's data loads onto it (CAL-952): its next spawn kept where `data` has no `SpawnData`
+/// that reads, `ifPresent(setNextSpawnData)`, and its spawns that one alone where `data` has no
+/// `SpawnPotentials` that read, `WeightedList.of(nextSpawnData)`.
+pub fn kept_next_spawn(data: JavaHashMap<String, Tag>, before: JavaHashMap<String, Tag>, after: mut JavaHashMap<String, Tag>) {
+    if after.contains("SpawnData") or not before.contains("SpawnData") {
+        return
+    }
+    let next = before["SpawnData"].copy()
+    after.insert(String("SpawnData"), next.copy())
+    var read = false
+    if data.contains("SpawnPotentials") {
+        read = weighted_spawns(data["SpawnPotentials"]) != none
+    }
+    if not read {
+        var entry = JavaHashMap<String, Tag>()
+        entry.insert("data", next)
+        entry.insert("weight", Tag.Int(1))
+        after.insert(String("SpawnPotentials"), Tag.List([Tag.Compound(entry)]))
+    }
+}
+
+// `BaseSpawner.load` of `data` as `save` writes it back, each getter's field that isn't a number
+// reported in `problems`, in the order it reads them (CAL-952): its delay, `getShortOr`, then,
+// after its spawns, its six counts, `getIntOr`. Not yet a `SpawnData` or `SpawnPotentials` that
+// fails to decode, whose messages are DFU's.
+fn spawner(data: JavaHashMap<String, Tag>, problems: mut List<String>) -> JavaHashMap<String, Tag> {
     var t = JavaHashMap<String, Tag>()
-    t.insert("Delay", Tag.Short(i16.wrap(int_or(data, "Delay", 20))))
+    t.insert("Delay", Tag.Short(i16.wrap(int_in(mut problems, data, "Delay", 20))))
     let counts: List<(str, i32)> = [("MinSpawnDelay", 200), ("MaxSpawnDelay", 800), ("SpawnCount", 4), ("MaxNearbyEntities", 6), ("RequiredPlayerRange", 16), ("SpawnRange", 4)]
     for (key, default) in counts {
-        t.insert(String(key), Tag.Short(i16.wrap(int_or(data, key, default))))
+        t.insert(String(key), Tag.Short(i16.wrap(int_in(mut problems, data, key, default))))
     }
     var next: Tag? = none
     if data.contains("SpawnData") {
@@ -1696,7 +1799,8 @@ fn spawner(data: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
 
 // `SpawnData.CODEC` of `tag` as `lenientOptionalFieldOf` takes it, a trial spawner state's
 // `spawn_data` (CAL-888): `spawn_data`'s, but none where its spawn rules or its equipment are
-// there and don't read, as a decode that fails at all is left out, its partial value too.
+// there and fail at all, a drop chance that doesn't read too (CAL-952), as a decode that fails
+// is left out, its partial value too.
 fn spawn_data_whole(tag: Tag) -> Tag? {
     let Tag.Compound(fields) = tag else return none
     if fields.contains("custom_spawn_rules") {
@@ -1705,7 +1809,7 @@ fn spawn_data_whole(tag: Tag) -> Tag? {
         }
     }
     if fields.contains("equipment") {
-        if equipment_table(fields["equipment"]) == none {
+        if equipment_table(fields["equipment"]).1 {
             return none
         }
     }
@@ -1745,7 +1849,7 @@ fn spawn_data(tag: Tag) -> Tag? {
         }
     }
     if fields.contains("equipment") {
-        if let table = equipment_table(fields["equipment"]) {
+        if let table = equipment_table(fields["equipment"]).0 {
             out.insert(String("equipment"), table)
         }
     }
