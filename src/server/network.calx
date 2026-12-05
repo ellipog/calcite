@@ -777,6 +777,8 @@ struct Player {
     // they use it, and with which hand, are their living flags', in their entity data.
     use_item: Tag? = none
     use_remaining: i32 = 0
+    // Its use's ticks, `getUseDuration`, as its use began (CAL-1068).
+    use_duration: i32 = 0
     // What their spear's use has hit and when, by ID, `recentKineticEnemies`, where they use one
     // (CAL-214).
     recent_stabs: List<(i32, i64)>? = none
@@ -25824,7 +25826,12 @@ impl Network {
         var factor = 1.0
         if attack_kind >= 0 {
             let blocking = Damage { kind: attack_kind, cause: id, direct: id, at: some(at), living_cause: true, mob: some(uuid), tamed_by: mob.tame_owner(), cause_species: mob.species }
-            if self.shield_block(mut con, lf, blocking, damage) > 0.0f32 {
+            // The goat lent out as what dealt it, so it's living to `blockUsingItem`: its push
+            // where it's not all blocked, `blockedByItem`, and its weapon's disabling (CAL-1068).
+            self.lent_mob = some((id, self.mob_brief(d, mob)))
+            let (warded, _) = self.shield_block(mut con, lf, blocking, damage)
+            self.lent_mob = none
+            if warded > 0.0f32 {
                 factor = 0.5
             }
         }
@@ -25838,9 +25845,10 @@ impl Network {
     // in place of a mob's: its attack damage, half of it and a whole number below it more, drawn
     // from its own random, of `mob_attack`, caused and dealt by it from where it attacked, at
     // `ax`, `ay`, `az`. Where it hurt them, they're thrown 0.4 up, less their knockback
-    // resistance, `setDeltaMovement`, and what they wear does to it, `doPostAttackEffects`; then,
-    // hurt or not, its attack heard. It isn't the one they were hurt by last, `setLastHurtMob`,
-    // as `Mob.doHurtTarget` would make it.
+    // resistance, `setDeltaMovement`, which doesn't mark their motion to be sent: only the hurt
+    // does, where it wasn't within their cooldown, `markHurt` (CAL-1068); and what they wear does
+    // to it, `doPostAttackEffects`; then, hurt or not, its attack heard. It isn't the one they
+    // were hurt by last, `setLastHurtMob`, as `Mob.doHurtTarget` would make it.
     fn golem_hit(mut self, con: mut Connection, d: usize, mob: own Mob, ax: f64, ay: f64, az: f64) -> Mob {
         var golem = mob
         let lf = self.living_facts.take() else return golem
@@ -25866,7 +25874,6 @@ impl Network {
             let resistance = con.player.attributes.value(attribute_id(String("knockback_resistance")) ?? 0)
             let scale = (1.0 - resistance).max(0.0)
             con.player.vy = con.player.vy + f64(0.4f32) * scale
-            con.player.sync_velocity = true
             let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, golem, con))
             golem = self.victim_post_attack(mut con, d, golem, context)
         }
@@ -25880,8 +25887,8 @@ impl Network {
 
     // `IronGolem.doHurtTarget` of the mob `target` by the iron golem `id` in level `d` (CAL-201), as
     // `golem_hit` has it of a player, hurting it as `shoot_mob` does: where it hurt it, it's thrown
-    // 0.4 up, less its knockback resistance, and what it wears does to it, said missing where any
-    // of it's enchanted; then, hurt or not, its attack heard.
+    // 0.4 up, less its knockback resistance, and what it wears does to it, `mob_worn_on_mob`; then,
+    // hurt or not, its attack heard.
     fn golem_hit_mob(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, ax: f64, ay: f64, az: f64) -> LevelEntities {
         var all = es
         var kind = -1
@@ -26104,8 +26111,8 @@ impl Network {
     // (CAL-200), as `hoglin_hit` has it of a player: its attack damage, grown half of it and a
     // whole number below it more, drawn from the level's random, of `mob_attack`, caused and dealt
     // by it from where it attacked, at `ax`, `ay`, `az`, hurting it as `shoot_mob` does. Where it
-    // hurt it, what it wears does to it, `doPostAttackEffects`, said missing where any of it's
-    // enchanted; then, grown, it throws it, `throwTarget`: its attack knockback less the mob's
+    // hurt it, what it wears does to it, `doPostAttackEffects`, `mob_worn_on_mob`; then, grown,
+    // it throws it, `throwTarget`: its attack knockback less the mob's
     // knockback resistance, where that's more than 0, along the way from it to the mob turned by a
     // whole number of radians from -10 to 10, scaled by a fifth to seven tenths of it, and up by up
     // to half of it, all drawn from the level's random, `push`, its motion synced. It isn't the one
@@ -58189,10 +58196,10 @@ impl Network {
             set_live_stack(mut con, slot, shrunk(damaged, 1))
             // What they use is their hand's stack itself, `useItem`, so broken in the hand they
             // use, a spear's in its stab, it's air, which they go on using till they let go
-            // (D599, CAL-1013).
+            // (D599, CAL-1013); one of more is what's left of it (CAL-1068).
             let used_slot = if used_hand(con) == 1 { 45usize } else { usize.wrap(36 + con.player.selected) }
             if using_item(con) and slot == used_slot {
-                con.player.use_item = none
+                con.player.use_item = shrunk(damaged.copy(), 1)
             }
             let id = con.player.entity_id
             let events: List<i8> = [47i8, 48i8, 52i8, 51i8, 50i8, 49i8]
@@ -85412,9 +85419,12 @@ impl Network {
             damage = 0.0f32
         }
         let dealt = damage
-        // `applyItemBlocking` (CAL-214): what they block with takes its share first.
-        let in_use = con.player.use_item.copy()
-        let warded = self.shield_block(mut con, lf, source, damage)
+        // `applyItemBlocking` (CAL-214): what they block with takes its share first. What they
+        // used is that stack itself, `getUseItem`, so where the wear used it up it's empty, with
+        // no `blocks_attacks` (CAL-1068).
+        let used = con.player.use_item.copy()
+        let (warded, used_up) = self.shield_block(mut con, lf, source, damage)
+        let in_use: Tag? = if used_up { none } else { used }
         damage = damage - warded
         let blocked = warded > 0.0f32
         if lf.damage.is(kind, DAMAGES_HELMET) and worn_in(con, 5) != none {
@@ -89703,10 +89713,15 @@ impl Network {
     // `Holder<SoundEvent>` as a component writes it (CAL-496): a sound event by its name, or one
     // written out in full, its `sound_id` and its fixed `range` where it has one, sent so.
     fn play_holder(mut self, d: usize, holder: Tag, x: f64, y: f64, z: f64, source: i32, except: i32) {
+        self.play_holder_as(d, holder, x, y, z, source, 1.0f32, 1.0f32, except)
+    }
+
+    // `play_holder` at `volume` and `pitch` (CAL-1068).
+    fn play_holder_as(mut self, d: usize, holder: Tag, x: f64, y: f64, z: f64, source: i32, volume: f32, pitch: f32, except: i32) {
         match holder {
             Tag.Str(s) => {
                 let sound = if s.starts_with("minecraft:") { s[10..].copy() } else { s.copy() }
-                self.levels[d].play_sound_except(sound, x, y, z, source, 1.0f32, 1.0f32, except)
+                self.levels[d].play_sound_except(sound, x, y, z, source, volume, pitch, except)
             },
             Tag.Compound(c) => {
                 if not c.contains("sound_id") {
@@ -89715,7 +89730,7 @@ impl Network {
                 let Tag.Str(id) = c["sound_id"] else return
                 let name = if id.contains(":") { id.copy() } else { "minecraft:{id}" }
                 let range: f32? = if c.contains("range") { c["range"].number_float() } else { none }
-                self.levels[d].play_inline_sound_except(name, range, x, y, z, source, 1.0f32, 1.0f32, except)
+                self.levels[d].play_inline_sound_except(name, range, x, y, z, source, volume, pitch, except)
             },
             _ => {},
         }
@@ -89749,6 +89764,7 @@ impl Network {
         }
         con.player.use_item = some(stack.copy())
         con.player.use_remaining = ticks
+        con.player.use_duration = ticks
         let seen = self.seers_of(con)
         var slots = List<(usize, Tag?)>()
         slots.push((usize.wrap(hand), some(stack)))
@@ -89796,6 +89812,7 @@ impl Network {
         }
         con.player.use_item = none
         con.player.use_remaining = 0
+        con.player.use_duration = 0
         con.player.recent_stabs = none
         con.player.stabbed_unliving = List<i32>()
     }
@@ -90196,11 +90213,6 @@ impl Network {
             }
         }
         let st = Struck { hurt: false, dies: false, full: s.hurts, knockback_attack: false, sweep: false, crit: false, target: id, per: none, old_health: 0.0f32, base: base, strength: strength, source: source, enchanted: enchanted, magic: magic, armored: false, living: false, stab: true }
-        // Their knockback against it, `getKnockback`, before it's hurt, as `knockback_of` reads it.
-        var knock = 0.0f32
-        if s.knocks {
-            knock = self.knockback_of(con, d, st, mut it, this.copy())
-        }
         let turn = con.player.y_rot * 0.017453292f32
         let (sin, cos) = (table_sin(f64(turn)), table_cos(f64(turn)))
         let who = player_id(con)
@@ -90230,7 +90242,10 @@ impl Network {
         }
         var slows = 0
         if s.knocks {
-            for power in [0.4f32, knock] {
+            for i in 0..2 {
+                // Their knockback against it, `getKnockback`, as `knockback_of` reads it, worked
+                // out only after the hurt and the first push (CAL-1068).
+                let power = if i == 0 { 0.4f32 } else { self.knockback_of(con, d, st, mut it, this.copy()) }
                 if not (power > 0.0f32) {
                     continue
                 }
@@ -91268,12 +91283,13 @@ impl Network {
     // of the others throughout, as their tick has it: the damage source and its scaling as on a
     // mob, `stab_hurt`; where it hurts, the target hurt, `hurt_player_by`, named in their combat as
     // the attacker would be; where it knocks back, 0.4 along the attacker's facing then their
-    // attack knockback, halved, each slowing the attacker and stopping their sprint, and after
-    // each, where the target's motion's to be sent them, it is and they're given back their motion
-    // from before, `causeExtraKnockback`. Where it did anything, the attacker's hurt them last and
-    // the rest as on a mob, `attack_after`, the damage indicator about their middle; where they're
-    // to be dismounted, off what they ride, `stop_riding_now`. An enchanted spear's doings and what
-    // the target wears does after a hurt are said to be missing. Whether it did anything.
+    // attack knockback, halved, worked out after the first, `getKnockback`, each slowing the
+    // attacker and stopping their sprint, and after each, where the target's motion's to be sent
+    // them, it is and they're given back their motion from before, `causeExtraKnockback`. Where it
+    // did anything, the attacker's hurt them last and the rest as on a mob, `attack_after`, the
+    // damage indicator about their middle; where they're to be dismounted, off what they ride,
+    // `stop_riding_now`. Where it hurt, what the spear's enchantments and the target wears do
+    // after it, `player_post_attack`, and their explosions. Whether it did anything.
     fn player_stab_player(mut self, con: mut Connection, d: usize, s: Stab, hand: i32) -> bool {
         let held = held_in(con, hand) else return false
         let t = self.slot_of_entity(s.target) else return false
@@ -91295,11 +91311,6 @@ impl Network {
                 self.view_back(t, view, true)
             }
         }
-        var knock = f32.nearest(con.player.attributes.value(attribute_id(String("attack_knockback")) ?? 0))
-        if enchanted {
-            knock = self.enchanted_on_player(d, con, held.copy(), "minecraft:knockback", t, knock)
-        }
-        knock = knock / 2.0f32
         let lf = self.living_facts.take() else return false
         var base = s.damage
         var strength = 1.0f32
@@ -91340,7 +91351,19 @@ impl Network {
         if s.knocks {
             let turn = con.player.y_rot * 0.017453292f32
             let (along_x, along_z) = (f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
-            for power in [0.4f32, knock] {
+            for i in 0..2 {
+                // Their knockback, `getKnockback`, worked out only now, after the hurt and the
+                // first push, with them back among the others the while (CAL-1068).
+                var power = 0.4f32
+                if i == 1 {
+                    power = f32.nearest(con.player.attributes.value(attribute_id(String("attack_knockback")) ?? 0))
+                    if enchanted {
+                        self.connections[t] = some(target)
+                        power = self.enchanted_on_player(d, con, held.copy(), "minecraft:knockback", t, power)
+                        target = self.connections[t].take() ?? panic("a player stabbed went missing")
+                    }
+                    power = power / 2.0f32
+                }
                 if power > 0.0f32 {
                     self.push_player(mut target, f64(power), along_x, along_z)
                     con.player.vx = con.player.vx * 0.6
@@ -91914,24 +91937,27 @@ impl Network {
     // dealt by something living, `blockUsingItem`: unless it took it all they're pushed 0.5 the
     // other way from what dealt it, `blockedByItem`, and where its weapon, what it holds or uses,
     // `getActiveItem`, disables blocking, `disable_blocking_for_seconds`, they're stopped
-    // blocking, `disable`. What it took.
-    fn shield_block(mut self, con: mut Connection, lf: LivingFacts, source: Damage, damage: f32) -> f32 {
+    // blocking, `disable`, but only where they still block with something, `getItemBlockingWith`
+    // read again: a stack the wear used up is empty, its components none (CAL-1068). Its use
+    // so far is its use's ticks, `getUseDuration`, less those left (CAL-1068). What it took,
+    // and whether the wear used up what they block with.
+    fn shield_block(mut self, con: mut Connection, lf: LivingFacts, source: Damage, damage: f32) -> (f32, bool) {
         if damage <= 0.0f32 or not using_item(con) {
-            return 0.0f32
+            return (0.0f32, false)
         }
-        let stack = con.player.use_item.copy() else return 0.0f32
-        let Tag.Compound(c) = self.stack_component(stack.copy(), String("minecraft:blocks_attacks")) ?? Tag.End else return 0.0f32
+        let stack = con.player.use_item.copy() else return (0.0f32, false)
+        let Tag.Compound(c) = self.stack_component(stack.copy(), String("minecraft:blocks_attacks")) ?? Tag.End else return (0.0f32, false)
         let delay = if c.contains("block_delay_seconds") { c["block_delay_seconds"].number_float() ?? 0.0f32 } else { 0.0f32 }
-        if 72000 - con.player.use_remaining < round_float(delay * 20.0f32) {
-            return 0.0f32
+        if con.player.use_duration - con.player.use_remaining < round_float(delay * 20.0f32) {
+            return (0.0f32, false)
         }
         let d = con.player.dim
         if c.contains("bypassed_by") and self.damage_set_has(c["bypassed_by"], source.kind) {
-            return 0.0f32
+            return (0.0f32, false)
         }
         let (pierces, direct_living) = self.direct_marks(d, source.direct)
         if pierces {
-            return 0.0f32
+            return (0.0f32, false)
         }
         var angle = f64(3.1415927f32)
         if let (sx, _, sz) = source.at {
@@ -91995,6 +92021,7 @@ impl Network {
                 self.wear_worn(mut con, worn, wear)
             }
         }
+        let used_up = con.player.use_item == none
         if warded > 0.0f32 and not lf.damage.is(source.kind, IS_PROJECTILE) and direct_living {
             if self.ravager_blocked(d, mut con, lf, source.direct) {
                 // A ravager's own, `Ravager.blockedByItem`.
@@ -92007,11 +92034,11 @@ impl Network {
                 }
             }
             let seconds = self.disabling_seconds(d, source.direct)
-            if seconds > 0.0f32 {
+            if seconds > 0.0f32 and not used_up {
                 self.disable_blocking(mut con, c.copy(), stack, seconds)
             }
         }
-        return warded
+        return (warded, used_up)
     }
 
     // Of the entity `direct` that dealt a hurt in the level `d` (CAL-214): whether it's an arrow
@@ -92173,7 +92200,7 @@ impl Network {
     // (CAL-214): its seconds times its `disable_cooldown_scale`, where that's more than none,
     // rounded to ticks, `stack`'s cooldown, they stop using it, `stopUsingItem`, and its
     // `disabled_sound` heard from them, 0.8 loud, at a pitch from 0.8 to 1.2 drawn from the level's
-    // random.
+    // random, sent as its holder's written, `play_holder_as` (CAL-1068).
     fn disable_blocking(mut self, con: mut Connection, c: JavaHashMap<String, Tag>, stack: Tag, base_seconds: f32) {
         let scale = if c.contains("disable_cooldown_scale") { c["disable_cooldown_scale"].number_float() ?? 1.0f32 } else { 1.0f32 }
         let seconds = base_seconds * scale
@@ -92189,25 +92216,23 @@ impl Network {
         self.stop_using(mut con)
         if c.contains("disabled_sound") {
             let d = con.player.dim
-            let sound = sound_named(c["disabled_sound"].copy())
             let pitch = 0.8f32 + self.levels[d].next_float() * 0.4f32
-            self.levels[d].play_sound_from_source(sound, con.player.x, con.player.y, con.player.z, PLAYERS_SOURCE, 0.8f32, pitch)
+            self.play_holder_as(d, c["disabled_sound"].copy(), con.player.x, con.player.y, con.player.z, PLAYERS_SOURCE, 0.8f32, pitch, -1)
             self.send_level_events_with(d, mut con)
         }
     }
 
     // `BlocksAttacks.onBlocked` for the player of the blocking `blocks` (CAL-214): its
     // `block_sound` heard from them, 1 loud, at a pitch from 0.8 to 1.2 drawn from the level's
-    // random.
+    // random, sent as its holder's written, `play_holder_as` (CAL-1068).
     fn blocked_sound(mut self, con: mut Connection, blocking: Tag) {
         let Tag.Compound(c) = blocking else return
         if not c.contains("block_sound") {
             return
         }
         let d = con.player.dim
-        let sound = sound_named(c["block_sound"].copy())
         let pitch = 0.8f32 + self.levels[d].next_float() * 0.4f32
-        self.levels[d].play_sound_from_source(sound, con.player.x, con.player.y, con.player.z, PLAYERS_SOURCE, 1.0f32, pitch)
+        self.play_holder_as(d, c["block_sound"].copy(), con.player.x, con.player.y, con.player.z, PLAYERS_SOURCE, 1.0f32, pitch, -1)
         self.send_level_events_with(d, mut con)
     }
 
@@ -94583,16 +94608,6 @@ fn player_push(con: mut Connection, xa: f64, ya: f64, za: f64) {
         con.player.vy = con.player.vy + ya
         con.player.vz = con.player.vz + za
         con.player.needs_sync = true
-    }
-}
-
-// The sound a component names, `SoundEvent.CODEC`: an ID, or one's `sound_id`, without
-// `minecraft:` (CAL-214).
-fn sound_named(t: Tag) -> String {
-    return match t {
-        Tag.Str(s) => plain_sound(s.copy()),
-        Tag.Compound(m) => if m.contains("sound_id") { match m["sound_id"] { Tag.Str(s) => plain_sound(s.copy()), _ => String() } } else { String() },
-        _ => String(),
     }
 }
 
