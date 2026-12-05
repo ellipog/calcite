@@ -23,9 +23,11 @@ module server.sending
 
 import protocol.codec.{Encoder}
 import protocol.wire.{Writer}
+import server.contain.{CODEC_MARKER}
 import server.link.{Link}
 import std.net.{Conn, Waker}
 import std.pool.{workers}
+import std.panic.{Panic, isolate_owned}
 import std.thread.{Task}
 
 /// The most bytes of packets a flush encodes on the tick thread. Encrypting takes about 7 ns a
@@ -87,6 +89,9 @@ pub struct Outbox {
     // Whether what's queued is to be encoded here and written at its next dispatch, not
     // handed to a codec thread (CAL-227).
     now: bool = false
+    /// A panic as its packets were encoded, which lost its encoder, so the connection's closed
+    /// with nothing more sent, for the server to take (CAL-1046).
+    pub panicked: Panic? = none
 }
 
 impl Outbox {
@@ -200,13 +205,17 @@ struct Batch {
     encoder: Encoder
     steps: Deque<Step>
     size: usize
+    // Whether `--contain-test codec` is on (CAL-1046).
+    test: bool = false
 }
 
 /// A batch a codec thread encoded: its connection's encoder, the bytes to send, why any packet
 /// couldn't be, the shared packets it compressed, and how many bytes of packets it had.
 pub struct Encoded {
     pub conn: Conn
-    encoder: Encoder
+    // None where it panicked, with the panic (CAL-1046).
+    encoder: Encoder?
+    panic: Panic? = none
     bytes: List<u8>
     problems: List<String>
     compressed: List<Compressed>
@@ -229,13 +238,15 @@ impl Task for CodecThread {
         while let first = jobs.wait() {
             var job: Batch? = some(first)
             while let b = job.take() {
-                var encoder = b.encoder
-                var steps = b.steps
-                var problems = List<String>()
-                var compressed = List<Compressed>()
-                let bytes = encode(mut encoder, mut steps, mut problems, mut compressed)
-                done.send(Encoded { conn: b.conn, encoder: encoder, bytes: bytes, problems: problems, compressed: compressed, size: b.size })
-                if b.size > INLINE_BYTES {
+                let conn = b.conn
+                let size = b.size
+                // A panic is contained, and the connection, whose encoder it lost, closed
+                // (CAL-1046).
+                match isolate_owned(b, encode_batch) {
+                    ok(e) => done.send(e),
+                    err(p) => done.send(Encoded { conn: conn, encoder: none, bytes: List<u8>(), problems: List<String>(), compressed: List<Compressed>(), size: size, panic: some(p) }),
+                }
+                if size > INLINE_BYTES {
                     self.waker.wake()
                 }
                 job = jobs.next()
@@ -245,14 +256,28 @@ impl Task for CodecThread {
     }
 }
 
+// A batch encoded, for `isolate_owned` (CAL-1046).
+fn encode_batch(b: own Batch) -> Encoded {
+    let Batch { conn: conn, encoder: given, steps: taken, size: size, test: test } = b
+    var encoder = given
+    var steps = taken
+    var problems = List<String>()
+    var compressed = List<Compressed>()
+    let bytes = encode(mut encoder, mut steps, mut problems, mut compressed, test)
+    return Encoded { conn: conn, encoder: some(encoder), bytes: bytes, problems: problems, compressed: compressed, size: size }
+}
+
 // The steps, taken in order, as the bytes to send through `encoder`. A packet that can't be
 // sent, such as one too big, is left out, with why in `problems`. The shared packets compressed
 // on the way go in `compressed`.
-fn encode(encoder: mut Encoder, steps: mut Deque<Step>, problems: mut List<String>, compressed: mut List<Compressed>) -> List<u8> {
+fn encode(encoder: mut Encoder, steps: mut Deque<Step>, problems: mut List<String>, compressed: mut List<Compressed>, test: bool) -> List<u8> {
     var w = Writer.new()
     while let s = steps.pop_first() {
         match s {
             Step.Packet(body) => {
+                if test and has_marker(body) {
+                    panic("--contain-test: a packet panics as it's encoded")
+                }
                 match encoder.encode(body) {
                     ok(bytes) => w.raw(bytes),
                     err(message) => problems.push(message),
@@ -316,6 +341,8 @@ pub struct Sending {
     big_bytes: usize = 0
     // The shared packets compressed since they were last taken.
     compressed: List<Compressed>
+    /// Whether `--contain-test codec` is on, for the crash rig (CAL-1046).
+    pub contain_test: bool = false
 }
 
 impl Sending {
@@ -351,7 +378,7 @@ impl Sending {
                 let size = out.bytes
                 out.bytes = 0
                 out.largest = 0
-                let batch = Batch { conn: conn, encoder: encoder, steps: steps, size: size }
+                let batch = Batch { conn: conn, encoder: encoder, steps: steps, size: size, test: self.contain_test }
                 if size <= SMALL_BATCH {
                     self.to_small.send(batch)
                 } else {
@@ -362,9 +389,32 @@ impl Sending {
                 self.batches_away += 1
                 return
             }
-            var encoder = out.encoder.take()!
-            let bytes = encode(mut encoder, mut out.steps, mut problems, mut self.compressed)
-            out.encoder = some(encoder)
+            var steps = Deque<Step>()
+            while let s = out.steps.pop_first() {
+                steps.push_last(s)
+            }
+            let batch = Batch { conn: conn, encoder: out.encoder.take()!, steps: steps, size: out.bytes, test: self.contain_test }
+            // A panic is contained, and the connection, whose encoder it lost, closed
+            // (CAL-1046).
+            let e = match isolate_owned(batch, encode_batch) {
+                ok(e) => e,
+                err(p) => {
+                    out.panicked = some(p)
+                    out.bytes = 0
+                    out.largest = 0
+                    out.ended = true
+                    link.close(conn)
+                    return
+                },
+            }
+            let Encoded { encoder: encoder, bytes: bytes, problems: found, compressed: made, .. } = e
+            for p in found {
+                problems.push(p.copy())
+            }
+            for c in made {
+                self.compressed.push(c.copy())
+            }
+            out.encoder = encoder
             out.bytes = 0
             out.largest = 0
             out.now = false
@@ -463,9 +513,37 @@ impl Sending {
 /// back, but leaves what it queued meanwhile for its next flush, as a tick holds flushing till its
 /// chunks go while vanilla's network threads send what they've encoded (D576).
 pub fn written(e: own Encoded, out: mut Outbox, problems: mut List<String>, link: Link) {
+    // One that panicked lost its encoder, so its connection's closed (CAL-1046).
+    if e.encoder == none {
+        out.panicked = e.panic
+        out.ended = true
+        link.close(e.conn)
+        return
+    }
     link.write(e.conn, e.bytes)
     for p in e.problems {
         problems.push(p.copy())
     }
-    out.encoder = some(e.encoder)
+    out.encoder = e.encoder
+}
+
+// Whether `body` has `--contain-test codec`'s marker in it (CAL-1046).
+fn has_marker(body: List<u8>) -> bool {
+    let marker = CODEC_MARKER.to_bytes()
+    if body.len() < marker.len() {
+        return false
+    }
+    for i in 0..body.len() - marker.len() + 1 {
+        var all = true
+        for j in 0..marker.len() {
+            if body[i + j] != marker[j] {
+                all = false
+                break
+            }
+        }
+        if all {
+            return true
+        }
+    }
+    return false
 }

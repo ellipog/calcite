@@ -314,6 +314,21 @@ Players are disconnected by the crash and can join again as soon as the server i
 
 The world is as the server last saved it: see [What a crash loses](#what-a-crash-loses).
 
+### Panics that don't crash it
+
+Some panics fail only the one thing they were in, and the server goes on. That's where the code that panicked can't have changed anything else:
+
+| Where | What happens |
+| --- | --- |
+| Reading a chunk from its region file | The chunk's bytes are copied to `debug/quarantine/<dimension>/<x>.<z>.chunk` and kept in the region file: it's generated in their place but never saved over while the server runs. Vanilla saves the generated chunk over a chunk it can't read. |
+| Encoding a chunk to save it | It isn't saved this time, and is saved again at the next save |
+| Generating a chunk | Small jobs are tried once more. Otherwise the chunks the job had are air and aren't saved, so the next start generates them again |
+| Reading a player's packet | That player is disconnected with `Internal Exception` |
+| Encoding packets for a player | That player's connection is closed |
+| Parsing a command | The sender gets "An unexpected error occurred while trying to execute that command" |
+
+Each writes a report to `crash-reports/contained-<time>-<where>.txt`, or for a chunk to `debug/`, and logs where it is. More than 20 of them in a minute in one place is a crash. A panic anywhere else, light among them, is a crash.
+
 ### Crash loops
 
 If the server crashes `crash-loop-limit` times within `crash-loop-minutes`, 3 in 10 by default, the supervisor stops starting it. It keeps running instead of ending, so a container or a service manager doesn't restart it in a loop. It:

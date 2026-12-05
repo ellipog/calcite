@@ -45,16 +45,18 @@ import nbt.tag.{Tag}
 import pack.data.{Data}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
-import server.crash.{Category, CrashReport, ReportKind, chunk_file}
+import server.contain.{Budget, ContainTest, Site, contained_report, panic_exception}
+import server.crash.{Category, CrashReport, ReportKind, chunk_file, sanitize_name}
 import server.log.{Entry}
 import std.net.{Waker}
 import std.pool.{workers}
-import std.fs.{separator, write}
+import std.fs.{make_dir_all, separator, write}
+import std.panic.{Panic, isolate, isolate_owned}
 import std.thread.{Task}
 import std.memory.{trim}
 import std.time.{Instant, Timestamp}
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, Upgrade, this_version, written_whole}
-import storage.region.{Compression, ReadError, Stored, encode}
+import storage.region.{Compression, External, ReadError, Stored, encode}
 import storage.regions.{ChunkRead, RegionStorage, unpack_root}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{CollisionStates}
@@ -64,7 +66,7 @@ import world.spawn.{spawn_in}
 import world.variants.{MobFacts}
 import registry.registries.{Registries}
 import worldgen.blending.{OldChunk, old_chunk_of}
-import worldgen.generator.{GenSetup, GenTime, Job, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_parts, parked_data, setup_data, started_data}
+import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_parts, parked_data, setup_data, started_data}
 import worldgen.locate.{Nearest, Reach, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange}
@@ -134,6 +136,8 @@ pub struct ChunkContext {
     /// Where a chunk that can't be read or saved gets a report in `debug/`, as
     /// `storeChunkIoError` writes one, or none, as a replay or a test writes none (CAL-507).
     pub io_report: IoReport? = none
+    /// What `--contain-test` panics inside, for the crash rig (CAL-1046).
+    pub contain_test: ContainTest = ContainTest {}
     /// The dimension, none for the Overworld, and its generator's name for the data fixer,
     /// `minecraft:noise` or `minecraft:flat`, which a chunk saved by an older game is upgraded
     /// with.
@@ -308,6 +312,11 @@ pub enum Done {
     /// The chunk the server holds decorated and no further as a decoration beside it changed it,
     /// which takes the place of what it holds (CAL-901).
     Redecorated(ChunkPos, SavedChunk)
+    /// What a worker logged as a panic was contained, where nothing else carries it (CAL-1046).
+    Logged(Entry)
+    /// The chunk the server handed to be saved, which panicked as it was encoded, so it wasn't
+    /// (CAL-1046).
+    NotSaved(ChunkPos)
 }
 
 /// A chunk read for `STRUCTURE_STARTS` or `EMPTY`, as vanilla's `ProtoChunk` is read from its
@@ -905,6 +914,10 @@ enum Ask {
     /// A chunk read for a status before `FULL`, with its starts made where it's to have them and
     /// hasn't (CAL-526).
     Proto(ChunkPos, bool)
+    /// A chunk never to be written while the server runs: one that panicked as it was read, whose
+    /// bytes are kept, or one whose generation panicked, which is made again at the next start
+    /// (CAL-1046).
+    Hold(ChunkPos)
 }
 
 // What a chunk worker is handed: a chunk the IO thread read, with what it logged, or a chunk to
@@ -965,6 +978,8 @@ struct IoState {
     closed: bool = false
     // The flushes waiting for the chunks being encoded (CAL-909).
     flushes: List<Sender<bool>> = List<Sender<bool>>()
+    // The chunks never written while the server runs, `Ask.Hold` (CAL-1046).
+    kept: Set<i64> = Set<i64>()
 }
 
 impl Task for IoThread {
@@ -1090,6 +1105,7 @@ impl Task for IoThread {
                         s.read_proto(pos, starts)
                     }
                 },
+                Ask.Hold(pos) => s.hold(pos),
             }
         }
     }
@@ -1104,6 +1120,13 @@ impl IoState {
             return
         }
         let key = chunk_key(pos.x, pos.z)
+        // One held isn't written, but the generator's told it is, so it lets go of it as of one
+        // written, and makes it again, or reads what's on the disk, if it's asked for again
+        // (CAL-1046).
+        if self.kept.contains(key) {
+            self.gen.send(GenIn.Written([key], List<Entry>()))
+            return
+        }
         if self.pending.contains(key) {
             for i in 0..self.writes.len() {
                 if self.writes[i].0.x == pos.x and self.writes[i].0.z == pos.z {
@@ -1116,6 +1139,24 @@ impl IoState {
         self.writes.push((pos, bytes))
         if self.writes.len() >= WRITE_BATCH {
             self.write_out()
+        }
+    }
+
+    // Never writes the chunk at `pos` again while the server runs, nor what's waiting to be
+    // written of it (CAL-1046).
+    fn hold(mut self, pos: ChunkPos) {
+        let key = chunk_key(pos.x, pos.z)
+        self.kept.insert(key)
+        if self.pending.contains(key) {
+            var left = List<(ChunkPos, List<u8>?)>()
+            while let w = self.writes.pop() {
+                if w.0.x != pos.x or w.0.z != pos.z {
+                    left.push(w)
+                }
+            }
+            left.reverse()
+            self.writes = left
+            self.pending.remove(key)
         }
     }
 
@@ -1335,16 +1376,49 @@ impl Task for ChunkWorker {
         var generate = self.generate
         var to_io = self.to_io
         var states: LightStates? = none
+        // What's read and encoded panics alone (CAL-1046).
+        var decodes = Budget.new(Site.ChunkDecode)
+        var encodes = Budget.new(Site.ChunkEncode)
+        // The context, shared with the jobs isolated with what they own.
+        let shared = Shared(self.context)
         while let w = work.wait() {
             match w {
-                Work.Save(pos, whole, light) => to_io.send(Ask.Saved(pos, saved_bytes(self.context, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy()))),
-                Work.Park(pos, parked) => to_io.send(Ask.Saved(pos, encoded(self.context, parked_data(self.context.format, self.context.table, parked)))),
-                Work.ParkStarts(pos, structures) => to_io.send(Ask.Saved(pos, encoded(self.context, started_data(self.context.format, self.context.table, pos.x, pos.z, self.context.min_section, self.context.sections, structures)))),
-                Work.ParkBiomes(pos, biomes, structures) => to_io.send(Ask.Saved(pos, encoded(self.context, biomes_data(self.context.format, self.context.table, pos.x, pos.z, self.context.min_section, self.context.sections, biomes, structures)))),
+                Work.Save(pos, whole, light) => {
+                    let bytes = match isolate_owned(SaveJob { context: shared.copy(), pos: pos, whole: whole, light: light }, saved_job) {
+                        ok(b) => b,
+                        err(p) => not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker),
+                    }
+                    to_io.send(Ask.Saved(pos, bytes))
+                },
+                Work.Park(pos, parked) => {
+                    let bytes = match isolate_owned(ParkJob { context: shared.copy(), pos: pos, parked: parked }, parked_job) {
+                        ok(b) => b,
+                        err(p) => not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker),
+                    }
+                    to_io.send(Ask.Saved(pos, bytes))
+                },
+                Work.ParkStarts(pos, structures) => {
+                    let bytes = match isolate(|| encoded(shared.value, started_data(shared.value.format, shared.value.table, pos.x, pos.z, shared.value.min_section, shared.value.sections, structures.copy()))) {
+                        ok(b) => b,
+                        err(p) => not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker),
+                    }
+                    to_io.send(Ask.Saved(pos, bytes))
+                },
+                Work.ParkBiomes(pos, biomes, structures) => {
+                    let bytes = match isolate(|| encoded(shared.value, biomes_data(shared.value.format, shared.value.table, pos.x, pos.z, shared.value.min_section, shared.value.sections, biomes.copy(), structures.copy()))) {
+                        ok(b) => b,
+                        err(p) => not_encoded(shared.value, pos, p, mut encodes, mut done, self.waker),
+                    }
+                    to_io.send(Ask.Saved(pos, bytes))
+                },
                 Work.Proto(pos, io, read, starts) => {
-                    var lines = List<Entry>()
                     let made = states.take() ?? LightStates.new()
-                    var p = proto_of(pos, read, self.context, made, mut lines)
+                    let (got, logged) = match isolate(|| proto_read(pos, read, shared.value, made)) {
+                        ok(r) => r,
+                        err(p) => (Proto(), quarantined(shared.value, pos, read, p, mut decodes, mut to_io)),
+                    }
+                    let lines = logged
+                    var p = got
                     states = some(made)
                     // Its starts, where it's to have them and has none saved, the generator's.
                     if starts and not p.started {
@@ -1362,15 +1436,28 @@ impl Task for ChunkWorker {
                 Work.Peek(pos, stored) => {
                     if let held = generate.take() {
                         var g = held
-                        let (saved, starts, old) = saved_of(self.context, pos, stored)
+                        let (saved, starts, old) = match isolate(|| peeked(shared.value, pos, stored)) {
+                            ok(r) => r,
+                            err(p) => {
+                                // What a look logs isn't logged, but this is.
+                                for e in quarantined(shared.value, pos, ChunkRead.Stored(stored.copy()), p, mut decodes, mut to_io) {
+                                    done.send(Done.Logged(e.copy()))
+                                }
+                                self.waker.wake()
+                                (Saved.Nothing, none, none)
+                            },
+                        }
                         g.send(GenIn.Peeked(pos.x, pos.z, saved, starts, some(stored), old))
                         generate = some(g)
                     }
                 },
                 Work.Read(pos, io, read) => {
-                    var lines = List<Entry>()
                     let made = states.take() ?? LightStates.new()
-                    let loaded = prepare(pos, read, self.context, made, mut lines)
+                    let (loaded, logged) = match isolate(|| prepared(pos, read, shared.value, made)) {
+                        ok(r) => r,
+                        err(p) => (Loaded.Generate, quarantined(shared.value, pos, read, p, mut decodes, mut to_io)),
+                    }
+                    let lines = logged
                     states = some(made)
                     var handed = false
                     var back = loaded
@@ -1404,6 +1491,143 @@ impl Task for ChunkWorker {
             }
         }
     }
+}
+
+// What a chunk worker reads and encodes, in `isolate` (CAL-1046): each a function of what it's
+// given alone, which panics where `--contain-test` says.
+
+// `prepare`, with what it logged.
+fn prepared(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: LightStates) -> (Loaded, List<Entry>) {
+    if let ChunkRead.Stored(_) = read {
+        decode_test(context, pos)
+    }
+    var lines = List<Entry>()
+    let loaded = prepare(pos, read, context, light, mut lines)
+    return (loaded, lines)
+}
+
+// `proto_of`, with what it logged.
+fn proto_read(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: LightStates) -> (Proto, List<Entry>) {
+    if let ChunkRead.Stored(_) = read {
+        decode_test(context, pos)
+    }
+    var lines = List<Entry>()
+    let p = proto_of(pos, read, context, light, mut lines)
+    return (p, lines)
+}
+
+// `saved_of`.
+fn peeked(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved, Tag?, OldChunk?) {
+    decode_test(context, pos)
+    return saved_of(context, pos, stored)
+}
+
+fn decode_test(context: ChunkContext, pos: ChunkPos) {
+    if ContainTest.is(context.contain_test.decode, pos.x, pos.z) {
+        panic("--contain-test: chunk [{pos.x}, {pos.z}] panics as it's read")
+    }
+}
+
+fn encode_test(context: ChunkContext, pos: ChunkPos) {
+    if ContainTest.is(context.contain_test.encode, pos.x, pos.z) {
+        panic("--contain-test: chunk [{pos.x}, {pos.z}] panics as it's encoded")
+    }
+}
+
+// A chunk to encode as the server saves it whole, for `isolate_owned`.
+struct SaveJob {
+    context: Shared<ChunkContext>
+    pos: ChunkPos
+    whole: Whole
+    light: LightData?
+}
+
+fn saved_job(job: own SaveJob) -> List<u8>? {
+    let SaveJob { context: shared, pos: pos, whole: whole, light: light } = job
+    encode_test(shared.value, pos)
+    return saved_bytes(shared.value, pos, whole.chunk.value, whole.unpacked_rest(), light, whole.light_on, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy())
+}
+
+// A chunk the generator let go of part-way, to encode, for `isolate_owned`.
+struct ParkJob {
+    context: Shared<ChunkContext>
+    pos: ChunkPos
+    parked: Parked
+}
+
+fn parked_job(job: own ParkJob) -> List<u8>? {
+    let ParkJob { context: shared, pos: pos, parked: parked } = job
+    encode_test(shared.value, pos)
+    return encoded(shared.value, parked_data(shared.value.format, shared.value.table, parked))
+}
+
+// What a chunk that panicked as it was encoded comes to (CAL-1046): it isn't saved this time, as
+// one that can't be encoded isn't (D258), and the server's told, so one it still holds is saved
+// at its next save. Its report is vanilla's chunk IO report, in `debug/`.
+fn not_encoded(context: ChunkContext, pos: ChunkPos, p: Panic, budget: mut Budget, done: mut Sender<Done>, waker: Waker) -> List<u8>? {
+    budget.spend(p)
+    var lines = List<Entry>()
+    lines.push(Entry.error("Failed to save chunk {pos.x},{pos.z}"))
+    report_chunk_io(context.io_report, "Chunk save failure", panic_exception(p), [contained_category(p)], pos, mut lines)
+    lines.push(Entry.warn("Chunk {at(pos)} panicked as it was encoded, so it isn't saved this time: {p.message}"))
+    for e in lines {
+        done.send(Done.Logged(e.copy().on(String("Worker-Main"))))
+    }
+    done.send(Done.NotSaved(pos))
+    waker.wake()
+    return none
+}
+
+// What a chunk that panicked as it was read comes to (CAL-1046), deliberately unlike vanilla,
+// which generates one in its place and saves it over what couldn't be read: its bytes are copied
+// to `debug/quarantine/<dimension>/<x>.<z>.chunk`, as its region file holds them, its length, its
+// compression and its NBT compressed, with its own file's beside it as `<x>.<z>.mcc`; the IO
+// thread is told never to write it while the server runs, so its bytes stay in the region file;
+// and a generated chunk is served in its place. What it logs, with vanilla's chunk IO report in
+// `debug/`.
+fn quarantined(context: ChunkContext, pos: ChunkPos, read: ChunkRead, p: Panic, budget: mut Budget, to_io: mut Sender<Ask>) -> List<Entry> {
+    budget.spend(p)
+    to_io.send(Ask.Hold(pos))
+    var lines = List<Entry>()
+    lines.push(failed_load(pos))
+    report_chunk_io(context.io_report, "Chunk load failure", panic_exception(p), [contained_category(p)], pos, mut lines)
+    let dimension = sanitize_name(context.dimension.copy() ?? String("minecraft:overworld"))
+    let folder = "debug{separator()}quarantine{separator()}{dimension}"
+    var kept: String? = none
+    if let ChunkRead.Stored(stored) = read {
+        match make_dir_all(folder.copy()) {
+            ok => {
+                let path = "{folder}{separator()}{pos.x}.{pos.z}.chunk"
+                match write(path.copy(), stored.sectors.copy()) {
+                    ok => kept = some(path),
+                    err(_) => {},
+                }
+                if let External.Bytes(b) = stored.external {
+                    match write("{folder}{separator()}{pos.x}.{pos.z}.mcc", b.copy()) {
+                        ok => {},
+                        err(_) => {},
+                    }
+                }
+            },
+            err(_) => {},
+        }
+    }
+    let copied = match kept {
+        some(path) => "its bytes are copied to {path}",
+        none => String("its bytes couldn't be copied"),
+    }
+    lines.push(Entry.error("Chunk {at(pos)} panicked as it was read: {p.message}. It's generated in its place and won't be saved over while the server runs, so its bytes stay in its region file; {copied}").on(String("Worker-Main")))
+    return lines
+}
+
+// The category a chunk IO report on a contained panic adds: where it panicked and what the thread
+// was doing.
+fn contained_category(p: Panic) -> Category {
+    var details: List<(String, String)> = [(String("Thread"), p.thread.copy()), (String("Location"), p.location.copy())]
+    for f in p.context {
+        details.push((String("While"), "{f}"))
+    }
+    return Category { title: String("Contained panic"), details: details }
 }
 
 /// What's saved of the chunk at `pos`, read from its region file, for the generator's thread to
@@ -1558,6 +1782,9 @@ enum GenIn {
     Spawn
     // A worker's done the jobs of a task, having handed back what each made.
     Free
+    // What a job that panicked logged, and the chunks it left wrong, which the IO thread is
+    // told never to write (CAL-1046).
+    Failed(List<(i32, i32)>, List<Entry>)
     // What's saved of a chunk the scheduler asked to look at, with what was read of it, or none
     // where it's full and not yet written, for the server to record (CAL-114), and which chunks
     // a region's file has, by `chunk_key` of the region, for those looks (D334).
@@ -1697,6 +1924,8 @@ impl Task for GenWorker {
         // was made (CAL-880).
         var retags_in: usize = 0
         let light = LightStates.new()
+        // A job's panic is contained (CAL-1046).
+        var budget = Budget.new(Site.ChunkGen)
         loop {
             var next: GenGiven? = none
             if held == none {
@@ -1775,13 +2004,23 @@ impl Task for GenWorker {
                         // How long it takes is only told, for `--stage-times`: nothing made
                         // depends on it.
                         let began = unsafe { Instant.now() }
-                        let made = w.run(job)
-                        let finished = match made {
+                        // Run with the copy it changes, which a panic leaves as it was, so the
+                        // job's tried again with a new copy, where it's small enough to have been
+                        // copied, and otherwise handed back as one that went wrong, its chunks
+                        // never saved (CAL-1046).
+                        let kind = job.kind()
+                        let again = job.retry_copy()
+                        let (kept, result) = match isolate_owned(GenRun { worker: w, job: job, test: context.contain_test, attempt: 0 }, run_job) {
+                            ok(back) => back,
+                            err(p) => recovered(p, kind, again, changes.value.base.copy() ?? worker.copy(), changes.value, context.contain_test, mut budget, mut out),
+                        }
+                        w = kept
+                        let finished = match result {
                             Made.Finished(_, _, _, _, _) => true,
                             _ => false,
                         }
                         if finished {
-                            match made {
+                            match result {
                                 Made.Finished(x, z, chunk, rest, lines) => {
                                     var saved = generated(chunk, rest, light, context.sections)
                                     saved.spawn_due = w.mob_generation and not saved.upgrading
@@ -1791,7 +2030,7 @@ impl Task for GenWorker {
                                 _ => {},
                             }
                         } else {
-                            out.send(GenIn.Made(epoch, made, unsafe { Instant.now() }.nanos_since(began)))
+                            out.send(GenIn.Made(epoch, result, unsafe { Instant.now() }.nanos_since(began)))
                         }
                     }
                     out.send(GenIn.Free)
@@ -1799,6 +2038,72 @@ impl Task for GenWorker {
             }
             held = some(w)
         }
+    }
+}
+
+// A generation job and the worker's copy it runs on, for `isolate_owned` (CAL-1046), with what
+// `--contain-test` panics on and which try it is.
+struct GenRun {
+    worker: Worker
+    job: Job
+    test: ContainTest
+    attempt: u32
+}
+
+fn run_job(r: own GenRun) -> (Worker, Made) {
+    let GenRun { worker: given, job: job, test: test, attempt: attempt } = r
+    let hit = match job.kind() {
+        JobKind.Terrain(x, z) => attempt == 0 and ContainTest.is(test.gen_once, x, z),
+        JobKind.Decorate(x, z) => ContainTest.is(test.gen, x, z),
+        _ => false,
+    }
+    if hit {
+        panic("--contain-test: {job.kind().describe()} panics, try {attempt + 1}")
+    }
+    var w = given
+    let made = w.run(job)
+    return (w, made)
+}
+
+// What a job of `kind` that panicked with `p` comes to, on a new copy of the worker, `base`'s, as
+// `changes` have it (CAL-1046): tried again, once, where it was copied to be, `again`, and
+// otherwise, or if that panics too, what one that went wrong makes, whose chunks the IO thread
+// is told never to write. Each panic is reported.
+fn recovered(p: Panic, kind: JobKind, again: own Job?, base: Shared<Worker>, changes: TemplateChanges, test: ContainTest, budget: mut Budget, out: mut Sender<GenIn>) -> (Worker, Made) {
+    budget.spend(p)
+    let lines = contained_report(Site.ChunkGen, p, [(String("Job"), kind.describe()), (String("Try"), String("1"))], String("Worker-Main"))
+    var fresh = base.value.copy()
+    caught_up(mut fresh, changes)
+    if let retry = again {
+        out.send(GenIn.Failed(List<(i32, i32)>(), lines))
+        match isolate_owned(GenRun { worker: fresh, job: retry, test: test, attempt: 1 }, run_job) {
+            ok(back) => return back,
+            err(second) => {
+                budget.spend(second)
+                let more = contained_report(Site.ChunkGen, second, [(String("Job"), kind.describe()), (String("Try"), String("2"))], String("Worker-Main"))
+                var last = base.value.copy()
+                caught_up(mut last, changes)
+                out.send(GenIn.Failed(kind.chunks(), more))
+                let made = last.failed(kind, second.message.copy())
+                return (last, made)
+            },
+        }
+    }
+    out.send(GenIn.Failed(kind.chunks(), lines))
+    let made = fresh.failed(kind, p.message.copy())
+    return (fresh, made)
+}
+
+// Has a new copy of the generator's worker take in what's changed of the templates since it was
+// made, as a held copy has, after a job panicked on the one before (CAL-1046).
+fn caught_up(w: mut Worker, changes: TemplateChanges) {
+    if changes.reloads != 0 {
+        if let data = changes.data {
+            w.templates_reloaded(data.copy(), changes.reloads)
+        }
+    }
+    for (id, t) in changes.saved {
+        w.template_saved(id.copy(), t.copy())
     }
 }
 
@@ -2300,6 +2605,14 @@ impl GenOut {
                 s.spawn = some(SpawnFind { x: x, z: z, offsets: spiral(), at: 0, asked: false })
             },
             GenIn.Free => s.tasks_out -= 1,
+            GenIn.Failed(chunks, lines) => {
+                for e in lines {
+                    s.lines.push(e.copy())
+                }
+                for (x, z) in chunks {
+                    s.to_io.send(Ask.Hold(ChunkPos { x: x, z: z }))
+                }
+            },
             GenIn.Peeked(x, z, saved, starts, read, old) => {
                 // A replay's generator finds what the first look did (CAL-114).
                 if s.record_looks and not s.looked.contains(chunk_key(x, z)) {
@@ -3368,6 +3681,8 @@ impl ChunkJobs {
                 Done.Look(_, _) => {},
                 Done.Decorated(_, _) => {},
                 Done.Redecorated(_, _) => {},
+                Done.Logged(_) => {},
+                Done.NotSaved(_) => {},
                 Done.Blended(_, _) => {},
                 Done.Proto(_, _, _, _, _) => self.chunks_away -= 1,
             }

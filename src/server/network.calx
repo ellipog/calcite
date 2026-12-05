@@ -70,6 +70,7 @@ import server.access.{Access, Ban, Change as ListChange, NameLookup, Named, Refu
 import server.users.{UserCache}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
+import server.contain.{Budget, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
 import server.chunks.{ChunkSender, Spiral, chunks_held, column}
 import server.commands.{RestartAsk, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
 import server.configuration.{Configuration, strip_color, update_tags}
@@ -99,6 +100,7 @@ import std.bytes.{hex as bytes_hex}
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.thread
+import std.panic.{Panic, isolate, isolate_owned}
 import std.time.{Instant, Timestamp}
 import std.panic.{pop_context, push_context_values}
 import storage.entities.{EntityChunk, logger as entity_logger, write_entities}
@@ -2777,6 +2779,10 @@ struct Check {
 /// Every connection the server accepted, on a `Net` that may hold other connections too, such
 /// as a test's client, through a link that may record what comes in or replay it.
 pub struct Network {
+    // The panics contained as packets were read, and commands parsed, in the last minute (CAL-1046).
+    packet_panics: Budget = Budget { site: Site.PacketDecode }
+    parse_panics: Budget = Budget { site: Site.CommandParse }
+    codec_panics: Budget = Budget { site: Site.PacketEncode }
     link: Link
     connections: List<Connection?>
     status: StatusInfo
@@ -4168,6 +4174,8 @@ impl Network {
             levels.push(level)
         }
         var network = Network { link: link, connections: List<Connection?>(), transformers: Transformers.new(), status: status, settings: settings, lang: lang, services: services, status_json: String(), status_due: 0, key: none, public_key: List<u8>(), coming: keys, checks: List<Check>(), authenticators: 0, session: none, configuration: configuration, world: given, levels: levels, spiral: Spiral(), entity_ids: 0, ticks: 0, clock: Timestamp { unix_ms: 0 }, logs: List<Entry>(), sending: Sending.new(), to_flush: List<Conn>(), last_logins: Map<String, u64>(), access: Access.empty(false), users: UserCache.empty(), halted: false, respawn: Spawn { dimension: overworld(), pos: BlockPos { x: 0, y: SURFACE_Y, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, effective_respawn: Spawn { dimension: overworld(), pos: BlockPos { x: 0, y: SURFACE_Y, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 } }
+        // Encoding panics on its marker with `--contain-test codec` (CAL-1046).
+        network.sending.contain_test = network.world.settings.contain_test.codec
         network.rebuild_status()
         return network
     }
@@ -12425,18 +12433,20 @@ impl Network {
         con.last_received = (phase_state(con.phase), r.peek_varint() ?? -1)
         match con.phase {
             Phase.Handshake => {
-                let intention = match HandshakeIn.read(mut r) {
-                    ok(HandshakeIn.Intention(p)) => p,
-                    err(_) => return false,
+                let decoded = match isolate_owned(r, decode_handshake) {
+                    ok(d) => d,
+                    err(p) => return self.packet_panicked(mut con, p),
                 }
+                let HandshakeIn.Intention(intention) = decoded.got else return false
                 con.received += 1
                 return self.intention(mut con, intention, now)
             },
             Phase.Status => {
-                let p = match StatusIn.read(mut r) {
-                    ok(p) => p,
-                    err(_) => return false,
+                let decoded = match isolate_owned(r, decode_status) {
+                    ok(d) => d,
+                    err(p) => return self.packet_panicked(mut con, p),
                 }
+                let p = decoded.got else return false
                 con.received += 1
                 match p {
                     StatusIn.StatusRequest(_) => {
@@ -12455,23 +12465,27 @@ impl Network {
                 }
             },
             Phase.Login => {
-                let p = match LoginIn.read(mut r) {
-                    ok(p) => p,
-                    err(e) => {
-                        self.fault(mut con, decode_exception(e.message))
-                        return false
-                    },
+                let decoded = match isolate_owned(r, decode_login) {
+                    ok(d) => d,
+                    err(p) => return self.packet_panicked(mut con, p),
+                }
+                let Decoded { got: got, error: why } = decoded
+                let p = got else {
+                    self.fault(mut con, decode_exception(why))
+                    return false
                 }
                 con.received += 1
                 return self.login_packet(mut con, p, now)
             },
             Phase.Configuration => {
-                let p = match ConfigurationIn.read(mut r) {
-                    ok(p) => p,
-                    err(e) => {
-                        self.fault(mut con, decode_exception(e.message))
-                        return false
-                    },
+                let decoded = match isolate_owned(r, decode_configuration) {
+                    ok(d) => d,
+                    err(p) => return self.packet_panicked(mut con, p),
+                }
+                let Decoded { got: got, error: why } = decoded
+                let p = got else {
+                    self.fault(mut con, decode_exception(why))
+                    return false
                 }
                 con.received += 1
                 if not on_server_thread_configuration(p) {
@@ -12500,12 +12514,14 @@ impl Network {
                     con.received += 1
                     return true
                 }
-                let p = match PlayIn.read(mut r) {
-                    ok(p) => p,
-                    err(e) => {
-                        self.fault(mut con, decode_exception(e.message))
-                        return false
-                    },
+                let decoded = match isolate_owned(PlayBytes { reader: r, test: self.world.settings.contain_test.packet }, decode_play) {
+                    ok(d) => d,
+                    err(p) => return self.packet_panicked(mut con, p),
+                }
+                let Decoded { got: got, error: why } = decoded
+                let p = got else {
+                    self.fault(mut con, decode_exception(why))
+                    return false
                 }
                 con.received += 1
                 if not on_server_thread_play(p) {
@@ -64422,7 +64438,18 @@ impl Network {
         let set = self.commands.take() else return Suggestions { start: 0, end: 0, list: [] }
         let units = units_of(command)
         let at: usize = if not units.is_empty() and units[0] == '/' { 1 } else { 0 }
-        let p = parse_from(set.tree, command.copy(), at, level, set.types)
+        // A panic as it's parsed is contained, and suggests nothing (CAL-1046).
+        let p = match isolate(|| parse_from(set.tree, command.copy(), at, level, set.types)) {
+            ok(p) => p,
+            err(e) => {
+                self.commands = some(set)
+                self.parse_panics.spend(e)
+                for line in contained_report(Site.CommandParse, e, [(String("Suggestions for"), command.copy())], String("Server thread")) {
+                    self.logs.push(line.copy())
+                }
+                return Suggestions { start: 0, end: 0, list: [] }
+            },
+        }
         let (parent, from) = suggestion_context(p, units.len())
         let start = if from < units.len() { from } else { units.len() }
         // The entity types with the world's tags of them, which a selector's `type` suggests
@@ -64897,7 +64924,17 @@ impl Network {
         self.ready_commands()
         let set = self.commands.take() else return
         let level = source.level
-        match parse_in(set.tree, input.copy(), level, set.types) {
+        let test = self.world.settings.contain_test.parse
+        // A panic as it's parsed is contained: parsing changes nothing (CAL-1046).
+        let (got, failed) = match isolate(|| parse_contained(set.tree, input, level, set.types, test)) {
+            ok(r) => r,
+            err(p) => {
+                self.commands = some(set)
+                self.parse_panicked(source, input, p)
+                return
+            },
+        }
+        match parsed_or(got, failed) {
             ok(typed) => {
                 self.commands = some(set)
                 // The loot tables and item modifiers it gives whole decoded for this run alone,
@@ -64910,6 +64947,18 @@ impl Network {
                 self.command_failed(source, f)
             },
         }
+    }
+
+    // A command that panicked as it was parsed (CAL-1046): its source is told `command.failed`,
+    // the panic's message the hover, as `performCommand` tells one an exception, and the panic's
+    // reported.
+    fn parse_panicked(mut self, source: Source, input: String, p: Panic) {
+        self.parse_panics.spend(p)
+        self.logs.push(Entry.error("Command exception: /{input}"))
+        for line in contained_report(Site.CommandParse, p, [(String("Command"), input.copy())], String("Server thread")) {
+            self.logs.push(line.copy())
+        }
+        self.command_failed(source, thrown_failure(p.message.copy()))
     }
 
     // A command read, run from `source` as `Commands.performCommand` runs it, the top of a command
@@ -92696,6 +92745,9 @@ impl Network {
                 // Not recorded: it changes only what an old chunk's next save writes, which a
                 // replay's chunks don't read back different (CAL-502).
                 Done.Blended(pos, blending) => self.levels[dim].blended(pos, blending.copy()),
+                // Not recorded: a replay's workers read and encode again (CAL-1046).
+                Done.Logged(e) => self.logs.push(e.copy()),
+                Done.NotSaved(pos) => self.levels[dim].not_saved(pos),
                 Done.Proto(pos, io, got, made, proto) => {
                     self.link.proto_read(dim, pos, io, got)
                     _ = self.levels[dim].proto_read(pos, io, proto, made)
@@ -92814,6 +92866,45 @@ impl Network {
     fn fault(mut self, con: mut Connection, exception: String) {
         let reason = Component.translatable("disconnect.genericReason", [Component.literal("Internal Exception: {exception}")])
         self.tell(mut con, reason)
+    }
+
+    // A packet that panicked as it was read (CAL-1046): its connection ends, as vanilla's does on
+    // an exception its codec throws, `IdDispatchCodec.decode`'s `DecoderException`, which
+    // `Connection.exceptionCaught` tells the client as an internal exception. In the handshake and
+    // status, which have no disconnect packet, it closes. The panic's reported, and logged.
+    fn packet_panicked(mut self, con: mut Connection, p: Panic) -> bool {
+        self.packet_panics.spend(p)
+        let (state, id) = con.last_received
+        let names = packet_names(state, Bound.Serverbound)
+        let kind = if id >= 0 and usize.wrap(id) < names.len() { "serverbound/minecraft:{names[usize.wrap(id)]}" } else { "serverbound/{id}" }
+        let who = match con.name {
+            some(n) => n.copy(),
+            none => "{con.conn.id()}",
+        }
+        for e in contained_report(Site.PacketDecode, p, [(String("Packet"), kind.copy()), (String("Connection"), who)], String("Server thread")) {
+            self.logs.push(e.copy())
+        }
+        if con.phase == Phase.Login or con.phase == Phase.Configuration or con.phase == Phase.Play {
+            self.fault(mut con, "io.netty.handler.codec.DecoderException: Failed to decode packet '{kind}'")
+        }
+        return false
+    }
+
+    // Packets that panicked as they were encoded (CAL-1046): the connection's encoder, with its
+    // cipher's state, went with the panic, so nothing more can be sent it, and it's closed, its
+    // reason the internal exception vanilla's `Connection.exceptionCaught` gives one its encoder
+    // throws, which is logged as it's lost. The panic's reported.
+    fn codec_panicked(mut self, con: mut Connection, p: Panic) {
+        self.codec_panics.spend(p)
+        let who = match con.name {
+            some(n) => n.copy(),
+            none => "{con.conn.id()}",
+        }
+        for e in contained_report(Site.PacketEncode, p, [(String("Connection"), who)], String("Netty Epoll Server IO")) {
+            self.logs.push(e.copy())
+        }
+        con.reason = some(Component.translatable("disconnect.genericReason", [Component.literal("Internal Exception: io.netty.handler.codec.EncoderException: calx.Panic: {p.message}")]))
+        self.close(mut con)
     }
 
     // Sends the reason the connection ends: in the login's disconnect packet as JSON, and
@@ -93290,6 +93381,10 @@ impl Network {
     // as its `exceptionCaught` does, `fault`, and closes it, with nothing logged but the reason it
     // was lost (CAL-734); anything else is Calcite's, and logged.
     fn failed(mut self, con: mut Connection, problems: List<String>) {
+        // A panic as its packets were encoded lost its encoder (CAL-1046).
+        if let p = con.out.panicked.take() {
+            self.codec_panicked(mut con, p)
+        }
         for p in problems {
             if let exception = frame_exception(p) {
                 if not con.gone and not con.closing {
@@ -95907,6 +96002,89 @@ fn on_server_thread_play(p: PlayIn) -> bool {
         PlayIn.CookieResponse(_) => false,
         _ => true,
     }
+}
+
+// A packet read, in `isolate_owned` (CAL-1046): the packet, or why it couldn't be, as the codec
+// says.
+struct Decoded<T> {
+    got: T?
+    error: String = String()
+}
+
+fn decode_handshake(r: own Reader) -> Decoded<HandshakeIn> {
+    var rd = r
+    return match HandshakeIn.read(mut rd) {
+        ok(p) => Decoded<HandshakeIn> { got: some(p) },
+        err(e) => Decoded<HandshakeIn> { got: none, error: e.message },
+    }
+}
+
+fn decode_status(r: own Reader) -> Decoded<StatusIn> {
+    var rd = r
+    return match StatusIn.read(mut rd) {
+        ok(p) => Decoded<StatusIn> { got: some(p) },
+        err(e) => Decoded<StatusIn> { got: none, error: e.message },
+    }
+}
+
+fn decode_login(r: own Reader) -> Decoded<LoginIn> {
+    var rd = r
+    return match LoginIn.read(mut rd) {
+        ok(p) => Decoded<LoginIn> { got: some(p) },
+        err(e) => Decoded<LoginIn> { got: none, error: e.message },
+    }
+}
+
+fn decode_configuration(r: own Reader) -> Decoded<ConfigurationIn> {
+    var rd = r
+    return match ConfigurationIn.read(mut rd) {
+        ok(p) => Decoded<ConfigurationIn> { got: some(p) },
+        err(e) => Decoded<ConfigurationIn> { got: none, error: e.message },
+    }
+}
+
+// A play packet's bytes, and whether `--contain-test packet` is on.
+struct PlayBytes {
+    reader: Reader
+    test: bool
+}
+
+fn decode_play(b: own PlayBytes) -> Decoded<PlayIn> {
+    let PlayBytes { reader: r, test: test } = b
+    var rd = r
+    return match PlayIn.read(mut rd) {
+        ok(p) => {
+            if test {
+                if let PlayIn.ChatCommand(c) = p {
+                    if c.command.contains(PACKET_MARKER) {
+                        panic("--contain-test: a chat command's packet panics as it's read")
+                    }
+                }
+            }
+            Decoded<PlayIn> { got: some(p) }
+        },
+        err(e) => Decoded<PlayIn> { got: none, error: e.message },
+    }
+}
+
+// `parse_in`, for `isolate` (CAL-1046): what it read, or why it couldn't, side by side. With
+// `--contain-test parse`, a command with its marker in it panics.
+fn parse_contained(t: Tree, input: String, level: i32, types: Registry, test: bool) -> (Parsed?, Failure?) {
+    if test and input.contains(PARSE_MARKER) {
+        panic("--contain-test: a command panics as it's parsed")
+    }
+    return match parse_in(t, input.copy(), level, types) {
+        ok(p) => (some(p), none),
+        err(f) => (none, some(f)),
+    }
+}
+
+// What `parse_contained` gave, as `parse_in` gives it.
+fn parsed_or(got: own Parsed?, failed: own Failure?) -> Parsed ! Failure {
+    if let f = failed {
+        fail f
+    }
+    return got!
 }
 
 fn decode_exception(message: String) -> String {

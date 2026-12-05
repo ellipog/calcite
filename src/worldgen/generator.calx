@@ -479,6 +479,130 @@ pub enum Made {
     Finished(i32, i32, Chunk, ChunkRest, List<Entry>)
 }
 
+
+/// What a job is and where, kept as it goes out, so one that panics can be handed back as one that
+/// went wrong (CAL-1046).
+pub enum JobKind {
+    Ring(usize, usize)
+    Starts(i32, i32)
+    Biomes(i32, i32)
+    Terrain(i32, i32)
+    Decorate(i32, i32)
+    Finish(i32, i32)
+}
+
+impl JobKind {
+    /// The chunks a job that went wrong this way leaves wrong, which aren't to be saved: those
+    /// whose starts or biomes it makes, its chunk, or the nine about the chunk it decorates.
+    pub fn chunks(self) -> List<(i32, i32)> {
+        var out = List<(i32, i32)>()
+        match self {
+            JobKind.Ring(_, _) => {},
+            JobKind.Starts(bx, bz) => block_chunks(bx, bz, mut out),
+            JobKind.Biomes(bx, bz) => block_chunks(bx, bz, mut out),
+            JobKind.Terrain(x, z) => out.push((x, z)),
+            JobKind.Decorate(x, z) => {
+                for dz in -1..2 {
+                    for dx in -1..2 {
+                        out.push((x + dx, z + dz))
+                    }
+                }
+            },
+            JobKind.Finish(x, z) => out.push((x, z)),
+        }
+        return out
+    }
+
+    /// How a report names it.
+    pub fn describe(self) -> String {
+        return match self {
+            JobKind.Ring(set, index) => "the stronghold ring search {index} of set {set}",
+            JobKind.Starts(bx, bz) => "the structure starts of the chunks from [{bx << BLOCK_SHIFT}, {bz << BLOCK_SHIFT}]",
+            JobKind.Biomes(bx, bz) => "the biomes of the chunks from [{bx << BLOCK_SHIFT}, {bz << BLOCK_SHIFT}]",
+            JobKind.Terrain(x, z) => "the terrain of chunk [{x}, {z}]",
+            JobKind.Decorate(x, z) => "the decoration of chunk [{x}, {z}]",
+            JobKind.Finish(x, z) => "the finishing of chunk [{x}, {z}]",
+        }
+    }
+}
+
+// The chunks of the block at `bx`, `bz`, `z` outer, `x` inner, as a block's job makes them.
+fn block_chunks(bx: i32, bz: i32, out: mut List<(i32, i32)>) {
+    for z in bz << BLOCK_SHIFT..(bz + 1) << BLOCK_SHIFT {
+        for x in bx << BLOCK_SHIFT..(bx + 1) << BLOCK_SHIFT {
+            out.push((x, z))
+        }
+    }
+}
+
+impl Job {
+    /// What it is and where (CAL-1046).
+    pub fn kind(self) -> JobKind {
+        return match self {
+            Job.Ring(r) => JobKind.Ring(r.set, r.index),
+            Job.Starts(bx, bz, _, _) => JobKind.Starts(bx, bz),
+            Job.Biomes(bx, bz, _) => JobKind.Biomes(bx, bz),
+            Job.Terrain(t) => JobKind.Terrain(t.x, t.z),
+            Job.Decorate(d) => JobKind.Decorate(d.x, d.z),
+            Job.Finish(f) => JobKind.Finish(f.x, f.z),
+        }
+    }
+
+    /// A copy to try again with if it panics, where it's small (CAL-1046): a search, a block's
+    /// starts or biomes, or new terrain. A decoration's nine chunks, a finishing's chunk, or
+    /// terrain made from what was saved, aren't copied for it, as copying them every time would
+    /// cost more than the rare panic saves.
+    pub fn retry_copy(self) -> Job? {
+        return match self {
+            Job.Terrain(t) => if t.saved == none and t.retro == none { some(self.copy()) } else { none },
+            Job.Decorate(_) => none,
+            Job.Finish(_) => none,
+            _ => some(self.copy()),
+        }
+    }
+}
+
+impl Worker {
+    /// What a job of `kind` that panicked comes to, as one that went wrong makes, with the
+    /// warning that says so (CAL-1046): no starts, biomes of the first biome, terrain of air, the
+    /// nine chunks about the chunk decorated air, or the chunk finished as air. The chunks it
+    /// leaves so, `kind.chunks()`, aren't saved, so the next start makes them again.
+    pub fn failed(self, kind: JobKind, message: String) -> Made {
+        let warn: List<Entry> = [Entry.warn("Couldn't make {kind.describe()}, as it panicked: {message}")]
+        let quarts = usize.wrap(self.w.level_height >> 2) * 16
+        return match kind {
+            JobKind.Ring(set, index) => Made.Ring(set, index, 0, 0, warn),
+            JobKind.Starts(bx, bz) => {
+                var lists = List<List<Start>>()
+                for _ in 0..(1 << (BLOCK_SHIFT * 2)) {
+                    lists.push(List<Start>())
+                }
+                Made.Starts(bx, bz, lists, warn)
+            },
+            JobKind.Biomes(bx, bz) => {
+                var lists = List<List<i32>>()
+                for _ in 0..(1 << (BLOCK_SHIFT * 2)) {
+                    lists.push([0; quarts])
+                }
+                Made.Biomes(bx, bz, lists, warn)
+            },
+            JobKind.Terrain(x, z) => Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height)), warn),
+            JobKind.Decorate(x, z) => {
+                var chunks = List<RegionChunk>()
+                for _ in 0..9 {
+                    chunks.push(RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height)))
+                }
+                Made.Decorated(DecorateJob { x: x, z: z, chunks: chunks, biomes: List<List<i32>>(), refs: List<Refs>(), starts: StartMap.new() }, warn)
+            },
+            JobKind.Finish(x, z) => {
+                let air = RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height))
+                let chunk = to_chunk(self.g.env.facts.table, air, [0; quarts])
+                Made.Finished(x, z, chunk, ChunkRest.empty(usize.wrap(self.w.level_height >> 4)), warn)
+            },
+        }
+    }
+}
+
 /// What makes chunks' terrain, on one thread: the noise settings' functions with their caches,
 /// the shape, the materials and the carvers.
 pub struct Terrain {

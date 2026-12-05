@@ -1,0 +1,226 @@
+/// Panics contained where nothing outside the code that panicked could have changed (CAL-1046):
+/// chunk generation, chunk decoding and encoding, packet decoding and encoding, and the parsing of
+/// commands, each run in calx's `std.panic.isolate` or `isolate_owned`. A panic there fails that
+/// one thing, as its site says, and the server goes on. What the code made is left allocated,
+/// never dropped, so each site counts its panics, and more than `BUDGET` in a minute is a panic
+/// that isn't contained.
+///
+/// Vanilla catches an exception in each of these too, as Java unwinds: a chunk's in its future, a
+/// packet's in Netty, a command's in `performCommand`. Calx doesn't unwind, so Calcite catches only
+/// where the code owns what it changes. Light isn't contained: its engine holds the whole level's
+/// light in one state, which a panic in a step would leave half changed, so a panic there ends the
+/// server, as one on the tick thread does.
+///
+/// A contained panic writes a report in vanilla's crash report's layout to
+/// `crash-reports/contained-<time>-<site>.txt`, or for a chunk, vanilla's chunk IO report in
+/// `debug/`, and logs where it is. `--contain-test` panics inside each kind of job, for the crash
+/// rig (`src/rig/crash_guard.calx --contain`).
+module server.contain
+
+import server.crash.{CrashReport, ReportKind, file_time}
+import server.log.{Entry}
+import std.fs.{exists}
+import std.panic.{Panic}
+import std.pool.{workers}
+import std.time.{Instant, Timestamp}
+
+/// How many contained panics a site takes in `WINDOW_NANOS`: one more is a panic that isn't.
+pub const BUDGET: usize = 20
+pub const WINDOW_NANOS: u64 = 60000000000
+
+/// Where a panic is contained, and what it does there.
+pub enum Site {
+    /// A generation job: tried once more with a new copy of the generator, then its chunks are
+    /// handed back empty and never saved.
+    ChunkGen
+    /// A chunk read from its region file: its bytes are kept, copied to `debug/quarantine/`, a
+    /// generated chunk is served in its place, and it's never saved over.
+    ChunkDecode
+    /// A chunk encoded to be saved: it isn't saved this time.
+    ChunkEncode
+    /// A packet read from a client: the client is disconnected.
+    PacketDecode
+    /// Packets encoded for a client: the client is disconnected.
+    PacketEncode
+    /// A command read: its source is told it failed, as vanilla tells one an exception did.
+    CommandParse
+}
+
+impl Site {
+    /// Its name in the report's file and the log.
+    pub fn name(self) -> str {
+        return match self {
+            Site.ChunkGen => "chunk_gen",
+            Site.ChunkDecode => "chunk_decode",
+            Site.ChunkEncode => "chunk_encode",
+            Site.PacketDecode => "packet_decode",
+            Site.PacketEncode => "packet_encode",
+            Site.CommandParse => "command_parse",
+        }
+    }
+
+    /// The report's description, as vanilla's describe what was being done.
+    pub fn description(self) -> str {
+        return match self {
+            Site.ChunkGen => "Exception generating new chunk",
+            Site.ChunkDecode => "Chunk load failure",
+            Site.ChunkEncode => "Chunk save failure",
+            Site.PacketDecode => "Exception decoding packet",
+            Site.PacketEncode => "Exception encoding packet",
+            Site.CommandParse => "Exception parsing command",
+        }
+    }
+}
+
+/// A site's count of the panics it contained in the last minute, on one thread.
+pub struct Budget {
+    pub site: Site
+    began: Instant? = none
+    times: Deque<u64> = Deque<u64>()
+}
+
+impl Budget {
+    pub fn new(site: Site) -> Budget {
+        return Budget { site: site }
+    }
+
+    /// Counts `p`, which the site contained: more than `BUDGET` in `WINDOW_NANOS` panics, and that
+    /// panic isn't contained, as one that leaks on every packet mustn't leak for good.
+    pub fn spend(mut self, p: Panic) {
+        let now_at = unsafe { Instant.now() }
+        if self.began == none {
+            self.began = some(now_at)
+        }
+        let now = now_at.nanos_since(self.began!)
+        while let first = self.times.first() {
+            if now - first <= WINDOW_NANOS {
+                break
+            }
+            _ = self.times.pop_first()
+        }
+        self.times.push_last(now)
+        if self.times.len() > BUDGET {
+            panic("{self.times.len()} panics contained at {self.site.name()} within a minute, more than {BUDGET}; the last: {p.message}")
+        }
+    }
+}
+
+/// The report on `p`, contained at `site`, with `details` of what it was doing: written to
+/// `crash-reports/contained-<time>-<site>.txt`, `-2` and on after it for more in a second, in vanilla's crash report's layout, its exception
+/// `calx.Panic` and the Calx trace in Java's `\tat` lines. What's logged of it, on `thread`.
+pub fn contained_report(site: Site, p: Panic, details: own List<(String, String)>, thread: String) -> List<Entry> {
+    var lines = List<Entry>()
+    var c = CrashReport.new(String(site.description()), panic_exception(p), u32.wrap(unsafe { workers() }))
+    var about = details
+    about.push((String("Contained at"), String(site.name())))
+    about.push((String("Thread"), p.thread.copy()))
+    about.push((String("Location"), p.location.copy()))
+    for f in p.context {
+        about.push((String("While"), "{f}"))
+    }
+    c.add_category(String("Contained panic"), about)
+    let now = unsafe { Timestamp.now() }
+    let time = now.date_time(unsafe { now.local_offset() })
+    // One a name: a second in the same second gets `-2`, and so on.
+    let base = "contained-{file_time(time)}-{site.name()}"
+    var name = "{base}.txt"
+    var n = 2
+    while exists("crash-reports/{name}") {
+        name = "{base}-{n}.txt"
+        n += 1
+    }
+    let first = "Contained a panic at {site.name()}: {p.message}"
+    match c.save("crash-reports/{name}", String("crash-reports"), ReportKind.Crash, time, u64.wrap(now.unix_ms) * 1000000) {
+        some(path) => lines.push(Entry.error("{first}; its report is at {path}").on(thread.copy())),
+        none => lines.push(Entry.error("{first}; its report couldn't be written\n{panic_exception(p)}").on(thread.copy())),
+    }
+    return lines
+}
+
+/// `p` as a report's exception: `calx.Panic: <message>`, then its trace, a `\tat` line a call.
+pub fn panic_exception(p: Panic) -> String {
+    var out = "calx.Panic: {p.message}"
+    for line in p.trace.split("\n") {
+        if not line.trim().is_empty() {
+            out.push_str("\n{line}")
+        }
+    }
+    return out
+}
+
+/// What `--contain-test` panics inside, for the crash rig: each kind of job, at a chunk or a
+/// marker in what it reads (CAL-1046). Without the option, none.
+pub struct ContainTest {
+    /// The chunk whose decoration panics every time, and the chunk whose terrain panics the
+    /// first time it's tried.
+    pub gen: (i32, i32)? = none
+    pub gen_once: (i32, i32)? = none
+    /// The chunk that panics as it's read from its region file.
+    pub decode: (i32, i32)? = none
+    /// The chunk that panics as it's encoded to be saved.
+    pub encode: (i32, i32)? = none
+    /// A chat command with `contain-test-packet` in it panics as its packet's read.
+    pub packet: bool = false
+    /// A system chat message with `contain-test-codec` in it panics as it's encoded.
+    pub codec: bool = false
+    /// A command with `contain-test-parse` in it panics as it's parsed.
+    pub parse: bool = false
+}
+
+/// The marker a chat command's packet panics on with `--contain-test packet`.
+pub const PACKET_MARKER: str = "contain-test-packet"
+/// And a system chat message as it's encoded with `--contain-test codec`.
+pub const CODEC_MARKER: str = "contain-test-codec"
+/// And a command as it's parsed with `--contain-test parse`.
+pub const PARSE_MARKER: str = "contain-test-parse"
+
+impl ContainTest {
+    /// `--contain-test`'s directives, comma separated: `gen=X:Z`, `gen-once=X:Z`, `decode=X:Z`,
+    /// `encode=X:Z`, `packet`, `codec` and `parse`.
+    pub fn read(text: String) -> ContainTest ! String {
+        var t = ContainTest {}
+        for raw in text.split(",") {
+            let d = raw.trim()
+            if d.is_empty() {
+                continue
+            }
+            if d == "packet" {
+                t.packet = true
+            } else if d == "codec" {
+                t.codec = true
+            } else if d == "parse" {
+                t.parse = true
+            } else {
+                let eq = d.find("=") else fail "--contain-test: `{d}` isn't one of gen=X:Z, gen-once=X:Z, decode=X:Z, encode=X:Z, packet, codec or parse"
+                let name = d[..eq].copy()
+                let at = try chunk_of(d[eq + 1..].copy())
+                if name == "gen" {
+                    t.gen = some(at)
+                } else if name == "gen-once" {
+                    t.gen_once = some(at)
+                } else if name == "decode" {
+                    t.decode = some(at)
+                } else if name == "encode" {
+                    t.encode = some(at)
+                } else {
+                    fail "--contain-test: there's no `{name}`; there's gen, gen-once, decode and encode"
+                }
+            }
+        }
+        return t
+    }
+
+    /// Whether `at`, a chunk's x and z, is `chunk`.
+    pub fn is(chunk: (i32, i32)?, x: i32, z: i32) -> bool {
+        let (cx, cz) = chunk else return false
+        return cx == x and cz == z
+    }
+}
+
+// `X:Z` as a chunk's x and z.
+fn chunk_of(text: String) -> (i32, i32) ! String {
+    let colon = text.find(":") else fail "--contain-test: `{text}` isn't a chunk's X:Z"
+    let x = i32.parse(text[..colon].copy()) else fail "--contain-test: `{text}` isn't a chunk's X:Z"
+    let z = i32.parse(text[colon + 1..].copy()) else fail "--contain-test: `{text}` isn't a chunk's X:Z"
+    return (x, z)
+}

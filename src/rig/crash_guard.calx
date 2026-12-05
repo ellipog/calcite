@@ -42,6 +42,7 @@ import auth.profile.{GameProfile}
 import nbt.tag.{Accounter, Tag}
 import pack.resources.{KnownPack}
 import protocol.codec.{Codec}
+import protocol.chat.{ServerboundChatCommand}
 import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
@@ -50,12 +51,13 @@ import protocol.login.{ClientboundHello, ServerboundHello, ServerboundKey, Serve
 import protocol.play.{ClientboundAddEntity, ClientboundBlockUpdate, ClientboundOpenScreen, ClientboundSectionBlocksUpdate, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundConfigurationAcknowledged, ServerboundContainerClick, ServerboundInteract, ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundUseItemOn, ON_GROUND}
 import protocol.state.{Bound, State}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import server.contain.{CODEC_MARKER, PACKET_MARKER, PARSE_MARKER}
 import server.log.{Entry}
 import std.bytes.{base64}
 import std.cli.{cli}
 import std.crypto.{RsaKey, RsaPublicKey, random_bytes}
 import std.env.{os}
-import std.fs.{absolute, append_text, exists, make_dir_all, read, remove_dir_all, write_text}
+import std.fs.{absolute, append_text, exists, list, make_dir_all, read, remove_dir_all, write_text}
 import std.net.{Conn, Event, Net}
 import std.path
 import std.process.{Child, Command, Stdio, exit}
@@ -132,7 +134,7 @@ fn put(file: String, text: String) {
 
 // The server's folder with a new world in it, and its settings. The vanilla data the server
 // downloads once, in `cache/`, is kept.
-fn prepare(world: String) {
+fn prepare(world: String, port: u16) {
     let level = path.join(world.copy(), "world")
     if exists(level) {
         if let err(e) = remove_dir_all(level) {
@@ -144,7 +146,7 @@ fn prepare(world: String) {
     }
     // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42).
     put(path.join(world, "eula.txt"), String("eula=true\n"))
-    put(path.join(world, "server.properties"), "online-mode=true\nwhite-list=false\nenforce-secure-profile=false\nnetwork-compression-threshold=64\nserver-ip=127.0.0.1\nserver-port={PORT}\nview-distance=4\nsimulation-distance=4\ndifficulty=peaceful\ngamemode=creative\nlevel-type=minecraft:flat\nspawn-protection=0\nmotd=Calcite crash check\n")
+    put(path.join(world, "server.properties"), "online-mode=true\nwhite-list=false\nenforce-secure-profile=false\nnetwork-compression-threshold=64\nserver-ip=127.0.0.1\nserver-port={port}\nview-distance=4\nsimulation-distance=4\ndifficulty=peaceful\ngamemode=creative\nlevel-type=minecraft:flat\nspawn-protection=0\nmotd=Calcite crash check\n")
     put(path.join(world, "calcite.properties"), String("console-dashboard=off\nconsole-style=vanilla\n"))
 }
 
@@ -420,6 +422,8 @@ struct Check {
     players: List<Player> = List<Player>()
     start: Instant
     next_tick: u64 = 0
+    // The server's port.
+    port: u16 = PORT
 }
 
 impl Check {
@@ -508,9 +512,9 @@ impl Check {
 
     // Connects a player called `name`.
     fn connect(mut self, name: str) -> usize {
-        let conn = self.net.connect("127.0.0.1", PORT)!
+        let conn = self.net.connect("127.0.0.1", self.port)!
         var p = Player { name: String(name), conn: conn, codec: Codec.new(), secret: random_bytes(16) }
-        p.send(self.net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: PORT, intention: ClientIntent.Login }, State.Handshake))
+        p.send(self.net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: self.port, intention: ClientIntent.Login }, State.Handshake))
         p.send(self.net, packet(ServerboundHello { name: String(name), profile_id: id_of(String(name)) }, State.Login))
         self.players.push(p)
         return self.players.len() - 1
@@ -617,6 +621,9 @@ struct Args {
     seed: u64?
     /// A file each run's line is added to as it ends.
     out: String?
+    /// Instead of the kills, a run with `--contain-test` panicking in each kind of job whose panics
+    /// are contained (CAL-1046).
+    contain: bool = false
 }
 
 pub fn main() {
@@ -648,6 +655,27 @@ pub fn main() {
     let services = Services { net: web, port: web_port, certificate: base64(mojang.public_der()) }
     let discovery = services.url("/discovery")
     _ = unsafe { Thread.spawn(services) }
+    if args.contain {
+        let problems = contain_run(program.copy(), discovery.copy(), dir.copy())
+        var text = String()
+        if problems.is_empty() {
+            text = String("contain: ok\n")
+        } else {
+            for p in problems {
+                text.push_str("contain: {p}\n")
+            }
+        }
+        print(text)
+        if let file = args.out {
+            if let err(e) = append_text(file.copy(), text) {
+                die("crash_guard: writing {file}: {e}")
+            }
+        }
+        if not problems.is_empty() {
+            exit(1)
+        }
+        return
+    }
     var seed: u64 = 0
     if let s = args.seed {
         seed = s
@@ -693,7 +721,7 @@ fn kill_time(seed: u64) -> u64 {
 fn one_run(program: String, discovery: String, dir: String, seed: u64) -> Run {
     let world = path.join(dir, "world")
     let level = path.join(world, "world")
-    prepare(world.copy())
+    prepare(world.copy(), PORT)
     let kill = kill_time(seed)
     var c = Check { net: Net.new()!, server: start_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
     c.expect("Done (")
@@ -1254,4 +1282,230 @@ fn summary(runs: List<Run>) -> List<String> {
     out.push("  kill to the server done again: median {one_place(median(back))} s, max {one_place(most(back))} s")
     out.push("  world check problems: {problems}")
     return out
+}
+
+// --- Contained panics (CAL-1046) ---
+
+// The chunks `--contain` panics in: one read from its region file, one encoded as it's saved, the
+// decoration of one far off, and the terrain of another the first time it's tried.
+const DECODE_X: i32 = 2
+const DECODE_Z: i32 = 2
+const ENCODE_X: i32 = 1
+const ENCODE_Z: i32 = 1
+const GEN_X: i32 = 12
+const GEN_Z: i32 = 12
+const GEN_ONCE_X: i32 = 14
+const GEN_ONCE_Z: i32 = 12
+// Its own port and folder, so it can run beside the kills.
+const CONTAIN_PORT: u16 = 25662
+
+// Starts the server with `--contain-test DIRECTIVES`.
+fn start_testing(program: String, world: String, discovery: String, directives: String) -> Child {
+    return match Command.new(program.copy()).args(["-Dminecraft.api.discovery.host={discovery}", "--contain-test", directives.copy()]).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+        ok(c) => c,
+        err(e) => die("crash_guard: starting the server: {e}"),
+    }
+}
+
+// Has the server stop, and waits for it to end.
+fn stop(c: mut Check) {
+    c.enter(String("stop"))
+    let stopping = unsafe { Instant.now() }
+    while not c.server.ended() {
+        if ms_since(stopping) > WAIT_MS {
+            c.abort(String("the server didn't stop"))
+        }
+        c.pump(20)
+    }
+}
+
+// Waits for the player at `i` to be placed.
+fn wait_placed(c: mut Check, i: usize, why: str) {
+    let began = c.now()
+    while not c.players[i].placed {
+        if c.players[i].closed or c.players[i].kicked != none or c.now() - began >= WAIT_MS {
+            c.abort("{c.players[i].name} isn't in {why}: {c.players[i].kicked.copy() ?? String("closed or not placed")}")
+        }
+        c.pump(50)
+    }
+}
+
+// The chunk's bytes as its region file holds them, none where it has none.
+fn stored_bytes(region: String, x: i32, z: i32) -> List<u8>? {
+    var storage = RegionStorage.new(region, false)
+    var lines = List<Entry>()
+    let got = match storage.read_stored(ChunkPos { x: x, z: z }, mut lines) {
+        ok(some(s)) => some(s.sectors.copy()),
+        _ => none,
+    }
+    storage.close()!
+    return got
+}
+
+// Whether a line the server wrote holds `text`.
+fn said(c: Check, text: String) -> bool {
+    for l in c.lines {
+        if l.contains(text) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a file in `folder` has a name that holds `part`.
+fn has_file(folder: String, part: str) -> bool {
+    let names = match list(folder) {
+        ok(n) => n,
+        err(_) => return false,
+    }
+    for n in names {
+        if n.contains(part) {
+            return true
+        }
+    }
+    return false
+}
+
+// Runs the server with `--contain-test` panicking in each kind of job whose panics are contained,
+// and checks it keeps running, the players stay or the one whose packet panicked is disconnected
+// with a reason, and nothing is saved over: what's wrong, empty where nothing is.
+fn contain_run(program: String, discovery: String, dir: String) -> List<String> {
+    let world = path.join(dir, "contain")
+    let level = path.join(world, "world")
+    let region = path.join(level.copy(), "dimensions/minecraft/overworld/region")
+    prepare(world.copy(), CONTAIN_PORT)
+    var problems = List<String>()
+
+    // A world with the chunks about the spawn saved.
+    var c = Check { net: Net.new()!, server: start_server(program.copy(), world.copy(), discovery.copy()), start: unsafe { Instant.now() }, port: CONTAIN_PORT }
+    c.expect("Done (")
+    _ = c.connect("Alice")
+    wait_placed(mut c, 0, "as she joined")
+    c.pump(2000)
+    c.run(String("save-all flush"), "Saved the game")
+    stop(mut c)
+    let before = stored_bytes(region.copy(), DECODE_X, DECODE_Z) else return [String("the chunk to panic as it's read wasn't saved first")]
+    // The chunks about the decoration that panics, as this run left them: some saved part-way.
+    var around = List<List<u8>?>()
+    for dz in -1..2 {
+        for dx in -1..2 {
+            around.push(stored_bytes(region.copy(), GEN_X + dx, GEN_Z + dz))
+        }
+    }
+
+    // Again, with a panic in each.
+    c.players.clear()
+    c.lines.clear()
+    c.server = start_testing(program.copy(), world.copy(), discovery.copy(), "decode={DECODE_X}:{DECODE_Z},encode={ENCODE_X}:{ENCODE_Z},gen={GEN_X}:{GEN_Z},gen-once={GEN_ONCE_X}:{GEN_ONCE_Z},packet,codec,parse")
+    c.expect("Done (")
+    let alice = c.connect("Alice")
+    wait_placed(mut c, alice, "as she joined")
+    let bob = c.connect("Bob")
+    wait_placed(mut c, bob, "as he joined")
+    let carol = c.connect("Carol")
+    wait_placed(mut c, carol, "as she joined")
+    c.pump(2000)
+    if not said(c, "Chunk [{DECODE_X}, {DECODE_Z}] panicked as it was read") {
+        problems.push(String("the chunk that panicked as it was read wasn't said to"))
+    }
+    // A block set in each chunk the check panics in, so each is to be saved.
+    c.run("setblock {DECODE_X * 16 + 8} {SURFACE} {DECODE_Z * 16 + 8} minecraft:gold_block", "Changed the block")
+    c.run("setblock {ENCODE_X * 16 + 8} {SURFACE} {ENCODE_Z * 16 + 8} minecraft:gold_block", "Changed the block")
+    c.run(String("save-all flush"), "Saved the game")
+    c.pump(1000)
+    if not said(c, "Chunk [{ENCODE_X}, {ENCODE_Z}] panicked as it was encoded") {
+        problems.push(String("the chunk that panicked as it was encoded wasn't said to"))
+    }
+
+    // Alice goes where the generator panics.
+    c.run("tp Alice {GEN_X * 16 + 8} {SURFACE} {GEN_Z * 16 + 8}", "Teleported Alice")
+    let began = c.now()
+    while not said(c, "Couldn't make the decoration of chunk [{GEN_X}, {GEN_Z}]") {
+        if c.now() - began >= WAIT_MS {
+            problems.push(String("the decoration that panicked wasn't handed back as one that went wrong"))
+            break
+        }
+        c.pump(100)
+    }
+    c.pump(3000)
+    if said(c, "Couldn't make the terrain of chunk [{GEN_ONCE_X}, {GEN_ONCE_Z}]") {
+        problems.push(String("the terrain that panicked once wasn't made on its second try"))
+    }
+
+    // Bob's chat command panics as it's read: he's disconnected, with the reason.
+    c.players[bob].send(c.net, packet(ServerboundChatCommand { command: "say {PACKET_MARKER}" }, State.Play))
+    c.pump(2000)
+    match c.players[bob].kicked {
+        some(k) => {
+            if not k.contains("Internal Exception: io.netty.handler.codec.DecoderException: Failed to decode packet 'serverbound/minecraft:chat_command'") {
+                problems.push("Bob was disconnected with {k}")
+            }
+        },
+        none => problems.push(String("Bob wasn't disconnected for the packet that panicked")),
+    }
+
+    // A message to Carol panics as it's encoded: her connection's closed.
+    c.enter("tellraw Carol \"{CODEC_MARKER}\"")
+    c.pump(2000)
+    if not c.players[carol].closed {
+        problems.push(String("Carol's connection wasn't closed when her packets panicked as they were encoded"))
+    }
+
+    // A command panics as it's parsed: the console's told it failed.
+    c.run("say {PARSE_MARKER}", "An unexpected error occurred while trying to execute that command")
+
+    // Alice played through it all, and the server goes on.
+    c.pump(1000)
+    if c.players[alice].closed or c.players[alice].kicked != none {
+        problems.push("Alice was disconnected: {c.players[alice].kicked.copy() ?? String("closed")}")
+    }
+    c.run(String("list"), "There are")
+    for (site, part) in [("chunk_gen", "chunk_gen"), ("packet_decode", "packet_decode"), ("packet_encode", "packet_encode"), ("command_parse", "command_parse")] {
+        if not has_file(path.join(world.copy(), "crash-reports"), part) {
+            problems.push("no report on the panic at {site} in crash-reports/")
+        }
+    }
+    c.run(String("save-all flush"), "Saved the game")
+    stop(mut c)
+    for l in c.lines {
+        if l.starts_with("panic at") {
+            problems.push("a panic wasn't contained: {l}")
+        }
+    }
+
+    // Nothing saved over: the chunk that panicked as it was read has the bytes it had, which are
+    // copied to `debug/quarantine/`, and the chunks the decoration that panicked left air aren't
+    // saved, so they're as the first run left them; the terrain made on its second try is.
+    match stored_bytes(region.copy(), DECODE_X, DECODE_Z) {
+        some(after) => {
+            if after != before {
+                problems.push(String("the chunk that panicked as it was read was saved over"))
+            }
+        },
+        none => problems.push(String("the chunk that panicked as it was read is gone from its region file")),
+    }
+    match read(path.join(world.copy(), "debug/quarantine/minecraft_overworld/{DECODE_X}.{DECODE_Z}.chunk")) {
+        ok(b) => {
+            if b != before {
+                problems.push(String("the quarantined copy isn't the chunk's bytes"))
+            }
+        },
+        err(_) => problems.push(String("the chunk that panicked as it was read wasn't copied to debug/quarantine/")),
+    }
+    var at: usize = 0
+    for dz in -1..2 {
+        for dx in -1..2 {
+            if stored_bytes(region.copy(), GEN_X + dx, GEN_Z + dz) != around[at] {
+                problems.push("chunk [{GEN_X + dx}, {GEN_Z + dz}], which the decoration that panicked left air, was saved")
+            }
+            at += 1
+        }
+    }
+    if stored_bytes(region.copy(), GEN_ONCE_X, GEN_ONCE_Z) == none {
+        problems.push(String("the chunk whose terrain was made on its second try wasn't saved"))
+    }
+    for line in check_world(level.copy()).lines() {
+        problems.push("the world's files: {line}")
+    }
+    return problems
 }
