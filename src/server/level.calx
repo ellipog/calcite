@@ -87,7 +87,7 @@ import world.body.{HOSTILE_SOURCE}
 import world.event_source.{EventSource}
 import world.game_events.{post}
 import world.sculk_spread.{bloom}
-import world.vibrations.{EntityListener, Hearing}
+import world.vibrations.{Carried, EntityListener, Hearing}
 import world.warden_tracker.{MOST_WARNINGS}
 import world.flat.{FlatChunk, FlatWorld}
 import world.flowing.{tick_fluid}
@@ -255,6 +255,10 @@ struct Columns {
     // again, and the listeners, packed, that have (CAL-275).
     reload_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
     reloaded: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The listeners, packed, whose data didn't read as their block entity was last loaded, or
+    // made of a `DUMMY`, which have a new one, `Data::new`, whose particle isn't sent again
+    // (CAL-1017).
+    unread: OpenHashSet<i64> = OpenHashSet<i64>()
 }
 
 impl Columns {
@@ -791,8 +795,9 @@ pub enum Dropped {
     /// `Warden.applyDarknessAround` (CAL-296).
     Darkness(f64, f64, f64, f64)
     /// A removed shrieker's warden at the most warnings, `trySummonWarden`, its reply where none
-    /// came, `playWardenReplySound` (CAL-207).
-    Warden(i32, i32, i32)
+    /// came, `playWardenReplySound` (CAL-207), where its level has one, as only level 4 does,
+    /// `SOUND_BY_LEVEL` (CAL-1017).
+    Warden(i32, i32, i32, bool)
     /// A removed creaking heart's creaking, by UUID, torn down, `removeProtector(null)`
     /// (CAL-412).
     HeartGone((i64, i64))
@@ -3724,6 +3729,7 @@ impl Level {
         // display entity (CAL-747).
         self.test_triggered.remove(BlockPos { x: x, y: y, z: z }.pack())
         self.trial_displays.remove(BlockPos { x: x, y: y, z: z }.pack())
+        self.note_listener_read(BlockPos { x: x, y: y, z: z }, tag)
         self.columns.block_entities[k].insert(BlockPos { x: x, y: y, z: z }, tag)
         self.block_entity_came(BlockPos { x: x, y: y, z: z }.pack())
         self.touched(k)
@@ -3771,6 +3777,7 @@ impl Level {
         let saved = self.columns.block_entities[k][pos].copy()
         let kind = kind_of(saved.copy()) else return false
         let Tag.Compound(before) = saved else return false
+        self.note_listener_data(pos, kind.copy(), tag)
         var across: bool? = none
         if let state = self.block_state(x, y, z) {
             across = front_across(f.codec, state)
@@ -5475,6 +5482,15 @@ impl Level {
         return some((at, from))
     }
 
+    /// The same where it's the entity `id`'s, leaving another's kept (CAL-1017).
+    pub fn take_catalyst_death_of(mut self, id: i32) -> ((i32, i32, i32), (f64, f64, f64))? {
+        let (by, _, _) = self.catalyst_death else return none
+        if by != id {
+            return none
+        }
+        return self.take_catalyst_death(id)
+    }
+
     /// Takes the shriekers that heard a vibration since last asked (CAL-275).
     pub fn take_shrieks(mut self) -> List<((i32, i32, i32), (i64, i64)?)> {
         let out = self.shrieks.copy()
@@ -5597,6 +5613,12 @@ impl Level {
         self.tickers_run = runs
     }
 
+    // Whether a shrieker heard a vibration or an entity's listener heard a game event, for the
+    // server to have it shriek or tell the entity before the next block entity ticks (CAL-1017).
+    fn hearing_waits(self) -> bool {
+        return not self.shrieks.is_empty() or not self.entity_hearings.is_empty()
+    }
+
     // Whether a hive let something out among what's been dropped since `had` were.
     fn let_out_since(self, had: usize) -> bool {
         for i in had..self.dropped.len() {
@@ -5620,6 +5642,9 @@ impl Level {
     /// the end, where it's none. A hive that let something out in its tick stops it there too,
     /// for its server to make what it let out, each with its `BLOCK_CHANGE`, before the next
     /// block entity ticks, as `releaseOccupant` posts it and adds it in the hive's tick (CAL-736).
+    /// A shrieker that heard a vibration stops it there too, for its server to have it shriek in
+    /// its own tick, `onReceiveVibration`, and any block entity whose tick an entity's listener
+    /// heard, for its server to tell the entity then, as `post` has it handle it there (CAL-1017).
     pub fn resume_block_entities(mut self) -> (i32, i32, i32)? {
         let some_env = self.env.copy()
         let shared = some_env else {
@@ -5671,6 +5696,13 @@ impl Level {
                     ok => {},
                     err(thrown) => self.report(thrown.message),
                 }
+                // Its `BLOCK_CHANGE` as it cooked something heard by an entity's listener, told it
+                // then (CAL-1017).
+                if self.hearing_waits() {
+                    self.ticker_at = i
+                    self.tickers_kept = kept
+                    return some((t.pos.x, t.pos.y, t.pos.z))
+                }
                 continue
             }
             if ticker == HOPPER_TICKER {
@@ -5713,7 +5745,7 @@ impl Level {
                     ok => {},
                     err(thrown) => self.report(thrown.message),
                 }
-                if ticker == BEEHIVE_TICKER and self.let_out_since(had) {
+                if (ticker == BEEHIVE_TICKER and self.let_out_since(had)) or self.hearing_waits() {
                     self.ticker_at = i
                     self.tickers_kept = kept
                     return some((t.pos.x, t.pos.y, t.pos.z))
@@ -7169,6 +7201,29 @@ impl Level {
         self.columns.own_block_entities(k)
     }
 
+    // Whether the block entity saved as `t` at `pos` is a listener whose data doesn't read, kept
+    // in `unread`, as its type's `loadAdditional` falls back to `Data::new`, whose particle isn't
+    // sent again (CAL-1017).
+    fn note_listener_read(mut self, pos: BlockPos, t: Tag) {
+        let Tag.Compound(m) = t else return
+        let kind = kind_of(t) ?? String()
+        self.note_listener_data(pos, kind, m)
+    }
+
+    // The same of the data `m` of a block entity of the type `kind`.
+    fn note_listener_data(mut self, pos: BlockPos, kind: String, m: JavaHashMap<String, Tag>) {
+        let p = pos.pack()
+        if kind != "minecraft:sculk_sensor" and kind != "minecraft:calibrated_sculk_sensor" and kind != "minecraft:sculk_shrieker" {
+            self.columns.unread.remove(p)
+            return
+        }
+        if m.contains("listener") and Carried.from_tag(m["listener"].copy()).reload_particle {
+            self.columns.unread.remove(p)
+        } else {
+            self.columns.unread.insert(p)
+        }
+    }
+
     // `getBlockEntity`'s `promotePendingBlockEntity` of the block entity waiting at `pos` in the
     // chunk at `k`, where the chunk holds none there (CAL-913): what `promoted` makes of it, with
     // what vanilla logs, put in the chunk's map, `addAndRegisterBlockEntity`; its listener and
@@ -7183,6 +7238,7 @@ impl Level {
         let shared = some_env else return
         let Env { facts: f, sky_light: sky, .. } = shared.value
         let t = self.columns.pending[k].remove(pos) ?? Tag.End
+        let dummy = is_dummy(t)
         if self.columns.pending[k].is_empty() {
             _ = self.columns.pending.remove(k)
         }
@@ -7205,6 +7261,13 @@ impl Level {
         let made = promoted else return
         self.columns.own_block_entities(k)
         self.columns.block_entities[k].insert(pos, made.copy())
+        // One made afresh of a `DUMMY` has new vibration data, its particle not sent again; one
+        // loaded, as its data reads (CAL-1017).
+        if dummy {
+            self.columns.unread.insert(pos.pack())
+        } else {
+            self.note_listener_read(pos, t)
+        }
         if not in_level {
             return
         }
@@ -7347,7 +7410,7 @@ impl Level {
                 let warned = if tags.contains("warning_level") { tags["warning_level"].number_int() ?? 0 } else { 0 }
                 if shared.value.facts.get_bool(old, String("shrieking")) and shared.value.facts.get_bool(old, String("can_summon")) and self.wardens_answer() and warned > 0 {
                     if warned >= MOST_WARNINGS {
-                        self.dropped.push(Dropped.Warden(pos.x, pos.y, pos.z))
+                        self.dropped.push(Dropped.Warden(pos.x, pos.y, pos.z, warned == MOST_WARNINGS))
                         self.dropped_heard.push(self.events.len())
                     } else {
                         let replies = ["entity.warden.nearby_close", "entity.warden.nearby_closer", "entity.warden.nearby_closest"]
@@ -7815,24 +7878,27 @@ impl Level {
     }
 
     /// Where the listeners of the entity `id` hear from, its source at `at`, `EntityPositionSource`
-    /// read as a game event comes (CAL-858); nothing where it has none kept.
-    pub fn listener_at(mut self, id: i32, at: (f64, f64, f64)) {
+    /// read as a game event comes (CAL-858), and the section they're registered in, `section`
+    /// (CAL-1017); nothing where it has none kept.
+    pub fn listener_at(mut self, id: i32, place: ((f64, f64, f64), (i32, i32, i32)?)) {
+        let (at, section) = place
         let (x, y, z) = at
         for i in 0..self.listening.len() {
             if self.listening[i].id == id {
                 self.listening[i].x = x
                 self.listening[i].y = y
                 self.listening[i].z = z
+                self.listening[i].section = section
             }
         }
     }
 
     /// Where the listeners of the entity `id` hear from, as `listener_at` sets it; none where it
     /// has none kept.
-    pub fn listener_place(self, id: i32) -> (f64, f64, f64)? {
+    pub fn listener_place(self, id: i32) -> ((f64, f64, f64), (i32, i32, i32)?)? {
         for l in self.listening {
             if l.id == id {
-                return some((l.x, l.y, l.z))
+                return some(((l.x, l.y, l.z), l.section))
             }
         }
         return none
@@ -10243,6 +10309,7 @@ impl Level {
             let state = if pos.y >= low and pos.y < high { chunk.value.block(pos.x & 15, pos.y, pos.z & 15) } else { f.ids.air_state }
             let made = f.block_entity_kind(f.block(state))
             if made != none and kind_of(t) == made {
+                self.note_listener_read(pos, t)
                 let normal = self.loaded_from_disk(f, t.copy(), state, pos, mut lines)
                 changed = changed or normal != t
                 kept.push(normal)
@@ -10250,6 +10317,7 @@ impl Level {
             }
             match load_static(t, pos, f.codec.java_text(state), made, self.block_entity_ids, false, mut lines) {
                 some((loaded, rewritten)) => {
+                    self.note_listener_read(pos, loaded)
                     let normal = self.loaded_from_disk(f, loaded.copy(), state, pos, mut lines)
                     changed = changed or rewritten or normal != loaded
                     kept.push(normal)
@@ -13099,7 +13167,8 @@ impl BlockLevel for Level {
         self.debug_send(at.chunk(), -1, true, usize.wrap(DEBUG_GAME_EVENTS), w.into_bytes())
     }
 
-    // `sendParticles` of a vibration, one, sent to the players within 32 of it.
+    // `sendParticles` of a vibration, one, sent to the players within 32 of it, whether any was
+    // (CAL-1017).
     fn send_vibration(mut self, x: f64, y: f64, z: f64, to: (i32, i32, i32), ticks: i32) -> bool {
         let (tx, ty, tz) = to
         var w = Writer.new()
@@ -13107,11 +13176,12 @@ impl BlockLevel for Level {
         w.i64(BlockPos { x: tx, y: ty, z: tz }.pack())
         w.varint(ticks)
         self.events.push(Heard.Particles(LevelParticles { particle: String("minecraft:vibration"), x: x, y: y, z: z, count: 1, dx: 0.0f32, dy: 0.0f32, dz: 0.0f32, speed: 0.0f32, option: some(w.into_bytes()) }))
-        return self.place.player_within(x, y, z, 32.0)
+        return self.place.particle_seen(x, y, z)
     }
 
     fn vibration_reload_pending(self, x: i32, y: i32, z: i32) -> bool {
-        return self.columns.reload_chunks.contains(ChunkPos { x: x >> 4, z: z >> 4 }.pack()) and not self.columns.reloaded.contains(BlockPos { x: x, y: y, z: z }.pack())
+        let p = BlockPos { x: x, y: y, z: z }.pack()
+        return self.columns.reload_chunks.contains(ChunkPos { x: x >> 4, z: z >> 4 }.pack()) and not self.columns.reloaded.contains(p) and not self.columns.unread.contains(p)
     }
 
     fn vibration_reloaded(mut self, x: i32, y: i32, z: i32) {
@@ -13141,7 +13211,9 @@ impl BlockLevel for Level {
     }
 
     fn catalyst_heard(mut self, f: Facts, x: i32, y: i32, z: i32, by: EventSource, at: (f64, f64, f64)) ! Thrown {
-        if by.id < 0 {
+        // Only a living entity's, whose experience no catalyst took in yet,
+        // `wasExperienceConsumed` (CAL-1017).
+        if by.id < 0 or not by.living or by.consumed {
             return
         }
         if let (id, _, _) = self.catalyst_death {
@@ -13175,7 +13247,7 @@ impl BlockLevel for Level {
         for x in (cx - 1)..(cx + 2) {
             for z in (cz - 1)..(cz + 2) {
                 let pos = ChunkPos { x: x, z: z }
-                if not self.dm.in_block_ticking_range(pos.pack()) or not self.full(pos) {
+                if not self.dm.in_block_ticking_range(pos.pack()) or not self.chunk_now(pos) {
                     return false
                 }
             }

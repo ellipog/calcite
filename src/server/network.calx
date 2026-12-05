@@ -197,7 +197,7 @@ import world.entity_data.{ABSORPTION, HANGING_DIRECTION, PARROT_LEFT, PARROT_RIG
 import world.player_status.{Status, heal, read_status, set_health, tick_food, tick_regeneration, write_status}
 import world.bone_meal.{BONE_MEAL_USE, Meal, grow_crop, grow_water_plant}
 import world.copper.{waxed_state}
-import world.game_events.{force_step, post}
+import world.game_events.{force_step, post, vibration_data_changed}
 import world.transformers.{Transformers, transform_at}
 import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties}
 import world.lent_world.{LentWorld}
@@ -212,7 +212,7 @@ import world.event_source.{EventSource, Landing}
 import world.warden_tracker.{MOST_WARNINGS, WardenTracker, try_warn}
 import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureKept, AdventurePlace, CAN_PLACE_ON, CAN_BREAK, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, break_block, can_destroy, destroy_progress, durability_change, entity_in_reach, game_master, has_correct_tool, in_reach, java_int, within_range, kept_id, kept_for, may_use_at, projectile_kept, wants_mark, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, item_damage_applied, mends_in, value_effect}
 import world.block_level.{BeaconPulse, Breaker, PistonPush, Released, SOUND_BLOCKS, brush_stage, destroy_block as level_destroy_block, remove_block, update_output_signal}
-import world.block_entity_ticks.{BEEHIVE_TICKER, HeartState, heart_signal, EMERGENCY, empty_hive, trigger_cooldown, CREAKING_HEART_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER}
+import world.block_entity_ticks.{BEEHIVE_TICKER, HeartState, heart_signal, EMERGENCY, empty_hive, trigger_cooldown, CREAKING_HEART_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER}
 import world.beds.{BedRule}
 import world.dismount.{anchor_stand_up_position, stand_up_position}
 import world.end_portal.{fill_frame}
@@ -902,6 +902,11 @@ struct Player {
     // before any mob, `getKillCredit` (CAL-164).
     hurt_by_player: (i64, i64)? = none
     hurt_by_player_memory: i32 = 0
+    // Whether a catalyst took in the experience they'd drop, as one does that's told of a death
+    // they're taken to have made, a painting, a knot or an armor stand they broke, so they drop
+    // none and no catalyst takes them in again, `skipDropExperience`, till they respawn as
+    // another player (CAL-1017).
+    xp_consumed: bool = false
     last_climbable: (i32, i32, i32)? = none
     death_time: i32 = 0
     removed: bool = false
@@ -7480,9 +7485,14 @@ impl Network {
                     // What a hive let out, each its `BLOCK_CHANGE` and then added, before the next
                     // block entity ticks, with what was dropped before it (CAL-736).
                     self.make_drops(d)
-                } else {
+                } else if ticker == SPAWNER_TICKER {
                     self.spawner_tick(d, sx, sy, sz)
                 }
+                // A shrieker that heard a vibration shrieks in its own tick, and what the
+                // entities' listeners heard as it ticked is told them, before the next block
+                // entity ticks, as vanilla's `post` has each handle it there (CAL-1017).
+                self.shriek_heard(d)
+                self.hear_entities(d)
                 // What the network ran there may have changed the scores and storage the next
                 // block entity reads (CAL-802).
                 self.relend_world()
@@ -7584,15 +7594,23 @@ impl Network {
     fn debug_listeners_moved(mut self, d: usize) {
         var moved = List<(i32, List<i32>)>()
         var es = self.take_entities(d)
+        var sections = List<(i32, (i32, i32, i32)?)>()
         for l in self.levels[d].listening {
             let lent = es.list.lend_mob(l.id) else continue
             var mob = lent
             if mob.living.listener_moved() {
                 if let ls = mob.living.listening {
                     moved.push((l.id, ls.radii.copy()))
+                    sections.push((l.id, ls.at))
                 }
             }
             es.list.give_back_mob(mob)
+        }
+        // Each kept registered where it moved to, `lastSection` (CAL-1017).
+        for (id, at) in sections {
+            if let (place, _) = self.levels[d].listener_place(id) {
+                self.levels[d].listener_at(id, (place, at))
+            }
         }
         self.put_entities(d, es)
         for (id, radii) in moved {
@@ -7648,8 +7666,8 @@ impl Network {
     // shown by `shown_by`, put them somewhere else (CAL-858): each heard from where it was before
     // the tick, as `before` has it, till its move's `ListenerAt` comes. Each one's place now,
     // `follow_listeners`', for after all it showed.
-    fn listeners_held(mut self, d: usize, before: List<EntityListener>, shown_by: List<i32>, shown: List<Shown>) -> List<(i32, (f64, f64, f64))> {
-        var held = List<(i32, (f64, f64, f64))>()
+    fn listeners_held(mut self, d: usize, before: List<EntityListener>, shown_by: List<i32>, shown: List<Shown>) -> List<(i32, ((f64, f64, f64), (i32, i32, i32)?))> {
+        var held = List<(i32, ((f64, f64, f64), (i32, i32, i32)?))>()
         var seen = List<i32>()
         for j in 0..shown.len() {
             let Shown.ListenerAt(_) = shown[j] else continue
@@ -7661,7 +7679,7 @@ impl Network {
             let now = self.levels[d].listener_place(id) else continue
             for l in before {
                 if l.id == id {
-                    self.levels[d].listener_at(id, (l.x, l.y, l.z))
+                    self.levels[d].listener_at(id, ((l.x, l.y, l.z), l.section))
                     held.push((id, now))
                 }
             }
@@ -7694,19 +7712,30 @@ impl Network {
         }
     }
 
-    // The sculk shriekers of the level `d` that heard a vibration as its block entities ticked,
+    // The sculk shriekers of the level `d` that heard a vibration in their tick,
     // `onReceiveVibration` (CAL-275): each shrieks for the player behind what made it, found by
-    // its UUID, `tryGetPlayer`; nothing where they're not in the level.
+    // its UUID, `tryGetPlayer`, nothing where they're not in the level; then, as it's been heard,
+    // `onDataChanged`, its chunk changed and the comparators by it told, `setChanged` (CAL-1017).
     fn shriek_heard(mut self, d: usize) {
         if self.levels[d].shrieks.is_empty() {
             return
         }
         for (at, by) in self.levels[d].take_shrieks() {
-            let uuid = by else continue
-            let slot = self.slot_of_uuid(d, uuid) else continue
-            var con = self.connections[slot].take() else continue
-            self.try_shriek(d, at, mut con)
-            self.connections[slot] = some(con)
+            if let uuid = by {
+                if let slot = self.slot_of_uuid(d, uuid) {
+                    if let had = self.connections[slot].take() {
+                        var con = had
+                        self.try_shriek(d, at, mut con)
+                        self.connections[slot] = some(con)
+                    }
+                }
+            }
+            let f = self.block_facts(d) else continue
+            let (x, y, z) = at
+            match vibration_data_changed(f, mut self.levels[d], x, y, z) {
+                ok => {},
+                err(thrown) => self.levels[d].unimplemented(thrown.message),
+            }
         }
     }
 
@@ -11322,9 +11351,11 @@ impl Network {
         _ = self.mob_facts_ready()
         let rabbit_biomes = if let mf = self.mob_facts { mf.rabbits.copy() } else { List<i32>() }
         let coral_biomes = if let mf = self.mob_facts { mf.corals.copy() } else { List<i32>() }
+        var everyone = List<(f64, f64, f64)>()
         var standing = List<(f64, f64, f64)>()
         // Alive and not spectating, as `hasNearbyAlivePlayer` counts them (CAL-512).
         for p in self.level_players(d) {
+            everyone.push((p.x, p.y, p.z))
             if not p.spectator and p.alive {
                 standing.push((p.x, p.y, p.z))
             }
@@ -11560,6 +11591,7 @@ impl Network {
         let id = self.world.dims[d].id.to_string()
         return TickPlace {
             darken: self.world.dims[d].sky_darken,
+            everyone: everyone,
             sources: sources,
             bright: self.world.dims[d].bright_outside(),
             dark: self.world.dims[d].dark_outside(),
@@ -19026,10 +19058,11 @@ impl Network {
                 }
                 return none
             },
-            Dropped.Warden(x, y, z) => {
-                // A removed shrieker's warden, `summon_warden_at`, its reply where none came, from
-                // a place up to 10 off each way drawn from the level's random (CAL-207).
-                if not self.summon_warden_at(d, (x, y, z)) {
+            Dropped.Warden(x, y, z, replies) => {
+                // A removed shrieker's warden, `summon_warden_at`, its reply where none came and
+                // its level has one, from a place up to 10 off each way drawn from the level's
+                // random (CAL-207, CAL-1017).
+                if not self.summon_warden_at(d, (x, y, z)) and replies {
                     let rx = x + self.levels[d].next_int_below(21) - 10
                     let ry = y + self.levels[d].next_int_below(21) - 10
                     let rz = z + self.levels[d].next_int_below(21) - 10
@@ -21784,6 +21817,9 @@ impl Network {
         for p in picked {
             self.thrown_picked_up(d, p)
         }
+        // What the listeners heard in its tick told them before the next entity ticks, as `post`
+        // has each handle it there (CAL-1017).
+        self.hear_entities(d)
         // The players who got off what they rode as it ticked, put where they get off; then a
         // player's ride, after which the players are read again (CAL-179).
         self.players_got_off(d)
@@ -34831,7 +34867,8 @@ impl Network {
         let ward = self.stand_ward(d, mut a, items, lf.damage, source, none, mut missing)
         let h = a.hurt(lf, lf.damage, source, self.world.game_time, by, ward.immune)
         let at = (a.living.body.x, a.living.body.y, a.living.body.z)
-        let me = a.living.body.event_source(none)
+        var me = a.living.body.event_source(none)
+        me.living = true
         let caused = self.cause_source(d, all.list, source)
         if not h.hurt {
             a.living.body.fire = fire
@@ -44688,6 +44725,7 @@ impl Network {
         self.put_entities(d, all)
         // `kill`'s `ENTITY_DIE`, made by them (CAL-953).
         self.post_by_entity(d, "minecraft:entity_die", (gone.body.x, gone.body.y, gone.body.z), event_source_of(con))
+        self.catalyst_took_player(d, mut con)
         let (sounds, made) = self.hanging_loot(mut gone, creative, true, drops, true)
         for s in sounds {
             self.play_item_sound(d, s)
@@ -45794,6 +45832,7 @@ impl Network {
         self.put_entities(d, all)
         // `kill(level, source.getEntity())`'s `ENTITY_DIE`, made by them (CAL-961).
         self.post_by_entity(d, "minecraft:entity_die", at, event_source_of(con))
+        self.catalyst_took_player(d, mut con)
         if let s = heard {
             self.play_item_sound(d, s)
         }
@@ -60968,12 +61007,14 @@ impl Network {
             }
             self.put_entities(d, es)
             self.stand_broken_with(mut con, d, b, kept)
-            self.stand_events(d, h, (a.living.body.x, a.living.body.y, a.living.body.z), event_source_of(con), a.living.body.event_source(none))
+            self.stand_events(d, h, (a.living.body.x, a.living.body.y, a.living.body.z), event_source_of(con), stand_source(a))
+            self.catalyst_took_player(d, mut con)
             self.send_to_seen_with(seen, encode_play(ClientboundRemoveEntities { entity_ids: [id] }), mut con)
             return (h.hurt, true)
         }
         self.put_entities(d, es)
-        self.stand_events(d, h, (a.living.body.x, a.living.body.y, a.living.body.z), event_source_of(con), a.living.body.event_source(none))
+        self.stand_events(d, h, (a.living.body.x, a.living.body.y, a.living.body.z), event_source_of(con), stand_source(a))
+        self.catalyst_took_player(d, mut con)
         return (h.hurt, false)
     }
 
@@ -61327,7 +61368,7 @@ impl Network {
                 }
             }
             let logged = if named { message } else { none }
-            let died_as = EventSource { id: id, uuid: some(mob.living.body.uuid) }
+            let died_as = EventSource { id: id, uuid: some(mob.living.body.uuid), living: true }
             self.mob_dies(mut con, d, es, items, mut mob, source.kind, lf.damage.tags_of(source.kind), died_as, logged)
         }
         if late < sounds.len() or (h.dies and not ink.is_empty()) {
@@ -81208,6 +81249,55 @@ impl Network {
         }
     }
 
+    // `CatalystListener.handleGameEvent` of a death the player of `con` is taken to have made, out
+    // of their slot, as `BlockAttachedEntity.kill` and `ArmorStand.kill` make it by who broke it
+    // (CAL-1017): where a catalyst of the level `d` took it, it takes them in as the one who died,
+    // then and there: what they'd drop, `getExperienceReward`, 7 a level up to 100 but none with
+    // `keep_inventory` or as a spectator, as the enchantments of what last hurt them make it,
+    // where that was within 40 ticks, `getLastDamageSource`, in cursors where the death was;
+    // the player who last hurt them, `getLastHurtByMob`, awarded `kill_mob_near_sculk_catalyst` of
+    // them, by their last damage, else that player's attack; and they drop no experience after,
+    // and no catalyst takes them in again, `skipDropExperience`.
+    fn catalyst_took_player(mut self, d: usize, con: mut Connection) {
+        let (cat, at) = self.levels[d].take_catalyst_death_of(con.player.entity_id) else return
+        let base = if self.world.keep_inventory or con.player.mode == GameType.Spectator { 0 } else { (con.player.status.xp_level * 7).min(100) }
+        let recent = match con.player.last_damage {
+            some((_, stamp)) => self.world.game_time - stamp <= 40,
+            none => false,
+        }
+        let would = if recent { self.player_experience(mut con, d, base) } else { base }
+        con.player.xp_consumed = true
+        if would <= 0 {
+            return
+        }
+        let (killer, _) = con.player.hurt_by_mob ?? (-1, 0)
+        var blow = Blow {}
+        let n = con.player.combat.entries.len()
+        if recent and n > 0 {
+            let e = con.player.combat.entries[n - 1].copy()
+            let cause = if e.cause >= 0 { self.entity_looted(d, e.cause, con) } else { none }
+            let direct = if e.direct >= 0 { self.entity_looted(d, e.direct, con) } else { none }
+            let tags = match self.living_facts { some(lf) => lf.damage.tags_of(e.kind), none => 0u32 }
+            blow = Blow { known: true, kind: e.kind, tags: tags, cause: cause, direct: direct, is_direct: e.cause == e.direct }
+        } else if killer >= 0 {
+            let player_attack = match self.living_facts { some(lf) => some((Damage.of(lf.damage, "player_attack").kind, lf.damage.tags_of(Damage.of(lf.damage, "player_attack").kind))), none => none }
+            if let (kind, tags) = player_attack {
+                let by = self.entity_looted(d, killer, con)
+                blow = Blow { known: true, kind: kind, tags: tags, cause: by.copy(), direct: by, is_direct: true }
+            }
+        }
+        let victim = self.looted(con)
+        self.catalyst_cursors(d, cat, at, would, none, killer, victim, blow)
+    }
+
+    // The same of the player `id` of the level `d` where they're in their slot (CAL-1017).
+    fn catalyst_took(mut self, d: usize, id: i32) {
+        let slot = self.slot_of_entity(id) else return
+        var con = self.connections[slot].take() else return
+        self.catalyst_took_player(d, mut con)
+        self.connections[slot] = some(con)
+    }
+
     // The experience the mob `id` of the level `d` would drop, `getExperienceReward`, drawn now
     // (CAL-275).
     fn mob_experience(mut self, d: usize, id: i32) -> i32 {
@@ -81363,6 +81453,11 @@ impl Network {
         match post(f, mut self.levels[d], String(event), x, y, z, by, none) {
             ok => {},
             err(thrown) => self.levels[d].unimplemented(thrown.message),
+        }
+        // A death made by a player in their slot, which a catalyst took in, `catalyst_took`
+        // (CAL-1017); one out of it, its caller's.
+        if by.player and event == "minecraft:entity_die" {
+            self.catalyst_took(d, by.id)
         }
     }
 
@@ -90700,8 +90795,9 @@ impl Network {
             self.post_player_events(d, f, mut con, [died])
         }
         // A catalyst that heard their death takes in what experience they'd drop, so that they
-        // drop none, `CatalystListener.handleGameEvent` (CAL-275).
-        var caught = false
+        // drop none, `CatalystListener.handleGameEvent` (CAL-275); none where one took it in
+        // already, `wasExperienceConsumed`, as they drop none then either (CAL-1017).
+        var caught = con.player.xp_consumed
         if let (cat, at) = self.levels[d].take_catalyst_death(con.player.entity_id) {
             caught = true
             let base = if self.world.keep_inventory or con.player.mode == GameType.Spectator { 0 } else { (con.player.status.xp_level * 7).min(100) }
@@ -93239,7 +93335,14 @@ fn player_burning(con: Connection, ticks: i32) -> i32 {
 // they're a spectator or step carefully, holding shift, and they're the player behind it.
 fn event_source_of(con: Connection) -> EventSource {
     let uuid = match con.profile { some(prof) => some((prof.id.most, prof.id.least)), none => none }
-    return EventSource { id: con.player.entity_id, uuid: uuid, player: true, careful: con.player.shift, spectator: con.player.mode == GameType.Spectator, responsible: uuid }
+    return EventSource { id: con.player.entity_id, uuid: uuid, player: true, careful: con.player.shift, spectator: con.player.mode == GameType.Spectator, responsible: uuid, living: true, consumed: con.player.xp_consumed }
+}
+
+// An armor stand as what makes a game event, living, as a catalyst asks of its death (CAL-1017).
+fn stand_source(a: ArmorStand) -> EventSource {
+    var me = a.living.body.event_source(none)
+    me.living = true
+    return me
 }
 
 // Who a killed knot's `ENTITY_DIE` is made by, `kill`'s `attributedTo != null ? attributedTo :
