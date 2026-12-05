@@ -221,7 +221,7 @@ import world.event_source.{EventSource, Landing}
 import world.warden_tracker.{MOST_WARNINGS, WardenTracker, try_warn}
 import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureKept, AdventurePlace, CAN_PLACE_ON, CAN_BREAK, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, break_block, can_destroy, destroy_progress, durability_change, entity_in_reach, game_master, has_correct_tool, in_reach, java_int, within_range, kept_id, kept_for, may_use_at, projectile_kept, wants_mark, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, item_damage_applied, mends_in, value_effect}
 import world.block_level.{BeaconPulse, Breaker, PistonPush, Released, SOUND_BLOCKS, brush_stage, destroy_block as level_destroy_block, remove_block, update_output_signal}
-import world.block_entity_ticks.{BEEHIVE_TICKER, HeartState, heart_signal, EMERGENCY, empty_hive, trigger_cooldown, CREAKING_HEART_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER}
+import world.block_entity_ticks.{BEEHIVE_TICKER, HeartState, heart_signal, EMERGENCY, empty_hive, occupants_staying, trigger_cooldown, CREAKING_HEART_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER}
 import world.beds.{BedRule}
 import world.dismount.{anchor_stand_up_position, stand_up_position}
 import world.end_portal.{fill_frame}
@@ -54629,7 +54629,7 @@ impl Network {
         }
         _ = self.levels[d].set_block_limited(x, y, z, reset, 3, UPDATE_LIMIT)
         if let m = tags {
-            let who = Breaker { id: con.player.entity_id, x: con.player.x, y: con.player.y, z: con.player.z, sedated: false }
+            let who = Breaker { id: con.player.entity_id, x: con.player.x, y: con.player.y, z: con.player.z, sedated: false, targetable: self.targetable(con) }
             match empty_hive(f, mut self.levels[d], state, x, y, z, m.copy(), some(who), EMERGENCY) {
                 ok => {},
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
@@ -58114,21 +58114,26 @@ impl Network {
                 }
             }
             let hive = f.is_a(f.block(adjusted), "BeehiveBlock") and be != none and not keeps_bees
-            // A hive's `BEE_NEST_DESTROYED`, of the bees still in it, none where they came out
-            // in an emergency, which always lets them (CAL-470).
+            // A hive's `BEE_NEST_DESTROYED`, of the bees still in it, `getOccupantCount` (CAL-470):
+            // every one where they stay in; else, as they come out in an emergency, those
+            // `createEntity` makes nothing of, not `#beehive_inhabitors`, and those that can't be
+            // added, `addFreshEntity` false, which stay in (CAL-1076).
             let nest = f.is_a(f.block(adjusted), "BeehiveBlock") and be != none
             var left = 0
-            if keeps_bees {
-                if let Tag.Compound(bm) = be.copy() ?? Tag.End {
+            if let Tag.Compound(bm) = be.copy() ?? Tag.End {
+                if keeps_bees {
                     if bm.contains("bees") {
                         if let Tag.List(l) = bm["bees"] {
                             left = i32.wrap(l.len())
                         }
                     }
+                } else {
+                    left = occupants_staying(self.levels[d], bm)
                 }
             }
+            let put_back = self.levels[d].bees_put_back
             let sedated = hive and self.smoked(d, f, x, y, z)
-            let breaker = Breaker { id: con.player.entity_id, x: con.player.x, y: con.player.y, z: con.player.z, sedated: sedated }
+            let breaker = Breaker { id: con.player.entity_id, x: con.player.x, y: con.player.y, z: con.player.z, sedated: sedated, targetable: self.targetable(con) }
             match player_destroy(shared.value, mut self.levels[d], adjusted, x, y, z, be, keeps_ice, keeps_bees, breaker) {
                 ok => {},
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
@@ -58137,6 +58142,7 @@ impl Network {
                 // The bees it let out made then, as `addFreshEntity` makes them, with what it
                 // dropped before them; then those near it angered (CAL-177).
                 self.make_drops_for(mut con)
+                left += self.levels[d].bees_put_back - put_back
                 self.anger_nearby_bees(d, x, y, z, con)
             }
             if nest {
@@ -58173,8 +58179,9 @@ impl Network {
     // `BeehiveBlock.angerNearbyBees` of the hive at x, y, z of level `d`, which the player of
     // `con` broke (CAL-177): the bees whose boxes meet its block grown 8 across and 6 up and
     // down, as `getEntitiesOfClass` finds them, and, where there are any, the players there, no
-    // spectators, in the order they came in, the one breaking it among them; each bee without a
-    // target targets one of them, drawn from the level's random, `Util.getRandom`.
+    // spectators, in their sections' order, the one breaking it among them (CAL-1076); each bee
+    // without a target, `getTarget`, targets one of them, drawn from the level's random,
+    // `Util.getRandom`, where it may.
     fn anger_nearby_bees(mut self, d: usize, x: i32, y: i32, z: i32, con: Connection) {
         self.anger_bees_about(d, x, y, z, some(con.copy()))
     }
@@ -58219,29 +58226,57 @@ impl Network {
                 bees.push(id)
             }
         }
-        var near = List<(u64, i32)>()
+        // `getEntitiesOfClass(Player.class, box)`: the players but spectators whose boxes meet it,
+        // in the order their sections give them (CAL-1076), the one who broke it among them.
+        // Each with whether a bee may target them, `asValidTarget`.
+        var near = List<(i32, bool)>()
+        var (taken_id, taken_valid) = (-1, false)
         if not bees.is_empty() {
-            for slot in self.level_slots(d) {
+            var taken_near = false
+            if let con = taken {
+                taken_id = con.player.entity_id
+                taken_near = con.player.dim == d and con.player.mode != GameType.Spectator and scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z).intersects(x0, y0, z0, x1, y1, z1)
+                taken_valid = self.targetable(con)
+            }
+            for id in es.list.find_living_and_players(Aabb { min_x: x0, min_y: y0, min_z: z0, max_x: x1, max_y: y1, max_z: z1 }, -1) {
+                if not es.list.is_player(id) {
+                    continue
+                }
+                if id == taken_id {
+                    if taken_near {
+                        near.push((id, taken_valid))
+                    }
+                    continue
+                }
+                let slot = self.player_slot(d, id) else continue
                 let c = self.connections[slot] else continue
                 if c.player.mode != GameType.Spectator and scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z).intersects(x0, y0, z0, x1, y1, z1) {
-                    near.push((c.player.entered, c.player.entity_id))
+                    near.push((id, self.targetable(c)))
                 }
             }
-            if let con = taken {
-                if con.player.dim == d and con.player.mode != GameType.Spectator and scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z).intersects(x0, y0, z0, x1, y1, z1) {
-                    near.push((con.player.entered, con.player.entity_id))
-                }
-            }
-            near.sort()
         }
         if not near.is_empty() {
             for id in bees {
-                if es.list.mob(id).target != none {
-                    continue
+                // `getTarget() == null`, read through `asValidTarget` (CAL-1076): a target it may
+                // no longer have, gone, or a player now in creative mode, say, counts as none.
+                if let t = es.list.mob(id).target {
+                    let still = if t == taken_id {
+                        taken_valid
+                    } else {
+                        match self.picked_by_id(d, es.list, t) {
+                            some(p) => self.valid_target_now(es.list, p) and not (es.list.is_mob(t) and es.list.mob(t).species == GHAST),
+                            none => false,
+                        }
+                    }
+                    if still {
+                        continue
+                    }
                 }
                 let k = self.levels[d].next_int_below(i32.wrap(near.len()))
+                let (drawn, valid) = near[usize.wrap(k)]
                 var bee = es.list.lend_mob(id) else continue
-                bee.broken_out(some(near[usize.wrap(k)].1), 0)
+                // `setTarget`, through `asValidTarget`: none where it may not target them.
+                bee.angered_at(if valid { some(drawn) } else { none })
                 es.list.give_back_mob(bee)
             }
         }
@@ -76613,11 +76648,17 @@ impl Network {
     fn valid_target_now(self, list: Entities, p: Picked) -> bool {
         return match p {
             Picked.Player(slot) => match self.connections[slot] {
-                some(c) => c.player.mode != GameType.Creative and c.player.mode != GameType.Spectator and self.world.settings.difficulty != Difficulty.Peaceful and c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.abilities.invulnerable,
+                some(c) => self.targetable(c),
                 none => false,
             },
             Picked.Entity(_, id) => list.seen_as_enemy(id),
         }
+    }
+
+    // `asValidTarget` of the player of `c`, as `valid_target_now` has a player: not in creative or
+    // spectator mode, not on peaceful, alive and not invulnerable.
+    fn targetable(self, c: Connection) -> bool {
+        return c.player.mode != GameType.Creative and c.player.mode != GameType.Spectator and self.world.settings.difficulty != Difficulty.Peaceful and c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.abilities.invulnerable
     }
 
     // The slot of the player of the entity ID `id` in the level `d`, where they're playing
