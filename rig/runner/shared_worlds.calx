@@ -1,0 +1,196 @@
+module rig.runner.shared_worlds
+
+// The worlds vanilla makes before the sessions that load them, kept once for every worktree of
+// the checkout (CAL-994): the fixture worlds (rig/runner/fixtures.calx), the pregenerated ones
+// (rig/runner/pregen.calx) and the round trip's plain, fortress and placed worlds
+// (rig/runner/roundtrip.calx). Vanilla doesn't make one the same way twice: a fixture's game time
+// is how many ticks ran before its builder froze them, and a generated world's blocks where
+// neighbouring chunks' features meet, its mobs, its fluid ticks, its weather and its clocks
+// depend on how its workers and the wall clock went. Each worktree making its own, the bot
+// joined on another tick, or among other blocks, and a session's result depended on the
+// worktree that ran it.
+//
+// So each world is made once, in the main checkout's build/rig/worlds, or in
+// CALCITE_WORLD_STORE, an entry a folder named by the world's kind, its name and the key of what
+// it's made from and vanilla's version (`entry_of`), holding the world and an ID of its own.
+// A worktree's folder for the world gets a copy, with a file naming the entry and its ID, so a
+// copy that's already there is kept and one of another entry is replaced. The first worktree to
+// need a world that isn't kept makes it and keeps it; one that makes it at the same time keeps
+// whichever was kept first, and so does every worktree after.
+
+import std.bytes.{hex}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, is_file, make_dir_all, read, read_text, remove_dir_all, rename, set_modified, write_text}
+import std.hash.{sha256}
+import std.path
+import std.random.{Random}
+import std.time.{Timestamp}
+import rig.runner.vanilla_cache.{main_build_dir}
+import tools.repo.{die, under}
+
+/// The file in an entry that says it's whole, written last.
+const WHOLE: str = "whole"
+/// The file in an entry whose modified time is when it was last used.
+const USED: str = "used"
+/// The file in an entry that holds its ID, which another entry kept under its name doesn't share.
+const ID: str = "id"
+/// The folder in an entry, and in a worktree's folder for it, that holds the world.
+const WORLD: str = "world"
+/// The file in a worktree's folder that names the entry its world is a copy of, and its ID.
+const STAMP: str = "shared.id"
+
+/// Where the worlds are kept: CALCITE_WORLD_STORE, else build/rig/worlds in the main checkout.
+pub fn store_dir() -> String {
+    if let given = variable("CALCITE_WORLD_STORE") {
+        if not given.is_empty() {
+            return given
+        }
+    }
+    return main_build_dir(String("build/rig/worlds"))
+}
+
+/// The entry of world `name` of `kind`, made from `inputs`: `KIND-NAME-KEY`, its key the first
+/// 16 hex digits of the SHA-256 of them and of oracle/versions.json, vanilla's version.
+pub fn entry_of(kind: str, name: String, inputs: String) -> String {
+    let versions = match read(under("oracle/versions.json")) {
+        ok(b) => b,
+        err(e) => die("shared worlds: oracle/versions.json: {e}"),
+    }
+    let text = "cal-994 1\n{kind} {name}\n{inputs}\nversions {hex(sha256(versions))}\n"
+    return "{kind}-{name}-{hex(sha256(text.to_bytes()))[..16]}"
+}
+
+fn text_of(file: String) -> String {
+    return match read_text(file) {
+        ok(t) => (t ?? String()).trim(),
+        err(_) => String(),
+    }
+}
+
+fn mark_used(e: String) {
+    let at = path.join(e, USED)
+    match write_text(at.copy(), String("")) {
+        ok => {},
+        err(_) => {},
+    }
+    match set_modified(at, unsafe { Timestamp.now() }) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn remove_quietly(dir: String) {
+    match remove_dir_all(dir) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+/// Whether `entry` is kept whole, in the store.
+pub fn has(entry: String) -> bool {
+    return has_in(store_dir(), entry)
+}
+
+/// Whether `entry` is kept whole in the store at `dir`.
+pub fn has_in(dir: String, entry: String) -> bool {
+    return is_file(path.join(path.join(dir, entry), WHOLE))
+}
+
+/// Gives `folder` a copy of `entry`'s world, as `folder/world`, unless it has one already, and
+/// says whether `entry` is kept, so `folder` has it.
+pub fn fetch(entry: String, folder: String) -> bool {
+    return fetch_in(store_dir(), entry, folder)
+}
+
+/// `fetch` from the store at `dir`.
+pub fn fetch_in(dir: String, entry: String, folder: String) -> bool {
+    let e = path.join(dir.copy(), entry.copy())
+    if not is_file(path.join(e.copy(), WHOLE)) {
+        return false
+    }
+    let stamp = "{entry} {text_of(path.join(e.copy(), ID))}"
+    let world = path.join(folder.copy(), WORLD)
+    if is_file(path.join(world.copy(), "level.dat")) and text_of(path.join(folder.copy(), STAMP)) == stamp {
+        mark_used(e)
+        return true
+    }
+    if exists(world.copy()) {
+        match remove_dir_all(world.copy()) {
+            ok => {},
+            err(why) => die("shared worlds: {world}: {why}"),
+        }
+    }
+    match make_dir_all(folder.copy()) {
+        ok => {},
+        err(why) => die("shared worlds: {folder}: {why}"),
+    }
+    match copy_dir_all(path.join(e.copy(), WORLD), world.copy()) {
+        ok => {},
+        err(why) => die("shared worlds: copying {entry} to {world}: {why}"),
+    }
+    match write_text(path.join(folder, STAMP), "{stamp}\n") {
+        ok => {},
+        err(why) => die("shared worlds: {entry}: {why}"),
+    }
+    mark_used(e)
+    println("  {entry}: the world kept for every worktree")
+    return true
+}
+
+/// Keeps `folder/world`, just made, as `entry`, or with `replace`, in place of the one kept:
+/// copied aside first and moved into place whole, so a run beside this one never finds half of
+/// it. Where another run kept one first and not `replace`, `folder` gets a copy of that one
+/// instead, so every worktree has the same.
+pub fn keep(entry: String, folder: String, replace: bool) {
+    keep_in(store_dir(), entry, folder, replace)
+}
+
+/// `keep` in the store at `dir`.
+pub fn keep_in(dir: String, entry: String, folder: String, replace: bool) {
+    match make_dir_all(dir.copy()) {
+        ok => {},
+        err(why) => die("shared worlds: {dir}: {why}"),
+    }
+    var r = Random.system()
+    let aside = path.join(dir.copy(), ".{entry}-{r.next_u32()}")
+    match copy_dir_all(path.join(folder.copy(), WORLD), path.join(aside.copy(), WORLD)) {
+        ok => {},
+        err(why) => {
+            remove_quietly(aside)
+            die("shared worlds: keeping {folder}: {why}")
+        },
+    }
+    let id = "{r.next_u32():08x}{r.next_u32():08x}"
+    match write_text(path.join(aside.copy(), ID), "{id}\n") {
+        ok => {},
+        err(why) => die("shared worlds: {entry}: {why}"),
+    }
+    mark_used(aside.copy())
+    match write_text(path.join(aside.copy(), WHOLE), String("")) {
+        ok => {},
+        err(why) => die("shared worlds: {entry}: {why}"),
+    }
+    let e = path.join(dir.copy(), entry.copy())
+    if exists(e.copy()) {
+        if not replace {
+            remove_quietly(aside)
+            _ = fetch_in(dir, entry, folder)
+            return
+        }
+        remove_quietly(e.copy())
+    }
+    match rename(aside.copy(), e) {
+        ok => {
+            match write_text(path.join(folder, STAMP), "{entry} {id}\n") {
+                ok => {},
+                err(why) => die("shared worlds: {entry}: {why}"),
+            }
+        },
+        err(_) => {
+            remove_quietly(aside)
+            if not fetch_in(dir, entry.copy(), folder) {
+                die("shared worlds: {entry} couldn't be kept")
+            }
+        },
+    }
+}
