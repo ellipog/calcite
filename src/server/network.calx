@@ -834,6 +834,12 @@ struct Player {
     // a drop, a pick or a menu's closing takes it, `SPIN_CURSOR` the cursor's, `SPIN_GONE` once
     // emptied and `SPIN_AWAY` once out of the inventory and cursor (CAL-680).
     spin_slot: usize = 0
+    // Where it went once it's away, for its wear to be put there (CAL-1023): thrown out or dropped
+    // whole, the item that drop made, by ID, noted as it's made while `spin_drop_due`; or put in a
+    // container's own slot, that container and slot, where the world holds them.
+    spin_drop_due: bool = false
+    spin_drop: i32? = none
+    spin_kept: (Opening, usize)? = none
     vertical_below: bool = false
     // Whether they move without meeting blocks, `noPhysics`: whether they were a spectator as
     // their last own tick began, `Player.tick`, so a move their client makes after their game
@@ -16652,6 +16658,7 @@ impl Network {
             }
             let at = spin_after_click(con.player.spin_slot, input, i32(c.button), slot, mine, con.player.inventory, slots.inv, clicked, (con.player.menu.carried.copy(), menu.carried.copy()), con.player.menu.dragged())
             let last = spin_stack(con)
+            spin_went(mut con, at, input, slot, mine, none)
             spin_to(mut con, at, last)
         }
         con.player.inventory = slots.inv
@@ -16704,6 +16711,7 @@ impl Network {
         if con.player.spin_item != none {
             let last = spin_stack(con)
             let at = spin_after_close(con.player.spin_slot, true, spin_dropped(fx, last.copy()))
+            spin_went(mut con, at, PICKUP, OUTSIDE, none, none)
             spin_to(mut con, at, last)
         }
         con.player.inventory = slots.inv
@@ -18305,6 +18313,7 @@ impl Network {
             let slot_now = if slot >= 0 { stack_in(slots, usize.wrap(slot)) } else { none }
             let last = if con.player.spin_slot == SPIN_CURSOR { carried_was.copy() } else { spin_stack(con) }
             let at = spin_after_click(con.player.spin_slot, input, i32(c.button), slot, mine, con.player.inventory, slots.inv, (slot_was, slot_now), (carried_was, open.menu.carried.copy()), dragged)
+            spin_went(mut con, at, input, slot, mine, some(open.opening.copy()))
             spin_to(mut con, at, last)
         }
         self.make_menu_maps(slots.made_maps.copy())
@@ -18750,6 +18759,7 @@ impl Network {
         if con.player.spin_item != none {
             let last = open.menu.carried.copy()
             let at = spin_after_close(con.player.spin_slot, false, spin_dropped(fx, last.copy()))
+            spin_went(mut con, at, PICKUP, OUTSIDE, none, none)
             spin_to(mut con, at, last)
         }
         con.player.inventory = slots.inv
@@ -39616,6 +39626,12 @@ impl Network {
         }
         let id = e.body.id
         let d = con.player.dim
+        // A riptide spin's trident dropped whole, the same stack the item holds, `ItemEntity`'s
+        // `setItem`, for its wear to be put on it (CAL-1023).
+        if con.player.spin_drop_due and con.player.spin_slot == SPIN_AWAY and same_stack(some(e.stack.copy()), con.player.spin_item.copy()) {
+            con.player.spin_drop_due = false
+            con.player.spin_drop = some(id)
+        }
         self.add_item(d, e, some(con.player.entity_id))
         // The pairing with `con`, who's out of the connections, unless they're dead and out of
         // their level (D427).
@@ -58560,10 +58576,19 @@ impl Network {
     // `spin_item`, as `wear_slot` wears one in a slot (CAL-1013): its damage drawn, its
     // `ITEM_DURABILITY_CHANGED`, and where it breaks, the main hand's break told, its modifiers
     // taken off and location-based effects stopped as the main hand's, and `ITEM_BROKEN`; kept as
-    // it's worn, emptied where it broke.
+    // it's worn, emptied where it broke. Where it went is followed, the item its drop made or the
+    // container slot it was put in, it's worn as it is there, and its new damage put there, as
+    // vanilla's is the same stack: the item's stack changed with nothing sent, as `wear_taken`
+    // changes a death drop's; the slot's written back with no `setChanged`, `container_kept`
+    // (CAL-1023).
     fn spin_wear_away(mut self, con: mut Connection, amount: i32) {
-        let stack = con.player.spin_item.copy() else return
         let d = con.player.dim
+        if let live = self.spin_target_stack(con) {
+            if stack_item(some(live.copy())) == stack_item(con.player.spin_item.copy()) {
+                con.player.spin_item = some(live)
+            }
+        }
+        let stack = con.player.spin_item.copy() else return
         let taken = self.items.take() else return
         let change = self.durability_in(d, stack.copy(), amount, taken, con.player.abilities.instabuild)
         let now = match taken.component(stack, String("minecraft:damage")) {
@@ -58591,10 +58616,84 @@ impl Network {
             }
             self.location_stop(mut con, 0, damaged)
             con.player.stats.award(String("minecraft:broken"), stack_item(some(stack.copy())), 1)
-        } else {
-            con.player.spin_item = some(damaged)
+            self.items = some(items)
+            self.spin_target_set(mut con, d, none, emptied(damaged))
+            return
         }
+        con.player.spin_item = some(damaged.copy())
         self.items = some(items)
+        self.spin_target_set(mut con, d, some(damaged.copy()), damaged)
+    }
+
+    // What's where a riptide spin's trident that's gone away went (CAL-1023): its drop's item's
+    // stack, while it's there, or the container slot's.
+    fn spin_target_stack(self, con: Connection) -> Tag? {
+        let d = con.player.dim
+        if let id = con.player.spin_drop {
+            if d < self.entities.len() {
+                if let es = self.entities[d] {
+                    if es.list.is_item(id) {
+                        return some(es.list.item(id).stack.copy())
+                    }
+                }
+            }
+            return none
+        }
+        let (o, k) = con.player.spin_kept.copy() else return none
+        let held = self.kept_items(con, o)
+        if k >= held.len() {
+            return none
+        }
+        return held[k].copy()
+    }
+
+    // The items the container `o` holds as the world has it: the ender chest's, a vehicle's own,
+    // or its block entities' (CAL-1023).
+    fn kept_items(self, con: Connection, o: Opening) -> List<Tag?> {
+        let d = con.player.dim
+        if o.ender {
+            return con.player.ender.items.copy()
+        }
+        if let boat = o.vehicle {
+            return self.boat_items(d, boat)
+        }
+        return items_of(self.levels[d], o)
+    }
+
+    // A riptide spin's trident that's gone away put back where it went as it's worn, `slot` what
+    // a container's slot holds now, `item` what the item's stack is, emptied where it broke
+    // (CAL-1023): its drop's item's stack changed with nothing sent, its tracker's data the new
+    // one, as `wear_taken` changes a death drop's; the container's slot written back with no
+    // `setChanged`, `container_kept`. Where it went and isn't there now, it's told unfollowed.
+    fn spin_target_set(mut self, con: mut Connection, d: usize, slot: Tag?, item: Tag) {
+        if let id = con.player.spin_drop {
+            var es = self.take_entities(d)
+            var found = false
+            if let lent = es.list.lend(id) {
+                var e = lent
+                if stack_item(some(e.stack.copy())) == stack_item(some(item.copy())) {
+                    e.stack = item.copy()
+                    found = true
+                    if es.trackers.contains(id) {
+                        es.trackers[id].data = item.copy()
+                    }
+                }
+                es.list.give_back(e)
+            }
+            self.put_entities(d, es)
+            if not found {
+                self.levels[d].unimplemented(String("A riptide spin's trident's wear where its dropped item went"))
+            }
+            return
+        }
+        let (o, k) = con.player.spin_kept.copy() else return
+        var held = self.kept_items(con, o.copy())
+        if k >= held.len() or stack_item(held[k].copy()) != stack_item(some(item.copy())) {
+            self.levels[d].unimplemented(String("A riptide spin's trident's wear where it went from its container slot"))
+            return
+        }
+        held[k] = slot.copy()
+        self.container_kept(mut con, o, held)
     }
 
     // What a sweep of the attack `s` by the player in the slot `slot` reaches in the level `d`,
@@ -62076,11 +62175,10 @@ impl Network {
                 // it's gone since, `getWeaponItem`'s `autoSpinAttackItemStack`, nowhere once it's
                 // been emptied, and its break told as the main hand's, `hurtAndBreak(.., MAINHAND)`
                 // (CAL-214, CAL-676, CAL-680).
-                // One that's gone out of the inventory and cursor is worn as last seen, but its
-                // wear isn't put on the item or container slot it went to (CAL-1013).
+                // One that's gone out of the inventory and cursor is worn where it went, the item
+                // its drop made or the container slot it was put in (CAL-1013, CAL-1023).
                 if not self.spin_wear(mut con, n) {
                     self.spin_wear_away(mut con, n)
-                    self.levels[d].unimplemented(String("A riptide spin's trident's wear on the item or container slot it went to"))
                 }
             } else {
                 self.damage_held(mut con, n)
@@ -85560,6 +85658,9 @@ impl Network {
         con.player.spin_damage = 8.0f32
         con.player.spin_item = some(stack)
         con.player.spin_slot = if used_hand(con) == 1 { 45usize } else { usize.wrap(36 + con.player.selected) }
+        con.player.spin_drop_due = false
+        con.player.spin_drop = none
+        con.player.spin_kept = none
         self.shoulders_off(mut con)
         con.player.entity_data.set_flag(LIVING_FLAGS, 4, true)
         if con.player.on_ground {
@@ -95249,6 +95350,43 @@ fn spin_stack(con: Connection) -> Tag? {
         return live
     }
     return con.player.spin_item.copy()
+}
+
+// Where a riptide spin's trident that a click of the kind `input` on the menu's slot `slot`, or a
+// menu's closing, takes away to `at` went, for its wear to be put there (CAL-1023): thrown out
+// whole or dropped, the item its drop makes, noted as it's made, `spin_drop_due`; put in the
+// container's own slot, `mine` none, of `held_by`, a block entity's, a vehicle's or the ender
+// chest's, that slot. A drag's end leaves the cursor a copy, and what a menu holds itself goes
+// with it, so neither's followed. Its last place is `spin_slot` still.
+fn spin_went(con: mut Connection, at: usize, input: i32, slot: i32, mine: usize?, held_by: Opening?) {
+    if at != SPIN_AWAY or con.player.spin_slot == SPIN_AWAY {
+        return
+    }
+    let (dropped, kept) = spin_went_to(input, slot, mine, held_by)
+    con.player.spin_drop_due = dropped
+    con.player.spin_drop = none
+    con.player.spin_kept = kept
+}
+
+/// Where a riptide spin's trident a click of the kind `input` on the menu's slot `slot`, `mine`
+/// that slot's in the inventory menu, took away went, as `spin_went` follows it (CAL-1023):
+/// whether it was thrown out, `OUTSIDE`, so dropped, and the container slot of `held_by` it was
+/// put in, where the world holds that container's slots.
+pub fn spin_went_to(input: i32, slot: i32, mine: usize?, held_by: Opening?) -> (bool, (Opening, usize)?) {
+    if input == QUICK_CRAFT {
+        return (false, none)
+    }
+    if slot == OUTSIDE {
+        return (true, none)
+    }
+    if mine != none or slot < 0 {
+        return (false, none)
+    }
+    let o = held_by else return (false, none)
+    if holds_own(o.kind) or o.mount != none or o.trader != none {
+        return (false, none)
+    }
+    return (false, some((o.copy(), usize.wrap(slot))))
 }
 
 // The riptide spin's trident's place set to `at`, `last` what it was where it was, kept where
