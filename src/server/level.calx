@@ -1405,6 +1405,10 @@ pub struct Level {
     /// `TrialSpawnerStateData` keeps unsaved for as long as its block entity lasts,
     /// `getOrCreateDisplayEntity` (CAL-747).
     pub trial_displays: Set<i64> = Set<i64>()
+    /// When each vault, by place packed, last told a player its key was wrong,
+    /// `VaultServerData.lastInsertFailTimestamp`, which its block entity keeps unsaved, so a new
+    /// one, the block replaced or its chunk loaded again, starts from 0 (CAL-1073).
+    pub vault_fails: Map<i64, i64> = Map<i64, i64>()
     /// Each sign some player may edit, by its place packed, and that player's UUID,
     /// `SignBlockEntity.playerWhoMayEdit`, which isn't saved (CAL-443).
     pub sign_editors: Map<i64, (i64, i64)> = Map<i64, (i64, i64)>()
@@ -3459,6 +3463,14 @@ impl Level {
         self.sent_block(ChunkPos { x: x >> 4, z: z >> 4 }, x, y, z, state, state, UPDATE_CLIENTS)
     }
 
+    /// `sendBlockUpdated(pos, Blocks.AIR.defaultBlockState(), state, 3)`, as a test instance
+    /// block's `setChanged` and its action's handler send it (CAL-1073): `block_updated`'s, but
+    /// from air, so the mobs whose paths go by it look for new ones, as its shape isn't air's.
+    pub fn block_updated_from_air(mut self, x: i32, y: i32, z: i32) {
+        let state = self.block_state(x, y, z) ?? AIR_STATE
+        self.sent_block(ChunkPos { x: x >> 4, z: z >> 4 }, x, y, z, AIR_STATE, state, UPDATE_CLIENTS)
+    }
+
     /// What the end gateway's block entity at x, y, z saves, where there's one (D593, D594).
     pub fn gateway_tag(self, x: i32, y: i32, z: i32) -> JavaHashMap<String, Tag>? {
         let saved = self.block_entity_tag(x, y, z) else return none
@@ -3776,6 +3788,7 @@ impl Level {
         // display entity (CAL-747).
         self.test_triggered.remove(BlockPos { x: x, y: y, z: z }.pack())
         self.trial_displays.remove(BlockPos { x: x, y: y, z: z }.pack())
+        _ = self.vault_fails.remove(BlockPos { x: x, y: y, z: z }.pack())
         self.note_listener_read(BlockPos { x: x, y: y, z: z }, tag)
         self.columns.block_entities[k].insert(BlockPos { x: x, y: y, z: z }, tag)
         self.block_entity_came(BlockPos { x: x, y: y, z: z }.pack())
@@ -3807,7 +3820,8 @@ impl Level {
     /// `problems` for the caller's collector to log (CAL-952); where what it saves then isn't what
     /// it saved, `setChanged`, its chunk changed and the comparators by it told, and the block
     /// sent again, `blockChanged`; with `always`, as `data` sets a block entity's data,
-    /// `BlockDataAccessor.setData`, all that even where it saves what it did (CAL-165). Whether it
+    /// `BlockDataAccessor.setData`, all that even where it saves what it did (CAL-165), and for a
+    /// trial spawner, whose `loadAdditional` marks it updated, `markUpdated` (CAL-1073). Whether it
     /// changed; an error for a type that has no block entity.
     pub fn load_block_entity_input(mut self, x: i32, y: i32, z: i32, tag: JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?, always: bool, problems: mut List<String>) -> bool ! String {
         let some_env = self.env.copy()
@@ -3883,7 +3897,9 @@ impl Level {
                 }
             }
         }
-        if same and not always {
+        // A trial spawner's own load marks it updated whatever it read, `markUpdated` in
+        // `loadAdditional` with its level set, so it's changed and sent again even so (CAL-1073).
+        if same and not always and kind != "minecraft:trial_spawner" {
             return false
         }
         let was_auto = before.contains("auto") and before["auto"] == Tag.Byte(1i8)
@@ -7434,6 +7450,7 @@ impl Level {
         // edit a sign among it (CAL-771), and a trial spawner's display entity (CAL-747).
         self.forget_unsaved(pos.pack())
         self.trial_displays.remove(pos.pack())
+        _ = self.vault_fails.remove(pos.pack())
         _ = self.ticker_ids.remove(pos.pack())
         _ = self.ticker_kinds.remove(pos.pack())
         if effects { self.own_block_entity(k, pos) } else { self.columns.own_block_entities(k) }
@@ -7722,8 +7739,10 @@ impl Level {
         // A fresh one's vibration data isn't read back, so its particle isn't sent again (CAL-275).
         self.columns.reloaded.insert(pos.pack())
         self.columns.block_entities[k].insert(pos, made_block_entity(kind, made, pos))
-        // A new trial spawner hasn't made its display entity (CAL-747).
+        // A new trial spawner hasn't made its display entity (CAL-747), nor a new vault told
+        // anyone their key was wrong (CAL-1073).
         self.trial_displays.remove(pos.pack())
+        _ = self.vault_fails.remove(pos.pack())
         self.block_entity_came(pos.pack())
         self.debug_listener_came(pos, kind.copy())
         // A beehive's debug view's source, `onBlockEntityAdded` (CAL-505).
@@ -10024,6 +10043,17 @@ impl Level {
         for p in gone_displays {
             self.trial_displays.remove(p)
         }
+        // And a vault's last wrong key's time (CAL-1073).
+        var gone_fails = List<i64>()
+        for (p, _) in self.vault_fails {
+            let at = BlockPos.unpack(p)
+            if (ChunkPos { x: at.x >> 4, z: at.z >> 4 }.pack()) == k {
+                gone_fails.push(p)
+            }
+        }
+        for p in gone_fails {
+            _ = self.vault_fails.remove(p)
+        }
     }
 
     // The chunk at `k` unloads, or the server stops, as `gone`, with `ticks`, its block and fluid
@@ -10211,22 +10241,44 @@ impl Level {
     /// Takes `key` out of the block entity at x, y, z, sending the block again where it had it
     /// (CAL-365).
     pub fn drop_block_entity_value(mut self, x: i32, y: i32, z: i32, key: str) {
+        if self.cleared_block_entity_value(x, y, z, key) {
+            self.block_updated(x, y, z)
+        }
+    }
+
+    /// A test instance block's data made `data`, `TestInstanceBlockEntity.set`, its `setChanged`
+    /// sent from air (CAL-1073).
+    pub fn change_test_instance(mut self, x: i32, y: i32, z: i32, data: own Tag) {
+        self.set_block_entity_value(x, y, z, "data", data)
+        self.block_updated_from_air(x, y, z)
+    }
+
+    /// A test instance block's error markers cleared, `clearErrorMarkers` (CAL-1073): its
+    /// `errors` taken out, and where it had them, its `setChanged`, sent from air.
+    pub fn clear_test_errors(mut self, x: i32, y: i32, z: i32) {
+        if self.cleared_block_entity_value(x, y, z, "errors") {
+            self.block_updated_from_air(x, y, z)
+        }
+    }
+
+    // `key` taken out of the block entity at x, y, z, its chunk changed; whether it had it.
+    fn cleared_block_entity_value(mut self, x: i32, y: i32, z: i32, key: str) -> bool {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
         self.own_block_entity(k, pos)
         if not self.columns.block_entities[k].contains(pos) {
-            return
+            return false
         }
         var tags = match self.columns.block_entities[k][pos] {
             Tag.Compound(m) => m.copy(),
-            _ => return,
+            _ => return false,
         }
         if tags.remove(key) == none {
-            return
+            return false
         }
         self.columns.block_entities[k].insert(pos, Tag.Compound(tags))
         self.touched(k)
-        self.block_updated(x, y, z)
+        return true
     }
 
     pub fn block_ticks_in(self, min: (i32, i32, i32), max: (i32, i32, i32)) -> List<ScheduledTick> {
