@@ -8,7 +8,7 @@ module test.filefix
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, Tag}
 import server.log.{Entry, Level}
-import std.fs.{list, make_dir_all, read, remove_dir_all, temp_dir}
+import std.fs.{list, make_dir_all, read, remove_dir_all, temp_dir, write_text}
 import std.time.{DateTime}
 import storage.filefix.{fix_world}
 import storage.world.{WorldFolder, exists, join, read_compressed, write_compressed}
@@ -188,6 +188,8 @@ fn main() {
     fixer_warnings()
     old_rules()
     settings_shapes()
+    resumes()
+    unflagged()
     println("ok")
 }
 
@@ -282,4 +284,62 @@ fn old_rules() {
     let saved = Tag.Compound(read_compressed(rules, mut accounter)!).to_snbt()
     check(if saved.contains(#""minecraft:spectators_generate_chunks":1b"#) { String("set") } else { saved }, "set", "its rule")
     remove_dir_all(universe)!
+}
+
+// A 1.21.4 world whose upgrade stopped once its moves were recorded, `upgrade_in_progress.json`
+// holding `moves`, with its staged level.dat and the region file moved: what continuing it
+// threw, or whether the region file is where 26.3 keeps it.
+fn resumed(moves: String) -> String {
+    let universe = temp_dir()!
+    let world = join(universe, String("world"))
+    make_dir_all(join(world, String("region")))!
+    let staged_region = join(world, String("filefix/new_world/dimensions/minecraft/overworld/region"))
+    make_dir_all(staged_region.copy())!
+    write_compressed(parse_compound(String(#"{Data:{DataVersion:4189,LevelName:"world"}}"#))!, join(world, String("level.dat")))!
+    write_compressed(parse_compound(String(#"{Data:{DataVersion:5023,LevelName:"world",version:19133,GameType:0,Time:7L,LastPlayed:5L,allowCommands:0b,initialized:1b,difficulty_settings:{difficulty:"easy",hardcore:0b,locked:0b},enabled_features:["minecraft:vanilla"],DataPacks:{Enabled:["vanilla"],Disabled:[]},spawn:{pos:[I;0,64,0],dimension:"minecraft:overworld",yaw:0.0f,pitch:0.0f}}}"#))!, join(world, String("filefix/new_world/level.dat")))!
+    write_text(join(world, String("region/r.0.0.mca")), String("chunks"))!
+    write_text(join(world, String("filefix/upgrade_in_progress.json")), moves)!
+    var lines = List<Entry>()
+    var folder = match WorldFolder.open(universe.copy(), String("world"), mut lines) {
+        ok(f) => f,
+        err(e) => panic("the world didn't open: {e}"),
+    }
+    let now = DateTime { year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0, milli: 0 }
+    let data = folder.load_level(now, mut lines) ?? panic("level.dat didn't load")
+    let result = match fix_world(mut folder, data, 0, mut lines) {
+        ok(_) => "moved {exists(join(world, String("dimensions/minecraft/overworld/region/r.0.0.mca")))}",
+        err(e) => e,
+    }
+    var closing = List<Entry>()
+    folder.close(mut closing)
+    remove_dir_all(universe)!
+    return result
+}
+
+// `upgrade_in_progress.json` read as `GSON.fromJson` reads it, lenient, with its escapes, and its
+// moves as `UpgradeInProgress.codec` decodes them, each path through `guardedPathCodec`: what
+// doesn't read throws, its errors the last first.
+fn resumes() {
+    check(resumed(String(#"{"moves":[{"from":"region/r.0.0.mca","to":"dimensions/minecraft/overworld//region/./r.0.0.mca/"}]}"#)), String("moved true"), "escapes and a path to normalize")
+    check(resumed(String(#"{moves:[{from:'region/r.0.0.mca',to:"dimensions/minecraft/overworld/region/r.0.0.mca"}]} "#)), String("moved true"), "lenient JSON")
+    check(resumed(String(" \n")), String("java.lang.IllegalStateException: Not a JSON object: null"), "nothing")
+    check(resumed(String("[1]")), String("com.google.gson.JsonSyntaxException: Expected a com.google.gson.JsonObject but was com.google.gson.JsonArray; at path $"), "an array")
+    check(resumed(String("null")), String("com.google.gson.JsonSyntaxException: Expected a com.google.gson.JsonObject but was com.google.gson.JsonNull; at path $"), "null")
+    check(resumed(String("\{")), String("com.google.gson.JsonSyntaxException: java.io.EOFException: End of input at line 1 column 2 path $."), "cut off")
+    check(resumed(String(#"{"mov":1,"x":"<"}"#)), String(#"java.lang.IllegalStateException: No key moves in MapLike[{"mov":1,"x":"<"}]"#), "no moves")
+    check(resumed(String(#"{"moves":{}}"#)), String("java.lang.IllegalStateException: Not a json array: \{\}"), "moves not a list")
+    check(resumed(String(#"{"moves":[{"from":"../x","to":"/a/../b"},{"from":"a/..","to":5},{"to":"a/./b"},3]}"#)), String(#"java.lang.IllegalStateException: Not a JSON object: 3; No key from in MapLike[{"to":"a/./b"}]; Not a string: 5; Path is empty: ; Illegal absolute path: /b; Illegal path traversal: ../x"#), "moves that don't read")
+    check(resumed(String(#"{"moves":[{"from":"a\u0000b","to":5}]}"#)), "java.nio.file.InvalidPathException: Nul character not allowed: a\u{0}b", "a NUL")
+}
+
+// A flat world's settings without `has_increased_height_already`: 2825's `AddFlagIfNotPresentFix`
+// marks those from before it not raised yet, so 2832's fix puts 64 of air under their layers,
+// and `asBoolean(true)` reads those from 2825 on as raised already, their layers left as they are.
+fn unflagged() {
+    for (version, air) in [(2800, true), (2826, false)] {
+        let level = "\{Data:\{DataVersion:{version},LevelName:\"x\",WorldGenSettings:\{seed:1L,generate_features:0b,bonus_chest:0b,dimensions:\{\"minecraft:overworld\":\{type:\"minecraft:overworld\",generator:\{type:\"minecraft:flat\",settings:\{layers:[\{block:\"minecraft:stone\",height:1\}],biome:\"minecraft:plains\",structures:\{structures:\{\}\}\}\}\}\}\}\}\}"
+        let (_, result, settings) = fixed_settings(level)
+        check(result, String("fixed"), "the result at {version}")
+        check("{settings.contains("minecraft:air")}", "{air}", "air under the layers at {version}: {settings}")
+    }
 }

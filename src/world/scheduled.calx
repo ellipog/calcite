@@ -56,22 +56,22 @@ impl ScheduledEvents {
     }
 
     /// The events of a saved file's root, each scheduled again in the order saved, as the
-    /// codec's `TimerQueue` constructor schedules them; what can't be read is logged, and none is
-    /// kept, `fresh` ones made in its place.
+    /// codec's `TimerQueue` constructor schedules them. What can't be read is logged, as
+    /// `resultOrPartial` logs it: the events that read are kept, and where there's no list of
+    /// them, `fresh` ones are made in its place.
     pub fn load(root: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> ScheduledEvents {
-        var out = ScheduledEvents()
-        let problem = match read_events(root) {
-            ok(events) => {
-                for (time, name, run) in events {
-                    out.schedule(name, time, run)
-                }
-                out.dirty = false
-                return out
-            },
-            err(p) => p,
+        var errors = List<String>()
+        let read = read_events(root, mut errors)
+        if not errors.is_empty() {
+            lines.push(parse_failed(saved_id(), errors.join("; ")))
         }
-        lines.push(parse_failed(saved_id(), problem))
-        return ScheduledEvents.fresh()
+        let events = read else return ScheduledEvents.fresh()
+        var out = ScheduledEvents()
+        for (time, name, run) in events {
+            out.schedule(name, time, run)
+        }
+        out.dirty = false
+        return out
     }
 
     /// `schedule`: `run` as `name` at `time`, unless `name` has an event at that time already.
@@ -181,55 +181,115 @@ fn later(a: Event, b: Event) -> bool {
     return a.time > b.time or (a.time == b.time and a.order > b.order)
 }
 
-// The saved events, each its time, name and what it runs, or why they can't be read.
-fn read_events(root: JavaHashMap<String, Tag>) -> List<(i64, String, Scheduled)> ! String {
+// The saved events, each its time, name and what it runs, as `TimerQueue.Packed.codec` reads
+// them, with its errors in `errors`: none where there's no `events` list, and otherwise those
+// that read, `listOf`'s partial, each that doesn't left out with its error.
+fn read_events(root: JavaHashMap<String, Tag>, errors: mut List<String>) -> List<(i64, String, Scheduled)>? {
     if not root.contains("data") {
-        fail String("Not a map: null")
+        errors.push(String("Not a map: null"))
+        return none
     }
-    let Tag.Compound(data) = root["data"] else fail "Not a map: {root["data"].to_snbt()}"
+    let Tag.Compound(data) = root["data"] else {
+        errors.push("Not a map: {root["data"].to_snbt()}")
+        return none
+    }
     if not data.contains("events") {
-        fail "No key events in MapLike[{Tag.Compound(data.copy()).to_snbt()}]"
+        errors.push("No key events in MapLike[{Tag.Compound(data.copy()).to_snbt()}]")
+        return none
     }
-    let Tag.List(events) = data["events"] else fail "Not a list: {data["events"].to_snbt()}"
+    let Tag.List(events) = data["events"] else {
+        errors.push("Not a list: {data["events"].to_snbt()}")
+        return none
+    }
     var out = List<(i64, String, Scheduled)>()
+    var failed = List<String>()
     for e in events {
-        let Tag.Compound(m) = e else fail "Not a map: {e.to_snbt()}"
-        if not m.contains("trigger_time") {
-            fail "No key trigger_time in MapLike[{e.to_snbt()}]"
+        match read_event(e) {
+            ok(event) => out.push(event),
+            err(why) => failed.push(why),
         }
-        let time = m["trigger_time"].number_long() else fail "Not a number: {m["trigger_time"].to_snbt()}"
-        if not m.contains("id") {
-            fail "No key id in MapLike[{e.to_snbt()}]"
-        }
-        let Tag.Str(name) = m["id"] else fail "Not a string: {m["id"].to_snbt()}"
-        if not m.contains("callback") {
-            fail "No key callback in MapLike[{e.to_snbt()}]"
-        }
-        let Tag.Compound(callback) = m["callback"] else fail "Not a map: {m["callback"].to_snbt()}"
-        if not callback.contains("type") {
-            fail "No key type in MapLike[{m["callback"].to_snbt()}]"
-        }
-        let Tag.Str(kind_text) = callback["type"] else fail "Not a string: {callback["type"].to_snbt()}"
-        let kind = match Identifier.parse(kind_text.copy()) {
-            ok(k) => k.to_string(),
-            err(why) => fail why,
-        }
-        if not callback.contains("id") {
-            fail "No key id in MapLike[{m["callback"].to_snbt()}]"
-        }
-        let Tag.Str(id_text) = callback["id"] else fail "Not a string: {callback["id"].to_snbt()}"
-        let id = match Identifier.parse(id_text.copy()) {
-            ok(i) => i,
-            err(why) => fail why,
-        }
-        let run = if kind == "minecraft:function" {
-            Scheduled.Function(id)
-        } else if kind == "minecraft:function_tag" {
-            Scheduled.Tag(id)
-        } else {
-            fail "Unknown key: {kind}"
-        }
-        out.push((time, name.copy(), run))
     }
-    return out
+    // Joined the last first, as `DataResult.ap` joins a list's.
+    if not failed.is_empty() {
+        var message = List<String>()
+        var i = failed.len()
+        while i > 0 {
+            i -= 1
+            message.push(failed[i].copy())
+        }
+        errors.push(message.join("; "))
+    }
+    return some(out)
+}
+
+// One saved event, `TimerQueue.Event.Packed.codec`, or its record's errors, the last field's
+// first; none of its fields has a partial.
+fn read_event(e: Tag) -> (i64, String, Scheduled) ! String {
+    let Tag.Compound(m) = e else fail "Not a map: {e.to_snbt()}"
+    var errors = List<String>()
+    var time: i64? = none
+    if not m.contains("trigger_time") {
+        errors.push("No key trigger_time in MapLike[{e.to_snbt()}]")
+    } else {
+        time = m["trigger_time"].number_long()
+        if time == none {
+            errors.push(String("Not a number"))
+        }
+    }
+    var name: String? = none
+    if not m.contains("id") {
+        errors.push("No key id in MapLike[{e.to_snbt()}]")
+    } else if let Tag.Str(s) = m["id"] {
+        name = some(s.copy())
+    } else {
+        errors.push(String("Not a string"))
+    }
+    var run: Scheduled? = none
+    if not m.contains("callback") {
+        errors.push("No key callback in MapLike[{e.to_snbt()}]")
+    } else {
+        match read_callback(m["callback"].copy()) {
+            ok(r) => run = some(r),
+            err(why) => errors.push(why),
+        }
+    }
+    if not errors.is_empty() {
+        var message = List<String>()
+        var i = errors.len()
+        while i > 0 {
+            i -= 1
+            message.push(errors[i].copy())
+        }
+        fail message.join("; ")
+    }
+    return (time ?? 0, name ?? String(), run ?? Scheduled.Function(saved_id()))
+}
+
+// An event's callback, `TimerCallbacks.SERVER_CALLBACKS`' codec: its `type` through the
+// `LateBoundIdMapper`, then that type's `id`.
+fn read_callback(t: Tag) -> Scheduled ! String {
+    let Tag.Compound(callback) = t else fail "Not a map: {t.to_snbt()}"
+    if not callback.contains("type") {
+        fail "No key type in MapLike[{t.to_snbt()}]"
+    }
+    let Tag.Str(kind_text) = callback["type"] else fail String("Not a string")
+    let kind = match Identifier.parse(kind_text.copy()) {
+        ok(k) => k.to_string(),
+        err(why) => fail why,
+    }
+    if kind != "minecraft:function" and kind != "minecraft:function_tag" {
+        fail "Unknown element id: {kind}"
+    }
+    if not callback.contains("id") {
+        fail "No key id in MapLike[{t.to_snbt()}]"
+    }
+    let Tag.Str(id_text) = callback["id"] else fail String("Not a string")
+    let id = match Identifier.parse(id_text.copy()) {
+        ok(i) => i,
+        err(why) => fail why,
+    }
+    if kind == "minecraft:function" {
+        return Scheduled.Function(id)
+    }
+    return Scheduled.Tag(id)
 }

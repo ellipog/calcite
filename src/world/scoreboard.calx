@@ -11,6 +11,8 @@
 module world.scoreboard
 
 import nbt.tag.{Tag}
+import registry.components.{ItemCodecs}
+import world.stats.{stat_criteria}
 import resources.identifier.{Identifier}
 import java.uuid.{Uuid}
 import server.log.{Entry}
@@ -241,17 +243,6 @@ pub fn collision_name(id: i32) -> str {
     }
 }
 
-// The ID of the visibility or collision rule named `name`, by `names`, if there's one.
-fn rule_of(name: String, collision: bool) -> i32? {
-    for id in 0..4 {
-        let known = if collision { collision_name(id) } else { visibility_name(id) }
-        if name == String(known) {
-            return some(id)
-        }
-    }
-    return none
-}
-
 /// An objective, `Objective`: its name, its criteria's name, as `dummy` or a stat's, such as
 /// `minecraft.custom:minecraft.jump`, its display name, whether its scores are shown as hearts,
 /// `RenderType.HEARTS`, whether its scores' display names follow their holders',
@@ -367,8 +358,15 @@ impl Scoreboard {
     /// objective there isn't left out with vanilla's error, then its display slots, then its
     /// teams, each player put in its team. Where it loaded anything it's marked changed, as
     /// vanilla's is, so it's saved where what it packs isn't what the file held, in the file's
-    /// order. What isn't as vanilla writes it is left out.
+    /// order. What doesn't read is left out, or is its default where the codec has a partial,
+    /// and the codec's errors are logged, as `resultOrPartial` logs them; `items` read its
+    /// texts and its stats' criteria as vanilla's codecs do.
     pub fn load(root: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> Scoreboard {
+        return Scoreboard.load_with(root, none, mut lines)
+    }
+
+    /// `load`, with `items` to read texts and criteria with.
+    pub fn load_with(root: JavaHashMap<String, Tag>, items: ItemCodecs?, lines: mut List<Entry>) -> Scoreboard {
         var out = Scoreboard.fresh()
         let data = match at(root, "data") {
             some(Tag.Compound(d)) => d.copy(),
@@ -389,48 +387,116 @@ impl Scoreboard {
         }
         var teams = List<Tag>()
         var loaded = false
-        if let Tag.List(each) = at(data, "Objectives") ?? Tag.End {
-            for t in each {
-                if let Tag.Compound(o) = t {
-                    if let made = objective_of(o) {
-                        objectives.push(objective_tag(made))
-                        out.add_objective(made)
-                        loaded = true
+        // Each field's errors, in the codec's order, and each list's, the last entry's first.
+        var fields = List<String>()
+        var made_objectives = List<Objective>()
+        if let given = at(data, "Objectives") {
+            var unread = List<String>()
+            match elements(given) {
+                some(each) => {
+                    for t in each {
+                        if let made = objective_read(t, items, mut unread) {
+                            made_objectives.push(made)
+                        }
                     }
-                }
+                },
+                none => unread.push("Not a list: {given.to_snbt()}"),
+            }
+            if let e = last_first(unread) {
+                fields.push(e)
             }
         }
-        if let Tag.List(each) = at(data, "PlayerScores") ?? Tag.End {
-            for t in each {
-                if let Tag.Compound(m) = t {
-                    if let (owner, objective, score) = score_of(m) {
-                        scores.push(score_tag(owner, objective, score))
-                        out.load_score(owner, objective, score, mut lines)
+        var made_scores = List<(String, String, Score)>()
+        if let given = at(data, "PlayerScores") {
+            var unread = List<String>()
+            match elements(given) {
+                some(each) => {
+                    for t in each {
+                        if let made = score_read(t, items, mut unread) {
+                            made_scores.push(made)
+                        }
                     }
-                }
+                },
+                none => unread.push("Not a list: {given.to_snbt()}"),
+            }
+            if let e = last_first(unread) {
+                fields.push(e)
             }
         }
-        if let Tag.Compound(given) = at(data, "DisplaySlots") ?? Tag.End {
-            for (slot, name) in given {
-                if let id = slot_of(slot.copy()) {
-                    if let Tag.Str(n) = name {
-                        slots[id] = some(n.copy())
-                        out.display[id] = if out.objectives.contains(n) { some(n.copy()) } else { none }
-                        loaded = true
+        // `Codec.unboundedMap(DisplaySlot.CODEC, Codec.STRING)`: each entry's errors, its
+        // value's then its key's, the last entry's first, and the entries that didn't read.
+        var made_slots = List<(usize, String)>()
+        if let given = at(data, "DisplaySlots") {
+            match given {
+                Tag.Compound(m) => {
+                    var unread = List<String>()
+                    var missed = JavaHashMap<String, Tag>()
+                    for (slot, name) in m {
+                        var entry = List<String>()
+                        let id = slot_of(slot.copy())
+                        if id == none {
+                            entry.push("Unknown element name:{slot}")
+                        }
+                        var objective: String? = none
+                        match name {
+                            Tag.Str(n) => objective = some(n.copy()),
+                            _ => entry.push(String("Not a string")),
+                        }
+                        if let e = last_first(entry) {
+                            unread.push(e)
+                            missed.insert(slot.copy(), name.copy())
+                        }
+                        if let i = id {
+                            if let n = objective {
+                                made_slots.push((i, n))
+                            }
+                        }
                     }
-                }
+                    if let e = last_first(unread) {
+                        fields.push("{e} missed input: {Tag.Compound(missed).to_snbt()}")
+                    }
+                },
+                _ => fields.push("Not a map: {given.to_snbt()}"),
             }
         }
-        if let Tag.List(each) = at(data, "Teams") ?? Tag.End {
-            for t in each {
-                if let Tag.Compound(m) = t {
-                    if let (team, players) = team_of_tag(m) {
-                        teams.push(team_tag(team, players))
-                        out.load_team(team, players, mut lines)
-                        loaded = true
+        var made_teams = List<(Team, List<String>)>()
+        if let given = at(data, "Teams") {
+            var unread = List<String>()
+            match elements(given) {
+                some(each) => {
+                    for t in each {
+                        if let made = team_read(t, items, mut unread) {
+                            made_teams.push(made)
+                        }
                     }
-                }
+                },
+                none => unread.push("Not a list: {given.to_snbt()}"),
             }
+            if let e = last_first(unread) {
+                fields.push(e)
+            }
+        }
+        if let e = last_first(fields) {
+            lines.push(parse_failed(saved_id(), e))
+        }
+        for made in made_objectives {
+            objectives.push(objective_tag(made))
+            out.add_objective(made)
+            loaded = true
+        }
+        for (owner, objective, score) in made_scores {
+            scores.push(score_tag(owner, objective, score))
+            out.load_score(owner, objective, score, mut lines)
+        }
+        for (id, n) in made_slots {
+            slots[id] = some(n.copy())
+            out.display[id] = if out.objectives.contains(n) { some(n.copy()) } else { none }
+            loaded = true
+        }
+        for (team, players) in made_teams {
+            teams.push(team_tag(team, players))
+            out.load_team(team, players, mut lines)
+            loaded = true
         }
         out.last = some(assemble(objectives, scores, slots, teams))
         out.dirty = loaded
@@ -1278,16 +1344,57 @@ pub fn format_on_wire(saved: Tag?) -> (i32, Tag?)? {
     return some((1, some(Tag.Compound(style))))
 }
 
-// An objective as `Objective.Packed`'s codec reads it, where it has a name and a display name.
-fn objective_of(o: JavaHashMap<String, Tag>) -> Objective? {
-    let name = text(o, "Name") else return none
-    let shown = at(o, "DisplayName") else return none
+// An objective as `Objective.Packed`'s codec reads it, with its errors, the last field's first,
+// in `errors`: none where its name or its display name doesn't read. A criteria that isn't one,
+// `ObjectiveCriteria.CODEC`'s error, is `dummy`, the partial `optionalFieldOf` gives, and so are
+// a render type and a number for `display_auto_update` that don't read their defaults. Its
+// display name is the text `ComponentSerialization.CODEC` reads and writes back where there are
+// `items`, else the tag as it is.
+fn objective_read(t: Tag, items: ItemCodecs?, errors: mut List<String>) -> Objective? {
+    let Tag.Compound(o) = t else {
+        errors.push("Not a map: {t.to_snbt()}")
+        return none
+    }
+    let shown = t.to_snbt()
+    var mine = List<String>()
+    var whole = true
+    let name = string_field(o, "Name", shown.copy(), mut mine)
+    if name == none {
+        whole = false
+    }
+    var criteria = String("dummy")
+    if o.contains("CriteriaName") {
+        match o["CriteriaName"] {
+            Tag.Str(c) => match criteria_named(c.copy(), items) {
+                some(known) => criteria = known,
+                none => mine.push("No scoreboard criteria with name: {c}"),
+            },
+            _ => mine.push(String("Not a string")),
+        }
+    }
+    var display: Tag? = none
+    if o.contains("DisplayName") {
+        display = component(o["DisplayName"].copy(), items, mut mine)
+    } else {
+        mine.push("No key DisplayName in MapLike[{shown}]")
+    }
+    if display == none {
+        whole = false
+    }
+    let render = named(o, "RenderType", ["integer", "hearts"], 0, mut mine)
+    let auto_update = optional_flag(o, "display_auto_update", false, mut mine)
+    if let e = last_first(mine) {
+        errors.push(e)
+    }
+    if not whole {
+        return none
+    }
     return some(Objective {
-        name: name.copy(),
-        criteria: text(o, "CriteriaName") ?? String("dummy"),
-        display_name: shown.copy(),
-        hearts: text(o, "RenderType") == some(String("hearts")),
-        auto_update: flag(o, "display_auto_update", false),
+        name: name ?? String(),
+        criteria: criteria,
+        display_name: display ?? Tag.End,
+        hearts: render == 1,
+        auto_update: auto_update,
         format: at(o, "format"),
     })
 }
@@ -1312,20 +1419,41 @@ fn objective_tag(o: Objective) -> Tag {
     return Tag.Compound(m)
 }
 
-// A score as `Scoreboard.PackedScore`'s codec reads it: whose, of which objective, and the score.
-fn score_of(m: JavaHashMap<String, Tag>) -> (String, String, Score)? {
-    let owner = text(m, "Name") else return none
-    let objective = text(m, "Objective") else return none
-    let score = Score {
-        value: match at(m, "Score") {
-            some(t) => t.number_int() ?? 0,
-            none => 0,
-        },
-        locked: flag(m, "Locked", false),
-        display: at(m, "display"),
-        format: at(m, "format"),
+// A score as `Scoreboard.PackedScore`'s codec reads it, whose, of which objective, and the
+// score, `Score.Packed.MAP_CODEC`'s, whose own errors are one, with its errors in `errors`, the
+// last field's first: none where whose or of which doesn't read, and a field of the score that
+// doesn't its default.
+fn score_read(t: Tag, items: ItemCodecs?, errors: mut List<String>) -> (String, String, Score)? {
+    let Tag.Compound(m) = t else {
+        errors.push("Not a map: {t.to_snbt()}")
+        return none
     }
-    return some((owner, objective, score))
+    let shown = t.to_snbt()
+    var mine = List<String>()
+    let owner = string_field(m, "Name", shown.copy(), mut mine)
+    let objective = string_field(m, "Objective", shown, mut mine)
+    var packed = List<String>()
+    var value = 0
+    if m.contains("Score") {
+        match m["Score"].number_int() {
+            some(v) => value = v,
+            none => packed.push(String("Not a number")),
+        }
+    }
+    let locked = optional_flag(m, "Locked", false, mut packed)
+    var display: Tag? = none
+    if m.contains("display") {
+        display = component(m["display"].copy(), items, mut packed)
+    }
+    if let e = last_first(packed) {
+        mine.push(e)
+    }
+    if let e = last_first(mine) {
+        errors.push(e)
+    }
+    let who = owner else return none
+    let of = objective else return none
+    return some((who, of, Score { value: value, locked: locked, display: display, format: at(m, "format") }))
 }
 
 // A score as its codec writes it, its defaults left out.
@@ -1348,29 +1476,59 @@ fn score_tag(owner: String, objective: String, s: Score) -> Tag {
     return Tag.Compound(m)
 }
 
-// A team as `PlayerTeam.Packed`'s codec reads it, where it has a name, with its players in the
-// order they were saved; its display name its name where it has none.
-fn team_of_tag(m: JavaHashMap<String, Tag>) -> (Team, List<String>)? {
-    let name = text(m, "Name") else return none
-    var t = Team { name: name.copy(), display_name: at(m, "DisplayName") ?? Tag.Str(name.copy()), prefix: at(m, "MemberNamePrefix") ?? Tag.Str(String()), suffix: at(m, "MemberNameSuffix") ?? Tag.Str(String()) }
-    t.color = match text(m, "TeamColor") {
-        some(c) => color_of(c),
-        none => none,
+// A team as `PlayerTeam.Packed`'s codec reads it, with its players in the order they were saved
+// and its errors in `errors`, the last field's first: none where its name doesn't read, and any
+// other field that doesn't its default, its display name its name. A player's name that isn't a
+// string is left out, `listOf`'s partial.
+fn team_read(t: Tag, items: ItemCodecs?, errors: mut List<String>) -> (Team, List<String>)? {
+    let Tag.Compound(m) = t else {
+        errors.push("Not a map: {t.to_snbt()}")
+        return none
     }
-    t.friendly_fire = flag(m, "AllowFriendlyFire", true)
-    t.see_invisibles = flag(m, "SeeFriendlyInvisibles", true)
-    t.name_tags = rule(m, "NameTagVisibility", false)
-    t.death_messages = rule(m, "DeathMessageVisibility", false)
-    t.collision = rule(m, "CollisionRule", true)
+    let shown = t.to_snbt()
+    var mine = List<String>()
+    let name = string_field(m, "Name", shown, mut mine)
+    let display = if m.contains("DisplayName") { component(m["DisplayName"].copy(), items, mut mine) } else { none }
+    let color = named(m, "TeamColor", colors(), -1, mut mine)
+    let friendly_fire = optional_flag(m, "AllowFriendlyFire", true, mut mine)
+    let see_invisibles = optional_flag(m, "SeeFriendlyInvisibles", true, mut mine)
+    let prefix = if m.contains("MemberNamePrefix") { component(m["MemberNamePrefix"].copy(), items, mut mine) } else { none }
+    let suffix = if m.contains("MemberNameSuffix") { component(m["MemberNameSuffix"].copy(), items, mut mine) } else { none }
+    let visibilities: List<str> = ["always", "never", "hideForOtherTeams", "hideForOwnTeam"]
+    let collisions: List<str> = ["always", "never", "pushOtherTeams", "pushOwnTeam"]
+    let name_tags = named(m, "NameTagVisibility", visibilities.copy(), 0, mut mine)
+    let death_messages = named(m, "DeathMessageVisibility", visibilities, 0, mut mine)
+    let collision = named(m, "CollisionRule", collisions, 0, mut mine)
     var players = List<String>()
-    if let Tag.List(each) = at(m, "Players") ?? Tag.End {
-        for p in each {
-            if let Tag.Str(player) = p {
-                players.push(player.copy())
-            }
+    if m.contains("Players") {
+        match elements(m["Players"]) {
+            some(each) => {
+                var unread = List<String>()
+                for p in each {
+                    match p {
+                        Tag.Str(player) => players.push(player.copy()),
+                        _ => unread.push(String("Not a string")),
+                    }
+                }
+                if let e = last_first(unread) {
+                    mine.push(e)
+                }
+            },
+            none => mine.push("Not a list: {m["Players"].to_snbt()}"),
         }
     }
-    return some((t, players))
+    if let e = last_first(mine) {
+        errors.push(e)
+    }
+    let team_name = name else return none
+    var team = Team { name: team_name.copy(), display_name: display ?? Tag.Str(team_name.copy()), prefix: prefix ?? Tag.Str(String()), suffix: suffix ?? Tag.Str(String()) }
+    team.color = if color < 0 { none } else { some(color) }
+    team.friendly_fire = friendly_fire
+    team.see_invisibles = see_invisibles
+    team.name_tags = name_tags
+    team.death_messages = death_messages
+    team.collision = collision
+    return some((team, players))
 }
 
 // A team as its codec writes it, with `players`, its defaults left out.
@@ -1464,17 +1622,119 @@ fn text(m: JavaHashMap<String, Tag>, key: str) -> String? {
     }
 }
 
-// The boolean at `key` in `m`, as a number, else `default`.
-fn flag(m: JavaHashMap<String, Tag>, key: str, default: bool) -> bool {
-    return match at(m, key) {
-        some(t) => t.number_bool() ?? default,
-        none => default,
+// `Codec.STRING.fieldOf(key)` of `m`, shown as `shown`: the string, or none with its error.
+fn string_field(m: JavaHashMap<String, Tag>, key: str, shown: String, errors: mut List<String>) -> String? {
+    if not m.contains(key) {
+        errors.push("No key {key} in MapLike[{shown}]")
+        return none
+    }
+    return match m[key] {
+        Tag.Str(s) => some(s.copy()),
+        _ => {
+            errors.push(String("Not a string"))
+            none
+        },
     }
 }
 
-// The ID of the visibility, or the collision rule where `collision`, named at `key` in `m`, else
-// `always`'s, 0.
-fn rule(m: JavaHashMap<String, Tag>, key: str, collision: bool) -> i32 {
-    let name = text(m, key) else return 0
-    return rule_of(name, collision) ?? 0
+// `Codec.BOOL.optionalFieldOf(key, default)`: whether the number isn't 0 as a double, else
+// `default`, with the error where it isn't a number.
+fn optional_flag(m: JavaHashMap<String, Tag>, key: str, default: bool, errors: mut List<String>) -> bool {
+    let t = at(m, key) else return default
+    match t.number_bool() {
+        some(b) => return b,
+        none => {
+            errors.push(String("Not a number"))
+            return default
+        },
+    }
+}
+
+// A `StringRepresentable` enum's `optionalFieldOf(key, default)`: the index of its name among
+// `names`, else `default`, with the error where it isn't a string or a name of one.
+fn named(m: JavaHashMap<String, Tag>, key: str, names: List<str>, default: i32, errors: mut List<String>) -> i32 {
+    let t = at(m, key) else return default
+    let Tag.Str(name) = t else {
+        errors.push(String("Not a string"))
+        return default
+    }
+    for i in 0..names.len() {
+        if name == String(names[i]) {
+            return i32.wrap(i)
+        }
+    }
+    errors.push("Unknown element name:{name}")
+    return default
+}
+
+// The team colors' names, by their IDs.
+fn colors() -> List<str> {
+    var out = List<str>()
+    for id in 0..16 {
+        out.push(color_name(id))
+    }
+    return out
+}
+
+// The criteria `ObjectiveCriteria.byName` finds for `name`, by its name: a custom one, or a
+// stat's where there are `items` to find it with, else any with a `:`; none where there's none.
+fn criteria_named(name: String, items: ItemCodecs?) -> String? {
+    if custom_criteria().contains(name) {
+        return some(name.copy())
+    }
+    if let codecs = items {
+        return stat_criteria(name, codecs)
+    }
+    return if name.contains(":") { some(name.copy()) } else { none }
+}
+
+// `ComponentSerialization.CODEC` of `t`, with `items`: the text written back, or what it reads
+// in part, with its error; none where nothing reads. Without them, `t` as it is.
+fn component(t: Tag, items: ItemCodecs?, errors: mut List<String>) -> Tag? {
+    let codecs = items else return some(t.copy())
+    let (read, error) = codecs.name_text_reporting(t)
+    if let e = error {
+        errors.push(e)
+    }
+    return read
+}
+
+// What `NbtOps.getList` gives of a list or an array, its elements, or none where `t` is neither.
+fn elements(t: Tag) -> List<Tag>? {
+    var out = List<Tag>()
+    match t {
+        Tag.List(l) => return some(l.copy()),
+        Tag.ByteArray(a) => {
+            for v in a {
+                out.push(Tag.Byte(v))
+            }
+        },
+        Tag.IntArray(a) => {
+            for v in a {
+                out.push(Tag.Int(v))
+            }
+        },
+        Tag.LongArray(a) => {
+            for v in a {
+                out.push(Tag.Long(v))
+            }
+        },
+        _ => return none,
+    }
+    return some(out)
+}
+
+// `errors` joined the last first, as `DataResult.ap` joins a record's fields' and a list's
+// entries', or none.
+fn last_first(errors: List<String>) -> String? {
+    if errors.is_empty() {
+        return none
+    }
+    var out = List<String>()
+    var i = errors.len()
+    while i > 0 {
+        i -= 1
+        out.push(errors[i].copy())
+    }
+    return some(out.join("; "))
 }

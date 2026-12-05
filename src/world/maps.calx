@@ -209,74 +209,106 @@ impl MapData {
         return MapData.fresh(f64(self.center_x), f64(self.center_z), (self.scale + 1).max(0).min(4), self.tracking, self.unlimited, self.dimension.copy())
     }
 
-    /// What `read` makes of a saved map's `data`, as `MapItemSavedData.CODEC` reads it, or the
-    /// codec's errors where it can't: its scale clamped to 0 to 4, and its colors kept only where
-    /// there are all 16,384 of them.
-    pub fn read(data: Tag) -> MapData ! String {
+    /// What `read` makes of a saved map's `data`, as `MapItemSavedData.CODEC` reads it, with the
+    /// codec's errors in `errors`, or `none` where its result has no partial: its dimension, its
+    /// center or its colors unread. Its scale is `Codec.BYTE`'s, clamped to 0 to 4; its colors
+    /// any list of numbers, each its low byte, kept only where there are all 16,384 of them. A
+    /// field `optionalFieldOf` reads that can't be read is its default, and a banner or a frame
+    /// that can't be read is left out, `listOf`'s partial, each with its error.
+    pub fn read(data: Tag, errors: mut List<String>) -> MapData? {
         let Tag.Compound(m) = data else {
-            fail "Not a map: {data.to_snbt()}"
+            errors.push("Not a map: {data.to_snbt()}")
+            return none
         }
-        var errors = List<String>()
+        var whole = true
+        var fields = List<String>()
         let shown = Tag.Compound(m.copy()).to_snbt()
         var dimension = String()
         if m.contains("dimension") {
             match m["dimension"] {
                 Tag.Str(s) => match Identifier.parse(s.copy()) {
                     ok(i) => dimension = i.to_string(),
-                    err(e) => errors.push(e),
+                    err(e) => {
+                        fields.push(e)
+                        whole = false
+                    },
                 },
-                _ => errors.push("Not a string: {m["dimension"].to_snbt()}"),
+                _ => {
+                    fields.push(String("Not a string"))
+                    whole = false
+                },
             }
         } else {
-            errors.push("No key dimension in MapLike[{shown}]")
+            fields.push("No key dimension in MapLike[{shown}]")
+            whole = false
         }
-        let cx = int_field(m, "xCenter", mut errors, shown)
-        let cz = int_field(m, "zCenter", mut errors, shown)
+        let before = fields.len()
+        let cx = int_field(m, "xCenter", mut fields, shown.copy())
+        let cz = int_field(m, "zCenter", mut fields, shown.copy())
+        if fields.len() != before {
+            whole = false
+        }
+        // `Codec.BYTE`: the number's `byteValue`, a float or a double cut toward zero first.
+        var scale = 0
+        if m.contains("scale") {
+            match m["scale"].number_int() {
+                some(n) => scale = i32(i8.wrap(n)),
+                none => fields.push(String("Not a number")),
+            }
+        }
         var colors = blank()
         if m.contains("colors") {
-            match m["colors"] {
-                Tag.ByteArray(a) => {
-                    if a.len() == 16384 {
-                        colors = List<u8>()
-                        for b in a {
-                            colors.push(u8.wrap(b))
-                        }
+            match read_colors(m["colors"].copy()) {
+                ok(bytes) => {
+                    if bytes.len() == 16384 {
+                        colors = bytes
                     }
                 },
-                _ => errors.push("Not a byte list: {m["colors"].to_snbt()}"),
+                err(e) => {
+                    fields.push(e)
+                    whole = false
+                },
             }
         } else {
-            errors.push("No key colors in MapLike[{shown}]")
+            fields.push("No key colors in MapLike[{shown}]")
+            whole = false
         }
+        let tracking = flag(m, "trackingPosition", true, mut fields)
+        let unlimited = flag(m, "unlimitedTracking", false, mut fields)
+        let locked = flag(m, "locked", false, mut fields)
         var banners = List<Banner>()
-        for t in list_field(m, "banners", mut errors) {
-            match read_banner(t) {
-                ok(b) => banners.push(b),
-                err(e) => errors.push(e),
+        var banner_errors = List<String>()
+        for t in list_field(m, "banners", mut banner_errors) {
+            match read_banner(t, mut banner_errors) {
+                some(b) => banners.push(b),
+                none => {},
             }
+        }
+        if let e = last_first(banner_errors) {
+            fields.push(e)
         }
         var frames = List<Frame>()
-        for t in list_field(m, "frames", mut errors) {
-            match read_frame(t) {
-                ok(fr) => frames.push(fr),
-                err(e) => errors.push(e),
+        var frame_errors = List<String>()
+        for t in list_field(m, "frames", mut frame_errors) {
+            match read_frame(t, mut frame_errors) {
+                some(fr) => frames.push(fr),
+                none => {},
             }
         }
-        if not errors.is_empty() {
-            var message = String()
-            for e in errors {
-                if not message.is_empty() {
-                    message.push_str("; ")
-                }
-                message.push_str(e)
-            }
-            fail message
+        if let e = last_first(frame_errors) {
+            fields.push(e)
         }
-        let scale = (if m.contains("scale") { m["scale"].number_int() ?? 0 } else { 0 }).max(0).min(4)
-        var d = MapData { dimension: dimension, center_x: cx, center_z: cz, scale: scale, colors: colors }
-        d.tracking = flag(m, "trackingPosition", true)
-        d.unlimited = flag(m, "unlimitedTracking", false)
-        d.locked = flag(m, "locked", false)
+        // A record's errors, and a list's, go the last first, as `DataResult.ap` joins them.
+        if let e = last_first(fields) {
+            errors.push(e)
+        }
+        if not whole {
+            return none
+        }
+        var d = MapData { dimension: dimension, center_x: cx, center_z: cz, scale: scale.max(0).min(4), colors: colors }
+        d.tracking = tracking
+        d.unlimited = unlimited
+        d.locked = locked
         // Its banners' and frames' decorations, as its constructor adds them, with no level.
         for b in banners {
             let key = banner_key(b.x, b.y, b.z)
@@ -287,7 +319,7 @@ impl MapData {
             d.frames.insert(frame_key(fr.x, fr.y, fr.z), fr)
             d.add_decoration(FRAME, false, 0, "frame-{fr.entity}", f64(fr.x), f64(fr.z), f64(fr.rotation), none)
         }
-        return d
+        return some(d)
     }
 
     /// Its `data` as the codec writes it: each field but those at their defaults, which
@@ -931,7 +963,8 @@ impl Maps {
     }
 
     /// Takes what was read of the map `id`'s file, its root, or `none` where there's none, as
-    /// `SavedDataStorage.get` reads it, the codec's error logged where its `data` can't be read.
+    /// `SavedDataStorage.get` reads it, the codec's errors logged, and the map kept where they
+    /// leave a partial.
     pub fn read(mut self, id: i32, root: JavaHashMap<String, Tag>?, lines: mut List<Entry>) {
         self.looked.insert(id)
         let found = root else return
@@ -939,9 +972,14 @@ impl Maps {
             lines.push(parse_failed(map_id(id), String("Not a map: END")))
             return
         }
-        match MapData.read(found["data"].copy()) {
-            ok(d) => self.maps.insert(id, d),
-            err(e) => lines.push(parse_failed(map_id(id), e)),
+        // `resultOrPartial`: the errors logged, and the map kept where there's a partial.
+        var errors = List<String>()
+        let read = MapData.read(found["data"].copy(), mut errors)
+        if not errors.is_empty() {
+            lines.push(parse_failed(map_id(id), errors.join("; ")))
+        }
+        if let d = read {
+            self.maps.insert(id, d)
         }
     }
 
@@ -1109,17 +1147,59 @@ fn int_field(m: JavaHashMap<String, Tag>, key: str, errors: mut List<String>, sh
     match m[key].number_int() {
         some(n) => return n,
         none => {
-            errors.push("Not a number: {m[key].to_snbt()}")
+            errors.push(String("Not a number"))
             return 0
         },
     }
 }
 
-fn flag(m: JavaHashMap<String, Tag>, key: str, default: bool) -> bool {
+// `Codec.BOOL.optionalFieldOf(key, default)`: whether the number isn't 0 as a double, through
+// `NbtOps.getBooleanValue`, its default where there's none, and its default, with the error,
+// where it isn't a number.
+fn flag(m: JavaHashMap<String, Tag>, key: str, default: bool, errors: mut List<String>) -> bool {
     if not m.contains(key) {
         return default
     }
-    return (m[key].number_int() ?? 0) != 0
+    match m[key].number_bool() {
+        some(b) => return b,
+        none => {
+            errors.push(String("Not a number"))
+            return default
+        },
+    }
+}
+
+// `Codec.BYTE_BUFFER` through `NbtOps.getByteBuffer`: a byte array as it is, or any other list
+// or array of numbers, each its `byteValue`.
+fn read_colors(t: Tag) -> List<u8> ! String {
+    var out = List<u8>()
+    match t {
+        Tag.ByteArray(a) => {
+            for b in a {
+                out.push(u8.wrap(b))
+            }
+        },
+        Tag.IntArray(a) => {
+            for v in a {
+                out.push(u8.wrap(v))
+            }
+        },
+        Tag.LongArray(a) => {
+            for v in a {
+                out.push(u8.wrap(v))
+            }
+        },
+        Tag.List(l) => {
+            for e in l {
+                let n = e.number_int() else {
+                    fail "Some elements are not bytes: {t.to_snbt()}"
+                }
+                out.push(u8.wrap(n))
+            }
+        },
+        _ => fail "Not a list",
+    }
+    return out
 }
 
 // The list at `key`, an empty one where there's none, as `optionalFieldOf(key, List.of())`
@@ -1148,37 +1228,30 @@ fn frame_key(x: i32, y: i32, z: i32) -> String {
     return "frame-{x},{y},{z}"
 }
 
-// `BlockPos.CODEC`'s three ints, from an int array or a list of numbers.
-fn read_pos(t: Tag) -> (i32, i32, i32) ! String {
-    var xs = List<i32>()
-    match t {
-        Tag.IntArray(a) => xs = a.copy(),
-        Tag.List(l) => {
-            for e in l {
-                let n = e.number_int() else {
-                    fail "Not a number: {e.to_snbt()}"
-                }
-                xs.push(n)
-            }
-        },
-        _ => fail "Not a list: {t.to_snbt()}",
+// `BlockPos.CODEC`'s three ints, from an int array or a list of numbers: the first three of more,
+// the partial, with the error, and none, with the error, where it can't be read.
+fn read_pos(t: Tag, errors: mut List<String>) -> (i32, i32, i32)? {
+    var error: String? = none
+    let xs = t.fixed_ints(3, mut error)
+    if let e = error {
+        errors.push(e)
     }
-    if xs.len() != 3 {
-        fail "Input is not a list of 3 ints"
-    }
-    return (xs[0], xs[1], xs[2])
+    let found = xs else return none
+    return some((found[0], found[1], found[2]))
 }
 
 // A saved banner, `MapBanner.CODEC`: its place, its color, white where it's none or not a dye's
-// name, and its name, both read leniently.
-fn read_banner(t: Tag) -> Banner ! String {
+// name, and its name, both read leniently; none, with the error, where its place can't be read.
+fn read_banner(t: Tag, errors: mut List<String>) -> Banner? {
     let Tag.Compound(m) = t else {
-        fail "Not a map: {t.to_snbt()}"
+        errors.push("Not a map: {t.to_snbt()}")
+        return none
     }
     if not m.contains("pos") {
-        fail "No key pos in MapLike[{t.to_snbt()}]"
+        errors.push("No key pos in MapLike[{t.to_snbt()}]")
+        return none
     }
-    let (x, y, z) = try read_pos(m["pos"].copy())
+    let (x, y, z) = read_pos(m["pos"].copy(), mut errors) else return none
     var color = 0
     if m.contains("color") {
         if let Tag.Str(s) = m["color"] {
@@ -1189,32 +1262,50 @@ fn read_banner(t: Tag) -> Banner ! String {
     if m.contains("name") {
         name = lenient_name(m["name"].copy())
     }
-    return Banner { x: x, y: y, z: z, color: color, name: name }
+    return some(Banner { x: x, y: y, z: z, color: color, name: name })
 }
 
-// A saved frame, `MapFrame.CODEC`: its place, its rotation and its entity's ID.
-fn read_frame(t: Tag) -> Frame ! String {
+// A saved frame, `MapFrame.CODEC`: its place, its rotation and its entity's ID, with each error;
+// none where one of them can't be read. Its errors are one, the last field's first.
+fn read_frame(t: Tag, errors: mut List<String>) -> Frame? {
     let Tag.Compound(m) = t else {
-        fail "Not a map: {t.to_snbt()}"
+        errors.push("Not a map: {t.to_snbt()}")
+        return none
     }
     let shown = t.to_snbt()
-    var errors = List<String>()
-    var pos = (0, 0, 0)
+    var mine = List<String>()
+    var pos: (i32, i32, i32)? = none
     if m.contains("pos") {
-        match read_pos(m["pos"].copy()) {
-            ok(p) => pos = p,
-            err(e) => errors.push(e),
-        }
+        pos = read_pos(m["pos"].copy(), mut mine)
     } else {
-        errors.push("No key pos in MapLike[{shown}]")
+        mine.push("No key pos in MapLike[{shown}]")
     }
-    let rotation = int_field(m, "rotation", mut errors, shown.copy())
-    let entity = int_field(m, "entity_id", mut errors, shown)
-    if not errors.is_empty() {
-        fail errors[0].copy()
+    let before = mine.len()
+    let rotation = int_field(m, "rotation", mut mine, shown.copy())
+    let entity = int_field(m, "entity_id", mut mine, shown)
+    let read = mine.len() == before
+    if let e = last_first(mine) {
+        errors.push(e)
     }
-    let (x, y, z) = pos
-    return Frame { x: x, y: y, z: z, rotation: rotation, entity: entity }
+    let (x, y, z) = pos else return none
+    if not read {
+        return none
+    }
+    return some(Frame { x: x, y: y, z: z, rotation: rotation, entity: entity })
+}
+
+// `errors` joined the last first, as `DataResult.ap` joins a record's or a list's, or none.
+fn last_first(errors: List<String>) -> String? {
+    if errors.is_empty() {
+        return none
+    }
+    var out = List<String>()
+    var i = errors.len()
+    while i > 0 {
+        i -= 1
+        out.push(errors[i].copy())
+    }
+    return some(out.join("; "))
 }
 
 // The dye named `name`'s index in `DyeColor`'s order.

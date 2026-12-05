@@ -24,6 +24,9 @@ import datafix.fixes.{LevelUpgrade, Upgrade, cast_error, upgrade_level_to, upgra
 import datafix.saved.{fix_saved_data}
 import datafix.util.{string_at}
 import datafix.world_gen.{UNREADABLE_2550, fix_world_gen_settings, settings_read_error}
+import json.gson.{class_of, element_string, pretty}
+import json.strict.{Unread, parse_lenient}
+import json.tree.{Json, Member}
 import nbt.tag.{Accounter, Tag}
 import protocol.ids.{DATA_VERSION, game_version}
 import server.log.{Entry}
@@ -31,7 +34,7 @@ import std.c.{CLibrary}
 import std.crypto.{random_bytes}
 import std.env.{os}
 import std.fs.{FsError, Kind, is_file, kind, make_dir, read, read_text, remove_dir, remove_dir_all, remove_file, rename, separator, walk, write, write_text}
-import storage.region.{Compression, ReadError, Stored, encode, file_name, index_of, region_of, stored_in}
+import storage.region.{Compression, ReadError, Stored, encode, file_name, index_of, stored_in, written_into}
 import storage.regions.{unpack_root}
 import storage.world.{WorldFolder, exception, exists, gzipped, join, read_gzipped}
 import world.pos.{ChunkPos}
@@ -91,6 +94,9 @@ pub fn fix_world(folder: mut WorldFolder, unfixed: own JavaHashMap<String, Tag>,
             err(Swap.Failed(e)) => {
                 fail "net.minecraft.util.filefix.FailedCleanupFileFixException: {e}"
             },
+            err(Swap.Other(e)) => {
+                fail e
+            },
         }
         let main = join(folder.path, "level.dat")
         var accounter = Accounter.with_quota(104857600)
@@ -130,11 +136,13 @@ enum Failure {
     Other(String)
 }
 
-// What went wrong in `swap`: aborted, with whether every move was put back, or the clean-up
-// failing once the new world was in.
+// What went wrong in `swap`: aborted, with whether every move was put back, the clean-up
+// failing once the new world was in, or another `FileFixException`, which `fix` lets through as
+// it is.
 enum Swap {
     Aborted(String, bool)
     Failed(String)
+    Other(String)
 }
 
 // `startOrContinueFileFixing`: the moves of the world's files that are left to make.
@@ -142,12 +150,7 @@ fn start_or_continue(world: String, fix_dir: String, temp: String, loaded: i32, 
     let progress = join(fix_dir, "upgrade_in_progress.json")
     if exists(progress) {
         lines.push(Entry.warn("Found previously interrupted world upgrade, attempting to continue it"))
-        return match read_moves(world, temp, progress) {
-            ok(m) => m,
-            err(e) => {
-                fail Failure.Io(e)
-            },
-        }
+        return try read_moves(world, temp, progress)
     }
     if exists(fix_dir) {
         delete_tree(fix_dir)
@@ -551,7 +554,7 @@ fn apply_fixes(tree: mut Tree, loaded: i32, now: i64, lines: mut List<Entry>) ! 
     tree.total += 1
     let root = List<String>()
     if from < 1493 {
-        try legacy_structures(mut tree, mut lines)
+        try legacy_structures(mut tree, i32.wrap(now / 1000), mut lines)
         tree.finish(mut lines)
     }
     if from < 4772 {
@@ -600,16 +603,16 @@ struct LegacyData {
 }
 
 // `LegacyStructureFileFix`: a world from before 1.13 keeps its structures in `data/<name>.dat`,
-// each dimension's in its own. Each start goes into the chunk it starts in, and its position into
-// each chunk within 8 of that one, as the chunk's `Structures`, the chunk upgraded to 1493 first
-// as `ChunkNbt.updateChunk` upgrades it, and a chunk that isn't there left out. Without a
-// level.dat nothing is done.
+// the Nether's and the End's in the world's own `data/` as the Overworld's are. Each start
+// goes into the chunk it starts in, and its position into each chunk within 8 of that one, as the
+// chunk's `Structures`, the chunk upgraded to 1493 first as `ChunkNbt.updateChunk` upgrades it,
+// and a chunk that isn't there left out. Without a level.dat nothing is done.
 //
 // Vanilla reads a file's `Features` into a `HashMap` keyed by `Dynamic`s, whose hashes are the
 // `NbtOps` instance's identity hash plus the name's, so its order, and so the order of the
 // positions in a chunk's references to two starts of the same structure, changes from one run to
 // the next. Calcite takes them in the order of `Features` itself.
-fn legacy_structures(tree: mut Tree, lines: mut List<Entry>) ! Failure {
+fn legacy_structures(tree: mut Tree, now: i32, lines: mut List<Entry>) ! Failure {
     let level = match try read_level(tree, 1493, mut lines) {
         some(l) => l,
         none => return,
@@ -640,10 +643,11 @@ fn legacy_structures(tree: mut Tree, lines: mut List<Entry>) ! Failure {
             let from = version_of(root)
             let fixed = match fix_saved_data(String("structure_feature_indices"), root, from, 1493) {
                 ok(some(f)) => f,
-                // No fix of structure features up to 1493 throws, nor does vanilla's on the odd
-                // files the `legacy-structures-*` cases give it (CAL-740).
+                // Not reached: no fix of structure features up to 1493 throws, `saved_rule`'s or
+                // vanilla's, nor does vanilla's on the odd files the `legacy-structures-*` cases
+                // give it (CAL-740, CAL-1020).
                 ok(none) => {
-                    fail Failure.Other("Unimplemented: legacy structures' data/{s}.dat, on which vanilla's data fixer throws")
+                    fail Failure.Other("legacy structures' data/{s}.dat threw in a fix up to 1493, which none does")
                 },
                 err(e) => {
                     fail Failure.Other(e)
@@ -657,7 +661,7 @@ fn legacy_structures(tree: mut Tree, lines: mut List<Entry>) ! Failure {
     var d: usize = 0
     for (folder, _, dimension, gen) in dims {
         let context = ChunkContext { dimension: String(dimension), generator: some(String(gen)) }
-        try store_structures(mut tree, names([], folder), found[d], context, mut lines)
+        try store_structures(mut tree, names([], folder), found[d], context, now, mut lines)
         d += 1
     }
 }
@@ -719,8 +723,9 @@ fn legacy_data(structures: mut List<LegacyData>, at: mut Map<i64, usize>, x: i32
 }
 
 // `storeLegacyStructureDataToChunks`: each chunk of `structures` in `folder`'s region files that
-// is there, upgraded and given its structures, and its region file written again.
-fn store_structures(tree: mut Tree, folder: List<String>, structures: List<LegacyData>, context: ChunkContext, lines: mut List<Entry>) ! Failure {
+// is there, upgraded and given its structures, and written into its region file with `now` its
+// time, in seconds since 1970.
+fn store_structures(tree: mut Tree, folder: List<String>, structures: List<LegacyData>, context: ChunkContext, now: i32, lines: mut List<Entry>) ! Failure {
     var files = List<String>()
     var by_file = Map<String, List<usize>>()
     for i in 0..structures.len() {
@@ -744,7 +749,8 @@ fn store_structures(tree: mut Tree, folder: List<String>, structures: List<Legac
                 continue
             },
         }
-        var replaced = Map<usize, List<u8>>()
+        // Each chunk as `IOWorker` writes it, in the order they were read.
+        var written = List<(usize, List<u8>)>()
         for i in entries {
             let data = structures[i].copy()
             let index = index_of(data.pos)
@@ -796,25 +802,16 @@ fn store_structures(tree: mut Tree, folder: List<String>, structures: List<Legac
                     root.insert(String("Level"), Tag.Compound(level))
                     var raw = List<u8>()
                     Tag.Compound(root).write_unnamed(mut raw)
-                    replaced.insert(index, encode(raw, Compression.Deflate))
+                    written.push((index, encode(raw, Compression.Deflate)))
                 }
             }
             tree.finish(mut lines)
         }
-        if replaced.is_empty() {
+        if written.is_empty() {
             continue
         }
-        var chunks = List<(usize, List<u8>)>()
-        for index in 0usize..1024 {
-            if let b = replaced.find(index) {
-                chunks.push((index, b.copy()))
-            } else if let s = stored_in(bytes, index) {
-                if not s.sectors.is_empty() {
-                    chunks.push((index, s.sectors.copy()))
-                }
-            }
-        }
-        try tree.write(p, region_of(chunks))
+        // `RegionFile.write` on the copy: each chunk into free sectors, the rest left where it was.
+        try tree.write(p, written_into(bytes, written, now))
     }
 }
 
@@ -1308,8 +1305,10 @@ fn swap(folder: mut WorldFolder, moves: List<(String, String)>, fix_dir: String,
         },
     }
     let caps = "FileSystemCapabilities[atomicMove={atomic}, hardLinks={hard}]"
+    // `AtomicMoveNotSupportedFileFixException` isn't an aborted fix: `fix` leaves `filefix/` as it is
+    // and lets it through, with no cause, so no message.
     if not atomic {
-        fail Swap.Aborted("net.minecraft.util.filefix.AtomicMoveNotSupportedFileFixException", true)
+        fail Swap.Other(String("net.minecraft.util.filefix.AtomicMoveNotSupportedFileFixException"))
     }
     lines.push(Entry.info("File system capabilities: {caps}"))
     let moves_file = join(fix_dir, "upgrade_in_progress.json")
@@ -1322,7 +1321,14 @@ fn swap(folder: mut WorldFolder, moves: List<(String, String)>, fix_dir: String,
                 fail Swap.Aborted("java.lang.IllegalStateException: Not a regular file: {from}", true)
             }
             if not hard_link(from, to) {
-                fail Swap.Aborted("java.nio.file.FileSystemException: {to} -> {from}", true)
+                // `UnixException.translateToIOException`: a folder on the way to the link that
+                // isn't there, ENOENT, is `NoSuchFileException`.
+                let above = match to.find_last("/") {
+                    some(i) => "{to[..i]}",
+                    none => String("."),
+                }
+                let class = if exists(above) { "FileSystemException" } else { "NoSuchFileException" }
+                fail Swap.Aborted("java.nio.file.{class}: {to} -> {from}", true)
             }
         }
     } else {
@@ -1637,19 +1643,15 @@ fn hard_link(existing: String, link: String) -> bool {
     return made == 0
 }
 
-// `writeMoves`: the moves as `upgrade_in_progress.json`, each path relative to its folder, as
-// Gson pretty-prints them.
+// `writeMoves`: the moves as `upgrade_in_progress.json`, each path relative to its folder with
+// `/` between its parts, `separatorsToUnix`, as `GSON` pretty-prints them, escaped for HTML.
 fn write_moves(moves: List<(String, String)>, world: String, temp: String, file: String) ! String {
-    var text = String("\{\n  \"moves\": [")
-    var first = true
+    var items = List<Json>()
     for (from, to) in moves {
-        if not first {
-            text.push_str(",")
-        }
-        first = false
-        text.push_str("\n    \{\n      \"from\": {quoted(relative(world, from))},\n      \"to\": {quoted(relative(temp, to))}\n    \}")
+        let pair: List<Member> = [Member { key: String("from"), value: Json.Str(relative(world, from).replace("\\", "/")) }, Member { key: String("to"), value: Json.Str(relative(temp, to).replace("\\", "/")) }]
+        items.push(Json.Object(pair))
     }
-    text.push_str(if moves.is_empty() { "]\n\}" } else { "\n  ]\n\}" })
+    let text = pretty(Json.Object([Member { key: String("moves"), value: Json.Array(items) }]))
     match write_text(file, text) {
         ok => {},
         err(e) => {
@@ -1658,55 +1660,146 @@ fn write_moves(moves: List<(String, String)>, world: String, temp: String, file:
     }
 }
 
-// `readMoves`.
-fn read_moves(world: String, temp: String, file: String) -> List<(String, String)> ! String {
+// `readMoves`: `upgrade_in_progress.json` as `GSON.fromJson` reads it into a `JsonObject`, which
+// is lenient, and its moves as `UpgradeInProgress.codec` decodes them, `getOrThrow`. What can't
+// be read as text is an `IOException`, which `fix` wraps as aborted; what Gson, the codec and
+// `UnixPath` throw goes through as itself.
+fn read_moves(world: String, temp: String, file: String) -> List<(String, String)> ! Failure {
     let text = match read_text(file) {
         ok(some(t)) => t,
         ok(none) => {
-            fail "java.nio.charset.MalformedInputException: {file}"
+            fail Failure.Io("java.nio.charset.MalformedInputException: {file}")
         },
         err(e) => {
-            fail exception(e, file)
+            fail Failure.Io(exception(e, file))
         },
     }
-    var out = List<(String, String)>()
-    // Each `"from": "..."` and the `"to": "..."` after it.
-    var at: usize = 0
-    loop {
-        let rest = text[at..]
-        let f = rest.find("\"from\"") else break
-        let from_start = at + f + 6
-        let (from, after_from) = try string_after(text, from_start)
-        let rest2 = text[after_from..]
-        let t = rest2.find("\"to\"") else {
-            fail "com.google.gson.JsonSyntaxException: a move without `to` in {file}"
+    // Text with nothing but white space is `null`, which `JsonOps` can't read as a map.
+    var empty = true
+    for ch in text.chars() {
+        if ch != ' ' and ch != '\n' and ch != '\t' and ch != '\r' {
+            empty = false
+            break
         }
-        let (to, after_to) = try string_after(text, after_from + t + 4)
-        out.push((join(world, from.replace("\\", "/")), join(temp, to.replace("\\", "/"))))
-        at = after_to
+    }
+    if empty {
+        fail Failure.Other(String("java.lang.IllegalStateException: Not a JSON object: null"))
+    }
+    let members = match parse_lenient(text) {
+        ok(Json.Object(m)) => m,
+        ok(v) => {
+            fail Failure.Other("com.google.gson.JsonSyntaxException: Expected a com.google.gson.JsonObject but was {class_of(v)}; at path $")
+        },
+        err(Unread.Syntax(e)) => {
+            fail Failure.Other("com.google.gson.JsonSyntaxException: {e}")
+        },
+        err(Unread.Io) => {
+            fail Failure.Io("java.nio.charset.MalformedInputException: {file}")
+        },
+    }
+    let whole = element_string(Json.Object(members.copy()))
+    let found = field(members, "moves") else {
+        fail Failure.Other("java.lang.IllegalStateException: No key moves in MapLike[{whole}]")
+    }
+    let Json.Array(items) = found else {
+        fail Failure.Other("java.lang.IllegalStateException: Not a json array: {element_string(found)}")
+    }
+    var out = List<(String, String)>()
+    // Each move's errors, the last field's first, and the list's the last move's first, as
+    // `DataResult.ap` joins them; `UnixPath` throws as the move's read.
+    var failed = List<String>()
+    for item in items {
+        let Json.Object(pair) = item else {
+            failed.push("Not a JSON object: {element_string(item)}")
+            continue
+        }
+        let at = element_string(item)
+        var errors = List<String>()
+        let from = try guarded(world, field(pair, "from"), "from", at.copy(), mut errors)
+        let to = try guarded(temp, field(pair, "to"), "to", at, mut errors)
+        if errors.is_empty() {
+            out.push((from ?? String(), to ?? String()))
+        } else {
+            failed.push(last_first(errors))
+        }
+    }
+    if not failed.is_empty() {
+        fail Failure.Other("java.lang.IllegalStateException: {last_first(failed)}")
     }
     return out
 }
 
-// The JSON string after the `:` at or past `start`, unescaped, and where it ends.
-fn string_after(text: String, start: usize) -> (String, usize) ! String {
-    var i = start
-    while i < text.len() and text.byte_at(i) != 34 {
-        i += 1
-    }
-    if i >= text.len() {
-        fail String("com.google.gson.JsonSyntaxException: a move that isn't a string")
-    }
-    i += 1
-    var out = String()
-    while i < text.len() and text.byte_at(i) != 34 {
-        if text.byte_at(i) == 92 and i + 1 < text.len() {
-            i += 1
+// A member's value as `JsonOps` gives it to a codec: one that's `null` isn't there.
+fn field(members: List<Member>, key: str) -> Json? {
+    var found: Json? = none
+    for m in members {
+        if m.key == key {
+            found = some(m.value.copy())
         }
-        out.push_str(text[i..i + 1])
-        i += 1
     }
-    return (out, i + 1)
+    let v = found else return none
+    return match v {
+        Json.Null => none,
+        _ => some(v),
+    }
+}
+
+// `errors` joined the last first.
+fn last_first(errors: List<String>) -> String {
+    var out = List<String>()
+    var i = errors.len()
+    while i > 0 {
+        i -= 1
+        out.push(errors[i].copy())
+    }
+    return out.join("; ")
+}
+
+// A move's path, `ExtraCodecs.guardedPathCodec(base)`: a string, made a path as Linux's
+// `UnixPath` makes one, which throws `InvalidPathException` on a NUL and drops a `/` doubled or
+// at the end, then `normalize`d, and refused where it's absolute, starts with `..`, or is empty;
+// the path in `base` it names, or none with the error.
+fn guarded(base: String, value: Json?, key: str, at: String, errors: mut List<String>) -> String? ! Failure {
+    let v = value else {
+        errors.push("No key {key} in MapLike[{at}]")
+        return none
+    }
+    let Json.Str(text) = v else {
+        errors.push("Not a string: {element_string(v)}")
+        return none
+    }
+    if text.contains("\u{0}") {
+        fail Failure.Other("java.nio.file.InvalidPathException: Nul character not allowed: {text}")
+    }
+    let absolute = text.starts_with("/")
+    var parts = List<String>()
+    for part in text.split("/") {
+        if part.is_empty() or part == "." {
+            continue
+        }
+        if part == ".." and not parts.is_empty() and parts[parts.len() - 1] != ".." {
+            _ = parts.pop()
+            continue
+        }
+        if part == ".." and absolute {
+            continue
+        }
+        parts.push(part.copy())
+    }
+    let normal = parts.join("/")
+    if absolute {
+        errors.push("Illegal absolute path: /{normal}")
+        return none
+    }
+    if not parts.is_empty() and parts[0] == ".." {
+        errors.push("Illegal path traversal: {normal}")
+        return none
+    }
+    if parts.is_empty() {
+        errors.push(String("Path is empty: "))
+        return none
+    }
+    return some(join(base, normal))
 }
 
 // `path` relative to `base`, as `relativize` writes it.
@@ -1715,8 +1808,4 @@ fn relative(base: String, path: String) -> String {
         return path[base.len() + 1..]
     }
     return path.copy()
-}
-
-fn quoted(s: String) -> String {
-    return "\"{s.replace("\\", "\\\\").replace("\"", "\\\"")}\""
 }
