@@ -1,0 +1,184 @@
+/// Checks a fireworks' `flight_duration` that a creative client sends as an int its saved byte
+/// can't hold, a negative one, as vanilla's `Fireworks` keeps it (CAL-884): read from the creative
+/// slot's stream, `validatedStreamCodec`, it keeps the int beside the byte `ItemStack.CODEC`
+/// writes; it's sent back as that int, `VAR_INT`, a copy keeps it, and a rocket made from it flies
+/// by it; saving writes the byte, which reads back unsigned; its hash is the byte's, as `HashOps`
+/// hashes what the codec writes; and a sent flight that wraps to the item's own still differs from
+/// it, so the patch keeps it. One that fits a byte is kept as the byte alone. The items are read
+/// against the built-in registries.
+module test.firework_flight
+
+import hash.ops.{hash_tag}
+import json.tree.{Json}
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter, FLIGHT, Tag, flight_duration, read_any}
+import protocol.wire.{Reader, Writer}
+import registry.codec.{same}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import registry.streams.{Streams, network_id}
+import world.thrown.{ThrownItem}
+
+fn check(got: String, want: str, what: str) {
+    if got != String(want) {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+// The network IDs of the firework rocket and the `fireworks` component type.
+fn ids(r: Registries) -> (i32, i32) {
+    let item = network_id(r, String("minecraft:item"), String("minecraft:firework_rocket")) ?? panic("no rocket")
+    let kind = network_id(r, String("minecraft:data_component_type"), String("minecraft:fireworks")) ?? panic("no fireworks")
+    return (item, kind)
+}
+
+// A firework rocket as a creative client sends it, `OPTIONAL_UNTRUSTED_STREAM_CODEC`: one of it,
+// its `fireworks` flying `flight` with no explosions, the value after its length.
+fn sent(r: Registries, flight: i32) -> List<u8> {
+    let (item, kind) = ids(r)
+    var value = Writer.new()
+    value.varint(flight)
+    value.varint(0)
+    let bytes = value.into_bytes()
+    var w = Writer.new()
+    w.varint(1)
+    w.varint(item)
+    w.varint(1)
+    w.varint(0)
+    w.varint(kind)
+    w.varint(i32.wrap(bytes.len()))
+    w.raw(bytes)
+    return w.into_bytes()
+}
+
+// The rocket of `sent` as the server sends it, `OPTIONAL_STREAM_CODEC`, flying `flight`.
+fn sent_back(r: Registries, flight: i32) -> List<u8> {
+    let (item, kind) = ids(r)
+    var w = Writer.new()
+    w.varint(1)
+    w.varint(item)
+    w.varint(1)
+    w.varint(0)
+    w.varint(kind)
+    w.varint(flight)
+    w.varint(0)
+    return w.into_bytes()
+}
+
+fn read(items: mut ItemCodecs, streams: Streams, bytes: List<u8>) -> Tag {
+    var rd = Reader.new(bytes.copy())
+    return match items.read_untrusted(mut rd, streams) {
+        ok(some(t)) => t,
+        ok(none) => panic("read nothing"),
+        err(e) => panic("didn't read: {e.message}"),
+    }
+}
+
+fn written(streams: Streams, r: Registries, t: Tag) -> List<u8> {
+    var w = Writer.new()
+    streams.write_stack(some(t.copy()), Json.Null, r, mut w)
+    return w.into_bytes()
+}
+
+fn fireworks(t: Tag) -> JavaHashMap<String, Tag> {
+    let Tag.Compound(m) = t else panic("not a stack")
+    let c = m.find("components") else panic("no components")
+    let Tag.Compound(patch) = c else panic("no patch")
+    let fw = patch.find("minecraft:fireworks") else panic("no fireworks")
+    let Tag.Compound(out) = fw else panic("fireworks not a compound")
+    return out.copy()
+}
+
+fn saved_again(t: Tag) -> Tag {
+    var out = List<u8>()
+    match t.write_any(mut out) {
+        ok => {},
+        err(e) => panic("didn't save: {e}"),
+    }
+    var at: usize = 0
+    var accounter = Accounter.unlimited()
+    return match read_any(out, mut at, mut accounter) {
+        ok(back) => back,
+        err(e) => panic("didn't read back: {e.message}"),
+    }
+}
+
+fn main() {
+    let shared = Shared(Registries { synced: [], builtin: builtin_registries() })
+    let r = shared.value.copy()
+    var items = ItemCodecs.new(shared.copy())
+    items.bind_defaults()
+    let streams = Streams.new()
+
+    // -5: written as -5b, kept as -5, sent back as -5, not 251.
+    let t = read(mut items, streams, sent(r, -5))
+    check(t.to_snbt(), "\{components:\{\"minecraft:fireworks\":\{flight_duration:-5b\}\},count:1,id:\"minecraft:firework_rocket\"\}", "the stack written")
+    let fw = fireworks(t.copy())
+    check("{flight_duration(fw)} {fw.contains(FLIGHT)}", "-5 true", "the flight kept")
+    if written(streams, r, t.copy()) != sent_back(r, -5) {
+        panic("sent back: not -5")
+    }
+    // A copy, as into another slot, keeps it.
+    let copied = t.copy()
+    if written(streams, r, copied) != sent_back(r, -5) {
+        panic("a copy sent: not -5")
+    }
+    // A rocket of it bursts at once, `10 * (1 + -5)` and up to 11 more, under none.
+    let rocket = ThrownItem.rocket_made(1, 0i64, 0.0, 0.0, 0.0, none, t.copy(), flight_duration(fw), 0)
+    if rocket.lifetime >= 0 {
+        panic("a rocket of -5 flies {rocket.lifetime}")
+    }
+
+    // Saved, it's the byte, read back as 251 as vanilla's reload reads it.
+    let loaded = saved_again(t.copy())
+    let byte = parse(String("\{components:\{\"minecraft:fireworks\":\{flight_duration:-5b\}\},count:1,id:\"minecraft:firework_rocket\"\}"))!
+    check(loaded.to_snbt(), "\{components:\{\"minecraft:fireworks\":\{flight_duration:-5b\}\},count:1,id:\"minecraft:firework_rocket\"\}", "saved")
+    let back = fireworks(loaded.copy())
+    check("{flight_duration(back)} {back.contains(FLIGHT)}", "251 false", "read back")
+    if written(streams, r, byte.copy()) != sent_back(r, 251) {
+        panic("a saved -5b sent: not 251")
+    }
+    let long = ThrownItem.rocket_made(1, 0i64, 0.0, 0.0, 0.0, none, byte.copy(), flight_duration(back), 0)
+    if long.lifetime < 2520 {
+        panic("a rocket of 251 flies {long.lifetime}")
+    }
+
+    // Hashed as the byte, as `HashOps` hashes what `UNSIGNED_BYTE` writes; equal as NBT, but not
+    // as the `Fireworks` records they are.
+    let plain = fireworks(byte.copy())
+    if hash_tag(Tag.Compound(fw.copy())) != hash_tag(Tag.Compound(plain.copy())) {
+        panic("hashed apart")
+    }
+    if items.component_hash(String("minecraft:fireworks"), Tag.Compound(fw.copy())) != items.component_hash(String("minecraft:fireworks"), Tag.Compound(plain.copy())) {
+        panic("component hashes apart")
+    }
+    check("{Tag.Compound(fw.copy()).java_equals(Tag.Compound(plain.copy()))} {same(t.copy(), byte.copy())}", "true false", "compared")
+
+    // -255 wraps to the rocket's own 1, but isn't it, so its patch keeps it.
+    let wrapped = read(mut items, streams, sent(r, -255))
+    check(wrapped.to_snbt(), "\{components:\{\"minecraft:fireworks\":\{flight_duration:1b\}\},count:1,id:\"minecraft:firework_rocket\"\}", "-255 written")
+    check("{flight_duration(fireworks(wrapped.copy()))}", "-255", "-255 kept")
+    if written(streams, r, wrapped) != sent_back(r, -255) {
+        panic("-255 sent: not -255")
+    }
+
+    // 5 fits a byte: kept as the byte alone.
+    let fits = read(mut items, streams, sent(r, 5))
+    let five = fireworks(fits.copy())
+    check("{flight_duration(five)} {five.contains(FLIGHT)}", "5 false", "5 kept")
+    if written(streams, r, fits) != sent_back(r, 5) {
+        panic("5 sent: not 5")
+    }
+
+    // Over 255 doesn't save, and stops the packet.
+    var rd = Reader.new(sent(r, 300))
+    match items.read_untrusted(mut rd, streams) {
+        ok(_) => panic("300 read"),
+        err(e) => {
+            if not e.message.starts_with("io.netty.handler.codec.DecoderException: ") {
+                panic("300: {e.message}")
+            }
+        },
+    }
+    print("ok")
+}
