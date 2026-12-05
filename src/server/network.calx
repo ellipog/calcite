@@ -118,7 +118,7 @@ import world.chunk.{MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WOR
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
-import world.entities.{BOATS, body_looted, stand_asked, dismounts_underwater, CARTS, HANGING, Related, Entities, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
+import world.entities.{BOATS, GhastSync, body_looted, stand_asked, dismounts_underwater, CARTS, HANGING, Related, Entities, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{ARROW_TYPES, BLOCKS_SOURCE, Body, BodyFacts, CHESTED_TYPES, EntitySound, HOSTILE_SOURCE, MINECART_TYPES, NEUTRAL_SOURCE, PLAYERS_SOURCE, PROJECTILE_TYPES, THROWN_ITEM_TYPES, among, across_enough, bool_or, entity_base_problems, family_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, mob_base_problems, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
@@ -20245,6 +20245,56 @@ impl Network {
         return carried
     }
 
+    // What getting on or off something in the level `d` was heard to do, `said`, played, and each
+    // happy ghast's place of `synced` sent to those who see it after the sounds before it, what's
+    // heard till then sent first, as `setServerStillTimeout` sends it then and there (CAL-977).
+    // What's played after the last is left for the caller to send.
+    fn play_said(mut self, d: usize, said: List<EntitySound>, synced: List<GhastSync>) {
+        var next: usize = 0
+        for s in synced {
+            while next < s.heard_before and next < said.len() {
+                self.play_item_sound(d, said[next])
+                next += 1
+            }
+            self.send_level_events(d)
+            let seen = self.seen_of(d, s.id)
+            self.send_to_seen(seen, ghast_sync_packet(s))
+        }
+        while next < said.len() {
+            self.play_item_sound(d, said[next])
+            next += 1
+        }
+    }
+
+    // `play_said`, while the player `con` is taken out of the connections.
+    fn play_said_with(mut self, d: usize, said: List<EntitySound>, synced: List<GhastSync>, con: mut Connection) {
+        var next: usize = 0
+        for s in synced {
+            while next < s.heard_before and next < said.len() {
+                self.play_item_sound(d, said[next])
+                next += 1
+            }
+            self.send_level_events_with(d, mut con)
+            let seen = self.seen_of(d, s.id)
+            self.send_to_seen_with(seen, ghast_sync_packet(s), mut con)
+        }
+        while next < said.len() {
+            self.play_item_sound(d, said[next])
+            next += 1
+        }
+    }
+
+    // The players who see the entity `id` of the level `d`, by its tracker, none where it has none.
+    fn seen_of(mut self, d: usize, id: i32) -> List<i32> {
+        let es = self.take_entities(d)
+        var seen = List<i32>()
+        if let tr = es.trackers.find(id) {
+            seen = tr.seen_by.copy()
+        }
+        self.put_entities(d, es)
+        return seen
+    }
+
     // `stopRiding` of the player `pid` in the level `d` (CAL-179): off what they ride there, what
     // that was heard to do sent first, a cushion's get-up (CAL-469), and put where they get off,
     // `players_got_off`.
@@ -20253,11 +20303,10 @@ impl Network {
             var es = self.take_entities(d)
             es.list.unseat_player(pid)
             let said = es.list.take_said()
+            let synced = es.list.take_synced()
             self.put_entities(d, es)
             let heard = not said.is_empty()
-            for s in said {
-                self.play_item_sound(d, s)
-            }
+            self.play_said(d, said, synced)
             if heard {
                 self.send_level_events(d)
             }
@@ -20333,9 +20382,14 @@ impl Network {
         let effects = es.list.effects_on(vehicle)
         let riders = es.list.passengers_of(vehicle)
         let said = es.list.take_said()
+        let synced = es.list.take_synced()
         self.put_entities(d, es)
-        for s in said {
-            self.play_item_sound(d, s)
+        // What boarding it was heard to do, a happy ghast's goggles, sent as it's played, before
+        // the seat's teleport, as `addPassenger` plays it (CAL-977).
+        let heard = not said.is_empty()
+        self.play_said_with(d, said, synced, mut con)
+        if heard {
+            self.send_level_events_with(d, mut con)
         }
         if triggers {
             if let at = self.entity_at(d, vehicle) {
@@ -20403,10 +20457,9 @@ impl Network {
         es.list.unseat_player(con.player.entity_id)
         let offs = es.list.take_players_off()
         let said = es.list.take_said()
+        let synced = es.list.take_synced()
         self.put_entities(d, es)
-        for s in said {
-            self.play_item_sound(d, s)
-        }
+        self.play_said_with(d, said, synced, mut con)
         self.send_level_events_with(d, mut con)
         for off in offs {
             if off.rider == con.player.entity_id {
@@ -21542,6 +21595,9 @@ impl Network {
         let going = es.list.tick_next(before, f, m, t, lf, codecs, self.levels[d], min_y, fast, players, mut sounds)
         // What happy ghasts made as things got on or off them (CAL-384).
         sounds.extend(es.list.take_said())
+        // A happy ghast's place synced as a rider got off in the entities' tick isn't sent yet
+        // (CAL-977 sends those of commands and players' getting on and off).
+        _ = es.list.take_synced()
         // A player's ride, ticked once the entities are back (CAL-179).
         let ride = es.list.player_ride.take()
         // The points of interest an entity's lodestone compass wanted, asked for (D607).
@@ -75541,7 +75597,15 @@ impl Network {
                 Picked.Entity(d, id) => {
                     var es = self.take_entities(d)
                     es.list.stop_riding(id)
+                    let said = es.list.take_said()
+                    let synced = es.list.take_synced()
                     self.put_entities(d, es)
+                    // What getting off was heard to do, sent as it's played (CAL-977).
+                    let heard = not said.is_empty()
+                    self.play_said(d, said, synced)
+                    if heard {
+                        self.send_level_events(d)
+                    }
                     self.seat_now(d)
                 },
             }
@@ -75608,7 +75672,15 @@ impl Network {
                 // it (CAL-950).
                 es.list.players_now = self.players_as_targets(d)
                 on = es.list.start_riding(id, vid, true)
+                let said = es.list.take_said()
+                let synced = es.list.take_synced()
                 self.put_entities(d, es)
+                // What boarding it was heard to do, sent as it's played (CAL-977).
+                let heard = not said.is_empty()
+                self.play_said(d, said, synced)
+                if heard {
+                    self.send_level_events(d)
+                }
             },
         }
         if not on {
@@ -83875,10 +83947,9 @@ impl Network {
             es.list.unseat_player(con.player.entity_id)
             let offs = es.list.take_players_off()
             let said = es.list.take_said()
+            let synced = es.list.take_synced()
             self.put_entities(d, es)
-            for s in said {
-                self.play_item_sound(d, s)
-            }
+            self.play_said_with(d, said, synced, mut con)
             self.send_level_events_with(d, mut con)
             for off in offs {
                 if off.rider == con.player.entity_id {
@@ -92355,6 +92426,12 @@ fn saved_order(saved: own Tag) -> Tag {
 // `ClientboundUpdateMobEffectPacket` of the entity `id`'s effect `e` (D514): its kind, amplifier
 // and ticks left, and its flags, 1 where it's ambient, 2 where it shows its particles, 4 its icon,
 // and 8 where it's to be `blend`ed in.
+// A happy ghast's place as its still timeout started, `ClientboundEntityPositionSyncPacket.of`
+// (CAL-977).
+fn ghast_sync_packet(s: GhastSync) -> List<u8> {
+    return encode_play(ClientboundEntityPositionSync { entity_id: s.id, kind: 0, x: s.x, y: s.y, z: s.z, y_rot: s.y_rot, x_rot: s.x_rot, on_ground: s.on_ground })
+}
+
 fn effect_packet(id: i32, e: ActiveEffect, blend: bool) -> ClientboundUpdateMobEffect {
     var flags = 0
     if e.now.ambient {
