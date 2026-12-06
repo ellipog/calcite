@@ -1556,8 +1556,8 @@ pub struct Mob {
     last_gossip_decay: i64 = 0
     last_restock_check_day: i64 = 0
     /// A villager's inventory, its `SimpleContainer` of 8 slots, each stack as `ItemStack.CODEC`
-    /// writes it, read from what it saved, `Inventory`, as it's first looked into with what's
-    /// known of items, `inventory_read`, what it saved kept as it was till then (CAL-160).
+    /// writes it, read from what it saved, `Inventory`, as it loads (CAL-1093), `inventory_read`;
+    /// one that never loaded, as a spawned one, empty till it's first looked into (CAL-160).
     pub inventory: List<Tag?> = List<Tag?>()
     inventory_read: bool = false
     /// When a villager last gossiped with another, `lastGossipTime`, which isn't saved; and what
@@ -1644,6 +1644,9 @@ pub struct Mob {
     /// A donkey's chest's slots, `AbstractHorse.inventory`, its columns' 3 each, 15 with a chest
     /// on and none without, `createInventory`; saved as `Items`, by slot (CAL-179).
     pub chest_items: List<Tag?> = List<Tag?>()
+    /// How many times its chest's slots were made, `createInventory`, so that a menu open on
+    /// the slots made before is no longer valid, `hasInventoryChanged` (CAL-1093).
+    pub inventory_made: i64 = 0
     /// The player a mob that steers what it rides turned that one toward as it strafed,
     /// `RangedBowAttackGoal`'s `vehicle.lookAt`, for its level to turn it (D710).
     pub turns_vehicle: Follower? = none
@@ -9500,8 +9503,10 @@ impl Mob {
     }
 
     /// `createInventory` (CAL-179): its chest's slots made again for its columns, keeping what
-    /// fits of what was in them.
+    /// fits of what was in them, new slots, which a menu open on the old ones isn't
+    /// (CAL-1093).
     fn create_inventory(mut self) {
+        self.inventory_made += 1
         let size = usize.wrap(self.mount_columns() * 3)
         var made = List<Tag?>()
         for i in 0..size {
@@ -21722,8 +21727,8 @@ impl Mob {
     }
 
     /// What's in its own slot `at`, `SlotAccess.get` (CAL-490): its inventory's, read where it's
-    /// read, else what it saved in order, as `ready_inventory` would have it unless stacks it
-    /// saved merge; its chest's; or a chest where it carries one, `hasChest`, else nothing.
+    /// read, else nothing, as one that never loaded has (CAL-1093); its chest's; or a chest where
+    /// it carries one, `hasChest`, else nothing.
     pub fn own_slot_stack(self, at: OwnSlot) -> Tag? {
         return match at {
             OwnSlot.Inventory(k) => {
@@ -39871,7 +39876,11 @@ impl Mob {
                             }
                             var stack = m.copy()
                             _ = stack.remove("Slot")
-                            self.chest_items[usize.wrap(slot)] = some(Tag.Compound(stack))
+                            // `setItem`'s `limitSize`: no more than the least of 99 and its
+                            // item's stack size (CAL-1093).
+                            let whole = Tag.Compound(stack)
+                            let most = min_i32(99, stack_limit_in(lf, whole))
+                            self.chest_items[usize.wrap(slot)] = some(if count_of(some(whole.copy())) > most { stack_of_count(whole, most) } else { whole })
                         }
                     }
                 }
@@ -40383,6 +40392,27 @@ impl Mob {
             if tag.contains(key) {
                 self.kept.insert(String(key), tag[key].copy())
             }
+        }
+        // A villager's, wandering trader's, piglin's, pillager's or allay's inventory read as it
+        // loads, `readInventoryFromTag`'s `fromItemList` (CAL-1093): emptied, then each stack it
+        // saved added in turn, `addItem`, so stacks of the same item merge and what doesn't fit
+        // is lost, as a stack past its item's size is.
+        let s = self.species
+        if s == VILLAGER or s == WANDERING_TRADER or s == PIGLIN or s == PILLAGER or s == ALLAY {
+            var slots = List<Tag?>()
+            for _ in 0..self.inventory_size() {
+                slots.push(none)
+            }
+            if self.kept.contains("Inventory") {
+                if let Tag.List(items) = self.kept["Inventory"].copy() {
+                    for t in items {
+                        _ = add_limited(mut slots, t.copy(), min_i32(99, stack_limit_in(lf, t)))
+                    }
+                }
+            }
+            self.inventory = slots
+            self.inventory_read = true
+            _ = self.kept.remove("Inventory")
         }
         if self.living.sleeping != none {
             // Saved asleep: its size a sleeper's, as its pose's update refreshes it, and no
@@ -43047,7 +43077,18 @@ fn limited(f: Facts, stack: Tag?) -> Tag? {
     return some(s.copy())
 }
 
+// `SimpleContainer.addItem` of `stack` to `slots`, as `add_limited` adds it, its item's stack
+// size as `f` has it.
 fn add_to(slots: mut List<Tag?>, stack: Tag, f: Facts) -> Tag? {
+    return add_limited(mut slots, stack.copy(), min_i32(99, stack_limit(f, stack)))
+}
+
+// `SimpleContainer.addItem` of `stack` to `slots`, where a stack of its item holds `most`, the
+// least of 99 and `getMaxStackSize`: as much as fits into each slot of the same item and
+// components in turn, `moveItemToOccupiedSlotsWithSameType`; then what's left into the first
+// empty slot, `moveItemToEmptySlots`, no more than `most` of it, the rest lost to `setItem`'s
+// `limitSize` (CAL-1093); what's left where no slot's empty.
+fn add_limited(slots: mut List<Tag?>, stack: Tag, most: i32) -> Tag? {
     var left = count_of(some(stack.copy()))
     if left <= 0 {
         return none
@@ -43058,7 +43099,6 @@ fn add_to(slots: mut List<Tag?>, stack: Tag, f: Facts) -> Tag? {
             continue
         }
         let have = count_of(some(here.copy()))
-        let most = min_i32(99, stack_limit(f, here))
         let diff = min_i32(left, most - have)
         if diff > 0 {
             slots[i] = some(stack_of_count(here, have + diff))
@@ -43070,7 +43110,7 @@ fn add_to(slots: mut List<Tag?>, stack: Tag, f: Facts) -> Tag? {
     }
     for i in 0..slots.len() {
         if slots[i] == none {
-            slots[i] = some(stack_of_count(stack, left))
+            slots[i] = some(stack_of_count(stack, min_i32(left, most)))
             return none
         }
     }
@@ -43080,20 +43120,31 @@ fn add_to(slots: mut List<Tag?>, stack: Tag, f: Facts) -> Tag? {
 // `ItemStack.getMaxStackSize` of `stack`: its own `max_stack_size` where its components set it, 1
 // where they take it away, else its item's.
 fn stack_limit(f: Facts, stack: Tag) -> i32 {
-    let Tag.Compound(m) = stack else return 64
+    return own_stack_limit(stack.copy()) ?? f.max_stack_size(held_name(some(stack.copy())))
+}
+
+// `ItemStack.getMaxStackSize` of `stack` as `lf` has its item's (CAL-1093), as `stack_limit`.
+fn stack_limit_in(lf: LivingFacts, stack: Tag) -> i32 {
+    return own_stack_limit(stack.copy()) ?? lf.max_stack_size(held_name(some(stack.copy())))
+}
+
+// What `stack`'s components make its stack size: their `max_stack_size` where they set it, 1
+// where they take it away, 64 where it's no compound; none where they say nothing of it.
+fn own_stack_limit(stack: Tag) -> i32? {
+    let Tag.Compound(m) = stack else return some(64)
     if m.contains("components") {
         if let Tag.Compound(c) = m["components"] {
             if c.contains("minecraft:max_stack_size") {
                 if let Tag.Int(n) = c["minecraft:max_stack_size"] {
-                    return n
+                    return some(n)
                 }
             }
             if c.contains("!minecraft:max_stack_size") {
-                return 1
+                return some(1)
             }
         }
     }
-    return f.max_stack_size(held_name(some(stack.copy())))
+    return none
 }
 
 // `HarvestFarmland.validPos` of the block at x, y, z (CAL-160): a crop at its last age, or air on
