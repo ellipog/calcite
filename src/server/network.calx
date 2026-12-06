@@ -1717,6 +1717,8 @@ enum ReadEntity {
 struct Shooter {
     id: i32
     player: (i64, i64)? = none
+    // A tame wolf's owner, `resolvePlayerResponsibleForDamage` (CAL-1111).
+    tamed_by: (i64, i64)? = none
     slot: usize? = none
     creative: bool = false
     may_build: bool = true
@@ -14407,6 +14409,16 @@ impl Network {
         }
         con.player.portal_cooldown = cooldown
         con.player.entered_nether = entered
+        // `Silent`, as `Entity.load` reads it, which a parrot on their shoulder asks (CAL-1111).
+        var silent: bool? = none
+        if let loaded = con.player.data {
+            if loaded.contains("Silent") {
+                silent = some((loaded["Silent"].number_int() ?? 0) != 0)
+            }
+        }
+        if let s = silent {
+            con.player.entity_data.set(SILENT, Value.Bool(s))
+        }
         // `last_explosion_impact_pos`, as `ServerPlayer` reads it, without what it came from
         // (D666).
         var blasted: (f64, f64, f64)? = none
@@ -21277,7 +21289,7 @@ impl Network {
     }
 
     // The players of the level `d`'s own ticks, `ServerPlayer.tick`, as its entities tick, in the
-    // order they came into it, of what Calcite has so far: their game mode's, as they dig (D376),
+    // order they came into it: their game mode's, as they dig (D376),
     // what that sets off sent at once; their menu's changes sent, `broadcastChanges` (D374); the
     // tick trigger (CAL-164); the attributes their mode and pose give them,
     // `updatePlayerAttributes` (D375, CAL-141); and their advancements' changes sent (CAL-164).
@@ -34289,7 +34301,10 @@ impl Network {
         if list.is_mob(id) {
             let m = list.mob(id)
             let name = self.mob_shown(d, living_display_name(m.living, String(type_name(m.species))), m)
-            return some(Shooter { id: id, mob: true, species: m.species, living: some((most, least)), name: some(name), weapon: self.weapon_name(m.living.equipment[0].copy()), loot: some(self.entities_brief(d, list, id, m.loot_entity())) })
+            // A tame wolf's owner, whom what it causes makes the player responsible,
+            // `resolvePlayerResponsibleForDamage`, a wolf's alone (CAL-1111).
+            let tamed = if m.species == WOLF { m.tame_owner() } else { none }
+            return some(Shooter { id: id, mob: true, species: m.species, living: some((most, least)), name: some(name), weapon: self.weapon_name(m.living.equipment[0].copy()), loot: some(self.entities_brief(d, list, id, m.loot_entity())), tamed_by: tamed })
         }
         if list.is_stand(id) {
             let s = list.stand(id)
@@ -48262,11 +48277,11 @@ impl Network {
     }
 
     // `Parrot.imitateNearbyMobs` for the player `con` in the level `d`, by the level's random
-    // (CAL-201): alive, one in two, of the mobs whose boxes meet theirs grown by 20 a parrot
-    // mimics, one drawn, whose sound, where it isn't silent, is heard from them, 0.7 loud, at a
-    // pitch drawn. Whether it chose one.
+    // (CAL-201): alive and not silent (CAL-1111), one in two, of the mobs whose boxes meet theirs
+    // grown by 20 a parrot mimics, one drawn, whose sound, where it isn't silent, is heard from
+    // them, 0.7 loud, at a pitch drawn. Whether it mimicked one, which a silent one drawn doesn't.
     fn player_mimics(mut self, d: usize, con: Connection) -> bool {
-        if not player_alive(con) {
+        if not player_alive(con) or con.player.entity_data.flag(SILENT) {
             return false
         }
         var random = self.levels[d].lend_random()
@@ -48288,7 +48303,7 @@ impl Network {
             self.levels[d].play_sound_from_source(sound, con.player.x, con.player.y, con.player.z, PLAYERS, 0.7f32, (a - b) * 0.2f32 + 1.0f32)
         }
         self.levels[d].give_back_random(random)
-        return true
+        return not silent
     }
 
     // `ServerPlayer.removeEntitiesOnShoulder` for the player `con` (CAL-201): more than 20 game
@@ -48799,7 +48814,7 @@ impl Network {
         }
     }
 
-    // What the player's own tick, `doTick`, does so far: `baseTick`'s fluids, whether their eyes
+    // What the player's own tick, `doTick`, does: `baseTick`'s fluids, whether their eyes
     // are in water (D376); `detectEquipmentUpdates`, their main hand the hotbar slot they hold;
     // then `aiStep`'s `tickRegeneration`, peaceful's healing and feeding (CAL-141), and its
     // `removeFrost`, which asks for their movement speed (D375); then their food's tick, and their
@@ -49020,11 +49035,11 @@ impl Network {
         if not self.container_valid(con) {
             self.close_and_tell(mut con)
         }
-        if con.player.mode != GameType.Spectator {
-            let difficulty = self.world.settings.difficulty.id()
-            if tick_food(mut con.player.status, mut con.player.entity_data, difficulty, regenerates, max_health) {
-                self.player_hurt_by(mut con, "starve", 1.0f32)
-            }
+        // Their food, `FoodData.tick`, a spectator's too, as `doTick` gates it only by their chunks
+        // (CAL-1111).
+        let difficulty = self.world.settings.difficulty.id()
+        if tick_food(mut con.player.status, mut con.player.entity_data, difficulty, regenerates, max_health) {
+            self.player_hurt_by(mut con, "starve", 1.0f32)
         }
         // `doTick`'s statistics, after their food's (CAL-164): their play and world time a tick
         // more, the time since they died where they're alive, `isAlive`, their time crouching where
@@ -52185,8 +52200,8 @@ impl Network {
 
     // `ServerPlayerGameMode.useItemOn` (CAL-139): whether using the hand `hand` on the block at
     // `x`, `y`, `z`, hit on `face` at `at_x`, `at_y`, `at_z`, consumed the click. A spectator only
-    // opens a block's menu, `opening`; going through a portal's block, `getPortalDestination`,
-    // isn't in Calcite yet (CAL-734, CAL-745). Otherwise,
+    // opens a block's menu, `opening`, or goes where a portal's block leads, `spectator_portal`
+    // (CAL-734). Otherwise,
     // unless they sneak holding something, the block's used with what's held, then, where that
     // tries an empty hand, as itself for the main hand, `world.block_use`; and then what's held,
     // unless nothing is, as `useOn`, a player with infinite materials keeping its count.
@@ -53252,7 +53267,7 @@ impl Network {
                 }
             }
             if placed {
-                self.send(mut con, ClientboundSystemChat { content: Component.translatable("test_instance_block.reset_success", [test_name(b.copy())]).colored("green"), overlay: false }, State.Play)
+                self.system_message(mut con, Component.translatable("test_instance_block.reset_success", [test_name(b.copy())]).colored("green"))
             }
             let now = self.test_block_at(d, x, y, z) ?? b.copy()
             self.set_test_block(d, x, y, z, now.with_status("cleared"))
@@ -53261,7 +53276,7 @@ impl Network {
             if t.action == 5 and saved {
                 // `export`: Calcite's server writes no test structures, as vanilla's doesn't
                 // outside its game test server, `testTemplates`.
-                self.send(mut con, ClientboundSystemChat { content: Component.literal("Test structure exporting is disabled").colored("red"), overlay: false }, State.Play)
+                self.system_message(mut con, Component.literal("Test structure exporting is disabled").colored("red"))
             }
         } else if t.action == 6 {
             self.run_test_block(mut con, d, b.copy(), pos)
@@ -53283,7 +53298,7 @@ impl Network {
         }
         let (x, y, z) = pos
         if id.is_empty() {
-            self.send(mut con, ClientboundSystemChat { content: Component.translatable_args("test_instance_block.error.unable_to_save", [Argument.Number(Tag.Int(x)), Argument.Number(Tag.Int(y)), Argument.Number(Tag.Int(z))]).colored("red"), overlay: false }, State.Play)
+            self.system_message(mut con, Component.translatable_args("test_instance_block.error.unable_to_save", [Argument.Number(Tag.Int(x)), Argument.Number(Tag.Int(y)), Argument.Number(Tag.Int(z))]).colored("red"))
             return false
         }
         let (padding, _) = self.test_shape(b.copy())
@@ -53307,11 +53322,11 @@ impl Network {
         let args: List<Argument> = [Argument.Number(Tag.Int(x)), Argument.Number(Tag.Int(y)), Argument.Number(Tag.Int(z))]
         let id = b.test.copy() ?? String()
         let def = self.test_def_named(id.copy()) else {
-            self.send(mut con, ClientboundSystemChat { content: Component.translatable_args("test_instance_block.error.no_test", args).colored("red"), overlay: false }, State.Play)
+            self.system_message(mut con, Component.translatable_args("test_instance_block.error.no_test", args).colored("red"))
             return
         }
         if not self.place_test_structure(d, b.copy(), pos, def.copy()) {
-            self.send(mut con, ClientboundSystemChat { content: Component.translatable_args("test_instance_block.error.no_test_structure", args).colored("red"), overlay: false }, State.Play)
+            self.system_message(mut con, Component.translatable_args("test_instance_block.error.no_test_structure", args).colored("red"))
             return
         }
         if b.errors != none {
@@ -53319,7 +53334,7 @@ impl Network {
         }
         self.stop_tests()
         self.tests.failed.clear()
-        self.send(mut con, ClientboundSystemChat { content: Component.translatable("test_instance_block.starting", [Component.literal(def.id.copy())]), overlay: false }, State.Play)
+        self.system_message(mut con, Component.translatable("test_instance_block.starting", [Component.literal(def.id.copy())]))
         let run = TestRun { def: def, extra: b.rotation, dim: d, pos: some(pos), tries: 1, halt_on_failure: false }
         self.new_test_runner([run], 8, false, false, 50)
         let server = self.console_source()
@@ -56797,7 +56812,8 @@ impl Network {
     // `handleSetGameRule` (CAL-446): for a game master, each rule there is set where its value
     // reads as its argument reads it, `deserialize`: `true` or `false`, or a whole number in its
     // range, nothing after it. It's set as the command sets it, `GameRules.set`, then each op told,
-    // `commands.gamerule.set`. A rule there isn't is logged, as is anyone else's ask.
+    // `commands.gamerule.set`, as `sendSystemMessage` tells them (CAL-1111). A rule there isn't is
+    // logged, as is anyone else's ask.
     fn set_game_rules(mut self, con: mut Connection, g: ServerboundSetGameRule) {
         if con.player.level < GAMEMASTERS {
             self.logs.push(Entry.warn("Player {player_name(con)} tried to set game rule values without required permissions"))
@@ -56836,7 +56852,7 @@ impl Network {
                 none => false,
             }
             if sender_op {
-                self.send(mut con, ClientboundSystemChat { content: message.copy(), overlay: false }, State.Play)
+                self.system_message(mut con, message.copy())
             }
             for slot in 0..self.connections.len() {
                 if not self.playing(slot) {
@@ -56848,7 +56864,7 @@ impl Network {
                     none => false,
                 }
                 if op {
-                    self.send(mut c, ClientboundSystemChat { content: message.copy(), overlay: false }, State.Play)
+                    self.system_message(mut c, message.copy())
                 }
                 self.connections[slot] = some(c)
             }
@@ -57519,9 +57535,9 @@ impl Network {
     // `handlePlayerAction` (D376): an action past `Action`'s last stops the connection, as
     // `readEnum` does. A spectator doesn't swap their hands or drop what they hold. Dropping
     // takes one or the whole stack from the hotbar slot they hold, the client's word taken for
-    // what's left, as it's done the same, and what's dropped is lost until item entities come;
-    // letting go of what they use stops their using it (D519), and a stab waits for entities;
-    // swapping their hands stops it too. The four of
+    // what's left, as it's done the same, and throws it, `drop_held`; letting go of what they use
+    // stops their using it (D519); a stab is their piercing weapon's, charged; swapping their hands
+    // stops their use too. The four of
     // digging go to `block_break_action`, then the sequence number's acked as the connection next
     // ticks, the most of those asked; one below 0 throws, which is logged, after the action's
     // done. What it set off is sent at once.
@@ -57604,11 +57620,23 @@ impl Network {
     }
 
     // `ServerPlayer.drop(all)`: one of what the player holds taken, or all of it, and the menu's
-    // remote slot set to what's left, since their client took it too (D376), then thrown as an
-    // item (CAL-148).
+    // remote slot set to what's left, since their client took it too (D376); where what they use
+    // is empty now, their use stopped, `stopUsingItem`, as where they use nothing, without a
+    // vibration; then it's thrown
+    // as an item (CAL-148); and their attack strength's ticker 0, though their hand was empty,
+    // `resetAttackStrengthTicker` (CAL-1111).
     fn drop_held(mut self, con: mut Connection, all: bool) {
         let slot = usize.wrap(36 + con.player.selected)
-        let held = con.player.inventory.menu_slot(slot) else return
+        let held = con.player.inventory.menu_slot(slot) else {
+            // Nothing taken, so what they use is empty only where they use nothing, or what they
+            // used up (D599), which makes no vibration as it stops.
+            if not using_item(con) or con.player.use_item == none {
+                con.player.use_item = none
+                self.stop_using(mut con)
+            }
+            con.player.attack_ticker = 0
+            return
+        }
         // A bundle's selected item, which goes with it where it's all dropped (CAL-792).
         let pick = con.player.inventory.bundle_pick(slot)
         let count = count_of(held)
@@ -57627,9 +57655,18 @@ impl Network {
         } else {
             con.player.menu.set_remote(slot, left)
         }
-        let dropped = shrunk(held, count - take) else return
-        let marked = if pick >= 0 and all_gone { bundle_marked(dropped, pick) } else { dropped }
-        self.drop_item(mut con, marked, true, false)
+        // What they use, `useItem`, is the stack in their main hand where they use that hand; an
+        // empty one has no components, `getComponents`, so no `use_effects` to make it vibrate as it
+        // stops, `causeUseVibration`.
+        if not using_item(con) or con.player.use_item == none or (used_hand(con) == 0 and all_gone) {
+            con.player.use_item = none
+            self.stop_using(mut con)
+        }
+        if let dropped = shrunk(held, count - take) {
+            let marked = if pick >= 0 and all_gone { bundle_marked(dropped, pick) } else { dropped }
+            self.drop_item(mut con, marked, true, false)
+        }
+        con.player.attack_ticker = 0
     }
 
     // `ServerPlayerGameMode.handleBlockBreakAction` (D376), the player digging the block at `x`,
@@ -57856,7 +57893,7 @@ impl Network {
     }
 
     // A block the player starts to dig hit (D376): their main hand's enchantments' `hit_block`
-    // effects, which wait for enchantments' effects, then the block's own, `attack`, a note
+    // effects, `dig_hit_effects`, then the block's own, `attack`, a note
     // block's counting `PLAY_NOTEBLOCK` whether it plays or not (CAL-164).
     fn hit_block(mut self, con: mut Connection, f: Facts, state: u32, x: i32, y: i32, z: i32) {
         let d = con.player.dim
@@ -58134,8 +58171,8 @@ impl Network {
     // level 2; nor where their mode keeps them from it. Then the block goes, as `world.digging`'s
     // `break_block` has it. A player who builds instantly drops nothing; another's tool takes its
     // damage, `mineBlock`, and, with the right tool for it, the block's `playerDestroy`: 0.005
-    // exhaustion, unless they're invulnerable (CAL-141), and what it drops (CAL-153); its stat
-    // comes with stats.
+    // exhaustion, unless they're invulnerable (CAL-141), and what it drops (CAL-153); and its
+    // stat, `minecraft:mined`.
     fn destroy_block(mut self, con: mut Connection, x: i32, y: i32, z: i32) -> bool {
         if not self.items_ready() {
             return false
@@ -78018,6 +78055,7 @@ impl Network {
             dmg.creative = cs.creative
             dmg.living_cause = cs.mob
             dmg.mob = cs.living
+            dmg.tamed_by = cs.tamed_by
             blame.cause = cs.name.copy()
             blame.weapon = cs.weapon.copy()
             attacker = cs.loot.copy()
@@ -85877,19 +85915,20 @@ impl Network {
     }
 
     // `isInvulnerableTo` of the player (D418): where the damage `source` of the types `types` can't
-    // hurt them: their client not loaded yet, `hasClientLoaded`; a game rule that spares them it,
-    // `Player.isInvulnerableTo`; or what they wear and hold, enchanted, making them immune to it,
-    // `isImmuneToDamage`, `player_ward` (D439); or, on their way to another dimension, anything
-    // but an ender pearl, `isChangingDimension` (D577). They're not invulnerable as an entity,
-    // `Invulnerable`, removed or immune to fire or falls.
+    // hurt them, in the order the overrides ask, `LivingEntity`'s first (CAL-1111): what they wear
+    // and hold, enchanted, making them immune to it, `isImmuneToDamage`, `player_ward` (D439),
+    // which may draw; a game rule that spares them it, `Player.isInvulnerableTo`; on their way to
+    // another dimension, anything but an ender pearl, `isChangingDimension` (D577); or their client
+    // not loaded yet, `hasClientLoaded`. They're not invulnerable as an entity, `Invulnerable`,
+    // removed or immune to fire or falls.
     fn spares(mut self, con: Connection, types: DamageTypes, source: Damage) -> bool {
-        if not client_loaded(con) or self.world.damage_rules.spare(types, source.kind) {
+        if self.player_immune(con, types, source) or self.world.damage_rules.spare(types, source.kind) {
             return true
         }
         if con.player.changing_dimension and source.kind != types.id("ender_pearl") {
             return true
         }
-        return self.player_immune(con, types, source)
+        return not client_loaded(con)
     }
 
     // Whether what the player wears and holds, enchanted, makes them immune to the damage `source`
@@ -86038,7 +86077,7 @@ impl Network {
             return false
         }
         // `ServerPlayer.hurtServer`: none caused by a player where the game rule `pvp` is off,
-        // `canHarmPlayer` (CAL-162). Teams come with them.
+        // `canHarmPlayer` (CAL-162).
         if source.player != none and not self.world.pvp {
             return false
         }
@@ -89158,7 +89197,7 @@ impl Network {
             return false
         }
         if not self.world.game_rules.flag("spawner_blocks_work") {
-            self.send(mut con, ClientboundSystemChat { content: Component.translatable("advMode.notEnabled.spawner", []), overlay: false }, State.Play)
+            self.system_message(mut con, Component.translatable("advMode.notEnabled.spawner", []))
             return false
         }
         var next = self.spawner_next(d, x, y, z)
@@ -89197,7 +89236,7 @@ impl Network {
             return false
         }
         if not self.world.game_rules.flag("spawner_blocks_work") {
-            self.send(mut con, ClientboundSystemChat { content: Component.translatable("advMode.notEnabled.spawner", []), overlay: false }, State.Play)
+            self.system_message(mut con, Component.translatable("advMode.notEnabled.spawner", []))
             return false
         }
         let saved = self.spawner_data(d, x, y, z) else return false
@@ -92998,12 +93037,12 @@ impl Network {
     // their entity event 3; their frozen ticks and the shared flag of fire
     // gone; their hurts forgotten, `recheckStatus`; where they died kept; and their client
     // waiting for them to respawn, `markClientUnloadedAfterDeath`; their combat's end sent them,
-    // where they were in it (D442). The message credits the living entity that hurt them last,
-    // `getKillCredit`, by its name as it was (D442). Where `forgive_dead_players` says so, the
-    // mobs near them told, `tellNeutralMobsThatIDied`, so the neutral ones angry at them stop
-    // being, before their drops (CAL-159); before that, what sits on their shoulders let go
-    // (CAL-745). Teams, the scoreboard and stats come with those. `source` is the damage that
-    // killed them.
+    // where they were in it (D442). The message credits the player who hurt them lately, else the
+    // living entity that hurt them last, `getKillCredit`, by its name as it was (D442, CAL-1111).
+    // Where `forgive_dead_players` says so, the mobs near them told, `tellNeutralMobsThatIDied`, so
+    // the neutral ones angry at them stop being, before their drops (CAL-159); before that, what
+    // sits on their shoulders let go (CAL-745). Their team's death messages, `deathCount` scores
+    // and the deaths and kill stats among those. `source` is the damage that killed them.
     fn player_dies(mut self, con: mut Connection, types: DamageTypes, source: Damage) {
         let d = con.player.dim
         // The blow that killed them, the source `die` is given (CAL-464, CAL-712).
@@ -93050,6 +93089,15 @@ impl Network {
                 }
             }
             self.put_entities(d, es)
+        }
+        // The credit's the player who hurt them lately before any mob, `getKillCredit`, a tame
+        // wolf's owner, say, or they themselves; none where that player isn't in their level
+        // (CAL-1111).
+        if let who = con.player.hurt_by_player {
+            credit = match self.player_entity(con, who) {
+                some(by) => if by == me { some(victim.copy()) } else { self.player_name_of(by) },
+                none => none,
+            }
         }
         // Each hurt's names still lacking, as what caused and dealt it show now (CAL-675).
         for i in 0..con.player.combat.entries.len() {
@@ -93177,18 +93225,28 @@ impl Network {
         return none
     }
 
+    // The name of the player of the entity ID `by` among the connections, as they show,
+    // `getDisplayName` (CAL-1111).
+    fn player_name_of(self, by: i32) -> Component? {
+        let slot = self.slot_of_entity(by) else return none
+        let c = self.connections[slot] else return none
+        let p = c.profile else return none
+        return some(self.player_name(p))
+    }
+
     // `awardKillScore` of the entity `by`, which has the credit for the death of `con`'s player
     // (CAL-164), after their `ENTITY_KILLED_BY` of its type: their `ENTITY_KILLED_PLAYER` of it,
-    // and, where it's another player, that player's `PLAYER_KILLED_ENTITY` of them. Nothing where
-    // it's gone.
+    // and, where it's another player, that player's `PLAYER_KILLED_ENTITY` of them; where it's
+    // they themselves, neither, as `ServerPlayer.awardKillScore` does nothing for its own death
+    // (CAL-1111). Nothing where it's gone.
     fn kill_credited(mut self, con: mut Connection, by: i32, blow: Blow) {
         let d = con.player.dim
         let killer = self.entity_looted(d, by, con) else return
         con.player.stats.award(String("minecraft:killed_by"), killer.kind.copy(), 1)
-        self.entity_killed_player(mut con, killer, blow)
         if by == con.player.entity_id {
             return
         }
+        self.entity_killed_player(mut con, killer, blow)
         let slot = self.slot_of_entity(by) else return
         let me = self.looted(con) else return
         let victim_name = match con.profile {
@@ -96415,7 +96473,8 @@ fn tick_swing(p: mut Player) {
 // enchantment seed, ender chest, skin's parts and main hand, where they last died, their
 // advancements, which the player list keeps for them, and their recipe book, `copyOverData`
 // (CAL-164), where an explosion last hit them and what it came from (D666), their warden spawn
-// tracker (CAL-275), and what sits on their shoulders (CAL-708); what they carried, the slot
+// tracker (CAL-275), what sits on their shoulders (CAL-708), and the debug views they asked
+// for, `requestedDebugSubscriptions` (CAL-1111); what they carried, the slot
 // they held, and their experience only where `keeps`, with `keep_inventory` or for a spectator,
 // `transferInventoryXpAndScore`; all of it, their permanent modifiers, health, food and portal
 // too, where `keep_all` (D586); their health, food and experience sent again on their next
@@ -96468,7 +96527,7 @@ fn respawned_player(old: Player, information: ClientInformation, random: own Leg
     status.sent_xp = -1
     let inventory = if keeps { old.inventory.copy() } else { Inventory.empty() }
     let selected = if keeps { old.selected } else { 0 }
-    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: old.data.copy(), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker, shoulder_left: old.shoulder_left.copy(), shoulder_right: old.shoulder_right.copy() }
+    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: old.data.copy(), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker, shoulder_left: old.shoulder_left.copy(), shoulder_right: old.shoulder_right.copy(), debug_subscriptions: old.debug_subscriptions.copy() }
 }
 
 // What a player's saved data `d` says of their death (D427): the ticks they've been dead,
