@@ -174,7 +174,7 @@ import world.pos.{BlockPos}
 import world.vibrations.{Carried, EntityListener, Hearing, Vibration}
 import world.warden.{Anger, Suspect, ANGRY, SUSPECT_VALID, SUSPECT_AWAY, SUSPECT_GONE, warden_anger_sound}
 import world.brain.{warden_sensors, warden_memories, warden_activities, MEMORY_ROAR_TARGET, MEMORY_DISTURBANCE_LOCATION, MEMORY_RECENT_PROJECTILE, MEMORY_IS_SNIFFING, MEMORY_IS_EMERGING, MEMORY_ROAR_SOUND_DELAY, MEMORY_DIG_COOLDOWN, MEMORY_ROAR_SOUND_COOLDOWN, MEMORY_TOUCH_COOLDOWN, MEMORY_VIBRATION_COOLDOWN, MEMORY_SONIC_BOOM_COOLDOWN, MEMORY_SONIC_BOOM_SOUND_COOLDOWN, MEMORY_SONIC_BOOM_SOUND_DELAY, ACTIVITY_EMERGE, ACTIVITY_ROAR, ACTIVITY_INVESTIGATE, SENSOR_WARDEN_ENTITY, LOOK_TARGET_ONLY, STOP_WARDEN}
-import world.entity_data.{ROARING, SNIFFING, EMERGING, DIGGING, warden_data, creaking_data, copper_golem_data}
+import world.entity_data.{FALL_FLYING_FLAG, ROARING, SNIFFING, EMERGING, DIGGING, warden_data, creaking_data, copper_golem_data}
 import world.brain.{creaking_sensors, creaking_activities, STOP_CREAKING, FIND_CREAKING, WHO_CAN_MOVE}
 import world.brain.{copper_golem_sensors, copper_golem_activities, MEMORY_TRANSPORT_ITEMS_COOLDOWN_TICKS, MEMORY_VISITED_BLOCK_POSITIONS, MEMORY_UNREACHABLE_TRANSPORT_BLOCK_POSITIONS, TRANSPORT_TRAVELLING, TRANSPORT_QUEUING, TRANSPORT_INTERACTING, CONTAINER_PICKUP_ITEM, CONTAINER_PICKUP_NO_ITEM, CONTAINER_PLACE_ITEM, CONTAINER_PLACE_NO_ITEM}
 import storage.poi.{PoiRecord}
@@ -790,6 +790,13 @@ pub fn enemy_kind(species: i32) -> bool {
     return species == CREEPER or species == ZOMBIE or species == HUSK or species == DROWNED or species == SKELETON or species == STRAY or species == BOGGED or species == PARCHED or species == WITHER_SKELETON or species == SPIDER or species == CAVE_SPIDER or species == ENDERMAN or species == WITCH or species == ZOMBIE_VILLAGER or species == ENDERMITE or species == SILVERFISH or species == GIANT or species == ILLUSIONER or species == VINDICATOR or species == PILLAGER or species == RAVAGER or species == VEX or species == EVOKER or species == BLAZE or species == ZOMBIFIED_PIGLIN or species == ZOGLIN or species == BREEZE or species == WARDEN or species == CREAKING or species == PIGLIN_BRUTE or species == PIGLIN or species == GUARDIAN or species == ELDER_GUARDIAN or species == WITHER_BOSS
 }
 
+/// Whether the kind `species` reads its target from its brain, its `getTarget` being
+/// `getTargetFromBrain` (CAL-1136): a piglin, a piglin brute, a hoglin, a zoglin, a warden, a
+/// breeze, an axolotl, a frog or a creaking.
+pub fn brain_targeted(species: i32) -> bool {
+    return species == PIGLIN or species == PIGLIN_BRUTE or species == HOGLIN or species == ZOGLIN or species == WARDEN or species == BREEZE or species == AXOLOTL or species == FROG or species == CREAKING
+}
+
 /// Whether the kind `species` is undead, `#undead`, which a wither's friends are too,
 /// `#wither_friends` (CAL-401).
 pub fn undead_kind(s: i32) -> bool {
@@ -1367,6 +1374,15 @@ pub struct Mob {
     /// What was in its saddle's slot as its tick began that isn't equippable there for its kind,
     /// none where that fit or was empty, which `saddled` reads (CAL-1136).
     pub saddle_misfit: Tag? = none
+    /// The width and height it had before it grew where `refreshDimensions` would move it for
+    /// room, `fudgePositionAfterSizeChange`, which `settle_growth` does once its blocks are known
+    /// (CAL-1136).
+    pub grown_from: (f32, f32)? = none
+    /// Its ticks gliding, `fallFlyTicks`, not saved (CAL-1136).
+    pub fall_fly_ticks: i32 = 0
+    /// Its brain's attack target as its brain's tick read it before each behavior started or
+    /// ticked, while its brain's lent to that tick, which `target_unchecked` reads then (CAL-1136).
+    pub lent_target: i32? = none
     pub species: i32
     pub category: i32
     /// The block it was last in as it came to tick, `lastPos`, none at first, and the
@@ -5999,6 +6015,10 @@ impl Mob {
             // Never a bat, `Bat.isPushable` (CAL-201).
             return false
         }
+        if self.species == PARROT {
+            // Always a parrot, `Parrot.isPushable`, wherever it is and dying too (CAL-1136).
+            return true
+        }
         if self.equine() {
             return self.living.body.passengers.is_empty()
         }
@@ -6089,10 +6109,40 @@ impl Mob {
         return s
     }
 
-    // `refreshDimensions`: its size a sleeper's, 0.2 by 0.2, its eyes 0.2 up, `SLEEPING_DIMENSIONS`
+    // `refreshDimensions`: its size made again, `size_now`; then, past its first tick, with
+    // physics, no more than 4 each way and grown, the size it had kept for it to be moved where
+    // its new box has room, `fudgePositionAfterSizeChange`, as `settle_growth` moves it, where
+    // nothing else is kept yet (CAL-1136). A cube mob's put back where it was,
+    // `AbstractCubeMob.refreshDimensions`, so it's never moved.
+    fn refresh_size(mut self) {
+        let (old_w, old_h) = (self.living.body.width, self.living.body.height)
+        self.size_now()
+        let (w, h) = (self.living.body.width, self.living.body.height)
+        if self.living.body.first_tick or self.living.body.no_physics or w > 4.0f32 or h > 4.0f32 or not (w > old_w or h > old_h) or cube_kind(self.species) {
+            return
+        }
+        if self.grown_from == none {
+            self.grown_from = some((old_w, old_h))
+        }
+    }
+
+    /// `fudgePositionAfterSizeChange` of what `refresh_size` kept (CAL-1136): where it's still
+    /// bigger than it was then, moved where its box has room about its old middle, within its
+    /// border, `fudge_from`. Run where its blocks are known, as soon after it grew as that is:
+    /// as its tick begins, before it travels and after it ages, as it's scaled and as it puffs.
+    pub fn settle_growth<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B) {
+        let (old_w, old_h) = self.grown_from.take() else return
+        if not (self.living.body.width > old_w or self.living.body.height > old_h) {
+            return
+        }
+        let border = self.border ?? widest_border()
+        _ = self.fudge_from(f, m, blocks, border, old_w, old_h)
+    }
+
+    // `getDimensions`: its size a sleeper's, 0.2 by 0.2, its eyes 0.2 up, `SLEEPING_DIMENSIONS`
     // (CAL-160), or a baby's or grown, as it is, each by its scale, `EntityDimensions.scale`
     // (CAL-359).
-    fn refresh_size(mut self) {
+    fn size_now(mut self) {
         if self.living.sleeping != none {
             self.living.body.width = 0.2f32
             self.living.body.height = 0.2f32
@@ -6123,8 +6173,8 @@ impl Mob {
         if camel_kind(self.species) and self.living.data.number(POSE_ID) == CAMEL_SITTING {
             // `Camel.getDefaultDimensions` sitting (CAL-207): a baby's 0.95 by 0.425, its eyes
             // 0.41 up, `BABY_SITTING_DIMENSIONS`; grown, its type's 1.43 lower, its eyes 0.845 up.
-            // Standing up, it isn't moved where it grows into a block,
-            // `fudgePositionAfterSizeChange`.
+            // Standing up, it's moved where it grows into a block,
+            // `fudgePositionAfterSizeChange`, `settle_growth` (CAL-1136).
             let (w, h) = self.camel_size(true)
             self.living.body.width = w
             self.living.body.height = h
@@ -6154,16 +6204,11 @@ impl Mob {
 
     /// `refreshDimensions` as its scale changes, `onAttributeUpdated` of `SCALE` (CAL-359): its
     /// size made again, then, past its first tick, with physics, no more than 4 each way and
-    /// grown, moved where its new box has room, `fudgePositionAfterSizeChange`.
+    /// grown, moved where its new box has room, `fudgePositionAfterSizeChange`; never a cube mob,
+    /// put back where it was (CAL-1136).
     pub fn rescaled<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B) {
-        let (old_w, old_h) = (self.living.body.width, self.living.body.height)
         self.refresh_size()
-        let (w, h) = (self.living.body.width, self.living.body.height)
-        if self.living.body.first_tick or self.living.body.no_physics or w > 4.0f32 or h > 4.0f32 or not (w > old_w or h > old_h) {
-            return
-        }
-        let border = self.border ?? widest_border()
-        _ = self.fudge_from(f, m, blocks, border, old_w, old_h)
+        self.settle_growth(f, m, blocks)
     }
 
     /// `Zombie.setBaby`: a baby or not in its values, its speed's `minecraft:baby` modifier, half
@@ -6629,16 +6674,11 @@ impl Mob {
 
     /// `Pufferfish.setPuffState` (CAL-201): its puff in its values, and so its dimensions, 0.7 by
     /// 0.7, its eyes 0.455, scaled by a half at 0, 0.7 at 1 and 1 at any other, `getScale`,
-    /// `refreshDimensions`; grown where it's ticked before, it's moved where its new box has room,
-    /// `fudgePositionAfterSizeChange`.
+    /// `refreshDimensions`; grown where it's ticked before, no more than 4 each way, it's moved
+    /// where its new box has room, `fudgePositionAfterSizeChange`, `settle_growth` (CAL-1136).
     pub fn set_puff_state<B: CollisionBlocks>(mut self, state: i32, f: Facts, m: MovementStates, blocks: B) {
-        let (old_w, old_h) = (self.living.body.width, self.living.body.height)
         self.set_puff_size(state)
-        let (w, h) = (self.living.body.width, self.living.body.height)
-        if self.living.body.first_tick or self.living.body.no_physics or not (w > old_w or h > old_h) {
-            return
-        }
-        _ = self.living.fudge_from(f, m, blocks, self.border ?? widest_border(), old_w, old_h)
+        self.settle_growth(f, m, blocks)
     }
 
     /// `fudgePositionAfterSizeChange` from `old_w` by `old_h` (CAL-214): moved where its box, its
@@ -9682,6 +9722,9 @@ impl Mob {
             }
             self.thought = false
         }
+        // What its brain or goals grew it to, a goat's landing, a camel's standing or a sniffer's
+        // digging done, moved for room before it travels (CAL-1136).
+        self.settle_growth(f, m, blocks)
         if entered and not self.squid.push_due {
             let steered = self.player_controller(players)
             // A mannequin moves where it isn't immovable, `Mannequin.isEffectiveAi` (CAL-485).
@@ -9710,6 +9753,12 @@ impl Mob {
                 self.living.sniff_push = some(self.moves.speed_modifier)
             }
             self.living.camel_still = self.refuse_to_move()
+            // Gliding, `updateFallFlying`, then gliding as it travels where it still does,
+            // `travelFallFlying` (CAL-1136).
+            if self.fall_flying() {
+                self.update_fall_flying(items, sounds.len())
+            }
+            self.living.gliding = self.fall_flying()
             self.living.ai_rest(lf, f, m, t, blocks, fast_lava, moves, mut sounds)
             if let p = steered {
                 if self.living.alive() {
@@ -9717,6 +9766,7 @@ impl Mob {
                 }
             }
             self.fall_hurt(lf, f, m, blocks, items, mut sounds)
+            self.glided(lf, f, m, blocks, items, mut sounds)
             // `Creeper.causeFallDamage` (CAL-489): its swell grown by half again the fall, to 5
             // short of bursting at most.
             if let fell = self.living.fell_on.take() {
@@ -9785,6 +9835,9 @@ impl Mob {
                     let younger = self.age - 1
                     self.set_age(younger)
                 }
+                // Grown up, moved where its grown box has room, as `setAge`'s
+                // `refreshDimensions` moves it (CAL-1136).
+                self.settle_growth(f, m, blocks)
             }
             if self.species == TADPOLE and not self.living.data.flag(AGE_LOCKED) {
                 // `Tadpole.aiStep`'s own (CAL-207): a tick older unless its age is locked, a frog
@@ -9933,7 +9986,9 @@ impl Mob {
             let reach = self.max_head_y_rot()
             self.body_turn.tick(mut self.living, reach, self.carries_mob)
         }
-        // `LivingEntity.tick`'s: asleep, its pitch level (CAL-160).
+        // `LivingEntity.tick`'s: its ticks gliding counted, none where it doesn't, `fallFlyTicks`
+        // (CAL-1136); asleep, its pitch level (CAL-160).
+        self.fall_fly_ticks = if self.fall_flying() { self.fall_fly_ticks + 1 } else { 0 }
         if self.living.sleeping != none or self.fox_flag(FOX_SLEEPING) {
             self.living.body.x_rot = 0.0f32
         }
@@ -12300,8 +12355,8 @@ impl Mob {
     }
 
     // `Sniffer.setState` (CAL-207): its state set, and where that changed it, its size and sounds
-    // made again, `onSyncedDataUpdated`. Growing, it isn't moved where it grows into a block,
-    // `fudgePositionAfterSizeChange`.
+    // made again, `onSyncedDataUpdated`. Growing, it's moved where it grows into a block,
+    // `fudgePositionAfterSizeChange`, `settle_growth` (CAL-1136).
     fn set_sniffer_state(mut self, state: i32) {
         if self.sniffer_state() == state {
             return
@@ -13035,6 +13090,8 @@ impl Mob {
         for i in from..runs.len() {
             let on = if let o = old { o.is_active(runs[i].activity) } else { brain.is_active(runs[i].activity) }
             if not runs[i].deed.running and on {
+                // Its target as the behaviors before left it, `getTargetFromBrain` (CAL-1136).
+                self.lent_target = brain.entity(MEMORY_ATTACK_TARGET)
                 _ = self.try_start(mut brain, mut runs[i].deed, now, mut random, lf, f, m, blocks, items, mut cache, min_y, mut sounds)
                 if self.refresh_due {
                     self.refresh_due = false
@@ -13080,6 +13137,7 @@ impl Mob {
         }
         for k in tick_from..running.len() {
             let i = running[k]
+            self.lent_target = brain.entity(MEMORY_ATTACK_TARGET)
             self.tick_or_stop(mut brain, mut runs[i].deed, now, mut random, lf, f, m, blocks, items, mut cache, min_y, mut sounds)
             self.wake_if_due(mut brain, f, m, blocks, now, sounds)
             if self.stop_due {
@@ -19086,8 +19144,9 @@ impl Mob {
         brain.erase(MEMORY_RAM_TARGET)
     }
 
-    // `setPose` of a goat, its size made again, `refreshDimensions` (CAL-207). Its place isn't
-    // moved where it grows back into a block, `fudgePositionAfterSizeChange`.
+    // `setPose` of a goat, its size made again, `refreshDimensions` (CAL-207). Its place is
+    // moved where it grows back into a block, `fudgePositionAfterSizeChange`, `settle_growth`
+    // (CAL-1136).
     fn goat_pose(mut self, pose: i32) {
         self.living.data.set(POSE_ID, Value.Number(pose))
         self.refresh_size()
@@ -21121,6 +21180,9 @@ impl Mob {
         self.living.data.set(POSE_ID, Value.Number(STANDING))
         self.living.set_sleeping(none)
         self.refresh_size()
+        // Not moved for room as it stands, `stopSleeping` setting it back where it was after
+        // `setPose(STANDING)` (CAL-1136).
+        self.grown_from = none
         self.refresh_sounds()
         if self.species == VILLAGER {
             brain.set(MEMORY_LAST_WOKEN, Memo.Long(now))
@@ -31130,15 +31192,28 @@ impl Mob {
     }
 
     /// Its target as `getTarget` reads it, by ID, and whether that's checked, `asValidTarget`
-    /// (CAL-165): a piglin's, a brute's, a hoglin's or a zoglin's brain's attack target, as theirs
-    /// is `getTargetFromBrain`, not checked; else its own, `target`.
+    /// (CAL-165): a brain's attack target, `getTargetFromBrain`, for a piglin, a brute, a hoglin, a
+    /// zoglin, a warden, a breeze, an axolotl, a frog and a creaking, each of whose `getTarget`
+    /// reads it (CAL-1136); else its own, `target`. Either is checked, as `getTargetFromBrain`
+    /// puts its memory through `asValidTarget` too.
     pub fn target_read(self) -> (i32, bool)? {
-        if self.species == PIGLIN or self.species == PIGLIN_BRUTE or self.species == HOGLIN or self.species == ZOGLIN {
-            let id = self.brain_target() else return none
-            return some((id, false))
-        }
-        let id = self.target else return none
+        let id = self.target_unchecked() else return none
         return some((id, true))
+    }
+
+    /// Its target as `getTarget` finds it before `asValidTarget` (CAL-1136): its brain's attack
+    /// target where its kind's `getTarget` is `getTargetFromBrain`, as `brain_targeted` says, as
+    /// its brain's tick last left it, `lent_target`, while its brain's lent to that tick, so the
+    /// paths its behaviors make, `MoveToTargetSink`, drop as far as that target lets them; else
+    /// its own, `target`, `getTargetUnchecked`.
+    pub fn target_unchecked(self) -> i32? {
+        if brain_targeted(self.species) {
+            return match self.brain {
+                some(_) => self.brain_target(),
+                none => self.lent_target,
+            }
+        }
+        return self.target
     }
 
     /// Whether it's tame, `TamableAnimal.isTame`, its flags' 4 (CAL-201).
@@ -36113,9 +36188,11 @@ impl Mob {
 
     // `getMaxFallDistance` (CAL-159): 3 without a target; with one, 3 and what of its health it'd
     // give up, what's over a third of its most, less 4 for each step the difficulty's below hard,
-    // none below 0; a creeper's, its health less 1, and 3.
+    // none below 0; a creeper's, its health less 1, and 3. A brain mob's target its brain's,
+    // `getTargetFromBrain` (CAL-1136). Not put through `asValidTarget`, as the players aren't
+    // known here (D1291).
     fn max_fall_distance(self, lf: LivingFacts) -> i32 {
-        if self.target == none {
+        if self.target_unchecked() == none {
             return 3
         }
         let health = self.living.health()
@@ -39242,6 +39319,88 @@ impl Mob {
         }
         if not fits {
             self.saddle_misfit = some(worn)
+        }
+    }
+
+    /// Whether it glides, `isFallFlying`, its shared flags' eighth (CAL-1136).
+    pub fn fall_flying(self) -> bool {
+        return i32(self.living.data.byte(SHARED_FLAGS)) & FALL_FLYING_FLAG != 0
+    }
+
+    // `updateFallFlying` where it glides (CAL-1136), with `items`' codecs, `heard` of its tick's
+    // sounds played: its fall back to 1 where it's past that and it goes down slower than half a
+    // block a tick, `checkFallDistanceAccumulation`; then, where it can't glide, `canGlide`, off
+    // the ground, riding nothing, without levitation and with something worn to glide with,
+    // `glider_slots`, its flag cleared; else at each tenth of its ticks gliding, counting this one,
+    // and each second of those, one of the slots it glides with drawn from its own random,
+    // `Util.getRandom`, worn by 1, `hurtAndBreak`, which its level does, and at each tenth
+    // `ELYTRA_GLIDE`.
+    fn update_fall_flying<W: Wearing>(mut self, items: W, heard: usize) {
+        if self.living.body.vy > -0.5 and self.living.body.fall > 1.0 {
+            self.living.body.fall = 1.0
+        }
+        let slots = self.glider_slots(items)
+        if self.living.body.on_ground or self.living.body.vehicle != none or self.living.has_effect(LEVITATION) or slots.is_empty() {
+            self.living.data.set_flag(SHARED_FLAGS, FALL_FLYING_FLAG, false)
+            return
+        }
+        let next = self.fall_fly_ticks + 1
+        if next % 10 != 0 {
+            return
+        }
+        if (next / 10) % 2 == 0 {
+            let slot = slots[usize.wrap(self.living.body.random.next_int_below(i32.wrap(slots.len())))]
+            self.living.show(Shown.Wore((slot, 1)), heard)
+        }
+        self.living.post(String("minecraft:elytra_glide"), none, heard)
+    }
+
+    // The slots, in `EquipmentSlot`'s order, whose stack it can glide with, `canGlideUsing`
+    // (CAL-1136): one with `glider`, `equippable` in that slot, and not a damage from breaking,
+    // `nextDamageWillBreak`, where it can be damaged, with `max_damage` and `damage` and not
+    // `unbreakable`.
+    fn glider_slots<W: Wearing>(self, items: W) -> List<usize> {
+        var out = List<usize>()
+        for slot in 0..self.living.equipment.len() {
+            let stack = self.living.equipment[slot].copy() else continue
+            if items.worn_component(stack.copy(), String("minecraft:glider")) == none {
+                continue
+            }
+            if equippable_slot(items, stack.copy()) != some(slot) {
+                continue
+            }
+            let most = items.worn_component(stack.copy(), String("minecraft:max_damage"))
+            let damage = items.worn_component(stack.copy(), String("minecraft:damage"))
+            let unbreakable = items.worn_component(stack.copy(), String("minecraft:unbreakable")) != none
+            if let top_tag = most {
+                if let now_tag = damage {
+                    let top = top_tag.number_int() ?? 0
+                    let now = (now_tag.number_int() ?? 0).max(0).min(top)
+                    if not unbreakable and now >= top - 1 {
+                        continue
+                    }
+                }
+            }
+            out.push(slot)
+        }
+        return out
+    }
+
+    // `travelFallFlying`'s end once it travelled (CAL-1136): what's climbable stopped its glide,
+    // `stopFallFlying`, its flag cleared; and a wall it flew into, `handleFallFlyingCollisions`,
+    // its fall's sound heard, big past 4 of it as a whole number, `getFallDamageSound`, then hurt
+    // by it, `fly_into_wall`.
+    fn glided<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, sounds: mut List<EntitySound>) {
+        if self.living.glide_stopped {
+            self.living.glide_stopped = false
+            self.living.data.set_flag(SHARED_FLAGS, FALL_FLYING_FLAG, false)
+        }
+        let wall = self.living.wall_hit
+        self.living.wall_hit = 0.0f32
+        if wall > 0.0f32 {
+            let sound = if i32.saturate(f64(wall)) > 4 { self.living.big_fall.copy() } else { self.living.small_fall.copy() }
+            self.living.play(mut sounds, sound, 1.0f32, 1.0f32)
+            self.hurt_self(lf, f, m, blocks, items, "fly_into_wall", wall, mut sounds)
         }
     }
 

@@ -64,9 +64,9 @@ import world.lightning.{BoltDue}
 import world.omen_spawner.{OmenDue}
 import world.loot.{Drawless, Located, LocatedEntry, Loot, LootEntity, LootParams, effect_list}
 import world.movement.{Mover, MovementStates, meets, moved}
+import world.clip.{border_shape}
 import world.paths.{PathStates}
 import world.portal.{free_center}
-import world.clip.{widest_border}
 import world.thrown.{PearlHit, RocketBurst, Splash}
 import world.fireball.{FireballHit, Homing}
 import worldgen.facts.{BlockSet, FULL, Facts, UP}
@@ -3003,17 +3003,13 @@ impl Living {
         }
     }
 
-    /// The rest of `LivingEntity.baseTick` once `entity_tick`'s done and its fire's hurt it, in a
-    /// level whose floor is `min_y`, as an armor stand has it, `heard` of its tick's sounds
-    /// played: below the level gone, killed, `onBelowWorld`; `entity_tick_end`; its air,
+    /// The rest of `LivingEntity.baseTick` once `entity_tick`'s done and its fire's hurt it, as an
+    /// armor stand has it, `heard` of its tick's sounds played: `entity_tick_end`; its air,
     /// `breathe`, though it breathes in water; `living_tick_end`; its effects, as an armor stand
     /// ticks them, unhurt, `tick_effects_unhurt`; and `turns_end`. A mob is hurt as it goes,
-    /// `Mob.base_tick` (D424); an armor stand's fire hurts it as its own hurt has it,
-    /// `ArmorStand.tick` (D441).
-    pub fn base_tick_end<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, t: BodyFacts, blocks: B, min_y: i32, heard: usize, players: List<Follower>) {
-        if self.body.y < f64(min_y - 64) {
-            self.body.removed = true
-        }
+    /// `Mob.base_tick` (D424); an armor stand's fire hurts it as its own hurt has it, and its fall
+    /// below the level, `onBelowWorld`, `ArmorStand.tick` (D441, CAL-1136).
+    pub fn base_tick_end<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, t: BodyFacts, blocks: B, heard: usize, players: List<Follower>) {
         self.entity_tick_end()
         if self.alive() {
             _ = self.breathe(f, t, blocks, lf, false, true, heard)
@@ -4352,14 +4348,29 @@ impl Living {
     }
 
     // `jumpOutOfFluid`: pushed against something across, up at 0.3 a tick where 0.6 up from where
-    // it began the tick there's neither a block nor a fluid in its way.
+    // it began the tick it's free, `isFree`: no block, nothing it collides with, as its move has
+    // them, `getEntityCollisions` (CAL-1136), no world border, `borderCollision` (CAL-1136), and
+    // no fluid in its way.
     fn jump_out_of_fluid<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B, old_y: f64) {
         if not self.body.horizontal_collision {
             return
         }
         let up = self.body.vy + f64(0.6f32) - self.body.y + old_y
         let b = moved(self.body.bounding_box(), self.body.vx, up, self.body.vz)
-        if m.colliders(f, blocks, b, self.body.mover()).is_empty() and not any_liquid(f, blocks, b) {
+        if not m.colliders(f, blocks, b, self.body.mover()).is_empty() {
+            return
+        }
+        for o in self.body.others {
+            if o.intersects(b.min_x - 1.0e-7, b.min_y - 1.0e-7, b.min_z - 1.0e-7, b.max_x + 1.0e-7, b.max_y + 1.0e-7, b.max_z + 1.0e-7) {
+                return
+            }
+        }
+        for edge in border_shape(blocks.collision_border(), self.body.x, self.body.z, b) {
+            if meets(edge, b) {
+                return
+            }
+        }
+        if not any_liquid(f, blocks, b) {
             self.body.vy = f64(0.3f32)
         }
     }
@@ -5631,18 +5642,6 @@ impl ArmorStand {
         }
     }
 
-    // `refreshDimensions` as its scale changes, `onAttributeUpdated` of `SCALE` (CAL-359): its
-    // size made again, then, past its first tick, with physics, no more than 4 each way and
-    // grown, moved where its new box has room, as a mob is, within the widest border.
-    fn rescaled<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B) {
-        let (old_w, old_h) = (self.living.body.width, self.living.body.height)
-        self.refresh_size()
-        let (w, h) = (self.living.body.width, self.living.body.height)
-        if self.living.body.first_tick or self.living.body.no_physics or w > 4.0f32 or h > 4.0f32 or not (w > old_w or h > old_h) {
-            return
-        }
-        _ = self.living.fudge_from(f, m, blocks, widest_border(), old_w, old_h)
-    }
 
     /// What it is to loot's predicates (D441): an armor stand, on fire or not, a baby where it's
     /// small, `isBaby`, holding what's in its main hand.
@@ -6009,7 +6008,12 @@ impl ArmorStand {
         if self.living.entity_tick_on(f, t, blocks, fast_lava, mut sounds) {
             self.hurt_own(lf, blocks, items, "on_fire", sounds.len())
         }
-        self.living.base_tick_end(lf, f, t, blocks, min_y, sounds.len(), players)
+        // Below the level, hurt by 4 of `out_of_world`, `ArmorStand.onBelowWorld`, which bypasses
+        // its invulnerability and so kills it, `kill`, its `ENTITY_DIE` posted (CAL-1136).
+        if self.living.body.y < f64(min_y - 64) {
+            self.hurt_own(lf, blocks, items, "out_of_world", sounds.len())
+        }
+        self.living.base_tick_end(lf, f, t, blocks, sounds.len(), players)
         self.living.arrows_tick()
         if not self.living.body.removed {
             self.living.detect_equipment(items, sounds.len())
@@ -6032,10 +6036,12 @@ impl ArmorStand {
         }
         self.living.y_body_rot_o = self.living.y_rot_o
         self.living.y_body_rot = self.living.body.y_rot
-        // `refreshDirtyAttributes`' `SCALE` (CAL-359).
+        // `refreshDirtyAttributes`' `SCALE` (CAL-359): its size made again where it is,
+        // `ArmorStand.refreshDimensions` setting it back where it was after any move for room
+        // (CAL-1136).
         let updated = self.living.attributes.take_updated()
         if not updated.is_empty() and updated.contains(attribute_id(String("scale")) ?? 0) {
-            self.rescaled(f, m, blocks)
+            self.refresh_size()
         }
         self.living.waypoint_at_end(lf, updated, sounds.len())
         self.living.tick_end()
