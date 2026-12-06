@@ -127,7 +127,7 @@ import world.chunk.{MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WOR
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
-import world.entities.{BOATS, GhastSync, body_looted, stand_asked, dismounts_underwater, CARTS, HANGING, Related, Entities, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
+import world.entities.{BOATS, worn_masks, GhastSync, body_looted, stand_asked, dismounts_underwater, CARTS, HANGING, Related, Entities, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{own_problems, own_steps, ARROW_TYPES, BLOCKS_SOURCE, Body, BodyFacts, CHESTED_TYPES, EntitySound, HOSTILE_SOURCE, MINECART_TYPES, NEUTRAL_SOURCE, PLAYERS_SOURCE, PROJECTILE_TYPES, THROWN_ITEM_TYPES, among, across_enough, bool_or, entity_base_problems, family_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, mob_base_problems, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
@@ -164,8 +164,9 @@ import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector,
 import world.drops.{award_experience, clone_with_block_entity, get_drops_at_or_throw, holds_items, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
 import world.bundle_weight.{content_weight}
+import world.strict_stack.{strict_error}
 import world.beacon.{beacon_data, beacon_effect, valid_effects}
-import world.consume_effects.{ConsumeEffect, death_effects}
+import world.consume_effects.{ConsumeEffect, ConsumeSound, death_effects}
 import world.consumable.{CONSUME_LISTENERS, Consumable, bad_omen, listener_order, read_consumable, read_food, stew_effects, template_stack}
 import world.cooldowns.{ItemCooldowns, cooldown_ticks}
 import world.effects.{ActiveEffect, BLINDNESS, OOZING, WIND_CHARGED, DARKNESS, Details, SPEED, SLOWNESS, BAD_OMEN, HERO_OF_THE_VILLAGE, RAID_OMEN, DOLPHINS_GRACE, GLOWING, HUNGER, NAUSEA, POISON, effect_id, effect_names, contents_color, potion_effects, BREATH_OF_THE_NAUTILUS, TRIAL_OMEN, CONDUIT_POWER, FIRE_RESISTANCE, HASTE, INFESTED, INSTANT_DAMAGE, INSTANT_HEALTH, JUMP_BOOST, LEVITATION, MINING_FATIGUE, NO_HURT, REGENERATION, RESISTANCE, SLOW_FALLING, WATER_BREATHING, WITHER, WITHER_HURT, contents_effects, jump_boost_power}
@@ -2076,27 +2077,11 @@ fn unchecked_stack(items: ItemCodecs, input: ItemInput) -> Tag? ! String {
     return some(stack)
 }
 
-// `ItemStack.validateStrict` of the one `stack` an item argument made, `made_stack`'s checks.
+// `ItemStack.validateStrict` of the one `stack` an item argument made, `strict_error`
+// (CAL-711, CAL-1088).
 fn strict_stack(items: ItemCodecs, stack: Tag) ! String {
-    if items.component(stack.copy(), String("minecraft:max_damage")) != none and items.max_stack_size(stack.copy()) > 1 {
-        fail String("Item cannot be both damageable and stackable")
-    }
-    for name in ["minecraft:container", "minecraft:bundle_contents", "minecraft:charged_projectiles"] {
-        let held = held_stacks(items, stack.copy(), name)
-        for one in held {
-            let n = count_of(one.copy())
-            let most = items.max_stack_size(one.copy())
-            if n > most {
-                fail "Item stack with count of {n} was larger than maximum: {most}"
-            }
-        }
-        // A bundle's weight, after its stacks' sizes, `computeContentWeight` (CAL-711).
-        if name == "minecraft:bundle_contents" and items.component(stack.copy(), String(name)) != none {
-            match content_weight(items, held) {
-                some(_) => {},
-                none => fail String("Excessive total bundle weight"),
-            }
-        }
+    if let why = strict_error(items, stack) {
+        fail why
     }
 }
 
@@ -2153,23 +2138,6 @@ fn air_stack() -> Tag {
 fn is_air(stack: Tag) -> bool {
     let Tag.Compound(m) = stack else return false
     return (text_field(m, "id") ?? String()) == "minecraft:air"
-}
-
-// The stacks the stack `stack` holds in its component `name`, which `validateComponents` checks:
-// its container's, its bundle's or its charged projectiles, as their codecs write them.
-fn held_stacks(items: ItemCodecs, stack: Tag, name: str) -> List<Tag> {
-    var out = List<Tag>()
-    let Tag.List(each) = items.component(stack.copy(), String(name)) ?? Tag.End else return out
-    for s in each {
-        if name != "minecraft:container" {
-            out.push(s.copy())
-        } else if let Tag.Compound(m) = s {
-            if m.contains("item") {
-                out.push(m["item"].copy())
-            }
-        }
-    }
-    return out
 }
 
 // Whether what's shown is a game event, `Shown.GameEvent` (CAL-858).
@@ -39693,7 +39661,23 @@ impl Network {
             self.levels[d].play_seeded(s.sound.copy(), s.x, s.y, s.z, s.source, s.volume, s.pitch, seed)
             return
         }
+        if s.written {
+            self.play_consumed(d, ConsumeSound { name: s.sound.copy(), range: s.fixed_range, written: true }, s.x, s.y, s.z, s.source, s.volume, s.pitch, -1)
+            return
+        }
         self.levels[d].play_sound_from_source(s.sound.copy(), s.x, s.y, s.z, s.source, s.volume, s.pitch)
+    }
+
+    // `Level.playSound` of a consumable's sound `s` by its `value()` in the level `d`, at x, y, z
+    // from `source`, at `volume` and `pitch`, heard by all near but the player `except`, by their
+    // entity, -1 for none: written out in full with its fixed range where it's a direct holder,
+    // `ConsumeSound.direct`, else by its ID (CAL-1088).
+    fn play_consumed(mut self, d: usize, s: ConsumeSound, x: f64, y: f64, z: f64, source: i32, volume: f32, pitch: f32, except: i32) {
+        if s.direct() {
+            self.levels[d].play_inline_sound_except(s.name.copy(), s.range, x, y, z, source, volume, pitch, except)
+            return
+        }
+        self.levels[d].play_sound_except(s.name.copy(), x, y, z, source, volume, pitch, except)
     }
 
     // The blocks the level `d` changed so far told its mobs' navigations then and there, as
@@ -47615,25 +47599,8 @@ impl Network {
     // that's equippable in the slot it's in, the entity types it names and how visible it leaves
     // them, as the items' codecs read it with the item's own components.
     fn masks_of(self, c: Connection) -> List<Mask> {
-        var out = List<Mask>()
-        if let codecs = self.items {
-            let names = slot_names()
-            let worn = worn_by(c)
-            for i in 0..worn.len() {
-                let stack = worn[i].copy() else continue
-                let Tag.Compound(v) = codecs.component(stack.copy(), String("minecraft:mob_visibility")) ?? Tag.End else continue
-                let Tag.Compound(e) = codecs.component(stack, String("minecraft:equippable")) ?? Tag.End else continue
-                if not (e.contains("slot") and e["slot"] == Tag.Str(names[i].copy())) {
-                    continue
-                }
-                if not (v.contains("targeting_entity_types") and v.contains("visibility")) {
-                    continue
-                }
-                let Tag.Float(visibility) = v["visibility"].copy() else continue
-                out.push(Mask { types: codecs.holder_set_entries("minecraft:entity_type", v["targeting_entity_types"].copy()), visibility: visibility })
-            }
-        }
-        return out
+        let codecs = self.items else return List<Mask>()
+        return worn_masks(codecs, worn_by(c))
     }
 
     // The player's box where a mob may push them, `isPushable` (CAL-156): alive, not a spectator
@@ -70182,7 +70149,8 @@ impl Network {
     // `owner` its `CONTAINER` and the source's entity, where it has one, its `THIS_ENTITY`. A
     // range's slots are those of whichever it names, `source`, that it has, `getSlotsFromRange`,
     // a player's as `player_has_slot` has them, another entity's as `entity_slot` does (CAL-165);
-    // each other kind's as its class gives them; one named by its ID found among the pack's.
+    // each other kind's as its class gives them; one named by its ID found among the pack's; a
+    // list, or a tag of them, `#` and its name, a group of them inline (CAL-1088).
     fn slots_for(mut self, s: Source, owner: Owner, source: Tag, depth: i32) -> SlotSet {
         let nothing = SlotSet.Of(List<SlotRef>())
         if depth > 64 {
@@ -70191,8 +70159,26 @@ impl Network {
         match source {
             Tag.Str(id) => {
                 let shared = self.levels[s.dim].world_loot() else return nothing
+                // A tag of slot sources, which `SlotSources.DIRECT_CODEC` reads as an inline
+                // group, `GroupSlotSource.INLINE_CODEC`, its members in turn (CAL-1088).
+                if id.starts_with("#") {
+                    var all = List<SlotSet>()
+                    for member in shared.value.slot_source_tag(id[1..].copy()) {
+                        all.push(self.slots_for(s, owner, Tag.Str(member.copy()), depth + 1))
+                    }
+                    return SlotSet.Concat(all)
+                }
                 let named = shared.value.slot_source(id.copy()) else return nothing
                 return self.slots_for(s, owner, named, depth + 1)
+            },
+            // An inline group, `GroupSlotSource.INLINE_CODEC`: its terms in turn, each by its ID
+            // or written out, as `SlotSources.LIST_CODEC` reads them (CAL-1088).
+            Tag.List(each) => {
+                var all = List<SlotSet>()
+                for t in each {
+                    all.push(self.slots_for(s, owner, t.copy(), depth + 1))
+                }
+                return SlotSet.Concat(all)
             },
             Tag.Compound(m) => {
                 let kind = text_field(m, "type") ?? String()
@@ -70335,11 +70321,16 @@ impl Network {
             SlotSet.Of(refs) => {
                 for r in refs {
                     let here = self.slot_stack(r)
-                    if not self.picks(s, pick, here.copy(), mut sel) or here == none {
+                    if not self.picks(s, pick, here.copy(), mut sel) {
                         continue
                     }
-                    let made = try self.open_contents(s, here, mut chain, 0, last, md, mut items, mut picked, mut n)
-                    _ = self.put_slot(r, made)
+                    // An empty slot is gone through too, its stack the shared `ItemStack.EMPTY`:
+                    // what's put in its contents is counted, and set on that stack, whose
+                    // `getComponents` shows nothing of it, so it's gone (CAL-1088).
+                    let made = try self.open_contents(s, here.copy(), mut chain, 0, last, md, mut items, mut picked, mut n)
+                    if here != none {
+                        _ = self.put_slot(r, made)
+                    }
                 }
             },
             SlotSet.Concat(all) => {
@@ -70364,8 +70355,9 @@ impl Network {
     }
 
     // `stack` with its contents gone through (CAL-624): each slot of the contents of the chain's
-    // level `depth` that its selector picks, but an empty one, opened in turn and changed in place,
-    // `slot.get()`, so set without a bundle's weight checked; past the chain, `last`'s contents
+    // level `depth` that its selector picks, opened in turn and changed in place, `slot.get()`, so
+    // set without a bundle's weight checked, an empty one's change counted and gone (CAL-1088);
+    // past the chain, `last`'s contents
     // modified with `md` or, where there's none, given the stacks of `items`.
     fn open_contents(mut self, s: Source, stack: Tag?, chain: mut List<Opened>, depth: usize, last: (String, Pick), md: Tag?, items: mut Provider, picked: mut i32, n: mut i32) -> Tag? ! Failure {
         let (component, pick) = last
@@ -70384,8 +70376,13 @@ impl Network {
             var count = chain[depth].count
             let chosen = self.picks(s, level_pick, current.copy(), mut count)
             chain[depth].count = count
-            if chosen and current != none {
-                c.items[i] = try self.open_contents(s, current, mut chain, depth + 1, last, md, mut items, mut picked, mut n)
+            if chosen {
+                // An empty slot's gone through as the outer ones are, `ItemStack.EMPTY`, what's
+                // put there counted and gone (CAL-1088).
+                let opened = try self.open_contents(s, current.copy(), mut chain, depth + 1, last, md, mut items, mut picked, mut n)
+                if current != none {
+                    c.items[i] = opened
+                }
             }
         }
         return shared.value.with_mutable_contents(stack, mut c)
@@ -86247,9 +86244,10 @@ impl Network {
     // What the consume effects `effects` do to the player (D518), in their order, as each
     // `ConsumeEffect.apply` does: effects given, each a copy, `effect_player`, where a float drawn
     // from their random is under their probability; those of some kinds taken off, `removeEffect`,
-    // and all, `removeAllEffects`, each told them; a sound played from them, of the players'
-    // source, heard by all near; a random teleport, `teleport_randomly`. A mob effect tag's
-    // effects are said missing. The living facts are `lf`, lent out by the caller.
+    // and all, `removeAllEffects`, each told them; a sound played from the middle of their block,
+    // `blockPosition()`, of the players' source, heard by all near (CAL-1088); a random teleport,
+    // `teleport_randomly`. A mob effect tag's effects are taken off in its order (CAL-648). The
+    // living facts are `lf`, lent out by the caller.
     fn consume_player(mut self, con: mut Connection, lf: LivingFacts, effects: List<ConsumeEffect>) {
         let d = con.player.dim
         for e in effects {
@@ -86276,7 +86274,7 @@ impl Network {
                 },
                 ConsumeEffect.Teleport(diameter, directional) => self.teleport_randomly(mut con, lf, diameter, directional),
                 ConsumeEffect.Sound(s) => {
-                    self.levels[d].play_sound_from_source(s.copy(), con.player.x, con.player.y, con.player.z, 7, 1.0f32, 1.0f32)
+                    self.play_consumed(d, s.copy(), con.player.x.floor() + 0.5, con.player.y.floor() + 0.5, con.player.z.floor() + 0.5, 7, 1.0f32, 1.0f32, -1)
                     self.send_level_events_with(d, mut con)
                 },
                 // A tag's effects, in its order, as the registry's tags have them (CAL-648).
@@ -92203,7 +92201,7 @@ impl Network {
         let pitch = if c.drinks() { drink_pitch } else { eat_pitch }
         let d = con.player.dim
         let me = con.player.entity_id
-        self.levels[d].play_sound_except(c.sound.copy(), con.player.x, con.player.y, con.player.z, 7, volume, pitch, me)
+        self.play_consumed(d, c.sound.copy(), con.player.x, con.player.y, con.player.z, 7, volume, pitch, me)
         self.send_level_events_with(d, mut con)
     }
 
@@ -92375,7 +92373,7 @@ impl Network {
             let second = random.next_float()
             con.player.random = some(random)
             let (x, y, z) = (con.player.x, con.player.y, con.player.z)
-            self.levels[d].play_sound_from_source(c.sound.copy(), x, y, z, 6, 1.0f32, 1.0f32 + 0.4f32 * (first - second))
+            self.play_consumed(d, c.sound.copy(), x, y, z, 6, 1.0f32, 1.0f32 + 0.4f32 * (first - second), -1)
             con.player.status.add(food.nutrition, food.saturation)
             var again = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
             let burp = again.next_float() * (1.0f32 - 0.9f32) + 0.9f32
@@ -98257,11 +98255,6 @@ fn vanishing(items: ItemCodecs, stack: Tag) -> bool {
     return false
 }
 
-// Whether the player's alive, `isAlive`: in their level, with health left (D434).
-// The living entity `living`'s name as vanilla shows it, of the type `kind`, its custom name as
-// it was saved, if it reads (D442).
-// Whether the head `item` is one that hides who wears it from some mobs, a mob head with
-// `MOB_VISIBILITY` by default, which comes later (CAL-159).
 // `weapon_name` with the items' codecs `items` (CAL-159).
 fn named_weapon(held: Tag?, items: ItemCodecs) -> Component? {
     let stack = held else return none
@@ -98291,6 +98284,8 @@ fn bar_rename(body: Body) -> ClientboundBossEvent? {
     return some(ClientboundBossEvent { bar: Uuid.new(bar.0, bar.1), operation: BossOperation.Name(name.copy()) })
 }
 
+// The living entity `living`'s name as vanilla shows it, of the type `kind`, its custom name as
+// it was saved, if it reads (D442).
 fn living_display_name(living: Living, kind: String) -> Component {
     return entity_display_name(kind, Uuid.new(living.body.uuid.0, living.body.uuid.1), custom_name_of(living))
 }
@@ -98468,6 +98463,7 @@ fn snap_body(b: mut Body, x: f64, y: f64, z: f64) {
     b.zo = z
 }
 
+// Whether the player's alive, `isAlive`: in their level, with health left (D434).
 fn player_alive(con: Connection) -> bool {
     return not con.player.removed and con.player.entity_data.float(HEALTH) > 0.0f32
 }
