@@ -191,6 +191,33 @@ impl Loot {
         }
     }
 
+    // The members of `set`, a `HolderSet` of the registry `kind` as its codec writes it
+    // (CAL-1085): each of a list, by its ID or given whole; one alone; or each entry of a `#` tag
+    // by its ID, in the tag's order, none for a tag it hasn't.
+    fn holders_in(self, kind: usize, set: Tag) -> List<Tag> {
+        match set {
+            Tag.Str(s) => {
+                if not s.starts_with("#") {
+                    return [set.copy()]
+                }
+                var out = List<Tag>()
+                let at = self.places[kind] else return out
+                let tag = match Identifier.parse(s[1..].copy()) {
+                    ok(t) => t,
+                    err(_) => return out,
+                }
+                for i in self.registries.value.reloadable[at].tag_ids(tag) {
+                    if i >= 0 and usize.wrap(i) < self.registries.value.reloadable[at].entries.len() {
+                        out.push(Tag.Str(self.registries.value.reloadable[at].entries[usize.wrap(i)].to_string()))
+                    }
+                }
+                return out
+            },
+            Tag.List(items) => return items.copy(),
+            _ => return [set.copy()],
+        }
+    }
+
     // The entry `name` of the registry `kind`, read from its NBT.
     fn entry(self, kind: usize, name: String) -> Tag? {
         let at = self.places[kind] else return none
@@ -2571,6 +2598,14 @@ fn expand<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, le
             mine.push(Weighed { entry: entry.copy(), weight: weight, modifiers: [], item: some(item.copy()) })
         }
         expanded = true
+    } else if kind == "minecraft:loot_table" and (if m.contains("expand") { m["expand"].number_bool() ?? false } else { false }) {
+        // `NestedLootTable.addExpandedEntries` (CAL-1085): each of its tables its own entry, of
+        // the entry's weight.
+        let weight = weight_of(m, params.luck)
+        for table in nested_tables(loot, m) {
+            mine.push(Weighed { entry: one_table(m, table), weight: weight, modifiers: [] })
+        }
+        expanded = true
     } else {
         mine.push(Weighed { entry: entry.copy(), weight: weight_of(m, params.luck), modifiers: [] })
         expanded = true
@@ -2643,8 +2678,31 @@ fn expand_making<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fa
         }
         return true
     }
+    if kind == "minecraft:loot_table" and (if m.contains("expand") { m["expand"].number_bool() ?? false } else { false }) {
+        let weight = weight_of(m, params.luck)
+        for table in nested_tables(loot, m) {
+            create(loot, f, level, mut random, params, mut roll, Weighed { entry: one_table(m, table), weight: weight, modifiers: around.copy() }, [], mut made)
+        }
+        return true
+    }
     create(loot, f, level, mut random, params, mut roll, Weighed { entry: entry.copy(), weight: weight_of(m, params.luck), modifiers: around }, [], mut made)
     return true
+}
+
+// The tables of a `minecraft:loot_table` entry `m`, its `value`, `LootTable.LIST_CODEC`'s holder
+// set (CAL-1085): each by its ID or given whole, of a list, one alone, or a `#` tag of tables.
+fn nested_tables(loot: Loot, m: JavaHashMap<String, Tag>) -> List<Tag> {
+    let value = tag_at(m, "value") else return List<Tag>()
+    return loot.holders_in(TABLES, value)
+}
+
+// The entry `m` of one of its tables alone, `table`, as `addExpandedEntries` makes an entry for
+// each.
+fn one_table(m: JavaHashMap<String, Tag>, table: Tag) -> Tag {
+    var one = m.copy()
+    one.insert(String("value"), table.copy())
+    one.insert(String("expand"), Tag.Byte(0i8))
+    return Tag.Compound(one)
 }
 
 // `getWeight(luck)`: `weight` and `quality` times the luck, rounded down, at least 0.
@@ -2670,18 +2728,18 @@ fn create<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, le
     if kind == "minecraft:item" {
         emit(loot, f, level, mut random, params, mut roll, Stack.of(text_of(m, "name")), through, mut out)
     } else if kind == "minecraft:loot_table" {
-        // `NestedLootTable`: a table by its ID, or one given whole.
-        if not m.contains("value") {
-            return
-        }
-        match m["value"] {
-            Tag.Str(id) => {
-                let nested = loot.table(id.copy()) else return
-                // As it was decoded once, by its ID (CAL-665).
-                let read = stamped(nested, named_read(loot.epoch, "table", id.copy()))
-                table_items(loot, f, level, mut random, params, mut roll, read, some(id.copy()), through, mut out)
-            },
-            other => table_items(loot, f, level, mut random, params, mut roll, other.copy(), none, through, mut out),
+        // `NestedLootTable.addUnexpandedEntry`: each of its tables in turn, by its ID or given
+        // whole, `LootTable.LIST_CODEC`'s holder set (CAL-1085).
+        for table in nested_tables(loot, m) {
+            match table {
+                Tag.Str(id) => {
+                    let nested = loot.table(id.copy()) else continue
+                    // As it was decoded once, by its ID (CAL-665).
+                    let read = stamped(nested, named_read(loot.epoch, "table", id.copy()))
+                    table_items(loot, f, level, mut random, params, mut roll, read, some(id.copy()), through, mut out)
+                },
+                other => table_items(loot, f, level, mut random, params, mut roll, other.copy(), none, through, mut out),
+            }
         }
     } else if kind == "minecraft:dynamic" {
         let name = text_of(m, "name")
@@ -3234,9 +3292,12 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         }
     } else if kind == "minecraft:set_item" {
         // `SetItemFunction` (CAL-320): the stack made one of `item`, its count and components
-        // kept, `transmuteCopy`.
+        // kept, `transmuteCopy`, which makes an empty stack `EMPTY`, so no count set after makes
+        // it a stack (CAL-1085).
         let item = text_of(m, "item")
-        if not item.is_empty() {
+        if s.empty() {
+            s = Stack { id: String("minecraft:air"), count: 0, patch: JavaHashMap<String, Tag>() }
+        } else if not item.is_empty() {
             s.id = whole_name(item)
         }
     } else if kind == "minecraft:set_ominous_bottle_amplifier" {
@@ -4596,14 +4657,15 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
     }
     if kind == "minecraft:entity_properties" {
         // `LootItemEntityPropertyCondition`: the entity its `entity` names, `EntityTarget`,
-        // there, and its predicate holding of it (CAL-494).
+        // there, and its predicate holding of it (CAL-494); with no predicate it holds, the entity
+        // there or not (CAL-1085).
+        if not m.contains("predicate") {
+            return true
+        }
         let target = text_of(m, "entity")
         let known = looted_entity(params, target.copy())
         if not entity_given(params, target) {
             return false
-        }
-        if not m.contains("predicate") {
-            return true
         }
         let Tag.Compound(p) = m["predicate"] else return false
         if p.is_empty() {
@@ -4702,14 +4764,21 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
         return random.next_float() < chance
     }
     if kind == "minecraft:int_value_check" {
-        // `IntValueCheck`: its value worked out, then tested against its range (CAL-494).
+        // `IntValueCheck`: its value worked out, then tested against its range (CAL-494); not
+        // worked out for a line with neither end, whose `predicate` is null (CAL-1085).
+        if not m.contains("test") or open_line(m["test"]) {
+            return true
+        }
         let v = if m.contains("value") { int_value(loot, f, level, mut random, params, mut roll, m["value"]) } else { 0 }
-        return not m.contains("test") or int_range_holds(loot, f, level, mut random, params, mut roll, m["test"], v)
+        return int_range_holds(loot, f, level, mut random, params, mut roll, m["test"], v)
     }
     if kind == "minecraft:float_value_check" {
         // `FloatValueCheck`, as `IntValueCheck` with floats (CAL-494).
+        if not m.contains("test") or open_line(m["test"]) {
+            return true
+        }
         let v = if m.contains("value") { float_value(loot, f, level, mut random, params, mut roll, m["value"]) } else { 0.0f32 }
-        return not m.contains("test") or float_range_holds(loot, f, level, mut random, params, mut roll, m["test"], v)
+        return float_range_holds(loot, f, level, mut random, params, mut roll, m["test"], v)
     }
     if kind == "minecraft:time_check" {
         // `TimeCheck`: the clock's ticks, `totalTicks`, by its `period` where it has one, Java's
@@ -4793,6 +4862,13 @@ fn int_range_holds<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: 
         }
     }
     return int_value(loot, f, level, mut random, params, mut roll, r) == input
+}
+
+// Whether the range `r` is a line with neither `min` nor `max`, which holds of anything without
+// working out its input, `Line.test(context, input)`'s null `predicate` (CAL-1085).
+fn open_line(r: Tag) -> bool {
+    let Tag.Compound(m) = r else return false
+    return not m.contains("type") and not m.contains("min") and not m.contains("max")
 }
 
 // `FloatRangePredicate.test(context, input)`, as `int_range_holds` with floats (CAL-494).
@@ -6133,6 +6209,19 @@ pub fn context_float<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f
     return v
 }
 
+/// `ResolvableFloat.get(context, default)` of `t` (CAL-1085), as a fuel's `speed_multiplier`
+/// holds one: a number, or a provider's ID, worked out as `context_float` works it out; `default`
+/// for an ID the registry hasn't, `Reference.get`'s `orElse`, as its `ResourceKey` codec doesn't
+/// check that it's there.
+pub fn resolvable_float<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, t: Tag, default: f32, missing: mut List<String>) -> f32 {
+    if let Tag.Str(id) = t {
+        if not loot.names[FLOATS].contains(id.copy()) {
+            return default
+        }
+    }
+    return context_float(loot, f, level, mut random, params, t, mut missing)
+}
+
 // `ContextIntProvider.getInt`: `getIntUnsafe`, 0 where anything in it overflows (D523), the
 // `ArithmeticException` caught, so the roll goes on (CAL-818).
 fn int_value<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, t: Tag) -> i32 {
@@ -6172,20 +6261,16 @@ fn int_unsafe<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
                 // `Sum` and `Product` in a long, then back to an int; `Minimum` and `Maximum` from
                 // the int's most and least.
                 var total: i64 = if kind == "minecraft:add" { 0 } else if kind == "minecraft:mul" { 1 } else if kind == "minecraft:min" { i64(i32.MAX) } else { i64(i32.MIN) }
-                if m.contains("inputs") {
-                    if let Tag.List(inputs) = m["inputs"].copy() {
-                        for input in inputs {
-                            let v = int_unsafe(loot, f, level, mut random, params, mut roll, input) else return none
-                            if kind == "minecraft:add" {
-                                total = total.wrapping_add(i64(v))
-                            } else if kind == "minecraft:mul" {
-                                total = total.wrapping_mul(i64(v))
-                            } else if kind == "minecraft:min" {
-                                total = total.min(i64(v))
-                            } else {
-                                total = total.max(i64(v))
-                            }
-                        }
+                for input in provider_list(loot, INTS, m) {
+                    let v = int_unsafe(loot, f, level, mut random, params, mut roll, input) else return none
+                    if kind == "minecraft:add" {
+                        total = total.wrapping_add(i64(v))
+                    } else if kind == "minecraft:mul" {
+                        total = total.wrapping_mul(i64(v))
+                    } else if kind == "minecraft:min" {
+                        total = total.min(i64(v))
+                    } else {
+                        total = total.max(i64(v))
                     }
                 }
                 if total < i64(i32.MIN) or total > i64(i32.MAX) {
@@ -6239,14 +6324,10 @@ fn int_unsafe<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
                 // `Average`: the sum over the count in a long, which none divides by 0.
                 var sum: i64 = 0
                 var count: i64 = 0
-                if m.contains("inputs") {
-                    if let Tag.List(inputs) = m["inputs"].copy() {
-                        for input in inputs {
-                            let v = int_unsafe(loot, f, level, mut random, params, mut roll, input) else return none
-                            sum = sum.wrapping_add(i64(v))
-                            count += 1
-                        }
-                    }
+                for input in provider_list(loot, INTS, m) {
+                    let v = int_unsafe(loot, f, level, mut random, params, mut roll, input) else return none
+                    sum = sum.wrapping_add(i64(v))
+                    count += 1
                 }
                 if count == 0 {
                     roll.throw(String("/ by zero"))
@@ -6380,10 +6461,6 @@ fn int_unsafe<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
                     return none
                 }
                 return some(i32.wrap(whole))
-            }
-            if kind == "minecraft:enchantment_level" {
-                // `NumberProvider.getInt`, `Math.round` of its float.
-                return some(i32.saturate((f64(float_value(loot, f, level, mut random, params, mut roll, Tag.Compound(m.copy()))) + 0.5).floor()))
             }
             roll.miss("The number provider {kind}")
             return some(0)
@@ -6527,7 +6604,7 @@ fn float_unsafe<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fac
             if kind == "minecraft:add" or kind == "minecraft:mul" or kind == "minecraft:max" or kind == "minecraft:min" or kind == "minecraft:avg" or kind == "minecraft:length" {
                 var total = if kind == "minecraft:mul" { 1.0f32 } else if kind == "minecraft:max" { -f32.MAX } else if kind == "minecraft:min" { f32.MAX } else { 0.0f32 }
                 var count = 0
-                for input in provider_list(m) {
+                for input in provider_list(loot, FLOATS, m) {
                     let v = float_unsafe(loot, f, level, mut random, params, mut roll, input) else return none
                     count += 1
                     if kind == "minecraft:add" or kind == "minecraft:avg" {
@@ -6587,15 +6664,14 @@ fn float_input<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fact
     return float_unsafe(loot, f, level, mut random, params, mut roll, m[key])
 }
 
-// The providers of an aggregate's `inputs`, a list or one alone (CAL-364).
-fn provider_list(m: JavaHashMap<String, Tag>) -> List<Tag> {
+// The providers of an aggregate's `inputs` (CAL-364), `ContextIntProviders.LIST_CODEC`'s or
+// `ContextFloatProviders.LIST_CODEC`'s holder set of the registry `kind`: a list, one alone,
+// which the codec writes for a list of one, or a `#` tag's entries (CAL-1085).
+fn provider_list(loot: Loot, kind: usize, m: JavaHashMap<String, Tag>) -> List<Tag> {
     if not m.contains("inputs") {
         return List<Tag>()
     }
-    return match m["inputs"] {
-        Tag.List(items) => items.copy(),
-        other => [other.copy()],
-    }
+    return loot.holders_in(kind, m["inputs"])
 }
 
 // `WeightedList.getRandomOrThrow` of a provider's `distribution` (CAL-364): an entry drawn by
@@ -6733,8 +6809,9 @@ fn nameable_block(f: Facts, state: u32?) -> bool {
 
 // The data `CopyCustomDataFunction`'s `source`, an `NbtProvider`, gives (CAL-320): an entity's
 // in the context, named alone or by a `minecraft:context` provider's `target`, none where there's
-// no such entity. A block entity's, a storage's or an entity's Calcite doesn't know is said to be
-// missing.
+// no such entity; the block entity's, where it's given; a command storage's, as the caller gave
+// it (CAL-494). A storage the caller didn't give, a block entity's data the caller didn't give and
+// an entity's Calcite doesn't know are said to be missing.
 fn custom_source(roll: mut Roll, params: LootParams, source: Tag) -> Tag? {
     var target = String()
     match source {
