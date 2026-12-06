@@ -594,6 +594,12 @@ struct OpenContainer {
     // A loom's menu's patterns to pick from, by their names; the one picked is `selected`, its
     // sound's last game time `sounded` (CAL-338).
     patterns: List<String> = List<String>()
+    // A furnace's menu's result slot's `removeCount` between clicks, which a take that threw left
+    // as it was, `checkTakeAchievements` never getting to set it none; and whether that take
+    // threw in this click, `awardUsedRecipesAndPopExperience` casting a recipe that isn't cooking
+    // (CAL-1141).
+    removes: i32 = 0
+    threw: bool = false
 }
 
 struct Player {
@@ -17532,7 +17538,13 @@ impl Network {
                 Effect.Made(item, count) => con.player.stats.award(String("minecraft:crafted"), item, count),
                 // Carried out by the click, with what it saves (CAL-336).
                 Effect.Input(_, _) => {},
-                Effect.Cooked => self.furnace_taken(mut con),
+                Effect.Cooked(removes) => {
+                    self.furnace_taken(mut con, removes)
+                    // The take threw: nothing after it in the click happens (CAL-1141).
+                    if threw_in_click(con) {
+                        return
+                    }
+                },
                 Effect.Brewed(stack) => self.brewed_potion(mut con, stack),
                 Effect.Cut => self.cut_sound(mut con, "ui.stonecutter.take_result"),
                 Effect.Ground(amount) => self.ground(mut con, amount),
@@ -17635,8 +17647,11 @@ impl Network {
     // result's taken (CAL-336): of each recipe it's used, `RecipesUsed`, that the world has as a
     // cooking recipe, its experience, `createExperience`, where the player is; then those recipes
     // given them, `awardRecipes`; then each set off `RECIPE_CRAFTED` with what the furnace holds;
-    // then forgotten, which marks nothing to save.
-    fn furnace_taken(mut self, con: mut Connection) {
+    // then forgotten, which marks nothing to save. A recipe it's used that the world has but isn't
+    // a cooking recipe throws `ClassCastException` as `getRecipesToAwardAndPopExperience` casts it,
+    // after the experience of those before it, so nothing's given or forgotten, and the result
+    // slot's `removeCount`, `removes`, is left as it was, the click failing (CAL-1141).
+    fn furnace_taken(mut self, con: mut Connection, removes: i32) {
         let at = match con.player.container {
             some(open) => open.opening.at,
             none => none,
@@ -17651,9 +17666,13 @@ impl Network {
         let Tag.Compound(used) = tags["RecipesUsed"] else return
         let book = self.world.recipes.copy() else return
         var award = List<usize>()
+        var threw = false
         for (id, times) in used {
             let i = book.value.find(id.copy()) else continue
-            let value = book.value.cooking_experience(id.copy()) else continue
+            let value = book.value.cooking_experience(id.copy()) else {
+                threw = true
+                break
+            }
             award.push(i)
             self.levels[d].pop_cooking_experience(con.player.x, con.player.y, con.player.z, times.number_int() ?? 0, value)
         }
@@ -17661,6 +17680,15 @@ impl Network {
         // recipes are given and before the click's `broadcastChanges` sends the slots it changed
         // (CAL-835).
         self.make_drops_for(mut con)
+        if threw {
+            if let o = con.player.container.take() {
+                var open = o
+                open.threw = true
+                open.removes = removes
+                con.player.container = some(open)
+            }
+            return
+        }
         _ = self.add_recipes(mut con, award.copy())
         let held = furnace_slots(tags)
         for i in award {
@@ -19375,6 +19403,9 @@ impl Network {
         open.menu.suppress()
         var fx = List<Effect>()
         slots.used = open.menu.used
+        // A furnace result slot's `removeCount` left by a take that threw (CAL-1141).
+        slots.removes = open.removes
+        open.threw = false
         let slot_was = if slot >= 0 { stack_in(slots, usize.wrap(slot)) } else { none }
         let carried_was = open.menu.carried.copy()
         let dragged = open.menu.dragged()
@@ -19410,6 +19441,7 @@ impl Network {
         open.cut = slots.cut.copy()
         open.anvil = slots.anvil.copy()
         open.patterns = slots.patterns.copy()
+        open.removes = slots.removes
         var changed = false
         var inputs = List<(Tag?, Tag?)>()
         for e in fx {
@@ -19442,7 +19474,9 @@ impl Network {
             con.player.container = some(now)
         }
         let told = broadcast or listened
-        if not done {
+        // A furnace's result taken whose recipes used throw as they're awarded fails the click
+        // there, as `clicked` wraps the `ClassCastException` (CAL-1141).
+        if not done or threw_in_click(con) {
             self.suppress(click_text(c, click, input), String("net.minecraft.ReportedException: Container click"))
             return true
         }
@@ -97094,6 +97128,15 @@ fn read_click(rd: mut Reader, items: usize, types: usize) -> Click ! DecodeError
     }
     click.carried = try HashedStack.read(mut rd, items, types)
     return click
+}
+
+// Whether a furnace's result taken in the click under way threw as its recipes used were
+// awarded, `furnace_taken` (CAL-1141).
+fn threw_in_click(con: Connection) -> bool {
+    return match con.player.container {
+        some(open) => open.threw,
+        none => false,
+    }
 }
 
 // The click packet as its record's `toString` writes it, as `onPacketError` logs it, with each
