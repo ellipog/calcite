@@ -127,7 +127,7 @@ import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYE
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{BOATS, worn_masks, GhastSync, body_looted, stand_asked, dismounts_underwater, CARTS, HANGING, Related, Entities, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
-import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, across_enough, bool_or, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, splash_draws, stood_on_at, support_of}
+import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, across_enough, bool_or, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
@@ -862,6 +862,12 @@ struct Player {
     no_physics: bool = false
     body: Living? = none
     damage_cooldown: i32 = 0
+    // `hurtTime`, 10 as a hurt takes its whole damage and counted down in `baseTick`; and
+    // `Entity`'s `permanentlyInvulnerable` and `invulnerableTime`, as their data had them, the
+    // time counted down in `commonTick`. Each is saved and read back (CAL-1135).
+    hurt_time: i32 = 0
+    invulnerable: bool = false
+    invulnerable_time: i32 = 0
     // Their `WardenSpawnTracker`, which shriekers warn (CAL-275).
     warden_tracker: WardenTracker = WardenTracker {}
     last_hurt: f32 = 0.0
@@ -6121,30 +6127,37 @@ impl Network {
         self.saving = some(saving)
     }
 
+    // `con`'s player's data, `id`'s, as `saveWithoutId` writes it, `player_tag` (CAL-1135): with
+    // the x and z of what they ride, where they ride; what they ride, from the bottom with all
+    // that rides it, where they're its only player, `saveParentVehicle` (CAL-328); their recipe
+    // book, `ServerRecipeBook.pack` (CAL-164); and their ender pearls, `saveEnderPearls`, where
+    // they have any (D580).
+    fn saved_player(self, con: Connection, id: Uuid) -> JavaHashMap<String, Tag> {
+        let d = con.player.dim
+        let dimension = self.world.dims[d].id.to_string()
+        var ridden: (f64, f64)? = none
+        if let v = con.player.vehicle {
+            if d < self.entities.len() {
+                if let es = self.entities[d] {
+                    if let (vx, _, vz) = es.list.place(v) {
+                        ridden = some((vx, vz))
+                    }
+                }
+            }
+        }
+        var book: Tag? = none
+        if let shared = self.world.recipes.copy() {
+            book = some(con.player.recipe_book.pack(shared.value))
+        }
+        return player_tag(con.player, id, dimension, ridden, self.saved_root_vehicle(con), book, self.saved_pearls(con))
+    }
+
     // What `save_player_as` saves of `con`'s player, in order: their data, then, with
     // `progress`, their statistics and their advancements.
     fn player_saves(self, con: Connection, stats: PlayerStats, progress: bool) -> Deque<Save> {
         var out = Deque<Save>()
         let p = con.profile else return out
-        let dimension = self.world.dims[con.player.dim].id.to_string()
-        var tag = player_tag(con.player, p.id, dimension)
-        // Their ender pearls, `saveEnderPearls`, where they have any, none kept of those they
-        // joined with (D580).
-        _ = tag.remove("ender_pearls")
-        let pearls = self.saved_pearls(con)
-        if not pearls.is_empty() {
-            tag.insert(String("ender_pearls"), Tag.List(pearls))
-        }
-        // What they ride, from the bottom with all that rides it, where they're its only player,
-        // `saveParentVehicle` (CAL-328).
-        _ = tag.remove("RootVehicle")
-        if let root = self.saved_root_vehicle(con) {
-            tag.insert(String("RootVehicle"), root)
-        }
-        // Their recipe book, `ServerRecipeBook.pack` (CAL-164).
-        if let shared = self.world.recipes.copy() {
-            tag.insert(String("recipeBook"), con.player.recipe_book.pack(shared.value))
-        }
+        let tag = self.saved_player(con, p.id)
         out.push_last(Save.Player(p.id, p.name.copy(), Tag.Compound(tag)))
         if not progress {
             return out
@@ -14433,6 +14446,16 @@ impl Network {
             }
         }
         con.player.fire = fire
+        // `OnGround`, `Invulnerable` and `invulnerable_time`, as `Entity.load` reads them, and
+        // `HurtTime`, a short, and `FallFlying`, the gliding flag, as `LivingEntity` reads them
+        // (CAL-1135).
+        if let loaded = con.player.data.copy() {
+            con.player.on_ground = bool_or(loaded, "OnGround")
+            con.player.invulnerable = bool_or(loaded, "Invulnerable")
+            con.player.invulnerable_time = int_or(loaded, "invulnerable_time", 0)
+            con.player.hurt_time = i32(short_or(loaded, "HurtTime", 0i16))
+            con.player.entity_data.set_flag(SHARED_FLAGS, FALL_FLYING_FLAG, bool_or(loaded, "FallFlying"))
+        }
         // `PortalCooldown`, as `Entity.load` reads it, and `entered_nether_pos`, as
         // `ServerPlayer` does (D577).
         var cooldown = 0
@@ -21430,8 +21453,12 @@ impl Network {
     fn player_tick(mut self, d: usize, slot: usize) {
         {
             var con = self.connections[slot].take() else return
-            // `commonTick`'s `tickCount`, as `tickNonPassenger` counts it up before their tick
-            // (D433), and where they are, `setOldPosAndRot` (D434).
+            // `commonTick`'s `invulnerableTime` counted down (CAL-1135), its `tickCount`, as
+            // `tickNonPassenger` counts it up before their tick (D433), and where they are,
+            // `setOldPosAndRot` (D434).
+            if con.player.invulnerable_time > 0 {
+                con.player.invulnerable_time -= 1
+            }
             con.player.own_ticks += 1
             con.player.old_x = con.player.x
             con.player.old_y = con.player.y
@@ -49362,6 +49389,10 @@ impl Network {
         self.player_fluids_now(mut con)
         self.update_swimming(mut con, was_eye)
         self.player_base_hurts(mut con)
+        // `baseTick`'s `hurtTime` counted down after its hurts (CAL-1135).
+        if con.player.hurt_time > 0 {
+            con.player.hurt_time -= 1
+        }
         self.player_tick_death(mut con)
         self.player_tick_effects(mut con)
         con.player.based = true
@@ -57425,17 +57456,11 @@ impl Network {
         self.send(mut con, ClientboundTagQuery { transaction_id: q.transaction_id, tag: query_bytes(some(found)) }, State.Play)
     }
 
-    // A player's data as `saveWithoutId` writes it (CAL-446): as it's saved, with their recipe
-    // book, without the data version.
+    // A player's data as `saveWithoutId` writes it (CAL-446): as it's saved, `saved_player`, its
+    // `DataVersion` too, which `Player.addAdditionalSaveData` writes (CAL-1135).
     fn query_player_tag(self, con: Connection) -> Tag {
         let p = con.profile else return Tag.Compound(JavaHashMap<String, Tag>())
-        let dimension = self.world.dims[con.player.dim].id.to_string()
-        var data = player_tag(con.player, p.id, dimension)
-        _ = data.remove("DataVersion")
-        if let shared = self.world.recipes.copy() {
-            data.insert(String("recipeBook"), con.player.recipe_book.pack(shared.value))
-        }
-        return Tag.Compound(data)
+        return Tag.Compound(self.saved_player(con, p.id))
     }
 
     // `handleSeenAdvancements` (CAL-446): an action past `Action`'s last, or an ID that doesn't
@@ -71775,8 +71800,9 @@ impl Network {
     }
 
     // `NbtPredicate.getEntityTagToCompare` of the player at `slot` (CAL-165): their data as
-    // Calcite saves it, `saveWithoutId`'s, without the `DataVersion` a save adds, and with what
-    // they hold, `SelectedItem`, where they hold something.
+    // Calcite saves it, `saveWithoutId`'s, its `DataVersion` too, which
+    // `Player.addAdditionalSaveData` writes (CAL-1135), and with what they hold, `SelectedItem`,
+    // where they hold something.
     fn player_data_tag(self, slot: usize) -> Tag {
         if slot < self.connections.len() {
             if let con = self.connections[slot] {
@@ -71790,12 +71816,7 @@ impl Network {
     fn player_data_of(self, con: Connection) -> Tag {
         var data = JavaHashMap<String, Tag>()
         if let p = con.profile {
-            let dimension = self.world.dims[con.player.dim].id.to_string()
-            data = player_tag(con.player, p.id, dimension)
-            _ = data.remove("DataVersion")
-            if let shared = self.world.recipes.copy() {
-                data.insert(String("recipeBook"), con.player.recipe_book.pack(shared.value))
-            }
+            data = self.saved_player(con, p.id)
             if let held = con.player.inventory.selected(con.player.selected) {
                 data.insert(String("SelectedItem"), held)
             }
@@ -87020,6 +87041,8 @@ impl Network {
             con.player.last_hurt = damage
             con.player.damage_cooldown = 20
             self.actually_hurt(mut con, lf.damage, source, damage, blame)
+            // `hurtDuration` and `hurtTime`, 10 (CAL-1135).
+            con.player.hurt_time = 10
         }
         if source.cause >= 0 and (source.living_cause or source.player != none) and not lf.damage.is(kind, NO_ANGER) {
             con.player.hurt_by_mob = some((source.cause, con.player.own_ticks))
@@ -96094,138 +96117,122 @@ fn overworld() -> Identifier {
     return Identifier { namespace: "minecraft", path: "overworld" }
 }
 
-// The player's data as Calcite saves it: as it was read as they joined, with where they are
-// now, their `Pos`, `Rotation` and `Dimension`, which is `dimension`, their game modes and their
-// abilities (D239), or for a player new to the world, those with their `UUID` and 26.3's
-// `DataVersion`. Data older than 26.3's keeps its version, since the rest of it is as old (D189).
-fn player_tag(player: Player, id: Uuid, dimension: own String) -> JavaHashMap<String, Tag> {
-    var data = JavaHashMap<String, Tag>()
-    if let kept = player.data {
-        data = kept.copy()
-    } else {
-        data.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+// The player's data as `saveWithoutId` writes it (CAL-1135): a compound made anew, as
+// `TagValueOutput` makes one, its keys put in as vanilla puts them, so it holds only what vanilla
+// writes and each key is where vanilla's `CompoundTag` has it. `Entity`'s first: where they are,
+// at the x and z of what they ride, `ridden`, where they ride; their motion, angles, fall, fire,
+// air, ground, invulnerability and portal cooldown; their invulnerable time where it's left; their
+// `UUID`, whatever the data it was read from had (CAL-165); then what of their name, `Silent`,
+// `NoGravity`, `Glowing`, frozen ticks, visual fire, tags and custom data is set, the name as
+// `ComponentSerialization.CODEC` writes what it read and the tags as their `HashSet` goes over
+// them. `LivingEntity`'s: health, `HurtTime`, `DeathTime`, absorption, the impulse (D443),
+// `attributes` (D375), effects (D514), `FallFlying`, the bed they sleep in (D574), their empty
+// `Brain`, who hurt them last (CAL-219), what they wear and hold, and their waypoint icon where it's
+// not the default (CAL-174). `Player`'s: 26.3's `DataVersion`, whatever the data was read at, as
+// `addCurrentDataVersion` writes it, their inventory, status (CAL-141), abilities (D239), ender
+// chest (CAL-144) and where they last died (D427). Then `ServerPlayer`'s: the warden tracker
+// (CAL-275), game modes, credits (D586), the Nether's way in (D577), their last explosion (D666),
+// `root_vehicle` (CAL-328), `recipe_book` (CAL-164), `dimension`, where they respawn (D574), the
+// smash's dust, their bad omen (CAL-167), `pearls` (D580), post effects and their shoulders
+// (CAL-201). Data older than 26.3's was upgraded as it was read (CAL-739), so it's saved at 26.3's
+// version too, and its fixes don't run again over what they upgraded.
+fn player_tag(player: Player, id: Uuid, dimension: own String, ridden: (f64, f64)?, root_vehicle: own Tag?, recipe_book: own Tag?, pearls: own List<Tag>) -> JavaHashMap<String, Tag> {
+    var kept = JavaHashMap<String, Tag>()
+    if let loaded = player.data {
+        kept = loaded.copy()
     }
-    // `saveWithoutId` writes the UUID whatever the data it was read from had (CAL-165).
-    data.insert(String("UUID"), Tag.IntArray(id.ints()))
-    data.insert(String("Pos"), Tag.List([Tag.double(player.x), Tag.double(player.y), Tag.double(player.z)]))
-    data.insert(String("Rotation"), Tag.List([Tag.float(player.y_rot), Tag.float(player.x_rot)]))
-    data.insert(String("Dimension"), Tag.Str(dimension))
-    data.insert(String("SelectedItemSlot"), Tag.Int(player.selected))
-    // `Entity.saveWithoutId`'s motion and fall (D418).
+    // What the status, effects, inventory and ender chest write, each key put in below where
+    // vanilla writes it.
+    var parts = JavaHashMap<String, Tag>()
+    write_status(player.status, player.entity_data, mut parts)
+    player.effects.write(mut parts)
+    player.inventory.write(mut parts, player.selected)
+    player.ender.write(mut parts)
+    var data = JavaHashMap<String, Tag>()
+    let (px, pz) = ridden ?? (player.x, player.z)
+    data.insert(String("Pos"), Tag.List([Tag.double(px), Tag.double(player.y), Tag.double(pz)]))
     data.insert(String("Motion"), Tag.List([Tag.double(player.vx), Tag.double(player.vy), Tag.double(player.vz)]))
+    data.insert(String("Rotation"), Tag.List([Tag.float(player.y_rot), Tag.float(player.x_rot)]))
     data.insert(String("fall_distance"), Tag.double(player.fall))
-    // `LivingEntity.addAdditionalSaveData`'s impulse, where it was given only where there's one,
-    // and `ServerPlayer`'s smash dust (D443).
+    data.insert(String("Fire"), Tag.Short(i16.wrap(player.fire)))
+    put_part(mut data, parts, "Air")
+    data.insert(String("OnGround"), flag_tag(player.on_ground))
+    data.insert(String("Invulnerable"), flag_tag(player.invulnerable))
+    data.insert(String("PortalCooldown"), Tag.Int(player.portal_cooldown))
+    if player.invulnerable_time > 0 {
+        data.insert(String("invulnerable_time"), Tag.Int(player.invulnerable_time))
+    }
+    data.insert(String("UUID"), Tag.IntArray(id.ints()))
+    if kept.contains("CustomName") {
+        if let ok(name) = Component.from_nbt(kept["CustomName"].copy()) {
+            data.insert(String("CustomName"), name.to_nbt())
+        }
+    }
+    put_flag(mut data, bool_or(kept, "CustomNameVisible"), "CustomNameVisible")
+    put_flag(mut data, player.entity_data.flag(SILENT), "Silent")
+    put_flag(mut data, bool_or(kept, "NoGravity"), "NoGravity")
+    put_flag(mut data, bool_or(kept, "Glowing"), "Glowing")
+    put_part(mut data, parts, "TicksFrozen")
+    put_flag(mut data, bool_or(kept, "HasVisualFire"), "HasVisualFire")
+    let tags = saved_tags(kept)
+    if not tags.is_empty() {
+        data.insert(String("Tags"), Tag.List(tags))
+    }
+    if kept.contains("data") {
+        let empty = match kept["data"] {
+            Tag.Compound(c) => c.is_empty(),
+            _ => false,
+        }
+        if not empty {
+            data.insert(String("data"), kept["data"].copy())
+        }
+    }
+    put_part(mut data, parts, "Health")
+    data.insert(String("HurtTime"), Tag.Short(i16.wrap(player.hurt_time)))
+    data.insert(String("DeathTime"), Tag.Short(i16.wrap(player.death_time)))
+    put_part(mut data, parts, "AbsorptionAmount")
     data.insert(String("current_impulse_context_reset_grace_time"), Tag.Int(player.impulse_grace))
     if let at = player.impulse_at {
         let (ix, iy, iz) = at
         data.insert(String("current_explosion_impact_pos"), Tag.List([Tag.double(ix), Tag.double(iy), Tag.double(iz)]))
-    } else {
-        _ = data.remove("current_explosion_impact_pos")
     }
-    data.insert(String("spawn_extra_particles_on_fall"), flag_tag(player.extra_fall_particles))
-    // Where their bad omen was taken in, where it was (CAL-167).
-    if let at = player.raid_omen_at {
-        let (ox, oy, oz) = at
-        data.insert(String("raid_omen_position"), Tag.IntArray([ox, oy, oz]))
-    } else {
-        _ = data.remove("raid_omen_position")
+    data.insert(String("attributes"), player.attributes.pack())
+    put_part(mut data, parts, "active_effects")
+    data.insert(String("FallFlying"), flag_tag(i32(player.entity_data.byte(SHARED_FLAGS)) & FALL_FLYING_FLAG != 0))
+    if let at = player.sleeping {
+        let (bx, by, bz) = at
+        data.insert(String("sleeping_pos"), Tag.IntArray([bx, by, bz]))
     }
-    // `Fire`, a short (D434).
-    data.insert(String("Fire"), Tag.Short(i16.wrap(player.fire)))
-    // `LivingEntity.addAdditionalSaveData`'s player who hurt them last and the ticks that's
-    // remembered for, and the living entity that did and the ticks since, by their UUIDs, where
-    // there are any (CAL-219).
+    // A player's `Brain` is made empty whatever was read, `LivingEntity.makeBrain`.
+    var brain = JavaHashMap<String, Tag>()
+    brain.insert(String("memories"), Tag.Compound(JavaHashMap<String, Tag>()))
+    data.insert(String("Brain"), Tag.Compound(brain))
     if let who = player.hurt_by_player {
         data.insert(String("last_hurt_by_player"), uuid_tag(who))
         data.insert(String("last_hurt_by_player_memory_time"), Tag.Int(player.hurt_by_player_memory))
-    } else {
-        _ = data.remove("last_hurt_by_player")
-        _ = data.remove("last_hurt_by_player_memory_time")
     }
     if let who = player.hurt_by_mob_uuid {
         data.insert(String("last_hurt_by_mob"), uuid_tag(who))
         data.insert(String("ticks_since_last_hurt_by_mob"), Tag.Int(player.own_ticks - player.hurt_by_mob_stamp))
-    } else {
-        _ = data.remove("last_hurt_by_mob")
-        _ = data.remove("ticks_since_last_hurt_by_mob")
     }
-    // `SleepTimer`, a short; the bed they sleep in, `sleeping_pos`, where they do; and where
-    // they respawn, `respawn`, where it's set (D574).
+    put_part(mut data, parts, "equipment")
+    if kept.contains("locator_bar_icon") {
+        let (style, color) = icon_in(some(kept["locator_bar_icon"].copy()))
+        if style != "minecraft:default" or color != none {
+            var icon = JavaHashMap<String, Tag>()
+            icon.insert(String("style"), Tag.Str(style))
+            if let c = color {
+                icon.insert(String("color"), Tag.Int(c))
+            }
+            data.insert(String("locator_bar_icon"), Tag.Compound(icon))
+        }
+    }
+    data.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    put_part(mut data, parts, "Inventory")
+    data.insert(String("SelectedItemSlot"), Tag.Int(player.selected))
     data.insert(String("SleepTimer"), Tag.Short(i16.wrap(player.sleep_counter)))
-    if let at = player.sleeping {
-        let (bx, by, bz) = at
-        data.insert(String("sleeping_pos"), Tag.IntArray([bx, by, bz]))
-    } else {
-        _ = data.remove("sleeping_pos")
-    }
-    if let r = player.respawn {
-        data.insert(String("respawn"), r.tag())
-    } else {
-        _ = data.remove("respawn")
-    }
-    // `PortalCooldown`, and `entered_nether_pos` where they've gone into the Nether (D577); and
-    // `seenCredits` (D586).
-    data.insert(String("PortalCooldown"), Tag.Int(player.portal_cooldown))
-    data.insert(String("seenCredits"), flag_tag(player.seen_credits))
-    // `warden_spawn_tracker` (CAL-275).
-    data.insert(String("warden_spawn_tracker"), player.warden_tracker.to_tag())
-    // `post_effects`, each ID (CAL-165).
-    var shaders = List<Tag>()
-    for e in player.post_effects {
-        shaders.push(Tag.Str(e.to_string()))
-    }
-    data.insert(String("post_effects"), Tag.List(shaders))
-    // What sits on their shoulders, where something does (CAL-201).
-    if let t = player.shoulder_left.copy() {
-        data.insert(String("ShoulderEntityLeft"), t)
-    } else {
-        _ = data.remove("ShoulderEntityLeft")
-    }
-    if let t = player.shoulder_right.copy() {
-        data.insert(String("ShoulderEntityRight"), t)
-    } else {
-        _ = data.remove("ShoulderEntityRight")
-    }
-    if let at = player.entered_nether {
-        let (nx, ny, nz) = at
-        data.insert(String("entered_nether_pos"), Tag.List([Tag.double(nx), Tag.double(ny), Tag.double(nz)]))
-    } else {
-        _ = data.remove("entered_nether_pos")
-    }
-    // `last_explosion_impact_pos`, where an explosion's hit them since they last started falling
-    // (D666).
-    if let at = player.blast_at {
-        let (bx, by, bz) = at
-        data.insert(String("last_explosion_impact_pos"), Tag.List([Tag.double(bx), Tag.double(by), Tag.double(bz)]))
-    } else {
-        _ = data.remove("last_explosion_impact_pos")
-    }
-    // `DeathTime`, and `LastDeathLocation`, `GlobalPos.CODEC`'s, where they've died (D427).
-    data.insert(String("DeathTime"), Tag.Short(i16.wrap(player.death_time)))
-    if let died = player.last_death {
-        var at = JavaHashMap<String, Tag>()
-        at.insert(String("dimension"), Tag.Str(died.dimension.to_string()))
-        at.insert(String("pos"), Tag.IntArray([died.pos.x, died.pos.y, died.pos.z]))
-        data.insert(String("LastDeathLocation"), Tag.Compound(at))
-    } else {
-        _ = data.remove("LastDeathLocation")
-    }
-    // Their health, food, experience, air and score (CAL-141).
-    write_status(player.status, player.entity_data, mut data)
-    // `active_effects` (D514).
-    player.effects.write(mut data)
-    player.inventory.write(mut data, player.selected)
-    // `EnderItems`, `storeAsSlots` (CAL-144).
-    player.ender.write(mut data)
-    // `attributes`, each instance made, as `addAdditionalSaveData` writes them (D375).
-    data.insert(String("attributes"), player.attributes.pack())
-    // `storeGameTypes`, and `Abilities.Packed.CODEC`, every field written.
-    data.insert(String("playerGameType"), Tag.Int(player.mode.id()))
-    if let previous = player.previous_mode {
-        data.insert(String("previousPlayerGameType"), Tag.Int(previous.id()))
-    } else {
-        _ = data.remove("previousPlayerGameType")
+    for key in ["XpP", "XpLevel", "XpTotal", "XpSeed", "Score", "foodLevel", "foodTickTimer", "foodSaturationLevel", "foodExhaustionLevel"] {
+        put_part(mut data, parts, key)
     }
     let a = player.abilities
     var abilities = JavaHashMap<String, Tag>()
@@ -96237,7 +96244,97 @@ fn player_tag(player: Player, id: Uuid, dimension: own String) -> JavaHashMap<St
     abilities.insert(String("flySpeed"), Tag.float(a.flying_speed))
     abilities.insert(String("walkSpeed"), Tag.float(a.walking_speed))
     data.insert(String("abilities"), Tag.Compound(abilities))
+    put_part(mut data, parts, "EnderItems")
+    if let died = player.last_death {
+        var at = JavaHashMap<String, Tag>()
+        at.insert(String("dimension"), Tag.Str(died.dimension.to_string()))
+        at.insert(String("pos"), Tag.IntArray([died.pos.x, died.pos.y, died.pos.z]))
+        data.insert(String("LastDeathLocation"), Tag.Compound(at))
+    }
+    data.insert(String("warden_spawn_tracker"), player.warden_tracker.to_tag())
+    data.insert(String("playerGameType"), Tag.Int(player.mode.id()))
+    if let previous = player.previous_mode {
+        data.insert(String("previousPlayerGameType"), Tag.Int(previous.id()))
+    }
+    data.insert(String("seenCredits"), flag_tag(player.seen_credits))
+    if let at = player.entered_nether {
+        let (nx, ny, nz) = at
+        data.insert(String("entered_nether_pos"), Tag.List([Tag.double(nx), Tag.double(ny), Tag.double(nz)]))
+    }
+    if let at = player.blast_at {
+        let (bx, by, bz) = at
+        data.insert(String("last_explosion_impact_pos"), Tag.List([Tag.double(bx), Tag.double(by), Tag.double(bz)]))
+    }
+    if let root = root_vehicle {
+        data.insert(String("RootVehicle"), root)
+    }
+    if let book = recipe_book {
+        data.insert(String("recipeBook"), book)
+    }
+    data.insert(String("Dimension"), Tag.Str(dimension))
+    if let r = player.respawn {
+        data.insert(String("respawn"), r.tag())
+    }
+    data.insert(String("spawn_extra_particles_on_fall"), flag_tag(player.extra_fall_particles))
+    if let at = player.raid_omen_at {
+        let (ox, oy, oz) = at
+        data.insert(String("raid_omen_position"), Tag.IntArray([ox, oy, oz]))
+    }
+    if not pearls.is_empty() {
+        data.insert(String("ender_pearls"), Tag.List(pearls))
+    }
+    var shaders = List<Tag>()
+    for e in player.post_effects {
+        shaders.push(Tag.Str(e.to_string()))
+    }
+    data.insert(String("post_effects"), Tag.List(shaders))
+    if let t = player.shoulder_left.copy() {
+        data.insert(String("ShoulderEntityLeft"), t)
+    }
+    if let t = player.shoulder_right.copy() {
+        data.insert(String("ShoulderEntityRight"), t)
+    }
     return data
+}
+
+// `key` of `parts` put into `data` where it's there.
+fn put_part(data: mut JavaHashMap<String, Tag>, parts: JavaHashMap<String, Tag>, key: str) {
+    if parts.contains(key) {
+        data.insert(String(key), parts[key].copy())
+    }
+}
+
+// `key`, true, put into `data` where `set`, as `saveWithoutId` writes a flag only where it's set.
+fn put_flag(data: mut JavaHashMap<String, Tag>, set: bool, key: str) {
+    if set {
+        data.insert(String(key), Tag.Byte(1i8))
+    }
+}
+
+// A player's tags as their `HashSet` goes over them, `List.copyOf(tags)` (CAL-1135): the first
+// 1024 strings of the `Tags` their data had, as `TAG_LIST_CODEC` read them and `tags.addAll` put
+// them in, or `tag_change` left them.
+fn saved_tags(kept: JavaHashMap<String, Tag>) -> List<Tag> {
+    var out = List<Tag>()
+    if not kept.contains("Tags") {
+        return out
+    }
+    let Tag.List(items) = kept["Tags"] else return out
+    var set = JavaHashSet<String>()
+    var counted = 0
+    for t in items {
+        if counted >= 1024 {
+            break
+        }
+        if let Tag.Str(s) = t {
+            set.insert(s.copy())
+            counted += 1
+        }
+    }
+    for s in set {
+        out.push(Tag.Str(s.copy()))
+    }
+    return out
 }
 
 // What the locator bar asks of the player (CAL-174): their waypoint's icon as their data had it,
@@ -97358,7 +97455,8 @@ fn tick_swing(p: mut Player) {
 // The player `old` made anew to respawn in the dimension at `dim` (D428), as `PlayerList.respawn`
 // makes a `ServerPlayer` and `restoreFrom(old, false)` fills it: their connection's own, the
 // chunks it's sent and is to send, their chat and its checks, their teleports and moves, and
-// their data as it was read, kept; their game modes, their abilities as the mode gives them,
+// of their data as it was read only their tags, which `respawn` adds again, and their waypoint
+// icon, `copyFrom`, `respawn_kept` (CAL-1135); their game modes, their abilities as the mode gives them,
 // their attributes' bases, `assignBaseValues`, without their modifiers, full health, their
 // enchantment seed, ender chest, skin's parts and main hand, where they last died, their
 // advancements, which the player list keeps for them, and their recipe book, `copyOverData`
@@ -97417,7 +97515,23 @@ fn respawned_player(old: Player, information: ClientInformation, random: own Leg
     status.sent_xp = -1
     let inventory = if keeps { old.inventory.copy() } else { Inventory.empty() }
     let selected = if keeps { old.selected } else { 0 }
-    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: old.data.copy(), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker, shoulder_left: old.shoulder_left.copy(), shoulder_right: old.shoulder_right.copy(), debug_subscriptions: old.debug_subscriptions.copy() }
+    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: respawn_kept(old.data.copy()), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker, shoulder_left: old.shoulder_left.copy(), shoulder_right: old.shoulder_right.copy(), debug_subscriptions: old.debug_subscriptions.copy() }
+}
+
+// What a respawned player keeps of the data `data` read as they joined (CAL-1135): their tags,
+// `Tags`, which `PlayerList.respawn` adds to the new player, and their waypoint icon,
+// `locator_bar_icon`, `restoreFrom`'s `copyFrom`; none where there's neither. The rest, a name,
+// `Glowing`, `HasVisualFire`, custom data and the rest only a load reads, the new `ServerPlayer`
+// hasn't.
+fn respawn_kept(data: JavaHashMap<String, Tag>?) -> JavaHashMap<String, Tag>? {
+    let joined = data else return none
+    var out = JavaHashMap<String, Tag>()
+    for key in ["Tags", "locator_bar_icon"] {
+        if joined.contains(key) {
+            out.insert(String(key), joined[key].copy())
+        }
+    }
+    return if out.is_empty() { none } else { some(out) }
 }
 
 // What a player's saved data `d` says of their death (D427): the ticks they've been dead,
