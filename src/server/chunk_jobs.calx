@@ -312,6 +312,11 @@ pub enum Done {
     /// The chunk the server holds decorated and no further as a decoration beside it changed it,
     /// which takes the place of what it holds (CAL-901).
     Redecorated(ChunkPos, SavedChunk)
+    /// The generator, told the server's stopping, has no chunk out and has handed back every
+    /// `Redecorated`: the server saves what it held decorated and no further, then has the IO
+    /// thread close, as vanilla's holder saves its `ProtoChunk` once the generation tasks writing
+    /// into it let it go (CAL-1066).
+    Drained
     /// What a worker logged as a panic was contained, where nothing else carries it (CAL-1046).
     Logged(Entry)
     /// The chunk the server handed to be saved, which panicked as it was encoded, so it wasn't
@@ -2941,8 +2946,7 @@ impl GenOut {
         var sched = s.sched.take() else {
             var any = false
             if s.closing and not s.close_sent {
-                s.to_io.send(Ask.Close)
-                s.close_sent = true
+                self.drained(mut s)
                 any = true
             }
             var keys = List<i64>()
@@ -2985,14 +2989,17 @@ impl GenOut {
             }
         }
         // The scheduler starts again, or the server stops, once no chunk's out, so what it keeps
-        // part-way is all there to save; till then no more goes out (CAL-114).
+        // part-way is all there to save; till then no more goes out (CAL-114). Stopping, what the
+        // last decorations changed of the chunks the server holds decorated and no further goes
+        // to it first, then what it keeps is parked, then the server's told it's drained, to save
+        // those and close the region files (CAL-1066).
         let holding = s.renew_due or s.closing
         if holding and sched.chunk_jobs_out() == 0 {
             if s.closing {
                 if not s.close_sent {
+                    _ = self.hand_snapshots(mut s, mut sched)
                     _ = park(mut s, mut sched)
-                    s.to_io.send(Ask.Close)
-                    s.close_sent = true
+                    self.drained(mut s)
                     progressed = true
                 }
             } else {
@@ -3320,6 +3327,15 @@ impl GenOut {
             }
         }
         return any
+    }
+
+    // Stopping, with no chunk out and nothing more to go out: the server's told, after every
+    // `Redecorated`, that no decoration changes what it holds any more, and it has the IO thread
+    // close once it's saved those (CAL-1066).
+    fn drained(mut self, s: mut GenState) {
+        s.close_sent = true
+        self.done.send(Done.Drained)
+        self.waker.wake()
     }
 
     // Hands back the chunk `w` asked for unmade, as nothing wants it (D243). What the generator
@@ -3941,6 +3957,7 @@ impl ChunkJobs {
                 Done.Look(_, _) => {},
                 Done.Decorated(_, _) => {},
                 Done.Redecorated(_, _) => {},
+                Done.Drained => {},
                 Done.Logged(_) => {},
                 Done.NotSaved(_) => {},
                 Done.Blended(_, _) => {},
@@ -3970,15 +3987,15 @@ impl ChunkJobs {
     /// Has the IO thread, if it's started, write every chunk it's been handed and close the
     /// region files, as the server stops; `closing` counts it until it has. Where the world
     /// generates, the generator's thread is told first: once no chunk of its is out, it saves
-    /// what it keeps part-way, then has the IO thread close (CAL-114). What it finishes after
-    /// isn't written: it's made again when it's next asked for.
+    /// what it keeps part-way (CAL-114), then tells the server, `Done.Drained`, which saves what
+    /// it held decorated and no further, then has the IO thread close, `close_io` (CAL-1066).
+    /// What it finishes after isn't written: it's made again when it's next asked for.
     pub fn close(mut self) {
         if self.storage != none {
             return
         }
         self.closing_away += 1
-        // Its thread started with the IO thread, taking what it's made from.
-        if self.gen == none {
+        if self.drains() {
             if let held = self.to_gen.take() {
                 var g = held
                 g.send(GenIn.Close)
@@ -3986,6 +4003,19 @@ impl ChunkJobs {
                 return
             }
         }
+        self.to_asks.send(Ask.Close)
+    }
+
+    /// Whether `close` waits for the generator to say it's drained before the IO thread's closed,
+    /// `Done.Drained` (CAL-1066): where the IO thread's started and the generator's thread, which
+    /// starts with it, taking what it's made from.
+    pub fn drains(self) -> bool {
+        return self.storage == none and self.gen == none and self.to_gen != none
+    }
+
+    /// Has the IO thread write every chunk it's been handed and close the region files, once the
+    /// generator's drained as the server stops (CAL-1066).
+    pub fn close_io(mut self) {
         self.to_asks.send(Ask.Close)
     }
 
