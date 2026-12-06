@@ -613,6 +613,8 @@ struct ScoreArgs {
     strict: bool
     /// Adapter processes to run in parallel (default: cores, at most 8).
     jobs: usize?
+    /// Run the K-th of N shards, as K/N (default: 1/1).
+    shard: String = "1/1"
 }
 
 struct ScoreItem {
@@ -678,6 +680,12 @@ fn counts_json(m: LinkedMap<String, i64>) -> Json {
 }
 
 fn cmd_score(a: ScoreArgs) -> u8 {
+    let shard_parts = a.shard.split("/")
+    let shard_k = if shard_parts.len() == 2 { usize.parse(shard_parts[0]) ?? 0 } else { 0 }
+    let shard_n = if shard_parts.len() == 2 { usize.parse(shard_parts[1]) ?? 0 } else { 0 }
+    if shard_k < 1 or shard_k > shard_n {
+        die("score: --shard is K/N with 1 <= K <= N")
+    }
     let s = reference(a.version.copy())
     let others = other_configs(a.version.copy())
     let by_probe = load_cases(a.probe.copy())
@@ -758,15 +766,27 @@ fn cmd_score(a: ScoreArgs) -> u8 {
         all_batches.push(b.copy())
     }
 
+    var my_batches: List<List<ScoreItem>> = []
+    var my_indices = Set<usize>()
+    for b_idx in 0..all_batches.len() {
+        if b_idx % shard_n == shard_k - 1 {
+            let batch = all_batches[b_idx].copy()
+            for item in batch {
+                my_indices.insert(item.index)
+            }
+            my_batches.push(batch)
+        }
+    }
+
     var raw_results: List<ScoreResult?> = []
     for _ in 0..runnable.len() {
         raw_results.push(none)
     }
 
     let wanted_jobs = (a.jobs ?? usize(unsafe { processors() }).min(8)).max(1)
-    let workers = if all_batches.len() <= 1 or runnable.len() < 16 { 1usize } else { wanted_jobs.min(all_batches.len()) }
+    let workers = if my_batches.len() <= 1 or my_indices.len() < 16 { 1usize } else { wanted_jobs.min(my_batches.len()) }
     if workers == 1 {
-        for batch in all_batches {
+        for batch in my_batches {
             for item in batch {
                 let r = run_case(mut first, item.case)
                 let digest = if r.status == "ok" { r.digest() } else { String("") }
@@ -787,11 +807,11 @@ fn cmd_score(a: ScoreArgs) -> u8 {
             threads.push(unsafe { Thread.spawn(ScoreWorker { adapter_name: a.adapter.copy(), config: a.config.copy(), log_name: log_name, batches: queue.share(), out: done.sender() }) })
         }
         queue.close()
-        for b in all_batches {
+        for b in my_batches {
             to_workers.send(b.copy())
         }
         to_workers.close()
-        var left = all_batches.len()
+        var left = my_batches.len()
         while left > 0 {
             let res = done.wait() ?? die("score: workers stopped early")
             left -= 1
@@ -807,6 +827,10 @@ fn cmd_score(a: ScoreArgs) -> u8 {
     for idx in 0..runnable.len() {
         let c = runnable[idx].copy()
         let key = c.key()
+        if not my_indices.contains(idx) {
+            outcomes.insert(key, String("elsewhere"))
+            continue
+        }
         let want = expected_by_probe[c.probe][c.id].copy()
         let result = raw_results[idx] else {
             outcomes.insert(key.copy(), String("error"))

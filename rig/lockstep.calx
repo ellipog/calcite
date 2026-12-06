@@ -26,6 +26,7 @@ import std.fs.{absolute, copy_dir_all, exists, glob, make_dir_all, metadata, rem
 import std.path
 import std.process.{Child, Command, Stdio}
 import std.regex.{Regex}
+import std.thread.{Task}
 import std.time.{Instant}
 import tools.repo.{die, exe, find_calx, platform, root, under}
 
@@ -40,7 +41,24 @@ fn build_dir() -> String {
     return under("build/lockstep/{platform()}")
 }
 
-/// Builds the server and the bots in release, and gives their programs.
+struct BuildTask {
+    calx: String
+    source: String
+    program: String
+    out: Sender<String?>
+}
+
+impl Task for BuildTask {
+    fn run(own self) {
+        let res: String? = match Command.new(self.calx.copy()).args(["build", "--release", "--timings", self.source.copy(), "-o", self.program.copy()]).dir(root()).run() {
+            ok => none,
+            err(e) => some("lockstep: building {self.source}: {e}"),
+        }
+        self.out.send(res)
+    }
+}
+
+/// Builds the server and the bots in release in parallel, and gives their programs.
 fn build(calx: String) -> (String, String) {
     let dir = build_dir()
     if let err(e) = make_dir_all(dir) {
@@ -48,11 +66,19 @@ fn build(calx: String) -> (String, String) {
     }
     let server = path.join(dir, "calcite{exe()}")
     let swarm = path.join(dir, "swarm{exe()}")
-    for (source, program) in [("src/calcite.calx", server.copy()), ("src/rig/swarm.calx", swarm.copy())] {
-        match Command.new(calx.copy()).args(["build", "--release", String(source), "-o", program.copy()]).dir(root()).run() {
-            ok => {},
-            err(e) => die("lockstep: building {source}: {e}"),
-        }
+    var done = Receiver<String?>()
+    let t = unsafe { Thread.spawn(BuildTask { calx: calx.copy(), source: String("src/rig/swarm.calx"), program: swarm.copy(), out: done.sender() }) }
+    let server_err: String? = match Command.new(calx.copy()).args(["build", "--release", "--timings", String("src/calcite.calx"), "-o", server.copy()]).dir(root()).run() {
+        ok => none,
+        err(e) => some("lockstep: building src/calcite.calx: {e}"),
+    }
+    let swarm_err = done.wait() ?? some(String("lockstep: swarm build stopped early"))
+    t.join()
+    if let e = server_err {
+        die(e)
+    }
+    if let e = swarm_err {
+        die(e)
     }
     return (server, swarm)
 }

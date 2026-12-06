@@ -462,7 +462,17 @@ pub fn main() {
         }
     }
 
-    for release in modes {
+    // Start doc examples in parallel once the last mode's suite binary is built (or immediately if
+    // `--no-tests`), so they run on the cores freed while the longest tests (`play`, `parking`) finish.
+    let run_docs = not args.no_docs and (not filtered or args.no_tests) and k == 1
+    let docs = if run_docs { discover_docs() } else { [] }
+    var doc_threads: List<Thread> = []
+    var doc_done = Receiver<List<TaskDone>>()
+    var doc_left = 0usize
+    var docs_started = false
+
+    for mode_idx in 0..modes.len() {
+        let release = modes[mode_idx]
         var suite_bin = String()
         var suite_ok = true
         if use_suite {
@@ -482,6 +492,22 @@ pub fn main() {
                 }
                 flush()
             }
+        }
+
+        // Launch doc examples alongside the final mode's tests (after all suite compiles finish).
+        if mode_idx + 1 == modes.len() and not docs.is_empty() and not docs_started {
+            docs_started = true
+            let dqueue = Receiver<DocExample>()
+            var to_docs = dqueue.sender()
+            for _ in 0..at_once.min(docs.len()).min(2) {
+                doc_threads.push(unsafe { Thread.spawn(DocWorker { calx: calx.copy(), modes: modes.copy(), tasks: dqueue.share(), out: doc_done.sender() }) })
+            }
+            dqueue.close()
+            for ex in docs {
+                to_docs.send(ex.copy())
+            }
+            to_docs.close()
+            doc_left = docs.len()
         }
 
         var tasks: List<RunTask> = []
@@ -520,33 +546,15 @@ pub fn main() {
         }
     }
 
-    if not args.no_docs and (not filtered or args.no_tests) and k == 1 {
-        let docs = discover_docs()
-        if not docs.is_empty() {
-            let queue = Receiver<DocExample>()
-            var done = Receiver<List<TaskDone>>()
-            var to_workers = queue.sender()
-            var threads: List<Thread> = []
-            for _ in 0..at_once.min(docs.len()).min(4) {
-                threads.push(unsafe { Thread.spawn(DocWorker { calx: calx.copy(), modes: modes.copy(), tasks: queue.share(), out: done.sender() }) })
-            }
-            queue.close()
-            for ex in docs {
-                to_workers.send(ex.copy())
-            }
-            to_workers.close()
-            var left = docs.len()
-            while left > 0 {
-                let res = done.wait() ?? die("run: doc workers stopped early")
-                left -= 1
-                for d in res {
-                    tally.report(d.label, d.release, d.ok, d.out, d.seconds)
-                }
-            }
-            while let t = threads.pop() {
-                t.join()
-            }
+    while doc_left > 0 {
+        let res = doc_done.wait() ?? die("run: doc workers stopped early")
+        doc_left -= 1
+        for d in res {
+            tally.report(d.label, d.release, d.ok, d.out, d.seconds)
         }
+    }
+    while let t = doc_threads.pop() {
+        t.join()
     }
 
     if not args.no_builds and (not filtered or args.no_tests) and k == 1 {

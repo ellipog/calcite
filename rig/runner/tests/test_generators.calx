@@ -8,22 +8,24 @@ module rig.runner.tests.test_generators
 //     calx test rig/runner/tests/test_generators.calx
 
 import std.fs.{glob, is_file, read, read_text, remove_file, write}
-import std.process.{Command}
+import std.path
+import std.process.{Command, processors}
+import std.thread.{Task}
 import tools.repo.{find_calx, root, under}
 
-/// Every JSON file under cases/ and its bytes.
-fn snapshot() -> LinkedMap<String, List<u8>> {
+/// Every JSON file under `dir` and its bytes.
+fn snapshot_dir(dir: String) -> LinkedMap<String, List<u8>> {
     var out = LinkedMap<String, List<u8>>()
-    for file in glob("{under("cases")}/**/*.json")! {
+    for file in glob("{dir}/**/*.json")! {
         out.insert(file.copy(), read(file)!)
     }
     return out
 }
 
-/// Puts cases/ back as `before` had it, and gives the files that weren't as it had them.
-fn restore(before: LinkedMap<String, List<u8>>) -> List<String> {
+/// Puts `dir` back as `before` had it, and gives the files that weren't as it had them.
+fn restore_dir(dir: String, before: LinkedMap<String, List<u8>>) -> List<String> {
     var changed: List<String> = []
-    let after = snapshot()
+    let after = snapshot_dir(dir)
     for (file, data) in after {
         if let was = before.find(file) {
             if was != data {
@@ -44,11 +46,41 @@ fn restore(before: LinkedMap<String, List<u8>>) -> List<String> {
     return changed
 }
 
+struct ProbeGroup {
+    dir: String
+    generators: List<String>
+}
+
+struct GenWorker {
+    calx: String
+    tasks: Receiver<ProbeGroup>
+    out: Sender<List<String>>
+}
+
+impl Task for GenWorker {
+    fn run(own self) {
+        while let group = self.tasks.wait() {
+            var problems: List<String> = []
+            for generator in group.generators {
+                let before = snapshot_dir(group.dir.copy())
+                let ran = Command.new(self.calx.copy()).args([generator.copy()]).dir(root()).output()!
+                let changed = restore_dir(group.dir.copy(), before)
+                if not ran.status.success() {
+                    problems.push("{generator} ended with {ran.status}: {ran.error_text()}")
+                } else if not changed.is_empty() {
+                    problems.push("{generator} doesn't match its committed output; rerun it: {changed}")
+                }
+            }
+            self.out.send(problems)
+        }
+    }
+}
+
 @test
 fn every_generator_writes_its_committed_file() {
     let jar = under("oracle/jars/server-26.3.jar")
     let calx = find_calx()
-    var problems: List<String> = []
+    var by_dir = LinkedMap<String, List<String>>()
     for generator in glob("{under("cases")}/*/*.calx")! {
         let text = read_text(generator.copy())! ?? String("")
         // cases/jar.calx reads the jar for those that import it.
@@ -60,14 +92,45 @@ fn every_generator_writes_its_committed_file() {
             println("skipped {generator}: no generated/26.3/datagen; oracle/datagen makes it")
             continue
         }
-        let before = snapshot()
-        let ran = Command.new(calx.copy()).args([generator.copy()]).dir(root()).output()!
-        let changed = restore(before)
-        if not ran.status.success() {
-            problems.push("{generator} ended with {ran.status}: {ran.error_text()}")
-        } else if not changed.is_empty() {
-            problems.push("{generator} doesn't match its committed output; rerun it: {changed}")
+        let dir = path.parent_dir(generator.copy()) ?? under("cases")
+        if not by_dir.contains(dir) {
+            by_dir.insert(dir.copy(), [])
         }
+        by_dir[dir].push(generator.copy())
+    }
+
+    var groups: List<ProbeGroup> = []
+    for (dir, gens) in by_dir {
+        groups.push(ProbeGroup { dir: dir.copy(), generators: gens.copy() })
+    }
+    // Start folders with the most generators first (e.g. datafix, features).
+    groups.sort_by(|a, b| if a.generators.len() != b.generators.len() { b.generators.len().cmp(a.generators.len()) } else { a.dir.cmp(b.dir) })
+
+    let workers = usize(unsafe { processors() }).min(4).max(1).min(groups.len().max(1))
+    let queue = Receiver<ProbeGroup>()
+    var done = Receiver<List<String>>()
+    var to_workers = queue.sender()
+    var threads: List<Thread> = []
+    for _ in 0..workers {
+        threads.push(unsafe { Thread.spawn(GenWorker { calx: calx.copy(), tasks: queue.share(), out: done.sender() }) })
+    }
+    queue.close()
+    for g in groups {
+        to_workers.send(g.copy())
+    }
+    to_workers.close()
+
+    var problems: List<String> = []
+    var left = groups.len()
+    while left > 0 {
+        let p: List<String> = done.wait() ?? []
+        left -= 1
+        for msg in p {
+            problems.push(msg.copy())
+        }
+    }
+    while let t = threads.pop() {
+        t.join()
     }
     assert(problems.is_empty(), problems.join("\n"))
 }
