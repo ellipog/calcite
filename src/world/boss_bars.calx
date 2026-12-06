@@ -414,8 +414,10 @@ impl BossBars {
 
     /// The bars of a saved file's root, as the codec reads them: each that reads in its
     /// compound's order, as `CustomBossEvent.load` makes it, of a fresh random UUID, which marks
-    /// them to be saved, as its `setValue` does; each that doesn't, logged, and left out, as
-    /// `resultOrPartial` keeps the rest. A file whose `data` isn't a map starts them afresh.
+    /// them to be saved, as its `setValue` does; each whose ID or name doesn't read, logged, and
+    /// left out, as `resultOrPartial` keeps the rest, and each with fields or players that don't,
+    /// logged, and kept with what does (CAL-1150). A file whose `data` isn't a map starts them
+    /// afresh.
     pub fn load(root: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> BossBars {
         if not root.contains("data") {
             lines.push(parse_failed(saved_id(), String("Not a map: null")))
@@ -430,23 +432,33 @@ impl BossBars {
         }
         var out = BossBars()
         var problems = List<String>()
+        // The entries with a problem, kept or not, which `BaseMapCodec.decode` names after the
+        // problems, ` missed input: `, as a compound's `toString` prints them (CAL-1150).
+        var missed = JavaHashMap<String, Tag>()
         for (key, value) in data {
-            match read_bar(key, value) {
-                ok(bar) => {
-                    out.bars.insert(bar.id.copy(), bar)
-                    out.dirty = true
-                },
-                err(p) => problems.push(p),
+            // The entry's problems, in the order DFU puts them, as one.
+            var entry = List<String>()
+            if let bar = read_bar(key.copy(), value.copy(), mut entry) {
+                out.bars.insert(bar.id.copy(), bar)
+                out.dirty = true
+            }
+            if not entry.is_empty() {
+                var one = String()
+                for p in entry {
+                    if not one.is_empty() {
+                        one.push_str("; ")
+                    }
+                    one.push_str(p)
+                }
+                problems.push(one)
+                missed.insert(key.copy(), value.copy())
             }
         }
         if not problems.is_empty() {
-            var joined = String()
-            for p in problems {
-                if not joined.is_empty() {
-                    joined.push_str("; ")
-                }
-                joined.push_str(p)
-            }
+            // The entries' problems newest first, as `BaseMapCodec.decode`'s `apply2stable` puts
+            // them.
+            var joined = newest_first(problems)
+            joined.push_str(" missed input: {Tag.Compound(missed).to_snbt()}")
             lines.push(parse_failed(saved_id(), joined))
         }
         return out
@@ -537,54 +549,166 @@ impl BossBars {
 }
 
 // A bar as the codec reads its entry: its ID, then `Packed`'s fields, its name needed, the rest
-// their defaults where they're missing.
-fn read_bar(key: String, value: Tag) -> BossBar ! String {
-    let id = match Identifier.parse(key.copy()) {
-        ok(i) => i,
-        err(e) => fail "Not a valid resource location: {key} {e}",
+// their defaults where they're missing. One that's there but doesn't read is its default too, its
+// problem added to `problems`, as `optionalFieldOf` keeps a partial result, an empty one where
+// the field has none; and `Players` keeps the UUIDs that read, as `Codec.list` keeps them
+// (CAL-1150). A bar whose ID or name doesn't read isn't read, its other fields' problems added
+// all the same. The entry's problems are one, as DFU puts them, newest first: DFU's
+// `apply2stable` and `ap` put the second result's message before the first's, so a record's
+// fields come last first, a list's elements last first, and the value's before the ID's.
+fn read_bar(key: String, value: Tag, problems: mut List<String>) -> BossBar? {
+    var id: Identifier? = none
+    var key_problem: String? = none
+    match Identifier.parse(key.copy()) {
+        ok(i) => id = some(i),
+        err(e) => key_problem = some("Not a valid resource location: {key} {e}"),
     }
     let m = match value {
         Tag.Compound(c) => c.copy(),
-        other => fail "Not a map: {other.to_snbt()}",
+        other => {
+            problems.push("Not a map: {other.to_snbt()}")
+            if let p = key_problem {
+                problems.push(p)
+            }
+            return none
+        },
     }
+    // Each field's problem, in the record's order.
+    var fields = List<String>()
+    var name: Component? = none
     if not m.contains("Name") {
-        fail "No key Name in MapLike[{value.to_snbt()}]"
+        fields.push("No key Name in MapLike[{value.to_snbt()}]")
+    } else {
+        match Component.from_nbt(m["Name"]) {
+            ok(c) => name = some(c),
+            err(p) => fields.push(p),
+        }
     }
-    let name = try Component.from_nbt(m["Name"])
-    var bar = BossBar { id: id.copy(), uuid: Uuid.random(), name: name }
+    let visible = bool_or_default(m, "Visible", mut fields)
+    let value_read = int_or_default(m, "Value", 0, mut fields)
+    let max = int_or_default(m, "Max", 100, mut fields)
+    var color: i32? = none
+    match named_field(m, "Color", color_named) {
+        ok(c) => color = c,
+        err(p) => fields.push(p),
+    }
+    var overlay: i32? = none
+    match named_field(m, "Overlay", overlay_named) {
+        ok(o) => overlay = o,
+        err(p) => fields.push(p),
+    }
+    let darkens = bool_or_default(m, "DarkenScreen", mut fields)
+    let music = bool_or_default(m, "PlayBossMusic", mut fields)
+    let fog = bool_or_default(m, "CreateWorldFog", mut fields)
+    var players = List<Uuid>()
+    if m.contains("Players") {
+        // A list or an array, as `NbtOps.getList` takes any `CollectionTag`.
+        var items: List<Tag>? = none
+        match m["Players"] {
+            Tag.List(l) => items = some(l.copy()),
+            Tag.IntArray(v) => items = some(v.map(|x| Tag.Int(x))),
+            Tag.LongArray(v) => items = some(v.map(|x| Tag.Long(x))),
+            Tag.ByteArray(v) => items = some(v.map(|x| Tag.Byte(x))),
+            _ => {},
+        }
+        match items {
+            some(listed) => {
+                // Each in any form `UUIDUtil.CODEC` reads, `Codec.INT_STREAM`: an int array, or a
+                // list or an array of 4 numbers (CAL-874); of more than 4, the first 4, as
+                // `Util.fixedSize` keeps them for the list's partial result.
+                var unread = List<String>()
+                for item in listed {
+                    var error: String? = none
+                    if let ints = item.fixed_ints(4, mut error) {
+                        players.push(Uuid.from_ints(ints))
+                    }
+                    if let e = error {
+                        unread.push(e)
+                    }
+                }
+                if not unread.is_empty() {
+                    fields.push(newest_first(unread))
+                }
+            },
+            none => fields.push("Not a list: {m["Players"].to_snbt()}"),
+        }
+    }
+    // The fields' problems, then the ID's.
+    if not fields.is_empty() {
+        problems.push(newest_first(fields))
+    }
+    if let p = key_problem {
+        problems.push(p)
+    }
+    let named = name else return none
+    let bar_id = id else return none
+    var bar = BossBar { id: bar_id, uuid: Uuid.random(), name: named }
     var unsent = List<BossSent>()
     // `load`: shown or not, its value then its most, its color, notches and flags, then its
     // players.
-    bar.set_visible(try bool_field(m, "Visible"), mut unsent)
-    bar.set_value(try int_field(m, "Value", 0), mut unsent)
-    bar.set_max(try int_field(m, "Max", 100), mut unsent)
-    if m.contains("Color") {
-        let text = try string_field(m, "Color")
-        let color = color_named(text.copy()) else fail "Unknown element name:{text}"
-        bar.set_color(color, mut unsent)
+    bar.set_visible(visible, mut unsent)
+    bar.set_value(value_read, mut unsent)
+    bar.set_max(max, mut unsent)
+    if let c = color {
+        bar.set_color(c, mut unsent)
     }
-    if m.contains("Overlay") {
-        let text = try string_field(m, "Overlay")
-        let overlay = overlay_named(text.copy()) else fail "Unknown element name:{text}"
-        bar.set_overlay(overlay, mut unsent)
+    if let o = overlay {
+        bar.set_overlay(o, mut unsent)
     }
-    bar.set_flags(try bool_field(m, "DarkenScreen"), try bool_field(m, "PlayBossMusic"), try bool_field(m, "CreateWorldFog"), mut unsent)
-    if m.contains("Players") {
-        let items = match m["Players"] {
-            Tag.List(l) => l.copy(),
-            other => fail "Not a list: {other.to_snbt()}",
+    bar.set_flags(darkens, music, fog, mut unsent)
+    for p in players {
+        bar.players.insert(p)
+    }
+    return some(bar)
+}
+
+// The problems, last first and each after a `; `, as DFU's `apply2stable` joins them (CAL-1150).
+fn newest_first(problems: List<String>) -> String {
+    var out = String()
+    var i = problems.len()
+    while i > 0 {
+        i -= 1
+        if not out.is_empty() {
+            out.push_str("; ")
         }
-        // Each in any form `UUIDUtil.CODEC` reads, `Codec.INT_STREAM`: an int array, or a list or
-        // an array of 4 numbers (CAL-874).
-        for item in items {
-            let ints = try item.int_stream_or_error()
-            if ints.len() != 4 {
-                fail "Input is not a list of 4 ints"
-            }
-            bar.players.insert(Uuid.from_ints(ints))
-        }
+        out.push_str(problems[i])
     }
-    return bar
+    return out
+}
+
+// A flag of `m`, as `bool_field` reads it, or false where it doesn't read, its problem added to
+// `problems` (CAL-1150).
+fn bool_or_default(m: JavaHashMap<String, Tag>, name: str, problems: mut List<String>) -> bool {
+    return match bool_field(m, name) {
+        ok(v) => v,
+        err(p) => {
+            problems.push(p)
+            false
+        },
+    }
+}
+
+// A number of `m`, as `int_field` reads it, or `missing` where it doesn't read, its problem added
+// to `problems` (CAL-1150).
+fn int_or_default(m: JavaHashMap<String, Tag>, name: str, missing: i32, problems: mut List<String>) -> i32 {
+    return match int_field(m, name, missing) {
+        ok(v) => v,
+        err(p) => {
+            problems.push(p)
+            missing
+        },
+    }
+}
+
+// The value of `m`'s string `name` that `named` gives, `StringRepresentable.fromEnum`'s, or none
+// where it's missing.
+fn named_field(m: JavaHashMap<String, Tag>, name: str, named: fn(String) -> i32?) -> i32? ! String {
+    if not m.contains(name) {
+        return none
+    }
+    let text = try string_field(m, name)
+    let v = named(text.copy()) else fail "Unknown element name:{text}"
+    return some(v)
 }
 
 // A flag of `m`, `Codec.BOOL`'s, false where it's missing: a number whose `doubleValue` isn't
@@ -593,7 +717,7 @@ fn bool_field(m: JavaHashMap<String, Tag>, name: str) -> bool ! String {
     if not m.contains(name) {
         return false
     }
-    let v = m[name].number_double() else fail "Not a number: {m[name].to_snbt()}"
+    let v = m[name].number_double() else fail "Not a number"
     return v != 0.0
 }
 
@@ -602,7 +726,7 @@ fn int_field(m: JavaHashMap<String, Tag>, name: str, missing: i32) -> i32 ! Stri
     if not m.contains(name) {
         return missing
     }
-    let v = m[name].number_int() else fail "Not a number: {m[name].to_snbt()}"
+    let v = m[name].number_int() else fail "Not a number"
     return v
 }
 
@@ -610,6 +734,6 @@ fn int_field(m: JavaHashMap<String, Tag>, name: str, missing: i32) -> i32 ! Stri
 fn string_field(m: JavaHashMap<String, Tag>, name: str) -> String ! String {
     return match m[name] {
         Tag.Str(s) => s.copy(),
-        other => fail "Not a string: {other.to_snbt()}",
+        _ => fail "Not a string",
     }
 }
