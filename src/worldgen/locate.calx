@@ -4,9 +4,10 @@
 /// those placed in rings, the ring positions in their order, each tried that's nearer than the
 /// nearest found so far; and for those spread at random, the square of sectors about the chunk
 /// at each distance in turn, out to the radius, the nearest of the first to find any taken,
-/// `getNearestGeneratedStructure`; each chunk tried with its starts made as `STRUCTURE_STARTS`
-/// makes them, `getStructureGeneratingAt`. What a chunk saved or loaded started,
-/// `StructureCheck`'s look before it, is what its starts are made to be, as a chunk is a pure
+/// `getNearestGeneratedStructure`; each chunk tried, `getStructureGeneratingAt`, with the starts
+/// `StructureCheck` knows it has where it's held, came to `STRUCTURE_STARTS` this run or saves
+/// them, read and upgraded as `tryLoadFromStorage` reads them, `SavedLook` (CAL-1190), and else
+/// with its starts made as `STRUCTURE_STARTS` makes them, a chunk made by this game being a pure
 /// function of where it is. The chunks the search reads at `STRUCTURE_STARTS` the network reads
 /// on the server's thread after it, `structure_reads_in` (CAL-526, CAL-831), and saves at that
 /// status as vanilla saves them (CAL-832). And Calcite's own search, which `locate structure` runs
@@ -15,13 +16,17 @@
 module worldgen.locate
 
 import json.tree.{Json, get, parse, as_string}
+import nbt.tag.{Tag}
 import pack.data.{Data}
+import resources.identifier.{Identifier}
 import server.log.{Entry}
+import storage.regions.{StartsScan}
 import worldgen.biome_manager.{SourceBiomes}
 import worldgen.density.{qualified}
 import worldgen.interval.{Thrown}
 import worldgen.jigsaw.{Pools}
 import worldgen.pieces.{Start}
+import worldgen.references.{chunk_key}
 import worldgen.sampler.{Program}
 import worldgen.structure_world.{StructureWorld}
 import worldgen.structures.{Placement, Spreading, StructureState, Structures, create_structures, potential_chunk, start_of_set}
@@ -79,6 +84,147 @@ pub struct Nearest {
     /// The chunks a map search read at `STRUCTURE_STARTS`, `getStructureGeneratingAt`'s
     /// `getChunk`, in the order it read them, each once (CAL-526).
     pub reads: List<(i32, i32)> = List<(i32, i32)>()
+    /// What the search read of chunks' saved starts, `StructureCheck.tryLoadFromStorage`, in
+    /// order, for the level to keep and the link to record (CAL-1190).
+    pub scans: List<(i32, i32, StartsScan)> = List<(i32, i32, StartsScan)>()
+}
+
+/// What `StructureCheck` knows of a chunk's starts before it makes them (CAL-1190).
+pub enum Saved {
+    /// Nothing: none saved there, so they're made, `canCreateStructure`, and the chunk's read at
+    /// `STRUCTURE_STARTS` where one sought starts, `CHUNK_LOAD_NEEDED`.
+    Made
+    /// The starts it has, by their structures' IDs, with their references: the chunk's held,
+    /// came to `STRUCTURE_STARTS` this run from its region file, `onStructureLoad`, or its
+    /// region file saves them, `loadStructures`. One sought there is `START_PRESENT`, and one not
+    /// is `START_NOT_PRESENT`, whatever would be made there now, as a chunk saved by an older
+    /// game has the starts it made then.
+    Starts(List<(String, i32)>)
+    /// Its read failed: made as `Made`, `CHUNK_LOAD_NEEDED`, and not kept, so it's read again.
+    Load
+}
+
+/// Where a search reads what a chunk saves of its starts where it doesn't know them yet
+/// (CAL-1190): its region file, or what a recording read.
+pub interface SavedSource {
+    /// What's saved of the chunk x, z's starts, looked at now.
+    fn scan(mut self, x: i32, z: i32) -> StartsScan
+}
+
+/// A level with no region files, as a test's: nothing's saved.
+pub struct NothingSaved {}
+
+impl SavedSource for NothingSaved {
+    fn scan(mut self, x: i32, z: i32) -> StartsScan {
+        return StartsScan {}
+    }
+}
+
+/// What a search knows of chunks' starts other than by making them, and the looks at those it
+/// doesn't, `StructureCheck`'s (CAL-1190): what the level knows, `known`, then each look from
+/// `source`, kept as vanilla keeps it where it didn't fail, and put in `scans` for the level.
+pub struct SavedLook {
+    known: Map<i64, Saved>
+    source: dyn SavedSource
+    pub scans: List<(i32, i32, StartsScan)> = List<(i32, i32, StartsScan)>()
+}
+
+impl SavedLook {
+    /// A look that knows `known`, by `chunk_key`, and asks `source` of the rest.
+    pub fn new(known: own Map<i64, Saved>, source: own dyn SavedSource) -> SavedLook {
+        return SavedLook { known: known, source: source }
+    }
+
+    /// A look where nothing's saved.
+    pub fn nothing() -> SavedLook {
+        return SavedLook { known: Map<i64, Saved>(), source: NothingSaved {} }
+    }
+
+    /// What's known of the chunk x, z's starts, `checkStart`'s look before it makes them: looked
+    /// at now where it isn't known, what looking logs added to `logged`. A chunk its region file
+    /// hasn't is `Made`, and neither kept nor put in `scans`, as a search tries far more chunks
+    /// than are saved.
+    pub fn at(mut self, x: i32, z: i32, logged: mut List<Entry>) -> Saved {
+        let k = chunk_key(x, z)
+        if let s = self.known.find(k) {
+            return s.copy()
+        }
+        let scan = self.source.scan(x, z)
+        if not scan.stored and not scan.failed and scan.lines.is_empty() {
+            return Saved.Made
+        }
+        for e in scan.lines {
+            logged.push(e.copy())
+        }
+        let saved = scan_known(scan)
+        if not scan.failed {
+            self.known.insert(k, saved.copy())
+        }
+        self.scans.push((x, z, scan))
+        return saved
+    }
+
+    /// What it's looked at since this was last asked, in order.
+    pub fn take_scans(mut self) -> List<(i32, i32, StartsScan)> {
+        let out = self.scans.copy()
+        self.scans.clear()
+        return out
+    }
+}
+
+/// What a look at a chunk's saved starts tells, as `loadStructures` reads its `structures`
+/// (CAL-1190): none where it has no `starts` compound; else each start whose key is an
+/// identifier, `Identifier.tryParse`, and that's a compound whose `id` isn't `INVALID`, with its
+/// `references`, `getIntOr`, a key that comes again as another spelling of one replacing it, as
+/// `put` does. A failed look is `Load`.
+pub fn scan_known(scan: StartsScan) -> Saved {
+    if scan.failed {
+        return Saved.Load
+    }
+    let Tag.Compound(m) = scan.structures.copy() ?? Tag.End else return Saved.Made
+    let starts_tag = m.find("starts") else return Saved.Made
+    let Tag.Compound(starts) = starts_tag else return Saved.Made
+    var out = List<(String, i32)>()
+    for (key, start) in starts {
+        let id = match Identifier.parse(key.copy()) {
+            ok(i) => i.to_string(),
+            err(_) => continue,
+        }
+        let Tag.Compound(s) = start else continue
+        if let v = s.find("id") {
+            if let Tag.Str(piece) = v {
+                if piece == "INVALID" {
+                    continue
+                }
+            }
+        }
+        var references = 0
+        if let r = s.find("references") {
+            references = r.int_value() ?? 0
+        }
+        var at: usize? = none
+        for i in 0..out.len() {
+            if out[i].0 == id {
+                at = some(i)
+            }
+        }
+        if let i = at {
+            out[i] = (id, references)
+        } else {
+            out.push((id, references))
+        }
+    }
+    return Saved.Starts(out)
+}
+
+// The references the start of the structure `id` has among `starts`, none where it isn't there.
+fn references_of(starts: List<(String, i32)>, id: String) -> i32? {
+    for (s, r) in starts {
+        if s == id {
+            return some(r)
+        }
+    }
+    return none
 }
 
 // How many sectors' chunks, and how many starts made, Calcite's search tries before it stops
@@ -216,14 +362,15 @@ fn tag_into(zip: Data, s: Structures, name: String, out: mut List<usize>, visiti
     _ = visiting.pop()
 }
 
-/// `findNearestMapStructure` of the structures `wanted` about the block x, y, z, without adding a
-/// reference to what it finds: each set the world may place one by, in the order they're first
+/// `findNearestMapStructure` of the structures `wanted` about the block x, y, z, a map's search
+/// taking a reference to what it finds where `reference`, past `skip`'s, and `look` telling what's
+/// known of the chunks' starts (CAL-1190): each set the world may place one by, in the order they're first
 /// met, with the wanted structures it places, `getPlacementsForStructure`; the nearest of what's
 /// found in each placed in rings; then, for those spread at random, at each distance in sectors
 /// from 0 to `radius` in turn, the nearest of what each finds at it, taken at the first distance
 /// any finds anything, with the rings' where that's nearer (D600). `w`, `pools`, `zip` and
 /// `state` make the starts of the chunks it tries, its rings already found.
-pub fn nearest_map_structure(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, wanted: List<usize>, x: i32, y: i32, z: i32, radius: i32, skip: List<(i32, i32, String)>) -> Nearest ! Thrown {
+pub fn nearest_map_structure(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, wanted: List<usize>, x: i32, y: i32, z: i32, radius: i32, reference: bool, skip: List<(i32, i32, String)>, look: mut SavedLook) -> Nearest ! Thrown {
     var found = Nearest {}
     var sets = List<usize>()
     var placing = List<List<usize>>()
@@ -236,7 +383,7 @@ pub fn nearest_map_structure(w: mut StructureWorld, pools: mut Pools, zip: Data,
     for k in 0..sets.len() {
         match s.sets[sets[k]].placement {
             Placement.Rings { common, .. } => {
-                if let (at, st) = try nearest_in_rings(mut w, mut pools, zip, s, mut state, sets[k], placing[k], common, x, y, z, skip, mut found.reads) {
+                if let (at, st) = try nearest_in_rings(mut w, mut pools, zip, s, mut state, sets[k], placing[k], common, x, y, z, reference, skip, mut found.reads, mut look) {
                     let d = dist_sqr(x, y, z, at)
                     if d < nearest_d {
                         nearest_d = d
@@ -256,7 +403,7 @@ pub fn nearest_map_structure(w: mut StructureWorld, pools: mut Pools, zip: Data,
         while r <= radius and not something {
             for k in spread {
                 let Placement.RandomSpread { common, spacing, separation, triangular } = s.sets[sets[k]].placement else continue
-                if let (at, st) = try nearest_spread(mut w, mut pools, zip, s, mut state, placing[k], common, spacing, separation, triangular, cx, cz, r, skip, mut found.reads) {
+                if let (at, st) = try nearest_spread(mut w, mut pools, zip, s, mut state, placing[k], common, spacing, separation, triangular, cx, cz, r, reference, skip, mut found.reads, mut look) {
                     something = true
                     let d = dist_sqr(x, y, z, at)
                     if d < nearest_d {
@@ -287,7 +434,7 @@ pub fn nearest_map_structure(w: mut StructureWorld, pools: mut Pools, zip: Data,
 /// square left could hold one nearer. Past `MOST_SECTORS_TRIED` sectors or `MOST_STARTS_TRIED`
 /// starts it stops short, saying how far it had looked. A chunk starts what `createStructures`
 /// starts there by the set, its other sets' starts not made, as they don't change it.
-pub fn nearest_structure(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, wanted: List<usize>, x: i32, z: i32) -> Nearest ! Thrown {
+pub fn nearest_structure(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, wanted: List<usize>, x: i32, z: i32, look: mut SavedLook) -> Nearest ! Thrown {
     var found = Nearest {}
     var sets = List<usize>()
     var placing = List<List<usize>>()
@@ -314,7 +461,7 @@ pub fn nearest_structure(w: mut StructureWorld, pools: mut Pools, zip: Data, s: 
                     if d >= best_d {
                         break
                     }
-                    if let st = try starts_at(mut w, mut pools, zip, s, mut state, sets[k], placing[k], cx, cz, mut tries) {
+                    if let st = try starts_at(mut w, mut pools, zip, s, mut state, sets[k], placing[k], cx, cz, mut tries, mut look) {
                         best = some((((cx << 4) + common.locate_x, common.locate_y, (cz << 4) + common.locate_z), st))
                         best_d = d
                         break
@@ -369,7 +516,7 @@ pub fn nearest_structure(w: mut StructureWorld, pools: mut Pools, zip: Data, s: 
             if d >= best_d {
                 break
             }
-            if let st = try starts_at(mut w, mut pools, zip, s, mut state, sets[k], placing[k], px, pz, mut tries) {
+            if let st = try starts_at(mut w, mut pools, zip, s, mut state, sets[k], placing[k], px, pz, mut tries, mut look) {
                 best = some((((px << 4) + common.locate_x, common.locate_y, (pz << 4) + common.locate_z), st))
                 best_d = d
                 break
@@ -565,10 +712,19 @@ fn square_nearest(r: i32, spacing: i32) -> i64 {
     return (i64(r - 1) * i64(spacing) * 16 - 16).max(0)
 }
 
-// Which of `structures` the set `set` starts in the chunk cx, cz, if one: the set places there,
-// `isStructureChunk`, and what `createStructures` starts by it has pieces, `isValid`, made only
-// to see that, `probing`, so a jigsaw structure isn't put together.
-fn starts_at(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, set: usize, structures: List<usize>, cx: i32, cz: i32, tries: mut Tries) -> usize? ! Thrown {
+// Which of `structures` the set `set` starts in the chunk cx, cz, if one: where `look` knows its
+// starts, one of them it has (CAL-1190); else the set places there, `isStructureChunk`, and what
+// `createStructures` starts by it has pieces, `isValid`, made only to see that, `probing`, so a
+// jigsaw structure isn't put together.
+fn starts_at(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, set: usize, structures: List<usize>, cx: i32, cz: i32, tries: mut Tries, look: mut SavedLook) -> usize? ! Thrown {
+    if let Saved.Starts(list) = look.at(cx, cz, mut w.logged) {
+        for st in structures {
+            if references_of(list, s.structures[st].id) != none {
+                return some(st)
+            }
+        }
+        return none
+    }
     if not try state.is_structure_chunk(s, mut w.biomes, w.functions.program, set, cx, cz) {
         return none
     }
@@ -603,7 +759,7 @@ fn flat_sqr(x: i32, z: i32, ax: i32, az: i32) -> i64 {
 // `getNearestGeneratedStructure` of a set spread at random, its structures `structures`, at the
 // distance `r` in sectors from the chunk cx, cz: each sector on the square's edge, `x` outer, its
 // chunk that may start one, `getPotentialStructureChunk`, tried in turn, the first that does taken.
-fn nearest_spread(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, structures: List<usize>, common: Spreading, spacing: i32, separation: i32, triangular: bool, cx: i32, cz: i32, r: i32, skip: List<(i32, i32, String)>, reads: mut List<(i32, i32)>) -> ((i32, i32, i32), usize)? ! Thrown {
+fn nearest_spread(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, structures: List<usize>, common: Spreading, spacing: i32, separation: i32, triangular: bool, cx: i32, cz: i32, r: i32, reference: bool, skip: List<(i32, i32, String)>, reads: mut List<(i32, i32)>, look: mut SavedLook) -> ((i32, i32, i32), usize)? ! Thrown {
     for dx in -r..r + 1 {
         let x_edge = dx == -r or dx == r
         for dz in -r..r + 1 {
@@ -612,7 +768,7 @@ fn nearest_spread(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structu
                 continue
             }
             let (px, pz) = potential_chunk(state.seed, common.salt, spacing, separation, triangular, cx + spacing * dx, cz + spacing * dz)
-            if let found = try generating_at(mut w, mut pools, zip, s, mut state, structures, common, px, pz, skip, mut reads) {
+            if let found = try generating_at(mut w, mut pools, zip, s, mut state, structures, common, px, pz, reference, skip, mut reads, mut look) {
                 return some(found)
             }
         }
@@ -623,14 +779,14 @@ fn nearest_spread(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structu
 // `getNearestGeneratedStructure` of the set `set` placed in rings, its structures `structures`:
 // each ring position in turn, its chunk's middle 32 up nearer to the block x, y, z than the
 // nearest found so far, or the first, tried, and taken where one of them starts there.
-fn nearest_in_rings(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, set: usize, structures: List<usize>, common: Spreading, x: i32, y: i32, z: i32, skip: List<(i32, i32, String)>, reads: mut List<(i32, i32)>) -> ((i32, i32, i32), usize)? ! Thrown {
+fn nearest_in_rings(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, set: usize, structures: List<usize>, common: Spreading, x: i32, y: i32, z: i32, reference: bool, skip: List<(i32, i32, String)>, reads: mut List<(i32, i32)>, look: mut SavedLook) -> ((i32, i32, i32), usize)? ! Thrown {
     let positions = (try state.ring_positions(s, mut w.biomes, w.functions.program, set)) else fail Thrown { exception: "IllegalStateException", message: "Somehow tried to find structures for a placement that doesn't exist" }
     var closest: ((i32, i32, i32), usize)? = none
     var closest_d = f64.MAX
     for (cx, cz) in positions {
         let d = dist_sqr(x, y, z, ((cx << 4) + 8, 32, (cz << 4) + 8))
         if closest == none or d < closest_d {
-            if let at = try generating_at(mut w, mut pools, zip, s, mut state, structures, common, cx, cz, skip, mut reads) {
+            if let at = try generating_at(mut w, mut pools, zip, s, mut state, structures, common, cx, cz, reference, skip, mut reads, mut look) {
                 closest = some(at)
                 closest_d = d
             }
@@ -639,17 +795,21 @@ fn nearest_in_rings(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Struc
     return closest
 }
 
-// `getStructureGeneratingAt` of the chunk cx, cz: its starts made, `createStructures`, as
-// `getChunk` at `STRUCTURE_STARTS` makes them, and the first of `structures` with one there that
-// has pieces, `isValid`, found at its chunk's corner moved by the placement's `locate_offset`,
-// `getLocatePos`, with which it is.
-// Each of `skip`'s, a start already referenced, isn't taken, `checkStructureInfo` with
-// `requireUnreferenced` (CAL-449). The chunk's put in `reads` where vanilla's reads it at
-// `STRUCTURE_STARTS` (CAL-526): where a structure not skipped starts there, as `checkStart` finds
-// it can be made there, `CHUNK_LOAD_NEEDED`, or was, `START_PRESENT`, a map's search taking a
-// reference either way.
-fn generating_at(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, structures: List<usize>, common: Spreading, cx: i32, cz: i32, skip: List<(i32, i32, String)>, reads: mut List<(i32, i32)>) -> ((i32, i32, i32), usize)? ! Thrown {
-    let starts = try create_structures(mut w, mut pools, zip, s, mut state, cx, cz)
+// `getStructureGeneratingAt` of the chunk cx, cz: for each of `structures` in turn, `checkStart`,
+// then, where that doesn't rule it out, the first with a start there that has pieces, `isValid`,
+// found at its chunk's corner moved by the placement's `locate_offset`, `getLocatePos`, with
+// which it is.
+// Each of `skip`'s, a start this run referenced, isn't taken, `checkStructureInfo` with
+// `requireUnreferenced` (CAL-449). Where `look` knows the chunk's starts, held or saved
+// (CAL-1190), a structure it has is `START_PRESENT`, and not one a map search, `reference`, finds
+// referenced, and one it hasn't `START_NOT_PRESENT`. Else its starts are made, `createStructures`,
+// as `getChunk` at `STRUCTURE_STARTS` makes them, once. The chunk's put in `reads` where vanilla's
+// reads it at `STRUCTURE_STARTS` (CAL-526): where a structure not skipped starts there, as
+// `checkStart` finds it can be made there, `CHUNK_LOAD_NEEDED`, or a start `look` knows there that
+// a map search takes a reference to.
+fn generating_at(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structures, state: mut StructureState, structures: List<usize>, common: Spreading, cx: i32, cz: i32, reference: bool, skip: List<(i32, i32, String)>, reads: mut List<(i32, i32)>, look: mut SavedLook) -> ((i32, i32, i32), usize)? ! Thrown {
+    var starts = List<Start>()
+    var made = false
     for st in structures {
         var skipped = false
         for (sx, sz, id) in skip {
@@ -659,6 +819,32 @@ fn generating_at(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structur
         }
         if skipped {
             continue
+        }
+        match look.at(cx, cz, mut w.logged) {
+            Saved.Starts(list) => {
+                let refs = references_of(list, s.structures[st].id) else continue
+                if reference and refs != 0 {
+                    continue
+                }
+                // A map's search reads it for its start, which takes the reference, as it has
+                // none.
+                if reference and not reads.contains((cx, cz)) {
+                    reads.push((cx, cz))
+                }
+                return some((((cx << 4) + common.locate_x, common.locate_y, (cz << 4) + common.locate_z), st))
+            },
+            // `CHUNK_LOAD_NEEDED` before the generator's asked, so it's read whatever starts
+            // there: as its read fails, it's made as the generator makes it.
+            Saved.Load => {
+                if not reads.contains((cx, cz)) {
+                    reads.push((cx, cz))
+                }
+            },
+            Saved.Made => {},
+        }
+        if not made {
+            starts = try create_structures(mut w, mut pools, zip, s, mut state, cx, cz)
+            made = true
         }
         for start in starts {
             if start.id == s.structures[st].id and not reads.contains((cx, cz)) {

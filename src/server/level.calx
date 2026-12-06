@@ -53,7 +53,7 @@ module server.level
 
 import world.hopper_reach.{HopperWorld, Shearable, Wearer}
 import json.tree.{Json}
-import nbt.tag.{Accounter, HIDDEN, Tag}
+import nbt.tag.{Accounter, HIDDEN, Tag, calcite_mark}
 import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundDebugBlockValue, ClientboundDebugEvent, ClientboundLevelChunkWithLight, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENTS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_REDSTONE_WIRE_ORIENTATIONS, DEBUG_VILLAGE_SECTIONS, DebugGameEvent, DebugUpdate, DebugValue, LightData}
 import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
@@ -70,13 +70,13 @@ import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_e
 import server.log.{Entry}
 import server.pregen.{Holds}
 import server.entity_io.{EntityDone, EntityFlush, EntityJobs}
-import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, Upgrade, held_start}
+import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start}
 import storage.world.{read_gzipped}
 import std.fs.{is_file, read as read_file}
 import std.panic.{pop_context, push_context_values}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
 import storage.problems.{Problems, Step}
-import storage.regions.{ChunkRead, region_of, unpack_root}
+import storage.regions.{ChunkRead, StartsScan, region_of, unpack_root}
 import world.poi.{LOCATE_RANGE, Occupancy, POI_TYPES, Pois, Scanned, scan}
 import world.structure_mobs.{LiveMobs}
 import world.be_components.{no_lock}
@@ -164,7 +164,7 @@ import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_isla
 import worldgen.facts.{BlockSet, FLOWING_LAVA, Facts, LAVA_FLUID, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, TemplatePlacement, setup_data}
 import worldgen.interval.{Thrown}
-import worldgen.locate.{Nearest, Reach, Wanted}
+import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, scan_known}
 import worldgen.region.{Placing, RegionChunk}
 import worldgen.scheduler.{Generator, Saved}
 import worldgen.shapes.{update_from_neighbours, update_shape}
@@ -1307,15 +1307,20 @@ pub struct Level {
     /// `StructureCheck.incrementReference` (CAL-449), and those a chunk let go of this run had
     /// saved with a reference, as `StructureCheck` keeps what it read of them (CAL-451).
     claimed: List<(i32, i32, String)> = List<(i32, i32, String)>()
-    // Replaying, the reads of chunks' saved structure starts the recording made as the server
-    // handled what it was handed last, `Link.starts_answers`, in order; and the reads made since
-    // they were last taken, for the link to record (CAL-451).
-    starts_answers: Deque<(ChunkPos, Tag?)> = Deque<(ChunkPos, Tag?)>()
+    // Replaying, the looks at chunks' saved structure starts the recording made as the server
+    // handled what it was handed last, `Link.starts_answers`, in order, its own and its searches';
+    // and the looks made since they were last taken, for the link to record (CAL-451, CAL-1190).
+    starts_answers: Deque<(ChunkPos, StartsScan)> = Deque<(ChunkPos, StartsScan)>()
     starts_from_log: bool = false
-    starts_read: List<(ChunkPos, Tag?)> = List<(ChunkPos, Tag?)>()
+    starts_read: List<(ChunkPos, StartsScan)> = List<(ChunkPos, StartsScan)>()
     // The chunks whose region files were found to save no starts, `chunksWithoutStartsInStorage`
-    // (CAL-526).
+    // (CAL-526), and those found to save some, by their structures' IDs, with their references,
+    // `storeFullResults` (CAL-1190).
     no_starts_stored: OpenHashSet<i64> = OpenHashSet<i64>()
+    stored_starts: Map<i64, List<(String, i32)>> = Map<i64, List<(String, i32)>>()
+    // The valid starts of the chunks come to `STRUCTURE_STARTS` this run from their region files
+    // with any, as they were read, `onStructureLoad` (CAL-1190).
+    loaded_starts: Map<i64, List<(String, i32)>> = Map<i64, List<(String, i32)>>()
     // The same of the chunks saved with points of interest, for `locate poi` (CAL-450).
     pois_answers: Deque<List<(ChunkPos, Tag)>> = Deque<List<(ChunkPos, Tag)>>()
     saved_pois_read: List<List<(ChunkPos, Tag)>> = List<List<(ChunkPos, Tag)>>()
@@ -2413,7 +2418,7 @@ impl Level {
             return true
         }
         if proto.started {
-            self.starts_came(k, false)
+            self.starts_came(k, false, proto_index(proto))
         }
         self.protos.insert(k, proto)
         return true
@@ -2450,10 +2455,23 @@ impl Level {
 
     // The chunk at `k` came to `STRUCTURE_STARTS`, `onStructureStartsAvailable`, so `StructureCheck`
     // knows its starts from now on (CAL-526); one the generator made, `made`, with each chunk
-    // within 11 of it, which its generation brought to `STRUCTURE_STARTS` too.
-    fn starts_came(mut self, k: i64, made: bool) {
+    // within 11 of it, which its generation brought to `STRUCTURE_STARTS` too. One read from its
+    // region file has its valid starts kept as they were read, `index`, `onStructureLoad`, for a
+    // search to find them once it's let go of (CAL-1190): a chunk saved by an older game has them
+    // by the biomes of its sections, `StructuresBecomeConfiguredFix`, which a look at its saved
+    // starts hasn't, and may have starts the generator wouldn't make there now.
+    fn starts_came(mut self, k: i64, made: bool, index: StructureIndex?) {
         if not made {
             self.known_starts.insert(k)
+            var list = List<(String, i32)>()
+            if let i = index {
+                list = valid_starts(i)
+            }
+            if list.is_empty() {
+                _ = self.loaded_starts.remove(k)
+            } else {
+                self.loaded_starts.insert(k, list)
+            }
             return
         }
         let pos = unpacked(k)
@@ -2465,41 +2483,66 @@ impl Level {
     }
 
     /// Whether `StructureCheck` knows the starts of the chunk at `pos` (CAL-526): it's come to
-    /// `STRUCTURE_STARTS` this run, `onStructureStartsAvailable`, so a search that takes no
-    /// reference, an eye of ender's or a dolphin's, finds its start `START_PRESENT` and doesn't
-    /// read the chunk.
+    /// `STRUCTURE_STARTS` this run, `onStructureStartsAvailable`, or its region file was found to
+    /// save them, `storeFullResults`, so a search that takes no reference, an eye of ender's or a
+    /// dolphin's, finds its start `START_PRESENT` and doesn't read the chunk. What a search finds
+    /// in region files it finds as it searches, `SavedLook` (CAL-1190).
     pub fn starts_known(self, pos: ChunkPos) -> bool {
         return self.known_starts.contains(pos.pack())
     }
 
-    /// Whether the region file of the chunk at `pos`, whose starts aren't known, saves its
-    /// starts, as `StructureCheck.tryLoadFromStorage` reads its `structures.starts` on the
-    /// server's thread (CAL-526): where it does, they're known from now on, `storeFullResults`,
-    /// and a search finds its start there present or not without reading the chunk; where it
-    /// doesn't, that's kept, `chunksWithoutStartsInStorage`, up to 131072 chunks, and it's not
-    /// read again.
-    pub fn starts_stored(mut self, pos: ChunkPos) -> bool {
+    // What `StructureCheck` knows of chunks' starts other than by making them, for a search to
+    // start from (CAL-1190), by `chunk_key`: those found in their region files, `storeFullResults`,
+    // or found to save none, `chunksWithoutStartsInStorage`; over them, the valid starts of those
+    // come to `STRUCTURE_STARTS` this run from their region files, as they were read,
+    // `onStructureLoad`; and over those, each held chunk's that has any, with their references as
+    // they are now. The search looks at the region files of the rest as it comes to them.
+    fn starts_for_search(self) -> Map<i64, KnownStarts> {
+        var out = Map<i64, KnownStarts>()
+        for k in self.no_starts_stored {
+            out.insert(k, KnownStarts.Made)
+        }
+        for (k, list) in self.stored_starts {
+            out.insert(k, KnownStarts.Starts(list.copy()))
+        }
+        for (k, list) in self.loaded_starts {
+            out.insert(k, KnownStarts.Starts(list.copy()))
+        }
+        for (k, index) in self.columns.rests.index {
+            out.insert(k, KnownStarts.Starts(valid_starts(index)))
+        }
+        return out
+    }
+
+    // What a search looked at of chunks' saved starts, `scans`, kept as `StructureCheck` keeps it
+    // (CAL-1190): those with starts, `storeFullResults`, known from now on, as `starts_known` has
+    // them; those with none, `chunksWithoutStartsInStorage`, up to 131072, after which it's
+    // emptied; those whose look failed, not at all. Each is recorded for the link, in order.
+    pub fn took_scans(mut self, scans: List<(i32, i32, StartsScan)>) {
+        for (x, z, seen) in scans {
+            let pos = ChunkPos { x: x, z: z }
+            self.starts_read.push((pos, seen.copy()))
+            self.keep_scan(pos, seen)
+        }
+    }
+
+    // A look at the chunk at `pos`'s saved starts, kept as `took_scans` keeps it.
+    fn keep_scan(mut self, pos: ChunkPos, seen: StartsScan) {
         let k = pos.pack()
-        if self.no_starts_stored.contains(k) {
-            return false
-        }
-        var found = false
-        if let Tag.Compound(m) = self.saved_structures(pos) ?? Tag.End {
-            if let starts = m.find("starts") {
-                if let Tag.Compound(_) = starts {
-                    found = true
+        match scan_known(seen) {
+            KnownStarts.Starts(list) => {
+                self.stored_starts.insert(k, list.copy())
+                self.no_starts_stored.remove(k)
+                self.known_starts.insert(k)
+            },
+            KnownStarts.Made => {
+                if self.no_starts_stored.len() >= 131072 {
+                    self.no_starts_stored.clear()
                 }
-            }
+                self.no_starts_stored.insert(k)
+            },
+            KnownStarts.Load => {},
         }
-        if found {
-            self.known_starts.insert(k)
-            return true
-        }
-        if self.no_starts_stored.len() >= 131072 {
-            self.no_starts_stored.clear()
-        }
-        self.no_starts_stored.insert(k)
-        return false
     }
 
     // The chunk at `k`, read for `STRUCTURE_STARTS` or `EMPTY`, let go of: its holder's gone past
@@ -8612,17 +8655,32 @@ impl Level {
     /// The nearest of the structures `wanted` is for about the block x, y, z, as far as `reach`
     /// says, as an eye of ender searches for a stronghold (D599) and `locate structure` (D600):
     /// by the generator's thread, or, in a replay, which generates here, here, with what making
-    /// the generator logs in `lines`.
+    /// the generator logs in `lines`. What `StructureCheck` knows of chunks' starts goes with it,
+    /// and what it looks at in their region files comes back to be kept (CAL-1190); a replay's
+    /// takes what the recording's looked at.
     pub fn locate(mut self, wanted: own Wanted, x: i32, y: i32, z: i32, reach: Reach, lines: mut List<Entry>) -> Nearest {
+        let known = self.starts_for_search()
         if let held = self.jobs.take() {
             var jobs = held
-            let found = jobs.locate(wanted, x, y, z, reach)
+            let found = jobs.locate(wanted, x, y, z, reach, known)
             self.jobs = some(jobs)
+            self.took_scans(found.scans)
             return found
         }
         self.make_generator(mut lines)
         var g = self.generator.take() else return Nearest.nothing()
-        let found = g.locate(wanted, x, y, z, reach)
+        var given = List<(ChunkPos, StartsScan)>()
+        if self.starts_from_log {
+            for a in self.starts_answers {
+                given.push(a.copy())
+            }
+        }
+        var look = SavedLook.new(known, GivenSaved { scans: given })
+        let found = g.locate(wanted, x, y, z, reach, mut look)
+        if self.starts_from_log {
+            self.answered(found.scans)
+        }
+        self.took_scans(found.scans)
         for p in g.problems {
             lines.push(p.copy().on(gen_thread()))
         }
@@ -9406,9 +9464,13 @@ impl Level {
     /// Asks the generator's thread for the nearest of the structures `wanted` is for, as
     /// `locate`, without waiting (D600); none where it can't, as in a replay, which searches here.
     pub fn locate_later(mut self, wanted: own Wanted, x: i32, y: i32, z: i32, reach: Reach) -> Receiver<Nearest>? {
+        if self.jobs == none {
+            return none
+        }
+        let known = self.starts_for_search()
         let held = self.jobs.take() else return none
         var jobs = held
-        let back = jobs.locate_later(wanted, x, y, z, reach)
+        let back = jobs.locate_later(wanted, x, y, z, reach, known)
         self.jobs = some(jobs)
         return back
     }
@@ -9733,7 +9795,7 @@ impl Level {
         self.init_bodies.remove(k)
         self.init_asked.remove(k)
         self.finish_asked.remove(k)
-        self.starts_came(k, saved.fresh)
+        self.starts_came(k, saved.fresh, saved_index(saved))
         if saved.fresh and saved.spawn_due {
             self.spawn_due.insert(k, saved.legacy)
         } else {
@@ -11073,7 +11135,7 @@ impl Level {
                     self.init_bodies.remove(k)
                     self.finish_asked.remove(k)
                 }
-                self.starts_came(k, saved.fresh)
+                self.starts_came(k, saved.fresh, saved_index(saved))
                 var waiting = JavaHashMap<BlockPos, Tag>()
                 if not saved.fresh {
                     waiting = self.load_block_entities(k, mut saved)
@@ -12248,42 +12310,10 @@ impl Level {
         return out
     }
 
-    /// Whether the start of the structure `id` that a skipping map search found in the chunk x, z
-    /// is one a map claimed in an earlier run, as `StructureCheck.tryLoadFromStorage` finds it,
-    /// `checkStructureInfo` with `requireUnreferenced` (CAL-451): where the chunk isn't held and
-    /// this run knows nothing of it, what its region file saves of its starts, read now.
-    fn claimed_before(mut self, x: i32, z: i32, id: String) -> bool {
-        let k = ChunkPos { x: x, z: z }.pack()
-        if self.columns.rests.keys().contains(k) {
-            return false
-        }
-        let saved = self.saved_structures(ChunkPos { x: x, z: z }) else return false
-        return referenced_ids(saved).contains(id)
-    }
-
-    // The `structures` compound saved in the chunk at `pos`, read on the server's thread (CAL-451):
-    // from the IO thread, which the server waits for, or, replaying, what the recording read,
-    // `starts_answers`; kept for the link to record, `take_starts_read`.
-    fn saved_structures(mut self, pos: ChunkPos) -> Tag? {
-        var got: Tag? = none
-        if self.starts_from_log {
-            if let (at, t) = self.starts_answers.pop_first() {
-                if at == pos {
-                    got = t
-                }
-            }
-        } else if let held = self.jobs.take() {
-            var jobs = held
-            got = jobs.saved_structures(pos)
-            self.jobs = some(jobs)
-        }
-        self.starts_read.push((pos, got.copy()))
-        return got
-    }
-
-    /// Replaying, the reads of saved structure starts the recording made as the server handled
-    /// what it was handed last, for this level to make again (CAL-451).
-    pub fn give_starts_answers(mut self, answers: own List<(ChunkPos, Tag?)>) {
+    /// Replaying, the looks at chunks' saved structure starts the recording's searches made as the
+    /// server handled what it was handed last, for this level's searches to take as theirs
+    /// (CAL-451, CAL-1190).
+    pub fn give_starts_answers(mut self, answers: own List<(ChunkPos, StartsScan)>) {
         self.starts_from_log = true
         self.starts_answers.clear()
         for a in answers {
@@ -12291,9 +12321,30 @@ impl Level {
         }
     }
 
-    /// The reads of saved structure starts made since this was last asked, for the link to
-    /// record (CAL-451).
-    pub fn take_starts_read(mut self) -> List<(ChunkPos, Tag?)> {
+    // Replaying, each of the recording's looks a search here took, `scans`, taken out of those
+    // given, the first of its chunk's each (CAL-1190).
+    fn answered(mut self, scans: List<(i32, i32, StartsScan)>) {
+        var left = List<(ChunkPos, StartsScan)>()
+        for a in self.starts_answers {
+            left.push(a.copy())
+        }
+        for (x, z, _) in scans {
+            for i in 0..left.len() {
+                if left[i].0.x == x and left[i].0.z == z {
+                    _ = left.remove(i)
+                    break
+                }
+            }
+        }
+        self.starts_answers.clear()
+        for a in left {
+            self.starts_answers.push_last(a.copy())
+        }
+    }
+
+    /// The looks at chunks' saved structure starts made since this was last asked, for the link
+    /// to record (CAL-451, CAL-1190).
+    pub fn take_starts_read(mut self) -> List<(ChunkPos, StartsScan)> {
         let out = self.starts_read.copy()
         self.starts_read.clear()
         return out
@@ -12617,26 +12668,57 @@ impl Level {
     }
 }
 
-// The IDs of the structures whose starts a chunk's saved `structures` holds with a reference.
-fn referenced_ids(structures: Tag) -> List<String> {
-    var out = List<String>()
-    let Tag.Compound(m) = structures else return out
-    if not m.contains("starts") {
-        return out
-    }
-    let Tag.Compound(starts) = m["starts"] else return out
-    for (id, start) in starts {
-        let Tag.Compound(s) = start else continue
-        if not s.contains("references") {
-            continue
-        }
-        if let Tag.Int(refs) = s["references"] {
-            if refs > 0 {
-                out.push(id.copy())
-            }
+// The valid starts `index` holds, those with pieces, by their structures' IDs, with their
+// references, as `onStructureLoad` keeps them (CAL-1190).
+fn valid_starts(index: StructureIndex) -> List<(String, i32)> {
+    var out = List<(String, i32)>()
+    for s in index.starts {
+        if not s.pieces.is_empty() {
+            out.push((s.structure.copy(), s.references))
         }
     }
     return out
+}
+
+// What a chunk read whole holds of its structures, none for one the generator made or with no
+// rest (CAL-1190).
+fn saved_index(saved: SavedChunk) -> StructureIndex? {
+    if saved.fresh {
+        return none
+    }
+    let rest = saved.rest else return none
+    return some(rest.structure_index())
+}
+
+// What a chunk read for `STRUCTURE_STARTS` holds of its starts, its `structures.starts` (CAL-1190).
+fn proto_index(proto: Proto) -> StructureIndex? {
+    let starts = proto.starts else return none
+    var m = JavaHashMap<String, Tag>()
+    m.insert("starts", starts.copy())
+    return some(StructureIndex.of(Tag.Compound(m)))
+}
+
+// Replaying, what the recording's searches looked at of chunks' saved starts as the server handled
+// what it was handed last, for the same searches here to find (CAL-1190): the first of a chunk's
+// not yet taken, and none where they looked at none.
+struct GivenSaved {
+    scans: List<(ChunkPos, StartsScan)>
+    taken: List<bool> = List<bool>()
+}
+
+impl SavedSource for GivenSaved {
+    fn scan(mut self, x: i32, z: i32) -> StartsScan {
+        while self.taken.len() < self.scans.len() {
+            self.taken.push(false)
+        }
+        for i in 0..self.scans.len() {
+            if not self.taken[i] and self.scans[i].0.x == x and self.scans[i].0.z == z {
+                self.taken[i] = true
+                return self.scans[i].1.copy()
+            }
+        }
+        return StartsScan {}
+    }
 }
 
 // The chunk's saved `structures` with a reference more on its start of the structure `id`,
@@ -13188,25 +13270,13 @@ impl DropLevel for Level {
             }
             self.claim_structure_at(ask.x, ask.y, ask.z, names)
         }
-        var skip = self.referenced_starts()
-        let reach = if ask.skip { Reach.Unclaimed(ask.radius, skip.copy()) } else { Reach.Sectors(ask.radius) }
-        var found = self.locate(wanted.copy(), ask.x, ask.y, ask.z, reach, mut lines)
+        let skip = self.referenced_starts()
+        let reach = if ask.skip { Reach.Unclaimed(ask.radius, skip) } else { Reach.Sectors(ask.radius) }
+        // A start the search finds in a chunk this run knows nothing of, whose saved start a map
+        // claimed in an earlier run, it passes over as `tryLoadFromStorage` finds it, and goes on
+        // past it (CAL-451, CAL-1190).
+        let found = self.locate(wanted.copy(), ask.x, ask.y, ask.z, reach, mut lines)
         self.note_structure_reads(found.reads)
-        // A start found in a chunk this run knows nothing of, whose saved start a map claimed in
-        // an earlier run, is passed over as `tryLoadFromStorage` finds it, and the search goes on
-        // past it (CAL-451).
-        var tries = 0
-        while ask.skip and tries < 64 {
-            let (cx, cz) = found.chunk else break
-            if not self.claimed_before(cx, cz, found.structure.copy()) {
-                break
-            }
-            skip.push((cx, cz, found.structure.copy()))
-            var again = List<Entry>()
-            found = self.locate(wanted.copy(), ask.x, ask.y, ask.z, Reach.Unclaimed(ask.radius, skip.copy()), mut again)
-            self.note_structure_reads(found.reads)
-            tries += 1
-        }
         if ask.skip {
             if let (cx, cz) = found.chunk {
                 self.claim_start(cx, cz, found.structure.copy())
@@ -13313,7 +13383,7 @@ impl BlockLevel for Level {
         let Tag.Compound(m) = stack.copy() ?? Tag.End else return stack
         self.adventure_made += 1
         var out = m.copy()
-        out.insert(String(HIDDEN), Tag.Long(self.adventure_base - self.adventure_made))
+        out.insert(String(HIDDEN), calcite_mark(Tag.Long(self.adventure_base - self.adventure_made)))
         return some(Tag.Compound(out))
     }
 

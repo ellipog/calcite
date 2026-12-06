@@ -27,7 +27,7 @@ import std.lz4.{xxh32}
 import std.net.{Address, Conn, Event, Ip, Net, NetError, Waker}
 import std.time.{Timestamp}
 import storage.region.{External, ReadError, Stored}
-import storage.regions.{ChunkRead}
+import storage.regions.{ChunkRead, StartsScan}
 import world.pos.{BlockPos, ChunkPos}
 
 /// Whether a link asks the system, and whether it writes the answers in a log or takes them
@@ -785,11 +785,12 @@ impl Link {
         self.put(SAVED, w)
     }
 
-    /// Records what the server read on its own thread of the structure starts saved in the chunk
-    /// at `pos` of dimension `dim`, as `StructureCheck.tryLoadFromStorage` reads them (CAL-451):
-    /// its `structures` compound, none where it isn't saved. The server records these once it's
-    /// done with what it was handed, after what else it asked for as it did it.
-    pub fn starts_read(mut self, dim: usize, pos: ChunkPos, structures: Tag?) {
+    /// Records a look a search made at the structure starts saved in the chunk at `pos` of
+    /// dimension `dim`, as `StructureCheck.tryLoadFromStorage` looks (CAL-451, CAL-1190): whether
+    /// its region file has it and whether the look failed, what it logged, and its upgraded
+    /// `structures` compound, where it has one. The server records these once it's done with what
+    /// it was handed, after what else it asked for as it did it.
+    pub fn starts_read(mut self, dim: usize, pos: ChunkPos, scan: StartsScan) {
         if not self.recording() {
             return
         }
@@ -797,13 +798,22 @@ impl Link {
         w.varint(i32.wrap(dim))
         w.varint(pos.x)
         w.varint(pos.z)
-        if let t = structures {
-            w.u8(1)
+        var flags = 0u8
+        if scan.stored {
+            flags |= 2u8
+        }
+        if scan.failed {
+            flags |= 4u8
+        }
+        if scan.structures != none {
+            flags |= 1u8
+        }
+        w.u8(flags)
+        write_entries(mut w, scan.lines)
+        if let t = scan.structures {
             var bytes = List<u8>()
             t.write_unnamed(mut bytes)
             w.raw(bytes)
-        } else {
-            w.u8(0)
         }
         self.put(STARTS, w)
     }
@@ -836,8 +846,8 @@ impl Link {
     /// reads of the chunks saved with points of interest, `saved_pois_read`'s, each with its
     /// dimension. They're recorded after what else it asked for then, so they're taken from
     /// ahead of those, which stay to be asked for.
-    pub fn starts_answers(mut self) -> (List<(usize, ChunkPos, Tag?)>, List<(usize, List<(ChunkPos, Tag)>)>) {
-        var out = List<(usize, ChunkPos, Tag?)>()
+    pub fn starts_answers(mut self) -> (List<(usize, ChunkPos, StartsScan)>, List<(usize, List<(ChunkPos, Tag)>)>) {
+        var out = List<(usize, ChunkPos, StartsScan)>()
         var pois = List<(usize, List<(ChunkPos, Tag)>)>()
         if not self.replaying() or self.stopped != none {
             return (out, pois)
@@ -1638,25 +1648,28 @@ fn read_file(r: mut Reader, lines: mut List<Entry>) -> FileRead ! DecodeError {
 
 // A read of a chunk's saved structure starts, as `starts_read` records it: its dimension, its
 // chunk and its `structures` compound, none where it saved none.
-fn read_starts(r: mut Reader) -> (usize, ChunkPos, Tag?) ! DecodeError {
+fn read_starts(r: mut Reader) -> (usize, ChunkPos, StartsScan) ! DecodeError {
     let dim = usize.wrap(try r.varint())
     let x = try r.varint()
     let z = try r.varint()
     let pos = ChunkPos { x: x, z: z }
-    let kind = try r.u8()
-    if kind == 0 {
-        return (dim, pos, none)
+    let flags = try r.u8()
+    if flags > 7u8 {
+        fail DecodeError { message: "no such look at saved starts as {flags}" }
     }
-    if kind != 1 {
-        fail DecodeError { message: "no such read of saved starts as {kind}" }
+    var scan = StartsScan { stored: (flags & 2u8) != 0u8, failed: (flags & 4u8) != 0u8 }
+    scan.lines = try read_entries(mut r)
+    if (flags & 1u8) == 0u8 {
+        return (dim, pos, scan)
     }
     let bytes = r.rest()
     var at: usize = 0
     var accounter = Accounter.unlimited()
-    return match read_unnamed(bytes, mut at, mut accounter) {
-        ok(t) => (dim, pos, some(t)),
-        err(_) => fail DecodeError { message: String("a read of saved starts isn't NBT") },
+    match read_unnamed(bytes, mut at, mut accounter) {
+        ok(t) => scan.structures = some(t),
+        err(_) => fail DecodeError { message: String("a look at saved starts isn't NBT") },
     }
+    return (dim, pos, scan)
 }
 
 // A read of the chunks saved with points of interest, as `saved_pois_read` records it: its

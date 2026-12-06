@@ -57,7 +57,7 @@ import std.memory.{trim}
 import std.time.{Instant, Timestamp}
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, Upgrade, this_version, written_whole}
 import storage.region.{Compression, External, ReadError, Stored, encode}
-import storage.regions.{ChunkRead, RegionStorage, unpack_root}
+import storage.regions.{ChunkRead, RegionStorage, StartsScan, unpack_root}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{CollisionStates}
 import world.light.{LightStates, SkySources}
@@ -67,7 +67,7 @@ import world.variants.{MobFacts}
 import registry.registries.{Registries}
 import worldgen.blending.{OldChunk, old_chunk_of}
 import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_parts, parked_data, setup_data, started_data}
-import worldgen.locate.{Nearest, Reach, Wanted, reads_after}
+import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange}
 import worldgen.scheduler.{Retro, Saved, Scheduler}
@@ -853,6 +853,121 @@ pub fn upgrade(fields: own JavaHashMap<String, Tag>, context: ChunkContext, line
     return fixed
 }
 
+// What the IO thread read of a chunk's saved starts for `StructureCheck` (CAL-1190): the fields
+// `CollectFields` collects of it, none where it isn't saved; whether its region file has it;
+// whether the read failed; and what reading it logged.
+struct Scanned {
+    fields: JavaHashMap<String, Tag>? = none
+    stored: bool = false
+    failed: bool = false
+    lines: List<Entry> = List<Entry>()
+}
+
+// What `StructureCheck.tryLoadFromStorage`'s `CollectFields` collects of a chunk's root (CAL-1190):
+// `DataVersion` where it's an int, `Level.Structures.Starts` and `structures.starts` where each
+// is a compound, a compound on the way to one kept, empty, where the one under it isn't there.
+fn collected(root: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var out = JavaHashMap<String, Tag>()
+    if let v = root.find("DataVersion") {
+        if let Tag.Int(n) = v {
+            out.insert("DataVersion", Tag.Int(n))
+        }
+    }
+    if let Tag.Compound(level) = compound_at(root, "Level") {
+        var l = JavaHashMap<String, Tag>()
+        if let Tag.Compound(structures) = compound_at(level, "Structures") {
+            var s = JavaHashMap<String, Tag>()
+            if let starts = compound_at(structures, "Starts") {
+                s.insert("Starts", starts)
+            }
+            l.insert("Structures", Tag.Compound(s))
+        }
+        out.insert("Level", Tag.Compound(l))
+    }
+    if let Tag.Compound(structures) = compound_at(root, "structures") {
+        var s = JavaHashMap<String, Tag>()
+        if let starts = compound_at(structures, "starts") {
+            s.insert("starts", starts)
+        }
+        out.insert("structures", Tag.Compound(s))
+    }
+    return out
+}
+
+// The compound at `key` of `m`, copied, none where it isn't there or isn't a compound.
+fn compound_at(m: JavaHashMap<String, Tag>, key: str) -> Tag? {
+    if let t = m.find(key) {
+        if let Tag.Compound(_) = t {
+            return some(t.copy())
+        }
+    }
+    return none
+}
+
+// What the look at the chunk at `pos`'s saved starts came to, `got` as the IO thread read it:
+// its fields run through the chunk's data fixes from their `DataVersion`, -1 without one, with
+// the level's dimension and generator, `injectDatafixingContext` and
+// `DataFixTypes.CHUNK.updateToCurrentVersion`, and its `structures` taken (CAL-1190). So a chunk
+// saved before 1.18 has its `Level.Structures.Starts` as `structures.starts`, each start by its
+// structure's ID now, picked by the biomes of the sections it hasn't here, so the fallback's, as
+// `StructuresBecomeConfiguredFix` picks it. Fixes that throw log `Failed to partially datafix
+// chunk` and fail it.
+fn starts_scan(context: ChunkContext, pos: ChunkPos, got: own Scanned) -> StartsScan {
+    let Scanned { fields: fields, stored: stored, failed: failed, lines: lines } = got
+    var out = StartsScan { stored: stored, failed: failed, lines: lines }
+    let given = fields else return out
+    var fixing = List<Entry>()
+    // `StructureCheck` catches what the fixes throw and only warns.
+    var thrown: String? = none
+    let fixed = upgrade(given, context, mut fixing, mut thrown)
+    for e in fixing {
+        out.lines.push(e.copy())
+    }
+    let m = fixed else {
+        out.lines.push(Entry.warn("Failed to partially datafix chunk {at(pos)}"))
+        out.failed = true
+        return out
+    }
+    out.structures = compound_at(m, "structures")
+    return out
+}
+
+// What a worker's search reads of chunks' saved starts, `SavedSource`: from the IO thread, which
+// it waits for as vanilla's `StructureCheck` waits for its `IOWorker`, upgraded here (CAL-1190).
+// Which chunks a region's file has is asked first, once a region, so one it hasn't isn't read.
+struct IoSaved {
+    to_io: Sender<Ask>
+    context: ChunkContext
+    regions: Map<i64, List<u64>> = Map<i64, List<u64>>()
+}
+
+impl SavedSource for IoSaved {
+    fn scan(mut self, x: i32, z: i32) -> StartsScan {
+        let region = ChunkPos { x: x >> 5, z: z >> 5 }
+        let rk = chunk_key(region.x, region.z)
+        if not self.regions.contains(rk) {
+            var asked = Receiver<List<u64>>()
+            self.to_io.send(Ask.Bits(region, asked.sender()))
+            let none_there: List<u64> = [0; 16]
+            let bits = asked.wait() ?? none_there
+            self.regions.insert(rk, bits)
+        }
+        let i = (x & 31) + (z & 31) * 32
+        var word = 0u64
+        if let bits = self.regions.find(rk) {
+            word = bits[usize.wrap(i >> 6)]
+        }
+        if (word >> u64.wrap(i & 63)) & 1u64 == 0u64 {
+            return StartsScan {}
+        }
+        let pos = ChunkPos { x: x, z: z }
+        var reply = Receiver<Scanned>()
+        self.to_io.send(Ask.Starts(pos, reply.sender()))
+        let got = reply.wait() else return StartsScan {}
+        return starts_scan(self.context, pos, got)
+    }
+}
+
 // The thread vanilla upgrades a chunk on.
 fn upgrade_thread() -> String {
     return String("Worker-Main-upgradeChunk")
@@ -940,9 +1055,12 @@ enum Ask {
     /// What was asked since `Seal` done, in order, each file opened again as it's next used, its
     /// header read again, as the new process may have written it since (CAL-1054).
     Unseal
-    /// What's saved of a chunk's structure starts, for the server's thread, which waits for it
-    /// (CAL-451).
-    Starts(ChunkPos, Sender<Tag?>)
+    /// What's saved of a chunk's structure starts, for the server's thread or a worker's search,
+    /// which waits for it (CAL-451, CAL-1190).
+    Starts(ChunkPos, Sender<Scanned>)
+    /// Which chunks a region's file has, by `RegionStorage.presence`, for a worker's search, which
+    /// waits for it, what's held to write written first (CAL-1190).
+    Bits(ChunkPos, Sender<List<u64>>)
     /// A chunk read for a status before `FULL`, with its starts made where it's to have them and
     /// hasn't (CAL-526).
     Proto(ChunkPos, bool)
@@ -1018,6 +1136,9 @@ struct IoState {
     // (CAL-114).
     parking: Set<i64> = Set<i64>()
     held_peeks: List<ChunkPos> = List<ChunkPos>()
+    // The looks at chunks' saved starts that wait for a chunk being encoded, in the order they were
+    // asked, as vanilla's `scanChunk` reads a chunk's pending write (CAL-1190).
+    held_starts: List<(ChunkPos, Sender<Scanned>)> = List<(ChunkPos, Sender<Scanned>)>()
     close_asked: bool = false
     closed: bool = false
     // The flushes waiting for the chunks being encoded (CAL-909), each with whether it syncs the
@@ -1198,8 +1319,20 @@ impl Task for IoThread {
                 },
                 Ask.Peek(pos) => s.peek(pos),
                 Ask.Starts(pos, to) => {
+                    if s.encoding.contains(chunk_key(pos.x, pos.z)) {
+                        s.held_starts.push((pos, to))
+                    } else {
+                        var reply = to
+                        reply.send(s.scan_starts(pos))
+                    }
+                },
+                Ask.Bits(region, to) => {
+                    if not s.writes.is_empty() {
+                        s.write_out()
+                    }
+                    var logged = List<Entry>()
                     var reply = to
-                    reply.send(s.saved_structures(pos))
+                    reply.send(s.storage.presence(region, mut logged))
                 },
                 Ask.Proto(pos, starts) => {
                     if s.encoding.contains(chunk_key(pos.x, pos.z)) {
@@ -1355,27 +1488,39 @@ impl IoState {
         self.pending.clear()
     }
 
-    // The `structures` compound saved in the chunk at `pos`, read here for the server's thread
-    // (CAL-451), once what's held to write is, if it's among it: none where it isn't saved or
-    // can't be read, or where it's being encoded, as a chunk the server let go of is, whose
-    // referenced starts the server kept as it let go of it.
-    fn saved_structures(mut self, pos: ChunkPos) -> Tag? {
-        let key = chunk_key(pos.x, pos.z)
-        if self.encoding.contains(key) {
-            return none
-        }
-        if self.pending.contains(key) {
+    // What's saved of the chunk at `pos`'s starts, read here for the server's thread or a worker's
+    // search as `IOWorker.scanChunk` scans it for `StructureCheck` (CAL-451, CAL-1190), once what's
+    // held to write is, if it's among it: the fields `CollectFields` collects, `collected`. A chunk
+    // whose root isn't a compound has none, as `CollectFields` halts at it. A read that fails
+    // logs `Failed to bulk scan chunk` here and `Failed to read chunk` on the thread that asked.
+    fn scan_starts(mut self, pos: ChunkPos) -> Scanned {
+        if self.pending.contains(chunk_key(pos.x, pos.z)) {
             self.write_out()
         }
         var logged = List<Entry>()
-        let Tag.Compound(root) = match self.storage.read(pos, mut logged) {
-            ok(some(t)) => t,
-            _ => return none,
-        } else return none
-        if not root.contains("structures") {
-            return none
+        var out = Scanned {}
+        match self.storage.read(pos, mut logged) {
+            ok(some(t)) => {
+                out.stored = true
+                if let Tag.Compound(root) = t {
+                    out.fields = some(collected(root))
+                }
+            },
+            ok(none) => {},
+            err(e) => {
+                if e.message == "Root tag must be a named compound tag" {
+                    out.stored = true
+                } else {
+                    logged.push(Entry.warn("Failed to bulk scan chunk {at(pos)}"))
+                    on(logged, io_thread(), mut out.lines)
+                    out.lines.push(Entry.warn("Failed to read chunk {at(pos)}"))
+                    out.failed = true
+                    return out
+                }
+            },
         }
-        return some(root["structures"].copy())
+        on(logged, io_thread(), mut out.lines)
+        return out
     }
 
     // Reads the chunk at `pos` for a worker to make, once what's held to write is, if the chunk is
@@ -1463,6 +1608,22 @@ impl IoState {
                 self.read_proto(pos, starts)
             }
         }
+        if not self.held_starts.is_empty() {
+            var waiting = List<(ChunkPos, Sender<Scanned>)>()
+            var now = List<(ChunkPos, Sender<Scanned>)>()
+            for (pos, to) in self.held_starts {
+                if chunk_key(pos.x, pos.z) == key {
+                    now.push((pos, to.share()))
+                } else {
+                    waiting.push((pos, to.share()))
+                }
+            }
+            self.held_starts = waiting
+            for (pos, to) in now {
+                var reply = to.share()
+                reply.send(self.scan_starts(pos))
+            }
+        }
         if self.held.is_empty() {
             return
         }
@@ -1525,7 +1686,11 @@ impl IoState {
             },
             Ask.Starts(_, to) => {
                 var reply = to
-                reply.send(none)
+                reply.send(Scanned {})
+            },
+            Ask.Bits(_, to) => {
+                var reply = to
+                reply.send([0xFFFFFFFFFFFFFFFFu64; 16])
             },
             other => self.deferred.push_last(other),
         }
@@ -2108,6 +2273,8 @@ struct LocateAsk {
     y: i32
     z: i32
     reach: Reach
+    // What the level knows of chunks' starts, by `chunk_key` (CAL-1190).
+    known: Map<i64, KnownStarts>
     reply: Sender<Nearest>
 }
 
@@ -2133,11 +2300,13 @@ struct GenWorker {
     context: ChunkContext
     tasks: Receiver<GenGiven>
     out: Sender<GenIn>
+    // The IO thread, which a search asks what's saved of chunks' starts (CAL-1190).
+    to_io: Sender<Ask>
 }
 
 impl Task for GenWorker {
     fn run(own self) {
-        let GenWorker { worker: worker, context: context, tasks: taken, out: sender } = self
+        let GenWorker { worker: worker, context: context, tasks: taken, out: sender, to_io: io } = self
         var tasks = taken
         var out = sender
         // The thread copies the worker for itself when it's first handed something, and lets go
@@ -2202,18 +2371,22 @@ impl Task for GenWorker {
                     }
                 },
                 GenTask.Locate(ask, rings) => {
-                    let LocateAsk { wanted: sought, x: x, y: y, z: z, reach: reach, reply: back } = ask
+                    let LocateAsk { wanted: sought, x: x, y: y, z: z, reach: reach, known: known, reply: back } = ask
                     var reply = back
                     let more = reads_after(sought, reach)
+                    // What's saved of the chunks' starts, read from the IO thread as the search
+                    // comes to them (CAL-1190).
+                    var saved_look = SavedLook.new(known, IoSaved { to_io: io.share(), context: context.copy() })
                     // How long it takes is only told.
                     let began = unsafe { Instant.now() }
-                    var found = w.locate(rings.copy(), sought.copy(), x, y, z, reach.copy())
+                    var found = w.locate(rings.copy(), sought.copy(), x, y, z, reach.copy(), mut saved_look)
                     found.nanos = unsafe { Instant.now() }.nanos_since(began)
                     reply.send(found)
                     // Then the chunks vanilla's search reads, which don't hold up the answer
                     // (CAL-831).
                     if more {
-                        reply.send(Nearest { reads: w.locate_reads(rings, sought, x, y, z) })
+                        let reads = w.locate_reads(rings, sought, x, y, z, mut saved_look)
+                        reply.send(Nearest { reads: reads, scans: saved_look.take_scans() })
                     }
                 },
                 GenTask.Place(ask) => {
@@ -2589,7 +2762,7 @@ impl Task for GenThread {
                         let tasks = Receiver<GenGiven>()
                         s.to_tasks = some(tasks.sender())
                         for _ in 0..s.workers {
-                            _ = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), context: context.copy(), tasks: tasks.share(), out: to_inbox.share() }) }
+                            _ = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), context: context.copy(), tasks: tasks.share(), out: to_inbox.share(), to_io: s.to_io.share() }) }
                         }
                     },
                     err(e) => s.lines.push(Entry.error("Can't generate the world, so its chunks are flat: {e}").on(gen_thread())),
@@ -3728,14 +3901,18 @@ impl ChunkJobs {
     /// says, as an eye of ender searches for a stronghold (D599) and `locate structure` (D600):
     /// `locate_later`'s, waited for, as vanilla's tick waits. Nothing's found where nothing
     /// generates.
-    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach) -> Nearest {
+    pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own Map<i64, KnownStarts>) -> Nearest {
         let more = reads_after(sought, reach)
-        var back = self.locate_later(sought, x, y, z, reach) else return Nearest.nothing()
+        var back = self.locate_later(sought, x, y, z, reach, known) else return Nearest.nothing()
         var found = back.wait() ?? Nearest.nothing()
-        // With the chunks vanilla's `locate` reads, which come after the answer (CAL-831).
+        // With the chunks vanilla's `locate` reads, which come after the answer (CAL-831), and
+        // what it read of their saved starts (CAL-1190).
         if more {
             if let after = back.wait() {
                 found.reads = after.reads
+                for s in after.scans {
+                    found.scans.push(s.copy())
+                }
             }
         }
         return found
@@ -3744,12 +3921,12 @@ impl ChunkJobs {
     /// Asks for the nearest of the structures `sought` is for, as `locate`, without waiting
     /// (D600): the generator's thread waits for the rings to be whole, then a worker searches,
     /// and what it finds comes to what's given back. None where there's no generator.
-    pub fn locate_later(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach) -> Receiver<Nearest>? {
+    pub fn locate_later(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own Map<i64, KnownStarts>) -> Receiver<Nearest>? {
         self.start()
         let held = self.to_gen.take() else return none
         var g = held
         let back = Receiver<Nearest>()
-        g.send(GenIn.Locate(LocateAsk { wanted: sought, x: x, y: y, z: z, reach: reach.copy(), reply: back.sender() }))
+        g.send(GenIn.Locate(LocateAsk { wanted: sought, x: x, y: y, z: z, reach: reach.copy(), known: known, reply: back.sender() }))
         self.to_gen = some(g)
         return some(back)
     }
@@ -3849,16 +4026,16 @@ impl ChunkJobs {
         self.regions_away += 1
     }
 
-    /// The `structures` compound saved in the chunk at `pos`, read on the server's thread as
-    /// `StructureCheck.tryLoadFromStorage` reads it, waiting for the IO thread as vanilla's
-    /// `read(...).join()` waits (CAL-451): none where it isn't saved, can't be read, or is being
-    /// saved, as a chunk the server let go of this run is, whose starts it kept.
-    pub fn saved_structures(mut self, pos: ChunkPos) -> Tag? {
+    /// What's saved of the chunk at `pos`'s starts, looked at on the server's thread as
+    /// `StructureCheck.tryLoadFromStorage` looks, waiting for the IO thread as vanilla's
+    /// `scanChunk(...).join()` waits, a chunk being saved once it's written, and upgraded here
+    /// (CAL-451, CAL-1190).
+    pub fn scan_starts(mut self, pos: ChunkPos) -> StartsScan {
         self.start()
-        var reply = Receiver<Tag?>()
+        var reply = Receiver<Scanned>()
         self.to_asks.send(Ask.Starts(pos, reply.sender()))
-        let got = reply.wait() else return none
-        return got
+        let got = reply.wait() else return StartsScan {}
+        return starts_scan(self.context, pos, got)
     }
 
     /// Asks for the chunk at `pos` read for a status before `FULL`, as a `Proto`, with its starts

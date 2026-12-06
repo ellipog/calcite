@@ -110,7 +110,7 @@ import storage.entities.{EntityChunk, logger as entity_logger, write_entities}
 import storage.problems.{Problems, Step}
 import storage.level.{LevelData, MINECART_IMPROVEMENTS, REDSTONE_EXPERIMENTS, Spawn}
 import storage.region.{Compression}
-import storage.regions.{ChunkRead, unpack_root}
+import storage.regions.{ChunkRead, StartsScan, unpack_root}
 import storage.players.{PlayerFiles, SavedPosition, saved_position}
 import storage.progress.{ProgressFiles}
 import storage.poi.{PoiFormat}
@@ -13068,8 +13068,8 @@ impl Network {
     // points of interest (CAL-450).
     fn record_starts(mut self) {
         for d in 0..self.levels.len() {
-            for (pos, structures) in self.levels[d].take_starts_read() {
-                self.link.starts_read(d, pos, structures.copy())
+            for (pos, scan) in self.levels[d].take_starts_read() {
+                self.link.starts_read(d, pos, scan.copy())
             }
             for chunks in self.levels[d].take_saved_pois_read() {
                 self.link.saved_pois_read(d, chunks)
@@ -13081,9 +13081,9 @@ impl Network {
     // it handled what it was handed last (CAL-451), and of the chunks saved with points of
     // interest (CAL-450).
     fn replay_starts(mut self) {
-        var by_level = List<List<(ChunkPos, Tag?)>>()
+        var by_level = List<List<(ChunkPos, StartsScan)>>()
         for _ in 0..self.levels.len() {
-            by_level.push(List<(ChunkPos, Tag?)>())
+            by_level.push(List<(ChunkPos, StartsScan)>())
         }
         var pois_by_level = List<List<List<(ChunkPos, Tag)>>>()
         for _ in 0..self.levels.len() {
@@ -13097,9 +13097,9 @@ impl Network {
                 self.link.diverged("the recording read the saved points of interest of dimension {d}, which the server doesn't have")
             }
         }
-        for (d, pos, structures) in starts {
+        for (d, pos, scan) in starts {
             if d < by_level.len() {
-                by_level[d].push((pos, structures.copy()))
+                by_level[d].push((pos, scan.copy()))
             } else {
                 self.link.diverged("the recording read chunk {pos.x}, {pos.z}'s saved structure starts of dimension {d}, which the server doesn't have")
             }
@@ -67871,7 +67871,9 @@ impl Network {
                 var items = ItemCodecs.new(r.copy())
                 items.set_language(self.lang.copy())
                 t.items = some(Shared(items))
-                t.loot = some(Shared(LootCodecs.new(r.copy())))
+                var loot = LootCodecs.new(r.copy())
+                loot.set_language(self.lang.copy())
+                t.loot = some(Shared(loot))
                 if let b = r.value.find_builtin(String("block")) {
                     let states = StateCodec.new(r.value.builtin[b])
                     let entities = self.block_entity_blocks(states)
@@ -80118,6 +80120,8 @@ impl Network {
                     match unsafe { r.wait_for(LOCATE_WAIT_NANOS) } {
                         some(found) => {
                             self.reads_later(a.dim, a.source.dim, a.biome, r)
+                            // What it looked at of chunks' saved starts (CAL-1190).
+                            self.levels[a.dim].took_scans(found.scans.copy())
                             got = some(found)
                         },
                         none => {
@@ -80168,6 +80172,7 @@ impl Network {
             match self.locate_reads[r].1.next() {
                 some(after) => {
                     let (d, _) = self.locate_reads.remove(r)
+                    self.levels[d].took_scans(after.scans.copy())
                     self.starts_read(d, after.reads)
                 },
                 none => r += 1,
@@ -80191,6 +80196,8 @@ impl Network {
                         let back = self.locating[i].reply.share()
                         let (d, from, biome) = (self.locating[i].dim, self.locating[i].source.dim, self.locating[i].biome)
                         self.reads_later(d, from, biome, back)
+                        // What it looked at of chunks' saved starts (CAL-1190).
+                        self.levels[d].took_scans(found.scans.copy())
                         got = found
                     },
                     none => {
@@ -94946,13 +94953,13 @@ impl Network {
     // The chunks `reads` a search in the level `d` read at `STRUCTURE_STARTS`, an eye of ender's
     // or a dolphin's, `findNearestMapStructure`'s `getStructureGeneratingAt`, read on the
     // server's thread in their order, `read_at` (CAL-526). Those searches take no reference, so
-    // a start `StructureCheck` knows already, its chunk come to `STRUCTURE_STARTS` this run,
-    // `starts_known`, or its region file saving its starts, read as `tryLoadFromStorage` reads
-    // them, `starts_stored`, is `START_PRESENT`, taken without a read.
+    // a start `StructureCheck` knows already, its chunk come to `STRUCTURE_STARTS` this run or
+    // its saved starts found, `starts_known`, is `START_PRESENT`, taken without a read. The search
+    // found those its region files save as it went, and read none of them (CAL-1190).
     fn starts_read(mut self, d: usize, reads: List<(i32, i32)>) {
         for (x, z) in reads {
             let c = ChunkPos { x: x, z: z }
-            if not self.levels[d].starts_known(c) and not self.levels[d].starts_stored(c) {
+            if not self.levels[d].starts_known(c) {
                 _ = self.read_at(d, c, STARTS_STATUS_LEVEL, true)
             }
         }
