@@ -192,6 +192,25 @@ pub struct EntityTooltip {
     pub name: Box<Component>?
 }
 
+/// What writes NBT a component holds that vanilla holds as objects of their own, which its JSON
+/// writes again with their own codecs over `JsonOps`: an item's components in `show_item`, and a
+/// dialog in `show_dialog`. So a `Codec.BOOL` comes out a JSON boolean, not the byte `NbtOps`
+/// keeps (CAL-1152).
+pub interface HeldJson {
+    /// Writes `tag` to `w`: an item's components where `components`, else a dialog.
+    fn write_held(self, w: mut JsonWriter, tag: Tag, components: bool)
+}
+
+/// NBT a component holds written as `NbtOps` converts it to JSON, a boolean as a number, where no
+/// codecs are at hand to say which numbers are booleans.
+pub struct AsNbt {}
+
+impl HeldJson for AsNbt {
+    fn write_held(self, w: mut JsonWriter, tag: Tag, components: bool) {
+        write_tag_json(mut w, tag)
+    }
+}
+
 impl Component {
     /// `text` as it is, vanilla's `Component.literal`.
     pub fn literal(text: String) -> Component {
@@ -260,23 +279,30 @@ impl Component {
 
     /// The component as vanilla's `ComponentSerialization.CODEC` writes it to JSON: plain text
     /// with no siblings or style as a bare string, and anything else as an object of its
-    /// contents' fields, then `extra`, then its style's.
+    /// contents' fields, then `extra`, then its style's. What it holds as NBT goes as `NbtOps`
+    /// converts it, `AsNbt`.
     pub fn write_json(self, w: mut JsonWriter) {
+        self.write_json_with(mut w, AsNbt {})
+    }
+
+    /// `write_json`, with an item's components and a dialog it holds written by `held`, as their
+    /// own codecs write them (CAL-1152).
+    pub fn write_json_with(self, w: mut JsonWriter, held: dyn HeldJson) {
         if let text = self.plain() {
             w.string(text)
             return
         }
         w.begin_object()
-        self.contents.write_json(mut w)
+        self.contents.write_json(mut w, held)
         if not self.extra.is_empty() {
             w.name("extra")
             w.begin_array()
             for e in self.extra {
-                e.write_json(mut w)
+                e.write_json_with(mut w, held)
             }
             w.end_array()
         }
-        self.style.write_json(mut w)
+        self.style.write_json(mut w, held)
         w.end_object()
     }
 
@@ -284,6 +310,13 @@ impl Component {
     pub fn to_json(self) -> String {
         var w = JsonWriter.new()
         self.write_json(mut w)
+        return w.into_string()
+    }
+
+    /// The component's JSON, as `write_json_with` writes it with `held` (CAL-1152).
+    pub fn to_json_with(self, held: dyn HeldJson) -> String {
+        var w = JsonWriter.new()
+        self.write_json_with(mut w, held)
         return w.into_string()
     }
 
@@ -546,7 +579,7 @@ impl Contents {
     }
 
     // The contents' fields, as their `MAP_CODEC`s write them to JSON, in their order.
-    fn write_json(self, w: mut JsonWriter) {
+    fn write_json(self, w: mut JsonWriter, held: dyn HeldJson) {
         match self {
             Contents.Text(t) => {
                 w.name("text")
@@ -563,7 +596,7 @@ impl Contents {
                     w.name("with")
                     w.begin_array()
                     for a in t.args {
-                        a.write_json(mut w)
+                        a.write_json(mut w, held)
                     }
                     w.end_array()
                 }
@@ -586,7 +619,7 @@ impl Contents {
                 w.string(s.pattern)
                 if let sep = s.separator {
                     w.name("separator")
-                    sep.value.write_json(mut w)
+                    sep.value.write_json_with(mut w, held)
                 }
             },
             Contents.Nbt(n) => {
@@ -602,7 +635,7 @@ impl Contents {
                 }
                 if let sep = n.separator {
                     w.name("separator")
-                    sep.value.write_json(mut w)
+                    sep.value.write_json_with(mut w, held)
                 }
                 match n.source {
                     DataSource.Entity(e) => {
@@ -640,7 +673,7 @@ impl Contents {
                 }
                 if let f = o.fallback {
                     w.name("fallback")
-                    f.value.write_json(mut w)
+                    f.value.write_json_with(mut w, held)
                 }
             },
         }
@@ -801,9 +834,9 @@ impl Argument {
 
     // The argument as `ARG_CODEC` writes it to JSON: a component's JSON, or the number or
     // boolean, as Gson writes its Java type.
-    fn write_json(self, w: mut JsonWriter) {
+    fn write_json(self, w: mut JsonWriter, held: dyn HeldJson) {
         match self {
-            Argument.Text(c) => c.write_json(mut w),
+            Argument.Text(c) => c.write_json_with(mut w, held),
             Argument.Number(t) => match t {
                 Tag.Byte(v) => w.i32(i32(v)),
                 Tag.Short(v) => w.i32(i32(v)),
@@ -917,7 +950,7 @@ impl Style {
     }
 
     // Its fields after a component's others, in `Style.Serializer.MAP_CODEC`'s order.
-    fn write_json(self, w: mut JsonWriter) {
+    fn write_json(self, w: mut JsonWriter, held: dyn HeldJson) {
         if let c = self.color {
             w.name("color")
             w.string(c.to_string())
@@ -933,11 +966,11 @@ impl Style {
         json_flag(mut w, "obfuscated", self.obfuscated)
         if let c = self.click_event {
             w.name("click_event")
-            c.write_json(mut w)
+            c.write_json(mut w, held)
         }
         if let h = self.hover_event {
             w.name("hover_event")
-            h.write_json(mut w)
+            h.write_json(mut w, held)
         }
         if let s = self.insertion {
             w.name("insertion")
@@ -1357,7 +1390,7 @@ impl ClickEvent {
     }
 
     // The event's JSON: its fields, then `action`, as the dispatch codec writes them.
-    fn write_json(self, w: mut JsonWriter) {
+    fn write_json(self, w: mut JsonWriter, held: dyn HeldJson) {
         w.begin_object()
         match self {
             ClickEvent.OpenUrl(url) => {
@@ -1374,7 +1407,7 @@ impl ClickEvent {
             },
             ClickEvent.ShowDialog(d) => {
                 w.name("dialog")
-                write_tag_json(mut w, d)
+                held.write_held(mut w, d, false)
             },
             ClickEvent.ChangePage(p) => {
                 w.name("page")
@@ -1472,12 +1505,12 @@ impl HoverEvent {
         })
     }
 
-    fn write_json(self, w: mut JsonWriter) {
+    fn write_json(self, w: mut JsonWriter, held: dyn HeldJson) {
         w.begin_object()
         match self {
             HoverEvent.ShowText(text) => {
                 w.name("value")
-                text.value.write_json(mut w)
+                text.value.write_json_with(mut w, held)
             },
             HoverEvent.ShowItem(item) => {
                 match item {
@@ -1486,7 +1519,11 @@ impl HoverEvent {
                             let k = String(key)
                             if m.contains(k) {
                                 w.name(k)
-                                write_tag_json(mut w, m[k])
+                                if key == "components" {
+                                    held.write_held(mut w, m[k], true)
+                                } else {
+                                    write_tag_json(mut w, m[k])
+                                }
                             }
                         }
                     },
@@ -1504,7 +1541,7 @@ impl HoverEvent {
                 w.end_array()
                 if let n = e.name {
                     w.name("name")
-                    n.value.write_json(mut w)
+                    n.value.write_json_with(mut w, held)
                 }
             },
         }
@@ -1940,8 +1977,9 @@ fn is_digit(b: u8) -> bool {
 
 /// Java's `toString` of the component `c`, `MutableComponent.toString`, as a log prints it
 /// (CAL-958): its contents', then its style and siblings in brackets where it has them. A
-/// translation's string argument is shown as the text component Calcite reads it as; a dialog
-/// and an item or entity in a hover show as their NBT.
+/// translation's argument that's plain text alone is shown as its text, as `ARG_CODEC` keeps it
+/// as the `String` `tryCollapseToString` gives (CAL-1152); a dialog and an item or entity in a
+/// hover show as their NBT.
 pub fn java_string(c: Component) -> String {
     var out = contents_string(c.contents)
     let styled = style_string(c.style)
@@ -1993,7 +2031,7 @@ fn contents_string(contents: Contents) -> String {
                     args.push_str(", ")
                 }
                 args.push_str(match t.args[i] {
-                    Argument.Text(a) => java_string(a),
+                    Argument.Text(a) => a.plain() ?? java_string(a),
                     Argument.Number(n) => number_string(n),
                     Argument.Bool(b) => if b { String("true") } else { String("false") },
                 })

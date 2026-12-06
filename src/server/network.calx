@@ -78,7 +78,7 @@ import server.handoff.{HandedPlayer, HandedServer, needs_configuring}
 import server.layout.{Layout, Placed}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, region_about, section_key}
 import server.link.{FileRead, InPass, Input, Link, Report}
-import server.functions.{Function, FunctionFiles, Unmade, instantiate, read_function, stamped}
+import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, WorkGate, gate_ack, gated}
 import server.log.{Entry, Look}
 import server.pregen.{Choice, Run, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
@@ -715,6 +715,10 @@ struct Player {
     // `signedMessageDecoder`; without a session their messages are unsigned. Then the
     // signatures their client keeps of the messages it was sent, as `messageSignatureCache`.
     session: ChatSession? = none
+    // Where a new session waits on their chat chain before it's theirs, `setChatSession`, the one
+    // others are still told of, `listed_before` (CAL-1152).
+    listing_waits: bool = false
+    listed_before: ChatSession? = none
     chain: Chain = Chain()
     signatures: SignatureCache = SignatureCache()
     // Their data as it was read as they joined, which their saves keep what Calcite doesn't know
@@ -2411,6 +2415,15 @@ enum Queued {
     /// place, of the old state's type and the new one's, -1 for none, `server.execute`'s
     /// (CAL-604).
     Poi(usize, BlockPos, i32, i32)
+    /// A chat message from the player on a connection, its signature and what it signs, as
+    /// `tryHandleChat` hands `handleChat`'s handler to the server, `server.execute`: unpacked,
+    /// filtered, then put on their chat chain (CAL-1152).
+    Chat(Conn, MessageSignature?, MessageBody)
+    /// A link of the chat chain of the player on a connection, `chatMessageChain.append`, which
+    /// runs as a task of its own after what's queued, `thenAcceptAsync(..., server)` from inside
+    /// a task, where what it waits on is ready: a chat message to broadcast, what a command says
+    /// with a message they signed, or their chat session to tell everyone of (CAL-1152).
+    Link(Conn, Then)
 }
 
 // Every command, and the entity types a selector may name (CAL-165).
@@ -2474,6 +2487,9 @@ enum Then {
     // What a command says as its source's, once its message is filtered,
     // `MessageArgument.resolveSignedMessage`.
     Command(Source, Outgoing, Said)
+    // A chat session, set as theirs and told everyone once what's before it on their chain is
+    // done, `resetPlayerChatState`; it waits on no filter (CAL-1152).
+    Session(ChatSession)
 }
 
 // Who a command's message goes to (CAL-506): everyone, as `say` and `me` broadcast it, with its
@@ -11277,7 +11293,9 @@ impl Network {
         self.levels[d].tnt_explodes = self.world.explosions.tnt_explodes
         self.levels[d].spread_vines = self.world.game_rules.flag("spread_vines")
         self.levels[d].spawn_wardens = self.world.game_rules.flag("spawn_wardens")
-        self.levels[d].set_env(Env { facts: facts, ctx: ctx, sky_light: self.world.dims[d].sky_light, gen_depth: self.world.dims[d].height })
+        // The server's language, which a jigsaw's state error is logged in and a sign's side is read
+        // in, `hasMessage` (CAL-1152).
+        self.levels[d].set_env(Env { facts: facts, ctx: ctx, sky_light: self.world.dims[d].sky_light, gen_depth: self.world.dims[d].height, lang: some(Shared(self.lang.copy())) })
     }
 
     // What the players of the level `d` heard since it was last sent, in the order it happened,
@@ -53239,6 +53257,7 @@ impl Network {
             filtering: con.information.text_filtering_enabled,
             // Them as a composter's `INTERACTING_ENTITY` (CAL-674).
             looted: if p.use_item_class(f.block(state)) == "ComposterBlock" { some(self.brief(con)) } else { none },
+            lang: shared.value.lang.copy(),
         }
         var handed = List<Handed>()
         var block_took = 0
@@ -66162,8 +66181,8 @@ impl Network {
     }
 
     // A chat message, as `handleChat`: what it says the player has seen is checked, then its
-    // characters, and whether the player shows chat, then the message is unpacked, signed or
-    // not. One that's taken goes to every player, and counts toward the sender's spam.
+    // characters, and whether the player shows chat, as it's read; then the rest is a task of the
+    // server's after what's queued, `server.execute`, `chat_task` (CAL-1152).
     fn chat(mut self, con: mut Connection, c: ServerboundChat) -> bool {
         let seen = match con.player.last_seen.apply_update(c.last_seen) {
             ok(s) => s,
@@ -66176,14 +66195,83 @@ impl Network {
             return stays
         }
         let body = MessageBody { content: c.message.copy(), time_stamp: c.time_stamp, salt: c.salt, last_seen: seen }
-        let message = self.unpack(mut con, c.signature, body) else return true
-        // With a text filter, it goes to the filter in the player's stream, then on their chat
-        // chain, broadcast and counted once it's filtered (CAL-506).
-        if self.filtering != none {
-            self.filter_then(con.conn, con.filter_key, [message.body.content.copy()], true, Then.Chat(message))
-            return true
+        self.queued.push_last(Queued.Chat(con.conn, c.signature.copy(), body))
+        return true
+    }
+
+    // `handleChat`'s handler, a task of the server's (CAL-1152): the message unpacked, signed or
+    // not. With a text filter, it goes to the filter in the player's stream, then on their chat
+    // chain, broadcast and counted once it's filtered (CAL-506). Without one, `filterTextPacket`'s
+    // answer is there at once, and refused where their connection no longer takes messages,
+    // `isAcceptingMessages`, so nothing goes on the chain; else the broadcast goes on it, a link
+    // that runs after what's queued, `chain_link`.
+    fn chat_task(mut self, conn: Conn, signature: MessageSignature?, body: MessageBody) {
+        if not self.owns(conn) {
+            return
         }
-        return self.chat_filtered(mut con, message)
+        let slot = conn.slot()
+        var con = self.connections[slot].take() else return
+        if let message = self.unpack(mut con, signature, body) {
+            if self.filtering != none {
+                self.filter_then(con.conn, con.filter_key, [message.body.content.copy()], true, Then.Chat(message))
+            } else if not con.closing and not con.gone {
+                self.queued.push_last(Queued.Link(con.conn, Then.Chat(message)))
+            }
+        }
+        self.connections[slot] = some(con)
+    }
+
+    // A link of the chat chain of the player on `conn`, run as a task of the server's
+    // (CAL-1152): nothing where their chain's closed, as taking them out of the world closes it,
+    // `removePlayerFromWorld`; else a chat message broadcast and counted, `broadcastChatMessage`,
+    // what a command says with a message they signed, or their chat session told everyone.
+    fn chain_link(mut self, conn: Conn, then: Then) {
+        if not self.owns(conn) {
+            return
+        }
+        let slot = conn.slot()
+        var con = self.connections[slot].take() else return
+        if not in_world(con) {
+            self.connections[slot] = some(con)
+            return
+        }
+        if let Then.Command(source, out, said) = then {
+            // Said with the player back among the others, as the command was run.
+            self.connections[slot] = some(con)
+            self.said(source, out, said)
+            return
+        }
+        self.sequences_to(con.player.dim)
+        self.playing_slot = some(slot)
+        var open = true
+        match then {
+            Then.Chat(m) => open = self.chat_filtered(mut con, m),
+            Then.Session(s) => self.tell_session(mut con, s),
+            _ => {},
+        }
+        self.playing_slot = none
+        if not open {
+            self.close(mut con)
+        }
+        self.connections[slot] = some(con)
+    }
+
+    // Whether a link of the chat chain of the player on `conn` waits: one queued, or one that
+    // waits on the text filter (CAL-1152).
+    fn chain_waits(self, conn: Conn) -> bool {
+        for q in self.queued {
+            if let Queued.Link(c, _) = q {
+                if c == conn {
+                    return true
+                }
+            }
+        }
+        for p in self.pending_filtered {
+            if p.chained and p.conn == conn {
+                return true
+            }
+        }
+        return false
     }
 
     // A chat message once it's filtered, `broadcastChatMessage`: to every player, then counted
@@ -66302,6 +66390,12 @@ impl Network {
                 i += 1
                 continue
             }
+            // A link that waits on no filter, a chat session's, is ready once it's its turn
+            // (CAL-1152).
+            if self.pending_filtered[i].job == 0 {
+                ready.push((self.pending_filtered.remove(i), List<FilteredText>()))
+                continue
+            }
             match f.take(self.pending_filtered[i].job) {
                 some(results) => ready.push((self.pending_filtered.remove(i), results)),
                 none => {
@@ -66323,6 +66417,12 @@ impl Network {
     // listener no longer accepts messages, `isAcceptingMessages`.
     fn filtered_in(mut self, p: Pending, results: List<FilteredText>) {
         if not self.owns(p.conn) {
+            return
+        }
+        // A chat session's link, which only a closed chain stops (CAL-1152).
+        if let Then.Session(_) = p.then {
+            self.chain_link(p.conn, p.then.copy())
+            self.flush()
             return
         }
         let slot = p.conn.slot()
@@ -66357,6 +66457,7 @@ impl Network {
             Then.Sign(s) => self.update_sign_text(mut con, s, results),
             Then.Book(b) => edit_book(mut con, b, results),
             Then.Command(_, _, _) => {},
+            Then.Session(_) => {},
         }
         self.playing_slot = none
         if not open {
@@ -66372,9 +66473,6 @@ impl Network {
     // says with it waits its turn on the chat chain of the player who sent it. Whether it waits;
     // where there's no filter, or the message is disguised, it's said at once.
     fn filter_command(mut self, source: Source, out: Outgoing, said: Said) -> bool {
-        if self.filtering == none {
-            return false
-        }
         let Outgoing.Player(m, _) = out else return false
         var signer: (Conn, u64)? = none
         for c in self.connections {
@@ -66388,6 +66486,13 @@ impl Network {
         }
         // The chain of a player who's gone is closed: nothing's said.
         let (conn, key) = signer else return true
+        // Without a filter, `filterPlainText`'s answer is there at once, and what the command says
+        // goes on the chain all the same, a link that runs after what's queued, as the command
+        // runs in a task (CAL-1152).
+        if self.filtering == none {
+            self.queued.push_last(Queued.Link(conn, Then.Command(source, out.copy(), said.copy())))
+            return true
+        }
         var texts = List<String>()
         if m.signature != none and self.source_player_id(source) == some(m.sender) {
             texts.push(m.body.content.copy())
@@ -66762,6 +66867,8 @@ impl Network {
                         self.send_level_events(d)
                     }
                 },
+                Queued.Chat(conn, signature, body) => self.chat_task(conn, signature, body),
+                Queued.Link(conn, then) => self.chain_link(conn, then),
             }
         }
         if commands and not self.in_tick_now() and self.pass_allowed() {
@@ -82685,11 +82792,18 @@ impl Network {
     // score as its number format shows it; a translation's arguments each; then its siblings,
     // each, and its style over what that made, the text it shows when pointed at resolved too;
     // NBT's to what its path finds, `nbt_text`; an object's fallback (CAL-874). A resolution
-    // begins at depth 0, its count of NBT resolved from none.
+    // begins at depth 0, its count of NBT resolved from none, as each `ResolutionContext` has its
+    // own count; `resolve_at` resolves in one already begun.
     fn resolve_text(mut self, source: Source, c: Component, entity: Picked?, depth: i32) -> Component ! Failure {
         if depth == 0 {
             self.resolved_nbt = 0
         }
+        return try self.resolve_at(source, c, entity, depth)
+    }
+
+    // `resolve_text` in the resolution going on, its count of NBT resolved kept, as one
+    // `ResolutionContext` resolves each page of a book, `resolveForItem` (CAL-1152).
+    fn resolve_at(mut self, source: Source, c: Component, entity: Picked?, depth: i32) -> Component ! Failure {
         if depth > 100 {
             return c.copy()
         }
@@ -82744,9 +82858,9 @@ impl Network {
     // `getData`: each entity its selector picks, as `getEntityTagToCompare` gives it; the block
     // entity at the place, where it's loaded and there's one, as it saves; or the storage's
     // compound. Each is shown as `TextComponentTagVisitor` shows it, plainly where `plain`; or,
-    // where `interpret`, read as a text component and resolved, those that don't read left out,
-    // each logged, `Failed to parse component`; nothing past 65536 resolved in one resolution
-    // (CAL-874).
+    // where `interpret`, read and resolved, `interpreted`, those that don't read or resolve left
+    // out alone, each logged, `Failed to parse component`, with why (CAL-1152); nothing past 65536
+    // resolved in one resolution (CAL-874).
     // They're joined by the separator, resolved, or `, `, appended to the first, which is empty
     // where there are none.
     fn nbt_text(mut self, source: Source, n: NbtText, entity: Picked?, depth: i32) -> Component ! Failure {
@@ -82800,9 +82914,9 @@ impl Network {
         var shown = List<Component>()
         for t in found {
             if n.interpret {
-                match Component.from_nbt(t.copy()) {
-                    ok(c) => shown.push(try self.resolve_text(source, c, entity, depth + 1)),
-                    err(_) => self.logs.push(Entry.warn("Failed to parse component: {t.to_snbt()}")),
+                match self.interpreted(source, t.copy(), entity, depth + 1) {
+                    ok(c) => shown.push(c),
+                    err(why) => self.logs.push(Entry.warn("Failed to parse component: {t.to_snbt()}\n{why}")),
                 }
             } else if n.plain {
                 shown.push(pretty_plain_nbt(t.copy()))
@@ -82819,6 +82933,39 @@ impl Network {
             out.extra.push(shown[i].copy())
         }
         return out
+    }
+
+    // An element `NbtContents.resolve` interprets, `t`, at `depth` (CAL-1152): read with the
+    // server's registries, `ComponentSerialization.CODEC.parse(...).getOrThrow()`, which checks
+    // what it reads as `/tellraw`'s argument is checked, `text_component_or_thrown`, then
+    // resolved, `ComponentUtils.resolve`, in the resolution going on. Where either throws, the
+    // exception as Java's `toString` gives it, for the warning: a resolution's failure as its
+    // `CommandSyntaxException`, its message and where, or, for one that isn't, its message.
+    fn interpreted(mut self, source: Source, t: Tag, entity: Picked?, depth: i32) -> Component ! String {
+        var c = Component.empty()
+        match self.shared_items() {
+            some(items) => c = try items.value.text_component_or_thrown(t),
+            // Only a server with no registries has no codecs.
+            none => {
+                match Component.from_nbt(t) {
+                    ok(given) => c = given,
+                    err(e) => fail "java.lang.IllegalStateException: {e}",
+                }
+            },
+        }
+        return match self.resolve_at(source, c, entity, depth) {
+            ok(r) => r,
+            err(f) => {
+                if f.thrown {
+                    let message = match f.message.style.hover_event {
+                        some(HoverEvent.ShowText(text)) => text.value.get_string(self.lang),
+                        _ => f.message.get_string(self.lang),
+                    }
+                    fail message
+                }
+                fail "com.mojang.brigadier.exceptions.CommandSyntaxException: {exception_message(f, self.lang)}"
+            },
+        }
     }
 
     // `ScoreContents.resolve`: the holder its name names, the one entity a selector there
@@ -83775,8 +83922,10 @@ impl Network {
     // A chat session, as `handleChatSessionUpdate`: one with the key the player has is nothing
     // new, and one whose key expires before theirs ends the connection. Otherwise its key is to
     // be signed by the services for the player, or the connection ends; then the player's
-    // messages are checked on its chain, from its start, and everyone is told of it, as
-    // `resetPlayerChatState` does. Without the services' keys, it's ignored.
+    // messages are checked on its chain, from its start, and it's theirs and everyone is told of
+    // it on their chat chain, as `resetPlayerChatState` does: at once, as `processQueuedPackets`
+    // runs outside a task, where nothing waits on the chain, else after what does (CAL-1152).
+    // Without the services' keys, it's ignored.
     fn chat_session_update(mut self, con: mut Connection, session: ChatSession) -> bool {
         var older = false
         if let old = con.player.session {
@@ -83801,13 +83950,41 @@ impl Network {
             self.disconnect(mut con, reason)
             return false
         }
+        let before = con.player.session.copy()
         con.player.session = some(session.copy())
         con.player.chain = Chain.start()
-        let started = PlayerEntry { id: id, chat_session: live_session(con, self.clock.unix_ms) }
+        if self.chain_waits(con.conn) {
+            if not con.player.listing_waits {
+                con.player.listing_waits = true
+                con.player.listed_before = before
+            }
+            if self.filtering != none {
+                self.pending_filtered.push(Pending { job: 0, conn: con.conn, chained: true, then: Then.Session(session.copy()) })
+            } else {
+                self.queued.push_last(Queued.Link(con.conn, Then.Session(session.copy())))
+            }
+            return true
+        }
+        self.tell_session(mut con, session)
+        return true
+    }
+
+    // The link of the chat chain that makes `session` the player's, `setChatSession`, and tells
+    // everyone of it, them too, `INITIALIZE_CHAT` (CAL-1152). Where a later session waits behind
+    // it, that one's still to come, and others are told of this one meanwhile.
+    fn tell_session(mut self, con: mut Connection, session: ChatSession) {
+        if con.player.session == some(session.copy()) {
+            con.player.listing_waits = false
+            con.player.listed_before = none
+        } else {
+            con.player.listed_before = some(session.copy())
+        }
+        // `getChatSession`: none once it's expired.
+        let told: ChatSession? = if session.expires_at >= self.clock.unix_ms { some(session.copy()) } else { none }
+        let started = PlayerEntry { id: player_id(con), chat_session: told }
         let packet = encode_play(ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: INITIALIZE_CHAT, entries: [started] } })
         self.broadcast(packet.copy())
         self.send_bytes(mut con, packet)
-        return true
     }
 
     // The services' keys that sign players' chat keys, once they're fetched, as
@@ -88520,8 +88697,10 @@ impl Network {
     // then its filtered, where it has one, `Filterable.resolve`, `resolved_page`; where one comes
     // out too large, the content only marked resolved, `markResolved`, and the pages after it
     // not tried; else its pages those resolved, as `{raw, filtered}`, and it resolved. With it,
-    // whether it was resolved in full, as `resolveForItem` says.
+    // whether it was resolved in full, as `resolveForItem` says. Its pages are resolved in the
+    // one context, so its 65536 NBT components are counted across them all (CAL-1152).
     fn resolved_book(mut self, source: Source, content: JavaHashMap<String, Tag>) -> (Tag, bool) {
+        self.resolved_nbt = 0
         var marked = content.copy()
         marked.insert(String("resolved"), Tag.Byte(1i8))
         if not content.contains("pages") {
@@ -88555,16 +88734,22 @@ impl Network {
     }
 
     // `WrittenBookContent.resolvePage`'s text `page` for `source` (CAL-495): resolved,
-    // `ComponentUtils.resolve`; none where its JSON then comes to more than 32767 characters,
-    // `isPageTooLarge`; as it was where resolving it fails.
+    // `ComponentUtils.resolve`, in the book's resolution, `resolve_at`; none where its JSON then
+    // comes to more than 32767 characters, `isPageTooLarge`, an item's components and a dialog
+    // in it written with their codecs (CAL-1152); as it was where resolving it fails.
     fn resolved_page(mut self, source: Source, page: Tag) -> Tag? {
         let c = match Component.from_nbt(page.copy()) {
             ok(c) => c,
             err(_) => return some(page.copy()),
         }
-        match self.resolve_for_source(source, c.copy()) {
+        let star = source_picked(source)
+        match self.resolve_at(source, c.copy(), star, 0) {
             ok(r) => {
-                if r.to_json().utf16_len() > 32767 {
+                let json = match self.shared_items() {
+                    some(items) => r.to_json_with(items.value),
+                    none => r.to_json(),
+                }
+                if json.utf16_len() > 32767 {
                     return none
                 }
                 return some(r.to_nbt())
@@ -98411,9 +98596,10 @@ fn entry(con: Connection, mode: GameType, now: i64) -> PlayerEntry? {
 }
 
 // The player's chat session, unless its key has expired as of `now`, as `getChatSession` gives
-// it.
+// it: the one before where a new one waits on their chat chain (CAL-1152).
 fn live_session(con: Connection, now: i64) -> ChatSession? {
-    if let s = con.player.session {
+    let told = if con.player.listing_waits { con.player.listed_before.copy() } else { con.player.session.copy() }
+    if let s = told {
         if s.expires_at >= now {
             return some(s.copy())
         }

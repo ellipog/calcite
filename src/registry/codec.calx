@@ -10,6 +10,7 @@
 /// can hold itself, as a text component holds others.
 module registry.codec
 
+import chat.component.{HeldJson}
 import chat.language.{Language}
 import hash.ops.{hash_bool, hash_list, hash_map, hash_string, hash_tag}
 import json.gson.{JsonWriter, int_value, long_value}
@@ -361,6 +362,27 @@ pub struct Codecs {
     /// has none, as `Commands.createValidationContext`'s lookups give `HolderSet.emptyNamed`
     /// (CAL-367, CAL-521).
     pub every_tag: bool = false
+    /// The registries the codecs read against, where they're the item codecs', which a text
+    /// component's JSON written inside a codec, `flatRestrictedCodec`'s, writes an item's
+    /// components and a dialog with, `RegistryOps.withParent(JsonOps.INSTANCE)` (CAL-1152).
+    pub registries: Shared<Registries>? = none
+}
+
+/// An item's components and a dialog in a text component's JSON written as their codecs write
+/// them with `JsonOps`, `DataComponentPatch.CODEC` and `Dialog.CODEC`, so their booleans are JSON
+/// booleans; as `NbtOps` converts them where the codecs have no registries or neither codec
+/// (CAL-1152).
+impl HeldJson for Codecs {
+    fn write_held(self, w: mut JsonWriter, tag: Tag, components: bool) {
+        let name = if components { String("component patch") } else { String("dialog") }
+        if let r = self.registries {
+            if let at = self.find(name) {
+                self.write_json(at, tag, r.value, mut w)
+                return
+            }
+        }
+        w.tree(tag.to_json())
+    }
 }
 
 /// Where a reference to an entry of a reloadable registry being read goes in `Refs`: this, past
@@ -1578,6 +1600,194 @@ impl Codecs {
     fn reads(self, at: usize, value: Tag, r: Registries) -> bool {
         var refs = Refs.new()
         return self.read(at, value.to_typed_json(), r, mut refs).is_ok()
+    }
+
+    /// `value`, as the codec at `at` writes it to NBT, written to `w` as the codec writes it with
+    /// `JsonOps`, as vanilla writes an item's components or a dialog in a text component's JSON
+    /// again from what it read (CAL-1152). Each part goes by the codec's own type, as `hash` reads
+    /// it, so a `Codec.BOOL`'s byte is a JSON boolean; what the codec doesn't type, a codec written
+    /// out by hand or a value that isn't the shape its codec writes, goes as `NbtOps` converts it,
+    /// `Tag.to_json`. A compound keeps its order, without what only Calcite's memory holds. The
+    /// codecs must be reading NBT, as for `hash`.
+    pub fn write_json(self, at: usize, value: Tag, r: Registries, w: mut JsonWriter) {
+        match self.all[at] {
+            Codec.Bool => {
+                if let Tag.Byte(v) = value {
+                    w.bool(v != 0)
+                    return
+                }
+            },
+            Codec.ListOf(many) => {
+                if let items = elements(value) {
+                    w.begin_array()
+                    for item in items {
+                        self.write_json(many.of, item, r, mut w)
+                    }
+                    w.end_array()
+                    return
+                }
+            },
+            Codec.Record(_) => {
+                self.write_fields(at, value, r, mut w)
+                return
+            },
+            Codec.Dispatch(_) => {
+                self.write_fields(at, value, r, mut w)
+                return
+            },
+            Codec.Matcher(_) => {
+                self.write_fields(at, value, r, mut w)
+                return
+            },
+            Codec.Either(first, second) => {
+                if self.reads(first, value, r) {
+                    self.write_json(first, value, r, mut w)
+                } else {
+                    self.write_json(second, value, r, mut w)
+                }
+                return
+            },
+            Codec.Xor(first, second) => {
+                if self.reads(first, value, r) {
+                    self.write_json(first, value, r, mut w)
+                } else {
+                    self.write_json(second, value, r, mut w)
+                }
+                return
+            },
+            Codec.Compact(of) => {
+                if let items = elements(value) {
+                    var all_read = true
+                    for item in items {
+                        if not self.reads(of, item, r) {
+                            all_read = false
+                            break
+                        }
+                    }
+                    if all_read {
+                        w.begin_array()
+                        for item in items {
+                            self.write_json(of, item, r, mut w)
+                        }
+                        w.end_array()
+                        return
+                    }
+                }
+                self.write_json(of, value, r, mut w)
+                return
+            },
+            Codec.Holder(h) => {
+                self.write_holder(h, value, r, mut w)
+                return
+            },
+            Codec.Holders(h) => {
+                if let items = elements(value) {
+                    w.begin_array()
+                    for item in items {
+                        self.write_holder(h, item, r, mut w)
+                    }
+                    w.end_array()
+                } else {
+                    self.write_holder(h, value, r, mut w)
+                }
+                return
+            },
+            Codec.Dispatched(d) => {
+                if let Tag.Compound(m) = value {
+                    w.begin_object()
+                    for (k, v) in m {
+                        if is_hidden(k, v) {
+                            continue
+                        }
+                        var picked = d.keyed
+                        for (name, of) in d.values {
+                            if name == k {
+                                picked = some(of)
+                                break
+                            }
+                        }
+                        w.name(k)
+                        match picked {
+                            some(of) => self.write_json(of, v, r, mut w),
+                            none => w.tree(v.to_json()),
+                        }
+                    }
+                    w.end_object()
+                    return
+                }
+            },
+            Codec.MapOf(mo) => {
+                if let Tag.Compound(m) = value {
+                    w.begin_object()
+                    for (k, v) in m {
+                        if is_hidden(k, v) {
+                            continue
+                        }
+                        w.name(k)
+                        self.write_json(mo.value, v, r, mut w)
+                    }
+                    w.end_object()
+                    return
+                }
+            },
+            Codec.Then(t) => {
+                self.write_json(t.of, value, r, mut w)
+                return
+            },
+            Codec.Promote(of, _) => {
+                self.write_json(of, value, r, mut w)
+                return
+            },
+            Codec.Late(name) => {
+                if let place = self.find(name) {
+                    self.write_json(place, value, r, mut w)
+                    return
+                }
+            },
+            Codec.Nested(_) => {
+                if let place = self.nested_record(at) {
+                    self.write_json(place, value, r, mut w)
+                    return
+                }
+            },
+            _ => {},
+        }
+        w.tree(value.to_json())
+    }
+
+    // A record's fields, or a dispatched kind's, as an object: each value written with its
+    // field's codec, in the compound's order, but what only Calcite's memory holds.
+    fn write_fields(self, at: usize, value: Tag, r: Registries, w: mut JsonWriter) {
+        let Tag.Compound(m) = value else {
+            w.tree(value.to_json())
+            return
+        }
+        w.begin_object()
+        for (k, v) in m {
+            if is_hidden(k, v) {
+                continue
+            }
+            w.name(k)
+            match self.field_codec(at, k, m) {
+                some(of) => self.write_json(of, v, r, mut w),
+                none => w.tree(v.to_json()),
+            }
+        }
+        w.end_object()
+    }
+
+    // A registry's entry: its ID, a string, or the entry in full, with its own codec.
+    fn write_holder(self, h: HolderCodec, value: Tag, r: Registries, w: mut JsonWriter) {
+        match value {
+            Tag.Str(_) => {},
+            _ => {
+                if let inline = h.inline {
+                    self.write_json(inline, value, r, mut w)
+                    return
+                }
+            },
+        }
+        w.tree(value.to_json())
     }
 }
 
