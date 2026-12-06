@@ -209,6 +209,98 @@ pub fn check_loot(reloadable: List<Registry>) -> LootCheck {
     return LootCheck { problems: out, overflowed: false }
 }
 
+/// `ServerAdvancementManager.validate` of each advancement of `reloadable`'s `advancement`
+/// registry, in its order, as `apply` validates them once the loot data's loaded (CAL-1097): each
+/// criterion's trigger instance's `validate`, at the path of the criterion's name,
+/// `RootFieldPathElement`, its own `ValidationContextSource`: its player's condition, then each
+/// condition its trigger reads of what's around it, in the context the trigger gives it, its
+/// `entityContext`, `advancement_entity`, or `advancement_location` or `block_use`; one named by
+/// its ID entered, as the loot data's are, and one in a list checked where it is. Each advancement
+/// with problems, by its ID, with the collector's report, which vanilla warns of; it loads anyway.
+pub fn check_advancements(reloadable: List<Registry>) -> List<(String, String)> {
+    let data = Shared(LootData.of(reloadable))
+    var out = List<(String, String)>()
+    for r in reloadable {
+        if r.name.namespace != "minecraft" or r.name.path != "advancement" {
+            continue
+        }
+        for i in 0..r.entries.len() {
+            if i >= r.contents.len() {
+                break
+            }
+            var pos: usize = 0
+            var accounter = Accounter.unlimited()
+            let value = match read_any(r.contents[i], mut pos, mut accounter) {
+                ok(t) => t,
+                err(_) => continue,
+            }
+            if let report = advancement_report(data, value) {
+                out.push((r.entries[i].to_string(), report))
+            }
+        }
+    }
+    return out
+}
+
+/// `Advancement.validate` of the advancement `value`, as its codec writes it, with the loot data
+/// of `reloadable` (CAL-1097): the collector's report, or none where there's nothing wrong.
+pub fn check_advancement(value: Tag, reloadable: List<Registry>) -> String? {
+    return advancement_report(Shared(LootData.of(reloadable)), value)
+}
+
+// `Advancement.validate` of `value`, each criterion from its root, against `data`.
+fn advancement_report(data: Shared<LootData>, value: Tag) -> String? {
+    var k = Checker { allowed: List<String>(), problems: List<(String, String, bool)>(), data: some(data.copy()) }
+    if let Tag.Compound(criteria) = member(value, "criteria") ?? Tag.End {
+        for (name, criterion) in criteria {
+            k.criterion(name, criterion)
+        }
+    }
+    if k.problems.is_empty() {
+        return none
+    }
+    return some(k.report_text())
+}
+
+// What a trigger's instance's `validate` checks of its conditions, each by its field, the
+// `LootContextParamSets` it's checked in and whether it's a list: its player's,
+// `SimpleInstance.validate`, then its own, in the order its `validate` checks them (CAL-1097).
+fn trigger_conditions(trigger: String) -> List<(str, str, bool)> {
+    if trigger == "minecraft:impossible" {
+        return []
+    }
+    var out: List<(str, str, bool)> = [("player", "advancement_entity", false)]
+    let t = trigger.trim_prefix("minecraft:")
+    if t == "channeled_lightning" or t == "killed_by_arrow" {
+        out.push(("victims", "advancement_entity", true))
+    } else if t == "cured_zombie_villager" {
+        out.push(("zombie", "advancement_entity", false))
+        out.push(("villager", "advancement_entity", false))
+    } else if t == "any_block_use" or t == "placed_block" or t == "item_used_on_block" or t == "allay_drop_item_on_block" {
+        out.push(("location", "advancement_location", false))
+    } else if t == "default_block_use" {
+        out.push(("location", "block_use", false))
+    } else if t == "bred_animals" {
+        out.push(("parent", "advancement_entity", false))
+        out.push(("partner", "advancement_entity", false))
+        out.push(("child", "advancement_entity", false))
+    } else if t == "lightning_strike" {
+        out.push(("lightning", "advancement_entity", false))
+        out.push(("bystander", "advancement_entity", false))
+    } else if t == "effects_changed" {
+        out.push(("source", "advancement_entity", false))
+    } else if t == "target_hit" {
+        out.push(("projectile", "advancement_entity", false))
+    } else if t == "villager_trade" {
+        out.push(("villager", "advancement_entity", false))
+    } else if t == "fall_after_explosion" {
+        out.push(("cause", "advancement_entity", false))
+    } else if t == "player_killed_entity" or t == "entity_killed_player" or t == "kill_mob_near_sculk_catalyst" or t == "player_hurt_entity" or t == "player_interacted_with_entity" or t == "player_sheared_equipment" or t == "thrown_item_picked_up_by_entity" or t == "thrown_item_picked_up_by_player" or t == "fishing_rod_hooked" or t == "tame_animal" or t == "summoned_entity" {
+        out.push(("entity", "advancement_entity", false))
+    }
+    return out
+}
+
 // The loot registries, in `LootDataType.values()`' order, by their paths in `minecraft:`.
 const KIND_COUNT: usize = 6
 
@@ -483,6 +575,28 @@ impl Checker {
     // A condition holder, `LootItemCondition.CODEC`'s.
     fn condition(mut self, c: Tag, path: String) {
         self.element(PREDICATE, c, path)
+    }
+
+    // An advancement's criterion `name`, as `Advancement.validate` checks it (CAL-1097): its
+    // trigger instance's conditions, `trigger_conditions`, each from its root, in its context.
+    fn criterion(mut self, name: String, criterion: Tag) {
+        let Tag.Str(trigger) = member(criterion, "trigger") ?? Tag.End else return
+        let conditions = member(criterion, "conditions") ?? Tag.Compound(JavaHashMap<String, Tag>())
+        for (field, set, list) in trigger_conditions(trigger) {
+            let t = member(conditions, field) else continue
+            self.allowed = allowed_in(String(set))
+            self.entered.clear()
+            if list {
+                // `validateHolder` of a list: each element's value where it is.
+                if let Tag.List(items) = t {
+                    for i in 0..items.len() {
+                        self.element_direct(PREDICATE, items[i], "{name}.{field}[{i}]")
+                    }
+                }
+            } else {
+                self.condition(t, "{name}.{field}")
+            }
+        }
     }
 
     // A condition's `validate`: the parameters it uses, then what it holds.
