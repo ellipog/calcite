@@ -8,10 +8,12 @@ module server.users
 import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
 import json.gson.{compact}
-import json.tree.{Json, Member, parse}
-import server.access.{Named, list_date, parse_date, string_of, user}
+import json.strict.{lenient_value}
+import json.tree.{Json, Member, get}
+import server.access.{Named, json_string, list_date, parse_date, user}
 import server.log.{Entry}
 import std.fs.{is_file, read, write}
+import std.text.utf8.{decode_lossy}
 import std.time.{DateTime, Timestamp, days_in_month}
 
 // How many players are written back, `GAMEPROFILES_MRU_LIMIT`.
@@ -48,11 +50,16 @@ impl UserCache {
         return UserCache { known: List<Known>(), by_name: Map<String, usize>(), by_id: Map<String, usize>(), operations: 0, offline: true, file: String(), saves: false, stale: false }
     }
 
-    /// The players in the file `file`, with a warning in `lines` where it can't be read, as
-    /// vanilla's `load` reads them: each object with a UUID, a name and `expiresOn`, a date that
-    /// parses, else passed over, with a warning for the date. They're added from the last to
-    /// the first, so the first is the one used most recently.
-    pub fn load(file: String, lines: mut List<Entry>) -> UserCache {
+    /// The players in the file `file`, as vanilla's `load` reads them (CAL-1173): its text as
+    /// `Files.newReader` reads UTF-8, a U+FFFD for each piece that isn't, through Gson's `fromJson`
+    /// to a `JsonArray`, leniently; none if it isn't there or has no value in it, and none with a
+    /// warning, `Failed to load profile cache`, where it can't be read or isn't a list, the
+    /// `IOException` and `JsonParseException` `load` catches. Then each object with a UUID, a name
+    /// and `expiresOn`, a date that parses, else passed over, with a warning for the date. A UUID,
+    /// name or date whose `getAsString` throws, as a null, an object or an array of other than one
+    /// element does, fails with what it throws, which `load` doesn't catch, so the server doesn't
+    /// start. They're added from the last to the first, so the first is the one used most recently.
+    pub fn load(file: String, lines: mut List<Entry>) -> UserCache ! String {
         var cache = UserCache.empty()
         cache.file = file.copy()
         if not is_file(file) {
@@ -65,39 +72,28 @@ impl UserCache {
                 return cache
             },
         }
-        let text = String.from_utf8(bytes) else {
-            lines.push(Entry.warn("Failed to load profile cache {file}"))
-            return cache
+        let values = match lenient_value(decode_lossy(bytes, 0, bytes.len())) {
+            ok(some(Json.Array(v))) => v,
+            ok(none) => return cache,
+            // Gson's `JsonArray` cast of anything else, `JsonSyntaxException`, and what its reader
+            // throws.
+            _ => {
+                lines.push(Entry.warn("Failed to load profile cache {file}"))
+                return cache
+            },
         }
         var read_in = List<(Named, i64)>()
-        match parse(text) {
-            some(Json.Array(values)) => {
-                for v in values {
-                    match v {
-                        Json.Object(o) => {
-                            let named = match user(o) {
-                                ok(some(n)) => n,
-                                ok(none) => continue,
-                                err(_) => continue,
-                            }
-                            let date = string_of(o, "expiresOn") else continue
-                            if let at = parse_date(date) {
-                                read_in.push((named, at))
-                            } else {
-                                lines.push(Entry.warn("Failed to parse date {date}"))
-                            }
-                        },
-                        _ => {},
-                    }
-                }
-            },
-            some(Json.Null) => {},
-            _ => {
-                // Gson reads an empty file as no list at all.
-                if not text.trim().is_empty() {
-                    lines.push(Entry.warn("Failed to load profile cache {file}"))
-                }
-            },
+        for v in values {
+            let Json.Object(o) = v else continue
+            let found = try user(o)
+            let named = found else continue
+            let expires = get(o, String("expiresOn")) else continue
+            let date = try json_string(expires)
+            if let at = parse_date(date) {
+                read_in.push((named, at))
+            } else {
+                lines.push(Entry.warn("Failed to parse date {date}"))
+            }
         }
         var i = read_in.len()
         while i > 0 {
