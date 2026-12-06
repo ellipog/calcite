@@ -115,7 +115,7 @@ import storage.progress.{ProgressFiles}
 import storage.rescue.{JournalSetup, recover, rescue_folder}
 import storage.saved.{SavedFiles, dimension_folder}
 import storage.symlinks.{AllowList, read_allow_list}
-import storage.world.{WorldFolder, exception as fs_exception, file_date, join}
+import storage.world.{WorldFolder, exception as fs_exception, file_date, join, level_path}
 import storage.upgrade.{UpgradeDimension, force_upgrade}
 import storage.region.{Compression}
 import server.chunk_jobs.{IoReport}
@@ -126,7 +126,7 @@ import world.clocks.{Clocks, saved_id as clocks_id}
 import world.damage.{DamageRules}
 import world.explosion.{ExplosionRules}
 import world.flat.{SURFACE_Y}
-import world.modes.{Difficulty}
+import world.modes.{Difficulty, GameType}
 import world.pos.{BlockPos}
 import world.random_sequences.{RandomSequences, saved_id as sequences_id}
 import world.boss_bars.{BossBars, saved_id as boss_bars_id}
@@ -1844,7 +1844,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     if safe {
         out.log("ServerMain", Level.Warn, "Safe mode active, only vanilla datapack will be loaded")
     }
-    let world_path = if level_id.is_empty() { universe.copy() } else { join(universe.copy(), level_id.copy()) }
+    // The world's folder as `getLevelPath` resolves it, an absolute one as it's given (CAL-1211).
+    let world_path = match level_path(universe, level_id) {
+        ok(p) => p,
+        err(message) => {
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
+            return
+        },
+    }
     var picks = DataPacks { enabled: ["vanilla"], disabled: [] }
     var flags = VANILLA_FEATURES
     var init = true
@@ -1933,8 +1940,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // `WorldDataConfiguration.DEFAULT`, whatever packs the server loaded: `DataPackConfig.DEFAULT`
         // and `FeatureFlags.DEFAULT_FLAGS` themselves, which `lenientOptionalFieldOf` leaves out of
         // level.dat (CAL-536).
+        // Its game type and difficulty are `DEMO_SETTINGS`' too, survival and normal, until the
+        // server sets them from server.properties.
         let name = if demo { String("Demo World") } else { props.level_name.copy() }
-        var data = LevelData.new_world(name.copy(), props.gamemode, props.difficulty, props.hardcore and not demo, boot.selected.copy(), boot.features)
+        let game_type = if demo { GameType.Survival } else { props.gamemode }
+        let difficulty = if demo { Difficulty.Normal } else { props.difficulty }
+        var data = LevelData.new_world(name.copy(), game_type, difficulty, props.hardcore and not demo, boot.selected.copy(), boot.features)
         if demo {
             data.packs = none
             data.features = VANILLA_FEATURES
@@ -1942,6 +1953,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         picked = some(data)
         level_name = name
     }
+    // What `Main` writes to `level.dat` before the server starts, as it's loaded or made.
+    let loaded_data = picked.copy()
     // The difficulty is server.properties', as `forceDifficulty` sets it as the server starts,
     // and a hardcore world's is hard.
     if let kept = picked.take() {
@@ -2037,6 +2050,21 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                 dims.push(dim)
             }
             force_upgrade(dims, options.has("eraseCache"), options.has("recreateRegionFiles"), compression, language, mut out)
+        }
+    }
+    // Then `level.dat` is written with what was loaded, as `Main`'s `access.saveDataTag(data)`
+    // writes it before `MinecraftServer.spin`, so a new world has one even if its start goes no
+    // further, and `level.dat_old` is the copy before it (CAL-1211). A hot restart's program
+    // leaves it, as the old server, which just saved it, may yet run on.
+    if adoption == none {
+        if let f = folder {
+            if let d = loaded_data {
+                var save_lines = List<Entry>()
+                f.save_level(d.write(unsafe { Timestamp.now() }.unix_ms), mut save_lines)
+                for e in save_lines {
+                    main_log(mut out, e)
+                }
+            }
         }
     }
     // The overworld's game rules, `data/minecraft/game_rules.dat`, of which the spawn search

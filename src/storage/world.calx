@@ -50,7 +50,7 @@ impl WorldFolder {
     /// allowed. What vanilla logs on the way goes into `lines`.
     pub fn open(universe: String, name: String, lines: mut List<Entry>) -> WorldFolder ! String {
         var allow = read_allow_list(join(universe, "allowed_symlinks.txt"), mut lines)
-        let path = if name.is_empty() { universe.copy() } else { join(universe, name) }
+        let path = try level_path(universe, name)
         match forbidden_links(path, mut allow, mut lines) {
             ok(found) => {
                 if not found.is_empty() {
@@ -470,6 +470,255 @@ pub fn join(path: String, more: String) -> String {
     }
     out.push_str(more[start..])
     return out
+}
+
+/// The folder of the world `name` in the server's folder `universe`, as `Main` finds it:
+/// `LevelStorageSource.getLevelPath`, `new File(universe).toPath().resolve(name)`, with
+/// `resolve_on` as this system's Java resolves. So an absolute `name`, such as `/srv/worlds/s`
+/// or `C:\worlds\s`, is that folder, an empty one is `universe` itself, and anything else is
+/// in `universe`, `..` and all. Fails with the `InvalidPathException` Java throws for a path
+/// it can't make.
+pub fn level_path(universe: String, name: String) -> String ! String {
+    return try resolve_on(universe, name, separator() == "\\")
+}
+
+/// `more` resolved against `base` as Java's `Path.resolve` resolves it, on Windows if `windows`
+/// is set and on Linux and macOS otherwise. Each is first made a path as `UnixPath` or
+/// `WindowsPathParser` makes it, its separators normalized; then it's `more` alone where `more`
+/// is absolute, `base` alone where `more` is empty, and the two joined otherwise. On Windows a
+/// `more` that starts with one `\` goes on `base`'s root, and one with a drive alone, `C:x`, is
+/// `more` alone unless `base` is absolute on that drive. Fails with the `InvalidPathException`
+/// Java throws for a path it can't make: a NUL on Linux, and on Windows a character it refuses
+/// (`<>:"|?*` or a control character), a name ending in a space, or a share without a host or
+/// a name.
+pub fn resolve_on(base: String, more: String, windows: bool) -> String ! String {
+    if not windows {
+        let b = try unix_path(base)
+        let m = try unix_path(more)
+        if m.is_empty() {
+            return b
+        }
+        if b.is_empty() or m.starts_with("/") {
+            return m
+        }
+        if b == "/" {
+            return "/{m}"
+        }
+        return "{b}/{m}"
+    }
+    let b = try windows_path(base)
+    let m = try windows_path(more)
+    if m.text.is_empty() {
+        return b.text
+    }
+    match m.kind {
+        WinKind.Absolute | WinKind.Unc => return m.text,
+        WinKind.Relative => {
+            if b.text.ends_with("\\") or b.root.len() == b.text.len() {
+                return "{b.text}{m.text}"
+            }
+            return "{b.text}\\{m.text}"
+        },
+        WinKind.DirectoryRelative => {
+            if b.root.ends_with("\\") {
+                return "{b.root}{m.text[1..]}"
+            }
+            return "{b.root}{m.text}"
+        },
+        WinKind.DriveRelative => {
+            if not b.root.ends_with("\\") or not same_ignoring_case(b.root[..b.root.len() - 1], m.root) {
+                return m.text
+            }
+            let rest = m.text[m.root.len()..]
+            if b.text.ends_with("\\") {
+                return "{b.text}{rest}"
+            }
+            return "{b.text}\\{rest}"
+        },
+    }
+}
+
+// The kinds of a Windows path, `WindowsPathType`.
+enum WinKind {
+    Relative,
+    Absolute,
+    Unc,
+    DriveRelative,
+    DirectoryRelative,
+}
+
+// A Windows path as `WindowsPathParser.parse` makes it: its kind, its root, and the whole of it
+// normalized.
+struct WinPath {
+    kind: WinKind
+    root: String
+    text: String
+}
+
+// `input` made a path as `UnixPath.normalizeAndCheck` makes it: each run of `/` one, and one
+// at the end dropped, unless it's all there is.
+fn unix_path(input: String) -> String ! String {
+    if input.contains("\u{0}") {
+        fail invalid_path(input, "Nul character not allowed", -1)
+    }
+    var out = String()
+    var start: usize = 0
+    var slash = false
+    for i in 0..input.len() {
+        if input.byte_at(i) == 47 {
+            if slash {
+                out.push_str(input[start..i])
+                start = i + 1
+            }
+            slash = true
+        } else {
+            slash = false
+        }
+    }
+    out.push_str(input[start..])
+    if out.len() > 1 and out.ends_with("/") {
+        return out[..out.len() - 1]
+    }
+    return out
+}
+
+// `input` made a path as `WindowsPathParser.parse` makes it: its root first, a share's
+// `\\host\share\`, a drive's `C:\` or `C:`, or a `\`, then its names, each separated by one `\`,
+// `/` read as `\`.
+fn windows_path(input: String) -> WinPath ! String {
+    let n = input.len()
+    var path_kind = WinKind.Relative
+    var root = String()
+    var off: usize = 0
+    if n > 1 {
+        let c0 = input.byte_at(0)
+        let c1 = input.byte_at(1)
+        if win_slash(c0) and win_slash(c1) {
+            path_kind = WinKind.Unc
+            off = after_slashes(input, 2)
+            var next = next_slash(input, off)
+            if off == next {
+                fail invalid_path(input, "UNC path is missing hostname", -1)
+            }
+            let host = input[off..next]
+            off = after_slashes(input, next)
+            next = next_slash(input, off)
+            if off == next {
+                fail invalid_path(input, "UNC path is missing sharename", -1)
+            }
+            root = "\\\\{host}\\{input[off..next]}\\"
+            off = next
+        } else if ascii_letter(c0) and c1 == 58 {
+            if n > 2 and win_slash(input.byte_at(2)) {
+                root = "{input[..2]}\\"
+                off = 3
+                path_kind = WinKind.Absolute
+            } else {
+                root = input[..2]
+                off = 2
+                path_kind = WinKind.DriveRelative
+            }
+        }
+    }
+    if off == 0 and n > 0 and win_slash(input.byte_at(0)) {
+        path_kind = WinKind.DirectoryRelative
+        root = String("\\")
+    }
+    // `normalize`: names checked, each run of separators one `\`, none at the end.
+    var out = root.copy()
+    var at = after_slashes(input, off)
+    var start = at
+    var last: u8 = 0
+    while at < n {
+        let c = input.byte_at(at)
+        if win_slash(c) {
+            if last == 32 {
+                fail invalid_path(input, "Trailing char < >", utf16_index(input, at - 1))
+            }
+            out.push_str(input[start..at])
+            at = after_slashes(input, at)
+            if at != n {
+                out.push_str("\\")
+            }
+            start = at
+        } else {
+            if c < 32 or c == 60 or c == 62 or c == 58 or c == 34 or c == 124 or c == 63 or c == 42 {
+                fail invalid_path(input, "Illegal char <{input[at..at + 1]}>", utf16_index(input, at))
+            }
+            last = c
+            at += 1
+        }
+    }
+    if start != at {
+        if last == 32 {
+            fail invalid_path(input, "Trailing char < >", utf16_index(input, at - 1))
+        }
+        out.push_str(input[start..at])
+    }
+    return WinPath { kind: path_kind, root: root, text: out }
+}
+
+fn win_slash(b: u8) -> bool {
+    return b == 47 or b == 92
+}
+
+fn ascii_letter(b: u8) -> bool {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+}
+
+// Where the first byte at or after `at` that isn't a separator is, or the end.
+fn after_slashes(s: String, at: usize) -> usize {
+    var i = at
+    while i < s.len() and win_slash(s.byte_at(i)) {
+        i += 1
+    }
+    return i
+}
+
+// Where the first separator at or after `at` is, or the end.
+fn next_slash(s: String, at: usize) -> usize {
+    var i = at
+    while i < s.len() and not win_slash(s.byte_at(i)) {
+        i += 1
+    }
+    return i
+}
+
+// Whether `a` and `b` are the same but for the case of their ASCII letters, as
+// `equalsIgnoreCase` compares two drives.
+fn same_ignoring_case(a: String, b: String) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        var x = a.byte_at(i)
+        var y = b.byte_at(i)
+        if x >= 97 and x <= 122 {
+            x -= 32
+        }
+        if y >= 97 and y <= 122 {
+            y -= 32
+        }
+        if x != y {
+            return false
+        }
+    }
+    return true
+}
+
+// The index Java gives the byte at `at` in `s`: in UTF-16 units.
+fn utf16_index(s: String, at: usize) -> i64 {
+    var units: i64 = 0
+    for c in s[..at].runes() {
+        units += if u32(c) >= 0x10000 { 2 } else { 1 }
+    }
+    return units
+}
+
+// The `InvalidPathException` Java throws for `input`, as its `getMessage` writes it.
+fn invalid_path(input: String, reason: String, index: i64) -> String {
+    let at = if index > -1 { " at index {index}" } else { String() }
+    return "java.nio.file.InvalidPathException: {reason}{at}: {input}"
 }
 
 /// `path` as Java's `toAbsolutePath` writes it: after the folder the server started in, if

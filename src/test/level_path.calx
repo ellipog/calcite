@@ -1,0 +1,113 @@
+/// Checks `storage.world.level_path` and `resolve_on`: a world's folder found as `Main` finds
+/// it, `new File(universe).toPath().resolve(name)`, so an absolute `--world` or `level-name` is
+/// opened as it's given (CAL-1211). The Linux cases are what Java 25's `Path.resolve` gives on
+/// Linux; the Windows ones follow `WindowsPathParser.parse` and `WindowsPath.resolve`. Then a
+/// world opened at an absolute path and at `..`, and the rescue journal's folder for each.
+module test.level_path
+
+import server.log.{Entry}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, separator, temp_dir}
+import storage.rescue.{rescue_folder}
+import storage.world.{WorldFolder, join, level_path, resolve_on}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn resolved(base: str, more: str, on_windows: bool) -> String {
+    return match resolve_on(String(base), String(more), on_windows) {
+        ok(p) => p,
+        err(e) => e,
+    }
+}
+
+fn linux(base: str, more: str, want: str) {
+    check(resolved(base, more, false), String(want), "[{base}] + [{more}] on Linux")
+}
+
+fn windows(base: str, more: str, want: str) {
+    check(resolved(base, more, true), String(want), "[{base}] + [{more}] on Windows")
+}
+
+fn main() {
+    // Linux, as Java 25 resolves them.
+    linux(".", "world", "./world")
+    linux(".", "", ".")
+    linux(".", "/srv/worlds/s", "/srv/worlds/s")
+    linux(".", "../w", "./../w")
+    linux(".", "a//b/", "./a/b")
+    linux("./", "world", "./world")
+    linux("", "world", "world")
+    linux("/", "world", "/world")
+    linux("/srv//x/", "w", "/srv/x/w")
+    linux("/srv", "/", "/")
+    linux(".", "./w", "././w")
+    linux("srv", "//x", "/x")
+    linux(".", "a/../b", "./a/../b")
+    linux(".", "C:\\worlds\\s", "./C:\\worlds\\s")
+    linux(".", "a\u{0}b", "java.nio.file.InvalidPathException: Nul character not allowed: a\u{0}b")
+
+    // Windows: a drive and a share are absolute, `\x` goes on the base's root, and `C:x` is
+    // itself unless the base is absolute on that drive.
+    windows(".", "world", ".\\world")
+    windows(".", "", ".")
+    windows(".", "C:\\worlds\\s", "C:\\worlds\\s")
+    windows(".", "c:/worlds//s/", "c:\\worlds\\s")
+    windows(".", "\\\\host\\share\\w", "\\\\host\\share\\w")
+    windows(".", "//host/share", "\\\\host\\share\\")
+    windows(".", "\\worlds\\s", "\\worlds\\s")
+    windows("D:\\srv", "\\worlds\\s", "D:\\worlds\\s")
+    windows("\\\\host\\share\\srv", "/w", "\\\\host\\share\\w")
+    windows(".", "C:w", "C:w")
+    windows("C:\\srv", "c:w", "C:\\srv\\w")
+    windows("D:\\srv", "C:w", "C:w")
+    windows("C:\\", "w", "C:\\w")
+    windows("C:", "w", "C:w")
+    windows(".", "..\\w", ".\\..\\w")
+    windows(".", "a/b", ".\\a\\b")
+    windows("D:/srv/", "w", "D:\\srv\\w")
+    windows(".", "a:b", "a:b")
+    windows(".", "ab:c", "java.nio.file.InvalidPathException: Illegal char <:> at index 2: ab:c")
+    windows(".", "w?", "java.nio.file.InvalidPathException: Illegal char <?> at index 1: w?")
+    windows(".", "é:", "java.nio.file.InvalidPathException: Illegal char <:> at index 1: é:")
+    windows(".", "a \\b", "java.nio.file.InvalidPathException: Trailing char < > at index 1: a \\b")
+    windows(".", "w ", "java.nio.file.InvalidPathException: Trailing char < > at index 1: w ")
+    windows(".", "\\\\", "java.nio.file.InvalidPathException: UNC path is missing hostname: \\\\")
+    windows(".", "\\\\host", "java.nio.file.InvalidPathException: UNC path is missing sharename: \\\\host")
+
+    // A world opened where an absolute name says, not in the server's folder, and one at `..`.
+    let temp = temp_dir()!
+    let sep = separator()
+    let universe = join(temp, String("server"))
+    make_dir_all(universe)!
+    let elsewhere = join(temp, String("worlds/s"))
+    check(level_path(universe, elsewhere)!, elsewhere, "an absolute world")
+    var lines = List<Entry>()
+    let opened = match WorldFolder.open(universe, elsewhere, mut lines) {
+        ok(w) => w,
+        err(e) => panic("the absolute world didn't open: {e}"),
+    }
+    check(opened.path, elsewhere, "the absolute world's folder")
+    check("{is_dir(elsewhere)} {is_dir(join(universe, String("worlds")))}", "true false", "where it was made")
+    opened.close(mut lines)
+    let up = match WorldFolder.open(universe, String("../up"), mut lines) {
+        ok(w) => w,
+        err(e) => panic("the world at .. didn't open: {e}"),
+    }
+    check(up.path, "{universe}{sep}..{sep}up", "the world at ..")
+    check("{is_dir(join(temp, String("up")))}", "true", "the world at .. made beside the server's folder")
+    up.close(mut lines)
+    check(level_path(universe, String())!, universe, "an empty name")
+
+    // Their rescue journals stay under the server's `rescue` folder.
+    let rescue = join(universe, String("rescue"))
+    check(rescue_folder(universe, String("world")), join(rescue, String("world")), "a world's rescue folder")
+    check(rescue_folder(universe, String("/srv/worlds/s")), join(rescue, String("srv/worlds/s")), "an absolute world's")
+    check(rescue_folder(universe, String("C:\\worlds\\s")), join(rescue, String("C_/worlds/s")), "a drive's")
+    check(rescue_folder(universe, String("../up")), join(rescue, String("up")), "one at ..")
+    check(rescue_folder(universe, String("..")), join(rescue, String("world")), "one that's only ..")
+    remove_dir_all(temp)!
+    print("ok")
+}
