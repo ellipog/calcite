@@ -1185,6 +1185,9 @@ struct LevelEntities {
     inbox: List<ReadEntities> = List<ReadEntities>()
     // The chunks whose entities couldn't be read, which wait for them ever after (CAL-195).
     unreadable: OpenHashSet<i64> = OpenHashSet<i64>()
+    // How many entity chunks asked of the thread, or of a replay's log, haven't come back yet
+    // (CAL-760).
+    reading: i32 = 0
     // The UUIDs of the entities each chunk added of its own as it came to be full, which its
     // entity chunk read after can't add again, as vanilla's `knownUuids` refuses them (CAL-74).
     added_own: Map<i64, List<(i64, i64)>> = Map<i64, List<(i64, i64)>>()
@@ -1972,6 +1975,10 @@ const LOCATE_WAIT_NANOS: u64 = 25000000
 // chunk before it gives up on it (CAL-478), in nanoseconds.
 const PASS_PARK_NANOS: u64 = 100000
 const PASS_GIVES_UP_NANOS: u64 = 60000000000
+
+// How long the start of a tick waits for the entity chunks asked for before it, `entities_wait`,
+// before it lets the tick go on without them (CAL-760), in nanoseconds.
+const ENTITIES_WAIT_NANOS: u64 = 2000000000
 
 // Who the broadcast's waits for light are recorded as, where a player's sender's are by their
 // entity ID, which is never below 0 (CAL-555).
@@ -7069,8 +7076,10 @@ impl Network {
         // (D1166): a chunk that came to be full meanwhile is promoted, `updateChunkStatus`, and
         // what its generation made comes into its level and pairs with who sees it, as an End
         // spike's crystal does with a player who's just arrived, before the tick's chunk map
-        // sends its first move and the player's tick its advancements (CAL-762).
+        // sends its first move and the player's tick its advancements (CAL-762). The entities it
+        // asked for of the chunks come to be full are read before the tick starts (CAL-760).
         self.settle_between()
+        self.entities_wait()
         // A player a hot restart carried on whose client's chunks are all here now reads again
         // what it sent, which this tick runs (CAL-1037).
         self.release_carried(now)
@@ -41246,7 +41255,10 @@ impl Network {
     // does. `false` if the chunk's entities weren't asked for.
     fn entity_chunk_read(mut self, d: usize, pos: ChunkPos, io: List<Entry>, got: ChunkRead) -> bool {
         let k = pos.pack()
-        let es = self.take_entities(d)
+        var es = self.take_entities(d)
+        if es.reading > 0 {
+            es.reading -= 1
+        }
         let asked = es.loads.contains(k) and not es.loads[k]
         self.put_entities(d, es)
         if not asked {
@@ -43052,11 +43064,69 @@ impl Network {
             var jobs = held
             jobs.read(pos)
             es.jobs = some(jobs)
+            es.reading += 1
         } else if not self.entities_logged {
             es.empty.insert(k)
             es.inbox.push(ReadEntities { pos: pos, entities: List<ReadEntity>() })
+        } else {
+            es.reading += 1
         }
         self.put_entities(d, es)
+    }
+
+    // Whether any level's entity chunks asked for are still out (CAL-760).
+    fn entity_reads_out(self) -> bool {
+        for es in self.entities {
+            if let e = es {
+                if e.reading > 0 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // The entity chunks asked for before the tick come back before it starts (CAL-760): where
+    // chunks come to be full in the main-thread pass before it, `settle_between`, their entities
+    // asked for, the tick waits for them, recorded as a pass of its own with its end, taking in
+    // only what the entities' thread hands back, so they come in at the levels' tick ends,
+    // `processPendingLoads`. Vanilla's chunk comes to be full in the wait before its tick, and
+    // `requestChunkLoad`'s read is done in what's left of it, so the entity manager takes it in as
+    // that tick ends; Calcite runs that pass as the tick starts and took in what came back only
+    // after the tick, so the chunk's entities came in a tick late, and with them its fluid and
+    // block ticks, `isPositionTickingWithEntitiesLoaded`. Replaying, the log hands them. A thread
+    // that doesn't hand one back in two seconds is let be, as the tick goes on.
+    fn entities_wait(mut self) {
+        if not self.entity_reads_out() {
+            return
+        }
+        if self.link.replaying() {
+            while let next = self.link.next_in_pass() {
+                match next {
+                    InPass.Step => {},
+                    InPass.End => break,
+                    InPass.Given(input) => match input {
+                        Input.Entities(_, _, _, _) | Input.Saved(_) => self.given(input),
+                        _ => self.link.diverged(String("the server was handed something other than entity chunks as its tick waited for them")),
+                    },
+                }
+            }
+            self.replay_starts()
+            return
+        }
+        self.record_starts()
+        let start = unsafe { Instant.now() }
+        loop {
+            self.entities_read()
+            if not self.entity_reads_out() or self.halted {
+                break
+            }
+            if unsafe { Instant.now() }.nanos_since(start) >= ENTITIES_WAIT_NANOS {
+                break
+            }
+            unsafe { thread.sleep(PASS_PARK_NANOS) }
+        }
+        self.link.pass_end()
     }
 
     // `PersistentEntitySectionManager.tick` for the level `d`, as `ServerLevel.tick` ends with it
