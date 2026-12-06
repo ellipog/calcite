@@ -4,14 +4,9 @@
 /// entries, as `registry.loot_tables`' codecs read them, each read again from its NBT as it's
 /// used, so nothing's made of them as the server starts.
 ///
-/// What block tables use is here: the entries `item`, `empty`, `loot_table`, `dynamic`, `tag`,
-/// `alternatives`, `sequence` and `group`; the conditions `survives_explosion`, `match_block`,
-/// `match_tool`, `table_bonus`, `random_chance`, `location_check` of a block, `entity_properties`
-/// asking only that there's an entity, `inverted`, `any_of` and `all_of`, and named predicates;
-/// the modifiers `set_count`, `explosion_decay`, `apply_bonus`, `limit_count`, `copy_state`,
-/// `copy_components` from a block entity or the tool, and `sequence`, and named ones; and the
-/// numbers `constant`, `uniform` and `binomial`, and named ones. Whatever else a table uses is
-/// said to be missing, and the roll goes on as if it weren't there. A weapon's enchantments'
+/// Every entry, condition and item modifier type 26.3 registers is worked out here, and named ones
+/// by their IDs. What one asks that its caller didn't give, as a context's data or scores, is said
+/// to be missing, and the roll goes on as if it weren't there. A weapon's enchantments'
 /// effects against a mob are tested and worked out here too, with the same predicates (D438).
 /// The modifiers `enchant_with_levels` and `enchant_randomly` enchant as `world.enchanting` does
 /// (D522); `set_random_dyes`, `set_potion`, `set_random_potion` and `set_stew_effect` dye, brew
@@ -402,8 +397,8 @@ pub struct LootParams {
 /// as `minecraft:cow`; whether it's on fire and a baby; what's in its main hand, as
 /// `ItemStack.CODEC` writes it, `none` for nothing; a sheep's wool's colour's name and whether it's
 /// shorn; a cube mob's size, `-1` for what isn't one; and a villager's type, its
-/// `minecraft:villager/variant`, as `minecraft:plains` (CAL-160). Nothing rides anything yet, so
-/// none has a vehicle.
+/// `minecraft:villager/variant`, as `minecraft:plains` (CAL-160); and what it rides, as far as the
+/// vehicle predicate reads it (CAL-207, CAL-218, CAL-470).
 pub struct LootEntity {
     pub kind: String
     /// A fishing hook's, whether it's in open water, `isOpenWaterFishing` (CAL-214); none for
@@ -622,6 +617,23 @@ impl Stack {
             return
         }
         self.patch.insert(name.copy(), value)
+    }
+
+    // `transmuteCopyIgnoreEmpty` to `id` (CAL-1153): its count and its patch, `asPatch`, made a
+    // stack of `id` again, `PatchedDataComponentMap.fromPatch`, so `applyPatch` leaves out a
+    // value that's `id`'s own and a removal of what `id` doesn't have, the rest in their order.
+    fn transmuted(self, items: ItemCodecs, id: own String) -> Stack {
+        var patch = self.patch.copy()
+        for (k, v) in self.patch {
+            if k.starts_with("!") {
+                if items.default_component(id.copy(), k[1..].copy()) == none {
+                    _ = patch.remove(k.copy())
+                }
+            } else if items.default_component(id.copy(), k.copy()) == some(v.copy()) {
+                _ = patch.remove(k.copy())
+            }
+        }
+        return Stack { id: id, count: self.count, patch: patch, kept: self.kept, kept_place: self.kept_place }
     }
 
     // `remove(name)`: out of its patch, and marked taken away where its item has it.
@@ -1444,6 +1456,28 @@ fn burst_of(r: mut Roll, effect: JavaHashMap<String, Tag>, lv: i32) -> Burst {
 }
 
 // The field `key` of `m`, where it has one.
+// `entity_scores`' objectives and their ranges, in the file's order, as its codec keeps them, a
+// list of `{key, value}` (CAL-1153), or a compound's, as one made in code may be.
+fn score_ranges(t: Tag) -> List<(String, Tag)> {
+    var out = List<(String, Tag)>()
+    match t {
+        Tag.List(pairs) => {
+            for p in pairs {
+                if let Tag.Compound(pair) = p {
+                    out.push((text_of(pair, "key"), tag_field(pair, "value") ?? Tag.End))
+                }
+            }
+        },
+        Tag.Compound(given) => {
+            for (k, v) in given {
+                out.push((k.copy(), v.copy()))
+            }
+        },
+        _ => {},
+    }
+    return out
+}
+
 fn tag_field(m: JavaHashMap<String, Tag>, key: str) -> Tag? {
     if not m.contains(key) {
         return none
@@ -2936,9 +2970,12 @@ fn entry_items(loot: Loot, m: JavaHashMap<String, Tag>) -> List<String> {
     return out
 }
 
-// An item modifier, `LootItemFunction.apply`, on `stack`: by its ID, a list of them in turn, or
-// one given whole, which a condition can stop, as `LootItemConditionalFunction.apply` does.
-// Nothing once something's thrown, as vanilla's exception leaves the rest undone (CAL-767).
+// An item modifier, `LootItemFunction.apply`, on `stack`: by its ID, a list of them in turn, a
+// `#` tag's in turn, as `DIRECT_CODEC` reads a tag as an inline `sequence` (CAL-1153), or one
+// given whole, which a condition can stop, as `LootItemConditionalFunction.apply` does. Nothing
+// once something's thrown, as vanilla's exception leaves the rest undone (CAL-767). A modifier
+// that reaches itself by its ID is a fatal `RecursiveElementReferenceProblem`, so no pack that has
+// one loads, in vanilla or here (D1842), and the stop at one already on the way is never met.
 fn modify<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, stack: own Stack, md: Tag) -> Stack {
     var s = stack
     if roll.thrown != none {
@@ -2946,6 +2983,12 @@ fn modify<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, le
     }
     match md {
         Tag.Str(id) => {
+            if id.starts_with("#") {
+                for one in loot.holders_in(MODIFIERS, md) {
+                    s = modify(loot, f, level, mut random, params, mut roll, s, one)
+                }
+                return s
+            }
             let k = "modifier {id}"
             for v in roll.visited {
                 if v == k {
@@ -3035,11 +3078,12 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         let each = if m.contains("use_input_count") { m["use_input_count"].number_bool() ?? true } else { true }
         s = smelted(loot, s, each)
     } else if kind == "minecraft:sequence" {
+        // `SequenceFunction.compose` over `functions`, `LootItemFunctions.LIST_CODEC`'s holder
+        // set: a list, one alone, by its ID or whole, which the codec writes for a list of one,
+        // or a `#` tag's modifiers (CAL-1153).
         if m.contains("functions") {
-            if let Tag.List(each) = m["functions"] {
-                for one in each {
-                    s = modify(loot, f, level, mut random, params, mut roll, s, one)
-                }
+            for one in loot.holders_in(MODIFIERS, m["functions"]) {
+                s = modify(loot, f, level, mut random, params, mut roll, s, one)
             }
         }
     } else if kind == "minecraft:filtered" {
@@ -3220,11 +3264,6 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                 s.set(loot.items, String("minecraft:additional_trade_cost"), Tag.Int(cost))
             }
         }
-    } else if kind == "minecraft:reference" {
-        // `FunctionReference` (CAL-320): the item modifier it names, as a name alone is.
-        if m.contains("name") {
-            s = modify(loot, f, level, mut random, params, mut roll, s, m["name"])
-        }
     } else if kind == "minecraft:set_name" {
         // `SetNameFunction` (CAL-320): its `name`, where it has one, set as the stack's
         // `custom_name`, or its `item_name` as `target` says, written as `ComponentSerialization`
@@ -3336,12 +3375,12 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
     } else if kind == "minecraft:set_item" {
         // `SetItemFunction` (CAL-320): the stack made one of `item`, its count and components
         // kept, `transmuteCopy`, which makes an empty stack `EMPTY`, so no count set after makes
-        // it a stack (CAL-1085).
+        // it a stack (CAL-1085), and its patch made one of the new item's (CAL-1153).
         let item = text_of(m, "item")
         if s.empty() {
             s = Stack { id: String("minecraft:air"), count: 0, patch: JavaHashMap<String, Tag>() }
         } else if not item.is_empty() {
-            s.id = whole_name(item)
+            s = s.transmuted(loot.items, whole_name(item))
         }
     } else if kind == "minecraft:set_ominous_bottle_amplifier" {
         // `SetOminousBottleAmplifierFunction` (CAL-320): its `amplifier`, held between 0 and 4.
@@ -3360,11 +3399,12 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
             s.set(loot.items, String("minecraft:container_loot"), Tag.Compound(loot_tag))
         }
     } else if kind == "minecraft:set_enchantments" {
-        // `SetEnchantmentsFunction` (CAL-320): a book made an enchanted book; then, where the stack
-        // has the enchantments it'd take, `updateEnchantments`, each of its `enchantments` set to
-        // its level, or raised by it where `add`, held between 0 and 255, one at 0 taken off.
-        if s.id == "minecraft:book" {
-            s.id = String("minecraft:enchanted_book")
+        // `SetEnchantmentsFunction` (CAL-320): a book made an enchanted book, `transmuteCopy`, its
+        // patch made one of the enchanted book's (CAL-1153); then, where the stack has the
+        // enchantments it'd take, `updateEnchantments`, each of its `enchantments` set to its
+        // level, or raised by it where `add`, held between 0 and 255, one at 0 taken off.
+        if s.id == "minecraft:book" and not s.empty() {
+            s = s.transmuted(loot.items, String("minecraft:enchanted_book"))
         }
         let key = if s.id == "minecraft:enchanted_book" { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
         if let Tag.Compound(had) = s.component(loot.items, String(key)) ?? Tag.End {
@@ -4873,8 +4913,7 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
             roll.miss(String("Scores in loot where its caller didn't give them"))
             return false
         }
-        let Tag.Compound(scores) = m["scores"] else return false
-        for (objective, range) in scores {
+        for (objective, range) in score_ranges(m["scores"]) {
             let v = score_of(params, level.roll_world(), holder.copy(), objective.copy()) else return false
             if not int_range_holds(loot, f, level, mut random, params, mut roll, range, v) {
                 return false
@@ -6905,7 +6944,7 @@ fn custom_source(roll: mut Roll, params: LootParams, source: Tag) -> Tag? {
 
 // `CopyCustomDataFunction.run` of `ops` from the data `from` (CAL-320): for each, what its
 // `source` path finds, where it finds any, put in a copy of the stack's `custom_data` at its
-// `target` path by its `op`: the last found set there, `replace`; each put at the end of what's
+// `target` path by its `op`: the last found set there, `replace`; each put at the end of each list
 // there, `append`; or each compound merged into each compound there, `merge`; the copy set as
 // the stack's custom data where any op found anything, taken away where it's empty,
 // `CustomData.set`.
@@ -6941,18 +6980,24 @@ fn copied_custom_data(loot: Loot, stack: own Stack, from: Tag, ops: Tag) -> Stac
                 err(_) => {},
             }
         } else if how == "append" {
-            match target_path.insert(-1, mut t, found) {
+            // `MergeStrategy.APPEND` (CAL-1153), not `/data modify`'s insert: only lists take
+            // them, and a target of another kind is passed over, not the end of the op.
+            match target_path.append_each(mut t, found) {
                 ok(_) => {},
                 err(_) => {},
             }
         } else if how == "merge" {
+            // `MergeStrategy.MERGE` (CAL-1153): the compound at the target made even where none
+            // of the sources is one, then each compound among them merged into each there.
+            var compounds = List<JavaHashMap<String, Tag>>()
             for one in found {
                 if let Tag.Compound(c) = one {
-                    match target_path.merge(mut t, c) {
-                        ok(_) => {},
-                        err(_) => {},
-                    }
+                    compounds.push(c.copy())
                 }
+            }
+            match target_path.merge_each(mut t, compounds) {
+                ok(_) => {},
+                err(_) => {},
             }
         }
         target = some(t)
@@ -8305,11 +8350,9 @@ fn reads_in(t: Tag, out: mut WorldReads) {
         Tag.Compound(m) => {
             let kind = text_of(m, "type")
             if kind == "minecraft:entity_scores" {
-                if let Tag.Compound(scores) = tag_at(m, "scores") ?? Tag.End {
-                    for (objective, _) in scores {
-                        if not out.objectives.contains(objective) {
-                            out.objectives.push(objective.copy())
-                        }
+                for (objective, _) in score_ranges(tag_at(m, "scores") ?? Tag.End) {
+                    if not out.objectives.contains(objective) {
+                        out.objectives.push(objective.copy())
                     }
                 }
             }
