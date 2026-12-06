@@ -23666,6 +23666,11 @@ impl Network {
                 let (target, puff) = s
                 return self.puffer_sting(es, d, id, target, puff)
             },
+            Shown.CubeHit(cube) => {
+                // A slime's or a magma cube's hit on the iron golem whose push met it (CAL-1156).
+                self.send_level_events(d)
+                return self.cube_hit_golem(es, d, cube, id)
+            },
             Shown.Beamed(b) => {
                 // A guardian's beam's end (CAL-200): its hurt, then its attack.
                 self.send_level_events(d)
@@ -24277,7 +24282,8 @@ impl Network {
             Shown.Raided((x, y, z)) => {
                 // A rabbit's raid of carrots (CAL-201).
                 self.send_level_events(d)
-                self.levels[d].raid_carrot(x, y, z)
+                let by = es.list.event_source(id)
+                self.levels[d].raid_carrot(x, y, z, by)
                 self.send_level_events(d)
             },
             Shown.RaidRecruit(b) => {
@@ -27396,6 +27402,65 @@ impl Network {
             self.play_item_sound(d, s)
         }
         return self.take_entities(d)
+    }
+
+    // `AbstractCubeMob.dealDamage` of the iron golem `golem` by the slime or magma cube `id` whose
+    // push it met, `AbstractCubeMob.push` (CAL-1156), as `touch_mob` has it of a player: the golem
+    // hurt by the cube's attack damage, `getAttackDamage`, `mob_attack`, caused and dealt by it
+    // where it is, as `golem_hit_mob` hurts a mob, `shoot_mob`, with it to loot as what hurt it;
+    // where that hurt it, the cube's attack heard, its pitch drawn, `cube_attacked`, then what the
+    // golem wears does to it, `mob_worn_on_mob`, and what the cube holds, enchanted,
+    // `mob_weapon_on_mob`, `doPostAttackEffects`.
+    fn cube_hit_golem(mut self, es: own LevelEntities, d: usize, id: i32, golem: i32) -> LevelEntities {
+        var all = es
+        if not all.list.is_mob(id) or not all.list.is_mob(golem) {
+            return all
+        }
+        var kind = -1
+        if let lf = self.living_facts {
+            kind = lf.damage.id("mob_attack")
+        }
+        if kind < 0 {
+            return all
+        }
+        let cube = all.list.mob(id)
+        let this = self.mob_brief(d, cube)
+        let damage = cube.cube_damage()
+        // What it holds, whose armor effectiveness the golem's ward takes (CAL-681).
+        let held = cube.living.equipment[0].copy()
+        var enchanted = false
+        if let items = self.items {
+            if let stack = held.copy() {
+                enchanted = not items.enchantments(stack).is_empty()
+            }
+        }
+        let source = Damage { kind: kind, cause: id, direct: id, at: some((cube.living.body.x, cube.living.body.y, cube.living.body.z)), living_cause: true, mob: some(cube.living.body.uuid), cause_species: cube.species }
+        self.armor_weapon = held.copy()
+        let (back, hurt, _) = self.shoot_mob(all, d, golem, source, damage, some(this), none, false, false, none)
+        self.armor_weapon = none
+        all = back
+        if not hurt {
+            return all
+        }
+        var sounds = List<EntitySound>()
+        if let lent = all.list.lend_mob(id) {
+            var c = lent
+            c.cube_attacked(mut sounds)
+            all.list.give_back_mob(c)
+        }
+        self.put_entities(d, all)
+        for s in sounds {
+            self.play_item_sound(d, s)
+        }
+        self.send_level_events(d)
+        all = self.take_entities(d)
+        all = self.mob_worn_on_mob(all, d, id, golem)
+        if enchanted and all.list.is_mob(golem) {
+            if let stack = held {
+                all = self.mob_weapon_on_mob(all, d, id, golem, stack)
+            }
+        }
+        return all
     }
 
     // `Pufferfish.playerTouch` of the player `con` by the pufferfish `id` (CAL-201): puffed, it
@@ -34665,23 +34730,30 @@ impl Network {
         if let by = spiked_by {
             all = self.guardian_spikes(all, d, target, by)
         }
-        // Or on the player who hurt it, first, as their own attack has it (CAL-649).
-        var spiked_player = false
+        // Or on the player who hurt it, first, as their own attack has it (CAL-649). One whose
+        // connection's out of its slot as their hurt comes here can't be: their own hits come
+        // through `hurt_mob`, and commands and functions run with them in their slots, so it's
+        // said to be missing should it come to that (CAL-1156).
+        var spike_lent = false
         if all.list.is_mob(target) and source.direct != target {
             if let slot = self.slot_of_entity(source.direct) {
                 if let lf = self.living_facts.take() {
                     let guardian = all.list.mob(target)
                     if guardian.spikes(lf.damage, source) {
+                        spike_lent = self.connections[slot] == none
                         if let taken = self.connections[slot].take() {
                             var con = taken
-                            spiked_player = true
                             let gid = guardian.living.body.id
                             let spiked = Damage { kind: lf.damage.id("thorns"), cause: gid, direct: gid, at: some((guardian.living.body.x, guardian.living.body.y, guardian.living.body.z)), living_cause: true, mob: some(guardian.living.body.uuid) }
                             let this = self.mob_brief(d, guardian)
                             let shown = living_display_name(guardian.living, this.kind.copy())
                             let blame = Blame { cause: some(shown.copy()), direct: some(shown) }
                             self.lent_mob = some((gid, this.copy()))
+                            // With the level's entities back, which those who see them hurt are
+                            // found among (CAL-1156).
+                            self.put_entities(d, all)
                             _ = self.hurt_player_by(mut con, lf, spiked, 2.0f32, blame)
+                            all = self.take_entities(d)
                             self.lent_mob = none
                             self.connections[slot] = some(con)
                         }
@@ -34714,8 +34786,7 @@ impl Network {
             let params = LootParams { origin: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), this_entity: true, this: some(mob.loot_entity()), damage_source: true, attacker: attacker.copy(), direct_attacker: if projectile != none { projectile.copy() } else { attacker.copy() }, direct: projectile == none, damage_tags: some(lf.damage.tags_of(source.kind)), damage_kind: source.kind }
             ward.weapon = some((weapon, params))
         }
-        if spiked_by == none and not spiked_player and mob.spikes(lf.damage, source) {
-            // Its spikes on a player who's lent out as their hurt comes here.
+        if spike_lent {
             missing.push(String("A guardian's spikes on a player whose hurt isn't their attack"))
         }
         if mob.raid != none {
@@ -48476,9 +48547,9 @@ impl Network {
     // `AbstractCubeMob.playerTouch` of the mob `id` (CAL-159): a slime that may hurt what it
     // touches, `canDealDamage`, alive, its team letting it as theirs has it, `doTeamsAllowDamage`
     // (CAL-517), with the player in its reach and in its sight, `dealDamage`, hurts them by its
-    // attack damage, `mobAttack`; hurting them, it plays its attack sound, its pitch drawn, and the
-    // post-attack effects of the enchanted things they wear are said missing. Other mobs do
-    // nothing touched.
+    // attack damage, `mobAttack`; hurting them, it plays its attack sound, its pitch drawn, then
+    // what they wear does to it, `victim_post_attack`, `doPostAttackEffects`. An iron golem whose
+    // push meets it is hurt so too, `cube_hit_golem` (CAL-1156). Other mobs do nothing touched.
     fn touch_mob(mut self, con: mut Connection, id: i32) {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return
@@ -65814,7 +65885,12 @@ impl Network {
                 self.item_and_entity(mut con, "minecraft:player_interacted_with_entity", awarded, seen)
             }
         }
-        // `SUCCESS` swung for those who see them, `SUCCESS_SERVER` for them too (CAL-285).
+        // `SUCCESS` swung for those who see them, `SUCCESS_SERVER` for them too (CAL-285), after
+        // what the use made, its game events' debug views among them, sent as vanilla sends them
+        // as they're made, before `performInteraction` swings (CAL-1156).
+        if done.result == INTERACT_SERVER {
+            self.send_level_events_with(d, mut con)
+        }
         if done.result == INTERACT_SERVER or done.result == INTERACT_SUCCESS {
             self.swing_and_reset(mut con, hand, kind, duration, done.result == INTERACT_SERVER)
         }

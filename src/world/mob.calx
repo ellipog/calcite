@@ -7315,7 +7315,8 @@ impl Mob {
     // `Dolphin.ItemGoal.dropItem` (CAL-201): what it holds in its main hand, if anything, dropped
     // 0.3 below its eyes, picked up no sooner than 40 ticks on, its thrower it, thrown 0.3 along
     // its facing and up half as much again along its pitch, and off a little to a side drawn,
-    // up to 0.02, drawn; its hand then empty. Whether it held something.
+    // up to 0.02, drawn; its hand then empty, `setItemSlot`, its `UNEQUIP` made, as `onEquipItem`
+    // makes it of an emptied slot (CAL-1156). Whether it held something.
     fn dolphin_drop(mut self, heard: usize) -> bool {
         let held = self.living.equipment[0].take() else return false
         let radians = f32.nearest(3.141592653589793 / 180.0)
@@ -7329,6 +7330,7 @@ impl Mob {
         let (x, y, z) = (self.living.body.x, self.living.body.y + f64(self.living.body.eyes) - f64(0.3f32), self.living.body.z)
         let thrower = self.living.body.uuid
         self.living.show(Shown.Tossed(Tossed { x: x, y: y, z: z, vx: f64(vx), vy: f64(vy), vz: f64(vz), stack: held, thrower: thrower, delay: 40 }), heard)
+        self.living.post(String("minecraft:unequip"), none, heard)
         return true
     }
 
@@ -29983,7 +29985,9 @@ impl Mob {
             } else if call == GOAL_STOP {
                 if let held = self.living.equipment[0].copy() {
                     self.spill_here(held, heard)
+                    // Its hand emptied, `setItemSlot`, its `UNEQUIP` made (CAL-1156).
                     self.living.equipment[0] = none
+                    self.living.post(String("minecraft:unequip"), none, heard)
                     let wait = if self.panda_variant() == GENE_LAZY { self.living.body.random.next_int_below(50) + 10 } else { self.living.body.random.next_int_below(150) + 10 }
                     self.panda.sit_cooldown = ticks + wait * 20
                 }
@@ -30108,10 +30112,17 @@ impl Mob {
         self.panda_try_sit()
         self.panda_eat(true)
         var out = Interaction { result: INTERACT_SERVER, used: true }
-        if let held = self.living.equipment[0].copy() {
+        let old = self.living.equipment[0].copy()
+        if let held = old.copy() {
             out.spilled = some((self.living.body.x, self.living.body.y, self.living.body.z, held))
         }
-        self.living.equipment[0] = some(stack_of(item.copy()))
+        // One of the food, `setItemSlot`, whose `onEquipItem` makes its `UNEQUIP` where it isn't
+        // what it held, `#panda_food`'s bamboo being nothing to wear (CAL-1156).
+        let put = stack_of(item.copy())
+        self.living.equipment[0] = some(put.copy())
+        if not same_components(old, some(put)) {
+            self.living.post(String("minecraft:unequip"), none, heard)
+        }
         return some(out)
     }
 
@@ -30192,24 +30203,28 @@ impl Mob {
         self.panda_attributes()
     }
 
-    /// Whether a panda takes up the item of `stack`, `Panda.pickUpItem` (CAL-201): holding
-    /// nothing, food from the ground; held whole, sure to drop.
-    /// `Dolphin.pickUpItem` of `stack` (CAL-201): into an empty main hand, whole, kept to drop
-    /// whole, `setGuaranteedDrop`. Whether it took it.
-    pub fn dolphin_pick_up(mut self, stack: Tag) -> bool {
+    /// `Dolphin.pickUpItem` of `stack` (CAL-201): into an empty main hand, whole, heard as
+    /// `setItemSlot`'s `onEquipItem` hears it, `equip_heard` (CAL-1156), kept to drop whole,
+    /// `setGuaranteedDrop`. Whether it took it.
+    pub fn dolphin_pick_up<W: Wearing>(mut self, items: W, stack: Tag, sounds: mut List<EntitySound>) -> bool {
         if self.living.equipment[0] != none {
             return false
         }
         self.living.equipment[0] = some(stack.copy())
+        self.equip_heard(items, 0, none, some(stack.copy()), mut sounds)
         self.guarantee_drop(0)
         return true
     }
 
-    pub fn panda_pick_up(mut self, lf: LivingFacts, stack: Tag) -> bool {
+    /// Whether a panda takes up the item of `stack`, `Panda.pickUpItem` (CAL-201): holding
+    /// nothing, food from the ground; held whole, heard as `dolphin_pick_up` hears it
+    /// (CAL-1156), sure to drop.
+    pub fn panda_pick_up<W: Wearing>(mut self, lf: LivingFacts, items: W, stack: Tag, sounds: mut List<EntitySound>) -> bool {
         if self.living.equipment[0] != none or not panda_eats(lf, held_name(some(stack.copy()))) {
             return false
         }
         self.living.equipment[0] = some(stack.copy())
+        self.equip_heard(items, 0, none, some(stack.copy()), mut sounds)
         self.guarantee_drop(0)
         return true
     }
@@ -34576,7 +34591,7 @@ impl Mob {
             // of the effects it was fed, which it forgets, or mushroom stew, the bowl filled in
             // hand as `createFilledResult` fills it, a creative player's too, and its milking
             // heard, `SUCCESS`. Shears shear it into a cow, `shorn`, which its level does, and are
-            // worn by 1, `SUCCESS`. A brown one fed a flower is said to be missing.
+            // worn by 1, `SUCCESS`. A brown one fed a flower keeps its effects for its stew.
             if item == "minecraft:bowl" {
                 var out = Interaction { result: INTERACT_SUCCESS, used: false }
                 var stew = JavaHashMap<String, Tag>()
@@ -37484,7 +37499,9 @@ impl Mob {
     /// Whether a guardian's spikes hurt what hurts it by `d` of `types`, as `Guardian.hurtServer`
     /// does before it's hurt (CAL-200): where it isn't moving, `isMoving`, for damage not of
     /// `#avoids_guardian_thorns`, as the world's tag has it (CAL-675), nor thorns itself, dealt by
-    /// a living entity itself, a player or a mob, its level hurting that by its thorns, 2.
+    /// something, its level hurting that by its thorns, 2, where it's living,
+    /// `getDirectEntity() instanceof LivingEntity`, a player or a mob, as its callers ask, whatever
+    /// caused it, as `/damage ... by ... from ...` deals it (CAL-1156).
     pub fn spikes(self, types: DamageTypes, d: Damage) -> bool {
         if not self.guardian_kind() or self.living.data.flag(MONSTER_OWN) {
             return false
@@ -37492,7 +37509,7 @@ impl Mob {
         if (types.in_tag(d.kind, String("minecraft:avoids_guardian_thorns")) ?? false) or d.kind == types.id("thorns") {
             return false
         }
-        return d.direct >= 0 and d.direct == d.cause and (d.living_cause or d.player != none)
+        return d.direct >= 0
     }
 
     /// `EnderDragonPart.hurtServer` of an ender dragon's part `part`, as `PARTS` orders them, by
