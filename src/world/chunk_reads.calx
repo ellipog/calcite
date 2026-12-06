@@ -10,7 +10,10 @@
 /// The level's reads read it through `self` alone, as vanilla's do through a `final` field, so
 /// it keeps its slots in a buffer of its own that it writes through a pointer, and the tickets
 /// it adds wait there, `pending`, until the level next settles its distance manager, `take`,
-/// which vanilla's would before they could change anything. Nothing allocates after `new`.
+/// which vanilla's would before they could change anything. Each waits once, where it was first
+/// added, as `addTicket` gives one already there back its ticks and changes nothing else, so a
+/// tick that reads the same chunks over and over can't fill the buffer (CAL-1058). Nothing
+/// allocates after `new`.
 module world.chunk_reads
 
 /// `getChunk` for `FULL`, as a block's read for.
@@ -49,17 +52,24 @@ pub const HELD_LOADING: i64 = 2
 pub const NOT_HELD: i64 = -1
 
 // The buffer's layout: 4 chunks' packed positions, their statuses, what each holds,
-// then how many tickets wait, whether a path's search has the cache aside, and the waiting
-// tickets, each a position and a level.
+// then how many tickets wait, whether a path's search has the cache aside, the index's round,
+// and the waiting tickets, each a position and a level; then the index of those, a slot each
+// by hash, open addressing, holding its round above and one more than the ticket's place below,
+// so a slot of an earlier round is free.
 const SLOTS: usize = 4
 const STATUS_AT: usize = 4
 const THERE_AT: usize = 8
 const COUNT_AT: usize = 12
 const ASIDE_AT: usize = 13
+const ROUND_AT: usize = 14
 const PENDING_AT: usize = 16
-/// The tickets that can wait at once: more chunks than any level reads in a tick. One past
-/// them is dropped where its chunk already waits, and otherwise lost, which none's been.
-pub const PENDING_MAX: usize = 4096
+/// The tickets that can wait at once, each a chunk and level of its own: more chunks than any
+/// level reads in a tick. One past them is lost, which none's been (CAL-1058).
+pub const PENDING_MAX: usize = 8192
+// The index's slots, twice as many, a power of two, so a probe always ends.
+const INDEX_SLOTS: usize = 16384
+const INDEX_AT: usize = PENDING_AT + 2 * PENDING_MAX
+const ROUNDS: i64 = 2147483647
 // No chunk's packed position, `ChunkPos.INVALID_CHUNK_POS`, 1875066 both ways.
 const NO_CHUNK: i64 = 8053347149716602
 const EMPTY: i64 = -1
@@ -75,12 +85,15 @@ impl ChunkReads {
     /// An empty cache, `clearCache`, with no tickets waiting.
     pub fn new() -> ChunkReads {
         var buf = List<i64>()
-        buf.reserve(PENDING_AT + 2 * PENDING_MAX)
-        for _ in 0..(PENDING_AT + 2 * PENDING_MAX) {
+        buf.reserve(INDEX_AT + INDEX_SLOTS)
+        for _ in 0..(INDEX_AT + INDEX_SLOTS) {
             buf.push(0)
         }
         let out = unsafe { ChunkReads { p: buf.as_mut_ptr(), buf: buf } }
         out.clear()
+        unsafe {
+            out.p.add(ROUND_AT).write(1)
+        }
         return out
     }
 
@@ -131,7 +144,7 @@ impl ChunkReads {
     /// the chunk vanilla's read waits for, `HELD_LOADING`, and none where it doesn't load.
     pub fn miss(self, k: i64, status: i64, there: bool, load: bool) {
         if load {
-            self.wait(k, read_level(status))
+            _ = self.wait(k, read_level(status))
         }
         let held = if there { HELD_CHUNK } else if load { HELD_LOADING } else { HELD_NONE }
         self.store(k, status, held)
@@ -203,24 +216,52 @@ impl ChunkReads {
         }
     }
 
-    // `UNKNOWN`'s ticket of `level` at `k` waits for `take`. Where it's the last to wait
-    // already, it isn't kept twice, as adding it again would only start it over.
-    fn wait(self, k: i64, level: i32) {
+    // `UNKNOWN`'s ticket of `level` at `k` waits for `take`. Where it waits already, it isn't kept
+    // twice, as adding it again would only start its ticks over, which it has once it's added in
+    // the same tick (CAL-1058): the index, which holds a slot for each ticket waiting and no
+    // other of its round, finds it, or the free slot it goes in, half of them at least being
+    // free. Whether it waits.
+    fn wait(self, k: i64, level: i32) -> bool {
         unsafe {
             let n = usize.wrap(self.p.add(COUNT_AT).read())
-            if n > 0 {
-                let at = PENDING_AT + 2 * (n - 1)
-                if self.p.add(at).read() == k and self.p.add(at + 1).read() == i64(level) {
-                    return
+            let round = self.p.add(ROUND_AT).read()
+            var h = index_of(k, level)
+            loop {
+                let v = self.p.add(INDEX_AT + h).read()
+                if (v >> 32) != round or (v & 0xFFFFFFFF) == 0 {
+                    break
                 }
+                let at = PENDING_AT + 2 * (usize.wrap(v & 0xFFFFFFFF) - 1)
+                if self.p.add(at).read() == k and self.p.add(at + 1).read() == i64(level) {
+                    return true
+                }
+                h = (h + 1) & (INDEX_SLOTS - 1)
             }
             if n == PENDING_MAX {
-                return
+                return false
             }
             let at = PENDING_AT + 2 * n
             self.p.add(at).write(k)
             self.p.add(at + 1).write(i64(level))
             self.p.add(COUNT_AT).write(i64.wrap(n + 1))
+            self.p.add(INDEX_AT + h).write((round << 32) | i64.wrap(n + 1))
+        }
+        return true
+    }
+
+    // The index's next round, so each slot of it is free: its slots cleared only as the rounds
+    // start over.
+    fn next_round(self) {
+        unsafe {
+            let round = self.p.add(ROUND_AT).read()
+            if round >= ROUNDS {
+                for i in 0..INDEX_SLOTS {
+                    self.p.add(INDEX_AT + i).write(0)
+                }
+                self.p.add(ROUND_AT).write(1)
+            } else {
+                self.p.add(ROUND_AT).write(round + 1)
+            }
         }
     }
 
@@ -236,20 +277,33 @@ impl ChunkReads {
     }
 
     /// Only the first `n` tickets still wait, those after never added, as reads to be made again
-    /// once the chunk they went past is there (CAL-904).
+    /// once the chunk they went past is there (CAL-904): the index starts a round with those
+    /// alone (CAL-1058).
     pub fn keep(self, n: usize) {
-        if n < self.pending() {
-            unsafe {
-                self.p.add(COUNT_AT).write(i64.wrap(n))
+        if n >= self.pending() {
+            return
+        }
+        self.next_round()
+        unsafe {
+            self.p.add(COUNT_AT).write(i64.wrap(n))
+            let round = self.p.add(ROUND_AT).read()
+            for i in 0..n {
+                let at = PENDING_AT + 2 * i
+                var h = index_of(self.p.add(at).read(), i32.wrap(self.p.add(at + 1).read()))
+                while (self.p.add(INDEX_AT + h).read() >> 32) == round {
+                    h = (h + 1) & (INDEX_SLOTS - 1)
+                }
+                self.p.add(INDEX_AT + h).write((round << 32) | i64.wrap(i + 1))
             }
         }
     }
 
-    /// None wait any more, once the level's added them.
+    /// None wait any more, once the level's added them: the index's next round.
     pub fn taken(self) {
         unsafe {
             self.p.add(COUNT_AT).write(0)
         }
+        self.next_round()
     }
 
     /// The chunk packed in the `i`th slot, newest first, and its status; none where it's empty.
@@ -260,4 +314,10 @@ impl ChunkReads {
         }
         return some((k, status))
     }
+}
+
+// The index slot a ticket's probe starts at: its chunk and level mixed, by Fibonacci hashing.
+fn index_of(k: i64, level: i32) -> usize {
+    let x = (u64.wrap(k) ^ (u64.wrap(i64(level)) << 56)).wrapping_mul(0x9E3779B97F4A7C15u64)
+    return usize.wrap(x >> 50) & (INDEX_SLOTS - 1)
 }
