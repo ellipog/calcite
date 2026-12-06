@@ -19,7 +19,7 @@ import command.reader.{Reader as CommandReader}
 import command.selector.{Advancement as Wanted, Ints, Progress as Wanting, Score, Selector, Sorting, Test, read_selector}
 import chat.language.{Language}
 import java.date.{to_string as date_string, zone_name}
-import java.text.{format_fixed, string_hash}
+import java.text.{compare_to, format_fixed, string_hash}
 import server.tick_rate.{Sprinting, TickRate}
 import java.properties.{Properties}
 import java.long_set.{LongOpenHashSet}
@@ -246,7 +246,7 @@ import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_o
 import world.anvil.{Anvil, anvil_result, valid_name}
 import world.grindstone.{crafting_enchantments, enchantments_type, levels_of, set_component}
 import world.enchanting.{upgrade}
-import world.menu.{BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, is_empty_stack, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, add_item, holds_own, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
+import world.menu.{BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, add_item, holds_own, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
 import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots}
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, types_of, village_types}
@@ -2552,10 +2552,11 @@ struct Locating {
 // looks, as `getInSquare` has those within `LOCATE_RANGE` (D602).
 const POI_REACH_CHUNKS: i32 = 17
 
-// Where a `store` stores, as its step found it (D566): the scores of the holders found of an
-// objective, by its name; or the tag at a path of a data target, of a type, the value scaled.
+// Where a `store` stores, as its step found it (D566): the scores of the holders found of the
+// objective found then, which the command may take away (CAL-1112); or the tag at a path of a
+// data target, of a type, the value scaled.
 enum StoreTo {
-    Score(List<HolderFound>, String)
+    Score(List<HolderFound>, Objective)
     // A boss bar, by its ID and the UUID of the one found, and whether it's its value (D606).
     Bossbar(Identifier, Uuid, bool)
     Data(Accessor, NbtPath, String, f64)
@@ -68180,7 +68181,8 @@ impl Network {
     // `Objective.getFormattedDisplayName`: its display name, pointed at showing its name, in
     // brackets.
     fn objective_formatted(self, name: String) -> Component {
-        return match self.world.scoreboard.objective(name.copy()) {
+        // Or the one taken away a holder's score is kept of (CAL-1112).
+        return match self.world.scoreboard.objective_held(name.copy()) {
             some(o) => objective_shown(o),
             none => {
                 var inner = Component.literal(name)
@@ -68427,6 +68429,17 @@ impl Network {
         }
     }
 
+    // The item codecs the commands share, the commands made where they aren't yet, as vanilla's
+    // registries always read items (CAL-1112); none only for a server with no registries.
+    fn shared_items(mut self) -> Shared<ItemCodecs>? {
+        self.ready_commands()
+        var items: Shared<ItemCodecs>? = none
+        if let set = self.commands {
+            items = set.tree.items.copy()
+        }
+        return items
+    }
+
     // `setData` (CAL-165): a storage compound stored, or taken away where it's empty; another
     // entity's loaded onto it, `entity_data_set` (D823); a block entity's loaded onto it,
     // `loadWithComponents`, then changed and its block sent again, `BlockDataAccessor.setData`,
@@ -68438,10 +68451,7 @@ impl Network {
             Accessor.Entity(d, id) => try self.entity_data_set(d, id, data),
             Accessor.Block(d, x, y, z) => {
                 let Tag.Compound(tag) = data else fail Failure.alone(Component.translatable("commands.data.block.invalid", []))
-                var items: Shared<ItemCodecs>? = none
-                if let set = self.commands {
-                    items = set.tree.items.copy()
-                }
+                let items = self.shared_items()
                 var problems = List<String>()
                 match self.levels[d].load_block_entity_input(x, y, z, tag, items, true, mut problems) {
                     // A lectern's book and a sign's lines resolved as they're loaded, `resolveBook`
@@ -68453,9 +68463,10 @@ impl Network {
                         self.send_level_events(d)
                         self.levels[d].log_load_problems(x, y, z, problems, "net.minecraft.server.commands.data.BlockDataAccessor", true)
                     },
-                    // Only where the server hasn't lent the item codecs, or for a jigsaw whose
-                    // block's facing isn't known: every type and field loads (CAL-952).
-                    err(what) => fail Failure.alone(Component.literal("Calcite can't change the data of {what} yet")),
+                    // Every type and field loads, the item codecs made where they aren't yet
+                    // (CAL-1112), and a jigsaw's facing read from its block, which is loaded
+                    // (CAL-952): only a server with no registries, which no world is, gets here.
+                    err(what) => fail Failure.alone(Component.literal("Calcite can't change the data of {what} without registries")),
                 }
             },
             Accessor.Storage(id) => self.world.storage.set(id.copy(), data),
@@ -69570,16 +69581,19 @@ impl Network {
     // `execute store`'s store of `value` (CAL-165, D566), as `callback` tells it.
     fn store_value(mut self, to: StoreTo, value: i32) ! Failure {
         match to {
-            StoreTo.Score(who, objective) => {
-                let o = try self.objective_arg(objective.copy())
+            // Into the objective its step found, `storeValue`'s, though the command took it away,
+            // or took it away and added another of its name: a score of it kept that no one's
+            // told of, `getOrCreatePlayerScore` (CAL-1112).
+            StoreTo.Score(who, o) => {
                 for h in who {
-                    let fresh = self.world.scoreboard.touch(h.name.copy(), o.name.copy())
+                    let key = self.world.scoreboard.score_key(o.copy())
+                    let fresh = self.world.scoreboard.touch(h.name.copy(), key.copy())
                     if read_only(o.criteria.copy()) {
                         var failed = Component.translatable("command.failed", [])
                         failed.style.hover_event = some(HoverEvent.ShowText(Box(Component.literal("Cannot modify read-only score"))))
                         fail Failure.alone(failed)
                     }
-                    let (changes, _) = self.world.scoreboard.set_value(h.name.copy(), o.name.copy(), value, shown_of(h.copy()), fresh)
+                    let (changes, _) = self.world.scoreboard.set_value(h.name.copy(), key, value, shown_of(h.copy()), fresh)
                     self.tell_scoreboard(changes)
                 }
             },
@@ -69602,8 +69616,9 @@ impl Network {
             StoreTo.Data(a, path, kind, scale) => {
                 // `storeData`: what the path finds set, then the data loaded back, what fails
                 // caught. A block entity's is loaded as `data merge block` loads it,
-                // `BlockDataAccessor.setData` (CAL-498); one whose data Calcite can't load is
-                // reported, as vanilla's load wouldn't fail.
+                // `BlockDataAccessor.setData` (CAL-498), which loads every type's data where
+                // there are registries (CAL-1112); with none, which no world is, it's reported,
+                // as vanilla's load wouldn't fail.
                 var data = self.data_read(a)
                 let tag = stored_tag(kind.copy(), f64(value) * scale)
                 match path.set(mut data, tag) {
@@ -69767,7 +69782,7 @@ impl Network {
                     StoreTarget.Score(h, name) => {
                         let who = try self.holders_of(s, h, true)
                         let o = try self.objective_arg(name.copy())
-                        StoreTo.Score(who, o.name.copy())
+                        StoreTo.Score(who, o)
                     },
                     StoreTarget.Bossbar(id, value) => {
                         let bar = try self.boss_bar(id)
@@ -71008,11 +71023,14 @@ impl Network {
     }
 
     // `ExecuteCommand.checkRegions` (CAL-165): each block of the area between the loaded corners
-    // `start` and `end`, `z` then `y` then `x`, or each that isn't air where `masked`, compared
-    // with the one as far from the loaded corner `to`: the same state, and where it has a block
-    // entity, one there of its type with its components and what it saves, all but where it is;
-    // how many it compared, or -1 at the first that doesn't match. An area of more than 32768
-    // blocks fails, `commands.execute.blocks.toobig`.
+    // `start` and `end`, `z` then `y` then `x`, or each that isn't `minecraft:air` where `masked`,
+    // `is(Blocks.AIR)`, so cave air and void air are compared (CAL-1112), compared with the one
+    // as far from the loaded corner `to`: the same state, and where it has a block entity, one
+    // there of its type with its components and what it saves, all but where it is; how many it
+    // compared, or -1 at the first that doesn't match. Each block is read as `getBlockState`
+    // reads it, its chunk read there and then where it isn't full, `block_loading`, as only the
+    // corners need be loaded (CAL-1112). An area of more than 32768 blocks fails,
+    // `commands.execute.blocks.toobig`.
     fn blocks_matching(mut self, s: Source, start: Coordinates, end: Coordinates, to: Coordinates, masked: bool) -> i32 ! Failure {
         let (ax, ay, az, d) = try self.loaded_pos(s, start)
         let (bx, by, bz, _) = try self.loaded_pos(s, end)
@@ -71030,11 +71048,11 @@ impl Network {
         for z in min_z..max_z + 1 {
             for y in min_y..max_y + 1 {
                 for x in min_x..max_x + 1 {
-                    let here = self.block_at(d, f, x, y, z) ?? f.ids.air_state
-                    if masked and f.is_air(here) {
+                    let here = self.block_loading(d, f, x, y, z) ?? f.ids.air_state
+                    if masked and here == f.ids.air_state {
                         continue
                     }
-                    let there = self.block_at(d, f, x + ox, y + oy, z + oz) ?? f.ids.air_state
+                    let there = self.block_loading(d, f, x + ox, y + oy, z + oz) ?? f.ids.air_state
                     if here != there {
                         return -1
                     }
@@ -73807,11 +73825,11 @@ impl Network {
             },
             LootTarget.Spawn(at) => {
                 let (x, y, z) = self.point_of(source, at)
+                // A drop left empty is spawned too, `new ItemEntity` of `ItemStack.EMPTY`, which
+                // goes on its next tick, as a piglin's empty throw does (CAL-752, CAL-1112).
                 for i in 0..drops.len() {
-                    match drops[i].copy() {
-                        some(st) => _ = self.make_drop(d, Dropped.Item(x, y, z, st), none),
-                        none => self.entity_ids += 1,
-                    }
+                    let st = drops[i].copy() ?? empty_stack()
+                    _ = self.make_drop(d, Dropped.Item(x, y, z, st), none)
                     hits.push(i)
                 }
             },
@@ -75330,7 +75348,8 @@ impl Network {
                         self.success(source, Component.translatable("commands.team.list.members.empty", [team_shown(t)]), false)
                         return 0
                     }
-                    members.sort()
+                    // `formatAndSortList`, by `String.compareTo`, UTF-16 units (CAL-1112).
+                    members.sort_by(|a, b| compare_to(a.copy(), b.copy()))
                     var shown = List<Component>()
                     for m in members {
                         shown.push(Component.literal(m.copy()).colored("green"))
@@ -76734,10 +76753,13 @@ impl Network {
     // with its UUID, the first level's that has one, in the levels' order, with no test of it;
     // else, in the source's level where it picks only there, or in each level in turn, those its
     // tests pass, each level's in the order its entities came, `EntityLookup`, or where it has a
-    // box, in the order the sections its box meets give them, players among the rest; no more
-    // than it may pick where it doesn't sort them, else all, sorted, then no more than it may
-    // pick. An ender dragon's parts, which a box tests right after their dragon,
-    // `Level.getEntities`, aren't found, and are said to be missing (CAL-745).
+    // box, in the order the sections its box meets give them, players among the rest, each whose
+    // box doesn't meet it passed over before any test, as `EntitySection.getEntities` checks it
+    // (CAL-1112); no more than it may pick where it doesn't sort them, else all, sorted, then no
+    // more than it may pick. Where it names one type, `type=` without `!` or `#`, an entity of
+    // another is passed over before any test, as `getEntities` casts each to its
+    // `EntityTypeTest` first, so a predicate draws for no other (CAL-1112). An ender dragon's
+    // parts follow it where a box tests them (CAL-786).
     fn entities_picked(mut self, source: Source, s: Selector) -> List<Picked> ! Failure {
         var out = List<Picked>()
         if s.entities and s.current and s.player == none {
@@ -76796,10 +76818,23 @@ impl Network {
             }
             for id in ids {
                 if let slot = self.player_slot_in(d, id) {
+                    if let t = s.only {
+                        if t.to_string() != "minecraft:player" {
+                            continue
+                        }
+                    }
+                    if boxed and not self.player_meets_box(s, slot, x, y, z) {
+                        continue
+                    }
                     if self.selects(s, slot, x, y, z) {
                         out.push(Picked.Player(slot))
                     }
                 } else if let p = es.list.picking(id) {
+                    if let t = s.only {
+                        if t.to_string() != p.kind {
+                            continue
+                        }
+                    }
                     if self.entity_selects(d, es, s, p, x, y, z) {
                         out.push(Picked.Entity(d, id))
                         if out.len() >= limit {
@@ -76955,6 +76990,11 @@ impl Network {
                     out.push(p)
                 }
             },
+            Related.LevelPlayer(u) => {
+                if let p = self.level_player_by_uuid(d, u) {
+                    out.push(p)
+                }
+            },
             Related.Target(t, checked) => {
                 if let p = self.picked_by_id(d, es.list, t) {
                     if not checked or self.valid_target_now(es.list, p) {
@@ -76998,25 +77038,53 @@ impl Network {
         return none
     }
 
-    // The entity of the UUID `u` in the level `d`, as its `getEntity` finds it, a living one only
-    // where `living` says, `getLivingEntity`: a player there, else one of `list` that isn't
-    // removed (CAL-165).
+    // The entity of the UUID `u` as an `EntityReference` of the level `d` finds it, a living one
+    // only where `living` says, `getLivingEntity` (CAL-165): `getEntityInAnyDimension`, the
+    // level's own first, `list`, then each other in turn (CAL-1112), in each a player there,
+    // else one that isn't removed; the first found, which, where it isn't living and must be, is
+    // none, as `resolve` gives none without looking further.
     fn picked_by_uuid(self, d: usize, list: Entities, u: (i64, i64), living: bool) -> Picked? {
-        if let slot = self.player_with(Uuid.new(u.0, u.1)) {
-            if let c = self.connections[slot] {
-                if c.player.dim == d {
-                    return some(Picked.Player(slot))
+        let player = self.player_with(Uuid.new(u.0, u.1))
+        var order = List<usize>()
+        order.push(d)
+        for o in self.all_levels() {
+            if o != d {
+                order.push(o)
+            }
+        }
+        for o in order {
+            if let slot = player {
+                if let c = self.connections[slot] {
+                    if c.player.dim == o {
+                        return some(Picked.Player(slot))
+                    }
+                }
+            }
+            if o == d {
+                if let id = list.id_of_uuid(u) {
+                    if list.picking(id) != none {
+                        return if living and not list.living_at(id) { none } else { some(Picked.Entity(o, id)) }
+                    }
+                }
+            } else if let es = self.entities[o] {
+                if let id = es.list.id_of_uuid(u) {
+                    if es.list.picking(id) != none {
+                        return if living and not es.list.living_at(id) { none } else { some(Picked.Entity(o, id)) }
+                    }
                 }
             }
         }
-        let id = list.id_of_uuid(u) else return none
-        if list.picking(id) == none {
+        return none
+    }
+
+    // The player of the UUID `u` playing in the level `d`, `Level.getPlayerByUUID` (CAL-484).
+    fn level_player_by_uuid(self, d: usize, u: (i64, i64)) -> Picked? {
+        let slot = self.player_with(Uuid.new(u.0, u.1)) else return none
+        let c = self.connections[slot] else return none
+        if c.player.dim != d {
             return none
         }
-        if living and not list.living_at(id) {
-            return none
-        }
-        return some(Picked.Entity(d, id))
+        return some(Picked.Player(slot))
     }
 
     // Whether a mob may have `p` as its target now, `asValidTarget` (CAL-165): not a player in
@@ -78470,7 +78538,8 @@ impl Network {
                 only = if with_any == 1 { some(p) } else { none }
             }
         }
-        names.sort()
+        // `formatAndSortList`, by `String.compareTo`, UTF-16 units (CAL-1112).
+        names.sort_by(|a, b| compare_to(a.copy(), b.copy()))
         var shown = List<Component>()
         for t in names {
             shown.push(Component.literal(t.copy()).colored("green"))
@@ -81654,6 +81723,14 @@ impl Network {
         return out
     }
 
+    // Whether the player in `slot` meets `s`'s box from `x`, `y`, `z`, where it has one (CAL-165).
+    fn player_meets_box(self, s: Selector, slot: usize, x: f64, y: f64, z: f64) -> bool {
+        let c = self.connections[slot] else return false
+        let (x0, y0, z0, x1, y1, z1) = s.area() else return true
+        let b = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
+        return b.intersects(x0 + x, y0 + y, z0 + z, x1 + x, y1 + y, z1 + z)
+    }
+
     // Whether the player in `slot` passes `s`'s tests, in the order its options gave them, then
     // meets its box from `x`, `y`, `z` and is as far from there as it says, `getPredicate`
     // (CAL-165).
@@ -81668,12 +81745,8 @@ impl Network {
             }
         }
         let c = self.connections[slot] else return false
-        if let area = s.area() {
-            let (x0, y0, z0, x1, y1, z1) = area
-            let b = scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z)
-            if not b.intersects(x0 + x, y0 + y, z0 + z, x1 + x, y1 + y, z1 + z) {
-                return false
-            }
+        if not self.player_meets_box(s, slot, x, y, z) {
+            return false
         }
         if let d = s.distance {
             let dx = c.player.x - x
