@@ -129,10 +129,14 @@ struct DocExample {
     want: List<String>
 }
 
-struct RunTask {
+struct RunItem {
     label: String
     stem: String
     rel: String
+}
+
+struct RunTask {
+    items: List<RunItem>
     release: bool
     suite_bin: String
 }
@@ -148,20 +152,72 @@ struct TaskDone {
 struct TestWorker {
     calx: String
     tasks: Receiver<RunTask>
-    out: Sender<TaskDone>
+    out: Sender<List<TaskDone>>
 }
 
 impl Task for TestWorker {
     fn run(own self) {
         while let t = self.tasks.wait() {
+            if not t.suite_bin.is_empty() and t.items.len() > 1 {
+                var stems: List<String> = []
+                for it in t.items {
+                    stems.push(it.stem.copy())
+                }
+                let r = output_of(Command.new(t.suite_bin.copy()).args(stems).dir(root()), "{t.suite_bin} batch")
+                if r.status.success() {
+                    let lines = r.text().lines()
+                    var times = Map<String, f64>()
+                    var prev_ok = false
+                    var valid = true
+                    for line in lines {
+                        if line.starts_with("__SUITE_OK__ ") {
+                            let parts = line.split(" ")
+                            if parts.len() == 3 and prev_ok {
+                                let secs = f64.parse(parts[2]) ?? 0.0
+                                times.insert(parts[1].copy(), secs)
+                            } else {
+                                valid = false
+                            }
+                            prev_ok = false
+                        } else {
+                            prev_ok = line == "ok"
+                        }
+                    }
+                    if valid and times.len() == t.items.len() {
+                        var res: List<TaskDone> = []
+                        for it in t.items {
+                            if let secs = times.find(it.stem) {
+                                res.push(TaskDone { label: it.label.copy(), release: t.release, ok: true, out: r.copy(), seconds: secs })
+                            } else {
+                                valid = false
+                            }
+                        }
+                        if valid {
+                            self.out.send(res)
+                            continue
+                        }
+                    }
+                }
+                // Batch failed, leaked, or missed an `ok` line: re-run each test alone to isolate.
+                var res: List<TaskDone> = []
+                for it in t.items {
+                    let began = unsafe { Instant.now() }
+                    let one = output_of(Command.new(t.suite_bin.copy()).arg(it.stem.copy()).dir(root()), "{t.suite_bin} {it.stem}")
+                    let seconds = unsafe { Instant.now() }.secs_since(began)
+                    res.push(TaskDone { label: it.label.copy(), release: t.release, ok: passed(one), out: one, seconds: seconds })
+                }
+                self.out.send(res)
+                continue
+            }
+            let it = t.items[0].copy()
             let began = unsafe { Instant.now() }
             let r = if not t.suite_bin.is_empty() {
-                output_of(Command.new(t.suite_bin.copy()).arg(t.stem.copy()).dir(root()), "{t.suite_bin} {t.stem}")
+                output_of(Command.new(t.suite_bin.copy()).arg(it.stem.copy()).dir(root()), "{t.suite_bin} {it.stem}")
             } else {
-                run_calx(self.calx.copy(), t.rel.copy(), t.release)
+                run_calx(self.calx.copy(), it.rel.copy(), t.release)
             }
             let seconds = unsafe { Instant.now() }.secs_since(began)
-            self.out.send(TaskDone { label: t.label.copy(), release: t.release, ok: passed(r), out: r, seconds: seconds })
+            self.out.send([TaskDone { label: it.label.copy(), release: t.release, ok: passed(r), out: r, seconds: seconds }])
         }
     }
 }
@@ -248,7 +304,9 @@ fn ensure_suite_source(tests: List<TestFile>) -> String {
         String("module test._suite"),
         String(""),
         String(#"import std.env.{args}"#),
+        String(#"import std.io.{flush}"#),
         String(#"import std.process.{exit}"#),
+        String(#"import std.time.{Instant}"#),
     ]
     for t in tests {
         if t.is_pub {
@@ -256,13 +314,8 @@ fn ensure_suite_source(tests: List<TestFile>) -> String {
         }
     }
     lines.push(String(""))
-    lines.push(String(#"pub fn main() {"#))
-    lines.push(String(#"    let argv = args()"#))
-    lines.push(String(#"    if argv.is_empty() {"#))
-    lines.push(String(#"        eprintln("usage: _suite TEST")"#))
-    lines.push(String(#"        exit(2)"#))
-    lines.push(String(#"    }"#))
-    lines.push(String(#"    match argv[0] {"#))
+    lines.push(String(#"fn run_one(name: String) {"#))
+    lines.push(String(#"    match name {"#))
     for t in tests {
         if t.is_pub {
             lines.push("        \"{t.stem}\" => {t.stem}.main(),")
@@ -272,6 +325,25 @@ fn ensure_suite_source(tests: List<TestFile>) -> String {
     lines.push(String(#"            eprintln("unknown test: {other}")"#))
     lines.push(String(#"            exit(2)"#))
     lines.push(String(#"        }"#))
+    lines.push(String(#"    }"#))
+    lines.push(String(#"}"#))
+    lines.push(String(""))
+    lines.push(String(#"pub fn main() {"#))
+    lines.push(String(#"    let argv = args()"#))
+    lines.push(String(#"    if argv.is_empty() {"#))
+    lines.push(String(#"        eprintln("usage: _suite TEST [TEST ...]")"#))
+    lines.push(String(#"        exit(2)"#))
+    lines.push(String(#"    }"#))
+    lines.push(String(#"    if argv.len() == 1 {"#))
+    lines.push(String(#"        run_one(argv[0].copy())"#))
+    lines.push(String(#"        return"#))
+    lines.push(String(#"    }"#))
+    lines.push(String(#"    for name in argv {"#))
+    lines.push(String(#"        let began = unsafe { Instant.now() }"#))
+    lines.push(String(#"        run_one(name.copy())"#))
+    lines.push(String(#"        let secs = unsafe { Instant.now() }.secs_since(began)"#))
+    lines.push(String(#"        println("__SUITE_OK__ {name} {secs:.3}")"#))
+    lines.push(String(#"        flush()"#))
     lines.push(String(#"    }"#))
     lines.push(String(#"}"#))
     let content = "{lines.join("\n")}\n"
@@ -511,19 +583,33 @@ pub fn main() {
         }
 
         var tasks: List<RunTask> = []
+        var batch: List<RunItem> = []
+        let batch_limit: usize = 10
         for t in mine {
+            let item = RunItem { label: t.rel.copy(), stem: t.stem.copy(), rel: t.rel.copy() }
             if use_suite and t.is_pub {
                 if suite_ok {
-                    tasks.push(RunTask { label: t.rel.copy(), stem: t.stem.copy(), rel: t.rel.copy(), release: release, suite_bin: suite_bin.copy() })
+                    if t.weight >= 15000 {
+                        tasks.push(RunTask { items: [item], release: release, suite_bin: suite_bin.copy() })
+                    } else {
+                        batch.push(item)
+                        if batch.len() >= batch_limit {
+                            tasks.push(RunTask { items: batch, release: release, suite_bin: suite_bin.copy() })
+                            batch = []
+                        }
+                    }
                 }
             } else {
-                tasks.push(RunTask { label: t.rel.copy(), stem: t.stem.copy(), rel: t.rel.copy(), release: release, suite_bin: String() })
+                tasks.push(RunTask { items: [item], release: release, suite_bin: String() })
             }
+        }
+        if not batch.is_empty() {
+            tasks.push(RunTask { items: batch, release: release, suite_bin: suite_bin.copy() })
         }
 
         if not tasks.is_empty() {
             let queue = Receiver<RunTask>()
-            var done = Receiver<TaskDone>()
+            var done = Receiver<List<TaskDone>>()
             var to_workers = queue.sender()
             var threads: List<Thread> = []
             for _ in 0..at_once.min(tasks.len()) {
@@ -536,9 +622,11 @@ pub fn main() {
             to_workers.close()
             var left = tasks.len()
             while left > 0 {
-                let d = done.wait() ?? die("run: the workers stopped early")
+                let res = done.wait() ?? die("run: the workers stopped early")
                 left -= 1
-                tally.report(d.label, d.release, d.ok, d.out, d.seconds)
+                for d in res {
+                    tally.report(d.label, d.release, d.ok, d.out, d.seconds)
+                }
             }
             while let t = threads.pop() {
                 t.join()

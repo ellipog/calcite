@@ -14,7 +14,7 @@ module rig.runner.rig
 
 import std.bytes.{hex}
 import std.cli.{CliError, cli}
-import std.env.{args}
+import std.env.{args, variable}
 import std.fs.{is_dir, is_file, list, make_dir_all, read_text, write, write_text}
 import std.json
 import std.json.{Json}
@@ -30,7 +30,7 @@ import rig.runner.protocol.{Adapter, Result, canonical_json, close, failed, run,
 import rig.runner.store.{Store, expected, golden, quarantine, save_expected, save_golden, save_quarantine, store}
 import rig.runner.unordered.{sorted_contents}
 import tools.pyjson.{indented}
-import tools.repo.{find_calx, platform, root, under}
+import tools.repo.{exe, find_calx, platform, root, under}
 
 /// Prints `rig: message` to standard error and ends with status 2, as the Python runner did.
 fn die(message: String) -> never {
@@ -633,13 +633,25 @@ struct ScoreWorker {
     adapter_name: String
     config: String?
     log_name: String?
+    direct_argv: List<String>
+    direct_cwd: String
     batches: Receiver<List<ScoreItem>>
     out: Sender<List<ScoreResult>>
 }
 
 impl Task for ScoreWorker {
     fn run(own self) {
-        var sess = session(self.adapter_name.copy(), [], self.log_name.copy(), self.config.copy())
+        var sess = if not self.direct_argv.is_empty() {
+            let stem = self.log_name.copy() ?? (path.file_stem(self.adapter_name.copy()) ?? self.adapter_name.copy())
+            let log = path.join(out_dir(), "logs/{stem}.log")
+            let adapter = match start(self.direct_argv.copy(), some(self.direct_cwd.copy()), some(log.copy())) {
+                ok(a) => a,
+                err(e) => die("{e} (log: {log})"),
+            }
+            Session { argv: self.direct_argv.copy(), cwd: self.direct_cwd.copy(), log: log, config: self.config.copy(), jvm_flags: [], restarts: 0, adapter: adapter }
+        } else {
+            session(self.adapter_name.copy(), [], self.log_name.copy(), self.config.copy())
+        }
         while let batch = self.batches.wait() {
             var res: List<ScoreResult> = []
             for item in batch {
@@ -795,8 +807,18 @@ fn cmd_score(a: ScoreArgs) -> u8 {
         }
         close(mut first.adapter)
     } else {
-        // `first` already built and verified the adapter; close it and let all workers run cleanly.
+        // `first` already built and verified the adapter; close it and let all workers run directly.
         close(mut first.adapter)
+        var direct_argv: List<String> = []
+        var direct_cwd = String("")
+        if a.adapter == "calcite" {
+            let debug = variable("CALCITE_DEBUG") == some(String("1"))
+            let bin = under("build/rig/{platform()}/calcite-adapter{if debug { "-debug" } else { "" }}{exe()}")
+            if is_file(bin.copy()) {
+                direct_argv = [bin]
+                direct_cwd = root()
+            }
+        }
         let queue = Receiver<List<ScoreItem>>()
         var done = Receiver<List<ScoreResult>>()
         var to_workers = queue.sender()
@@ -804,7 +826,7 @@ fn cmd_score(a: ScoreArgs) -> u8 {
         var threads: List<Thread> = []
         for w in 0..workers {
             let log_name: String? = if w == 0 { none } else { some("{stem}-w{w}") }
-            threads.push(unsafe { Thread.spawn(ScoreWorker { adapter_name: a.adapter.copy(), config: a.config.copy(), log_name: log_name, batches: queue.share(), out: done.sender() }) })
+            threads.push(unsafe { Thread.spawn(ScoreWorker { adapter_name: a.adapter.copy(), config: a.config.copy(), log_name: log_name, direct_argv: direct_argv.copy(), direct_cwd: direct_cwd.copy(), batches: queue.share(), out: done.sender() }) })
         }
         queue.close()
         for b in my_batches {
