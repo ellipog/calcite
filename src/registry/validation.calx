@@ -5,18 +5,82 @@
 /// wrong is reported as `ProblemReporter.Collector.getReport` puts it, each problem at its path,
 /// such as `[0].requirements.terms[1]`.
 ///
+/// And what `ReloadableServerRegistries.validateLootRegistries` checks of the loot data once it's
+/// read, at the start and on `/reload` (CAL-1085): every predicate, item modifier, slot source,
+/// loot table and context provider, as `LootDataType.runValidation` walks each, the same checks
+/// through tables, pools, entries and modifiers, each element named by its ID gone into, and a
+/// table or tag that reaches itself again fatal.
+///
 /// One thing can't be vanilla's: where a condition uses two parameters the context hasn't, vanilla
 /// lists them in the order of a `Set.of` of keys hashed by identity, which changes from run to run,
 /// so Calcite lists them by name.
 module registry.validation
 
-import nbt.tag.{Tag}
+import nbt.tag.{Accounter, Tag, read_any}
 import registry.codec.{Codecs, Read}
 import registry.codecs.{environment_attributes}
+import registry.registry.{Registry}
 
 /// The parameters a context of `LootContextParamSets` allows, required or optional, by the set's
-/// name; only the sets an enchantment's effects are checked against.
+/// name; none for a name it hasn't.
 pub fn allowed_in(set: String) -> List<String> {
+    if set == "generic" {
+        return ["this_entity", "last_damage_player", "damage_source", "attacking_entity", "direct_attacking_entity", "origin", "block_state", "block_entity", "tool", "explosion_radius", "additional_cost_component_allowed", "container", "interacting_entity", "target_entity", "enchantment_active", "enchantment_level"]
+    }
+    if set == "chest" or set == "command" or set == "vault" {
+        if set == "vault" {
+            return ["origin", "this_entity", "tool"]
+        }
+        return ["origin", "this_entity"]
+    }
+    if set == "command_slot_source" {
+        return ["origin", "container", "this_entity"]
+    }
+    if set == "command_compute_default" {
+        return ["this_entity", "origin"]
+    }
+    if set == "command_compute_position" {
+        return ["this_entity", "origin", "block_state", "block_entity"]
+    }
+    if set == "command_compute_entity" {
+        return ["this_entity", "origin", "target_entity"]
+    }
+    if set == "selector" or set == "equipment" or set == "gift" or set == "advancement_reward" or set == "advancement_entity" {
+        return ["origin", "this_entity"]
+    }
+    if set == "villager_trade" {
+        return ["origin", "this_entity", "additional_cost_component_allowed"]
+    }
+    if set == "fishing" {
+        return ["origin", "tool", "this_entity"]
+    }
+    if set == "entity" {
+        return ["this_entity", "origin", "damage_source", "attacking_entity", "direct_attacking_entity", "last_damage_player"]
+    }
+    if set == "archaeology" or set == "shearing" {
+        return ["origin", "this_entity", "tool"]
+    }
+    if set == "barter" {
+        return ["this_entity"]
+    }
+    if set == "advancement_location" {
+        return ["this_entity", "origin", "tool", "block_state", "block_entity"]
+    }
+    if set == "block_use" {
+        return ["this_entity", "origin", "block_state"]
+    }
+    if set == "block" {
+        return ["block_state", "origin", "tool", "this_entity", "block_entity", "explosion_radius"]
+    }
+    if set == "entity_interact" {
+        return ["target_entity", "interacting_entity", "tool"]
+    }
+    if set == "block_interact" {
+        return ["block_state", "origin", "block_entity", "interacting_entity", "tool"]
+    }
+    if set == "container_process" {
+        return ["block_entity", "block_state", "container", "origin"]
+    }
     if set == "enchanted_damage" {
         return ["this_entity", "enchantment_level", "origin", "damage_source", "direct_attacking_entity", "attacking_entity"]
     }
@@ -42,7 +106,7 @@ pub fn check_effects(_c: Codecs, value: Tag, with: Tag) -> Read {
         Tag.Str(s) => s.copy(),
         _ => String(),
     }
-    var k = Checker { allowed: allowed_in(set), problems: List<(String, String)>() }
+    var k = Checker { allowed: allowed_in(set), problems: List<(String, String, bool)>() }
     match value {
         Tag.List(items) => {
             for i in 0..items.len() {
@@ -56,17 +120,166 @@ pub fn check_effects(_c: Codecs, value: Tag, with: Tag) -> Read {
     if k.problems.is_empty() {
         return Read.ok(value.copy())
     }
-    return Read.bad("Validation error: {k.report()}")
+    return Read.bad("Validation error: {k.report_text()}")
+}
+
+/// A problem `check_loot` finds: where, as `ProblemReporter.Collector.forEach` writes its path,
+/// what, and whether it's fatal, as a reference that reaches itself again is.
+pub struct LootProblem {
+    pub path: String
+    pub description: String
+    pub fatal: bool
+}
+
+/// What `check_loot` finds: the problems in the order they were found, as the collector's
+/// `LinkedHashSet` keeps them, which vanilla logs, failing the load where any is fatal; and
+/// whether it went into elements without end, a list of providers that names its own provider,
+/// where vanilla's `StackOverflowError` fails the load before it logs any.
+pub struct LootCheck {
+    pub problems: List<LootProblem>
+    pub overflowed: bool
+}
+
+/// `ReloadableServerRegistries.validateLootRegistries` of the loot data `reloadable`, the
+/// reloadable registries as they were read (CAL-1085): `LootDataType.values()`' predicates, item
+/// modifiers, slot sources, loot tables and float and int providers, each registry's entries in
+/// their order, each checked as its root in the context its type gives it, a table its `type`'s
+/// parameters and the rest all of them.
+pub fn check_loot(reloadable: List<Registry>) -> LootCheck {
+    let data = Shared(LootData.of(reloadable))
+    var k = Checker { allowed: List<String>(), problems: List<(String, String, bool)>(), data: some(data.copy()) }
+    for kind in 0..KIND_COUNT {
+        let names = data.value.names[kind].copy()
+        for i in 0..names.len() {
+            let value = data.value.values[kind][i].copy()
+            var set = String("generic")
+            if kind == TABLE {
+                if let Tag.Str(t) = member(value, "type") ?? Tag.End {
+                    set = t.trim_prefix("minecraft:")
+                }
+            }
+            k.allowed = allowed_in(set)
+            k.entered = [entered_key(kind, names[i])]
+            k.value(kind, value, "\{{names[i]}@minecraft:{kind_name(kind)}\}")
+            if k.overflowed {
+                return LootCheck { problems: List<LootProblem>(), overflowed: true }
+            }
+        }
+    }
+    var out = List<LootProblem>()
+    for (path, description, fatal) in k.problems {
+        out.push(LootProblem { path: path.copy(), description: description.copy(), fatal: fatal })
+    }
+    return LootCheck { problems: out, overflowed: false }
+}
+
+// The loot registries, in `LootDataType.values()`' order, by their paths in `minecraft:`.
+const KIND_COUNT: usize = 6
+
+// The path in `minecraft:` of the loot registry `kind`.
+fn kind_name(kind: usize) -> str {
+    return match kind {
+        0 => "predicate",
+        1 => "item_modifier",
+        2 => "slot_source",
+        3 => "loot_table",
+        4 => "context_float_provider",
+        _ => "context_int_provider",
+    }
+}
+const PREDICATE: usize = 0
+const MODIFIER: usize = 1
+const SLOT: usize = 2
+const TABLE: usize = 3
+const FLOAT: usize = 4
+const INT: usize = 5
+
+// How far elements are gone into without being entered, `holder.value().validate`, before it's
+// taken as going on without end, as vanilla's would till its stack overflows; data that ends
+// never goes so deep.
+const DEPTH: usize = 512
+
+// The loot data a reference is looked up in, `HolderGetter.Provider`: each registry's entries by
+// their IDs, as their codecs wrote them, and its tags' entries.
+struct LootData {
+    names: List<List<String>>
+    places: List<JavaHashMap<String, usize>>
+    values: List<List<Tag>>
+    tags: List<JavaHashMap<String, List<String>>>
+}
+
+impl LootData {
+    fn of(reloadable: List<Registry>) -> LootData {
+        var out = LootData { names: List<List<String>>(), places: List<JavaHashMap<String, usize>>(), values: List<List<Tag>>(), tags: List<JavaHashMap<String, List<String>>>() }
+        for k in 0..KIND_COUNT {
+            let kind = kind_name(k)
+            var names = List<String>()
+            var places = JavaHashMap<String, usize>()
+            var values = List<Tag>()
+            var tags = JavaHashMap<String, List<String>>()
+            for r in reloadable {
+                if r.name.namespace != "minecraft" or r.name.path != kind {
+                    continue
+                }
+                for i in 0..r.entries.len() {
+                    if i >= r.contents.len() {
+                        break
+                    }
+                    var pos: usize = 0
+                    var accounter = Accounter.unlimited()
+                    let value = match read_any(r.contents[i], mut pos, mut accounter) {
+                        ok(t) => t,
+                        err(_) => continue,
+                    }
+                    let name = r.entries[i].to_string()
+                    places.insert(name.copy(), values.len())
+                    names.push(name)
+                    values.push(value)
+                }
+                for t in r.tags {
+                    var members = List<String>()
+                    for v in t.values {
+                        if v >= 0 and usize.wrap(v) < r.entries.len() {
+                            members.push(r.entries[usize.wrap(v)].to_string())
+                        }
+                    }
+                    tags.insert(t.name.to_string(), members)
+                }
+            }
+            out.names.push(names)
+            out.places.push(places)
+            out.values.push(values)
+            out.tags.push(tags)
+        }
+        return out
+    }
+}
+
+// What a `ValidationContext` marks entered, by the registry it's of: an element's ID, or a tag's
+// with `#`.
+fn entered_key(kind: usize, name: String) -> String {
+    return "{kind} {name}"
 }
 
 // A `ValidationContext` over a `ProblemReporter.Collector`: the parameters allowed, and each
-// problem reported, with its path, in the order they were.
+// problem reported, with its path and whether it's fatal, in the order they were; for the loot
+// data, what references are looked up in, and the elements and tags entered on the way to where
+// it is, `visitedObjects`.
 struct Checker {
     allowed: List<String>
-    problems: List<(String, String)>
+    problems: List<(String, String, bool)>
+    data: Shared<LootData>? = none
+    entered: List<String> = List<String>()
+    depth: usize = 0
+    overflowed: bool = false
 }
 
 impl Checker {
+    // `reportProblem`.
+    fn report(mut self, path: String, description: String, fatal: bool) {
+        self.problems.push((path.copy(), description.copy(), fatal))
+    }
+
     // `validateContextUsage`: the parameters of `used` the context hasn't.
     fn uses(mut self, path: String, used: List<String>) {
         var missing = List<String>()
@@ -86,14 +299,14 @@ impl Checker {
             }
             listed.push_str("<parameter minecraft:{p}>")
         }
-        self.problems.push((path.copy(), "Parameters [{listed}] are not provided in this context"))
+        self.report(path, "Parameters [{listed}] are not provided in this context", false)
     }
 
     // `getReport`: the problems grouped by path in a `HashMultimap`, whose keys are a `HashMap`'s
     // made for 12 of them, each group ` at ` its path and its problems.
-    fn report(self) -> String {
+    fn report_text(self) -> String {
         var groups = JavaHashMap<String, List<String>>(16)
-        for (path, description) in self.problems {
+        for (path, description, _) in self.problems {
             if groups.contains(path) {
                 groups[path].push(description.copy())
             } else {
@@ -116,8 +329,128 @@ impl Checker {
         return out
     }
 
-    // A condition's `validate`: the parameters it uses, then what it holds.
+    // `Validatable.validateHolder` of `t`, a holder of the registry `kind`: one named by its ID
+    // entered, `->{id@registry}`, unless it's been entered on the way here, which is
+    // `RecursiveElementReferenceProblem`; one given whole checked where it is. With no loot data,
+    // as for an enchantment's effects, an ID is left.
+    fn element(mut self, kind: usize, t: Tag, path: String) {
+        let Tag.Str(id) = t else {
+            self.value(kind, t, path)
+            return
+        }
+        if id.starts_with("#") {
+            self.value(kind, t, path)
+            return
+        }
+        let shared = self.data.copy() else return
+        let key = entered_key(kind, id.copy())
+        if self.entered.contains(key) {
+            self.report(path, "{id} of type minecraft:{kind_name(kind)} is recursively called", true)
+            return
+        }
+        let at = shared.value.places[kind].find(id.copy()) else return
+        let value = shared.value.values[kind][at].copy()
+        self.entered.push(key)
+        self.value(kind, value, "{path}->\{{id}@minecraft:{kind_name(kind)}\}")
+        _ = self.entered.pop()
+    }
+
+    // `holder.value().validate(context)`, as a list of holders and a map of them are checked: an
+    // element named by its ID checked where it is, not entered, so with no check that it's been
+    // entered before, and gone into without end where an element names itself so, `overflowed`.
+    fn element_direct(mut self, kind: usize, t: Tag, path: String) {
+        if self.overflowed or self.depth >= DEPTH {
+            self.overflowed = true
+            return
+        }
+        var value = t.copy()
+        if let Tag.Str(id) = t {
+            if let shared = self.data.copy() {
+                if let at = shared.value.places[kind].find(id.copy()) {
+                    value = shared.value.values[kind][at].copy()
+                }
+            }
+        }
+        self.depth += 1
+        self.value(kind, value, path)
+        self.depth -= 1
+    }
+
+    // `Validatable.validateHolderSet(context, name, set, min)` of `t`, a holder set of the
+    // registry `kind` at `path`: a `#` tag entered, `->{#tag@registry}`, unless it's been entered
+    // on the way here, which is `RecursiveTagReferenceProblem`, then each of its entries by its
+    // ID; each of a list, or the one alone, at its index; then fewer than `min`,
+    // `MinBoundsProblem`.
+    fn holder_set(mut self, kind: usize, t: Tag, path: String, min: usize) {
+        var count: usize = 0
+        match t {
+            Tag.Str(s) => {
+                if s.starts_with("#") {
+                    // Unknown with no loot data, so not too few.
+                    count = min
+                    if let shared = self.data.copy() {
+                        let name = s[1..].copy()
+                        var members = List<String>()
+                        if let m = shared.value.tags[kind].find(name.copy()) {
+                            members = m.copy()
+                        }
+                        count = members.len()
+                        let key = entered_key(kind, "#{name}")
+                        if self.entered.contains(key) {
+                            self.report(path, "#{name} of type minecraft:{kind_name(kind)} is recursively called", true)
+                        } else {
+                            self.entered.push(key)
+                            for i in 0..members.len() {
+                                self.element(kind, Tag.Str(members[i].copy()), "{path}->\{#{name}@minecraft:{kind_name(kind)}\}[{i}]")
+                            }
+                            _ = self.entered.pop()
+                        }
+                    }
+                } else {
+                    count = 1
+                    self.element(kind, t, "{path}[0]")
+                }
+            },
+            Tag.List(items) => {
+                count = items.len()
+                for i in 0..items.len() {
+                    self.element(kind, items[i], "{path}[{i}]")
+                }
+            },
+            _ => {
+                count = 1
+                self.element(kind, t, "{path}[0]")
+            },
+        }
+        if count < min {
+            self.report(path, "List must contain at least {min} element(s)", false)
+        }
+    }
+
+    // An element of the registry `kind` given whole, its `validate`.
+    fn value(mut self, kind: usize, t: Tag, path: String) {
+        if kind == PREDICATE {
+            self.condition_value(t, path)
+        } else if kind == MODIFIER {
+            self.modifier(t, path)
+        } else if kind == SLOT {
+            self.slot_source(t, path)
+        } else if kind == TABLE {
+            self.table(t, path)
+        } else if kind == FLOAT {
+            self.float_value(t, path)
+        } else {
+            self.int_value(t, path)
+        }
+    }
+
+    // A condition holder, `LootItemCondition.CODEC`'s.
     fn condition(mut self, c: Tag, path: String) {
+        self.element(PREDICATE, c, path)
+    }
+
+    // A condition's `validate`: the parameters it uses, then what it holds.
+    fn condition_value(mut self, c: Tag, path: String) {
         let kind = kind_of(c)
         let used = condition_uses(c, kind)
         self.uses(path, used)
@@ -127,10 +460,7 @@ impl Checker {
             }
         } else if kind == "minecraft:any_of" or kind == "minecraft:all_of" {
             if let terms = member(c, "terms") {
-                let each = holders(terms)
-                for i in 0..each.len() {
-                    self.condition(each[i], "{path}.terms[{i}]")
-                }
+                self.holder_set(PREDICATE, terms, "{path}.terms", 0)
             }
         } else if kind == "minecraft:entity_scores" {
             match member(c, "scores") {
@@ -191,8 +521,18 @@ impl Checker {
         self.float_provider(r, path)
     }
 
-    // A `ContextIntProvider`'s `validate`.
+    // A `ContextIntProvider` holder.
     fn int_provider(mut self, p: Tag, path: String) {
+        self.element(INT, p, path)
+    }
+
+    // A `ContextFloatProvider` holder.
+    fn float_provider(mut self, p: Tag, path: String) {
+        self.element(FLOAT, p, path)
+    }
+
+    // A `ContextIntProvider`'s `validate`.
+    fn int_value(mut self, p: Tag, path: String) {
         let kind = kind_of(p)
         if self.shared_provider(p, kind, path, false) {
             return
@@ -209,9 +549,9 @@ impl Checker {
                 self.float_provider(pr, "{path}.p")
             }
         } else if kind == "minecraft:score" {
-            match member(p, "target") {
-                some(Tag.Str(target)) => self.uses("{path}.target", [entity_param(target)]),
-                _ => {},
+            // `ScoreboardNameProvider.validate`, then the fallback.
+            if let target = member(p, "target") {
+                self.uses("{path}.target", score_name_uses(target))
             }
             if let fallback = member(p, "fallback") {
                 self.int_provider(fallback, "{path}.fallback")
@@ -220,7 +560,7 @@ impl Checker {
     }
 
     // A `ContextFloatProvider`'s `validate`.
-    fn float_provider(mut self, p: Tag, path: String) {
+    fn float_value(mut self, p: Tag, path: String) {
         let kind = kind_of(p)
         if self.shared_provider(p, kind, path, true) {
             return
@@ -237,31 +577,23 @@ impl Checker {
     // What int and float providers of the same kind check alike, each part a provider of the same
     // type, `floats` or ints; whether the kind is one of those.
     fn shared_provider(mut self, p: Tag, kind: String, path: String, floats: bool) -> bool {
+        let of = if floats { FLOAT } else { INT }
         if kind == "minecraft:abs" or kind == "minecraft:ceil" or kind == "minecraft:cos" or kind == "minecraft:floor" or kind == "minecraft:negate" or kind == "minecraft:round" or kind == "minecraft:sin" or kind == "minecraft:sqrt" or kind == "minecraft:truncate" {
             if let input = member(p, "input") {
-                self.provider(input, "{path}.input", floats)
+                self.element(of, input, "{path}.input")
             }
             return true
         }
         if kind == "minecraft:avg" or kind == "minecraft:length" or kind == "minecraft:max" or kind == "minecraft:min" or kind == "minecraft:mul" or kind == "minecraft:add" {
             // `validateHolderSet` with at least one.
-            var count: usize = 0
-            if let inputs = member(p, "inputs") {
-                let each = holders(inputs)
-                count = each.len()
-                for i in 0..each.len() {
-                    self.provider(each[i], "{path}.inputs[{i}]", floats)
-                }
-            }
-            if count < 1 {
-                self.problems.push(("{path}.inputs", String("List must contain at least 1 element(s)")))
-            }
+            let inputs = member(p, "inputs") ?? Tag.List(List<Tag>())
+            self.holder_set(of, inputs, "{path}.inputs", 1)
             return true
         }
         if kind == "minecraft:sub" or kind == "minecraft:mod" or kind == "minecraft:div" or kind == "minecraft:floor_mod" or kind == "minecraft:floor_div" {
             for name in ["left", "right"] {
                 if let part = member(p, name) {
-                    self.provider(part, "{path}.{name}", floats)
+                    self.element(of, part, "{path}.{name}")
                 }
             }
             return true
@@ -269,7 +601,7 @@ impl Checker {
         if kind == "minecraft:pow" {
             for name in ["base", "exponent"] {
                 if let part = member(p, name) {
-                    self.provider(part, "{path}.{name}", floats)
+                    self.element(of, part, "{path}.{name}")
                 }
             }
             return true
@@ -277,7 +609,7 @@ impl Checker {
         if kind == "minecraft:uniform" {
             for name in ["min", "max"] {
                 if let part = member(p, name) {
-                    self.provider(part, "{path}.{name}", floats)
+                    self.element(of, part, "{path}.{name}")
                 }
             }
             return true
@@ -288,7 +620,7 @@ impl Checker {
             }
             for name in ["on_true", "on_false"] {
                 if let part = member(p, name) {
-                    self.provider(part, "{path}.{name}", floats)
+                    self.element(of, part, "{path}.{name}")
                 }
             }
             return true
@@ -301,23 +633,24 @@ impl Checker {
                             self.condition(test, "{path}.cases[{i}].condition")
                         }
                         if let value = member(cases[i], "value") {
-                            self.provider(value, "{path}.cases[{i}].value", floats)
+                            self.element(of, value, "{path}.cases[{i}].value")
                         }
                     }
                 },
                 _ => {},
             }
             if let fallback = member(p, "default") {
-                self.provider(fallback, "{path}.default", floats)
+                self.element(of, fallback, "{path}.default")
             }
             return true
         }
         if kind == "minecraft:weighted_list" {
+            // `validateHolder` of a list: each checked where it is, not entered.
             match member(p, "distribution") {
                 some(Tag.List(entries)) => {
                     for i in 0..entries.len() {
                         if let data = member(entries[i], "data") {
-                            self.provider(data, "{path}.distribution[{i}]", floats)
+                            self.element_direct(of, data, "{path}.distribution[{i}]")
                         }
                     }
                 },
@@ -327,7 +660,7 @@ impl Checker {
         }
         if kind == "minecraft:storage" {
             if let fallback = member(p, "fallback") {
-                self.provider(fallback, "{path}.fallback", floats)
+                self.element(of, fallback, "{path}.fallback")
             }
             return true
         }
@@ -340,11 +673,247 @@ impl Checker {
         return false
     }
 
-    fn provider(mut self, p: Tag, path: String, floats: bool) {
-        if floats {
-            self.float_provider(p, path)
-        } else {
-            self.int_provider(p, path)
+    // `LootTable.validate`: each pool, then its modifier.
+    fn table(mut self, t: Tag, path: String) {
+        match member(t, "pools") {
+            some(Tag.List(pools)) => {
+                for i in 0..pools.len() {
+                    self.pool(pools[i], "{path}.pools[{i}]")
+                }
+            },
+            _ => {},
+        }
+        if let md = member(t, "modifier") {
+            self.element(MODIFIER, md, "{path}.modifier")
+        }
+    }
+
+    // `LootPool.validate`: its condition, its modifier, each entry, its rolls and bonus rolls.
+    fn pool(mut self, p: Tag, path: String) {
+        if let c = member(p, "condition") {
+            self.condition(c, "{path}.condition")
+        }
+        if let md = member(p, "modifier") {
+            self.element(MODIFIER, md, "{path}.modifier")
+        }
+        match member(p, "entries") {
+            some(Tag.List(entries)) => {
+                for i in 0..entries.len() {
+                    self.entry(entries[i], "{path}.entries[{i}]")
+                }
+            },
+            _ => {},
+        }
+        for name in ["rolls", "bonus_rolls"] {
+            if let n = member(p, name) {
+                self.int_provider(n, "{path}.{name}")
+            }
+        }
+    }
+
+    // A pool entry's `validate`: `LootPoolEntryContainer`'s condition and modifier. A composite's
+    // children then, `Empty children list` where it has none, and an alternative but the last with
+    // no condition, `Unreachable entry!`, reported once, as the collector's set keeps one. Any
+    // other's modifier again, `UniformContainerBase.validate`, so what's wrong with it is reported
+    // twice; then a nested table's tables and a `slots` entry's slot source.
+    fn entry(mut self, e: Tag, path: String) {
+        let kind = kind_of(e)
+        if let c = member(e, "condition") {
+            self.condition(c, "{path}.condition")
+        }
+        let md = member(e, "modifier")
+        if let m = md.copy() {
+            self.element(MODIFIER, m, "{path}.modifier")
+        }
+        if kind == "minecraft:alternatives" or kind == "minecraft:sequence" or kind == "minecraft:group" {
+            let children = match member(e, "children") {
+                some(Tag.List(each)) => each.copy(),
+                _ => List<Tag>(),
+            }
+            if children.is_empty() {
+                self.report(path, String("Empty children list"), false)
+            }
+            for i in 0..children.len() {
+                self.entry(children[i], "{path}.children[{i}]")
+            }
+            if kind == "minecraft:alternatives" {
+                var unreachable = false
+                for i in 0..children.len() {
+                    if i + 1 < children.len() and member(children[i], "condition") == none {
+                        unreachable = true
+                    }
+                }
+                if unreachable {
+                    self.report(path, String("Unreachable entry!"), false)
+                }
+            }
+            return
+        }
+        if let m = md {
+            self.element(MODIFIER, m, "{path}.modifier")
+        }
+        if kind == "minecraft:loot_table" {
+            if let tables = member(e, "value") {
+                self.holder_set(TABLE, tables, "{path}.value", 0)
+            }
+        } else if kind == "minecraft:slots" {
+            if let source = member(e, "slot_source") {
+                self.element(SLOT, source, "{path}.slot_source")
+            }
+        }
+    }
+
+    // An item modifier given whole: a list or a `#` tag of them, a `sequence` given inline,
+    // `SequenceFunction.INLINE_CODEC`; or one by its kind, `LootItemConditionalFunction.validate`:
+    // the parameters it uses, its condition, then what it holds.
+    fn modifier(mut self, f: Tag, path: String) {
+        match f {
+            Tag.List(_) => {
+                self.holder_set(MODIFIER, f, "{path}.functions", 0)
+                return
+            },
+            Tag.Str(_) => {
+                self.holder_set(MODIFIER, f, "{path}.functions", 0)
+                return
+            },
+            _ => {},
+        }
+        let kind = kind_of(f)
+        self.uses(path, modifier_uses(f, kind))
+        if let c = member(f, "condition") {
+            self.condition(c, "{path}.condition")
+        }
+        if kind == "minecraft:copy_custom_data" {
+            if let source = member(f, "source") {
+                self.uses("{path}.source", nbt_provider_uses(source))
+            }
+        } else if kind == "minecraft:enchanted_count_increase" {
+            if let n = member(f, "count") {
+                self.float_provider(n, "{path}.count")
+            }
+        } else if kind == "minecraft:enchant_with_levels" {
+            if let n = member(f, "levels") {
+                self.int_provider(n, "{path}.levels")
+            }
+        } else if kind == "minecraft:filtered" {
+            for name in ["on_pass", "on_fail"] {
+                if let m = member(f, name) {
+                    self.element(MODIFIER, m, "{path}.{name}")
+                }
+            }
+        } else if kind == "minecraft:limit_count" {
+            if let limit = member(f, "limit") {
+                for name in ["min", "max"] {
+                    if let n = member(limit, name) {
+                        self.int_provider(n, "{path}.limit.{name}")
+                    }
+                }
+            }
+        } else if kind == "minecraft:modify_contents" {
+            if let m = member(f, "modifier") {
+                self.element(MODIFIER, m, "{path}.modifier")
+            }
+        } else if kind == "minecraft:sequence" {
+            if let functions = member(f, "functions") {
+                self.holder_set(MODIFIER, functions, "{path}.functions", 0)
+            }
+        } else if kind == "minecraft:set_attributes" {
+            match member(f, "modifiers") {
+                some(Tag.List(each)) => {
+                    for i in 0..each.len() {
+                        if let n = member(each[i], "amount") {
+                            self.float_provider(n, "{path}.modifiers[{i}].amount")
+                        }
+                    }
+                },
+                _ => {},
+            }
+        } else if kind == "minecraft:set_contents" {
+            match member(f, "entries") {
+                some(Tag.List(each)) => {
+                    for i in 0..each.len() {
+                        self.entry(each[i], "{path}.entries[{i}]")
+                    }
+                },
+                _ => {},
+            }
+        } else if kind == "minecraft:set_custom_model_data" {
+            // Each of a list of holders checked where it is, `validateHolder` of a list.
+            for (name, of) in [("floats", FLOAT), ("colors", INT)] {
+                match member(member(f, name) ?? Tag.End, "values") {
+                    some(Tag.List(each)) => {
+                        for i in 0..each.len() {
+                            self.element_direct(of, each[i], "{path}.{name}[{i}]")
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        } else if kind == "minecraft:set_enchantments" {
+            match member(f, "enchantments") {
+                some(Tag.Compound(levels)) => {
+                    for (name, n) in levels {
+                        self.element_direct(INT, n, "{path}.enchantments[{name}]")
+                    }
+                },
+                _ => {},
+            }
+        } else if kind == "minecraft:set_count" {
+            if let n = member(f, "count") {
+                self.int_provider(n, "{path}.count")
+            }
+        } else if kind == "minecraft:set_damage" {
+            if let n = member(f, "damage") {
+                self.float_provider(n, "{path}.damage")
+            }
+        } else if kind == "minecraft:set_ominous_bottle_amplifier" {
+            if let n = member(f, "amplifier") {
+                self.int_provider(n, "{path}.amplifier")
+            }
+        } else if kind == "minecraft:set_stew_effect" {
+            match member(f, "effects") {
+                some(Tag.List(each)) => {
+                    for i in 0..each.len() {
+                        if let n = member(each[i], "duration") {
+                            self.int_provider(n, "{path}.effects[{i}].duration")
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // A slot source given whole: a list or a `#` tag of them, a group given inline,
+    // `GroupSlotSource.INLINE_CODEC`; or one by its kind: the parameters it uses, then its terms
+    // or the slot source it changes.
+    fn slot_source(mut self, s: Tag, path: String) {
+        match s {
+            Tag.List(_) => {
+                self.holder_set(SLOT, s, "{path}.terms", 0)
+                return
+            },
+            Tag.Str(_) => {
+                self.holder_set(SLOT, s, "{path}.terms", 0)
+                return
+            },
+            _ => {},
+        }
+        let kind = kind_of(s)
+        if kind == "minecraft:slot_range" {
+            let source = match member(s, "source") {
+                some(Tag.Str(name)) => name.copy(),
+                _ => String("container"),
+            }
+            self.uses(path, [arg_param(source)])
+        } else if kind == "minecraft:group" {
+            if let terms = member(s, "terms") {
+                self.holder_set(SLOT, terms, "{path}.terms", 0)
+            }
+        } else if kind == "minecraft:filtered" or kind == "minecraft:limit_slots" or kind == "minecraft:contents" {
+            if let inner = member(s, "slot_source") {
+                self.element(SLOT, inner, "{path}.slot_source")
+            }
         }
     }
 }
@@ -364,8 +933,9 @@ fn condition_uses(c: Tag, kind: String) -> List<String> {
         return [String("last_damage_player")]
     }
     if kind == "minecraft:match_block" {
-        // `willMatchBlockEntity`: a predicate on the block entity's data or components.
-        if member(c, "nbt") != none or member(c, "components") != none or member(c, "predicates") != none {
+        // `willMatchBlockEntity`: a predicate on the block entity's data, or one on its
+        // components that isn't empty, `DataComponentMatchers.isEmpty` (CAL-1085).
+        if member(c, "nbt") != none or filled(member(c, "components")) or filled(member(c, "predicates")) {
             return [String("block_state"), String("block_entity")]
         }
         return [String("block_state")]
@@ -393,6 +963,75 @@ fn condition_uses(c: Tag, kind: String) -> List<String> {
     return List<String>()
 }
 
+// The parameters an item modifier of `kind` uses, `getReferencedContextParams`.
+fn modifier_uses(f: Tag, kind: String) -> List<String> {
+    if kind == "minecraft:apply_bonus" {
+        return [String("tool")]
+    }
+    if kind == "minecraft:copy_state" {
+        return [String("block_state")]
+    }
+    if kind == "minecraft:copy_components" or kind == "minecraft:copy_name" {
+        return match member(f, "source") {
+            some(Tag.Str(source)) => [arg_param(source.copy())],
+            _ => List<String>(),
+        }
+    }
+    if kind == "minecraft:enchanted_count_increase" {
+        return [String("attacking_entity")]
+    }
+    if kind == "minecraft:enchant_randomly" or kind == "minecraft:enchant_with_levels" {
+        let included = match member(f, "include_additional_cost_component") {
+            some(t) => t.number_bool() ?? false,
+            none => false,
+        }
+        if included {
+            return [String("additional_cost_component_allowed")]
+        }
+        return List<String>()
+    }
+    if kind == "minecraft:exploration_map" {
+        return [String("origin")]
+    }
+    if kind == "minecraft:fill_player_head" {
+        return [entity_param(target_of(f))]
+    }
+    if kind == "minecraft:set_lore" or kind == "minecraft:set_name" {
+        if let Tag.Str(target) = member(f, "entity") ?? Tag.End {
+            return [entity_param(target.copy())]
+        }
+    }
+    return List<String>()
+}
+
+// The parameters an `NbtProvider` uses: a `ContextNbtProvider`'s target's, given alone or by
+// `minecraft:context`; a storage's none.
+fn nbt_provider_uses(source: Tag) -> List<String> {
+    if let Tag.Str(target) = source {
+        return [arg_param(target.copy())]
+    }
+    if kind_of(source) == "minecraft:context" {
+        if let Tag.Str(target) = member(source, "target") ?? Tag.End {
+            return [arg_param(target.copy())]
+        }
+    }
+    return List<String>()
+}
+
+// The parameters a `ScoreboardNameProvider` uses: a `ContextScoreboardNameProvider`'s target's,
+// given alone or by `minecraft:context`; a fixed name's none.
+fn score_name_uses(target: Tag) -> List<String> {
+    if let Tag.Str(name) = target {
+        return [entity_param(name.copy())]
+    }
+    if kind_of(target) == "minecraft:context" {
+        if let Tag.Str(name) = member(target, "target") ?? Tag.End {
+            return [entity_param(name.copy())]
+        }
+    }
+    return List<String>()
+}
+
 // The parameter `LootContext.EntityTarget` gets an entity from.
 fn entity_param(target: String) -> String {
     if target == "attacker" {
@@ -411,6 +1050,21 @@ fn entity_param(target: String) -> String {
         return String("interacting_entity")
     }
     return String("this_entity")
+}
+
+// The parameter a `LootContextArg` by its name gets its value from: an `EntityTarget`'s, a
+// `BlockEntityTarget`'s, an `ItemStackTarget`'s, or a slot range's `container`.
+fn arg_param(name: String) -> String {
+    if name == "block_entity" {
+        return String("block_entity")
+    }
+    if name == "tool" {
+        return String("tool")
+    }
+    if name == "container" {
+        return String("container")
+    }
+    return entity_param(name)
 }
 
 fn target_of(c: Tag) -> String {
@@ -443,11 +1097,12 @@ fn is_line(r: Tag) -> bool {
     }
 }
 
-// Each entry of a set of holders given in full, which is written as its one entry alone.
-fn holders(t: Tag) -> List<Tag> {
+// Whether `t` is there and isn't an empty compound.
+fn filled(t: Tag?) -> bool {
     return match t {
-        Tag.List(items) => items.copy(),
-        _ => [t.copy()],
+        some(Tag.Compound(m)) => not m.is_empty(),
+        some(_) => true,
+        none => false,
     }
 }
 
