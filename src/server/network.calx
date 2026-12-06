@@ -2957,6 +2957,11 @@ pub struct Network {
     spawner_cart: i32? = none
     // The successes a command block's command has had, as its callback counts them (CAL-410).
     command_successes: i32 = 0
+    // The command block whose command runs, its level, place and which block entity it is, by
+    // `block_entity_made_at`, whose fields `performCommand` sets as the command's object: where
+    // the command puts another there, as a `clone` over itself, what's set after goes to the one
+    // it was, removed, and the new one keeps what it was given (CAL-1129).
+    held_block: (usize, i32, i32, i32, i64?)? = none
     plans: List<Plan> = List<Plan>()
     source_lists: List<List<Source>> = List<List<Source>>()
     sums: List<(bool, i32)> = List<(bool, i32)>()
@@ -30723,6 +30728,15 @@ impl Network {
             return true
         }
         var count = 0
+        let was_held = self.held_block
+        let made = match o {
+            Output.Block(d, x, y, z) => {
+                let at = self.levels[d].block_entity_made_at(x, y, z)
+                self.held_block = some((d, x, y, z, at))
+                at
+            },
+            _ => none,
+        }
         if self.world.game_rules.flag("command_blocks_work") and not command.is_empty() {
             self.held_keep(o, "LastOutput", none)
             var source = base
@@ -30733,8 +30747,17 @@ impl Network {
             count = self.command_successes
             self.command_successes = 0
         }
-        self.held_keep(o, "SuccessCount", some(Tag.Int(count)))
-        self.held_keep(o, "LastExecution", if updates { some(Tag.Long(now)) } else { none })
+        self.held_block = was_held
+        // Its count and the time it ran kept on the block entity it was, which another the
+        // command put there doesn't take (CAL-1129).
+        let replaced = match o {
+            Output.Block(d, x, y, z) => self.levels[d].block_entity_made_at(x, y, z) != made,
+            _ => false,
+        }
+        if not replaced {
+            self.held_keep(o, "SuccessCount", some(Tag.Int(count)))
+            self.held_keep(o, "LastExecution", if updates { some(Tag.Long(now)) } else { none })
+        }
         return true
     }
 
@@ -30744,6 +30767,14 @@ impl Network {
     fn block_output(mut self, d: usize, x: i32, y: i32, z: i32, message: own Component) {
         if not self.held_tracks(Output.Block(d, x, y, z)) {
             return
+        }
+        // Where its command put another block entity in its place, its output's kept on the one
+        // it was, removed, and only its block's sent again (CAL-1129).
+        if let (hd, hx, hy, hz, made) = self.held_block {
+            if hd == d and hx == x and hy == y and hz == z and self.levels[d].block_entity_made_at(x, y, z) != made {
+                self.levels[d].send_block_updated(x, y, z)
+                return
+            }
         }
         let line = output_line(message)
         self.levels[d].keep_block_entity_value(x, y, z, "LastOutput", line.to_nbt())
@@ -66248,7 +66279,10 @@ impl Network {
 
     // The IDs of the modifiers on `attribute` of the one entity `target` picks, a living one,
     // `AttributeCommand.getAttributeModifiers` (CAL-165, CAL-231): a player's, a mob's or an
-    // armor stand's; none for more than one or another kind, which fails.
+    // armor stand's; none for more than one or another kind, which fails. Its instance is got as
+    // the command gets it, `getAttributeInstance`'s `getInstance`, made where the entity hasn't
+    // it yet but its kind has, and marked changed, so it's saved and, where it's synced, sent
+    // with the entity's next tick (CAL-1129).
     fn suggested_modifiers(mut self, slot: usize, target: ArgValue?, attribute: ArgValue?) -> List<Identifier> {
         var out = List<Identifier>()
         let named: Identifier? = match attribute {
@@ -66264,13 +66298,30 @@ impl Network {
         var kept: Attributes? = none
         match picked[0] {
             Picked.Player(at) => {
-                if let c = self.connections[at] {
+                if let lent = self.connections[at].take() {
+                    var c = lent
+                    _ = c.player.attributes.instance(a)
                     kept = some(c.player.attributes.copy())
+                    self.connections[at] = some(c)
                 }
             },
             Picked.Entity(d, e) => {
-                let es = self.take_entities(d)
-                kept = es.list.attributes_at(e)
+                var es = self.take_entities(d)
+                if es.list.is_mob(e) {
+                    if let lent = es.list.lend_mob(e) {
+                        var m = lent
+                        _ = m.living.attributes.instance(a)
+                        kept = some(m.living.attributes.copy())
+                        es.list.give_back_mob(m)
+                    }
+                } else if es.list.is_stand(e) {
+                    if let lent = es.list.lend_stand(e) {
+                        var s = lent
+                        _ = s.living.attributes.instance(a)
+                        kept = some(s.living.attributes.copy())
+                        es.list.give_back_stand(s)
+                    }
+                }
                 self.put_entities(d, es)
             },
         }
@@ -72618,7 +72669,10 @@ impl Network {
         if area > i64(limit) {
             fail Failure.alone(Component.translatable_args("commands.clone.toobig", [Argument.Number(Tag.Int(limit)), Argument.Number(Tag.Long(area))]))
         }
-        if not self.chunks_loaded(fd, min_x, min_z, max_x, max_z) or not self.chunks_loaded(td, dx, dz, to_x, to_z) {
+        // The source's chunks asked of its corners as given, `hasChunksAt(startPos, endPos)`, not
+        // sorted: where begin's chunk is east or south of end's, its loop runs over nothing and
+        // none are asked (CAL-1129).
+        if not self.chunks_loaded(fd, x0, z0, x1, z1) or not self.chunks_loaded(td, dx, dz, to_x, to_z) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
         // Nothing's set in the debug world (CAL-499).
@@ -72640,6 +72694,21 @@ impl Network {
         for z in min_z..max_z + 1 {
             for y in min_y..max_y + 1 {
                 for x in min_x..max_x + 1 {
+                    // A block whose chunk isn't loaded, between corners whose chunks weren't asked:
+                    // `BlockInWorld(level, pos, false).getState()` is null, so the filter throws,
+                    // `masked`'s and `filtered`'s; `replace` takes it, its `getBlockEntity`
+                    // loading its chunk, then reads the null state. Each throws before any block's
+                    // set, `command.failed` (CAL-1129).
+                    if not self.levels[fd].full(ChunkPos { x: x >> 4, z: z >> 4 }) {
+                        fail thrown_failure(match taking {
+                            CloneFilter.Masked => String(#"Cannot invoke "net.minecraft.world.level.block.state.BlockState.isAir()" because the return value of "net.minecraft.world.level.block.state.pattern.BlockInWorld.getState()" is null"#),
+                            CloneFilter.Filtered(test) => if test.tag != none { String(#"Cannot invoke "net.minecraft.world.level.block.state.BlockState.is(net.minecraft.core.HolderSet)" because "state" is null"#) } else { String(#"Cannot invoke "net.minecraft.world.level.block.state.BlockState.is(Object)" because "state" is null"#) },
+                            CloneFilter.Replace => {
+                                _ = self.read_now(fd, ChunkPos { x: x >> 4, z: z >> 4 })
+                                String(#"Cannot invoke "net.minecraft.world.level.block.state.BlockState.isSolidRender()" because "blockState" is null"#)
+                            },
+                        })
+                    }
                     let state = self.block_at(fd, f, x, y, z) ?? air
                     let takes = match taking {
                         CloneFilter.Replace => true,
@@ -80766,12 +80835,15 @@ impl Network {
         for z in min_z..max_z + 1 {
             for y in min_y..max_y + 1 {
                 for x in min_x..max_x + 1 {
+                    // Each block read on the server's thread, its chunk loaded where it isn't, as
+                    // the filter's `BlockInWorld(level, pos, true)` and `getBlockState` read it,
+                    // though only the corners' were asked to be loaded (CAL-1129).
+                    let old = self.block_loading(d, f, x, y, z) ?? f.ids.air_state
                     if let test = filter {
                         if not (try self.block_matches(d, test, x, y, z)) {
                             continue
                         }
                     }
-                    let old = self.block_at(d, f, x, y, z) ?? f.ids.air_state
                     if mode == "keep" and not f.is_air(old) {
                         continue
                     }
