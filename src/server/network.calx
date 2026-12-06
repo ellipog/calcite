@@ -243,7 +243,7 @@ import world.brain_dump.{Names, brain_dump, held_ids}
 import world.goal_names.{debug_goals}
 import world.goals.{Bred, sees as line_of_sight}
 import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_offers, table_picks}
-import world.anvil.{Anvil, anvil_result, valid_name}
+import world.anvil.{Anvil, anvil_result, remove_component_named, repairs, valid_name}
 import world.grindstone.{crafting_enchantments, damageable as stack_damageable, enchantments_type, levels_of, set_component}
 import world.enchanting.{upgrade}
 import world.menu.{BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, add_item, holds_own, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
@@ -13961,10 +13961,22 @@ impl Network {
         self.search_new_spawn(mut con, d, origin)
     }
 
+    // The boxes of what a spawn search's `noCollision(null, box, true)` meets in the level `d`,
+    // `CAN_BE_COLLIDED_WITH` (CAL-1135): its boats, living shulkers and grown happy ghasts, as
+    // `teleport_colliders` finds them.
+    fn spawn_colliders(self, d: usize) -> List<Aabb> {
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                return es.list.teleport_colliders(-1)
+            }
+        }
+        return List<Aabb>()
+    }
+
     // Starts the search for where a player new to the world, or respawning without a bed,
     // goes, in the level `d`, about `origin`, `PlayerSpawnFinder.findSpawn`: in adventure mode
-    // `origin`, moved up or down to where they fit in what's loaded; otherwise from a random
-    // candidate around it, which goes on as each candidate's chunk loads (D428). How far around
+    // `origin`, moved up or down to where they fit in what's loaded and what may be collided
+    // with, `spawn_colliders` (CAL-1135); otherwise from a random candidate around it, which goes on as each candidate's chunk loads (D428). How far around
     // it goes is held to the distance to the level's own border (CAL-705).
     fn search_new_spawn(mut self, con: mut Connection, d: usize, origin: BlockPos) {
         if self.collisions == none {
@@ -13975,7 +13987,7 @@ impl Network {
             var y = origin.y
             if let states = self.collisions {
                 let (min_y, max_y) = self.level_bounds(d)
-                y = fixup_height(states, self.levels[d], origin.x, origin.y, origin.z, min_y, max_y)
+                y = fixup_height(states, self.levels[d], origin.x, origin.y, origin.z, min_y, max_y, self.spawn_colliders(d))
             }
             con.prepare.place(f64(origin.x) + 0.5, f64(y), f64(origin.z) + 0.5)
             return
@@ -14051,9 +14063,9 @@ impl Network {
             var place: BlockPos? = none
             if let states = self.collisions {
                 if candidate.last {
-                    place = some(BlockPos { x: origin.x, y: fixup_height(states, self.levels[d], origin.x, origin.y, origin.z, min_y, max_y), z: origin.z })
+                    place = some(BlockPos { x: origin.x, y: fixup_height(states, self.levels[d], origin.x, origin.y, origin.z, min_y, max_y, self.spawn_colliders(d)), z: origin.z })
                 } else if let pos = self.levels[d].respawn_pos(states, candidate.x, candidate.z, cave_top) {
-                    if fits(states, self.levels[d], pos.x, pos.y, pos.z) {
+                    if fits(states, self.levels[d], pos.x, pos.y, pos.z, self.spawn_colliders(d)) {
                         place = some(pos)
                     }
                 }
@@ -17422,7 +17434,7 @@ impl Network {
         let Env { facts: f, .. } = env.value
         let table = loot_table_of(self.levels[d].block_entity_tag(x, y, z)) else return
         self.generate_loot(mut con, table.copy())
-        let me = player_brief(con)
+        let me = self.brief(con)
         let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         // What it reads of the world and of them, `give_context_with` (CAL-674).
@@ -17982,9 +17994,9 @@ impl Network {
 
     // `openCustomInventoryScreen` of the horse `horse` for the player (CAL-179): tamed, with
     // nothing riding it but them, `openHorseInventory`: the menu they have open closed first, the
-    // next container ID, `ClientboundMountScreenOpenPacket` with no chest's columns, then its
-    // menu, its saddle and body armor, then their inventory, sent whole. A donkey's chest is
-    // said missing.
+    // next container ID, `ClientboundMountScreenOpenPacket` with its chest's columns where it has
+    // one, `mount_chest`, then its menu, its saddle, body armor and chest's
+    // slots, then their inventory, sent whole.
     fn open_mount(mut self, con: mut Connection, horse: i32) {
         if not self.items_ready() {
             return
@@ -20704,13 +20716,6 @@ impl Network {
         return true
     }
 
-    // `LivingEntity.onEquipItem` for the player putting `stack` in the equipment slot `worn`, a
-    // name as `EquipmentSlot`'s codec has it, where `old` was: a stack of another item or other
-    // components than `old`'s, `equippable` in that slot, plays its `equip_sound`, or
-    // `item.armor.equip_generic` where it has none, at the player, among the players' sounds, 7.
-    // Then, where it's another stack than `old`, in a slot of their armor, `doesEmitEquipEvent`,
-    // and they're not a spectator, `EQUIP` where it's equippable, else `UNEQUIP`, as taking it off
-    // makes (CAL-275). An equip sound given in full rather than by its ID Calcite doesn't have yet.
     // `dispenseEquipment`'s putting `stack` on the living entity `id` of the level `d` in the slot
     // `slot` (CAL-378): a player's, `setItemSlot`, heard as they put it on, `equip_sound`, sent as
     // their inventory next is; a mob's or an armor stand's as each puts it on, heard then.
@@ -20942,7 +20947,17 @@ impl Network {
         }
     }
 
+    // `LivingEntity.onEquipItem` for the player putting `stack` in the equipment slot `worn`, a
+    // name as `EquipmentSlot`'s codec has it, where `old` was, none of it for a spectator
+    // (CAL-1135): a stack of another item or other components than `old`'s, `equippable` in that
+    // slot, plays its `equip_sound`, by its ID or written out in full (CAL-709), or
+    // `item.armor.equip_generic` where it has none, at the player, among the players' sounds, 7.
+    // Then, where it's another stack than `old`, in a slot of their armor, `doesEmitEquipEvent`,
+    // `EQUIP` where it's equippable, else `UNEQUIP`, as taking it off makes (CAL-275).
     fn equip_sound(mut self, con: mut Connection, worn: String, old: Tag?, stack: Tag?) {
+        if con.player.mode == GameType.Spectator {
+            return
+        }
         let differs = match (old.copy(), stack.copy()) {
             (some(a), some(b)) => not same_components(some(a), some(b)),
             (none, none) => false,
@@ -20956,7 +20971,7 @@ impl Network {
             }
         }
         self.equip_sound_only(mut con, worn, old, stack)
-        if differs and armor and con.player.mode != GameType.Spectator {
+        if differs and armor {
             self.post_by_player(con, if equips { "minecraft:equip" } else { "minecraft:unequip" })
         }
     }
@@ -30397,7 +30412,7 @@ impl Network {
                 var attacker: LootEntity? = none
                 if let slot = self.slot_of_entity(source.cause) {
                     if let taken = self.connections[slot].take() {
-                        attacker = some(self.looted(taken) ?? player_brief(taken))
+                        attacker = some(self.looted(taken) ?? self.brief(taken))
                         self.connections[slot] = some(taken)
                     }
                 }
@@ -48132,7 +48147,11 @@ impl Network {
         let x = i32.saturate(c.player.x.floor())
         let y = i32.saturate(c.player.y.floor())
         let z = i32.saturate(c.player.z.floor())
-        if climbable_state(lf, f, self.levels[c.player.dim].state_here(x, y, z) ?? 0, self.levels[c.player.dim].state_here(x, y - 1, z) ?? 0) {
+        // `Player.onClimbable`: never while they fly, nor gliding through what may be glided
+        // through (CAL-1135).
+        let state = self.levels[c.player.dim].state_here(x, y, z) ?? 0
+        let gliding_through = gliding(c) and f.in_set(state, lf.glide_through)
+        if not c.player.abilities.flying and not gliding_through and climbable_state(lf, f, state, self.levels[c.player.dim].state_here(x, y - 1, z) ?? 0) {
             return none
         }
         return some(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
@@ -48364,6 +48383,8 @@ impl Network {
     // It never hurts what it touches as a slime does, `canDealDamage`.
     fn sulfur_touch(mut self, con: mut Connection, id: i32) {
         let d = con.player.dim
+        // Their speed, `getKnownSpeed`, what they ride's where they don't steer it (CAL-1135).
+        let known = self.player_known_speed(con)
         let lf = self.living_facts.take() else return
         var es = self.take_entities(d)
         let lent = es.list.lend_mob(id) else {
@@ -48384,7 +48405,7 @@ impl Network {
             }
         }
         let (px, py, pz, height) = pusher
-        let hurts = cube.sulfur_pushed(lf, px, py, pz, height, (con.player.known_x, con.player.known_y, con.player.known_z), scale, mut sounds)
+        let hurts = cube.sulfur_pushed(lf, px, py, pz, height, known, scale, mut sounds)
         let at = (cube.living.body.x, cube.living.body.y, cube.living.body.z)
         let uuid = cube.living.body.uuid
         let this = self.mob_brief_by(con.player.dim, cube, con)
@@ -52848,7 +52869,7 @@ impl Network {
             pos_z: con.player.z,
             filtering: con.information.text_filtering_enabled,
             // Them as a composter's `INTERACTING_ENTITY` (CAL-674).
-            looted: if p.use_item_class(f.block(state)) == "ComposterBlock" { some(player_brief(con)) } else { none },
+            looted: if p.use_item_class(f.block(state)) == "ComposterBlock" { some(self.brief(con)) } else { none },
         }
         var handed = List<Handed>()
         var block_took = 0
@@ -60277,7 +60298,7 @@ impl Network {
         }
         var raw = f32.nearest(con.player.attributes.value(attribute_id(String("attack_knockback")) ?? 0))
         if s.enchanted {
-            if let held = held_in(con, 0) {
+            if let held = weapon_of(con) {
                 raw = self.enchanted_on_player(d, con, held, "minecraft:knockback", t, raw)
             }
         }
@@ -60781,7 +60802,7 @@ impl Network {
             let raw = 1.0f32 + ratio * s.base
             var amount = raw
             if s.enchanted {
-                if let w = held_in(con, 0) {
+                if let w = weapon_of(con) {
                     amount = self.enchanted_on_player(d, con, w, "minecraft:damage", p, raw)
                 }
             }
@@ -61548,7 +61569,10 @@ impl Network {
         // `Player.getSpeed`, their movement speed as it is now, not as `aiStep` last set it
         // (CAL-1109).
         let most = f64(f32.nearest(con.player.attributes.value(attribute_id(String("movement_speed")) ?? 0))) * 2.5
-        let across = con.player.known_x * con.player.known_x + con.player.known_z * con.player.known_z
+        // Their movement across, `getKnownMovement`, what they ride's where they don't steer it
+        // (CAL-1135).
+        let (kx, _, kz) = self.player_known_movement(con)
+        let across = kx * kx + kz * kz
         let sweep = full and not crit and not knockback_attack and con.player.on_ground and across < most * most and lf.swords.contains(stack_item(held_in(con, 0)))
         self.living_facts = some(lf)
         return some(Struck { hurt: false, dies: false, full: full, knockback_attack: knockback_attack, sweep: sweep, crit: crit, target: body.id, per: none, old_health: old_health, base: base, strength: strength, source: source, enchanted: enchanted, magic: magic, armored: armored })
@@ -62395,7 +62419,7 @@ impl Network {
     fn unpack_vehicle_for(mut self, con: mut Connection, d: usize, id: i32) {
         let table = self.vehicle_table(d, id) else return
         self.generate_loot(mut con, table)
-        let me = player_brief(con)
+        let me = self.brief(con)
         let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
         self.fill_vehicle(d, id, some(me), luck)
     }
@@ -63379,14 +63403,20 @@ impl Network {
         }
     }
 
-    // `onClimbable` of the player (D418): the block they're in climbable, but for a spectator.
+    // `onClimbable` of the player (D418): the block they're in climbable, but for a spectator or
+    // one who flies, `Player.onClimbable`, or one gliding through what may be glided through,
+    // `CAN_GLIDE_THROUGH` (CAL-1135).
     fn player_climbing(self, con: Connection, lf: LivingFacts) -> bool {
         if con.player.mode == GameType.Spectator or con.player.abilities.flying {
             return false
         }
         let shared = self.levels[con.player.dim].shared_env() else return false
         let Env { facts: f, .. } = shared.value
-        return climbable_at(lf, f, self.levels[con.player.dim], i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
+        let (x, y, z) = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
+        if gliding(con) and f.in_set(self.levels[con.player.dim].collision_state(x, y, z) ?? 0, lf.glide_through) {
+            return false
+        }
+        return climbable_at(lf, f, self.levels[con.player.dim], x, y, z)
     }
 
     // The mob `mob` of the level `d`, lent out of `es`, hurt by `amount` of the player's damage
@@ -64375,7 +64405,7 @@ impl Network {
             let (table, seed) = mob.death_loot()
             // The player as loot reads them whole, the damage's tags, and the player as
             // `LAST_DAMAGE_PLAYER` where they hurt it lately (CAL-494).
-            let me = self.looted(con) ?? player_brief(con)
+            let me = self.looted(con) ?? self.brief(con)
             let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
             let last_player: LootEntity? = if killed_by_player { some(me.copy()) } else { none }
             let params = LootParams { origin: some((x, y, z)), this_entity: true, this: some(mob.loot_entity()), damage_source: true, attacker: some(me.copy()), direct_attacker: some(me), killed_by_player: killed_by_player, attacking_player: last_player, damage_tags: some(tags), damage_kind: kind, luck: if killed_by_player { luck } else { 0.0f32 } }
@@ -64481,7 +64511,7 @@ impl Network {
                 var con = taken
                 let worn = worn_by(con)
                 if enchanted_among(items, worn.copy()) {
-                    let looted = self.looted(con) ?? player_brief(con)
+                    let looted = self.looted(con) ?? self.brief(con)
                     let me = self.enchant_asked(con, looted)
                     let at = (con.player.x, con.player.y, con.player.z)
                     var theirs = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
@@ -65070,6 +65100,18 @@ impl Network {
         // A wolf's or a cat's collar dye, `#wolf_collar_dyes` or `#cat_collar_dyes`, and the colour
         // of its `dye` component, `DataComponents.DYE` (CAL-487).
         mob.held_collar_dye = -2
+        // Whether it repairs a wolf's armor, `isValidRepairItem` of the armor's `repairable`
+        // (CAL-1135).
+        mob.held_repairs_armor = false
+        if mob.species == WOLF {
+            if let s = held {
+                if let armor = mob.living.equipment[BODY_SLOT].copy() {
+                    if let items = self.items {
+                        mob.held_repairs_armor = repairs(armor, s.copy(), items)
+                    }
+                }
+            }
+        }
         if mob.species == WOLF or mob.species == CAT {
             if let s = held {
                 if let items = self.items {
@@ -74680,7 +74722,7 @@ impl Network {
     // enchantments' requirements ask them, what rides them and what they ride, `player_related`
     // (CAL-962).
     fn brief_of(mut self, con: Connection) -> LootEntity {
-        let me = self.enchant_asked(con, player_brief(con))
+        let me = self.enchant_asked(con, self.brief(con))
         let asks = self.enchant_asks_in(con.player.dim) else return me
         if not asks.related {
             return me
@@ -83793,14 +83835,18 @@ impl Network {
                     self.wear_worn(mut con, usize.wrap(hand), if strider { 1 } else { 7 })
                     if held_in(con, hand) == none {
                         // `transmuteCopyIgnoreEmpty`: the stick's components on the rod, each
-                        // kept unless it's the rod's own, and its damage 0 (CAL-465).
+                        // kept unless it's the rod's own, and its damage 0 (CAL-465); and what
+                        // its patch takes away taken from the rod, where the rod has it,
+                        // `fromPatch` (CAL-1135).
                         var rod = item_stack(String("minecraft:fishing_rod"))
                         if let items = self.items.copy() {
                             if let Tag.Compound(m) = held.copy() {
                                 if m.contains("components") {
                                     if let Tag.Compound(patch) = m["components"] {
                                         for (k, v) in patch {
-                                            if not k.starts_with("!") and k != "minecraft:damage" {
+                                            if k.starts_with("!") {
+                                                rod = remove_component_named(rod, k.trim_prefix("!"), items)
+                                            } else if k != "minecraft:damage" {
                                                 rod = set_stack_component(items, rod, k.copy(), v.copy())
                                             }
                                         }
@@ -84399,7 +84445,7 @@ impl Network {
         if not self.any_enchanted(worn.copy()) {
             return base
         }
-        let looted = self.looted(con) ?? player_brief(con)
+        let looted = self.looted(con) ?? self.brief(con)
         let dying = self.enchant_asked(con, looted)
         var theirs = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
         let out = self.experience_by(d, worn, mut theirs, dying, (con.player.x, con.player.y, con.player.z), base)
@@ -84751,7 +84797,7 @@ impl Network {
 
     // `updateFluidInteraction` for the player (D418): whether their eyes are in water (D444); the
     // fluids their box is in; in water, their fall forgotten, and a splash where they've come into
-    // it once their first tick's gone, `doWaterSplashEffect`, its sound, `entity.player.splash`,
+    // it once their first tick's gone, unless they're a spectator, `doWaterSplashEffect`, its sound, `entity.player.splash`,
     // or past a quarter's volume its high speed one, heard by all near but them; how deep they're
     // in each kept for their travel; then, unless they fly, the currents' pushes, a player's, the
     // mean of the flows, which their travel slows again (D419). In a boat that isn't under water
@@ -84782,7 +84828,8 @@ impl Network {
         let wet = r.water > 0.0
         if wet {
             self.reset_fall(mut con)
-            if not con.player.in_water and con.player.based {
+            // Not for a spectator, `Player.doWaterSplashEffect` (CAL-1135).
+            if not con.player.in_water and con.player.based and con.player.mode != GameType.Spectator {
                 var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
                 let (volume, pitch) = splash_draws(mut random, 0.6f32, con.player.vx, con.player.vy, con.player.vz)
                 con.player.random = some(random)
@@ -86527,13 +86574,15 @@ impl Network {
         let vertical: Tag? = if effect.contains("vertical_position") { some(effect["vertical_position"].copy()) } else { none }
         let across: Tag? = if effect.contains("horizontal_velocity") { some(effect["horizontal_velocity"].copy()) } else { none }
         let up: Tag? = if effect.contains("vertical_velocity") { some(effect["vertical_velocity"].copy()) } else { none }
+        // Their movement, `getKnownMovement`, what they ride's where they don't steer it (CAL-1135).
+        let (kx, ky, kz) = self.player_known_movement(con)
         var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
         let x = particle_coordinate(horizontal.copy(), px, px, width, mut random)
         let y = particle_coordinate(vertical, py, py + f64(height / 2.0f32), height, mut random)
         let z = particle_coordinate(horizontal, pz, pz, width, mut random)
-        let vx = particle_velocity(across.copy(), con.player.known_x, mut random)
-        let vy = particle_velocity(up, con.player.known_y, mut random)
-        let vz = particle_velocity(across, con.player.known_z, mut random)
+        let vx = particle_velocity(across.copy(), kx, mut random)
+        let vy = particle_velocity(up, ky, mut random)
+        let vz = particle_velocity(across, kz, mut random)
         let speed = if effect.contains("speed") { float_sample(mut random, effect["speed"].copy()) } else { 0.0f32 }
         con.player.random = some(random)
         if not effect.contains("particle") or not self.effect_particle(d, effect["particle"].copy(), x, y, z, vx, vy, vz, speed) {
@@ -86613,7 +86662,7 @@ impl Network {
         // What their connection holds of them, `player_brief`, the block they stand on its
         // `getOnPos()`, `getOnPos(1.0E-5F)` (CAL-674); with the block their movement's affected
         // by, of their level.
-        var e = player_brief(con)
+        var e = self.brief(con)
         e.affected_by = some(below)
         e.affected_read = con.player.support
         return e
@@ -87939,10 +87988,15 @@ impl Network {
     }
 
     // `releaseUsingItem` of what the player uses, `release_using`, a spyglass's `releaseUsing`
-    // heard first, `spyglass_stopped` (CAL-214).
+    // heard first, `spyglass_stopped` (CAL-214), which returns true, so its `use_cooldown` and
+    // `use_remainder` follow, `applyAfterUseComponentSideEffects` (CAL-1135).
     fn let_go(mut self, con: mut Connection) {
         if using_item(con) and stack_item(con.player.use_item.copy()) == "minecraft:spyglass" {
             self.spyglass_stopped(con)
+            if let used = con.player.use_item.copy() {
+                let hand = used_hand(con)
+                self.after_use(mut con, hand, used)
+            }
         }
         if using_item(con) and stack_item(con.player.use_item.copy()) == "minecraft:bow" and stack_item(held_in(con, used_hand(con))) == "minecraft:bow" {
             self.bow_released(mut con)
@@ -88353,7 +88407,8 @@ impl Network {
     // `KnowledgeBookItem.use` of the knowledge book `held` in the player's hand `hand` (CAL-214):
     // one of it used unless they're in creative mode, `consume`, and all they carry then sent
     // them, `sendAllDataToRemote`, as its count changed; with no `recipes`, or one the world
-    // hasn't, nothing more; else those recipes added to their recipe book, `awardRecipes`, it's
+    // hasn't, the first of which is logged (CAL-1135), nothing more; else those recipes added to
+    // their recipe book, `awardRecipes`, it's
     // their `ITEM_USED`, and their arm swings.
     fn use_knowledge_book(mut self, con: mut Connection, hand: i32, held: Tag) {
         var ids = List<String>()
@@ -88371,7 +88426,16 @@ impl Network {
         var known = not ids.is_empty()
         if let shared = self.world.recipes.copy() {
             for id in ids {
-                known = known and shared.value.find(id.copy()) != none
+                if known and shared.value.find(id.copy()) == none {
+                    // The first the world hasn't, logged, `Invalid recipe: {}` of its
+                    // `ResourceKey` (CAL-1135).
+                    let named = match Identifier.parse(id.copy()) {
+                        ok(i) => i.to_string(),
+                        err(_) => id.copy(),
+                    }
+                    self.logs.push(Entry.error("Invalid recipe: ResourceKey[minecraft:recipe / {named}]"))
+                    known = false
+                }
             }
         } else {
             known = false
@@ -91409,8 +91473,12 @@ impl Network {
     }
 
     // Whether using `stack` makes vibrations, its `use_effects`' `interact_vibrations`, true
-    // where it's not said (CAL-275).
+    // where it's not said (CAL-275), as every item has `UseEffects.DEFAULT`; none where its own
+    // components take `use_effects` away, `causeUseVibration`'s null (CAL-1135).
     fn use_vibrates(self, stack: Tag) -> bool {
+        if component_taken(stack.copy(), "minecraft:use_effects") {
+            return false
+        }
         let Tag.Compound(m) = self.stack_component(stack, String("minecraft:use_effects")) ?? Tag.End else return true
         if not m.contains("interact_vibrations") {
             return true
@@ -92847,56 +92915,56 @@ impl Network {
         return false
     }
 
+    // `player_brief` of the player `con`, their movement what they ride's where they don't steer
+    // it, `getKnownMovement`, as the `movement` predicate reads it (CAL-1135).
+    fn brief(self, con: Connection) -> LootEntity {
+        var e = player_brief(con)
+        let (x, y, z) = self.player_known_movement(con)
+        e.moved_x = x
+        e.moved_y = y
+        e.moved_z = z
+        return e
+    }
+
     // `ServerPlayer.getKnownMovement` of the player `con` (CAL-981): their client's last movement,
     // `lastKnownClientMovement`, where they ride nothing or steer what they ride; else what they
-    // ride's, `Entity.getKnownMovement`: where another player steers it, that player's last
-    // movement, else its motion, `known_movement_of`, as a shot from a camel they ride without a
-    // saddle goes with the camel.
-    fn player_known_movement(mut self, con: Connection) -> (f64, f64, f64) {
-        let theirs = (con.player.known_x, con.player.known_y, con.player.known_z)
-        let vehicle = con.player.vehicle else return theirs
-        if self.steered_of(con) != none {
-            return theirs
-        }
-        let d = con.player.dim
-        for slot in 0..self.connections.len() {
-            let other = self.connections[slot].copy() else continue
-            if other.player.entity_id != con.player.entity_id and other.player.dim == d and other.player.vehicle == some(vehicle) {
-                if self.steered_of(other) != none {
-                    return (other.player.known_x, other.player.known_y, other.player.known_z)
-                }
-            }
-        }
-        let es = self.take_entities(d)
-        let known = es.list.known_movement_of(vehicle)
-        self.put_entities(d, es)
-        return known ?? theirs
+    // ride's, `ridden_known`, as a shot from a camel they ride without a saddle goes with the
+    // camel.
+    fn player_known_movement(self, con: Connection) -> (f64, f64, f64) {
+        return self.ridden_known(con, false) ?? (con.player.known_x, con.player.known_y, con.player.known_z)
     }
 
     // `ServerPlayer.getKnownSpeed` of the player `con` (CAL-214), a tick's: their client's last
-    // movement, `lastKnownClientMovement`, where they ride nothing or steer what they ride; else
-    // what they ride's, `Entity.getKnownSpeed`: where another player rides it and steers it, its
-    // controlling passenger, that player's last movement (CAL-496), else its move over its last
-    // tick, `computeSpeed`.
-    fn player_known_speed(mut self, con: Connection) -> (f64, f64, f64) {
-        let theirs = (con.player.known_x, con.player.known_y, con.player.known_z)
-        let vehicle = con.player.vehicle else return theirs
-        if self.steered_of(con) != none {
-            return theirs
-        }
+    // movement where they ride nothing or steer what they ride; else what they ride's,
+    // `ridden_known` (CAL-496).
+    fn player_known_speed(self, con: Connection) -> (f64, f64, f64) {
+        return self.ridden_known(con, true) ?? (con.player.known_x, con.player.known_y, con.player.known_z)
+    }
+
+    // `ServerPlayer.getKnownMovement`, or `getKnownSpeed` where `speed`, of the player `con` who
+    // rides what they don't steer, `getControllingPassenger() != this`: what they ride's,
+    // `Entity.getKnownMovement` and `getKnownSpeed`, the last movement of the player who steers
+    // it, else its motion, `known_movement_of`, or its move over its last tick, `computeSpeed`,
+    // `known_speed_of` (CAL-981, CAL-1135). None where they ride nothing or steer it, or where
+    // their level's entities are lent out.
+    fn ridden_known(self, con: Connection, speed: bool) -> (f64, f64, f64)? {
+        let vehicle = con.player.vehicle else return none
         let d = con.player.dim
+        if d >= self.entities.len() {
+            return none
+        }
+        let es = self.entities[d] else return none
+        if steers_in(con, es.list, vehicle) {
+            return none
+        }
         for slot in 0..self.connections.len() {
-            let other = self.connections[slot].copy() else continue
-            if other.player.entity_id != con.player.entity_id and other.player.dim == d and other.player.vehicle == some(vehicle) {
-                if self.steered_of(other) != none {
-                    return (other.player.known_x, other.player.known_y, other.player.known_z)
+            if let other = self.connections[slot] {
+                if other.player.entity_id != con.player.entity_id and other.player.dim == d and other.player.vehicle == some(vehicle) and steers_in(other, es.list, vehicle) {
+                    return some((other.player.known_x, other.player.known_y, other.player.known_z))
                 }
             }
         }
-        let es = self.take_entities(d)
-        let known = es.list.known_speed_of(vehicle)
-        self.put_entities(d, es)
-        return known ?? theirs
+        return if speed { es.list.known_speed_of(vehicle) } else { es.list.known_movement_of(vehicle) }
     }
 
     // `ServerPlayer.canHarmPlayer` of the player `con` against the player `c` (CAL-214): where
@@ -93151,8 +93219,10 @@ impl Network {
             return
         }
         if stack_item(some(used.copy())) == "minecraft:spyglass" {
-            // `SpyglassItem.finishUsingItem` (CAL-214).
+            // `SpyglassItem.finishUsingItem` (CAL-214), then `ItemStack.finishUsingItem`'s
+            // `applyAfterUseComponentSideEffects` (CAL-1135).
             self.spyglass_stopped(con)
+            self.after_use(mut con, hand, used.copy())
             self.stop_using(mut con)
             return
         }
@@ -101671,6 +101741,25 @@ fn value_number(v: SettingValue) -> i32 {
 
 fn flag_text(on: bool) -> String {
     return String(if on { "true" } else { "false" })
+}
+
+// Whether the stack `stack`'s own components take the component `name` away, `!name`
+// (CAL-1135).
+fn component_taken(stack: Tag, name: str) -> bool {
+    let Tag.Compound(m) = stack else return false
+    if not m.contains("components") {
+        return false
+    }
+    let Tag.Compound(c) = m["components"] else return false
+    return c.contains("!{name}")
+}
+
+// Whether the player of `con` steers `vehicle`, of `list`, `getControllingPassenger() == player`,
+// as `steered_of` finds it (CAL-1135).
+fn steers_in(con: Connection, list: Entities, vehicle: i32) -> bool {
+    let carrot = stack_item(held_in(con, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:carrot_on_a_stick"
+    let fungus = stack_item(held_in(con, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(con, 1)) == "minecraft:warped_fungus_on_a_stick"
+    return list.steered(vehicle, con.player.entity_id, carrot, fungus) != none
 }
 
 // A player as loot reads them from what their connection holds alone (CAL-674): their type and
