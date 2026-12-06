@@ -10,9 +10,15 @@
 /// saves them after loading them, so each is written in vanilla's form whatever it was, with what
 /// of it could be read; the whitelist only where it isn't there (CAL-709). A command that changes
 /// a list writes it back, as `StoredUserList.save` writes it, where `writes_back` says so
-/// (CAL-361). A ban list that isn't a JSON array of objects throws `JsonSyntaxException` in
-/// vanilla, which its `IOException` catch lets through, so the server doesn't start; Calcite
-/// starts with the bans it could read, leaving that file as it was.
+/// (CAL-361).
+///
+/// Each list is read as `StoredUserList.load` reads it, with Gson: the file leniently, then each
+/// entry, whose reads of its members throw as Gson's `getAsString`, `getAsInt` and
+/// `getAsBoolean` throw. What throws stops the list there, with the entries before it kept
+/// (CAL-1095). The ops and the whitelist are kept so, with a warning, and the ops written back
+/// so at start. A ban list's catch is for an `IOException` alone, so what it throws stops the
+/// server as it starts, before the lists after it are read or any list is written but the
+/// players' bans before the addresses' (CAL-1095).
 module server.access
 
 import auth.profile.{GameProfile}
@@ -21,8 +27,10 @@ import chat.component.{Component}
 import java.date.{zone_name}
 import java.uuid.{Uuid}
 import json.gson.{pretty}
-import json.tree.{Json, Member, get, parse}
+import json.strict.{Unread, lenient_value}
+import json.tree.{Json, Member, get}
 import server.log.{Entry}
+import server.text_filter.{gson_class, gson_type}
 import std.fs.{is_dir, is_file, list, make_dir_all, read, rename, write}
 import std.text.utf8.{decode_lossy}
 import std.thread
@@ -113,10 +121,11 @@ pub struct Access {
     failed: List<Entry>
     // The lists' changes, till they're taken.
     changes: List<Change> = List<Change>()
-    // Whether the players' or the addresses' ban list wasn't a JSON array of objects, which
-    // vanilla doesn't start with, so it isn't written back (CAL-709).
-    bans_unread: bool = false
-    ip_bans_unread: bool = false
+    // What a ban list threw as it was read at start, as Java's `toString` gives it, which stops
+    // the server (CAL-1095); and whether it was the addresses' list, read once the players'
+    // was written.
+    thrown: String? = none
+    thrown_by_ips: bool = false
 }
 
 impl Access {
@@ -125,32 +134,41 @@ impl Access {
         return Access { whitelist_on: whitelist_on, enforce_whitelist: false, op_level: 4, whitelist: JavaHashMap<String, String>(), ops: JavaHashMap<String, Op>(), bans: JavaHashMap<String, Ban>(), ip_bans: JavaHashMap<String, Ban>(), folder: String("."), saves: false, failed: List<Entry>() }
     }
 
-    /// The lists in `folder`, the server's, with a warning in `lines` for each that can't be
-    /// read, as vanilla's are. The entries before one that isn't an object are kept, as vanilla
-    /// keeps them, and one without a player or an address is passed over. A ban made at a date
-    /// that's missing or doesn't parse was made now, as `new Date()` makes it.
+    /// The lists in `folder`, the server's, as `DedicatedPlayerList` reads them as it's made:
+    /// the players' bans, the addresses' bans, the ops, then the whitelist, with a warning in
+    /// `lines` for each that can't be opened. An entry without a player or an address is passed
+    /// over. Where an entry throws, the list stops there, the entries before it kept; the ops
+    /// and the whitelist with a warning, a ban list in `start_failure`, with no list after it
+    /// read (CAL-1095). A ban made at a date that's missing or doesn't parse was made now, as
+    /// `new Date()` makes it.
     pub fn load(folder: String, whitelist_on: bool, lines: mut List<Entry>) -> Access {
         var access = Access.empty(whitelist_on)
         access.folder = folder.copy()
         let now = unsafe { Timestamp.now() }.unix_ms
-        let (bans, bans_thrown) = entries(folder, "banned-players.json", "user banlist", mut lines)
-        access.bans_unread = bans_thrown
-        for o in bans {
-            if let u = user(o) {
-                access.bans.insert(u.id.to_string(), ban(o, u.name, now))
-            }
+        let bans = entries(folder, "banned-players.json", "user banlist", mut lines)
+        if let err(thrown) = read_bans(bans, now, mut access.bans) {
+            access.thrown = some(thrown)
+            return access
         }
-        let (ip_bans, ip_bans_thrown) = entries(folder, "banned-ips.json", "ip banlist", mut lines)
-        access.ip_bans_unread = ip_bans_thrown
-        for o in ip_bans {
-            if let ip = string_of(o, "ip") {
-                access.ip_bans.insert(ip.copy(), ban(o, ip, now))
-            }
+        let ip_bans = entries(folder, "banned-ips.json", "ip banlist", mut lines)
+        if let err(thrown) = read_ip_bans(ip_bans, now, mut access.ip_bans) {
+            access.thrown = some(thrown)
+            access.thrown_by_ips = true
+            return access
         }
-        let (ops, _) = entries(folder, "ops.json", "operators list", mut lines)
-        read_ops(ops, mut access.ops, mut lines)
+        let ops = entries(folder, "ops.json", "operators list", mut lines)
+        if let err(thrown) = read_ops(ops, mut access.ops) {
+            lines.push(Entry.warn("Failed to load operators list: \n{thrown}"))
+        }
         access.read_whitelist(mut lines)
         return access
+    }
+
+    /// What a ban list threw as `load` read it, as Java's `toString` gives it, where one did:
+    /// vanilla's `loadUserBanList` and `loadIpBanList` catch an `IOException` alone, so it goes
+    /// up through `DedicatedPlayerList`'s constructor and the server doesn't start (CAL-1095).
+    pub fn start_failure(self) -> String? {
+        return self.thrown.copy()
     }
 
     /// The server's folder, which the lists are in (CAL-363).
@@ -264,17 +282,29 @@ impl Access {
         self.read_whitelist(mut lines)
     }
 
-    // `UserWhiteList.load`: where the file's there, the list emptied, then each player in it.
+    // `loadWhiteList`: the whitelist read, with a warning where that throws (CAL-1095).
     fn read_whitelist(mut self, lines: mut List<Entry>) {
-        if not is_file("{self.folder}/whitelist.json") {
+        if let err(thrown) = self.load_whitelist(mut lines) {
+            lines.push(Entry.warn("Failed to load white-list: \n{thrown}"))
+        }
+    }
+
+    // `UserWhiteList.load`: where the file's there and opens, the list emptied, then each player
+    // in it, `UserWhiteListEntry`; failing as `read_bans` fails, the players before it kept
+    // (CAL-1095).
+    fn load_whitelist(mut self, lines: mut List<Entry>) ! String {
+        let listed = entries(self.folder, "whitelist.json", "white-list", mut lines)
+        if not listed.opened {
             return
         }
         self.whitelist.clear()
-        let (found, _) = entries(self.folder, "whitelist.json", "white-list", mut lines)
-        for o in found {
-            if let u = user(o) {
+        for o in listed.objects {
+            if let u = try user(o) {
                 self.whitelist.insert(u.id.to_string(), u.name.copy())
             }
+        }
+        if let thrown = listed.thrown {
+            fail thrown.copy()
         }
     }
 
@@ -463,15 +493,18 @@ impl Access {
     /// them (CAL-709): the bans, the addresses' bans and the ops each as `StoredUserList.save`
     /// writes them, in their maps' order, so a list is written in vanilla's form, the defaults it
     /// read written out and the entries it passed over gone, an ops list only partly read keeping
-    /// what was; then the whitelist, only where it isn't there. A ban list vanilla wouldn't start
-    /// with is left as it is. A warning in `lines` for each that can't be written.
+    /// what was, the rest gone; then the whitelist, only where it isn't there. Where a ban list
+    /// threw, `start_failure`, the lists before it alone, the players' bans before the
+    /// addresses' (CAL-1095). A warning in `lines` for each that can't be written.
     pub fn save_at_start(self, lines: mut List<Entry>) {
-        if not self.bans_unread {
-            self.write_list("banned-players.json", self.bans_items(), "user banlist", mut lines)
+        if self.thrown != none and not self.thrown_by_ips {
+            return
         }
-        if not self.ip_bans_unread {
-            self.write_list("banned-ips.json", self.ip_bans_items(), "ip banlist", mut lines)
+        self.write_list("banned-players.json", self.bans_items(), "user banlist", mut lines)
+        if self.thrown != none {
+            return
         }
+        self.write_list("banned-ips.json", self.ip_bans_items(), "ip banlist", mut lines)
         self.write_list("ops.json", self.ops_items(), "operators list", mut lines)
         if not is_file("{self.folder}/whitelist.json") {
             self.write_list("whitelist.json", self.whitelist_items(), "white-list", mut lines)
@@ -622,29 +655,73 @@ fn ban_members(m: mut List<Member>, b: Ban) {
     m.push(Member { key: String("reason"), value: reason })
 }
 
-// The ops of ops.json's entries `listed`, as `ServerOpList.load` makes them: each that names a
-// player, `NameAndId.fromJson`, an op; the list stopped at an entry whose level can't be read,
-// with what was read before it kept, `level` throwing in `ServerOpListEntry`'s constructor
-// whether or not the entry names a player.
-fn read_ops(listed: List<List<Member>>, ops: mut JavaHashMap<String, Op>, lines: mut List<Entry>) {
-    for o in listed {
-        let level = op_level_of(o) else {
-            lines.push(Entry.warn("Failed to load operators list: an entry's level in ops.json isn't an int"))
-            return
+// The players' bans of banned-players.json's entries `listed`, as `UserBanList.load` makes
+// them: each entry a `UserBanListEntry`, which reads its player, `NameAndId.fromJson`, then its
+// ban, whether or not it names one; each that names a player banned. Failing with what the first
+// entry that throws throws, or what Gson threw after the entries, with the bans before it kept
+// (CAL-1095).
+fn read_bans(listed: Listed, now: i64, bans: mut JavaHashMap<String, Ban>) ! String {
+    for o in listed.objects {
+        let named = try user(o)
+        let name = match named {
+            some(u) => u.name.copy(),
+            none => String(),
         }
-        if let u = user(o) {
-            ops.insert(u.id.to_string(), Op { name: u.name.copy(), level: level, bypass: flag(o, "bypassesPlayerLimit") })
+        let b = try ban(o, name, now)
+        if let u = named {
+            bans.insert(u.id.to_string(), b)
         }
+    }
+    if let thrown = listed.thrown {
+        fail thrown.copy()
+    }
+}
+
+// The addresses' bans of banned-ips.json's entries `listed`, as `IpBanList.load` makes them:
+// each entry an `IpBanListEntry`, its `ip` read with `getAsString`, then its ban; each with an
+// address banned. Failing as `read_bans` fails (CAL-1095).
+fn read_ip_bans(listed: Listed, now: i64, bans: mut JavaHashMap<String, Ban>) ! String {
+    for o in listed.objects {
+        var ip: String? = none
+        if let v = get(o, String("ip")) {
+            ip = some(try json_string(v))
+        }
+        let b = try ban(o, ip.copy() ?? String(), now)
+        if let address = ip {
+            bans.insert(address.copy(), b)
+        }
+    }
+    if let thrown = listed.thrown {
+        fail thrown.copy()
+    }
+}
+
+// The ops of ops.json's entries `listed`, as `ServerOpList.load` makes them: each entry a
+// `ServerOpListEntry`, which reads its player, `NameAndId.fromJson`, its `level` and whether it
+// bypasses the player limit whether or not it names a player; each that names one an op. Failing
+// as `read_bans` fails, the ops before it kept (CAL-1095).
+fn read_ops(listed: Listed, ops: mut JavaHashMap<String, Op>) ! String {
+    for o in listed.objects {
+        let named = try user(o)
+        let level = try op_level_of(o)
+        var bypass = false
+        if let v = get(o, String("bypassesPlayerLimit")) {
+            bypass = try json_bool(v)
+        }
+        if let u = named {
+            ops.insert(u.id.to_string(), Op { name: u.name.copy(), level: level, bypass: bypass })
+        }
+    }
+    if let thrown = listed.thrown {
+        fail thrown.copy()
     }
 }
 
 // An op's `level`, as `ServerOpListEntry` reads it: 0 where it's missing, else as Gson's
-// `getAsInt` reads it, `json_int`, kept from 0 to 4, as `PermissionLevel.byId` clamps it; none
-// where `getAsInt` throws, which stops the list there, as `StoredUserList.load` stops.
-fn op_level_of(o: List<Member>) -> i32? {
-    let v = get(o, String("level")) else return some(0)
-    let n = json_int(v) else return none
-    return some(n.max(0).min(4))
+// `getAsInt` reads it, `json_int`, kept from 0 to 4, as `PermissionLevel.byId` clamps it.
+fn op_level_of(o: List<Member>) -> i32 ! String {
+    let v = get(o, String("level")) else return 0
+    return (try as_int(v)).max(0).min(4)
 }
 
 /// A JSON value as Gson's `JsonElement.getAsInt` reads it: a number's `intValue`, as
@@ -654,24 +731,72 @@ fn op_level_of(o: List<Member>) -> i32? {
 /// element. None where it throws: a boolean, null, an object, any other array, or a number
 /// `NumberLimits` refuses, over 10,000 characters or with a scale of 10,000 or more either way.
 pub fn json_int(v: Json) -> i32? {
-    return match v {
-        Json.Number(text) => number_int(text),
-        Json.Str(s) => java_parse_int(s),
-        Json.Array(values) => if values.len() == 1 { json_int(values[0]) } else { none },
-        _ => none,
+    return match as_int(v) {
+        ok(n) => some(n),
+        err(_) => none,
     }
 }
 
+// `getAsInt`, failing with what it throws, as Java's `toString` gives it.
+fn as_int(v: Json) -> i32 ! String {
+    return match v {
+        Json.Number(text) => try number_int(text),
+        Json.Str(s) => match java_parse_int(s.copy()) {
+            some(n) => n,
+            none => fail input_string(s),
+        },
+        Json.Bool(b) => fail input_string(String(if b { "true" } else { "false" })),
+        Json.Array(values) => if values.len() == 1 { try as_int(values[0]) } else { fail single(values.len()) },
+        Json.Null => fail String("java.lang.UnsupportedOperationException: JsonNull"),
+        Json.Object(_) => fail String("java.lang.UnsupportedOperationException: JsonObject"),
+    }
+}
+
+/// A JSON value as Gson's `JsonElement.getAsString` reads it: a string's text, a number's as it's
+/// written, a boolean's, an array of one element as that element; failing with what it throws,
+/// as Java's `toString` gives it, for null, an object or any other array (CAL-1095).
+pub fn json_string(v: Json) -> String ! String {
+    return match v {
+        Json.Str(s) => s.copy(),
+        Json.Number(text) => text.copy(),
+        Json.Bool(b) => String(if b { "true" } else { "false" }),
+        Json.Array(values) => if values.len() == 1 { try json_string(values[0]) } else { fail single(values.len()) },
+        Json.Null => fail String("java.lang.UnsupportedOperationException: JsonNull"),
+        Json.Object(_) => fail String("java.lang.UnsupportedOperationException: JsonObject"),
+    }
+}
+
+// `getAsBoolean`: a boolean, an array of one element as that element, else its `getAsString`
+// that's `true` in any case, `Boolean.parseBoolean`, failing as that does (CAL-1095).
+fn json_bool(v: Json) -> bool ! String {
+    return match v {
+        Json.Bool(b) => b,
+        Json.Array(values) => if values.len() == 1 { try json_bool(values[0]) } else { fail single(values.len()) },
+        _ => (try json_string(v)).to_lower_root() == "true",
+    }
+}
+
+// `JsonArray.getAsSingleElement`'s exception, for an array of `n` elements.
+fn single(n: usize) -> String {
+    return "java.lang.IllegalStateException: Array must have size 1, but has size {n}"
+}
+
+// `Integer.parseInt`'s exception for `text`.
+fn input_string(text: String) -> String {
+    return "java.lang.NumberFormatException: For input string: \"{text}\""
+}
+
 // `LazilyParsedNumber.intValue` of the number written `text`.
-fn number_int(text: String) -> i32? {
+fn number_int(text: String) -> i32 ! String {
     if let n = java_parse_int(text.copy()) {
-        return some(n)
+        return n
     }
     if let n = java_parse_long(text.copy()) {
-        return some(i32.wrap(n))
+        return i32.wrap(n)
     }
+    // `NumberLimits.checkNumberStringLength`.
     if text.len() > 10000 {
-        return none
+        fail "java.lang.NumberFormatException: Number string too large: {text[..30]}..."
     }
     // `new BigDecimal(text).intValue()`: its digits and exponent, its whole part's low 32 bits.
     var negative = false
@@ -694,22 +819,22 @@ fn number_int(text: String) -> i32? {
                 fraction += 1
             }
         } else {
-            return none
+            fail input_string(text)
         }
         at += 1
     }
     if digits.is_empty() {
-        return none
+        fail input_string(text)
     }
     if at < text.len() {
-        let e = java_parse_long(text[at + 1..]) else return none
+        let e = java_parse_long(text[at + 1..]) else fail input_string(text)
         exponent = e
     }
     // `NumberLimits.parseBigDecimal`: a scale, fraction digits less the exponent, of 10,000 or
     // more either way is refused.
     let scale = fraction - exponent
     if scale >= 10000 or scale <= -10000 {
-        return none
+        fail "java.lang.NumberFormatException: Number has unsupported scale: {text}"
     }
     let kept = i64.wrap(digits.len()) - scale.max(0)
     var whole: u32 = 0
@@ -724,7 +849,7 @@ fn number_int(text: String) -> i32? {
         up -= 1
     }
     let n = i32.wrap(whole)
-    return some(if negative { i32.wrap(0u32.wrapping_sub(whole)) } else { n })
+    return if negative { i32.wrap(0u32.wrapping_sub(whole)) } else { n }
 }
 
 // `Integer.parseInt(text)`: an optional sign, then decimal digits, within an int.
@@ -993,77 +1118,96 @@ pub fn list_date(at: i64) -> String {
     return "{d.year}-{two(d.month)}-{two(d.day)} {two(d.hour)}:{two(d.minute)}:{two(d.second)} {sign}{two(minutes / 60)}{two(minutes % 60)}"
 }
 
-// The objects in the list `path` in `folder`: none if it isn't there or is empty, none with a
-// warning if it isn't a JSON array, and the objects before the first value that isn't one, with
-// a warning; and whether what's there isn't a JSON array of objects, where Gson throws
-// `JsonSyntaxException` (CAL-709).
-fn entries(folder: String, path: str, what: str, lines: mut List<Entry>) -> (List<List<Member>>, bool) {
-    var objects = List<List<Member>>()
+// A list file's entries as `StoredUserList.load` reads them (CAL-1095).
+struct Listed {
+    // Whether the file is there and opened, so the list is emptied before it's read.
+    opened: bool
+    // The objects in it, up to the first value that isn't one.
+    objects: List<List<Member>>
+    // What Gson threw after them, as Java's `toString` gives it: the text isn't JSON, or isn't
+    // an array, or a value in it isn't an object.
+    thrown: String?
+}
+
+// The entries of the list `path` in `folder`, as `StoredUserList.load` reads them: none if it
+// isn't there, or can't be read, with a warning, as each list's catch of an `IOException` gives
+// one; else the file's text as `Files.newReader` reads UTF-8, a U+FFFD for each piece that isn't,
+// through Gson's `fromJson` to a `JsonArray`, which reads the value leniently, a file with none
+// in it no list at all; then each element, `GsonHelper.convertToJsonObject` (CAL-709, CAL-1095).
+fn entries(folder: String, path: str, what: str, lines: mut List<Entry>) -> Listed {
+    var listed = Listed { opened: false, objects: List<List<Member>>(), thrown: none }
     let file = "{folder}/{path}"
     if not is_file(file) {
-        return (objects, false)
+        return listed
     }
     let bytes = match read(file) {
         ok(b) => b,
         err(_) => {
             lines.push(Entry.warn("Failed to load {what}: {path} can't be read"))
-            return (objects, false)
+            return listed
         },
     }
-    let text = String.from_utf8(bytes) else {
-        lines.push(Entry.warn("Failed to load {what}: {path} isn't UTF-8"))
-        return (objects, true)
-    }
-    // Gson reads an empty file, or `null`, as no list at all.
-    if blank(text) {
-        return (objects, false)
-    }
-    let json = parse(text) else {
-        lines.push(Entry.warn("Failed to load {what}: {path} isn't JSON"))
-        return (objects, true)
+    listed.opened = true
+    let json = match lenient_value(decode_lossy(bytes, 0, bytes.len())) {
+        ok(some(j)) => j,
+        ok(none) => return listed,
+        err(Unread.Syntax(m)) => {
+            listed.thrown = some("com.google.gson.JsonSyntaxException: {m}")
+            return listed
+        },
+        err(Unread.Io) => {
+            listed.thrown = some(String("com.google.gson.JsonIOException: java.io.IOException"))
+            return listed
+        },
     }
     match json {
-        Json.Null => {},
         Json.Array(values) => {
             for v in values {
                 match v {
-                    Json.Object(members) => objects.push(members.copy()),
+                    Json.Object(members) => listed.objects.push(members.copy()),
                     _ => {
-                        lines.push(Entry.warn("Failed to load {what}: an entry in {path} isn't an object"))
-                        return (objects, true)
+                        listed.thrown = some("com.google.gson.JsonSyntaxException: Expected entry to be a JsonObject, was {gson_type(v)}")
+                        return listed
                     },
                 }
             }
         },
-        _ => {
-            lines.push(Entry.warn("Failed to load {what}: {path} isn't a JSON array"))
-            return (objects, true)
-        },
+        _ => listed.thrown = some("com.google.gson.JsonSyntaxException: Expected a com.google.gson.JsonArray but was {gson_class(json)}; at path $"),
     }
-    return (objects, false)
+    return listed
 }
 
 /// The player an entry names, as `NameAndId.fromJson` reads them: `none` if it hasn't both
-/// `uuid` and `name`, or the UUID doesn't parse.
-pub fn user(o: List<Member>) -> Named? {
-    let id = string_of(o, "uuid") else return none
-    let name = string_of(o, "name") else return none
-    let uuid = Uuid.parse(id) else return none
-    return some(Named { id: uuid, name: name })
+/// `uuid` and `name`, or the UUID doesn't parse, when its name isn't read; failing with what
+/// `getAsString` throws for either (CAL-1095).
+pub fn user(o: List<Member>) -> Named? ! String {
+    let id = get(o, String("uuid")) else return none
+    let name = get(o, String("name")) else return none
+    let uuid = Uuid.parse(try json_string(id)) else return none
+    return some(Named { id: uuid, name: try json_string(name) })
 }
 
 // A ban as `BanListEntry` reads it, of `name`: made at `created`, else `now`; by `source`, else
-// `(Unknown)`; ending at `expires`, else never; for `reason`, else none.
-fn ban(o: List<Member>, name: String, now: i64) -> Ban {
+// `(Unknown)`; ending at `expires`, else never; for `reason`, else none; each read with
+// `getAsString`, failing with what it throws (CAL-1095).
+fn ban(o: List<Member>, name: String, now: i64) -> Ban ! String {
     var created = now
-    if let date = string_of(o, "created") {
-        created = parse_date(date) ?? now
+    if let v = get(o, String("created")) {
+        created = parse_date(try json_string(v)) ?? now
+    }
+    var source = String("(Unknown)")
+    if let v = get(o, String("source")) {
+        source = try json_string(v)
     }
     var expires: i64? = none
-    if let date = string_of(o, "expires") {
-        expires = parse_date(date)
+    if let v = get(o, String("expires")) {
+        expires = parse_date(try json_string(v))
     }
-    return Ban { name: name.copy(), created: created, source: string_of(o, "source") ?? String("(Unknown)"), expires: expires, reason: string_of(o, "reason") }
+    var reason: String? = none
+    if let v = get(o, String("reason")) {
+        reason = some(try json_string(v))
+    }
+    return Ban { name: name.copy(), created: created, source: source, expires: expires, reason: reason }
 }
 
 /// A member as `getAsString` gives it: a string's text, or a number's or a boolean's as Java
@@ -1075,16 +1219,6 @@ pub fn string_of(o: List<Member>, key: str) -> String? {
         Json.Number(n) => some(n.copy()),
         Json.Bool(b) => some(String(if b { "true" } else { "false" })),
         _ => none,
-    }
-}
-
-// A member as `getAsBoolean` reads it: `true`, or a string that's `true` in any case.
-fn flag(o: List<Member>, key: str) -> bool {
-    let v = get(o, String(key)) else return false
-    return match v {
-        Json.Bool(b) => b,
-        Json.Str(s) => s.to_lower_root() == "true",
-        _ => false,
     }
 }
 
@@ -1155,17 +1289,6 @@ fn expect(text: String, at: mut usize, b: u8) -> bool {
     return true
 }
 
-// Whether the text is only JSON's white space, or nothing.
-fn blank(text: String) -> bool {
-    for i in 0..text.len() {
-        let b = text.byte_at(i)
-        if b != 32 and b != 9 and b != 10 and b != 13 {
-            return false
-        }
-    }
-    return true
-}
-
 // A zone's offset from UTC in seconds: `+0100`, `GMT`, `UTC`, or either with `+01:00`.
 fn zone_offset(text: String, at: mut usize) -> i64? {
     let rest = text[at..]
@@ -1225,10 +1348,13 @@ fn two(n: i32) -> String {
 /// What converting the lists from before 1.7.6 did (CAL-705): whether vanilla counts them
 /// converted, which it does where any step went through, a step with nothing to convert too, for
 /// usercache.json to be written; and the players found, in the order they were, whom vanilla
-/// adds to usercache.json as it finds them.
+/// adds to usercache.json as it finds them; and what a JSON list threw as it was read first, as
+/// Java's `toString` gives it, which the converter's catch of an `IOException` lets through, so
+/// the server doesn't start (CAL-1095).
 pub struct Converted {
     pub converted: bool
     pub found: List<Named>
+    pub thrown: String? = none
 }
 
 /// The lists from before 1.7.6 in `folder`, the server's, converted as `DedicatedServer`'s
@@ -1260,18 +1386,26 @@ pub fn convert_old_users<L: NameLookup>(folder: String, world: String?, op_level
                 // `waitForRetry`.
                 lookup.wait(5000000000)
             }
-            converted = match step {
-                0 => convert_bans(folder, now, mut lookup, mut found, mut lines),
-                1 => convert_ip_bans(folder, now, mut lines),
-                2 => convert_names(folder, true, op_level, mut lookup, mut found, mut lines),
-                3 => convert_names(folder, false, op_level, mut lookup, mut found, mut lines),
-                _ => convert_players(world, mut lookup, mut found, mut lines),
+            converted = match convert_step(step, folder, world, op_level, now, mut lookup, mut found, mut lines) {
+                ok(c) => c,
+                err(thrown) => return Converted { converted: any, found: found, thrown: some(thrown) },
             }
             tries += 1
         }
         any = any or converted
     }
     return Converted { converted: any, found: found }
+}
+
+// One of `convert_old_users`' steps, failing with what reading its JSON list threw (CAL-1095).
+fn convert_step<L: NameLookup>(step: i32, folder: String, world: String?, op_level: i32, now: i64, lookup: mut L, found: mut List<Named>, lines: mut List<Entry>) -> bool ! String {
+    return match step {
+        0 => try convert_bans(folder, now, mut lookup, mut found, mut lines),
+        1 => try convert_ip_bans(folder, now, mut lines),
+        2 => try convert_names(folder, true, op_level, mut lookup, mut found, mut lines),
+        3 => try convert_names(folder, false, op_level, mut lookup, mut found, mut lines),
+        _ => convert_players(world, mut lookup, mut found, mut lines),
+    }
 }
 
 /// How a conversion looks players up by name, `lookupPlayers` (CAL-840).
@@ -1364,17 +1498,13 @@ fn saved_last(into: mut Access, step: i32, lines: mut List<Entry>) -> bool {
 // `convertUserBanlist`: each line's player, as `lookup` finds them by the name in lower case,
 // banned in banned-players.json, with the dates, source and reason the line has. A player found
 // whom the list doesn't name, or one the services couldn't be asked about, stops it (CAL-840).
-fn convert_bans<L: NameLookup>(folder: String, now: i64, lookup: mut L, found: mut List<Named>, lines: mut List<Entry>) -> bool {
+// Failing with what reading banned-players.json throws (CAL-1095).
+fn convert_bans<L: NameLookup>(folder: String, now: i64, lookup: mut L, found: mut List<Named>, lines: mut List<Entry>) -> bool ! String {
     if not is_file("{folder}/banned-players.txt") {
         return true
     }
     var into = list_for(folder)
-    let (bans, _) = entries(folder, "banned-players.json", "user banlist", mut lines)
-    for o in bans {
-        if let u = user(o) {
-            into.bans.insert(u.id.to_string(), ban(o, u.name, now))
-        }
-    }
+    try read_bans(entries(folder, "banned-players.json", "user banlist", mut lines), now, mut into.bans)
     let users = old_list_format(folder, "banned-players.txt") else {
         lines.push(Entry.warn(String("Could not read old user banlist to convert it!")))
         return false
@@ -1420,18 +1550,14 @@ fn conversion_failed(lines: mut List<Entry>) -> bool {
 }
 
 // `convertIpBanlist`: each line's address banned in banned-ips.json, in lower case, with the
-// dates, source and reason the line has.
-fn convert_ip_bans(folder: String, now: i64, lines: mut List<Entry>) -> bool {
+// dates, source and reason the line has. Failing with what reading banned-ips.json throws
+// (CAL-1095).
+fn convert_ip_bans(folder: String, now: i64, lines: mut List<Entry>) -> bool ! String {
     if not is_file("{folder}/banned-ips.txt") {
         return true
     }
     var into = list_for(folder)
-    let (ip_bans, _) = entries(folder, "banned-ips.json", "ip banlist", mut lines)
-    for o in ip_bans {
-        if let ip = string_of(o, "ip") {
-            into.ip_bans.insert(ip.copy(), ban(o, ip, now))
-        }
-    }
+    try read_ip_bans(entries(folder, "banned-ips.json", "ip banlist", mut lines), now, mut into.ip_bans)
     let addresses = old_list_format(folder, "banned-ips.txt") else {
         lines.push(Entry.warn(String("Could not parse old ip banlist to convert it!")))
         return false
@@ -1451,17 +1577,17 @@ fn convert_ip_bans(folder: String, now: i64, lines: mut List<Entry>) -> bool {
 // `convertOpsList` where `ops` says, each line's player, as `lookup` finds them by the line as it
 // is, an op at `op_level` who doesn't bypass the player limit, else `convertWhiteList`, each on
 // the whitelist, by the name found. One the services couldn't be asked about stops it (CAL-840).
-fn convert_names<L: NameLookup>(folder: String, ops: bool, op_level: i32, lookup: mut L, found: mut List<Named>, lines: mut List<Entry>) -> bool {
+// Failing with what reading ops.json or whitelist.json throws (CAL-1095).
+fn convert_names<L: NameLookup>(folder: String, ops: bool, op_level: i32, lookup: mut L, found: mut List<Named>, lines: mut List<Entry>) -> bool ! String {
     let old = if ops { "ops.txt" } else { "white-list.txt" }
     if not is_file("{folder}/{old}") {
         return true
     }
     var into = list_for(folder)
     if ops {
-        let (listed, _) = entries(folder, "ops.json", "operators list", mut lines)
-        read_ops(listed, mut into.ops, mut lines)
+        try read_ops(entries(folder, "ops.json", "operators list", mut lines), mut into.ops)
     } else {
-        into.read_whitelist(mut lines)
+        try into.load_whitelist(mut lines)
     }
     let what = if ops { "oplist" } else { "whitelist" }
     let names = old_lines(folder, old) else {

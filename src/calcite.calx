@@ -197,17 +197,16 @@ fn say(out: mut Log, level: Level, message: String, look: own Look) {
 }
 
 // `runServer`'s end for a server whose `initServer` failed, as it couldn't listen or the lists
-// from before 1.7.6 are still there (CAL-742): `Failed to initialize server` thrown, logged as
-// an unexpected exception, its crash report, `Exception in server tick loop`, saved in
-// `crash-reports/`; then `stopServer`, which, with no players' list or levels made yet, saves
-// none of them.
-fn failed_to_start(out: mut Log) {
-    let exception = String("java.lang.IllegalStateException: Failed to initialize server")
+// from before 1.7.6 are still there (CAL-742), `Failed to initialize server` thrown, or threw
+// `exception` itself, as a ban list does (CAL-1095): logged as an unexpected exception, its crash
+// report, `Exception in server tick loop`, saved in `crash-reports/`; then `stopServer`, which,
+// with no players' list or levels made yet, saves none of them.
+fn failed_to_start(out: mut Log, exception: String) {
     out.write("Server thread", Level.Error, "Encountered an unexpected exception\n{exception}", Look.Words(String("The server couldn't start")))
     let now = unsafe { Timestamp.now() }
     let time = now.date_time(unsafe { now.local_offset() })
     let nanos = u64.wrap(now.unix_ms) * 1000000
-    var report = CrashReport.new(String("Exception in server tick loop"), exception, unsafe { processors() })
+    var report = CrashReport.new(String("Exception in server tick loop"), exception.copy(), unsafe { processors() })
     report.system_detail(String("Server Running"), String("false"))
     match report.save("crash-reports/{crash_file(time)}", String("crash-reports"), ReportKind.Crash, time, nanos) {
         some(path) => error(mut out, "This crash report has been saved to: {path}"),
@@ -2169,7 +2168,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on port {props.server_port}: a port is from 0 to 65535"))
         say(mut out, Level.Warn, "The exception was: java.lang.IllegalArgumentException: port out of range:{props.server_port}", Look.Quiet)
         say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
-        failed_to_start(mut out)
+        failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
         return
     }
     // A hot restart's program takes the old server's listening socket over instead, once it lets go
@@ -2193,7 +2192,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                 say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words("Can't listen on {place}: {bind_words(e)}"))
                 say(mut out, Level.Warn, "The exception was: {bind_error(e)}", Look.Quiet)
                 say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
-                failed_to_start(mut out)
+                failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
                 return
             },
         }
@@ -2226,6 +2225,15 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         for n in converted.found {
             users.add(n, now)
         }
+        // A JSON list that threw as the converter read it stops the server, before usercache.json
+        // is written (CAL-1095).
+        if let thrown = converted.thrown {
+            for e in conversion {
+                out.entry(String("Server thread"), e)
+            }
+            failed_to_start(mut out, thrown)
+            return
+        }
         if converted.converted {
             users.save()
         }
@@ -2240,14 +2248,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             out.entry(String("Server thread"), e)
         }
         if not removed {
-            failed_to_start(mut out)
+            failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
             return
         }
     }
     // Then vanilla's `DedicatedPlayerList` reads the bans, the ops and the whitelist as it's made,
     // and writes the bans and the ops back, and the whitelist where it isn't there (CAL-709), once
-    // the old lists are converted (CAL-742). A replay reads them too, as they were, and writes
-    // nothing.
+    // the old lists are converted (CAL-742). A ban list that throws as it's read stops the server
+    // there (CAL-1095). A replay reads them too, as they were, and writes nothing.
     var access_warnings = List<Entry>()
     var access = Access.load(String("."), props.white_list, mut access_warnings)
     access.enforce_whitelist = written.get(String("enforce-whitelist")) == some(String("true"))
@@ -2256,10 +2264,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         access.save_at_start(mut access_warnings)
         access.writes_back()
     }
-    network.set_users(users)
     for e in access_warnings {
         out.entry(String("Server thread"), e)
     }
+    if let thrown = access.start_failure() {
+        failed_to_start(mut out, thrown)
+        return
+    }
+    network.set_users(users)
     let whitelisted = if props.white_list { some(access.listed()) } else { none }
     network.set_access(access)
     // The management server's methods may run from here, as the server's made,
