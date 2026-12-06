@@ -1364,6 +1364,9 @@ pub struct Mob {
     pub splashed: List<EntitySound> = List<EntitySound>()
     /// A spider's climbing as its own push saw it, before `Spider.tick` set it again (CAL-460).
     pub pushed_climbing: bool = false
+    /// What was in its saddle's slot as its tick began that isn't equippable there for its kind,
+    /// none where that fit or was empty, which `saddled` reads (CAL-1136).
+    pub saddle_misfit: Tag? = none
     pub species: i32
     pub category: i32
     /// The block it was last in as it came to tick, `lastPos`, none at first, and the
@@ -2906,6 +2909,8 @@ impl Mob {
         self.living.sinks = not self.navigation.can_float
         // `#can_float_while_ridden` (CAL-933).
         self.living.floats_ridden = self.species == HORSE or self.species == ZOMBIE_HORSE or self.species == MULE or self.species == DONKEY or self.species == CAMEL or self.species == CAMEL_HUSK
+        // A horse of any kind never climbs, `AbstractHorse.onClimbable` (CAL-1136).
+        self.living.never_climbs = self.equine()
         self.speed_attribute = lf.movement_speed
         if self.spider_kind() {
             // A spider's `WallClimberNavigation`, and its climbing by its flags (CAL-159).
@@ -5603,7 +5608,8 @@ impl Mob {
     }
 
     /// Whether it may be leashed, `canBeLeashed` (CAL-179): not an enemy, `Enemy`, nor a fish,
-    /// `WaterAnimal`; a zombie horse only tamed or where no mob rides it first, `isMobControlled`.
+    /// `WaterAnimal`, a tadpole, a turtle, a panda, a bat or a villager, each `false`; a zombie
+    /// horse only tamed or where no mob rides it first, `isMobControlled`.
     pub fn can_be_leashed(self) -> bool {
         if self.species == MANNEQUIN {
             // No `Leashable`, as it's no mob (CAL-485).
@@ -5634,8 +5640,10 @@ impl Mob {
             return not self.brain_has(MEMORY_ANGRY_AT) and not self.brain_has(MEMORY_ATTACK_TARGET) and not self.carries_mob
         }
         // The golems, the allay and the happy ghast as any mob that isn't an `Enemy`,
-        // `Mob.canBeLeashed` (CAL-488).
-        if s == IRON_GOLEM or s == SNOW_GOLEM or s == COPPER_GOLEM or s == ALLAY or s == HAPPY_GHAST {
+        // `Mob.canBeLeashed` (CAL-488), and a strider, which has no override of its own; an
+        // axolotl, a hoglin and a zoglin, each `true`, `Axolotl`'s, `Hoglin`'s and `Zoglin`'s
+        // (CAL-1136).
+        if s == IRON_GOLEM or s == SNOW_GOLEM or s == COPPER_GOLEM or s == ALLAY or s == HAPPY_GHAST or s == STRIDER or s == AXOLOTL or s == HOGLIN or s == ZOGLIN {
             return true
         }
         // A skeleton horse too, as any horse (CAL-487).
@@ -9448,7 +9456,7 @@ impl Mob {
             // `HappyGhast.getControllingPassenger` (CAL-384).
             return self.player_rider != none and self.living.equipment[BODY_SLOT] != none and not self.on_still_timeout() and not self.living.body.passengers.is_empty() and self.living.body.passengers[0] == id
         }
-        if self.player_rider == none or self.living.equipment[7] == none or self.living.body.passengers.is_empty() {
+        if self.player_rider == none or not self.saddled() or self.living.body.passengers.is_empty() {
             return false
         }
         // A nautilus's saddled, by its first rider, `AbstractNautilus.getControllingPassenger`
@@ -9608,7 +9616,7 @@ impl Mob {
     /// change sets it, `onSyncedDataUpdated`. Its push is its rider's client's.
     pub fn ride_jump(mut self, data: i32, sounds: mut List<EntitySound>) -> bool {
         if nautilus_kind(self.species) {
-            if self.living.equipment[7] == none or data <= 0 {
+            if not self.saddled() or data <= 0 {
                 return false
             }
             let stem = if self.species == ZOMBIE_NAUTILUS { "entity.zombie_nautilus" } else { "entity.nautilus" }
@@ -9622,7 +9630,7 @@ impl Mob {
             // `Camel.handleStartJump` (CAL-207), saddled and able to, `canJump`, not while it won't
             // move: its dash heard, `makeSound`, `ENTITY_ACTION` (CAL-950), for its level to post as the
             // jump comes, and dashing. Its dash is its rider's client's.
-            if self.living.equipment[7] == none or data <= 0 or self.refuse_to_move() {
+            if not self.saddled() or data <= 0 or self.refuse_to_move() {
                 return false
             }
             let pitch = self.voice_pitch()
@@ -9632,7 +9640,7 @@ impl Mob {
             self.set_camel_dashing(true)
             return true
         }
-        if not self.equine() or self.living.equipment[7] == none or data <= 0 {
+        if not self.equine() or not self.saddled() or data <= 0 {
             return false
         }
         self.set_horse_flag(16, false)
@@ -12063,10 +12071,15 @@ impl Mob {
     }
 
     // `Mob.stopInPlace`: its navigation stopped, still, `setSpeed(0)` its forward too, and its
-    // motion none, where `body` and its body's not stopped already, as its hurt stops it.
-    // Leashes come with CAL-179.
+    // motion none, where `body` and its body's not stopped already, as its hurt stops it; and its
+    // leash's turn none, `resetAngularLeashMomentum` (CAL-1136).
     fn stop_in_place(mut self, body: bool) {
         self.navigation.stop()
+        if let held = self.leash.take() {
+            var l = held
+            l.momentum = 0.0
+            self.leash = some(l)
+        }
         if body {
             self.living.xxa = 0.0f32
             self.living.yya = 0.0f32
@@ -13953,7 +13966,7 @@ impl Mob {
             // `RandomSitting.checkExtraStartConditions` (CAL-207): out of water, in its pose its
             // least ticks, not leashed, on the ground, steered by none, a saddled one's player nor a
             // mob riding it first, `hasControllingPassenger` (CAL-1014), and with room to change.
-            Behavior.Sit(least) => return not self.living.body.in_water and self.camel_pose_time() >= i64(least) and self.leash == none and self.living.body.on_ground and not (self.player_rider != none and self.living.equipment[7] != none) and not self.controlled and self.camel_may_change_pose(f, m, blocks),
+            Behavior.Sit(least) => return not self.living.body.in_water and self.camel_pose_time() >= i64(least) and self.leash == none and self.living.body.on_ground and not (self.player_rider != none and self.saddled()) and not self.controlled and self.camel_may_change_pose(f, m, blocks),
             Behavior.Doors(_) => {
                 // `InteractWithDoor` (CAL-160): where the path its `PATH` memory holds is started
                 // and not done, the same next node as it last checked counted 20 again, else
@@ -22804,7 +22817,7 @@ impl Mob {
         if self.leashed() or not self.living.body.passengers.is_empty() or not self.is_tame() {
             return false
         }
-        let radius = if not self.baby() and self.living.equipment[7] == none { 32 } else { 16 }
+        let radius = if not self.baby() and not self.saddled() { 32 } else { 16 }
         let (bx, by, bz) = self.block_position()
         var keep = false
         if let (at, r) = self.home {
@@ -34340,7 +34353,7 @@ impl Mob {
             // a strider's alike, `Strider.mobInteract` (CAL-392).
             let food = self.food_set()
             let fed = food != 0u64 and lf.tempting.of(item.copy()) & food != 0u64
-            if not fed and self.living.equipment[7] != none and self.living.body.passengers.is_empty() and not sneaking {
+            if not fed and self.saddled() and self.living.body.passengers.is_empty() and not sneaking {
                 return Interaction { result: INTERACT_SUCCESS, used: false, rides: true }
             }
         }
@@ -39202,19 +39215,56 @@ impl Mob {
         return items.worn_types(e["allowed_entities"].copy()).contains(i32.wrap(self.living.kind))
     }
 
+    /// `isSaddled`, `hasValidEquippableItemForSlot(SADDLE)` (CAL-1136): something in its saddle's
+    /// slot that's equippable there, `isEquippableInSlot`, as its kind may use that slot now,
+    /// `canUseSlot`, and as the stack's own equippable says, which its tick last read of what's
+    /// there, `saddle_misfit`.
+    pub fn saddled(self) -> bool {
+        let worn = self.living.equipment[7] else return false
+        if not self.can_use_slot(7) {
+            return false
+        }
+        if let misfit = self.saddle_misfit {
+            return not misfit.java_equals(worn)
+        }
+        return true
+    }
+
+    // What's in its saddle's slot read with `items` as its tick begins (CAL-1136): kept as
+    // `saddle_misfit` where its equippable doesn't put it there, or its kind's not among those it
+    // allows, `canBeEquippedBy`, for `saddled` to turn down while it's what's there.
+    pub fn read_saddle<W: Wearing>(mut self, items: W) {
+        self.saddle_misfit = none
+        let worn = self.living.equipment[7].copy() else return
+        let fits = match items.worn_component(worn.copy(), String("minecraft:equippable")) {
+            some(Tag.Compound(e)) => equippable_slot(items, worn.copy()) == some(7usize) and (not e.contains("allowed_entities") or items.worn_types(e["allowed_entities"].copy()).contains(i32.wrap(self.living.kind))),
+            _ => false,
+        }
+        if not fits {
+            self.saddle_misfit = some(worn)
+        }
+    }
+
     // `canUseSlot`: any but the saddle, which a pig uses alive and grown, `Pig`'s, a horse and a
     // zombie horse always, and a donkey alive, grown and tamed, `AbstractHorse`'s.
-    fn can_use_slot(self, slot: usize) -> bool {
+    pub fn can_use_slot(self, slot: usize) -> bool {
         if (slot == 7 or slot == BODY_SLOT) and nautilus_kind(self.species) {
             // `AbstractNautilus.canUseSlot`: its saddle and body alive, grown and tame (CAL-316).
             return self.living.alive() and not self.baby() and self.is_tame()
         }
-        if slot == BODY_SLOT and self.species == HAPPY_GHAST {
-            // A happy ghast's harness, `HappyGhast.canUseSlot`: alive and grown (CAL-384).
+        if slot == BODY_SLOT and (self.species == HAPPY_GHAST or self.species == SULFUR_CUBE) {
+            // A happy ghast's harness, `HappyGhast.canUseSlot`: alive and grown (CAL-384); and a
+            // sulfur cube's block, `SulfurCube.canUseSlot` (CAL-1136).
             return self.living.alive() and not self.baby()
         }
-        if slot != 7 or self.species == HORSE or self.species == ZOMBIE_HORSE or self.species == SKELETON_HORSE {
+        if slot != 7 or self.species == HORSE or self.species == ZOMBIE_HORSE or self.species == SKELETON_HORSE or llama_kind(self.species) {
+            // A llama's every slot, `Llama.canUseSlot` (CAL-1136).
             return true
+        }
+        if camel_kind(self.species) {
+            // A camel's and a camel husk's saddle alive and grown, as a horse's,
+            // `AbstractHorse.canUseSlot`, a camel being always tame, `Camel.isTamed` (CAL-1136).
+            return self.living.alive() and not self.baby()
         }
         if self.species == PIG or self.species == STRIDER {
             // A strider's as a pig's, `Strider.canUseSlot` (CAL-392).

@@ -761,6 +761,9 @@ pub struct Entities {
     cursor: usize = 0
     end: usize = 0
     heard: usize = 0
+    // The mob that last let its leash go boarding and where what that showed begins in `shown`,
+    // which a boat's or a minecart's `boarded` puts its `ENTITY_MOUNT` before (CAL-1136).
+    lead_dropped_at: (i32, usize)? = none
     // The entity whose tick goes on, by its ID, and what it rides where it ticks as a passenger,
     // `rideTick`; and the passengers to tick after it, each with what it rode as its vehicle's tick
     // began, first first, as `tickNonPassenger` and `tickPassenger` go through them, depth first
@@ -4508,11 +4511,19 @@ impl Entities {
     // `startRiding`'s `sendEventAndTriggers` of `rider`, which a boat or a minecart took in as
     // it pushed what's about it, `vehicle` (CAL-1106): kept as what it shows, `Shown.Boarded`,
     // where `vehicle` is now, after the sounds heard so far, for its level to post.
+    // Its `ENTITY_MOUNT` comes before what letting its leash go showed as it boarded, as
+    // `Mob.startRiding` drops the leash once `Entity.startRiding` has posted it (CAL-1136).
     fn boarded(mut self, rider: i32, vehicle: i32) {
         let b = self.body_at(vehicle) else return
-        self.shown.push(Shown.Boarded((vehicle, (b.x, b.y, b.z))))
-        self.shown_by.push(rider)
-        self.shown_after.push(self.heard)
+        var at = self.shown.len()
+        if let (who, from) = self.lead_dropped_at.take() {
+            if who == rider and from <= at {
+                at = from
+            }
+        }
+        self.shown.insert(at, Shown.Boarded((vehicle, (b.x, b.y, b.z))))
+        self.shown_by.insert(at, rider)
+        self.shown_after.insert(at, self.heard)
     }
 
     // `removeVehicle`'s `ENTITY_DISMOUNT` of `rider` off `vehicle`, which it's about to get off,
@@ -4572,6 +4583,7 @@ impl Entities {
     /// `started_riding` triggers are the caller's, where it sends them, `sendEventAndTriggers`: a
     /// boat's or a minecart's `boarded`, `/ride`'s and a conversion's `RideEvent` (CAL-1106).
     pub fn start_riding(mut self, rider: i32, vehicle: i32, force: bool) -> bool {
+        self.lead_dropped_at = none
         // `Shulker.startRiding` (CAL-489): a shulker attached to the floor first, whether or not
         // it boards, `setAttachFace(DOWN)`.
         self.shulker_attached_down(rider)
@@ -4656,7 +4668,76 @@ impl Entities {
         self.put_riding_body(vehicle, vb)
         self.share_riders(vehicle)
         self.ghast_rides(vehicle, true, was_empty)
+        self.horse_turns_rider(rider, vehicle)
+        self.lead_dropped_boarding(rider)
         return true
+    }
+
+    // `AbstractHorse.addPassenger` (CAL-1136): what boards a horse of any kind, a llama and a
+    // camel among them, turned to where it looked last tick, `absSnapRotationTo(getViewYRot(0),
+    // getViewXRot(0))`, its head's yaw and its pitch then, `yHeadRotO` and `xRotO`, the yaw within
+    // 360 and the pitch within 90, its turn last tick the same where it's living.
+    fn horse_turns_rider(mut self, rider: i32, vehicle: i32) {
+        if not self.is_mob(vehicle) {
+            return
+        }
+        let horse = self.mob(vehicle)
+        if not horse.equine() {
+            return
+        }
+        let y_rot = horse.living.y_head_rot_o % 360.0f32
+        let x_rot = clamp_f32(horse.living.x_rot_o, -90.0f32, 90.0f32) % 360.0f32
+        if not self.at.contains(rider) {
+            return
+        }
+        let i = self.at[rider]
+        let held = self.all[i].take() else return
+        self.all[i] = some(match held {
+            Entity.Mob(m) => {
+                var t = m
+                t.living.body.y_rot = y_rot
+                t.living.body.x_rot = x_rot
+                t.living.y_rot_o = y_rot
+                t.living.x_rot_o = x_rot
+                Entity.Mob(t)
+            },
+            Entity.Stand(a) => {
+                var t = a
+                t.living.body.y_rot = y_rot
+                t.living.body.x_rot = x_rot
+                t.living.y_rot_o = y_rot
+                t.living.x_rot_o = x_rot
+                Entity.Stand(t)
+            },
+            other => {
+                var body = body_of(other)
+                body.y_rot = y_rot
+                body.x_rot = x_rot
+                with_body(other, body)
+            },
+        })
+    }
+
+    // `Mob.startRiding`'s `dropLeash` (CAL-1136): a leashed mob that boarded lets its leash go,
+    // its lead dropped where it is, `spawnAtLocation`, its link's end sent and its knot told,
+    // kept as what it shows after the sounds heard so far, for its level to do.
+    fn lead_dropped_boarding(mut self, rider: i32) {
+        if not self.is_mob(rider) or not self.mob(rider).leashed() {
+            return
+        }
+        let lent = self.lend_mob(rider) else return
+        var it = lent
+        let had = it.living.shown.len()
+        it.unleash(true, 0)
+        self.lead_dropped_at = some((rider, self.shown.len()))
+        for k in had..it.living.shown.len() {
+            self.shown.push(it.living.shown[k].copy())
+            self.shown_by.push(rider)
+            self.shown_after.push(self.heard)
+        }
+        it.living.shown.truncate(had)
+        it.living.shown_after.truncate(had)
+        self.give_back_mob(it)
     }
 
     // The shulker `id` attached to the floor, its box made again, `setAttachFace(DOWN)`; anything
@@ -6006,7 +6087,8 @@ impl Entities {
                 return some((vm.living.body.copy(), vm.camel_seat(index, vm.living.body.passengers.len(), animal, self.game_time), turn, (0.0, 0.0, 0.0)))
             }
             if vm.equine() {
-                let scale = f64(if vm.baby() { 0.5f32 } else { 1.0f32 })
+                // By its scale times its age's, `getScale() * getAgeScale()` (CAL-1136).
+                let scale = f64(vm.scale() * (if vm.baby() { 0.5f32 } else { 1.0f32 }))
                 let o = f64(vm.stand_anim_o)
                 rise = (0.0, 0.15 * o * scale, -0.7 * o * scale)
             }
@@ -12127,6 +12209,8 @@ impl Entities {
             self.fight_for(mut a)
         }
         a.living.hurt_by_found = self.hurter_alive(a.living)
+        // What's in its saddle's slot, for what asks `isSaddled` through its tick (CAL-1136).
+        a.read_saddle(items)
         if a.tick_start(lf, f, m, blocks, min_y, mut sounds) {
             // A creeper's explosion, which its level makes before its tick goes on, as vanilla's
             // `explodeCreeper` comes before `super.tick()`: what it showed so far kept, the
@@ -13097,7 +13181,7 @@ impl Entities {
         for o in self.found(near, -1, 8) {
             let slot = self.all[self.at[o]] else continue
             let Entity.Mob(n) = slot else continue
-            if not nautilus_kind(n.species) or n.living.equipment[7] == none or n.living.body.passengers.is_empty() {
+            if not nautilus_kind(n.species) or not n.saddled() or n.living.body.passengers.is_empty() {
                 continue
             }
             let first = n.living.body.passengers[0]
