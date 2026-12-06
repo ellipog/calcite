@@ -36,6 +36,7 @@ import server.commands.{tree}
 import world.inventory.{Inventory}
 import world.modes.{GameType}
 import protocol.state.{State, Bound}
+import protocol.status.{ServerboundStatusRequest}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.registries.{Registries, builtin_registries}
 import resources.identifier.{Identifier}
@@ -383,7 +384,7 @@ impl Rig {
         _ = self.server.take_logs()
         var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view)
         replay.set_access(access)
-        replay.set_management(none, none, 0, false, 100, GameType.Survival)
+        replay.set_management(none, none, 0, GameType.Survival)
         let report = replay.replay_all()
         assert(report.same(), "the replay differs: {report.to_string()}")
     }
@@ -423,6 +424,21 @@ impl Rig {
         let intention = ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
         self.send(at, packet(intention, State.Handshake))
         return at
+    }
+
+    // What the server list's asked for is answered with, its JSON (CAL-1170).
+    fn server_list(mut self) -> String {
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Status, own_capture: none })
+        let at = self.clients.len() - 1
+        self.settle()
+        let intention = ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Status }
+        self.send(at, packet(intention, State.Handshake))
+        self.send(at, packet(ServerboundStatusRequest {}, State.Status))
+        let got = self.next(at)
+        check(got.name, "status_response")
+        var r = Reader.new(got.body)
+        return r.string(32767)!
     }
 
     // A player who logs in, goes through configuration and finishes it, and joins as the next
@@ -2292,6 +2308,7 @@ fn main() {
     teams_on_load()
     spectators_follow()
     management_jobs()
+    management_live_settings()
     debug_views()
     spin_swaps()
     spin_follows()
@@ -2369,7 +2386,7 @@ fn rpc(rig: mut Rig, text: str) {
 // requests again, from its log.
 fn management_jobs() {
     var rig = new_rig()
-    rig.server.set_management(none, none, 0, false, 100, GameType.Survival)
+    rig.server.set_management(none, none, 0, GameType.Survival)
     let (steve, alex) = op_and_other(mut rig)
     rpc(mut rig, "\{\"id\":1,\"method\":\"allowlist/add\",\"params\":[[\{\"name\":\"Alex\"\}]]\}")
     rpc(mut rig, "\{\"id\":2,\"method\":\"serversettings/view_distance/set\",\"params\":[6]\}")
@@ -2397,6 +2414,54 @@ fn management_jobs() {
     ops.op(GameProfile.offline("Steve").id, 4)
     rig.replays_managed(ops)
     println("ok management")
+}
+
+// The management server's settings that the server reads as it runs take effect at once, as
+// vanilla's setters change what it reads (CAL-1170): `entity_broadcast_range`, which
+// `getScaledTrackingDistance` scales a player's range by, 32 chunks, as tracking next looks,
+// once Alex changes section, `ChunkMap.tick`: at 10% Steve stops seeing Alex 100 blocks off,
+// and at 1000% sees them again 120 off, as far as Steve's view goes; and
+// `hide_online_players`, which the server list's next rebuild, 5 seconds on, leaves the sample
+// out by.
+fn management_live_settings() {
+    var rig = new_rig()
+    rig.server.set_management(none, none, 0, GameType.Survival)
+    // Steve, an op, has every chunk in view, as tracking asks, `isChunkTracked`.
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access)
+    let steve = rig.join("Steve")
+    _ = rig.first_chunks(steve)
+    _ = load_all(mut rig, steve)
+    let alex = rig.join("Alex")
+    rig.tick(50)
+    rig.clients[steve].drain()
+    rig.clients[alex].drain()
+    _ = rig.logs()
+    check("{rig.server_list().contains("\"sample\":[")}", "true")
+    rpc(mut rig, "\{\"id\":1,\"method\":\"serversettings/entity_broadcast_range/set\",\"params\":[10]\}")
+    rig.server.rcon(String("tp Alex 100 -60 0"))
+    rig.tick(50)
+    rig.tick(50)
+    let gone = rig.clients[steve].names()
+    assert(gone.contains("remove_entities"), "Steve still sees Alex past 10% of their range: {gone}")
+    rpc(mut rig, "\{\"id\":2,\"method\":\"serversettings/entity_broadcast_range/set\",\"params\":[1000]\}")
+    rig.server.rcon(String("tp Alex 120 -60 0"))
+    rig.tick(50)
+    rig.tick(50)
+    let back = rig.clients[steve].names()
+    assert(back.contains("add_entity"), "Steve doesn't see Alex again at 1000%: {back}")
+    rig.clients[alex].drain()
+    rpc(mut rig, "\{\"id\":3,\"method\":\"serversettings/hide_online_players/set\",\"params\":[true]\}")
+    for _ in 0..101 {
+        rig.tick(50)
+    }
+    check("{rig.server_list().contains("\"sample\"")}", "false")
+    let log = rig.logs()
+    for line in ["Update entity broadcast range percentage from 100% to 10%", "Update entity broadcast range percentage from 10% to 1000%", "Update hides online players from false to true"] {
+        assert(log.contains(line), "no {line} in {log}")
+    }
+    println("ok management settings")
 }
 
 // Steve, an op, and Alex, who isn't, on `rig`, with what they were sent and the log so far taken.

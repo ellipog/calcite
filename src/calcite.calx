@@ -75,6 +75,7 @@ import server.dashboard.{ToConsole, can_draw, place_of}
 import server.link.{FileRead, Link}
 import server.log.{Accounts, Card, Entry, Level, Log, Look, Style}
 import server.management.{Job, Management, ToManagement, origins_of, valid_secret}
+import server.rpc.{notification}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.functions.{FunctionFiles}
 import server.flat_settings.{FlatSettings}
@@ -107,7 +108,7 @@ import std.thread.{Task, set_name as thread_name, sleep as thread_sleep}
 import server.crash_keeper.{start_keeper}
 import std.time.{Instant, Timestamp}
 import storage.check.{check_world}
-import storage.filefix.{fix_world, needs_file_fixing}
+import storage.filefix.{UpgradeNote, fix_world, needs_file_fixing}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
@@ -255,6 +256,29 @@ struct Managing {
     jobs: Receiver<Job>
     to: Sender<ToManagement>
     waker: Waker
+}
+
+// What the world's upgrade told the management server's clients, each a notification of
+// `JsonRpcNotificationService`'s `worldUpgrade*`, which go out before the server's made
+// (CAL-1170). The upgrade runs before any client could ask anything, so they're sent once it's
+// done, in the order it told them.
+fn tell_upgrade(management: mut Managing?, notes: List<UpgradeNote>) {
+    if notes.is_empty() {
+        return
+    }
+    let held = management.take() else return
+    var m = held
+    for n in notes {
+        let text = match n {
+            UpgradeNote.Started => notification("world/upgrade_started", none),
+            UpgradeNote.Progress(p) => notification("world/upgrade_progress", some(Json.Number("{p}"))),
+            UpgradeNote.Finished => notification("world/upgrade_finished", none),
+            UpgradeNote.Failed(why) => notification("world/upgrade_failed", some(Json.Str(String(why)))),
+        }
+        m.to.send(ToManagement.Note(text))
+    }
+    m.waker.wake()
+    management = some(m)
 }
 
 // The management server as `JsonRpc.create` starts it, as server.properties says, on a thread
@@ -1704,6 +1728,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         some(_) => true,
         none => false,
     }
+    // What the upgrade tells the management server's clients, sent once it's done (CAL-1170).
+    var upgrade_notes = List<UpgradeNote>()
     if let held = folder.take() {
         var f = held
         if f.has_level() {
@@ -1714,7 +1740,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                         stop = some((Level.Error, String("This build would upgrade the world's files, which the old server still has open: stop the server and start this build to upgrade them")))
                         FileRead.Absent
                     } else {
-                        match fix_world(mut f, data, now.unix_ms, mut level_lines) {
+                        match fix_world(mut f, data, now.unix_ms, mut level_lines, mut upgrade_notes) {
                             ok(fixed) => FileRead.Read(fixed),
                             err(message) => {
                                 stop = some((Level.Error, "Failed to start the minecraft server: {message}"))
@@ -1740,6 +1766,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         }
         folder = some(f)
     }
+    tell_upgrade(mut management, upgrade_notes)
     if let s = stop {
         let (level, line) = s
         for e in level_lines {
@@ -1750,6 +1777,15 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             a.give_up(line.copy())
         }
         out.log("ServerMain", level, line)
+        // The management server's clients have what they were told, `world/upgrade_failed`
+        // among it, before it closes.
+        if let m = management.take() {
+            let Managing { thread: t, jobs: _, to: to, waker: w } = m
+            var sender = to
+            sender.send(ToManagement.Stop)
+            w.wake()
+            t.join()
+        }
         return
     }
     let level_dat = link.file(found, mut level_lines)
@@ -2304,8 +2340,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // clients to tell.
     if managed {
         let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
-        let hide = written.get(String("hide-online-players")) == some(String("true"))
-        let range = i32.parse(written.get(String("entity-broadcast-range-percentage")) ?? String("100")) ?? 100
         var to: Sender<ToManagement>? = none
         var waker: Waker? = none
         if let m = management.take() {
@@ -2313,7 +2347,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             waker = some(m.waker)
             management = some(m)
         }
-        network.set_management(to, waker, heartbeat, hide, range, props.gamemode)
+        network.set_management(to, waker, heartbeat, props.gamemode)
     }
     // Then the levels are prepared, as `loadLevel` prepares them, and only then is the server
     // done, timed from here as `initServer` times it (CAL-556). A replay hands over what the
@@ -2378,9 +2412,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                 match start_management(written, n, mut out) {
                     some(started) => {
                         let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
-                        let hide = written.get(String("hide-online-players")) == some(String("true"))
-                        let range = i32.parse(written.get(String("entity-broadcast-range-percentage")) ?? String("100")) ?? 100
-                        network.set_management(some(started.to.copy()), some(started.waker), heartbeat, hide, range, props.gamemode)
+                        network.set_management(some(started.to.copy()), some(started.waker), heartbeat, props.gamemode)
                         management = some(started)
                     },
                     none => out.log("ServerMain", Level.Error, String("The management server didn't start after the restart, so the server runs on without it")),

@@ -60,24 +60,37 @@ pub fn needs_file_fixing(data: JavaHashMap<String, Tag>) -> bool {
     return requires_file_fixing(version_of(data))
 }
 
+/// What `fix_world` tells the management server's clients as it goes,
+/// `UpgradeProgress.notifications()` (CAL-1170): `world/upgrade_started`, `upgrade_progress`
+/// with how far it's got, `upgrade_finished` and `upgrade_failed` with why.
+pub enum UpgradeNote {
+    Started
+    Progress(f32)
+    Finished
+    Failed(str)
+}
+
 /// The level data `unfixed`, the `Data` of the world's `level.dat`, as
 /// `DataFixers.getFileFixer().fix` gives it to `Main`: the world moved into 26.3's layout first if
 /// it was saved before it, then upgraded with `DataFixTypes.LEVEL` and given the game's data
 /// version, `now` as `LastPlayed`, in milliseconds since 1970, and the game's version. What it
-/// logs goes into `lines`. It fails with what vanilla throws, which stops the server:
+/// logs goes into `lines`, and what it tells the management server's clients into `notes`. It
+/// fails with what vanilla throws, which stops the server:
 /// `net.minecraft.util.filefix.AbortedFileFixException: ...` for an `IOException`, or what a fix
 /// or the NBT threw, as it is.
-pub fn fix_world(folder: mut WorldFolder, unfixed: own JavaHashMap<String, Tag>, now: i64, lines: mut List<Entry>) -> JavaHashMap<String, Tag> ! String {
+pub fn fix_world(folder: mut WorldFolder, unfixed: own JavaHashMap<String, Tag>, now: i64, lines: mut List<Entry>, notes: mut List<UpgradeNote>) -> JavaHashMap<String, Tag> ! String {
     var data = unfixed
     var loaded = version_of(data)
     if requires_file_fixing(loaded) {
         lines.push(Entry.info("Starting upgrade for world \"{folder.name}\""))
+        notes.push(UpgradeNote.Started)
         let world = folder.path.copy()
         let fix_dir = join(world, "filefix")
         let temp = join(fix_dir, "new_world")
-        let moves = match start_or_continue(world, fix_dir, temp, loaded, now, mut lines) {
+        let moves = match start_or_continue(world, fix_dir, temp, loaded, now, mut lines, mut notes) {
             ok(m) => m,
             err(Failure.Io(e)) => {
+                notes.push(UpgradeNote.Failed("The world upgrade failed during file fixing"))
                 fail "net.minecraft.util.filefix.AbortedFileFixException: {e}"
             },
             err(Failure.Other(e)) => {
@@ -89,6 +102,9 @@ pub fn fix_world(folder: mut WorldFolder, unfixed: own JavaHashMap<String, Tag>,
             err(Swap.Aborted(e, reverted)) => {
                 if reverted {
                     cleanup(fix_dir, mut lines)
+                    notes.push(UpgradeNote.Failed("The world upgrade failed while swapping in the file-fixed world"))
+                } else {
+                    notes.push(UpgradeNote.Failed("The world upgrade failed while swapping in the file-fixed world and some moves were not reverted"))
                 }
                 fail "net.minecraft.util.filefix.AbortedFileFixException: {e}"
             },
@@ -99,16 +115,20 @@ pub fn fix_world(folder: mut WorldFolder, unfixed: own JavaHashMap<String, Tag>,
                 fail e
             },
         }
+        // `swapInFixedWorld` ends with `worldUpgradeFinished`, after "Upgrade done".
+        notes.push(UpgradeNote.Finished)
         let main = join(folder.path, "level.dat")
         var accounter = Accounter.with_quota(104857600)
         let root = match read(main) {
             ok(bytes) => match read_gzipped(bytes, mut accounter) {
                 ok(r) => r,
                 err(e) => {
+                    notes.push(UpgradeNote.Failed("The world upgrade failed while reading level.dat"))
                     fail "java.io.UncheckedIOException: {e}"
                 },
             },
             err(e) => {
+                notes.push(UpgradeNote.Failed("The world upgrade failed while reading level.dat"))
                 fail "java.io.UncheckedIOException: {exception(e, main)}"
             },
         }
@@ -147,7 +167,7 @@ enum Swap {
 }
 
 // `startOrContinueFileFixing`: the moves of the world's files that are left to make.
-fn start_or_continue(world: String, fix_dir: String, temp: String, loaded: i32, now: i64, lines: mut List<Entry>) -> List<(String, String)> ! Failure {
+fn start_or_continue(world: String, fix_dir: String, temp: String, loaded: i32, now: i64, lines: mut List<Entry>, notes: mut List<UpgradeNote>) -> List<(String, String)> ! Failure {
     let progress = join(fix_dir, "upgrade_in_progress.json")
     if exists(progress) {
         lines.push(Entry.warn("Found previously interrupted world upgrade, attempting to continue it"))
@@ -162,7 +182,7 @@ fn start_or_continue(world: String, fix_dir: String, temp: String, loaded: i32, 
             fail Failure.Io(exception(e, fix_dir))
         },
     }
-    return match fix_on_copy(world, temp, loaded, now, mut lines) {
+    return match fix_on_copy(world, temp, loaded, now, mut lines, mut notes) {
         ok(m) => m,
         err(e) => {
             cleanup(fix_dir, mut lines)
@@ -203,11 +223,13 @@ enum Node {
 struct Tree {
     world: String
     root: JavaHashMap<String, Node>
-    // The operations counted and finished, for the progress line, and when it was last logged,
-    // none before the first (CAL-1102).
+    // The operations counted and finished, for the progress line, when it was last logged,
+    // none before the first (CAL-1102), and each progress it gave, for the management server's
+    // clients (CAL-1170).
     total: i32
     finished: i32
     logged_at: Instant? = none
+    progress: List<f32>
 }
 
 // `path`'s names after `base`'s, from the top if it starts with `/`, with `.` left out and
@@ -345,7 +367,7 @@ impl Tree {
     // `checkAttributes` checks it: a symbolic link fails, then one the server can't write to,
     // as vanilla's do (CAL-1075).
     fn of(world: String) -> Tree ! String {
-        var t = Tree { world: world.copy(), root: JavaHashMap<String, Node>(), total: 0, finished: 0 }
+        var t = Tree { world: world.copy(), root: JavaHashMap<String, Node>(), total: 0, finished: 0, progress: List<f32>() }
         let found = match walk(world) {
             ok(f) => f,
             err(e) => {
@@ -505,7 +527,8 @@ impl Tree {
 
     // `upgradeProgress.incrementFinishedOperations`, which logs the progress, `logProgress`, the
     // first time and then once a second has passed since it last did, as long as the fixes take
-    // (CAL-1102).
+    // (CAL-1102), and tells the management server's clients each time, `worldUpgradeProgress`
+    // (CAL-1170).
     fn finish(mut self, lines: mut List<Entry>) {
         self.finished += 1
         if self.total <= 0 {
@@ -518,8 +541,10 @@ impl Tree {
             }
         }
         self.logged_at = some(now)
-        let percent = i32.wrap(i64.saturate(f32.nearest(self.finished) / f32.nearest(self.total) * 100.0f32))
+        let progress = f32.nearest(self.finished) / f32.nearest(self.total)
+        let percent = i32.wrap(i64.saturate(progress * 100.0f32))
         lines.push(Entry.info("Upgrading progress: {percent}%"))
+        self.progress.push(progress)
     }
 }
 
@@ -527,14 +552,24 @@ impl Tree {
 
 // `applyFileFixersOnCow`: the fixes run on the tree, the files they wrote staged in `temp` with
 // the folders, and the moves of the rest of the world's files into it.
-fn fix_on_copy(world: String, temp: String, loaded: i32, now: i64, lines: mut List<Entry>) -> List<(String, String)> ! Failure {
+fn fix_on_copy(world: String, temp: String, loaded: i32, now: i64, lines: mut List<Entry>, notes: mut List<UpgradeNote>) -> List<(String, String)> ! Failure {
     var tree = match Tree.of(world) {
         ok(t) => t,
         err(e) => {
             fail Failure.Io(e)
         },
     }
-    try apply_fixes(mut tree, loaded, now, mut lines)
+    // The progress went out as it was logged, before a fix that failed after it.
+    let failed: Failure? = match apply_fixes(mut tree, loaded, now, mut lines) {
+        ok => none,
+        err(e) => some(e),
+    }
+    for p in tree.progress {
+        notes.push(UpgradeNote.Progress(p))
+    }
+    if let e = failed {
+        fail e
+    }
     match make_dir(temp) {
         ok => {},
         err(e) => {
