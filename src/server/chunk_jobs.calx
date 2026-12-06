@@ -575,10 +575,18 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
     // Saved by an older version, so upgraded where its fixes go through (CAL-74).
     let older = not this_version(root_read)
     var upgrading = List<Entry>()
-    let upgraded = upgrade(root_read, context, mut upgrading)
+    var thrown: String? = none
+    let upgraded = upgrade(root_read, context, mut upgrading, mut thrown)
     on(upgrading, upgrade_thread(), mut lines)
     let fields = upgraded else {
-        lines.push(failed_load(pos))
+        // What the fixes threw is reported as any other failed load is, `handleChunkLoadFailure`
+        // (CAL-1131).
+        if let t = thrown {
+            lines.push(failed_load(pos).with_thrown(t.copy()))
+            report_chunk_io(context.io_report, "Chunk load failure", t, [], pos, mut lines)
+        } else {
+            lines.push(failed_load(pos))
+        }
         return Loaded.Generate
     }
     var parsing = List<Entry>()
@@ -594,7 +602,7 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
     }
     on(parsing, parse_thread(), mut lines)
     if let e = broken {
-        lines.push(failed_load(pos))
+        lines.push(failed_load(pos).with_thrown("{e.exception}: {e.message}"))
         report_chunk_io(context.io_report, "Chunk load failure", "{e.exception}: {e.message}", [], pos, mut lines)
         return Loaded.Generate
     }
@@ -604,7 +612,8 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
     }
     if data.pos.x != pos.x or data.pos.z != pos.z {
         lines.push(Entry.error("Chunk file at {at(pos)} is in the wrong location; relocating. (Expected {at(pos)}, got {at(data.pos)})"))
-        lines.push(failed_load(pos))
+        // `createMisplacedChunkReport`'s `ReportedException`, whose message is its report's title.
+        lines.push(failed_load(pos).with_thrown(String("net.minecraft.ReportedException: Chunk found in invalid location")))
         report_chunk_io(context.io_report, "Chunk found in invalid location", "java.lang.IllegalStateException: Retrieved chunk position {at(data.pos)} does not match requested {at(pos)}", [Category { title: String("Misplaced Chunk"), details: [(String("Stored Position"), at(data.pos))] }], pos, mut lines)
     }
     let lit_only = not context.format.is_full(data.status)
@@ -800,8 +809,9 @@ fn nibbles(layer: List<i8>) -> List<u8> {
 
 /// A chunk's root as `ChunkMap.upgradeChunkTag` gives it: as it is if it was saved by 26.3, else
 /// upgraded by vanilla's fixes from its `DataVersion`, -1 without one, with the dimension and the
-/// generator. `none` where the fixes throw, which vanilla reports as the chunk failing to load.
-pub fn upgrade(fields: own JavaHashMap<String, Tag>, context: ChunkContext, lines: mut List<Entry>) -> JavaHashMap<String, Tag>? {
+/// generator. `none` where the fixes throw, which vanilla reports as the chunk failing to load,
+/// with what they threw, as Java's `toString` writes it, put in `thrown` (CAL-1131).
+pub fn upgrade(fields: own JavaHashMap<String, Tag>, context: ChunkContext, lines: mut List<Entry>, thrown: mut String?) -> JavaHashMap<String, Tag>? {
     var version = -1
     if fields.contains("DataVersion") {
         version = fields["DataVersion"].int_value() ?? -1
@@ -816,7 +826,10 @@ pub fn upgrade(fields: own JavaHashMap<String, Tag>, context: ChunkContext, line
     var said: String? = none
     match upgrade_chunk(fields, version, FixContext { dimension: context.dimension.copy() ?? String("minecraft:overworld"), generator: context.generator.copy() }, mut warned) {
         Fixed.Fixed(m) => fixed = some(m),
-        Fixed.Threw(first, _) => said = first,
+        Fixed.Threw(first, exception) => {
+            said = first
+            thrown = some(exception)
+        },
         // What `DataFixerUpper.update` logged at ERROR, the chunk as it was (CAL-836).
         Fixed.Logged(error, Tag.Compound(m)) => {
             said = some(error)
@@ -843,7 +856,7 @@ fn upgrade_thread() -> String {
 // What a read that failed logs: the IO worker's warning, then the server's error.
 fn failed_read(pos: ChunkPos, e: ReadError, report: IoReport?, lines: mut List<Entry>) {
     lines.push(Entry.warn("Failed to read chunk {at(pos)}").on(io_thread()))
-    lines.push(failed_load(pos))
+    lines.push(failed_load(pos).with_thrown("{e.exception}: {e.message}"))
     report_chunk_io(report, "Chunk load failure", "{e.exception}: {e.message}", [], pos, mut lines)
 }
 
@@ -1516,7 +1529,7 @@ fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>
             for w in writes {
                 logged.push(Entry.error("Failed to store chunk {at(w.0)}: {e}"))
                 // `reportChunkSaveFailure` (CAL-507).
-                logged.push(Entry.error("Failed to save chunk {w.0.x},{w.0.z}"))
+                logged.push(Entry.error("Failed to save chunk {w.0.x},{w.0.z}").with_thrown("java.io.IOException: {e}"))
                 report_chunk_io(report, "Chunk save failure", "java.io.IOException: {e}", [], w.0, mut logged)
             }
         },
@@ -1739,7 +1752,7 @@ fn parked_job(job: own ParkJob) -> List<u8>? {
 fn not_encoded(context: ChunkContext, pos: ChunkPos, p: Panic, budget: mut Budget, done: mut Sender<Done>, waker: Waker) -> List<u8>? {
     budget.spend(p)
     var lines = List<Entry>()
-    lines.push(Entry.error("Failed to save chunk {pos.x},{pos.z}"))
+    lines.push(Entry.error("Failed to save chunk {pos.x},{pos.z}").with_thrown("calx.Panic: {p.message}"))
     report_chunk_io(context.io_report, "Chunk save failure", panic_exception(p), [contained_category(p)], pos, mut lines)
     lines.push(Entry.warn("Chunk {at(pos)} panicked as it was encoded, so it isn't saved this time: {p.message}"))
     for e in lines {
@@ -1761,7 +1774,7 @@ fn quarantined(context: ChunkContext, pos: ChunkPos, read: ChunkRead, p: Panic, 
     budget.spend(p)
     to_io.send(Ask.Hold(pos))
     var lines = List<Entry>()
-    lines.push(failed_load(pos))
+    lines.push(failed_load(pos).with_thrown("calx.Panic: {p.message}"))
     report_chunk_io(context.io_report, "Chunk load failure", panic_exception(p), [contained_category(p)], pos, mut lines)
     let dimension = sanitize_name(context.dimension.copy() ?? String("minecraft:overworld"))
     let folder = "debug{separator()}quarantine{separator()}{dimension}"
@@ -1820,7 +1833,8 @@ pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved,
         _ => return (Saved.Nothing, none, none),
     }
     var ignored = List<Entry>()
-    let fields = upgrade(saved, context, mut ignored) else return (Saved.Nothing, none, none)
+    var thrown: String? = none
+    let fields = upgrade(saved, context, mut ignored, mut thrown) else return (Saved.Nothing, none, none)
     if not this_version(fields) {
         return (Saved.Nothing, none, none)
     }

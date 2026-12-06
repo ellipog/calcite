@@ -91,7 +91,8 @@ import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter}
 import server.play.{environment_with, World, WorldState, component_of as text_of, damage_types_of, entity_tag_kinds, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{EntityDone, EntityJobs}
-import server.crash.{LevelPlace, culprit_of, frames_in}
+import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
+import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, entity_file}
 import server.saving.{Save, Saving}
@@ -3013,6 +3014,9 @@ pub struct Network {
     // The packs on as a crash report lists them, `displayPackList`, once a reload has changed them
     // (CAL-958).
     packs_line: String? = none
+    // The errors caught and carried on from, which a crash report lists, `suppressedExceptions`
+    // (CAL-1131).
+    suppressed: Suppressed = Suppressed()
     // The block transformers read, as items' `block_transformer` components name them (CAL-434).
     transformers: Transformers
     // The configuration and play packets that wait for the next tick, in the order they came on
@@ -5578,12 +5582,12 @@ impl Network {
         return self.halted
     }
 
-    /// The players in the world, as the console's bar counts them.
     /// What a crash report says of the server now (CAL-507): `fillSystemReport`'s `Player Count`,
     /// the players and the most there may be, then each, as `ServerPlayer.toString` writes it; and
     /// the `Performance stats`' `Random tick rate`, the game rule; and its `Active Data Packs`,
-    /// once a reload has changed them (CAL-958).
-    pub fn watchdog_details(self) -> (String, String, String?) {
+    /// once a reload has changed them (CAL-958); its `Available Data Packs`, once they've been
+    /// found again, and the errors it caught and carried on from (CAL-1131).
+    pub fn watchdog_details(self) -> ServerNow {
         var players_shown = String()
         var n = 0
         for slot in 0..self.connections.len() {
@@ -5598,7 +5602,23 @@ impl Network {
                 n += 1
             }
         }
-        return ("{n} / {self.max_players()}; [{players_shown}]", "{self.world.random_tick_speed}", self.packs_line.copy())
+        var available: String? = none
+        if let known = self.packs_known {
+            available = some(pack_list(known))
+        }
+        return ServerNow { players: "{n} / {self.max_players()}; [{players_shown}]", tick_speed: "{self.world.random_tick_speed}", packs: self.packs_line.copy(), available: available, suppressed: self.suppressed.copy() }
+    }
+
+    // `addEntry`: an error caught at `location` and carried on from, `exception` as Java's
+    // `toString` writes it, which a crash report lists; the crash keeper's told at once, so its
+    // report has it however soon after the server panics (CAL-1131).
+    fn caught(mut self, location: String, exception: String) {
+        self.suppressed.add(location, exception, self.clock.unix_ms)
+        if let held = self.keeper.take() {
+            var to = held
+            to.send(Keep.Suppressed(self.suppressed.copy()))
+            self.keeper = some(to)
+        }
     }
 
     /// The crash keeper's queue, which `tell_keeper` tells how the server is (CAL-1044).
@@ -5617,8 +5637,7 @@ impl Network {
         let held = self.keeper.take() else return
         var to = held
         self.next_keep = self.clock.unix_ms + 5000
-        let (players, speed, packs) = self.watchdog_details()
-        to.send(Keep.Details(players, speed, packs))
+        to.send(Keep.Details(self.watchdog_details()))
         var levels = List<LevelPlace>()
         for d in 0..self.levels.len() {
             let dim = self.world.dims[d].copy()
@@ -5978,10 +5997,17 @@ impl Network {
     }
 
     // Whether `e` is a line `reportChunkLoadFailure` or `reportChunkSaveFailure` logs, after which
-    // the disk's room is checked (CAL-505).
-    fn chunk_io_failed(self, e: Entry) -> bool {
-        _ = self
-        return e.message.starts_with("Failed to load chunk ") or e.message.starts_with("Failed to save chunk ")
+    // the disk's room is checked (CAL-505). Its exception is kept for a crash report's
+    // `Suppressed Exceptions`, as they keep it (CAL-1131).
+    fn chunk_io_failed(mut self, e: Entry) -> bool {
+        let load = e.message.starts_with("Failed to load chunk ")
+        if not load and not e.message.starts_with("Failed to save chunk ") {
+            return false
+        }
+        if let thrown = e.thrown {
+            self.caught(String(if load { "chunk/load" } else { "chunk/save" }), thrown.copy())
+        }
+        return true
     }
 
     // The clock in milliseconds chunks are saved by, `Util.getMillis`, the server's own; or the
@@ -14186,7 +14212,7 @@ impl Network {
                         }
                         packs.push_str("{k.namespace}:{k.id}:{k.version}")
                     }
-                    self.suppress("ServerboundSelectKnownPacks[knownPacks=[{packs}]]", problem)
+                    self.suppress("select_known_packs", "ServerboundSelectKnownPacks[knownPacks=[{packs}]]", problem)
                 }
                 return true
             },
@@ -14206,7 +14232,7 @@ impl Network {
                 }
                 if r.action.is_terminal() {
                     if let problem = self.finish_task(mut con, Task.ResourcePack) {
-                        self.suppress("ServerboundResourcePackPacket[id={r.pack.to_string()}, action={action_name(r.action)}]", problem)
+                        self.suppress("resource_pack", "ServerboundResourcePackPacket[id={r.pack.to_string()}, action={action_name(r.action)}]", problem)
                     }
                 }
                 return true
@@ -14215,7 +14241,7 @@ impl Network {
                 if let problem = self.finish_task(mut con, Task.JoinWorld) {
                     // Vanilla's packet has no `toString` of its own, so it names its class and
                     // the instance's hash code, which changes from run to run and is left out.
-                    self.suppress("net.minecraft.network.protocol.configuration.ServerboundFinishConfigurationPacket", problem)
+                    self.suppress("finish_configuration", "net.minecraft.network.protocol.configuration.ServerboundFinishConfigurationPacket", problem)
                     return true
                 }
                 // Vanilla sets up play's protocol to send in, then checks again, as
@@ -14270,9 +14296,13 @@ impl Network {
 
     // What vanilla's `ServerPacketListener.onPacketError` logs of an exception handling a packet
     // on its own thread, before it goes on: the packet as its `toString` writes it, then the
-    // exception's first line, which its stack trace would follow.
-    fn suppress(mut self, packet: String, exception: String) {
+    // exception's first line, which its stack trace would follow. Then it's kept for a crash
+    // report by the packet's type, serverbound `kind`, as `reportPacketHandlingException` keeps
+    // it (CAL-1131).
+    fn suppress(mut self, kind: str, packet: String, exception: String) {
         self.logs.push(Entry.error("Failed to handle packet {packet}, suppressing error\n{exception}"))
+        let first = exception.split("\n")[0].copy()
+        self.caught("packet/serverbound/minecraft:{kind}", first)
     }
 
     // The client has finished configuring, so the player joins the world, as vanilla's
@@ -17811,7 +17841,7 @@ impl Network {
         self.items = some(taken)
         self.menu_effects(mut con, fx)
         if not done {
-            self.suppress(click_text(c, click, input), String("net.minecraft.ReportedException: Container click"))
+            self.suppress("container_click", click_text(c, click, input), String("net.minecraft.ReportedException: Container click"))
             return true
         }
         for i in 0..click.slots.len() {
@@ -18342,7 +18372,7 @@ impl Network {
                 let shown = RecipeShown { bytes: r.value.display_bytes(usize.wrap(p.recipe)) }
                 self.send(mut con, ClientboundPlaceGhostRecipe { container_id: id, display: shown }, State.Play)
             },
-            BookPlaced.Threw => self.suppress("ServerboundPlaceRecipePacket[containerId={p.container_id}, recipe=RecipeDisplayId[index={p.recipe}], useMaxItems={p.use_max}]", String("net.minecraft.ReportedException: Main thread packet handler")),
+            BookPlaced.Threw => self.suppress("place_recipe", "ServerboundPlaceRecipePacket[containerId={p.container_id}, recipe=RecipeDisplayId[index={p.recipe}], useMaxItems={p.use_max}]", String("net.minecraft.ReportedException: Main thread packet handler")),
             BookPlaced.Nothing => {},
         }
     }
@@ -19528,7 +19558,7 @@ impl Network {
         // A furnace's result taken whose recipes used throw as they're awarded fails the click
         // there, as `clicked` wraps the `ClassCastException` (CAL-1141).
         if not done or threw_in_click(con) {
-            self.suppress(click_text(c, click, input), String("net.minecraft.ReportedException: Container click"))
+            self.suppress("container_click", click_text(c, click, input), String("net.minecraft.ReportedException: Container click"))
             return true
         }
         if let after = con.player.container.take() {
@@ -41397,7 +41427,7 @@ impl Network {
                         self.link.saved(lines)
                         var failed = false
                         for e in lines {
-                            failed = failed or self.chunk_io_failed(e)
+                            failed = self.chunk_io_failed(e) or failed
                             self.logs.push(e.copy())
                         }
                         if failed {
@@ -41442,7 +41472,7 @@ impl Network {
                         self.link.saved(lines)
                         var failed = false
                         for e in lines {
-                            failed = failed or self.chunk_io_failed(e)
+                            failed = self.chunk_io_failed(e) or failed
                             self.logs.push(e.copy())
                         }
                         if failed {
@@ -52553,7 +52583,7 @@ impl Network {
     // swung for those who see them, not them (CAL-285).
     fn use_item_on(mut self, con: mut Connection, u: ServerboundUseItemOn) -> bool {
         if u.sequence < 0 {
-            self.suppress("net.minecraft.network.protocol.game.ServerboundUseItemOnPacket", "java.lang.IllegalArgumentException: Expected packet sequence nr >= 0")
+            self.suppress("use_item_on", "net.minecraft.network.protocol.game.ServerboundUseItemOnPacket", "java.lang.IllegalArgumentException: Expected packet sequence nr >= 0")
             return true
         }
         if u.sequence > con.player.ack {
@@ -57246,7 +57276,7 @@ impl Network {
         lines.clear()
         let back = made else return
         if back.unread != none {
-            self.suppress("net.minecraft.network.protocol.game.ServerboundJigsawGeneratePacket", "java.lang.IllegalStateException: Missing element ResourceKey[minecraft:worldgen/template_pool / {pool}]")
+            self.suppress("jigsaw_generate", "net.minecraft.network.protocol.game.ServerboundJigsawGeneratePacket", "java.lang.IllegalStateException: Missing element ResourceKey[minecraft:worldgen/template_pool / {pool}]")
             return
         }
         let start = back.start else return
@@ -58139,7 +58169,7 @@ impl Network {
         let direction = i32(a.direction) % 6
         self.block_break_action(mut con, a.pos.x, a.pos.y, a.pos.z, a.action, direction)
         if a.sequence < 0 {
-            self.suppress("net.minecraft.network.protocol.game.ServerboundPlayerActionPacket", "java.lang.IllegalArgumentException: Expected packet sequence nr >= 0")
+            self.suppress("player_action", "net.minecraft.network.protocol.game.ServerboundPlayerActionPacket", "java.lang.IllegalArgumentException: Expected packet sequence nr >= 0")
         } else if a.sequence > con.player.ack {
             con.player.ack = a.sequence
         }
@@ -87442,7 +87472,7 @@ impl Network {
     // as `use_item_on`'s is.
     fn use_item(mut self, con: mut Connection, u: ServerboundUseItem) -> bool {
         if u.sequence < 0 {
-            self.suppress("net.minecraft.network.protocol.game.ServerboundUseItemPacket", "java.lang.IllegalArgumentException: Expected packet sequence nr >= 0")
+            self.suppress("use_item", "net.minecraft.network.protocol.game.ServerboundUseItemPacket", "java.lang.IllegalArgumentException: Expected packet sequence nr >= 0")
             return true
         }
         if u.sequence > con.player.ack {
@@ -95284,7 +95314,7 @@ impl Network {
         var failed = false
         for d in self.all_levels() {
             for e in self.levels[d].take_lines() {
-                failed = failed or self.chunk_io_failed(e)
+                failed = self.chunk_io_failed(e) or failed
                 self.logs.push(e.copy())
             }
         }

@@ -67,6 +67,7 @@ import resources.identifier.{Identifier}
 import server.access.{Access, Converted, Named, OfflineLookup, convert_old_users, old_lists_removed}
 import server.users.{UserCache}
 import server.boot.{Boot, cache_key, cache_path, load_boot, save_boot}
+import server.lifecycle.{world_lifecycle}
 import server.config.{CalciteConfig, default_text}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader}
@@ -594,6 +595,7 @@ fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> Boot? {
     let selection = repository.select(setup, mut made)
     let selected = selection.packs.copy()
     let features = selection.features
+    let available = pack_list(repository.packs)
     let resources = repository.open(selection, mut made)
     let loaded = load_registries(resources, some(language.copy()), mut made)
     for e in made {
@@ -610,7 +612,7 @@ fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> Boot? {
             return none
         },
     }
-    let boot = Boot { language: language, registries: registries, chat_types: chat_types, packs: resources.pack_info(), selected: selected, features: features, logs: made }
+    let boot = Boot { language: language, registries: registries, chat_types: chat_types, packs: resources.pack_info(), selected: selected, features: features, logs: made, available: available }
     if let k = key {
         match save_boot(cache_path(), k, boot) {
             ok => {},
@@ -1397,11 +1399,11 @@ fn own_pid() -> u64? {
 
 // What a crash report says of the server that doesn't change as it runs, as `fillSystemReport`
 // and `fillServerSystemReport` set it after the system's own: those before `Player Count`, with
-// it as a place to fill, and those after. The packs on, `packs`, as `displayPackList` lists them;
-// the seed is the world's; `Server Id` is `--serverId`'s, where it's given; and Calcite's brand,
-// `calcite`, isn't vanilla's. The packs found, `Available Data Packs`, the world's lifecycle and its
-// suppressed exceptions aren't kept, so their lines are missing (CAL-1131).
-fn report_details(packs: String, features: u32, seed: i64, options: Options) -> (List<(String, String)>, List<(String, String)>) {
+// it as a place to fill, and those after. The packs on, `packs`, and those found, `available`, as
+// `displayPackList` lists them; the world's generation, `lifecycle`; the seed is the world's;
+// `Suppressed Exceptions` a place the errors caught fill (CAL-1131); `Server Id` is
+// `--serverId`'s, where it's given; and Calcite's brand, `calcite`, isn't vanilla's.
+fn report_details(packs: String, available: String, lifecycle: String, features: u32, seed: i64, options: Options) -> (List<(String, String)>, List<(String, String)>) {
     var flags = String()
     for id in feature_ids(features) {
         if not flags.is_empty() {
@@ -1412,8 +1414,11 @@ fn report_details(packs: String, features: u32, seed: i64, options: Options) -> 
     let before: List<(String, String)> = [(String("Player Count"), String())]
     var after: List<(String, String)> = [
         (String("Active Data Packs"), packs.copy()),
+        (String("Available Data Packs"), available.copy()),
         (String("Enabled Feature Flags"), flags),
+        (String("World Generation"), lifecycle.copy()),
         (String("World Seed"), "{seed}"),
+        (String("Suppressed Exceptions"), String("~~NONE~~")),
     ]
     match options.value("serverId") {
         ok(some(id)) => after.push((String("Server Id"), id)),
@@ -1886,13 +1891,16 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     level_data = picked
     // Its feature flags, which its game rules are saved by (CAL-170).
     let world_features = boot.features
+    // The dimensions the world runs with, its packs' standing in for its own (CAL-92).
+    let stems = baked_stems(gen_settings.dimensions, world_data)
     // What a crash report says of the server that doesn't change as it runs, `fillSystemReport`'s
-    // (CAL-507).
-    let (before_players, after_players) = report_details(packs_shown ?? boot.selected.enabled.join(", "), boot.features, seed, options)
+    // (CAL-507), with the world's lifecycle as its dimensions and packs make it (CAL-1131).
+    let lifecycle = world_lifecycle(stems, boot.registries, boot.packs)
+    let (before_players, after_players) = report_details(packs_shown ?? boot.selected.enabled.join(", "), boot.available.copy(), lifecycle, boot.features, seed, options)
     var language = Language.empty()
     var loaded_world: World? = none
     var text_filter: TextFilter? = none
-    let configuration = load_configuration(props, seed, baked_stems(gen_settings.dimensions, world_data), world_data.copy(), pack, boot, function_lines, mut language, mut loaded_world, mut text_filter, mut out) else return
+    let configuration = load_configuration(props, seed, stems, world_data.copy(), pack, boot, function_lines, mut language, mut loaded_world, mut text_filter, mut out) else return
     var world = loaded_world else return
     if let d = world_data {
         world.set_data(d)
@@ -2839,8 +2847,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     var s = w
                     s.send(Watch.Next(next, f32.nearest(network.tick_nanos()) / 1000000.0f32))
                     if now >= next_details {
-                        let (players, speed, packs) = network.watchdog_details()
-                        s.send(Watch.Details(players, speed, packs))
+                        s.send(Watch.Details(network.watchdog_details()))
                         next_details = now + 1000000000
                     }
                     watch = some(s)

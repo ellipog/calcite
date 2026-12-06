@@ -1,0 +1,122 @@
+/// Checks what a crash report says of the server that vanilla's `fillSystemReport` adds (CAL-1131):
+/// `Suppressed Exceptions` as `SuppressedExceptionCollector.dump` writes it, the details in their
+/// order, and `World Generation` as the world's dimensions and packs make it.
+module test.crash_details
+
+import nbt.tag.{Tag}
+import pack.resources.{KnownPack}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.crash.{ServerNow, system_details}
+import server.lifecycle.{world_lifecycle}
+import server.suppressed.{Suppressed}
+
+fn check(got: String, want: String) {
+    if got != want {
+        panic("got {got}, want {want}")
+    }
+}
+
+fn compound(pairs: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in pairs {
+        m.insert(String(k), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+fn text(s: str) -> Tag {
+    return Tag.Str(String(s))
+}
+
+// A noise generator with the noise settings `settings` and the biome source `source`.
+fn noise(settings: str, source: own Tag) -> Tag {
+    return compound([("type", text("minecraft:noise")), ("settings", text(settings)), ("biome_source", source)])
+}
+
+fn multi_noise(preset: str) -> Tag {
+    return compound([("type", text("minecraft:multi_noise")), ("preset", text(preset))])
+}
+
+// Vanilla's three dimensions, as a normal world's settings have them.
+fn vanilla_stems() -> JavaHashMap<String, Tag> {
+    var stems = JavaHashMap<String, Tag>()
+    stems.insert(String("minecraft:overworld"), compound([("type", text("minecraft:overworld")), ("generator", noise("minecraft:overworld", multi_noise("minecraft:overworld")))]))
+    stems.insert(String("minecraft:the_nether"), compound([("type", text("minecraft:the_nether")), ("generator", noise("minecraft:nether", multi_noise("minecraft:nether")))]))
+    stems.insert(String("minecraft:the_end"), compound([("type", text("minecraft:the_end")), ("generator", noise("minecraft:end", compound([("type", text("minecraft:the_end"))])))]))
+    return stems
+}
+
+// A biome registry with an entry from the pack at 0, vanilla's, and one from `pack`.
+fn registries(pack: usize?) -> Registries {
+    var biome = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biome.add(Identifier { namespace: "minecraft", path: "plains" }, some(0usize))
+    biome.add(Identifier { namespace: "example", path: "glade" }, pack)
+    return Registries { synced: [biome], builtin: [] }
+}
+
+fn known() -> List<KnownPack?> {
+    return [some(KnownPack { namespace: "minecraft", id: "core", version: "26.3" }), none, some(KnownPack { namespace: "minecraft", id: "trade_rebalance", version: "26.3" })]
+}
+
+fn main() {
+    // Nothing caught.
+    var s = Suppressed()
+    check(s.dump(1000), "~~NONE~~")
+    // The newest with their ages, then the counts, the place and class caught last first.
+    s.add(String("chunk/load"), String("java.io.IOException: Bad compression"), 1000)
+    s.add(String("packet/serverbound/minecraft:container_click"), String("net.minecraft.ReportedException: Container click"), 1500)
+    s.add(String("chunk/load"), String("java.lang.NullPointerException"), 1700)
+    s.add(String("chunk/load"), String("java.io.IOException: Too short: 2"), 1800)
+    check(s.dump(2000), "\n\t\tLatest entries:\n\t\t\tchunk/load:class java.io.IOException: Bad compression (1000ms ago)\n\t\t\tpacket/serverbound/minecraft:container_click:class net.minecraft.ReportedException: Container click (500ms ago)\n\t\t\tchunk/load:class java.lang.NullPointerException: null (300ms ago)\n\t\t\tchunk/load:class java.io.IOException: Too short: 2 (200ms ago)\n\t\tEntry counts:\n\t\t\tchunk/load:class java.io.IOException x 2\n\t\t\tchunk/load:class java.lang.NullPointerException x 1\n\t\t\tpacket/serverbound/minecraft:container_click:class net.minecraft.ReportedException x 1\n")
+    // Only the newest 8 are kept.
+    for i in 0i64..6 {
+        s.add(String("chunk/save"), "java.io.IOException: disk {i}", 1900 + i)
+    }
+    check("{s.latest.len()} {s.latest[0].message} {s.latest[7].message} {s.counts[0]}", "8 null disk 5 (chunk/save, class java.io.IOException, 6)")
+    // A supervisor reads the same back, line breaks and all.
+    s.add(String("chunk/load"), String("java.lang.IllegalStateException: two\nlines"), 1950)
+    let back = Suppressed.decode(s.encode())
+    check(back.dump(3000), s.dump(3000))
+    check("{s.encode().contains("\n")}", "false")
+
+    // The details in `fillSystemReport`'s order, with what changes as the server runs in place.
+    let before: List<(String, String)> = [(String("Player Count"), String())]
+    let after: List<(String, String)> = [(String("Active Data Packs"), String("vanilla")), (String("Available Data Packs"), String("minecart_improvements, vanilla")), (String("Enabled Feature Flags"), String("minecraft:vanilla")), (String("World Generation"), String("Stable")), (String("World Seed"), String("5")), (String("Suppressed Exceptions"), String("~~NONE~~")), (String("Is Modded"), String("x")), (String("Type"), String("Dedicated Server"))]
+    var lines = String()
+    for (k, v) in system_details(before, after, ServerNow { players: "1 / 20; [p]", available: some(String("file/new, vanilla")) }, String("dumped")) {
+        lines.push_str("{k}={v};")
+    }
+    check(lines, "Server Running=true;Player Count=1 / 20; [p];Active Data Packs=vanilla;Available Data Packs=file/new, vanilla;Enabled Feature Flags=minecraft:vanilla;World Generation=Stable;World Seed=5;Suppressed Exceptions=dumped;Is Modded=x;Type=Dedicated Server;")
+
+    // A normal world with vanilla's packs alone, or a feature pack, is stable.
+    check(world_lifecycle(vanilla_stems(), registries(some(2usize)), known()), "Stable")
+    // A registry entry from a world's own pack isn't.
+    check(world_lifecycle(vanilla_stems(), registries(some(1usize)), known()), "Experimental")
+    // Nor is a world without the end, or with a fourth dimension.
+    var no_end = vanilla_stems()
+    _ = no_end.remove(String("minecraft:the_end"))
+    check(world_lifecycle(no_end, registries(none), known()), "Experimental")
+    var fourth = vanilla_stems()
+    fourth.insert(String("example:moon"), compound([("type", text("minecraft:overworld")), ("generator", noise("minecraft:overworld", multi_noise("minecraft:overworld")))]))
+    check(world_lifecycle(fourth, registries(none), known()), "Experimental")
+    // A flat overworld, or one of caves, or IDs without their namespace, are stable.
+    var flat = vanilla_stems()
+    flat.insert(String("minecraft:overworld"), compound([("type", text("overworld_caves")), ("generator", compound([("type", text("minecraft:flat")), ("settings", compound([]))]))]))
+    check(world_lifecycle(flat, registries(none), known()), "Stable")
+    // An overworld of the nether's biomes, or with its type written out, isn't.
+    var mixed = vanilla_stems()
+    mixed.insert(String("minecraft:overworld"), compound([("type", text("minecraft:overworld")), ("generator", noise("minecraft:overworld", multi_noise("minecraft:nether")))]))
+    check(world_lifecycle(mixed, registries(none), known()), "Experimental")
+    var inline = vanilla_stems()
+    inline.insert(String("minecraft:overworld"), compound([("type", compound([("height", Tag.Int(384))])), ("generator", noise("minecraft:overworld", multi_noise("minecraft:overworld")))]))
+    check(world_lifecycle(inline, registries(none), known()), "Experimental")
+    // A nether of amplified noise isn't, though an amplified overworld is.
+    var amplified = vanilla_stems()
+    amplified.insert(String("minecraft:overworld"), compound([("type", text("minecraft:overworld")), ("generator", noise("minecraft:amplified", multi_noise("minecraft:overworld")))]))
+    check(world_lifecycle(amplified.copy(), registries(none), known()), "Stable")
+    amplified.insert(String("minecraft:the_nether"), compound([("type", text("minecraft:the_nether")), ("generator", noise("minecraft:amplified", multi_noise("minecraft:nether")))]))
+    check(world_lifecycle(amplified, registries(none), known()), "Experimental")
+    println("ok")
+}

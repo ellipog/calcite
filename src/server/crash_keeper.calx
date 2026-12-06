@@ -23,11 +23,12 @@
 module server.crash_keeper
 
 import server.chunk_jobs.{ChunkFlush}
-import server.crash.{Culprit, LevelPlace, ReportKind, crash_file, culprit_of, file_time, panic_report}
+import server.crash.{Culprit, LevelPlace, ReportKind, ServerNow, crash_file, culprit_of, file_time, panic_report, system_details}
 import server.entity_io.{EntityFlush}
 import server.log.{Level, Log, Look}
 import server.quarantine.{QUARANTINE_FILE, Quarantine, describe}
 import server.saving.{SaverFlush}
+import server.suppressed.{Suppressed}
 import std.fs.{is_file}
 import std.panic.{Panic, PanicHook, on_panic}
 import std.thread.{Task}
@@ -66,9 +67,11 @@ impl Flush {
 
 /// What the server thread tells the keeper as it runs.
 pub enum Keep {
-    /// What the report says of the server now, as the watchdog's `Watch.Details`: its `Player
-    /// Count`, its game rule `random_tick_speed`, and its `Active Data Packs` where they changed.
-    Details(String, String, String?)
+    /// What the report says of the server now, as the watchdog's `Watch.Details`.
+    Details(ServerNow)
+    /// The errors the server caught and carried on from, told as each is caught, so the report
+    /// has the last before a panic (CAL-1131).
+    Suppressed(Suppressed)
     /// The levels in their places, which a frame of context names by place.
     Levels(List<LevelPlace>)
     /// The functions' IDs in their places, the same.
@@ -81,9 +84,7 @@ pub enum Keep {
 
 /// The newest of what the server thread told the keeper.
 pub struct Kept {
-    pub players: String = "0 / 0; []"
-    pub tick_speed: String = "3"
-    pub packs: String? = none
+    pub server: ServerNow = ServerNow()
     pub levels: List<LevelPlace> = List<LevelPlace>()
     pub functions: List<String> = List<String>()
     pub flushers: List<(String, Flush)> = List<(String, Flush)>()
@@ -102,11 +103,9 @@ impl Task for Notes {
         var kept = Kept()
         while let n = notes.wait() {
             match n {
-                Keep.Details(pl, t, on) => {
-                    kept.players = pl
-                    kept.tick_speed = t
-                    kept.packs = on
-                },
+                // Both are told by the server's thread alone, so the newer has every error.
+                Keep.Details(d) => kept.server = d,
+                Keep.Suppressed(s) => kept.server.suppressed = s,
                 Keep.Levels(l) => kept.levels = l,
                 Keep.Functions(f) => kept.functions = f,
                 Keep.Flusher(name, f) => {
@@ -165,29 +164,17 @@ impl PanicHook for CrashKeeper {
         notes.send(Keep.Give(answer.sender()))
         var waiting = answer
         let kept = unsafe { waiting.wait_for(1000000000) } ?? Kept()
-        let Kept { players, tick_speed, packs, levels, functions, flushers } = kept
+        let Kept { server, levels, functions, flushers } = kept
         let thread = String("Server thread")
         var report = panic_report(p, levels, functions, self.processors)
         out.write(thread.copy(), Level.Error, "Encountered an unexpected exception\n{report.exception}", Look.Words("The server crashed: {p.message}"))
-        report.system_detail(String("Server Running"), String("true"))
-        for (k, v) in self.before_players {
-            if k == "Player Count" {
-                report.system_detail(k.copy(), players.copy())
-            } else {
-                report.system_detail(k.copy(), v.copy())
-            }
-        }
-        for (k, v) in self.after_players {
-            if k == "Active Data Packs" and packs != none {
-                report.system_detail(k.copy(), packs.copy() ?? String())
-            } else {
-                report.system_detail(k.copy(), v.copy())
-            }
+        let now = unsafe { Timestamp.now() }
+        for (k, v) in system_details(self.before_players, self.after_players, server, server.suppressed.dump(now.unix_ms)) {
+            report.system_detail(k.copy(), v.copy())
         }
         // The process, as the supervisor's report has it (CAL-1038).
         report.add_category(String("Server process"), [(String("Process ID"), "{self.pid}"), (String("Panic location"), p.location.copy())])
-        report.add_category(String("Performance stats"), [(String("Random tick rate"), tick_speed.copy())])
-        let now = unsafe { Timestamp.now() }
+        report.add_category(String("Performance stats"), [(String("Random tick rate"), server.tick_speed.copy())])
         let time = now.date_time(unsafe { now.local_offset() })
         let nanos = u64.wrap(now.unix_ms) * 1000000
         var name = crash_file(time)
