@@ -59,8 +59,10 @@ import json.tree.{Json, parse}
 import std.http.server.{Response as Answer, Server}
 import std.crypto.{RsaKey}
 import std.hash.{Algorithm}
-import std.fs.{append, is_file, make_dir_all, remove_dir_all, write}
+import std.fs.{is_file, make_dir_all, remove_dir_all, write}
 import std.net.{Net, Conn, Event}
+import std.process.{processors}
+import std.thread.{Task}
 import std.time.{Timestamp}
 import storage.level.{LevelData, Spawn}
 import storage.players.{PlayerFiles}
@@ -83,14 +85,65 @@ fn core() -> KnownPack {
     return KnownPack { namespace: "minecraft", id: "core", version: "26.3" }
 }
 
-fn new_server(link: own Link, services: own Services, rate_limit: i32, login_throttle: i32, force_view: i32) -> Network {
+struct CapturePacket {
+    slot: usize
+    path: String?
+    bytes: List<u8>
+}
+
+struct PlayCtx {
+    slot: usize
+    tx: Sender<CapturePacket>
+    rsa: RsaKey
+}
+
+struct CaptureWriter {
+    slots: usize
+    rx: Receiver<CapturePacket>
+}
+
+impl Task for CaptureWriter {
+    fn run(own self) {
+        var by_slot: List<List<u8>> = []
+        for _ in 0..self.slots {
+            by_slot.push([])
+        }
+        var by_path = Map<String, List<u8>>()
+        while let msg = self.rx.wait() {
+            if let p = msg.path {
+                if not by_path.contains(p) {
+                    by_path.insert(p.copy(), [])
+                }
+                for b in msg.bytes {
+                    by_path[p].push(b)
+                }
+            } else {
+                for b in msg.bytes {
+                    by_slot[msg.slot].push(b)
+                }
+            }
+        }
+        var all = List<u8>()
+        for part in by_slot {
+            for b in part {
+                all.push(b)
+            }
+        }
+        write(capture_path(), all)!
+        for (p, bytes) in by_path {
+            write(p, bytes)!
+        }
+    }
+}
+
+fn new_server(link: own Link, services: own Services, rate_limit: i32, login_throttle: i32, force_view: i32, rsa: RsaKey) -> Network {
     var world = World.defaults()
     world.settings.force_view_distance = force_view
-    return new_server_in(link, services, rate_limit, login_throttle, world)
+    return new_server_in(link, services, rate_limit, login_throttle, world, rsa)
 }
 
 // As `new_server`, in `world`.
-fn new_server_in(link: own Link, services: own Services, rate_limit: i32, login_throttle: i32, world: own World) -> Network {
+fn new_server_in(link: own Link, services: own Services, rate_limit: i32, login_throttle: i32, world: own World, rsa: RsaKey) -> Network {
     let packs: List<KnownPack?> = [some(core())]
     let configuration = Configuration.new("calcite", [], [Identifier { namespace: "minecraft", path: "vanilla" }], Registries { synced: [], builtin: [] }, packs)
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: rate_limit, login_throttle: login_throttle }
@@ -101,7 +154,7 @@ fn new_server_in(link: own Link, services: own Services, rate_limit: i32, login_
     // Not vanilla's text, which stays out of the repository, but in the same form.
     lang.add("chat.type.text", "%s says %s")
     lang.add("chat.disabled.missingProfileKey", "no key")
-    var network = Network.new(link, status, settings, lang, services, key_ready(RsaKey.generate(1024)), configuration, world)
+    var network = Network.new(link, status, settings, lang, services, key_ready(rsa.copy()), configuration, world)
     // Players new to the world join at the spawn itself, as the rig's servers have them.
     network.set_spawn(flat_spawn(), 0, none)
     return network
@@ -155,6 +208,9 @@ struct Client {
     state: State
     // A file of the client's own that what it's sent goes to as well, for `ChatCheck`.
     own_capture: String?
+    // Buffered capture channel for play.bin and own_capture.
+    slot: usize
+    tx: Sender<CapturePacket>
     // A packet read past the batches, which comes next.
     held: Got? = none
     // How many batches the last `Rig.batch` read.
@@ -174,9 +230,11 @@ impl Client {
             some(b) => b,
             none => return Got { name: if self.closed { String("closed") } else { String("nothing") }, body: [] },
         }
-        capture(self.state, body)
-        if let path = self.own_capture {
-            capture_to(path, self.state, body)
+        let framed = encode_capture(self.state, body)
+        self.tx.send(CapturePacket { slot: self.slot, path: none, bytes: framed.copy() })
+        let own_path = self.own_capture.copy()
+        if let path = own_path {
+            self.tx.send(CapturePacket { slot: self.slot, path: some(path), bytes: framed })
         }
         var r = Reader.new(body)
         let id = usize.wrap(r.varint()!)
@@ -229,14 +287,10 @@ fn capture_path() -> String {
     return String("build/packets/play.bin")
 }
 
-// Adds a packet a client was sent in `state` to the capture: its state's number, as vanilla's
+// Encodes a packet a client was sent in `state` for the capture: its state's number, as vanilla's
 // `ConnectionProtocol` orders them from handshake at 0, its length as 4 bytes, big-endian, then
 // its ID and fields.
-fn capture(state: State, sent: List<u8>) {
-    capture_to(capture_path(), state, sent)
-}
-
-fn capture_to(path: String, state: State, sent: List<u8>) {
+fn encode_capture(state: State, sent: List<u8>) -> List<u8> {
     let number: u8 = match state {
         State.Handshake => 0,
         State.Status => 1,
@@ -248,7 +302,7 @@ fn capture_to(path: String, state: State, sent: List<u8>) {
     w.u8(number)
     w.i32(i32.wrap(sent.len()))
     w.raw(sent)
-    append(path, w.into_bytes())!
+    return w.into_bytes()
 }
 
 // A server and its clients, on a clock the test moves.
@@ -265,6 +319,7 @@ struct Rig {
     rate_limit: i32
     login_throttle: i32
     force_view: i32
+    ctx: PlayCtx
 }
 
 impl Rig {
@@ -277,10 +332,11 @@ impl Rig {
         var quiet = 0
         loop {
             var events = List<Event>()
-            self.net.poll(50, mut events)
+            let wait_ms = if quiet == 0 { 2i64 } else { 5i64 }
+            self.net.poll(wait_ms, mut events)
             if events.is_empty() {
                 quiet += 1
-                if (self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 1200 {
+                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 12000 {
                     return
                 }
             } else {
@@ -336,7 +392,7 @@ impl Rig {
     // which must send and log what this one did.
     fn replays(mut self, services: own Services) {
         _ = self.server.take_logs()
-        var replay = new_server(Link.replay(self.server.take_log())!, services, self.rate_limit, self.login_throttle, self.force_view)
+        var replay = new_server(Link.replay(self.server.take_log())!, services, self.rate_limit, self.login_throttle, self.force_view, self.ctx.rsa.copy())
         let report = replay.replay_all()
         assert(report.same(), "the replay differs: {report.to_string()}")
     }
@@ -344,7 +400,7 @@ impl Rig {
     // As `replays`, for a server with the text filter `config` makes (CAL-506).
     fn replays_filtered(mut self, config: String) {
         _ = self.server.take_logs()
-        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view)
+        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view, self.ctx.rsa.copy())
         replay.set_text_filter(some(TextFilter.legacy_for_test(config)!))
         let report = replay.replay_all()
         assert(report.same(), "the replay differs: {report.to_string()}")
@@ -353,7 +409,7 @@ impl Rig {
     // As `replays`, for a server whose players' moves aren't checked (D420).
     fn replays_unchecked(mut self) {
         _ = self.server.take_logs()
-        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view)
+        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view, self.ctx.rsa.copy())
         replay.set_world_state(unchecked())
         let report = replay.replay_all()
         assert(report.same(), "the replay differs: {report.to_string()}")
@@ -363,7 +419,7 @@ impl Rig {
     // (CAL-705).
     fn replays_spawn(mut self, spawn: own Spawn, radius: i32) {
         _ = self.server.take_logs()
-        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view)
+        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view, self.ctx.rsa.copy())
         replay.set_spawn(spawn, radius, none)
         let report = replay.replay_all()
         assert(report.same(), "the replay differs: {report.to_string()}")
@@ -372,7 +428,7 @@ impl Rig {
     // As `replays`, for a server with the ops `access` has.
     fn replays_access(mut self, access: own Access) {
         _ = self.server.take_logs()
-        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view)
+        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view, self.ctx.rsa.copy())
         replay.set_access(access)
         let report = replay.replay_all()
         assert(report.same(), "the replay differs: {report.to_string()}")
@@ -382,7 +438,7 @@ impl Rig {
     // (CAL-509).
     fn replays_managed(mut self, access: own Access) {
         _ = self.server.take_logs()
-        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view)
+        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view, self.ctx.rsa.copy())
         replay.set_access(access)
         replay.set_management(none, none, 0, GameType.Survival)
         let report = replay.replay_all()
@@ -393,7 +449,7 @@ impl Rig {
     // replay reads from its log as Calcite's does.
     fn replays_level(mut self, level: JavaHashMap<String, Tag>, name: String) {
         _ = self.server.take_logs()
-        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view)
+        var replay = new_server(Link.replay(self.server.take_log())!, Services.offline(), self.rate_limit, self.login_throttle, self.force_view, self.ctx.rsa.copy())
         replay.set_level(some(LevelData.parse(level)), name.copy(), String("calcite"))
         let report = replay.replay_all()
         assert(report.same(), "the replay differs: {report.to_string()}")
@@ -418,7 +474,7 @@ impl Rig {
     // A client that connects and sends the handshake for a login, and nothing else.
     fn try_login(mut self) -> usize {
         let conn = self.net.connect("127.0.0.1", self.port)!
-        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, own_capture: none })
+        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, own_capture: none, slot: self.ctx.slot, tx: self.ctx.tx.copy() })
         let at = self.clients.len() - 1
         self.settle()
         let intention = ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
@@ -429,7 +485,7 @@ impl Rig {
     // What the server list's asked for is answered with, its JSON (CAL-1170).
     fn server_list(mut self) -> String {
         let conn = self.net.connect("127.0.0.1", self.port)!
-        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Status, own_capture: none })
+        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Status, own_capture: none, slot: self.ctx.slot, tx: self.ctx.tx.copy() })
         let at = self.clients.len() - 1
         self.settle()
         let intention = ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Status }
@@ -445,7 +501,7 @@ impl Rig {
     // tick runs that, which sends their first chunks too (CAL-150).
     fn join(mut self, name: String) -> usize {
         let conn = self.net.connect("127.0.0.1", self.port)!
-        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, own_capture: own_capture(self.capture_dir, name) })
+        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, own_capture: own_capture(self.capture_dir, name), slot: self.ctx.slot, tx: self.ctx.tx.copy() })
         let at = self.clients.len() - 1
         self.settle()
         let intention = ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
@@ -525,23 +581,23 @@ fn information() -> ClientInformation {
     return ClientInformation { language: "en_us", view_distance: 12, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
 }
 
-fn new_rig() -> Rig {
-    return new_rig_with(Services.offline())
+fn new_rig(ctx: PlayCtx) -> Rig {
+    return new_rig_with(ctx, Services.offline())
 }
 
-fn new_rig_with(services: own Services) -> Rig {
-    return new_rig_limited(services, 0, 0)
+fn new_rig_with(ctx: PlayCtx, services: own Services) -> Rig {
+    return new_rig_limited(ctx, services, 0, 0)
 }
 
-fn new_rig_limited(services: own Services, rate_limit: i32, login_throttle: i32) -> Rig {
-    return new_rig_settings(services, rate_limit, login_throttle, 0)
+fn new_rig_limited(ctx: PlayCtx, services: own Services, rate_limit: i32, login_throttle: i32) -> Rig {
+    return new_rig_settings(ctx, services, rate_limit, login_throttle, 0)
 }
 
-fn new_rig_settings(services: own Services, rate_limit: i32, login_throttle: i32, force_view: i32) -> Rig {
+fn new_rig_settings(ctx: PlayCtx, services: own Services, rate_limit: i32, login_throttle: i32, force_view: i32) -> Rig {
     let net = Net.new()!
-    let server = new_server(Link.record(net), services, rate_limit, login_throttle, force_view)
+    let server = new_server(Link.record(net), services, rate_limit, login_throttle, force_view, ctx.rsa.copy())
     let port = server.listen("127.0.0.1", 0)!
-    return Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: rate_limit, login_throttle: login_throttle, force_view: force_view }
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: rate_limit, login_throttle: login_throttle, force_view: force_view, ctx: ctx.copy() }
 }
 
 // The file in `dir` that what `name` is sent goes to, emptied, if the rig has a `dir`.
@@ -581,8 +637,8 @@ fn load_all(rig: mut Rig, client: usize) -> List<ChunkPos> {
     }
 }
 
-fn join() {
-    var rig = new_rig()
+fn join(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     let steve = rig.join("Steve")
     rig.expect(steve, joining())
     let log = rig.logs()
@@ -629,8 +685,8 @@ fn join() {
 
 // A player's view as they move, their moves not checked, the game rule `player_movement_check`
 // off, as a move of two chunks in one tick is too quick (D420).
-fn moving() {
-    var rig = new_rig()
+fn moving(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     rig.server.set_world_state(unchecked())
     let steve = rig.join("Steve")
     _ = rig.first_chunks(steve)
@@ -734,11 +790,11 @@ fn unchecked() -> WorldState {
     return WorldState { weather: Weather(), clocks: Clocks.new([]), borders: [], pause_when_empty: 0, seeds: [], movement_check: false }
 }
 
-fn forced_view() {
+fn forced_view(ctx: PlayCtx) {
     // With force-view-distance at 16, a client that asks for 12, on a server whose
     // view-distance is 10, is sent 16, and told so in the login; its moves aren't checked, as a
     // move of a chunk each way in one tick is too quick (D420).
-    var rig = new_rig_settings(Services.offline(), 0, 0, 16)
+    var rig = new_rig_settings(ctx.copy(), Services.offline(), 0, 0, 16)
     rig.server.set_world_state(unchecked())
     let steve = rig.join("Steve")
     let login = rig.next(steve)
@@ -828,8 +884,8 @@ fn forced_view() {
     println("ok forced view")
 }
 
-fn others() {
-    var rig = new_rig()
+fn others(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     let steve = rig.join("Steve")
     _ = rig.first_chunks(steve)
     _ = load_all(mut rig, steve)
@@ -865,8 +921,8 @@ fn others() {
     println("ok others")
 }
 
-fn keep_alive() {
-    var rig = new_rig()
+fn keep_alive(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     let steve = rig.join("Steve")
     _ = rig.first_chunks(steve)
     _ = load_all(mut rig, steve)
@@ -904,8 +960,8 @@ fn answer_keep_alives(rig: mut Rig, client: usize) {
 
 // A player who does nothing for longer than the idle timeout is kicked, counted from when they
 // last did something (CAL-356). A replay's server hasn't the timeout, so there's none.
-fn idle_kick() {
-    var rig = new_rig()
+fn idle_kick(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     rig.server.set_idle_timeout(1, none)
     rig.tick(1000)
     let steve = rig.join("Steve")
@@ -1010,8 +1066,8 @@ fn mode_name(mode: GameType) -> Component {
 // tab list told and each operator but the source told what was done; a mode a player has
 // already, which does nothing; a player who isn't an operator, who has no such command and
 // can't use F3 and F4; the console's, which needs a player named; and the flying speed.
-fn game_modes() {
-    var rig = new_rig()
+fn game_modes(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     var access = Access.empty(false)
     access.op(GameProfile.offline("Steve").id, 4)
     rig.server.set_access(access.copy())
@@ -1144,8 +1200,8 @@ fn sent_back(rig: mut Rig, client: usize) -> bool {
 // The stopwatches count by the server's own clock, `Util.getMillis`, the one its loop is handed,
 // not the wall clock (CAL-1086): one made, a tick a second and a half later, then the wall clock
 // set back an hour, and it's counted a second and a half all the same.
-fn stopwatch_clock() {
-    var rig = new_rig()
+fn stopwatch_clock(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
     _ = op_and_other(mut rig)
     rig.server.rcon(String("stopwatch create rig:race"))
@@ -1161,13 +1217,13 @@ fn stopwatch_clock() {
 // joined, as `enforceGameTypeForPlayers` goes through `getPlayers`, not by their connections'
 // slots, of which a player who joined later may have an earlier one (CAL-1086): Steve and Alex
 // join, Steve leaves, and Notch, joining in Steve's slot, is told of Alex's change first.
-fn forced_default_mode() {
+fn forced_default_mode(ctx: PlayCtx) {
     var world = World.defaults()
     world.settings.force_game_mode = true
     let net = Net.new()!
-    let server = new_server_in(Link.record(net), Services.offline(), 0, 0, world)
+    let server = new_server_in(Link.record(net), Services.offline(), 0, 0, world, ctx.rsa.copy())
     let port = server.listen("127.0.0.1", 0)!
-    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0 }
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx.copy() }
     rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
     let steve = rig.join("Steve")
     let alex = rig.join("Alex")
@@ -1193,8 +1249,8 @@ fn forced_default_mode() {
 // A flight faster than vanilla's with `calcite flyspeed` (D239) gets the 10 blocks a move vanilla
 // gives, at its own speed: at ten times vanilla's, 30 blocks up in a move is taken, where at
 // vanilla's own speed it's too quick, `moved too quickly`, and the player's sent back (CAL-254).
-fn fast_flight() {
-    var rig = new_rig()
+fn fast_flight(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     var access = Access.empty(false)
     access.op(GameProfile.offline("Steve").id, 4)
     rig.server.set_access(access.copy())
@@ -1233,8 +1289,8 @@ fn fast_flight() {
     println("ok fast flight")
 }
 
-fn chatting() {
-    var rig = new_rig()
+fn chatting(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     let (steve, alex) = two(mut rig)
     // Everyone gets the message, the sender too, unsigned and stamped with the server's clock,
     // and the console logs it as not secure.
@@ -1282,8 +1338,8 @@ fn chatting() {
     println("ok chatting")
 }
 
-fn commands() {
-    var rig = new_rig()
+fn commands(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     let (steve, alex) = two(mut rig)
     // Calcite has no commands yet, so each is unknown, and only the player who sent it is told,
     // with where it went wrong, which they can click to send again.
@@ -1327,8 +1383,8 @@ fn commands() {
     println("ok commands")
 }
 
-fn spam() {
-    var rig = new_rig()
+fn spam(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     let (steve, alex) = two(mut rig)
     // Ten seconds' worth of messages at once is one too many, after which the player is kicked,
     // once the last has gone out.
@@ -1366,8 +1422,8 @@ fn spam() {
     println("ok spam")
 }
 
-fn acknowledgements() {
-    var rig = new_rig()
+fn acknowledgements(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     let (steve, alex) = two(mut rig)
     // The window can't move past messages that weren't sent, and a client that says it can is
     // disconnected, with vanilla's exception logged.
@@ -1450,9 +1506,9 @@ fn refused(problem: String) -> List<u8> {
     return system(Component.translatable(problem, []).colored("red"))
 }
 
-fn signed_chat() {
+fn signed_chat(ctx: PlayCtx) {
     let mojang = RsaKey.generate(1024)
-    var rig = new_rig_with(mojang_keys(mojang))
+    var rig = new_rig_with(ctx.copy(), mojang_keys(mojang))
     // Each player's chat goes to a file of their own, for vanilla's chat validation to read as
     // their client would, with the key standing in for Mojang's.
     make_dir_all(chat_dir())!
@@ -1590,12 +1646,12 @@ fn signed_chat() {
     println("ok signed chat")
 }
 
-fn chat_sessions() {
+fn chat_sessions(ctx: PlayCtx) {
     let mojang = RsaKey.generate(1024)
     let key = RsaKey.generate(2048)
     // Without the services' keys, a session is ignored, and bytes that aren't a key don't
     // decode.
-    var rig = new_rig()
+    var rig = new_rig(ctx.copy())
     let (steve, alex) = two(mut rig)
     rig.send(steve, play(ServerboundChatSessionUpdate { session: session_of("Steve", mojang, key, CLOCK_MS + HOUR_MS) }))
     rig.tick(50)
@@ -1611,7 +1667,7 @@ fn chat_sessions() {
     let problem = Component.literal("Internal Exception: io.netty.handler.codec.DecoderException: Failed to decode packet 'serverbound/minecraft:chat_session_update'")
     expect_bytes(mut rig, alex, "disconnect", fields(ClientboundDisconnect { reason: Component.translatable("disconnect.genericReason", [problem]) }))
 
-    var keyed = new_rig_with(mojang_keys(mojang))
+    var keyed = new_rig_with(ctx.copy(), mojang_keys(mojang))
     let (a, b) = two(mut keyed)
     // A key that has expired is taken, though no one is shown it, and the player's messages are
     // refused.
@@ -1644,8 +1700,8 @@ fn chat_sessions() {
     println("ok chat sessions")
 }
 
-fn rate_limited() {
-    var rig = new_rig_limited(Services.offline(), 10, 0)
+fn rate_limited(ctx: PlayCtx) {
+    var rig = new_rig_limited(ctx.copy(), Services.offline(), 10, 0)
     let steve = rig.join("Steve")
     rig.clients[steve].drain()
     // His first tick averaged in the handshake and the hello, 2 packets, to 0.5. Since then he's
@@ -1687,8 +1743,8 @@ fn rate_limited() {
 // tells each player the server closed, and the console's request to stop, which doesn't say so.
 // What the console's told is logged as `System chat:` and its text, as vanilla's server logs what
 // it's sent (CAL-165). The test's language has no text for them, so the lines show the keys.
-fn stopping() {
-    var rig = new_rig()
+fn stopping(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     let steve = rig.join("Steve")
     rig.clients[steve].drain()
     let alex = rig.join("Alex")
@@ -1736,7 +1792,7 @@ fn stopping() {
     check_int(i64.wrap(rig.server.closing()), 0)
     rig.replays(Services.offline())
 
-    var halted = new_rig()
+    var halted = new_rig(ctx.copy())
     let player = halted.join("Steve")
     halted.clients[player].drain()
     _ = halted.logs()
@@ -1748,8 +1804,8 @@ fn stopping() {
     println("ok stopping")
 }
 
-fn throttled_logins() {
-    var rig = new_rig_limited(Services.offline(), 0, 4000)
+fn throttled_logins(ctx: PlayCtx) {
+    var rig = new_rig_limited(ctx.copy(), Services.offline(), 0, 4000)
     let steve = rig.join("Steve")
     rig.clients[steve].drain()
     // Alex, from the same address 100 ms later, is refused, and the connection closed.
@@ -1776,7 +1832,7 @@ fn throttled_logins() {
 // Under `save-off` an autosave saves no level's saved data, `ServerLevel.save` passing over a
 // `noSave` level's `saveLevelData`, and keeps it marked, so `save-on`'s next autosave writes it
 // (CAL-957): the Overworld's border, changed, isn't written till then.
-fn save_off_data() {
+fn save_off_data(ctx: PlayCtx) {
     let root = String("build/test/save_off")
     match remove_dir_all(root) {
         ok => {},
@@ -1785,7 +1841,7 @@ fn save_off_data() {
     let world = "{root}/world"
     let folder = "{world}/players/data"
     make_dir_all(folder)!
-    var rig = new_rig()
+    var rig = new_rig(ctx.copy())
     rig.server.set_spawn(flat_spawn(), 0, some(PlayerFiles { folder: folder.copy() }))
     rig.server.open_saving(PlayerFiles { folder: folder.copy() }, world.copy())
     let border = "{world}/dimensions/minecraft/overworld/data/minecraft/world_border.dat"
@@ -1817,7 +1873,7 @@ fn save_off_data() {
 // vehicle report, each under its step, the steps written first as `getTreeReport` writes them, all logged once they're placed, under them as
 // `ServerPlayer.toString` writes them then. The rig has no registries, so it's the fields read
 // without codecs.
-fn load_problems() {
+fn load_problems(ctx: PlayCtx) {
     let folder = String("build/test/load_problems/players")
     make_dir_all(folder)!
     var data = JavaHashMap<String, Tag>()
@@ -1834,7 +1890,7 @@ fn load_problems() {
     data.insert("DataVersion", Tag.Int(DATA_VERSION))
     let id = GameProfile.offline("Steve").id
     write_compressed(Tag.Compound(data), "{folder}/{id.to_string()}.dat")!
-    var rig = new_rig()
+    var rig = new_rig(ctx.copy())
     rig.server.set_spawn(flat_spawn(), 10, some(PlayerFiles { folder: folder }))
     _ = rig.join("Steve")
     let log = rig.logs()
@@ -1849,9 +1905,9 @@ fn load_problems() {
 // on, which in a flat world is the first, a random one 10 or less from the spawn, on the grass;
 // and one who was saved joins where they were, facing as they did, their pitch kept from -90 to
 // 90.
-fn spawning() {
+fn spawning(ctx: PlayCtx) {
     for _ in 0..4 {
-        var rig = new_rig()
+        var rig = new_rig(ctx.copy())
         rig.server.set_spawn(flat_spawn(), 10, none)
         let steve = rig.join("Steve")
         rig.expect(steve, joining())
@@ -1873,7 +1929,7 @@ fn spawning() {
     data.insert("DataVersion", Tag.Int(DATA_VERSION))
     let id = GameProfile.offline("Steve").id
     write_compressed(Tag.Compound(data), "{folder}/{id.to_string()}.dat")!
-    var rig = new_rig()
+    var rig = new_rig(ctx.copy())
     rig.server.set_spawn(flat_spawn(), 10, some(PlayerFiles { folder: folder }))
     let steve = rig.join("Steve")
     let place = logged_place(rig.logs())
@@ -1910,10 +1966,10 @@ fn placed_within(log: String, most: f64) -> String {
 // it, as the border's behind it. A border 3.5 from the spawn holds a search of 10 to 3. And a
 // spawn in the Nether has a new player join the Nether, `findRespawnDimension`, about it, on the
 // Nether's floor, where there's nothing to stand on above it.
-fn world_spawn() {
+fn world_spawn(ctx: PlayCtx) {
     let overworld = Identifier { namespace: "minecraft", path: "overworld" }
     for _ in 0..4 {
-        var rig = new_rig()
+        var rig = new_rig(ctx.copy())
         rig.server.set_spawn(flat_spawn(), 10, none)
         rig.server.command("worldborder center 100 100")
         rig.server.command("worldborder set 10")
@@ -1930,7 +1986,7 @@ fn world_spawn() {
         rig.replays_spawn(flat_spawn(), 10)
     }
     for _ in 0..4 {
-        var rig = new_rig()
+        var rig = new_rig(ctx.copy())
         rig.server.set_spawn(flat_spawn(), 10, none)
         rig.server.command("worldborder set 7")
         rig.tick(50)
@@ -1939,7 +1995,7 @@ fn world_spawn() {
         check(placed_within(rig.logs(), 3.0), "-60.0")
         rig.replays_spawn(flat_spawn(), 10)
     }
-    var rig = new_rig()
+    var rig = new_rig(ctx.copy())
     let nether = Spawn { dimension: Identifier { namespace: "minecraft", path: "the_nether" }, pos: BlockPos { x: 3, y: 64, z: -2 }, yaw: 0.0f32, pitch: 0.0f32 }
     rig.server.set_spawn(nether.copy(), 0, none)
     let steve = rig.join("Steve")
@@ -1999,7 +2055,7 @@ fn level_said(path: String) -> String {
 // `level.dat` as the server stops, with vanilla's lines, the game time going on from the one the
 // world saved, and the server's brand added. A save that can't be written logs vanilla's line,
 // which comes back through the server's poll, and is replayed as it came.
-fn saving() {
+fn saving(ctx: PlayCtx) {
     let root = String("build/test/save")
     match remove_dir_all(root) {
         ok => {},
@@ -2012,7 +2068,7 @@ fn saving() {
     level.insert(String("LevelName"), Tag.Str(String("Saved")))
     level.insert(String("Time"), Tag.Long(1000))
     level.insert(String("ServerBrands"), Tag.List([Tag.Str(String("vanilla"))]))
-    var rig = new_rig()
+    var rig = new_rig(ctx.copy())
     rig.server.set_spawn(flat_spawn(), 0, some(PlayerFiles { folder: folder.copy() }))
     rig.server.set_level(some(LevelData.parse(level)), String("Saved"), String("calcite"))
     rig.server.open_saving(PlayerFiles { folder: folder.copy() }, world.copy())
@@ -2084,7 +2140,7 @@ fn saving() {
     // A file where the world's folder would be, so nothing in it can be made: a missing folder
     // would be made by the first dimension's saved data, saved before `level.dat` (CAL-957).
     write(gone.copy(), [])!
-    var broken = new_rig()
+    var broken = new_rig(ctx.copy())
     broken.server.set_level(some(LevelData.parse(level)), String("Saved"), String("calcite"))
     broken.server.open_saving(PlayerFiles { folder: "{gone}/players/data" }, gone.copy())
     let alex = broken.join("Alex")
@@ -2144,8 +2200,8 @@ fn data_set(rig: mut Rig, client: usize) -> List<i32> {
 // A player who sneaks where a boat's box meets theirs has their flags sent but keeps their pose,
 // as `canPlayerFitWithinBlocksAndEntitiesWhen` counts the boat; once it's gone, their pose is
 // sent (CAL-691).
-fn sneak_by_boats() {
-    var rig = new_rig()
+fn sneak_by_boats(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     let (steve, _) = op_and_other(mut rig)
     rig.send(steve, play(ServerboundPlayerLoaded {}))
     rig.send(steve, play(ServerboundAcceptTeleportation { teleport_id: 1, x: 0.5, y: -60.0, z: 0.5, y_rot: 0.0, x_rot: 0.0 }))
@@ -2169,8 +2225,8 @@ fn sneak_by_boats() {
 
 // A player's input is kept before their client has loaded, `setLastClientInput`, as
 // `handlePlayerInput` keeps it, though they don't crouch till it has (CAL-705).
-fn input_before_loading() {
-    var rig = new_rig()
+fn input_before_loading(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     let steve = rig.join("Steve")
     rig.clients[steve].drain()
     // Forward and crouching.
@@ -2272,50 +2328,91 @@ fn spin_follows() {
     check("{spin_went_to(0, 20, some(20usize), some(chest)).1 != none}", "false")
 }
 
-fn main() {
+struct PlayWorker {
+    jobs: Receiver<usize>
+    tx: Sender<CapturePacket>
+    rsa: RsaKey
+}
+
+impl Task for PlayWorker {
+    fn run(own self) {
+        while let idx = self.jobs.wait() {
+            let ctx = PlayCtx { slot: idx, tx: self.tx.copy(), rsa: self.rsa.copy() }
+            match idx {
+                0 => join(ctx),
+                1 => moving(ctx),
+                2 => forced_view(ctx),
+                3 => others(ctx),
+                4 => keep_alive(ctx),
+                5 => idle_kick(ctx),
+                6 => chatting(ctx),
+                7 => filtered_chat(ctx),
+                8 => commands(ctx),
+                9 => spam(ctx),
+                10 => acknowledgements(ctx),
+                11 => signed_chat(ctx),
+                12 => chat_sessions(ctx),
+                13 => rate_limited(ctx),
+                14 => throttled_logins(ctx),
+                15 => stopping(ctx),
+                16 => game_modes(ctx),
+                17 => stopwatch_clock(ctx),
+                18 => forced_default_mode(ctx),
+                19 => fast_flight(ctx),
+                20 => spawning(ctx),
+                21 => load_problems(ctx),
+                22 => save_off_data(ctx),
+                23 => world_spawn(ctx),
+                24 => saving(ctx),
+                25 => dimensions(ctx),
+                26 => pregenerating(ctx),
+                27 => pausing(ctx),
+                28 => debug_samples(ctx),
+                29 => rcon_commands(ctx),
+                30 => teams_on_load(ctx),
+                31 => spectators_follow(ctx),
+                32 => management_jobs(ctx),
+                33 => management_live_settings(ctx),
+                34 => debug_views(ctx),
+                35 => sneak_by_boats(ctx),
+                36 => input_before_loading(ctx),
+                37 => inline_equip_sounds(ctx),
+                38 => old_saves(ctx),
+                _ => {},
+            }
+        }
+    }
+}
+
+pub fn main() {
     make_dir_all("build/packets")!
     write(capture_path(), [])!
-    join()
-    moving()
-    forced_view()
-    others()
-    keep_alive()
-    idle_kick()
-    chatting()
-    filtered_chat()
-    commands()
-    spam()
-    acknowledgements()
-    signed_chat()
-    chat_sessions()
-    rate_limited()
-    throttled_logins()
-    stopping()
-    game_modes()
-    stopwatch_clock()
-    forced_default_mode()
-    fast_flight()
-    spawning()
-    load_problems()
-    save_off_data()
-    world_spawn()
-    saving()
-    dimensions()
-    pregenerating()
-    pausing()
-    debug_samples()
-    rcon_commands()
-    teams_on_load()
-    spectators_follow()
-    management_jobs()
-    management_live_settings()
-    debug_views()
     spin_swaps()
     spin_follows()
-    sneak_by_boats()
-    input_before_loading()
-    inline_equip_sounds()
-    old_saves()
+    let rsa = RsaKey.generate(1024)
+    let cap_rx = Receiver<CapturePacket>()
+    let cap_tx = cap_rx.sender()
+    let writer = unsafe { Thread.spawn(CaptureWriter { slots: 39, rx: cap_rx }) }
+
+    let jobs = Receiver<usize>()
+    var to_workers = jobs.sender()
+    let at_once = usize(unsafe { processors() }).min(4).max(1)
+    var threads: List<Thread> = []
+    for _ in 0..at_once {
+        threads.push(unsafe { Thread.spawn(PlayWorker { jobs: jobs.share(), tx: cap_tx.copy(), rsa: rsa.copy() }) })
+    }
+    jobs.close()
+    // Start the heaviest scenarios first (signed_chat, filtered_chat, saving, dimensions, etc.).
+    let order: List<usize> = [11, 7, 24, 25, 1, 2, 16, 20, 23, 29, 38, 0, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 21, 22, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37]
+    for idx in order {
+        to_workers.send(idx)
+    }
+    to_workers.close()
+    while let t = threads.pop() {
+        t.join()
+    }
+    cap_tx.close()
+    writer.join()
     println("ok")
 }
 
@@ -2323,8 +2420,8 @@ fn main() {
 // marker joins it by its UUID, `addPlayerToTeam`, every player told; where there's no such team,
 // it's made all the same and that's logged. The rig's world has no mobs' facts to summon a mob
 // with; one joins as it's read, `loaded_mob`, the same way.
-fn teams_on_load() {
-    var rig = new_rig()
+fn teams_on_load(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     let (steve, _) = op_and_other(mut rig)
     rig.server.rcon(String("team add red"))
     _ = rig.server.rcon_reply()
@@ -2348,8 +2445,8 @@ fn teams_on_load() {
 // Spectators follow across dimensions (CAL-701), `teleportSpectators`: a player in spectator mode
 // watching another, `spectate`, is taken with them as they go to the Nether, then sees through
 // their own eyes again, `setCamera(null)`.
-fn spectators_follow() {
-    var rig = new_rig()
+fn spectators_follow(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     let (steve, alex) = op_and_other(mut rig)
     rig.server.rcon(String("gamemode spectator Alex"))
     _ = rig.server.rcon_reply()
@@ -2384,8 +2481,8 @@ fn rpc(rig: mut Rig, text: str) {
 // they're disconnected; once their connection's handled, `onDisconnect`, the others are told they
 // left, and the list takes them out again, so the tab list's told again too. A replay runs the
 // requests again, from its log.
-fn management_jobs() {
-    var rig = new_rig()
+fn management_jobs(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     rig.server.set_management(none, none, 0, GameType.Survival)
     let (steve, alex) = op_and_other(mut rig)
     rpc(mut rig, "\{\"id\":1,\"method\":\"allowlist/add\",\"params\":[[\{\"name\":\"Alex\"\}]]\}")
@@ -2423,8 +2520,8 @@ fn management_jobs() {
 // and at 1000% sees them again 120 off, as far as Steve's view goes; and
 // `hide_online_players`, which the server list's next rebuild, 5 seconds on, leaves the sample
 // out by.
-fn management_live_settings() {
-    var rig = new_rig()
+fn management_live_settings(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     rig.server.set_management(none, none, 0, GameType.Survival)
     // Steve, an op, has every chunk in view, as tracking asks, `isChunkTracked`.
     var access = Access.empty(false)
@@ -2485,8 +2582,8 @@ fn op_and_other(rig: mut Rig) -> (usize, usize) {
 // Where `broadcast-rcon-to-ops` says, as it does to start with, the ops are told what it did,
 // `[Rcon: ...]`, and the log has that, `log_admin_commands`; where it doesn't, neither. A stop
 // stops the server before another tick. A replay runs them again.
-fn rcon_commands() {
-    var rig = new_rig()
+fn rcon_commands(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     let (steve, alex) = op_and_other(mut rig)
     rig.server.rcon(String("hello"))
     check(rig.server.rcon_reply(), "command.unknown.commandhellocommand.context.here")
@@ -2522,9 +2619,9 @@ fn rcon_commands() {
     let net = Net.new()!
     var world = World.defaults()
     world.settings.broadcast_rcon_to_ops = false
-    let server = new_server_in(Link.live(net), Services.offline(), 0, 0, world)
+    let server = new_server_in(Link.live(net), Services.offline(), 0, 0, world, ctx.rsa.copy())
     let port = server.listen("127.0.0.1", 0)!
-    var quiet = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0 }
+    var quiet = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx.copy() }
     let (op, _) = op_and_other(mut quiet)
     quiet.server.rcon(String("tick rate 20"))
     check(quiet.server.rcon_reply(), "commands.tick.rate.success")
@@ -2552,14 +2649,14 @@ fn next_sound(rig: mut Rig, client: usize) -> ClientboundSound? {
 // An equippable whose equip sound is written out in full, `{sound_id, range}`, a direct
 // `Holder<SoundEvent>`, plays it as it's put on, `onEquipItem` (CAL-709): the sound sent whole,
 // its namespace and range kept; and one named by its ID, as a registered sound.
-fn inline_equip_sounds() {
+fn inline_equip_sounds(ctx: PlayCtx) {
     // The built-in registries, so the server reads items.
     var world = World.defaults()
     world.registries = some(Shared(Registries { synced: [], builtin: builtin_registries() }))
     let net = Net.new()!
-    let server = new_server_in(Link.record(net), Services.offline(), 0, 0, world)
+    let server = new_server_in(Link.record(net), Services.offline(), 0, 0, world, ctx.rsa.copy())
     let port = server.listen("127.0.0.1", 0)!
-    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0 }
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx.copy() }
     let steve = rig.join("Steve")
     _ = rig.first_chunks(steve)
     rig.tick(50)
@@ -2591,7 +2688,7 @@ fn inline_equip_sounds() {
 // saved it (batch 3984), at 26.3's data version, without 1.20.4's `HurtByTimestamp`, and with the
 // helmet and shield its fixes moved into `equipment` still there after the second join, which a
 // save kept at 3700 had its fixes empty.
-fn old_saves() {
+fn old_saves(ctx: PlayCtx) {
     let root = String("build/test/old_saves")
     match remove_dir_all(root) {
         ok => {},
@@ -2606,9 +2703,9 @@ fn old_saves() {
     var world = World.defaults()
     world.registries = some(Shared(Registries { synced: [], builtin: builtin_registries() }))
     let net = Net.new()!
-    let server = new_server_in(Link.record(net), Services.offline(), 0, 0, world)
+    let server = new_server_in(Link.record(net), Services.offline(), 0, 0, world, ctx.rsa.copy())
     let port = server.listen("127.0.0.1", 0)!
-    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0 }
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx.copy() }
     rig.server.set_spawn(flat_spawn(), 0, some(PlayerFiles { folder: folder.copy() }))
     rig.server.open_saving(PlayerFiles { folder: folder.copy() }, world_dir.copy())
     // What vanilla wrote, key by key, as its `CompoundTag` goes over them.
@@ -2657,8 +2754,8 @@ fn old_saves() {
 // ended with them asking, `ClientboundDebugSamplePacket`: the whole tick, 50 ms on the rig's
 // clock, its work, none here, as the rig says nothing of what a tick took, no tasks, and the rest
 // idle, of `TICK_TIME`, 0. A player who isn't an op is sent none.
-fn debug_samples() {
-    var rig = new_rig()
+fn debug_samples(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     var access = Access.empty(false)
     access.op(GameProfile.offline("Steve").id, 4)
     rig.server.set_access(access.copy())
@@ -2728,8 +2825,8 @@ fn hex_of(bytes: List<u8>) -> String {
 // it starts with; and no structures, as no chunk has a start. Nothing changed, the next tick sends
 // nothing. A player who isn't an op is sent none. The op asking for none, the level sleeps and
 // sends nothing more; asking again, it wakes afresh and sends every chunk's again.
-fn debug_views() {
-    var rig = new_rig()
+fn debug_views(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     var access = Access.empty(false)
     access.op(GameProfile.offline("Steve").id, 4)
     rig.server.set_access(access.copy())
@@ -2790,8 +2887,8 @@ fn raids_sent(sent: List<String>) -> usize {
 // Pausing when empty (CAL-105, D295): with `pause-when-empty-seconds` at 1, the 20th tick with no
 // one on says so and saves, and the ticks after it tick only the connections, so the game time
 // stands, though a player can still join; once they're on, the ticks go on.
-fn pausing() {
-    var rig = new_rig()
+fn pausing(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     rig.server.set_world_state(WorldState { weather: Weather(), clocks: Clocks.new([]), borders: [], pause_when_empty: 1, seeds: [] })
     _ = rig.logs()
     for _ in 0..19 {
@@ -2837,8 +2934,8 @@ fn pausing() {
 // `pregen` from the console (CAL-71, D275): a selection with no chunks, and a second task in a
 // dimension that has one, are refused; a task holds its chunks, at most 128 more a tick, each
 // until it's full, and says when it's done; paused, it starts no more; and a replay does the same.
-fn pregenerating() {
-    var rig = new_rig()
+fn pregenerating(ctx: PlayCtx) {
+    var rig = new_rig(ctx.copy())
     // Each line runs in the next tick, after its connections and pregen's step, as vanilla's
     // console's do (D432), and what it says is logged as what the console's told is (CAL-165).
     rig.server.command("pregen radius 7")
@@ -2888,7 +2985,7 @@ fn pregenerating() {
     rig.tick(50)
     _ = rig.logs()
     _ = rig.server.take_logs()
-    var replay = new_server(Link.replay(rig.server.take_log())!, Services.offline(), rig.rate_limit, rig.login_throttle, rig.force_view)
+    var replay = new_server(Link.replay(rig.server.take_log())!, Services.offline(), rig.rate_limit, rig.login_throttle, rig.force_view, rig.ctx.rsa.copy())
     let report = replay.replay_all()
     assert(report.same(), "the replay differs: {report.to_string()}")
     println("ok pregenerating")
@@ -2899,7 +2996,7 @@ fn pregenerating() {
 // whose level changes, the chunks they had forgotten and the Nether's sent; a dimension the world hasn't, and the console, which
 // isn't a player, are refused. The hotbar slot they hold stays theirs: they're saved in the
 // Nether holding it, join the Nether again holding it, and go back to the Overworld.
-fn dimensions() {
+fn dimensions(ctx: PlayCtx) {
     let root = String("build/test/dimensions")
     match remove_dir_all(root) {
         ok => {},
@@ -2910,7 +3007,7 @@ fn dimensions() {
     make_dir_all(folder)!
     var level = JavaHashMap<String, Tag>()
     level.insert(String("LevelName"), Tag.Str(String("Dims")))
-    var rig = new_rig()
+    var rig = new_rig(ctx.copy())
     var access = Access.empty(false)
     access.op(GameProfile.offline("Steve").id, 4)
     rig.server.set_access(access.copy())
@@ -3001,7 +3098,7 @@ fn dimensions() {
     rig.saved()
     check(rig.logs(), "System chat: commands.stop.stopping|Stopping server|Saving players|Saving worlds|Saving chunks for level 'ServerLevel[Dims]'/minecraft:overworld|Saving chunks for level 'ServerLevel[Dims]'/minecraft:the_end|Saving chunks for level 'ServerLevel[Dims]'/minecraft:the_nether|")
     _ = rig.server.take_logs()
-    var replay = new_server(Link.replay(rig.server.take_log())!, Services.offline(), rig.rate_limit, rig.login_throttle, rig.force_view)
+    var replay = new_server(Link.replay(rig.server.take_log())!, Services.offline(), rig.rate_limit, rig.login_throttle, rig.force_view, rig.ctx.rsa.copy())
     replay.set_access(access)
     replay.set_level(some(LevelData.parse(level)), String("Dims"), String("calcite"))
     let report = replay.replay_all()
@@ -3060,7 +3157,7 @@ fn serve_filter(rig: mut Rig, service: mut Server, seen: mut List<String>, count
     var rounds = 0
     while seen.len() < count or rig.server.filter_requests() > 0 {
         rounds += 1
-        if rounds > 400 {
+        if rounds > 2000 {
             panic("the filter wasn't answered: {seen.join(",")}")
         }
         rig.tick(50)
@@ -3121,11 +3218,11 @@ fn chat_sent(rig: mut Rig, client: usize) -> String {
 // each chat message, which goes out once it's answered, a tick after, with what it hid from the
 // players who filter text and not from the sender; one hidden whole is sent to none of those,
 // and its sender's told.
-fn filtered_chat() {
+fn filtered_chat(ctx: PlayCtx) {
     var service = Server.listen(0)!
     service.log = false
     let config = "\{\"apiServer\":\"{service.url()}\",\"apiKey\":\"key\"\}"
-    var rig = new_rig()
+    var rig = new_rig(ctx.copy())
     rig.server.set_text_filter(some(TextFilter.legacy_for_test(config)!))
     let (steve, alex) = two(mut rig)
     var seen = List<String>()

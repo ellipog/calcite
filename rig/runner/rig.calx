@@ -14,13 +14,14 @@ module rig.runner.rig
 
 import std.bytes.{hex}
 import std.cli.{CliError, cli}
-import std.env.{args}
+import std.env.{args, variable}
 import std.fs.{is_dir, is_file, list, make_dir_all, read_text, write, write_text}
 import std.json
 import std.json.{Json}
 import std.path
-import std.process.{exit}
+import std.process.{exit, processors}
 import std.random.{Random}
+import std.thread.{Task}
 import std.time.{Instant}
 import rig.runner.cases.{Case, load_all}
 import rig.runner.differences.{Difference}
@@ -29,7 +30,7 @@ import rig.runner.protocol.{Adapter, Result, canonical_json, close, failed, run,
 import rig.runner.store.{Store, expected, golden, quarantine, save_expected, save_golden, save_quarantine, store}
 import rig.runner.unordered.{sorted_contents}
 import tools.pyjson.{indented}
-import tools.repo.{find_calx, platform, root, under}
+import tools.repo.{exe, find_calx, platform, root, under}
 
 /// Prints `rig: message` to standard error and ends with status 2, as the Python runner did.
 fn die(message: String) -> never {
@@ -610,6 +611,62 @@ struct ScoreArgs {
     config: String?
     /// Exit with status 1 if any case fails or errors.
     strict: bool
+    /// Adapter processes to run in parallel (default: cores, at most 8).
+    jobs: usize?
+    /// Run the K-th of N shards, as K/N (default: 1/1).
+    shard: String = "1/1"
+}
+
+struct ScoreItem {
+    index: usize
+    case: Case
+}
+
+struct ScoreResult {
+    index: usize
+    status: String
+    digest: String
+    message: String?
+}
+
+struct ScoreWorker {
+    adapter_name: String
+    config: String?
+    log_name: String?
+    direct_argv: List<String>
+    direct_cwd: String
+    batches: Receiver<List<ScoreItem>>
+    out: Sender<List<ScoreResult>>
+}
+
+impl Task for ScoreWorker {
+    fn run(own self) {
+        var sess = if not self.direct_argv.is_empty() {
+            let stem = self.log_name.copy() ?? (path.file_stem(self.adapter_name.copy()) ?? self.adapter_name.copy())
+            let log = path.join(out_dir(), "logs/{stem}.log")
+            let adapter = match start(self.direct_argv.copy(), some(self.direct_cwd.copy()), some(log.copy())) {
+                ok(a) => a,
+                err(e) => die("{e} (log: {log})"),
+            }
+            Session { argv: self.direct_argv.copy(), cwd: self.direct_cwd.copy(), log: log, config: self.config.copy(), jvm_flags: [], restarts: 0, adapter: adapter }
+        } else {
+            session(self.adapter_name.copy(), [], self.log_name.copy(), self.config.copy())
+        }
+        while let batch = self.batches.wait() {
+            var res: List<ScoreResult> = []
+            for item in batch {
+                let r = run_case(mut sess, item.case)
+                let digest = if r.status == "ok" { r.digest() } else { String("") }
+                res.push(ScoreResult { index: item.index, status: r.status, digest: digest, message: r.message })
+            }
+            self.out.send(res)
+        }
+        close(mut sess.adapter)
+    }
+}
+
+fn is_heavy_probe(probe: String) -> bool {
+    return probe == "features" or probe == "structures" or probe == "terrain" or probe == "surface" or probe == "carvers" or probe == "chunk" or probe == "light" or probe == "datafix" or probe == "world_folder" or probe == "packs" or probe == "biomes" or probe == "density"
 }
 
 /// A count for each outcome, in OUTCOMES' order.
@@ -635,12 +692,37 @@ fn counts_json(m: LinkedMap<String, i64>) -> Json {
 }
 
 fn cmd_score(a: ScoreArgs) -> u8 {
+    let shard_parts = a.shard.split("/")
+    let shard_k = if shard_parts.len() == 2 { usize.parse(shard_parts[0]) ?? 0 } else { 0 }
+    let shard_n = if shard_parts.len() == 2 { usize.parse(shard_parts[1]) ?? 0 } else { 0 }
+    if shard_k < 1 or shard_k > shard_n {
+        die("score: --shard is K/N with 1 <= K <= N")
+    }
     let s = reference(a.version.copy())
     let others = other_configs(a.version.copy())
     let by_probe = load_cases(a.probe.copy())
     let quarantined = quarantine(s)
     let registry = load_differences()
-    var sess = session(a.adapter.copy(), [], none, a.config.copy())
+    var ci_bin = String("")
+    if a.adapter == "calcite" {
+        if let env_bin = variable("CALCITE_CI_BIN") {
+            if not env_bin.is_empty() and is_file(env_bin.copy()) {
+                ci_bin = env_bin
+            }
+        }
+    }
+    var first = if not ci_bin.is_empty() {
+        let log = path.join(out_dir(), "logs/calcite.log")
+        let adapter = match start([ci_bin.copy()], some(root()), some(log.copy())) {
+            ok(ad) => ad,
+            err(e) => die("{e} (log: {log})"),
+        }
+        Session { argv: [ci_bin.copy()], cwd: root(), log: log, config: a.config.copy(), jvm_flags: [], restarts: 0, adapter: adapter }
+    } else {
+        session(a.adapter.copy(), [], none, a.config.copy())
+    }
+    let adapter_name = first.adapter.name.copy()
+    let adapter_about = about(first)
     var outcomes = LinkedMap<String, String>()
     var notes = LinkedMap<String, String>()
     var stale: List<String> = []
@@ -653,12 +735,23 @@ fn cmd_score(a: ScoreArgs) -> u8 {
         m.insert("scored", 0)
         other_counts.insert(o.config.copy(), m)
     }
+
+    // Load expected hashes per probe and collect every runnable case in deterministic order.
+    var expected_by_probe = LinkedMap<String, LinkedMap<String, String>>()
+    var others_by_probe = LinkedMap<String, LinkedMap<String, LinkedMap<String, String>>>()
+    var runnable: List<Case> = []
+    var heavy_batches: List<List<ScoreItem>> = []
+    var light_batches: List<List<ScoreItem>> = []
     for (probe, cases) in by_probe {
         let hashes = expected(s, probe.copy())
+        expected_by_probe.insert(probe.copy(), hashes.copy())
         var theirs = LinkedMap<String, LinkedMap<String, String>>()
         for o in others {
             theirs.insert(o.config.copy(), expected(o, probe.copy()))
         }
+        others_by_probe.insert(probe.copy(), theirs)
+        let batch_size: usize = if is_heavy_probe(probe.copy()) { 8 } else { 256 }
+        var cur: List<ScoreItem> = []
         for c in cases {
             let key = c.key()
             if not here(c) {
@@ -669,53 +762,163 @@ fn cmd_score(a: ScoreArgs) -> u8 {
                 outcomes.insert(key, String("quarantined"))
                 continue
             }
-            let want = hashes.find(c.id) else {
+            if not hashes.contains(c.id) {
                 outcomes.insert(key, String("unrecorded"))
                 continue
             }
-            let result = run_case(mut sess, c)
-            let digest = if result.status == "ok" { result.digest() } else { String("") }
-            for (config, theirs_hashes) in theirs {
-                if result.status != "ok" {
-                    continue
+            let idx = runnable.len()
+            runnable.push(c.copy())
+            cur.push(ScoreItem { index: idx, case: c.copy() })
+            if cur.len() >= batch_size {
+                if is_heavy_probe(probe.copy()) {
+                    heavy_batches.push(cur)
+                } else {
+                    light_batches.push(cur)
                 }
-                let their = theirs_hashes.find(c.id) else {
-                    continue
-                }
-                other_counts[config]["scored"] += 1
-                if digest == their {
-                    other_counts[config]["pass"] += 1
-                }
-                if their != want {
-                    other_counts[config]["differ"] += 1
-                }
+                cur = []
             }
-            var covering: List<String> = []
-            for d in registry {
-                if d.covers(key) {
-                    covering.push(d.id.copy())
-                }
-            }
-            if result.status == "unimplemented" or result.status == "error" {
-                outcomes.insert(key.copy(), result.status.copy())
-                if result.status == "error" {
-                    let message = (result.message.copy() ?? String("")).trim()
-                    notes.insert(key.copy(), if message.len() > 300 { message[..300] } else { message.copy() })
-                }
-            } else if digest == want {
-                outcomes.insert(key.copy(), String("pass"))
-                for id in covering {
-                    stale.push("{id} covers {key}, which passes")
-                }
-            } else if not covering.is_empty() {
-                outcomes.insert(key.copy(), String("difference"))
-                notes.insert(key.copy(), covering.join(", "))
+        }
+        if not cur.is_empty() {
+            if is_heavy_probe(probe.copy()) {
+                heavy_batches.push(cur)
             } else {
-                outcomes.insert(key.copy(), String("fail"))
+                light_batches.push(cur)
             }
         }
     }
-    close(mut sess.adapter)
+
+    var all_batches: List<List<ScoreItem>> = []
+    for b in heavy_batches {
+        all_batches.push(b.copy())
+    }
+    for b in light_batches {
+        all_batches.push(b.copy())
+    }
+
+    var my_batches: List<List<ScoreItem>> = []
+    var my_indices = Set<usize>()
+    for b_idx in 0..all_batches.len() {
+        if b_idx % shard_n == shard_k - 1 {
+            let batch = all_batches[b_idx].copy()
+            for item in batch {
+                my_indices.insert(item.index)
+            }
+            my_batches.push(batch)
+        }
+    }
+
+    var raw_results: List<ScoreResult?> = []
+    for _ in 0..runnable.len() {
+        raw_results.push(none)
+    }
+
+    let wanted_jobs = (a.jobs ?? usize(unsafe { processors() }).min(8)).max(1)
+    let workers = if my_batches.len() <= 1 or my_indices.len() < 16 { 1usize } else { wanted_jobs.min(my_batches.len()) }
+    if workers == 1 {
+        for batch in my_batches {
+            for item in batch {
+                let r = run_case(mut first, item.case)
+                let digest = if r.status == "ok" { r.digest() } else { String("") }
+                raw_results[item.index] = some(ScoreResult { index: item.index, status: r.status, digest: digest, message: r.message })
+            }
+        }
+        close(mut first.adapter)
+    } else {
+        // `first` already built and verified the adapter; close it and let all workers run directly.
+        close(mut first.adapter)
+        var direct_argv: List<String> = []
+        var direct_cwd = String("")
+        if not ci_bin.is_empty() {
+            direct_argv = [ci_bin.copy()]
+            direct_cwd = root()
+        } else if a.adapter == "calcite" {
+            let debug = variable("CALCITE_DEBUG") == some(String("1"))
+            let bin = under("build/rig/{platform()}/calcite-adapter{if debug { "-debug" } else { "" }}{exe()}")
+            if is_file(bin.copy()) {
+                direct_argv = [bin]
+                direct_cwd = root()
+            }
+        }
+        let queue = Receiver<List<ScoreItem>>()
+        var done = Receiver<List<ScoreResult>>()
+        var to_workers = queue.sender()
+        let stem = path.file_stem(a.adapter.copy()) ?? a.adapter.copy()
+        var threads: List<Thread> = []
+        for w in 0..workers {
+            let log_name: String? = if w == 0 { none } else { some("{stem}-w{w}") }
+            threads.push(unsafe { Thread.spawn(ScoreWorker { adapter_name: a.adapter.copy(), config: a.config.copy(), log_name: log_name, direct_argv: direct_argv.copy(), direct_cwd: direct_cwd.copy(), batches: queue.share(), out: done.sender() }) })
+        }
+        queue.close()
+        for b in my_batches {
+            to_workers.send(b.copy())
+        }
+        to_workers.close()
+        var left = my_batches.len()
+        while left > 0 {
+            let res = done.wait() ?? die("score: workers stopped early")
+            left -= 1
+            for r in res {
+                raw_results[r.index] = some(r.copy())
+            }
+        }
+        while let t = threads.pop() {
+            t.join()
+        }
+    }
+
+    for idx in 0..runnable.len() {
+        let c = runnable[idx].copy()
+        let key = c.key()
+        if not my_indices.contains(idx) {
+            outcomes.insert(key, String("elsewhere"))
+            continue
+        }
+        let want = expected_by_probe[c.probe][c.id].copy()
+        let result = raw_results[idx] else {
+            outcomes.insert(key.copy(), String("error"))
+            notes.insert(key.copy(), String("missing worker result"))
+            continue
+        }
+        let digest = result.digest.copy()
+        for (config, theirs_hashes) in others_by_probe[c.probe] {
+            if result.status != "ok" {
+                continue
+            }
+            let their = theirs_hashes.find(c.id) else {
+                continue
+            }
+            other_counts[config]["scored"] += 1
+            if digest == their {
+                other_counts[config]["pass"] += 1
+            }
+            if their != want {
+                other_counts[config]["differ"] += 1
+            }
+        }
+        var covering: List<String> = []
+        for d in registry {
+            if d.covers(key) {
+                covering.push(d.id.copy())
+            }
+        }
+        if result.status == "unimplemented" or result.status == "error" {
+            outcomes.insert(key.copy(), result.status.copy())
+            if result.status == "error" {
+                let message = (result.message.copy() ?? String("")).trim()
+                notes.insert(key.copy(), if message.len() > 300 { message[..300] } else { message.copy() })
+            }
+        } else if digest == want {
+            outcomes.insert(key.copy(), String("pass"))
+            for id in covering {
+                stale.push("{id} covers {key}, which passes")
+            }
+        } else if not covering.is_empty() {
+            outcomes.insert(key.copy(), String("difference"))
+            notes.insert(key.copy(), covering.join(", "))
+        } else {
+            outcomes.insert(key.copy(), String("fail"))
+        }
+    }
 
     var rows: List<(String, usize, LinkedMap<String, i64>)> = []
     for (probe, cases) in by_probe {
@@ -742,7 +945,7 @@ fn cmd_score(a: ScoreArgs) -> u8 {
     for o in OUTCOMES {
         names.push(capitalize(o))
     }
-    println("Scoreboard: {sess.adapter.name} against vanilla {a.version} ({s.config}, the reference)\n")
+    println("Scoreboard: {adapter_name} against vanilla {a.version} ({s.config}, the reference)\n")
     println("| Probe | Cases | {names.join(" | ")} | Score |")
     var rule = String("|")
     for _ in 0..OUTCOMES.len() + 3 {
@@ -816,7 +1019,7 @@ fn cmd_score(a: ScoreArgs) -> u8 {
         notes_json.insert(k.copy(), Json.Str(n.copy()))
     }
     var data = LinkedMap<String, Json>()
-    data.insert("adapter", about(sess))
+    data.insert("adapter", adapter_about)
     data.insert("game_version", Json.Str(a.version.copy()))
     data.insert("reference", Json.Str(s.config.copy()))
     data.insert("totals", counts_json(total))
