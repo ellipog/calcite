@@ -10390,7 +10390,7 @@ impl Mob {
         self.living.body.vy = self.living.body.vy + vy
         self.living.body.vz = self.living.body.vz + vz
         for c in self.sulfur.contacts.copy() {
-            let amount = if c.uniform { self.living.body.random.next_float() * (c.most - c.least) + c.least } else { c.least }
+            let amount = c.amount.sample(mut self.living.body.random)
             let name = if c.damage_type.starts_with("minecraft:") { c.damage_type[10..] } else { c.damage_type.copy() }
             out.push((name, amount))
         }
@@ -37339,12 +37339,12 @@ impl Mob {
     /// An ender dragon's phase told an end crystal's broken, `onCrystalDestroyed` (CAL-167):
     /// holding its pattern, the player to blame, or the nearest it could see as an enemy,
     /// strafed where it can attack them, `canAttack`, as `DragonHoldingPatternPhase.strafePlayer`
-    /// does; its other phases do nothing.
+    /// does, in peaceful too (CAL-1091); its other phases do nothing.
     pub fn dragon_crystal_gone<B: NavLevel>(mut self, blocks: B, min_y: i32, player: Follower?) {
         var dr = self.dragon.take() else return
         if dr.phase == HOLDING_PATTERN {
             if let p = player {
-                if p.enemy {
+                if p.seen_as_enemy {
                     self.dragon_phase_to(mut dr, STRAFE_PLAYER)
                     self.strafe_set_target(mut dr, blocks, min_y, p.copy())
                 }
@@ -37571,6 +37571,8 @@ impl Mob {
         }
         if phase == CHARGING_PLAYER {
             if dr.target == none {
+                // Logged first, `DragonChargePlayerPhase.doServerTick` (CAL-1091).
+                self.living.show(Shown.Warned(String("Aborting charge player as no target was set.")), heard)
                 self.dragon_phase_to(mut dr, HOLDING_PATTERN)
                 return
             }
@@ -37624,7 +37626,7 @@ impl Mob {
                 self.dragon_phase_to(mut dr, LANDING_APPROACH)
                 return
             }
-            if let near = nearest_to_egg(players, egg_y) {
+            if let near = nearest_to_egg(players, egg_y, self.allegiance()) {
                 let (px, py, pz) = (near.x, near.y, near.z)
                 let cx = 0.5 - px
                 let cy = f64(egg_y) + 0.5 - py
@@ -37667,7 +37669,7 @@ impl Mob {
             let current = self.dragon_closest_node(mut dr, blocks, min_y)
             let egg_y = blocks.column_height(MOTION_BLOCKING_NO_LEAVES, 0, 0) ?? min_y
             var target: usize = 0
-            if let near = nearest_to_egg(players, egg_y) {
+            if let near = nearest_to_egg(players, egg_y, self.allegiance()) {
                 let (px, pz) = (near.x, near.z)
                 let length = (px * px + 0.0 * 0.0 + pz * pz).sqrt()
                 let (ax, az) = if length < f64(1.0e-5f32) { (0.0, 0.0) } else { (px / length, pz / length) }
@@ -37739,6 +37741,8 @@ impl Mob {
     // in its sight, `hasLineOfSight` being false across levels, so its charge one less.
     fn dragon_strafe<B: CollisionBlocks + NavLevel>(mut self, dr: mut Dragon, m: MovementStates, f: Facts, blocks: B, players: List<Follower>, min_y: i32, heard: usize) {
         let kept = dr.strafe_target.take() else {
+            // Logged first, `DragonStrafePlayerPhase.doServerTick` (CAL-1091).
+            self.living.show(Shown.Warned(String("Skipping player strafe phase because no player was found")), heard)
             self.dragon_phase_to(mut dr, HOLDING_PATTERN)
             return
         }
@@ -37913,7 +37917,8 @@ impl Mob {
     // or below where `level` is asked, `scanTargeting`'s; seen as an enemy, within the range times
     // how visible they are to it, 2 at least, and in its sight, which it keeps for good, as it
     // never thinks as a mob does, `Sensing`; the first of the nearest. None its allies, `isAlliedTo`
-    // (CAL-517).
+    // (CAL-517). Its `canAttack` is `canBeSeenAsEnemy` alone, so it finds them in peaceful too
+    // (CAL-1091).
     fn dragon_sees_player<B: CollisionBlocks>(mut self, m: MovementStates, f: Facts, blocks: B, players: List<Follower>, range: f64, level: bool) -> (f64, f64, f64)? {
         let who = self.looker()
         var best = -1.0
@@ -37925,7 +37930,7 @@ impl Mob {
             if level and (p.y - who.y).abs() > 10.0 {
                 continue
             }
-            if not p.enemy or who.side.allied(p.side) {
+            if not p.seen_as_enemy or who.side.allied(p.side) {
                 continue
             }
             let visibility = p.visibility(who.kind)
@@ -37954,7 +37959,8 @@ impl Mob {
     // `EnderDragon.findClosestNode()` on its state `dr` (D613): its nodes made the first time,
     // each 73 up at least, else the given height above the top of its column, `getHeightmapPos`
     // with `MOTION_BLOCKING_NO_LEAVES`, the level's bottom where its chunk isn't loaded; then the
-    // nearest of the inner two circles, as it has no fight.
+    // nearest from its first node on, `first_node`: the inner two circles' without a fight or
+    // where its fight counts no crystals alive, else the outer circle's too (D626).
     fn dragon_closest_node<B: NavLevel>(self, dr: mut Dragon, blocks: B, min_y: i32) -> usize {
         if dr.nodes.is_empty() {
             for i in 0..NODES {
@@ -43862,14 +43868,16 @@ fn direction_from_rotation(x_rot: f32, y_rot: f32) -> (f64, f64, f64) {
     return (f64(y_sin * x_cos), f64(x_sin), f64(y_cos * x_cos))
 }
 
-// The player nearest the egg's place, 0, `egg_y`, 0, an ender dragon may see as an enemy, as
-// they're found, `NEW_TARGET_TARGETING` and `NEAR_EGG_TARGETING`, which see through
-// walls: seen by anyone, alive and seen as an enemy, the first of the nearest (D613).
-fn nearest_to_egg(players: List<Follower>, egg_y: i32) -> Follower? {
+// The player nearest the egg's place, 0, `egg_y`, 0, an ender dragon of the alliances `side` may
+// see as an enemy, as they're found, `NEW_TARGET_TARGETING` and `NEAR_EGG_TARGETING`, which see
+// through walls: seen by anyone, alive and seen as an enemy, in peaceful too, as the dragon's
+// `canAttack` is `canBeSeenAsEnemy` alone, and not its ally, `isAlliedTo` (CAL-1091); the first
+// of the nearest (D613).
+fn nearest_to_egg(players: List<Follower>, egg_y: i32, side: Allegiance) -> Follower? {
     var best = -1.0
     var found: Follower? = none
     for p in players {
-        if p.spectator or p.dead or not p.enemy {
+        if p.spectator or p.dead or not p.seen_as_enemy or side.allied(p.side) {
             continue
         }
         let dx = p.x - 0.0

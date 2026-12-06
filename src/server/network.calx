@@ -9824,6 +9824,10 @@ impl Network {
             var l = kept
             b.sync_position = l.body.sync_position
             l.body.sync_position = false
+            // What their client predicted of their moves since, their own, pistons', shulker box
+            // lids' and shulkers', which moves their path's steps (CAL-1091).
+            b.predicted = l.body.predicted
+            l.body.predicted = (0.0, 0.0, 0.0)
             con.player.body = some(l)
         }
         let dirty = con.player.entity_data.is_dirty()
@@ -22438,7 +22442,9 @@ impl Network {
         }
         body.body.noclip = noclip
         var sounds = List<EntitySound>()
+        body.body.predicting = true
         body.move_self(lf, f, m, t, self.levels[d], gx, gy, gz, fast, mut sounds)
+        body.body.predicting = false
         body.body.noclip = -1
         let posted = body.take_game_events()
         body_back(mut con, body)
@@ -22497,7 +22503,9 @@ impl Network {
                 let was = (con.player.x, con.player.y, con.player.z)
                 var body = body_of(mut con, lf, self.world.portal_delay == 0)
                 var sounds = List<EntitySound>()
+                body.body.predicting = true
                 body.move_self(lf, f, m, t, self.levels[d], dx, dy, dz, fast, mut sounds)
+                body.body.predicting = false
                 let posted = body.take_game_events()
                 body_back(mut con, body)
                 self.moved_from(mut con, was)
@@ -24962,6 +24970,7 @@ impl Network {
                 }
             },
             Shown.Missing(m) => self.levels[d].unimplemented(m),
+            Shown.Warned(m) => self.logs.push(Entry.warn(m.copy())),
             Shown.Died(death) => {
                 self.send_level_events(d)
                 self.put_entities(d, es)
@@ -37401,9 +37410,6 @@ impl Network {
     fn wear_living_by(mut self, seen: List<i32>, d: usize, living: mut Living, slot: usize, change: i32, items: ItemCodecs, cracks: bool) {
         let id = living.body.id
         let stack = living.equipment[slot].copy() else return
-        if change == 0 {
-            return
-        }
         let now = match items.component(stack.copy(), String("minecraft:damage")) {
             some(t) => t.number_int() ?? 0,
             none => 0,
@@ -37415,6 +37421,16 @@ impl Network {
             none => 0,
         }
         let cracks_before = wolf_armor_cracks(now, most)
+        if change == 0 {
+            // Armor that can't be damaged, `isDamageableItem`, as unbreakable armor can't, has no
+            // cracks after, `Crackiness.byDamage(ItemStack)`, so where it has damage on it, it
+            // cracks at each hurt it takes (CAL-1091).
+            let undamageable = most == 0 or items.component(stack.copy(), String("minecraft:unbreakable")) != none or items.component(stack.copy(), String("minecraft:damage")) == none
+            if cracks and wolf_armor and undamageable and cracks_before != 0 {
+                self.wolf_armor_cracked(d, living, items)
+            }
+            return
+        }
         var cracks_after = 0
         let damaged = with_damage(stack, now + change, items)
         if broken(damaged.copy(), items) {
@@ -37430,17 +37446,22 @@ impl Network {
             cracks_after = wolf_armor_cracks(now + change, most)
             living.equipment[slot] = some(damaged)
         }
-        // `Wolf.actuallyHurt`'s last: its armor's cracks changed, broken or not, heard where it
-        // isn't silent, and 20 armadillo scute item particles a block up (CAL-201).
+        // `Wolf.actuallyHurt`'s last: its armor's cracks changed, broken or not (CAL-201).
         if cracks and wolf_armor and cracks_before != cracks_after {
-            let (x, y, z) = (living.body.x, living.body.y, living.body.z)
-            if not living.silent() {
-                self.levels[d].play_sound_from_source(String("item.wolf_armor.crack"), x, y, z, living.body.sound_source, 1.0f32, 1.0f32)
-            }
-            let scute = items.builtin_id("item", String("minecraft:armadillo_scute")) ?? -1
-            if scute >= 0 {
-                self.levels[d].item_particles(scute, x, y + 1.0, z, 20, 0.2, 0.1, 0.2, 0.1)
-            }
+            self.wolf_armor_cracked(d, living, items)
+        }
+    }
+
+    // A wolf's armor's cracks changed, `Wolf.actuallyHurt` (CAL-201): heard where the wolf
+    // `living` of the level `d` isn't silent, and 20 armadillo scute item particles a block up.
+    fn wolf_armor_cracked(mut self, d: usize, living: Living, items: ItemCodecs) {
+        let (x, y, z) = (living.body.x, living.body.y, living.body.z)
+        if not living.silent() {
+            self.levels[d].play_sound_from_source(String("item.wolf_armor.crack"), x, y, z, living.body.sound_source, 1.0f32, 1.0f32)
+        }
+        let scute = items.builtin_id("item", String("minecraft:armadillo_scute")) ?? -1
+        if scute >= 0 {
+            self.levels[d].item_particles(scute, x, y + 1.0, z, 20, 0.2, 0.1, 0.2, 0.1)
         }
     }
 
@@ -39493,6 +39514,7 @@ impl Network {
             side: self.player_side(c),
             friendly_fire: self.friendly_fire_of(c),
             enemy: c.player.mode != GameType.Spectator and c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.abilities.invulnerable and self.world.settings.difficulty != Difficulty.Peaceful,
+            seen_as_enemy: c.player.mode != GameType.Spectator and c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.abilities.invulnerable,
             creative: c.player.mode == GameType.Creative,
             bounds: some(scaled_pose_box(pose, c.player.scale, c.player.x, c.player.y, c.player.z)),
             masks: self.masks_of(c),
@@ -82987,7 +83009,9 @@ impl Network {
         var sounds = List<EntitySound>()
         let lava_fast = self.levels[d].fast_lava
         let reads_before = self.levels[d].reads_waiting()
+        body.body.predicting = true
         body.move_self(lf, f, m, t, self.levels[d], dx, dy, dz, lava_fast, mut sounds)
+        body.body.predicting = false
         let move_reads = self.levels[d].unloaded_reads(reads_before)
         body.body.others.clear()
         let posted = body.take_game_events()
