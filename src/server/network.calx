@@ -5124,17 +5124,17 @@ impl Network {
         }
     }
 
-    // `setupDebugLevel`, as a new debug world is made (CAL-499): peaceful, its difficulty locked,
-    // no weather, the Overworld's clock at noon, and players in spectator.
+    // `setupDebugLevel`, as a new debug world is made (CAL-499): its difficulty locked, no
+    // weather, the Overworld's clock at noon, and players in spectator. It's made peaceful too,
+    // but `loadLevel` then runs `forceDifficulty`, `setDifficulty(properties', true)`, so it keeps
+    // the difficulty Calcite forced as it started (CAL-1128).
     fn setup_debug_level(mut self) {
         if let kept = self.level_data.take() {
             var data = kept
-            data.difficulty.difficulty = Difficulty.Peaceful
             data.difficulty.locked = true
             data.game_type = GameType.Spectator
             self.level_data = some(data)
         }
-        self.world.settings.difficulty = Difficulty.Peaceful
         self.world.settings.game_type = GameType.Spectator
         self.world.game_rules.set(String("advance_weather"), 0)
         self.world.advance_weather = false
@@ -5822,8 +5822,8 @@ impl Network {
 
     // What vanilla's `MinecraftServer.stopServer` does that Calcite has: it says so, saves each
     // player, as `PlayerList.saveAll` does, then tells them the server closed, as `removeAll`
-    // does, and closes their connections; then it saves the world, the overworld, the one level
-    // Calcite has, and `level.dat`, with vanilla's lines. Connections still logging in or being
+    // does, and closes their connections; then it saves the world, every level, `all_levels`,
+    // and `level.dat`, with vanilla's lines. Connections still logging in or being
     // configured are left, as vanilla leaves them, to end with the process. The server ends once
     // the saver has written it all.
     fn stop(mut self) {
@@ -8031,15 +8031,16 @@ impl Network {
     }
 
     // Whether the server's paused this tick, as `tickServer` pauses one that's had no players for
-    // `pause-when-empty-seconds`, saying so and saving once as it does. Pregenerating keeps it
-    // going, as a task needs its ticks, and Chunky keeps vanilla's going.
+    // `pause-when-empty-seconds`, saying so and saving once as it does. A sprint, `/tick sprint`,
+    // keeps it going, `isSprinting` (CAL-1128); pregenerating does too, as a task needs its
+    // ticks, and Chunky keeps vanilla's going.
     fn paused(mut self) -> bool {
         // `pauseWhenEmptySeconds() * 20` and `emptyTicks++`, in Java's ints, which wrap.
         let threshold = self.pause_when_empty.wrapping_mul(20)
         if threshold <= 0 {
             return false
         }
-        if self.players_online() == 0 and self.pregens.is_empty() {
+        if self.players_online() == 0 and self.pregens.is_empty() and not self.tick_rate.sprinting() {
             self.empty_ticks = self.empty_ticks.wrapping_add(1)
         } else {
             self.empty_ticks = 0
@@ -10375,7 +10376,8 @@ impl Network {
             let frozen: i32? = if e.frozen_changed { some(e.body.frozen()) } else { none }
             e.frozen_changed = false
             e.flags_changed = false
-            tr.send_changes(mut e.body, flags, frozen, changed, mut out)
+            let named = (e.named.dirty_entries(), e.named.non_default_entries())
+            tr.send_changes(mut e.body, flags, named, frozen, changed, mut out)
             for s in out {
                 let packet = self.sent_packet(id, s)
                 self.send_to_seen(tr.seen_by, packet)
@@ -10424,7 +10426,8 @@ impl Network {
             let frozen: i32? = if o.frozen_changed { some(o.body.frozen()) } else { none }
             o.frozen_changed = false
             o.flags_changed = false
-            tr.send_changes(mut o.body, flags, frozen, changed, mut out)
+            let named = (o.named.dirty_entries(), o.named.non_default_entries())
+            tr.send_changes(mut o.body, flags, named, frozen, changed, mut out)
             for s in out {
                 let packet = self.sent_packet(id, s)
                 self.send_to_seen(tr.seen_by, packet)
@@ -40030,7 +40033,7 @@ impl Network {
     }
 
     // The same for a living entity, an armor stand or a mob (CAL-155, CAL-156), seen from its
-    // tracker's range, 10 chunks for each kind Calcite has.
+    // tracker's range, its type's, `clientTrackingRange`.
     fn living_seen(mut self, tr: mut Tracker, l: Living, con: mut Connection) {
         if self.comes_to_see(mut tr, l.body, mut con) {
             self.pair_living(mut con, tr, l)
@@ -40145,7 +40148,8 @@ impl Network {
         return not self.levels[con.player.dim].sendable(pos)
     }
 
-    // `addPairing`: the item as a bundle, `add_entity` from its tracker and its stack as its data
+    // `addPairing`: the item as a bundle, `add_entity` from its tracker and its values, its stack
+    // and `NoGravity` among them (CAL-1128), as its data
     // was last sent, `trackedDataValues`. An empty stack is `DATA_ITEM`'s default, which
     // `getNonDefaultValues` leaves out, and with nothing else set no data is sent, as for the empty
     // item a piglin throws (CAL-752).
@@ -40155,9 +40159,9 @@ impl Network {
         let flags: i8? = if tr.flags != 0i8 { some(tr.flags) } else { none }
         let frozen: i32? = if tr.frozen != 0 { some(tr.frozen) } else { none }
         let stack: Tag? = if is_empty_stack(tr.data.copy()) { none } else { some(tr.data.copy()) }
-        let floating: bool? = if e.body.no_gravity { some(true) } else { none }
-        let any = flags != none or floating != none or frozen != none or stack != none
-        let data = self.thing_data_floating(flags, floating, frozen, stack)
+        let floating: bool? = if tr.floating { some(true) } else { none }
+        let any = flags != none or not tr.named.is_empty() or floating != none or frozen != none or stack != none
+        let data = self.thing_data_floating(flags, tr.named, floating, frozen, stack)
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
         self.send(mut con, ClientboundAddEntity { entity_id: e.body.id, body: body }, State.Play)
         if any {
@@ -40167,7 +40171,8 @@ impl Network {
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
     }
 
-    // `addPairing` of an orb: its `add_entity` from its tracker, then its flags and value, those
+    // `addPairing` of an orb: its `add_entity` from its tracker, then its values as they were last
+    // sent, `trackedDataValues`, its `NoGravity` and value too (CAL-1128), those
     // that aren't their defaults, 0, which `getNonDefaultValues` leaves out (CAL-154, D435).
     fn pair_orb(mut self, con: mut Connection, tr: Tracker, o: ExperienceOrb) {
         let orb_type = self.entity_type("minecraft:experience_orb")
@@ -40175,10 +40180,13 @@ impl Network {
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
         self.send(mut con, ClientboundAddEntity { entity_id: o.body.id, body: body }, State.Play)
         let flags: i8? = if tr.flags != 0i8 { some(tr.flags) } else { none }
-        let value: Tag? = if o.value != 0 { some(Tag.Int(o.value)) } else { none }
+        let value: Tag? = match tr.data {
+            Tag.Int(v) => if v != 0 { some(Tag.Int(v)) } else { none },
+            _ => none,
+        }
         let frozen: i32? = if tr.frozen != 0 { some(tr.frozen) } else { none }
-        if flags != none or o.body.no_gravity or frozen != none or value != none {
-            let data = self.thing_data_floating(flags, if o.body.no_gravity { some(true) } else { none }, frozen, value)
+        if flags != none or not tr.named.is_empty() or tr.floating or frozen != none or value != none {
+            let data = self.thing_data_floating(flags, tr.named, if tr.floating { some(true) } else { none }, frozen, value)
             self.send(mut con, ClientboundSetEntityData { entity_id: o.body.id, items: data }, State.Play)
         }
         self.send_riding(mut con, o.body)
@@ -40473,7 +40481,7 @@ impl Network {
     // `addPairing` of a living entity, an armor stand or a mob (CAL-155, CAL-156): its
     // `add_entity` from its tracker, its values as they were last sent where any aren't their
     // defaults, `trackedDataValues`, and its attributes made that are sent to clients,
-    // `getSyncableAttributes`. Its equipment isn't sent yet.
+    // `getSyncableAttributes`, then what it wears and holds, in `EquipmentSlot.VALUES`' order.
     fn pair_living(mut self, con: mut Connection, tr: Tracker, l: Living) {
         let id = l.body.id
         // A warden's data 1 where it's emerging, `Warden.getAddEntityPacket` (CAL-207); only a
@@ -40575,14 +40583,16 @@ impl Network {
     // value, `DATA_VALUE`, 8, an int, 1, or an item's stack, `DATA_ITEM`, 8, of the item stack
     // serializer, 7; and, between its flags and its frozen ticks, its `NoGravity`,
     // `DATA_NO_GRAVITY`, 5, a boolean, 8, where it's given: a pairing's, `getNonDefaultValues`,
-    // where it floats, and a change of it (CAL-407).
-    fn thing_data_floating(mut self, flags: i8?, no_gravity: bool?, frozen: i32?, data: Tag?) -> List<u8> {
+    // where it floats, and a change of it (CAL-407); and before that `named`, its air, name,
+    // whether that's shown and whether it's silent, 1 to 4, packed (CAL-1128).
+    fn thing_data_floating(mut self, flags: i8?, named: List<u8>, no_gravity: bool?, frozen: i32?, data: Tag?) -> List<u8> {
         var w = Writer.new()
         if let b = flags {
             w.u8(0u8)
             w.varint(0)
             w.i8(b)
         }
+        w.raw(named)
         if let floating = no_gravity {
             w.u8(5u8)
             w.varint(8)
@@ -40614,8 +40624,8 @@ impl Network {
     // What an item's or orb's tracker sends, as its packet: an orb's data its value, an int, and an
     // item's its stack.
     fn sent_packet(mut self, id: i32, s: Sent) -> List<u8> {
-        if let Sent.Data(flags, floating, frozen, data) = s {
-            let packed = self.thing_data_floating(flags, floating, frozen, data)
+        if let Sent.Data(flags, named, floating, frozen, data) = s {
+            let packed = self.thing_data_floating(flags, named, floating, frozen, data)
             return encode_play(ClientboundSetEntityData { entity_id: id, items: packed })
         }
         return match s {
@@ -40642,7 +40652,7 @@ impl Network {
                 w.bool(ground)
                 encode_play(ClientboundEntityPathSync { entity_id: id, body: w.into_bytes() })
             },
-            Sent.Data(_, _, _, _) => List<u8>(),
+            Sent.Data(_, _, _, _, _) => List<u8>(),
             Sent.Dirty => List<u8>(),
             Sent.Passengers(riders) => encode_play(ClientboundSetPassengers { vehicle: id, passengers: riders.copy() }),
             Sent.CartSteps(steps) => {
@@ -43330,6 +43340,8 @@ impl Network {
         var tr = Tracker.new(item.body, item.stack.copy())
         tr.flags = item.flags
         tr.frozen = item.body.frozen()
+        tr.named = item.named.non_default_entries()
+        tr.floating = item.body.no_gravity
         for slot in self.level_slots(d) {
             var con = self.connections[slot].take() else continue
             if except != some(con.player.entity_id) {
@@ -43368,6 +43380,8 @@ impl Network {
         var tr = Tracker.of_orb(orb.body, Tag.Int(orb.value))
         tr.flags = orb.flags
         tr.frozen = orb.body.frozen()
+        tr.named = orb.named.non_default_entries()
+        tr.floating = orb.body.no_gravity
         for slot in self.level_slots(d) {
             var con = self.connections[slot].take() else continue
             if except != some(con.player.entity_id) {
@@ -45746,8 +45760,7 @@ impl Network {
         var hanging = h
         hanging.body.entered = self.entries
         let id = hanging.body.id
-        var tr = Tracker.of_knot(hanging.body)
-        tr.values = hanging.data.pack_non_default()
+        var tr = hanging_tracker(hanging)
         for slot in self.level_slots(d) {
             var con = self.connections[slot].take() else continue
             self.hanging_seen(mut tr, hanging, mut con)
@@ -45773,8 +45786,7 @@ impl Network {
         var hanging = h
         hanging.body.entered = self.entries
         let id = hanging.body.id
-        var tr = Tracker.of_knot(hanging.body)
-        tr.values = hanging.data.pack_non_default()
+        var tr = hanging_tracker(hanging)
         for slot in self.level_slots(d) {
             var other = self.connections[slot].take() else continue
             self.hanging_seen(mut tr, hanging, mut other)
@@ -45855,13 +45867,35 @@ impl Network {
                 self.connections[slot] = some(con)
             }
         }
-        if tr.runs() % 10 == 0 {
-            self.framed_map(d, h)
-        }
         if moved or h.body.needs_sync or h.body.sync_velocity or h.data.is_dirty() or self.levels[d].entity_ticking(ChunkPos { x: sx, z: sz }) {
+            // What rides it first; then, a frame's, every 10th run, its map ticked and its values
+            // that changed sent, `sendDirtyEntityData`, so they don't make the run go on as
+            // changed (CAL-1128).
+            var riders = List<Sent>()
+            tr.send_passengers(h.body, mut riders)
+            for sent in riders {
+                let packet = self.sent_packet(id, sent)
+                self.send_to_seen(tr.seen_by, packet)
+            }
             var out = List<Sent>()
+            if h.is_frame() and tr.runs() % 10 == 0 {
+                self.framed_map(d, h)
+                if let packed = h.data.pack_dirty() {
+                    tr.values = h.data.pack_non_default()
+                    self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                }
+            }
             let dirty = h.data.is_dirty()
+            // Counted from where it's tracked, a painting's block's corner (CAL-1128).
+            let (bx, by, bz) = (h.body.x, h.body.y, h.body.z)
+            let (tx, ty, tz) = h.tracking_at()
+            h.body.x = tx
+            h.body.y = ty
+            h.body.z = tz
             tr.send_thrown_changes(mut h.body, dirty, mut out)
+            h.body.x = bx
+            h.body.y = by
+            h.body.z = bz
             for sent in out {
                 match sent {
                     Sent.Dirty => {
@@ -77418,6 +77452,14 @@ impl Network {
         return given
     }
 
+    /// `initServer`'s legacy `announce-player-achievements`, `on`, set into the game rule
+    /// `show_advancement_messages` as the level's ready, `GameRules.set` (CAL-1128).
+    pub fn announce_achievements(mut self, on: bool) {
+        let v = if on { 1 } else { 0 }
+        self.world.game_rules.set(String("show_advancement_messages"), v)
+        self.rule_changed(String("show_advancement_messages"), v)
+    }
+
     // A rule `name`, without its namespace, now `v`, true as 1 and false as 0 (CAL-298): each
     // value of it Calcite reads as it goes; then `MinecraftServer.onGameRuleChanged`'s:
     // `reduced_debug_info` told each player, entity event 22 on and 23 off; `limited_crafting`
@@ -95991,6 +96033,19 @@ fn saved_impulse(d: JavaHashMap<String, Tag>?) -> (i32, (f64, f64, f64)?, bool) 
     let grace = if m.contains("current_impulse_context_reset_grace_time") { m["current_impulse_context_reset_grace_time"].number_int() ?? 0 } else { 0 }
     let dust = if m.contains("spawn_extra_particles_on_fall") { (m["spawn_extra_particles_on_fall"].number_int() ?? 0) != 0 } else { false }
     return (grace, vec3_of(m, "current_explosion_impact_pos"), dust)
+}
+
+// The tracker of the hanging entity `h`, a leash knot's (CAL-354), counting its moves from where
+// it's tracked, `tracking_at`, with its values that aren't their defaults (CAL-1128).
+fn hanging_tracker(h: Hanging) -> Tracker {
+    var at = h.body.copy()
+    let (x, y, z) = h.tracking_at()
+    at.x = x
+    at.y = y
+    at.z = z
+    var tr = Tracker.of_knot(at)
+    tr.values = h.data.pack_non_default()
+    return tr
 }
 
 // Whether the connection's player is in the world: in play, its listener not told it's gone,

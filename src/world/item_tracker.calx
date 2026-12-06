@@ -71,8 +71,8 @@ pub const KNOT_TRACKING_RANGE: i32 = 10
 /// Evoker fangs' run every 2 ticks and seen 6 chunks off, `EntityType.EVOKER_FANGS`'s (CAL-200).
 pub const FANGS_UPDATE_INTERVAL: i32 = 2
 pub const FANGS_TRACKING_RANGE: i32 = 6
-/// A lightning bolt's range, `EntityType.LIGHTNING_BOLT`'s, 16 chunks, and its tracker never runs
-/// after it's paired, `updateInterval(Integer.MAX_VALUE)` (CAL-326).
+/// A lightning bolt's range, `EntityType.LIGHTNING_BOLT`'s, 16 chunks, whose tracker runs on no count
+/// of ticks, `updateInterval(Integer.MAX_VALUE)` (CAL-326, CAL-1128).
 pub const BOLT_TRACKING_RANGE: i32 = 16
 /// An ominous item spawner's range and interval, `EntityType.OMINOUS_ITEM_SPAWNER`'s, 8 chunks
 /// and every 3 ticks, the builder's (CAL-459).
@@ -96,10 +96,11 @@ pub enum Sent {
     /// the ground.
     Sync(f64, f64, f64, f32, f32, bool)
     /// `ClientboundSetEntityDataPacket` of its data: its shared flags, where they changed, its
-    /// `NoGravity`, `DATA_NO_GRAVITY`, where it did (CAL-407), its frozen ticks,
-    /// `DATA_TICKS_FROZEN`, where they did (D698), and an item's stack, `DATA_ITEM`, or an orb's
-    /// value, where it did (D435).
-    Data(i8?, bool?, i32?, Tag?)
+    /// air, name, whether that's shown and whether it's silent, those that changed, packed without
+    /// their end (CAL-1128), its `NoGravity`, `DATA_NO_GRAVITY`, where it did (CAL-407), its
+    /// frozen ticks, `DATA_TICKS_FROZEN`, where they did (D698), and an item's stack,
+    /// `DATA_ITEM`, or an orb's value, where it did (D435).
+    Data(i8?, List<u8>, bool?, i32?, Tag?)
     /// `sendDirtyEntityData` of a living entity: its values that changed, which are then what a
     /// player coming to see it is sent, and its attributes that did, for the caller to pack.
     Dirty
@@ -210,6 +211,9 @@ pub struct Tracker {
     /// The `NoGravity` it last sent, false, the default, until it's sent another: one loaded
     /// floating is sent so with its first changes, as loading it marks it dirty (CAL-407).
     pub no_gravity: bool = false
+    /// The `NoGravity` a player coming to see it is sent, `trackedDataValues`': what its maker had
+    /// it as at first, then what it last sent (CAL-1128).
+    pub floating: bool = false
     /// An item's or orb's frozen ticks as they were last sent, `DATA_TICKS_FROZEN` (D698).
     pub frozen: i32 = 0
     /// The section it was in at its last look, `lastSectionPos`.
@@ -220,6 +224,21 @@ pub struct Tracker {
     // `wasRiding`, which has its next move sent whole (D708).
     passengers: List<i32> = List<i32>()
     was_riding: bool = false
+    /// An item's or orb's air, name, whether that's shown and whether it's silent as they were
+    /// last sent, those that aren't their defaults, packed without their end,
+    /// `trackedDataValues`' (CAL-1128): what its maker had them as at first.
+    pub named: List<u8> = List<u8>()
+}
+
+// An item's or orb's data that changed since its tracker last sent it, as `send_changes` is
+// given it: its flags, its air, name, whether that's shown and whether it's silent, packed
+// (CAL-1128), its `NoGravity`, its frozen ticks, and its stack or value.
+struct Changed {
+    flags: i8? = none
+    named: List<u8> = List<u8>()
+    gravity: bool? = none
+    frozen: i32? = none
+    data: Tag? = none
 }
 
 impl Tracker {
@@ -335,13 +354,16 @@ impl Tracker {
         return t
     }
 
-    /// The tracker of a lightning bolt `e`, as evoker fangs' but seen 16 chunks off and never run
-    /// but to pair it, its interval `Integer.MAX_VALUE` (CAL-326).
+    /// The tracker of a lightning bolt `e`, as a thrown potion's with no values, but seen 16
+    /// chunks off and run on no count of ticks, its interval `Integer.MAX_VALUE`, which
+    /// `ChunkMap.addEntity` makes `UpdateInterval.NEVER` (CAL-326, CAL-1128): only where it needs
+    /// syncing, as it does as it's made, or its values changed. It sends its motion as it
+    /// changes, as `EntityType.LIGHTNING_BOLT` doesn't `dontTrackDeltas`.
     pub fn of_bolt(e: Body) -> Tracker {
         var t = Tracker.of_thrown(e, none)
         t.interval = 2147483647
+        t.never = true
         t.range = BOLT_TRACKING_RANGE
-        t.deltas = false
         return t
     }
 
@@ -495,23 +517,31 @@ impl Tracker {
     }
 
     /// `ServerEntity.sendChanges` for the item or orb `e`: what its players are sent this run, to
-    /// `out`, with its flags and its data where they changed (D435).
-    pub fn send_changes(mut self, e: mut Body, flags_changed: i8?, frozen_changed: i32?, data_changed: Tag?, out: mut List<Sent>) {
+    /// `out`, with its flags and its data where they changed (D435), and `named`, its air, name,
+    /// whether that's shown and whether it's silent, those that changed, packed without their end,
+    /// `EntityData.dirty_entries` (CAL-1128), which `named` is then, as it isn't its defaults, to
+    /// whoever comes to see it.
+    pub fn send_changes(mut self, e: mut Body, flags_changed: i8?, named: own (List<u8>, List<u8>), frozen_changed: i32?, data_changed: Tag?, out: mut List<Sent>) {
         let gravity_changed: bool? = if e.no_gravity != self.no_gravity { some(e.no_gravity) } else { none }
-        let dirty = flags_changed != none or gravity_changed != none or frozen_changed != none or data_changed != none
-        self.run(mut e, dirty, flags_changed, gravity_changed, frozen_changed, data_changed, 0.0f32, mut out)
+        let (named_changed, shown) = named
+        if not named_changed.is_empty() {
+            self.named = shown
+        }
+        let data = Changed { flags: flags_changed, named: named_changed, gravity: gravity_changed, frozen: frozen_changed, data: data_changed.copy() }
+        let dirty = data.flags != none or not data.named.is_empty() or data.gravity != none or data.frozen != none or data.data != none
+        self.run(mut e, dirty, data, 0.0f32, mut out)
     }
 
     /// `ServerEntity.sendChanges` for the living entity `e`, whose values changed if `dirty`, its
     /// head turned `y_head_rot`.
     pub fn send_living_changes(mut self, e: mut Body, dirty: bool, y_head_rot: f32, out: mut List<Sent>) {
-        self.run(mut e, dirty, none, none, none, none, y_head_rot, mut out)
+        self.run(mut e, dirty, Changed {}, y_head_rot, mut out)
     }
 
     /// `sendChanges` of a thrown potion, as of an arrow, `dirty` whether its values changed (D527);
     /// and of a cloud (D529).
     pub fn send_thrown_changes(mut self, e: mut Body, dirty: bool, out: mut List<Sent>) {
-        self.run(mut e, dirty, none, none, none, none, 0.0f32, mut out)
+        self.run(mut e, dirty, Changed {}, 0.0f32, mut out)
     }
 
     /// `ServerEntity.sendChanges` for the minecart `e` where it moves as `NewMinecartBehavior` has
@@ -522,7 +552,7 @@ impl Tracker {
     /// what was last sent. Whether its steps went.
     pub fn send_new_cart_changes(mut self, e: mut Body, dirty: bool, steps: own List<CartStep>, out: mut List<Sent>) -> bool {
         if e.vehicle != none {
-            self.run(mut e, dirty, none, none, none, none, 0.0f32, mut out)
+            self.run(mut e, dirty, Changed {}, 0.0f32, mut out)
             return false
         }
         if e.passengers != self.passengers {
@@ -539,7 +569,7 @@ impl Tracker {
             let y_rot = pack_degrees(e.y_rot)
             let x_rot = pack_degrees(e.x_rot)
             let turned = (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1
-            self.send_dirty(dirty, none, none, none, none, mut out)
+            self.send_dirty(dirty, Changed {}, mut out)
             if steps.is_empty() {
                 let (mx, my, mz) = (e.vx - self.sent_vx, e.vy - self.sent_vy, e.vz - self.sent_vz)
                 let diff = mx * mx + my * my + mz * mz
@@ -569,15 +599,20 @@ impl Tracker {
 
     /// `ServerEntity.sendChanges` for the arrow `e`, whose values changed if `dirty` (CAL-159).
     pub fn send_arrow_changes(mut self, e: mut Body, dirty: bool, out: mut List<Sent>) {
-        self.run(mut e, dirty, none, none, none, none, 0.0f32, mut out)
+        self.run(mut e, dirty, Changed {}, 0.0f32, mut out)
     }
 
-    fn run(mut self, e: mut Body, dirty: bool, flags_changed: i8?, gravity_changed: bool?, frozen_changed: i32?, data_changed: Tag?, y_head_rot: f32, out: mut List<Sent>) {
-        // What rides it, where that changed, first (D708).
+    /// What rides `e`, where that changed since it was last sent, as `sendChanges` sends it
+    /// first (D708), before a frame's map (CAL-1128).
+    pub fn send_passengers(mut self, e: Body, out: mut List<Sent>) {
         if e.passengers != self.passengers {
             out.push(Sent.Passengers(e.passengers.copy()))
             self.passengers = e.passengers.copy()
         }
+    }
+
+    fn run(mut self, e: mut Body, dirty: bool, data: Changed, y_head_rot: f32, out: mut List<Sent>) {
+        self.send_passengers(e, mut out)
         // A living entity's `updateTracking`: the steps it has moved by what clients predicted of
         // its moves since, its own as a player's, pistons', shulker box lids' and shulkers', where
         // that's more than 1.0E-5F long squared, `applyPredictedMovement`, which is then forgotten
@@ -620,7 +655,7 @@ impl Tracker {
             self.base_x = e.x
             self.base_y = e.y
             self.base_z = e.z
-            self.send_dirty(dirty, flags_changed, gravity_changed, frozen_changed, data_changed, mut out)
+            self.send_dirty(dirty, data, mut out)
             self.was_riding = true
             self.send_head(y_head_rot, mut out)
             e.needs_sync = false
@@ -701,7 +736,7 @@ impl Tracker {
             for m in moved {
                 out.push(m.copy())
             }
-            self.send_dirty(dirty, flags_changed, gravity_changed, frozen_changed, data_changed, mut out)
+            self.send_dirty(dirty, data, mut out)
             if has_position {
                 self.base_x = e.x
                 self.base_y = e.y
@@ -726,23 +761,24 @@ impl Tracker {
 
     // `sendDirtyEntityData`: a living entity's, an arrow's and a thrown potion's values that
     // changed, for the caller to pack, else an item's or orb's data where it changed.
-    fn send_dirty(mut self, dirty: bool, flags_changed: i8?, gravity_changed: bool?, frozen_changed: i32?, data_changed: Tag?, out: mut List<Sent>) {
+    fn send_dirty(mut self, dirty: bool, changed: Changed, out: mut List<Sent>) {
         if self.living or self.arrow or self.thrown {
             out.push(Sent.Dirty)
         } else if dirty {
-            if let data = data_changed {
+            if let data = changed.data {
                 self.data = data.copy()
             }
-            if let flags = flags_changed {
+            if let flags = changed.flags {
                 self.flags = flags
             }
-            if let frozen = frozen_changed {
+            if let frozen = changed.frozen {
                 self.frozen = frozen
             }
-            if let floating = gravity_changed {
+            if let floating = changed.gravity {
+                self.floating = floating
                 self.no_gravity = floating
             }
-            out.push(Sent.Data(flags_changed, gravity_changed, frozen_changed, data_changed.copy()))
+            out.push(Sent.Data(changed.flags, changed.named.copy(), changed.gravity, changed.frozen, changed.data.copy()))
         }
     }
 
