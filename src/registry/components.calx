@@ -13,7 +13,7 @@ import nbt.tag.{Accounter, FLIGHT, Tag, copied_map, flight_duration, read_any}
 import protocol.wire.{DecodeError, Reader}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codec.{Codec, Codecs, Dispatched, Field, FloatRange, HolderCodec, HolderKind, IntRange, Kinds, Many, MapOf, Need, Read, Refs, Then, same}
-import registry.codecs.{bool_codec, by_name, def, f32_codec, f64_codec, field, i32_codec, i64_codec, id, inline, int_interval, int_tag, item_stack_template, non_negative_int, not_air, opt, positive_float, positive_int, profile, read_compound_tag, registry_codec, req, rgb_int, sound, string, string_within, style_record, text, text_raw, uuid, vec3i}
+import registry.codecs.{bool_codec, by_name, def, f32_codec, f64_codec, field, fixed_floats, i32_codec, i64_codec, id, inline, int_interval, int_tag, item_stack_template, non_negative_int, not_air, opt, particle, positive_float, positive_int, profile, read_compound_tag, registry_codec, req, rgb_int, sound, string, string_within, style_record, text, text_raw, uuid, vec3i}
 import registry.predicates.{block, holder_set, item, predicate_types, snbt_compound}
 import registry.registries.{Registries}
 import registry.songs.{JukeboxSong, Songs}
@@ -355,6 +355,18 @@ impl ItemCodecs {
     pub fn entity_field_error(self, key: str, t: Tag) -> String? {
         let at = self.codecs.find("entity field {key}") else return none
         return self.parsed_reporting(at, t).1
+    }
+
+    /// The message of the error the codec an entity of the type `type_id` reads its own field
+    /// `key` with reads `t` with, the type's own where `type_fields` names one for it, else the
+    /// field's; none where it reads whole or there's no such codec (CAL-963).
+    pub fn own_field_error(self, type_id: String, key: str, t: Tag) -> String? {
+        var at = self.codecs.find("entity field {type_id} {key}")
+        if at == none {
+            at = self.codecs.find("entity field {key}")
+        }
+        let found = at else return none
+        return self.parsed_reporting(found, t).1
     }
 
     /// The message of the error the codec a block entity reads its field `key` with reads `t`
@@ -1895,6 +1907,107 @@ fn entity_fields(c: mut Codecs) {
     let knot = vec3i(mut c)
     entity_field(mut c, "leash", Codec.Xor(holder, knot))
     player_fields(mut c)
+    type_fields(mut c)
+}
+
+// The codecs each entity type's own reader reads these fields of its with (CAL-963), named
+// `entity field <key>`, or `entity field <type> <key>` where another type's field of that key is
+// another's, for `own_field_error`:
+// - an area effect cloud's `custom_particle`, `ParticleTypes.CODEC`; an experience orb's `Count`,
+//   `POSITIVE_INT`; a falling block's `TileEntityData`, `CompoundTag.CODEC`;
+// - a display's `transformation`, `Transformation.EXTENDED_CODEC`, `billboard`, `brightness`,
+//   `Brightness.CODEC`, an item display's `item_display` and a text display's `alignment`;
+// - an interaction's `attack` and `interaction`, `PlayerAction.CODEC`;
+// - an armor stand's `Pose`, `ArmorStandPose.CODEC`, a mannequin's `hidden_layers`, `main_hand`
+//   and `pose`, `Mannequin.POSE_CODEC`, and a cushion's `color`, `DyeColor.CODEC`;
+// - a villager's and a zombie villager's `VillagerData`, `Gossips` and `Offers`, and a fox's
+//   `Trusted`, `EntityReference.codec().listOf()`;
+// - a warden's `anger`, `AngerManagement.codec`, whose suspects are lenient;
+// - the enums `StringRepresentable.fromEnum` reads: an armadillo's `state`, a copper golem's
+//   `weather_state`, a panda's genes, a mooshroom's, a fox's and a salmon's variants.
+fn type_fields(c: mut Codecs) {
+    let particles = particle(mut c)
+    c.name(String("entity field custom_particle"), particles)
+    let positive = positive_int(mut c)
+    c.name(String("entity field Count"), positive)
+    entity_field(mut c, "TileEntityData", Codec.Custom(read_compound_tag))
+    // `Transformation.CODEC`: its translation and scale, `VECTOR3F`, and its rotations,
+    // `QUATERNIONF`, four floats or an angle and an axis, `withAlternative`; else 16 floats,
+    // `MATRIX4F`.
+    let three = fixed_floats(mut c, 3)
+    let four = fixed_floats(mut c, 4)
+    let axis_fields: List<Field> = [req("angle", f32_codec(mut c)), req("axis", three)]
+    let axis = c.add(Codec.Record(axis_fields))
+    let rotation = c.add(Codec.Either(four, axis))
+    let parts: List<Field> = [req("translation", three), req("left_rotation", rotation), req("scale", three), req("right_rotation", rotation)]
+    let decomposed = c.add(Codec.Record(parts))
+    let matrix = fixed_floats(mut c, 16)
+    entity_field(mut c, "transformation", Codec.Either(decomposed, matrix))
+    entity_field(mut c, "billboard", Codec.Names(["fixed", "vertical", "horizontal", "center"]))
+    let light = int_within(mut c, 0, 15)
+    let light_fields: List<Field> = [req("block", light), req("sky", light)]
+    entity_field(mut c, "brightness", Codec.Record(light_fields))
+    entity_field(mut c, "item_display", Codec.Names(["none", "thirdperson_lefthand", "thirdperson_righthand", "firstperson_lefthand", "firstperson_righthand", "head", "gui", "ground", "fixed", "on_shelf"]))
+    entity_field(mut c, "alignment", Codec.Names(["center", "left", "right"]))
+    let action_fields: List<Field> = [req("player", uuid(mut c)), req("timestamp", i64_codec(mut c))]
+    let action = c.add(Codec.Record(action_fields))
+    c.name(String("entity field attack"), action)
+    c.name(String("entity field interaction"), action)
+    // `Rotations.CODEC`, three floats, each pose's part `optionalFieldOf` with its default.
+    var pose_fields = List<Field>()
+    for part in ["Head", "Body", "LeftArm", "RightArm", "LeftLeg", "RightLeg"] {
+        pose_fields.push(opt(String(part), three))
+    }
+    entity_field(mut c, "Pose", Codec.Record(pose_fields))
+    let layers = c.add(Codec.Names(["cape", "jacket", "left_sleeve", "right_sleeve", "left_pants_leg", "right_pants_leg", "hat"]))
+    entity_field(mut c, "hidden_layers", Codec.ListOf(Many { of: layers }))
+    entity_field(mut c, "main_hand", Codec.Names(["left", "right"]))
+    let poses = c.add(Codec.Names(["standing", "fall_flying", "sleeping", "swimming", "spin_attack", "crouching", "long_jumping", "dying", "croaking", "using_tongue", "sitting", "roaring", "sniffing", "emerging", "digging", "sliding", "shooting", "inhaling"]))
+    entity_field(mut c, "pose", Codec.Then(Then { of: poses, then: mannequin_pose, with: Tag.End }))
+    let colors = dye_color(mut c)
+    c.name(String("entity field minecraft:cushion color"), colors)
+    // `VillagerData.CODEC`: its type and profession by name, each the default where it isn't
+    // there or doesn't read, `orElseGet`, and its level, `optionalAlwaysPresentFieldOf`.
+    let data_fields: List<Field> = [
+        Field { name: String("type"), of: by_name(mut c, String("minecraft:villager_type")), need: Need.Lenient(Tag.Str(String("minecraft:plains"))) },
+        Field { name: String("profession"), of: by_name(mut c, String("minecraft:villager_profession")), need: Need.Lenient(Tag.Str(String("minecraft:none"))) },
+        Field { name: String("level"), of: i32_codec(mut c), need: Need.Always(Tag.Int(1)) },
+    ]
+    entity_field(mut c, "VillagerData", Codec.Record(data_fields))
+    // `GossipContainer.CODEC`: each gossip's target, kind and value, `GossipEntry.CODEC`.
+    let kinds = c.add(Codec.Names(["major_negative", "minor_negative", "minor_positive", "major_positive", "trading"]))
+    let gossip_fields: List<Field> = [req("Target", uuid(mut c)), req("Type", kinds), req("Value", positive)]
+    let gossip = c.add(Codec.Record(gossip_fields))
+    entity_field(mut c, "Gossips", Codec.ListOf(Many { of: gossip }))
+    let offers = merchant_offers(mut c)
+    c.name(String("entity field Offers"), offers)
+    let trusted = uuid(mut c)
+    entity_field(mut c, "Trusted", Codec.ListOf(Many { of: trusted }))
+    let suspects = c.add(Codec.Custom(read_compound_tag))
+    let anger_fields: List<Field> = [Field { name: String("suspects"), of: c.add(Codec.ListOf(Many { of: suspects })), need: Need.Lenient(Tag.List(List<Tag>())) }]
+    entity_field(mut c, "minecraft:warden anger", Codec.Record(anger_fields))
+    entity_field(mut c, "minecraft:armadillo state", Codec.Names(["idle", "rolling", "scared", "unrolling"]))
+    entity_field(mut c, "weather_state", Codec.Names(["unaffected", "exposed", "weathered", "oxidized"]))
+    let genes = c.add(Codec.Names(["normal", "lazy", "worried", "playful", "brown", "weak", "aggressive"]))
+    c.name(String("entity field MainGene"), genes)
+    c.name(String("entity field HiddenGene"), genes)
+    entity_field(mut c, "minecraft:mooshroom Type", Codec.Names(["red", "brown"]))
+    entity_field(mut c, "minecraft:fox Type", Codec.Names(["red", "snow"]))
+    entity_field(mut c, "minecraft:salmon type", Codec.Names(["small", "medium", "large"]))
+}
+
+// `Mannequin.POSE_CODEC`'s `validate`: a pose a mannequin can take, standing, crouching,
+// swimming, flying or sleeping, else `Invalid pose: <name>`.
+fn mannequin_pose(_c: Codecs, value: Tag, _with: Tag) -> Read {
+    if let Tag.Str(name) = value {
+        for pose in ["standing", "crouching", "swimming", "fall_flying", "sleeping"] {
+            if name == pose {
+                return Read.ok(value.copy())
+            }
+        }
+        return Read.bad("Invalid pose: {name}")
+    }
+    return Read.ok(value.copy())
 }
 
 // The codecs a player's load reads their own fields with, `Player.readAdditionalSaveData`'s and

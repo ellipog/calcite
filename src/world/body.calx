@@ -2028,7 +2028,8 @@ fn floats(tag: JavaHashMap<String, Tag>, key: str) -> List<f32>? {
 /// The messages of the errors the codecs an entity's load reads its fields with give, by the
 /// field's key, from the caller's registries, for the fields the problems below can't work out
 /// alone (CAL-830): a name, custom data, effects, attributes, a brain, equipment, a locator bar
-/// icon, drop chances, a leash, and a player's own; and, by the list's key and the element's
+/// icon, drop chances, a leash, a player's own, and each type's own (CAL-963), as
+/// `world.entity_errors` reads them; and, by the list's key and the element's
 /// index, the elements of a list read with a codec, `listOrEmpty`'s, such as a player's
 /// `Inventory`. Where `read` is false the codecs weren't there, and a field they'd read is
 /// checked only as far as it can be without them.
@@ -2165,11 +2166,7 @@ pub fn entity_base_problems(tag: JavaHashMap<String, Tag>, errors: FieldErrors) 
             other => out.push(decode_problem(tag, "Tags", "Not a list: {other.to_snbt()}")),
         }
     }
-    if tag.contains("Team") {
-        if let Tag.Str(_) = tag["Team"] {} else {
-            out.push("Expected field 'Team' to contain value of type STRING, but got {tag["Team"].type_name()}")
-        }
-    }
+    string_problem(mut out, tag, "Team")
     return out
 }
 
@@ -2221,16 +2218,7 @@ pub fn mob_base_problems(tag: JavaHashMap<String, Tag>, errors: FieldErrors) -> 
         ints_problem(mut out, tag, "home_pos", 3)
     }
     number_problem(mut out, tag, "LeftHanded")
-    if tag.contains("DeathLootTable") {
-        match tag["DeathLootTable"] {
-            Tag.Str(s) => {
-                if let err(e) = Identifier.read_codec(s.copy()) {
-                    out.push(decode_problem(tag, "DeathLootTable", e))
-                }
-            },
-            _ => out.push(decode_problem(tag, "DeathLootTable", String("Not a string"))),
-        }
-    }
+    _ = id_problem(mut out, tag, "DeathLootTable")
     for key in ["DeathLootTableSeed", "NoAI"] {
         number_problem(mut out, tag, key)
     }
@@ -2287,7 +2275,7 @@ pub fn among(type_id: String, types: List<str>) -> bool {
 ///   `AbstractHurtingProjectile`'s getter;
 /// - `BlockAttachedEntity`'s `block_pos`, `BlockPos.CODEC`;
 /// - `AbstractMinecart`'s block shown, `BlockState.CODEC`, and getters.
-/// The codecs' messages are the caller's, in `errors`. Not yet each class's own.
+/// The codecs' messages are the caller's, in `errors`. Each class's own are `own_problems`'.
 pub fn family_problems(type_id: String, tag: JavaHashMap<String, Tag>, errors: FieldErrors) -> List<String> {
     var out = List<String>()
     if among(type_id.copy(), AGEABLE_TYPES.to_list()) and not among(type_id.copy(), NO_BABY_TYPES.to_list()) {
@@ -2327,10 +2315,8 @@ pub fn family_problems(type_id: String, tag: JavaHashMap<String, Tag>, errors: F
         for key in ["shake", "inGround", "damage"] {
             number_problem(mut out, tag, key)
         }
-        // `Pickup.LEGACY_CODEC`, `Codec.BYTE`: what isn't a number fails to decode.
-        if tag.contains("pickup") and tag["pickup"].number_double() == none {
-            out.push(decode_problem(tag, "pickup", String("Not a number")))
-        }
+        // `Pickup.LEGACY_CODEC`, `Codec.BYTE`.
+        number_codec_problem(mut out, tag, "pickup")
         number_problem(mut out, tag, "crit")
         number_problem(mut out, tag, "PierceLevel")
         for key in ["SoundEvent", "item", "weapon"] {
@@ -2356,65 +2342,171 @@ pub fn family_problems(type_id: String, tag: JavaHashMap<String, Tag>, errors: F
 }
 
 
+/// What an entity's load reports reading `tag`, the saved data of an entity of the type `type_id`,
+/// in the order vanilla's readers read it (CAL-830, CAL-963): `Entity.load`'s own fields; what
+/// its type's readers read before calling their superclasses'; where it's `living`,
+/// `LivingEntity`'s, then `Mob`'s, which an armor stand and a mannequin, living but no mobs,
+/// haven't; the families' between them and its type's; then what its readers read after, each
+/// class's after its superclass's. The codecs' messages are the caller's, in `errors`. The
+/// same problem twice is the caller's to keep once, as its collector keeps it.
+pub fn load_problems(type_id: String, tag: JavaHashMap<String, Tag>, errors: FieldErrors, living: bool) -> List<String> {
+    var out = entity_base_problems(tag, errors.copy())
+    out.extend(own_problems(type_id.copy(), tag, errors.copy(), true))
+    if living {
+        out.extend(living_base_problems(tag, errors.copy()))
+        if type_id != "minecraft:armor_stand" and type_id != "minecraft:mannequin" {
+            out.extend(mob_base_problems(tag, errors.copy()))
+        }
+    }
+    out.extend(family_problems(type_id.copy(), tag, errors.copy()))
+    out.extend(own_problems(type_id, tag, errors, false))
+    return out
+}
+
 /// What each type's own readers report reading `tag`, those of the classes between `Entity` and
 /// its type's that `family_problems` doesn't read, its type's own among them (CAL-963): `first`,
 /// what each reads before it calls its superclass's reader, the type's own class first, which
 /// comes before `LivingEntity`'s, as a llama's `Strength`, a cube mob's `Size` and a turtle's
 /// `home_pos` do; else what each reads after, its base first, after `family_problems`'. Each
-/// getter's field that isn't a number, `UnexpectedNonNumberProblem`; a `BlockPos.CODEC` or a
-/// `UUIDUtil.CODEC` that doesn't read; and the item stacks, block states, texts, potions, stew
-/// effects, profiles and sound variants it reads with
-/// a codec, and lists of slotted stacks, with the messages the caller's codecs give in `errors`.
-/// The fields read with other codecs, variants, colours, poses and the like, aren't yet.
+/// step of `own_steps` reports as its kind says there, the codecs' messages the caller's, in
+/// `errors`.
 pub fn own_problems(type_id: String, tag: JavaHashMap<String, Tag>, errors: FieldErrors, first: bool) -> List<String> {
     var out = List<String>()
     for (kind, key) in own_steps(type_id, first) {
         if kind == 0 {
             number_problem(mut out, tag, key)
         } else if kind == 1 {
-            if tag.contains(key) {
-                if let Tag.Str(_) = tag[key] {} else {
-                    out.push("Expected field '{key}' to contain value of type STRING, but got {tag[key].type_name()}")
-                }
-            }
+            string_problem(mut out, tag, key)
         } else if kind == 2 {
             ints_problem(mut out, tag, key, 3)
         } else if kind == 3 {
             ints_problem(mut out, tag, key, 4)
         } else if kind == 4 {
             errors.report(mut out, tag, key)
-        } else {
+        } else if kind == 5 {
             errors.report_list(mut out, tag, key)
+        } else if kind == 6 {
+            number_codec_problem(mut out, tag, key)
+        } else if kind == 7 {
+            anger_problems(mut out, tag)
+        } else if kind == 8 {
+            chest_problems(mut out, tag, errors)
+        } else if kind == 9 {
+            // `ZombieVillager`'s, read only while it's converting, as its time is other than -1.
+            if int_or(tag, "ConversionTime", -1) != -1 {
+                ints_problem(mut out, tag, key, 4)
+            }
+        } else {
+            command_problems(mut out, tag, errors)
         }
     }
     return out
 }
 
-/// The fields `own_problems` reads of the type `type_id`, `first` or after, each with what reads
-/// it: 0 a number, 1 a string, 2 `BlockPos.CODEC`, 3 `UUIDUtil.CODEC`, 4 a codec whose message the
-/// caller gives, 5 a list of one (CAL-963). Made from 26.3's decompiled `readAdditionalSaveData`s
-/// and each type's class chain.
+// `NeutralMob.readPersistentAngerSaveData`'s problems (CAL-963): when its anger ends, `getLong`;
+// where that isn't a number, or isn't there, how long it's angry, `getInt`; then whom it's angry
+// at, `EntityReference.read`'s `UUIDUtil.CODEC`, read on a server's level.
+fn anger_problems(out: mut List<String>, tag: JavaHashMap<String, Tag>) {
+    number_problem(mut out, tag, "anger_end_time")
+    if number(tag, "anger_end_time") == none {
+        number_problem(mut out, tag, "AngerTime")
+    }
+    ints_problem(mut out, tag, "angry_at", 4)
+}
+
+// `ContainerEntity.readChestVehicleSaveData`'s problems (CAL-963): its loot table,
+// `LootTable.KEY_CODEC`, an ID; its seed, `getLongOr`; and, where no loot table read, its
+// `Items`, `ContainerHelper.loadAllItems`'s `listOrEmpty` of `ItemStackWithSlot.CODEC`.
+fn chest_problems(out: mut List<String>, tag: JavaHashMap<String, Tag>, errors: FieldErrors) {
+    let table = id_problem(mut out, tag, "LootTable")
+    number_problem(mut out, tag, "LootTableSeed")
+    if not table {
+        errors.report_list(mut out, tag, "Items")
+    }
+}
+
+// `BaseCommandBlock.load`'s problems, a command block minecart's (CAL-963): its command,
+// `getStringOr`, its count, its name, `parseCustomNameSafe`, again after `Entity.load`'s, its last
+// output's where it tracks it, `TrackOutput`, true where that doesn't read, and when it last ran
+// where it keeps that, `UpdateLastExecution`, the same. The names' messages are the caller's.
+fn command_problems(out: mut List<String>, tag: JavaHashMap<String, Tag>, errors: FieldErrors) {
+    string_problem(mut out, tag, "Command")
+    number_problem(mut out, tag, "SuccessCount")
+    errors.report(mut out, tag, "CustomName")
+    number_problem(mut out, tag, "TrackOutput")
+    if flag_or(tag, "TrackOutput", true) {
+        errors.report(mut out, tag, "LastOutput")
+    }
+    number_problem(mut out, tag, "UpdateLastExecution")
+    if flag_or(tag, "UpdateLastExecution", true) {
+        number_problem(mut out, tag, "LastExecution")
+    }
+}
+
+/// The fields `own_problems` reads of the type `type_id`, `first` or after, each with the kind of
+/// what reads it (CAL-963):
+/// - 0 a getter, `getIntOr` and the like, and 1 `getString`;
+/// - 2 `BlockPos.CODEC`, and 3 `UUIDUtil.CODEC`, as `EntityReference.read` reads it too;
+/// - 4 a codec whose message the caller gives, and 5 a list of one, `list` or `listOrEmpty`;
+/// - 6 a codec of a number, `Codec.BYTE` or `Codec.INT` mapped, as a direction's, a colour's or a
+///   variant's legacy ID;
+/// - 7 `NeutralMob`'s anger, 8 a `ContainerEntity`'s loot table and items, 9 a UUID read only
+///   while the zombie villager converts, and 10 `BaseCommandBlock.load`.
+/// Made from 26.3's decompiled `readAdditionalSaveData`s and each type's class chain.
 pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
+    if first and type_id == "minecraft:acacia_boat" {
+        return [(4, "leash")]
+    }
+    if first and type_id == "minecraft:acacia_chest_boat" {
+        return [(4, "leash")]
+    }
+    if not first and type_id == "minecraft:acacia_chest_boat" {
+        return [(8, "LootTable")]
+    }
     if not first and type_id == "minecraft:allay" {
-        return [(0, "DuplicationCooldown")]
+        return [(5, "Inventory"), (4, "listener"), (0, "DuplicationCooldown")]
     }
     if first and type_id == "minecraft:area_effect_cloud" {
-        return [(0, "Age"), (0, "Duration"), (0, "WaitTime"), (0, "ReapplicationDelay"), (0, "DurationOnUse"), (0, "RadiusOnUse"), (0, "RadiusPerTick"), (0, "Radius"), (4, "potion_contents"), (0, "potion_duration_scale")]
+        return [(0, "Age"), (0, "Duration"), (0, "WaitTime"), (0, "ReapplicationDelay"), (0, "DurationOnUse"), (0, "RadiusOnUse"), (0, "RadiusPerTick"), (0, "Radius"), (3, "Owner"), (4, "custom_particle"), (4, "potion_contents"), (0, "potion_duration_scale")]
     }
     if not first and type_id == "minecraft:armadillo" {
-        return [(0, "scute_time")]
+        return [(4, "state"), (0, "scute_time")]
     }
     if not first and type_id == "minecraft:armor_stand" {
-        return [(0, "Invisible"), (0, "Small"), (0, "ShowArms"), (0, "DisabledSlots"), (0, "NoBasePlate"), (0, "Marker")]
+        return [(0, "Invisible"), (0, "Small"), (0, "ShowArms"), (0, "DisabledSlots"), (0, "NoBasePlate"), (0, "Marker"), (4, "Pose")]
     }
     if not first and type_id == "minecraft:axolotl" {
-        return [(0, "FromBucket")]
+        return [(6, "Variant"), (0, "FromBucket")]
+    }
+    if first and type_id == "minecraft:bamboo_chest_raft" {
+        return [(4, "leash")]
+    }
+    if not first and type_id == "minecraft:bamboo_chest_raft" {
+        return [(8, "LootTable")]
+    }
+    if first and type_id == "minecraft:bamboo_raft" {
+        return [(4, "leash")]
     }
     if not first and type_id == "minecraft:bat" {
         return [(0, "BatFlags")]
     }
     if not first and type_id == "minecraft:bee" {
-        return [(0, "HasNectar"), (0, "HasStung"), (0, "TicksSincePollination"), (0, "CannotEnterHiveTicks"), (0, "CropsGrownSincePollination"), (2, "hive_pos"), (2, "flower_pos")]
+        return [(0, "HasNectar"), (0, "HasStung"), (0, "TicksSincePollination"), (0, "CannotEnterHiveTicks"), (0, "CropsGrownSincePollination"), (2, "hive_pos"), (2, "flower_pos"), (7, "anger_end_time")]
+    }
+    if first and type_id == "minecraft:birch_boat" {
+        return [(4, "leash")]
+    }
+    if first and type_id == "minecraft:birch_chest_boat" {
+        return [(4, "leash")]
+    }
+    if not first and type_id == "minecraft:birch_chest_boat" {
+        return [(8, "LootTable")]
+    }
+    if first and type_id == "minecraft:block_display" {
+        return [(4, "transformation"), (0, "interpolation_duration"), (0, "start_interpolation"), (0, "teleport_duration"), (4, "billboard"), (0, "view_range"), (0, "shadow_radius"), (0, "shadow_strength"), (0, "width"), (0, "height"), (0, "glow_color_override"), (4, "brightness")]
+    }
+    if not first and type_id == "minecraft:block_display" {
+        return [(4, "block_state")]
     }
     if not first and type_id == "minecraft:bogged" {
         return [(0, "sheared")]
@@ -2426,19 +2518,34 @@ pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
         return [(0, "LastPoseTick")]
     }
     if not first and type_id == "minecraft:cat" {
-        return [(4, "sound_variant")]
+        return [(4, "variant"), (4, "sound_variant"), (6, "CollarColor")]
+    }
+    if first and type_id == "minecraft:cherry_boat" {
+        return [(4, "leash")]
+    }
+    if first and type_id == "minecraft:cherry_chest_boat" {
+        return [(4, "leash")]
+    }
+    if not first and type_id == "minecraft:cherry_chest_boat" {
+        return [(8, "LootTable")]
+    }
+    if not first and type_id == "minecraft:chest_minecart" {
+        return [(8, "LootTable")]
     }
     if not first and type_id == "minecraft:chicken" {
-        return [(0, "IsChickenJockey"), (0, "EggLayTime"), (4, "sound_variant")]
+        return [(0, "IsChickenJockey"), (0, "EggLayTime"), (4, "variant"), (4, "sound_variant")]
     }
     if not first and type_id == "minecraft:cod" {
         return [(0, "FromBucket")]
     }
     if not first and type_id == "minecraft:copper_golem" {
-        return [(0, "next_weather_age")]
+        return [(0, "next_weather_age"), (4, "weather_state")]
+    }
+    if not first and type_id == "minecraft:command_block_minecart" {
+        return [(10, "Command")]
     }
     if not first and type_id == "minecraft:cow" {
-        return [(4, "sound_variant")]
+        return [(4, "variant"), (4, "sound_variant")]
     }
     if not first and type_id == "minecraft:creaking" {
         return [(2, "home_pos")]
@@ -2446,14 +2553,26 @@ pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
     if not first and type_id == "minecraft:creeper" {
         return [(0, "powered"), (0, "Fuse"), (0, "ExplosionRadius"), (0, "ignited")]
     }
+    if not first and type_id == "minecraft:cushion" {
+        return [(4, "color")]
+    }
+    if first and type_id == "minecraft:dark_oak_boat" {
+        return [(4, "leash")]
+    }
+    if first and type_id == "minecraft:dark_oak_chest_boat" {
+        return [(4, "leash")]
+    }
+    if not first and type_id == "minecraft:dark_oak_chest_boat" {
+        return [(8, "LootTable")]
+    }
     if not first and type_id == "minecraft:dolphin" {
         return [(0, "GotFish"), (0, "Moistness")]
     }
     if not first and type_id == "minecraft:drowned" {
-        return [(0, "IsBaby"), (0, "CanBreakDoors")]
+        return [(0, "IsBaby"), (0, "CanBreakDoors"), (0, "InWaterTime"), (0, "DrownedConversionTime")]
     }
     if not first and type_id == "minecraft:enderman" {
-        return [(4, "carriedBlockState")]
+        return [(4, "carriedBlockState"), (7, "anger_end_time")]
     }
     if not first and type_id == "minecraft:endermite" {
         return [(0, "Lifetime")]
@@ -2468,16 +2587,16 @@ pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
         return [(2, "patrol_target"), (0, "PatrolLeader"), (0, "Patrolling"), (0, "Wave"), (0, "CanJoinRaid"), (0, "RaidId"), (0, "SpellTicks")]
     }
     if first and type_id == "minecraft:evoker_fangs" {
-        return [(0, "Warmup")]
+        return [(0, "Warmup"), (3, "Owner")]
     }
     if first and type_id == "minecraft:experience_orb" {
-        return [(0, "Health"), (0, "Age"), (0, "Value")]
+        return [(0, "Health"), (0, "Age"), (0, "Value"), (4, "Count")]
     }
     if first and type_id == "minecraft:eye_of_ender" {
         return [(4, "Item")]
     }
     if first and type_id == "minecraft:falling_block" {
-        return [(4, "BlockState"), (0, "Time"), (0, "HurtEntities"), (0, "FallHurtAmount"), (0, "FallHurtMax"), (0, "DropItem"), (0, "CancelDrop")]
+        return [(4, "BlockState"), (0, "Time"), (0, "HurtEntities"), (0, "FallHurtAmount"), (0, "FallHurtMax"), (0, "DropItem"), (4, "TileEntityData"), (0, "CancelDrop")]
     }
     if not first and type_id == "minecraft:fireball" {
         return [(4, "Item"), (0, "ExplosionPower")]
@@ -2486,7 +2605,10 @@ pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
         return [(0, "Life"), (0, "LifeTime"), (4, "FireworksItem"), (0, "ShotAtAngle")]
     }
     if not first and type_id == "minecraft:fox" {
-        return [(0, "Sleeping"), (0, "Sitting"), (0, "Crouching")]
+        return [(4, "Trusted"), (0, "Sleeping"), (4, "Type"), (0, "Sitting"), (0, "Crouching")]
+    }
+    if not first and type_id == "minecraft:frog" {
+        return [(4, "variant")]
     }
     if not first and type_id == "minecraft:furnace_minecart" {
         return [(0, "PushX"), (0, "PushZ"), (0, "Fuel")]
@@ -2494,8 +2616,11 @@ pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
     if not first and type_id == "minecraft:ghast" {
         return [(0, "ExplosionPower")]
     }
+    if not first and type_id == "minecraft:happy_ghast" {
+        return [(0, "still_timeout")]
+    }
     if not first and type_id == "minecraft:glow_item_frame" {
-        return [(4, "Item"), (0, "ItemRotation"), (0, "ItemDropChance"), (0, "Invisible"), (0, "Fixed")]
+        return [(4, "Item"), (0, "ItemRotation"), (0, "ItemDropChance"), (6, "Facing"), (0, "Invisible"), (0, "Fixed")]
     }
     if not first and type_id == "minecraft:glow_squid" {
         return [(0, "DarkTicksRemaining")]
@@ -2507,31 +2632,49 @@ pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
         return [(0, "IsImmuneToZombification"), (0, "TimeInOverworld"), (0, "CannotBeHunted")]
     }
     if not first and type_id == "minecraft:hopper_minecart" {
-        return [(0, "Enabled")]
+        return [(8, "LootTable"), (0, "Enabled")]
     }
     if not first and type_id == "minecraft:horse" {
         return [(0, "Variant")]
     }
     if not first and type_id == "minecraft:husk" {
-        return [(0, "IsBaby"), (0, "CanBreakDoors")]
+        return [(0, "IsBaby"), (0, "CanBreakDoors"), (0, "InWaterTime"), (0, "DrownedConversionTime")]
     }
     if not first and type_id == "minecraft:illusioner" {
         return [(2, "patrol_target"), (0, "PatrolLeader"), (0, "Patrolling"), (0, "Wave"), (0, "CanJoinRaid"), (0, "RaidId"), (0, "SpellTicks")]
     }
     if first and type_id == "minecraft:interaction" {
-        return [(0, "width"), (0, "height"), (0, "response")]
+        return [(0, "width"), (0, "height"), (4, "attack"), (4, "interaction"), (0, "response")]
     }
     if not first and type_id == "minecraft:iron_golem" {
-        return [(0, "PlayerCreated")]
+        return [(0, "PlayerCreated"), (7, "anger_end_time")]
     }
     if first and type_id == "minecraft:item" {
-        return [(0, "Health"), (0, "Age"), (0, "PickupDelay"), (3, "Owner"), (4, "Item")]
+        return [(0, "Health"), (0, "Age"), (0, "PickupDelay"), (3, "Owner"), (3, "Thrower"), (4, "Item")]
+    }
+    if first and type_id == "minecraft:item_display" {
+        return [(4, "transformation"), (0, "interpolation_duration"), (0, "start_interpolation"), (0, "teleport_duration"), (4, "billboard"), (0, "view_range"), (0, "shadow_radius"), (0, "shadow_strength"), (0, "width"), (0, "height"), (0, "glow_color_override"), (4, "brightness")]
+    }
+    if not first and type_id == "minecraft:item_display" {
+        return [(4, "item"), (4, "item_display")]
     }
     if not first and type_id == "minecraft:item_frame" {
-        return [(4, "Item"), (0, "ItemRotation"), (0, "ItemDropChance"), (0, "Invisible"), (0, "Fixed")]
+        return [(4, "Item"), (0, "ItemRotation"), (0, "ItemDropChance"), (6, "Facing"), (0, "Invisible"), (0, "Fixed")]
+    }
+    if first and type_id == "minecraft:jungle_boat" {
+        return [(4, "leash")]
+    }
+    if first and type_id == "minecraft:jungle_chest_boat" {
+        return [(4, "leash")]
+    }
+    if not first and type_id == "minecraft:jungle_chest_boat" {
+        return [(8, "LootTable")]
     }
     if first and type_id == "minecraft:llama" {
         return [(0, "Strength")]
+    }
+    if not first and type_id == "minecraft:llama" {
+        return [(6, "Variant")]
     }
     if first and type_id == "minecraft:magma_cube" {
         return [(0, "Size")]
@@ -2539,11 +2682,29 @@ pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
     if not first and type_id == "minecraft:magma_cube" {
         return [(0, "wasOnGround")]
     }
+    if first and type_id == "minecraft:mangrove_boat" {
+        return [(4, "leash")]
+    }
+    if first and type_id == "minecraft:mangrove_chest_boat" {
+        return [(4, "leash")]
+    }
+    if not first and type_id == "minecraft:mangrove_chest_boat" {
+        return [(8, "LootTable")]
+    }
     if not first and type_id == "minecraft:mannequin" {
-        return [(4, "profile"), (0, "immovable"), (0, "hide_description"), (4, "description")]
+        return [(4, "profile"), (4, "hidden_layers"), (4, "main_hand"), (4, "pose"), (0, "immovable"), (0, "hide_description"), (4, "description")]
     }
     if not first and type_id == "minecraft:mooshroom" {
-        return [(4, "stew_effects")]
+        return [(4, "Type"), (4, "stew_effects")]
+    }
+    if first and type_id == "minecraft:oak_boat" {
+        return [(4, "leash")]
+    }
+    if first and type_id == "minecraft:oak_chest_boat" {
+        return [(4, "leash")]
+    }
+    if not first and type_id == "minecraft:oak_chest_boat" {
+        return [(8, "LootTable")]
     }
     if not first and type_id == "minecraft:ocelot" {
         return [(0, "Trusting")]
@@ -2551,41 +2712,77 @@ pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
     if first and type_id == "minecraft:ominous_item_spawner" {
         return [(4, "item"), (0, "spawn_item_after_ticks")]
     }
+    if first and type_id == "minecraft:painting" {
+        return [(6, "facing")]
+    }
+    if not first and type_id == "minecraft:painting" {
+        return [(4, "variant")]
+    }
+    if first and type_id == "minecraft:pale_oak_boat" {
+        return [(4, "leash")]
+    }
+    if first and type_id == "minecraft:pale_oak_chest_boat" {
+        return [(4, "leash")]
+    }
+    if not first and type_id == "minecraft:pale_oak_chest_boat" {
+        return [(8, "LootTable")]
+    }
+    if not first and type_id == "minecraft:panda" {
+        return [(4, "MainGene"), (4, "HiddenGene")]
+    }
+    if not first and type_id == "minecraft:parrot" {
+        return [(6, "Variant")]
+    }
     if not first and type_id == "minecraft:phantom" {
         return [(2, "anchor_pos"), (0, "size")]
     }
     if not first and type_id == "minecraft:pig" {
-        return [(4, "sound_variant")]
+        return [(4, "variant"), (4, "sound_variant")]
     }
     if not first and type_id == "minecraft:piglin" {
-        return [(0, "CanPickUpLoot"), (0, "IsImmuneToZombification"), (0, "TimeInOverworld"), (0, "IsBaby"), (0, "CannotHunt")]
+        return [(0, "CanPickUpLoot"), (0, "IsImmuneToZombification"), (0, "TimeInOverworld"), (0, "IsBaby"), (0, "CannotHunt"), (5, "Inventory")]
     }
     if not first and type_id == "minecraft:piglin_brute" {
         return [(0, "CanPickUpLoot"), (0, "IsImmuneToZombification"), (0, "TimeInOverworld")]
     }
     if not first and type_id == "minecraft:pillager" {
-        return [(2, "patrol_target"), (0, "PatrolLeader"), (0, "Patrolling"), (0, "Wave"), (0, "CanJoinRaid"), (0, "RaidId")]
+        return [(2, "patrol_target"), (0, "PatrolLeader"), (0, "Patrolling"), (0, "Wave"), (0, "CanJoinRaid"), (0, "RaidId"), (5, "Inventory")]
+    }
+    if not first and type_id == "minecraft:polar_bear" {
+        return [(7, "anger_end_time")]
+    }
+    if first and type_id == "minecraft:poplar_boat" {
+        return [(4, "leash")]
+    }
+    if first and type_id == "minecraft:poplar_chest_boat" {
+        return [(4, "leash")]
+    }
+    if not first and type_id == "minecraft:poplar_chest_boat" {
+        return [(8, "LootTable")]
     }
     if not first and type_id == "minecraft:pufferfish" {
         return [(0, "FromBucket"), (0, "PuffState")]
     }
     if not first and type_id == "minecraft:rabbit" {
-        return [(0, "MoreCarrotTicks")]
+        return [(6, "RabbitType"), (0, "MoreCarrotTicks")]
     }
     if not first and type_id == "minecraft:ravager" {
         return [(2, "patrol_target"), (0, "PatrolLeader"), (0, "Patrolling"), (0, "Wave"), (0, "CanJoinRaid"), (0, "RaidId"), (0, "AttackTick"), (0, "StunTick"), (0, "RoarTick")]
     }
     if not first and type_id == "minecraft:salmon" {
-        return [(0, "FromBucket")]
+        return [(0, "FromBucket"), (4, "type")]
     }
     if not first and type_id == "minecraft:sheep" {
-        return [(0, "Sheared")]
+        return [(0, "Sheared"), (6, "Color")]
     }
     if not first and type_id == "minecraft:shulker" {
-        return [(0, "Peek"), (0, "Color")]
+        return [(6, "AttachFace"), (0, "Peek"), (0, "Color")]
     }
     if not first and type_id == "minecraft:shulker_bullet" {
-        return [(0, "Steps"), (0, "TXD"), (0, "TYD"), (0, "TZD")]
+        return [(0, "Steps"), (0, "TXD"), (0, "TYD"), (0, "TZD"), (6, "Dir"), (3, "Target")]
+    }
+    if not first and type_id == "minecraft:skeleton" {
+        return [(0, "FreezingTime"), (0, "StrayConversionTime")]
     }
     if not first and type_id == "minecraft:skeleton_horse" {
         return [(0, "SkeletonTrap"), (0, "SkeletonTrapTime")]
@@ -2602,8 +2799,20 @@ pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
     if not first and type_id == "minecraft:snow_golem" {
         return [(0, "Pumpkin")]
     }
+    if not first and type_id == "minecraft:spawner_minecart" {
+        return [(0, "Delay"), (4, "SpawnData"), (4, "SpawnPotentials"), (0, "MinSpawnDelay"), (0, "MaxSpawnDelay"), (0, "SpawnCount"), (0, "MaxNearbyEntities"), (0, "RequiredPlayerRange"), (0, "SpawnRange")]
+    }
     if not first and type_id == "minecraft:spectral_arrow" {
         return [(0, "Duration")]
+    }
+    if first and type_id == "minecraft:spruce_boat" {
+        return [(4, "leash")]
+    }
+    if first and type_id == "minecraft:spruce_chest_boat" {
+        return [(4, "leash")]
+    }
+    if not first and type_id == "minecraft:spruce_chest_boat" {
+        return [(8, "LootTable")]
     }
     if first and type_id == "minecraft:sulfur_cube" {
         return [(0, "pickup_timer"), (0, "from_bucket"), (0, "fuse"), (0, "Size")]
@@ -2614,8 +2823,14 @@ pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
     if not first and type_id == "minecraft:tadpole" {
         return [(0, "FromBucket"), (0, "Age"), (0, "AgeLocked")]
     }
+    if first and type_id == "minecraft:text_display" {
+        return [(4, "transformation"), (0, "interpolation_duration"), (0, "start_interpolation"), (0, "teleport_duration"), (4, "billboard"), (0, "view_range"), (0, "shadow_radius"), (0, "shadow_strength"), (0, "width"), (0, "height"), (0, "glow_color_override"), (4, "brightness")]
+    }
+    if not first and type_id == "minecraft:text_display" {
+        return [(0, "line_width"), (0, "text_opacity"), (0, "background"), (0, "shadow"), (0, "see_through"), (0, "default_background"), (4, "alignment"), (4, "text")]
+    }
     if first and type_id == "minecraft:tnt" {
-        return [(0, "fuse"), (4, "block_state"), (0, "explosion_power")]
+        return [(0, "fuse"), (4, "block_state"), (0, "explosion_power"), (3, "owner")]
     }
     if not first and type_id == "minecraft:tnt_minecart" {
         return [(0, "fuse"), (0, "explosion_power"), (0, "explosion_speed_factor")]
@@ -2624,13 +2839,13 @@ pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
         return [(0, "Strength")]
     }
     if not first and type_id == "minecraft:trader_llama" {
-        return [(0, "DespawnDelay")]
+        return [(6, "Variant"), (0, "DespawnDelay")]
     }
     if not first and type_id == "minecraft:trident" {
         return [(0, "DealtDamage")]
     }
     if not first and type_id == "minecraft:tropical_fish" {
-        return [(0, "FromBucket")]
+        return [(0, "FromBucket"), (6, "Variant")]
     }
     if first and type_id == "minecraft:turtle" {
         return [(2, "home_pos")]
@@ -2639,16 +2854,19 @@ pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
         return [(0, "has_egg")]
     }
     if not first and type_id == "minecraft:vex" {
-        return [(2, "bound_pos"), (0, "life_ticks")]
+        return [(2, "bound_pos"), (0, "life_ticks"), (3, "owner")]
     }
     if not first and type_id == "minecraft:villager" {
-        return [(0, "VillagerDataFinalized"), (0, "FoodLevel"), (0, "Xp"), (0, "LastRestock"), (0, "LastGossipDecay"), (0, "RestocksToday")]
+        return [(4, "Offers"), (5, "Inventory"), (4, "VillagerData"), (0, "VillagerDataFinalized"), (0, "FoodLevel"), (4, "Gossips"), (0, "Xp"), (0, "LastRestock"), (0, "LastGossipDecay"), (0, "RestocksToday")]
     }
     if not first and type_id == "minecraft:vindicator" {
         return [(2, "patrol_target"), (0, "PatrolLeader"), (0, "Patrolling"), (0, "Wave"), (0, "CanJoinRaid"), (0, "RaidId"), (0, "Johnny")]
     }
     if not first and type_id == "minecraft:wandering_trader" {
-        return [(0, "DespawnDelay"), (2, "wander_target")]
+        return [(4, "Offers"), (5, "Inventory"), (0, "DespawnDelay"), (2, "wander_target")]
+    }
+    if not first and type_id == "minecraft:warden" {
+        return [(4, "anger"), (4, "listener")]
     }
     if not first and type_id == "minecraft:witch" {
         return [(2, "patrol_target"), (0, "PatrolLeader"), (0, "Patrolling"), (0, "Wave"), (0, "CanJoinRaid"), (0, "RaidId")]
@@ -2660,19 +2878,22 @@ pub fn own_steps(type_id: String, first: bool) -> List<(i32, str)> {
         return [(0, "dangerous")]
     }
     if not first and type_id == "minecraft:wolf" {
-        return [(4, "sound_variant")]
+        return [(4, "variant"), (6, "CollarColor"), (7, "anger_end_time"), (4, "sound_variant")]
     }
     if not first and type_id == "minecraft:zoglin" {
         return [(0, "IsBaby")]
     }
     if not first and type_id == "minecraft:zombie" {
-        return [(0, "IsBaby"), (0, "CanBreakDoors")]
+        return [(0, "IsBaby"), (0, "CanBreakDoors"), (0, "InWaterTime"), (0, "DrownedConversionTime")]
+    }
+    if not first and type_id == "minecraft:zombie_nautilus" {
+        return [(4, "variant")]
     }
     if not first and type_id == "minecraft:zombie_villager" {
-        return [(0, "IsBaby"), (0, "CanBreakDoors"), (0, "VillagerDataFinalized"), (0, "ConversionTime"), (3, "ConversionPlayer"), (0, "Xp")]
+        return [(0, "IsBaby"), (0, "CanBreakDoors"), (0, "InWaterTime"), (0, "DrownedConversionTime"), (4, "VillagerData"), (0, "VillagerDataFinalized"), (4, "Offers"), (4, "Gossips"), (0, "ConversionTime"), (9, "ConversionPlayer"), (0, "Xp")]
     }
     if not first and type_id == "minecraft:zombified_piglin" {
-        return [(0, "IsBaby"), (0, "CanBreakDoors")]
+        return [(0, "IsBaby"), (0, "CanBreakDoors"), (0, "InWaterTime"), (0, "DrownedConversionTime"), (7, "anger_end_time")]
     }
     return List<(i32, str)>()
 }
@@ -2689,9 +2910,7 @@ fn owner_problems(out: mut List<String>, tag: JavaHashMap<String, Tag>, key: str
         out.push(decode_problem(tag, key, e))
     }
     if read == none {
-        if let Tag.Str(_) = tag[key] {} else {
-            out.push("Expected field '{key}' to contain value of type STRING, but got {tag[key].type_name()}")
-        }
+        string_problem(mut out, tag, key)
     }
 }
 
@@ -2784,6 +3003,52 @@ fn number_problem(out: mut List<String>, tag: JavaHashMap<String, Tag>, key: str
     if tag[key].number_double() == none {
         out.push("Expected field '{key}' to contain number, but got {tag[key].type_name()}")
     }
+}
+
+// `getString`'s `UnexpectedTypeProblem` where `key` holds what isn't a string (CAL-963).
+fn string_problem(out: mut List<String>, tag: JavaHashMap<String, Tag>, key: str) {
+    if not tag.contains(key) {
+        return
+    }
+    if let Tag.Str(_) = tag[key] {} else {
+        out.push("Expected field '{key}' to contain value of type STRING, but got {tag[key].type_name()}")
+    }
+}
+
+// A codec of a number's `DecodeFromFieldFailedProblem` where `key` holds what isn't one:
+// `Codec.BYTE` or `Codec.INT` mapped to what it stands for, which reads any number (CAL-963).
+fn number_codec_problem(out: mut List<String>, tag: JavaHashMap<String, Tag>, key: str) {
+    if tag.contains(key) and tag[key].number_double() == none {
+        out.push(decode_problem(tag, key, String("Not a number")))
+    }
+}
+
+// An ID's `DecodeFromFieldFailedProblem` where `key` holds what isn't a string or an ID,
+// `Identifier.CODEC` and the keys made of it, as a loot table's `LootTable.KEY_CODEC`; whether it
+// read (CAL-963).
+fn id_problem(out: mut List<String>, tag: JavaHashMap<String, Tag>, key: str) -> bool {
+    if not tag.contains(key) {
+        return false
+    }
+    let Tag.Str(s) = tag[key] else {
+        out.push(decode_problem(tag, key, String("Not a string")))
+        return false
+    }
+    if let err(e) = Identifier.read_codec(s.copy()) {
+        out.push(decode_problem(tag, key, e))
+        return false
+    }
+    return true
+}
+
+// `getBooleanOr(key, fallback)`: the number saved as `key` other than 0 as a byte, `fallback`
+// where it isn't there or isn't a number.
+fn flag_or(tag: JavaHashMap<String, Tag>, key: str, fallback: bool) -> bool {
+    if not tag.contains(key) {
+        return fallback
+    }
+    let b = tag[key].byte_value() else return fallback
+    return b != 0i8
 }
 
 // `DecodeFromFieldFailedProblem`'s description of `key`'s value with the codec's message `e`.
