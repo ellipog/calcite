@@ -2333,12 +2333,13 @@ fn item_name(items: ItemCodecs, stack: Tag) -> Component {
 }
 
 // What a teleported player's turned toward (CAL-165): a place, or the feet, or the eyes where
-// it's `true`, of the player in a slot, or of an entity that isn't a player, where its feet are,
-// how high its eyes are and its ID.
+// it's `true`, of the player in a slot, or of an entity that isn't a player, by its level, where
+// its feet were as the command's arguments were got, how high its eyes are and its ID, which
+// `toward_now` reads again as each target's turned (CAL-1086).
 enum Toward {
     Place(f64, f64, f64)
     Player(usize, bool)
-    Entity(f64, f64, f64, f64, i32, bool)
+    Entity(usize, f64, f64, f64, f64, i32, bool)
 }
 
 // What a game test environment set up, kept to tear it down, its `Activation` (CAL-376): an
@@ -3073,6 +3074,9 @@ pub struct Network {
     pregen_touched: bool = false
     // The caller's clock at the last tick.
     now: u64 = 0
+    // The caller's clock as it last handed something over, a tick, a sweep or what came in,
+    // which the stopwatches read as `Util.getMillis`, `Stopwatches.currentTime` (CAL-1086).
+    handed_at: u64 = 0
     // The minutes a player may do nothing before they're kicked, `player-idle-timeout`, 0 for
     // ever, and server.properties as it was written, which a replay hasn't (CAL-356).
     idle_timeout: i32 = 0
@@ -5185,10 +5189,21 @@ impl Network {
     pub fn set_clock(mut self, now: Timestamp) {
         self.link.clock(now)
         self.clock = now
-        // The world's stopwatches start as the clock's first read, as vanilla's start as it loads.
+    }
+
+    // The caller's clock as it hands something over, `now`, kept for the stopwatches, which start
+    // as it's first read, as vanilla's start as it loads (CAL-1086).
+    fn clock_handed(mut self, now: u64) {
+        self.handed_at = now
         if not self.world.stopwatches.begun() {
-            self.world.stopwatches.begin(now.unix_ms)
+            self.world.stopwatches.begin(millis(now))
         }
+    }
+
+    // `Stopwatches.currentTime`, `Util.getMillis`: the caller's monotonic clock as it last handed
+    // something over, not the wall clock, which may be set back or on (CAL-1086).
+    fn stopwatch_now(self) -> i64 {
+        return millis(self.handed_at)
     }
 
     /// Listens on `host` and `port`, as vanilla's `startTcpServerListener`. An empty host is
@@ -6205,7 +6220,7 @@ impl Network {
         }
         if self.world.stopwatches.needs_save() {
             self.world.stopwatches.dirty = false
-            saving.save(Save.Data(stopwatches_id(), self.world.stopwatches.pack(self.clock.unix_ms)))
+            saving.save(Save.Data(stopwatches_id(), self.world.stopwatches.pack(self.stopwatch_now())))
         }
         // The saved data of each dimension that has no level, which `save_dimension` saves of
         // those that have one as their level saves (CAL-957).
@@ -6517,7 +6532,7 @@ impl Network {
             out.push(Save.Data(game_rules_id(), self.world.game_rules.pack()))
         }
         if self.world.stopwatches.needs_save() {
-            out.push(Save.Data(stopwatches_id(), self.world.stopwatches.pack(self.clock.unix_ms)))
+            out.push(Save.Data(stopwatches_id(), self.world.stopwatches.pack(self.stopwatch_now())))
         }
         for d in 0..self.world.dims.len() {
             let dim = self.world.dims[d].id.copy()
@@ -6652,6 +6667,7 @@ impl Network {
     /// `Woken` is everyone's, since anything with a waker may have woken the poll. What the
     /// server sends because of it is flushed.
     pub fn handle(mut self, e: Event, now: u64) -> bool {
+        self.clock_handed(now)
         let kept = self.handled(e, now)
         self.record_starts()
         return kept
@@ -6956,6 +6972,7 @@ impl Network {
     /// counts down. Then the levels settle, as vanilla's do while it waits for the next tick
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
     pub fn tick(mut self, now: u64) {
+        self.clock_handed(now)
         self.work_gate.ticked()
         self.ticked(now)
         self.record_starts()
@@ -12915,6 +12932,7 @@ impl Network {
 
     /// Closes each connection that has sent nothing for 30 seconds, as of `now`.
     pub fn sweep(mut self, now: u64) {
+        self.clock_handed(now)
         self.swept(now)
         self.record_starts()
     }
@@ -67948,21 +67966,37 @@ impl Network {
         return count
     }
 
-    // `teammsg`, `TeamMsgCommand`: the message to each player in the source's team, the source
-    // as `team_msg_command_outgoing` and the rest as `team_msg_command_incoming`, each to the
-    // team's name, giving how many (CAL-165).
+    // `teammsg`, `TeamMsgCommand`: the message to each player in the team of the entity it runs
+    // as, `getEntityOrException`, a player or not, whose team an entity's is by its UUID, a tame
+    // animal's its owner's where it's in none (CAL-1086); the source's player as
+    // `team_msg_command_outgoing` and the rest as `team_msg_command_incoming`, each to the team's
+    // name, giving how many (CAL-165).
     fn team_msg(mut self, source: Source, m: Message, signed: List<(String, ChatMessage)>) -> i32 ! Failure {
-        let me = source.entity else fail Failure.alone(Component.translatable("permissions.requires.entity", []))
         var team: Team? = none
-        if let c = self.connections[me] {
-            if let p = c.profile {
-                team = self.world.scoreboard.team(p.name.copy())
+        if let me = source.entity {
+            if let c = self.connections[me] {
+                if let p = c.profile {
+                    team = self.world.scoreboard.team(p.name.copy())
+                }
+            }
+        } else {
+            let (od, oid) = source.other else fail Failure.alone(Component.translatable("permissions.requires.entity", []))
+            let es = self.take_entities(od)
+            var named: String? = none
+            if let u = es.list.uuid_of(oid) {
+                named = self.selected_team(es, oid, Uuid.new(u.0, u.1).to_string())
+            }
+            self.put_entities(od, es)
+            if let n = named {
+                if self.world.scoreboard.teams.contains(n.copy()) {
+                    team = some(self.world.scoreboard.teams[n].copy())
+                }
             }
         }
         let t = team else fail Failure.alone(Component.translatable("commands.teammsg.failed.noteam", []))
         var receivers = List<usize>()
         for slot in self.by_joining() {
-            var mate = slot == me
+            var mate = source.entity == some(slot)
             if let c = self.connections[slot] {
                 if let p = c.profile {
                     if self.world.scoreboard.team_name(p.name.copy()) == some(t.name.copy()) {
@@ -69791,7 +69825,7 @@ impl Network {
                 // `checkStopwatch`: the one named, which must be there, its elapsed seconds now in
                 // the range.
                 let w = try self.stopwatch_named(named.to_string())
-                return if range.matches(w.elapsed_seconds(self.clock.unix_ms)) { 1 } else { 0 }
+                return if range.matches(w.elapsed_seconds(self.stopwatch_now())) { 1 } else { 0 }
             },
             Condition.Biome(at, key, tag) => {
                 // `getBiome` at the loaded block, `BiomeManager`'s zoom, in the biome or the tag.
@@ -72658,12 +72692,12 @@ impl Network {
     }
 
     // `stopwatch` as `StopwatchCommand` runs it (CAL-165), by the server's millisecond clock,
-    // `Stopwatches.currentTime`, here the clock the link gives: a new one made, else
+    // `Stopwatches.currentTime`, `stopwatch_now` (CAL-1086): a new one made, else
     // `already_exists`; one's elapsed seconds said, giving them scaled, as `(int)` cuts them;
     // one made again from now; or one taken away; each but a new one's `does_not_exist` where
     // there's none. Each told to the operators too.
     fn stopwatch_command(mut self, source: Source, action: own StopwatchAction) -> i32 ! Failure {
-        let now = self.clock.unix_ms
+        let now = self.stopwatch_now()
         match action {
             StopwatchAction.Create(named) => {
                 let key = named.to_string()
@@ -75907,10 +75941,25 @@ impl Network {
                     Picked.Player(slot) => Toward.Player(slot, eyes),
                     Picked.Entity(od, oid) => {
                         let pose = self.picked_pose(Picked.Entity(od, oid)) else fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
-                        Toward.Entity(pose.x, pose.y, pose.z, pose.eyes, oid, eyes)
+                        Toward.Entity(od, pose.x, pose.y, pose.z, pose.eyes, oid, eyes)
                     },
                 }
             },
+        }
+    }
+
+    // `toward` as `LookAt.LookAtEntity.perform` reads it, as each target's turned (CAL-1086): an
+    // entity that isn't a player where it is now, `anchor.apply(entity)`, which an earlier target
+    // of the same command may be; as it was where it's gone from its level.
+    fn toward_now(mut self, toward: Toward) -> Toward {
+        match toward {
+            Toward.Entity(d, x, y, z, eye, id, eyes) => {
+                if let pose = self.picked_pose(Picked.Entity(d, id)) {
+                    return Toward.Entity(d, pose.x, pose.y, pose.z, pose.eyes, id, eyes)
+                }
+                return Toward.Entity(d, x, y, z, eye, id, eyes)
+            },
+            other => return other,
         }
     }
 
@@ -75970,7 +76019,7 @@ impl Network {
                             }
                         }
                     },
-                    some(Toward.Entity(lx, ly, lz, eye, _, eyes)) => at = some((lx, if eyes { ly + eye } else { ly }, lz, source.eyes)),
+                    some(Toward.Entity(_, lx, ly, lz, eye, _, eyes)) => at = some((lx, if eyes { ly + eye } else { ly }, lz, source.eyes)),
                     none => {},
                 }
                 var all = self.take_entities(d)
@@ -76288,9 +76337,9 @@ impl Network {
     }
 
     // `defaultgamemode` as `DefaultGameModeCommands` runs it (CAL-165): the world's mode set, saved
-    // in level.dat, `setDefaultGameType`; where `force-gamemode` is on, every player put in it,
-    // `enforceGameTypeForPlayers`, as many as changed counted; then the source told, and the
-    // operators.
+    // in level.dat, `setDefaultGameType`; where `force-gamemode` is on, every player put in it in
+    // the order they joined, as `enforceGameTypeForPlayers` goes through `getPlayers` (CAL-1086),
+    // as many as changed counted; then the source told, and the operators.
     fn default_mode_command(mut self, source: Source, mode: GameType) -> i32 {
         self.world.settings.game_type = mode
         if let kept = self.level_data.take() {
@@ -76300,7 +76349,7 @@ impl Network {
         }
         var count = 0
         if self.world.settings.force_game_mode {
-            for slot in 0..self.connections.len() {
+            for slot in self.by_joining() {
                 if self.change_mode(slot, mode) {
                     count += 1
                 }
@@ -76311,7 +76360,8 @@ impl Network {
     }
 
     // `logGamemodeChange`: the player who changed their own mode is told so; another is told
-    // their mode changed, and the source what it did, each told to the operators too.
+    // their mode changed where `send_command_feedback` is on (CAL-1086), and the source what it
+    // did, each told to the operators too.
     fn log_mode_change(mut self, source: Source, target: usize, mode: GameType) {
         let name = Component.translatable("gameMode.{mode.name()}", [])
         let by_target = source.entity == some(target)
@@ -76319,7 +76369,9 @@ impl Network {
             self.success(source, Component.translatable("commands.gamemode.success.self", [name]), true)
             return
         }
-        self.tell_slot(target, Component.translatable("gameMode.changed", [name.copy()]))
+        if self.world.game_rules.flag("send_command_feedback") {
+            self.tell_slot(target, Component.translatable("gameMode.changed", [name.copy()]))
+        }
         let player = self.name_of(target)
         self.success(source, Component.translatable("commands.gamemode.success.other", [player, name]), true)
     }
@@ -80646,8 +80698,11 @@ impl Network {
             return
         }
         // What it's to face: a place, or the feet or eyes of a player as they are now, or of an
-        // entity that isn't one where it was.
+        // entity that isn't one where it is now, `toward_now` (CAL-1086); one of its own level
+        // read once it's moved, `after`, as `LookAt.perform` runs after `teleportTo`, so it may be
+        // itself or what rides it, where it was where it's gone.
         var at: (f64, f64, f64, bool)? = none
+        var after: (i32, bool, (f64, f64, f64, bool))? = none
         match look {
             some(Toward.Place(lx, ly, lz)) => at = some((lx, ly, lz, from_eyes)),
             some(Toward.Player(slot, eyes)) => {
@@ -80658,7 +80713,16 @@ impl Network {
                     }
                 }
             },
-            some(Toward.Entity(lx, ly, lz, eye, _, eyes)) => at = some((lx, if eyes { ly + eye } else { ly }, lz, from_eyes)),
+            some(toward) => {
+                if let Toward.Entity(ld, lx, ly, lz, eye, lid, eyes) = self.toward_now(toward) {
+                    let there = (lx, if eyes { ly + eye } else { ly }, lz, from_eyes)
+                    if ld == ed and not part {
+                        after = some((lid, eyes, there))
+                    } else {
+                        at = some(there)
+                    }
+                }
+            },
             none => {},
         }
         // Within its level, put there, turned and settled as what isn't living is, till its
@@ -80675,6 +80739,13 @@ impl Network {
             none => none,
         }
         if let t = all.list.command_take(id, cx, cy, cz, relatives, c_y_rot, c_x_rot, at) {
+            if let (lid, eyes, was_there) = after {
+                let there = match all.list.picking(lid) {
+                    some(q) => (q.x, if eyes { q.y + f64(q.eyes) } else { q.y }, q.z, from_eyes),
+                    none => was_there,
+                }
+                all.list.command_look(id, there)
+            }
             // Its listeners and its riders' moved with it (CAL-766).
             all = self.follow_listeners(ed, all, none)
             let taken = all.list.riders_taken.copy()
@@ -80842,16 +80913,16 @@ impl Network {
 
     // `LookAt.perform` for the player `con`, in `slot` (CAL-165): from their feet or their eyes,
     // `from_eyes`, the source's anchor, toward the place, or toward the feet or eyes of the player
-    // in the slot named as they are now, or of an entity that isn't one where it was, as
-    // `Entity.lookAt` turns them with `Mth.atan2`, their pitch kept within 90 of level,
-    // `setXRot`; and the client told, `ServerPlayer.lookAt`, from which anchor, and of the entity
-    // too where it's one.
+    // in the slot named as they are now, or of an entity that isn't one where it is now,
+    // `toward_now` (CAL-1086), as `Entity.lookAt` turns them with `Mth.atan2`, their pitch kept
+    // within 90 of level, `setXRot`; and the client told, `ServerPlayer.lookAt`, from which
+    // anchor, and of the entity too where it's one.
     fn look_at(mut self, con: mut Connection, slot: usize, look: Toward, from_eyes: bool) {
         var at: LookedAt? = none
         var px = 0.0
         var py = 0.0
         var pz = 0.0
-        match look {
+        match self.toward_now(look) {
             Toward.Place(x, y, z) => {
                 px = x
                 py = y
@@ -80872,7 +80943,7 @@ impl Network {
                 pz = z
                 at = some(LookedAt { entity: id, anchor: if eyes { 1 } else { 0 } })
             },
-            Toward.Entity(x, y, z, eye, id, eyes) => {
+            Toward.Entity(_, x, y, z, eye, id, eyes) => {
                 px = x
                 py = if eyes { y + eye } else { y }
                 pz = z
