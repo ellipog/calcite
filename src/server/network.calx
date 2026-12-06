@@ -6036,7 +6036,7 @@ impl Network {
     // as `saveAllChunks(false)` saves them (CAL-145), then the world, logging nothing.
     fn autosave(mut self) {
         self.autosave_in = self.autosave_interval()
-        self.save_all(false)
+        self.save_all(false, false)
         if self.pregen_touched {
             self.save_pregen()
         }
@@ -6044,8 +6044,9 @@ impl Network {
 
     // `saveEverything` with nothing logged (CAL-165): each player, then each level's saved data,
     // its chunks changed in play and its entities, but those of a level that's not to save,
-    // `noSave`, unless `force`, whose data stays marked (CAL-957), then the world.
-    fn save_all(mut self, force: bool) {
+    // `noSave`, unless `force`, whose data stays marked (CAL-957), then the world; with `flush`,
+    // all of it on the disk before the save's done, `saved_synced` (CAL-1130).
+    fn save_all(mut self, force: bool, flush: bool) {
         self.save_players()
         self.rpc_notify("server/saving", none)
         for d in self.all_levels() {
@@ -6060,8 +6061,33 @@ impl Network {
         }
         self.save_level()
         self.journal_base()
+        if flush {
+            self.saved_synced()
+        }
         self.rpc_notify("server/saved", none)
         self.warn_low_disk()
+    }
+
+    // What a flush saved on the disk before it's done (CAL-1130), as `saveAllChunks(true)` ends
+    // with `synchronize(true).join()`, which waits for the chunk IO worker's writes and forces
+    // each region file, and `entityManager.saveAll` with `permanentStorage.flush(true)`: first
+    // the saver's writes waited for, the rescue journal's batch the players' save made this tick
+    // among them, so no chunk goes to the disk ahead of the journal (CAL-1040); then each level's
+    // chunk IO thread writes all it holds, those waiting for the journal's next batch too, which
+    // are no newer than the batch just written, and forces its region files to the disk; then
+    // its entity thread the same.
+    fn saved_synced(mut self) {
+        self.wait_saves()
+        for d in self.all_levels() {
+            self.levels[d].sync_saves()
+            var es = self.take_entities(d)
+            if let held = es.jobs.take() {
+                var jobs = held
+                jobs.sync()
+                es.jobs = some(jobs)
+            }
+            self.put_entities(d, es)
+        }
     }
 
     // Saves the pregen tasks, as they are, to `data/calcite/pregen.dat`.
@@ -76064,11 +76090,12 @@ impl Network {
     // the source told it's saving, then everything saved as `saveEverything` saves it, quietly
     // and forced, then the source and the operators told it's done; or every level made to save,
     // or not, `setAutoSave`, failing where none changed, `commands.save.alreadyOff` or
-    // `alreadyOn`. A flush saves as the rest do: what's saved comes out the same.
+    // `alreadyOn`. A flush saves as the rest do, then waits for what it saved to be on the disk
+    // before it answers, `saveEverything(true, true, true)`, `saved_synced`.
     fn save_command(mut self, source: Source, what: i32) -> i32 ! Failure {
         if what == SAVE_ALL or what == SAVE_FLUSH {
             self.success(source, Component.translatable("commands.save.saving", []), false)
-            self.save_all(true)
+            self.save_all(true, what == SAVE_FLUSH)
             self.success(source, Component.translatable("commands.save.success", []), true)
             return 1
         }
@@ -101894,8 +101921,7 @@ impl Admin for Network {
 
     // `saveEverything(true, flush, true)`: every player and level, the saving notified.
     fn rpc_save(mut self, flush: bool) -> bool {
-        _ = flush
-        self.save_all(true)
+        self.save_all(true, flush)
         return true
     }
 

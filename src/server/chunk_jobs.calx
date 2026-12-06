@@ -923,6 +923,9 @@ enum Ask {
     /// Every chunk being saved written once it's encoded, then `true` sent back, for a hot
     /// restart, whose new process reads the region files next (CAL-909).
     Flush(Sender<bool>)
+    /// As `Flush`, then each region file open forced to the disk before `true` is sent back, as
+    /// `IOWorker.synchronize(true)` does for `save-all flush` (CAL-1130).
+    Sync(Sender<bool>)
     /// What's held to write written and the files closed, then `true` sent back, and nothing
     /// read or written after till `Unseal`: a hot restart's new process has the files from here.
     /// Each process keeps a region file's header as it last read or wrote it, so a write from
@@ -1012,8 +1015,9 @@ struct IoState {
     held_peeks: List<ChunkPos> = List<ChunkPos>()
     close_asked: bool = false
     closed: bool = false
-    // The flushes waiting for the chunks being encoded (CAL-909).
-    flushes: List<Sender<bool>> = List<Sender<bool>>()
+    // The flushes waiting for the chunks being encoded (CAL-909), each with whether it syncs the
+    // files after (CAL-1130).
+    flushes: List<(Sender<bool>, bool)> = List<(Sender<bool>, bool)>()
     // The chunks never written while the server runs, `Ask.Hold` (CAL-1046).
     kept: Set<i64> = Set<i64>()
     // With the rescue journal: whether writes wait for it, the game time its batches are on the
@@ -1137,7 +1141,13 @@ impl Task for IoThread {
                     }
                 },
                 Ask.Flush(to) => {
-                    s.flushes.push(to)
+                    s.flushes.push((to, false))
+                    if s.encoding.is_empty() {
+                        s.flushed()
+                    }
+                },
+                Ask.Sync(to) => {
+                    s.flushes.push((to, true))
                     if s.encoding.is_empty() {
                         s.flushed()
                     }
@@ -1248,12 +1258,30 @@ impl IoState {
         }
     }
 
-    // Writes what's held, then tells each flush waiting that it's done (CAL-909).
+    // Writes what's held, then, where a flush waiting syncs, forces each region file open to the
+    // disk, `RegionFileStorage.flush`, logging vanilla's warning where that fails (CAL-1130), then
+    // tells each flush waiting that it's done (CAL-909).
     fn flushed(mut self) {
         if not self.writes.is_empty() {
             self.write_out()
         }
-        while let to = self.flushes.pop() {
+        var syncs = false
+        for (_, sync) in self.flushes {
+            if sync {
+                syncs = true
+            }
+        }
+        if syncs {
+            match self.storage.sync_all() {
+                ok => {},
+                err(e) => {
+                    var lines = List<Entry>()
+                    on([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], io_thread(), mut lines)
+                    self.gen.send(GenIn.Written(List<i64>(), lines))
+                },
+            }
+        }
+        while let (to, _) = self.flushes.pop() {
             var reply = to
             reply.send(true)
         }
@@ -1483,6 +1511,10 @@ impl IoState {
                 reply.send(true)
             },
             Ask.Flush(to) => {
+                var reply = to
+                reply.send(true)
+            },
+            Ask.Sync(to) => {
                 var reply = to
                 reply.send(true)
             },
@@ -3955,6 +3987,18 @@ impl ChunkJobs {
             }
         }
         self.to_asks.send(Ask.Close)
+    }
+
+    /// Has the IO thread, if it's started, write every chunk it's been handed, once each is
+    /// encoded, then force each region file open to the disk, and waits till it has, as
+    /// `save-all flush`'s `synchronize(true).join()` waits (CAL-1130). The files stay open.
+    pub fn sync(mut self) {
+        if self.storage != none {
+            return
+        }
+        var reply = Receiver<bool>()
+        self.to_asks.send(Ask.Sync(reply.sender()))
+        _ = reply.wait()
     }
 
     /// Has the IO thread, if it's started, write every chunk it's been handed, once each is encoded,

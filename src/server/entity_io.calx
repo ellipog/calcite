@@ -44,6 +44,9 @@ enum Ask {
     /// What it holds to write written, then `true` sent back, for a hot restart, whose new process
     /// reads the files next (CAL-909).
     Flush(Sender<bool>)
+    /// As `Flush`, then each region file open forced to the disk before `true` is sent back, as
+    /// `EntityStorage.flush(true)`'s `synchronize(true)` does for `save-all flush` (CAL-1130).
+    Sync(Sender<bool>)
     /// What it holds to write written and the files closed, then `true` sent back, and nothing
     /// read or written after till `Unseal`, for a hot restart, whose new process has the files
     /// from here: each process keeps a region file's header as it last had it (CAL-1054).
@@ -118,6 +121,10 @@ impl Task for EntityIoThread {
                         var reply = to
                         reply.send(true)
                     },
+                    Ask.Sync(to) => {
+                        var reply = to
+                        reply.send(true)
+                    },
                     Ask.Recorded(to) => {
                         var reply = to
                         reply.send(List<(ChunkPos, Tag)>())
@@ -179,6 +186,22 @@ impl Task for EntityIoThread {
                 Ask.Flush(to) => {
                     if not writes.is_empty() {
                         write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
+                    }
+                    var reply = to
+                    reply.send(true)
+                },
+                Ask.Sync(to) => {
+                    if not writes.is_empty() {
+                        write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
+                    }
+                    match storage.sync_all() {
+                        ok => {},
+                        err(e) => {
+                            var lines = List<Entry>()
+                            on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
+                            done.send(EntityDone.Wrote(lines))
+                            self.waker.wake()
+                        },
                     }
                     var reply = to
                     reply.send(true)
@@ -461,6 +484,18 @@ impl EntityJobs {
         }
         self.to_asks.send(Ask.Close)
         self.closing_away += 1
+    }
+
+    /// Has the thread, if it's started, write all it's been handed, then force each region file
+    /// open to the disk, and waits till it has, as `save-all flush`'s `permanentStorage.flush(true)`
+    /// waits (CAL-1130).
+    pub fn sync(mut self) {
+        if self.storage != none {
+            return
+        }
+        var reply = Receiver<bool>()
+        self.to_asks.send(Ask.Sync(reply.sender()))
+        _ = reply.wait()
     }
 
     /// Has the thread, if it's started, write all it's been handed, and waits till it has, for a hot
