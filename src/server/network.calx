@@ -128,7 +128,7 @@ import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYE
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{BOATS, worn_masks, GhastSync, body_looted, stand_asked, dismounts_underwater, CARTS, HANGING, Related, Entities, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
-import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, across_enough, bool_or, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
+import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, bool_or, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
@@ -42598,7 +42598,8 @@ impl Network {
     // for an ender dragon its eight parts', each an entity its constructor makes,
     // `EnderDragonPart`, with the next IDs and their randoms' seeds (D608); and its type's ID.
     fn mob_load_start(mut self, species: i32, given: JavaHashMap<String, Tag>) -> (JavaHashMap<String, Tag>, i32, i64, u32) {
-        let tag = if self.items_ready() { self.stacks_read(given.copy()) } else { given.copy() }
+        let stacks = if self.items_ready() { self.stacks_read(given.copy()) } else { given.copy() }
+        let tag = self.owner_converted(String(type_name(species)), stacks)
         self.entity_ids += 1
         let id = self.entity_ids
         let seed = self.entity_seed(id)
@@ -42611,6 +42612,85 @@ impl Network {
         }
         let kind = u32.wrap(self.entity_type(type_name(species)))
         return (tag, id, seed, kind)
+    }
+
+    // `tag`, a mob's of the type `type_id`, with the `Owner` of a tamed animal or a horse saved as
+    // text read as `EntityReference.readWithOldOwnerConversion` reads one that isn't four ints
+    // (CAL-1149): the UUID `convertMobOwnerIfNecessary` gives, as it's saved again, or none, which
+    // leaves it untamed or without an owner.
+    fn owner_converted(mut self, type_id: String, tag: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+        var out = tag
+        if not out.contains("Owner") {
+            return out
+        }
+        if not among(type_id.copy(), TAMABLE_TYPES.to_list()) and not among(type_id.copy(), HORSE_TYPES.to_list()) {
+            return out
+        }
+        var saved: String? = none
+        if let Tag.Str(name) = out["Owner"] {
+            saved = some(name.copy())
+        }
+        let owner = saved else return out
+        match self.mob_owner_named(owner) {
+            some(u) => out.insert(String("Owner"), Tag.IntArray(u.ints())),
+            none => _ = out.remove("Owner"),
+        }
+        return out
+    }
+
+    // `OldUsersConverter.convertMobOwnerIfNecessary` of `owner` (CAL-1149): a name of 16 UTF-16
+    // units or fewer, not empty, as the user cache finds it, `nameToIdCache().get`, which looks it
+    // up where it's a valid name and gives its offline profile where the server doesn't
+    // authenticate; else, where the server authenticates, as `lookupPlayers` finds it,
+    // `findProfilesByNames`, added to the cache, a name it can't find warned of as the whitelist's
+    // conversion warns; else its offline UUID, the name as it is. Anything else is read as
+    // `UUID.fromString` reads it, none where it isn't one.
+    fn mob_owner_named(mut self, owner: String) -> Uuid? {
+        if owner.is_empty() or owner.utf16_len() > 16 {
+            return Uuid.parse(owner)
+        }
+        let now = self.clock.unix_ms
+        if let known = self.users.cached(owner.copy(), now) {
+            return some(known.id)
+        }
+        var lines = List<Entry>()
+        var found: Named? = none
+        if is_valid_name(owner.to_lower_root()) {
+            if let (id, named) = self.services.profile_named(owner.copy(), mut lines, mut self.link) {
+                found = some(Named { id: id, name: named })
+            }
+        }
+        if let resolved = self.users.resolved(owner.copy(), found, now) {
+            for e in lines {
+                self.logs.push(e.copy())
+            }
+            return some(resolved.id)
+        }
+        if not self.settings.online_mode {
+            for e in lines {
+                self.logs.push(e.copy())
+            }
+            return some(GameProfile.offline(owner).id)
+        }
+        var first: Uuid? = none
+        for page in self.pages([owner.copy()]) {
+            for looked in self.ask(page, mut lines) {
+                match looked {
+                    Looked.Found(id, name) => {
+                        self.users.add(Named { id: id, name: name.copy() }, self.clock.unix_ms)
+                        if first == none {
+                            first = some(id)
+                        }
+                    },
+                    Looked.Missing(name) => lines.push(Entry.warn("Could not lookup user whitelist entry for {name}")),
+                    Looked.Failed(name) => lines.push(Entry.warn("Could not lookup user whitelist entry for {name}")),
+                }
+            }
+        }
+        for e in lines {
+            self.logs.push(e.copy())
+        }
+        return first
     }
 
     // `Mob.loaded_turned` with the server's facts, none where they aren't read yet.
@@ -42646,7 +42726,8 @@ impl Network {
         if not brain {
             _ = whole.remove("Brain")
         }
-        let loaded = if self.items_ready() { self.stacks_read(whole) } else { whole }
+        let stacks = if self.items_ready() { self.stacks_read(whole) } else { whole }
+        let loaded = self.owner_converted(String(type_name(mob.species)), stacks)
         let uuid = mob.living.body.uuid
         var lines = List<Entry>()
         _ = mob.load_onto(lf, loaded, mut lines)
@@ -42982,8 +43063,10 @@ impl Network {
             let uuid = t.living.body.uuid
             let bar_before = t.living.body.bar_name.copy()
             let shown_before = t.living.shown.len()
+            // An owner given as text converted as `load` converts it (CAL-1149).
+            let owned = self.owner_converted(String(type_name(t.species)), m.copy())
             if let lf = self.living_facts.take() {
-                _ = t.load_onto(lf, m, mut lines)
+                _ = t.load_onto(lf, owned, mut lines)
                 self.living_facts = some(lf)
             }
             t.living.body.uuid = uuid

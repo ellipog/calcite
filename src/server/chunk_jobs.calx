@@ -55,7 +55,7 @@ import std.panic.{Panic, isolate, isolate_owned}
 import std.thread.{Task}
 import std.memory.{trim}
 import std.time.{Instant, Timestamp}
-import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, Upgrade, this_version}
+import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, Upgrade, read_structures, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, unpack_root}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
@@ -701,15 +701,14 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
     // its sections, light, heightmaps, blocks to update, upgrade and blending data in their
     // places, its ticks as `parse` kept them, those in the chunk it was saved as, its block
     // entities moved into it as `getPosFromTag` moves them (CAL-817), and its starts its own, as
-    // `createTag` saves each with the position of the chunk that holds it. Its entities, saved
+    // `createTag` saves each with the position of the chunk that holds it; and any chunk's
+    // structures as `read` takes them in, `read_structures`: starts and references of structures
+    // there aren't, and references too far, logged and left out. Its entities, saved
     // with it till it's full, and a full one's own, which chunks kept till 1.17, come into its
     // level as it comes to be full (CAL-209, CAL-74), and below-zero retrogeneration, which a
     // chunk saved lit before it was full may still have, spawns none of its mobs,
     // `generateSpawn`'s `isUpgrading`, and goes once it's full, as a `LevelChunk` has none.
-    let here = data.pos.x == pos.x and data.pos.z == pos.z
-    if not here {
-        data.structures = relocated_structures(data.structures, pos)
-    }
+    data.structures = read_structures(context.format, data.structures, pos, mut lines)
     let retrogen = lit_only and data.retrogen != none
     let old = data.blending != none
     let upgrade_left = data.upgrade.take()
@@ -735,32 +734,6 @@ fn listed_of(context: ChunkContext, data: ChunkData) -> List<bool> {
         }
     }
     return listed
-}
-
-// A chunk's saved `structures` as the chunk at `pos` holds them, read where it was saved at
-// another position: each start with its `ChunkX` and `ChunkZ` that chunk's, as
-// `StructureStart.createTag` writes them from the chunk it's saved with, but an `INVALID` one,
-// which has none.
-fn relocated_structures(structures: Tag, pos: ChunkPos) -> Tag {
-    let Tag.Compound(m) = structures else return structures.copy()
-    if not m.contains("starts") {
-        return structures.copy()
-    }
-    let Tag.Compound(starts) = m["starts"] else return structures.copy()
-    var out = m.copy()
-    var moved = starts.copy()
-    for (id, start) in starts {
-        let Tag.Compound(fields) = start else continue
-        if fields.contains("id") and fields["id"] == Tag.Str(String("INVALID")) {
-            continue
-        }
-        var f = fields.copy()
-        f.insert(String("ChunkX"), Tag.Int(pos.x))
-        f.insert(String("ChunkZ"), Tag.Int(pos.z))
-        moved.insert(id.copy(), Tag.Compound(f))
-    }
-    out.insert(String("starts"), Tag.Compound(moved))
-    return Tag.Compound(out)
 }
 
 // The light a chunk's saved layers send, as vanilla's light packet sends each layer its engine
@@ -990,12 +963,18 @@ fn failed_read(pos: ChunkPos, e: ReadError, report: IoReport?, lines: mut List<E
 /// `debug/chunk-<level>-<time>-server.txt` as the IO pool writes it, which says where. One that
 /// can't be written is logged instead. With no `report`, as in a replay, nothing's written.
 pub fn report_chunk_io(report: IoReport?, title: str, exception: String, extra: own List<Category>, pos: ChunkPos, lines: mut List<Entry>) {
+    report_io(report, "chunk", title, exception, extra, pos, mut lines)
+}
+
+/// `report_chunk_io` of the region storage `storage`, `chunk`, `entities` or `poi`, which its
+/// `Chunk Info` names, `RegionStorageInfo.type` (CAL-1149).
+pub fn report_io(report: IoReport?, storage: str, title: str, exception: String, extra: own List<Category>, pos: ChunkPos, lines: mut List<Entry>) {
     let r = report else return
     var c = CrashReport.new(String(title), exception.copy(), r.processors)
     for e in extra {
         c.add_category(e.title.copy(), e.details.copy())
     }
-    c.add_category(String("Chunk Info"), [(String("Level"), r.level.copy()), (String("Dimension"), r.dimension.copy()), (String("Storage"), String("chunk")), (String("Position"), at(pos))])
+    c.add_category(String("Chunk Info"), [(String("Level"), r.level.copy()), (String("Dimension"), r.dimension.copy()), (String("Storage"), String(storage)), (String("Position"), at(pos))])
     let now = unsafe { Timestamp.now() }
     let time = now.date_time(unsafe { now.local_offset() })
     let name = chunk_file(r.level.copy(), time)

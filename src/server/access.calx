@@ -1372,7 +1372,9 @@ pub struct Converted {
 /// player found whom the list doesn't name, stops the step, `ConversionError`, which is tried
 /// again. `op_level` is `op-permission-level`, `now` the wall clock. What vanilla logs is put in
 /// `lines`. A line of a ban list that's only `|`, which leaves `split` nothing and stops vanilla's
-/// server, is passed over.
+/// server, is passed over. A JSON list there already that can't be opened is warned of, "Could
+/// not load existing file" (CAL-1149); one Gson throws on stops it all, `thrown`, as the
+/// converters catch only an `IOException` (CAL-1095).
 pub fn convert_old_users<L: NameLookup>(folder: String, world: String?, op_level: i32, now: i64, lookup: mut L, lines: mut List<Entry>) -> Converted {
     var found = List<Named>()
     var any = false
@@ -1495,16 +1497,35 @@ fn saved_last(into: mut Access, step: i32, lines: mut List<Entry>) -> bool {
     return into.take_warnings().is_empty()
 }
 
+// A list there already as a converter loads it before adding to it, in a catch of an
+// `IOException` alone: what `entries` gives, a file that can't be opened warned of as "Could not
+// load existing file" rather than as the server's start warns of it (CAL-1149).
+fn existing(folder: String, path: str, what: str, lines: mut List<Entry>) -> Listed {
+    var opened = List<Entry>()
+    let listed = entries(folder, path, what, mut opened)
+    existing_warned(opened, path, mut lines)
+    return listed
+}
+
+// The warning a converter gives where a list there already couldn't be opened, `opened` being
+// what reading it warned of, which is only that (CAL-1149).
+fn existing_warned(opened: List<Entry>, path: str, lines: mut List<Entry>) {
+    if not opened.is_empty() {
+        lines.push(Entry.warn("Could not load existing file {path}"))
+    }
+}
+
 // `convertUserBanlist`: each line's player, as `lookup` finds them by the name in lower case,
-// banned in banned-players.json, with the dates, source and reason the line has. A player found
-// whom the list doesn't name, or one the services couldn't be asked about, stops it (CAL-840).
-// Failing with what reading banned-players.json throws (CAL-1095).
+// banned in banned-players.json, with the dates, source and reason the line has, unless the
+// same ban's there already, which keeps when it was made, `StoredUserList.add` (CAL-1149). A
+// player found whom the list doesn't name, or one the services couldn't be asked about, stops it
+// (CAL-840). Failing with what reading banned-players.json throws (CAL-1095).
 fn convert_bans<L: NameLookup>(folder: String, now: i64, lookup: mut L, found: mut List<Named>, lines: mut List<Entry>) -> bool ! String {
     if not is_file("{folder}/banned-players.txt") {
         return true
     }
     var into = list_for(folder)
-    try read_bans(entries(folder, "banned-players.json", "user banlist", mut lines), now, mut into.bans)
+    try read_bans(existing(folder, "banned-players.json", "user banlist", mut lines), now, mut into.bans)
     let users = old_list_format(folder, "banned-players.txt") else {
         lines.push(Entry.warn(String("Could not read old user banlist to convert it!")))
         return false
@@ -1524,8 +1545,12 @@ fn convert_bans<L: NameLookup>(folder: String, now: i64, lookup: mut L, found: m
                         lines.push(Entry.warn("Could not convert user banlist entry for {name}"))
                         return conversion_failed(mut lines)
                     }
-                    into.bans.insert(profile.id.to_string(), old_ban(name, parts.copy(), now))
-                    into.save_bans(true)
+                    let b = old_ban(name, parts.copy(), now)
+                    let key = profile.id.to_string()
+                    if not (into.bans.contains(key.copy()) and into.bans[key.copy()].same_as(b)) {
+                        into.bans.insert(key, b)
+                        into.save_bans(true)
+                    }
                 },
                 Looked.Missing(name) => lines.push(Entry.warn("Could not lookup user banlist entry for {name}")),
                 Looked.Failed(name) => {
@@ -1550,20 +1575,25 @@ fn conversion_failed(lines: mut List<Entry>) -> bool {
 }
 
 // `convertIpBanlist`: each line's address banned in banned-ips.json, in lower case, with the
-// dates, source and reason the line has. Failing with what reading banned-ips.json throws
+// dates, source and reason the line has, unless the same ban's there already, which keeps when
+// it was made, `StoredUserList.add` (CAL-1149). Failing with what reading banned-ips.json throws
 // (CAL-1095).
 fn convert_ip_bans(folder: String, now: i64, lines: mut List<Entry>) -> bool ! String {
     if not is_file("{folder}/banned-ips.txt") {
         return true
     }
     var into = list_for(folder)
-    try read_ip_bans(entries(folder, "banned-ips.json", "ip banlist", mut lines), now, mut into.ip_bans)
+    try read_ip_bans(existing(folder, "banned-ips.json", "ip banlist", mut lines), now, mut into.ip_bans)
     let addresses = old_list_format(folder, "banned-ips.txt") else {
         lines.push(Entry.warn(String("Could not parse old ip banlist to convert it!")))
         return false
     }
     for (ip, parts) in addresses {
-        into.ip_bans.insert(ip.copy(), old_ban(ip, parts, now))
+        let b = old_ban(ip, parts, now)
+        if into.ip_bans.contains(ip.copy()) and into.ip_bans[ip.copy()].same_as(b) {
+            continue
+        }
+        into.ip_bans.insert(ip.copy(), b)
         into.save_ip_bans(true)
     }
     if not saved_last(mut into, 1, mut lines) {
@@ -1585,9 +1615,12 @@ fn convert_names<L: NameLookup>(folder: String, ops: bool, op_level: i32, lookup
     }
     var into = list_for(folder)
     if ops {
-        try read_ops(entries(folder, "ops.json", "operators list", mut lines), mut into.ops)
+        try read_ops(existing(folder, "ops.json", "operators list", mut lines), mut into.ops)
     } else {
-        try into.load_whitelist(mut lines)
+        // Where it throws, it was opened, so there's nothing to warn of.
+        var opened = List<Entry>()
+        try into.load_whitelist(mut opened)
+        existing_warned(opened, "whitelist.json", mut lines)
     }
     let what = if ops { "oplist" } else { "whitelist" }
     let names = old_lines(folder, old) else {

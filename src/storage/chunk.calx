@@ -14,7 +14,9 @@ module storage.chunk
 
 import nbt.tag.{Accounter, Tag, put_byte_array_entry, put_byte_entry, put_end, put_entry, put_int_entry, put_key, put_list_head, put_long_array_entry, put_long_entry, put_short, read_unnamed}
 import protocol.ids.{DATA_VERSION}
+import java.long_set.{LongOpenHashSet}
 import registry.names.{Names}
+import resources.identifier.{Identifier}
 import registry.registries.{Registries}
 import server.log.{Entry}
 import std.palette.{BitStorage, Error, Packed, PalettedContainer, Strategy}
@@ -59,6 +61,10 @@ pub struct ChunkFormat {
     init_status: u32
     light_status: u32
     spawn_status: u32
+    /// The world's structures, `worldgen/structure`, which a saved start or reference is checked
+    /// against as it's read, none where the world's registries aren't there, as in a probe
+    /// (CAL-1149).
+    pub structures: Names? = none
 }
 
 impl ChunkFormat {
@@ -85,7 +91,12 @@ impl ChunkFormat {
         let init_light_status = try statuses.parse("minecraft:initialize_light")
         let light_status = try statuses.parse("minecraft:light")
         let spawn_status = try statuses.parse("minecraft:spawn")
+        var structures: Names? = none
+        if let w = registries.find_world(String("worldgen/structure")) {
+            structures = some(Names.from(registries.world[w]))
+        }
         return ChunkFormat {
+            structures: structures,
             states: states,
             fluids: fluids,
             statuses: statuses,
@@ -2126,6 +2137,151 @@ fn with_errors(errors: List<String>, message: String) -> String {
         return message.copy()
     }
     return "{newest_first(errors)}; {message}"
+}
+
+/// A chunk's saved `structures` as vanilla's `read` takes them into the chunk at `pos` and
+/// `packStructureData` saves them again (CAL-1149), what that logs added to `lines`:
+/// - each start, `unpackStructureStart`, by a structure there is, else logged, "Unknown structure
+///   start"; one whose `id` isn't a structure there is, `loadStaticStart`, logged, "Unknown stucture
+///   id"; an `INVALID` one, or one with no pieces, which isn't valid, saved as `INVALID` alone; and
+///   each other as `createTag` writes it, its `ChunkX` and `ChunkZ` those of the chunk that holds
+///   it, which a chunk saved at another position changes;
+/// - each structure's references, `unpackStructureReferences`, by a structure there is, else
+///   logged, "Found reference to unknown structure"; a long array, else left out; each chunk more
+///   than 8 from this one logged and left out, "Found invalid structure reference"; and the rest
+///   as a `LongOpenHashSet` of them gives them, left out where there are none.
+/// Its pieces are kept as they were saved. Without the world's structures, as in a probe, none is
+/// taken for unknown.
+pub fn read_structures(format: ChunkFormat, structures: Tag, pos: ChunkPos, lines: mut List<Entry>) -> Tag {
+    var starts = JavaHashMap<String, Tag>()
+    var references = JavaHashMap<String, Tag>()
+    let at = "[{pos.x}, {pos.z}]"
+    if let Tag.Compound(m) = structures {
+        if m.contains("starts") {
+            if let Tag.Compound(saved) = m["starts"] {
+                for (key, start) in saved {
+                    let named = structure_named(format, key) else {
+                        lines.push(Entry.error("Unknown structure start: {shown_id(key)}"))
+                        continue
+                    }
+                    if let kept = start_read(format, start, pos, mut lines) {
+                        starts.insert(named, kept)
+                    }
+                }
+            }
+        }
+        if m.contains("References") {
+            if let Tag.Compound(saved) = m["References"] {
+                for (key, refs) in saved {
+                    let named = structure_named(format, key) else {
+                        lines.push(Entry.warn("Found reference to unknown structure '{shown_id(key)}' in chunk {at}, discarding"))
+                        continue
+                    }
+                    let Tag.LongArray(chunks) = refs else continue
+                    var near = List<i64>()
+                    for c in chunks {
+                        let x = i32.wrap(c)
+                        let z = i32.wrap(c >>> 32)
+                        // `Mth.chessboardDistance` in ints, whose differences wrap.
+                        let far = java_abs(i32.wrap(i64(pos.x) - i64(x))).max(java_abs(i32.wrap(i64(pos.z) - i64(z))))
+                        if far > 8 {
+                            lines.push(Entry.warn("Found invalid structure reference [ {named} @ [{x}, {z}] ] for chunk {at}."))
+                            continue
+                        }
+                        near.push(c)
+                    }
+                    let set = LongOpenHashSet.of(near)
+                    if set.len() > 0 {
+                        references.insert(named, Tag.LongArray(set.values()))
+                    }
+                }
+            }
+        }
+    }
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("starts"), Tag.Compound(starts))
+    out.insert(String("References"), Tag.Compound(references))
+    return Tag.Compound(out)
+}
+
+// The structure `key` names, as `Identifier.tryParse` reads it and the world's structures have
+// it, written in full, `getKey`; none where it isn't one. Without the world's structures, `key`.
+fn structure_named(format: ChunkFormat, key: String) -> String? {
+    let names = format.structures else return some(key.copy())
+    let id = match names.parse(key.copy()) {
+        ok(i) => i,
+        err(_) => return none,
+    }
+    return some(names.name(id))
+}
+
+// `key` as vanilla logs the `Identifier` `tryParse` reads of it: in full, or `null` where it
+// isn't one.
+fn shown_id(key: String) -> String {
+    return match Identifier.parse(key.copy()) {
+        ok(i) => i.to_string(),
+        err(_) => String("null"),
+    }
+}
+
+// A start, `start`, as `loadStaticStart` reads it and `createTag` saves it again in the chunk at
+// `pos`: `INVALID` alone where it's `INVALID` or has no pieces; none, logged, where its `id` isn't
+// a structure there is.
+fn start_read(format: ChunkFormat, start: Tag, pos: ChunkPos, lines: mut List<Entry>) -> Tag? {
+    var fields = JavaHashMap<String, Tag>()
+    if let Tag.Compound(m) = start {
+        fields = m.copy()
+    }
+    var id = String()
+    if fields.contains("id") {
+        if let Tag.Str(s) = fields["id"] {
+            id = s.copy()
+        }
+    }
+    if id == "INVALID" {
+        return some(invalid_start())
+    }
+    let named = structure_named(format, id.copy()) else {
+        lines.push(Entry.error("Unknown stucture id: {shown_id(id)}"))
+        return none
+    }
+    var children = List<Tag>()
+    if fields.contains("Children") {
+        if let Tag.List(c) = fields["Children"] {
+            children = c.copy()
+        }
+    }
+    if children.is_empty() {
+        return some(invalid_start())
+    }
+    var references = 0
+    if fields.contains("references") {
+        if let r = fields["references"].int_value() {
+            references = r
+        }
+    }
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("id"), Tag.Str(named))
+    out.insert(String("ChunkX"), Tag.Int(pos.x))
+    out.insert(String("ChunkZ"), Tag.Int(pos.z))
+    out.insert(String("references"), Tag.Int(references))
+    out.insert(String("Children"), Tag.List(children))
+    return some(Tag.Compound(out))
+}
+
+// `Math.abs` of an int: itself where it's the least, which has no positive.
+fn java_abs(v: i32) -> i32 {
+    if v >= 0 or v == i32.MIN {
+        return v
+    }
+    return -v
+}
+
+// A start that isn't valid as `createTag` saves it.
+fn invalid_start() -> Tag {
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("id"), Tag.Str(String("INVALID")))
+    return Tag.Compound(out)
 }
 
 /// Whether a chunk's root was saved by this version, its `DataVersion` this one's, or upgraded to
