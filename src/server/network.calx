@@ -9754,7 +9754,9 @@ impl Network {
 
     // `LAUNCH_ENTITY_TICKER`'s launch, of the potent sulfur `p` erupting (CAL-465): what's alive,
     // no spectator, in the block above it grown up to the blocks its force reaches, `p.levels`,
-    // `geyser_launch`; players, whose clients launch them, and their mounts aside.
+    // `geyser_launch`, which leaves out what a player steers, as their client moves it; then the
+    // players there, whose motion their server simulates too, `AUTHORITATIVE_SIDE_AND_SERVER`
+    // (CAL-1159).
     fn sulfur_launch(mut self, d: usize, p: BeaconPulse) {
         let water = p.top - p.y - 1
         let up = f64(p.levels - 1)
@@ -9762,8 +9764,30 @@ impl Network {
         let (low, high) = if up >= 0.0 { (y0, y1 + up) } else { (y0 + up, y1) }
         let b = Aabb { min_x: f64(p.x), min_y: low, min_z: f64(p.z), max_x: f64(p.x) + 1.0, max_y: high, max_z: f64(p.z) + 1.0 }
         var all = self.take_entities(d)
+        let found = all.list.in_box_order(b)
         all.list.geyser_launch(b, f64(0.3f32) + f64(water) * 0.1)
         self.put_entities(d, all)
+        // A player there, no spectator and alive, has their fall back to 1 where it's past that
+        // and they go down slower than half a block a tick, `checkFallDistanceAccumulation`; then,
+        // not flying or riding, going up slower than its water lets, 0.2 more up on the server,
+        // `addDeltaMovement` (CAL-1159).
+        let below = f64(0.3f32) + f64(water) * 0.1
+        for id in found {
+            let slot = self.slot_of_entity(id) else continue
+            var c = self.connections[slot].take() else continue
+            if c.player.dim == d and c.player.mode != GameType.Spectator and player_alive(c) {
+                let pose = c.player.entity_data.number(POSE_ID)
+                if scaled_pose_box(pose, c.player.scale, c.player.x, c.player.y, c.player.z).intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                    if c.player.vy > -0.5 and c.player.fall > 1.0 {
+                        c.player.fall = 1.0
+                    }
+                    if not c.player.abilities.flying and c.player.vehicle == none and c.player.vy < below {
+                        c.player.vy = c.player.vy + f64(0.2f32)
+                    }
+                }
+            }
+            self.connections[slot] = some(c)
+        }
     }
 
     // `updateAndAttackTarget` of the conduit at x, y, z in the level `d`, `hunting` with its whole
@@ -18968,6 +18992,13 @@ impl Network {
         if not track {
             self.levels[d].remove_block_entity_value(x, y, z, "LastOutput")
         }
+        // The last output it kept while it didn't track it, `Searge`'s, its own as it tracks it
+        // again, as `lastOutput` was all along; none where it doesn't (CAL-1159).
+        if let kept = self.levels[d].untracked_outputs.remove(BlockPos { x: x, y: y, z: z }.pack()) {
+            if track {
+                self.levels[d].keep_block_entity_value(x, y, z, "LastOutput", kept)
+            }
+        }
         let was_auto = m.contains("auto") and m["auto"] == Tag.Byte(1i8)
         self.levels[d].keep_block_entity_value(x, y, z, "auto", Tag.Byte(if p.flags & 4u8 != 0u8 { 1i8 } else { 0i8 }))
         match command_block_automatic(f, mut self.levels[d], wanted, x, y, z, was_auto) {
@@ -19158,6 +19189,13 @@ impl Network {
                 c.commands.insert(String("TrackOutput"), Tag.Byte(if p.track_output { 1i8 } else { 0i8 }))
                 if not p.track_output {
                     _ = c.commands.remove(String("LastOutput"))
+                }
+                // The last output it kept while it didn't track it, its own as it tracks it again
+                // (CAL-1159).
+                if let kept = c.untracked_output.take() {
+                    if p.track_output {
+                        c.commands.insert(String("LastOutput"), kept)
+                    }
                 }
                 if works {
                     let last = if c.commands.contains("LastOutput") { some(c.commands["LastOutput"].copy()) } else { none }
@@ -30905,7 +30943,7 @@ impl Network {
     // didn't run, telling a comparator reading it; with a warning where it went that far.
     fn command_block_execute(mut self, d: usize, f: Facts, state: u32, x: i32, y: i32, z: i32) ! Thrown {
         if self.command_of(d, x, y, z).is_empty() {
-            self.levels[d].set_block_entity_value(x, y, z, "SuccessCount", Tag.Int(0))
+            self.levels[d].keep_block_entity_value(x, y, z, "SuccessCount", Tag.Int(0))
         } else {
             _ = self.perform_command_block(d, f, state, x, y, z)
         }
@@ -30993,6 +31031,53 @@ impl Network {
                     } else {
                         _ = c.commands.remove(String(key))
                     }
+                    es.list.give_back_cart(c)
+                }
+                self.put_entities(d, es)
+            },
+            _ => {},
+        }
+    }
+
+    // `held_keep` of the field `key` alone, as `performCommand` sets `lastOutput`: a command block
+    // minecart's last output kept but not sent, which only `onUpdated` sends (CAL-1159).
+    fn held_field(mut self, o: Output, key: str, value: own Tag?) {
+        match o {
+            Output.Cart(d, id) => {
+                var es = self.take_entities(d)
+                if let lent = es.list.lend_cart(id) {
+                    var c = lent
+                    if let v = value {
+                        c.commands.insert(String(key), v)
+                    } else {
+                        _ = c.commands.remove(String(key))
+                    }
+                    es.list.give_back_cart(c)
+                }
+                self.put_entities(d, es)
+            },
+            _ => self.held_keep(o, key, value),
+        }
+    }
+
+    // The last output of what `o` is, a command block or a command block minecart, that doesn't
+    // track its output, `value`, or none, kept unsaved and unsent for when it tracks it again, as
+    // `performCommand` sets `lastOutput` either way (CAL-1159).
+    fn untracked_output(mut self, o: Output, value: own Tag?) {
+        match o {
+            Output.Block(d, x, y, z) => {
+                let p = BlockPos { x: x, y: y, z: z }.pack()
+                if let v = value {
+                    self.levels[d].untracked_outputs.insert(p, v)
+                } else {
+                    _ = self.levels[d].untracked_outputs.remove(p)
+                }
+            },
+            Output.Cart(d, id) => {
+                var es = self.take_entities(d)
+                if let lent = es.list.lend_cart(id) {
+                    var c = lent
+                    c.untracked_output = value
                     es.list.give_back_cart(c)
                 }
                 self.put_entities(d, es)
@@ -31098,8 +31183,11 @@ impl Network {
         let command = if let Tag.Str(c) = m.find("Command") { c.copy() } else { String() }
         let tracks = self.held_tracks(o)
         if command.to_lower_root() == "searge" {
+            // Kept as its last output whether it tracks it or not (CAL-1159).
             if tracks {
-                self.held_keep(o, "LastOutput", some(Component.literal("#itzlipofutzli").to_nbt()))
+                self.held_field(o, "LastOutput", some(Component.literal("#itzlipofutzli").to_nbt()))
+            } else {
+                self.untracked_output(o, some(Component.literal("#itzlipofutzli").to_nbt()))
             }
             self.held_keep(o, "SuccessCount", some(Tag.Int(1)))
             return true
@@ -31115,7 +31203,8 @@ impl Network {
             _ => none,
         }
         if self.world.game_rules.flag("command_blocks_work") and not command.is_empty() {
-            self.held_keep(o, "LastOutput", none)
+            self.held_field(o, "LastOutput", none)
+            self.untracked_output(o, none)
             var source = base
             self.command_successes = 0
             source.callback = self.add_callback(Callback.Count)
