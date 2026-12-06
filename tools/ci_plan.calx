@@ -1,0 +1,728 @@
+module tools.ci_plan
+
+// Computes a minimal, sound CI plan from changed files using Calcite's module import graph.
+//
+//     calx tools/ci_plan.calx [--base SHA] [--head SHA] [--changed-file PATH]
+//                             [--full] [--github-output PATH] [--summary PATH]
+//                             [--tests-out PATH]
+
+import std.cli.{cli}
+import std.fs.{glob, is_dir, make_dir_all, read_text, write_text}
+import std.path
+import std.process.{Command}
+import std.regex.{Regex}
+import tools.repo.{die, root, under}
+
+struct Graph {
+    // file path (repo-relative, `/` separators) -> module name
+    file_to_mod: Map<String, String>
+    // module name -> direct imported module names
+    imports: Map<String, List<String>>
+    // module name -> direct dependent module names (reverse edges)
+    dependents: Map<String, List<String>>
+}
+
+fn regex(pattern: String) -> Regex {
+    return match Regex.python(pattern) {
+        ok(re) => re,
+        err(e) => die("ci_plan: {pattern}: {e}"),
+    }
+}
+
+fn rel_path(abs: String, repo_root: String) -> String {
+    let norm = abs.replace("\\", "/")
+    let base = repo_root.replace("\\", "/")
+    let prefix = if base.ends_with("/") { base } else { "{base}/" }
+    if norm.starts_with(prefix) {
+        return norm[prefix.len()..].copy()
+    }
+    return norm
+}
+
+/// Builds the module dependency graph across src/, rig/, oracle/, and tools/.
+fn build_graph() -> Graph {
+    let repo_root = root()
+    var mod_re = regex(#"(?m)^module\s+([A-Za-z_][\w.]*)"#)
+    var imp_re = regex(#"(?m)^import\s+([A-Za-z_][\w.]*?)(?:\.\{|\s*$)"#)
+    var file_to_mod = Map<String, String>()
+    var imports = Map<String, List<String>>()
+    var dependents = Map<String, List<String>>()
+
+    for dir in ["src", "rig", "oracle", "tools"] {
+        let pattern = "{under(String(dir))}/**/*.calx"
+        let files = match glob(pattern) {
+            ok(f) => f,
+            err(_) => [],
+        }
+        for f in files {
+            let rel = rel_path(f.copy(), repo_root.copy())
+            if rel.starts_with("src/test/doc_") or rel.starts_with("src/test/_suite") {
+                continue
+            }
+            let text = match read_text(f) {
+                ok(t) => t ?? String(),
+                err(_) => continue,
+            }
+            let mod_name = if let m = mod_re.captures(text.copy()) {
+                m.get(1) ?? String()
+            } else {
+                String()
+            }
+            if mod_name.is_empty() {
+                continue
+            }
+            file_to_mod.insert(rel, mod_name.copy())
+            var imps: List<String> = []
+            for c in imp_re.captures_all(text) {
+                let target = c.get(1) ?? String()
+                if not target.is_empty() and not target.starts_with("std.") and target != "std" {
+                    imps.push(target.copy())
+                    if not dependents.contains(target) {
+                        dependents.insert(target.copy(), [])
+                    }
+                    dependents[target].push(mod_name.copy())
+                }
+            }
+            imports.insert(mod_name, imps)
+        }
+    }
+    return Graph { file_to_mod: file_to_mod, imports: imports, dependents: dependents }
+}
+
+/// All modules transitively reachable from `seeds` following reverse dependency edges.
+fn affected_modules(g: Graph, seeds: Set<String>) -> Set<String> {
+    var seen = Set<String>()
+    var stack: List<String> = []
+    for s in seeds {
+        stack.push(s.copy())
+    }
+    while let cur = stack.pop() {
+        if seen.contains(cur) {
+            continue
+        }
+        seen.insert(cur.copy())
+        if g.dependents.contains(cur) {
+            for dep in g.dependents[cur] {
+                if not seen.contains(dep) {
+                    stack.push(dep.copy())
+                }
+            }
+        }
+    }
+    return seen
+}
+
+/// All modules transitively imported by `start` following forward dependency edges.
+fn reachable_modules(g: Graph, start: own String) -> Set<String> {
+    var seen = Set<String>()
+    var stack: List<String> = [start]
+    while let cur = stack.pop() {
+        if seen.contains(cur) {
+            continue
+        }
+        seen.insert(cur.copy())
+        if g.imports.contains(cur) {
+            for imp in g.imports[cur] {
+                if not seen.contains(imp) {
+                    stack.push(imp.copy())
+                }
+            }
+        }
+    }
+    return seen
+}
+
+fn intersects(a: Set<String>, b: Set<String>) -> bool {
+    for x in a {
+        if b.contains(x) {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_non_code_path(p: String) -> bool {
+    if p.starts_with("docs/") or p.starts_with("site/") or p.starts_with("assets/") or p.starts_with("bench/") or p.starts_with("plugins/") or p.starts_with(".github/nightly/") {
+        return true
+    }
+    if p == "README.md" or p == "CONTRIBUTING.md" or p == "CLAUDE.md" or p == "LICENSE" or p == "NOTICE" or p == "THIRD_PARTY.txt" or p == ".gitignore" or p == ".gitattributes" or p == ".github/workflows/cla.yml" or p == ".github/workflows/nightly.yml" {
+        return true
+    }
+    return false
+}
+
+fn is_global_trigger(p: String) -> bool {
+    return p == ".github/workflows/rig.yml" or p == "tools/ci_plan.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx"
+}
+
+fn discover_test_stems() -> List<String> {
+    let files = match glob(under("src/test/*.calx")) {
+        ok(f) => f,
+        err(_) => [],
+    }
+    var stems: List<String> = []
+    for f in files {
+        let name = path.file_name(f) ?? String()
+        if name.starts_with("doc_") or name.starts_with("_suite") or name == "run.calx" {
+            continue
+        }
+        stems.push(path.file_stem(f) ?? String())
+    }
+    stems.sort()
+    return stems
+}
+
+fn discover_probes() -> List<String> {
+    let dirs = match glob("{under("cases")}/*") {
+        ok(f) => f,
+        err(_) => [],
+    }
+    var probes: List<String> = []
+    for d in dirs {
+        if is_dir(d.copy()) {
+            let name = path.file_name(d) ?? String()
+            if not name.is_empty() {
+                probes.push(name)
+            }
+        }
+    }
+    probes.sort()
+    return probes
+}
+
+/// The root modules in src/ that a rig probe executes through src/rig/adapter.calx.
+fn probe_root_modules(probe: String) -> List<String> {
+    var roots: List<String> = []
+    if probe == "ping" {
+        roots.push(String("rig.adapter"))
+    } else if probe == "carvers" {
+        roots.push(String("rig.surface"))
+    } else if probe == "strictmath" or probe == "mth" {
+        roots.push(String("rig.math"))
+    } else {
+        roots.push("rig.{probe}")
+    }
+    if probe == "biomes" or probe == "terrain" or probe == "surface" or probe == "carvers" or probe == "features" or probe == "structures" {
+        roots.push(String("pack.vanilla"))
+        roots.push(String("pack.data"))
+        roots.push(String("rig.registries"))
+        roots.push(String("server.play"))
+        roots.push(String("world.states"))
+    } else if probe == "packs" or probe == "density" {
+        roots.push(String("pack.vanilla"))
+        roots.push(String("pack.data"))
+    } else if probe == "registries" or probe == "chunk" or probe == "chunk_nbt" or probe == "entities_poi" or probe == "spawn" or probe == "environment" or probe == "items" or probe == "block_entity" or probe == "text" or probe == "stats" or probe == "command_parse" or probe == "block_state" {
+        roots.push(String("rig.registries"))
+        if probe == "command_parse" {
+            roots.push(String("pack.vanilla"))
+            roots.push(String("pack.data"))
+            roots.push(String("rig.nbt"))
+        } else if probe == "chunk_nbt" {
+            roots.push(String("storage.chunk"))
+        } else if probe == "chunk" or probe == "spawn" {
+            roots.push(String("server.play"))
+        } else if probe == "block_state" {
+            roots.push(String("world.states"))
+        }
+    }
+    return roots
+}
+
+/// Modules imported by ```calx blocks in src/README.md.
+fn doc_example_imports() -> Set<String> {
+    var block_re = regex("(?ms)^```calx\\n(.*?)^```")
+    var imp_re = regex(#"(?m)^import\s+([A-Za-z_][\w.]*?)(?:\.\{|\s*$)"#)
+    let text = match read_text(under("src/README.md")) {
+        ok(t) => t ?? String(),
+        err(_) => String(),
+    }
+    var out = Set<String>()
+    for b in block_re.captures_all(text) {
+        let body = b.get(1) ?? String()
+        for c in imp_re.captures_all(body) {
+            let target = c.get(1) ?? String()
+            if not target.is_empty() and not target.starts_with("std.") and target != "std" {
+                out.insert(target)
+            }
+        }
+    }
+    return out
+}
+
+fn git_changed_files(base: String, head: String) -> List<String>? {
+    if base.is_empty() or base == "0000000000000000000000000000000000000000" {
+        return none
+    }
+    let out = match Command.new("git").args(["diff", "--name-only", base.copy(), head.copy()]).dir(root()).output() {
+        ok(o) => o,
+        err(_) => return none,
+    }
+    if not out.status.success() {
+        return none
+    }
+    var files: List<String> = []
+    for line in out.text().lines() {
+        let trimmed = line.trim()
+        if not trimmed.is_empty() {
+            files.push(trimmed.copy())
+        }
+    }
+    return some(files)
+}
+
+struct Plan {
+    run_ci: bool
+    mode: String
+    reason: String
+    run_tests: bool
+    test_scope: String
+    tests: List<String>
+    run_docs: bool
+    run_packets: bool
+    run_oracle_tests: bool
+    run_rig_tests: bool
+    run_score: bool
+    score_scope: String
+    score_probes: List<String>
+    run_lockstep: bool
+    run_signals: bool
+    run_build_checks: bool
+    need_java: bool
+    need_jar: bool
+}
+
+fn full_plan(reason: own String) -> Plan {
+    return Plan {
+        run_ci: true,
+        mode: String("full"),
+        reason: reason,
+        run_tests: true,
+        test_scope: String("all"),
+        tests: [],
+        run_docs: true,
+        run_packets: true,
+        run_oracle_tests: true,
+        run_rig_tests: true,
+        run_score: true,
+        score_scope: String("all"),
+        score_probes: [],
+        run_lockstep: true,
+        run_signals: true,
+        run_build_checks: true,
+        need_java: true,
+        need_jar: true,
+    }
+}
+
+fn empty_plan(reason: own String) -> Plan {
+    return Plan {
+        run_ci: false,
+        mode: String("skip"),
+        reason: reason,
+        run_tests: false,
+        test_scope: String("none"),
+        tests: [],
+        run_docs: false,
+        run_packets: false,
+        run_oracle_tests: false,
+        run_rig_tests: false,
+        run_score: false,
+        score_scope: String("none"),
+        score_probes: [],
+        run_lockstep: false,
+        run_signals: false,
+        run_build_checks: false,
+        need_java: false,
+        need_jar: false,
+    }
+}
+
+fn compute_plan(changed: List<String>) -> Plan {
+    if changed.is_empty() {
+        return empty_plan(String("no files changed"))
+    }
+    for p in changed {
+        if is_global_trigger(p) {
+            return full_plan("global trigger changed: {p}")
+        }
+    }
+    var all_non_code = true
+    for p in changed {
+        if not is_non_code_path(p) {
+            all_non_code = false
+            break
+        }
+    }
+    if all_non_code {
+        return empty_plan("docs/site/metadata only ({changed.len()} files)")
+    }
+
+    let g = build_graph()
+    let all_stems = discover_test_stems()
+    let all_probes = discover_probes()
+
+    var changed_mods = Set<String>()
+    var unknown_code_change = false
+    var docs_changed = false
+    var oracle_changed = false
+    var rig_runner_code_changed = false
+    var run_rig_tests_flag = false
+    var rig_cases_all = false
+    var direct_probes = Set<String>()
+    var lockstep_file_changed = false
+    var signals_file_changed = false
+    var adapter_core_changed = false
+
+    for p in changed {
+        if is_non_code_path(p) {
+            continue
+        }
+        if p == "src/README.md" {
+            docs_changed = true
+            continue
+        }
+        if p.starts_with("oracle/") {
+            oracle_changed = true
+            if g.file_to_mod.contains(p) {
+                changed_mods.insert(g.file_to_mod[p].copy())
+            }
+            continue
+        }
+        if p == "rig/lockstep.calx" {
+            lockstep_file_changed = true
+            continue
+        }
+        if p == "rig/signals.calx" {
+            signals_file_changed = true
+            continue
+        }
+        if p.starts_with("rig/calcite-adapter/") {
+            adapter_core_changed = true
+            run_rig_tests_flag = true
+            continue
+        }
+        if p.starts_with("rig/differences/") {
+            rig_cases_all = true
+            run_rig_tests_flag = true
+            continue
+        }
+        if p.starts_with("rig/") {
+            rig_runner_code_changed = true
+            run_rig_tests_flag = true
+            if g.file_to_mod.contains(p) {
+                changed_mods.insert(g.file_to_mod[p].copy())
+            }
+            continue
+        }
+        if p.starts_with("cases/") {
+            run_rig_tests_flag = true
+            let parts = p.split("/")
+            if parts.len() >= 3 {
+                direct_probes.insert(parts[1].copy())
+            } else {
+                rig_cases_all = true
+            }
+            continue
+        }
+        if p.starts_with("expected/") {
+            run_rig_tests_flag = true
+            let base = path.file_stem(p) ?? String()
+            if all_probes.any(|pr| pr == base) {
+                direct_probes.insert(base)
+            } else {
+                rig_cases_all = true
+            }
+            continue
+        }
+        if p.starts_with("tools/") {
+            rig_runner_code_changed = true
+            run_rig_tests_flag = true
+            oracle_changed = true
+            if g.file_to_mod.contains(p) {
+                changed_mods.insert(g.file_to_mod[p].copy())
+            }
+            continue
+        }
+        if p == "src/rig/adapter.calx" or p == "src/rig/frame.calx" {
+            adapter_core_changed = true
+        }
+        if g.file_to_mod.contains(p) {
+            changed_mods.insert(g.file_to_mod[p].copy())
+        } else if p.starts_with("src/test/") and p.ends_with(".calx") {
+            // Deleted or renamed test file — still valid; no need to force full.
+        } else {
+            unknown_code_change = true
+        }
+    }
+
+    if unknown_code_change {
+        return full_plan(String("unmapped source file changed"))
+    }
+
+    let affected = affected_modules(g, changed_mods)
+
+    // 1. Affected unit tests
+    var selected_tests: List<String> = []
+    for stem in all_stems {
+        let needed_for_oracle = oracle_changed and (stem == "play" or stem == "configuration")
+        if affected.contains("test.{stem}") or needed_for_oracle {
+            selected_tests.push(stem.copy())
+        }
+    }
+    let test_scope = if selected_tests.is_empty() {
+        String("none")
+    } else if selected_tests.len() == all_stems.len() {
+        String("all")
+    } else {
+        String("subset")
+    }
+    let run_tests = not selected_tests.is_empty()
+
+    // 2. Doc examples
+    let doc_imps = doc_example_imports()
+    let run_docs = docs_changed or intersects(doc_imps, affected)
+
+    // 3. Vanilla packet codec check (only needed if play/configuration ran or oracle changed)
+    let run_packets = oracle_changed or selected_tests.any(|s| s == "play" or s == "configuration")
+
+    // 4. Affected rig probes
+    var selected_probes: List<String> = []
+    var score_all = adapter_core_changed or rig_cases_all or rig_runner_code_changed
+    if not score_all {
+        for probe in all_probes {
+            var hit = direct_probes.contains(probe)
+            if not hit {
+                for r in probe_root_modules(probe.copy()) {
+                    if affected.contains(r) {
+                        hit = true
+                        break
+                    }
+                }
+            }
+            if hit {
+                selected_probes.push(probe.copy())
+            }
+        }
+        if selected_probes.len() == all_probes.len() {
+            score_all = true
+        }
+    }
+    let run_score = score_all or not selected_probes.is_empty()
+    let score_scope = if not run_score {
+        String("none")
+    } else if score_all {
+        String("all")
+    } else {
+        String("subset")
+    }
+
+    // 5. Lockstep & signals
+    let server_mods = reachable_modules(g, String("calcite"))
+    let swarm_mods = reachable_modules(g, String("rig.swarm"))
+    let server_changed = intersects(server_mods, changed_mods)
+    let swarm_changed = intersects(swarm_mods, changed_mods)
+    let run_lockstep = lockstep_file_changed or server_changed or swarm_changed
+    let run_signals = signals_file_changed or server_changed
+
+    // 6. Build checks (only needed if server or adapter changed and not already built by lockstep/score)
+    let adapter_mods = reachable_modules(g, String("rig.adapter"))
+    let adapter_changed = intersects(adapter_mods, changed_mods)
+    let run_build_checks = server_changed or adapter_changed
+
+    let run_oracle_tests = oracle_changed
+    let run_rig_tests = run_rig_tests_flag
+    let need_java = run_packets or oracle_changed
+    let need_jar = run_tests or run_score or run_rig_tests or run_oracle_tests or run_lockstep or run_signals or run_docs
+
+    let run_ci = run_tests or run_docs or run_packets or run_oracle_tests or run_rig_tests or run_score or run_lockstep or run_signals or run_build_checks
+    if not run_ci {
+        return empty_plan("no runnable targets affected ({changed.len()} files)")
+    }
+
+    let tests_desc = if test_scope == "all" { String("all tests") } else { "{selected_tests.len()} tests" }
+    let probes_desc = if score_scope == "all" { String("all probes") } else { "{selected_probes.len()} probes" }
+    return Plan {
+        run_ci: true,
+        mode: String("smart"),
+        reason: "{changed.len()} files -> {tests_desc}, {probes_desc}",
+        run_tests: run_tests,
+        test_scope: test_scope,
+        tests: selected_tests,
+        run_docs: run_docs,
+        run_packets: run_packets,
+        run_oracle_tests: run_oracle_tests,
+        run_rig_tests: run_rig_tests,
+        run_score: run_score,
+        score_scope: score_scope,
+        score_probes: selected_probes,
+        run_lockstep: run_lockstep,
+        run_signals: run_signals,
+        run_build_checks: run_build_checks,
+        need_java: need_java,
+        need_jar: need_jar,
+    }
+}
+
+fn bstr(v: bool) -> String {
+    return if v { String("true") } else { String("false") }
+}
+
+/// Plans which CI jobs and subsets need to run for a change.
+@cli(name: "ci_plan")
+struct Args {
+    /// Base git SHA for diffing.
+    base: String = ""
+    /// Head git SHA for diffing.
+    head: String = "HEAD"
+    /// Optional newline-delimited list of changed files (instead of git diff).
+    changed_file: String?
+    /// Force a full run.
+    full: bool = false
+    /// Write GitHub Actions key=value outputs to this path.
+    github_output: String?
+    /// Append a Markdown summary table to this path.
+    summary: String?
+    /// Write selected test stems (one per line) to this path.
+    tests_out: String?
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let plan = if args.full {
+        full_plan(String("full run requested"))
+    } else if let cf = args.changed_file {
+        let text = match read_text(cf.copy()) {
+            ok(t) => t ?? String(),
+            err(e) => die("ci_plan: reading {cf}: {e}"),
+        }
+        var files: List<String> = []
+        for line in text.lines() {
+            let s = line.trim()
+            if not s.is_empty() {
+                files.push(s.copy())
+            }
+        }
+        compute_plan(files)
+    } else if let files = git_changed_files(args.base, args.head) {
+        compute_plan(files)
+    } else {
+        full_plan(String("no diff base available"))
+    }
+
+    if let out_path = args.tests_out {
+        if let parent = path.parent_dir(out_path.copy()) {
+            if not parent.is_empty() {
+                if let err(e) = make_dir_all(parent) {
+                    die("ci_plan: making {parent}: {e}")
+                }
+            }
+        }
+        let body = if plan.tests.is_empty() { String("") } else { "{plan.tests.join("\n")}\n" }
+        if let err(e) = write_text(out_path.copy(), body) {
+            die("ci_plan: writing {out_path}: {e}")
+        }
+    }
+
+    let kv = [
+        "run_ci={bstr(plan.run_ci)}",
+        "mode={plan.mode}",
+        "reason={plan.reason}",
+        "run_tests={bstr(plan.run_tests)}",
+        "test_scope={plan.test_scope}",
+        "tests={plan.tests.join(" ")}",
+        "test_count={plan.tests.len()}",
+        "run_docs={bstr(plan.run_docs)}",
+        "run_packets={bstr(plan.run_packets)}",
+        "run_oracle_tests={bstr(plan.run_oracle_tests)}",
+        "run_rig_tests={bstr(plan.run_rig_tests)}",
+        "run_score={bstr(plan.run_score)}",
+        "score_scope={plan.score_scope}",
+        "score_probes={plan.score_probes.join(" ")}",
+        "run_lockstep={bstr(plan.run_lockstep)}",
+        "run_signals={bstr(plan.run_signals)}",
+        "run_build_checks={bstr(plan.run_build_checks)}",
+        "need_java={bstr(plan.need_java)}",
+        "need_jar={bstr(plan.need_jar)}",
+    ]
+
+    for line in kv {
+        println(line)
+    }
+
+    if let gh_out = args.github_output {
+        let existing = match read_text(gh_out.copy()) {
+            ok(t) => t ?? String(),
+            err(_) => String(),
+        }
+        let joined = "{existing}{kv.join("\n")}\n"
+        if let err(e) = write_text(gh_out.copy(), joined) {
+            die("ci_plan: writing {gh_out}: {e}")
+        }
+    }
+
+    if let sum_path = args.summary {
+        let existing = match read_text(sum_path.copy()) {
+            ok(t) => t ?? String(),
+            err(_) => String(),
+        }
+        let tests_cell = if not plan.run_tests { String("skip") } else if plan.test_scope == "all" { String("all") } else { "{plan.tests.len()} affected" }
+        let score_cell = if not plan.run_score { String("skip") } else if plan.score_scope == "all" { String("all") } else { plan.score_probes.join(", ") }
+        let md = "{existing}### CI Plan ({plan.mode})\n\n| Check | Scope |\n|---|---|\n| Reason | {plan.reason} |\n| Unit tests | {tests_cell} |\n| Doc examples | {bstr(plan.run_docs)} |\n| Packet codecs | {bstr(plan.run_packets)} |\n| Rig score | {score_cell} |\n| Rig & oracle tests | rig={bstr(plan.run_rig_tests)}, oracle={bstr(plan.run_oracle_tests)} |\n| Lockstep & signals | lockstep={bstr(plan.run_lockstep)}, signals={bstr(plan.run_signals)} |\n\n"
+        if let err(e) = write_text(sum_path.copy(), md) {
+            die("ci_plan: writing {sum_path}: {e}")
+        }
+    }
+}
+
+@test
+fn docs_only_skips_ci() {
+    let p = compute_plan([String("docs/decisions.md"), String("site/index.html")])
+    assert(not p.run_ci, "docs-only should skip CI")
+    assert(p.mode == "skip", p.mode)
+}
+
+@test
+fn single_test_only_selects_itself() {
+    let p = compute_plan([String("src/test/anvil.calx")])
+    assert(p.run_ci, "test change should run CI")
+    assert(p.test_scope == "subset", p.test_scope)
+    assert(p.tests == [String("anvil")], "{p.tests}")
+    assert(not p.run_score, "test-only change should skip score")
+    assert(not p.run_lockstep, "test-only change should skip lockstep")
+    assert(not p.need_java, "anvil does not need java")
+}
+
+@test
+fn workflow_change_forces_full() {
+    let p = compute_plan([String(".github/workflows/rig.yml")])
+    assert(p.mode == "full", p.mode)
+    assert(p.test_scope == "all", p.test_scope)
+    assert(p.score_scope == "all", p.score_scope)
+}
+
+@test
+fn scoped_module_selects_affected_tests_and_probes() {
+    let p = compute_plan([String("src/world/anvil.calx")])
+    assert(p.run_ci, "module change should run CI")
+    assert(p.test_scope == "subset", p.test_scope)
+    assert(p.tests.any(|t| t == "anvil"), "anvil test should be selected: {p.tests}")
+    assert(p.run_lockstep, "server reaches world.anvil so lockstep should run")
+}
+
+@test
+fn single_case_file_scopes_to_that_probe() {
+    let p = compute_plan([String("cases/features/orders.json")])
+    assert(p.run_ci, "case change should run CI")
+    assert(p.run_rig_tests, "case change should run rig generator tests")
+    assert(p.run_score and p.score_scope == "subset", "{p.score_scope}")
+    assert(p.score_probes == [String("features")], "{p.score_probes}")
+    assert(not p.run_tests, "case change does not need unit tests")
+}
+
+@test
+fn oracle_change_runs_packet_tests() {
+    let p = compute_plan([String("oracle/adapter.calx")])
+    assert(p.run_oracle_tests, "oracle change should run oracle tests")
+    assert(p.run_packets and p.need_java, "oracle change should check packets with java")
+    assert(p.run_tests and p.tests == [String("configuration"), String("play")], "{p.tests}")
+}

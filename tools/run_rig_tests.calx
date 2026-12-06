@@ -1,0 +1,117 @@
+module tools.run_rig_tests
+
+// Runs the rig and/or oracle `calx test` suites in parallel (used by CI and locally).
+//
+//     calx tools/run_rig_tests.calx [--oracle] [--rig] [--jobs N]
+
+import std.cli.{cli}
+import std.io.{flush}
+import std.process.{Command, Output, exit, processors}
+import std.thread.{Task}
+import std.time.{Instant}
+import tools.repo.{die, find_calx, root}
+
+struct Suite {
+    name: String
+    rel: String
+}
+
+struct Done {
+    name: String
+    ok: bool
+    out: Output
+    seconds: f64
+}
+
+struct Worker {
+    calx: String
+    tasks: Receiver<Suite>
+    out: Sender<Done>
+}
+
+impl Task for Worker {
+    fn run(own self) {
+        while let s = self.tasks.wait() {
+            let began = unsafe { Instant.now() }
+            let r = match Command.new(self.calx.copy()).args(["test", s.rel.copy()]).dir(root()).output() {
+                ok(o) => o,
+                err(e) => die("run_rig_tests: starting {s.rel}: {e}"),
+            }
+            let secs = unsafe { Instant.now() }.secs_since(began)
+            self.out.send(Done { name: s.name.copy(), ok: r.status.success(), out: r, seconds: secs })
+        }
+    }
+}
+
+/// Runs rig and oracle test suites in parallel.
+@cli(name: "run_rig_tests")
+struct Args {
+    /// Run oracle datagen/fetch tests.
+    oracle: bool = false
+    /// Run rig runner & generator tests.
+    rig: bool = false
+    /// Parallel workers (default: cores, at most 4).
+    jobs: usize?
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let run_oracle = args.oracle or (not args.oracle and not args.rig)
+    let run_rig = args.rig or (not args.oracle and not args.rig)
+    var suites: List<Suite> = []
+    if run_rig {
+        // Put the heaviest first so they start at t=0.
+        suites.push(Suite { name: String("Case generator tests"), rel: String("rig/runner/tests/test_generators.calx") })
+        suites.push(Suite { name: String("Runner tests"), rel: String("rig/runner/tests/test_runner.calx") })
+        suites.push(Suite { name: String("Session runner tests"), rel: String("rig/runner/tests/test_sessions.calx") })
+        suites.push(Suite { name: String("Deflater tests"), rel: String("rig/runner/tests/test_deflate.calx") })
+        suites.push(Suite { name: String("Session comparison tests"), rel: String("rig/runner/tests/test_sessiondiff.calx") })
+        suites.push(Suite { name: String("Save comparison tests"), rel: String("rig/runner/tests/test_savediff.calx") })
+        suites.push(Suite { name: String("Tape comparison tests"), rel: String("rig/runner/tests/test_tapediff.calx") })
+        suites.push(Suite { name: String("Seeded play runner tests"), rel: String("rig/runner/tests/test_fuzz.calx") })
+    }
+    if run_oracle {
+        suites.push(Suite { name: String("Table writer tests"), rel: String("oracle/datagen/tests/test_calx_tables.calx") })
+        suites.push(Suite { name: String("Converter and fetch tests"), rel: String("oracle/datagen/tests/test_convert.calx") })
+        suites.push(Suite { name: String("CI planner tests"), rel: String("tools/ci_plan.calx") })
+    }
+    let at_once = (args.jobs ?? usize(unsafe { processors() }).min(4)).max(1).min(suites.len().max(1))
+    let calx = find_calx()
+    let start = unsafe { Instant.now() }
+    let queue = Receiver<Suite>()
+    var done = Receiver<Done>()
+    var to_workers = queue.sender()
+    var threads: List<Thread> = []
+    for _ in 0..at_once {
+        threads.push(unsafe { Thread.spawn(Worker { calx: calx.copy(), tasks: queue.share(), out: done.sender() }) })
+    }
+    queue.close()
+    for s in suites {
+        to_workers.send(s.copy())
+    }
+    to_workers.close()
+    var left = suites.len()
+    var fails = 0u32
+    var passes = 0u32
+    while left > 0 {
+        let d = done.wait() ?? die("run_rig_tests: workers stopped early")
+        left -= 1
+        if d.ok {
+            passes += 1
+            println("ok   {d.name} [{d.seconds:.1}s]")
+            flush()
+        } else {
+            fails += 1
+            println("FAIL {d.name} [{d.seconds:.1}s]:\n{d.out.text()}{d.out.error_text()}")
+            flush()
+        }
+    }
+    while let t = threads.pop() {
+        t.join()
+    }
+    let total = unsafe { Instant.now() }.secs_since(start)
+    println("{passes} passed, {fails} failed, in {total:.1}s")
+    if fails > 0 {
+        exit(1)
+    }
+}

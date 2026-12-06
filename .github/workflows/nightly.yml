@@ -98,16 +98,20 @@ jobs:
           if [ "$sha" = "$current" ] && [ "$FORCE" != "true" ]; then
             skip "The $TAG is already ${sha:0:7}, the newest commit with a passing rig run."
           fi
-          # Each of rig's jobs checks Calx's main out itself, and its "Calx's commit" step names its
-          # compiler's cache by the commit, calx-build-<system>-<commit>, which the job's log shows.
-          # A run whose jobs didn't all have the same commit tested no one Calx, so it waits for a
-          # newer one.
-          calx=$(
-            for job in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[].id'); do
-              used=$(curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs" | grep -a -o -E 'calx-build-(windows|linux)-[0-9a-f]{40}' | grep -o -E '[0-9a-f]{40}$' | sort -u) || used=""
-              echo "${used:-unknown}"
-            done | sort -u
-          )
+          # rig's `Plan` job pins one Calx commit for the whole run and logs `calx-commit=<sha>`.
+          # Fall back to the older `calx-build-<system>-<sha>` pattern across non-skipped jobs for
+          # runs from before `Plan` existed.
+          plan_job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[] | select(.name == "Plan") | .id' | head -1)
+          if [ -n "$plan_job" ]; then
+            calx=$(curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$plan_job/logs" | grep -a -o -E 'calx-commit=[0-9a-f]{40}' | head -1 | cut -d= -f2) || calx=""
+          else
+            calx=$(
+              for job in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[] | select(.conclusion != "skipped") | .id'); do
+                used=$(curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs" | grep -a -o -E 'calx-build-(windows|linux)-[0-9a-f]{40}' | grep -o -E '[0-9a-f]{40}$' | sort -u) || used=""
+                echo "${used:-unknown}"
+              done | sort -u
+            )
+          fi
           if ! [[ "$calx" =~ ^[0-9a-f]{40}$ ]]; then
             skip "The jobs of rig run $run, on ${sha:0:7}, didn't all name the same Calx commit (${calx//$'\n'/, }), so it waits for a newer one."
           fi
@@ -208,19 +212,22 @@ jobs:
           run-id: ${{ steps.objects.outputs.run }}
           github-token: ${{ github.token }}
       - uses: actions/setup-python@v5
+        if: needs.pick.outputs.calx_release == ''
         with:
           python-version: "3.x"
       # The runner's image has LLVM, clang and lld among it, in /usr/lib/llvm-<version>/bin; apt
       # only added the packages that name them `clang` and `ld.lld`. So the newest of those folders
-      # with all three goes on the path, and Ninja comes from PyPI, as on Windows: apt's mirrors
-      # failed to resolve for three tries on 2026-11-11, and one hung for half an hour on
-      # 2026-11-10. Only an image without them falls back to apt, each try cut off at five
-      # minutes, three tries. rig.yml finds clang the same way, so both build with the same one.
+      # with all three goes on the path, and Ninja comes from PyPI only when building Calx from
+      # source. rig.yml finds clang the same way, so both build with the same one.
       - name: Install clang, lld and Ninja
         if: runner.os == 'Linux'
         timeout-minutes: 20
+        env:
+          CALX_RELEASE: ${{ needs.pick.outputs.calx_release }}
         run: |
-          python -m pip install ninja
+          if [ -z "$CALX_RELEASE" ]; then
+            python -m pip install ninja
+          fi
           llvm=""
           for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
             if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
