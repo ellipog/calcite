@@ -1,12 +1,14 @@
 /// Checks the handshake, status and login packets against bytes worked out from vanilla's
-/// codecs: their IDs in each state, their fields, their limits, and how a frame is read.
+/// codecs: their IDs in each state, their fields, their limits, and how a frame is read; and the
+/// play packets whose enums `readEnum` reads, and an ID cut short (CAL-1148).
 module test.packets
 
 import auth.profile.{GameProfile, ProfileProperty}
 import java.uuid.{Uuid}
 import protocol.handshake.{ClientIntent, ClientIntention, HandshakeIn}
 import protocol.login.{ServerboundCookieResponse, ClientboundHello, ClientboundLoginFinished, ClientboundCookieRequest, LoginIn}
-import protocol.play.{BlastParticle, ClientboundExplode, Particle, Point, SoundHolder, ServerboundEditBook, ServerboundMovePlayerPos, ServerboundDebugSubscriptionRequest, ON_GROUND, PlayIn}
+import protocol.play.{BlastParticle, ClientboundExplode, Particle, Point, SoundHolder, ServerboundEditBook, ServerboundMovePlayerPos, ServerboundDebugSubscriptionRequest, ServerboundRecipeBookChangeSettings, ServerboundSeenAdvancements, ServerboundSetCommandBlock, ServerboundSetStructureBlock, ON_GROUND, PlayIn}
+import world.pos.{BlockPos}
 import protocol.state.{State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest, ClientboundStatusResponse, ClientboundPongResponse, StatusIn}
 import protocol.wire.{Reader, Writer, DecodeError, Wire, Packet, write_packet}
@@ -77,6 +79,61 @@ fn read_login(bytes: String) -> String {
     }
 }
 
+// A play packet read from its bytes: `read`, or why it isn't.
+fn read_play(bytes: String) -> String {
+    var r = Reader.new(unhex(bytes))
+    return match PlayIn.read(mut r) {
+        ok(_) => String("read"),
+        err(e) => e.message,
+    }
+}
+
+fn structure_edit(update: i32, mode: i32, mirror: i32) -> String {
+    return packet_bytes(ServerboundSetStructureBlock { pos: BlockPos { x: 1, y: 2, z: 3 }, update: update, mode: mode, name: "rig:a", offset_x: 0i8, offset_y: 1i8, offset_z: 0i8, size_x: 2i8, size_y: 2i8, size_z: 2i8, mirror: mirror, rotation: 5, data: String(), integrity: -0.0f32, seed: 7, flags: 0i8 }, State.Play)
+}
+
+fn seen(action: i32, rest: String) -> ServerboundSeenAdvancements {
+    return ServerboundSeenAdvancements { action: action, rest: unhex(rest) }
+}
+
+// What `ServerboundSeenAdvancements.tab` gives: the tab, `closed`, or why it doesn't read.
+fn seen_tab(p: ServerboundSeenAdvancements) -> String {
+    return match p.tab() {
+        ok(some(id)) => id.to_string(),
+        ok(none) => String("closed"),
+        err(e) => e,
+    }
+}
+
+// Serverbound play packets whose enums `FriendlyByteBuf.readEnum` reads, which an ordinal past
+// the enum's values fails as the packet's read, with the index's exception (CAL-1148), and the
+// advancements screen's tab, `readIdentifier`, with nothing after it.
+fn enums() {
+    check(read_play(structure_edit(3, 3, 2)), "read")
+    let structure = "Failed to decode packet 'serverbound/minecraft:set_structure_block': "
+    check(read_play(structure_edit(4, 0, 0)), "{structure}Index 4 out of bounds for length 4")
+    check(read_play(structure_edit(0, -1, 0)), "{structure}Index -1 out of bounds for length 4")
+    check(read_play(structure_edit(0, 0, 3)), "{structure}Index 3 out of bounds for length 3")
+    // The update type's read first.
+    check(read_play(structure_edit(9, 9, 9)), "{structure}Index 9 out of bounds for length 4")
+    let command = |mode: i32| packet_bytes(ServerboundSetCommandBlock { pos: BlockPos { x: 1, y: 2, z: 3 }, command: "say hi", mode: mode, flags: 0u8 }, State.Play)
+    check(read_play(command(2)), "read")
+    check(read_play(command(3)), "Failed to decode packet 'serverbound/minecraft:set_command_block': Index 3 out of bounds for length 3")
+    let book = |kind: i32| packet_bytes(ServerboundRecipeBookChangeSettings { book_type: kind, is_open: true, is_filtering: false }, State.Play)
+    check(read_play(book(3)), "read")
+    check(read_play(book(4)), "Failed to decode packet 'serverbound/minecraft:recipe_book_change_settings': Index 4 out of bounds for length 4")
+    check(read_play(packet_bytes(seen(1, ""), State.Play)), "read")
+    check(read_play(packet_bytes(seen(2, ""), State.Play)), "Failed to decode packet 'serverbound/minecraft:seen_advancements': Index 2 out of bounds for length 2")
+    // The tab: `minecraft:story/root`, then the screen closed, each with a byte too many, and a
+    // tab that isn't an ID.
+    check(seen_tab(seen(0, "0a73746f72792f726f6f74")), "minecraft:story/root")
+    check(seen_tab(seen(1, "")), "closed")
+    let larger = "Packet play/serverbound/minecraft:seen_advancements (ServerboundSeenAdvancementsPacket) was larger than I expected, found 1 bytes extra whilst reading packet serverbound/minecraft:seen_advancements"
+    check(seen_tab(seen(0, "0a73746f72792f726f6f7400")), larger)
+    check(seen_tab(seen(1, "00")), larger)
+    check(seen_tab(seen(0, "0141")), "Failed to decode packet 'serverbound/minecraft:seen_advancements': Non [a-z0-9/._-] character in path of location: minecraft:A")
+}
+
 fn payload(p: ServerboundCookieResponse) -> String {
     if let b = p.payload {
         return hex(b)
@@ -115,7 +172,12 @@ pub fn main() {
     check(handshake_error("008906096c6f63616c686f737463dd04"), "Failed to decode packet 'serverbound/minecraft:intention': Unknown connection intent: 4")
     check(handshake_error("008906096c6f63616c686f737463dd0200"), "Packet handshake/serverbound/minecraft:intention (ClientIntentionPacket) was larger than I expected, found 1 bytes extra whilst reading packet serverbound/minecraft:intention")
     check(handshake_error("01"), "Received unknown packet id 1")
-    check(handshake_error(""), "not enough bytes: 1 wanted, 0 left")
+    // An ID cut short fails as `readByte` does on the buffer Netty made of the packet, which a
+    // packet of no bytes has none of (CAL-1148); one of six bytes is too big.
+    check(handshake_error(""), "java.lang.IndexOutOfBoundsException")
+    check(handshake_error("80"), "java.lang.IndexOutOfBoundsException: readerIndex(1) + length(1) exceeds writerIndex(1): AdaptivePoolingAllocator$AdaptiveByteBuf(ridx: 1, widx: 1, cap: 1)")
+    check(read_play("ffffffffff"), "java.lang.IndexOutOfBoundsException: readerIndex(5) + length(1) exceeds writerIndex(5): AdaptivePoolingAllocator$AdaptiveByteBuf(ridx: 5, widx: 5, cap: 5)")
+    check(read_play("ffffffffff01"), "VarInt too big")
 
     // Status.
     check(read_status("00"), "status request")
@@ -173,7 +235,7 @@ pub fn main() {
     var moved = Writer.new()
     write_packet(ServerboundMovePlayerPos { x: 0.5, y: -60.0, z: 0.5, flags: ON_GROUND }, State.Play, mut moved)
     moved.u8(0u8)
-    check(read_play(moved.into_bytes()), "Packet play/serverbound/minecraft:move_player_pos (Pos) was larger than I expected, found 1 bytes extra whilst reading packet serverbound/minecraft:move_player_pos")
+    check(read_play_bytes(moved.into_bytes()), "Packet play/serverbound/minecraft:move_player_pos (Pos) was larger than I expected, found 1 bytes extra whilst reading packet serverbound/minecraft:move_player_pos")
     var views = List<i32>()
     for i in 0..32 {
         views.push(i % 16)
@@ -186,7 +248,7 @@ pub fn main() {
     for v in views {
         asked.varint(v)
     }
-    check(read_play(asked.into_bytes()), "Failed to decode packet 'serverbound/minecraft:debug_subscription_request': 33 elements exceeded max size of: 32")
+    check(read_play_bytes(asked.into_bytes()), "Failed to decode packet 'serverbound/minecraft:debug_subscription_request': 33 elements exceeded max size of: 32")
 
     // `IdentifierException`'s message, through `escapeJava` (CAL-1181), the text before it as
     // given.
@@ -199,10 +261,12 @@ pub fn main() {
         ok(_) => panic("read"),
         err(e) => check(e, "Not a valid resource location: minecraft:é Non [a-z0-9/._-] character in path of location: minecraft:\\u00E9"),
     }
+    enums()
     println("ok")
 }
 
-fn read_play(bytes: own List<u8>) -> String {
+// A play packet read from its bytes as they are.
+fn read_play_bytes(bytes: own List<u8>) -> String {
     var r = Reader.new(bytes)
     return match PlayIn.read(mut r) {
         ok(_) => String("read"),

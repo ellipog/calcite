@@ -13385,12 +13385,16 @@ impl Network {
                     }
                     return true
                 }
-                // A packet Calcite doesn't read yet is skipped whole.
-                let id = r.peek_varint() ?? -1
-                if not PlayIn.reads(id) {
-                    con.received += 1
-                    return true
+                // A packet Calcite doesn't read yet is skipped whole. One whose ID doesn't read,
+                // cut short or too big, fails as its read does (CAL-1148).
+                let peeked = r.peek_varint()
+                if let known = peeked {
+                    if not PlayIn.reads(known) {
+                        con.received += 1
+                        return true
+                    }
                 }
+                let id = peeked ?? -1
                 // What `GameProtocols.Context` decides as the packet's read, before it's decoded
                 // (CAL-1181): a creative slot from a player without infinite materials is
                 // dropped unread, `HAS_INFINITE_MATERIALS`, and a command suggestion from one
@@ -18948,8 +18952,10 @@ impl Network {
     // `handleSetStructureBlock` (CAL-415): for one who can use game masters' blocks, where there's a
     // structure block at its place, its mode set, its block made the one of that mode with flags
     // 2, `setMode`; its name an ID or none, `setStructureName`; its offset clamped to 48 either
-    // way, its size to 0 to 48, its mirror, rotation, data, flags, its integrity clamped to 0 to
-    // 1 and its seed set. Where it names a structure, what's asked done: saved and written,
+    // way, its size to 0 to 48, its mirror, its rotation wrapped as `Rotation.BY_ID` wraps it, its
+    // data and flags, its integrity clamped to 0 to 1, and its seed set (CAL-1148): `Mth.clamp`
+    // keeps -0.0, but `FloatTag.valueOf` holds it as 0.0, as the tag here does, so it's saved and
+    // sent as 0.0. Where it names a structure, what's asked done: saved and written,
     // `saveStructure`, placed where it's as big as the template or else made as big,
     // `placeStructureIfSameSize`, or its size found from its corners, `detectSize`, each told
     // them; or else that the name isn't one. Then sent again, `sendBlockUpdated`.
@@ -18995,7 +19001,7 @@ impl Network {
         self.levels[d].keep_block_entity_value(x, y, z, "sizeY", Tag.Int(i32(p.size_y).max(0).min(48)))
         self.levels[d].keep_block_entity_value(x, y, z, "sizeZ", Tag.Int(i32(p.size_z).max(0).min(48)))
         self.levels[d].keep_block_entity_value(x, y, z, "mirror", Tag.Str(String(mirrors[usize.wrap(p.mirror.max(0).min(2))])))
-        self.levels[d].keep_block_entity_value(x, y, z, "rotation", Tag.Str(String(rotations[usize.wrap(p.rotation.max(0).min(3))])))
+        self.levels[d].keep_block_entity_value(x, y, z, "rotation", Tag.Str(String(rotations[usize.wrap((p.rotation % 4 + 4) % 4)])))
         self.levels[d].keep_block_entity_value(x, y, z, "metadata", Tag.Str(p.data.copy()))
         self.levels[d].keep_block_entity_value(x, y, z, "ignoreEntities", flag_bit(p.flags, 1i8))
         self.levels[d].keep_block_entity_value(x, y, z, "strict", flag_bit(p.flags, 8i8))
@@ -57767,21 +57773,13 @@ impl Network {
     // advancement of the ID, where there's one, `setSelectedTab`: it's the tab where it's a root
     // that's shown, else none is; where that changed, the player's sent it.
     fn seen_advancements(mut self, con: mut Connection, p: ServerboundSeenAdvancements) -> bool {
-        if p.action < 0 or p.action > 1 {
-            return false
-        }
-        if p.action == 1 {
-            return true
-        }
-        var r = Reader.new(p.rest.copy())
-        let named = match r.string(32767) {
-            ok(s) => s,
+        // What doesn't read was refused as it was read, `unreadable` (CAL-1148).
+        let opened = match p.tab() {
+            ok(t) => t,
             err(_) => return false,
         }
-        let id = match Identifier.parse(named) {
-            ok(i) => i.to_string(),
-            err(_) => return false,
-        }
+        let tab_id = opened else return true
+        let id = tab_id.to_string()
         let shared = self.world.advancements.copy() else return true
         let i = shared.value.find(id.copy()) else return true
         let a = shared.value.all[i].copy()
@@ -60028,12 +60026,9 @@ impl Network {
                 self.entity_query(mut con, q)
                 return true
             },
-            // `handleRecipeBookChangeSettingsPacket` (CAL-446): an ordinal past `RecipeBookType`'s
-            // last stops the connection, as `readEnum` does.
+            // `handleRecipeBookChangeSettingsPacket` (CAL-446). An ordinal past `RecipeBookType`'s
+            // last fails the packet's read, as `readEnum` does (CAL-1148).
             PlayIn.RecipeBookChangeSettings(s) => {
-                if s.book_type < 0 or s.book_type > 3 {
-                    return false
-                }
                 con.player.recipe_book.set_tab(usize.wrap(s.book_type), s.is_open, s.is_filtering)
                 return true
             },
@@ -66610,6 +66605,13 @@ impl Network {
                     if s < 0 or s >= DEBUG_SUBSCRIPTION_COUNT {
                         return some("Failed to decode packet 'serverbound/minecraft:debug_subscription_request': No value with id {s}")
                     }
+                }
+            },
+            // Its tab read as `readIdentifier` reads it, and nothing after (CAL-1148).
+            PlayIn.SeenAdvancements(s) => {
+                match s.tab() {
+                    ok(_) => {},
+                    err(fault) => return some(fault),
                 }
             },
             _ => {},
