@@ -56,7 +56,7 @@ import world.minecart.{CartMove, CartNear, Minecart, cart_seat}
 import world.tnt.{PrimedTnt}
 import world.damage.{DamageTypes}
 import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motion_direction, cart_top_pose, horse_dismount, strider_dismount}
-import world.entity_data.{FALL_FLYING_FLAG, INVISIBLE_FLAG, POSE_ID, SHARED_FLAGS, STANDING, Value}
+import world.entity_data.{FALL_FLYING_FLAG, INVISIBLE_FLAG, POSE_ID, SHARED_FLAGS, STANDING, TICKS_FROZEN, Value}
 import world.scoreboard.{Allegiance, RULE_ALWAYS, same_team, team_pushes}
 import world.effects.{ActiveEffect, HERO_OF_THE_VILLAGE}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, can_merge}
@@ -389,6 +389,18 @@ pub struct CommandTaken {
     pub told: bool
     pub item: bool
     pub pearl: bool
+}
+
+/// A game event of getting on or off something, for the level to post (CAL-1106), as
+/// `startRiding` with `sendEventAndTriggers` and `removeVehicle` post them: `ENTITY_MOUNT` where
+/// `mount`, else `ENTITY_DISMOUNT`, where what's ridden was, made by the entity `by` that got on or
+/// off; and, boarding, the players riding what was boarded then, all the way up, each given
+/// `started_riding`.
+pub struct RideEvent {
+    pub mount: bool
+    pub at: (f64, f64, f64)
+    pub by: i32
+    pub riders: List<i32> = List<i32>()
 }
 
 /// The ticks an ender pearl's ticket lasts, `TicketType.ENDER_PEARL`'s timeout (D579).
@@ -1245,6 +1257,9 @@ impl Entities {
     pub fn ignite_hanging(mut self, id: i32, ticks: i32) {
         var h = self.lend_hanging(id) else return
         h.body.ignite_for(ticks)
+        // Its freezing let go, `clearFreeze` (CAL-1106).
+        _ = h.body.set_frozen(0)
+        h.data.set(TICKS_FROZEN, Value.Number(0))
         self.give_back_hanging(h)
     }
 
@@ -2723,8 +2738,10 @@ impl Entities {
             _ => 160,
         }
         var b = body_of(e)
-        thunder_fire(mut b, lit)
-        self.all[i] = some(with_body(e, b))
+        let lit_now = thunder_fire(mut b, lit)
+        let struck = with_body(e, b)
+        // Set alight, its freezing let go, `igniteForTicks`' `clearFreeze` (CAL-1106).
+        self.all[i] = some(if lit_now { thawed(struck) } else { struck })
     }
 
     /// The creeper `id` powered by the lightning that struck it, `Creeper.thunderHit`'s
@@ -3989,6 +4006,13 @@ impl Entities {
         return some(place_of(e))
     }
 
+    /// Where the entity `id` is as what's ridden, an ender dragon's part too, `riding_body`
+    /// (CAL-1106).
+    pub fn ridden_place(self, id: i32) -> (f64, f64, f64)? {
+        let b = self.riding_body(id) else return none
+        return some((b.x, b.y, b.z))
+    }
+
     /// What rides the entity `id`, in order, `getPassengers` (D708); none where it isn't here.
     pub fn passengers_of(self, id: i32) -> List<i32> {
         let b = self.riding_body(id) else return List<i32>()
@@ -4442,22 +4466,97 @@ impl Entities {
 
     /// `ConversionType.SINGLE`'s riding of the mob `old` turned into the mob `new` (CAL-175): what
     /// rode `old` first gets off, may board again at once, `boardingCooldown`, and rides `new`; and
-    /// `new` rides what `old` rode, which `old` gets off.
-    pub fn hand_over_riders(mut self, old: i32, new: i32) {
-        let ob = self.body_at(old) else return
+    /// `new` rides what `old` rode, which `old` gets off. The game events its level's to post
+    /// (CAL-1106): the first rider's `ENTITY_DISMOUNT` where `old` is, and, as it boards with
+    /// `startRiding(to)`, its `ENTITY_MOUNT` there with its triggers; `old`'s `ENTITY_DISMOUNT`
+    /// where what it rode is; `new` boarding with none, `startRiding(vehicle, false, false)`.
+    pub fn hand_over_riders(mut self, old: i32, new: i32) -> List<RideEvent> {
+        var events = List<RideEvent>()
+        let ob = self.body_at(old) else return events
         if not ob.passengers.is_empty() {
             let root = ob.passengers[0]
+            // A player's `ENTITY_DISMOUNT` is their own as they're put off, `player_vehicle_gone`.
+            let player = self.riding_player(root) != none
             self.stop_riding(root)
+            if not player {
+                events.push(RideEvent { mount: false, at: (ob.x, ob.y, ob.z), by: root })
+            }
             if let got = self.body_at(root) {
                 var rb = got
                 rb.boarding_cooldown = 0
                 self.put_body(root, rb)
             }
-            _ = self.start_riding(root, new, false)
+            if self.start_riding(root, new, false) {
+                if let nb = self.body_at(new) {
+                    events.push(RideEvent { mount: true, at: (nb.x, nb.y, nb.z), by: root, riders: self.indirect_player_riders(new) })
+                }
+            }
         }
         if let v = self.vehicle_of(old) {
+            let vb = self.riding_body(v)
             self.stop_riding(old)
+            if let b = vb {
+                events.push(RideEvent { mount: false, at: (b.x, b.y, b.z), by: old })
+            }
             _ = self.start_riding(new, v, false)
+        }
+        return events
+    }
+
+    // `startRiding`'s `sendEventAndTriggers` of `rider`, which a boat or a minecart took in as
+    // it pushed what's about it, `vehicle` (CAL-1106): kept as what it shows, `Shown.Boarded`,
+    // where `vehicle` is now, after the sounds heard so far, for its level to post.
+    fn boarded(mut self, rider: i32, vehicle: i32) {
+        let b = self.body_at(vehicle) else return
+        self.shown.push(Shown.Boarded((vehicle, (b.x, b.y, b.z))))
+        self.shown_by.push(rider)
+        self.shown_after.push(self.heard)
+    }
+
+    // `removeVehicle`'s `ENTITY_DISMOUNT` of `rider` off `vehicle`, which it's about to get off,
+    // made by it where `vehicle` is now, kept as what it shows after the sounds heard so far, for
+    // its level to post (CAL-1106). A player's is their own, `player_vehicle_gone`'s.
+    fn got_off(mut self, rider: i32, vehicle: i32) {
+        if self.riding_player(rider) != none {
+            return
+        }
+        let b = self.riding_body(vehicle) else return
+        self.shown.push(Shown.GameEvent((String("minecraft:entity_dismount"), (b.x, b.y, b.z), none, self.event_source(rider), false)))
+        self.shown_by.push(rider)
+        self.shown_after.push(self.heard)
+    }
+
+    // `ejectPassengers` of `id`, as `eject` but each rider's `ENTITY_DISMOUNT` kept as it gets
+    // off, `got_off`, after `heard` of the tick's sounds (CAL-1106).
+    fn eject_felt(mut self, id: i32, heard: usize) {
+        self.heard = heard
+        let riders = self.passengers_of(id)
+        var k = riders.len()
+        while k > 0 {
+            k -= 1
+            self.got_off(riders[k], id)
+            self.leave(riders[k], false)
+        }
+    }
+
+    /// The players riding the entity `id`, all the way up, each before what rides it, as
+    /// `getIndirectPassengersStream` streams them (CAL-1106).
+    pub fn indirect_player_riders(self, id: i32) -> List<i32> {
+        var out = List<i32>()
+        self.player_riders_into(id, mut out, 0)
+        return out
+    }
+
+    // `indirect_player_riders` of `id` into `out`, `depth` riders up.
+    fn player_riders_into(self, id: i32, out: mut List<i32>, depth: i32) {
+        if depth > 4096 {
+            return
+        }
+        for p in self.passengers_of(id) {
+            if self.riding_player(p) != none {
+                out.push(p)
+            }
+            self.player_riders_into(p, mut out, depth + 1)
         }
     }
 
@@ -4467,7 +4566,9 @@ impl Entities {
     /// rides it already, would ride itself, `vehicle` could carry nothing, `could_carry`, or what
     /// `vehicle` rides, all the way down, is it;
     /// else off what it rode, standing, `setPose(STANDING)`, and last of what rides `vehicle`,
-    /// `addPassenger`. Says whether it boarded. Its game event, `ENTITY_MOUNT`, is the caller's.
+    /// `addPassenger`. Says whether it boarded. Its game event, `ENTITY_MOUNT`, and its
+    /// `started_riding` triggers are the caller's, where it sends them, `sendEventAndTriggers`: a
+    /// boat's or a minecart's `boarded`, `/ride`'s and a conversion's `RideEvent` (CAL-1106).
     pub fn start_riding(mut self, rider: i32, vehicle: i32, force: bool) -> bool {
         // `Shulker.startRiding` (CAL-489): a shulker attached to the floor first, whether or not
         // it boards, `setAttachFace(DOWN)`.
@@ -4608,7 +4709,8 @@ impl Entities {
     /// board again in 60 ticks, `boardingCooldown`; and what's alive put where it gets off,
     /// `dismountVehicle`, as the next entity's tick begins, where its level's blocks are at hand,
     /// or as the server asks, `seat_off`. Its game event, `ENTITY_DISMOUNT`, is the caller's to
-    /// post, but where it's taken away, `remove`, which notes it (CAL-518).
+    /// post, as every caller does (CAL-1106), but where it's taken away, `remove`, which notes it
+    /// (CAL-518).
     pub fn stop_riding(mut self, rider: i32) {
         self.leave(rider, false)
     }
@@ -5659,6 +5761,15 @@ impl Entities {
                 let (got, moved) = steered_boat(f, m, t, blocks, bt, to, y_rot, x_rot, ground, first_good, last_good, allow_flight, checks)
                 var back = moved
                 back.body.others.clear()
+                // Its steps and swims as its client moved it, felt where the move took it,
+                // whether it was taken or not, `Entity.move`'s (CAL-1106).
+                var acted = List<Acted>()
+                var after = List<usize>()
+                for (a, heard) in back.body.take_stepped(f, mut sounds) {
+                    acted.push(a.copy())
+                    after.push(heard)
+                }
+                self.keep_acted(id, back.body.bounding_box(), acted, after)
                 let (bx, by, bz) = (back.body.x, back.body.y, back.body.z)
                 self.all[i] = some(Entity.Boat(back))
                 self.move_section(id, section_key(bx, by, bz))
@@ -6546,7 +6657,7 @@ impl Entities {
     /// `getNavigation().stop()`, which only a `PathfinderMob`'s is, the others having none to stop.
     /// The players riding it, or what rides it, are left in `riders_taken` for the caller to take
     /// along (CAL-492).
-    pub fn command_take(mut self, id: i32, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: (f64, f64, f64, bool)?) -> CommandTaken? {
+    pub fn command_take<B: CollisionBlocks>(mut self, id: i32, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: (f64, f64, f64, bool)?, f: Facts, ms: MovementStates, blocks: B) -> CommandTaken? {
         self.riders_taken.clear()
         self.moved_along.clear()
         let b = self.body_at(id) else return none
@@ -6574,7 +6685,7 @@ impl Entities {
                 var t = m
                 if i32(t.living.data.byte(SHARED_FLAGS)) & FALL_FLYING_FLAG == 0 {
                     t.living.body.vy = t.living.body.vy * 0.0
-                    t.living.body.on_ground = true
+                    t.living.body.settle(f, ms, blocks)
                 }
                 t.navigation.stop()
                 Entity.Mob(t)
@@ -6583,14 +6694,14 @@ impl Entities {
                 var t = a
                 if i32(t.living.data.byte(SHARED_FLAGS)) & FALL_FLYING_FLAG == 0 {
                     t.living.body.vy = t.living.body.vy * 0.0
-                    t.living.body.on_ground = true
+                    t.living.body.settle(f, ms, blocks)
                 }
                 Entity.Stand(t)
             },
             other => {
                 var body = body_of(other)
                 body.vy = body.vy * 0.0
-                body.on_ground = true
+                body.settle(f, ms, blocks)
                 with_body(other, body)
             },
         })
@@ -6801,7 +6912,12 @@ impl Entities {
             },
             Entity.Eye(eye) => Entity.Eye(eye),
             Entity.Fangs(f) => Entity.Fangs(f),
-            Entity.Bolt(f) => Entity.Bolt(f),
+            // A lightning bolt has no update interval, `noUpdateInterval`, so those who see it are
+            // told at once, `sendTeleportTransitionToPlayers` (CAL-1106).
+            Entity.Bolt(f) => {
+                taken.told = true
+                Entity.Bolt(f)
+            },
             Entity.Omen(f) => Entity.Omen(f),
             Entity.Prop(f) => Entity.Prop(f),
             // A boat or minecart has an update interval and moves where it's simulated alone,
@@ -8192,6 +8308,9 @@ impl Entities {
         // What's alive gets off what goes under water as its eyes are in water, but for a bubble
         // column there, `dismountsUnderwater`, put where it gets off, and ticks as it is (D710).
         if self.off_underwater(vehicle, i, f, t, blocks) {
+            // Its `ENTITY_DISMOUNT`, `removeVehicle`'s (CAL-1106).
+            self.heard = sounds.len()
+            self.got_off(rider, vehicle)
             self.stop_riding(rider)
             self.seat_off(f, m, blocks)
             let off = self.all[i].take() else return
@@ -8823,7 +8942,7 @@ impl Entities {
             let id = b.body.id
             self.boat_ejected = b.body.passengers.copy()
             self.all[i] = some(Entity.Boat(b))
-            self.eject(id, false)
+            self.eject_felt(id, sounds.len())
             self.seat_off(f, m, blocks)
             let held = self.all[i].take() else return
             match held {
@@ -8920,7 +9039,7 @@ impl Entities {
                     }
                     self.give_back_boat(back)
                 }
-                self.eject(id, false)
+                self.eject_felt(id, sounds.len())
                 self.seat_off(f, m, blocks)
                 steered = false
             }
@@ -9009,7 +9128,7 @@ impl Entities {
         }
         self.move_section(id, key)
         if ticked.eject and riders {
-            self.eject(id, false)
+            self.eject_felt(id, sounds.len())
         }
         if ticked.push and self.carts_experimental {
             self.cart_pushes_new(id, lf, f, blocks, codecs, players)
@@ -9341,7 +9460,9 @@ impl Entities {
                     none => false,
                 }
                 if not golem and not self.is_cart(other) and empty and self.vehicle_of(other) == none {
-                    _ = self.start_riding(other, id, false)
+                    if self.start_riding(other, id, false) {
+                        self.boarded(other, id)
+                    }
                 } else {
                     let ob = self.body_at(other) else continue
                     self.pushed_off_cart(other, id, ob.x, ob.z, lf, f, blocks)
@@ -9518,6 +9639,7 @@ impl Entities {
             }
             if not golem and empty and self.vehicle_of(other) == none {
                 if self.start_riding(other, id, false) {
+                    self.boarded(other, id)
                     return true
                 }
             }
@@ -9847,7 +9969,9 @@ impl Entities {
             self.give_back_boat(bt)
             if not steered and seat_left and fits {
                 if cooled and room {
-                    _ = self.start_riding(other, id, true)
+                    if self.start_riding(other, id, true) {
+                        self.boarded(other, id)
+                    }
                 }
                 continue
             }
@@ -15268,7 +15392,11 @@ impl Entities {
     // it moves on to `target`, where it was headed, a piston's push, `piston`, cut again,
     // `limitPistonMovement`. Then, a piston's, it's off its rails.
     fn cart_shoved_on<B: CollisionBlocks + EntityTicking>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, id: i32, target: (f64, f64, f64), collided: bool, rideable: bool, piston: bool, sounds: mut List<EntitySound>) {
+        // What it takes in boards after the push's sounds so far (CAL-1106).
+        let heard_was = self.heard
+        self.heard = sounds.len()
         let took = self.cart_picks_up(id, rideable, lf, f, blocks)
+        self.heard = heard_was
         var on = false
         if collided {
             let pushed = self.cart_pushes_from(id, rideable, lf, f, blocks, players)
@@ -15294,7 +15422,7 @@ impl Entities {
             }
         }
         if piston {
-            c.on_rails = false
+            c.body.on_rails = false
         }
         self.give_back_cart(c)
         if let landed = fell {
@@ -16169,6 +16297,134 @@ fn custom_name_tag(b: Body) -> Tag? {
         return none
     }
     return some(b.extras["CustomName"].copy())
+}
+
+// `clearFreeze` of `e`, as `igniteForTicks` has it (CAL-1106): its frozen ticks none, as its body
+// keeps them, `set_frozen`, and as its data shows them, or, an item's or an orb's, marked changed
+// for its tracker to send.
+fn thawed(e: own Entity) -> Entity {
+    return match e {
+        Entity.Item(x) => {
+            var t = x
+            if t.body.set_frozen(0) {
+                t.frozen_changed = true
+            }
+            Entity.Item(t)
+        },
+        Entity.Orb(x) => {
+            var t = x
+            if t.body.set_frozen(0) {
+                t.frozen_changed = true
+            }
+            Entity.Orb(t)
+        },
+        Entity.Stand(x) => {
+            var t = x
+            t.living.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Stand(t)
+        },
+        Entity.Mob(x) => {
+            var t = x
+            t.living.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Mob(t)
+        },
+        Entity.Arrow(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Arrow(t)
+        },
+        Entity.Thrown(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Thrown(t)
+        },
+        Entity.Cloud(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Cloud(t)
+        },
+        Entity.Crystal(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Crystal(t)
+        },
+        Entity.Eye(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Eye(t)
+        },
+        Entity.Fireball(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Fireball(t)
+        },
+        Entity.Tnt(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Tnt(t)
+        },
+        Entity.Falling(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Falling(t)
+        },
+        Entity.Boat(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Boat(t)
+        },
+        Entity.Cart(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Cart(t)
+        },
+        Entity.Knot(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Knot(t)
+        },
+        Entity.Fangs(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Fangs(t)
+        },
+        Entity.Bolt(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Bolt(t)
+        },
+        Entity.Omen(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Omen(t)
+        },
+        Entity.Hanging(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Hanging(t)
+        },
+        Entity.Prop(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Prop(t)
+        },
+    }
 }
 
 // The entity's body, a copy (D708).

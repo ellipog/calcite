@@ -1,7 +1,8 @@
 /// What every entity in a level has and does, as vanilla's `Entity` has it (CAL-154): its network
 /// ID, its random and the UUID drawn from it, where it is and was, its motion, angles and size,
-/// what it stands on and hit, its fall, the fluids it's in, and what it's saved with that Calcite
-/// doesn't run yet; and moving as `Entity.move` moves it, against the blocks' shapes
+/// what it stands on and hit, its fall, the fluids it's in, its fire, air, portal cooldown and
+/// time it can't be hurt, and the rest it's saved with; and moving as `Entity.move` moves it,
+/// heard and felt as it goes, `emit_moved`, against the blocks' shapes
 /// (`world.movement`), standing on the block below it and bouncing as that block makes it, pushed
 /// out of a block it's stuck in, `moveTowardsClosestSpace`, and in and out of fluids, which push
 /// it with their currents (`world.currents`). An item entity (`world.item_entity`), an experience
@@ -19,6 +20,8 @@ import nbt.tag.{Tag}
 import random.legacy.{LegacyRandom}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
+import std.java.math.{pow as java_pow}
+import world.block_facts.{place_sound_pitches, place_sound_volumes, state_place_sounds, step_sound_names}
 import world.event_source.{EventSource}
 import world.uuids.{uuid_tag}
 import world.clip.{ResetFacts, border_shape, resets_fall}
@@ -93,7 +96,8 @@ pub struct Moved {
 
 /// What an entity's move reads of blocks besides their shapes: the water and bubble column
 /// blocks, the fences, walls and fence gates it stands on top of, the blocks that don't bounce,
-/// what fluids flow by, and what resets a fall it passes through (D422).
+/// what fluids flow by, what resets a fall it passes through (D422), and what's climbable as it
+/// moves, `#climbable` and powder snow, `isStateClimbable` (CAL-1106).
 pub struct BodyFacts {
     pub water: u32
     pub bubble_column: u32
@@ -102,6 +106,8 @@ pub struct BodyFacts {
     pub no_bounce: BlockSet
     pub flow: FlowFacts
     pub reset: ResetFacts
+    pub climbable: BlockSet
+    pub powder_snow: u32
 }
 
 impl BodyFacts {
@@ -117,8 +123,26 @@ impl BodyFacts {
             no_bounce: f.tag_or_empty(String("minecraft:suppresses_bounce")),
             flow: FlowFacts.new(f),
             reset: ResetFacts.new(f),
+            climbable: f.tag_or_empty(String("minecraft:climbable")),
+            powder_snow: f.block_named(String("minecraft:powder_snow")) ?? u32.MAX,
         }
     }
+
+    /// Whether `state` is climbable to what moves, `Entity.isStateClimbable`.
+    pub fn climbable_state(self, f: Facts, state: u32) -> bool {
+        return f.in_set(state, self.climbable) or f.block(state) == self.powder_snow
+    }
+}
+
+/// A step or a swim an entity that isn't alive made as it moved, for `moved_acts` (CAL-1106): the
+/// state of the block stepped on, or none for a swim; whether it's heard, and whether it's felt,
+/// its `STEP` or `SWIM`; where it was then; and a swim's loudness, as fast as it moved then.
+pub struct Stepped {
+    pub state: u32?
+    pub heard: bool
+    pub felt: bool
+    pub at: (f64, f64, f64)
+    pub loud: f32 = 0.0f32
 }
 
 /// An entity's body.
@@ -278,6 +302,21 @@ pub struct Body {
     /// Whether its last move landed it on a honey block from a fall, whose `fallOn` plays its
     /// slide and shows its entity event 54, for `moved_acts` (CAL-445).
     pub honey_fell: bool = false
+    /// How it's heard and felt as it moves where it isn't alive, `getMovementEmission` (a living
+    /// thing's is `Living`'s own) (CAL-1106): its steps' and swims' game events, a boat's and a
+    /// minecart's `EVENTS`, and their sounds too, a firework rocket's `ALL`. How far it's gone as
+    /// that counts it, `moveDist`, and where its next step is, `nextStep`; whether it's on rails, a
+    /// minecart's `isOnRails`, which steps it off the ground; what its last move stepped on or
+    /// swam, for `moved_acts`; and its amethyst chime's loudness and tick,
+    /// `crystalSoundIntensity` and `lastCrystalSoundPlayTick`.
+    pub emits_events: bool = false
+    pub emits_sounds: bool = false
+    pub move_dist: f32 = 0.0f32
+    pub next_step: f32 = 1.0f32
+    pub on_rails: bool = false
+    pub stepped: List<Stepped> = List<Stepped>()
+    pub chime: f32 = 0.0f32
+    pub chimed_at: i32 = 0
     pub sync_velocity: bool = false
     /// Whether it glides, `isFallFlying`, which has its tracker send its motion as it does where
     /// it's to be synced (CAL-187), as only a player does.
@@ -300,9 +339,9 @@ pub struct Body {
     pub leashed_to: i32? = none
     /// When it came into its level, which places it in the tick list among the players there.
     pub entered: u64 = 0
-    /// What `Entity` saves that Calcite doesn't run yet: its fire, `remainingFireTicks`, its air,
-    /// whether it can't be hurt, its portal cooldown, which counts down; and the rest it was
-    /// loaded with, by the keys it's saved under, as it's saved (CAL-148).
+    /// Its fire, `remainingFireTicks`, which burns it, `fire_tick`; its air; whether it can't be
+    /// hurt, `is_invulnerable`; its portal cooldown, which counts down; and the rest it was loaded
+    /// with, by the keys it's saved under, as it's saved (CAL-148).
     pub fire: i32 = 0
     pub air: i32 = 300
     pub invulnerable: bool = false
@@ -700,8 +739,9 @@ impl Body {
     }
 
     /// `doWaterSplashEffect`: the splash's sound, as loud as it's moving, `splash_draws`, or as
-    /// what steers it moves, `steered_motion` (CAL-530), then its `SPLASH` where it is, kept in
-    /// `posted` for what it's the body of to post (CAL-275).
+    /// what steers it moves, `steered_motion` (CAL-530), unheard where it's silent, `playSound`,
+    /// its draws made all the same (CAL-1106); then its `SPLASH` where it is, kept in `posted` for
+    /// what it's the body of to post (CAL-275).
     pub fn splash(mut self, sounds: mut List<EntitySound>) {
         let (volume, pitch) = match self.steered_motion {
             some((sx, sy, sz)) => splash_draws_by(mut self.random, self.width, sx, sy, sz, 0.9f32),
@@ -713,7 +753,9 @@ impl Body {
                 sound = own_splash.copy()
             }
         }
-        sounds.push(EntitySound { sound: sound, x: self.x, y: self.y, z: self.z, volume: volume, pitch: pitch, source: self.sound_source })
+        if not self.extras.contains("Silent") {
+            sounds.push(EntitySound { sound: sound, x: self.x, y: self.y, z: self.z, volume: volume, pitch: pitch, source: self.sound_source })
+        }
         self.posted.push((String("minecraft:splash"), (self.x, self.y, self.z)))
     }
 
@@ -800,7 +842,122 @@ impl Body {
             return
         }
         self.bounce_after(f, m, t, went)
+        self.emit_moved(f, t, blocks, went)
         self.slow_by_block(f, m, t, blocks)
+    }
+
+    /// `applyMovementEmissionAndPlaySound` after the move `went`, where it's heard or felt as it
+    /// moves and rides nothing (CAL-1106): how far it's gone, up and down too on what's climbable;
+    /// past its next step on what isn't air, a step on the block it's on, `getOnPosLegacy`, felt
+    /// only where that's the one it stands on, `getOnPos`, and a step felt on that one where it's
+    /// another; else, in water, a swim. Each step only on the ground, on what's climbable or on
+    /// rails, `vibrationAndSoundEffectsFromBlock`. Kept for `moved_acts`.
+    pub fn emit_moved<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, went: Moved) {
+        if not (self.emits_events or self.emits_sounds) or self.vehicle != none {
+            return
+        }
+        let length = (went.mx * went.mx + went.my * went.my + went.mz * went.mz).sqrt()
+        let across = (went.mx * went.mx + went.mz * went.mz).sqrt()
+        let gone = f32.nearest(length * f64(0.6f32))
+        let gone_across = f32.nearest(across * f64(0.6f32))
+        let (sx, sy, sz) = self.on_pos(f, t, blocks, 1.0e-5f32)
+        let standing = blocks.collision_state(sx, sy, sz) ?? 0
+        self.move_dist = self.move_dist + (if t.climbable_state(f, standing) { gone } else { gone_across })
+        // Over air, `processFlappingMovement`, which nothing that isn't alive flaps.
+        if not (self.move_dist > self.next_step) or f.is_air(standing) {
+            return
+        }
+        let same = (sx, sy, sz) == went.effect
+        let heard = self.emits_sounds
+        var stepped = self.step_on(f, t, went.effect_state, heard, same)
+        if not same {
+            let felt = self.emits_events
+            stepped = self.step_on(f, t, standing, false, felt) or stepped
+        }
+        if stepped {
+            self.next_step = f32.nearest(f64(i32.saturate(f64(self.move_dist)) + 1))
+        } else if self.in_water {
+            self.next_step = f32.nearest(f64(i32.saturate(f64(self.move_dist)) + 1))
+            self.stepped.push(Stepped { state: none, heard: self.emits_sounds, felt: self.emits_events, at: (self.x, self.y, self.z), loud: self.swim_loud() })
+        }
+    }
+
+    // `vibrationAndSoundEffectsFromBlock` on `state` for what isn't alive, which neither crouches
+    // nor swims: on the ground, climbing it or on rails, its step kept, `heard` and `felt` as
+    // asked; whether it stepped.
+    fn step_on(mut self, f: Facts, t: BodyFacts, state: u32, heard: bool, felt: bool) -> bool {
+        if f.is_air(state) {
+            return false
+        }
+        if not (self.on_ground or t.climbable_state(f, state) or self.on_rails) {
+            return false
+        }
+        self.stepped.push(Stepped { state: some(state), heard: heard, felt: felt, at: (self.x, self.y, self.z) })
+        return true
+    }
+
+    // `waterSwimSound`'s loudness: as fast as it moves, mostly up and down, at 0.35 of that, or as
+    // fast as what steers it moves, `steered_motion`, at 0.4; 1 at most.
+    fn swim_loud(self) -> f32 {
+        var (mx, my, mz) = (self.vx, self.vy, self.vz)
+        var scale = 0.35f32
+        if let (rx, ry, rz) = self.steered_motion {
+            mx = rx
+            my = ry
+            mz = rz
+            scale = 0.4f32
+        }
+        let fast = f32.nearest((mx * mx * f64(0.2f32) + my * my + mz * mz * f64(0.2f32)).sqrt()) * scale
+        return if fast < 1.0f32 { fast } else { 1.0f32 }
+    }
+
+    // The steps and swims its last move made, `emit_moved`, each heard, then felt, made by it
+    // where it was then (CAL-1106): a step's sound, `playStepSound`, and an amethyst chime where
+    // it's on what chimes, 20 ticks or more since the last, `playAmethystStepSound`; a swim's,
+    // `waterSwimSound`, its pitch drawn; each unheard where it's silent, `playSound`, its draws
+    // made all the same; then its `STEP` of the block or its `SWIM`.
+    fn stepped_acts(mut self, f: Facts, out: mut List<(Acted, usize)>, sounds: mut List<EntitySound>) {
+        let steps = self.stepped.copy()
+        self.stepped.clear()
+        let silent = self.extras.contains("Silent")
+        for s in steps {
+            let (x, y, z) = s.at
+            if s.heard {
+                let heard_before = sounds.len()
+                if let state = s.state {
+                    let (name, volume, pitch) = step_sound_of(state)
+                    sounds.push(EntitySound { sound: name, x: x, y: y, z: z, volume: volume * 0.15f32, pitch: pitch, source: self.sound_source })
+                    if f.in_set(state, f.tag_or_empty(String("minecraft:crystal_sound_blocks"))) and self.tick_count >= self.chimed_at + 20 {
+                        self.chime = self.chime * f32.nearest(java_pow(0.997, f64(self.tick_count - self.chimed_at)))
+                        self.chime = (self.chime + 0.07f32).min(1.0f32)
+                        let chimed = 0.5f32 + self.chime * self.random.next_float() * 1.2f32
+                        let loud = 0.1f32 + self.chime * 1.2f32
+                        sounds.push(EntitySound { sound: String("block.amethyst_block.chime"), x: x, y: y, z: z, volume: loud, pitch: chimed, source: self.sound_source })
+                        self.chimed_at = self.tick_count
+                    }
+                } else {
+                    let a = self.random.next_float()
+                    let b = self.random.next_float()
+                    sounds.push(EntitySound { sound: String("entity.generic.swim"), x: x, y: y, z: z, volume: s.loud, pitch: 1.0f32 + (a - b) * 0.4f32, source: self.sound_source })
+                }
+                if silent {
+                    sounds.truncate(heard_before)
+                }
+            }
+            if s.felt {
+                let by = EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens }
+                let event = if s.state == none { "minecraft:swim" } else { "minecraft:step" }
+                out.push((Acted.GameEventBy((String(event), s.at, s.state, by)), sounds.len()))
+            }
+        }
+    }
+
+    /// The `STEP`s and `SWIM`s its last move made, `stepped_acts`, alone, as a move its player's
+    /// client made has them, `handleMoveVehicle` (CAL-1106).
+    pub fn take_stepped(mut self, f: Facts, sounds: mut List<EntitySound>) -> List<(Acted, usize)> {
+        var out = List<(Acted, usize)>()
+        self.stepped_acts(f, mut out, mut sounds)
+        return out
     }
 
     // `Entity.move`'s look along a move of a block or more while falling (D422): its fall reset
@@ -954,7 +1111,8 @@ impl Body {
         return false
     }
 
-    /// `igniteForTicks`'s fire: on fire for `ticks` where it has less left.
+    /// `igniteForTicks`'s fire: on fire for `ticks` where it has less left. Its `clearFreeze` is
+    /// the caller's, as what its data shows of its freezing is (CAL-1106).
     pub fn ignite_for(mut self, ticks: i32) {
         if self.fire < ticks {
             self.fire = ticks
@@ -1055,9 +1213,12 @@ impl Body {
         if asked != 0.0 {
             let b = self.bounding_box()
             let area = swept(b, dx, dy, dz)
+            // The entities met along the move and as high above it as it steps, which its step up
+            // collides with too, `expandTowards(0, maxUpStep, 0)` (CAL-1106).
+            let reach = swept(area, 0.0, f64(self.step), 0.0)
             var near = List<Aabb>()
             for o in self.others {
-                if o.intersects(area.min_x - 1.0e-7, area.min_y - 1.0e-7, area.min_z - 1.0e-7, area.max_x + 1.0e-7, area.max_y + 1.0e-7, area.max_z + 1.0e-7) {
+                if o.intersects(reach.min_x - 1.0e-7, reach.min_y - 1.0e-7, reach.min_z - 1.0e-7, reach.max_x + 1.0e-7, reach.max_y + 1.0e-7, reach.max_z + 1.0e-7) {
                     near.push(o)
                 }
             }
@@ -1108,7 +1269,8 @@ impl Body {
     }
 
     // `Entity.collide`'s step up (D420): where its box `b`, moving dx, dy, dz, got only `mx`, `my`,
-    // `mz` and was stopped across, the boxes of the entities the move met, `near`, among the
+    // `mz` and was stopped across, the boxes of the entities the move met or that are as high above
+    // it as it steps, `near` (CAL-1106), among the
     // shapes (CAL-315), on the ground or landing as it moved and stepping at all, up
     // the least of the heights that the tops and bottoms of the shapes near make above its foot,
     // as high as it steps or less, but the one it's at, `collectCandidateStepUpHeights`, that takes
@@ -1376,6 +1538,21 @@ impl Body {
         self.no_blocks = ground and found == none
     }
 
+    /// `setOnGround(true)`, as a command's teleport sets it, `performTeleport` (CAL-1106): on the
+    /// ground, the block it stands on found as `checkSupportingBlock` finds it with no move to go
+    /// back along, the one under its box where there's one, none where there's none and it stood
+    /// on none as it last landed, `no_blocks`, else the one it had; and whether it stands on none.
+    pub fn settle<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B) {
+        self.on_ground = true
+        let b = self.bounding_box()
+        let test = Aabb { min_x: b.min_x, min_y: b.min_y - 1.0e-6, min_z: b.min_z, max_x: b.max_x, max_y: b.min_y, max_z: b.max_z }
+        let found = supporting_at(f, m, blocks, test, self.x, self.y, self.z, self.mover())
+        if found != none or self.no_blocks {
+            self.support = found
+        }
+        self.no_blocks = found == none
+    }
+
     /// `getOnPos`, `on_pos_of` where it stands.
     pub fn on_pos<B: CollisionBlocks>(self, f: Facts, t: BodyFacts, blocks: B, offset: f32) -> (i32, i32, i32) {
         return on_pos_of(f, t, blocks, self.support, self.x, self.y, self.z, offset)
@@ -1456,7 +1633,7 @@ impl Body {
     /// many of its tick's sounds were played before it (CAL-424): where it landed on a honey
     /// block, its `fallOn`'s slide, `HONEY_BLOCK_SLIDE` from it, and entity event 54 (CAL-445);
     /// its `HIT_GROUND` where it landed from a fall, then, where it bounced, `bounce_on` and its
-    /// `BOUNCE`.
+    /// `BOUNCE`; then its steps and swims, `stepped_acts` (CAL-1106).
     pub fn moved_acts<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, plays: bool, sounds: mut List<EntitySound>) -> List<(Acted, usize)> {
         var out = List<(Acted, usize)>()
         let at = (self.x, self.y, self.z)
@@ -1476,6 +1653,7 @@ impl Body {
             let by = EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens }
             out.push((Acted.GameEventBy((String("minecraft:bounce"), at, none, by)), sounds.len()))
         }
+        self.stepped_acts(f, mut out, mut sounds)
         return out
     }
 
@@ -1602,10 +1780,34 @@ impl Body {
         if frozen > 0 {
             self.extras.insert(String("TicksFrozen"), Tag.Int(frozen))
         }
-        for key in ["Tags", "data"] {
-            if tag.contains(key) {
-                self.extras.insert(String(key), tag[key].copy())
+        // Its tags, `tags.addAll` into its `HashSet` of what `TAG_LIST_CODEC` read, the first 1024
+        // strings where there are more or some aren't, its partial result (CAL-1106); kept as the
+        // set goes over them, as `List.copyOf(tags)` saves them, one of each, none where there are
+        // none.
+        if tag.contains("Tags") {
+            if let Tag.List(items) = tag["Tags"] {
+                var set = JavaHashSet<String>()
+                var read = 0
+                for t in items {
+                    if read >= 1024 {
+                        break
+                    }
+                    if let Tag.Str(s) = t {
+                        set.insert(s.copy())
+                        read += 1
+                    }
+                }
+                var kept = List<Tag>()
+                for s in set {
+                    kept.push(Tag.Str(s.copy()))
+                }
+                if not kept.is_empty() {
+                    self.extras.insert(String("Tags"), Tag.List(kept))
+                }
             }
+        }
+        if tag.contains("data") {
+            self.extras.insert(String("data"), tag["data"].copy())
         }
         return true
     }
@@ -1711,6 +1913,13 @@ pub fn speed_factor_at<B: CollisionBlocks>(f: Facts, m: MovementStates, t: BodyF
 /// `Mth.clamp(amount, -0.51, 0.51)`, as `applyPistonMovementRestriction` cuts a push (CAL-445).
 fn clamp_piston(amount: f64) -> f64 {
     return if amount < -0.51 { -0.51 } else if amount > 0.51 { 0.51 } else { amount }
+}
+
+// The state's sound type's step sound, with its volume and pitch, `getSoundType().getStepSound()`,
+// from the table of each state's, read for the step (CAL-1106).
+fn step_sound_of(state: u32) -> (String, f32, f32) {
+    let at = usize(state_place_sounds()[usize(state)])
+    return (String(step_sound_names()[at]), place_sound_volumes()[at], place_sound_pitches()[at])
 }
 
 /// `doWaterSplashEffect`'s draws from `random` for what's `width` across moving vx, vy, vz (D418,
