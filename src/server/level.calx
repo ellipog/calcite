@@ -82,7 +82,7 @@ import world.structure_mobs.{LiveMobs}
 import world.portal.{PortalLevel}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, facing_steps, lid_grown}
-import world.distance.{DistanceManager, Nearby, Ticking}
+import world.distance.{DistanceManager, MAX_CHUNK_COORDINATE, Nearby, Ticking}
 import world.entities.{EntityTicking}
 import world.body.{HOSTILE_SOURCE}
 import world.event_source.{EventSource}
@@ -1163,6 +1163,9 @@ pub struct Level {
     // The chunks listed since the network last took them, whose entities go to the tick list's
     // end (CAL-184).
     newly_listed: List<i64> = List<i64>()
+    // The chunks no longer listed since the network last took them, which its entities are told,
+    // as they are of those listed, so a move between the two is told apart (CAL-1108).
+    newly_unlisted: List<i64> = List<i64>()
     // The chunks that came to tick before the level had its block facts, as the spawn's do at
     // the server's start, in the order they came to, post-processed once it has them (D329).
     post_waiting: LinkedSet<i64> = LinkedSet<i64>()
@@ -2257,7 +2260,7 @@ impl Level {
         if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 {
             return
         }
-        if x < -30000000 or x >= 30000000 or z < -30000000 or z >= 30000000 {
+        if not in_valid_across(x, z) {
             return
         }
         self.ask_chunk(ChunkPos { x: x >> 4, z: z >> 4 })
@@ -9765,6 +9768,9 @@ impl Level {
         }
         // Its entities leave the tick list at once where its level's too high for them (D452).
         if level > ENTITY_TICKING {
+            if self.entity_listed.contains(k) {
+                self.newly_unlisted.push(k)
+            }
             self.entity_listed.remove(k)
             self.to_entity_list.remove(k)
         }
@@ -11639,6 +11645,20 @@ impl Level {
         return out
     }
 
+    /// The chunks listed or no longer listed since this was last asked, each with whether it's
+    /// listed now, for the level's entities to know (CAL-1108).
+    pub fn take_listing_changes(mut self) -> List<(i64, bool)> {
+        var out = List<(i64, bool)>()
+        for k in self.newly_unlisted {
+            out.push((k, self.entity_listed.contains(k)))
+        }
+        self.newly_unlisted.clear()
+        for k in self.newly_listed {
+            out.push((k, self.entity_listed.contains(k)))
+        }
+        return out
+    }
+
     // Whether every chunk within `radius` of `pos` is full.
     fn loaded_around(self, pos: ChunkPos, radius: i32) -> bool {
         for x in pos.x - radius..pos.x + radius + 1 {
@@ -12905,8 +12925,9 @@ impl BlockLevel for Level {
         self.set_block_entity_value(ox, oy, oz, "Items", one)
     }
 
-    // `Level.setBlock` (D321, D326): in the world's height and a full chunk, the block's state
-    // set, as `LevelChunk.setBlockState` sets it, with the heightmaps, in the chunk's own copy;
+    // `Level.setBlock` (D321, D326): in the world's height, its chunks' reach, `isInValidBounds`
+    // (CAL-1108), and a full chunk, the block's state set, as `LevelChunk.setBlockState` sets it,
+    // with the heightmaps, in the chunk's own copy;
     // the chunk marked unsaved, and its kept packet dropped, as the next player to be sent it is
     // sent it as it is now; and light told, as `setBlockState` tells it. Then, with the block
     // facts, what `setBlockState` does once it's set: the old block's
@@ -12928,7 +12949,7 @@ impl BlockLevel for Level {
         if self.debug {
             return false
         }
-        if x < -30000000 or x >= 30000000 or z < -30000000 or z >= 30000000 {
+        if not in_valid_across(x, z) {
             return false
         }
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
@@ -13108,7 +13129,7 @@ impl BlockLevel for Level {
     }
 
     fn is_loaded(self, x: i32, y: i32, z: i32) -> bool {
-        if not self.in_height(y) or x < -30000000 or x >= 30000000 or z < -30000000 or z >= 30000000 {
+        if not self.in_height(y) or not in_valid_across(x, z) {
             return false
         }
         return self.full(ChunkPos { x: x >> 4, z: z >> 4 })
@@ -14343,9 +14364,11 @@ fn moving_tag(f: Facts, pos: BlockPos, m: MovingPiston) -> Tag {
 }
 
 // What the moving piston's block entity `saved` holds, as `loadAdditional` reads it: its state,
-// air where it names none, its facing, the byte's remainder by 6, without its sign, down where
-// it has none, and its progress, both as it is and as its last tick started (CAL-125).
-fn moving_of(f: Facts, saved: Tag) -> MovingPiston? {
+// air where it names none, its facing, `Direction.LEGACY_ID_CODEC`, any number as `Codec.BYTE`
+// reads it, `Number.byteValue`, its remainder by 6 without its sign, down where it has none or
+// it isn't a number, and its progress, any number as `getFloatOr` reads it, both as it is and as
+// its last tick started (CAL-125, CAL-1108).
+pub fn moving_of(f: Facts, saved: Tag) -> MovingPiston? {
     let tags = match saved {
         Tag.Compound(t) => t.copy(),
         _ => return none,
@@ -14357,30 +14380,45 @@ fn moving_of(f: Facts, saved: Tag) -> MovingPiston? {
             err(_) => f.ids.air_state,
         }
     }
-    let facing = if tags.contains("facing") {
-        match tags["facing"] {
-            Tag.Byte(b) => (i32(b) % 6).abs(),
-            _ => 0,
+    var facing = 0
+    if tags.contains("facing") {
+        if let n = tags["facing"].number_int() {
+            facing = (i32(i8.wrap(n)) % 6).abs()
         }
-    } else { 0 }
-    let progress = if tags.contains("progress") {
-        match tags["progress"] {
+    }
+    var progress = 0.0f32
+    if tags.contains("progress") {
+        progress = match tags["progress"] {
+            Tag.Byte(v) => f32(v),
+            Tag.Short(v) => f32(v),
+            Tag.Int(v) => f32.nearest(v),
+            Tag.Long(v) => f32.nearest(v),
             Tag.Float(v) => v,
+            Tag.Double(v) => f32.nearest(v),
             _ => 0.0f32,
         }
-    } else { 0.0f32 }
+    }
     return some(MovingPiston { moved: moved, facing: facing, extending: flag_of(tags, "extending"), source: flag_of(tags, "source"), progress: progress, progress_o: progress })
 }
 
-// A saved boolean, a byte that isn't 0, false where there's none.
+// A saved boolean as `getBooleanOr` reads it, any number whose `byteValue` isn't 0, false where
+// there's none or it isn't a number (CAL-1108).
 fn flag_of(tags: JavaHashMap<String, Tag>, name: str) -> bool {
     if not tags.contains(name) {
         return false
     }
-    return match tags[name] {
-        Tag.Byte(b) => b != 0,
-        _ => false,
+    return match tags[name].byte_value() {
+        some(b) => b != 0,
+        none => false,
     }
+}
+
+// `Level.isInValidBounds` across: the chunk of x, z within `ChunkPos.isValid`'s reach,
+// `Mth.absMax(x, z) <= ChunkPyramid.MAX_CHUNK_COORDINATE_VALUE`, about 33.5 million blocks out,
+// where `isInWorldBounds` stops at 30 million (CAL-1108).
+fn in_valid_across(x: i32, z: i32) -> bool {
+    let (cx, cz) = (x >> 4, z >> 4)
+    return cx.abs().max(cz.abs()) <= MAX_CHUNK_COORDINATE
 }
 
 impl Level {
@@ -14498,14 +14536,14 @@ fn mask_set(bits: mut List<u8>, i: i32) {
 // What a block's shape and its survival read and change in the level (D324): its blocks, where
 // their chunks are full; its ticks, each due in the delay vanilla gives it; and its light.
 impl BlockAccess for Level {
-    // `Level.getBlockState`: void air outside the world's height and 30,000,000 blocks out. A
-    // chunk that isn't full, which vanilla would load and wait for, throws, so what asked keeps
-    // what it had.
+    // `Level.getBlockState`: void air outside the world's height and its chunks' reach,
+    // `isInValidBounds` (CAL-1108). A chunk that isn't full, which vanilla would load and wait for,
+    // throws, so what asked keeps what it had.
     fn state(self, facts: Facts, x: i32, y: i32, z: i32) -> u32 ! Thrown {
         if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 {
             return facts.ids.void_air_state
         }
-        if x < -30000000 or x >= 30000000 or z < -30000000 or z >= 30000000 {
+        if not in_valid_across(x, z) {
             return facts.ids.void_air_state
         }
         let s = self.collision_state(x, y, z) else fail Thrown { exception: "Unimplemented", message: "Reading a block where its chunk isn't full" }
