@@ -17,7 +17,7 @@ import protocol.compression.{compress}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import nbt.tag.{Tag}
-import server.chunk_jobs.{ChunkContext, Loaded, Proto, SavedChunk, saved_bytes}
+import server.chunk_jobs.{ChunkContext, Loaded, Proto, SavedChunk, Whole, journal_bytes, saved_bytes}
 import server.chunks.{Next}
 import server.level.{ChunkPacket, Level, MOST_FAR_LOADS, SPAWN_RADIUS, light_value}
 import server.contain.{ContainTest}
@@ -47,6 +47,18 @@ fn check_int(got: i64, want: i64, what: str) {
 fn check(got: bool, what: str) {
     if not got {
         panic(what)
+    }
+}
+
+fn need(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn need_int(got: i64, want: i64, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
     }
 }
 
@@ -458,13 +470,14 @@ fn prepared() {
     }
     check_int(i64.wrap(lines.len()), 0, "lines for a chunk saved lit")
     // One saved at `minecraft:spawn`, its mobs spawned and among its entities, with a root tag
-    // Calcite doesn't write, so it isn't whole: it isn't spawned again, and keeps its entities
-    // till it's full all the same, as vanilla's `ProtoChunk` keeps them (CAL-209).
+    // Calcite doesn't write, which its save drops, as vanilla's does: it's whole, isn't spawned
+    // again, and keeps its entities till it's full, as vanilla's `ProtoChunk` keeps them (CAL-209,
+    // CAL-1149).
     let spawned_chunk = "\{DataVersion: {DATA_VERSION}, Status: \"minecraft:spawn\", xPos: 2, zPos: 1, isLightOn: 1b, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}, SkyLight: {light()}\}], entities: [\{id: \"minecraft:pig\"\}, \{id: \"minecraft:cow\"\}], Odd: 1b\}"
     match loaded_from(mut level, pos, spawned_chunk, mut lines) {
         Loaded.Saved(s) => {
             check(s.lit_only, "a chunk saved at minecraft:spawn loaded as full")
-            check(not s.whole, "a chunk saved with a tag Calcite doesn't write is whole")
+            check(s.whole, "a chunk saved with a tag Calcite doesn't write isn't whole")
             check(not s.unspawned and not s.spawn_due, "a chunk saved at minecraft:spawn is to spawn again")
             let rest = s.rest.copy() ?? panic("a chunk saved at minecraft:spawn has no rest")
             check_int(i64.wrap(rest.entities().len()), 2, "the entities kept of a chunk saved at minecraft:spawn")
@@ -473,13 +486,13 @@ fn prepared() {
     }
     check_int(i64.wrap(lines.len()), 0, "lines for a chunk saved at minecraft:spawn")
     // One saved full with entities of its own, as chunks kept them till 1.17 and keep them as
-    // they're upgraded: it isn't whole, and keeps them till it's full, as `postLoadChunk` adds
-    // them (CAL-74).
+    // they're upgraded: it's whole, and keeps them till it's full, as `postLoadChunk` adds them,
+    // and its save, full, doesn't write them (CAL-74, CAL-1149).
     let legacy_chunk = "\{DataVersion: {DATA_VERSION}, Status: \"minecraft:full\", xPos: 2, zPos: 1, isLightOn: 1b, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}, SkyLight: {light()}\}], entities: [\{id: \"minecraft:pig\"\}]\}"
     match loaded_from(mut level, pos, legacy_chunk, mut lines) {
         Loaded.Saved(s) => {
             check(not s.lit_only, "a full chunk with entities loaded as lit")
-            check(not s.whole, "a full chunk with entities of its own is whole")
+            check(s.whole, "a full chunk with entities of its own isn't whole")
             let rest = s.rest.copy() ?? panic("a full chunk with entities has no rest")
             check_int(i64.wrap(rest.entities().len()), 1, "the entities kept of a full chunk")
         },
@@ -507,9 +520,17 @@ fn prepared() {
         Loaded.Generate => {},
         _ => panic("a chunk saved before its terrain loaded"),
     }
-    let moved = "\{DataVersion: {DATA_VERSION}, Status: \"minecraft:full\", xPos: 9, zPos: 1, sections: []\}"
+    // One saved at another position is held whole where it was asked for, its starts its own,
+    // as `createTag` saves them, an `INVALID` one as it was (CAL-1149).
+    let moved = "\{DataVersion: {DATA_VERSION}, Status: \"minecraft:full\", xPos: 9, zPos: 1, sections: [], structures: \{starts: \{\"minecraft:mineshaft\": \{id: \"minecraft:mineshaft\", ChunkX: 9, ChunkZ: 1, references: 0, Children: [\{id: \"minecraft:mscorridor\", BB: [I; 144, 10, 16, 150, 12, 20]\}]\}, \"minecraft:ruined_portal\": \{id: \"INVALID\"\}\}, References: \{\}\}\}"
     match loaded_from(mut level, pos, moved, mut lines) {
-        Loaded.Saved(s) => check(not s.lighted, "a chunk saved with its light off is lit"),
+        Loaded.Saved(s) => {
+            check(not s.lighted, "a chunk saved with its light off is lit")
+            check(s.whole, "a chunk saved elsewhere isn't whole")
+            let rest = s.rest.copy() ?? panic("a chunk saved elsewhere has no rest")
+            let want = parse_compound("\{starts: \{\"minecraft:mineshaft\": \{id: \"minecraft:mineshaft\", ChunkX: 2, ChunkZ: 1, references: 0, Children: [\{id: \"minecraft:mscorridor\", BB: [I; 144, 10, 16, 150, 12, 20]\}]\}, \"minecraft:ruined_portal\": \{id: \"INVALID\"\}\}, References: \{\}\}")!
+            bytes_are(tag_bytes(rest.unpack().structures), tag_bytes(want), String("a chunk saved elsewhere's structures"))
+        },
         _ => panic("a chunk saved elsewhere was generated"),
     }
     check_int(i64.wrap(lines.len()), 2, "lines for a chunk saved elsewhere")
@@ -531,8 +552,8 @@ fn read_of(bytes: own List<u8>) -> ChunkRead {
 // A chunk the server holds whole, saved with the engine's light and the rest of what it saves,
 // reads back lit and whole, with the blocks, the light and the rest it was saved with: its block
 // entities, ticks, blocks to update and structures (D288). A chunk saved with a root tag Calcite
-// doesn't write, with a time, or with no data version, isn't whole, and nor is one saved at
-// another position (D258).
+// doesn't write, with a time, with no data version, or at another position is whole too
+// (CAL-1149).
 fn saved_lit() {
     let states = LightStates.new()
     var level = spawned(states)
@@ -589,7 +610,8 @@ fn saved_lit() {
         _ => panic("a chunk saved lit was generated"),
     }
     check_int(i64.wrap(lines.len()), 0, "lines for a chunk saved lit")
-    // The same chunk with a tag Calcite doesn't write, or at another position, isn't whole.
+    // The same chunk with a tag Calcite doesn't write, or at another position, is whole, as
+    // vanilla saves any chunk it read (CAL-1149).
     let empty: List<List<u8>?> = []
     let root = ChunkData.lit(c.format, pos, made.chunk.value, ChunkRest.empty(24), empty.copy(), empty.copy()).write(c.format)!
     let fields = match root {
@@ -598,7 +620,7 @@ fn saved_lit() {
     }
     var extra = fields.copy()
     extra.insert(String("Paper"), Tag.Int(1))
-    check(not whole_from(mut level, pos, extra), "a chunk with a tag Calcite doesn't write is whole")
+    check(whole_from(mut level, pos, extra), "a chunk with a tag Calcite doesn't write isn't whole")
     // One saved at a game time, with players near it a while, is whole, as Calcite keeps its
     // inhabited time and saves the time it's saved at (CAL-145).
     var timed = fields.copy()
@@ -612,9 +634,95 @@ fn saved_lit() {
     check(whole_from(mut level, pos, unversioned), "a chunk with no data version isn't whole")
     var moved = fields.copy()
     moved.insert(String("xPos"), Tag.Int(pos.x + 1))
-    check(not whole_from(mut level, pos, moved), "a chunk saved at another position is whole")
+    check(whole_from(mut level, pos, moved), "a chunk saved at another position isn't whole")
     check(whole_from(mut level, pos, fields), "a chunk written whole isn't whole")
     println("ok saved_lit")
+}
+
+// A chunk at (1, 0) as `odd` changes it: full, stone in its lowest section and air above, with a
+// chest, a block tick, a mineshaft's start and a reference to it, saved at x, z.
+fn odd_chunk(x: i32, z: i32, odd: str) -> String {
+    let bx = x * 16 + 4
+    let bz = z * 16 + 3
+    return "\{DataVersion: {DATA_VERSION}, Status: \"minecraft:full\", xPos: {x}, zPos: {z}, isLightOn: 1b, sections: [\{Y: -4b, block_states: \{palette: [\"minecraft:stone\"]\}, biomes: \{palette: [\"minecraft:plains\"]\}\}{odd}], block_entities: [\{id: \"minecraft:chest\", x: {bx}, y: -62, z: {bz}, keepPacked: 0b, Items: []\}], block_ticks: [\{i: \"minecraft:stone\", x: {bx}, y: -61, z: {bz}, t: 3, p: 0\}], structures: \{starts: \{\"minecraft:mineshaft\": \{id: \"minecraft:mineshaft\", ChunkX: {x}, ChunkZ: {z}, references: 1, Children: [\{id: \"minecraft:mscorridor\", BB: [I; {bx}, -60, {bz}, {bx + 4}, -58, {bz + 4}]\}]\}\}, References: \{\"minecraft:mineshaft\": [L; {ChunkPos { x: x, z: z }.pack()}L]\}\}\}"
+}
+
+// The chunk `snbt` is the root of, read at (1, 0) in a level whose spawn's other chunks are flat,
+// what reading it logged, whether a block set at (21, 20, 5) made it unsaved, and what's saved of
+// it then, as a save and the rescue journal write it from what's held, read back, with what that
+// logged (CAL-1149).
+fn changed_back(snbt: String) -> (List<Entry>, bool, Loaded, List<Entry>) {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    level.journal_chunks()
+    let pos = at(1, 0)
+    let spawn = at(0, 0)
+    level.load_spawn(spawn)
+    var read_lines = List<Entry>()
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            let p = at(x, z)
+            let loaded = if p == pos { loaded_from(mut level, p, snbt.copy(), mut read_lines) } else { Loaded.Generate }
+            check(level.read_chunk(p, [], loaded, []), "a spawn chunk wasn't asked for")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "the spawn isn't full once it's read")
+    check(not level.is_unsaved(pos), "a chunk read, with nothing set in it, is unsaved")
+    check(level.set_block(21, 20, 5, STONE, UPDATE_ALL), "a block in the chunk read wasn't set")
+    let unsaved = level.is_unsaved(pos)
+    var taken: Whole? = none
+    for (p, w) in level.journal_snapshots() {
+        if p == pos {
+            taken = w.copy()
+        }
+    }
+    let w = taken else panic("the chunk with a block set in it wasn't taken to be saved")
+    let bytes = journal_bytes(context(), pos, w) else panic("the chunk with a block set in it couldn't be encoded")
+    var back_lines = List<Entry>()
+    let back = level.make(pos, read_of(bytes), mut back_lines)
+    return (read_lines, unsaved, back, back_lines)
+}
+
+// A chunk read whatever its read logged, with a root tag Calcite doesn't write, or saved at
+// another position is held whole, as vanilla's `read` makes a chunk of any it parsed and
+// `copyOf` saves it again (CAL-1149): a block set in it marks it unsaved, and what's saved of it
+// then reads back with the block, its block entity, its tick and its structures, the tag gone,
+// the unknown block air, its place its own, and nothing logged.
+fn saved_back() {
+    let pos = at(1, 0)
+    let cases: List<(str, String)> = [
+        ("as Calcite saves it", odd_chunk(1, 0, "")),
+        ("with a tag Calcite doesn't write", odd_chunk(1, 0, "").replace("\{DataVersion:", "\{Paper: 1b, DataVersion:")),
+        ("with a block state that isn't one", odd_chunk(1, 0, ", \{Y: 1b, block_states: \{palette: [\"rig:gone\"]\}, biomes: \{palette: [\"rig:gone\"]\}\}")),
+        ("saved at another position", odd_chunk(9, 4, "")),
+    ]
+    for (what, snbt) in cases {
+        let (read_lines, unsaved, back, back_lines) = changed_back(snbt.copy())
+        let logged = if what == "as Calcite saves it" or what == "with a tag Calcite doesn't write" { 0 } else { 2 }
+        if i64.wrap(read_lines.len()) < i64(logged) {
+            panic("a chunk {what} logged {read_lines.len()} lines as it was read")
+        }
+        need(unsaved, "a chunk {what} with a block set in it isn't unsaved")
+        need_int(i64.wrap(back_lines.len()), 0, "lines reading back a chunk {what}")
+        let Loaded.Saved(s) = back else panic("a chunk {what} didn't read back")
+        need(s.whole, "a chunk {what} read back isn't whole")
+        need(s.chunk.value.block(5, 20, 5) == STONE, "the block set in a chunk {what} wasn't saved")
+        need(s.chunk.value.block(5, -64, 5) == STONE, "the stone of a chunk {what} wasn't saved")
+        need(s.chunk.value.block(5, -48, 5) == AIR_STATE, "the section above a chunk {what}'s stone isn't air")
+        let rest = (s.rest.copy() ?? panic("a chunk {what} read back has no rest")).unpack()
+        need_int(i64.wrap(rest.block_entities.len()), 1, "block entities of a chunk {what} read back")
+        let Tag.Compound(structures) = rest.structures else panic("a chunk {what} read back has no structures")
+        let Tag.Compound(starts) = structures["starts"] else panic("a chunk {what} read back has no starts")
+        let Tag.Compound(shaft) = starts["minecraft:mineshaft"] else panic("a chunk {what} read back lost its start")
+        need(shaft["ChunkX"] == Tag.Int(pos.x) and shaft["ChunkZ"] == Tag.Int(pos.z), "a chunk {what}'s start isn't its own")
+        // Its tick was in the chunk it was saved as, so a chunk saved elsewhere's is in another,
+        // which `filterTickListForChunk` leaves out as it's read back.
+        let ticks: i64 = if what == "saved at another position" { 0 } else { 1 }
+        need_int(i64.wrap(rest.block_ticks.len()), ticks, "block ticks of a chunk {what} read back")
+    }
+    println("ok saved_back")
 }
 
 // A rest with a block entity, a block tick and a fluid tick, blocks to update in one section, and
@@ -2029,6 +2137,7 @@ pub fn main() {
     far_held()
     prepared()
     saved_lit()
+    saved_back()
     packed_rest()
     rest_store()
     rest_marks()

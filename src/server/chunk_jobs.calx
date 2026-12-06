@@ -55,7 +55,7 @@ import std.panic.{Panic, isolate, isolate_owned}
 import std.thread.{Task}
 import std.memory.{trim}
 import std.time.{Instant, Timestamp}
-import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, Upgrade, this_version, written_whole}
+import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, Upgrade, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, unpack_root}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
@@ -185,16 +185,16 @@ pub struct SavedChunk {
     /// Whether it was saved lit, its status `minecraft:light` or later with its light on, as
     /// vanilla's `isLighted` says, so its light isn't spread again.
     pub lighted: bool
-    /// Whether this is all there is of it, as the generator made it or Calcite saved it whole,
-    /// so it can be saved again from it, with its light (D258).
+    /// Whether it can be saved again from what's held of it, with its light (D258): one the
+    /// generator made, and each read from its region file, as vanilla's `copyOf` saves any chunk
+    /// it read (CAL-1149).
     pub whole: bool = false
     /// Whether it isn't on the disk: the generator made it and nothing has saved it, so what lets
     /// go of it saves it (D258).
     pub fresh: bool = false
     /// What a whole one saves beside its sections and light, shared as the chunk is: its block
     /// entities, ticks, blocks to update and structures, as the generator made them or they were
-    /// read (D288), packed (D289). One that isn't whole has its ticks alone, if it has any, which
-    /// run as it ticks (D322).
+    /// read (D288), packed (D289).
     pub rest: PackedRest? = none
     /// Whether it's whole and old, saved with `blending_data`: vanilla saves it again once it's
     /// lit, with the heights its data has worked out by then (CAL-502).
@@ -221,19 +221,20 @@ pub struct SavedChunk {
     /// What its upgrade from before 1.13 left to do, `UpgradeData`, done as it starts to tick
     /// and then let go of, as `postProcessGeneration` does it (CAL-74).
     pub upgrade: Upgrade? = none
-    /// Whether the generator made it again below zero up to `minecraft:spawn` or past it, so its
-    /// mobs aren't spawned (CAL-74).
+    /// Whether the generator made it again below zero up to `minecraft:spawn` or past it, or it
+    /// was saved lit before it was full still to be made again, with `below_zero_retrogen`, so
+    /// its mobs aren't spawned, `isUpgrading` (CAL-74, CAL-1149).
     pub upgrading: bool = false
 }
 
 /// A chunk read lit before it was full, `loaded`, as one saved: its mobs still to spawn where the
-/// world's generator spawns them, `mobs`, with the legacy random source or not, `legacy`; all
-/// else `loaded` as it is (D584).
+/// world's generator spawns them, `mobs`, with the legacy random source or not, `legacy`, unless
+/// it's still being made again below zero, `isUpgrading`; all else `loaded` as it is (D584).
 pub fn lit_as_saved(loaded: own Loaded, mobs: bool, legacy: bool) -> Loaded {
     match loaded {
         Loaded.Lit(s) => {
             var saved = s
-            saved.spawn_due = mobs and saved.unspawned
+            saved.spawn_due = mobs and saved.unspawned and not saved.upgrading
             saved.legacy = legacy
             return Loaded.Saved(saved)
         },
@@ -578,7 +579,6 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
     let root = unpacked else return Loaded.Generate
     let Tag.Compound(root_read) = root else return Loaded.Generate
     // Saved by an older version, so upgraded where its fixes go through (CAL-74).
-    let older = not this_version(root_read)
     var upgrading = List<Entry>()
     var thrown: String? = none
     let upgraded = upgrade(root_read, context, mut upgrading, mut thrown)
@@ -596,8 +596,6 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
     }
     var parsing = List<Entry>()
     var broken: ChunkError? = none
-    let fixed = older and this_version(fields)
-    let tags_whole = written_whole(fields, fixed)
     let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut parsing) {
         ok(d) => d,
         err(e) => {
@@ -695,35 +693,28 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
     var sources = SkySources.new(context.min_section * 16)
     sources.fill_from(chunk, light)
     let lighted = context.format.has_light(data.status) and data.light_correct
-    // One saved at another position isn't whole: its block entities and ticks are where it was.
+    // Held whole, whatever its read logged, whatever else its root holds and wherever it was
+    // saved, as vanilla's `read` makes a chunk of anything it parsed and `copyOf` saves it again
+    // from that: an entry of a palette that isn't a block or a biome as the air or plains it read
+    // as, a field that couldn't be read as what it read as, and a tag `parse` doesn't read
+    // dropped. One saved at another position is held where it was asked for, `read`'s relocation:
+    // its sections, light, heightmaps, blocks to update, upgrade and blending data in their
+    // places, its ticks as `parse` kept them, those in the chunk it was saved as, its block
+    // entities moved into it as `getPosFromTag` moves them (CAL-817), and its starts its own, as
+    // `createTag` saves each with the position of the chunk that holds it. Its entities, saved
+    // with it till it's full, and a full one's own, which chunks kept till 1.17, come into its
+    // level as it comes to be full (CAL-209, CAL-74), and below-zero retrogeneration, which a
+    // chunk saved lit before it was full may still have, spawns none of its mobs,
+    // `generateSpawn`'s `isUpgrading`, and goes once it's full, as a `LevelChunk` has none.
     let here = data.pos.x == pos.x and data.pos.z == pos.z
-    let whole = data.whole(context.format, tags_whole, fixed) and parsing.is_empty() and here
-    // A full chunk with entities of its own, as chunks kept them till 1.17.
-    let legacy = context.format.is_full(data.status)
-    var rest: PackedRest? = none
-    if whole {
-        rest = some(PackedRest.of(data.take_rest(count)))
-    } else if here and (not data.block_ticks.is_empty() or not data.fluid_ticks.is_empty() or marked(data) or not data.block_entities.is_empty() or ((lit_only or legacy) and not data.entities.is_empty())) {
-        // One that isn't whole, such as one vanilla saved once it had ticked, keeps its ticks
-        // alone, which run as it ticks, though it isn't saved (D322), the blocks it marked for
-        // post-processing, which are done as it starts to (D329), and its block entities, which
-        // its packet sends (CAL-115); and, saved lit before it was full, the entities it had,
-        // which come into its level as it comes to be full, `postLoadProtoChunk` (CAL-209), as a
-        // full one's own do, which chunks kept till 1.17, `postLoadChunk`'s
-        // `addLegacyChunkEntities` (CAL-74).
-        var kept = ChunkRest.empty(count)
-        kept.block_ticks = data.block_ticks.copy()
-        kept.fluid_ticks = data.fluid_ticks.copy()
-        kept.block_entities = data.block_entities.copy()
-        if lit_only or legacy {
-            kept.entities = data.entities.copy()
-        }
-        for i in 0..count.min(data.post_processing.len()) {
-            kept.post_processing[i] = data.post_processing[i].take()
-        }
-        rest = some(PackedRest.of(kept))
+    if not here {
+        data.structures = relocated_structures(data.structures, pos)
     }
-    let saved = SavedChunk { chunk: chunk.into_shared(), listed: some(listed), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: whole, rest: rest, old: whole and data.blending != none, inhabited: data.inhabited_time, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(data.status), upgrade: if here { data.upgrade.take() } else { none } }
+    let retrogen = lit_only and data.retrogen != none
+    let old = data.blending != none
+    let upgrade_left = data.upgrade.take()
+    let rest = some(PackedRest.of(data.take_rest(count)))
+    let saved = SavedChunk { chunk: chunk.into_shared(), listed: some(listed), sources: some(sources), sky: sky, block: block, lighted: lighted, whole: true, rest: rest, old: old, inhabited: data.inhabited_time, lit_only: lit_only, unspawned: lit_only and not context.format.has_spawned(data.status), upgrade: upgrade_left, upgrading: retrogen }
     if lit_only {
         return Loaded.Lit(saved)
     }
@@ -746,16 +737,30 @@ fn listed_of(context: ChunkContext, data: ChunkData) -> List<bool> {
     return listed
 }
 
-// Whether the chunk marked any block for post-processing (D329).
-fn marked(data: ChunkData) -> bool {
-    for p in data.post_processing {
-        if let m = p {
-            if not m.is_empty() {
-                return true
-            }
-        }
+// A chunk's saved `structures` as the chunk at `pos` holds them, read where it was saved at
+// another position: each start with its `ChunkX` and `ChunkZ` that chunk's, as
+// `StructureStart.createTag` writes them from the chunk it's saved with, but an `INVALID` one,
+// which has none.
+fn relocated_structures(structures: Tag, pos: ChunkPos) -> Tag {
+    let Tag.Compound(m) = structures else return structures.copy()
+    if not m.contains("starts") {
+        return structures.copy()
     }
-    return false
+    let Tag.Compound(starts) = m["starts"] else return structures.copy()
+    var out = m.copy()
+    var moved = starts.copy()
+    for (id, start) in starts {
+        let Tag.Compound(fields) = start else continue
+        if fields.contains("id") and fields["id"] == Tag.Str(String("INVALID")) {
+            continue
+        }
+        var f = fields.copy()
+        f.insert(String("ChunkX"), Tag.Int(pos.x))
+        f.insert(String("ChunkZ"), Tag.Int(pos.z))
+        moved.insert(id.copy(), Tag.Compound(f))
+    }
+    out.insert(String("starts"), Tag.Compound(moved))
+    return Tag.Compound(out)
 }
 
 // The light a chunk's saved layers send, as vanilla's light packet sends each layer its engine
