@@ -46,6 +46,12 @@ pub struct Ban {
 }
 
 impl Ban {
+    /// Whether it's the same ban as `other`, `BanListEntry.equals`: its player or address, its
+    /// source, when it ends and its reason, whenever each was made.
+    pub fn same_as(self, other: Ban) -> bool {
+        return self.name == other.name and self.source == other.source and self.expires == other.expires and self.reason == other.reason
+    }
+
     /// `getReasonMessage`: the reason, else `multiplayer.disconnect.banned.reason.default`.
     pub fn reason_message(self) -> Component {
         if let r = self.reason {
@@ -142,11 +148,7 @@ impl Access {
             }
         }
         let (ops, _) = entries(folder, "ops.json", "operators list", mut lines)
-        for o in ops {
-            if let u = user(o) {
-                access.ops.insert(u.id.to_string(), Op { name: u.name.copy(), level: op_level_of(o), bypass: flag(o, "bypassesPlayerLimit") })
-            }
-        }
+        read_ops(ops, mut access.ops, mut lines)
         access.read_whitelist(mut lines)
         return access
     }
@@ -319,8 +321,13 @@ impl Access {
         return self.bans.contains(id.to_string())
     }
 
-    /// `UserBanList.add`: the player banned by `b`, and banned-players.json written (CAL-361).
+    /// `UserBanList.add`: the player banned by `b`, and banned-players.json written (CAL-361);
+    /// nothing where their ban is already the same, `StoredUserList.add`.
     pub fn ban(mut self, id: Uuid, b: own Ban) {
+        let key = id.to_string()
+        if self.bans.contains(key.copy()) and self.bans[key].same_as(b) {
+            return
+        }
         self.changes.push(Change.Banned(Named { id: id, name: b.name.copy() }, b.copy()))
         self.bans.insert(id.to_string(), b)
         self.save_bans(true)
@@ -340,9 +347,13 @@ impl Access {
         return self.ip_bans.contains(ip)
     }
 
-    /// `IpBanList.add`: the address the ban names banned, and banned-ips.json written (CAL-361).
+    /// `IpBanList.add`: the address the ban names banned, and banned-ips.json written (CAL-361);
+    /// nothing where its ban is already the same, `StoredUserList.add`.
     pub fn ban_address(mut self, b: own Ban) {
         let key = b.name.copy()
+        if self.ip_bans.contains(key.copy()) and self.ip_bans[key.copy()].same_as(b) {
+            return
+        }
         self.changes.push(Change.IpBanned(b.copy()))
         self.ip_bans.insert(key, b)
         self.save_ip_bans(true)
@@ -611,23 +622,152 @@ fn ban_members(m: mut List<Member>, b: Ban) {
     m.push(Member { key: String("reason"), value: reason })
 }
 
-// An op's `level`, as `ServerOpListEntry` reads it: 0 where it's missing, and kept from 0 to 4,
-// as `PermissionLevel.byId` clamps it. One that isn't a number is read as vanilla's `getAsInt`
-// reads it, which throws, so the entry is dropped; here it's 0.
-fn op_level_of(o: List<Member>) -> i32 {
-    for m in o {
-        if m.key == "level" {
-            match m.value {
-                Json.Number(text) => {
-                    if let n = i32.parse(text) {
-                        return n.max(0).min(4)
-                    }
-                },
-                _ => {},
-            }
+// The ops of ops.json's entries `listed`, as `ServerOpList.load` makes them: each that names a
+// player, `NameAndId.fromJson`, an op; the list stopped at an entry whose level can't be read,
+// with what was read before it kept, `level` throwing in `ServerOpListEntry`'s constructor
+// whether or not the entry names a player.
+fn read_ops(listed: List<List<Member>>, ops: mut JavaHashMap<String, Op>, lines: mut List<Entry>) {
+    for o in listed {
+        let level = op_level_of(o) else {
+            lines.push(Entry.warn("Failed to load operators list: an entry's level in ops.json isn't an int"))
+            return
+        }
+        if let u = user(o) {
+            ops.insert(u.id.to_string(), Op { name: u.name.copy(), level: level, bypass: flag(o, "bypassesPlayerLimit") })
         }
     }
-    return 0
+}
+
+// An op's `level`, as `ServerOpListEntry` reads it: 0 where it's missing, else as Gson's
+// `getAsInt` reads it, `json_int`, kept from 0 to 4, as `PermissionLevel.byId` clamps it; none
+// where `getAsInt` throws, which stops the list there, as `StoredUserList.load` stops.
+fn op_level_of(o: List<Member>) -> i32? {
+    let v = get(o, String("level")) else return some(0)
+    let n = json_int(v) else return none
+    return some(n.max(0).min(4))
+}
+
+/// A JSON value as Gson's `JsonElement.getAsInt` reads it: a number's `intValue`, as
+/// `LazilyParsedNumber` takes it, `Integer.parseInt`, else `Long.parseLong` cut to an int, else a
+/// `BigDecimal`'s whole part cut to an int, so 2.5 is 2 and 1e1 is 10; a string as
+/// `Integer.parseInt` reads it, so "4" is 4 and "2.5" throws; an array of one element as that
+/// element. None where it throws: a boolean, null, an object, any other array, or a number
+/// `NumberLimits` refuses, over 10,000 characters or with a scale of 10,000 or more either way.
+pub fn json_int(v: Json) -> i32? {
+    return match v {
+        Json.Number(text) => number_int(text),
+        Json.Str(s) => java_parse_int(s),
+        Json.Array(values) => if values.len() == 1 { json_int(values[0]) } else { none },
+        _ => none,
+    }
+}
+
+// `LazilyParsedNumber.intValue` of the number written `text`.
+fn number_int(text: String) -> i32? {
+    if let n = java_parse_int(text.copy()) {
+        return some(n)
+    }
+    if let n = java_parse_long(text.copy()) {
+        return some(i32.wrap(n))
+    }
+    if text.len() > 10000 {
+        return none
+    }
+    // `new BigDecimal(text).intValue()`: its digits and exponent, its whole part's low 32 bits.
+    var negative = false
+    var digits = List<u8>()
+    var fraction: i64 = 0
+    var exponent: i64 = 0
+    var at: usize = 0
+    if at < text.len() and (text.byte_at(at) == 45 or text.byte_at(at) == 43) {
+        negative = text.byte_at(at) == 45
+        at += 1
+    }
+    var dot = false
+    while at < text.len() and text.byte_at(at) != 101 and text.byte_at(at) != 69 {
+        let c = text.byte_at(at)
+        if c == 46 and not dot {
+            dot = true
+        } else if c >= 48 and c <= 57 {
+            digits.push(c - 48)
+            if dot {
+                fraction += 1
+            }
+        } else {
+            return none
+        }
+        at += 1
+    }
+    if digits.is_empty() {
+        return none
+    }
+    if at < text.len() {
+        let e = java_parse_long(text[at + 1..]) else return none
+        exponent = e
+    }
+    // `NumberLimits.parseBigDecimal`: a scale, fraction digits less the exponent, of 10,000 or
+    // more either way is refused.
+    let scale = fraction - exponent
+    if scale >= 10000 or scale <= -10000 {
+        return none
+    }
+    let kept = i64.wrap(digits.len()) - scale.max(0)
+    var whole: u32 = 0
+    var i: i64 = 0
+    while i < kept {
+        whole = whole.wrapping_mul(10).wrapping_add(u32(digits[usize.wrap(i)]))
+        i += 1
+    }
+    var up = -scale
+    while up > 0 {
+        whole = whole.wrapping_mul(10)
+        up -= 1
+    }
+    let n = i32.wrap(whole)
+    return some(if negative { i32.wrap(0u32.wrapping_sub(whole)) } else { n })
+}
+
+// `Integer.parseInt(text)`: an optional sign, then decimal digits, within an int.
+fn java_parse_int(text: String) -> i32? {
+    let n = java_parse_long(text) else return none
+    if n < i64(i32.MIN) or n > i64(i32.MAX) {
+        return none
+    }
+    return some(i32.wrap(n))
+}
+
+// `Long.parseLong(text)`: an optional sign, then decimal digits, within a long, worked out
+// negative as Java does, so the least long reads.
+fn java_parse_long(text: String) -> i64? {
+    var at: usize = 0
+    var negative = false
+    if at < text.len() and (text.byte_at(at) == 45 or text.byte_at(at) == 43) {
+        negative = text.byte_at(at) == 45
+        at += 1
+    }
+    if at == text.len() {
+        return none
+    }
+    let limit = if negative { i64.MIN } else { -i64.MAX }
+    let least = limit / 10
+    var n: i64 = 0
+    while at < text.len() {
+        let c = text.byte_at(at)
+        if c < 48 or c > 57 {
+            return none
+        }
+        let d = i64(c - 48)
+        if n < least {
+            return none
+        }
+        n = n * 10
+        if n < limit + d {
+            return none
+        }
+        n -= d
+        at += 1
+    }
+    return some(if negative { n } else { -n })
 }
 
 /// The IP an address is banned by, as `IpBanList` cuts it from the address's `toString`, such as
@@ -1319,11 +1459,7 @@ fn convert_names<L: NameLookup>(folder: String, ops: bool, op_level: i32, lookup
     var into = list_for(folder)
     if ops {
         let (listed, _) = entries(folder, "ops.json", "operators list", mut lines)
-        for o in listed {
-            if let u = user(o) {
-                into.ops.insert(u.id.to_string(), Op { name: u.name.copy(), level: op_level_of(o), bypass: flag(o, "bypassesPlayerLimit") })
-            }
-        }
+        read_ops(listed, mut into.ops, mut lines)
     } else {
         into.read_whitelist(mut lines)
     }
