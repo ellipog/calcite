@@ -6,8 +6,8 @@
 /// `fallDamagePerDistance` and `fallDamageMax`; and its block entity's data, `blockData`.
 ///
 /// Each tick, as `ServerLevel.tickNonPassenger` and `FallingBlockEntity.tick` run it, with none of
-/// `Entity.baseTick`, so fire, fluids and the bottom of the world are nothing to it: air is gone,
-/// `discard`; else a tick older, its fall, `applyGravity`, its move, `Entity.move`, against the
+/// `Entity.baseTick`, so fluids and the bottom of the world are nothing to it and the fire it's
+/// set (it isn't fire immune) never burns down, nor shows: air is gone, `discard`; else a tick older, its fall, `applyGravity`, its move, `Entity.move`, against the
 /// blocks, what the blocks along its move do to it, `applyEffectsFromBlocks`, and its way through
 /// a portal it's in handed to its level, `handlePortal`. Then, on the ground or, as concrete
 /// powder, in water where it is or along a move faster than 1 a tick, clipped, its motion 0.7
@@ -16,7 +16,8 @@
 /// slowed by the air, 0.98, and its place is sent whole while it hits something,
 /// `setRequiresPrecisePosition`.
 ///
-/// Nothing hurts it, `hurtServer`. It's saved as `saveAsPassenger` saves it, `saved`, and loaded
+/// Nothing hurts it, `hurtServer`, which only sends its motion again, `markHurt` (CAL-1137). It's
+/// saved as `saveAsPassenger` saves it, `saved`, and loaded
 /// as `EntityType.create` makes one and `load` reads it in, `loaded`.
 module world.falling_block
 
@@ -26,7 +27,7 @@ import world.body.{Body, BodyFacts, EntitySound, PORTAL_DELAY, bool_or, int_or}
 import world.clip.{clip_collider_sources}
 import world.collision.{CollisionBlocks}
 import world.entity_data.{AIR_SUPPLY, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, falling_block_data, FALLING_START}
-import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FREEZE, Gateways, Movement, Rain, Touched, bubble_open_above, fluid_effects, inside_told, touch_block}
+import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, Gateways, LAVA_IGNITE, Movement, Rain, Touched, bubble_open_above, fluid_effects, inside_told, touch_block}
 import world.pos.{BlockPos}
 import world.living.{FallingHurt, Fell}
 import world.movement.{MovementStates}
@@ -58,8 +59,13 @@ pub struct FallingBlock {
     pub acted: List<Acted> = List<Acted>()
     pub acted_after: List<usize> = List<usize>()
     pub fell: Fell? = none
-    /// What it hurt as it landed this tick, which its level hurts, `causeFallDamage`.
+    /// What it hurt as it landed this tick, which its level hurts, `causeFallDamage`, after so
+    /// many of the tick's sounds.
     pub hurt: FallingHurt? = none
+    pub hurt_heard: usize = 0
+    /// The block it was as its last tick began, `tick`'s `block`, which its landing breaks and
+    /// drops as, though an anvil's chipped by what it hurt since (CAL-1137).
+    pub tick_state: u32? = none
 }
 
 impl FallingBlock {
@@ -104,6 +110,7 @@ impl FallingBlock {
             self.body.removed = true
             return
         }
+        self.tick_state = some(self.state)
         self.time += 1
         self.body.vy = self.body.vy - self.body.gravity_now()
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
@@ -111,6 +118,7 @@ impl FallingBlock {
         if let landed = self.body.fell_on.take() {
             let (fell, on) = landed
             self.fall_on(f, m, on, fell)
+            self.hurt_heard = sounds.len()
         }
         for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
             self.act(a.copy(), heard)
@@ -240,9 +248,6 @@ impl FallingBlock {
         self.hurt = some(FallingHurt { damage: f32.nearest(damage), kind: kind, chipped: chipped })
     }
 
-    // `applyEffectsFromBlocks` along `moves`, as primed TNT's: what the block it's on does,
-    // `stepOn`; then what it's inside, the fluids' gathered and applied in their order, cactus,
-    // fire and lava hurting it not at all, as nothing does; then the rain, as for any entity.
     /// What blocks do to it as a piston pushes it from `from`, `moveEntityByPiston` (CAL-1108),
     /// along the push alone, then the push's move forgotten, as an item's.
     pub fn piston_effects<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, blocks: B, from: (f64, f64, f64), sounds: mut List<EntitySound>) {
@@ -251,6 +256,12 @@ impl FallingBlock {
         self.body.forget_move()
     }
 
+    // `applyEffectsFromBlocks` along `moves`: what the block it's on does, `stepOn`; then what
+    // it's inside, the fluids' gathered and applied in their order. It isn't fire immune,
+    // `EntityTypes.FALLING_BLOCK`, so fire and lava set it alight, and they and cactus hurt it,
+    // which only sends its motion again, `hurt_marked`; what burns it puts out a water
+    // cauldron's or melts powder snow (CAL-1137). Then the rain, and the hiss of its fire or
+    // freezing gone, as for any entity.
     fn blocks_act<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, blocks: B, moves: List<Movement>, sounds: mut List<EntitySound>) {
         if self.body.removed or self.body.no_physics {
             return
@@ -259,7 +270,7 @@ impl FallingBlock {
             self.act(a, sounds.len())
         }
         let froze = self.body.extras.contains("TicksFrozen")
-        let was = (false, froze, self.body.fire)
+        let was = (self.body.burning(false), froze, self.body.fire)
         var c = Collector()
         let (inside, said) = inside_told(f, blocks, moves, self.body.width, self.body.height, self.body.fall, blocks.intersections_asked())
         var told = said
@@ -272,6 +283,8 @@ impl FallingBlock {
             if i.block {
                 c.advance(i.step)
                 match touch_block(f, i, mut c, false, false, self.body.on_ground, self.body.y) {
+                    // `CactusBlock.entityInside`'s hurt, there and then (CAL-1137).
+                    Touched.Cactus => self.hurt_marked(),
                     Touched.Missing(what) => self.act(Acted.Missing(what), sounds.len()),
                     Touched.Plate(at) => {
                         let by = self.body.event_source(none)
@@ -334,6 +347,17 @@ impl FallingBlock {
                     if kind == CLEAR_FREEZE {
                         _ = self.body.extras.remove("TicksFrozen")
                         self.data.set(TICKS_FROZEN, Value.Number(0))
+                    } else if kind == FIRE_IGNITE {
+                        // `BaseFireBlock.fireIgnite`: it isn't fire immune, so 8 seconds of
+                        // fire, which no `baseTick` of its own counts down (CAL-1137).
+                        if self.body.fire_ignite(false, 0) {
+                            _ = self.body.extras.remove("TicksFrozen")
+                            self.data.set(TICKS_FROZEN, Value.Number(0))
+                        }
+                    } else if kind == LAVA_IGNITE {
+                        self.body.ignite_for(300)
+                        _ = self.body.extras.remove("TicksFrozen")
+                        self.data.set(TICKS_FROZEN, Value.Number(0))
                     } else if kind == EXTINGUISH {
                         self.body.put_out()
                     } else if kind == FREEZE {
@@ -341,12 +365,33 @@ impl FallingBlock {
                         self.data.set(TICKS_FROZEN, Value.Number(self.body.frozen()))
                     }
                 },
-                _ => {},
+                // Fire's and lava's hurts, `hurtServer`'s `markHurt`; it takes no damage, so
+                // lava's burn is never heard (CAL-1137).
+                BlockEffect.InFire(_) => self.hurt_marked(),
+                BlockEffect.LavaHurt => self.hurt_marked(),
+                BlockEffect.Doused(at) => {
+                    if self.body.burning(false) {
+                        self.act(Acted.Doused(at), sounds.len())
+                    }
+                },
+                BlockEffect.Melted(at) => {
+                    if self.body.burning(false) {
+                        self.act(Acted.Melted(at), sounds.len())
+                    }
+                },
             }
         }
         let rained = self.body.in_rain(blocks)
         let freezing = self.body.extras.contains("TicksFrozen")
-        self.body.after_inside(true, was, freezing, rained, mut sounds)
+        self.body.after_inside(false, was, freezing, rained, mut sounds)
+    }
+
+    // `FallingBlockEntity.hurtServer`, which hurts it not at all: unless it's gone or
+    // invulnerable, its motion sent again, `markHurt` (CAL-1137).
+    fn hurt_marked(mut self) {
+        if not self.body.removed and not self.body.is_invulnerable() {
+            self.body.sync_velocity = true
+        }
     }
 
     // What a block did that its level's to do, after `heard` of its tick's sounds.
