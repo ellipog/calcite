@@ -222,7 +222,7 @@ import world.event_source.{EventSource, Landing}
 import world.warden_tracker.{MOST_WARNINGS, WardenTracker, try_warn}
 import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureKept, AdventurePlace, CAN_PLACE_ON, CAN_BREAK, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, break_block, can_destroy, destroy_progress, durability_change, entity_in_reach, game_master, has_correct_tool, in_reach, java_int, within_range, kept_id, kept_for, may_use_at, projectile_kept, wants_mark, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, item_damage_applied, mends_in, value_effect}
 import world.block_level.{BeaconPulse, Breaker, DispenseSuccess, PistonPush, Released, SOUND_BLOCKS, brush_stage, destroy_block as level_destroy_block, remove_block, update_output_signal}
-import world.block_entity_ticks.{BEEHIVE_TICKER, HeartState, heart_signal, EMERGENCY, empty_hive, occupants_staying, trigger_cooldown, CREAKING_HEART_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER}
+import world.block_entity_ticks.{BEEHIVE_TICKER, HeartState, heart_signal, EMERGENCY, empty_hive, occupants_staying, trigger_cooldown, CREAKING_HEART_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BELL_TICKER, CONDUIT_TICKER}
 import world.beds.{BedRule}
 import world.dismount.{anchor_stand_up_position, stand_up_position}
 import world.end_portal.{fill_frame}
@@ -8561,6 +8561,9 @@ impl Network {
             self.lend_loot(d)
             // The world's maps, for a container's loot a hopper unpacks (CAL-899).
             self.maps_to(d, watery)
+            // The bells rung so far shaken, and those shaking or resonating known to the level, to
+            // tick in their places (CAL-1157).
+            self.ring_bells(d)
             self.levels[d].begin_block_entities(runs)
             while let (sx, sy, sz) = self.levels[d].resume_block_entities() {
                 self.maps_back(d)
@@ -8586,6 +8589,13 @@ impl Network {
                     self.make_drops(d)
                 } else if ticker == SPAWNER_TICKER {
                     self.spawner_tick(d, sx, sy, sz)
+                } else if ticker == CONDUIT_TICKER {
+                    // A conduit's pulse in its own tick, `conduit_pulse`, after what was dropped
+                    // and heard before it (CAL-1157).
+                    self.make_drops(d)
+                    self.send_level_events(d)
+                } else if ticker == BELL_TICKER {
+                    self.tick_bell(d, sx, sy, sz)
                 }
                 pop_context()
                 // What a moving piston or a shulker box's lid pushed moved in its own tick, before
@@ -8617,7 +8627,8 @@ impl Network {
             }
             self.hear_entities(d)
             self.shriek_heard(d)
-            self.tick_bells(d)
+            // The bells rung after their own ticks shaken, to tick from the next (CAL-1157).
+            self.hit_bells(d, false)
             // The signs' editors, `SignBlockEntity.tick` (CAL-443).
             if runs {
                 self.forget_sign_editors(d)
@@ -31594,46 +31605,58 @@ impl Network {
         self.items = some(items)
     }
 
-    // The bells of the level `d` whose block entities ticked, in their order (CAL-394): each's
-    // tick, `tick_bell`, its resonance's sound, `block.bell.resonate`, at full volume, where it
-    // begins, and the raiders it lights up given glowing for 60 ticks, `makeRaidersGlow`.
-    fn tick_bells(mut self, d: usize) {
-        // The bells rung since, shaken as they were, `onHit`, before they tick (CAL-1072): one
-        // rung in the entities' tick shakes from its block entity's tick that follows, though
-        // its block event waits for the next tick.
+    // The bells of the level `d` rung since, shaken as they were, `onHit`, before they tick
+    // (CAL-1072): one rung in the entities' tick shakes from its block entity's tick that follows,
+    // though its block event waits for the next tick; one rung in the block entities' tick after
+    // its own shakes from the next. Where `ringing`, those shaking or resonating then told the
+    // level, whose block entities' tick stops at each for `tick_bell` (CAL-1157).
+    fn hit_bells(mut self, d: usize, ringing: bool) {
         let hit = self.levels[d].take_bells_hit()
-        if not hit.is_empty() {
-            var es = self.take_entities(d)
-            for (x, y, z) in hit {
-                es.list.hit_bell(x, y, z)
-            }
-            self.put_entities(d, es)
-        }
-        let bells = self.levels[d].take_bells_ticked()
-        if bells.is_empty() {
+        if hit.is_empty() and not ringing {
             return
         }
-        for (x, y, z) in bells {
-            var glow = List<i32>()
-            var es = self.take_entities(d)
-            let sound = es.list.tick_bell(x, y, z, mut glow)
-            if sound {
-                self.levels[d].play_sound(x, y, z, String("block.bell.resonate"), 1.0f32, 1.0f32)
-            }
-            if not glow.is_empty() and self.living_ready(d) {
-                if let lf = self.living_facts.take() {
-                    for id in glow {
-                        var mob = es.list.lend_mob(id) else continue
-                        var unheard = List<EntitySound>()
-                        _ = mob.add_effect(lf, ActiveEffect.new(GLOWING, 60, 0), mut unheard)
-                        es.list.give_back_mob(mob)
-                    }
-                    self.living_facts = some(lf)
-                }
-            }
-            self.put_entities(d, es)
+        var es = self.take_entities(d)
+        for (x, y, z) in hit {
+            es.list.hit_bell(x, y, z)
+            // One whose turn is still to come ticks in it (CAL-1157).
+            self.levels[d].ringing_bells.insert(BlockPos { x: x, y: y, z: z }.pack())
         }
-        self.send_level_events(d)
+        if ringing {
+            self.levels[d].ringing_bells = es.list.ringing_bells()
+        }
+        self.put_entities(d, es)
+    }
+
+    // `hit_bells` as the block entities' tick of the level `d` begins (CAL-1157).
+    fn ring_bells(mut self, d: usize) {
+        self.hit_bells(d, true)
+    }
+
+    // The bell at x, y, z of the level `d`, shaking, resonating or rung, ticked in its place among
+    // the block entities, `BellBlockEntity.serverTick` (CAL-394, CAL-1157): the bells rung since
+    // shaken first, `hit_bells`; then its tick, `tick_bell`, its resonance's sound,
+    // `block.bell.resonate`, at full volume, where it begins, and the raiders it lights up given
+    // glowing for 60 ticks, `makeRaidersGlow`.
+    fn tick_bell(mut self, d: usize, x: i32, y: i32, z: i32) {
+        self.hit_bells(d, false)
+        var glow = List<i32>()
+        var es = self.take_entities(d)
+        let sound = es.list.tick_bell(x, y, z, mut glow)
+        if sound {
+            self.levels[d].play_sound(x, y, z, String("block.bell.resonate"), 1.0f32, 1.0f32)
+        }
+        if not glow.is_empty() and self.living_ready(d) {
+            if let lf = self.living_facts.take() {
+                for id in glow {
+                    var mob = es.list.lend_mob(id) else continue
+                    var unheard = List<EntitySound>()
+                    _ = mob.add_effect(lf, ActiveEffect.new(GLOWING, 60, 0), mut unheard)
+                    es.list.give_back_mob(mob)
+                }
+                self.living_facts = some(lf)
+            }
+        }
+        self.put_entities(d, es)
     }
 
     // `Raids.tick` of the level `d` (CAL-167): counted, then each raid in their map's order,
@@ -53427,7 +53450,7 @@ impl Network {
         var opening_now: Opening? = none
         var bed: (i32, i32, i32)? = none
         var anchor: (i32, i32, i32)? = none
-        var harvested: (i32, i32, i32)? = none
+        var harvested: (i32, i32, i32, bool)? = none
         var vault: (i32, i32, i32)? = none
         var wear = 0
         for h in handed {
@@ -53473,7 +53496,7 @@ impl Network {
                     }
                 },
                 Handed.Heard(sound) => self.levels[con.player.dim].play_sound_except(sound.copy(), con.player.x, con.player.y, con.player.z, BLOCKS_SOURCE, 1.0f32, 1.0f32, con.player.entity_id),
-                Handed.Harvested(hx, hy, hz) => harvested = some((hx, hy, hz)),
+                Handed.Harvested(hx, hy, hz, sheared) => harvested = some((hx, hy, hz, sheared)),
                 Handed.Honeycomb(hx, hy, hz) => self.drop_honeycomb(mut con, hx, hy, hz, held.copy()),
                 Handed.Carved(cx, cy, cz, toward) => self.carve_pumpkin(mut con, cx, cy, cz, toward, held.copy()),
                 Handed.Berries(bx, by, bz) => self.pick_berries(mut con, bx, by, bz),
@@ -53554,7 +53577,10 @@ impl Network {
         if let (ax, ay, az) = anchor {
             self.use_anchor(mut con, ax, ay, az)
         }
-        if let (hx, hy, hz) = harvested {
+        if let (hx, hy, hz, sheared) = harvested {
+            // `SHEAR` or `FLUID_PICKUP`, made once the shears are worn and what didn't fit is
+            // dropped (CAL-1157).
+            self.post_by_player_at(con, if sheared { "minecraft:shear" } else { "minecraft:fluid_pickup" }, (f64(hx) + 0.5, f64(hy) + 0.5, f64(hz) + 0.5))
             self.harvest_hive(mut con, hx, hy, hz)
         }
         if let (vx, vy, vz) = vault {

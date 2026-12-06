@@ -108,7 +108,7 @@ import world.analog_output.{slots_signal}
 import world.sources.{arrow_press, arrows_press, plate_entered, rail_entered, rod_struck, tripwire_entered}
 import world.implicit_components.{with_item_components}
 import world.block_entity_updates.{block_entity_class, block_entity_ids, block_entity_infos, block_entity_map, is_dummy, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, saved_block_entities, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
-import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed, stop_song, tick_block_entity, ticker_of}
+import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, CONDUIT_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed, stop_song, tick_block_entity, ticker_of}
 import world.block_level.{BLOCK_BROKEN, BeaconPulse, BeaconState, BlockLevel, ConduitState, DispenseSuccess, brush_stage, MovingPiston, Openers, PistonPush, Released, SHULKER_CLOSED, destroy_block, remove_block, update_or_destroy, update_output_signal}
 import world.digging.{decrease_eggs, interact_ore, java_int, wants_mark, with_damage}
 import world.attributes.{broken, stack_modifiers}
@@ -1405,9 +1405,10 @@ pub struct Level {
     // The bells rung since their block entities last ticked, each of which `onHit` shakes as it's
     // rung, before its block event runs (CAL-1072).
     bells_hit: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
-    // The bells whose block entities ticked in the block entities' tick just run, in their order,
-    // which its server ticks with its entities (CAL-394).
-    bells_ticked: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
+    /// The bells shaking or resonating as the block entities' tick begins, whose ticks the server
+    /// runs with its entities in their places among the others, `resume_block_entities`, as do
+    /// those rung since (CAL-394, CAL-1157).
+    pub ringing_bells: OpenHashSet<i64> = OpenHashSet<i64>()
     // The spawners whose block entities ticked, in their order, for the server to tick with the
     // level's entities, `BaseSpawner.serverTick` (CAL-408).
     spawners_ticked: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
@@ -5913,7 +5914,8 @@ impl Level {
         self.begin_block_entities(runs)
         while let at = self.resume_block_entities() {
             let (x, y, z) = at
-            if self.ticker_kind_at(x, y, z) != BEEHIVE_TICKER and not self.stopped_for_push {
+            let ticker = self.ticker_kind_at(x, y, z)
+            if ticker != BEEHIVE_TICKER and ticker != CONDUIT_TICKER and ticker != BELL_TICKER and not self.stopped_for_push {
                 self.spawners_ticked.push(at)
             }
         }
@@ -5937,6 +5939,18 @@ impl Level {
     // server to have it shriek or tell the entity before the next block entity ticks (CAL-1017).
     fn hearing_waits(self) -> bool {
         return not self.shrieks.is_empty() or not self.entity_hearings.is_empty()
+    }
+
+    // Whether a conduit pulsed among what's been heard since `had` was, `beacon_pulse`.
+    fn pulsed_since(self, had: usize) -> bool {
+        for i in had..self.events.len() {
+            if let Heard.Pulse(p) = self.events[i] {
+                if p.conduit >= 0 {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     // Whether a hive let something out among what's been dropped since `had` were.
@@ -6071,7 +6085,14 @@ impl Level {
                 continue
             }
             if ticker == BELL_TICKER {
-                self.bells_ticked.push((t.pos.x, t.pos.y, t.pos.z))
+                // `BellBlockEntity.serverTick` (CAL-394), which reads the level's raiders, its
+                // server's to run in its place among the others where it shakes or resonates, or
+                // was rung since the tick began; else it does nothing (CAL-1157).
+                if self.ringing_bells.contains(p) or self.bells_hit.contains((t.pos.x, t.pos.y, t.pos.z)) {
+                    self.ticker_at = i
+                    self.tickers_kept = kept
+                    return some((t.pos.x, t.pos.y, t.pos.z))
+                }
                 continue
             }
             // A creaking heart's tick, `CreakingHeartBlockEntity.serverTick` (CAL-412), needs the
@@ -6096,13 +6117,18 @@ impl Level {
             let pushed_before = self.pushes.len()
             if ticker != PISTON_TICKER {
                 let had = self.dropped.len()
+                let heard = self.events.len()
                 match tick_block_entity(f, mut self, ticker, t.first, state, t.pos.x, t.pos.y, t.pos.z) {
                     ok => {},
                     err(thrown) => self.report(thrown.message),
                 }
                 // A shulker box's lid's push moved in its tick (CAL-1108).
                 self.stopped_for_push = self.pushes.len() > pushed_before
-                if (ticker == BEEHIVE_TICKER and self.let_out_since(had)) or self.hearing_waits() or self.stopped_for_push {
+                // A conduit that pulsed has its server give its effects, hunt and sound in its
+                // own tick, as `serverTick` does them, before the next block entity ticks and
+                // draws from the level's random (CAL-1157).
+                let pulsed = ticker == CONDUIT_TICKER and self.pulsed_since(heard)
+                if (ticker == BEEHIVE_TICKER and self.let_out_since(had)) or pulsed or self.hearing_waits() or self.stopped_for_push {
                     self.ticker_at = i
                     self.tickers_kept = kept
                     return some((t.pos.x, t.pos.y, t.pos.z))
@@ -6271,12 +6297,6 @@ impl Level {
     /// creaking's tear-down sends crumbling wood, spread so far each way at `speed` (CAL-412).
     pub fn state_particles(mut self, particle: own String, state: i32, x: f64, y: f64, z: f64, count: i32, dx: f64, dy: f64, dz: f64, speed: f64) {
         self.events.push(Heard.Particles(LevelParticles { particle: particle, state: state, x: x, y: y, z: z, count: count, dx: f32.nearest(dx), dy: f32.nearest(dy), dz: f32.nearest(dz), speed: f32.nearest(speed) }))
-    }
-
-    pub fn take_bells_ticked(mut self) -> List<(i32, i32, i32)> {
-        let out = self.bells_ticked.copy()
-        self.bells_ticked.clear()
-        return out
     }
 
     pub fn take_bells_hit(mut self) -> List<(i32, i32, i32)> {
@@ -13985,7 +14005,9 @@ impl BlockLevel for Level {
     }
 
     fn beacon(self, x: i32, y: i32, z: i32) -> BeaconState {
-        return self.beacons.get(BlockPos { x: x, y: y, z: z }.pack()) ?? BeaconState()
+        // A new one's, `setLevel`'s, as its chunk takes it: its look begun below the world, so
+        // its first starts at the beacon (CAL-1157).
+        return self.beacons.get(BlockPos { x: x, y: y, z: z }.pack()) ?? BeaconState { last_check_y: self.min_y() - 1 }
     }
 
     fn set_beacon(mut self, x: i32, y: i32, z: i32, b: BeaconState) {
