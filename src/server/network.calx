@@ -2050,6 +2050,16 @@ const DROP_FAKE: i32 = 2
 // none, whatever its patch, which `validateStrict` passes, as an empty stack has no components
 // (D604).
 fn made_stack(items: ItemCodecs, input: ItemInput) -> Tag? ! String {
+    let made = try unchecked_stack(items, input)
+    let stack = made else return none
+    try strict_stack(items, stack.copy())
+    return some(stack)
+}
+
+// `new ItemStack(item, 1, components)` of `input`, its patch applied, not yet checked, as
+// `createItemStack` compares its count with its most before `validateStrict` (CAL-1089); none
+// for air's; why where Calcite can't make it.
+fn unchecked_stack(items: ItemCodecs, input: ItemInput) -> Tag? ! String {
     if input.item == "minecraft:air" {
         return none
     }
@@ -2063,6 +2073,11 @@ fn made_stack(items: ItemCodecs, input: ItemInput) -> Tag? ! String {
     fields.insert(String("count"), Tag.Int(1))
     fields.insert(String("components"), Tag.Compound(patch))
     let stack = items.stack(Tag.Compound(fields), false) else fail "Calcite can't make {input.item} with those components"
+    return some(stack)
+}
+
+// `ItemStack.validateStrict` of the one `stack` an item argument made, `made_stack`'s checks.
+fn strict_stack(items: ItemCodecs, stack: Tag) ! String {
     if items.component(stack.copy(), String("minecraft:max_damage")) != none and items.max_stack_size(stack.copy()) > 1 {
         fail String("Item cannot be both damageable and stackable")
     }
@@ -2083,7 +2098,6 @@ fn made_stack(items: ItemCodecs, input: ItemInput) -> Tag? ! String {
             }
         }
     }
-    return some(stack)
 }
 
 // The stack an item argument of air stands for in what a command says of it (D604): air's ID,
@@ -69737,14 +69751,26 @@ impl Network {
     }
 
     // How far above where the source is its anchor is, `EntityAnchorArgument.Anchor.apply`: its
-    // entity's eye height where it's anchored at the eyes and has one, else none.
+    // entity's eye height, `getEyeHeight`, where it's anchored at the eyes and has one, a player
+    // or any other entity (CAL-1089), else none.
     fn anchor_lift(self, s: Source) -> f64 {
         if not s.eyes {
             return 0.0
         }
-        let slot = s.entity else return 0.0
-        if let c = self.connections[slot] {
-            return scaled_eye_height(c.player.entity_data.number(POSE_ID), c.player.scale)
+        if let slot = s.entity {
+            if let c = self.connections[slot] {
+                return scaled_eye_height(c.player.entity_data.number(POSE_ID), c.player.scale)
+            }
+            return 0.0
+        }
+        let (d, id) = s.other else return 0.0
+        if d >= self.entities.len() {
+            return 0.0
+        }
+        if let es = self.entities[d] {
+            if let e = es.list.picking(id) {
+                return f64(e.eyes)
+            }
         }
         return 0.0
     }
@@ -69956,28 +69982,40 @@ impl Network {
     }
 
     // `ItemInput.createItemStack(count)` (D571): `count` of the item argument's stack, which must
-    // be read, else `malformed`, and no more than it stacks to, else `overstacked`; none for air's,
-    // an empty stack, which stacks to 1, as it has no components (D604).
+    // be no more than it stacks to, else `overstacked`, and then pass `validateStrict`, else
+    // `malformed` (CAL-1089); none for air's, an empty stack, which stacks to 1, as it has no
+    // components (D604).
     fn item_with(mut self, input: own ItemInput, count: i32) -> Tag? ! Failure {
         let items = self.items.take() else fail Failure.alone(Component.literal("Calcite can't make items without the world's registries"))
         let stamp = input.stamp
-        let made = match made_stack(items, input) {
-            // A stack decoded, its predicates new, which the stacks made of it share (CAL-599); a
-            // function file's command's shared by every run of it (CAL-612).
-            ok(st) => self.adventure_kept.marked_by(st, stamp),
+        let unchecked = match unchecked_stack(items, input) {
+            ok(st) => st,
             err(why) => {
                 self.items = some(items)
                 fail Failure.alone(Component.translatable("arguments.item.malformed", [Component.literal(why)]))
             },
         }
-        let most = match made.copy() {
+        let most = match unchecked.copy() {
             some(st) => items.max_stack_size(st),
             none => 1,
         }
-        self.items = some(items)
         if count > most {
+            self.items = some(items)
             fail Failure.alone(Component.translatable_args("arguments.item.overstacked", [Argument.Text(Component.literal(input.item.copy())), Argument.Number(Tag.Int(most))]))
         }
+        if let st = unchecked.copy() {
+            match strict_stack(items, st) {
+                ok => {},
+                err(why) => {
+                    self.items = some(items)
+                    fail Failure.alone(Component.translatable("arguments.item.malformed", [Component.literal(why)]))
+                },
+            }
+        }
+        self.items = some(items)
+        // A stack decoded, its predicates new, which the stacks made of it share (CAL-599); a
+        // function file's command's shared by every run of it (CAL-612).
+        let made = self.adventure_kept.marked_by(unchecked, stamp)
         let proto = made else return none
         return some(with_count(proto.copy(), count) ?? proto)
     }
@@ -71702,9 +71740,10 @@ impl Network {
     // `ScoreHolderArgument.getNames` of `h` (CAL-165): a selector's entities, or
     // `argument.entity.notfound.entity` where it picks none; for `*`, every holder where it's
     // `getNamesWithDefaultWildcard`, `wildcard`, else none, `argument.scoreHolder.empty` where
-    // there are none; for a name starting with `#`, a holder by that name; for a UUID, the entity
-    // with it, a player or another, else a holder by the name as written; else the player of that
-    // name, without regard to case, else a holder by that name.
+    // there are none; for a name starting with `#`, a holder by that name; for a UUID, every
+    // entity with it, a player or another, one in each level that has one, in their order
+    // (CAL-1089), else a holder by the name as written; else the player of that name, without
+    // regard to case, else a holder by that name.
     fn holders_of(mut self, source: Source, h: Holder, wildcard: bool) -> List<HolderFound> ! Failure {
         var out = List<HolderFound>()
         match h {
@@ -71731,13 +71770,14 @@ impl Network {
                 } else if name.starts_with("#") {
                     out.push(named_holder(name.copy()))
                 } else if let id = Uuid.parse(name.copy()) {
-                    match self.uuid_picked(id) {
-                        some(p) => {
-                            if let found = self.picked_holder(p) {
-                                out.push(found)
-                            }
-                        },
-                        none => out.push(named_holder(name.copy())),
+                    let picked = self.uuid_all_picked(id)
+                    if picked.is_empty() {
+                        out.push(named_holder(name.copy()))
+                    }
+                    for p in picked {
+                        if let found = self.picked_holder(p) {
+                            out.push(found)
+                        }
                     }
                 } else {
                     match self.player_called(name.copy()) {
@@ -76707,6 +76747,35 @@ impl Network {
             kept.push(out[i])
         }
         return kept
+    }
+
+    // Every entity of the UUID `id`, each level's that has one, in the levels' order, as a UUID
+    // score holder finds them, `getEntity` in each of `getAllLevels`, a player or another, as one
+    // UUID may be in more than one level (CAL-1089).
+    fn uuid_all_picked(mut self, id: Uuid) -> List<Picked> {
+        var out = List<Picked>()
+        let player = self.player_with(id)
+        for d in self.all_levels() {
+            var theirs = false
+            if let slot = player {
+                if let c = self.connections[slot] {
+                    if c.player.dim == d {
+                        out.push(Picked.Player(slot))
+                        theirs = true
+                    }
+                }
+            }
+            if theirs {
+                continue
+            }
+            let es = self.take_entities(d)
+            let found = es.list.id_of_uuid((id.most, id.least))
+            self.put_entities(d, es)
+            if let e = found {
+                out.push(Picked.Entity(d, e))
+            }
+        }
+        return out
     }
 
     // The entity of the UUID `id`, the first level's to have it, in the levels' order, as each
