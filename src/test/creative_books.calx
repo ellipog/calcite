@@ -1,0 +1,97 @@
+/// Checks a written book a creative client sends with a page over 32767 characters of JSON
+/// (CAL-1182): `ServerboundSetCreativeModeSlotPacket` reads it with
+/// `validatedStreamCodec(OPTIONAL_UNTRUSTED_STREAM_CODEC)`, which writes the stack with
+/// `ItemStack.CODEC` to check it, and `flatRestrictedCodec` checks a page's size only as it reads,
+/// so the book's taken whole. Read from a save, the same page is refused.
+module test.creative_books
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import protocol.wire.{Reader, Writer}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import registry.streams.{Streams, network_id}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+// A page of `size` `a`s.
+fn page(size: i32) -> String {
+    var out = String()
+    for _ in 0..size {
+        out.push('a')
+    }
+    return out
+}
+
+// A written book titled `t` by `a`, of one page, `page(size)`, as a creative client sends it,
+// `OPTIONAL_UNTRUSTED_STREAM_CODEC`: its `written_book_content` after its length, the page a
+// string tag, `ComponentSerialization.STREAM_CODEC`.
+fn sent(r: Registries, size: i32) -> List<u8> {
+    let item = network_id(r, String("minecraft:item"), String("minecraft:written_book")) ?? panic("no book")
+    let kind = network_id(r, String("minecraft:data_component_type"), String("minecraft:written_book_content")) ?? panic("no content")
+    var value = Writer.new()
+    value.string(String("t"), 32)
+    value.bool(false)
+    value.string(String("a"), 32767)
+    value.varint(0)
+    value.varint(1)
+    value.u8(8u8)
+    value.u16(u16.wrap(size))
+    for _ in 0..size {
+        value.u8(97u8)
+    }
+    value.bool(false)
+    value.bool(false)
+    let bytes = value.into_bytes()
+    var w = Writer.new()
+    w.varint(1)
+    w.varint(item)
+    w.varint(1)
+    w.varint(0)
+    w.varint(kind)
+    w.varint(i32.wrap(bytes.len()))
+    w.raw(bytes)
+    return w.into_bytes()
+}
+
+// The length of the first page of the book `stack`, as it was read.
+fn first_page(stack: Tag) -> String {
+    let Tag.Compound(m) = stack else return String("not a stack")
+    let Tag.Compound(components) = m["components"].copy() else return String("no components")
+    let Tag.Compound(content) = components["minecraft:written_book_content"].copy() else return String("no content")
+    let Tag.List(pages) = content["pages"].copy() else return String("no pages")
+    return match pages[0].copy() {
+        Tag.Compound(p) => match p["raw"].copy() {
+            Tag.Str(s) => "{s.len()}",
+            _ => String("not text"),
+        },
+        Tag.Str(s) => "{s.len()}",
+        _ => String("not text"),
+    }
+}
+
+pub fn main() {
+    let shared = Shared(Registries { synced: [], builtin: builtin_registries() })
+    let r = shared.value.copy()
+    var items = ItemCodecs.new(shared.copy())
+    items.bind_defaults()
+    let streams = Streams.new()
+    for size in [10, 32765, 33000] {
+        var rd = Reader.new(sent(r, size))
+        let read = match items.read_untrusted(mut rd, streams) {
+            ok(some(t)) => t,
+            ok(none) => panic("{size}: read nothing"),
+            err(e) => panic("{size}: didn't read: {e.message}"),
+        }
+        check("{rd.left()} {first_page(read)}", "0 {size}", "a page of {size} sent")
+    }
+    // Read from a save, the same book's page is too large, `Component was too large`.
+    let saved = "\{id:\"minecraft:written_book\",count:1,components:\{\"minecraft:written_book_content\":\{title:\{raw:\"t\"\},author:\"a\",pages:[\{raw:\"{page(33000)}\"\}]\}\}\}"
+    let (_, error) = items.stack_reporting(parse(saved)!)
+    check("{(error ?? String("none")).contains("Component was too large: greater than max size 32767")}", String("true"), String("the page saved"))
+    println("ok")
+}
