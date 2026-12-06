@@ -18,6 +18,7 @@ import std.time.{DateTime}
 import java.uuid.{Uuid}
 import server.suppressed.{Suppressed}
 import std.panic.{Context, Panic}
+import world.entity_classes.{ENTITY_CLASSES}
 import world.pos.{BlockPos}
 
 /// What kind of report it is, `ReportType`: its header and the comments one is picked from.
@@ -277,16 +278,56 @@ pub struct LevelPlace {
 /// the frames Calcite pushes, and the level it was in. The frames and their numbers:
 ///
 /// - `level`: the level's place among the server's, around everything a level's tick does;
-/// - `entity`: its UUID, most then least significant bits, and its block position, packed;
-/// - `block_entity`, `block_tick`, `fluid_tick`, `random_tick` and `command_block`: the block's
-///   position, packed;
-/// - `function`: the function's place among the server's;
-/// - `command`: who ran it, 0 the console, 1 RCON, 2 a player, 3 a function's trace, 4 a command
-///   block and 5 a command block minecart.
+/// - `entity`: its UUID, most then least significant bits, its block position, packed, and its
+///   type's place in `ENTITY_CLASSES`, one more, 0 where it isn't known, in the high half of a
+///   fourth with its ID in the low half (CAL-1048), which a server from before hasn't;
+/// - `block_entity`, `block_tick`, `fluid_tick` and `random_tick`: the block's position, packed;
+/// - `command_block`, with its command after it: the block's position, packed;
+/// - `function`, with its ID after it: the function's place among the server's;
+/// - `command`, with what was run after it: who ran it, 0 the console, 1 RCON, 2 a player, 3 a
+///   function's trace, 4 a command block and 5 a command block minecart.
+///
+/// The text after a frame's kind is cut where Calx cuts a frame, at 64 bytes in all (CAL-1048).
 pub struct Culprit {
     pub kind: String
     pub values: List<i64>
     pub level: usize?
+    /// The frame's text after its kind: the command, or the function's ID.
+    pub text: String = ""
+}
+
+impl Culprit {
+    /// Its text, where its frame wasn't cut, as one of 64 bytes or more may have been.
+    pub fn whole(self) -> String? {
+        if self.text.is_empty() or self.kind.len() + 1 + self.text.len() >= 64 {
+            return none
+        }
+        return some(self.text.copy())
+    }
+}
+
+/// A frame's kind, its first word, and the text after it (CAL-1048).
+pub fn frame_kind(what: String) -> (String, String) {
+    let space = what.find(" ") else return (what.copy(), String())
+    return (what[..space].copy(), what[space + 1..].copy())
+}
+
+// How many numbers a frame of the kind `kind` has at most, which `frames_in` reads back from the
+// end of its line: one for all but an entity's, so a command's text that ends in numbers stays
+// its text; four for an entity's and a kind not known.
+fn most_values(kind: String) -> usize {
+    if kind == "entity" {
+        return 4
+    }
+    if kind == "level" or kind == "command" {
+        return 1
+    }
+    for k in CULPRITS {
+        if kind == k {
+            return 1
+        }
+    }
+    return 4
 }
 
 /// The frames of Calcite's that name something to quarantine, `command` aside, which names who
@@ -304,12 +345,13 @@ pub fn culprit_of(frames: List<Context>) -> Culprit? {
         }
     }
     for c in frames {
-        var known = c.what == "command"
+        let (kind, text) = frame_kind(c.what)
+        var known = kind == "command"
         for k in CULPRITS {
-            known = known or c.what == k
+            known = known or kind == k
         }
         if known {
-            return some(Culprit { kind: c.what.copy(), values: c.values.copy(), level: level })
+            return some(Culprit { kind: kind, values: c.values.copy(), level: level, text: text })
         }
     }
     if let l = level {
@@ -320,7 +362,7 @@ pub fn culprit_of(frames: List<Context>) -> Culprit? {
 
 /// The frames of context in `text`, a panic as Calx writes it or a crash report with one in it:
 /// each line `while: WHAT N N...`, innermost first, its numbers those of its last words that are
-/// numbers, up to 4.
+/// numbers, up to as many as its kind has (CAL-1048).
 pub fn frames_in(text: String) -> List<Context> {
     var out = List<Context>()
     for raw in text.split("\n") {
@@ -329,9 +371,10 @@ pub fn frames_in(text: String) -> List<Context> {
             continue
         }
         let words = line[7..].split(" ")
+        let most = most_values(words[0].copy())
         var values = List<i64>()
         var n = words.len()
-        while n > 1 and values.len() < 4 {
+        while n > 1 and values.len() < most {
             let v = i64.parse(words[n - 1].copy()) else break
             values.insert(0, v)
             n -= 1
@@ -355,8 +398,10 @@ pub fn frames_in(text: String) -> List<Context> {
 /// `calx.FatalSignal: MESSAGE` for a crash on a signal, its frames
 /// as Calx writes them, `while: ...`, and its trace in Java's form, `\tat ...`, which is the
 /// `-- Head --` part's too. `levels` are the server's levels in their places, `functions` its
-/// functions' IDs. Vanilla's details that need the world, as an entity's type and name, aren't
-/// there: the hook that writes it can't read what the panicking thread was changing.
+/// functions' IDs. Vanilla's details that need the world, as an entity's name, exact place,
+/// motion, passengers and vehicle, or a command block's name, aren't there: the hook that writes
+/// it can't read what the panicking thread was changing. What the frames name, an entity's type
+/// and ID, a command or a function's ID, is (CAL-1048).
 pub fn panic_report(p: Panic, levels: List<LevelPlace>, functions: List<String>, processors: u32) -> CrashReport {
     var head = List<String>()
     for line in p.trace.split("\n") {
@@ -387,12 +432,23 @@ pub fn panic_report(p: Panic, levels: List<LevelPlace>, functions: List<String>,
     var category: (String, List<(String, String)>)? = none
     if let c = found {
         let v = c.values.copy()
-        if c.kind == "entity" and v.len() == 3 {
+        if c.kind == "entity" and (v.len() == 3 or v.len() == 4) {
             title = String("Ticking entity")
-            category = some((String("Entity being ticked"), [
-                (String("Entity's UUID"), Uuid.new(v[0], v[1]).to_string()),
-                (String("Entity's Block location"), format_location(place, BlockPos.unpack(v[2]))),
-            ]))
+            // Its type, as `typeHolder().getRegisteredName()` and its class's canonical name give
+            // it, and its ID, where its frame has them, as `fillCrashReportCategory` writes them
+            // first (CAL-1048).
+            var details = List<(String, String)>()
+            if v.len() == 4 {
+                let at = (v[3] >> 32) - 1
+                if at >= 0 and at < i64.wrap(ENTITY_CLASSES.len()) {
+                    let (id, class) = ENTITY_CLASSES[usize.wrap(at)]
+                    details.push((String("Entity Type"), "{id} ({class})"))
+                }
+                details.push((String("Entity ID"), "{i32.wrap(v[3])}"))
+            }
+            details.push((String("Entity's UUID"), Uuid.new(v[0], v[1]).to_string()))
+            details.push((String("Entity's Block location"), format_location(place, BlockPos.unpack(v[2]))))
+            category = some((String("Entity being ticked"), details))
         } else if c.kind == "block_entity" and v.len() == 1 {
             title = String("Ticking block entity")
             category = some((String("Block entity being ticked"), [(String("Block location"), format_location(place, BlockPos.unpack(v[0])))]))
@@ -402,10 +458,15 @@ pub fn panic_report(p: Panic, levels: List<LevelPlace>, functions: List<String>,
             category = some((String("Block being ticked"), [(String("Tick"), String(what)), (String("Block location"), format_location(place, BlockPos.unpack(v[0])))]))
         } else if c.kind == "command_block" and v.len() == 1 {
             title = String("Executing command block")
-            category = some((String("Command to be executed"), [(String("Block location"), format_location(place, BlockPos.unpack(v[0])))]))
+            // Its `Command`, as `performCommand`'s category has it first (CAL-1048).
+            category = some((String("Command to be executed"), [(String("Command"), c.text.copy()), (String("Block location"), format_location(place, BlockPos.unpack(v[0])))]))
         } else if c.kind == "function" and v.len() == 1 {
             title = String("Running function")
-            let name = if v[0] >= 0 and usize.wrap(v[0]) < functions.len() { functions[usize.wrap(v[0])].copy() } else { "#{v[0]}" }
+            // By the ID its frame has, or else by its place among the functions (CAL-1048).
+            var name = c.text.copy()
+            if name.is_empty() {
+                name = if v[0] >= 0 and usize.wrap(v[0]) < functions.len() { functions[usize.wrap(v[0])].copy() } else { "#{v[0]}" }
+            }
             category = some((String("Function being run"), [(String("Function"), name)]))
         } else if c.kind == "command" and v.len() == 1 {
             title = String("Running command")
@@ -418,7 +479,7 @@ pub fn panic_report(p: Panic, levels: List<LevelPlace>, functions: List<String>,
                 5 => "Command block minecart",
                 _ => "Unknown",
             }
-            category = some((String("Command being run"), [(String("Source"), String(who))]))
+            category = some((String("Command being run"), [(String("Source"), String(who)), (String("Command"), c.text.copy())]))
         } else if c.kind == "level" {
             title = String("Exception ticking world")
         }

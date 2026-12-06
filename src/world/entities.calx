@@ -65,7 +65,8 @@ import world.hanging.{Hanging}
 import world.fangs.{EvokerFangs}
 import world.lightning.{BoltDue, LightningBolt, thunder_fire}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
-import world.display.{INTERACTION, ITEM_DISPLAY, MARKER, Prop}
+import world.display.{INTERACTION, ITEM_DISPLAY, MARKER, Prop, prop_type}
+import world.entity_classes.{entity_class_place}
 import world.leash.{Held, Holding, Leash}
 import world.goals.{Kin, TEMPT_PANDA_GROUND, TEMPT_SULFUR_SWALLOWABLE}
 import world.inside.{Acted, PortalProcess, Rain, box_clip, Gateways}
@@ -543,6 +544,10 @@ pub struct Entities {
     // Whether `enter` pushed a frame of panic context for the entity ticking now, which
     // `tick_next` pops (CAL-1044).
     framed: bool = false
+    // Each mob species' place in `ENTITY_CLASSES`, -2 where it isn't found yet, and each other
+    // type's by its ID, which that frame names an entity's type by (CAL-1048).
+    species_places: List<i64> = List<i64>()
+    type_places: Map<String, i64> = Map<String, i64>()
     /// Whether the level's in peaceful, which mobs of types not allowed in it go in; and the game
     /// rule `max_entity_cramming`, how many pushing a mob at once it may take (CAL-156).
     pub peaceful: bool = false
@@ -8188,12 +8193,24 @@ impl Entities {
     }
 
     // The entity at `i` in `all` is the one ticking now: its frame of panic context pushed, and,
-    // with `--crash-test entity=NAME`, a panic where it's named that (CAL-1044, CAL-1045).
+    // with `--crash-test entity=NAME`, a panic where it's named that (CAL-1044, CAL-1045). The
+    // frame's last number holds its type's place in `ENTITY_CLASSES`, one more, in its high half,
+    // 0 where it isn't known, and its ID in its low half, which a crash report names it by, as
+    // vanilla's `Entity Type` and `Entity ID` (CAL-1048).
     fn enter(mut self, i: usize) {
         var frame: (i64, i64, i64)? = none
         var named = false
+        var id: i32 = 0
+        var species: i32? = none
+        var kind = ""
         if let e = self.all[i] {
             frame = some(frame_of(e))
+            id = id_of(e)
+            if let Entity.Mob(m) = e {
+                species = some(m.species)
+            } else {
+                kind = type_of(e)
+            }
             if let name = self.crash_test {
                 if let Tag.Str(s) = body_of(e).custom_name_tag() ?? Tag.End {
                     named = s == name
@@ -8201,14 +8218,40 @@ impl Entities {
             }
         }
         let (most, least, pos) = frame else return
+        let place = self.type_place(species, kind)
         if self.framed {
             pop_context()
         }
-        push_context_values("entity", [most, least, pos])
+        push_context_values("entity", [most, least, pos, ((place + 1) << 32) | i64(u32.wrap(id))])
         self.framed = true
         if named {
             panic("crash test: the entity named {self.crash_test.copy() ?? String()} panics in its tick")
         }
+    }
+
+    // The place in `ENTITY_CLASSES` of a mob of `species`, or else of the type `kind`, -1 where
+    // it isn't one; each found once, as it's asked for every entity's tick (CAL-1048).
+    fn type_place(mut self, species: i32?, kind: str) -> i64 {
+        if let s = species {
+            // A species past what a mob can be is found each time, never kept.
+            if s < 0 or s >= 4096 {
+                return class_place(type_name(s))
+            }
+            let at = usize.wrap(s)
+            while self.species_places.len() <= at {
+                self.species_places.push(-2)
+            }
+            if self.species_places[at] == -2 {
+                self.species_places[at] = class_place(type_name(s))
+            }
+            return self.species_places[at]
+        }
+        if let p = self.type_places.get(kind) {
+            return p
+        }
+        let p = class_place(kind)
+        self.type_places.insert(String(kind), p)
+        return p
     }
 
     fn tick_next_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, before: u64, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> bool {
@@ -16532,6 +16575,40 @@ fn frame_of(e: Entity) -> (i64, i64, i64) {
     }
     let pos = BlockPos { x: i32.saturate(x.floor()), y: i32.saturate(y.floor()), z: i32.saturate(z.floor()) }
     return (most, least, pos.pack())
+}
+
+// The ID of the type of an entity that isn't a mob, as its saved data's `id` names it (CAL-1048).
+fn type_of(e: Entity) -> str {
+    return match e {
+        Entity.Item(_) => "minecraft:item",
+        Entity.Orb(_) => "minecraft:experience_orb",
+        Entity.Stand(_) => "minecraft:armor_stand",
+        Entity.Mob(m) => type_name(m.species),
+        Entity.Arrow(a) => a.type_name(),
+        Entity.Thrown(p) => p.type_name(),
+        Entity.Cloud(_) => "minecraft:area_effect_cloud",
+        Entity.Crystal(_) => "minecraft:end_crystal",
+        Entity.Eye(_) => "minecraft:eye_of_ender",
+        Entity.Fireball(b) => b.type_name(),
+        Entity.Tnt(_) => "minecraft:tnt",
+        Entity.Falling(_) => "minecraft:falling_block",
+        Entity.Boat(p) => p.type_name(),
+        Entity.Cart(p) => p.type_name(),
+        Entity.Knot(_) => "minecraft:leash_knot",
+        Entity.Hanging(p) => p.type_name(),
+        Entity.Fangs(_) => "minecraft:evoker_fangs",
+        Entity.Bolt(_) => "minecraft:lightning_bolt",
+        Entity.Omen(_) => "minecraft:ominous_item_spawner",
+        Entity.Prop(p) => prop_type(p.kind),
+    }
+}
+
+// The place of the type `id` in `ENTITY_CLASSES`, or -1 (CAL-1048).
+fn class_place(id: str) -> i64 {
+    if let p = entity_class_place(id) {
+        return i64.wrap(p)
+    }
+    return -1
 }
 
 fn place_of(e: Entity) -> (f64, f64, f64) {
