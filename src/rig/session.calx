@@ -366,6 +366,9 @@ struct Bot {
     respawned: bool = false
     // Whether it's asked to respawn and not yet been respawned, as a death or the credits have it.
     respawn_asked: bool = false
+    // Whether it watches the credits till a `#skip-credits` step, rather than closing them at once
+    // (CAL-1122).
+    watching_credits: bool = false
     // Whether it's gone into another level without asking, a teleport's or a portal's, not yet had
     // the teleport, whose answer is held till the first chunk batch after it (CAL-436).
     travelled: bool = false
@@ -650,9 +653,10 @@ impl Bot {
                         }
                     } else if name == "game_event" {
                         // The credits, `WIN_GAME` 0, which the client closes at once and asks to
-                        // respawn, as a player who skips them does (D586).
+                        // respawn, as a player who skips them does (D586), unless a
+                        // `#hold-credits` step has it watch them (CAL-1122).
                         let event = r.u8()!
-                        if event == 4u8 {
+                        if event == 4u8 and not self.watching_credits {
                             self.respawn_asked = true
                             self.send(net, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
                         }
@@ -915,6 +919,7 @@ impl Bot {
             Dug.DigAt(x, y, z, n, at, step) => self.timed.push((at, String(step), Timed.Dig(x, y, z, n))),
             Dug.SetBeaconAt(primary, secondary, at, step) => self.timed.push((at, String(step), Timed.SetBeacon(primary, secondary))),
             Dug.LeaveBedAt(at, step) => self.timed.push((at, String(step), Timed.LeaveBed)),
+            Dug.CreditsAt(watch, at, step) => self.timed.push((at, String(step), Timed.Credits(watch))),
             Dug.PlayerCommandAt(action, data, at, step) => self.timed.push((at, String(step), Timed.PlayerCommand(action, data))),
             Dug.PacketsAt(packets, at, step) => self.timed.push((at, String(step), Timed.Packets(packets.copy()))),
             Dug.Leave(at) => self.leave_at = at,
@@ -1012,6 +1017,15 @@ impl Bot {
                 self.answered_tick = false
             },
             Timed.LeaveBed => self.send(net, packet(ServerboundPlayerCommand { entity_id: 0, action: 0, data: 0 }, State.Play)),
+            // The credits watched from now, or closed, asking to respawn as the credits' close
+            // asks (CAL-1122).
+            Timed.Credits(watch) => {
+                self.watching_credits = watch
+                if not watch {
+                    self.respawn_asked = true
+                    self.send(net, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+                }
+            },
             Timed.PlayerCommand(action, data) => self.send(net, packet(ServerboundPlayerCommand { entity_id: 0, action: action, data: data }, State.Play)),
             Timed.HitZombie(k) => {
                 if k < self.zombies.len() {
@@ -1815,6 +1829,9 @@ enum Dug {
     DigAt(i32, i32, i32, i32, i64, str)
     // Its bed left, `STOP_SLEEPING`, at a game time, in a step of the name given (D574).
     LeaveBedAt(i64, str)
+    // The credits watched from a game time on, rather than closed at once, where true; else
+    // closed then, asking to respawn, in a step of the name given (CAL-1122).
+    CreditsAt(bool, i64, str)
     // A `ServerboundPlayerCommand` of the action and data given, at a game time, in a step of the
     // name given, as `OPEN_INVENTORY` 5 or `START_RIDING_JUMP` 3 with its strength (CAL-179).
     PlayerCommandAt(i32, i32, i64, str)
@@ -1898,6 +1915,7 @@ enum Timed {
     Dig(i32, i32, i32, i32)
     SetBeacon(i32, i32)
     LeaveBed
+    Credits(bool)
     PlayerCommand(i32, i32)
     Packets(List<Dug>)
 }
@@ -4817,6 +4835,24 @@ fn steps_of(scenario: String) -> List<Dig> {
     }
     if scenario == "ride-sleep-mate" {
         return talk_marks(ride_sleep_steps(), 40)
+    }
+    if scenario == "ride-leave" {
+        return talks(ride_leave_steps())
+    }
+    if scenario == "ride-leave-mate" {
+        return marks_till(ride_leave_steps(), "ride-leave-mate-leaves")
+    }
+    if scenario == "team-case" {
+        return talks(team_case_steps())
+    }
+    if scenario == "team-case-mate" {
+        return talk_marks(team_case_steps(), 40)
+    }
+    if scenario == "credits-moves" {
+        return talks(credits_moves_steps())
+    }
+    if scenario == "old-player" {
+        return talks(old_player_steps())
     }
     if scenario == "dragon-kill-command" {
         return talks(dragon_kill_command_steps())
@@ -31464,6 +31500,97 @@ fn ride_sleep_steps() -> List<(str, str)> {
     ]
 }
 
+// `ride-leave`'s steps (CAL-1122), on the duel fixture's world with Mate: the bot, an operator,
+// summons a boat three blocks south and sits Mate in it, then itself behind Mate, so Mate steers.
+// Mate leaves, which takes it off the boat, `unRide`, the bot first in it now: the boat's
+// passengers sent, the bot its controller, `on controller`, and its one passenger; then it works
+// the paddles and steers the boat south, which the server takes, and reads where the boat is.
+fn ride_leave_steps() -> List<(str, str)> {
+    return [
+        ("summon oak_boat 0.5 -60 3.5", "ride-leave-boat"),
+        ("ride Mate mount @e[type=oak_boat,limit=1]", "ride-leave-mate-on"),
+        ("ride @s mount @e[type=oak_boat,limit=1]", "ride-leave-bot-on"),
+        ("execute as @e[type=oak_boat,limit=1] on controller run say steering", "ride-leave-mate-steers"),
+        ("", "ride-leave-mate-leaves"),
+        ("", "ride-leave-mate-gone"),
+        ("execute as @e[type=oak_boat,limit=1] on controller run say steering", "ride-leave-bot-steers"),
+        ("execute as @e[type=oak_boat,limit=1] on passengers run say aboard", "ride-leave-aboard"),
+        ("#paddle 1 1", "ride-leave-paddles"),
+        ("#ride 0.5 -60 3.5 0.05 6", "ride-leave-steered"),
+        ("data get entity @e[type=oak_boat,limit=1] Pos", "ride-leave-where"),
+        ("", "ride-leave-after"),
+    ]
+}
+
+// What Mate does in `ride-leave` (CAL-1122): it marks the bot's steps at their game times till
+// `until`, where it leaves.
+fn marks_till(steps: List<(str, str)>, until: str) -> List<Dig> {
+    var packets = List<Dug>()
+    var at: i64 = 140
+    for (_, step) in steps {
+        if step == until {
+            break
+        }
+        packets.push(Dug.Mark(at, step))
+        at += 20
+    }
+    packets.push(Dug.Leave(at))
+    return [Dig { name: String(), packets: packets }]
+}
+
+// `team-case`'s steps (CAL-1122), on the duel fixture's world with Mate and a saved team whose
+// death messages are hidden from other teams, holding the bot and `MATE`: the bot, an operator,
+// lists the team, then dies of a fall in survival. Its death message goes to Mate, the team's
+// `MATE`, `getPlayerByName`'s `equalsIgnoreCase`, and the bot respawns.
+fn team_case_steps() -> List<(str, str)> {
+    return [
+        ("team list red", "team-case-red"),
+        ("gamemode survival", "team-case-survival"),
+        ("damage @s 30 minecraft:fall", "team-case-fall"),
+        ("", "team-case-respawned"),
+        ("", "team-case-after"),
+    ]
+}
+
+// `credits-moves`' steps (CAL-1122), in `end`'s world: the bot, an operator, taken into the end
+// portal and onto the End's platform; an end portal set in its floor and the bot taken into it,
+// which shows it the credits, which it watches; while they play, a move a block across onto the
+// platform, one nine blocks north into the next chunk and one 28 blocks east, which would be too
+// quick, none of which vanilla takes, `wonGame`; then it closes the credits and respawns.
+fn credits_moves_steps() -> List<(str, str)> {
+    return [
+        ("tp @s 4.5 -60.5 0.5", "credits-moves-in"),
+        ("", "credits-moves-arrived"),
+        ("setblock 102 48 0 minecraft:end_portal", "credits-moves-exit"),
+        ("#hold-credits", "credits-moves-hold"),
+        ("tp @s 102.5 48.5 0.5", "credits-moves-credits"),
+        ("", "credits-moves-watching"),
+        ("#move 101.5 49 1.5", "credits-moves-across"),
+        ("#move 101.5 49 -7.5", "credits-moves-north"),
+        ("#move 129.5 49 -7.5", "credits-moves-far"),
+        ("", "credits-moves-moved"),
+        ("#skip-credits", "credits-moves-closed"),
+        ("", "credits-moves-respawned"),
+        ("", "credits-moves-after"),
+    ]
+}
+
+// `old-player`'s steps (CAL-1122), in `end`'s world: the bot, saved by 1.20.4 and upgraded as it
+// joins, reads its max health and armor, their bases, its health and what its first slot and
+// ender chest hold, then leaves, saved again.
+fn old_player_steps() -> List<(str, str)> {
+    return [
+        ("attribute @s minecraft:max_health get", "old-player-max-health"),
+        ("attribute @s minecraft:max_health base get", "old-player-max-health-base"),
+        ("attribute @s minecraft:armor get", "old-player-armor"),
+        ("attribute @s minecraft:armor base get", "old-player-armor-base"),
+        ("data get entity @s Health", "old-player-health"),
+        ("data get entity @s Inventory[0]", "old-player-sword"),
+        ("data get entity @s EnderItems[0]", "old-player-ender"),
+        ("", "old-player-after"),
+    ]
+}
+
 // `anger-load`'s steps (CAL-729), in `end`'s world by day, on normal: mobs summoned angry at
 // someone, `angry_at`, take them up as their target as they load, as their level finds them then,
 // `readPersistentAngerSaveData`. With the bot in creative, an enderman without AI angry at it turns
@@ -32630,6 +32757,9 @@ fn talk(command: String, step: str, at: mut i64, sequence: mut i32, packets: mut
         packets.push(Dug.StabAt(at, step))
     } else if command == "#leave-bed" {
         packets.push(Dug.LeaveBedAt(at, step))
+    } else if command == "#hold-credits" or command == "#skip-credits" {
+        // The credits watched from now on, or closed (CAL-1122).
+        packets.push(Dug.CreditsAt(command == "#hold-credits", at, step))
     } else if command.starts_with("#click ") {
         // A click on the open menu's slot, with a button and an input, `ClickType`'s ordinal,
         // saying no slot changed and nothing carried, so the server sends what did (CAL-179).
@@ -35159,14 +35289,14 @@ fn all_done(bots: List<Bot>) -> bool {
 // Whether the scenario has Mate join, from game time 100, its packets going where the fifth
 // argument says (CAL-162, CAL-185).
 fn has_mate(scenario: String) -> bool {
-    return scenario == "duel" or scenario == "talk" or scenario == "select" or scenario == "bossbars" or scenario == "smashes" or scenario == "duel-fire" or scenario == "glide" or scenario == "huddle" or scenario == "spear-duel" or scenario == "spear-magic" or scenario == "watched-uses" or scenario == "trial-pair" or scenario == "duel-sweep" or scenario == "ride-sleep" or scenario == "spear-shove" or scenario == "bee-pair"
+    return scenario == "duel" or scenario == "talk" or scenario == "select" or scenario == "bossbars" or scenario == "smashes" or scenario == "duel-fire" or scenario == "glide" or scenario == "huddle" or scenario == "spear-duel" or scenario == "spear-magic" or scenario == "watched-uses" or scenario == "trial-pair" or scenario == "duel-sweep" or scenario == "ride-sleep" or scenario == "spear-shove" or scenario == "bee-pair" or scenario == "ride-leave" or scenario == "team-case"
 }
 
 fn known_scenario(scenario: String) -> bool {
     if fuzz_name(scenario.copy()) != none {
         return true
     }
-    let names: List<str> = ["status", "outdated", "bad-name", "stranger", "join", "ticked", "watch", "watch-late", "creative", "clicks", "crafts", "dig", "dig-creative", "dig-timed", "spill", "place", "place-creative", "use", "use-items", "use-books", "use-containers", "items", "items-saved", "orbs", "feed", "attack", "sweep", "enchant", "protect", "stand-hits", "thorns", "thorns-sword", "fall", "mace", "mace-wind", "swim", "checks", "duel", "zombie", "arrows", "skeleton", "spider", "creeper", "enderman", "ender", "armadillo", "brush", "villager", "villagers", "compost", "asleep", "breed", "hearsay", "gossip-throw", "bell", "bane", "tipped", "dosed", "lifted", "undying", "eaten", "beacons", "beacon-menu", "traders", "frost", "soul", "splash", "linger", "talk", "select", "mites", "end", "crystals", "tnt", "blasts", "gateways", "eyes", "throws", "locate", "compass", "bossbars", "dragon", "dragon-parts", "dragon-strikes", "mob-targets", "zombie-convert", "dragon-flight", "dragon-charge", "dragon-breath", "dragon-fireball", "dragon-strafe", "dragon-death", "forceload", "fight", "fight-kill", "fight-abort", "fight-respawn", "fight-crystal", "silverfish", "eggs", "cauldrons", "lids", "webs", "bushes", "powder", "honey", "bubbles", "plates", "trips", "dripleaves", "rails", "lid-riders", "lid-ceiling", "snowfall", "riding", "jockeys", "steering", "bucking", "freezing", "husks", "drowned", "cure", "split-rider", "snowstep", "bees", "hives", "beeflight", "beehome", "hivebreak", "beealert", "cod", "naming", "shearing", "agelock", "saddles", "fishing", "stand-use", "leads", "leashwalk", "knots", "beetied", "horsefeed", "mounted", "steered", "horseinv", "leaps", "donkeychest", "flowered", "requeue", "smashes", "duel-fire", "glide", "glide-boost", "rod-casts", "rod-hooks", "hook-border", "chorus", "riptide", "riptide-hit", "huddle", "bogged", "bogshear", "withered", "caves", "phantoms", "nightmares", "spawn-flags", "gamerules", "guardians", "elders", "vindicators", "vindicated", "leaders", "pillagers", "pillaged", "ravagers", "ravaged", "vexes", "vexbound", "evokers", "evoked", "tridents", "piercing", "multishot", "magmacubes", "blazes", "ghasts", "zpiglins", "shulkers", "shulkerbullets", "hoglins", "zoglins", "brutes", "piglins", "barter", "piglin-shiny", "piglin-crossbows", "piglin-spears", "piglin-hunt", "piglin-ride", "golems", "golem-repair", "golem-call", "snowballs", "snow-golems", "snow-golem-shear", "wolves", "wolf-beg", "wolf-anger", "wolf-shake", "wolf-tame", "wolf-defend", "wolf-breed", "wolf-armor", "cats", "cat-tame", "cat-blocks", "cat-lie", "cat-breed", "cat-relax", "village-cats", "ocelots", "ocelot-trust", "creeper-cats", "phantom-cats", "spider-armadillo", "withered-piglins", "rabbits", "rabbit-breed", "rabbit-garden", "killer-bunny", "rabbit-wolf", "rabbit-husk", "polar-bears", "polar-cub", "polar-anger", "polar-hit", "foxes", "fox-sleep", "fox-hunt", "fox-berries", "fox-items", "fox-flee", "fox-breed", "llamas", "llama-spit", "llama-wolf", "llama-caravan", "llama-chest", "pandas", "panda-eat", "panda-babies", "panda-breed", "panda-hurt", "parrots", "parrot-tame", "parrot-shoulder", "turtles", "turtle-eggs", "turtle-breed", "zombie-eggs", "bats", "salmon", "tropical-fish", "pufferfish", "squid", "dolphin", "golem-build", "selectors", "entity-commands", "entity-tp", "entity-damage", "entity-tags", "entity-items", "entity-nbt", "entity-predicate", "entity-data", "egg-throws", "xp-bottles", "bottle-fill", "bucket-use", "fish-buckets", "armor-swap", "horn-spyglass", "bow-shots", "crossbow-shots", "trident-throws", "trident-loyalty", "shields", "trident-drop", "spectral-arrows", "ravager-shield", "zoglin-shield", "ravager-stand", "spear-unseat", "spear-villager", "villager-thorns", "golem-thorns", "spear-thorns", "mob-lunge", "sword-lunge", "enchant-effects", "enderman-drop", "frost-zombie", "soul-zombie", "hurt-save", "honey-smoke", "container-loot", "furnaces", "furnace-menu", "brewing", "stonecutter", "grindstone", "enchanting", "anvil", "smithing", "loom", "crafter-menu", "crafter-craft", "loot-unpack", "hive-shear", "item-modifiers", "structure-piece", "spear-charge", "spear-jab", "spear-lunge", "spear-duel", "spear-stand", "spear-dismount", "spear-offhand", "spear-ride", "spear-magic", "book-uses", "water-placing", "spawn-eggs", "spawn-egg-kinds", "spawn-egg-bosses", "bundle-uses", "rocket-launches", "rocket-bursts", "crossbow-rockets", "lightning", "channeling", "ride-save", "ride-back", "spear-kill", "recipe-book", "hoppers", "crafter-into", "composter-hoppers", "pot-hoppers", "bookshelf-hoppers", "shelf-hoppers", "crafter-hoppers", "jukebox-hoppers", "loot-hoppers", "maps", "cartography", "map-extending", "clear", "block-items", "world-commands", "place-commands", "dispensers", "growth", "falling", "bone-meal", "boats", "minecarts", "new-minecarts", "redstone-experiments", "chest-minecarts", "furnace-minecarts", "tnt-minecarts", "dolphin-boats", "boat-leads", "hopper-entities", "dispense-vehicles", "dispense-shears-skulls", "hopper-minecarts", "dispense-entities", "raid", "raid-wave", "raid-villagers", "infested", "hanging", "framed-maps", "patrol", "siege", "tp-dimension", "placed-components", "wither", "wither-death", "sulfur-cubes", "sulfur-swallow", "sulfur-fuse", "sulfur-dispense", "explorer-maps", "hero-gifts", "raid-hurt", "cure-kept", "fox-eat", "fox-kit", "watched-uses", "farmland-dry", "raid-banner", "fox-stand", "path-dirt", "skeleton-trap", "drowned-villager", "parrot-snow", "parrot-race", "hopper-cart-menu", "spawners", "wind-deflect", "lectern-menu", "sleep-hurt", "compute-env", "command-blocks", "pistons", "path-placed", "command-carts", "spawner-cart", "command-edit", "template-loot", "wind-redirect", "wind-thorns", "mob-burst", "horse-breed", "horse-gear", "wandering-trader", "portal-carts", "witnesses", "cart-loot", "detector-carts", "cart-spill", "piglin-guard", "arrow-vehicles", "striders", "strider-ride", "happy-ghasts", "happy-ghast-ride", "ghastlings", "nautiluses", "nautilus-fight", "zombie-nautiluses", "nautilus-ride", "nautilus-breed", "dolphin-nautilus", "goats", "goat-breed", "goat-jump", "goat-ram", "goat-horn", "camels", "camel-breed", "camel-ride", "camel-husks", "sniffers", "sniffer-breed", "frogs", "frog-breed", "frog-tongue", "tadpoles", "axolotls", "axolotl-breed", "allays", "breezes", "breeze-deflect", "breeze-pierce", "arrow-unliving", "unhurt-time", "spit-bullet-splash", "sculk", "sculk-steps", "sculk-blocks", "sculk-shriek", "sculk-uses", "sculk-eaten", "sculk-catalyst", "allay-notes", "sculk-removed", "wardens", "warden-summon", "creakings", "creaking-heart", "creaking-hits", "sculk-bounce", "arrow-riders", "spawner-rules", "spawner-kinds", "spawner-guardians", "giants", "poplar-boats", "illusioners", "fortress-spawns", "copper-golems", "copper-chests", "sculk-lids", "copper-golem-shear", "structure-blocks", "shulker-scale", "component-predicates", "golem-loot", "golem-cats", "golem-statue", "block-tools", "brushes", "signs", "scaffolding", "picks", "bundles", "piston-pushes", "portal-piglins", "spawner-gear", "death-bursts", "trial-spawners", "vaults", "trial-pair", "duel-sweep", "kill-blows", "hardcore", "guardian-squid", "douse", "comparator-place", "shulker-split", "ghast-reflect", "dragon-egg", "zombie-reinforce", "campfire-cook", "arrow-thorns", "bullet-hit", "dispense-rockets", "conduit", "hive-fire", "potent-sulfur", "dispense-meal", "cushions", "pot-break", "pick-data", "box-break", "place-more", "wither-skulls", "bee-sting", "leash-riders", "cushion-blocks", "allay-dupe", "dolphin-treasure", "adv-reach", "sponge-kelp", "guardian-axolotl", "dragon-quench", "explorer-claimed", "locate-saved", "loot-predicates", "loot-entity-predicates", "markers", "interactions", "displays", "display-slots", "broadcast-range", "thrown-blocks", "charge-blocks", "rocket-blocks", "projectile-adventure", "lectern-clicks", "shield-types", "weapon-types", "creative-drops", "omen-convert", "sulfur-stand", "limited-crafting", "place-edge", "crystal-riders", "mannequins", "mannequin-riders", "mannequin-back", "wait-long", "dragon-thorns", "enchant-inline", "wind-mob-thorns", "armadillo-roll", "axolotl-flowing", "boat-dry", "boat-goals", "bow-death", "brute-kill", "camel-mob-rider", "chest-discard", "command-place", "boat-ride-into", "egg-boat", "egg-land", "egg-load", "falling-rider", "immune-falls", "item-empty", "menu-destroy", "mob-omen", "multiface-place", "parrot-egg", "pig-eat", "place-blocked", "player-steered-splash", "puffer-fearless", "ridden-break", "rider-break", "rider-look", "rule-screen-told", "salmon-wolf", "shulker-current", "skeleton-horse-hurt", "soul-sand-above", "squid-hoe", "steered-splash", "steered-swim", "strider-breed", "tick-order", "wolf-fox", "soul-sand-items", "boat-dry-player", "receivers", "tickers", "loot-copies", "kill-unliving", "enchant-inline-spawned", "enchant-spawned-blocked", "raid-victory", "looting", "fortune", "creeper-heads", "trees", "leaves-decay", "fire-spread", "snow-ice", "fluid-mixing", "border-hurt", "hero-discount", "zombie-doors", "portal-riders", "bastion-placed", "trial-placed", "pack-enchantments", "weather-cycle", "thunder", "chunk-spawns", "fox-food", "wolf-foxes", "sweep-pets", "adventure-checks", "locked", "shield-arrows", "piglin-drops", "lectern-take", "cart-droppers", "freeze-damage", "wither-roses", "multiface-faces", "tp-riders", "end-portal-riders", "end-portal-mob", "flat-structures", "flat-preset", "flat-layers", "flat-features", "preset-single-biome", "preset-debug", "pack-dimension", "pack-preset", "anvil-witnesses", "dispense-harness", "egg-babies-488", "golem-leads", "happy-ghast-leash", "happy-ghast-solid", "villager-hero", "rule-screen", "debug-views", "dragon-command-kill", "mob-slots", "egg-variants", "entity-data-items", "landing-data", "cart-stand-loot", "tp-dimension-hanging", "border-paths", "mob-waypoints", "book-compost", "locks-vines", "odd-spawns", "op-blocks", "op-screens", "random-sequences", "data-compute", "store-block", "command-limits", "function-permission", "item-entity-slots", "kill-riders", "damage-things", "dragon-kill-command", "rule-values", "test-suggestions", "end-pearl", "saved-place", "ride-clash", "ride-clash-back", "adv-tags", "armadillo-leashed", "bee-hive-riders", "body-armor-wear", "chicken-jockey", "collar-dyes", "foal-mommy", "fox-eats", "fox-consumables", "llama-fall", "llama-trader-breed", "mooshroom-mycelium", "snow-walkers", "sweep-wild-wolf", "undead-horses", "creeper-lit", "drowned-axolotls", "johnny", "mob-seats", "pillager-rockets", "shulker-rides", "spawn-boats", "sulfur-grow", "zombie-doors-489", "evoker-vexes", "shulker-team", "team-allies", "wolf-team", "dispense-eggs", "damage-unliving", "boat-shrieker", "ghast-clouds", "trader-hurt", "sculk-pack", "use-vibrations", "egg-data", "forgive-death", "spectator-chunks", "use-after", "adventure-predicates", "placed-setups", "egg-babies", "dispense-more", "book-resolve", "vehicle-data", "villager-compost", "dispenser-events", "dropper-entities", "crafter-maps", "totem-teleport", "egg-entities", "egg-components", "jigsaw-generate", "structure-origin", "brute-respawn", "score-compare", "random-reset", "pillar-axis", "mushroom-blocks", "tall-flowers", "sprouts-blossoms", "boat-woods", "water-effects", "trade-levels", "variant-eggs", "fishing-luck", "item-functions", "bossbar-styles", "corals", "wall-heads", "nether-vines", "snowy-soils", "stem-fruit", "dry-plants", "pane-grates", "glazed-pistons", "leaf-kinds", "growth-particles", "nether-water", "hot-cube", "crafter-specials", "lingering-throw", "cartographer-maps", "sculk-sources", "sculk-tags", "box-loot-creative", "structure-saves", "end-portal-within", "portal-stuck", "gateway-reads", "spectator-shoulders", "anger-load", "ride-sleep", "mob-smashes", "pack-recipes", "lingering-zero", "cloud-source", "meal-corals", "bundle-weights", "owner-thorns", "enchant-rows", "water-eggs", "trade-death", "vehicle-events", "piglin-gives", "heart-order", "fungus-drops", "sculk-shapes", "hive-sensor", "redstone-gaps", "block-paths", "shear-worn", "stand-falls", "detector-loot", "piston-breaks", "piston-carts", "goat-ram-stand", "goat-jump-boat", "frog-spawn", "farmer-plant", "camel-water", "camel-breed-hurt", "piglin-spear-mount", "creeper-golem", "wolf-llama-anger", "pig-steer-stroll", "llama-trader-follow", "piglin-wither", "wolf-teleport-boats", "breed-invisible", "golem-village-walk", "golem-away", "golem-defend-away", "hopper-empties", "adventure-hoppers", "death-names", "packet-fails", "rider-effects", "spectator-portals", "broadcast-riders", "death-gone", "death-creeper", "hurt-wards", "reload-queue", "saved-jigsaw", "lent-sources", "cart-shoves", "silverfish-push", "listener-moves", "piston-collide", "warden-ice", "dragon-picked", "conduit-kept", "reload-templates", "reload-tags", "reload-block-tags", "reload-biome-tags", "reload-gen-tags", "reload-gen-workers", "shulker-border", "chicken-lay", "puffer-team", "squid-away", "mob-pickups", "looting-shot", "rocket-unsigned", "rocket-wire", "data-loads", "data-loot", "disk-loads", "bundle-containers", "lurk-boat", "lurk-ping", "lurk-camp-chest", "dragon-part-commands", "dragon-part-ride", "spear-unliving", "spear-charge-unliving", "spear-mob-unliving", "spear-mob-enchanted", "spear-dragon", "commands-4", "shulker-peek-inside", "trial-state-read", "enchant-asks", "explorer-mid-tick", "bundle-select-kept", "dragon-part-left", "explorer-cart-tick", "packed-loads", "spawner-pathfinders", "steam-wear", "structure-redstone", "pack-vanilla-first", "hit-events", "knot-events", "generated-place", "pool-empty", "packed-reads", "hoglin-kill", "boat-step-in", "wolf-alert-owner", "armadillo-rider", "fireball-cloud", "ghast-board", "cushion-break", "raft-menu-break", "kill-ridden", "shulker-motion", "support-heads", "fox-egg-night", "gravity-live", "unload-removed", "hopcart-empty-chest", "catalyst-unliving", "tnt-water-frames", "spear-offhand-break", "mob-off-removed", "catalyst-mob-cause", "enchant-related", "zombie-gossip", "pool-empty-shared", "shield-breaks", "goat-ram-shield", "golem-cooldown", "spear-shove", "leash-gone", "copper-scrape", "bucket-data", "shear-silent", "cartography-full", "warden-mined", "shriek-elsewhere", "shriek-unsaved", "creaking-centre", "raid-captain", "raid-omen-hidden", "raid-riders", "raid-pair", "villager-data-names", "strider-peaceful", "cat-hut", "bell-hit", "bee-creative", "bee-pair", "ghast-prey", "happy-ghast-home", "nest-count", "leash-convert", "trial-loads", "vault-comparator", "creeper-disc", "dragon-strafe-team", "lid-bounce", "interaction-faces", "mob-waypoint-teams", "mount-rebuilt", "loaded-inventories", "loot-holders", "loot-loops", "scaffold-empty", "border-walls", "ore-unsaved", "anchor-args", "bottle-jukebox", "strict-results", "masked-golem", "chat-8", "pickup-partial", "credits-kept", "border-pose", "cursor-slot", "sweep-speed", "piston-effects", "piston-hoppers", "requeue-moves", "hopper-overstack", "world-edge", "ender-riders", "bee-flowers", "fox-parrot", "fox-thrown", "panda-eaten", "spectator-food", "drop-strength", "death-credit", "chat-hidden", "parrot-silent", "parrot-silent-player", "immune-order"]
+    let names: List<str> = ["status", "outdated", "bad-name", "stranger", "join", "ticked", "watch", "watch-late", "creative", "clicks", "crafts", "dig", "dig-creative", "dig-timed", "spill", "place", "place-creative", "use", "use-items", "use-books", "use-containers", "items", "items-saved", "orbs", "feed", "attack", "sweep", "enchant", "protect", "stand-hits", "thorns", "thorns-sword", "fall", "mace", "mace-wind", "swim", "checks", "duel", "zombie", "arrows", "skeleton", "spider", "creeper", "enderman", "ender", "armadillo", "brush", "villager", "villagers", "compost", "asleep", "breed", "hearsay", "gossip-throw", "bell", "bane", "tipped", "dosed", "lifted", "undying", "eaten", "beacons", "beacon-menu", "traders", "frost", "soul", "splash", "linger", "talk", "select", "mites", "end", "crystals", "tnt", "blasts", "gateways", "eyes", "throws", "locate", "compass", "bossbars", "dragon", "dragon-parts", "dragon-strikes", "mob-targets", "zombie-convert", "dragon-flight", "dragon-charge", "dragon-breath", "dragon-fireball", "dragon-strafe", "dragon-death", "forceload", "fight", "fight-kill", "fight-abort", "fight-respawn", "fight-crystal", "silverfish", "eggs", "cauldrons", "lids", "webs", "bushes", "powder", "honey", "bubbles", "plates", "trips", "dripleaves", "rails", "lid-riders", "lid-ceiling", "snowfall", "riding", "jockeys", "steering", "bucking", "freezing", "husks", "drowned", "cure", "split-rider", "snowstep", "bees", "hives", "beeflight", "beehome", "hivebreak", "beealert", "cod", "naming", "shearing", "agelock", "saddles", "fishing", "stand-use", "leads", "leashwalk", "knots", "beetied", "horsefeed", "mounted", "steered", "horseinv", "leaps", "donkeychest", "flowered", "requeue", "smashes", "duel-fire", "glide", "glide-boost", "rod-casts", "rod-hooks", "hook-border", "chorus", "riptide", "riptide-hit", "huddle", "bogged", "bogshear", "withered", "caves", "phantoms", "nightmares", "spawn-flags", "gamerules", "guardians", "elders", "vindicators", "vindicated", "leaders", "pillagers", "pillaged", "ravagers", "ravaged", "vexes", "vexbound", "evokers", "evoked", "tridents", "piercing", "multishot", "magmacubes", "blazes", "ghasts", "zpiglins", "shulkers", "shulkerbullets", "hoglins", "zoglins", "brutes", "piglins", "barter", "piglin-shiny", "piglin-crossbows", "piglin-spears", "piglin-hunt", "piglin-ride", "golems", "golem-repair", "golem-call", "snowballs", "snow-golems", "snow-golem-shear", "wolves", "wolf-beg", "wolf-anger", "wolf-shake", "wolf-tame", "wolf-defend", "wolf-breed", "wolf-armor", "cats", "cat-tame", "cat-blocks", "cat-lie", "cat-breed", "cat-relax", "village-cats", "ocelots", "ocelot-trust", "creeper-cats", "phantom-cats", "spider-armadillo", "withered-piglins", "rabbits", "rabbit-breed", "rabbit-garden", "killer-bunny", "rabbit-wolf", "rabbit-husk", "polar-bears", "polar-cub", "polar-anger", "polar-hit", "foxes", "fox-sleep", "fox-hunt", "fox-berries", "fox-items", "fox-flee", "fox-breed", "llamas", "llama-spit", "llama-wolf", "llama-caravan", "llama-chest", "pandas", "panda-eat", "panda-babies", "panda-breed", "panda-hurt", "parrots", "parrot-tame", "parrot-shoulder", "turtles", "turtle-eggs", "turtle-breed", "zombie-eggs", "bats", "salmon", "tropical-fish", "pufferfish", "squid", "dolphin", "golem-build", "selectors", "entity-commands", "entity-tp", "entity-damage", "entity-tags", "entity-items", "entity-nbt", "entity-predicate", "entity-data", "egg-throws", "xp-bottles", "bottle-fill", "bucket-use", "fish-buckets", "armor-swap", "horn-spyglass", "bow-shots", "crossbow-shots", "trident-throws", "trident-loyalty", "shields", "trident-drop", "spectral-arrows", "ravager-shield", "zoglin-shield", "ravager-stand", "spear-unseat", "spear-villager", "villager-thorns", "golem-thorns", "spear-thorns", "mob-lunge", "sword-lunge", "enchant-effects", "enderman-drop", "frost-zombie", "soul-zombie", "hurt-save", "honey-smoke", "container-loot", "furnaces", "furnace-menu", "brewing", "stonecutter", "grindstone", "enchanting", "anvil", "smithing", "loom", "crafter-menu", "crafter-craft", "loot-unpack", "hive-shear", "item-modifiers", "structure-piece", "spear-charge", "spear-jab", "spear-lunge", "spear-duel", "spear-stand", "spear-dismount", "spear-offhand", "spear-ride", "spear-magic", "book-uses", "water-placing", "spawn-eggs", "spawn-egg-kinds", "spawn-egg-bosses", "bundle-uses", "rocket-launches", "rocket-bursts", "crossbow-rockets", "lightning", "channeling", "ride-save", "ride-back", "spear-kill", "recipe-book", "hoppers", "crafter-into", "composter-hoppers", "pot-hoppers", "bookshelf-hoppers", "shelf-hoppers", "crafter-hoppers", "jukebox-hoppers", "loot-hoppers", "maps", "cartography", "map-extending", "clear", "block-items", "world-commands", "place-commands", "dispensers", "growth", "falling", "bone-meal", "boats", "minecarts", "new-minecarts", "redstone-experiments", "chest-minecarts", "furnace-minecarts", "tnt-minecarts", "dolphin-boats", "boat-leads", "hopper-entities", "dispense-vehicles", "dispense-shears-skulls", "hopper-minecarts", "dispense-entities", "raid", "raid-wave", "raid-villagers", "infested", "hanging", "framed-maps", "patrol", "siege", "tp-dimension", "placed-components", "wither", "wither-death", "sulfur-cubes", "sulfur-swallow", "sulfur-fuse", "sulfur-dispense", "explorer-maps", "hero-gifts", "raid-hurt", "cure-kept", "fox-eat", "fox-kit", "watched-uses", "farmland-dry", "raid-banner", "fox-stand", "path-dirt", "skeleton-trap", "drowned-villager", "parrot-snow", "parrot-race", "hopper-cart-menu", "spawners", "wind-deflect", "lectern-menu", "sleep-hurt", "compute-env", "command-blocks", "pistons", "path-placed", "command-carts", "spawner-cart", "command-edit", "template-loot", "wind-redirect", "wind-thorns", "mob-burst", "horse-breed", "horse-gear", "wandering-trader", "portal-carts", "witnesses", "cart-loot", "detector-carts", "cart-spill", "piglin-guard", "arrow-vehicles", "striders", "strider-ride", "happy-ghasts", "happy-ghast-ride", "ghastlings", "nautiluses", "nautilus-fight", "zombie-nautiluses", "nautilus-ride", "nautilus-breed", "dolphin-nautilus", "goats", "goat-breed", "goat-jump", "goat-ram", "goat-horn", "camels", "camel-breed", "camel-ride", "camel-husks", "sniffers", "sniffer-breed", "frogs", "frog-breed", "frog-tongue", "tadpoles", "axolotls", "axolotl-breed", "allays", "breezes", "breeze-deflect", "breeze-pierce", "arrow-unliving", "unhurt-time", "spit-bullet-splash", "sculk", "sculk-steps", "sculk-blocks", "sculk-shriek", "sculk-uses", "sculk-eaten", "sculk-catalyst", "allay-notes", "sculk-removed", "wardens", "warden-summon", "creakings", "creaking-heart", "creaking-hits", "sculk-bounce", "arrow-riders", "spawner-rules", "spawner-kinds", "spawner-guardians", "giants", "poplar-boats", "illusioners", "fortress-spawns", "copper-golems", "copper-chests", "sculk-lids", "copper-golem-shear", "structure-blocks", "shulker-scale", "component-predicates", "golem-loot", "golem-cats", "golem-statue", "block-tools", "brushes", "signs", "scaffolding", "picks", "bundles", "piston-pushes", "portal-piglins", "spawner-gear", "death-bursts", "trial-spawners", "vaults", "trial-pair", "duel-sweep", "kill-blows", "hardcore", "guardian-squid", "douse", "comparator-place", "shulker-split", "ghast-reflect", "dragon-egg", "zombie-reinforce", "campfire-cook", "arrow-thorns", "bullet-hit", "dispense-rockets", "conduit", "hive-fire", "potent-sulfur", "dispense-meal", "cushions", "pot-break", "pick-data", "box-break", "place-more", "wither-skulls", "bee-sting", "leash-riders", "cushion-blocks", "allay-dupe", "dolphin-treasure", "adv-reach", "sponge-kelp", "guardian-axolotl", "dragon-quench", "explorer-claimed", "locate-saved", "loot-predicates", "loot-entity-predicates", "markers", "interactions", "displays", "display-slots", "broadcast-range", "thrown-blocks", "charge-blocks", "rocket-blocks", "projectile-adventure", "lectern-clicks", "shield-types", "weapon-types", "creative-drops", "omen-convert", "sulfur-stand", "limited-crafting", "place-edge", "crystal-riders", "mannequins", "mannequin-riders", "mannequin-back", "wait-long", "dragon-thorns", "enchant-inline", "wind-mob-thorns", "armadillo-roll", "axolotl-flowing", "boat-dry", "boat-goals", "bow-death", "brute-kill", "camel-mob-rider", "chest-discard", "command-place", "boat-ride-into", "egg-boat", "egg-land", "egg-load", "falling-rider", "immune-falls", "item-empty", "menu-destroy", "mob-omen", "multiface-place", "parrot-egg", "pig-eat", "place-blocked", "player-steered-splash", "puffer-fearless", "ridden-break", "rider-break", "rider-look", "rule-screen-told", "salmon-wolf", "shulker-current", "skeleton-horse-hurt", "soul-sand-above", "squid-hoe", "steered-splash", "steered-swim", "strider-breed", "tick-order", "wolf-fox", "soul-sand-items", "boat-dry-player", "receivers", "tickers", "loot-copies", "kill-unliving", "enchant-inline-spawned", "enchant-spawned-blocked", "raid-victory", "looting", "fortune", "creeper-heads", "trees", "leaves-decay", "fire-spread", "snow-ice", "fluid-mixing", "border-hurt", "hero-discount", "zombie-doors", "portal-riders", "bastion-placed", "trial-placed", "pack-enchantments", "weather-cycle", "thunder", "chunk-spawns", "fox-food", "wolf-foxes", "sweep-pets", "adventure-checks", "locked", "shield-arrows", "piglin-drops", "lectern-take", "cart-droppers", "freeze-damage", "wither-roses", "multiface-faces", "tp-riders", "end-portal-riders", "end-portal-mob", "flat-structures", "flat-preset", "flat-layers", "flat-features", "preset-single-biome", "preset-debug", "pack-dimension", "pack-preset", "anvil-witnesses", "dispense-harness", "egg-babies-488", "golem-leads", "happy-ghast-leash", "happy-ghast-solid", "villager-hero", "rule-screen", "debug-views", "dragon-command-kill", "mob-slots", "egg-variants", "entity-data-items", "landing-data", "cart-stand-loot", "tp-dimension-hanging", "border-paths", "mob-waypoints", "book-compost", "locks-vines", "odd-spawns", "op-blocks", "op-screens", "random-sequences", "data-compute", "store-block", "command-limits", "function-permission", "item-entity-slots", "kill-riders", "damage-things", "dragon-kill-command", "rule-values", "test-suggestions", "end-pearl", "saved-place", "ride-clash", "ride-clash-back", "adv-tags", "armadillo-leashed", "bee-hive-riders", "body-armor-wear", "chicken-jockey", "collar-dyes", "foal-mommy", "fox-eats", "fox-consumables", "llama-fall", "llama-trader-breed", "mooshroom-mycelium", "snow-walkers", "sweep-wild-wolf", "undead-horses", "creeper-lit", "drowned-axolotls", "johnny", "mob-seats", "pillager-rockets", "shulker-rides", "spawn-boats", "sulfur-grow", "zombie-doors-489", "evoker-vexes", "shulker-team", "team-allies", "wolf-team", "dispense-eggs", "damage-unliving", "boat-shrieker", "ghast-clouds", "trader-hurt", "sculk-pack", "use-vibrations", "egg-data", "forgive-death", "spectator-chunks", "use-after", "adventure-predicates", "placed-setups", "egg-babies", "dispense-more", "book-resolve", "vehicle-data", "villager-compost", "dispenser-events", "dropper-entities", "crafter-maps", "totem-teleport", "egg-entities", "egg-components", "jigsaw-generate", "structure-origin", "brute-respawn", "score-compare", "random-reset", "pillar-axis", "mushroom-blocks", "tall-flowers", "sprouts-blossoms", "boat-woods", "water-effects", "trade-levels", "variant-eggs", "fishing-luck", "item-functions", "bossbar-styles", "corals", "wall-heads", "nether-vines", "snowy-soils", "stem-fruit", "dry-plants", "pane-grates", "glazed-pistons", "leaf-kinds", "growth-particles", "nether-water", "hot-cube", "crafter-specials", "lingering-throw", "cartographer-maps", "sculk-sources", "sculk-tags", "box-loot-creative", "structure-saves", "end-portal-within", "portal-stuck", "gateway-reads", "spectator-shoulders", "anger-load", "ride-sleep", "mob-smashes", "pack-recipes", "lingering-zero", "cloud-source", "meal-corals", "bundle-weights", "owner-thorns", "enchant-rows", "water-eggs", "trade-death", "vehicle-events", "piglin-gives", "heart-order", "fungus-drops", "sculk-shapes", "hive-sensor", "redstone-gaps", "block-paths", "shear-worn", "stand-falls", "detector-loot", "piston-breaks", "piston-carts", "goat-ram-stand", "goat-jump-boat", "frog-spawn", "farmer-plant", "camel-water", "camel-breed-hurt", "piglin-spear-mount", "creeper-golem", "wolf-llama-anger", "pig-steer-stroll", "llama-trader-follow", "piglin-wither", "wolf-teleport-boats", "breed-invisible", "golem-village-walk", "golem-away", "golem-defend-away", "hopper-empties", "adventure-hoppers", "death-names", "packet-fails", "rider-effects", "spectator-portals", "broadcast-riders", "death-gone", "death-creeper", "hurt-wards", "reload-queue", "saved-jigsaw", "lent-sources", "cart-shoves", "silverfish-push", "listener-moves", "piston-collide", "warden-ice", "dragon-picked", "conduit-kept", "reload-templates", "reload-tags", "reload-block-tags", "reload-biome-tags", "reload-gen-tags", "reload-gen-workers", "shulker-border", "chicken-lay", "puffer-team", "squid-away", "mob-pickups", "looting-shot", "rocket-unsigned", "rocket-wire", "data-loads", "data-loot", "disk-loads", "bundle-containers", "lurk-boat", "lurk-ping", "lurk-camp-chest", "dragon-part-commands", "dragon-part-ride", "spear-unliving", "spear-charge-unliving", "spear-mob-unliving", "spear-mob-enchanted", "spear-dragon", "commands-4", "shulker-peek-inside", "trial-state-read", "enchant-asks", "explorer-mid-tick", "bundle-select-kept", "dragon-part-left", "explorer-cart-tick", "packed-loads", "spawner-pathfinders", "steam-wear", "structure-redstone", "pack-vanilla-first", "hit-events", "knot-events", "generated-place", "pool-empty", "packed-reads", "hoglin-kill", "boat-step-in", "wolf-alert-owner", "armadillo-rider", "fireball-cloud", "ghast-board", "cushion-break", "raft-menu-break", "kill-ridden", "shulker-motion", "support-heads", "fox-egg-night", "gravity-live", "unload-removed", "hopcart-empty-chest", "catalyst-unliving", "tnt-water-frames", "spear-offhand-break", "mob-off-removed", "catalyst-mob-cause", "enchant-related", "zombie-gossip", "pool-empty-shared", "shield-breaks", "goat-ram-shield", "golem-cooldown", "spear-shove", "leash-gone", "copper-scrape", "bucket-data", "shear-silent", "cartography-full", "warden-mined", "shriek-elsewhere", "shriek-unsaved", "creaking-centre", "raid-captain", "raid-omen-hidden", "raid-riders", "raid-pair", "villager-data-names", "strider-peaceful", "cat-hut", "bell-hit", "bee-creative", "bee-pair", "ghast-prey", "happy-ghast-home", "nest-count", "leash-convert", "trial-loads", "vault-comparator", "creeper-disc", "dragon-strafe-team", "lid-bounce", "interaction-faces", "mob-waypoint-teams", "mount-rebuilt", "loaded-inventories", "loot-holders", "loot-loops", "scaffold-empty", "border-walls", "ore-unsaved", "anchor-args", "bottle-jukebox", "strict-results", "masked-golem", "chat-8", "pickup-partial", "credits-kept", "border-pose", "cursor-slot", "sweep-speed", "piston-effects", "piston-hoppers", "requeue-moves", "hopper-overstack", "world-edge", "ender-riders", "bee-flowers", "fox-parrot", "fox-thrown", "panda-eaten", "spectator-food", "drop-strength", "death-credit", "chat-hidden", "parrot-silent", "parrot-silent-player", "immune-order", "ride-leave", "team-case", "credits-moves", "old-player"]
     for n in names {
         if scenario == String(n) {
             return true

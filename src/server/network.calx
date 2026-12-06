@@ -108,7 +108,7 @@ import std.time.{Instant, Timestamp}
 import std.panic.{pop_context, push_context_values}
 import storage.entities.{EntityChunk, logger as entity_logger, write_entities}
 import storage.problems.{Problems, Step}
-import storage.level.{LevelData, MINECART_IMPROVEMENTS, REDSTONE_EXPERIMENTS, Spawn, data_version_or}
+import storage.level.{LevelData, MINECART_IMPROVEMENTS, REDSTONE_EXPERIMENTS, Spawn}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, unpack_root}
 import storage.players.{PlayerFiles, SavedPosition, saved_position}
@@ -736,12 +736,9 @@ struct Player {
     container: OpenContainer? = none
     container_counter: i32 = 0
     ender: EnderChest = EnderChest()
-    // Their attributes, what they wore and held as it last looked, `lastEquipmentItems`, and
-    // whether their data was saved before 26.3, whose `attributes` are written back as they
-    // were (D375).
+    // Their attributes, and what they wore and held as it last looked, `lastEquipmentItems`.
     attributes: Attributes = Attributes()
     worn: List<Tag?> = List<Tag?>()
-    old_attributes: bool = false
     // Whether they're on the ground, as the last move let through said, `onGround`, and whether
     // their eyes were in water as their fluids were last looked at, `isEyeInFluid`, which a move
     // out of water looks at again (D444); the block they dig, as their game mode keeps it; and the
@@ -14265,9 +14262,9 @@ impl Network {
         var ender = EnderChest.empty()
         // Their attributes, as `readAdditionalSaveData` reads them: those saved, then their
         // movement speed's base, their abilities' walking speed; none for a player new to the
-        // world. Calcite doesn't upgrade older data yet, so its `attributes` are kept (D375).
+        // world. Data saved before 26.3 is upgraded as it's loaded, so its attributes are read
+        // too, and its inventory and ender chest written as they're read (CAL-1122).
         var attributes = Attributes()
-        var old_attributes = false
         let reads_items = self.items_ready()
         if let d = saved_data {
             kept = saved_abilities(d)
@@ -14276,12 +14273,11 @@ impl Network {
             selected = saved_slot(d)
             if reads_items {
                 if let items = self.items {
-                    inventory = Inventory.read(d, items, data_version_or(d, -1) < DATA_VERSION)
-                    ender = EnderChest.read(d, items, data_version_or(d, -1) < DATA_VERSION)
+                    inventory = Inventory.read(d, items)
+                    ender = EnderChest.read(d, items)
                 }
             }
-            old_attributes = data_version_or(d, -1) < DATA_VERSION
-            if not old_attributes and d.contains("attributes") {
+            if d.contains("attributes") {
                 attributes.apply(d["attributes"])
             }
             attributes.set_base(attribute_id(String("movement_speed")) ?? 0, f64(kept.walking_speed))
@@ -14292,7 +14288,7 @@ impl Network {
         }
         kept.update(mode)
         self.joins += 1
-        con.player = Player { entity_id: id, x: con.prepare.x, y: con.prepare.y, z: con.prepare.z, y_rot: y_rot, x_rot: x_rot, last_seen: LastSeenValidator.new(), chat_spam: chat_spam, command_spam: command_spam, data: saved_data, mode: mode, previous_mode: previous, abilities: kept, level: self.access.level(profile.id), joined: self.joins, sender: ChunkSender.with_rate(self.world.settings.chunk_send_cap, self.world.settings.chunk_send_multiplier, self.world.settings.chunk_send_boost).in_batches(self.world.settings.chunk_send_batches), dim: con.prepare.dim, selected: selected, inventory: inventory, ender: ender, attributes: attributes, worn: unworn(), old_attributes: old_attributes, entity_data: player_data(), random: some(random) }
+        con.player = Player { entity_id: id, x: con.prepare.x, y: con.prepare.y, z: con.prepare.z, y_rot: y_rot, x_rot: x_rot, last_seen: LastSeenValidator.new(), chat_spam: chat_spam, command_spam: command_spam, data: saved_data, mode: mode, previous_mode: previous, abilities: kept, level: self.access.level(profile.id), joined: self.joins, sender: ChunkSender.with_rate(self.world.settings.chunk_send_cap, self.world.settings.chunk_send_multiplier, self.world.settings.chunk_send_boost).in_batches(self.world.settings.chunk_send_batches), dim: con.prepare.dim, selected: selected, inventory: inventory, ender: ender, attributes: attributes, worn: unworn(), entity_data: player_data(), random: some(random) }
         // A player a hot restart carries on has the chat session their client told the old
         // server, as their client still has it, before the tab list entry of them is made
         // (CAL-909).
@@ -16963,7 +16959,7 @@ impl Network {
         let packet = self.system_chat_bytes(message)
         if shown == RULE_OTHER_TEAMS {
             for name in t.players {
-                let slot = self.slot_named(name.copy()) else continue
+                let slot = self.slot_named(name.copy(), con) else continue
                 self.system_to(slot, packet.copy())
             }
         } else if shown == RULE_OWN_TEAM {
@@ -16984,17 +16980,22 @@ impl Network {
         }
     }
 
-    // The slot of the player playing named `name`, `getPlayerByName`, but the one being handled.
-    fn slot_named(self, name: String) -> usize? {
-        for slot in 0..self.connections.len() {
-            if not self.playing(slot) {
-                continue
+    // The slot of the player playing named `name` in any case, `getPlayerByName`: the first of
+    // them in the player list's order, `by_joining`, with `me`, the one being handled, in its
+    // place there; none where that's `me`, whom `broadcastSystemToTeam` passes over (CAL-1122).
+    fn slot_named(self, name: String, me: Connection) -> usize? {
+        var mine = false
+        if let p = me.profile {
+            mine = same_player_name(p.name, name)
+        }
+        for slot in self.by_joining() {
+            let c = self.connections[slot] else continue
+            if mine and me.player.joined < c.player.joined {
+                return none
             }
-            if let c = self.connections[slot] {
-                if let p = c.profile {
-                    if p.name == name {
-                        return some(slot)
-                    }
+            if let p = c.profile {
+                if same_player_name(p.name, name) {
+                    return some(slot)
                 }
             }
         }
@@ -21240,12 +21241,13 @@ impl Network {
 
     // A player's tick at `now`, as the play listener's `tick`: their block changes acked, up to
     // the last they asked to be (D376); then, as `tickPlayer` runs it, where they are kept,
-    // `resetPosition`, their own tick, `doTick`, their moves so far counted and their floating
-    // looked at, which may kick them, ending the tick (D420); then a keep-alive if one is due,
-    // then the spam counts go down and their suggestion budget's back. Whether they're alive by
-    // the keep-alive, for the rest of the tick, `tick_play_end`; none where it ended early.
+    // `resetPosition`, their own tick, `doTick`, the listener's tick counted after it, so a
+    // teleport made in it is awaited from the count before (CAL-1122), their moves so far
+    // counted and their floating looked at, which may kick them, ending the tick (D420); then a
+    // keep-alive if one is due, then the spam counts go down and their suggestion budget's back.
+    // Whether they're alive by the keep-alive, for the rest of the tick, `tick_play_end`; none
+    // where it ended early.
     fn tick_play(mut self, con: mut Connection, now: u64) -> bool? {
-        con.player.tick_count += 1
         if con.player.ack > -1 {
             let sequence = con.player.ack
             self.send(mut con, ClientboundBlockChangedAck { sequence: sequence }, State.Play)
@@ -21257,6 +21259,7 @@ impl Network {
             self.remount_after_restart(mut con)
         }
         self.do_tick(mut con)
+        con.player.tick_count += 1
         con.player.known_packets = con.player.move_packets
         if self.kick_floating(mut con) {
             return none
@@ -57533,11 +57536,12 @@ impl Network {
     }
 
     // `handlePlayerAction` (D376): an action past `Action`'s last stops the connection, as
-    // `readEnum` does. A spectator doesn't swap their hands or drop what they hold. Dropping
-    // takes one or the whole stack from the hotbar slot they hold, the client's word taken for
-    // what's left, as it's done the same, and throws it, `drop_held`; letting go of what they use
-    // stops their using it (D519); a stab is their piercing weapon's, charged; swapping their hands
-    // stops their use too. The four of
+    // `readEnum` does, which `unreadable` has done already as the packet was read, before the
+    // client's loading was asked (CAL-1122). A spectator doesn't swap their hands or drop what
+    // they hold. Dropping takes one or the whole stack from the hotbar slot they hold, the
+    // client's word taken for what's left, as it's done the same, and throws it, `drop_held`;
+    // letting go of what they use stops their using it (D519); a stab is their piercing weapon's,
+    // charged; swapping their hands stops their use too. The four of
     // digging go to `block_break_action`, then the sequence number's acked as the connection next
     // ticks, the most of those asked; one below 0 throws, which is logged, after the action's
     // done. What it set off is sent at once.
@@ -58967,12 +58971,13 @@ impl Network {
                 }
                 return true
             },
-            // `handleAcceptPlayerLoad`: their client's loaded, `markClientLoaded` (D418).
+            // `handlePunch` (CAL-186), `punch`.
             PlayIn.Punch(_) => {
                 self.acted(mut con)
                 self.punch(mut con)
                 return true
             },
+            // `handleAcceptPlayerLoad`: their client's loaded, `markClientLoaded` (D418).
             PlayIn.PlayerLoaded(_) => {
                 con.player.load_timer = 0
                 return true
@@ -59092,8 +59097,7 @@ impl Network {
                 self.set_structure_block(mut con, edit)
                 return true
             },
-            // `handleRecipeBookChangeSettingsPacket` (CAL-446): an ordinal past `RecipeBookType`'s
-            // last stops the connection, as `readEnum` does.
+            // `handleSeenAdvancements` (CAL-446), `seen_advancements`.
             PlayIn.SeenAdvancements(s) => return self.seen_advancements(mut con, s),
             // A selected item's place under -1 doesn't read, which stops the connection.
             PlayIn.BundleItemSelected(b) => {
@@ -59160,6 +59164,8 @@ impl Network {
                 self.entity_query(mut con, q)
                 return true
             },
+            // `handleRecipeBookChangeSettingsPacket` (CAL-446): an ordinal past `RecipeBookType`'s
+            // last stops the connection, as `readEnum` does.
             PlayIn.RecipeBookChangeSettings(s) => {
                 if s.book_type < 0 or s.book_type > 3 {
                     return false
@@ -59221,9 +59227,7 @@ impl Network {
                 self.spectator_action(mut con, a.entity_plus_one)
                 return true
             },
-            // `handlePlayerInput`: whether shift's held, `setShiftKeyDown`, its shared flag, which
-            // the pose their next tick takes follows (CAL-139, CAL-141), once their client's
-            // loaded (D423).
+            // `handleMoveVehicle` (CAL-179), `move_vehicle`.
             PlayIn.MoveVehicle(v) => return self.move_vehicle(mut con, v),
             // `handlePaddleBoat`: the paddles of the boat they steer as they work them (CAL-315).
             PlayIn.PaddleBoat(paddle) => {
@@ -59237,6 +59241,9 @@ impl Network {
                 }
                 return true
             },
+            // `handlePlayerInput`: whether shift's held, `setShiftKeyDown`, its shared flag, which
+            // the pose their next tick takes follows (CAL-139, CAL-141), once their client's
+            // loaded (D423).
             PlayIn.PlayerInput(i) => {
                 // The input's kept whether the client's loaded or not, `setLastClientInput`; only
                 // the action and the crouch wait for it, as `handlePlayerInput` has them (CAL-705).
@@ -64161,14 +64168,15 @@ impl Network {
     // `handleInteract` (CAL-158): the player's sneak key held as the packet's last byte says,
     // `setShiftKeyDown`, its shared flag with it; then what their hand, a hand past the last the
     // main one, holds used on the entity of the ID in their level, where its block's inside the
-    // border and its box is within their entity interaction range and 3 more of their eyes. So far
-    // only a mob's used, as `Mob.interact` has it, and a spectator's use does nothing,
-    // `interactOn`. What the mob shows is sent to those who see it as it's done; what the use
-    // spent of the hand's stack is taken but from a player with infinite materials; and a use the
-    // server swings for, `SUCCESS_SERVER`, swings the player's arm for them too, with what the
-    // hand held as it was used, others seeing no one yet. Their idle time's from now,
-    // `resetLastActionTime` (CAL-356), and their loading, `hasClientLoaded`, waits for loading
-    // screens.
+    // border and its box is within their entity interaction range and 3 more of their eyes. A
+    // mob's used as `Mob.interact` has it, and a knot, a hanging entity, a cushion, an armor
+    // stand, a boat, a minecart and an interaction each as its own `interact` has it; a
+    // spectator's use does nothing, `interactOn`. What the mob shows is sent to those who see it
+    // as it's done; what the use spent of the hand's stack is taken but from a player with
+    // infinite materials; and a use the server swings for, `SUCCESS_SERVER`, swings the player's
+    // arm for them too and for those who see them, with what the hand held as it was used. Their
+    // idle time's from now, `resetLastActionTime` (CAL-356); `play_packet` sends it here only
+    // once their client's loaded, `hasClientLoaded` (D423).
     fn interact_with(mut self, con: mut Connection, p: ServerboundInteract) -> bool {
         self.acted(mut con)
         let secondary = if p.rest.is_empty() { false } else { p.rest[p.rest.len() - 1] != 0u8 }
@@ -82686,7 +82694,8 @@ impl Network {
     // positions in one of the client's ticks. Until the client accepts the last teleport, a
     // move only turns the player, and the teleport goes again once a second has passed. One let
     // through says whether they're on the ground, the first of its `flags` (D376), and is taken
-    // as vanilla's server takes it, `position_change` (D420). Before their first tick, where
+    // as vanilla's server takes it, `position_change` (D420). Past those two checks, nothing's
+    // taken while the End's credits play, `wonGame` (CAL-1122). Before their first tick, where
     // they are is kept, `resetPosition`; till their client's loaded, that's all, `hasClientLoaded`,
     // the teleport not sent again (D423).
     fn moved(mut self, con: mut Connection, has_pos: bool, x: f64, y: f64, z: f64, has_rot: bool, y_rot: f32, x_rot: f32, flags: u8) -> bool {
@@ -82700,6 +82709,10 @@ impl Network {
                 return false
             }
             con.player.position_this_tick = true
+        }
+        // While the End's credits play, nothing more's taken, `!wonGame` (CAL-1122).
+        if con.player.won_game {
+            return true
         }
         if con.player.tick_count == 0 {
             reset_position(mut con)
@@ -82740,12 +82753,13 @@ impl Network {
     // didn't meet before, `isEntityCollidingWithAnythingNew`, sends them back where they were,
     // their fall checked as they stand; else they're where the client said, `absSnapTo`,
     // floating where their client didn't have them going down and the server found nothing
-    // under them, nor any block around, and they may not fly, `clientIsFloating`, on the ground
-    // and into something across as the client said, `setOnGroundWithMovement` (D376, D419), and
-    // their fall and exhaustion as `player_moved` has them, the move what came to their known
-    // movement (D417), and where the server takes them. Asleep, a move further than a block
-    // from where their tick began sends them back, and none's taken (D574). Riding waits for
-    // vehicles, an impulse's grace time for what gives one.
+    // under them, nor any block around, and they may not fly, glide or spin by riptide,
+    // `clientIsFloating`, on the ground and into something across as the client said,
+    // `setOnGroundWithMovement` (D376, D419), and their fall and exhaustion as `player_moved` has
+    // them, the move what came to their known movement (D417), and where the server takes them.
+    // Asleep, a move further than a block from where their tick began sends them back, and
+    // none's taken (D574). Riding, a move only turns them (CAL-179); and in an impulse's grace
+    // time no move is wrong, `isInPostImpulseGraceTime`.
     fn position_change(mut self, con: mut Connection, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, ground: bool, horizontal: bool) -> bool {
         // Riding, a move only turns them where they are, `absSnapTo`, and moves their view with
         // them, `ChunkMap.move` (CAL-179).
@@ -82814,11 +82828,14 @@ impl Network {
             return true
         }
         self.move_player(mut con, tx, ty, tz, y_rot, x_rot)
-        con.player.floating = dy >= -0.03125 and not stands and not spectator and not self.world.allow_flight and not con.player.abilities.may_fly and not con.player.effects.has(LEVITATION) and not glides and self.no_blocks_around(con)
+        // A riptide's spin, `isAutoSpinAttack`, as gliding: not floating, and the impulse let go
+        // (CAL-1122).
+        let spins = (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0
+        con.player.floating = dy >= -0.03125 and not stands and not spectator and not self.world.allow_flight and not con.player.abilities.may_fly and not con.player.effects.has(LEVITATION) and not glides and not spins and self.no_blocks_around(con)
         con.player.on_ground = ground
         con.player.horizontal_collision = horizontal
         self.player_moved(mut con, sx, sy, sz, ground, true)
-        self.impulse_moved(mut con, ground, glides)
+        self.impulse_moved(mut con, ground, glides or spins)
         con.player.known_x = con.player.x - sx
         con.player.known_y = con.player.y - sy
         con.player.known_z = con.player.z - sz
@@ -82832,9 +82849,9 @@ impl Network {
 
     // `handleMovePlayer`'s `tryResetCurrentImpulseContext` once a move's taken (D443): on the
     // ground, landed in water or lava, going up by less than a float's hundred thousandth, on
-    // what's climbable, which keeps where, `onClimbable`, a spectator, or gliding as the move came,
-    // `glides` (CAL-286), their impulse forgotten where its grace is over. Riptide's spin comes
-    // with it.
+    // what's climbable, which keeps where, `onClimbable`, a spectator, or gliding as the move came
+    // (CAL-286) or spinning by riptide, `isAutoSpinAttack` (CAL-1122), `glides`, their impulse
+    // forgotten where its grace is over.
     fn impulse_moved(self, con: mut Connection, ground: bool, glides: bool) {
         let lava = con.player.based and con.player.lava > 0.0
         var reset = ground or (con.player.vy < f64(1.0e-5f32) and (con.player.in_water or lava))
@@ -94787,11 +94804,15 @@ impl Network {
         }
         // What they hold now, for a second `PlayerList.remove` (CAL-509).
         con.player.stats = stats
-        // What they ride gone with them, saved with them (CAL-328); then their ender pearls taken
-        // out with them, saved as they are, as `PlayerList.remove` takes them before the player
-        // (D580).
+        // What they ride gone with them, saved with them (CAL-328); else, as another player rides
+        // it too, they get off it, `unRide`, which vanilla does whatever they ride, so the next
+        // rider is first and steers (CAL-1122); then their ender pearls taken out with them,
+        // saved as they are, as `PlayerList.remove` takes them before the player (D580).
         if not con.player.removed {
             self.unload_vehicle(mut con)
+            if con.player.vehicle != none {
+                self.stop_riding_now(d, mut con)
+            }
         }
         self.unload_pearls(con)
         if not con.player.removed {
@@ -95340,9 +95361,7 @@ fn player_tag(player: Player, id: Uuid, dimension: own String) -> JavaHashMap<St
     // `EnderItems`, `storeAsSlots` (CAL-144).
     player.ender.write(mut data)
     // `attributes`, each instance made, as `addAdditionalSaveData` writes them (D375).
-    if not player.old_attributes {
-        data.insert(String("attributes"), player.attributes.pack())
-    }
+    data.insert(String("attributes"), player.attributes.pack())
     // `storeGameTypes`, and `Abilities.Packed.CODEC`, every field written.
     data.insert(String("playerGameType"), Tag.Int(player.mode.id()))
     if let previous = player.previous_mode {
@@ -97996,6 +98015,41 @@ fn joined_words(name: String, address: String) -> String {
         return "{name} joined from {address[1..]}"
     }
     return "{name} joined"
+}
+
+// Whether the name `held`, a team's player's, is the player name `name` in any case, as Java's
+// `equalsIgnoreCase` compares them a UTF-16 unit at a time (CAL-1122). A player's name is
+// printable ASCII, `isValidPlayerName`, whose letters only another ASCII letter of either case
+// matches, or İ and ı an `i`, ſ an `s` and the Kelvin sign a `k`, as their upper or lower cases are.
+fn same_player_name(name: String, held: String) -> bool {
+    var i = 0usize
+    for r in held.runes() {
+        if i >= name.len() {
+            return false
+        }
+        let v = u32(r)
+        var folded = v
+        if v >= 65 and v <= 90 {
+            folded = v + 32
+        } else if v == 0x130 or v == 0x131 {
+            folded = 0x69
+        } else if v == 0x17F {
+            folded = 0x73
+        } else if v == 0x212A {
+            folded = 0x6B
+        } else if v >= 128 {
+            return false
+        }
+        var b = u32(name.byte_at(i))
+        if b >= 65 and b <= 90 {
+            b += 32
+        }
+        if folded != b {
+            return false
+        }
+        i += 1
+    }
+    return i == name.len()
 }
 
 // `names` as a list to read: `a`, `a and b`, `a, b and c`.
