@@ -20,6 +20,8 @@ import protocol.ids.{DATA_VERSION}
 import server.log.{Entry, Log, Look}
 import std.fs.{exists, remove_file, rename}
 import std.path
+import std.thread
+import std.thread.{Task}
 import std.time.{Instant, Timestamp}
 import storage.region.{Compression, RegionFile}
 import storage.regions.{RegionStorage, encode_tag}
@@ -40,18 +42,57 @@ enum Status {
     Finished
 }
 
-// What vanilla's `UpgradeProgress` holds that its loop reports, and when it last did.
+// What vanilla's `UpgradeProgress` holds that `forceUpgrade`'s loop reports: its status, the kind
+// being upgraded, `entities`, `poi` or `chunks`, none before the first, and its counts.
 struct Progress {
     status: Status
-    // The kind being upgraded, `entities`, `poi` or `chunks`, none before the first.
     kind: String?
     total: i32
     converted: i32
     skipped: i32
-    // The status last shown, as `forceUpgrade` keeps the last `Component`, and when it last
-    // reported, in nanoseconds since the upgrade started.
-    shown: String?
-    last_report: u64
+}
+
+// What the upgrader's thread tells `forceUpgrade`'s loop as it goes (CAL-1102): a line it logs,
+// its progress where it's moved, and that it's finished.
+enum Note {
+    Line(Entry)
+    Moved(Progress)
+    Done
+}
+
+// Where the upgrader's thread's lines and progress go: to `forceUpgrade`'s loop, which logs the
+// lines as they come and reads the progress each second.
+struct Out {
+    to: Sender<Note>
+}
+
+impl Out {
+    fn line(mut self, e: own Entry) {
+        self.to.send(Note.Line(e))
+    }
+
+    fn moved(mut self, p: Progress) {
+        self.to.send(Note.Moved(p.copy()))
+    }
+}
+
+// `WorldUpgrader`'s thread, `World Upgrader #1`, which upgrades `dims`, `work`, then says it's
+// finished, `setFinished` (CAL-1102).
+struct Upgrader {
+    dims: List<UpgradeDimension>
+    erase_cache: bool
+    recreate: bool
+    compression: Compression
+    out: Out
+}
+
+impl Task for Upgrader {
+    fn run(own self) {
+        thread.set_name(UPGRADER_THREAD)
+        var out = self.out
+        work(self.dims, self.erase_cache, self.recreate, self.compression, mut out)
+        out.to.send(Note.Done)
+    }
 }
 
 /// What one dimension's upgrade reads: its folder, which holds `region`, `entities` and `poi`;
@@ -73,14 +114,56 @@ struct Kind {
 }
 
 /// Runs the upgrade of `dims`, as `Main.forceUpgrade` runs `WorldUpgrader`, with its lines going
-/// to `log`: `Forcing world upgrade!`, then what the upgrader logs as it goes, and, about every
-/// second, its status where it changed and how far it is. Chunks are written in `compression`.
-/// `language` gives the statuses' words.
+/// to `log`: `Forcing world upgrade!`, then the upgrade on a thread of its own, its lines logged
+/// as they come, while this one wakes each second, as vanilla's loop does, whatever the upgrade's
+/// doing, and logs its status where it changed and, once it's counted any chunks, how far it is,
+/// till it's finished (CAL-1102). Chunks are written in `compression`. `language` gives the
+/// statuses' words.
 pub fn force_upgrade(dims: List<UpgradeDimension>, erase_cache: bool, recreate: bool, compression: Compression, language: Language, log: mut Log) {
     line(mut log, Entry.info("Forcing world upgrade!").calcite(Look.Words("Upgrading the world's chunks, as --forceUpgrade asks")))
+    var notes = Receiver<Note>()
+    let upgrader = Upgrader { dims: dims.copy(), erase_cache: erase_cache, recreate: recreate, compression: compression, out: Out { to: notes.sender() } }
+    var p = Progress { status: Status.Counting, kind: none, total: 0, converted: 0, skipped: 0 }
+    var shown: String? = none
+    // The loop's first turn, as the upgrader's thread starts.
+    report(p, mut shown, language, mut log)
     let start = unsafe { Instant.now() }
-    var p = Progress { status: Status.Counting, kind: none, total: 0, converted: 0, skipped: 0, shown: none, last_report: 0 }
-    report(mut p, language, mut log)
+    let upgrading = unsafe { Thread.spawn(upgrader) }
+    var next: u64 = 1000000000
+    loop {
+        let now = unsafe { Instant.now() }.nanos_since(start)
+        if now >= next {
+            // `isFinished` first, as the loop's condition asks it: what's come in, then the report.
+            var done = false
+            while let n = notes.next() {
+                match n {
+                    Note.Line(e) => line(mut log, e),
+                    Note.Moved(q) => p = q,
+                    Note.Done => done = true,
+                }
+            }
+            if done {
+                break
+            }
+            report(p, mut shown, language, mut log)
+            next = now + 1000000000
+            continue
+        }
+        match unsafe { notes.wait_for(next - now) } {
+            some(Note.Line(e)) => line(mut log, e),
+            some(Note.Moved(q)) => p = q,
+            some(Note.Done) => break,
+            none => {},
+        }
+    }
+    upgrading.join()
+}
+
+// `WorldUpgrader.work`, on its thread: each kind's chunks, in each dimension, its lines and
+// progress sent to `out` as it goes.
+fn work(dims: List<UpgradeDimension>, erase_cache: bool, recreate: bool, compression: Compression, out: mut Out) {
+    let start = unsafe { Instant.now() }
+    var p = Progress { status: Status.Counting, kind: none, total: 0, converted: 0, skipped: 0 }
     let kinds: List<Kind> = [
         Kind { folder: "entities", word: "entities", blocks: false },
         Kind { folder: "poi", word: "poi", blocks: false },
@@ -88,26 +171,29 @@ pub fn force_upgrade(dims: List<UpgradeDimension>, erase_cache: bool, recreate: 
     ]
     for k in kinds {
         let what = if k.word == "entities" { "Upgrading entities" } else if k.word == "poi" { "Upgrading POIs" } else { "Upgrading blocks" }
-        line(mut log, Entry.info(String(what)).on(String(UPGRADER_THREAD)).calcite(Look.Quiet))
+        out.line(Entry.info(String(what)).on(String(UPGRADER_THREAD)).calcite(Look.Quiet))
         // `reset`: the counts start again, the status as it was.
         p.kind = some(String(k.word))
         p.total = 0
         p.converted = 0
         p.skipped = 0
+        out.moved(p)
         var files = List<List<(String, ChunkPos, List<ChunkPos>)>>()
         for d in dims {
             let folder = path.join(d.folder, k.folder)
-            let found = files_of(folder, mut log)
+            let found = files_of(folder, mut out)
             for (_, _, chunks) in found {
                 p.total += i32.wrap(chunks.len())
             }
             files.push(found)
         }
+        out.moved(p)
         for i in 0..dims.len() {
             if files[i].is_empty() {
                 continue
             }
             p.status = Status.Upgrading
+            out.moved(p)
             let folder = path.join(dims[i].folder, k.folder)
             let target = path.join(dims[i].folder, "new_{k.folder}")
             var source = RegionStorage.new(folder.copy(), true)
@@ -121,15 +207,15 @@ pub fn force_upgrade(dims: List<UpgradeDimension>, erase_cache: bool, recreate: 
                     }
                     var wrote = false
                     var crashed = false
-                    match upgrade_chunk(mut source, mut fresh, pos, k, dims[i], erase_cache, recreate, compression, mut crashed, mut log) {
+                    match upgrade_chunk(mut source, mut fresh, pos, k, dims[i], erase_cache, recreate, compression, mut crashed, mut out) {
                         ok(w) => wrote = w,
-                        err(e) => line(mut log, Entry.error("Error upgrading chunk {show(pos)}\n{e}").on(String(UPGRADER_THREAD))),
+                        err(e) => out.line(Entry.error("Error upgrading chunk {show(pos)}\n{e}").on(String(UPGRADER_THREAD))),
                     }
                     if crashed {
                         // The fixer threw: the upgrader's thread ends with it, as its uncaught
                         // exception handler logs, and the upgrade is finished, failed, so
                         // `forceUpgrade`'s loop ends with nothing more.
-                        line(mut log, Entry.error("Error upgrading world\nnet.minecraft.ReportedException: Updated chunk").on(String(UPGRADER_THREAD)).calcite(Look.Words("The data fixer couldn't upgrade chunk {show(pos)}, so the world upgrade stopped")))
+                        out.line(Entry.error("Error upgrading world\nnet.minecraft.ReportedException: Updated chunk").on(String(UPGRADER_THREAD)).calcite(Look.Words("The data fixer couldn't upgrade chunk {show(pos)}, so the world upgrade stopped")))
                         match source.close() {
                             ok => {},
                             err(_) => {},
@@ -146,35 +232,36 @@ pub fn force_upgrade(dims: List<UpgradeDimension>, erase_cache: bool, recreate: 
                         p.skipped += 1
                     }
                     converted = wrote
-                    tick(mut p, start, language, mut log)
+                    out.moved(p)
                 }
                 if recreate {
                     if converted {
-                        file_finished(mut fresh, file, target.copy(), region, mut log)
+                        file_finished(mut fresh, file, target.copy(), region, mut out)
                     } else {
-                        line(mut log, Entry.error("Failed to convert region file {file}").on(String(UPGRADER_THREAD)))
+                        out.line(Entry.error("Failed to convert region file {file}").on(String(UPGRADER_THREAD)))
                     }
                 }
             }
             p.status = Status.Finished
+            out.moved(p)
             match source.close() {
                 ok => {},
-                err(_) => line(mut log, Entry.error("Error upgrading chunk").on(String(UPGRADER_THREAD))),
+                err(_) => out.line(Entry.error("Error upgrading chunk").on(String(UPGRADER_THREAD))),
             }
             match fresh.close() {
                 ok => {},
-                err(_) => line(mut log, Entry.error("Error upgrading chunk").on(String(UPGRADER_THREAD))),
+                err(_) => out.line(Entry.error("Error upgrading chunk").on(String(UPGRADER_THREAD))),
             }
         }
     }
     let took = unsafe { Instant.now() }.nanos_since(start) / 1000000
-    line(mut log, Entry.info("World optimization finished after {took / 1000} seconds").on(String(UPGRADER_THREAD)).calcite(Look.Words("Upgraded the world's chunks in {took / 1000} seconds")))
+    out.line(Entry.info("World optimization finished after {took / 1000} seconds").on(String(UPGRADER_THREAD)).calcite(Look.Words("Upgraded the world's chunks in {took / 1000} seconds")))
 }
 
 // The region files in `folder` that hold chunks, as `getAllChunkPositions` finds them: each
 // named `r.X.Z.mca`, with the chunks there to read, `doesChunkExist` (CAL-1128), in the folder's
 // order. One that can't be read is logged and left out.
-fn files_of(folder: String, log: mut Log) -> List<(String, ChunkPos, List<ChunkPos>)> {
+fn files_of(folder: String, notes: mut Out) -> List<(String, ChunkPos, List<ChunkPos>)> {
     var out = List<(String, ChunkPos, List<ChunkPos>)>()
     let listing = RegionStorage.new(folder.copy(), false)
     for region in listing.regions() {
@@ -200,10 +287,10 @@ fn files_of(folder: String, log: mut Log) -> List<(String, ChunkPos, List<ChunkP
                     out.push((file, region, chunks))
                 }
             },
-            err(_) => line(mut log, Entry.error("Failed to read chunks from region file {file}").on(String(UPGRADER_THREAD))),
+            err(_) => notes.line(Entry.error("Failed to read chunks from region file {file}").on(String(UPGRADER_THREAD))),
         }
         for e in lines {
-            line(mut log, e.copy())
+            notes.line(e.copy())
         }
     }
     return out
@@ -215,7 +302,7 @@ fn files_of(folder: String, log: mut Log) -> List<(String, ChunkPos, List<ChunkP
 // position is checked after, and with `--eraseCache` it changes where something is taken out.
 // It's written where it changed or the files are made again. Fails where it can't be read,
 // with the exception vanilla's read throws.
-fn upgrade_chunk(source: mut RegionStorage, fresh: mut RegionStorage, pos: ChunkPos, k: Kind, dim: UpgradeDimension, erase_cache: bool, recreate: bool, compression: Compression, crashed: mut bool, log: mut Log) -> bool ! String {
+fn upgrade_chunk(source: mut RegionStorage, fresh: mut RegionStorage, pos: ChunkPos, k: Kind, dim: UpgradeDimension, erase_cache: bool, recreate: bool, compression: Compression, crashed: mut bool, out: mut Out) -> bool ! String {
     var lines = List<Entry>()
     var failed: String? = none
     let tag: Tag? = match source.read(pos, mut lines) {
@@ -226,7 +313,7 @@ fn upgrade_chunk(source: mut RegionStorage, fresh: mut RegionStorage, pos: Chunk
         },
     }
     for e in lines {
-        line(mut log, e.copy())
+        out.line(e.copy())
     }
     if let e = failed {
         fail e
@@ -253,11 +340,11 @@ fn upgrade_chunk(source: mut RegionStorage, fresh: mut RegionStorage, pos: Chunk
             _ => {},
         }
         for w in warned {
-            line(mut log, Entry.warn(w.copy()).on(String(UPGRADER_THREAD)))
+            out.line(Entry.warn(w.copy()).on(String(UPGRADER_THREAD)))
         }
         // What the fixer logged at ERROR before it threw (CAL-778).
         if let s = said {
-            line(mut log, Entry.error(s).on(String(UPGRADER_THREAD)))
+            out.line(Entry.error(s).on(String(UPGRADER_THREAD)))
         }
         match upgraded {
             some(f) => root = f,
@@ -271,7 +358,7 @@ fn upgrade_chunk(source: mut RegionStorage, fresh: mut RegionStorage, pos: Chunk
         let x = int_in(root, "xPos", 0)
         let z = int_in(root, "zPos", 0)
         if x != pos.x or z != pos.z {
-            line(mut log, Entry.warn("Chunk {show(pos)} has invalid position {show(ChunkPos { x: x, z: z })}").on(String(UPGRADER_THREAD)))
+            out.line(Entry.warn("Chunk {show(pos)} has invalid position {show(ChunkPos { x: x, z: z })}").on(String(UPGRADER_THREAD)))
         }
         if erase_cache {
             changed = erase(mut root) or changed
@@ -300,7 +387,7 @@ fn upgrade_chunk(source: mut RegionStorage, fresh: mut RegionStorage, pos: Chunk
         fail "java.io.IOException: Failed to write chunk {show(pos)}"
     }
     for e in written {
-        line(mut log, e.copy())
+        out.line(e.copy())
     }
     return true
 }
@@ -352,7 +439,7 @@ fn erase(root: mut JavaHashMap<String, Tag>) -> bool {
 }
 
 // `onFileFinished`: the region's new file, in the `new_` folder, takes the old one's place.
-fn file_finished(fresh: mut RegionStorage, file: String, target: String, region: ChunkPos, log: mut Log) {
+fn file_finished(fresh: mut RegionStorage, file: String, target: String, region: ChunkPos, out: mut Out) {
     // Its writes on the disk first, as vanilla waits for the last.
     match fresh.close() {
         ok => {},
@@ -360,35 +447,25 @@ fn file_finished(fresh: mut RegionStorage, file: String, target: String, region:
     }
     let made = path.join(target, "r.{region.x}.{region.z}.mca")
     if not exists(made.copy()) {
-        line(mut log, Entry.error("Failed to replace an old region file. New file {made} does not exist.").on(String(UPGRADER_THREAD)))
+        out.line(Entry.error("Failed to replace an old region file. New file {made} does not exist.").on(String(UPGRADER_THREAD)))
         return
     }
     match remove_file(file.copy()) {
         ok => {},
         err(_) => {
-            line(mut log, Entry.error("Failed to replace an old region file").on(String(UPGRADER_THREAD)))
+            out.line(Entry.error("Failed to replace an old region file").on(String(UPGRADER_THREAD)))
             return
         },
     }
     match rename(made, file) {
         ok => {},
-        err(_) => line(mut log, Entry.error("Failed to replace an old region file").on(String(UPGRADER_THREAD))),
+        err(_) => out.line(Entry.error("Failed to replace an old region file").on(String(UPGRADER_THREAD))),
     }
 }
 
-// Reports once a second has passed since the last, as `forceUpgrade`'s loop wakes each second.
-fn tick(p: mut Progress, start: Instant, language: Language, log: mut Log) {
-    let now = unsafe { Instant.now() }.nanos_since(start)
-    if now < p.last_report + 1000000000 {
-        return
-    }
-    p.last_report = now
-    report(mut p, language, mut log)
-}
-
-// What `forceUpgrade`'s loop logs each time it wakes: the status where it's changed, as
-// `UpgradeStatusTranslator` words it, then, where there are chunks, how far it is.
-fn report(p: mut Progress, language: Language, log: mut Log) {
+// What `forceUpgrade`'s loop logs each time it wakes: the status where it's changed from the one
+// last `shown`, as `UpgradeStatusTranslator` words it, then, where there are chunks, how far it is.
+fn report(p: Progress, shown: mut String?, language: Language, log: mut Log) {
     let key = match p.status {
         Status.Counting => String("optimizeWorld.stage.counting"),
         Status.Upgrading => match p.kind {
@@ -400,9 +477,9 @@ fn report(p: mut Progress, language: Language, log: mut Log) {
             none => String("optimizeWorld.stage.counting"),
         },
     }
-    if p.shown != some(key.copy()) {
+    if shown != some(key.copy()) {
         line(mut log, Entry.info(language.get_or_default(key.copy(), key.copy())).calcite(Look.Quiet))
-        p.shown = some(key)
+        shown = some(key)
     }
     if p.total > 0 {
         let done = p.converted + p.skipped

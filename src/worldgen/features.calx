@@ -937,8 +937,9 @@ pub struct Decoration {
     by_biome: List<List<List<usize>>>
     /// Each biome's features of every step: what `BiomeFilter` asks.
     in_biome: List<Set<usize>>
-    /// Why the features couldn't be sorted, if they couldn't.
-    cycle: bool
+    /// Why the features couldn't be sorted, if they couldn't: the message of the exception
+    /// `buildFeaturesPerStep` throws, the biomes it narrowed the cycle to named (CAL-1102).
+    cycle: String?
     /// Each biome's features bone meal on grass may place, by the biome's ID,
     /// `getBoneMealFeatures` (CAL-381).
     pub bone_meal: List<List<usize>>
@@ -947,7 +948,32 @@ pub struct Decoration {
 impl Decoration {
     /// No biomes' features, for placing features alone.
     pub fn empty() -> Decoration {
-        return Decoration { steps: [], index: [], possible: [], by_biome: [], in_biome: [], cycle: false, bone_meal: [] }
+        return Decoration { steps: [], index: [], possible: [], by_biome: [], in_biome: [], cycle: none, bone_meal: [] }
+    }
+
+    /// The features `by_biome` gives each biome, its steps of placed features by its ID, of the
+    /// biomes in `possible`, sorted as `buildFeaturesPerStep` sorts them, `names` naming each by
+    /// its ID: what a test reads the order or the cycle of (CAL-1102).
+    pub fn of_steps(by_biome: own List<List<List<usize>>>, possible: List<i32>, names: List<String>) -> Decoration {
+        var in_biome = List<Set<usize>>()
+        for steps in by_biome {
+            var set = Set<usize>()
+            for step in steps {
+                for p in step {
+                    set.insert(p)
+                }
+            }
+            in_biome.push(set)
+        }
+        var d = Decoration { steps: [], index: [], possible: possible.copy(), by_biome: by_biome, in_biome: in_biome, cycle: none, bone_meal: [] }
+        d.sort(names)
+        return d
+    }
+
+    /// Why the features couldn't be sorted, the message `buildFeaturesPerStep` throws, where they
+    /// couldn't (CAL-1102).
+    pub fn cycle_found(self) -> String? {
+        return self.cycle.copy()
     }
 
     /// The features of the biomes in `possible`, the biome source's, from their JSON in the
@@ -1010,8 +1036,8 @@ impl Decoration {
             }
             bone_meal.push(list)
         }
-        var d = Decoration { steps: [], index: [], possible: possible.copy(), by_biome: by_biome, in_biome: in_biome, cycle: false, bone_meal: bone_meal }
-        d.sort()
+        var d = Decoration { steps: [], index: [], possible: possible.copy(), by_biome: by_biome, in_biome: in_biome, cycle: none, bone_meal: bone_meal }
+        d.sort(biome_names(rd))
         return d
     }
 
@@ -1065,21 +1091,54 @@ impl Decoration {
         }
         d.steps.clear()
         d.index.clear()
-        d.sort()
+        d.cycle = none
+        d.sort(biome_names(rd))
         return d
     }
 
-    // `FeatureSorter.buildFeaturesPerStep`: each feature of each step a node, keyed by its step
-    // and the order it was first seen in, with an edge to the feature after it in each biome's
-    // list of all its steps' features; the nodes in reverse of the order a depth-first search
-    // from each in key order finishes them, split by step.
-    fn sort(mut self) {
+    // `FeatureSorter.buildFeaturesPerStep` of the biomes the source can give, with
+    // `tryReducingError`, as `ChunkGenerator` asks it: the steps sorted; or, where there's a cycle,
+    // the biomes narrowed to those it needs, each left out where the rest still have one, again
+    // till none more can be, which it throws, `names` naming each biome by its ID (CAL-1102).
+    fn sort(mut self, names: List<String>) {
+        if let (steps, index) = self.sorted(self.possible) {
+            self.steps = steps
+            self.index = index
+            return
+        }
+        var reduced = self.possible.copy()
+        var last = reduced.len() + 1
+        while last != reduced.len() {
+            last = reduced.len()
+            var i: usize = 0
+            while i < reduced.len() {
+                let source = reduced.remove(i)
+                if self.sorted(reduced) == none {
+                    continue
+                }
+                reduced.insert(i, source)
+                i += 1
+            }
+        }
+        var shown = List<String>()
+        for b in reduced {
+            shown.push(biome_holder(names[usize.wrap(b)]))
+        }
+        self.cycle = some("Feature order cycle found, involved sources: [{shown.join(", ")}]")
+    }
+
+    // `FeatureSorter.buildFeaturesPerStep` of the biomes `sources`: each feature of each step a
+    // node, keyed by its step and the order it was first seen in, with an edge to the feature
+    // after it in each biome's list of all its steps' features; the nodes in reverse of the order
+    // a depth-first search from each in key order finishes them, split by step, with each step's
+    // index of each feature in it. None where there's a cycle, where it throws.
+    fn sorted(self, sources: List<i32>) -> (List<List<usize>>, List<Map<usize, i32>>)? {
         var first_seen = Map<usize, i64>()
         var next: i64 = 0
         var node_feature = Map<i64, usize>()
         var edges = Map<i64, List<i64>>()
         var max_step: usize = 0
-        for b in self.possible {
+        for b in sources {
             let steps = self.by_biome[usize.wrap(b)].len()
             if steps > max_step {
                 max_step = steps
@@ -1125,14 +1184,15 @@ impl Decoration {
         var sorted = List<i64>()
         for k in keys {
             if not discovered.contains(k) and depth_first(edges, mut discovered, mut visiting, mut sorted, k) {
-                self.cycle = true
-                return
+                return none
             }
         }
         let last = sorted.len()
         for i in 0..last / 2 {
             sorted.swap(i, last - 1 - i)
         }
+        var steps = List<List<usize>>()
+        var indexes = List<Map<usize, i32>>()
         for step in 0..max_step {
             var features = List<usize>()
             var index = Map<usize, i32>()
@@ -1143,10 +1203,31 @@ impl Decoration {
                     features.push(p)
                 }
             }
-            self.steps.push(features)
-            self.index.push(index)
+            steps.push(features)
+            indexes.push(index)
         }
+        return some((steps, indexes))
     }
+}
+
+// Each biome's ID by its place in the registry, as a holder's key names it.
+fn biome_names(rd: Readers) -> List<String> {
+    var out = List<String>()
+    for e in rd.biomes.entries {
+        out.push(e.to_string())
+    }
+    return out
+}
+
+// A biome's holder as `Holder.Reference.toString` writes it: its key, then the biome, whose
+// `toString` is `Object`'s, its class and identity hash, which is the JVM's own and differs each
+// run; Calcite's is its ID's `hashCode`, in hex (CAL-1102).
+fn biome_holder(id: String) -> String {
+    var h: i32 = 0
+    for c in id.chars() {
+        h = h.wrapping_mul(31).wrapping_add(i32(c))
+    }
+    return "Reference\{ResourceKey[minecraft:worldgen/biome / {id}]=net.minecraft.world.level.biome.Biome@{h & 0x7fffffff:x}\}"
 }
 
 // `PlainBuilder.addFeature`: the feature added to the step, the steps before it made first.
@@ -1227,8 +1308,8 @@ pub struct Decorating {
 impl Decorating {
     pub fn new(g: Gen, r: Region, seed: i64) -> Decorating ! Thrown {
         let Gen { decoration: d, .. } = g
-        if d.cycle {
-            fail Thrown { exception: "IllegalStateException", message: "Feature order cycle found" }
+        if let message = d.cycle {
+            fail Thrown { exception: "IllegalStateException", message: message.copy() }
         }
         var random = WorldgenRandom.new(XoroshiroRandom.new(0))
         let decoration_seed = random.set_decoration_seed(seed, r.cx << 4, r.cz << 4)
