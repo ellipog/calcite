@@ -12,6 +12,7 @@ module storage.region
 
 import resources.identifier.{Identifier}
 import server.log.{Entry}
+import storage.world.{temp_path}
 import std.fs.{File, FsError, is_file, metadata, open, read, read_part, remove_file, rename, rename_synced, write, write_parts}
 import std.lz4.{Error as Lz4Error, compress_into as lz4_compress, decompress_into as lz4_decompress}
 import std.text.mutf8.{decode as utf_decode}
@@ -480,6 +481,35 @@ impl RegionFile {
         return self.offsets[index_of(pos)] != 0
     }
 
+    /// Whether the chunk's there to read, as `doesChunkExist` finds it for the upgrader
+    /// (CAL-1128): a place in the header, and there the 5 bytes of its stream's header, with a
+    /// compression vanilla knows, 127 among them; then, kept in its own file, that file there,
+    /// `c.X.Z.mcc`, else a length past 0 whose stream fits its sectors. One whose bytes can't be
+    /// read isn't.
+    pub fn does_chunk_exist(self, pos: ChunkPos) -> bool {
+        let offset = self.offsets[index_of(pos)]
+        if offset == 0 {
+            return false
+        }
+        let head = match self.read_at(u64.wrap(i64(sector_of(offset)) * SECTOR), 5) {
+            ok(b) => b,
+            err(_) => return false,
+        }
+        if head.len() != 5 {
+            return false
+        }
+        let id = head[4]
+        if id & EXTERNAL_FLAG != 0 {
+            return known_version(id & ~EXTERNAL_FLAG) and is_file(self.external_path(pos))
+        }
+        let length = int_at(head, 0)
+        if not known_version(id) or length == 0 {
+            return false
+        }
+        let stream = i64(length) - 1
+        return stream >= 0 and stream <= SECTOR * i64(count_of(offset))
+    }
+
     /// When the chunk was last saved or cleared, in seconds since 1970, or 0 if it never was.
     pub fn timestamp(self, pos: ChunkPos) -> i32 {
         return self.timestamps[index_of(pos)]
@@ -557,7 +587,9 @@ impl RegionFile {
                 }
                 // With `sync`, synced and moved synced, so after a power cut the file is the old
                 // chunk or the new one, whole, as the region file's sectors are (D188).
-                let temporary = "{external}.tmp"
+                // Its temporary file `tmp<a random unsigned long>.tmp` beside it,
+                // `Files.createTempFile(externalFileDir, "tmp", null)` (CAL-1128).
+                let temporary = temp_path("{self.folder}/tmp", ".tmp")
                 if sync {
                     try write(temporary, outside)
                     try write_parts(temporary, [], true)
@@ -930,4 +962,10 @@ fn put_int(out: mut List<u8>, v: i32) {
     out.push(u8.wrap(v >> 16))
     out.push(u8.wrap(v >> 8))
     out.push(u8.wrap(v))
+}
+
+// Whether `id` is a compression `RegionFileVersion.isValidVersion` knows: the four, and vanilla's
+// custom one, 127 (CAL-1128).
+fn known_version(id: u8) -> bool {
+    return Compression.from_id(id) != none or id == 127
 }
