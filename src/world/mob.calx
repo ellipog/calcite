@@ -1689,6 +1689,9 @@ pub struct Mob {
     /// Whether a mob rides it first, `getFirstPassenger() instanceof Mob`, which keeps its body
     /// from turning toward its head while it stands, as its level says before it ticks (D708).
     pub carries_mob: bool = false
+    /// An enderman's: what rides it, however indirectly, as its level says before it ticks, which
+    /// it never takes up as its target, `hasIndirectPassenger` (CAL-1110).
+    pub riders: List<i32> = List<i32>()
     /// The type of the mob it rides, as its level says before it ticks, which loot's vehicle
     /// predicate reads (CAL-207).
     pub vehicle_kind: String? = none
@@ -26841,8 +26844,9 @@ impl Mob {
     // aggro count 3 ticks of its target goals, and stared at, `setBeingStaredAt`. Going on with
     // that player while they stare or it's angry at them, turned to them at once, 10 degrees, else
     // with the target it took up while it may attack them, seen or not, else as `TargetGoal` goes
-    // on. Each tick, with no target, it lets its go; its count out, it takes the player up,
-    // `setTarget`; after that, staring, they make it teleport away within 4 blocks, else past 16
+    // on. Neither a player riding it, however indirectly, `hasIndirectPassenger` (CAL-1110). Each
+    // tick, with no target, it lets its go; its count out, it takes the player up, `setTarget`;
+    // after that, riding nothing, staring, they make it teleport away within 4 blocks, else past 16
     // it teleports toward them once 15 of these ticks are by. As it stops, no target.
     fn ender_look_goal<B: CollisionBlocks + MobLight + NavLevel>(mut self, g: mut EnderLook, call: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
         if call == GOAL_CAN_USE {
@@ -26850,7 +26854,7 @@ impl Mob {
             let range = self.living.attributes.value(lf.follow_range)
             var best = -1.0
             for p in players {
-                if p.spectator or p.dead or not (self.stared_by(f, m, blocks, p) or self.angry_at(p)) {
+                if p.spectator or p.dead or not (self.stared_by(f, m, blocks, p) or self.angry_at(p)) or self.riders.contains(p.id) {
                     continue
                 }
                 if not p.enemy or self.difficulty == 0 {
@@ -26876,7 +26880,7 @@ impl Mob {
         if call == GOAL_CONTINUE {
             if g.pending >= 0 {
                 for p in players {
-                    if p.id == g.pending and (self.stared_by(f, m, blocks, p) or self.angry_at(p)) {
+                    if p.id == g.pending and (self.stared_by(f, m, blocks, p) or self.angry_at(p)) and not self.riders.contains(p.id) {
                         self.look_at_now(p, 10.0f32, 10.0f32)
                         return true
                     }
@@ -26884,6 +26888,9 @@ impl Mob {
                 return false
             }
             if g.target >= 0 {
+                if self.riders.contains(g.target) {
+                    return false
+                }
                 for p in players {
                     if p.id == g.target and not p.spectator and not p.dead and p.enemy and self.difficulty != 0 {
                         return true
@@ -26913,7 +26920,7 @@ impl Mob {
                     self.set_target(some(g.target), players)
                     g.targeting.unseen_ticks = 0
                 }
-            } else if g.target >= 0 {
+            } else if g.target >= 0 and self.living.body.vehicle == none {
                 for p in players {
                     if p.id == g.target {
                         let d = self.distance_sqr_to(p.x, p.y, p.z)
@@ -27024,16 +27031,23 @@ impl Mob {
         return self.teleport_to(lf, f, m, blocks, min_y, x, y, z, mut sounds)
     }
 
-    // `Enderman.teleport(x, y, z)` (CAL-159): `randomTeleport` there, avoiding what endermen don't
-    // teleport to; teleported, unless it's silent, the teleport's level event at its old block
-    // with how far it went, 2018, and its teleport sound twice, both where it is now.
+    // `Enderman.teleport(x, y, z)` (CAL-159): never while it rides something (CAL-1110);
+    // `randomTeleport` there, avoiding what endermen don't teleport to; teleported, its
+    // `TELEPORT` where it was (CAL-1110), and unless it's silent, the teleport's level event at
+    // its old block with how far it went, 2018, and its teleport sound twice, both where it is
+    // now.
     fn teleport_to<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, x: f64, y: f64, z: f64, sounds: mut List<EntitySound>) -> bool {
+        if self.living.body.vehicle != none {
+            return false
+        }
+        let old = (self.living.body.x, self.living.body.y, self.living.body.z)
         let ox = floor_of(self.living.body.x)
         let oy = floor_of(self.living.body.y)
         let oz = floor_of(self.living.body.z)
         if not self.random_teleport(lf, f, m, blocks, min_y, x, y, z, true, sounds.len()) {
             return false
         }
+        self.living.post_at_now(blocks, String("minecraft:teleport"), old, none, sounds.len())
         if not self.living.data.flag(SILENT) {
             let px = (clamp_i(floor_of(self.living.body.x) - ox) + 127) & 255
             let py = (clamp_i(floor_of(self.living.body.y) - oy) + 127) & 255
@@ -28189,7 +28203,9 @@ impl Mob {
                 return false
             }
             if not (p.species == CHICKEN or p.species == RABBIT or monster_kind(p.species)) {
-                if p.species == WOLF or p.species == CAT {
+                // A `TamableAnimal`: a wolf, a cat, a parrot or a nautilus of either kind
+                // (CAL-1110).
+                if p.species == WOLF or p.species == CAT or p.species == PARROT or nautilus_kind(p.species) {
                     if p.tamed {
                         return false
                     }
@@ -29660,7 +29676,7 @@ impl Mob {
         if self.panda_flag(PANDA_SITTING) {
             self.living.body.x_rot = 0.0f32
         }
-        self.panda_handle_eating(lf, mut sounds)
+        self.panda_handle_eating(lf, blocks, mut sounds)
     }
 
     // `Panda.handleRoll` (CAL-201): its count on, past 32 no more rolling; else on its first, its
@@ -29717,8 +29733,9 @@ impl Mob {
     // `Panda.handleEating` (CAL-201): not eating, sitting, not scared and holding something, one in
     // 80, drawn, it starts; else holding nothing or not sitting, it stops. Eating, its sound and
     // crumbs every 5, `addEatingParticles`; past 80 one in 20, drawn, it stops, past 100 the food
-    // from the ground it held eaten, gone from its hand, and it stands; else its count on.
-    fn panda_handle_eating(mut self, lf: LivingFacts, sounds: mut List<EntitySound>) {
+    // from the ground it held eaten, gone from its hand, `setItemSlot`, so `onEquipItem` posts
+    // `UNEQUIP`, then its `EAT` posted (CAL-1110), and it stands; else its count on.
+    fn panda_handle_eating<B: CollisionBlocks>(mut self, lf: LivingFacts, blocks: B, sounds: mut List<EntitySound>) {
         let held = self.living.equipment[0] != none
         let sitting = self.panda_flag(PANDA_SITTING)
         if not self.panda_eating() and sitting and not self.panda_scared() and held and self.living.body.random.next_int_below(80) == 1 {
@@ -29734,6 +29751,8 @@ impl Mob {
         if count > 80 and self.living.body.random.next_int_below(20) == 1 {
             if count > 100 and panda_eats(lf, held_name(self.living.equipment[0])) {
                 self.living.equipment[0] = none
+                self.living.post_now(blocks, String("minecraft:unequip"), none, sounds.len())
+                self.living.post_now(blocks, String("minecraft:eat"), none, sounds.len())
                 self.panda_sit(false)
             }
             self.panda_eat(false)
@@ -34224,6 +34243,18 @@ impl Mob {
                 return out
             }
         }
+        if self.species == BEE and self.living.alive() and lf.tempting.of(item.copy()) & TEMPT_BEE != 0u64 {
+            // `Bee.mobInteract` (CAL-1110): its food, `#bee_food`, that places a flower with an
+            // effect for bees, `FlowerBlock.getBeeInteractionEffect`, a wither rose's wither for
+            // 40 ticks or an eyeblossom's poison for 25, is used and gives it that, `SUCCESS`,
+            // with no love or growing up.
+            let effect = if item == "minecraft:wither_rose" { some(ActiveEffect.new(WITHER, 40, 0)) } else if item == "minecraft:open_eyeblossom" or item == "minecraft:closed_eyeblossom" { some(ActiveEffect.new(POISON, 25, 0)) } else { none }
+            if let e = effect {
+                var out = Interaction { result: INTERACT_SUCCESS, used: true }
+                _ = self.add_effect(lf, e, mut out.sounds)
+                return out
+            }
+        }
         if self.species == DOLPHIN and self.living.alive() and lf.tempting.of(item.copy()) & TEMPT_FISHES != 0u64 {
             // `Dolphin.mobInteract` (CAL-201): a fish, `#fishes`, eaten, heard, and used; a baby
             // grows a tenth of what it's still to grow, `ageUp(..., true)`, else it got a fish,
@@ -38391,13 +38422,16 @@ impl Mob {
     }
 
     /// `repeatedlyTryToTeleport`, where a projectile's hurt left an enderman to dodge it (CAL-159):
-    /// up to 64 of its teleports drawn, `teleport()`, till one works, `min_y` its level's floor.
-    /// Whether it was to.
+    /// up to 64 of its teleports drawn, `teleport()`, till one works, `min_y` its level's floor,
+    /// none while it rides something (CAL-1110). Whether it was to.
     pub fn dodge<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, sounds: mut List<EntitySound>) -> bool {
         if not self.dodge_due {
             return false
         }
         self.dodge_due = false
+        if self.living.body.vehicle != none {
+            return true
+        }
         for _ in 0..64 {
             if self.teleport(lf, f, m, blocks, min_y, mut sounds) {
                 break
