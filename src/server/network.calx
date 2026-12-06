@@ -462,6 +462,11 @@ struct Connection {
     keep_alive_time: i64
     keep_alive_pending: bool
     latency: i32
+    // When configuration's listener sent Finish Configuration, on the same clock, as
+    // `ServerCommonPacketListenerImpl.send` closes the listener on a terminal packet: from then
+    // on it sends no keep-alive, and times the client out 15 seconds after, `checkIfClosed`
+    // (CAL-1151). Play's listener is a new one, which isn't closed.
+    closed_at: i64? = none
     // The state of what the server sends, which is play's once configuration is done.
     outbound: State
     // The last packet sent it and the last it sent, each its state and ID, -1 for none, which a
@@ -13917,7 +13922,10 @@ impl Network {
                 }
             },
             Task.PrepareSpawn => self.start_spawn(mut con),
-            Task.JoinWorld => self.send(mut con, ClientboundFinishConfiguration {}, State.Configuration),
+            Task.JoinWorld => {
+                con.closed_at = some(millis(self.handed_at))
+                self.send(mut con, ClientboundFinishConfiguration {}, State.Configuration)
+            },
         }
     }
 
@@ -14195,7 +14203,9 @@ impl Network {
     }
 
     // Sends a keep-alive if one is due at `now`, as `keepConnectionAlive`. False when the last
-    // one went unanswered, so the connection is closed.
+    // one went unanswered, so the connection is closed. A listener closed by Finish
+    // Configuration sends none, and once one's due, closes the connection where it's been 15
+    // seconds since, as `checkIfClosed` does (CAL-1151).
     fn keep_alive(mut self, con: mut Connection, now: u64) -> bool {
         let ms = millis(now)
         if ms - con.keep_alive_time >= KEEP_ALIVE_MS {
@@ -14203,6 +14213,14 @@ impl Network {
                 self.disconnect(mut con, Component.translatable("disconnect.timeout", []))
                 self.close(mut con)
                 return false
+            }
+            if let at = con.closed_at {
+                if ms - at >= KEEP_ALIVE_MS {
+                    self.disconnect(mut con, Component.translatable("disconnect.timeout", []))
+                    self.close(mut con)
+                    return false
+                }
+                return true
             }
             con.keep_alive_pending = true
             con.keep_alive_time = ms
@@ -14313,6 +14331,7 @@ impl Network {
                 // constructor has it (D517).
                 con.keep_alive_time = millis(now)
                 con.keep_alive_pending = false
+                con.closed_at = none
                 // One who couldn't be placed is disconnected, and closed as one in play (CAL-816).
                 return self.join(mut con)
             },
