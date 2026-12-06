@@ -47,7 +47,7 @@ import protocol.wire.{DecodeError, Reader, Writer, Wire, Packet, write_packet}
 import random.any.{AnyRandom}
 import random.legacy.{LegacyRandom}
 import random.worldgen.{WorldgenRandom}
-import pack.repository.{Found, Repository, Source as PackSource, default_place, discover, missing_flags, pack_list, selected_found}
+import pack.repository.{Found, Repository, Source as PackSource, default_place, discover, missing_flags, new_packs, pack_list, rebuild_selected, reopen, selected_found}
 import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
@@ -3009,8 +3009,12 @@ pub struct Network {
     library_base: usize = 0
     function_loops: i32 = 0
     // The packs the repository has, as it last found them: as the server started, unless
-    // `/reload` or `datapack list` has found them since, `available` (D573).
+    // `/reload` or `datapack list` has found them since, `available` (D573, CAL-1178).
     packs_known: List<Found>? = none
+    // The packs the repository has on, `selected`, where a find since they last loaded left out
+    // those it didn't find, `rebuildSelected`; none where they're the world's, as `level.dat`
+    // keeps them (CAL-1178).
+    packs_selected: List<String>? = none
     // The packs on as a crash report lists them, `displayPackList`, once a reload has changed them
     // (CAL-958).
     packs_line: String? = none
@@ -56363,9 +56367,7 @@ impl Network {
         let me = con.player.entity_id
         let source = event_source_of(con)
         _ = self.levels[d].set_block_limited(x, y, z, state, 11, UPDATE_LIMIT)
-        if not t.sound.is_empty() {
-            self.levels[d].play_sound_from(me, x, y, z, t.sound.copy(), 1.0f32, 1.0f32)
-        }
+        self.levels[d].play_sound_from(me, x, y, z, t.sound.copy(), 1.0f32, 1.0f32)
         if t.event != 0 {
             self.levels[d].level_event_from(me, t.event, x, y, z, 0)
         }
@@ -67961,11 +67963,12 @@ impl Network {
     // `commands.reload.success` to the source and the admins, and the packs loaded,
     // `reloadPacks`. Gives 0.
     fn reload(mut self, source: Source) -> i32 {
-        let found = self.found_packs(true)
+        // The packs on before they're found again, `getSelectedIds` (CAL-1178).
+        let current = self.selected_ids()
+        let found = self.refind_packs()
         self.success(source, Component.translatable("commands.reload.success", []), true)
         let repository = found else return 0
-        self.packs_known = some(repository.packs.copy())
-        let names = self.packs_to_load(repository)
+        let names = self.packs_to_load(repository, current)
         self.reload_packs(source, repository, names)
         return 0
     }
@@ -68059,8 +68062,29 @@ impl Network {
         }
     }
 
+    /// The packs found as the server starts, as `configurePackRepository` has the repository
+    /// find them, unlogged, as the start logged them already: what it has till `/reload` or
+    /// `datapack list` finds them again (CAL-1178).
+    pub fn find_packs_at_start(mut self) {
+        if let repository = self.found_packs(false) {
+            self.packs_known = some(repository.packs.copy())
+        }
+    }
+
+    // The packs found again, logged, as `PackRepository.reload` finds them: the repository has
+    // them, `available`, and of those it had on, `getSelectedIds`, only those it found, in their
+    // order, `rebuildSelected`, so one it didn't is off from then on (CAL-1178). Gives what it
+    // found, none for a world that wasn't given where its packs are.
+    fn refind_packs(mut self) -> Repository? {
+        let current = self.selected_ids()
+        let repository = self.found_packs(true) else return none
+        self.packs_known = some(repository.packs.copy())
+        self.packs_selected = some(rebuild_selected(current, repository.packs))
+        return some(repository)
+    }
+
     // The packs the repository has, `getAvailablePacks` (D573), as it last found them, found
-    // again unlogged where nothing has since the server started.
+    // again unlogged for a server that didn't as it started, as a test's.
     fn known_packs(mut self) -> List<Found> {
         if let known = self.packs_known {
             return known.copy()
@@ -68070,11 +68094,20 @@ impl Network {
         return repository.packs.copy()
     }
 
-    // The packs on, `getSelectedPacks` (D573): the world's, in order, that the repository has.
+    // The IDs of the packs the repository has on, `getSelectedIds` (CAL-1178): the world's, as
+    // they last loaded, but for those a find since left out.
+    fn selected_ids(self) -> List<String> {
+        if let kept = self.packs_selected {
+            return kept.copy()
+        }
+        return self.enabled_packs()
+    }
+
+    // The packs on, `getSelectedPacks` (D573): those the repository has on, in order.
     fn selected_packs(mut self) -> List<Found> {
         let known = self.known_packs()
         var on = List<Found>()
-        for id in self.enabled_packs() {
+        for id in self.selected_ids() {
             for p in known {
                 if p.id == id {
                     on.push(p.copy())
@@ -68105,9 +68138,7 @@ impl Network {
     // `datapack list enabled`, `listEnabledPacks` (D573): the packs found again, as
     // `PackRepository.reload` finds them, then those on, each in green, giving how many.
     fn list_enabled(mut self, source: Source) -> i32 {
-        if let repository = self.found_packs(true) {
-            self.packs_known = some(repository.packs.copy())
-        }
+        _ = self.refind_packs()
         let on = self.selected_packs()
         if on.is_empty() {
             self.success(source, Component.translatable("commands.datapack.list.enabled.none", []), false)
@@ -68126,9 +68157,7 @@ impl Network {
     // off that need no features the world hasn't, each in red, in the order of their IDs, giving
     // how many.
     fn list_available(mut self, source: Source) -> i32 {
-        if let repository = self.found_packs(true) {
-            self.packs_known = some(repository.packs.copy())
-        }
+        _ = self.refind_packs()
         var on = List<String>()
         for p in self.selected_packs() {
             on.push(p.id.copy())
@@ -68235,10 +68264,23 @@ impl Network {
         return count
     }
 
-    // `ReloadCommand.reloadPacks` of `names` (D573): the packs opened from where they're found
-    // now, unlogged, as the repository opens those it has, and loaded as `/reload` loads them.
+    // `ReloadCommand.reloadPacks` of `names` (D573): the packs the repository has, as it last
+    // found them, opened as vanilla's `Pack.open` opens them, `reopen`, and loaded as `/reload`
+    // loads them (CAL-1178).
     fn load_packs(mut self, source: Source, names: List<String>) {
-        let repository = self.found_packs(false) else return
+        var lines = List<Entry>()
+        let zip = match vanilla_data(data_path(), mut lines) {
+            ok(z) => z,
+            err(message) => {
+                self.logs.push(Entry.error(message))
+                return
+            },
+        }
+        var opened = List<Entry>()
+        let repository = reopen(zip, self.known_packs(), mut opened)
+        for e in opened {
+            self.logs.push(e.copy())
+        }
         self.reload_packs(source, repository, names)
     }
 
@@ -68287,23 +68329,17 @@ impl Network {
         return 1
     }
 
-    // What `discoverNewPacks` loads (D572): the packs on, as the world keeps them, then each of
-    // `repository`'s that's neither on nor off, in its order.
-    fn packs_to_load(self, repository: Repository) -> List<String> {
-        var names = List<String>()
+    // What `discoverNewPacks` loads (D572): the packs the repository had on, `current`, as
+    // `getSelectedIds` gave them before it found them again (CAL-1178), then each of
+    // `repository`'s that's neither on nor off, as the world keeps them, in its order.
+    fn packs_to_load(self, repository: Repository, current: List<String>) -> List<String> {
         var off = List<String>()
         if let d = self.level_data {
             if let p = d.packs {
-                names = p.enabled.copy()
                 off = p.disabled.copy()
             }
         }
-        for p in repository.packs {
-            if not off.contains(p.id) and not names.contains(p.id) {
-                names.push(p.id.copy())
-            }
-        }
-        return names
+        return new_packs(current, repository.packs, off)
     }
 
     // `reloadResources` (D572): the packs `names` opened, in that order, and what the server has
@@ -68325,6 +68361,8 @@ impl Network {
         let packs = selection.packs.copy()
         let line = pack_list(selected_found(repository, selection))
         let resources = repository.open(selection, mut lines)
+        // The packs a client joining after is offered, `listPacks` (CAL-1178).
+        let offered = resources.known_packs()
         let made = reload_registries(resources, old.value, some(self.lang.copy()), mut lines)
         let loaded = made else {
             for e in lines {
@@ -68354,6 +68392,8 @@ impl Network {
             data.packs = some(packs)
             self.level_data = some(data)
         }
+        // The repository's on are the world's again, `setSelected` (CAL-1178).
+        self.packs_selected = none
         self.save_players()
         let was_advancements = self.world.advancements.copy()
         let was_recipes = self.world.recipes.copy()
@@ -68439,6 +68479,7 @@ impl Network {
             _ = self.mob_facts_ready()
         }
         self.configuration.retag(registries.value)
+        self.configuration.reoffer(registries.value, offered)
         // The functions read against the new commands, in the library's place at once,
         // `replaceLibrary` (CAL-827).
         self.replace_library()
