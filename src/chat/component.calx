@@ -151,6 +151,14 @@ pub struct TextColor {
     pub name: String?
 }
 
+// `TextColor.equals`: by its value alone, so a named color equals the same value in hex, and so
+// do the styles and components that hold them (CAL-1090).
+impl Equal for TextColor {
+    fn eq(self, other: Self) -> bool {
+        return self.rgb == other.rgb
+    }
+}
+
 /// What clicking a component does, vanilla's `ClickEvent`. `open_file` is left out: it's the
 /// client's own and can't come from a server.
 pub enum ClickEvent {
@@ -382,37 +390,148 @@ fn from_fields(f: Fields) -> Component ! String {
     return Component { contents: contents, extra: extra, style: style }
 }
 
+// The kinds of contents, by the names `type` gives them, in the order the fuzzy codec tries
+// them, `ComponentSerialization.bootstrap`.
+fn content_kinds() -> List<String> {
+    return ["text", "translatable", "keybind", "score", "selector", "nbt", "object"]
+}
+
+// Where NBT contents read from, `DataSources.CODEC`, a `StrictEither` too: where there's a
+// `source`, the kind it names, which must read; else the first whose field is there, an entity,
+// a block, then storage; none where none is (CAL-1090).
+fn data_source(f: Fields) -> DataSource? ! String {
+    if f.has("source") {
+        let kind = try f.string("source")
+        if kind == "entity" {
+            return some(DataSource.Entity(try f.string("entity")))
+        }
+        if kind == "block" {
+            return some(DataSource.Block(try f.string("block")))
+        }
+        if kind == "storage" {
+            return some(DataSource.Storage(try Identifier.parse(try f.string("storage"))))
+        }
+        fail "Unknown element id: {kind}"
+    }
+    if let e = f.text_at("entity") {
+        return some(DataSource.Entity(e))
+    }
+    if let b = f.text_at("block") {
+        return some(DataSource.Block(b))
+    }
+    if let s = f.text_at("storage") {
+        return some(DataSource.Storage(try Identifier.parse(s)))
+    }
+    return none
+}
+
+// What object contents show, `ObjectInfos.CODEC`, a `StrictEither` too: where there's an
+// `object`, the kind it names, which must read; else an atlas's sprite, then a player's head,
+// whichever's field is there first; none where neither is (CAL-1090).
+fn object_info(f: Fields) -> ObjectInfo? ! String {
+    if f.has("object") {
+        let kind = try f.string("object")
+        if kind == "atlas" {
+            return some(try atlas_info(f))
+        }
+        if kind == "player" {
+            return some(try player_info(f))
+        }
+        fail "Unknown element id: {kind}"
+    }
+    if f.has("sprite") {
+        return some(try atlas_info(f))
+    }
+    if f.has("player") {
+        return some(try player_info(f))
+    }
+    return none
+}
+
+// `AtlasSprite.MAP_CODEC`: the sprite, of the blocks' atlas unless another's given.
+fn atlas_info(f: Fields) -> ObjectInfo ! String {
+    var atlas = blocks_atlas()
+    if let a = f.text_at("atlas") {
+        atlas = try Identifier.parse(a)
+    }
+    let sprite = try Identifier.parse(try f.string("sprite"))
+    return ObjectInfo.Atlas(atlas, sprite)
+}
+
+// `PlayerSprite.MAP_CODEC`: the player's profile, a name alone as its name, and whether the hat
+// shows.
+fn player_info(f: Fields) -> ObjectInfo ! String {
+    if not f.has("player") {
+        fail String("No key player in MapLike")
+    }
+    let given = (try f.tag("player")) ?? Tag.End
+    let profile = match given {
+        Tag.Str(name) => {
+            var m = JavaHashMap<String, Tag>()
+            m.insert(String("name"), Tag.Str(name.copy()))
+            Tag.Compound(m)
+        },
+        _ => given.copy(),
+    }
+    return ObjectInfo.Player(profile, try f.flag("hat", true))
+}
+
 impl Contents {
-    // The contents of the first kind whose fields `f` has, in the order the fuzzy codec tries
-    // them: text, a translation, a key binding, a score, a selector, NBT, then an object.
+    // The contents `f` holds, as `ComponentSerialization`'s `StrictEither` reads them: where
+    // there's a `type`, of the kind it names, `dispatchMap`, which must read; else of the first
+    // kind whose fields `f` has, in the order the fuzzy codec tries them: text, a translation, a
+    // key binding, a score, a selector, NBT, then an object (CAL-1090).
     fn from_fields(f: Fields) -> Contents ! String {
-        if let text = f.text_at("text") {
-            return Contents.Text(text)
-        }
-        if let key = f.text_at("translate") {
-            return Contents.Translatable(Translation { key: key, fallback: f.text_at("fallback"), args: try f.args("with") })
-        }
-        if let name = f.text_at("keybind") {
-            return Contents.Keybind(name)
-        }
-        if f.has("score") {
-            let score = try f.inner("score")
-            return Contents.Score(Score { name: try score.string("name"), objective: try score.string("objective") })
-        }
-        if let pattern = f.text_at("selector") {
-            return Contents.Selector(Selector { pattern: pattern, separator: try f.boxed("separator") })
-        }
-        if let path = f.text_at("nbt") {
-            var source = DataSource.Entity(String())
-            if let e = f.text_at("entity") {
-                source = DataSource.Entity(e)
-            } else if let b = f.text_at("block") {
-                source = DataSource.Block(b)
-            } else if let s = f.text_at("storage") {
-                source = DataSource.Storage(try Identifier.parse(s))
-            } else {
-                fail String("No matching codec found")
+        if f.has("type") {
+            let kind = try f.string("type")
+            if not content_kinds().contains(kind) {
+                fail "Unknown element id: {kind}"
             }
+            let c = try Contents.of_kind(f, kind.copy()) else {
+                if kind == "object" or (kind == "nbt" and f.has("nbt")) {
+                    fail String("No matching codec found")
+                }
+                let key = if kind == "translatable" { String("translate") } else { kind.copy() }
+                fail "No key {key} in MapLike"
+            }
+            return c
+        }
+        for kind in content_kinds() {
+            if let c = try Contents.of_kind(f, kind) {
+                return c
+            }
+        }
+        fail String("No matching codec found")
+    }
+
+    // The contents of the kind `kind`, as its `MAP_CODEC` reads them, where `f` has its fields.
+    fn of_kind(f: Fields, kind: String) -> Contents? ! String {
+        if kind == "text" {
+            let text = f.text_at("text") else return none
+            return some(Contents.Text(text))
+        }
+        if kind == "translatable" {
+            let key = f.text_at("translate") else return none
+            return some(Contents.Translatable(Translation { key: key, fallback: f.text_at("fallback"), args: try f.args("with") }))
+        }
+        if kind == "keybind" {
+            let name = f.text_at("keybind") else return none
+            return some(Contents.Keybind(name))
+        }
+        if kind == "score" {
+            if not f.has("score") {
+                return none
+            }
+            let score = try f.inner("score")
+            return some(Contents.Score(Score { name: try score.string("name"), objective: try score.string("objective") }))
+        }
+        if kind == "selector" {
+            let pattern = f.text_at("selector") else return none
+            return some(Contents.Selector(Selector { pattern: pattern, separator: try f.boxed("separator") }))
+        }
+        if kind == "nbt" {
+            let path = f.text_at("nbt") else return none
+            let source = try data_source(f) else return none
             let text = NbtText {
                 path: path,
                 interpret: try f.flag("interpret", false),
@@ -420,30 +539,10 @@ impl Contents {
                 separator: try f.boxed("separator"),
                 source: source,
             }
-            return Contents.Nbt(text)
+            return some(Contents.Nbt(text))
         }
-        if f.has("sprite") {
-            var atlas = blocks_atlas()
-            if let a = f.text_at("atlas") {
-                atlas = try Identifier.parse(a)
-            }
-            let sprite = try Identifier.parse(try f.string("sprite"))
-            return Contents.Object(ObjectText { info: ObjectInfo.Atlas(atlas, sprite), fallback: try f.boxed("fallback") })
-        }
-        if f.has("player") {
-            let given = (try f.tag("player")) ?? Tag.End
-            let profile = match given {
-                Tag.Str(name) => {
-                    var m = JavaHashMap<String, Tag>()
-                    m.insert(String("name"), Tag.Str(name.copy()))
-                    Tag.Compound(m)
-                },
-                _ => given.copy(),
-            }
-            let info = ObjectInfo.Player(profile, try f.flag("hat", true))
-            return Contents.Object(ObjectText { info: info, fallback: try f.boxed("fallback") })
-        }
-        fail String("No matching codec found")
+        let info = try object_info(f) else return none
+        return some(Contents.Object(ObjectText { info: info, fallback: try f.boxed("fallback") }))
     }
 
     // The contents' fields, as their `MAP_CODEC`s write them to JSON, in their order.
@@ -1924,6 +2023,57 @@ fn contents_string(contents: Contents) -> String {
     }
 }
 
+// `ItemStackTemplate`'s record `toString`, as `ShowItem`'s prints it (CAL-1090): its item's
+// holder, `Holder.Reference.toString`, its count, and its components' patch,
+// `DataComponentPatch.toString`, each `type=>value`, or `!type` where it's taken away, a value
+// a text component's `toString` where it's a name, else its NBT. Vanilla's patch goes in the
+// order of its types' identity hashes, which differs from run to run.
+fn template_string(item: Tag) -> String {
+    let Tag.Compound(m) = item else return item.to_snbt()
+    let id = match (if m.contains("id") { m["id"].copy() } else { Tag.End }) {
+        Tag.Str(s) => s.copy(),
+        _ => String("minecraft:air"),
+    }
+    let count = if m.contains("count") { number_string(m["count"].copy()) } else { String("1") }
+    var entries = List<String>()
+    if m.contains("components") {
+        match m["components"].copy() {
+            Tag.Compound(patch) => {
+                for (k, v) in patch {
+                    if k.starts_with("!") {
+                        entries.push(k.copy())
+                        continue
+                    }
+                    var shown = v.to_snbt()
+                    if k == "minecraft:custom_name" or k == "minecraft:item_name" {
+                        if let ok(c) = Component.from_nbt(v.copy()) {
+                            shown = java_string(c)
+                        }
+                    }
+                    entries.push("{k}=>{shown}")
+                }
+            },
+            _ => {},
+        }
+    }
+    return "ItemStackTemplate[item=Reference\{ResourceKey[minecraft:item / {id}]={id}\}, count={count}, components=\{{entries.join(", ")}\}]"
+}
+
+// `Integer.toHexString`: `v`'s 32 bits, unsigned, in lowercase hex.
+fn java_hex(v: i32) -> String {
+    let digits: [rune; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    var n = u32.wrap(v)
+    if n == 0 {
+        return String("0")
+    }
+    var out = String()
+    while n > 0 {
+        out = "{digits[usize(n % 16)]}{out}"
+        n /= 16
+    }
+    return out
+}
+
 // `toString` of a number argument, as its Java type writes it.
 fn number_string(n: Tag) -> String {
     return match n {
@@ -1971,8 +2121,11 @@ fn style_string(s: Style) -> String {
     if let hover = s.hover_event {
         let event: String = match hover {
             HoverEvent.ShowText(text) => "ShowText[value={java_string(text.value)}]",
-            HoverEvent.ShowItem(item) => "ShowItem[item={item.to_snbt()}]",
-            HoverEvent.ShowEntity(e) => "ShowEntity[entity=EntityTooltipInfo[type={e.kind.to_string()}, uuid={e.uuid.to_string()}, name={java_optional(e.name)}]]",
+            HoverEvent.ShowItem(item) => "ShowItem[item={template_string(item)}]",
+            // `EntityTooltipInfo` has no `toString` but `Object`'s, its class and its hash in
+            // hex, which starts from its entity type's identity hash, different each run, so
+            // Calcite's is its UUID's alone (CAL-1090).
+            HoverEvent.ShowEntity(e) => "ShowEntity[entity=net.minecraft.network.chat.HoverEvent$EntityTooltipInfo@{java_hex(e.uuid.java_hash())}]",
         }
         parts.push("hoverEvent={event}")
     }
