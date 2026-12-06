@@ -13358,6 +13358,19 @@ impl Network {
                     con.received += 1
                     return true
                 }
+                // What `GameProtocols.Context` decides as the packet's read, before it's decoded
+                // (CAL-1181): a creative slot from a player without infinite materials is
+                // dropped unread, `HAS_INFINITE_MATERIALS`, and a command suggestion from one
+                // who can't use command blocks is read by `CHAT_ONLY_STREAM_CODEC`, dropped
+                // unanswered where its command doesn't read as a string of at most 256 units.
+                // Each is a `SkipPacketDecoderException`: no disconnect, and not a packet the
+                // connection counts.
+                if id == ServerboundSetCreativeModeSlot.id(State.Play) and not con.player.abilities.instabuild {
+                    return true
+                }
+                if id == ServerboundCommandSuggestion.id(State.Play) and not (con.player.abilities.instabuild and con.player.level >= GAMEMASTERS) and chat_only_skips(mut r) {
+                    return true
+                }
                 let decoded = match isolate_owned(PlayBytes { reader: r, test: self.world.settings.contain_test.packet }, decode_play) {
                     ok(d) => d,
                     err(p) => return self.packet_panicked(mut con, p),
@@ -59853,7 +59866,14 @@ impl Network {
             // `redstone_wire_orientations` is only sent by the experimental redstone, where a
             // world has `redstone_experiments` on, `world.experimental_wire` (CAL-704).
             PlayIn.DebugSubscriptionRequest(r) => {
-                con.player.debug_subscriptions = r.subscriptions.copy()
+                // A set, which each view is in once (CAL-1181).
+                var views = List<i32>()
+                for s in r.subscriptions {
+                    if not views.contains(s) {
+                        views.push(s)
+                    }
+                }
+                con.player.debug_subscriptions = views
                 return true
             },
             PlayIn.TeleportToEntity(t) => {
@@ -66453,6 +66473,15 @@ impl Network {
             PlayIn.SetCreativeModeSlot(c) => {
                 if let CreativeStack.Fault(f) = self.creative_stack(c) {
                     return some(f)
+                }
+            },
+            // Each view by its ID in its registry, `ByteBufCodecs.registry`'s `byIdOrThrow`
+            // (CAL-1181).
+            PlayIn.DebugSubscriptionRequest(d) => {
+                for s in d.subscriptions {
+                    if s < 0 or s >= DEBUG_SUBSCRIPTION_COUNT {
+                        return some("Failed to decode packet 'serverbound/minecraft:debug_subscription_request': No value with id {s}")
+                    }
                 }
             },
             _ => {},
@@ -98912,6 +98941,34 @@ fn ends_configuration(p: ConfigurationIn) -> bool {
         ConfigurationIn.FinishConfiguration(_) => true,
         _ => false,
     }
+}
+
+// Whether `ServerboundCommandSuggestionPacket.CHAT_ONLY_STREAM_CODEC` drops the packet `r` holds
+// (CAL-1181): after its ID, its `VAR_INT` id and its command as `stringUtf8(256)`, any of whose
+// own `DecoderException`s it throws as a `SkipPacketDecoderException`. A VarInt that doesn't
+// read isn't one of those, and fails the packet as the usual codec does. Nothing's read.
+fn chat_only_skips(r: mut Reader) -> bool {
+    let at = r.position()
+    let skips = match chat_only_string(mut r) {
+        ok => false,
+        err(e) => e.message.starts_with("The received ") or e.message.starts_with("Not enough bytes in buffer"),
+    }
+    r.rewind(at)
+    return skips
+}
+
+// The packet's ID, its id and its command, as `CHAT_ONLY_STREAM_CODEC` reads them; a VarInt
+// that doesn't read fails as an empty message, which doesn't skip.
+fn chat_only_string(r: mut Reader) ! DecodeError {
+    for _ in 0..2 {
+        match r.varint() {
+            ok(_) => {},
+            err(_) => {
+                fail DecodeError { message: String() }
+            },
+        }
+    }
+    _ = try r.string(256)
 }
 
 // Whether vanilla's game listener hands `p` to the server thread to run as the next tick starts:
