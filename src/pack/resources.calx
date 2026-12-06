@@ -63,6 +63,9 @@ pub struct Pack {
     // A folder's `data` folders, its own and its overlays', the top one first, which a template
     // is looked for in as it's asked for (CAL-966); none for an archive's.
     data_roots: List<String> = List<String>()
+    // A folder's folders that couldn't be listed as it was opened, a layer at a time from the top
+    // (CAL-1195).
+    unlistable: List<Unlistable> = List<Unlistable>()
 }
 
 struct PackFile {
@@ -144,11 +147,12 @@ struct Gathered {
     namespaces: JavaHashSet<String>
     invalid: List<Invalid>
     lines: List<Entry>
+    unlistable: List<Unlistable>
 }
 
 impl Gathered {
     fn new() -> Gathered {
-        return Gathered { files: [], paths: [], namespaces: JavaHashSet<String>(), invalid: [], lines: [] }
+        return Gathered { files: [], paths: [], namespaces: JavaHashSet<String>(), invalid: [], lines: [], unlistable: [] }
     }
 
     // The file at `path` in `namespace`, at `at`, found through `link`, or why it's left out.
@@ -244,7 +248,11 @@ impl Pack {
             for namespace in namespaces_in(data, mut g.lines) {
                 g.namespaces.insert(namespace.copy())
                 var found = List<Found>()
-                walk(resolve(data, namespace), String(), 0, mut found)
+                var unlisted = List<Unlisted>()
+                walk(resolve(data, namespace), String(), 0, mut found, mut unlisted)
+                for u in unlisted {
+                    g.unlistable.push(Unlistable { layer: layer, namespace: namespace.copy(), relative: u.relative.copy(), error: u.error })
+                }
                 for f in found {
                     let at = g.paths.len()
                     g.add(namespace, f.relative, layer, at, f.link.copy())
@@ -256,8 +264,10 @@ impl Pack {
         for n in g.namespaces {
             namespaces.push(n.copy())
         }
+        let unlistable = g.unlistable.copy()
         var pack = finish(id, none, none, false, g, namespaces, filter, filter_lines)
         pack.data_roots = data_roots
+        pack.unlistable = unlistable
         return pack
     }
 }
@@ -336,7 +346,8 @@ pub fn folder_ids(top: String, directory: String, suffix: String, lines: mut Lis
         if link_not_walked(start) {
             continue
         }
-        walk(start, String(), 0, mut found)
+        var unlisted = List<Unlisted>()
+        walk(start, String(), 0, mut found, mut unlisted)
         for f in found {
             // Not through a link inside the folder, as `Files.find` doesn't follow one (CAL-958).
             if f.link != none {
@@ -417,7 +428,8 @@ pub fn templates_now(data: Data, lines: mut List<Entry>) -> List<Identifier> {
                     if link_not_walked(start) {
                         continue
                     }
-                    walk(start, String(), 0, mut walked)
+                    var unlisted = List<Unlisted>()
+                    walk(start, String(), 0, mut walked, mut unlisted)
                     for f in walked {
                         // Not through a link inside the folder, as `Files.find` doesn't follow
                         // one (CAL-958).
@@ -461,6 +473,22 @@ struct Found {
     link: Link? = none
 }
 
+// A folder a walk couldn't list, by its path below the folder walked, `` for that folder, and why
+// (CAL-1195).
+struct Unlisted {
+    relative: String
+    error: FsError
+}
+
+// A folder of a folder pack's namespace that couldn't be listed as it was opened: the layer and
+// the namespace it's in, its path below the namespace's folder, and why (CAL-1195).
+struct Unlistable {
+    layer: usize
+    namespace: String
+    relative: String
+    error: FsError
+}
+
 // How many links to folders a walk goes through, one inside another, past which it follows no
 // more, as a link back up would otherwise walk the same folders again and again (CAL-958).
 const LINKS_DEEP: usize = 4
@@ -470,33 +498,38 @@ const LINKS_DEEP: usize = 4
 // is followed too, up to `LINKS_DEEP` inside one another, and a link to a file taken, each file
 // found through one marked with it, the deepest, for a listing to take only where `Files.find`
 // would follow it, `reaches` (CAL-958). Every file found under `link`, where it's given, is
-// marked with it. A folder that can't be listed is passed over.
-fn walk(dir: String, relative: String, depth: usize, found: mut List<Found>) {
-    walk_through(dir, relative, depth, mut found, none, 0)
+// marked with it. A folder that can't be listed is passed over, and put in `unlisted` with why,
+// unless it isn't there or isn't a folder, which `Files.find` passes over too (CAL-1195).
+fn walk(dir: String, relative: String, depth: usize, found: mut List<Found>, unlisted: mut List<Unlisted>) {
+    walk_through(dir, relative, depth, mut found, none, 0, mut unlisted)
 }
 
-fn walk_through(dir: String, relative: String, depth: usize, found: mut List<Found>, link: Link?, crossed: usize) {
+fn walk_through(dir: String, relative: String, depth: usize, found: mut List<Found>, link: Link?, crossed: usize, unlisted: mut List<Unlisted>) {
     if depth > DEEPEST {
         return
     }
     let names = match listed(dir) {
         ok(n) => n,
-        err(_) => return,
+        err(FsError.NotFound) => return,
+        err(e) => {
+            unlisted.push(Unlisted { relative: relative.copy(), error: e })
+            return
+        },
     }
     for name in names {
         let path = resolve(dir, name)
         let below = if relative.is_empty() { name.copy() } else { "{relative}/{name}" }
         match kind(path) {
             ok(some(Kind.File)) => found.push(Found { relative: below, path: path, link: link.copy() }),
-            ok(some(Kind.Dir)) => walk_through(path, below, depth + 1, mut found, link.copy(), crossed),
+            ok(some(Kind.Dir)) => walk_through(path, below, depth + 1, mut found, link.copy(), crossed, mut unlisted),
             ok(some(Kind.Link)) => {
                 match read_link(path) {
                     ok(some(l)) => {
                         if l.junction {
-                            walk_through(path, below, depth + 1, mut found, link.copy(), crossed)
+                            walk_through(path, below, depth + 1, mut found, link.copy(), crossed, mut unlisted)
                         } else if is_dir(path) {
                             if crossed < LINKS_DEEP {
-                                walk_through(path, below.copy(), depth + 1, mut found, some(Link { path: below.copy(), file: false }), crossed + 1)
+                                walk_through(path, below.copy(), depth + 1, mut found, some(Link { path: below.copy(), file: false }), crossed + 1, mut unlisted)
                             }
                         } else if is_file(path) {
                             found.push(Found { relative: below.copy(), path: path, link: some(Link { path: below, file: true }) })
@@ -604,15 +637,15 @@ impl Resources {
     /// The files under `directory` in each namespace, in it or a folder in it, whose paths end
     /// with `suffix`, from the last pack that has each, in vanilla's order: its `listResources`.
     /// What vanilla logs listing them goes in `logs`.
-    pub fn list(self, directory: String, suffix: String, logs: mut List<Entry>) -> List<Resource> {
-        return self.list_every(directory, suffix, mut logs, false)
+    pub fn list(self, directory: String, suffix: String, logs: mut List<Entry>) -> List<Resource> ! String {
+        return try self.list_every(directory, suffix, mut logs, false)
     }
 
     // `list`, every file found through a link in a folder pack taken where `every` is, as
     // `getResource` reads a template through any link (CAL-958).
-    fn list_every(self, directory: String, suffix: String, logs: mut List<Entry>, every: bool) -> List<Resource> {
+    fn list_every(self, directory: String, suffix: String, logs: mut List<Entry>, every: bool) -> List<Resource> ! String {
         var out = List<Resource>()
-        for s in self.stacks_every(directory, suffix, mut logs, every) {
+        for s in try self.stacks_every(directory, suffix, mut logs, every) {
             let last = s.resources.len() - 1
             out.push(s.resources[last].copy())
         }
@@ -624,11 +657,11 @@ impl Resources {
     /// takes both its namespace and its path, and `.mcmeta` files, which are other files'
     /// metadata, aren't listed. A folder pack's file found through a link is listed only where
     /// the link is on the way to the directory, `reaches` (CAL-958).
-    pub fn stacks(self, directory: String, suffix: String, logs: mut List<Entry>) -> List<Stack> {
-        return self.stacks_every(directory, suffix, mut logs, false)
+    pub fn stacks(self, directory: String, suffix: String, logs: mut List<Entry>) -> List<Stack> ! String {
+        return try self.stacks_every(directory, suffix, mut logs, false)
     }
 
-    fn stacks_every(self, directory: String, suffix: String, logs: mut List<Entry>, every: bool) -> List<Stack> {
+    fn stacks_every(self, directory: String, suffix: String, logs: mut List<Entry>, every: bool) -> List<Stack> ! String {
         let prefix = "{directory}/"
         // Each namespace's manager lists its packs' files in turn, each layer from the top.
         for n in self.namespaces {
@@ -643,6 +676,23 @@ impl Resources {
                         } else {
                             logs.push(Entry.error("Invalid path in pack: {n}:{bad.path}, ignoring"))
                         }
+                    }
+                }
+                // `PathPackResources.listPath`: the folder listed, or one on the way to it, that couldn't
+                // be opened is logged each time it's listed, and nothing comes of it; one in it that
+                // couldn't be makes `Files.find`'s stream throw an `UncheckedIOException`, which
+                // nothing catches, so the load fails (CAL-1195).
+                for u in p.unlistable {
+                    if u.namespace != n or u.layer >= p.data_roots.len() {
+                        continue
+                    }
+                    let top = resolve(p.data_roots[u.layer], n)
+                    if u.relative.is_empty() or u.relative == directory or directory.starts_with("{u.relative}/") {
+                        let target = resolve(top, directory)
+                        logs.push(Entry.error("Failed to list path {target}\n{exception(u.error, target)}"))
+                    } else if u.relative.starts_with(prefix) {
+                        let below = resolve(top, u.relative)
+                        fail "java.io.UncheckedIOException: {exception(u.error, below)}"
                     }
                 }
             }
@@ -700,7 +750,12 @@ impl Resources {
         for (directory, suffix) in directories {
             if directory == "structure" {
                 live = true
-                for s in self.stacks_every(directory, suffix, mut ignored, true) {
+                // A listing that fails failed the registries' load first (CAL-1195).
+                let stacks = match self.stacks_every(directory, suffix, mut ignored, true) {
+                    ok(l) => l,
+                    err(_) => List<Stack>(),
+                }
+                for s in stacks {
                     let path = "data/{s.id.namespace}/{s.id.path}"
                     var stack = List<(usize, Place)>()
                     for r in s.resources {
@@ -713,7 +768,11 @@ impl Resources {
                     }
                 }
             }
-            for r in self.list_every(directory, suffix, mut ignored, directory == "structure") {
+            let listed_files = match self.list_every(directory, suffix, mut ignored, directory == "structure") {
+                ok(l) => l,
+                err(_) => List<Resource>(),
+            }
+            for r in listed_files {
                 let path = "data/{r.id.namespace}/{r.id.path}"
                 if let a = self.packs[r.pack].archive {
                     files.push((path, Place.Archive(a, r.file)))

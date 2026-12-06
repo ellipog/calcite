@@ -65,7 +65,11 @@ pub fn load_registries(resources: Resources, lang: own Language?, logs: mut List
         // An entry's ID is its place in the order of its file's identifier, as vanilla
         // registers them.
         let prefix_len = name.len() + 1
-        let found = resources.list(name, String(".json"), mut logs)
+        // A listing that fails fails the load, `Files.find`'s `UncheckedIOException` (CAL-1195).
+        let found = match resources.list(name, String(".json"), mut logs) {
+            ok(l) => l,
+            err(_) => return none,
+        }
         for f in found {
             let path = f.id.path[prefix_len..f.id.path.len() - 5]
             r.add(Identifier { namespace: f.id.namespace.copy(), path: path }, some(f.pack))
@@ -76,9 +80,15 @@ pub fn load_registries(resources: Resources, lang: own Language?, logs: mut List
     // The built-in registries' tags load first, as `loadTagsForExistingRegistries` loads them.
     var builtin = builtin_registries()
     for i in 0..builtin.len() {
-        _ = load_tags(resources, mut builtin[i], mut logs)
+        match load_tags(resources, mut builtin[i], mut logs) {
+            ok(_) => {},
+            err(_) => return none,
+        }
     }
-    let world = world_registries(resources, mut logs)
+    let world = match world_registries(resources, mut logs) {
+        ok(w) => w,
+        err(_) => return none,
+    }
     var registries = Registries { synced: made, builtin: builtin, world: world }
     var problems = List<Problem>()
     var refs = Refs.new()
@@ -111,11 +121,17 @@ pub fn load_registries(resources: Resources, lang: own Language?, logs: mut List
                 }
             }
         }
-        unbound.push(load_tags(resources, mut r, mut logs))
+        match load_tags(resources, mut r, mut logs) {
+            ok(u) => unbound.push(u),
+            err(_) => return none,
+        }
         registries.synced[i] = r
     }
     for w in 0..registries.world.len() {
-        unbound.push(load_tags(resources, mut registries.world[w], mut logs))
+        match load_tags(resources, mut registries.world[w], mut logs) {
+            ok(u) => unbound.push(u),
+            err(_) => return none,
+        }
     }
     // Then each is frozen, as `MappedRegistry.freeze` freezes it: an entry or a tag that was
     // named and never came is an error. A world registry's references are by its place after
@@ -148,13 +164,19 @@ pub fn load_registries(resources: Resources, lang: own Language?, logs: mut List
     // world registries; read once the others are frozen, as nothing names them, each registry,
     // entry and tag one names must be there as it's read (CAL-160, CAL-217).
     codecs.frozen = true
-    let trades = read_trades(mut codecs, registries, resources, mut problems, mut logs)
+    let trades = match read_trades(mut codecs, registries, resources, mut problems, mut logs) {
+        ok(t) => t,
+        err(_) => return none,
+    }
     if not problems.is_empty() {
         log_problems(problems, mut logs)
         return none
     }
     // Then the reloadable registries, with the others frozen and their tags bound.
-    let read = read_reloadables(mut codecs, registries, resources, mut problems, mut logs)
+    let read = match read_reloadables(mut codecs, registries, resources, mut problems, mut logs) {
+        ok(r) => r,
+        err(_) => return none,
+    }
     if not problems.is_empty() {
         log_problems(problems, mut logs)
         return none
@@ -172,8 +194,30 @@ pub fn load_registries(resources: Resources, lang: own Language?, logs: mut List
     }
     // And what the structures spawn (CAL-309).
     let cats = cats_spawn_in(registries)
-    registries.reloadable.push(read_structure_spawns(resources, cats, mut logs))
+    match read_structure_spawns(resources, cats, mut logs) {
+        ok(r) => registries.reloadable.push(r),
+        err(_) => return none,
+    }
+    if not functions_list(resources) {
+        return none
+    }
     return some(registries)
+}
+
+// Whether the functions and their tags list, as `ServerFunctionLibrary.reload` lists them with the
+// rest of the server's resources: one that fails, `Files.find`'s `UncheckedIOException`, fails
+// the load (CAL-1195). What listing them logs is logged as they're read.
+fn functions_list(resources: Resources) -> bool {
+    var ignored = List<Entry>()
+    let functions = match resources.list(String("function"), String(".mcfunction"), mut ignored) {
+        ok(_) => true,
+        err(_) => false,
+    }
+    let tags = match resources.stacks(String("tags/function"), String(".json"), mut ignored) {
+        ok(_) => true,
+        err(_) => false,
+    }
+    return functions and tags
 }
 
 /// The registries `old` with what `/reload` loads again from `resources` (D572): every
@@ -186,16 +230,31 @@ pub fn load_registries(resources: Resources, lang: own Language?, logs: mut List
 pub fn reload_registries(resources: Resources, old: Registries, lang: own Language?, logs: mut List<Entry>) -> Registries? {
     var builtin = List<Registry>()
     for r in old.builtin {
-        builtin.push(retagged(resources, r, mut logs))
+        match retagged(resources, r, mut logs) {
+            ok(t) => builtin.push(t),
+            err(_) => return none,
+        }
     }
     var synced = List<Registry>()
     for r in old.synced {
-        synced.push(retagged(resources, r, mut logs))
+        match retagged(resources, r, mut logs) {
+            ok(t) => synced.push(t),
+            err(_) => return none,
+        }
     }
-    let named = if old.world.is_empty() { world_registries(resources, mut logs) } else { old.world.copy() }
+    var named = old.world.copy()
+    if old.world.is_empty() {
+        named = match world_registries(resources, mut logs) {
+            ok(w) => w,
+            err(_) => return none,
+        }
+    }
     var world = List<Registry>()
     for r in named {
-        world.push(retagged(resources, r, mut logs))
+        match retagged(resources, r, mut logs) {
+            ok(t) => world.push(t),
+            err(_) => return none,
+        }
     }
     var registries = Registries { synced: synced, builtin: builtin, world: world }
     var codecs = Codecs.new()
@@ -206,7 +265,10 @@ pub fn reload_registries(resources: Resources, old: Registries, lang: own Langua
     _ = component_patch(mut codecs)
     codecs.frozen = true
     var problems = List<Problem>()
-    let read = read_reloadables(mut codecs, registries, resources, mut problems, mut logs)
+    let read = match read_reloadables(mut codecs, registries, resources, mut problems, mut logs) {
+        ok(r) => r,
+        err(_) => return none,
+    }
     if not problems.is_empty() {
         log_problems(problems, mut logs)
         return none
@@ -224,16 +286,19 @@ pub fn reload_registries(resources: Resources, old: Registries, lang: own Langua
             registries.reloadable.push(r.copy())
         }
     }
+    if not functions_list(resources) {
+        return none
+    }
     return some(registries)
 }
 
 // `r` with its tags loaded again from `resources`, as `loadPendingTags` loads a frozen
 // registry's: a tag that names what isn't there is logged and left out, as no placeholder's made
 // for it; and if none builds, the registry keeps those it had, as vanilla's gives no tags for it.
-fn retagged(resources: Resources, r: Registry, logs: mut List<Entry>) -> Registry {
+fn retagged(resources: Resources, r: Registry, logs: mut List<Entry>) -> Registry ! String {
     var out = r.copy()
     out.synced = false
-    _ = load_tags(resources, mut out, mut logs)
+    _ = try load_tags(resources, mut out, mut logs)
     out.synced = r.synced
     if out.tags.is_empty() {
         out.tags = r.tags.copy()
@@ -243,12 +308,12 @@ fn retagged(resources: Resources, r: Registry, logs: mut List<Entry>) -> Registr
 
 // The world registries, each with its entries, its files' names, in the order of their
 // identifiers, as each is registered once it reads, and no tags yet.
-fn world_registries(resources: Resources, logs: mut List<Entry>) -> List<Registry> {
+fn world_registries(resources: Resources, logs: mut List<Entry>) -> List<Registry> ! String {
     var world = List<Registry>()
     for name in world_names() {
         var r = Registry.new(Identifier { namespace: "minecraft", path: name.copy() }, true)
         let prefix_len = name.len() + 1
-        for f in resources.list(name, String(".json"), mut logs) {
+        for f in try resources.list(name, String(".json"), mut logs) {
             let path = f.id.path[prefix_len..f.id.path.len() - 5]
             r.add(Identifier { namespace: f.id.namespace.copy(), path: path }, some(f.pack))
         }
@@ -262,7 +327,7 @@ fn world_registries(resources: Resources, logs: mut List<Entry>) -> List<Registr
 // it's read. They're read together, in `RegistryDataLoader.RELOADABLE_REGISTRIES`' order, so an
 // entry of one can name one of another, which is checked once they're all read, as each is
 // frozen (CAL-153), the advancements among them (CAL-164); what's wrong goes in `problems`.
-fn read_reloadables(codecs: mut Codecs, registries: Registries, resources: Resources, problems: mut List<Problem>, logs: mut List<Entry>) -> List<Registry> {
+fn read_reloadables(codecs: mut Codecs, registries: Registries, resources: Resources, problems: mut List<Problem>, logs: mut List<Entry>) -> List<Registry> ! String {
     let names: List<String> = [String("loot_table"), String("predicate"), String("context_float_provider"), String("context_int_provider"), String("item_modifier"), String("slot_source"), String("advancement"), String("recipe")]
     for n in names {
         codecs.reloading.push("minecraft:{n}")
@@ -272,12 +337,12 @@ fn read_reloadables(codecs: mut Codecs, registries: Registries, resources: Resou
     var read = List<Registry>()
     var unbound = List<List<Identifier>>()
     for k in 0..names.len() {
-        var r = read_reloadable(codecs, names[k], codecs_of[k], registries, resources, mut refs, mut problems, mut logs)
+        var r = try read_reloadable(codecs, names[k], codecs_of[k], registries, resources, mut refs, mut problems, mut logs)
         // Each loads its tags once its entries are in, `TagLoader.loadTagsForRegistry` with
         // `ElementLookup.fromGetters`, which makes a placeholder for an entry a tag needs that
         // never came, as a synchronized registry's are made (CAL-497).
         r.synced = true
-        unbound.push(load_tags(resources, mut r, mut logs))
+        unbound.push(try load_tags(resources, mut r, mut logs))
         r.synced = false
         read.push(r)
     }
@@ -294,21 +359,21 @@ fn read_reloadables(codecs: mut Codecs, registries: Registries, resources: Resou
 // file's identifier, as the world registry of its name has them; each trade set's trades listed
 // by ID, a tag of them its entries in its order, so they're known without the world registries'
 // tags, which the boot cache doesn't keep.
-fn read_trades(codecs: mut Codecs, registries: Registries, resources: Resources, problems: mut List<Problem>, logs: mut List<Entry>) -> List<Registry> {
+fn read_trades(codecs: mut Codecs, registries: Registries, resources: Resources, problems: mut List<Problem>, logs: mut List<Entry>) -> List<Registry> ! String {
     var refs = Refs.new()
     let trade = villager_trade(mut codecs)
     let set = trade_set(mut codecs)
     let provider = enchantment_provider(mut codecs)
-    let trades = read_reloadable(codecs, String("villager_trade"), trade, registries, resources, mut refs, mut problems, mut logs)
-    var sets = read_reloadable(codecs, String("trade_set"), set, registries, resources, mut refs, mut problems, mut logs)
+    let trades = try read_reloadable(codecs, String("villager_trade"), trade, registries, resources, mut refs, mut problems, mut logs)
+    var sets = try read_reloadable(codecs, String("trade_set"), set, registries, resources, mut refs, mut problems, mut logs)
     if let w = registries.find_world(String("minecraft:villager_trade")) {
         for k in 0..sets.contents.len() {
             sets.contents[k] = listed_trades(sets.contents[k], registries.world[w])
         }
     }
-    let providers = read_reloadable(codecs, String("enchantment_provider"), provider, registries, resources, mut refs, mut problems, mut logs)
+    let providers = try read_reloadable(codecs, String("enchantment_provider"), provider, registries, resources, mut refs, mut problems, mut logs)
     let trial = trial_spawner_config(mut codecs)
-    let configs = read_reloadable(codecs, String("trial_spawner"), trial, registries, resources, mut refs, mut problems, mut logs)
+    let configs = try read_reloadable(codecs, String("trial_spawner"), trial, registries, resources, mut refs, mut problems, mut logs)
     return [trades, sets, providers, configs]
 }
 
@@ -321,11 +386,11 @@ fn read_trades(codecs: mut Codecs, registries: Registries, resources: Resources,
 // `{piece, spawns}` by its serialized name, `piece` whether it holds by pieces, `spawns` its
 // mobs as the codec writes them. Worldgen reads the structures and says what's wrong with them;
 // one that doesn't read here isn't in it.
-fn read_structure_spawns(resources: Resources, cats: List<String>, logs: mut List<Entry>) -> Registry {
+fn read_structure_spawns(resources: Resources, cats: List<String>, logs: mut List<Entry>) -> Registry ! String {
     var r = Registry.new(Identifier { namespace: "calcite", path: "structure_spawns" }, false)
     let name = String("worldgen/structure")
     let prefix_len = name.len() + 1
-    for f in resources.list(name, String(".json"), mut logs) {
+    for f in try resources.list(name, String(".json"), mut logs) {
         let entry = Identifier { namespace: f.id.namespace.copy(), path: f.id.path[prefix_len..f.id.path.len() - 5] }
         let ok(bytes) = resources.read(f) else continue
         let ok(json) = parse_strict(bytes) else continue
@@ -439,11 +504,11 @@ fn listed_trades(bytes: List<u8>, trades: Registry) -> List<u8> {
 // of their files' identifiers, as `RegistryDataLoader.load` registers them, the entries of the
 // reloadable registries they name in `refs`. An entry that can't be read is a problem, and isn't
 // there.
-fn read_reloadable(codecs: Codecs, name: String, codec: usize, registries: Registries, resources: Resources, refs: mut Refs, problems: mut List<Problem>, logs: mut List<Entry>) -> Registry {
+fn read_reloadable(codecs: Codecs, name: String, codec: usize, registries: Registries, resources: Resources, refs: mut Refs, problems: mut List<Problem>, logs: mut List<Entry>) -> Registry ! String {
     let id = Identifier { namespace: "minecraft", path: name.copy() }
     var r = Registry.new(id.copy(), false)
     let prefix_len = name.len() + 1
-    for f in resources.list(name, String(".json"), mut logs) {
+    for f in try resources.list(name, String(".json"), mut logs) {
         let entry = Identifier { namespace: f.id.namespace.copy(), path: f.id.path[prefix_len..f.id.path.len() - 5] }
         match read_entry(codecs, codec, resources, f, registries, mut refs) {
             ok(bytes) => {
