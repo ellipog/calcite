@@ -3007,6 +3007,11 @@ pub struct Network {
     // the command puts another there, as a `clone` over itself, what's set after goes to the one
     // it was, removed, and the new one keeps what it was given (CAL-1129).
     held_block: (usize, i32, i32, i32, i64?)? = none
+    // The level a `damage` command hurts its target in where that isn't the target's own, its
+    // source's, `hurtServer(stack.getLevel(), ...)` (CAL-1155): its damage event looked for there
+    // and so sent to none, `broadcastDamageEvent`, its blocking heard there, `onBlocked`, and its
+    // infested's silverfish let out there, `onMobHurt`.
+    hurt_in: usize? = none
     plans: List<Plan> = List<Plan>()
     source_lists: List<List<Source>> = List<List<Source>>()
     sums: List<(bool, i32)> = List<(bool, i32)>()
@@ -21835,7 +21840,8 @@ impl Network {
         }
         let pid = con.player.entity_id
         var es = self.take_entities(d)
-        if (not force and not es.list.has_room(vehicle)) or es.list.place(vehicle) == none {
+        // An ender dragon's part too, as `ride` boards one, `ridden_place` (CAL-1155).
+        if (not force and not es.list.has_room(vehicle)) or es.list.ridden_place(vehicle) == none {
             self.put_entities(d, es)
             return false
         }
@@ -21865,6 +21871,8 @@ impl Network {
         let seat = es.list.player_seat(vehicle, pid, con.player.y_rot)
         let effects = es.list.effects_on(vehicle)
         let riders = es.list.passengers_of(vehicle)
+        // Where an ender dragon's part is, which `entity_at` doesn't find (CAL-1155).
+        let part_at = if es.list.part_of(vehicle) != none { es.list.ridden_place(vehicle) } else { none }
         let said = es.list.take_said()
         let synced = es.list.take_synced()
         self.put_entities(d, es)
@@ -21879,7 +21887,7 @@ impl Network {
         // rider's teleport (CAL-530).
         self.send_level_events_with(d, mut con)
         if triggers {
-            if let at = self.entity_at(d, vehicle) {
+            if let at = part_at ?? self.entity_at(d, vehicle) {
                 self.post_by_player_at(con, "minecraft:entity_mount", at)
             }
             self.trigger_simple(mut con, "minecraft:started_riding")
@@ -24796,7 +24804,9 @@ impl Network {
             Shown.Infested(fish) => {
                 self.send_level_events(d)
                 self.put_entities(d, es)
-                self.let_out_infested(d, fish)
+                // In the level a `damage` from another hurt it in (CAL-1155).
+                let into = self.hurt_in ?? d
+                self.let_out_infested(into, fish)
                 return self.take_entities(d)
             },
             Shown.Reinforce(t) => {
@@ -35234,7 +35244,9 @@ impl Network {
             if h.angry and all.trackers.contains(target) {
                 self.send_to_seen(all.trackers[target].seen_by.copy(), encode_play(ClientboundEntityEvent { entity_id: target, event: 13i8 }))
             }
-            if h.full and all.trackers.contains(target) {
+            // None where a `damage` from another level hurt it, `broadcastDamageEvent` finding it
+            // nowhere there (CAL-1155).
+            if h.full and self.hurt_in == none and all.trackers.contains(target) {
                 let seen = all.trackers[target].seen_by.copy()
                 // `sourcePositionRaw`: the place the damage was made with, where it was (CAL-165).
                 let at: Point? = if source.raw { match source.at { some((x, y, z)) => some(Point { x: x, y: y, z: z }), none => none } } else { none }
@@ -42094,8 +42106,8 @@ impl Network {
     // read after it with theirs, `loadEntityRecursive`, and put at x, y, z as it looks, `snapTo`,
     // riding what it rides; then all added where none of their UUIDs is loaded in the level,
     // `tryAddFreshEntityWithPassengers`, it first, then the rest in turn, else
-    // `commands.summon.failed.uuid`, and the source told. A passenger Calcite keeps but doesn't
-    // run isn't summoned, reported.
+    // `commands.summon.failed.uuid`, and the source told. A passenger only kept, which comes before
+    // the item codecs or the living facts are ready, isn't summoned, reported (CAL-1155).
     fn summon_riding(mut self, source: Source, d: usize, root: own ReadEntity, shown: own Component, riders: List<Tag>, x: f64, y: f64, z: f64, quiet: bool) -> i32 ! Failure {
         let root_id = read_id(root) ?? 0
         var group = List<(ReadEntity, usize?)>()
@@ -79437,13 +79449,9 @@ impl Network {
         var on = false
         match rider {
             Picked.Player(slot) => {
-                // A player onto an ender dragon's part (CAL-896).
-                let es = self.take_entities(vd)
-                let part = es.list.part_of(vid) != none
-                self.put_entities(vd, es)
-                if part {
-                    self.levels[vd].unimplemented(String("A player riding an ender dragon's part, /ride's"))
-                }
+                // A player onto an ender dragon's part too, whose client has it as its dragon
+                // made it, its ID the dragon's and 1 more for each before it, so it's told what
+                // rides it as for any vehicle (CAL-896, CAL-1155).
                 if let held = self.connections[slot].take() {
                     var con = held
                     let who = player_id(con)
@@ -79495,7 +79503,8 @@ impl Network {
     // where it wasn't hurt, `commands.damage.invulnerable`, what it dropped made first (CAL-692).
     // It gives 1. An ender dragon's hurt through its body, `EnderDragon.hurtServer`; an armor
     // stand and an end crystal as what's shot hurts them (CAL-498); another entity that isn't
-    // living as `damage_unliving` hurts it.
+    // living as `damage_unliving` hurts it. A living target is hurt in the source's level,
+    // `hurtServer(stack.getLevel(), ...)`, `hurt_in` where that isn't its own (CAL-1155).
     fn damage_command(mut self, source: Source, target: own Selector, amount: f32, kind: own Identifier?, from: own DamageFrom) -> i32 ! Failure {
         let found = try self.entities_picked(source, target)
         if found.is_empty() {
@@ -79591,6 +79600,9 @@ impl Network {
         // crystal or armor stand the hurt removed, where Calcite's would no longer find it.
         let name = self.picked_name(victim)
         var hurt = false
+        // Hurt in the source's level, `hurtServer(stack.getLevel(), ...)`, which where it isn't
+        // the target's sends no damage event and lets infested's silverfish out there (CAL-1155).
+        self.hurt_in = if source.dim != td { some(source.dim) } else { none }
         match victim {
             Picked.Player(slot) => {
                 var taken: Connection? = none
@@ -79677,6 +79689,7 @@ impl Network {
                 }
             },
         }
+        self.hurt_in = none
         // What the hurt dropped, a broken boat's or minecart's item, made and seen now, before
         // the source is told, as `spawnAtLocation` adds it, `addFreshEntity` (CAL-692).
         self.make_drops(td)
@@ -81748,10 +81761,11 @@ impl Network {
     // its type's ID, as `entity_from` reads one from a chunk, else `commands.summon.failed`; put at
     // x, y, z turned as it was, `snapTo`; added where its UUID isn't loaded in the level,
     // `tryAddFreshEntityWithPassengers`, else `commands.summon.failed.uuid`; then the source told
-    // its name, an item's its stack's, `ItemEntity.getName`, and the operators. What Calcite
-    // keeps but doesn't run it can't summon yet. An item whose stack is nothing, which vanilla
-    // discards as it's read, `discarded_item`, is said to be summoned all the same, named as air,
-    // while `addEntity` logs that it can't add it (CAL-530).
+    // its name, an item's its stack's, `ItemEntity.getName`, and the operators. Every type
+    // that's summoned is read; one only kept, `ReadEntity.Kept`, comes before the item codecs or
+    // the living facts are ready, and isn't summoned (CAL-1155). An item whose stack is nothing,
+    // which vanilla discards as it's read, `discarded_item`, is said to be summoned all the same,
+    // named as air, while `addEntity` logs that it can't add it (CAL-530).
     fn summon_other(mut self, source: Source, d: usize, name: String, tag: own JavaHashMap<String, Tag>, riders: List<Tag>, x: f64, y: f64, z: f64, quiet: bool) -> i32 ! Failure {
         var lines = List<Entry>()
         self.discarded_item = none
@@ -82216,9 +82230,15 @@ impl Network {
                     fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
                 }
                 let target = found[0]
-                let pose = self.picked_pose(target) else fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
+                var pose = self.picked_pose(target) else fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
                 let first_name = self.picked_name(victims[0])
                 for victim in victims {
+                    // Where it is and how it's turned read again for each, `destination.getX()`
+                    // and the rest in the loop, so one riding a victim moved by its teleport sends
+                    // the next where it is now (CAL-1155).
+                    if let now = self.picked_pose(target) {
+                        pose = now
+                    }
                     match victim {
                         Picked.Player(slot) => try self.perform_teleport(slot, pose.dim, pose.x, pose.y, pose.z, 0, pose.y_rot, pose.x_rot, none, source.eyes, true),
                         Picked.Entity(ed, id) => try self.entity_teleport(ed, id, pose.dim, pose.x, pose.y, pose.z, 0, pose.y_rot, pose.x_rot, none, source.eyes),
@@ -87896,7 +87916,8 @@ impl Network {
             }
             if blocked and blocking != none {
                 self.blocked_sound(mut con, blocking ?? Tag.End)
-            } else {
+            } else if self.hurt_in == none {
+                // None where a `damage` from another level hurt them (CAL-1155).
                 self.send_seen_and_self(mut con, encode_play(ClientboundDamageEvent { entity_id: me, source_type: kind, source_cause: source.cause + 1, source_direct: source.direct + 1, source_position: at }))
             }
             if not lf.damage.is(kind, NO_IMPACT) and (not blocked or damage > 0.0f32) {
@@ -87934,7 +87955,8 @@ impl Network {
             let height = f32.nearest(f64(scaled_pose_size(con.player.entity_data.number(POSE_ID), con.player.scale).1))
             let fish = infested_silverfish(mut random, con.player.x, con.player.y, con.player.z, height, con.player.x_rot, con.player.y_rot)
             con.player.random = some(random)
-            self.let_out_infested(d, fish)
+            let into = self.hurt_in ?? d
+            self.let_out_infested(into, fish)
         }
         // `ENTITY_HURT_PLAYER`, then the `PLAYER_HURT_ENTITY` of the player who caused it, as
         // `hurtServer` ends (CAL-164), whether it was blocked with them, and what was blocked,
@@ -94717,13 +94739,14 @@ impl Network {
 
     // `BlocksAttacks.onBlocked` for the player of the blocking `blocks` (CAL-214): its
     // `block_sound` heard from them, 1 loud, at a pitch from 0.8 to 1.2 drawn from the level's
-    // random, sent as its holder's written, `play_holder_as` (CAL-1068).
+    // random, sent as its holder's written, `play_holder_as` (CAL-1068); in the level a `damage`
+    // from another hurts them in, `hurt_in`, where they are, by its random (CAL-1155).
     fn blocked_sound(mut self, con: mut Connection, blocking: Tag) {
         let Tag.Compound(c) = blocking else return
         if not c.contains("block_sound") {
             return
         }
-        let d = con.player.dim
+        let d = self.hurt_in ?? con.player.dim
         let pitch = 0.8f32 + self.levels[d].next_float() * 0.4f32
         self.play_holder_as(d, c["block_sound"].copy(), con.player.x, con.player.y, con.player.z, PLAYERS_SOURCE, 1.0f32, pitch, -1)
         self.send_level_events_with(d, mut con)
