@@ -413,9 +413,12 @@ pub interface MobLight {
     }
 
     /// The chest at the block as a copper golem sees it, `ChestAt` (CAL-317); none where there's
-    /// no chest's block entity there, or the level can't tell.
-    fn chest_at(self, x: i32, y: i32, z: i32) -> ChestAt? {
+    /// no chest's block entity there, or the level can't tell. Its halves are those of `picked`,
+    /// the state it was as the golem picked it, `TransportItemTarget.state`, where it's given
+    /// (CAL-1129), else of its state now.
+    fn chest_at(self, x: i32, y: i32, z: i32, picked: u32?) -> ChestAt? {
         _ = x + y + z
+        _ = picked
         return none
     }
 
@@ -1860,6 +1863,10 @@ pub struct Mob {
     /// `LivingEntity.tick` skipped `aiStep` and it pushes nothing (CAL-823).
     pub gone_before_ai: bool = false
     pub near: List<Near> = List<Near>()
+    /// What a piglin avoids, by ID, and its kind, as it was last found near it, which `wasHurtBy`
+    /// and `wantsToStopFleeing` read of the entity its memory holds, gone from its level or not,
+    /// as a hoglin that's become a zoglin (CAL-1129).
+    pub avoided: (i32, i32)? = none
     /// A villager's (CAL-160): the seed its gates' randoms are seeded from, its own random's,
     /// which its brain's made again with; the level's points of interest, as its level lends
     /// them for its tick; whether there are items its item sensor would look over; and the
@@ -11210,7 +11217,7 @@ impl Mob {
     // `TransportItemsBetweenContainers.tick` at `speed` (CAL-317): its target made sure of,
     // `updateInvalidTarget`; with none, `stop`; with one it didn't just pick, queuing while another
     // has it open, then travelling to it, then at it, each in turn in the one tick.
-    fn transport_tick<B: CollisionBlocks + MobLight + NavLevel>(mut self, brain: mut Brain, speed: f32, keep: mut Keep, now: i64, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32, sounds: mut List<EntitySound>) {
+    fn transport_tick<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, brain: mut Brain, speed: f32, keep: mut Keep, now: i64, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, min_y: i32, sounds: mut List<EntitySound>) {
         // Its tick gone on with where it stopped for its level to roll the chest's loot
         // (CAL-431): what it'll do there found and the rest of its tick there, or its items
         // taken or put and travelling again.
@@ -11218,13 +11225,12 @@ impl Mob {
         if rolling != 0 {
             keep.transport_rolling = 0
             let rolled = keep.transport_target else return
-            let (at_chest, _) = rolled
             if rolling == 1 {
-                keep.transport_doing = some(self.transport_doing(blocks, at_chest))
+                keep.transport_doing = some(self.transport_doing(blocks, rolled))
                 keep.transport_state = TRANSPORT_INTERACTING
-                self.transport_interacting(mut brain, mut keep, f, m, blocks, at_chest, mut sounds)
+                self.transport_interacting(mut brain, mut keep, f, m, blocks, items, rolled, mut sounds)
             } else {
-                self.transport_deal(mut brain, mut keep, blocks, at_chest)
+                self.transport_deal(mut brain, mut keep, blocks, items, rolled, mut sounds)
                 self.transport_travels(mut keep)
             }
             return
@@ -11238,7 +11244,7 @@ impl Mob {
             return
         }
         let (pos, _) = target
-        if keep.transport_state == TRANSPORT_QUEUING and not Mob.transport_queued(blocks, pos) {
+        if keep.transport_state == TRANSPORT_QUEUING and not Mob.transport_queued(blocks, target) {
             // `resumeTravelling`.
             keep.transport_state = TRANSPORT_TRAVELLING
             Mob.transport_walk(mut brain, pos, speed)
@@ -11248,31 +11254,32 @@ impl Mob {
             // within reach, at it, what it'll do there found, `startOnReachedTargetInteraction`;
             // else walking to it.
             let at = self.transport_middle(self.living.body.x, self.living.body.y, self.living.body.z)
-            if self.transport_within(3.0, f, m, blocks, pos, at) and Mob.transport_queued(blocks, pos) {
+            if self.transport_within(3.0, f, m, target, at) and Mob.transport_queued(blocks, target) {
                 self.transport_halt()
                 keep.transport_state = TRANSPORT_QUEUING
-            } else if self.transport_within(self.transport_reach(), f, m, blocks, pos, at) {
-                if self.transport_rolls(mut keep, blocks, pos, 1, false, sounds.len()) {
+            } else if self.transport_within(self.transport_reach(), f, m, target, at) {
+                if self.transport_rolls(mut keep, blocks, target, 1, false, sounds.len()) {
                     return
                 }
-                keep.transport_doing = some(self.transport_doing(blocks, pos))
+                keep.transport_doing = some(self.transport_doing(blocks, target))
                 keep.transport_state = TRANSPORT_INTERACTING
             } else {
                 Mob.transport_walk(mut brain, pos, speed)
             }
         }
         if keep.transport_state == TRANSPORT_INTERACTING {
-            self.transport_interacting(mut brain, mut keep, f, m, blocks, pos, mut sounds)
+            self.transport_interacting(mut brain, mut keep, f, m, blocks, items, target, mut sounds)
         }
     }
 
     // `onReachedTarget` at the chest at `pos` (CAL-317): past 2 of it, travelling again; else a
     // tick more there, it looked at, stopped in place, and what it does there done,
     // `onTargetInteraction`; at its 60th, its items taken or put, and travelling again.
-    fn transport_interacting<B: CollisionBlocks + MobLight + NavLevel>(mut self, brain: mut Brain, keep: mut Keep, f: Facts, m: MovementStates, blocks: B, pos: (i32, i32, i32), sounds: mut List<EntitySound>) {
+    fn transport_interacting<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, brain: mut Brain, keep: mut Keep, f: Facts, m: MovementStates, blocks: B, items: W, target: ((i32, i32, i32), u32), sounds: mut List<EntitySound>) {
+        let (pos, _) = target
         let (x, y, z) = pos
         let at = self.transport_middle(self.living.body.x, self.living.body.y, self.living.body.z)
-        if not self.transport_within(2.0, f, m, blocks, pos, at) {
+        if not self.transport_within(2.0, f, m, target, at) {
             self.transport_travels(mut keep)
             return
         }
@@ -11283,10 +11290,10 @@ impl Mob {
             self.copper_at_chest(doing, pos, keep.transport_ticks, mut sounds)
         }
         if keep.transport_ticks >= 60 {
-            if self.transport_rolls(mut keep, blocks, pos, 2, true, sounds.len()) {
+            if self.transport_rolls(mut keep, blocks, target, 2, true, sounds.len()) {
                 return
             }
-            self.transport_deal(mut brain, mut keep, blocks, pos)
+            self.transport_deal(mut brain, mut keep, blocks, items, target, mut sounds)
             self.transport_travels(mut keep)
         }
     }
@@ -11296,9 +11303,10 @@ impl Mob {
     // `ChestLoot`, as its brain's tick stops for it there, and its tick goes on from there,
     // `moment` 1 as it reaches the chest, 2 at its 60th tick, where it puts all it holds,
     // `addItemsToContainer`, reading every slot, `all`.
-    fn transport_rolls<B: MobLight>(mut self, keep: mut Keep, blocks: B, pos: (i32, i32, i32), moment: i32, all: bool, after: usize) -> bool {
+    fn transport_rolls<B: MobLight>(mut self, keep: mut Keep, blocks: B, target: ((i32, i32, i32), u32), moment: i32, all: bool, after: usize) -> bool {
+        let (pos, state) = target
         let (x, y, z) = pos
-        let c = blocks.chest_at(x, y, z) else return false
+        let c = blocks.chest_at(x, y, z, some(state)) else return false
         if not c.loot {
             return false
         }
@@ -11325,7 +11333,7 @@ impl Mob {
             self.transport_travels(mut keep)
             let (pos, _) = found
             let (fx, fy, fz) = pos
-            keep.transport_made = if let c = blocks.chest_at(fx, fy, fz) { c.made } else { 0 }
+            keep.transport_made = if let c = blocks.chest_at(fx, fy, fz, none) { c.made } else { 0 }
             self.transport_visited(mut brain, mut keep, pos)
         } else {
             self.transport_cool(mut brain, mut keep)
@@ -11346,14 +11354,14 @@ impl Mob {
         if not self.transport_wanted(f, state) {
             return false
         }
-        let c = blocks.chest_at(x, y, z) else return false
+        let c = blocks.chest_at(x, y, z, some(state)) else return false
         if c.made != keep.transport_made or c.blocked {
             return false
         }
         if keep.transport_state != TRANSPORT_TRAVELLING {
             return true
         }
-        if self.transport_path_ok(lf, f, m, blocks, mut cache, min_y, pos) {
+        if self.transport_path_ok(lf, f, m, blocks, mut cache, min_y, target) {
             return true
         }
         self.transport_unreachable(mut brain, pos)
@@ -11364,7 +11372,8 @@ impl Mob {
     // `createPath(pos, 0)`; from that path's end, or where it is where it has none or that has no
     // nodes, `getPositionToReachTargetFrom`, its middle up; good where it has no path yet and
     // isn't in reach from there, or is in reach and sees a side of it, `canSeeAnyTargetSide`.
-    fn transport_path_ok<B: CollisionBlocks + MobLight + NavLevel>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32, pos: (i32, i32, i32)) -> bool {
+    fn transport_path_ok<B: CollisionBlocks + MobLight + NavLevel>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32, target: ((i32, i32, i32), u32)) -> bool {
+        let (pos, _) = target
         let (x, y, z) = pos
         var path = self.navigation.path.copy()
         if path == none {
@@ -11381,7 +11390,7 @@ impl Mob {
         }
         let (fx, fy, fz) = from
         let at = self.transport_middle(fx, fy, fz)
-        let reach = self.transport_within(self.transport_reach(), f, m, blocks, pos, at)
+        let reach = self.transport_within(self.transport_reach(), f, m, target, at)
         if path == none and not reach {
             return true
         }
@@ -11417,10 +11426,12 @@ impl Mob {
     }
 
     // `isWithinTargetDistance` (CAL-317): its box moved to `at`, its middle, `AABB.ofSize`, meeting
-    // the bounds of the chest's collision shape grown by `distance` across and 0.5 up and down.
-    fn transport_within<B: CollisionBlocks>(self, distance: f64, f: Facts, m: MovementStates, blocks: B, pos: (i32, i32, i32), at: (f64, f64, f64)) -> bool {
+    // the bounds of the chest's collision shape grown by `distance` across and 0.5 up and down,
+    // the shape of its state as it was picked, `target.state`, a single chest's though another's
+    // been put beside it since (CAL-1129).
+    fn transport_within(self, distance: f64, f: Facts, m: MovementStates, target: ((i32, i32, i32), u32), at: (f64, f64, f64)) -> bool {
+        let (pos, state) = target
         let (x, y, z) = pos
-        let state = state_at(blocks, x, y, z)
         let boxes = m.state_boxes(f, state, x, y, z, Mover { y: self.living.body.y, fall: 0.0 })
         if boxes.is_empty() {
             return false
@@ -11449,10 +11460,11 @@ impl Mob {
     }
 
     // `isAnotherMobInteractingWithTarget` (CAL-317): another has either half of the chest open,
-    // `getEntitiesWithContainerOpen`, `shouldQueueForTarget`.
-    fn transport_queued<B: MobLight>(blocks: B, pos: (i32, i32, i32)) -> bool {
-        let (x, y, z) = pos
-        let c = blocks.chest_at(x, y, z) else return false
+    // `getEntitiesWithContainerOpen`, `shouldQueueForTarget`, its halves as its state was as it
+    // was picked, `getConnectedTargets` (CAL-1129).
+    fn transport_queued<B: MobLight>(blocks: B, target: ((i32, i32, i32), u32)) -> bool {
+        let ((x, y, z), state) = target
+        let c = blocks.chest_at(x, y, z, some(state)) else return false
         for n in c.users {
             if n > 0 {
                 return true
@@ -11484,9 +11496,9 @@ impl Mob {
     // What it does at the chest, `doReachedTargetInteraction`'s choice (CAL-317): with nothing in
     // its hand, taking where the chest holds anything, `matchesGettingItemsRequirement`; else
     // putting where it holds nothing or the same item, `matchesLeavingItemsRequirement`.
-    fn transport_doing<B: MobLight>(self, blocks: B, pos: (i32, i32, i32)) -> i32 {
-        let (x, y, z) = pos
-        let c = blocks.chest_at(x, y, z) else return if self.living.equipment[0] == none { CONTAINER_PICKUP_NO_ITEM } else { CONTAINER_PLACE_NO_ITEM }
+    fn transport_doing<B: MobLight>(self, blocks: B, target: ((i32, i32, i32), u32)) -> i32 {
+        let ((x, y, z), state) = target
+        let c = blocks.chest_at(x, y, z, some(state)) else return if self.living.equipment[0] == none { CONTAINER_PICKUP_NO_ITEM } else { CONTAINER_PLACE_NO_ITEM }
         if self.living.equipment[0] == none {
             return if chest_empty(c.items) { CONTAINER_PICKUP_NO_ITEM } else { CONTAINER_PICKUP_ITEM }
         }
@@ -11513,43 +11525,52 @@ impl Mob {
     // `setGuaranteedDrop`, and what it's visited forgotten; or putting, `putDownItem`, into the
     // first empty slot, or onto each stack of it with room, `addItemsToContainer`, all of it and
     // what it's visited forgotten, or the rest held and the chest let go; else let go. Its level
-    // keeps what the chest holds then, and tells the comparators by it, `setChanged`.
-    fn transport_deal<B: MobLight>(mut self, brain: mut Brain, keep: mut Keep, blocks: B, pos: (i32, i32, i32)) {
+    // keeps what the chest holds then, and tells the comparators by it, `setChanged`. Its hand
+    // set, `setItemSlot`, is heard as `onEquipItem` hears it (CAL-1129): what it took, `EQUIP`
+    // where it's equippable, else `UNEQUIP`; its hand emptied into an empty slot, `UNEQUIP`; but
+    // nothing where it keeps what's left, the same stack, nor where the last of it went onto
+    // stacks there, as its stack, emptied, is then the same as an empty one.
+    fn transport_deal<B: MobLight, W: Wearing>(mut self, brain: mut Brain, keep: mut Keep, blocks: B, items: W, target: ((i32, i32, i32), u32), sounds: mut List<EntitySound>) {
+        let (pos, state) = target
         let (x, y, z) = pos
-        let c = blocks.chest_at(x, y, z) else {
+        let c = blocks.chest_at(x, y, z, some(state)) else {
             self.transport_let_go(mut brain, mut keep)
             return
         }
-        var items = c.items.copy()
+        var slots = c.items.copy()
         if self.living.equipment[0] == none {
-            if chest_empty(items) {
+            if chest_empty(slots) {
                 self.transport_let_go(mut brain, mut keep)
                 return
             }
-            for i in 0..items.len() {
-                let stack = items[i].copy() else continue
+            for i in 0..slots.len() {
+                let stack = slots[i].copy() else continue
                 let count = count_of(some(stack.copy()))
                 let n = if count < 16 { count } else { 16 }
-                items[i] = stack_counted(stack.copy(), count - n)
-                self.living.equipment[0] = stack_counted(stack, n)
+                slots[i] = stack_counted(stack.copy(), count - n)
+                let took = stack_counted(stack, n)
+                self.living.equipment[0] = took.copy()
+                self.equip_heard(items, 0, none, took, mut sounds)
                 break
             }
             self.guaranteed_drop(0)
-            self.living.show(Shown.ChestItems((pos, items)), 0)
+            self.living.show(Shown.ChestItems((pos, c.parts.copy(), slots)), 0)
             self.transport_found(mut brain, mut keep)
             return
         }
-        if not self.transport_fits(items) {
+        if not self.transport_fits(slots) {
             self.transport_let_go(mut brain, mut keep)
             return
         }
         let held = self.living.equipment[0].copy() else return
         var left = count_of(some(held.copy()))
         var done = false
-        for i in 0..items.len() {
-            let there = items[i].copy() else {
-                items[i] = stack_counted(held.copy(), left)
+        var into_empty = false
+        for i in 0..slots.len() {
+            let there = slots[i].copy() else {
+                slots[i] = stack_counted(held.copy(), left)
                 done = true
+                into_empty = true
                 break
             }
             let has = count_of(some(there.copy()))
@@ -11557,7 +11578,7 @@ impl Mob {
             if same_components(some(there.copy()), some(held.copy())) and has < most {
                 let room = most - has
                 let added = if room < left { room } else { left }
-                items[i] = stack_counted(there, has + added)
+                slots[i] = stack_counted(there, has + added)
                 left = left - room
                 if left <= 0 {
                     done = true
@@ -11565,8 +11586,11 @@ impl Mob {
                 }
             }
         }
-        self.living.equipment[0] = if done { none } else { stack_counted(held, left) }
-        self.living.show(Shown.ChestItems((pos, items)), 0)
+        self.living.show(Shown.ChestItems((pos, c.parts.copy(), slots)), 0)
+        self.living.equipment[0] = if done { none } else { stack_counted(held.copy(), left) }
+        if into_empty {
+            self.equip_heard(items, 0, some(held), none, mut sounds)
+        }
         if done {
             self.transport_found(mut brain, mut keep)
         } else {
@@ -11597,7 +11621,7 @@ impl Mob {
             if not (x >= bx - h and x < bx + 1 + h and y >= by - v and y < by + 1 + v and z >= bz - h and z < bz + 1 + h) {
                 continue
             }
-            let c = blocks.chest_at(x, y, z) else continue
+            let c = blocks.chest_at(x, y, z, none) else continue
             if not c.opens or not self.transport_wanted(f, c.state) or c.locked {
                 continue
             }
@@ -13043,7 +13067,7 @@ impl Mob {
         }
         for k in tick_from..running.len() {
             let i = running[k]
-            self.tick_or_stop(mut brain, mut runs[i].deed, now, mut random, lf, f, m, blocks, mut cache, min_y, mut sounds)
+            self.tick_or_stop(mut brain, mut runs[i].deed, now, mut random, lf, f, m, blocks, items, mut cache, min_y, mut sounds)
             self.wake_if_due(mut brain, f, m, blocks, now, sounds)
             if self.stop_due {
                 // A behavior's tick broke a block, which its level breaks then and there, its
@@ -14561,15 +14585,22 @@ impl Mob {
                 // `wantsToStopRiding`: a grown one, dead, either of them hurt recently, `HURT_BY`,
                 // or a piglin riding nothing; else it gets off, `stopRiding`, which its level does
                 // then and there, its brain stopped till it has, and it's forgotten.
+                // `wantsToStopRiding` holds only of a `Mob`, never of an armor stand or a
+                // mannequin, and what it rides that isn't living, a boat or a minecart, isn't
+                // among those near it, alive and as near as its rider, so it stays in it
+                // (CAL-1129).
                 let current = self.living.body.vehicle
                 let to_ride = brain.entity(MEMORY_RIDE_TARGET)
                 let vehicle = if let c = current { c } else if let t = to_ride { t } else { return false }
                 if let n = self.near_of(vehicle) {
                     let valid = n.alive and self.distance_sqr_to(n.x, n.y, n.z) < f64(most * most)
-                    let stop = not n.baby or not n.alive or brain.has(MEMORY_HURT_BY) or n.hurt_by or (n.species == PIGLIN and not n.passenger)
+                    let mob = n.species != OTHER and n.species != PLAYER and n.species != MANNEQUIN
+                    let stop = mob and (not n.baby or not n.alive or brain.has(MEMORY_HURT_BY) or n.hurt_by or (n.species == PIGLIN and not n.passenger))
                     if valid and not stop {
                         return false
                     }
+                } else if current != none {
+                    return false
                 }
                 if current != none {
                     self.living.show(Shown.Dismount(vehicle), sounds.len())
@@ -16992,12 +17023,12 @@ impl Mob {
     // `tickOrStop` of the running behavior `d`: a gate's running behaviors each, then stopped
     // where none runs; a one-shot stopped; `DoNothing` stopped once its time's out; any other
     // ticked while it isn't timed out and can go on, `canStillUse`, else stopped, `doStop`.
-    fn tick_or_stop<B: CollisionBlocks + MobLight + NavLevel>(mut self, brain: mut Brain, d: mut Deed, now: i64, random: mut TapedRandom, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32, sounds: mut List<EntitySound>) {
+    fn tick_or_stop<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, brain: mut Brain, d: mut Deed, now: i64, random: mut TapedRandom, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, min_y: i32, sounds: mut List<EntitySound>) {
         if let Behavior.Gate(_) = d.kind {
             var g = d.gate.take() else return
             for i in 0..g.entries.len() {
                 if g.entries[i].deed.running {
-                    self.tick_or_stop(mut brain, mut g.entries[i].deed, now, mut random, lf, f, m, blocks, mut cache, min_y, mut sounds)
+                    self.tick_or_stop(mut brain, mut g.entries[i].deed, now, mut random, lf, f, m, blocks, items, mut cache, min_y, mut sounds)
                 }
             }
             if not g.any_running() {
@@ -17031,7 +17062,7 @@ impl Mob {
             }
         }
         if live {
-            self.tick_behavior(mut brain, kind, mut d.keep, now, mut random, lf, f, m, blocks, mut cache, min_y, mut sounds)
+            self.tick_behavior(mut brain, kind, mut d.keep, now, mut random, lf, f, m, blocks, items, mut cache, min_y, mut sounds)
         } else {
             if let Behavior.LongJump(_) = kind {
                 // `LongJumpToRandomPos.canStillUse`'s as it fails, not mid jump: half of 600 to
@@ -17187,10 +17218,10 @@ impl Mob {
     }
 
     // What the running behavior of the kind `kind` does each tick, `tick`.
-    fn tick_behavior<B: CollisionBlocks + MobLight + NavLevel>(mut self, brain: mut Brain, kind: Behavior, keep: mut Keep, now: i64, random: mut TapedRandom, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32, sounds: mut List<EntitySound>) {
+    fn tick_behavior<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, brain: mut Brain, kind: Behavior, keep: mut Keep, now: i64, random: mut TapedRandom, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, min_y: i32, sounds: mut List<EntitySound>) {
         match kind {
             Behavior.CrossbowAttack(_) => self.crossbow_tick(lf, blocks, mut brain, mut keep, mut random, mut sounds),
-            Behavior.TransportItems(speed) => self.transport_tick(mut brain, speed, mut keep, now, lf, f, m, blocks, mut cache, min_y, mut sounds),
+            Behavior.TransportItems(speed) => self.transport_tick(mut brain, speed, mut keep, now, lf, f, m, blocks, items, mut cache, min_y, mut sounds),
             Behavior.ChargeAttack(_) => {
                 // `ChargeAttack.tick` (CAL-316): turned to its target's eyes at once, `lookAt`,
                 // moving at its charge's motion; the first living entity its box meets that it
@@ -19662,10 +19693,13 @@ impl Mob {
             }
             if self.species == PIGLIN {
                 // `Piglin.finishConversion`, before `AbstractPiglin`'s: what it admires in its off
-                // hand dropped, `cancelAdmiring`, then all its inventory, `spawnAtLocation`.
+                // hand dropped, `cancelAdmiring`, and its hand emptied, `setItemInHand`, whose
+                // `onEquipItem` posts `UNEQUIP` (CAL-1129); then all its inventory,
+                // `spawnAtLocation`.
                 if self.brain_has(MEMORY_ADMIRING_ITEM) {
                     if let held = self.living.equipment[1].take() {
                         self.spill_here(held, sounds.len())
+                        self.living.post(String("minecraft:unequip"), none, sounds.len())
                     }
                 }
                 for s in self.stacks() {
@@ -19848,13 +19882,13 @@ impl Mob {
             brain.set_for(MEMORY_ADMIRING_DISABLED, Memo.Flag(true), 400)
         }
         if let id = brain.entity(MEMORY_AVOID_TARGET) {
-            let kind = match self.near_of(id) { some(n) => n.species, none => i32.MIN }
-            if kind != attacker.species {
+            if self.avoided_kind(id) != some(attacker.species) {
                 brain.erase(MEMORY_AVOID_TARGET)
             }
         }
         if self.baby() {
             brain.set_for(MEMORY_AVOID_TARGET, Memo.Entity(attacker.id), 100)
+            self.avoided = some((attacker.id, attacker.species))
             let attackable = self.attackable_unseen(brain, attacker)
             let told = brain.entities(MEMORY_NEARBY_ADULT_PIGLINS)
             self.brain = some(brain)
@@ -19862,6 +19896,7 @@ impl Mob {
         }
         if attacker.species == HOGLIN and hoglins_outnumber(brain) {
             avoid_for_a_while(mut brain, attacker.id, mut random)
+            self.avoided = some((attacker.id, attacker.species))
             let seen = brain.entities(MEMORY_NEAREST_VISIBLE_ADULT_PIGLINS)
             self.brain = some(brain)
             return (List<i32>(), false, seen)
@@ -20060,13 +20095,15 @@ impl Mob {
         }
     }
 
-    // `PiglinAi.stopHoldingOffHandItem`, `bartering` or not (CAL-200): its off hand emptied; grown,
-    // a gold ingot bartered where `bartering`, else lost, and what else equipped where it may be,
-    // else put in its inventory; a baby equips it where it may, else gives up what it holds in its
-    // main hand, to its inventory where it loves that, else thrown, and holds it there. What's to
-    // be thrown, whether it's the barter's, and what a baby holds in its main hand after.
+    // `PiglinAi.stopHoldingOffHandItem`, `bartering` or not (CAL-200): its off hand emptied,
+    // `setItemInHand`, whose `onEquipItem` posts `UNEQUIP` (CAL-1129); grown, a gold ingot
+    // bartered where `bartering`, else lost, and what else equipped where it may be, else put in
+    // its inventory; a baby equips it where it may, else gives up what it holds in its main hand,
+    // to its inventory where it loves that, else thrown, and holds it there. What's to be thrown,
+    // whether it's the barter's, and what a baby holds in its main hand after.
     fn give_up_off_hand<W: Wearing>(mut self, bartering: bool, lf: LivingFacts, f: Facts, items: W, sounds: mut List<EntitySound>) -> (List<Tag>, bool, Tag?) {
         let stack = self.living.equipment[1].take() else return (List<Tag>(), false, none)
+        self.equip_heard(items, 1, some(stack.copy()), none, mut sounds)
         let name = held_name(some(stack.copy()))
         if not self.baby() {
             let currency = name == "minecraft:gold_ingot"
@@ -20117,20 +20154,19 @@ impl Mob {
 
     /// `Piglin.mobInteract`'s own, `PiglinAi.mobInteract` of a player holding `given` (CAL-200):
     /// where it may admire it, `canAdmire`, admiring not disabled nor under way, grown, a gold
-    /// ingot: one taken from them, held in its off hand, admired, and its walk stopped.
-    pub fn piglin_interact(mut self, given: Tag?, heard: usize) -> bool {
+    /// ingot: one taken from them, held in its off hand, `holdInOffhand`, admired, and its walk
+    /// stopped.
+    pub fn piglin_interact(mut self, given: Tag?, sounds: mut List<EntitySound>) -> bool {
         let stack = given else return false
         if held_name(some(stack.copy())) != "minecraft:gold_ingot" or self.baby() or self.brain_has(MEMORY_ADMIRING_DISABLED) or self.brain_has(MEMORY_ADMIRING_ITEM) {
             return false
         }
-        // What it held there dropped; a gold ingot has no sound to equip, nor keeps it.
-        if let old = self.living.equipment[1].copy() {
-            self.spill_here(old, heard)
-        }
         // The one it takes is the player's own with its components, a name or lore among them,
-        // `consumeAndReturn(1, player)`, which `holdInOffHand` keeps as it's given (CAL-752).
-        self.living.equipment[1] = some(stack_of_count(stack, 1))
-        self.guarantee_drop(1)
+        // `consumeAndReturn(1, player)`, which `holdInOffHand` keeps as it's given (CAL-752). What
+        // it held there is dropped, and its `onEquipItem` posts `UNEQUIP`, or `EQUIP` with its
+        // sound where the player's gave it an `equippable`, which a gold ingot has only so
+        // (CAL-1129).
+        self.hold_in_off_hand(Patched {}, stack_of_count(stack, 1), mut sounds)
         self.admire()
         if let held = self.brain.take() {
             var brain = held
@@ -20593,14 +20629,33 @@ impl Mob {
     // fewer than hoglins; a zombified no longer the nearest it sees.
     fn piglin_calm(self, brain: Brain) -> bool {
         let id = brain.entity(MEMORY_AVOID_TARGET) else return true
-        let n = self.near_of(id) else return false
-        if n.species == HOGLIN {
+        let kind = self.avoided_kind(id) else return false
+        if kind == HOGLIN {
             return not hoglins_outnumber(brain)
         }
-        if n.species == ZOMBIFIED_PIGLIN or n.species == ZOGLIN {
+        if kind == ZOMBIFIED_PIGLIN or kind == ZOGLIN {
             return brain.entity(MEMORY_NEAREST_VISIBLE_ZOMBIFIED) != some(id)
         }
         return false
+    }
+
+    // The kind of what it avoids, `id`: as it's found near it, else as it was last found there,
+    // `avoided`, gone from its level since (CAL-1129).
+    fn avoided_kind(self, id: i32) -> i32? {
+        if let n = self.near_of(id) {
+            return some(n.species)
+        }
+        let (was, kind) = self.avoided else return none
+        return if was == id { some(kind) } else { none }
+    }
+
+    /// What a piglin avoids noted with its kind where it's found near it, `avoided`, as its level
+    /// finds it for its tick (CAL-1129).
+    pub fn note_avoided(mut self) {
+        let avoids = match self.brain { some(b) => b.entity(MEMORY_AVOID_TARGET), none => none }
+        let id = avoids else return
+        let kind = match self.near_of(id) { some(n) => n.species, none => return }
+        self.avoided = some((id, kind))
     }
 
     // Whether it holds a spear in either hand, `#spears`, which a piglin uses from afar, its
@@ -34509,8 +34564,9 @@ impl Mob {
         if self.species == PIGLIN and self.living.alive() {
             // `Piglin.mobInteract` (CAL-200): a gold ingot it may admire taken and admired,
             // `SUCCESS`, else `PASS`.
-            if self.piglin_interact(held, heard) {
-                return Interaction { result: INTERACT_SUCCESS, used: true }
+            var out = Interaction { result: INTERACT_SUCCESS, used: true }
+            if self.piglin_interact(held, mut out.sounds) {
+                return out
             }
             return Interaction { result: INTERACT_PASS, used: false }
         }
@@ -39749,14 +39805,14 @@ impl Mob {
         if not self.living.load_from(lf, tag, mut lines) {
             return false
         }
-        if species == VILLAGER and tag.contains("Brain") {
+        if species == VILLAGER and brain_read(tag) {
             // `LivingEntity.readAdditionalSaveData`'s last: its brain made again, its sensors put
             // off again by its random, with the memories it saved (CAL-160).
             var brain = self.villager_brain()
             brain.unpack(tag["Brain"].copy())
             self.brain = some(brain)
         }
-        if species == NAUTILUS and tag.contains("Brain") {
+        if species == NAUTILUS and brain_read(tag) {
             // `LivingEntity.readAdditionalSaveData`'s last: its brain made again, its sensors put
             // off again by its random, with the memories it saved (CAL-316).
             var brain = Brain.made(nautilus_sensors(), nautilus_activities(seed), mut self.living.body.random)
@@ -39766,7 +39822,7 @@ impl Mob {
             brain.unpack(tag["Brain"].copy())
             self.brain = some(brain)
         }
-        if species == ZOMBIE_NAUTILUS and tag.contains("Brain") {
+        if species == ZOMBIE_NAUTILUS and brain_read(tag) {
             // A zombie nautilus's the same, its activities its own (CAL-316).
             var brain = Brain.made(nautilus_sensors(), zombie_nautilus_activities(seed), mut self.living.body.random)
             for m in nautilus_memories() {
@@ -39775,21 +39831,21 @@ impl Mob {
             brain.unpack(tag["Brain"].copy())
             self.brain = some(brain)
         }
-        if species == ARMADILLO and tag.contains("Brain") {
+        if species == ARMADILLO and brain_read(tag) {
             // `LivingEntity.readAdditionalSaveData`'s last: its brain made again, its sensors put
             // off again by its random, with the memories it saved (CAL-160).
             var brain = Brain.made(armadillo_sensors(), armadillo_activities(seed), mut self.living.body.random)
             brain.unpack(tag["Brain"].copy())
             self.brain = some(brain)
         }
-        if camel_kind(species) and tag.contains("Brain") {
+        if camel_kind(species) and brain_read(tag) {
             // `LivingEntity.readAdditionalSaveData`'s last: its brain made again, its sensors put
             // off again by its random, with the memories it saved (CAL-207).
             var brain = Brain.made(camel_sensors(), camel_activities(seed), mut self.living.body.random)
             brain.unpack(tag["Brain"].copy())
             self.brain = some(brain)
         }
-        if species == SNIFFER and tag.contains("Brain") {
+        if species == SNIFFER and brain_read(tag) {
             // `LivingEntity.readAdditionalSaveData`'s last: its brain made again, its sensors put
             // off again by its random, with the memories it saved (CAL-207).
             var brain = Brain.made(sniffer_sensors(), sniffer_activities(seed), mut self.living.body.random)
@@ -39799,20 +39855,20 @@ impl Mob {
             brain.unpack(tag["Brain"].copy())
             self.brain = some(brain)
         }
-        if species == FROG and tag.contains("Brain") {
+        if species == FROG and brain_read(tag) {
             // `LivingEntity.readAdditionalSaveData`'s last: its brain made again, its sensors put
             // off again by its random, with the memories it saved (CAL-207).
             var brain = Brain.made(frog_sensors(), frog_activities(seed), mut self.living.body.random)
             brain.unpack(tag["Brain"].copy())
             self.brain = some(brain)
         }
-        if species == TADPOLE and tag.contains("Brain") {
+        if species == TADPOLE and brain_read(tag) {
             // A tadpole's alike (CAL-207).
             var brain = Brain.made(tadpole_sensors(), tadpole_activities(seed), mut self.living.body.random)
             brain.unpack(tag["Brain"].copy())
             self.brain = some(brain)
         }
-        if (species == AXOLOTL or species == ALLAY or species == BREEZE or species == WARDEN) and tag.contains("Brain") {
+        if (species == AXOLOTL or species == ALLAY or species == BREEZE or species == WARDEN) and brain_read(tag) {
             // `LivingEntity.readAdditionalSaveData`'s last: its brain made again, its sensors put
             // off again by its random, with the memories it saved; an allay's with those it has
             // besides, a breeze's fighting by default (CAL-207).
@@ -39839,14 +39895,14 @@ impl Mob {
             brain.unpack(tag["Brain"].copy())
             self.brain = some(brain)
         }
-        if species == COPPER_GOLEM and tag.contains("Brain") {
+        if species == COPPER_GOLEM and brain_read(tag) {
             // `LivingEntity.readAdditionalSaveData`'s last: its brain made again, its sensors put
             // off again by its random, with the memories it saved (CAL-317).
             var brain = Brain.made(copper_golem_sensors(), copper_golem_activities(seed), mut self.living.body.random)
             brain.unpack(tag["Brain"].copy())
             self.brain = some(brain)
         }
-        if (species == CREAKING or species == HAPPY_GHAST) and tag.contains("Brain") {
+        if (species == CREAKING or species == HAPPY_GHAST) and brain_read(tag) {
             // `LivingEntity.readAdditionalSaveData`'s last: its brain made again, its sensors put
             // off again by its random, with the memories it saved (CAL-514).
             var brain = if species == CREAKING {
@@ -39857,14 +39913,14 @@ impl Mob {
             brain.unpack(tag["Brain"].copy())
             self.brain = some(brain)
         }
-        if species == GOAT and tag.contains("Brain") {
+        if species == GOAT and brain_read(tag) {
             // `LivingEntity.readAdditionalSaveData`'s last: its brain made again, its sensors put
             // off again by its random, with the memories it saved (CAL-207).
             var brain = Brain.made(goat_sensors(), goat_activities(seed), mut self.living.body.random)
             brain.unpack(tag["Brain"].copy())
             self.brain = some(brain)
         }
-        if (species == HOGLIN or species == ZOGLIN or species == PIGLIN_BRUTE or species == PIGLIN) and tag.contains("Brain") {
+        if (species == HOGLIN or species == ZOGLIN or species == PIGLIN_BRUTE or species == PIGLIN) and brain_read(tag) {
             // `LivingEntity.readAdditionalSaveData`'s last: its brain made again, its sensors put
             // off again by its random, with the memories it saved (CAL-200).
             var brain = if species == HOGLIN {
@@ -43768,6 +43824,48 @@ pub fn without_component(stack: Tag, name: str) -> Tag {
         out.insert(String("components"), Tag.Compound(components))
     }
     return Tag.Compound(out)
+}
+
+// What a stack's own components hold, as `Wearing` reads them, for an item that has none of
+// what's asked of it by its kind, as a gold ingot has no `equippable` (CAL-1129).
+struct Patched {}
+
+impl Wearing for Patched {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        let Tag.Compound(m) = stack else return none
+        if not m.contains("components") {
+            return none
+        }
+        let Tag.Compound(c) = m["components"] else return none
+        if not c.contains(name) {
+            return none
+        }
+        return some(c[name].copy())
+    }
+
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> {
+        return List<(i32, JavaHashMap<String, Tag>)>()
+    }
+
+    fn worn_types(self, set: Tag) -> List<i32> {
+        return List<i32>()
+    }
+}
+
+/// Whether a mob's saved data has a `Brain` that reads, `input.read("Brain", Brain.Packed.CODEC)`
+/// (CAL-1129): a compound with its `memories` a compound, whose bad entries are passed over, a
+/// partial result. Else, `Brain:5` or `Brain:{}`, the read is empty and the brain it has is kept,
+/// with no sensor put off again.
+pub fn brain_read(tag: JavaHashMap<String, Tag>) -> bool {
+    if not tag.contains("Brain") {
+        return false
+    }
+    let Tag.Compound(b) = tag["Brain"] else return false
+    if not b.contains("memories") {
+        return false
+    }
+    let Tag.Compound(_) = b["memories"] else return false
+    return true
 }
 
 // The stack's own component `name`, none where it hasn't one.

@@ -19487,13 +19487,30 @@ impl Network {
 
     // What the chest at `pos` of the level `d` holds now that a copper golem took or put items
     // there (CAL-317), `items`: kept in its halves, each then `setChanged`, telling the
-    // comparators by it, `updateNeighbourForOutputSignal`.
-    fn golem_chest_items(mut self, d: usize, pos: (i32, i32, i32), items: List<Tag?>) {
+    // comparators by it, `updateNeighbourForOutputSignal`. Its halves are `parts`, as the golem
+    // saw them as it picked the chest, its target's `container` (CAL-1129), each given its own 27
+    // slots where a chest's block entity is still there, so a half put beside it since keeps what
+    // it holds.
+    fn golem_chest_items(mut self, d: usize, pos: (i32, i32, i32), parts: List<(i32, i32, i32)>, items: List<Tag?>) {
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
         let (x, y, z) = pos
-        let o = self.levels[d].chest_opening(f, x, y, z) else return
-        match put_items(f, mut self.levels[d], o, items) {
+        var o = self.levels[d].chest_opening(f, x, y, z) else return
+        var kept = List<Part>()
+        var held = List<Tag?>()
+        for k in 0..parts.len() {
+            let (px, py, pz) = parts[k]
+            if self.levels[d].chest_opening(f, px, py, pz) == none {
+                continue
+            }
+            kept.push(Part { x: px, y: py, z: pz, slots: 27 })
+            for i in 0usize..27 {
+                let at = k * 27 + i
+                held.push(if at < items.len() { items[at].copy() } else { none })
+            }
+        }
+        o.parts = kept
+        match put_items(f, mut self.levels[d], o, held) {
             ok => {},
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
@@ -24545,9 +24562,9 @@ impl Network {
                 }
                 self.send_level_events(d)
             },
-            Shown.ChestItems((pos, items)) => {
+            Shown.ChestItems((pos, parts, items)) => {
                 self.send_level_events(d)
-                self.golem_chest_items(d, pos, items.copy())
+                self.golem_chest_items(d, pos, parts.copy(), items.copy())
                 self.send_level_events(d)
             },
             Shown.Opened((x, y, z, open)) => {
@@ -39670,7 +39687,9 @@ impl Network {
             in_powder_snow: in_powder_snow(c),
             steers_pigs: stack_item(held_in(c, 0)) == "minecraft:carrot_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:carrot_on_a_stick",
             steers_striders: stack_item(held_in(c, 0)) == "minecraft:warped_fungus_on_a_stick" or stack_item(held_in(c, 1)) == "minecraft:warped_fungus_on_a_stick",
-            gold_safe: lf.piglin_safe_armor.contains(stack_item(worn_in(c, 2))) or lf.piglin_safe_armor.contains(stack_item(worn_in(c, 3))) or lf.piglin_safe_armor.contains(stack_item(worn_in(c, 4))) or lf.piglin_safe_armor.contains(stack_item(worn_in(c, 5))),
+            // `isWearingSafeArmor` of `EquipmentSlotGroup.ARMOR`, feet to head and their body,
+            // `isArmor` (CAL-1129).
+            gold_safe: lf.piglin_safe_armor.contains(stack_item(worn_in(c, 2))) or lf.piglin_safe_armor.contains(stack_item(worn_in(c, 3))) or lf.piglin_safe_armor.contains(stack_item(worn_in(c, 4))) or lf.piglin_safe_armor.contains(stack_item(worn_in(c, 5))) or lf.piglin_safe_armor.contains(stack_item(worn_in(c, 6))),
             loved: lf.piglin_loved.contains(stack_item(held_in(c, 0))) or lf.piglin_loved.contains(stack_item(held_in(c, 1))),
         }
     }
@@ -63172,11 +63191,31 @@ impl Network {
             }
         }
         if mob.species == PIGLIN {
-            // `Piglin.hurtServer`'s end, `PiglinAi.wasHurtBy` of the player (CAL-200).
+            // `Piglin.hurtServer`'s end, `PiglinAi.wasHurtBy` of the player (CAL-200), its off
+            // hand's `UNEQUIP` posted as it's emptied, as its hurt's were (CAL-1129).
             if let shared = self.levels[d].shared_env() {
                 let Env { facts: f, .. } = shared.value
                 let by = player_near(self.follower_of(con, lf, f), i32.wrap(mob.living.kind))
+                let given_from = mob.living.shown.len()
                 self.piglin_hurt(d, es, mut mob, by, lf, items)
+                var given = List<(String, (f64, f64, f64), u32?, EventSource, bool)>()
+                var kept = List<Shown>()
+                var kept_after = List<usize>()
+                for n in 0..mob.living.shown.len() {
+                    if n >= given_from {
+                        if let Shown.GameEvent(g) = mob.living.shown[n] {
+                            given.push(g.copy())
+                            continue
+                        }
+                    }
+                    kept.push(mob.living.shown[n].copy())
+                    kept_after.push(mob.living.shown_after[n])
+                }
+                if not given.is_empty() {
+                    mob.living.shown = kept
+                    mob.living.shown_after = kept_after
+                    self.post_shown(d, given)
+                }
             }
         }
         if nautilus_kind(mob.species) {
@@ -64838,6 +64877,9 @@ impl Network {
         var lead: usize? = none
         // A boat it outgrew as it was fed and grew up, `ageBoundaryReached` (CAL-708).
         var outgrown: (i32, f32)? = none
+        // What it dropped, as a piglin given gold drops what it held in its off hand,
+        // `holdInOffhand`'s `spawnAtLocation` (CAL-1129).
+        var spilled = List<Shown>()
         for i in 0..mob.living.shown.len() {
             if let Shown.Event(n) = mob.living.shown[i] {
                 events.push(i32(n))
@@ -64851,6 +64893,9 @@ impl Network {
             if let Shown.Outgrown(o) = mob.living.shown[i] {
                 outgrown = some(o)
             }
+            if let Shown.Spilled(_) = mob.living.shown[i] {
+                spilled.push(mob.living.shown[i].copy())
+            }
         }
         mob.living.shown.clear()
         mob.living.shown_after.clear()
@@ -64859,6 +64904,16 @@ impl Network {
         es.list.give_back_mob(mob)
         let seen_events = if es.trackers.contains(id) { some(es.trackers[id].seen_by.copy()) } else { none }
         self.put_entities(d, es)
+        // Each added and seen by the player too, who's out of the connections, as `addFreshEntity`
+        // sends it there and then.
+        for s in spilled {
+            if let Shown.Spilled(sp) = s {
+                let me = con.player.entity_id
+                if let made = self.make_drop(d, Dropped.Item(sp.x, sp.y, sp.z, sp.stack.copy()), some(me)) {
+                    self.item_sees(d, made, mut con)
+                }
+            }
+        }
         if let op = renamed {
             if let seen = seen_events {
                 self.send_to_seen(seen, encode_play(op))
