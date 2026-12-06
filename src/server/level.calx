@@ -728,6 +728,18 @@ pub enum TickStop {
     Spawn
 }
 
+/// What `take_full_changes` tells the entities of a chunk, `onFullChunkStatusChange` (CAL-148):
+/// it stopped being full, `Gone`; it came to be, its entities accessible, `Came`; it came to be,
+/// what its generation made added, but its promotion's confirmation was cancelled, so they
+/// aren't accessible yet, `Hidden`; or one that came hidden has them accessible now, `Shown`
+/// (CAL-1193).
+pub enum FullChange {
+    Gone
+    Came
+    Hidden
+    Shown
+}
+
 pub enum Dropped {
     Item(f64, f64, f64, Tag)
     /// What's in the way of the part a block grows by pushed up onto it, `pushEntitiesUp`
@@ -1014,6 +1026,18 @@ pub struct Level {
     // last asked, and those it last said are full (CAL-148).
     full_maybe: List<i64> = List<i64>()
     full_told: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The chunks whose promotion to full had its confirmation cancelled by a ticking one before
+    // they were full, with the level each last came to; of them, those whose ticking promotion's
+    // was cancelled too, by one to tick entities; and those full but not yet accessible, waiting
+    // for the confirmation left (CAL-1193).
+    unconfirmed: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
+    entity_confirmed: OpenHashSet<i64> = OpenHashSet<i64>()
+    full_hidden: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The chunks whose holders were at full or lower when their levels last changed.
+    full_level: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The chunks that came to be full while their holders have been there, as vanilla's holder
+    // keeps its `LevelChunk` till it unloads (CAL-1193).
+    been_full: OpenHashSet<i64> = OpenHashSet<i64>()
     // The chunks at a full level that aren't full yet, and those full but held back for one of
     // them nearer, with the game time each was first held (CAL-188).
     full_pending: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -2814,26 +2838,92 @@ impl Level {
         return self.dm.chunk_level(k, false) <= FULL and self.loaded(k)
     }
 
-    /// The chunks that came to be full since this was last asked, `true`, and those that stopped
-    /// being, `false`, as `ChunkMap.onFullChunkStatusChange` tells the level's entities which
-    /// chunks are accessible (CAL-148): those that stopped first, in the order they did, then
-    /// those that came to be, nearest the players first. Full here is lit as well, as vanilla's
-    /// `FULL` comes after `LIGHT`, which waits for the chunks around it and which vanilla's light
-    /// runs by the chunks' levels, lowest first, so the chunks around a player come to be full
-    /// from the middle out, whichever was read first; those at a level go north to south, then
-    /// west to east (CAL-222). A chunk that came to be full and stopped being between two asks
-    /// isn't in it. And as vanilla's chunk tasks go by level too, lowest first, a chunk doesn't
-    /// come to be full here while one nearer, at a lower level, is still to, so one read sooner
-    /// doesn't put its entities, and their IDs, before those of the chunks nearer the players;
-    /// it's held for that at most a second, `FULL_HOLD` (CAL-188).
-    pub fn take_full_changes(mut self) -> List<(ChunkPos, bool)> {
-        var out = List<(ChunkPos, bool)>()
+    // Whether the chunk at `k` is full as the entities are told it, lit as well where chunks
+    // are read.
+    fn full_now(self, k: i64) -> bool {
+        return self.full(unpacked(k)) and (not self.lighting or self.lit.contains(k))
+    }
+
+    // The chunk at `k`'s holder came to `level`: where that's a ticking level and its promotion
+    // to full isn't done, the promotion to it cancels the confirmation still waiting of the one
+    // to full, `scheduleFullChunkPromotion`'s `pendingFullStateConfirmation.cancel`, so its
+    // entities are accessible only with a later one. Its promotion to full isn't done where it
+    // comes from past full at once, as `ChunkStatusTasks.full` is still to run, or where it was
+    // at full and isn't full yet; but one its holder made full before and still holds, that
+    // comes back, has its future for `FULL` done at once, the step done already, so its
+    // confirmation is in before the ticking one's scheduled. Where it comes to tick entities
+    // before its ticking chunk is in, the ticking promotion's is cancelled too, and they're
+    // accessible only as its entities are listed. A drop, `demoteFullChunk`, tells the entities
+    // its new status at once, so what it waited for no longer counts (CAL-1193).
+    fn confirm_at(mut self, k: i64, level: i32) {
+        let was_full = self.full_level.contains(k)
+        if level <= FULL {
+            self.full_level.insert(k)
+        } else {
+            self.full_level.remove(k)
+        }
+        if let was = self.unconfirmed.find(k) {
+            let before = was
+            if level > before {
+                _ = self.unconfirmed.remove(k)
+                self.entity_confirmed.remove(k)
+                return
+            }
+            self.unconfirmed.insert(k, level)
+            if level <= ENTITY_TICKING and not self.ticking.contains(k) {
+                self.entity_confirmed.insert(k)
+            }
+            return
+        }
+        if level > TICKING or self.full_told.contains(k) or self.full_hidden.contains(k) {
+            return
+        }
+        if (was_full or self.been_full.contains(k)) and self.full_now(k) {
+            return
+        }
+        self.unconfirmed.insert(k, level)
+        if level <= ENTITY_TICKING {
+            self.entity_confirmed.insert(k)
+        }
+    }
+
+    // Whether the chunk at `k`, full, has its entities accessible: its promotion to full was
+    // confirmed, or the later one that's left was, its ticking chunk in, `prepareTickingChunk`,
+    // or its entities listed (CAL-1193).
+    fn confirmed(self, k: i64) -> bool {
+        if not self.unconfirmed.contains(k) {
+            return true
+        }
+        if self.entity_confirmed.contains(k) {
+            return self.entity_listed.contains(k)
+        }
+        return self.ticking.contains(k)
+    }
+
+    /// The chunks that came to be full since this was last asked, `FullChange.Came`, and those
+    /// that stopped being, `Gone`, as `ChunkMap.onFullChunkStatusChange` tells the level's
+    /// entities which chunks are accessible (CAL-148): those that stopped first, in the order they
+    /// did, then those that came to be, nearest the players first. Full here is lit as well, as
+    /// vanilla's `FULL` comes after `LIGHT`, which waits for the chunks around it and which
+    /// vanilla's light runs by the chunks' levels, lowest first, so the chunks around a player
+    /// come to be full from the middle out, whichever was read first; those at a level go north
+    /// to south, then west to east (CAL-222). A chunk that came to be full and stopped being
+    /// between two asks isn't in it. And as vanilla's chunk tasks go by level too, lowest first,
+    /// a chunk doesn't come to be full here while one nearer, at a lower level, is still to, so
+    /// one read sooner doesn't put its entities, and their IDs, before those of the chunks nearer
+    /// the players; it's held for that at most a second, `FULL_HOLD` (CAL-188). One whose
+    /// promotion to full wasn't confirmed, `confirm_at`, comes to be full `Hidden`, its
+    /// generation's entities added as `postLoadProtoChunk` adds them but not accessible, and is
+    /// `Shown` once the confirmation left is in, after those that came (CAL-1193).
+    pub fn take_full_changes(mut self) -> List<(ChunkPos, FullChange)> {
+        var out = List<(ChunkPos, FullChange)>()
         if self.full_maybe.is_empty() {
             return out
         }
         let maybe = self.full_maybe.copy()
         self.full_maybe.clear()
         var came = List<(i32, ChunkPos)>()
+        var shown = List<ChunkPos>()
         var seen = OpenHashSet<i64>()
         for k in maybe {
             if seen.contains(k) {
@@ -2842,35 +2932,41 @@ impl Level {
             seen.insert(k)
             let pos = unpacked(k)
             let level = self.dm.chunk_level(k, false)
-            let now = self.full(pos) and (not self.lighting or self.lit.contains(k))
+            let now = self.full_now(k)
             if level <= FULL and not now {
                 self.full_pending.insert(k)
             } else {
                 self.full_pending.remove(k)
             }
+            let told = self.full_told.contains(k) or self.full_hidden.contains(k)
             // Full again after it dropped since the last ask: it stopped being now, and comes to
             // be at the next, so what's in it unloads between (CAL-193).
             if now and self.full_dropped.contains(k) {
                 self.full_dropped.remove(k)
-                if self.full_told.contains(k) {
+                if told {
                     self.full_told.remove(k)
+                    self.full_hidden.remove(k)
                     _ = self.full_held.remove(k)
-                    out.push((pos, false))
+                    out.push((pos, FullChange.Gone))
                     self.full_maybe.push(k)
                     continue
                 }
             }
             self.full_dropped.remove(k)
-            if now == self.full_told.contains(k) {
+            if now == told {
                 _ = self.full_held.remove(k)
+                if now and self.full_hidden.contains(k) and self.confirmed(k) {
+                    shown.push(pos)
+                }
                 continue
             }
             if now {
                 came.push((level, pos))
             } else {
                 self.full_told.remove(k)
+                self.full_hidden.remove(k)
                 _ = self.full_held.remove(k)
-                out.push((pos, false))
+                out.push((pos, FullChange.Gone))
             }
         }
         // The lowest level of a chunk still to come to be full.
@@ -2909,41 +3005,70 @@ impl Level {
         }
         for (_, _, pos) in ready {
             let k = pos.pack()
-            self.full_told.insert(k)
+            // Its confirmation may be in already, after what it waited for came in a pass before
+            // this ask: it's shown after, as its entities were added before.
+            let hidden = self.unconfirmed.contains(k)
+            self.been_full.insert(k)
+            if hidden {
+                self.full_hidden.insert(k)
+                if self.confirmed(k) {
+                    shown.push(pos)
+                }
+            } else {
+                self.full_told.insert(k)
+            }
             // Unsaved as it's made full, it's to be saved soon, where chunks are saved as
             // vanilla's are, as `ChunkStatusTasks.full` gives the chunk its `UnsavedListener`,
             // `setUnsavedListener`, which tells it at once (CAL-560).
             if self.eager_all and self.unsaved.contains(k) {
                 self.save_soon(k)
             }
-            out.push((pos, true))
+            out.push((pos, if hidden { FullChange.Hidden } else { FullChange.Came }))
+        }
+        // Shown as the entities are told, `shown`, so one that came hidden in this ask is still
+        // hidden as what its generation made is added.
+        for pos in shown {
+            out.push((pos, FullChange.Shown))
         }
         return out
     }
 
-    /// The chunks told full that have stopped being since this or `take_full_changes` was last
-    /// asked, which no longer are, as `ChunkHolder.demoteFullChunk` tells the level's entities at
-    /// once in the distance manager's run, `onFullChunkStatusChange` (CAL-934). Those that came to
-    /// be full are left for `take_full_changes`, as vanilla's promotion waits for its main thread,
+    /// The chunks told full, their entities accessible or hidden (CAL-1193), that have stopped
+    /// being since this or `take_full_changes` was last asked, which no longer are, as
+    /// `ChunkHolder.demoteFullChunk` tells the level's entities at once in the distance manager's
+    /// run, `onFullChunkStatusChange` (CAL-934). Those that came to be full are left for
+    /// `take_full_changes`, as vanilla's promotion waits for its main thread,
     /// `scheduleFullChunkPromotion`.
     pub fn take_full_drops(mut self) -> List<ChunkPos> {
         var out = List<ChunkPos>()
         var seen = OpenHashSet<i64>()
         for k in self.full_maybe {
-            if seen.contains(k) or not self.full_told.contains(k) {
+            if seen.contains(k) or not (self.full_told.contains(k) or self.full_hidden.contains(k)) {
                 continue
             }
             seen.insert(k)
-            let pos = unpacked(k)
-            let now = self.full(pos) and (not self.lighting or self.lit.contains(k))
-            if not now {
+            if not self.full_now(k) {
                 self.full_told.remove(k)
+                self.full_hidden.remove(k)
                 _ = self.full_held.remove(k)
                 self.full_dropped.remove(k)
-                out.push(pos)
+                out.push(unpacked(k))
             }
         }
         return out
+    }
+
+    /// The chunk at `pos`, which came to be full hidden, has its entities accessible now, as
+    /// `take_full_changes` said it's `Shown` (CAL-1193).
+    pub fn shown(mut self, pos: ChunkPos) {
+        let k = pos.pack()
+        if not self.full_hidden.contains(k) {
+            return
+        }
+        self.full_hidden.remove(k)
+        _ = self.unconfirmed.remove(k)
+        self.entity_confirmed.remove(k)
+        self.full_told.insert(k)
     }
 
     /// Where a player new to the world would stand in the column at `x`, `z`, as
@@ -10004,9 +10129,10 @@ impl Level {
         // A chunk told full that drops below it is demoted, `demoteFullChunk`, whatever comes
         // after; coming back, it's promoted again only later, `scheduleFullChunkPromotion`, so its
         // entities unload between (CAL-193).
-        if level > FULL and self.full_told.contains(k) {
+        if level > FULL and (self.full_told.contains(k) or self.full_hidden.contains(k)) {
             self.full_dropped.insert(k)
         }
+        self.confirm_at(k, level)
         // Its ticking chunk goes at once where its level's too high for it, as `updateFutures`
         // demotes it; else it's to come in at the next main-thread pass (D447).
         if level > TICKING {
@@ -10266,6 +10392,10 @@ impl Level {
         self.init_bodies.remove(k)
         self.init_asked.remove(k)
         self.finish_asked.remove(k)
+        self.full_level.remove(k)
+        self.been_full.remove(k)
+        _ = self.unconfirmed.remove(k)
+        self.entity_confirmed.remove(k)
         self.full_maybe.push(k)
         self.stop_waiting(k)
         let ticks = self.drop_ticks(k)
@@ -10723,7 +10853,7 @@ impl Level {
     // unloads and as the server stops (D258).
     fn marked_unsaved(mut self, k: i64) {
         self.unsaved.insert(k)
-        if self.eager_all and self.full_told.contains(k) {
+        if self.eager_all and (self.full_told.contains(k) or self.full_hidden.contains(k)) {
             self.save_soon(k)
         }
     }
@@ -12054,6 +12184,11 @@ impl Level {
                 for ready in mut self.ready_for.values() {
                     ready.push(k)
                 }
+                // Its ticking promotion's confirmation, after, where it's what a hidden chunk
+                // waits for (CAL-1193).
+                if self.full_hidden.contains(k) {
+                    self.full_maybe.push(k)
+                }
                 self.debug_chunk_ready(k)
                 if self.lighting and not self.light_data.contains(k) and not self.watching.contains(k) and not self.flat_around(unpacked(k)) {
                     self.watch(k)
@@ -12076,6 +12211,11 @@ impl Level {
             if ready and not self.entity_listed.contains(k) {
                 self.entity_listed.insert(k)
                 self.newly_listed.push(k)
+                // Its promotion's confirmation, where it's what a hidden chunk waits for
+                // (CAL-1193).
+                if self.full_hidden.contains(k) {
+                    self.full_maybe.push(k)
+                }
             }
         }
         self.to_entity_list.clear()
