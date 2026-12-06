@@ -14723,7 +14723,7 @@ impl Entities {
     /// piston's own base going back in put out of it again, `fixEntityWithinPistonBase`,
     /// `base_push`. Then `moveStuckEntities`: what a honey block going across carries along,
     /// `carried`, those in its `stuck_area` found first, moved as far as it goes.
-    pub fn piston_push<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, p: PistonPush, boxes: List<Aabb>, top: f64, now: i64, fast_lava: bool, sounds: mut List<EntitySound>) {
+    pub fn piston_push<B: CollisionBlocks + EntityTicking + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, players: List<Follower>, p: PistonPush, boxes: List<Aabb>, top: f64, now: i64, fast_lava: bool, sounds: mut List<EntitySound>) {
         if let area = push_area(boxes, p) {
             for id in self.found(area, -1, PUSHED | HANGING | KNOTS) {
                 let had = self.body_at(id) else continue
@@ -14751,11 +14751,11 @@ impl Entities {
                     self.put_body(id, body.copy())
                 }
                 let delta = push_by(boxes, p, body.bounding_box()) else continue
-                self.piston_shove(lf, f, m, t, blocks, players, id, p.movement, delta, p.movement, now, fast_lava, mut sounds)
+                self.piston_shove(lf, f, m, t, codecs, blocks, players, id, p.movement, delta, p.movement, now, fast_lava, mut sounds)
                 if p.fix_base {
                     let after = self.body_at(id) else continue
                     if let back = base_push(p, after.bounding_box()) {
-                        self.piston_shove(lf, f, m, t, blocks, players, id, p.movement, back, opposite(p.movement), now, fast_lava, mut sounds)
+                        self.piston_shove(lf, f, m, t, codecs, blocks, players, id, p.movement, back, opposite(p.movement), now, fast_lava, mut sounds)
                     }
                 }
             }
@@ -14770,18 +14770,20 @@ impl Entities {
                 }
             }
             for id in stuck {
-                self.piston_shove(lf, f, m, t, blocks, players, id, p.movement, p.delta, p.movement, now, fast_lava, mut sounds)
+                self.piston_shove(lf, f, m, t, codecs, blocks, players, id, p.movement, p.delta, p.movement, now, fast_lava, mut sounds)
             }
         }
     }
 
     // `moveEntityByPiston`: the entity `id` moved `delta` the way `along` goes, a piston's push,
     // `MoverType.PISTON`, cut by `piston_limit`, its moving blocks going `noclip`'s way not met as it
-    // goes, `NOCLIP` (CAL-445). What it moves through acts on it with what it moves next tick, as
-    // `applyEffectsFromBlocks` has it, but a minecart's that moves the old way, at once, `shove`
-    // (CAL-791).
-    fn piston_shove<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, id: i32, noclip: i32, delta: f64, along: i32, now: i64, fast_lava: bool, sounds: mut List<EntitySound>) {
+    // goes, `NOCLIP` (CAL-445); then what blocks do to it along the push, there and then, and the
+    // push's move forgotten, `piston_effects`, even where the limit leaves it nowhere to go
+    // (CAL-1108). An old-movement minecart's move has the blocks where it is act on it first,
+    // `shove` (CAL-791).
+    fn piston_shove<B: CollisionBlocks + EntityTicking + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, players: List<Follower>, id: i32, noclip: i32, delta: f64, along: i32, now: i64, fast_lava: bool, sounds: mut List<EntitySound>) {
         let had = self.body_at(id) else return
+        let from = (had.x, had.y, had.z)
         var body = had
         let (dx, dy, dz) = push_step(along, delta)
         var go: (f64, f64, f64)? = some((dx, dy, dz))
@@ -14790,15 +14792,154 @@ impl Entities {
         }
         let (gx, gy, gz) = go else {
             self.put_body(id, body)
+            self.piston_effects(lf, f, m, t, codecs, blocks, players, id, from, mut sounds)
             return
         }
         body.noclip = noclip
         self.put_body(id, body)
         self.shove(lf, f, m, t, blocks, players, id, gx, gy, gz, (dx, dy, dz), fast_lava, mut sounds)
+        self.piston_effects(lf, f, m, t, codecs, blocks, players, id, from, mut sounds)
         let moved = self.body_at(id) else return
         var after = moved
         after.noclip = -1
         self.put_body(id, after)
+    }
+
+    // `moveEntityByPiston`'s `applyEffectsFromBlocks(previousPos, position)` and
+    // `removeLatestMovementRecording` of the entity `id` a piston pushed from `from` (CAL-1108):
+    // what the block it's on and the blocks it went through do to it there and then, along the
+    // push alone, as its kind's own tick has them, its `piston_effects`, what its level's to do
+    // kept as what it shows, a mob's and an armor stand's with the level's random lent them and
+    // what's on a plate they go into counted then, `tramples`; one they take away gone then,
+    // `discard`, but a mob, whose death its tick sees through.
+    fn piston_effects<B: CollisionBlocks + EntityTicking + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, players: List<Follower>, id: i32, from: (f64, f64, f64), sounds: mut List<EntitySound>) {
+        if not self.at.contains(id) {
+            return
+        }
+        let i = self.at[id]
+        let taken = self.all[i].take() else return
+        var mob = false
+        let done = match taken {
+            Entity.Item(e) => {
+                var it = e
+                it.piston_effects(f, t, lf.damage, codecs, blocks, from, mut sounds)
+                self.keep_acted(id, it.body.bounding_box(), it.acted, it.acted_after)
+                it.acted.clear()
+                it.acted_after.clear()
+                Entity.Item(it)
+            },
+            Entity.Orb(o) => {
+                var it = o
+                it.piston_effects(f, t, lf.damage, blocks, from, mut sounds)
+                self.keep_acted(id, it.body.bounding_box(), it.acted, it.acted_after)
+                it.acted.clear()
+                it.acted_after.clear()
+                Entity.Orb(it)
+            },
+            Entity.Arrow(a) => {
+                var it = a
+                it.piston_effects(f, blocks, from, mut sounds)
+                self.keep_acted(id, it.body.bounding_box(), it.acted, it.acted_after)
+                it.acted.clear()
+                it.acted_after.clear()
+                Entity.Arrow(it)
+            },
+            Entity.Thrown(p) => {
+                var it = p
+                it.piston_effects(f, blocks, from, mut sounds)
+                self.keep_acted(id, it.body.bounding_box(), it.acted, it.acted_after)
+                it.acted.clear()
+                it.acted_after.clear()
+                Entity.Thrown(it)
+            },
+            Entity.Crystal(c) => {
+                var it = c
+                it.piston_effects(f, t, lf.damage, blocks, from, mut sounds)
+                self.keep_acted(id, it.body.bounding_box(), it.acted, it.acted_after)
+                it.acted.clear()
+                it.acted_after.clear()
+                Entity.Crystal(it)
+            },
+            Entity.Tnt(p) => {
+                var it = p
+                it.piston_effects(f, t, blocks, from, mut sounds)
+                self.keep_acted(id, it.body.bounding_box(), it.acted, it.acted_after)
+                it.acted.clear()
+                it.acted_after.clear()
+                Entity.Tnt(it)
+            },
+            Entity.Falling(p) => {
+                var it = p
+                it.piston_effects(f, t, blocks, from, mut sounds)
+                self.keep_acted(id, it.body.bounding_box(), it.acted, it.acted_after)
+                it.acted.clear()
+                it.acted_after.clear()
+                Entity.Falling(it)
+            },
+            Entity.Fireball(b) => {
+                var it = b
+                it.piston_effects(f, blocks, from, mut sounds)
+                self.keep_acted(id, it.body.bounding_box(), it.acted, it.acted_after)
+                it.acted.clear()
+                it.acted_after.clear()
+                Entity.Fireball(it)
+            },
+            Entity.Boat(b) => {
+                var it = b
+                let steerer = self.boat_steerer(it)
+                it.piston_effects(f, t, lf.damage, blocks, self.entity_drops, steerer, from, mut sounds)
+                self.keep_acted(id, it.body.bounding_box(), it.acted, it.acted_after)
+                it.acted.clear()
+                it.acted_after.clear()
+                Entity.Boat(it)
+            },
+            Entity.Cart(c) => {
+                var it = c
+                it.piston_effects(f, t, lf.damage, blocks, self.entity_drops, from, mut sounds)
+                let bb = it.body.bounding_box()
+                self.keep_acted_as(id, bb, true, it.acted, it.acted_after)
+                self.keep_blasts(id, mut it, sounds.len())
+                it.acted.clear()
+                it.acted_after.clear()
+                Entity.Cart(it)
+            },
+            Entity.Stand(a) => {
+                var it = a
+                it.level_random = self.level_random.take()
+                it.piston_effects(lf, f, t, blocks, codecs, from, mut sounds)
+                self.level_random = it.level_random.take()
+                let griefing = self.mob_griefing
+                let marker = it.marker()
+                self.tramples(mut it.living, griefing, marker)
+                for k in 0..it.living.shown.len() {
+                    self.shown.push(it.living.shown[k].copy())
+                    self.shown_by.push(id)
+                    self.shown_after.push(it.living.shown_after[k])
+                }
+                it.living.shown.clear()
+                it.living.shown_after.clear()
+                Entity.Stand(it)
+            },
+            Entity.Mob(a) => {
+                var it = a
+                mob = true
+                it.level_random = self.level_random.take()
+                it.piston_effects(lf, f, m, t, blocks, codecs, players, from, mut sounds)
+                self.level_random = it.level_random.take()
+                let griefing = self.mob_griefing
+                let bat = it.species == BAT
+                self.tramples(mut it.living, griefing, bat)
+                _ = self.keep_shown(id, mut it)
+                Entity.Mob(it)
+            },
+            other => other,
+        }
+        let gone = body_of(done).removed and not mob
+        self.all[i] = some(done)
+        if gone {
+            self.heard = sounds.len()
+            self.remove(id)
+        }
     }
 
     // Whether a piston ignores the entity `id`, `PushReaction.IGNORE_ENTITY`: a marker armor
@@ -14998,11 +15139,11 @@ impl Entities {
             },
             // A minecart's, `AbstractMinecart.move` (CAL-749), colliding with what `pushed_others`
             // found (CAL-852): where its movement's experimental, then taking in or pushing what's
-            // about it, `cart_shoved_on` (CAL-841), what the blocks do to it waiting
-            // for its tick, as the others' do. Where it isn't, what the blocks where it is do to it
-            // then and there, `applyEffectsFromBlocks(position, position)`, `moved_effects`, a
-            // detector rail it's pushed onto pressed in the push's tick, kept as what it shows
-            // (CAL-791).
+            // about it, `cart_shoved_on` (CAL-841), what the blocks do to it waiting for its tick
+            // or, a piston's push, for `piston_effects` (CAL-1108). Where it isn't, what the
+            // blocks where it is do to it then and there, `applyEffectsFromBlocks(position,
+            // position)`, `moved_effects`, a detector rail it's pushed onto pressed in the push's
+            // tick, kept as what it shows (CAL-791).
             Entity.Cart(c) => {
                 var it = c
                 let (x0, y0, z0) = (it.body.x, it.body.y, it.body.z)

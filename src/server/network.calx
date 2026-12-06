@@ -8450,6 +8450,14 @@ impl Network {
                     self.spawner_tick(d, sx, sy, sz)
                 }
                 pop_context()
+                // What a moving piston or a shulker box's lid pushed moved in its own tick, before
+                // the next block entity ticks, as `moveCollidedEntities` moves it there, a moving
+                // piston's progress set after, and what that dropped made then (CAL-1108).
+                if self.levels[d].stopped_for_push {
+                    self.push_lids(d)
+                    self.levels[d].pushes_moved()
+                    self.make_drops(d)
+                }
                 // A shrieker that heard a vibration shrieks in its own tick, and what the
                 // entities' listeners heard as it ticked is told them, before the next block
                 // entity ticks, as vanilla's `post` has each handle it there (CAL-1017).
@@ -8476,6 +8484,7 @@ impl Network {
             if runs {
                 self.forget_sign_editors(d)
             }
+            // Any push left, none where each was moved in its block entity's tick (CAL-1108).
             self.push_lids(d)
         }
         self.make_drops(d)
@@ -22414,7 +22423,7 @@ impl Network {
     // has the say over a player's motion too, `canSimulateMovement`, then pushed as far as
     // `lift_by` says and put out of a piston's own base again, `base_push`; then each standing on
     // a honey block going across carried along, `carried`.
-    fn piston_push_players(mut self, d: usize, f: Facts, lf: LivingFacts, m: MovementStates, t: BodyFacts, p: PistonPush, boxes: List<Aabb>, top: f64, now: i64, fast: bool) {
+    fn piston_push_players(mut self, d: usize, f: Facts, p: PistonPush, boxes: List<Aabb>, top: f64, now: i64, fast: bool) {
         if let area = push_area(boxes, p) {
             for slot in 0..self.connections.len() {
                 if not self.playing(slot) {
@@ -22434,11 +22443,11 @@ impl Network {
                         }
                     }
                     if let delta = push_by(boxes, p, pb) {
-                        self.piston_move_player(d, f, lf, m, t, mut con, p.movement, delta, p.movement, now, fast)
+                        self.piston_move_player(d, f, mut con, p.movement, delta, p.movement, now, fast)
                         if p.fix_base {
                             let after = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
                             if let back = base_push(p, after) {
-                                self.piston_move_player(d, f, lf, m, t, mut con, p.movement, back, opposite(p.movement), now, fast)
+                                self.piston_move_player(d, f, mut con, p.movement, back, opposite(p.movement), now, fast)
                             }
                         }
                     }
@@ -22463,15 +22472,19 @@ impl Network {
         }
         for slot in carried_slots {
             var con = self.connections[slot].take() else continue
-            self.piston_move_player(d, f, lf, m, t, mut con, p.movement, p.delta, p.movement, now, fast)
+            self.piston_move_player(d, f, mut con, p.movement, p.delta, p.movement, now, fast)
             self.connections[slot] = some(con)
         }
     }
 
     // `moveEntityByPiston` of the player of `con` (CAL-445): moved `delta` the way `along` goes on
     // the server, `MoverType.PISTON`, cut by `piston_limit`, the moving blocks going `noclip`'s way
-    // not met, as `lid_push_players` moves them.
-    fn piston_move_player(mut self, d: usize, f: Facts, lf: LivingFacts, m: MovementStates, t: BodyFacts, con: mut Connection, noclip: i32, delta: f64, along: i32, now: i64, fast: bool) {
+    // not met, as `lid_push_players` moves them; then what blocks do to them along the push, there
+    // and then, and the push's move forgotten, `player_steps_along`, even where the limit leaves
+    // them nowhere to go (CAL-1108).
+    fn piston_move_player(mut self, d: usize, f: Facts, con: mut Connection, noclip: i32, delta: f64, along: i32, now: i64, fast: bool) {
+        let lent = self.lend_moving(f) else return
+        let (lf, m, t) = lent
         let was = (con.player.x, con.player.y, con.player.z)
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
         let (dx, dy, dz) = push_step(along, delta)
@@ -22481,6 +22494,10 @@ impl Network {
         }
         let (gx, gy, gz) = go else {
             body_back(mut con, body)
+            self.living_facts = some(lf)
+            self.movement = some(m)
+            self.item_facts = some(t)
+            self.player_steps_along(mut con, some(was))
             return
         }
         body.body.noclip = noclip
@@ -22491,10 +22508,14 @@ impl Network {
         body.body.noclip = -1
         let posted = body.take_game_events()
         body_back(mut con, body)
+        self.living_facts = some(lf)
+        self.movement = some(m)
+        self.item_facts = some(t)
         self.moved_from(mut con, was)
         self.play_steps(d, mut con, sounds)
         self.post_player_events(d, f, mut con, posted)
         self.body_fall_reset(mut con)
+        self.player_steps_along(mut con, some(was))
     }
 
     // Whether a player of the level `d` but a spectator has a box meeting `b`, a shulker box's
@@ -22566,7 +22587,9 @@ impl Network {
     // random lent for what lands on farmland, and their steps then sent with what they showed
     // among them, as a tick's are. A piston's shape is its state's collision shape with no entity,
     // `getCollisionShape(level, pos)`, and the block it moves its own, whose top a honey block
-    // carries what stands on from.
+    // carries what stands on from. Its server calls it as each such block entity's tick is done
+    // (CAL-1108); what blocks do to what a piston moves, its players' and its entities', comes
+    // with each move, `moveEntityByPiston`, the facts and the item codecs that needs lent there.
     fn push_lids(mut self, d: usize) {
         let pushes = self.levels[d].take_pushes()
         if pushes.is_empty() {
@@ -22575,16 +22598,6 @@ impl Network {
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
         if not self.items_ready() or not self.living_ready(d) {
-            return
-        }
-        let m = self.movement.take() else return
-        let t = self.item_facts.take() else {
-            self.movement = some(m)
-            return
-        }
-        let lf = self.living_facts.take() else {
-            self.movement = some(m)
-            self.item_facts = some(t)
             return
         }
         let fast = self.levels[d].fast_lava
@@ -22607,10 +22620,12 @@ impl Network {
             }
             if let p = pushed {
                 let empty = Mover.empty()
-                boxes = m.state_boxes(f, p.state, p.x, p.y, p.z, empty)
-                for b in m.state_boxes(f, p.moved, p.x, p.y, p.z, empty) {
+                let states = self.movement.take() ?? MovementStates.new(f)
+                boxes = states.state_boxes(f, p.state, p.x, p.y, p.z, empty)
+                for b in states.state_boxes(f, p.moved, p.x, p.y, p.z, empty) {
                     top = top.max(b.max_y)
                 }
+                self.movement = some(states)
                 players = self.piston_players_in(d, p, boxes.copy(), top)
             }
             if players {
@@ -22622,14 +22637,20 @@ impl Network {
                 }
                 self.put_entities(d, es)
                 if let (b, (dx, dy, dz)) = lid {
-                    self.lid_push_players(d, f, lf, m, t, b, dx, dy, dz, fast, List<i32>())
+                    if let (lf, m, t) = self.lend_moving(f) {
+                        self.lid_push_players(d, f, lf, m, t, b, dx, dy, dz, fast, List<i32>())
+                        self.living_facts = some(lf)
+                        self.movement = some(m)
+                        self.item_facts = some(t)
+                    }
                 }
                 if let p = pushed {
-                    self.piston_push_players(d, f, lf, m, t, p, boxes.copy(), top, now, fast)
+                    self.piston_push_players(d, f, p, boxes.copy(), top, now, fast)
                 }
                 es = self.take_entities(d)
                 es.list.level_random = some(self.levels[d].lend_random())
             }
+            let (lf, m, t) = self.lend_moving(f) else continue
             // Its players, where those in the way are now, as a minecart it pushes finds them
             // (CAL-841).
             let followers = self.followers(d, lf, f)
@@ -22637,16 +22658,19 @@ impl Network {
                 es.list.lid_push(lf, f, m, t, self.levels[d], followers.copy(), b, dx, dy, dz, fast, mut sounds)
             }
             if let p = pushed {
-                es.list.piston_push(lf, f, m, t, self.levels[d], followers, p, boxes, top, now, fast, mut sounds)
+                if let codecs = self.items.take() {
+                    es.list.piston_push(lf, f, m, t, codecs, self.levels[d], followers, p, boxes, top, now, fast, mut sounds)
+                    self.items = some(codecs)
+                }
             }
+            self.living_facts = some(lf)
+            self.movement = some(m)
+            self.item_facts = some(t)
         }
         match es.list.level_random.take() {
             some(r) => self.levels[d].give_back_random(r),
             none => panic("the entities kept the level's random"),
         }
-        self.movement = some(m)
-        self.item_facts = some(t)
-        self.living_facts = some(lf)
         let shown_by = es.list.shown_by.copy()
         let shown_after = es.list.shown_after.copy()
         let shown = es.list.take_shown()
@@ -49311,6 +49335,14 @@ impl Network {
     // draws sent with what changed; or what's missing said. Then what they're inside along the
     // moves they made this tick, `player_inside` (D434).
     fn player_steps(mut self, con: mut Connection) {
+        self.player_steps_along(mut con, none)
+    }
+
+    // `player_steps` along the moves they made this tick, or, where a piston pushed them from
+    // `pushed_from`, along that push alone, its move then forgotten, as `moveEntityByPiston` has
+    // them, `applyEffectsFromBlocks(previousPos, position)` and `removeLatestMovementRecording`
+    // (CAL-1108).
+    fn player_steps_along(mut self, con: mut Connection, pushed_from: (f64, f64, f64)?) {
         let d = con.player.dim
         if not self.living_ready(d) {
             return
@@ -49321,7 +49353,13 @@ impl Network {
         let (lf, m, t) = lent
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
         let stepped = body.step_on_block(f, t, self.levels[d])
-        let moves = body.final_moves()
+        var moves = List<Movement>()
+        if let from = pushed_from {
+            moves.push(Movement { from: from, to: (body.body.x, body.body.y, body.body.z) })
+            body.body.forget_move()
+        } else {
+            moves = body.final_moves()
+        }
         body_back(mut con, body)
         self.living_facts = some(lf)
         self.movement = some(m)

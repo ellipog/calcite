@@ -1389,8 +1389,15 @@ pub struct Level {
     // server keeps them, which a comparator reads (CAL-354).
     frames: Map<i32, ((i32, i32, i32), i32, i32)> = Map<i32, ((i32, i32, i32), i32, i32)>()
     // What the shulker boxes' lids opening into and the moving pistons push, in the order they
-    // ticked, which the server's entities make (D695, CAL-445).
+    // ticked, which the server's entities make (D695, CAL-445): each in its block entity's own
+    // tick, `resume_block_entities` stopping there for it (CAL-1108).
     pushes: List<Push> = List<Push>()
+    // The moving piston whose push `resume_block_entities` stopped for, its place, its ticker's
+    // ID and how far along it is once that's done, as `PistonMovingBlockEntity.tick` sets
+    // `progress` after `moveCollidedEntities` and `moveStuckEntities` (CAL-1108).
+    pushed_motion: (BlockPos, u64, MovingPiston)? = none
+    /// Whether `resume_block_entities` last stopped for a push (CAL-1108).
+    pub stopped_for_push: bool = false
     motions: Map<i64, MovingPiston> = Map<i64, MovingPiston>()
     // What each container's block entity holds of who has it open, by its place, packed, which
     // goes with it, and the next number one's given (CAL-144).
@@ -5676,11 +5683,12 @@ impl Level {
     /// `tick_block_entities`, those taken away dropped and those added put at the end, but none
     /// ticked where not `runs`, as a frozen game's aren't, `runsNormally` (CAL-360). The spawners
     /// and creaking hearts that tick, the server's to tick, are kept for `take_spawners_ticked`.
+    /// What the moving pistons and shulker boxes' lids push is kept for `take_pushes`.
     pub fn tick_block_entities_with(mut self, runs: bool) {
         self.begin_block_entities(runs)
         while let at = self.resume_block_entities() {
             let (x, y, z) = at
-            if self.ticker_kind_at(x, y, z) != BEEHIVE_TICKER {
+            if self.ticker_kind_at(x, y, z) != BEEHIVE_TICKER and not self.stopped_for_push {
                 self.spawners_ticked.push(at)
             }
         }
@@ -5734,7 +5742,12 @@ impl Level {
     /// heard, for its server to tell the entity then, as `post` has it handle it there (CAL-1017).
     /// While each ticks, the thread's panic context says which, `block_entity BLOCK_POS`, as
     /// vanilla's `BoundTickingBlockEntity.tick` names it in its crash report (CAL-1044). One
-    /// quarantined doesn't tick (CAL-1045).
+    /// quarantined doesn't tick (CAL-1045). A moving piston or a shulker box's lid that pushed
+    /// something stops it there too, `stopped_for_push`, for its server to move what it pushed
+    /// before the next block entity ticks, as `moveCollidedEntities` moves it in its own tick, so
+    /// a hopper ticking after it takes in an item it pushed then (CAL-1108); a moving piston's
+    /// progress is set after its push, `pushed_motion`, as its tick sets it after the move, so its
+    /// own shape is where it was as it pushes.
     pub fn resume_block_entities(mut self) -> (i32, i32, i32)? {
         let at = self.resume_block_entities_in()
         if self.ticker_framed {
@@ -5744,7 +5757,19 @@ impl Level {
         return at
     }
 
+    /// The moving piston `resume_block_entities` stopped for given its progress, its push done
+    /// (CAL-1108), where it's still there.
+    pub fn pushes_moved(mut self) {
+        if let (pos, id, next) = self.pushed_motion.take() {
+            if (self.ticker_ids.get(pos.pack()) ?? 0) == id and self.motions.contains(pos.pack()) {
+                self.set_motion(pos, next)
+            }
+        }
+    }
+
     fn resume_block_entities_in(mut self) -> (i32, i32, i32)? {
+        self.stopped_for_push = false
+        self.pushes_moved()
         let some_env = self.env.copy()
         let shared = some_env else {
             self.ticking_entities = false
@@ -5843,13 +5868,16 @@ impl Level {
                 }
                 continue
             }
+            let pushed_before = self.pushes.len()
             if ticker != PISTON_TICKER {
                 let had = self.dropped.len()
                 match tick_block_entity(f, mut self, ticker, t.first, state, t.pos.x, t.pos.y, t.pos.z) {
                     ok => {},
                     err(thrown) => self.report(thrown.message),
                 }
-                if (ticker == BEEHIVE_TICKER and self.let_out_since(had)) or self.hearing_waits() {
+                // A shulker box's lid's push moved in its tick (CAL-1108).
+                self.stopped_for_push = self.pushes.len() > pushed_before
+                if (ticker == BEEHIVE_TICKER and self.let_out_since(had)) or self.hearing_waits() or self.stopped_for_push {
                     self.ticker_at = i
                     self.tickers_kept = kept
                     return some((t.pos.x, t.pos.y, t.pos.z))
@@ -5861,11 +5889,26 @@ impl Level {
                 ok(next) => {
                     if let n = next {
                         if (self.ticker_ids.get(p) ?? 0) == t.id {
-                            self.set_motion(t.pos, n)
+                            if self.pushes.len() > pushed_before {
+                                // Its push moved in its tick, where it was as it began, then its
+                                // progress set (CAL-1108).
+                                var during = n
+                                during.progress = m.progress
+                                self.set_motion(t.pos, during)
+                                self.pushed_motion = some((t.pos, t.id, n))
+                            } else {
+                                self.set_motion(t.pos, n)
+                            }
                         }
                     }
                 },
                 err(thrown) => self.report(thrown.message),
+            }
+            if self.pushes.len() > pushed_before {
+                self.stopped_for_push = true
+                self.ticker_at = i
+                self.tickers_kept = kept
+                return some((t.pos.x, t.pos.y, t.pos.z))
             }
         }
         self.tickers = kept
