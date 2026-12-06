@@ -1,6 +1,8 @@
 module tools.run_rig_tests
 
-// Runs the rig and/or oracle `calx test` suites in parallel (used by CI and locally).
+// Runs the rig and/or oracle `calx test` suites in parallel (used by CI and locally), then the
+// case generator tests on their own: they write every probe's committed cases/ files again in
+// place, which the runner tests read.
 //
 //     calx tools/run_rig_tests.calx [--oracle] [--rig] [--jobs N]
 
@@ -29,18 +31,33 @@ struct Worker {
     out: Sender<Done>
 }
 
+fn run_suite(calx: String, s: Suite) -> Done {
+    let began = unsafe { Instant.now() }
+    let r = match Command.new(calx).args(["test", s.rel.copy()]).dir(root()).output() {
+        ok(o) => o,
+        err(e) => die("run_rig_tests: starting {s.rel}: {e}"),
+    }
+    let secs = unsafe { Instant.now() }.secs_since(began)
+    return Done { name: s.name.copy(), ok: r.status.success(), out: r, seconds: secs }
+}
+
 impl Task for Worker {
     fn run(own self) {
         while let s = self.tasks.wait() {
-            let began = unsafe { Instant.now() }
-            let r = match Command.new(self.calx.copy()).args(["test", s.rel.copy()]).dir(root()).output() {
-                ok(o) => o,
-                err(e) => die("run_rig_tests: starting {s.rel}: {e}"),
-            }
-            let secs = unsafe { Instant.now() }.secs_since(began)
-            self.out.send(Done { name: s.name.copy(), ok: r.status.success(), out: r, seconds: secs })
+            self.out.send(run_suite(self.calx.copy(), s))
         }
     }
+}
+
+/// Prints one suite's result; true when it passed.
+fn report(d: Done) -> bool {
+    if d.ok {
+        println("ok   {d.name} [{d.seconds:.1}s]")
+    } else {
+        println("FAIL {d.name} [{d.seconds:.1}s]:\n{d.out.text()}{d.out.error_text()}")
+    }
+    flush()
+    return d.ok
 }
 
 /// Runs rig and oracle test suites in parallel.
@@ -59,9 +76,10 @@ pub fn main() {
     let run_oracle = args.oracle or (not args.oracle and not args.rig)
     let run_rig = args.rig or (not args.oracle and not args.rig)
     var suites: List<Suite> = []
+    var alone: List<Suite> = []
     if run_rig {
+        alone.push(Suite { name: String("Case generator tests"), rel: String("rig/runner/tests/test_generators.calx") })
         // Put the heaviest first so they start at t=0.
-        suites.push(Suite { name: String("Case generator tests"), rel: String("rig/runner/tests/test_generators.calx") })
         suites.push(Suite { name: String("Runner tests"), rel: String("rig/runner/tests/test_runner.calx") })
         suites.push(Suite { name: String("Session runner tests"), rel: String("rig/runner/tests/test_sessions.calx") })
         suites.push(Suite { name: String("Deflater tests"), rel: String("rig/runner/tests/test_deflate.calx") })
@@ -96,18 +114,21 @@ pub fn main() {
     while left > 0 {
         let d = done.wait() ?? die("run_rig_tests: workers stopped early")
         left -= 1
-        if d.ok {
+        if report(d) {
             passes += 1
-            println("ok   {d.name} [{d.seconds:.1}s]")
-            flush()
         } else {
             fails += 1
-            println("FAIL {d.name} [{d.seconds:.1}s]:\n{d.out.text()}{d.out.error_text()}")
-            flush()
         }
     }
     while let t = threads.pop() {
         t.join()
+    }
+    for s in alone {
+        if report(run_suite(calx.copy(), s.copy())) {
+            passes += 1
+        } else {
+            fails += 1
+        }
     }
     let total = unsafe { Instant.now() }.secs_since(start)
     println("{passes} passed, {fails} failed, in {total:.1}s")
