@@ -2198,6 +2198,12 @@ const GEN_X: i32 = 12
 const GEN_Z: i32 = 12
 const GEN_ONCE_X: i32 = 14
 const GEN_ONCE_Z: i32 = 12
+// The chunk whose light panics as light's engine lights it, far from the rest, and the one near
+// the spawn whose light panics as it's asked for to save it with (CAL-1050).
+const LIGHT_X: i32 = -12
+const LIGHT_Z: i32 = -12
+const SAVE_X: i32 = 0
+const SAVE_Z: i32 = 2
 // Its own port and folder, so it can run beside the kills.
 const CONTAIN_PORT: u16 = 25662
 
@@ -2244,6 +2250,17 @@ fn stored_bytes(region: String, x: i32, z: i32) -> List<u8>? {
     return got
 }
 
+// How many panics light's said it contained (CAL-1050).
+fn light_panics(c: Check) -> usize {
+    var n: usize = 0
+    for l in c.lines {
+        if l.contains("Contained a panic at light:") {
+            n += 1
+        }
+    }
+    return n
+}
+
 // Whether a line the server wrote holds `text`.
 fn said(c: Check, text: String) -> bool {
     for l in c.lines {
@@ -2276,6 +2293,14 @@ fn contain_run(program: String, discovery: String, dir: String) -> List<String> 
     let level = path.join(world, "world")
     let region = path.join(level.copy(), "dimensions/minecraft/overworld/region")
     prepare(world.copy(), CONTAIN_PORT, true, String())
+    // With structures, unlike the kills' worlds (CAL-1079): a flat world without them has every
+    // chunk the flat world's, never generated nor saved unless changed, so nothing here would
+    // panic in the generator or be read back.
+    let properties = path.join(world.copy(), "server.properties")
+    match read_text(properties.copy()) {
+        ok(some(text)) => put(properties, text.replace("generate-structures=false", "generate-structures=true")),
+        _ => die("crash_guard: reading {properties}"),
+    }
     var problems = List<String>()
 
     // A world with the chunks about the spawn saved.
@@ -2298,7 +2323,7 @@ fn contain_run(program: String, discovery: String, dir: String) -> List<String> 
     // Again, with a panic in each.
     c.players.clear()
     c.lines.clear()
-    c.server = start_testing(program.copy(), world.copy(), discovery.copy(), "decode={DECODE_X}:{DECODE_Z},encode={ENCODE_X}:{ENCODE_Z},gen={GEN_X}:{GEN_Z},gen-once={GEN_ONCE_X}:{GEN_ONCE_Z},packet,codec,parse")
+    c.server = start_testing(program.copy(), world.copy(), discovery.copy(), "decode={DECODE_X}:{DECODE_Z},encode={ENCODE_X}:{ENCODE_Z},gen={GEN_X}:{GEN_Z},gen-once={GEN_ONCE_X}:{GEN_ONCE_Z},light={LIGHT_X}:{LIGHT_Z},light-save={SAVE_X}:{SAVE_Z},packet,codec,parse")
     c.expect("Done (")
     let alice = c.connect("Alice")
     wait_placed(mut c, alice, "as she joined")
@@ -2310,13 +2335,19 @@ fn contain_run(program: String, discovery: String, dir: String) -> List<String> 
     if not said(c, "Chunk [{DECODE_X}, {DECODE_Z}] panicked as it was read") {
         problems.push(String("the chunk that panicked as it was read wasn't said to"))
     }
-    // A block set in each chunk the check panics in, so each is to be saved.
+    // A block set in each chunk the check panics in, so each is to be saved. Light panics as it's
+    // asked for the save chunk's light, and loses its engine and the step's saves, which go
+    // without their light, so the save still ends (CAL-1050).
     c.run("setblock {DECODE_X * 16 + 8} {SURFACE} {DECODE_Z * 16 + 8} minecraft:gold_block", "Changed the block")
     c.run("setblock {ENCODE_X * 16 + 8} {SURFACE} {ENCODE_Z * 16 + 8} minecraft:gold_block", "Changed the block")
+    c.run("setblock {SAVE_X * 16 + 8} {SURFACE} {SAVE_Z * 16 + 8} minecraft:gold_block", "Changed the block")
     c.run(String("save-all flush"), "Saved the game")
     c.pump(1000)
     if not said(c, "Chunk [{ENCODE_X}, {ENCODE_Z}] panicked as it was encoded") {
         problems.push(String("the chunk that panicked as it was encoded wasn't said to"))
+    }
+    if light_panics(c) != 1 {
+        problems.push("light's panic as it was asked for a chunk's light to save it with was said {light_panics(c)} times, not once")
     }
 
     // Alice goes where the generator panics.
@@ -2356,13 +2387,43 @@ fn contain_run(program: String, discovery: String, dir: String) -> List<String> 
     // A command panics as it's parsed: the console's told it failed.
     c.run("say {PARSE_MARKER}", "An unexpected error occurred while trying to execute that command")
 
+    // Light panics as it lights the chunk Alice goes to next, and starts again with a blank
+    // engine, which the level tells every chunk again: that chunk's lit, so it loads, and a block
+    // can be set in it (CAL-1050).
+    c.run("tp Alice {LIGHT_X * 16 + 8} {SURFACE} {LIGHT_Z * 16 + 8}", "Teleported Alice")
+    let lighting = c.now()
+    while light_panics(c) < 2 {
+        if c.now() - lighting >= WAIT_MS {
+            problems.push(String("light didn't panic as it lit the chunk Alice went to"))
+            break
+        }
+        c.pump(100)
+    }
+    var loaded = false
+    while c.now() - lighting < WAIT_MS {
+        let from = c.lines.len()
+        c.enter("setblock {LIGHT_X * 16 + 8} {SURFACE} {LIGHT_Z * 16 + 8} minecraft:gold_block")
+        c.pump(500)
+        for l in c.lines[from..] {
+            if l.contains("Changed the block") {
+                loaded = true
+            }
+        }
+        if loaded {
+            break
+        }
+    }
+    if not loaded {
+        problems.push(String("the chunk light panicked as it lit didn't load once light started again"))
+    }
+
     // Alice played through it all, and the server goes on.
     c.pump(1000)
     if c.players[alice].closed or c.players[alice].kicked != none {
         problems.push("Alice was disconnected: {c.players[alice].kicked.copy() ?? String("closed")}")
     }
     c.run(String("list"), "There are")
-    for (site, part) in [("chunk_gen", "chunk_gen"), ("packet_decode", "packet_decode"), ("packet_encode", "packet_encode"), ("command_parse", "command_parse")] {
+    for (site, part) in [("chunk_gen", "chunk_gen"), ("packet_decode", "packet_decode"), ("packet_encode", "packet_encode"), ("command_parse", "command_parse"), ("light", "-light")] {
         if not has_file(path.join(world.copy(), "crash-reports"), part) {
             problems.push("no report on the panic at {site} in crash-reports/")
         }
@@ -2406,6 +2467,32 @@ fn contain_run(program: String, discovery: String, dir: String) -> List<String> 
     if stored_bytes(region.copy(), GEN_ONCE_X, GEN_ONCE_Z) == none {
         problems.push(String("the chunk whose terrain was made on its second try wasn't saved"))
     }
+    // The chunk whose save lost its light with light's engine was saved, unlit, to be lit as it
+    // loads again; the one light panicked as it lit, lit by the engine after it (CAL-1050).
+    var storage = RegionStorage.new(region.copy(), false)
+    var read_lines = List<Entry>()
+    for (x, z, what) in [(SAVE_X, SAVE_Z, "whose light panicked as it was saved"), (LIGHT_X, LIGHT_Z, "light panicked as it lit")] {
+        if block_name(mut storage, x * 16 + 8, SURFACE, z * 16 + 8, mut read_lines) != "minecraft:gold_block" {
+            problems.push("the chunk {what} wasn't saved with its gold block")
+        }
+    }
+    match chunk_of(mut storage, ChunkPos { x: SAVE_X, z: SAVE_Z }, mut read_lines) {
+        some(chunk) => {
+            if chunk.contains("isLightOn") and chunk["isLightOn"].number_int() == some(1) {
+                problems.push(String("the chunk whose light panicked as it was saved was saved lit"))
+            }
+        },
+        none => problems.push(String("the chunk whose light panicked as it was saved isn't in its region file")),
+    }
+    match chunk_of(mut storage, ChunkPos { x: LIGHT_X, z: LIGHT_Z }, mut read_lines) {
+        some(chunk) => {
+            if not chunk.contains("isLightOn") or chunk["isLightOn"].number_int() != some(1) {
+                problems.push(String("the chunk light panicked as it lit was saved unlit"))
+            }
+        },
+        none => problems.push(String("the chunk light panicked as it lit isn't in its region file")),
+    }
+    storage.close()!
     for line in check_world(level.copy()).lines() {
         problems.push("the world's files: {line}")
     }

@@ -19,6 +19,7 @@ import json.tree.{Json, parse, write as write_json}
 import nbt.tag.{Accounter, Tag, read_unnamed}
 import protocol.ids.{game_version}
 import protocol.wire.{DecodeError, Reader, Writer}
+import server.light_service.{RESET_STEP}
 import server.log.{Entry, Level}
 import std.crypto.{RsaKey, random_bytes}
 import std.http.{Error, Header, Request, Response, Timings, get as http_get, post as http_post}
@@ -73,6 +74,9 @@ pub enum Input {
     /// A step of a dimension's light thread, which had taken that many of its level's asks by
     /// its end (D264).
     Light(usize, u64)
+    /// A step of a dimension's light thread that panicked, losing its engine and the asks it
+    /// took, which brought it to that many, with what was logged of it (CAL-1050).
+    LightReset(usize, u64, List<Entry>)
     /// A chunk of a dimension the generator didn't make, as nothing wanted it, with what the IO
     /// thread and the workers logged (D243).
     Withdrawn(usize, ChunkPos, List<Entry>, List<Entry>)
@@ -231,6 +235,8 @@ const INIT_READ: u8 = 41
 const RESTART: u8 = 42
 // A restart by transfer the server was asked for (CAL-910).
 const RESTART_ASKED: u8 = 43
+// A step of a dimension's light thread that panicked and lost its engine (CAL-1050).
+const LIGHT_RESET: u8 = 44
 
 // What a record of each kind is, as a replay that went another way says.
 fn kind_name(tag: u8) -> String {
@@ -275,6 +281,7 @@ fn kind_name(tag: u8) -> String {
         INIT_READ => String("took a chunk the generator handed back decorated and no further"),
         RESTART => String("worked out a restart by transfer"),
         RESTART_ASKED => String("was asked to restart by transfer"),
+        LIGHT_RESET => String("took a step of light that lost its engine"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -552,13 +559,29 @@ impl Link {
         }
     }
 
+    /// Records a step of dimension `dim`'s light thread that panicked and lost its engine, which
+    /// brought it to `covered` asks, with what was logged of it, so a replay loses light's engine
+    /// here at the same ask (CAL-1050).
+    pub fn light_reset(mut self, dim: usize, covered: u64, lines: List<Entry>) {
+        if self.recording() {
+            var w = Writer.new()
+            w.varint(i32.wrap(dim))
+            w.varlong(i64.wrap(covered))
+            write_entries(mut w, lines)
+            self.put(LIGHT_RESET, w)
+        }
+    }
+
     /// Records each wait for light of dimension `dim` the server made as it sent the player with
-    /// the entity ID `who` chunks, or as it broadcast changes, `who` -1 (CAL-555), right after: its
-    /// steps, each by the asks it had taken, and whether it got the light (CAL-240).
-    pub fn light_waited(mut self, dim: usize, who: i32, waits: List<(List<u64>, bool)>) {
+    /// the entity ID `who` chunks, or as it broadcast changes, `who` -1 (CAL-555), or as it
+    /// stopped, -2 (CAL-1050), right after: its steps, each by the asks it had taken, and whether
+    /// it got the light (CAL-240); then, for each step marked `RESET_STEP`, which lost light's
+    /// engine, what was logged of it, from `lost` in order (CAL-1050).
+    pub fn light_waited(mut self, dim: usize, who: i32, waits: List<(List<u64>, bool)>, lost: List<List<Entry>>) {
         if not self.recording() {
             return
         }
+        var next: usize = 0
         for (steps, got) in waits {
             var w = Writer.new()
             w.varint(i32.wrap(dim))
@@ -568,17 +591,26 @@ impl Link {
             for covered in steps {
                 w.varlong(i64.wrap(covered))
             }
+            for covered in steps {
+                if covered & RESET_STEP != 0 {
+                    write_entries(mut w, if next < lost.len() { lost[next].copy() } else { List<Entry>() })
+                    next += 1
+                }
+            }
             self.put(LIGHT_WAITED, w)
         }
     }
 
     /// Replaying, the waits for light of dimension `dim` the server made as it sends the player
-    /// with the entity ID `who` chunks now, or broadcasts changes, `who` -1, as `light_waited`
-    /// recorded them after (CAL-240, CAL-555): the records of them next, those of the next left.
-    pub fn waited_light(mut self, dim: usize, who: i32) -> List<(List<u64>, bool)> {
+    /// with the entity ID `who` chunks now, or broadcasts changes, `who` -1, or stops, -2, as
+    /// `light_waited` recorded them after (CAL-240, CAL-555): the records of them next, those of
+    /// the next left; and what was logged of each step in them that lost light's engine, in order
+    /// (CAL-1050).
+    pub fn waited_light(mut self, dim: usize, who: i32) -> (List<(List<u64>, bool)>, List<List<Entry>>) {
         var out = List<(List<u64>, bool)>()
+        var lost = List<List<Entry>>()
         if not self.replaying() or self.stopped != none {
-            return out
+            return (out, lost)
         }
         while let record = self.inputs.pop_first() {
             if record.tag != LIGHT_WAITED {
@@ -587,24 +619,25 @@ impl Link {
             }
             var r = Reader.new(record.body.copy())
             match read_waited(mut r) {
-                ok((d, by, steps, got)) => {
+                ok((d, by, steps, got, logged)) => {
                     if by != who {
                         self.inputs.push_first(record)
                         break
                     }
                     if d != dim {
                         self.stop("the server waited for light in dimension {dim}, where as it was recorded it waited in {d}")
-                        return out
+                        return (out, lost)
                     }
                     out.push((steps, got))
+                    lost.extend(logged)
                 },
                 err(e) => {
                     self.damaged(e)
-                    return out
+                    return (out, lost)
                 },
             }
         }
-        return out
+        return (out, lost)
     }
 
     /// Records where the generator found a new world's spawn, as the server is handed it.
@@ -1427,6 +1460,11 @@ fn read_input(tag: u8, r: mut Reader) -> Input? ! DecodeError {
             let dim = try read_dim(mut r)
             return some(Input.Light(dim, u64.wrap(try r.varlong())))
         },
+        LIGHT_RESET => {
+            let dim = try read_dim(mut r)
+            let covered = u64.wrap(try r.varlong())
+            return some(Input.LightReset(dim, covered, try read_entries(mut r)))
+        },
         WITHDRAWN => {
             let dim = try read_dim(mut r)
             let pos = ChunkPos { x: try r.varint(), z: try r.varint() }
@@ -1541,7 +1579,7 @@ fn read_chunk_read(r: mut Reader) -> ChunkRead ! DecodeError {
 
 // A wait for light, as `light_waited` records it: its dimension, the entity ID of the player it
 // sent chunks, whether it got the light, and its steps, by the asks each had taken.
-fn read_waited(r: mut Reader) -> (usize, i32, List<u64>, bool) ! DecodeError {
+fn read_waited(r: mut Reader) -> (usize, i32, List<u64>, bool, List<List<Entry>>) ! DecodeError {
     let dim = try read_dim(mut r)
     let who = try r.varint()
     let got = try r.varint() == 1
@@ -1550,7 +1588,15 @@ fn read_waited(r: mut Reader) -> (usize, i32, List<u64>, bool) ! DecodeError {
     for _ in 0..n {
         steps.push(u64.wrap(try r.varlong()))
     }
-    return (dim, who, steps, got)
+    // What was logged of each step that lost light's engine (CAL-1050); a record from before
+    // has none such.
+    var lost = List<List<Entry>>()
+    for covered in steps {
+        if covered & RESET_STEP != 0 {
+            lost.push(try read_entries(mut r))
+        }
+    }
+    return (dim, who, steps, got, lost)
 }
 
 // The dimension an input is of, by its place in the world's (CAL-69).

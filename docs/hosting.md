@@ -413,8 +413,9 @@ Some panics fail only the one thing they were in, and the server goes on. That's
 | Reading a player's packet | That player is disconnected with `Internal Exception` |
 | Encoding packets for a player | That player's connection is closed |
 | Parsing a command | The sender gets "An unexpected error occurred while trying to execute that command" |
+| Lighting chunks | The dimension's light starts again and lights every loaded chunk anew; until then chunks keep the light they had. Chunks saved in between are saved unlit, and are lit again when they next load. |
 
-Each writes a report to `crash-reports/contained-<time>-<where>.txt`, or for a chunk to `debug/`, and logs where it is. More than 20 of them in a minute in one place is a crash. A panic anywhere else, light among them, is a crash.
+Each writes a report to `crash-reports/contained-<time>-<where>.txt`, or for a chunk to `debug/`, and logs where it is. More than 20 of them in a minute in one place is a crash, or more than 3 in light. A panic anywhere else is a crash.
 
 ### The supervisor holds the connections
 

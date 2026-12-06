@@ -16,11 +16,20 @@
 /// What a step does is a function of what light was told before it and the asks it takes, so a
 /// replay runs the same steps on its own thread, each over the asks the recording's covered, and
 /// lights the same (D178).
+///
+/// A step owns the engine and the asks it took, run in `isolate_owned`, so a panic in it loses
+/// both and nothing else (CAL-1050): light's thread starts a blank engine, counted past the asks
+/// lost, and hands back a `LightDone` that says so, `reset`, with no light for each save it lost,
+/// so the level saves those chunks unlit, to be lit again as they load, and tells the new engine
+/// every chunk it has again, unlit, to light them all anew.
 module server.light_service
 
 import protocol.play.{LightData}
+import server.contain.{Budget, ContainTest, Site, contained_report}
+import server.log.{Entry}
 import std.memory.{trim}
 import std.net.{Waker}
+import std.panic.{Panic, isolate_owned}
 import std.thread.{Task}
 import world.chunk.{BlockStates, Chunk}
 import world.flat.{FlatChunk}
@@ -33,6 +42,9 @@ pub const LIGHT_ASKS: usize = 4096
 /// for each chunk it lights: 64, so a chunk ready to light is handed back lit a few milliseconds
 /// later, as what loads next waits for it, at a little more work a chunk than 500 at once (D265).
 pub const LIGHT_STEP: usize = 64
+/// What marks a step that lost light's engine among a wait's steps, by the asks each had taken,
+/// as they're recorded (CAL-1050).
+pub const RESET_STEP: u64 = 1u64 << 62
 /// How many tasks vanilla's light thread takes before it runs, there and then, as the one that
 /// makes it this many is handed to it, `ThreadedLevelLightEngine.addTask` (CAL-546).
 pub const LIGHT_BATCH: i32 = 1000
@@ -107,7 +119,90 @@ pub struct LightDone {
     /// with no more asks; the rig's gate waits for it, as the rig's agent waits for vanilla's light
     /// engine to have no work (CAL-501).
     pub more: bool = false
+    /// Whether the step panicked, so light lost its engine and the asks the step took, and starts
+    /// again blank, having taken `covered` (CAL-1050); `saves` is then an empty one for each save
+    /// the step lost. What was logged of it.
+    pub reset: bool = false
+    pub logged: List<Entry> = List<Entry>()
 }
+
+/// A step that panicked, as light hands it back (CAL-1050): it had taken `covered` asks by its
+/// end, `saves` of them asks for a chunk's light to save it with, which go unlit with none.
+pub fn reset_done(covered: u64, saves: usize, logged: own List<Entry>) -> LightDone {
+    var done = LightDone { covered: covered, reset: true, logged: logged }
+    for _ in 0..saves {
+        done.saves.push(SavedLight { light: none, on: false })
+    }
+    return done
+}
+
+/// How many of the first `n` of `asks` ask for a chunk's light to save it with, each of which a
+/// step hands back one `SavedLight` for (CAL-1050).
+pub fn saves_in(asks: Deque<LightAsk>, n: usize) -> usize {
+    var count: usize = 0
+    var i: usize = 0
+    for a in asks {
+        if i >= n {
+            break
+        }
+        i += 1
+        match a {
+            LightAsk.Save(_) => count += 1,
+            LightAsk.Went { save, .. } => {
+                if save {
+                    count += 1
+                }
+            },
+            _ => {},
+        }
+    }
+    return count
+}
+
+/// What makes a dimension's light's engine, so its thread can make a blank one after a panic
+/// (CAL-1050): its sections, whether it has sky, its flat chunk, what blocks are set with, and
+/// where `--contain-test` has it panic.
+pub struct LightSetup {
+    pub min_section: i32
+    pub sections: i32
+    pub sky: bool
+    pub flat: FlatChunk
+    pub table: BlockStates
+    pub test_lit: (i32, i32)? = none
+    pub test_save: (i32, i32)? = none
+}
+
+impl LightSetup {
+    /// A blank engine, counted as having taken `taken` asks.
+    pub fn service(self, taken: u64) -> LightService {
+        var s = LightService.new(self.min_section, self.sections, self.sky, self.flat.copy())
+        s.set_table(self.table.copy())
+        s.taken = taken
+        s.test_lit = self.test_lit
+        s.test_save = self.test_save
+        return s
+    }
+
+    /// Where `test` has light panic, once each (CAL-1050).
+    pub fn testing(mut self, test: ContainTest) {
+        self.test_lit = test.light
+        self.test_save = test.light_save
+    }
+
+    /// The test that panicked, `p`, taken away, so the engine made after it doesn't panic again.
+    pub fn tested(mut self, p: Panic) {
+        if p.message.contains(LIT_PANIC) {
+            self.test_lit = none
+        }
+        if p.message.contains(SAVE_PANIC) {
+            self.test_save = none
+        }
+    }
+}
+
+// What `--contain-test light` and `light-save` panic with (CAL-1050).
+const LIT_PANIC: str = "--contain-test: light panics as it lights chunk"
+const SAVE_PANIC: str = "--contain-test: light panics as it's asked to save chunk"
 
 // The chunks light sees, as vanilla's `getChunkForLighting` gives them: each that came and
 // hasn't gone, and the flat chunk each flat one is.
@@ -222,6 +317,10 @@ pub struct LightService {
     // What a block set in a chunk's copy here is set with, its heightmaps and its sections'
     // counts, once the level's given it (D321).
     table: BlockStates? = none
+    // Where `--contain-test` has it panic: as it lights a chunk, or is asked for one's light to
+    // save it with (CAL-1050).
+    test_lit: (i32, i32)? = none
+    test_save: (i32, i32)? = none
 }
 
 impl LightService {
@@ -336,12 +435,16 @@ impl LightService {
             LightAsk.Came { k, body, sky, block, lighted } => self.came(k, body, sky, block, lighted, mut done),
             LightAsk.Went { k, save } => {
                 if save {
+                    self.test_saving(k)
                     done.saves.push(self.saved_light(k))
                 }
                 self.went(k)
                 self.added(mut done)
             },
-            LightAsk.Save(k) => done.saves.push(self.saved_light(k)),
+            LightAsk.Save(k) => {
+                self.test_saving(k)
+                done.saves.push(self.saved_light(k))
+            },
             LightAsk.Full { k, full } => {
                 if full {
                     self.full.insert(k)
@@ -361,6 +464,15 @@ impl LightService {
                 self.watched.remove(k)
                 self.sending.remove(k)
             },
+        }
+    }
+
+    // `--contain-test light-save`: a panic as the chunk at `k`'s light is asked for to save it
+    // with (CAL-1050).
+    fn test_saving(self, k: i64) {
+        let pos = unpacked(k)
+        if ContainTest.is(self.test_save, pos.x, pos.z) {
+            panic("{SAVE_PANIC} [{pos.x}, {pos.z}]")
         }
     }
 
@@ -590,8 +702,12 @@ impl LightService {
             return false
         }
         for k in now {
+            let pos = unpacked(k)
+            // `--contain-test light` panics here, part way through the step (CAL-1050).
+            if ContainTest.is(self.test_lit, pos.x, pos.z) {
+                panic("{LIT_PANIC} [{pos.x}, {pos.z}]")
+            }
             if not self.lighted.contains(k) {
-                let pos = unpacked(k)
                 self.light.propagate_light_sources(self.columns.flat.states, self.columns, pos.x, pos.z)
             }
         }
@@ -690,9 +806,11 @@ fn filled_sections(chunk: Chunk, min_section: i32, ys: mut List<i32>) {
 /// Light's thread: it takes the level's asks as they come, a step at a time, and hands back what
 /// each step did, waking the server's poll. With nothing to do for 5 s, it lets go of what it kept
 /// of sections' blocks and gives the system back free memory (D254). It ends once the level's
-/// gone.
+/// gone. Each step, and the letting go, runs in `isolate_owned` with the engine and the asks it
+/// takes; a panic there is reported, and light goes on with a blank engine made from `setup`,
+/// handing back a `reset` step (CAL-1050).
 pub struct LightThread {
-    pub service: LightService
+    pub setup: LightSetup
     pub asks: Receiver<Deque<LightAsk>>
     pub back: Sender<LightDone>
     pub waker: Waker
@@ -700,12 +818,14 @@ pub struct LightThread {
 
 impl Task for LightThread {
     fn run(own self) {
-        var s = self.service
+        var setup = self.setup
+        var s = setup.service(0)
         var asks = self.asks
         var back = self.back
         let waker = self.waker
         var taken = Deque<LightAsk>()
         var quiet = false
+        var budget = Budget.new(Site.Light)
         loop {
             while taken.len() < LIGHT_ASKS {
                 var got = asks.next() else break
@@ -718,7 +838,16 @@ impl Task for LightThread {
                 if not quiet {
                     next = unsafe { asks.wait_for(QUIET_NANOS) }
                     if next == none {
-                        s.quiet()
+                        let had = s.covered()
+                        match isolate_owned(s, quieted) {
+                            ok(kept) => s = kept,
+                            err(p) => {
+                                let (fresh, lost) = restarted(mut setup, p, had, 0, 0, mut budget)
+                                s = fresh
+                                back.send(lost)
+                                waker.wake()
+                            },
+                        }
                         trim()
                         quiet = true
                     }
@@ -734,12 +863,82 @@ impl Task for LightThread {
                 continue
             }
             let n = taken.len().min(LIGHT_ASKS)
-            if let d = s.step(mut taken, n) {
-                back.send(d)
-                waker.wake()
+            match try_step(s, mut taken, n) {
+                LightTry.Stepped(kept, done) => {
+                    s = kept
+                    if let d = done {
+                        back.send(d)
+                        waker.wake()
+                    }
+                },
+                LightTry.Lost(p, had, lost_asks, saves) => {
+                    let (fresh, lost) = restarted(mut setup, p, had, lost_asks, saves, mut budget)
+                    s = fresh
+                    back.send(lost)
+                    waker.wake()
+                },
             }
         }
     }
+}
+
+/// What a step run apart came to (CAL-1050): the engine and what the step did; or the step's
+/// panic, the asks taken before it, and how many it took, of them saves, all lost with the engine.
+pub enum LightTry {
+    Stepped(LightService, LightDone?)
+    Lost(Panic, u64, usize, usize)
+}
+
+/// A step of `s` over the first `n` of `asks`, as `step`, with the engine and those asks moved
+/// into `isolate_owned` apart from the asks after them, so a panic loses only them (CAL-1050).
+pub fn try_step(s: own LightService, asks: mut Deque<LightAsk>, n: usize) -> LightTry {
+    var mine = Deque<LightAsk>()
+    for _ in 0..n {
+        let a = asks.pop_first() else break
+        mine.push_last(a)
+    }
+    let had = s.covered()
+    let took = mine.len()
+    let saves = saves_in(mine, took)
+    return match isolate_owned(LightRun { service: s, asks: mine, n: took }, stepped) {
+        ok(back) => {
+            let (kept, done) = back
+            LightTry.Stepped(kept, done)
+        },
+        err(p) => LightTry.Lost(p, had, took, saves),
+    }
+}
+
+// A step's engine and the asks it takes, for `isolate_owned` (CAL-1050).
+struct LightRun {
+    service: LightService
+    asks: Deque<LightAsk>
+    n: usize
+}
+
+fn stepped(r: own LightRun) -> (LightService, LightDone?) {
+    let LightRun { service: given, asks: taken, n: n } = r
+    var s = given
+    var asks = taken
+    let done = s.step(mut asks, n)
+    return (s, done)
+}
+
+fn quieted(given: own LightService) -> LightService {
+    var s = given
+    s.quiet()
+    return s
+}
+
+// After a step that had `had` asks before it and took `n`, `saves` of them saves, panicked with
+// `p`: the panic counted and reported, a blank engine counted past the asks lost, and the step to
+// hand back, which says so (CAL-1050). The test that panicked, if one did, doesn't again.
+fn restarted(setup: mut LightSetup, p: Panic, had: u64, n: usize, saves: usize, budget: mut Budget) -> (LightService, LightDone) {
+    budget.spend(p)
+    let lines = contained_report(Site.Light, p, [(String("Asks lost"), "{n}"), (String("Saves lost"), "{saves}")], String("Light thread"))
+    setup.tested(p)
+    let covered = had + u64(n)
+    return (setup.service(covered), reset_done(covered, saves, lines))
 }
 
 // The chunk a packed position is.

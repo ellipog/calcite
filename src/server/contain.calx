@@ -1,15 +1,16 @@
 /// Panics contained where nothing outside the code that panicked could have changed (CAL-1046):
-/// chunk generation, chunk decoding and encoding, packet decoding and encoding, and the parsing of
-/// commands, each run in calx's `std.panic.isolate` or `isolate_owned`. A panic there fails that
-/// one thing, as its site says, and the server goes on. What the code made is left allocated,
-/// never dropped, so each site counts its panics, and more than `BUDGET` in a minute is a panic
-/// that isn't contained.
+/// chunk generation, chunk decoding and encoding, packet decoding and encoding, the parsing of
+/// commands, and a step of light, each run in calx's `std.panic.isolate` or `isolate_owned`. A
+/// panic there fails that one thing, as its site says, and the server goes on. What the code made
+/// is left allocated, never dropped, so each site counts its panics, and more than its budget in a
+/// minute is a panic that isn't contained.
 ///
 /// Vanilla catches an exception in each of these too, as Java unwinds: a chunk's in its future, a
-/// packet's in Netty, a command's in `performCommand`. Calx doesn't unwind, so Calcite catches only
-/// where the code owns what it changes. Light isn't contained: its engine holds the whole level's
-/// light in one state, which a panic in a step would leave half changed, so a panic there ends the
-/// server, as one on the tick thread does.
+/// packet's in Netty, a command's in `performCommand`, a light task's in its executor. Calx doesn't
+/// unwind, so Calcite catches only where the code owns what it changes. Light's engine holds the
+/// whole level's light in one state, which a panic in a step leaves half changed, so a step owns
+/// the engine and the asks it took, and a panic loses both: light starts again with a blank engine,
+/// which the level tells every chunk again, unlit, to light them all anew (CAL-1050).
 ///
 /// A contained panic writes a report in vanilla's crash report's layout to
 /// `crash-reports/contained-<time>-<site>.txt`, or for a chunk, vanilla's chunk IO report in
@@ -26,6 +27,8 @@ import std.time.{Instant, Timestamp}
 
 /// How many contained panics a site takes in `WINDOW_NANOS`: one more is a panic that isn't.
 pub const BUDGET: usize = 20
+/// And light's, fewer, as each leaks the level's whole light and lights it all again (CAL-1050).
+pub const LIGHT_BUDGET: usize = 3
 pub const WINDOW_NANOS: u64 = 60000000000
 
 /// Where a panic is contained, and what it does there.
@@ -44,6 +47,9 @@ pub enum Site {
     PacketEncode
     /// A command read: its source is told it failed, as vanilla tells one an exception did.
     CommandParse
+    /// A step of a level's light: its engine and the asks it took are lost, and light starts
+    /// again, blank, the level telling it every chunk again (CAL-1050).
+    Light
 }
 
 impl Site {
@@ -56,6 +62,7 @@ impl Site {
             Site.PacketDecode => "packet_decode",
             Site.PacketEncode => "packet_encode",
             Site.CommandParse => "command_parse",
+            Site.Light => "light",
         }
     }
 
@@ -68,6 +75,15 @@ impl Site {
             Site.PacketDecode => "Exception decoding packet",
             Site.PacketEncode => "Exception encoding packet",
             Site.CommandParse => "Exception parsing command",
+            Site.Light => "Exception lighting chunks",
+        }
+    }
+
+    /// How many panics it contains in `WINDOW_NANOS`.
+    pub fn budget(self) -> usize {
+        return match self {
+            Site.Light => LIGHT_BUDGET,
+            _ => BUDGET,
         }
     }
 }
@@ -84,8 +100,8 @@ impl Budget {
         return Budget { site: site }
     }
 
-    /// Counts `p`, which the site contained: more than `BUDGET` in `WINDOW_NANOS` panics, and that
-    /// panic isn't contained, as one that leaks on every packet mustn't leak for good.
+    /// Counts `p`, which the site contained: more than its budget in `WINDOW_NANOS` panics, and
+    /// that panic isn't contained, as one that leaks on every packet mustn't leak for good.
     pub fn spend(mut self, p: Panic) {
         let now_at = unsafe { Instant.now() }
         if self.began == none {
@@ -99,8 +115,9 @@ impl Budget {
             _ = self.times.pop_first()
         }
         self.times.push_last(now)
-        if self.times.len() > BUDGET {
-            panic("{self.times.len()} panics contained at {self.site.name()} within a minute, more than {BUDGET}; the last: {p.message}")
+        let most = self.site.budget()
+        if self.times.len() > most {
+            panic("{self.times.len()} panics contained at {self.site.name()} within a minute, more than {most}; the last: {p.message}")
         }
     }
 }
@@ -165,6 +182,11 @@ pub struct ContainTest {
     pub codec: bool = false
     /// A command with `contain-test-parse` in it panics as it's parsed.
     pub parse: bool = false
+    /// The chunk whose light panics as light's engine lights it, and the chunk whose light panics
+    /// as it's asked for to save it with; each once, as the engine light starts again with doesn't
+    /// have them (CAL-1050).
+    pub light: (i32, i32)? = none
+    pub light_save: (i32, i32)? = none
 }
 
 /// The marker a chat command's packet panics on with `--contain-test packet`.
@@ -176,7 +198,7 @@ pub const PARSE_MARKER: str = "contain-test-parse"
 
 impl ContainTest {
     /// `--contain-test`'s directives, comma separated: `gen=X:Z`, `gen-once=X:Z`, `decode=X:Z`,
-    /// `encode=X:Z`, `packet`, `codec` and `parse`.
+    /// `encode=X:Z`, `light=X:Z`, `light-save=X:Z`, `packet`, `codec` and `parse`.
     pub fn read(text: String) -> ContainTest ! String {
         var t = ContainTest {}
         for raw in text.split(",") {
@@ -191,7 +213,7 @@ impl ContainTest {
             } else if d == "parse" {
                 t.parse = true
             } else {
-                let eq = d.find("=") else fail "--contain-test: `{d}` isn't one of gen=X:Z, gen-once=X:Z, decode=X:Z, encode=X:Z, packet, codec or parse"
+                let eq = d.find("=") else fail "--contain-test: `{d}` isn't one of gen=X:Z, gen-once=X:Z, decode=X:Z, encode=X:Z, light=X:Z, light-save=X:Z, packet, codec or parse"
                 let name = d[..eq].copy()
                 let at = try chunk_of(d[eq + 1..].copy())
                 if name == "gen" {
@@ -202,8 +224,12 @@ impl ContainTest {
                     t.decode = some(at)
                 } else if name == "encode" {
                     t.encode = some(at)
+                } else if name == "light" {
+                    t.light = some(at)
+                } else if name == "light-save" {
+                    t.light_save = some(at)
                 } else {
-                    fail "--contain-test: there's no `{name}`; there's gen, gen-once, decode and encode"
+                    fail "--contain-test: there's no `{name}`; there's gen, gen-once, decode, encode, light and light-save"
                 }
             }
         }

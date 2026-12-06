@@ -1986,8 +1986,10 @@ const PASS_GIVES_UP_NANOS: u64 = 60000000000
 const ENTITIES_WAIT_NANOS: u64 = 2000000000
 
 // Who the broadcast's waits for light are recorded as, where a player's sender's are by their
-// entity ID, which is never below 0 (CAL-555).
+// entity ID, which is never below 0 (CAL-555); and the steps light took as the server stopped,
+// where one lost light's engine (CAL-1050).
 const BROADCAST_WAITS: i32 = -1
+const CLOSING_WAITS: i32 = -2
 
 // The levels of the statuses the server's thread reads chunks at, `ChunkLevel.byStatus`
 // (CAL-526): `FULL`'s 33; `STRUCTURE_STARTS`' and `EMPTY`'s 44, `FULL`'s generation reaching 11
@@ -5348,6 +5350,17 @@ impl Network {
                 self.generation_spawns(d)
                 self.levels[d].dispatch()
             },
+            Input.LightReset(d, covered, lines) => {
+                // As `light_done` takes a step that lost light's engine (CAL-1050).
+                self.sequences_to(d)
+                if d >= self.levels.len() or not self.levels[d].light_reset_here(covered, lines) {
+                    self.link.diverged("light lost its engine in a step over {covered} asks of dimension {d}, which the server hadn't asked")
+                    return
+                }
+                self.level_lines()
+                self.generation_spawns(d)
+                self.levels[d].dispatch()
+            },
             Input.Chunk(d, pos, io, bytes) => {
                 if d >= self.levels.len() {
                     self.link.diverged("the IO thread read chunk {pos.x}, {pos.z} of dimension {d}, which the server hasn't")
@@ -5892,7 +5905,7 @@ impl Network {
             self.logs.push(Entry.info("Saving chunks for level 'ServerLevel[{self.level_name}]'/{id}").calcite(Look.Quiet))
             // Its saved data before its chunks, `saveLevelData` (CAL-957).
             self.save_dimension(d)
-            self.levels[d].close_chunks()
+            self.close_level_chunks(d)
             // And its points of interest, `poiManager.flushAll` (CAL-160).
             self.levels[d].close_pois()
             // Then its entities, `entityManager.saveAll` (CAL-148).
@@ -58938,6 +58951,26 @@ impl Network {
         self.items = some(items)
     }
 
+    // Has the level `d` save its chunks as the server stops, `close_chunks`. Where a step light
+    // took then lost its engine, the steps are recorded as a wait's are, by the dimension, so a
+    // replay takes the same steps (CAL-1050).
+    fn close_level_chunks(mut self, d: usize) {
+        let who = CLOSING_WAITS - i32.wrap(d)
+        self.light_waits_from_log(d, who)
+        self.levels[d].close_chunks()
+        let (waited, lost) = self.levels[d].take_light_waited()
+        if lost or not self.levels[d].light_to_wait.is_empty() {
+            self.link.diverged("light took other steps in dimension {d} as the server stopped than as it was recorded")
+        }
+        if not waited.is_empty() {
+            let lost_steps = self.levels[d].take_light_waited_lost()
+            self.link.light_waited(d, who, waited, lost_steps)
+            // What the lost engine's report logged, now, as a replay may end before the loop
+            // would take it.
+            self.level_lines()
+        }
+    }
+
     // The light that changed in the level `d`'s chunks, for `broadcast_changes` (CAL-555): a
     // chunk's light that isn't here is waited for, as vanilla's packet reads its light engine as
     // it is. As `send_chunks` waits: its steps come with the random sequences; replaying, the
@@ -58945,19 +58978,28 @@ impl Network {
     // and what the steps logged, and the spawns their light lets happen, follow.
     fn broadcast_light(mut self, d: usize) -> List<LightChanges> {
         self.sequences_to(d)
-        self.levels[d].light_to_wait = self.link.waited_light(d, BROADCAST_WAITS)
+        self.light_waits_from_log(d, BROADCAST_WAITS)
         let changes = self.levels[d].take_light_changes()
         let (waited, lost) = self.levels[d].take_light_waited()
         if lost or not self.levels[d].light_to_wait.is_empty() {
             self.link.diverged("the server waited for light in dimension {d} for its broadcast otherwise than as it was recorded")
         }
         if not waited.is_empty() {
-            self.link.light_waited(d, BROADCAST_WAITS, waited)
+            let lost_steps = self.levels[d].take_light_waited_lost()
+            self.link.light_waited(d, BROADCAST_WAITS, waited, lost_steps)
             self.level_lines()
             self.generation_spawns(d)
             self.levels[d].dispatch()
         }
         return changes
+    }
+
+    // Replaying, the level `d`'s waits for light as the recording made them for `who`, next in the
+    // log, and what was logged of each step in them that lost light's engine (CAL-240, CAL-1050).
+    fn light_waits_from_log(mut self, d: usize, who: i32) {
+        let (waits, lost) = self.link.waited_light(d, who)
+        self.levels[d].light_to_wait = waits
+        self.levels[d].light_to_wait_lost = lost
     }
 
     // Sends the player the chunks due this tick that are ready, as `sendNextChunks` does, in as
@@ -58975,7 +59017,7 @@ impl Network {
         // `light_done` lends them; replaying, the waits it made as it was recorded, which were
         // recorded after it (CAL-240).
         self.sequences_to(d)
-        self.levels[d].light_to_wait = self.link.waited_light(d, con.player.entity_id)
+        self.light_waits_from_log(d, con.player.entity_id)
         let batch = con.player.sender.next_batch(mut self.spiral, mut self.levels[d])
         let (waited, lost) = self.levels[d].take_light_waited()
         if lost or not self.levels[d].light_to_wait.is_empty() {
@@ -58984,7 +59026,8 @@ impl Network {
         if not waited.is_empty() {
             // As `light_done` takes a step in: what it logged, and the spawns its light lets
             // happen.
-            self.link.light_waited(d, con.player.entity_id, waited)
+            let lost_steps = self.levels[d].take_light_waited_lost()
+            self.link.light_waited(d, con.player.entity_id, waited, lost_steps)
             self.level_lines()
             self.generation_spawns(d)
             self.levels[d].dispatch()
@@ -94291,7 +94334,7 @@ impl Network {
     // way.
     fn pass_given(mut self, input: own Input) {
         match input {
-            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Decorated(_, _) | Input.GenPois(_, _) | Input.Redecorated(_, _) | Input.InitRead(_, _) | Input.Proto(_, _, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.Spawn(_) | Input.Saved(_) => self.given(input),
+            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Decorated(_, _) | Input.GenPois(_, _) | Input.Redecorated(_, _) | Input.InitRead(_, _) | Input.Proto(_, _, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.LightReset(_, _, _) | Input.Spawn(_) | Input.Saved(_) => self.given(input),
             _ => self.link.diverged(String("the server was handed something its loop hands it in a main-thread pass in its tick")),
         }
     }
@@ -94999,7 +95042,11 @@ impl Network {
         while let d = self.levels[dim].take_light() {
             // The random sequences with it, as what it comes to may drop or spawn.
             self.sequences_to(dim)
-            self.link.light(dim, d.covered)
+            if d.reset {
+                self.link.light_reset(dim, d.covered, d.logged.copy())
+            } else {
+                self.link.light(dim, d.covered)
+            }
             self.levels[dim].light_done(d)
             self.level_lines()
             self.generation_spawns(dim)
@@ -101579,7 +101626,7 @@ impl Network {
             self.logs.push(Entry.info("Saving chunks for level 'ServerLevel[{self.level_name}]'/{id}").calcite(Look.Quiet))
             // Its saved data before its chunks, `saveLevelData` (CAL-957).
             self.save_dimension(d)
-            self.levels[d].close_chunks()
+            self.close_level_chunks(d)
             self.levels[d].close_pois()
             var es = self.take_entities(d)
             es.stopping = true

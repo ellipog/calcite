@@ -65,7 +65,7 @@ import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
 import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, decorated_saved, gen_thread, generated, lit_as_saved, prepare, proto_of, saved_of, with_read_light}
 import server.chunks.{Chunks, Next}
-import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightService, LightThread}
+import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightService, LightSetup, LightThread, RESET_STEP, reset_done, saves_in}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.log.{Entry}
 import server.pregen.{Holds}
@@ -979,6 +979,10 @@ pub struct Level {
     light_waited: List<(List<u64>, bool)> = List<(List<u64>, bool)>()
     pub light_to_wait: List<(List<u64>, bool)> = List<(List<u64>, bool)>()
     light_wait_lost: bool = false
+    // What was logged of each of those steps that lost light's engine, in order, for the network
+    // to record with them; replaying, the recording's (CAL-1050).
+    light_waited_lost: List<List<Entry>> = List<List<Entry>>()
+    pub light_to_wait_lost: List<List<Entry>> = List<List<Entry>>()
     // How many asks light's been handed, or, replaying, would have been: all there were at the
     // last wake, and those `watch_next` sent on ahead (CAL-240).
     light_handed: u64 = 0
@@ -987,6 +991,13 @@ pub struct Level {
     // For each chunk light's been told came and not that it went, which ask told it: a step that
     // hadn't taken that ask is about the chunk before, which went.
     came_at: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
+    // Where light lost its engine to a panic (CAL-1050): what makes a blank one, where light runs
+    // here, for a replay to start again where the recording's did; the chunks lit before, whose
+    // light, side effects and packets stay as they were till the new engine's lit them again; and
+    // whether the server's stopping, so a new engine isn't told the chunks again.
+    light_setup: LightSetup? = none
+    relighting: OpenHashSet<i64> = OpenHashSet<i64>()
+    light_closing: bool = false
     // The chunks light's initialized, and those it's lit, which are full.
     initialized: OpenHashSet<i64> = OpenHashSet<i64>()
     lit: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -1704,17 +1715,18 @@ impl Level {
             flat = some(f.copy())
         }
         if let f = flat {
-            var service = LightService.new(context.min_section, context.sections, context.sky_light, f)
-            service.set_table(context.table.copy())
+            var setup = LightSetup { min_section: context.min_section, sections: context.sections, sky: context.sky_light, flat: f, table: context.table.copy() }
             self.lighting = true
             if let j = jobs {
+                setup.testing(context.contain_test)
                 let asks = Receiver<Deque<LightAsk>>()
                 let back = Receiver<LightDone>()
                 self.light_to = some(asks.sender())
-                _ = unsafe { Thread.spawn(LightThread { service: service, asks: asks, back: back.sender(), waker: j.poll_waker() }) }
+                _ = unsafe { Thread.spawn(LightThread { setup: setup, asks: asks, back: back.sender(), waker: j.poll_waker() }) }
                 self.light_back = some(back)
             } else {
-                self.light_here = some(service)
+                self.light_here = some(setup.service(0))
+                self.light_setup = some(setup)
                 self.light_eager = true
             }
         }
@@ -7040,17 +7052,66 @@ impl Level {
     /// or had by the last step, or the step does nothing, which only a replay that's gone another
     /// way hands over.
     pub fn replay_light(mut self, covered: u64) -> bool {
-        var s = self.light_here.take() else return false
+        let done = self.step_as_recorded(covered) else return false
+        self.light_done(done)
+        return true
+    }
+
+    // The step light, run here, takes over the asks to `covered`, as the recording's light took
+    // it, or `none` as `replay_light` gives `false`.
+    fn step_as_recorded(mut self, covered: u64) -> LightDone? {
+        var s = self.light_here.take() else return none
         let had = s.covered()
         if covered < had or covered - had > u64(self.light_asks.len()) {
             self.light_here = some(s)
-            return false
+            return none
         }
         let d = s.step(mut self.light_asks, usize.wrap(covered - had))
         self.light_here = some(s)
-        let done = d else return false
+        return d
+    }
+
+    /// How many asks light had taken by the last step taken in.
+    pub fn light_taken(self) -> u64 {
+        return self.light_covered
+    }
+
+    /// Has light, run here, lose its engine where the recording's panicked, in a step that had
+    /// taken `covered` asks by its end (CAL-1050): the asks it took go, a blank engine takes its
+    /// place, and the step's taken in as `light_done` takes one that reset, logging `logged`, as
+    /// the recording did. `false` as `replay_light` gives it.
+    pub fn light_reset_here(mut self, covered: u64, logged: own List<Entry>) -> bool {
+        let done = self.reset_as_recorded(covered, logged) else return false
         self.light_done(done)
         return true
+    }
+
+    // The step that loses light's engine, run here, over the asks to `covered`, logging `logged`,
+    // or `none` as `light_reset_here` gives `false` (CAL-1050).
+    fn reset_as_recorded(mut self, covered: u64, logged: own List<Entry>) -> LightDone? {
+        let setup = self.light_setup.copy() else return none
+        let s = self.light_here.take() else return none
+        let had = s.covered()
+        if covered < had or covered - had > u64(self.light_asks.len()) {
+            self.light_here = some(s)
+            return none
+        }
+        let n = usize.wrap(covered - had)
+        let saves = saves_in(self.light_asks, n)
+        for _ in 0..n {
+            _ = self.light_asks.pop_first()
+        }
+        self.light_here = some(setup.service(covered))
+        return some(reset_done(covered, saves, logged))
+    }
+
+    // What was logged of the next step a wait the recording made lost light's engine in, as it
+    // recorded it (CAL-1050).
+    fn next_lost_lines(mut self) -> List<Entry> {
+        if self.light_to_wait_lost.is_empty() {
+            return List<Entry>()
+        }
+        return self.light_to_wait_lost.remove(0)
     }
 
     /// Sets the player whose sender asks next, whose far chunks are read for them.
@@ -10977,6 +11038,7 @@ impl Level {
         self.full_maybe.push(k)
         self.initialized.remove(k)
         self.lit.remove(k)
+        self.relighting.remove(k)
         _ = self.came_at.remove(k)
         _ = self.watching.remove(k)
         _ = self.light_data.remove(k)
@@ -11110,7 +11172,14 @@ impl Level {
                 let got = unsafe { back.wait_for(WAIT_FOR_LIGHT_NANOS) }
                 self.light_back = some(back)
                 let d = got else break
-                steps.push(d.covered)
+                // One that lost light's engine is marked so, with what was logged of it, for a
+                // replay to lose it there too (CAL-1050).
+                if d.reset {
+                    steps.push(d.covered | RESET_STEP)
+                    self.light_waited_lost.push(d.logged.copy())
+                } else {
+                    steps.push(d.covered)
+                }
                 self.light_done(d)
             }
             let has = self.light_data.contains(k)
@@ -11127,7 +11196,14 @@ impl Level {
         let (recorded, got) = self.light_to_wait.remove(0)
         for covered in recorded {
             steps.push(covered)
-            if not self.replay_light(covered) {
+            var stepped = false
+            if covered & RESET_STEP != 0 {
+                let logged = self.next_lost_lines()
+                stepped = self.light_reset_here(covered & (RESET_STEP - 1), logged)
+            } else {
+                stepped = self.replay_light(covered)
+            }
+            if not stepped {
                 self.light_wait_lost = true
                 break
             }
@@ -11206,6 +11282,14 @@ impl Level {
         return (out, lost)
     }
 
+    /// What was logged of each step in those waits that lost light's engine, in order, for the
+    /// network to record with them (CAL-1050).
+    pub fn take_light_waited_lost(mut self) -> List<List<Entry>> {
+        let out = self.light_waited_lost.copy()
+        self.light_waited_lost.clear()
+        return out
+    }
+
     // Whether the chunk at `pos`, ready to send, waits for its light, which is wanted if it isn't
     // already. A flat chunk among flat ones is sent as the flat world's.
     fn light_wanted(mut self, pos: ChunkPos) -> bool {
@@ -11250,12 +11334,18 @@ impl Level {
         return at <= covered
     }
 
-    // Takes in a step of light, as `light_done` does, without settling.
+    // Takes in a step of light, as `light_done` does, without settling. A chunk lit before light
+    // last lost its engine, `relighting`, keeps its light, packets and saves as they were till the
+    // new engine's lit it again, and then isn't taken in as one lit anew (CAL-1050).
     fn take_in(mut self, done: own LightDone) {
         let d = done
         let covered = d.covered
+        let reset = d.reset
         self.light_covered = covered
         self.light_more = d.more
+        for e in d.logged {
+            self.lines.push(e.copy())
+        }
         for k in d.initialized {
             if self.current(k, covered) {
                 self.initialized.insert(k)
@@ -11263,13 +11353,13 @@ impl Level {
         }
         if self.packets.len() > 0 {
             for k in d.changed {
-                if self.current(k, covered) {
+                if self.current(k, covered) and not self.relighting.contains(k) {
                     _ = self.packets.remove(k)
                 }
             }
         }
         for k in d.unsaved {
-            if self.current(k, covered) and self.whole(k) {
+            if self.current(k, covered) and not self.relighting.contains(k) and self.whole(k) {
                 self.marked_unsaved(k)
             }
         }
@@ -11279,12 +11369,22 @@ impl Level {
         // marked unsaved, so it's saved with that light and loads with it, as vanilla's
         // `sectionLightChanged` marks every chunk (CAL-1029).
         for k in d.block_lit {
-            if self.current(k, covered) and self.flat_body(k) and not self.columns.live.contains(k) and self.made_live(k) {
+            if self.current(k, covered) and not self.relighting.contains(k) and self.flat_body(k) and not self.columns.live.contains(k) and self.made_live(k) {
                 self.marked_unsaved(k)
             }
         }
+        // Those lit again after light lost its engine: their light's all sent again, as the
+        // engine before may have had changes no player was told, and none of what lighting one
+        // does is done twice (CAL-1050).
+        var relit = OpenHashSet<i64>()
         for k in d.lit {
             if not self.current(k, covered) {
+                continue
+            }
+            if self.relighting.contains(k) {
+                self.relighting.remove(k)
+                relit.insert(k)
+                _ = self.packets.remove(k)
                 continue
             }
             // Lit now and not as it was saved, as `setLightCorrect` marks it unsaved (D258); and
@@ -11305,15 +11405,18 @@ impl Level {
             }
         }
         for (k, at, sky) in d.light_sections {
-            if self.current(k, covered) {
+            if self.current(k, covered) and not self.relighting.contains(k) and not relit.contains(k) {
                 self.section_light_changed(k, at, sky)
             }
+        }
+        for k in relit {
+            self.light_resent(k)
         }
         var data = d.data
         while let entry = data.pop() {
             let (k, light) = entry
             let from = self.watching.get(k) ?? (covered + 1)
-            if self.current(k, covered) and from <= covered {
+            if self.current(k, covered) and from <= covered and not self.relighting.contains(k) {
                 self.light_data.insert(k, light)
             }
         }
@@ -11341,6 +11444,96 @@ impl Level {
             let (k, whole) = gone
             self.save_now(k, whole, light, on)
         }
+        if reset {
+            self.light_lost(covered)
+        }
+    }
+
+    // Light lost its engine to a panic, the asks to `covered` with it, and has a blank one
+    // (CAL-1050): it's told again each chunk it had been told came, as the level has it now,
+    // unlit, so it's initialized and lit anew, from its blocks, as one generated is, so no light
+    // the lost asks would have changed is kept; then which holders are full, and which chunks'
+    // light is wanted, where those asks are lost. Asks it hadn't taken, still to come, it takes
+    // first, as `current` sorts out. Those lit before keep their light here till they're lit
+    // again, `relighting`. As the server stops, it's told nothing more: what's still to save goes
+    // unlit, to be lit as it loads.
+    fn light_lost(mut self, covered: u64) {
+        if self.light_closing {
+            return
+        }
+        var told = List<i64>()
+        for (k, at) in self.came_at {
+            if at <= covered {
+                told.push(k)
+            }
+        }
+        for k in told {
+            let shape = self.light_body_now(k) else continue
+            if self.lit.contains(k) {
+                self.relighting.insert(k)
+            }
+            self.came(k, shape, [], [], false)
+        }
+        var full = List<i64>()
+        for k in self.told_full {
+            full.push(k)
+        }
+        for k in full {
+            self.send_light(LightAsk.Full { k: k, full: true })
+        }
+        var watched = List<i64>()
+        for (k, at) in self.watching {
+            if at <= covered {
+                watched.push(k)
+            }
+        }
+        for k in watched {
+            self.watch(k)
+        }
+        self.flush_light()
+    }
+
+    // The chunk at `k` as light's told it came, as the level has it now: its own copy where a
+    // block's been set in it, with its sky's sources worked out again, as light took the ones it
+    // came with (CAL-1050).
+    fn light_body_now(self, k: i64) -> LightBody? {
+        if not self.columns.slots.contains(k) {
+            return none
+        }
+        let flat = self.columns.flat else return none
+        if self.columns.live.contains(k) {
+            let chunk = self.columns.live[k].copy()
+            var sources = SkySources.new(self.min_section * 16)
+            sources.fill_from(chunk, flat.states)
+            return some(LightBody.Changed(chunk, sources))
+        }
+        return match self.columns.slots[k] {
+            Body.Saved(s) => {
+                var sources = SkySources.new(self.min_section * 16)
+                sources.fill_from(s.chunk.value, flat.states)
+                some(LightBody.Saved(s.chunk.copy(), sources))
+            },
+            Body.Flat => some(LightBody.Flat),
+            Body.Loading => none,
+        }
+    }
+
+    // The whole of the chunk at `k`'s light marked to go to the players who have it, as light's
+    // lit it again after it lost its engine (CAL-1050); it isn't marked unsaved, as what was
+    // saved of it was lit.
+    fn light_resent(mut self, k: i64) {
+        if not self.sendable(unpacked(k)) {
+            return
+        }
+        if not self.light_bits.contains(k) {
+            self.light_bits.insert(k, LightBits {})
+        }
+        for at in 0..self.sections + 2 {
+            mask_set(mut self.light_bits[k].sky, at)
+            mask_set(mut self.light_bits[k].block, at)
+        }
+        self.light_order.insert(k)
+        self.broadcast_order.insert(k)
     }
 
     // Runs light here, a step at a time, over the asks it's been told, until it has nothing left
@@ -11364,17 +11557,53 @@ impl Level {
     }
 
     // Waits for light to have taken every ask it's been told, taking each step in, as the server
-    // stops: on its thread, or here.
+    // stops: on its thread, or here. A step that loses light's engine now has it tell the new one
+    // nothing more (CAL-1050).
     fn finish_light(mut self) {
+        self.light_closing = true
         self.wake_light()
         if let held = self.light_back.take() {
             var back = held
+            // Where one of these steps loses light's engine, they're all kept as a wait, with what
+            // was logged of it, for the network to record, so a replay takes the same steps
+            // (CAL-1050); otherwise a replay steps light here as it likes.
+            var steps = List<u64>()
+            var lost = List<List<Entry>>()
             while self.light_covered < self.light_sent {
                 let d = back.wait() else break
+                if d.reset {
+                    steps.push(d.covered | RESET_STEP)
+                    lost.push(d.logged.copy())
+                } else {
+                    steps.push(d.covered)
+                }
                 self.take_in(d)
             }
             self.light_back = some(back)
+            if not lost.is_empty() {
+                self.light_waited.push((steps, true))
+                self.light_waited_lost.extend(lost)
+            }
             return
+        }
+        // Replaying, the steps the recording's light took as it stopped, where one lost its engine.
+        if not self.light_eager and not self.light_to_wait.is_empty() {
+            let (recorded, got) = self.light_to_wait.remove(0)
+            for covered in recorded {
+                var d: LightDone? = none
+                if covered & RESET_STEP != 0 {
+                    let logged = self.next_lost_lines()
+                    d = self.reset_as_recorded(covered & (RESET_STEP - 1), logged)
+                } else {
+                    d = self.step_as_recorded(covered)
+                }
+                let done = d else {
+                    self.light_wait_lost = true
+                    break
+                }
+                self.take_in(done)
+            }
+            self.light_waited.push((recorded, got))
         }
         _ = self.step_here()
     }

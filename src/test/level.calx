@@ -20,7 +20,8 @@ import nbt.tag.{Tag}
 import server.chunk_jobs.{ChunkContext, Loaded, Proto, SavedChunk, saved_bytes}
 import server.chunks.{Next}
 import server.level.{ChunkPacket, Level, MOST_FAR_LOADS, SPAWN_RADIUS, light_value}
-import server.light_service.{LIGHT_STEP, LightAsk, LightBody, LightService}
+import server.contain.{ContainTest}
+import server.light_service.{LIGHT_STEP, LightAsk, LightBody, LightService, LightSetup, LightTry, reset_done, try_step}
 import server.log.{Entry}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest, RestStore, SavedTick}
 import storage.region.{Compression, External, Stored}
@@ -1186,6 +1187,119 @@ fn saved_light_kept() {
     println("ok saved light kept")
 }
 
+// A step of light that panics, as `--contain-test light` has one part way through lighting,
+// loses the engine and the asks it took, and only those; it says how many asks there were before
+// it, how many it took and how many of them asked for a chunk's light to save it with, for each of
+// which the step handed back has an empty save, the chunk to go unlit. The engine made after it,
+// without the test that panicked, counts on from there and lights what it's told again
+// (CAL-1050).
+fn light_lost_engine() {
+    let c = context()
+    var setup = LightSetup { min_section: c.min_section, sections: c.sections, sky: true, flat: flat_chunk(), table: c.table.copy() }
+    var test = ContainTest {}
+    test.light = some((1, 1))
+    setup.testing(test)
+    var asks = Deque<LightAsk>()
+    for x in 0..3 {
+        for z in 0..3 {
+            asks.push_last(LightAsk.Came { k: at(x, z).pack(), body: LightBody.Flat, sky: [], block: [], lighted: false })
+        }
+    }
+    asks.push_last(LightAsk.Came { k: at(5, 5).pack(), body: LightBody.Flat, sky: [], block: [], lighted: false })
+    asks.push_last(LightAsk.Full { k: at(1, 1).pack(), full: true })
+    asks.push_last(LightAsk.Save(at(0, 0).pack()))
+    asks.push_last(LightAsk.Went { k: at(5, 5).pack(), save: true })
+    let n = asks.len()
+    asks.push_last(LightAsk.Watch(at(0, 1).pack()))
+    let (p, had, took, saves) = match try_step(setup.service(0), mut asks, n) {
+        LightTry.Lost(p, had, took, saves) => (p, had, took, saves),
+        LightTry.Stepped(_, _) => panic("a step that lit the test's chunk didn't panic"),
+    }
+    if not p.message.contains("light panics as it lights chunk [1, 1]") {
+        panic("the step's panic isn't the test's: {p.message}")
+    }
+    check_int(i64.wrap(had), 0, "asks taken before the step that panicked")
+    check_int(i64.wrap(took), i64.wrap(n), "asks the step that panicked took")
+    check_int(i64.wrap(saves), 2, "saves among the asks the step that panicked took")
+    check_int(i64.wrap(asks.len()), 1, "asks after the step that panicked kept")
+    let done = reset_done(had + u64(took), saves, List<Entry>())
+    check(done.reset, "the step handed back after a panic doesn't say light lost its engine")
+    check_int(i64.wrap(done.covered), i64.wrap(n), "asks the step handed back after a panic covered")
+    check_int(i64.wrap(done.saves.len()), 2, "saves the step handed back after a panic gave")
+    for s in done.saves {
+        check(s.light == none and not s.on, "a save lost with light's engine was given light")
+    }
+    // The engine made after it, told the chunks again, lights the one the test panicked on.
+    setup.tested(p)
+    let fresh = setup.service(done.covered)
+    check_int(i64.wrap(fresh.covered()), i64.wrap(n), "asks the engine made after the panic counts as taken")
+    for x in 0..3 {
+        for z in 0..3 {
+            asks.push_last(LightAsk.Came { k: at(x, z).pack(), body: LightBody.Flat, sky: [], block: [], lighted: false })
+        }
+    }
+    asks.push_last(LightAsk.Full { k: at(1, 1).pack(), full: true })
+    let m = asks.len()
+    match try_step(fresh, mut asks, m) {
+        LightTry.Stepped(_, d) => {
+            let again = d else panic("the engine made after the panic did nothing")
+            check(again.lit.contains(at(1, 1).pack()), "the engine made after the panic didn't light the chunk the test panicked on")
+            check_int(i64.wrap(again.covered), i64.wrap(n + m), "asks the engine made after the panic covered")
+        },
+        LightTry.Lost(q, _, _, _) => panic("the engine made after the test's panic panicked: {q.message}"),
+    }
+    println("ok light_lost_engine")
+}
+
+// A level whose light loses its engine (CAL-1050): a glowstone set to stone, whose ask is lost
+// with the engine, is lit as stone, as the new engine's told every chunk again as the level has
+// it, unlit, and lights them anew; each chunk's light is then as a level's that never lost its
+// engine; the chunks stay full throughout, as they were lit before; and each chunk lit again has
+// all of its light sent to players again, as the engine lost may have had changes they weren't
+// told.
+fn light_lost_level() {
+    var level = spawned(LightStates.new())
+    var whole_light = spawned(LightStates.new())
+    let spawn = at(0, 0)
+    let glow = at(2, 0)
+    let beside = at(1, 0)
+    for _ in 0..3 {
+        level.pump()
+        _ = level.take_broadcast_order()
+        _ = level.take_light_changes()
+        whole_light.pump()
+        _ = whole_light.take_broadcast_order()
+        _ = whole_light.take_light_changes()
+    }
+    let before = level.light_of(beside) else panic("the chunk beside the glowstone isn't lit")
+    check_int(i64(light_value(before, false, -4, 24, 31, -59, 8)), 14, "the glowstone's light beside it")
+    check(level.set_block(32, -59, 8, STONE, UPDATE_ALL), "the glowstone wasn't set to stone")
+    check(whole_light.set_block(32, -59, 8, STONE, UPDATE_ALL), "the other level's glowstone wasn't set to stone")
+    // The block set's ask, not yet taken, goes with the engine.
+    let taken = level.light_taken()
+    check(level.light_reset_here(taken + 1, List<Entry>()), "light here didn't lose its engine")
+    check(level.full_around(spawn, SPAWN_RADIUS), "the spawn's chunks stopped being full as light lost its engine")
+    level.pump()
+    whole_light.pump()
+    let after = level.light_of(beside) else panic("the chunk beside the glowstone isn't lit again")
+    check(light_value(after, false, -4, 24, 31, -59, 8) < 14, "the glowstone's light stayed after its block set's ask was lost with light's engine")
+    for x in -SPAWN_RADIUS..SPAWN_RADIUS + 1 {
+        for z in -SPAWN_RADIUS..SPAWN_RADIUS + 1 {
+            let got = level.light_of(at(x, z)) else panic("chunk [{x}, {z}] isn't lit again")
+            let want = whole_light.light_of(at(x, z)) else panic("chunk [{x}, {z}] isn't lit in the level that kept its engine")
+            same_light(got, want, "chunk [{x}, {z}]'s light, lit again")
+        }
+    }
+    var sent = List<i64>()
+    for change in level.take_light_changes() {
+        sent.push(change.chunk.pack())
+        let all = level.light_of(change.chunk) else panic("a chunk whose light was sent again isn't lit")
+        same_light(change.light, all, "chunk [{change.chunk.x}, {change.chunk.z}]'s light sent again")
+    }
+    check(sent.contains(beside.pack()) and sent.contains(glow.pack()), "the chunks lit again didn't have their light sent again")
+    println("ok light_lost_level")
+}
+
 // A spawn ticket runs out 20 ticks after its own chunk is ready to save, whether the chunks
 // around it are full or not, and those still read are let go: the place is ready then, as
 // vanilla's future for the range is done, though it isn't full.
@@ -1841,6 +1955,8 @@ fn main() {
     steps()
     light_steps()
     saved_light_kept()
+    light_lost_engine()
+    light_lost_level()
     far()
     prepared()
     saved_lit()
