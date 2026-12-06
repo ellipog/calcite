@@ -22,7 +22,8 @@ module rig.lockstep
 // did (CAL-114).
 
 import std.cli.{cli}
-import std.fs.{absolute, copy_dir_all, exists, glob, make_dir_all, metadata, remove_dir_all, write_text}
+import std.env.{variable}
+import std.fs.{absolute, copy_dir_all, exists, glob, is_file, make_dir_all, metadata, remove_dir_all, write_text}
 import std.path
 import std.process.{Child, Command, Stdio}
 import std.regex.{Regex}
@@ -171,9 +172,13 @@ fn read_to_end(server: Child, lines: mut List<String>) -> bool {
 
 /// Runs the server with the bots on it, seeing `view` chunks, and gives the input log it
 /// recorded and the bots' report.
-fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64, view: i64) -> (String, String) {
+fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64, view: i64, ci_role: bool) -> (String, String) {
     var lines: List<String> = []
-    var p = match Command.new(server).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn() {
+    var srv_cmd = Command.new(server).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout)
+    if ci_role {
+        srv_cmd = srv_cmd.env(String("CALCITE_CI_ROLE"), String("server"))
+    }
+    var p = match srv_cmd.spawn() {
         ok(c) => c,
         err(e) => die("lockstep: starting the server: {e}"),
     }
@@ -182,7 +187,10 @@ fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64,
         die("lockstep: the server didn't say it was ready:\n{last(lines, 20)}")
     }
     // The bots run while the server's lines are read, so it never waits on a full pipe.
-    let flock = Command.new(swarm).args(["{PORT}", "{bots}", "{bots}", "{seconds}", "{view}", "--walk-at-once", "--speed=4"]).dir(root()).stdout(Stdio.Pipe).stderr(Stdio.Pipe)
+    var flock = Command.new(swarm).args(["{PORT}", "{bots}", "{bots}", "{seconds}", "{view}", "--walk-at-once", "--speed=4"]).dir(root()).stdout(Stdio.Pipe).stderr(Stdio.Pipe)
+    if ci_role {
+        flock = flock.env(String("CALCITE_CI_ROLE"), String("swarm"))
+    }
     var b = match flock.spawn() {
         ok(c) => c,
         err(e) => {
@@ -241,9 +249,13 @@ fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64,
 
 /// Plays the input log back, and gives whether it went as recorded, and its last lines: 6, or 60
 /// where it failed, so a panic's message shows above its whole trace (CAL-297).
-fn replay(server: String, world: String, log: String) -> (bool, List<String>) {
+fn replay(server: String, world: String, log: String, ci_role: bool) -> (bool, List<String>) {
     let name = path.file_name(log) ?? log.copy()
-    let got = match Command.new(server).args(["--replay", "recordings/{name}"]).dir(world).output() {
+    var cmd = Command.new(server).args(["--replay", "recordings/{name}"]).dir(world)
+    if ci_role {
+        cmd = cmd.env(String("CALCITE_CI_ROLE"), String("server"))
+    }
+    let got = match cmd.output() {
         ok(o) => o,
         err(e) => die("lockstep: starting the replay: {e}"),
     }
@@ -291,10 +303,20 @@ pub fn main() {
     }
     var server = String("")
     var swarm = String("")
+    var ci_role = false
     if let s = args.server {
         if let w = args.swarm {
             server = given(s.copy())
             swarm = given(w.copy())
+        }
+    }
+    if server.is_empty() {
+        if let ci_bin = variable("CALCITE_CI_BIN") {
+            if not ci_bin.is_empty() and is_file(ci_bin.copy()) {
+                server = given(ci_bin.copy())
+                swarm = server.copy()
+                ci_role = true
+            }
         }
     }
     if server.is_empty() {
@@ -314,7 +336,7 @@ pub fn main() {
         }
     }
     for session in 1..args.sessions + 1 {
-        check(server.copy(), swarm.copy(), world.copy(), args, session)
+        check(server.copy(), swarm.copy(), world.copy(), args, session, ci_role)
     }
     println("same: one thread and many gave the same packets and lines")
 }
@@ -323,14 +345,14 @@ pub fn main() {
 /// failing unless it goes as recorded. Each sees 2 chunks further than the one before, so it
 /// finishes the chunks that one left part-way at the edge of what it saw, as the bots seldom
 /// walk far before they're moved back for moving too quickly.
-fn check(server: String, swarm: String, world: String, args: Args, session: i64) {
+fn check(server: String, swarm: String, world: String, args: Args, session: i64, ci_role: bool) {
     let view = VIEW + 2 * (session - 1)
     settings(world.copy(), args.workers, view)
     var began = unsafe { Instant.now() }
-    let (log, bots) = record(server.copy(), swarm, world.copy(), args.bots, args.seconds, view)
+    let (log, bots) = record(server.copy(), swarm, world.copy(), args.bots, args.seconds, view, ci_role)
     let recorded = unsafe { Instant.now() }.secs_since(began)
     began = unsafe { Instant.now() }
-    let (same, tail) = replay(server, world, log.copy())
+    let (same, tail) = replay(server, world, log.copy(), ci_role)
     let replayed = unsafe { Instant.now() }.secs_since(began)
     let size = match metadata(log.copy()) {
         ok(m) => f64.nearest(m.size) / 1048576.0,

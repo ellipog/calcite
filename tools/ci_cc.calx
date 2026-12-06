@@ -1,11 +1,71 @@
 module tools.ci_cc
 
-// Compiler wrapper for CI release runs: forwards clang invocations with `-O3` downgraded to `-O1`
-// so cold and incremental CI builds compile ~2x faster while preserving Calx's wrapping/strict-FP
-// release codegen. Nightly release builds run without this wrapper at full `-O3` + ThinLTO.
+// Compiler wrapper for CI release runs:
+// - Downgrades `-O3` to `-O1` for library/worldgen/runtime modules (~2x faster cold compiles
+//   while preserving Calx's wrapping/strict-FP release semantics and fast execution).
+// - Downgrades `-O3` to `-O0` (dropping `-include-pch`) for test harness modules (`src/test/`)
+//   and `-O1 -fno-inline` (dropping `-include-pch`) for `src/server/network.calx` (preserving
+//   stack-slot reuse while avoiding cross-module inlining bloat in the 102K-line file).
+// Nightly release builds run without this wrapper at full `-O3` + ThinLTO.
 
 import std.env.{args, variable}
+import std.fs.{read_part}
 import std.process.{Command, exit}
+
+fn first_source_line(path: String) -> String {
+    var offset: u64 = 0
+    let chunk: usize = 262144
+    let overlap: u64 = 256
+    let limit: u64 = 33554432
+    while offset < limit {
+        let bytes = match read_part(path.copy(), offset, chunk) {
+            ok(b) => b,
+            err(_) => return String(""),
+        }
+        if bytes.is_empty() {
+            return String("")
+        }
+        var pos: usize = 0
+        while pos < bytes.len() {
+            var end = pos
+            while end < bytes.len() and bytes[end] != 10u8 {
+                end += 1
+            }
+            if end - pos > 8 and bytes[pos] == 35u8 and bytes[pos + 1] == 108u8 and bytes[pos + 2] == 105u8 and bytes[pos + 3] == 110u8 and bytes[pos + 4] == 101u8 and bytes[pos + 5] == 32u8 {
+                var slice: List<u8> = []
+                for k in pos..end {
+                    slice.push(bytes[k])
+                }
+                if let text = String.from_utf8(slice) {
+                    if text.contains("\"") {
+                        return text.replace("\\\\", "/").replace("\\", "/")
+                    }
+                }
+            }
+            pos = end + 1
+        }
+        if bytes.len() < chunk {
+            return String("")
+        }
+        offset += u64(bytes.len()) - overlap
+    }
+    return String("")
+}
+
+fn opt_mode(c_path: String) -> i32 {
+    // 0 = -O0 (drop PCH), 1 = -O1 -fno-inline, 2 = -O1
+    let line = first_source_line(c_path)
+    if line.is_empty() {
+        return 2
+    }
+    if line.contains("/src/test/") {
+        return 0
+    }
+    if line.contains("/src/server/network.calx\"") {
+        return 1
+    }
+    return 2
+}
 
 fn main() {
     let real = variable("CI_REAL_CLANG") ?? String("")
@@ -13,13 +73,38 @@ fn main() {
         eprintln("ci_cc: CI_REAL_CLANG is not set")
         exit(2)
     }
-    var forwarded: List<String> = []
-    for a in args() {
+    let argv = args()
+    var has_o3 = false
+    var c_file = String("")
+    for a in argv {
         if a == "-O3" {
-            forwarded.push(String("-O1"))
-        } else {
-            forwarded.push(a.copy())
+            has_o3 = true
+        } else if a.ends_with(".c") {
+            c_file = a.copy()
         }
+    }
+    let mode = if has_o3 and not c_file.is_empty() { opt_mode(c_file) } else { 2 }
+    var forwarded: List<String> = []
+    var i: usize = 0
+    while i < argv.len() {
+        let a = argv[i].copy()
+        if mode != 2 and a == "-include-pch" and i + 1 < argv.len() {
+            i += 2
+            continue
+        }
+        if a == "-O3" {
+            if mode == 0 {
+                forwarded.push(String("-O0"))
+            } else if mode == 1 {
+                forwarded.push(String("-O1"))
+                forwarded.push(String("-fno-inline"))
+            } else {
+                forwarded.push(String("-O1"))
+            }
+        } else {
+            forwarded.push(a)
+        }
+        i += 1
     }
     let status = match Command.new(real).args(forwarded).status() {
         ok(s) => s,
