@@ -173,7 +173,7 @@ import world.effects.{ActiveEffect, BLINDNESS, OOZING, WIND_CHARGED, DARKNESS, D
 import world.player_effects.{EffectEvent, PlayerEffects}
 import world.living.{BodyWear, read_icon, WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, RiderTold, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurt, StandHurter, Stepped, Ward, after_absorb, armor_share, after_magic_absorb, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
 import world.bucket.{Poured, empty_contents, pickup_block}
-import world.clip.{BlockHit, box_within_border, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
+import world.clip.{BlockHit, border_collides, box_within_border, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
 import world.difficulty.{LocalDifficulty, moon_brightness}
 import world.vibrations.{EntityListener, Hearing}
 import world.mob.{board as mount_rider, MANNEQUIN, enemy_kind, squid_kind, ALLAY, WARDEN, CREAKING, COPPER_GOLEM, GOAT, FROG, TADPOLE, AXOLOTL, stack_of, charging_sounds, SNIFFER, camel_kind, GIANT, ILLUSIONER, CAMEL, CAMEL_HUSK, BREEZE, STRIDER, HAPPY_GHAST, NAUTILUS, ZOMBIE_NAUTILUS, nautilus_kind, WANDERING_TRADER, TRADER_LLAMA, IRON_GOLEM, SULFUR_CUBE, WITHER_BOSS, SNOW_GOLEM, ARMADILLO, TROPICAL_FISH, PUFFERFISH, SQUID, GLOW_SQUID, DOLPHIN, WOLF, CAT, OCELOT, RABBIT, POLAR_BEAR, FOX, LLAMA, PANDA, PARROT, TURTLE, BAT, SALMON, parrot_mimics, whole_stack, own_component, bow_power, uncounted, charged_of, crossbow_charged, charge_duration, without_component, illager_kind, EVOKER, MAGMA_CUBE, BLAZE, GHAST, ZOMBIFIED_PIGLIN, SHULKER, HOGLIN, ZOGLIN, PIGLIN_BRUTE, PIGLIN, RED_WOOL, BEE, CHICKEN, COD, COW, Hatch, Interaction, dye_id, passenger_point, CREEPER, DONKEY, DROWNED, ENDERMAN, ENDERMITE, ENDER_DRAGON, HORSE, INTERACT_PASS, INTERACT_SUCCESS, INTERACT_SERVER, MOOSHROOM, Making, Mob, Occasion, PIG, SHEEP, SILVERFISH, SKELETON, SLIME, STRAY, HUSK, BOGGED, PARCHED, WITHER_SKELETON, CAVE_SPIDER, PHANTOM, GUARDIAN, ELDER_GUARDIAN, VINDICATOR, PILLAGER, RAVAGER, VEX, zombie_kind, SPIDER, SpawnGroup, VILLAGER, WITCH, ZOMBIE, ZOMBIE_HORSE, SKELETON_HORSE, MULE, ZOMBIE_VILLAGER, bed_sleep_height, bed_yaw, held_name, species_named, type_name}
@@ -928,6 +928,9 @@ struct Player {
     last_climbable: (i32, i32, i32)? = none
     death_time: i32 = 0
     removed: bool = false
+    // Whether they're removed as one changing dimension is, `CHANGED_DIMENSION`, while their
+    // menus close, so what those hold is put back, `dropOrPlaceInInventory` (CAL-1109).
+    removed_changing: bool = false
     waiting_for_respawn: bool = false
     last_death: GlobalPos? = none
     // Whether they've asked to respawn and the server's waiting on where, which holds its tick
@@ -19749,8 +19752,8 @@ impl Network {
         var fx = List<Effect>()
         var slots = Slots { inv: con.player.inventory.copy(), container: open.held.copy(), kind: open.opening.kind }
         // A dead player out of their level drops them too, as `dropOrPlaceInInventory` drops them
-        // for one who's removed (D427).
-        if con.closing or con.player.removed {
+        // for one who's removed (D427), but for one removed as they change dimension (CAL-1109).
+        if con.closing or (con.player.removed and not con.player.removed_changing) {
             if let c = menu.take_carried_marked() {
                 fx.push(Effect.Dropped(c, true))
             }
@@ -20945,11 +20948,9 @@ impl Network {
         self.tell_waypoints(told, mut con)
         // `onTrackingEnd`'s: the old level's sleepers counted again, without them (D574).
         self.sleepers(from)
-        // `Player.remove` closes the inventory menu, which puts what the cursor carries and the
-        // crafting grid back in the inventory, for a player changing dimension (D374), then the
-        // container's menu they have open (CAL-144).
-        self.close_inventory(mut con)
-        self.close_container(mut con)
+        // `Player.remove` closes the inventory menu, then the container's menu they have open,
+        // as they're removed changing dimension (D374, CAL-144, CAL-1109).
+        self.close_changing_dimension(mut con)
         if self.dim_is(from, "overworld") and self.dim_is(to, "the_nether") {
             con.player.entered_nether = some((con.player.x, con.player.y, con.player.z))
         }
@@ -51878,12 +51879,15 @@ impl Network {
     // 1e-7 in each way, meets no block, `noCollision` as the player finds it, liquids passed
     // through, `noBlockCollision`; and no boat or living shulker but the one they ride,
     // `noEntityCollision` by `canCollideWith`, as one they've just got off holds their pose till
-    // it's drifted clear (CAL-691); the two asked in either order, as neither changes anything.
-    // The world border it checks too has none to meet so far. A level without its block facts yet
-    // has no block to meet.
+    // it's drifted clear (CAL-691); and not past the world border where they're close to it,
+    // `noBorderCollision` (CAL-1109). They're asked in any order, as none changes anything. A
+    // level without its block facts yet has no block to meet.
     fn fits(mut self, con: Connection, pose: i32) -> bool {
         let d = con.player.dim
         let b = scaled_pose_box(pose, con.player.scale, con.player.x, con.player.y, con.player.z).deflate(1.0e-7)
+        if border_collides(self.border_of(d), con.player.x, con.player.z, b) {
+            return false
+        }
         if d < self.entities.len() {
             if let es = self.entities[d] {
                 if not es.list.boat_boxes(b.inflate(1.0e-7, 1.0e-7, 1.0e-7), con.player.entity_id).is_empty() {
@@ -60795,7 +60799,7 @@ impl Network {
     // `getAttackStrengthScale(0.5)`, by `0.2 + s * s * 0.8`, their ticker back to 0, `onAttack`;
     // where there's any, full at a strength past 0.9, then sprinting at full a knockback attack,
     // its sound; a sweep where it's whole, on the ground, not a knockback attack, their known
-    // movement across within 2.5 times their speed, and their main hand's in `#swords`,
+    // movement across within 2.5 times their speed now, and their main hand's in `#swords`,
     // `isSweepAttack` (D417), what's in it, not a riptide spin's trident (CAL-1013). At full
     // strength, falling, off the ground, not on what's climbable, in water, blind, riding or
     // sprinting, a critical hit, half again as much, which doesn't sweep,
@@ -60887,7 +60891,9 @@ impl Network {
         if crit {
             base = base * 1.5f32
         }
-        let most = f64(con.player.speed) * 2.5
+        // `Player.getSpeed`, their movement speed as it is now, not as `aiStep` last set it
+        // (CAL-1109).
+        let most = f64(f32.nearest(con.player.attributes.value(attribute_id(String("movement_speed")) ?? 0))) * 2.5
         let across = con.player.known_x * con.player.known_x + con.player.known_z * con.player.known_z
         let sweep = full and not crit and not knockback_attack and con.player.on_ground and across < most * most and lf.swords.contains(stack_item(held_in(con, 0)))
         self.living_facts = some(lf)
@@ -70831,7 +70837,8 @@ impl Network {
         } else if id >= 200 and id < 227 {
             con.player.ender.set(usize.wrap(id - 200), stack)
         } else if id == 499 {
-            con.player.menu.carried = stack
+            // The cursor of the menu they have open, `containerMenu.setCarried` (CAL-1109).
+            set_live_stack(mut con, SPIN_CURSOR, stack)
         } else if id >= 500 and id < 504 {
             var fx = List<Effect>()
             if let items = self.items.take() {
@@ -94065,6 +94072,13 @@ impl Network {
         // `onTrackingEnd`'s: the level's sleepers counted again, without them (D574).
         self.sleepers(d)
         self.recheck_combat(mut con, false)
+        if not killed {
+            // Changing dimension, as the End's credits take them out, what the cursor carries and
+            // the crafting grid are put back, and the container's menu they have open closed, as
+            // a dimension change closes them (CAL-1109).
+            self.close_changing_dimension(mut con)
+            return
+        }
         con.player.inventory.set_menu_slot(0, none)
         if let c = con.player.menu.take_carried_marked() {
             self.drop_item(mut con, c, false, true)
@@ -94076,6 +94090,21 @@ impl Network {
             }
         }
         self.close_container(mut con)
+    }
+
+    // `Player.remove(CHANGED_DIMENSION)`'s menus (D374, CAL-144): the inventory menu's `removed`,
+    // which puts what the cursor carries and the crafting grid back in the inventory, then the
+    // container's menu they have open, `doCloseContainer`, which puts back the same of its own,
+    // `dropOrPlaceInInventory`; a merchant's payments are dropped, as one removed isn't alive,
+    // `MerchantMenu.removed` (CAL-1109).
+    fn close_changing_dimension(mut self, con: mut Connection) {
+        let was_removed = con.player.removed
+        con.player.removed = true
+        con.player.removed_changing = true
+        self.close_inventory(mut con)
+        self.close_container(mut con)
+        con.player.removed_changing = false
+        con.player.removed = was_removed
     }
 
     // Puts the player where the client says, kept inside the world's limits, and moves their
@@ -95389,8 +95418,9 @@ fn slot_stack_of(c: Connection, id: i32) -> Tag? {
         let i = usize.wrap(id - 200)
         return if i < c.player.ender.items.len() { c.player.ender.items[i].copy() } else { none }
     }
+    // The cursor of the menu they have open, `containerMenu.getCarried()` (CAL-1109).
     if id == 499 {
-        return c.player.menu.carried.copy()
+        return live_stack(c, SPIN_CURSOR)
     }
     if id >= 500 and id < 504 {
         return c.player.inventory.menu_slot(usize.wrap(id - 499))
