@@ -68,7 +68,8 @@ import java.security.ProtectionDomain;
  * came, in fastutil's linked map and sets, where its open hash ones go by identity hashes
  * (CAL-602), and
  * {@code ChunkMap} saves chunks by
- * {@link Levels#saveMillis}, the game time's clock, where vanilla's is the wall clock's (D673).
+ * {@link Levels#saveMillis}, the game time's clock, where vanilla's is the wall clock's (D673),
+ * and its eager saves 20 a tick whatever its IO worker has in flight (CAL-1276).
  * The server's thread waits, as it hands the light engine what makes 1,000 tasks, for the light
  * thread to run them, so that run reads the blocks as the server's thread left them,
  * {@link Lights} (CAL-546). A chunk's {@code INITIALIZE_LIGHT} step hands it its light engine
@@ -618,13 +619,19 @@ public final class Agent {
     // and at an autosave, saveAllChunks(false), each Util.getMillis(), is Levels.saveMillis(this)
     // instead, the game time's 50 a tick, and whether the tick has time left to save more,
     // haveTime, is true, so it saves the same chunks at the same ticks from run to run, as
-    // Calcite does (CAL-261).
+    // Calcite does (CAL-261). So is whether fewer than 128 writes are still in flight on the IO
+    // worker, activeChunkWrites.get() < 128, which saveChunksEagerly reads as 0: vanilla's eager
+    // saves are 20 a tick by the game time, not as many as its IO thread has finished, whose
+    // backlog set which tick a chunk's first eager save came at, and so, through its 10-second
+    // wait, nextChunkSaveTime, the ticks of its later ones (CAL-1276).
     private static byte[] chunks(ClassFile cf, byte[] bytes) {
         ClassDesc util = ClassDesc.of("net.minecraft.util.Util");
         ClassDesc supplier = ClassDesc.of("java.util.function.BooleanSupplier");
+        ClassDesc atomic = ClassDesc.of("java.util.concurrent.atomic.AtomicInteger");
         MethodTypeDesc withMap = MethodTypeDesc.of(ConstantDescs.CD_long, ConstantDescs.CD_Object);
         int[] clocks = {0};
         int[] times = {0};
+        int[] writes = {0};
         ClassTransform each = (cb, ce) -> {
             if (!(ce instanceof MethodModel m) || !(m.methodName().equalsString("saveChunksEagerly")
                     || m.methodName().equalsString("saveAllChunks"))) {
@@ -647,14 +654,21 @@ public final class Agent {
                     times[0]++;
                     return;
                 }
+                if (eager && e instanceof InvokeInstruction i && i.owner().asSymbol().equals(atomic)
+                        && i.name().equalsString("get")) {
+                    b.pop();
+                    b.iconst_0();
+                    writes[0]++;
+                    return;
+                }
                 b.with(e);
             };
             cb.transformMethod(m, MethodTransform.transformingCode(swap));
         };
         byte[] out = cf.transformClass(cf.parse(bytes), each);
-        if (clocks[0] != 2 || times[0] != 1) {
-            throw new IllegalStateException("ChunkMap's saves call Util.getMillis " + clocks[0] + " times, not twice, and haveTime "
-                    + times[0] + " times, not once");
+        if (clocks[0] != 2 || times[0] != 1 || writes[0] != 1) {
+            throw new IllegalStateException("ChunkMap's saves call Util.getMillis " + clocks[0] + " times, not twice, haveTime "
+                    + times[0] + " times, not once, and activeChunkWrites.get " + writes[0] + " times, not once");
         }
         return out;
     }
