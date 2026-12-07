@@ -139,6 +139,9 @@ pub struct CartTicked {
     /// Whether an activator rail it's on is powered, and so it lets its riders go,
     /// `Minecart.activateMinecart`.
     pub eject: bool = false
+    /// Whether its tick stopped for its command block's command, which its level runs before the
+    /// rest of the tick, `tick_on` (CAL-1306).
+    pub paused: bool = false
 }
 
 /// A minecart.
@@ -225,6 +228,16 @@ pub struct Minecart {
     /// What its tick had its level do, each after so many of the tick's sounds.
     pub acted: List<Acted> = List<Acted>()
     pub acted_after: List<usize> = List<usize>()
+    // Whether its command block's command is to run now, as it came onto a powered activator
+    // rail, `activateMinecart`, which runs it in the middle of its tick: its tick stops there for
+    // its level to run it, and `tick_on` does the rest (CAL-1306).
+    command_now: bool = false
+    // Where its tick stopped for its command: as `OldMinecartBehavior` has it, its turn as its
+    // tick began, which it turns from after; as `NewMinecartBehavior` has it, the track step it
+    // was on, its iteration, its motion across as the step began and its rail, which it goes on
+    // with (CAL-1306).
+    turn_before: f32 = 0.0f32
+    step_stopped: (TrackIteration, f64, f64, i32, i32, i32, u32)? = none
 }
 
 impl Minecart {
@@ -678,7 +691,10 @@ impl Minecart {
                 self.adjust_to_rails(f, rx, ry, rz, state, true)
             }
             self.body.vy = self.body.vy - self.gravity()
-            self.track_along(f, m, t, blocks, intent, types, drops, mut out, mut sounds)
+            if self.track_along(f, m, t, blocks, intent, types, drops, mut out, mut sounds) {
+                out.paused = true
+                return out
+            }
             self.tnt_fell()
             out.push = true
             return out
@@ -692,10 +708,49 @@ impl Minecart {
             self.move_along_track(f, m, t, blocks, rx, ry, rz, state, intent, types, drops, mut sounds)
             if f.block_named(String("minecraft:activator_rail")) == some(f.block(state)) {
                 self.activate(f.get_bool(state, "powered"), mut out, mut sounds)
+                // A command block minecart's command runs here, right after its move along the
+                // track, before what its blocks do to it, its turn and its pushes: its tick stops
+                // for its level to run it, `tick_on` the rest from its turn as the tick began
+                // (CAL-1306).
+                if self.command_now {
+                    self.command_now = false
+                    self.turn_before = y_rot_o
+                    out.paused = true
+                    return out
+                }
             }
         } else {
             self.come_off_track(f, m, t, blocks, types, drops, mut sounds)
         }
+        return self.old_rest(f, t, types, blocks, drops, y_rot_o, out, mut sounds)
+    }
+
+    /// The rest of its tick after its command block's command ran, its tick having stopped for
+    /// its level to run it (CAL-1306): as `OldMinecartBehavior` has it, what its blocks do, its
+    /// turn and its pushes; as `NewMinecartBehavior` has it, the rest of the track step it was
+    /// on, then the rest of its way along the track, as many steps as that takes, then its
+    /// pushes.
+    pub fn tick_on<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, blocks: B, intent: (f64, f64, f64)?, drops: bool, sounds: mut List<EntitySound>) -> CartTicked {
+        var out = CartTicked()
+        if self.experimental {
+            let stopped = self.step_stopped.take()
+            if self.track_loop(TrackIteration(), stopped, f, m, t, blocks, intent, types, drops, mut out, mut sounds) {
+                out.paused = true
+                return out
+            }
+            self.tnt_fell()
+            out.push = true
+            return out
+        }
+        let turned = self.turn_before
+        return self.old_rest(f, t, types, blocks, drops, turned, out, mut sounds)
+    }
+
+    // `OldMinecartBehavior.tick` from where its move along the track or off it ends: what the
+    // blocks it's in do to it, then its turn, the way it went from where its tick began, from
+    // `y_rot_o`, its turn as its tick began, then its pushes.
+    fn old_rest<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, blocks: B, drops: bool, y_rot_o: f32, given: own CartTicked, sounds: mut List<EntitySound>) -> CartTicked {
+        var out = given
         self.tnt_fell()
         // What the blocks where it is do to it, again, as `OldMinecartBehavior.tick` has them after
         // its move's own, `moved_effects`.
@@ -979,9 +1034,11 @@ impl Minecart {
             // `MinecartHopper.activateMinecart`.
             self.enabled = not powered
         } else if powered and self.is_command() and self.body.tick_count - self.last_activated >= 4 {
-            // `MinecartCommandBlock.activateMinecart`: at most once in 4 ticks (CAL-388).
+            // `MinecartCommandBlock.activateMinecart`: at most once in 4 ticks (CAL-388), there in
+            // its tick, which stops for its level to run it (CAL-1306).
             self.act(Acted.CartCommand, sounds.len())
             self.last_activated = self.body.tick_count
+            self.command_now = true
         }
     }
 
@@ -1716,49 +1773,60 @@ impl Minecart {
     // `NewMinecartBehavior.moveAlongTrack`: along the track as far as its speed takes it, over
     // as many rails as that crosses, a step of its way each, or off it; what the blocks it went
     // through do to it after each.
-    fn track_along<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, intent: (f64, f64, f64)?, types: DamageTypes, drops: bool, out: mut CartTicked, sounds: mut List<EntitySound>) {
-        var it = TrackIteration()
-        while (it.first or it.left > hair()) and not self.body.removed {
-            let (ivx, ivz) = (self.body.vx, self.body.vz)
-            let (rx, ry, rz) = self.rail_pos(f, blocks)
-            let state = blocks.collision_state(rx, ry, rz) ?? 0
-            let rails = is_rail(f, state)
-            if self.body.on_rails != rails {
-                self.body.on_rails = rails
-                self.adjust_to_rails(f, rx, ry, rz, state, false)
-            }
-            if rails {
-                self.body.reset_fall()
-                self.body.xo = self.body.x
-                self.body.yo = self.body.y
-                self.body.zo = self.body.z
-                if f.block_named(String("minecraft:activator_rail")) == some(f.block(state)) {
-                    self.activate(f.get_bool(state, "powered"), mut out, mut sounds)
-                }
-                let shape = rail_shape(f, state)
-                let (nx, ny, nz) = self.track_speed(f, blocks, ivx, ivz, mut it, rx, ry, rz, state, shape, intent)
-                let across = (nx * nx + nz * nz).sqrt()
-                if it.first {
-                    it.left = across
-                } else {
-                    it.left = it.left + (across - (ivx * ivx + ivz * ivz).sqrt())
-                }
-                self.body.vx = nx
-                self.body.vy = ny
-                self.body.vz = nz
-                it.left = self.step_along(f, m, t, blocks, rx, ry, rz, shape, it.left, mut sounds)
-                // `MinecartHopper.makeStepAlongTrack`: a hopper minecart, alive and enabled, tries
-                // to take in from where the step left it, `tryConsumeItems`, its level's to do
-                // (CAL-700).
-                if self.is_hopper() and self.enabled and not self.body.removed {
-                    self.moved.push(CartMove { x: self.body.x, y: self.body.y, z: self.body.z, vx: self.body.vx, vy: self.body.vy, vz: self.body.vz, y_rot: self.body.y_rot, on_track: true, collided: false, step: true })
-                }
+    // Whether its tick stopped for its command block's command, which runs at the step it came
+    // onto a powered activator rail, before the step's speed and move (CAL-1306).
+    fn track_along<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, intent: (f64, f64, f64)?, types: DamageTypes, drops: bool, out: mut CartTicked, sounds: mut List<EntitySound>) -> bool {
+        return self.track_loop(TrackIteration(), none, f, m, t, blocks, intent, types, drops, mut out, mut sounds)
+    }
+
+    // `NewMinecartBehavior.moveAlongTrack`'s loop from `start`, its iteration, or, where its tick
+    // stopped for its command, from the rest of the step it was on, `stopped`, that step's
+    // iteration, its motion across as the step began and its rail (CAL-1306). Whether it stopped
+    // for its command again.
+    fn track_loop<B: CollisionBlocks + Rain + Gateways>(mut self, start: TrackIteration, stopped: (TrackIteration, f64, f64, i32, i32, i32, u32)?, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, intent: (f64, f64, f64)?, types: DamageTypes, drops: bool, out: mut CartTicked, sounds: mut List<EntitySound>) -> bool {
+        var it = start
+        var going_on = stopped
+        while going_on != none or ((it.first or it.left > hair()) and not self.body.removed) {
+            var ivx = self.body.vx
+            var ivz = self.body.vz
+            if let (was, vx, vz, rx, ry, rz, state) = going_on.take() {
+                // The rest of the step its command stopped, on the rail it was on as it began,
+                // wherever the command left it, as vanilla's goes on with `currentPos`.
+                it = was
+                ivx = vx
+                ivz = vz
+                self.track_step(f, m, t, blocks, ivx, ivz, mut it, rx, ry, rz, state, intent, mut sounds)
             } else {
-                // The step that follows, which sends its motion as `comeOffTrack` left it, its
-                // push inside its move with it, `off_step` (CAL-1137).
-                self.off_step = some(self.lerp_steps.len())
-                self.come_off_new(f, m, t, blocks, mut sounds)
-                it.left = 0.0
+                let (rx, ry, rz) = self.rail_pos(f, blocks)
+                let state = blocks.collision_state(rx, ry, rz) ?? 0
+                let rails = is_rail(f, state)
+                if self.body.on_rails != rails {
+                    self.body.on_rails = rails
+                    self.adjust_to_rails(f, rx, ry, rz, state, false)
+                }
+                if rails {
+                    self.body.reset_fall()
+                    self.body.xo = self.body.x
+                    self.body.yo = self.body.y
+                    self.body.zo = self.body.z
+                    if f.block_named(String("minecraft:activator_rail")) == some(f.block(state)) {
+                        self.activate(f.get_bool(state, "powered"), mut out, mut sounds)
+                        // A command block minecart's command runs here, before the step's speed
+                        // and move: its tick stops for its level to run it (CAL-1306).
+                        if self.command_now {
+                            self.command_now = false
+                            self.step_stopped = some((it, ivx, ivz, rx, ry, rz, state))
+                            return true
+                        }
+                    }
+                    self.track_step(f, m, t, blocks, ivx, ivz, mut it, rx, ry, rz, state, intent, mut sounds)
+                } else {
+                    // The step that follows, which sends its motion as `comeOffTrack` left it, its
+                    // push inside its move with it, `off_step` (CAL-1137).
+                    self.off_step = some(self.lerp_steps.len())
+                    self.come_off_new(f, m, t, blocks, mut sounds)
+                    it.left = 0.0
+                }
             }
             let (dx, dy, dz) = (self.body.x - self.body.xo, self.body.y - self.body.yo, self.body.z - self.body.zo)
             let length = (dx * dx + dy * dy + dz * dz).sqrt()
@@ -1787,6 +1855,30 @@ impl Minecart {
                 self.entity_effects(f, t, types, blocks, drops, mut sounds)
             }
             it.first = false
+        }
+        return false
+    }
+
+    // A step of its way along the track on the rail `state` at rx, ry, rz, its motion across
+    // ivx, ivz as the step began: its speed there, `calculateTrackSpeed`, what's left of its
+    // way, and its step, `makeStepAlongTrack`.
+    fn track_step<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, ivx: f64, ivz: f64, it: mut TrackIteration, rx: i32, ry: i32, rz: i32, state: u32, intent: (f64, f64, f64)?, sounds: mut List<EntitySound>) {
+        let shape = rail_shape(f, state)
+        let (nx, ny, nz) = self.track_speed(f, blocks, ivx, ivz, mut it, rx, ry, rz, state, shape, intent)
+        let across = (nx * nx + nz * nz).sqrt()
+        if it.first {
+            it.left = across
+        } else {
+            it.left = it.left + (across - (ivx * ivx + ivz * ivz).sqrt())
+        }
+        self.body.vx = nx
+        self.body.vy = ny
+        self.body.vz = nz
+        it.left = self.step_along(f, m, t, blocks, rx, ry, rz, shape, it.left, mut sounds)
+        // `MinecartHopper.makeStepAlongTrack`: a hopper minecart, alive and enabled, tries to take
+        // in from where the step left it, `tryConsumeItems`, its level's to do (CAL-700).
+        if self.is_hopper() and self.enabled and not self.body.removed {
+            self.moved.push(CartMove { x: self.body.x, y: self.body.y, z: self.body.z, vx: self.body.vx, vy: self.body.vy, vz: self.body.vz, y_rot: self.body.y_rot, on_track: true, collided: false, step: true })
         }
     }
 
@@ -2122,29 +2214,37 @@ impl Minecart {
 
 // What `BaseCommandBlock.load` reads of `tag` as `save` writes it back (CAL-388): its command,
 // its successes, whether it tracks its output and its last where it does, and whether it keeps
-// when it last ran and that where it does and it isn't -1.
+// when it last ran and that where it does and it isn't -1. Whether it tracks its output and keeps
+// when it last ran read from any number, `getBooleanOr`'s `byteValue`, and when it last ran from
+// any number, `getLongOr`'s `longValue`; its last output only where it's a component,
+// `parseCustomNameSafe`, none where it isn't, as the command block's are (CAL-1306).
 fn command_fields(tag: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
     var t = JavaHashMap<String, Tag>()
     t.insert(String("Command"), Tag.Str(if let Tag.Str(c) = tag.find("Command") { c.copy() } else { String() }))
     t.insert(String("SuccessCount"), Tag.Int(int_or(tag, "SuccessCount", 0)))
     var tracks = true
-    if let Tag.Byte(b) = tag.find("TrackOutput") {
+    if let v = tag.find("TrackOutput") {
+        let b = v.byte_value() ?? 1i8
         tracks = b != 0i8
     }
     t.insert(String("TrackOutput"), Tag.Byte(if tracks { 1i8 } else { 0i8 }))
     if tracks and tag.contains("LastOutput") {
-        t.insert(String("LastOutput"), tag["LastOutput"].copy())
+        let output = tag["LastOutput"].copy()
+        match Component.from_nbt(output.copy()) {
+            ok(_) => t.insert(String("LastOutput"), output),
+            err(_) => {},
+        }
     }
     var updates = true
-    if let Tag.Byte(b) = tag.find("UpdateLastExecution") {
+    if let v = tag.find("UpdateLastExecution") {
+        let b = v.byte_value() ?? 1i8
         updates = b != 0i8
     }
     t.insert(String("UpdateLastExecution"), Tag.Byte(if updates { 1i8 } else { 0i8 }))
     if updates {
-        if let Tag.Long(l) = tag.find("LastExecution") {
-            if l != -1i64 {
-                t.insert(String("LastExecution"), Tag.Long(l))
-            }
+        let l = if let v = tag.find("LastExecution") { v.long_value() ?? -1i64 } else { -1i64 }
+        if l != -1i64 {
+            t.insert(String("LastExecution"), Tag.Long(l))
         }
     }
     return t

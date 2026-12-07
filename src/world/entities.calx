@@ -51,7 +51,7 @@ import world.eye_of_ender.{EYE_GONE, EyeOfEnder}
 import world.fireball.{Fireball, Homing, LARGE_FIREBALL, SHULKER_BULLET, wind_kind, fireball_class}
 import world.falling_block.{FallingBlock}
 import world.boat.{Boat}
-import world.minecart.{CartMove, CartNear, Minecart, cart_seat}
+import world.minecart.{CartMove, CartNear, CartTicked, Minecart, cart_seat}
 import world.tnt.{PrimedTnt}
 import world.damage.{Aim, DamageTypes, NO_WOLF_RETALIATION}
 import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motion_direction, cart_top_pose, horse_dismount, strider_dismount}
@@ -686,6 +686,10 @@ pub struct Entities {
     // knot its leash was saved tied to, its place in `all`, which the next `tick_next` goes on
     // with once its level's got or made the knot (CAL-676, CAL-680).
     paused_boat: usize? = none
+    // The minecart whose tick stopped for its command block's command, as it came onto a powered
+    // activator rail, its place in `all`, which the next `tick_next` goes on with once its level's
+    // run the command, `cart_on` (CAL-1306).
+    paused_cart: usize? = none
     // The players a boat let go this tick, `ejectPassengers`, whom the level's players have where
     // they sat till the network puts them where they get off: its push of what's about it finds
     // them there, by it, not in its seat (CAL-932).
@@ -8710,6 +8714,17 @@ impl Entities {
             }
             return true
         }
+        if let carted_at = self.paused_cart.take() {
+            self.heard = 0
+            self.enter(carted_at)
+            let held = self.all[carted_at].take() else return true
+            match held {
+                // The rest of its tick, once its level's run its command (CAL-1306).
+                Entity.Cart(c) => self.cart_on(carted_at, c, f, m, t, lf, codecs, blocks, fast_lava, players, mut sounds),
+                other => self.all[carted_at] = some(other),
+            }
+            return true
+        }
         // The tick that went on done, what rides it ticks next, `tickPassenger` (D708).
         if let done = self.ticking.take() {
             let (done_id, rode) = done
@@ -9649,10 +9664,28 @@ impl Entities {
         c.tnt_explodes = self.tnt_explodes
         c.experimental = self.carts_experimental
         c.max_cart_speed = self.max_cart_speed
-        // What it collides with as it moves, as a boat does, `canVehicleCollide`.
+        let intent = self.cart_ready(mut c, lf, f, blocks, players)
+        let ticked = c.tick(f, m, t, lf.damage, blocks, min_y, intent, self.entity_drops, mut sounds)
+        self.cart_ticked(i, c, ticked, f, t, lf, codecs, blocks, fast_lava, players, mut sounds)
+    }
+
+    // The rest of the minecart's tick at `i` after its command block's command ran, which its
+    // tick stopped for, `Minecart.tick_on`, then all that follows its own tick, as `tick_cart`
+    // has it (CAL-1306).
+    fn cart_on<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+        var c = cart
+        let intent = self.cart_ready(mut c, lf, f, blocks, players)
+        let ticked = c.tick_on(f, m, t, lf.damage, blocks, intent, self.entity_drops, mut sounds)
+        self.cart_ticked(i, c, ticked, f, t, lf, codecs, blocks, fast_lava, players, mut sounds)
+    }
+
+    // What the minecart `c` meets as it moves, found as it's to move: what it collides with, as a
+    // boat does, `canVehicleCollide`; and, as `NewMinecartBehavior` has it, what it may take in
+    // or push, for it to know of, `AbstractMinecart.move` (CAL-732). Its first rider's move, where
+    // that's a player, `getFirstPassenger`.
+    fn cart_ready<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, c: mut Minecart, lf: LivingFacts, f: Facts, blocks: B, players: List<Follower>) -> (f64, f64, f64)? {
         let reach = c.body.vx.abs() + c.body.vy.abs() + c.body.vz.abs() + 0.5
         c.body.others = self.boat_others(lf, f, blocks, c.body, c.body.bounding_box().inflate(reach, reach, reach), players)
-        // Its first rider's move, where that's a player, `getFirstPassenger`.
         var intent: (f64, f64, f64)? = none
         if not c.body.passengers.is_empty() {
             let first = c.body.passengers[0]
@@ -9662,14 +9695,31 @@ impl Entities {
                 }
             }
         }
-        // What it may take in or push as it moves as `NewMinecartBehavior` has it, for it to know
-        // of as it moves, `AbstractMinecart.move` (CAL-732).
         if self.carts_experimental and c.rideable() and c.body.passengers.is_empty() {
             c.near = self.cart_near(c.body, reach, lf, f, blocks, players)
         }
-        let ticked = c.tick(f, m, t, lf.damage, blocks, min_y, intent, self.entity_drops, mut sounds)
+        return intent
+    }
+
+    // All that follows the minecart's own tick at `i`, `ticked`: where its tick stopped for its
+    // command block's command, what it did so far kept, its command last, and its tick goes on
+    // once its level's run it, the next `tick_next`, `cart_on` (CAL-1306); else what it took in,
+    // what it landed on, its blasts, what it did, its riders let go, its pushes and the rest of
+    // its own, as `tick_cart` has it.
+    fn cart_ticked<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes>(mut self, i: usize, cart: own Minecart, ticked: CartTicked, f: Facts, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
+        var c = cart
         c.body.others.clear()
         c.near.clear()
+        if ticked.paused {
+            let stopped_id = c.body.id
+            self.keep_acted_as(stopped_id, c.body.bounding_box(), true, c.acted, c.acted_after)
+            c.acted.clear()
+            c.acted_after.clear()
+            self.all[i] = some(Entity.Cart(c))
+            self.heard = sounds.len()
+            self.paused_cart = some(i)
+            return
+        }
         // What it took in as it moved rode it through its tick; its level takes it in for good
         // from where it was, `cart_pushes_new` (CAL-732).
         if let p = c.picked.take() {
@@ -15552,7 +15602,7 @@ impl Entities {
     /// The ID of the entity whose tick `tick_next` begins next, of those that came into the level
     /// before `before`, none where it goes on with one it stopped or there's none (D595).
     pub fn next_up(self, before: u64) -> i32? {
-        if self.paused != none or self.paused_start != none or self.paused_use != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none {
+        if self.paused != none or self.paused_start != none or self.paused_use != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none {
             return none
         }
         var place = self.cursor

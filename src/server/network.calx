@@ -50383,10 +50383,16 @@ impl Network {
     // hit's dealer: `damage_entity` caused by the mob, `mob_damage_player` or `self_hurt_mob`,
     // and `change_item_damage` wearing its main hand, `wear_living`.
     fn weapon_post_attack(mut self, con: mut Connection, d: usize, mob: mut Mob, held: Tag) {
+        self.weapon_post_attack_through(mut con, d, mut mob, held, none)
+    }
+
+    // `weapon_post_attack`, the hit dealt through `through` where it's some, `dealt_through`, as a
+    // llama's spit deals it (CAL-1306).
+    fn weapon_post_attack_through(mut self, con: mut Connection, d: usize, mob: mut Mob, held: Tag, through: LootEntity?) {
         let shared = self.levels[d].world_loot() else return
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
-        let params = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con))
+        let params = dealt_through(mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con)), through.copy())
         var missing = List<String>()
         var cursor = EffectCursor {}
         var here = true
@@ -54190,7 +54196,7 @@ impl Network {
                         }
                         if let m = self.movement.take() {
                             let border = self.border_of(d)
-                            let up = stand_up_position(f, m, self.levels[d], border, bx, by, bz, facing, con.player.y_rot, 0.6f32, 1.8f32)
+                            let up = stand_up_position(f, m, self.levels[d], border, bx, by, bz, facing, con.player.y_rot, 0.6f32, 1.8f32, true)
                             self.movement = some(m)
                             let (sx, sy, sz) = up ?? (f64(bx) + 0.5, f64(by + 1) + 0.1, f64(bz) + 0.5)
                             tx = sx
@@ -94326,11 +94332,45 @@ impl Network {
             some(o) => if kind_name == "minecraft:llama_spit" and o.mob { some(o.id) } else { none },
             none => none,
         }
+        // Then what the enchantments on the llama's weapon, its main hand, `getWeaponItem`, do
+        // after, as the attacker's, a hurt boat's, minecart's or anything else's that isn't
+        // living as well as a mob's or a player's (CAL-1306); what that isn't living was as the
+        // spit met it, for them. Dealt through the spit, `spit(spit, llama)`, not directly, so
+        // fire aspect's `ignite` and bane of arthropods' slowness, which want it direct, aren't
+        // done, `dealt_through`.
+        let spit = me.copy()
+        var weapon: Tag? = none
+        var unliving_post: (Body, bool, LootParams, EventSource?)? = none
+        if let llama = spat_by {
+            if all.list.is_mob(llama) {
+                if let stack = all.list.mob(llama).living.equipment[0].copy() {
+                    if let items = self.items {
+                        if not items.enchantments(stack.copy()).is_empty() {
+                            weapon = some(stack)
+                        }
+                    }
+                }
+            }
+            if weapon != none and not all.list.is_mob(target) and not all.list.is_stand(target) {
+                if let (body, silent, _) = all.list.stab_unliving_seen(target) {
+                    let them = self.listed_brief(d, all, llama)
+                    let this = self.listed_brief(d, all, target)
+                    let bullet = if all.list.is_fireball(target) and all.list.fireball_kind(target) == SHULKER_BULLET { some(all.list.event_source(target)) } else { none }
+                    let params = dealt_through(unliving_hit_context(body.copy(), this, them), some(spit.copy()))
+                    unliving_post = some((body, silent, params, bullet))
+                }
+            }
+        }
         if all.list.is_mob(target) {
             let (back, hurt, _) = self.shoot_mob(all, d, target, source, amount, attacker, some(me), false, false, none)
             if hurt {
                 if let llama = spat_by {
-                    let after = self.mob_worn_on_mob(back, d, llama, target)
+                    var after = self.mob_worn_on_mob(back, d, llama, target)
+                    if let stack = weapon {
+                        if after.list.is_mob(target) {
+                            after = self.mob_weapon_on_mob_through(after, d, llama, target, stack, some(spit.copy()))
+                        }
+                    }
                     return self.bursts_now(after, d)
                 }
             }
@@ -94341,19 +94381,19 @@ impl Network {
         }
         if all.list.is_crystal(target) {
             // An end crystal, which it breaks (D591).
-            let (back, _) = self.shoot_crystal(all, d, target, source)
-            return back
+            let (back, hurt) = self.shoot_crystal(all, d, target, source)
+            return if hurt { self.spit_weapon_after(back, d, spat_by, target, weapon, unliving_post) } else { back }
         }
         if all.list.is_cart(target) or all.list.is_boat(target) {
             // A boat or a minecart, rocked even by none, `VehicleEntity.hurtServer` (CAL-417).
-            let (back, _) = self.shoot_vehicle(all, d, target, source, amount, false, false, h.owner, 0.0)
-            return back
+            let (back, hurt) = self.shoot_vehicle(all, d, target, source, amount, false, false, h.owner, 0.0)
+            return if hurt { self.spit_weapon_after(back, d, spat_by, target, weapon, unliving_post) } else { back }
         }
         if all.list.is_unliving_target(target) {
             // A hanging entity, a leash knot, primed TNT, a falling block or a shulker's bullet,
             // hurt even by none, which isn't living, so nothing it wears does after (CAL-860).
-            let (back, _) = self.shot_unliving(all, d, target, source, amount, by.copy())
-            return back
+            let (back, hurt) = self.shot_unliving(all, d, target, source, amount, by.copy())
+            return if hurt { self.spit_weapon_after(back, d, spat_by, target, weapon, unliving_post) } else { back }
         }
         self.put_entities(d, all)
         if let slot = self.slot_of_entity(target) {
@@ -94370,7 +94410,11 @@ impl Network {
                         if let lent = spat.list.lend_mob(llama) {
                             self.put_entities(d, spat)
                             let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, lent, con))
-                            let touched = self.victim_post_attack_by(mut con, d, lent, context, some(h.id))
+                            var touched = self.victim_post_attack_by(mut con, d, lent, context, some(h.id))
+                            // Then what its weapon's enchantments do to them (CAL-1306).
+                            if let stack = weapon.copy() {
+                                self.weapon_post_attack_through(mut con, d, mut touched, stack, some(spit.copy()))
+                            }
                             spat = self.take_entities(d)
                             spat.list.give_back_mob(touched)
                         }
@@ -94382,6 +94426,18 @@ impl Network {
             }
         }
         return self.take_entities(d)
+    }
+
+    // What the enchantments on the weapon `weapon` of the llama `llama` do after its spit hurt
+    // `target`, which isn't living, as it was as the spit met it, `met`, `doPostAttackEffects`'s
+    // for the attacker, as `mob_weapon_on_unliving` does a mob's (CAL-1306). Nothing where it isn't
+    // a llama's spit or the weapon has no enchantments.
+    fn spit_weapon_after(mut self, es: own LevelEntities, d: usize, llama: i32?, target: i32, weapon: Tag?, met: (Body, bool, LootParams, EventSource?)?) -> LevelEntities {
+        let id = llama else return es
+        let stack = weapon else return es
+        let (body, silent, params, bullet) = met else return es
+        let after = self.mob_weapon_on_unliving(es, d, id, target, stack, body.copy(), silent, params.copy(), bullet)
+        return self.bursts_now(after, d)
     }
 
     // What owns a projectile, of the UUID `owner`, as `getOwner` finds it in any level,
@@ -95441,6 +95497,12 @@ impl Network {
     // `damage_entity` caused by the mob, `mob_damaged_by`; `change_item_damage` wearing its main
     // hand, whoever it's done to.
     fn mob_weapon_on_mob(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, held: Tag) -> LevelEntities {
+        return self.mob_weapon_on_mob_through(es, d, id, target, held, none)
+    }
+
+    // `mob_weapon_on_mob`, the hit dealt through `through` where it's some, `dealt_through`, as a
+    // llama's spit deals it (CAL-1306).
+    fn mob_weapon_on_mob_through(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, held: Tag, through: LootEntity?) -> LevelEntities {
         var all = es
         let shared = self.levels[d].world_loot() else return all
         let env = self.levels[d].shared_env() else return all
@@ -95451,7 +95513,7 @@ impl Network {
         let them = self.listed_brief(d, all, id)
         let lent = all.list.lend_mob(target) else return all
         let victim = lent
-        let params = mob_on_mob_context(victim, self.mob_brief(d, victim), them)
+        let params = dealt_through(mob_on_mob_context(victim, self.mob_brief(d, victim), them), through.copy())
         all.list.give_back_mob(victim)
         var missing = List<String>()
         var cursor = EffectCursor {}
@@ -97475,7 +97537,7 @@ impl Network {
         var at: (f64, f64, f64, f32, f32)? = none
         let charges = if anchor { f.get_int(state, String("charges")) ?? 0 } else { 0 }
         if anchor and (config.forced or charges > 0) and self.attribute_at(d, respawn_anchor_works(), x, y, z).flag {
-            if let (sx, sy, sz) = anchor_stand_up_position(f, m, self.levels[d], border, x, y, z, 0.6f32, 1.8f32) {
+            if let (sx, sy, sz) = anchor_stand_up_position(f, m, self.levels[d], border, x, y, z, 0.6f32, 1.8f32, true) {
                 if not config.forced and not con.prepare.keep_block {
                     match f.with_int(state, String("charges"), charges - 1) {
                         ok(used) => _ = self.levels[d].set_block_limited(x, y, z, used, 3, UPDATE_LIMIT),
@@ -97489,7 +97551,7 @@ impl Network {
                 ok(v) => v,
                 err(_) => NORTH,
             }
-            if let (sx, sy, sz) = stand_up_position(f, m, self.levels[d], border, x, y, z, facing, config.spawn.yaw, 0.6f32, 1.8f32) {
+            if let (sx, sy, sz) = stand_up_position(f, m, self.levels[d], border, x, y, z, facing, config.spawn.yaw, 0.6f32, 1.8f32, true) {
                 at = some((sx, sy, sz, bed_yaw(x, y, z, sx, sy, sz), 0.0f32))
             }
         } else if config.forced and not anchor and not bed {
@@ -103783,6 +103845,18 @@ fn unliving_hit_context(body: Body, this: own LootEntity, attacker: own LootEnti
 // attacker as what caused and dealt it.
 fn mob_on_mob_context(target: Mob, this: own LootEntity, attacker: LootEntity) -> LootParams {
     return LootParams { origin: some((target.living.body.x, target.living.body.y, target.living.body.z)), this_entity: true, this: some(this), damage_source: true, attacker: some(attacker.copy()), direct_attacker: some(attacker.copy()), direct: true }
+}
+
+// The loot context `params` of a hit dealt through `through` where it's some, a projectile such as
+// a llama's spit, `spit(spit, llama)` (CAL-1306): it as what dealt it, so the hit isn't direct, as
+// fire aspect's and bane of arthropods' `is_direct` read; else `params` as they are.
+fn dealt_through(params: own LootParams, through: own LootEntity?) -> LootParams {
+    var p = params
+    if let t = through {
+        p.direct_attacker = some(t)
+        p.direct = false
+    }
+    return p
 }
 
 // `ContainerHelper.clearOrCountMatchingItems` of one stack (CAL-255): nothing where it's empty or
