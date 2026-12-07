@@ -89,7 +89,7 @@ import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte
 import server.sending.{Outbox, Sending, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter}
-import server.play.{environment_with, World, WorldState, component_of as text_of, damage_types_of, entity_tag_kinds, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
+import server.play.{environment_with, World, WorldState, component_of as text_of, damage_types_of, entity_tag_kinds, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{EntityDone, EntityJobs}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.suppressed.{Suppressed}
@@ -254,6 +254,7 @@ import world.menu.{BookPlaced, bundle_marked, bundle_unmarked, select_bundle_ite
 import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots}
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, types_of, village_types}
+import world.villager_brain.{ALL_ACQUIRABLE_JOBS}
 import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, largest_rectangle_reading, portal_site, portal_site_reading, relative_position}
 import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
@@ -33487,7 +33488,8 @@ impl Network {
                 continue
             }
             let omen_at = con.player.raid_omen_at != none
-            let (acted, hurt, amount) = con.player.effects.act(lf, i, con.player.attributes, mut con.player.entity_data, mut con.player.status, con.player.own_ticks, con.player.abilities.invulnerable, spectator)
+            let inverted = players_inverted(lf)
+            let (acted, hurt, amount) = con.player.effects.act(lf, i, con.player.attributes, mut con.player.entity_data, mut con.player.status, con.player.own_ticks, con.player.abilities.invulnerable, spectator, inverted)
             self.tell_effects(mut con)
             // A raid omen that started or extended a raid where it was given, as it ran out,
             // `RaidOmenMobEffect.applyEffectTick`, is taken off whole, the one it hid with it
@@ -37505,11 +37507,15 @@ impl Network {
     // `indirectMagic` by `s` caused by its owner, saturation's food, a level each, at a saturation
     // modifier of 1; another added as `lasting`, where it lasts, told them, from a thrown potion's
     // owner, or the potion where it has none, `getEffectSource`, or from the cloud itself,
-    // `AreaEffectCloud.serverTick`'s `addEffect(..., this)` (CAL-755).
+    // `AreaEffectCloud.serverTick`'s `addEffect(..., this)` (CAL-755). Where the player's type is
+    // in `#inverted_healing_and_harm`, instant health hurts them and instant damage heals them,
+    // `HealOrHarmMobEffect.applyInstantaneousEffect` (CAL-1338).
     fn splash_player(mut self, slot: usize, d: usize, s: Doser, e: ActiveEffect, scale: f64, lasting: own ActiveEffect?) {
         let lf = self.living_facts.take() else return
         let instant = lf.effects[usize.wrap(e.id)].instantaneous()
-        if e.id == INSTANT_DAMAGE {
+        let inverted = players_inverted(lf)
+        let harms = if inverted { e.id == INSTANT_HEALTH } else { e.id == INSTANT_DAMAGE }
+        if harms {
             let kind = lf.damage.id("indirect_magic")
             self.living_facts = some(lf)
             let (tx, tz) = match self.connections[slot] {
@@ -37555,7 +37561,7 @@ impl Network {
                 }
                 _ = self.give_effect(mut con, lf, longer, from)
             }
-        } else if e.id == INSTANT_HEALTH {
+        } else if e.id == INSTANT_HEALTH or e.id == INSTANT_DAMAGE {
             let amount = i32.saturate(scale * f64(4 << e.amplifier()) + 0.5)
             let (max_health, _) = player_maxes(con.player.attributes)
             heal(mut con.player.entity_data, f32.nearest(amount), max_health)
@@ -39369,7 +39375,7 @@ impl Network {
         self.put_entities(d, es)
         villager.pois = some(self.levels[d].lend_pois())
         let had = villager.living.shown.len()
-        villager.release_all_pois()
+        villager.release_all_pois(self.acquirable_jobs())
         if let pois = villager.pois.take() {
             self.levels[d].give_back_pois(pois)
         }
@@ -40003,6 +40009,7 @@ impl Network {
         var old = lent
         let (x, y, z) = (old.living.body.x, old.living.body.y, old.living.body.z)
         let kind = self.entity_type(type_name(species))
+        let jobs = self.acquirable_jobs()
         var maker = self.mob_making(d)
         maker.ids = self.entity_ids
         maker.seeds = self.entity_seeds
@@ -40032,7 +40039,7 @@ impl Network {
                 made = some(w)
             }
             old.pois = some(self.levels[d].lend_pois())
-            old.release_all_pois()
+            old.release_all_pois(jobs)
             if let pois = old.pois.take() {
                 self.levels[d].give_back_pois(pois)
             }
@@ -41298,6 +41305,19 @@ impl Network {
         return out
     }
 
+    // The types of point of interest in `#acquirable_job_site` as the world's tags have them,
+    // `LivingFacts.acquirable_jobs`, kept where the living facts are lent out, or vanilla's where
+    // they aren't made yet (CAL-1338).
+    fn acquirable_jobs(self) -> u32 {
+        if let lf = self.living_facts {
+            return lf.acquirable_jobs
+        }
+        if let kept = self.kept_living_facts {
+            return kept.value.acquirable_jobs
+        }
+        return ALL_ACQUIRABLE_JOBS
+    }
+
     // Whether the living facts are made, from the level `d`'s facts the first time those are
     // there (CAL-155), with what tempts the animals as the world's item tags say, where it has its
     // registries (CAL-158). Before the level's given its facts, at its first tick, they're
@@ -41348,6 +41368,12 @@ impl Network {
             // as the world's packs say; a tag that isn't there holds nothing (CAL-1328).
             lf.freeze_immune_types = entity_tag_kinds(r.value, "freeze_immune_entity_types") ?? List<u32>()
             lf.freeze_hurts_extra = entity_tag_kinds(r.value, "freeze_hurts_extra_types") ?? List<u32>()
+            // What healing harms and harming heals, `isInvertedHealAndHarm`, the player too, and
+            // the points of interest a villager with no profession may take as its job site,
+            // `ALL_ACQUIRABLE_JOBS`, as the world's packs say; a tag that isn't there holds
+            // nothing (CAL-1338).
+            lf.inverted = entity_tag_kinds(r.value, "inverted_healing_and_harm") ?? List<u32>()
+            lf.acquirable_jobs = poi_tag_bits(r.value, "acquirable_job_site") ?? 0u32
             // What a golden dandelion doesn't lock the age of, as the world's packs say (CAL-708).
             if let kinds = entity_tag_kinds(r.value, "cannot_be_age_locked") {
                 lf.age_unlockable = kinds
@@ -97009,24 +97035,26 @@ impl Network {
     // cut to a whole number; instant damage's hurt, 6 doubled each level and a half, cut so,
     // `indirectMagic` by them and caused by them, from where they are (CAL-214), with the living
     // facts `lf`, lent out by the caller; saturation's food, a level each, at a saturation
-    // modifier of 1, `FoodData.eat`.
+    // modifier of 1, `FoodData.eat`. Where the player's type is in `#inverted_healing_and_harm`,
+    // instant health hurts them and instant damage heals them (CAL-1338).
     fn drink_instant(mut self, con: mut Connection, lf: LivingFacts, e: ActiveEffect) {
         let amplifier = e.amplifier()
-        if e.id == INSTANT_HEALTH {
+        if e.id != INSTANT_HEALTH and e.id != INSTANT_DAMAGE {
+            con.player.status.eat(amplifier + 1, 1.0f32)
+            return
+        }
+        let harms = if players_inverted(lf) { e.id == INSTANT_HEALTH } else { e.id == INSTANT_DAMAGE }
+        if not harms {
             let amount = i32.saturate(f64(4 << amplifier) + 0.5)
             let (max_health, _) = player_maxes(con.player.attributes)
             heal(mut con.player.entity_data, f32.nearest(amount), max_health)
             return
         }
-        if e.id == INSTANT_DAMAGE {
-            let who = player_id(con)
-            let me = con.player.entity_id
-            let source = Damage { kind: lf.damage.id("indirect_magic"), cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.mode == GameType.Creative }
-            let blame = self.blame_of(con)
-            _ = self.hurt_player_by(mut con, lf, source, f32.nearest(i32.saturate(f64(6 << amplifier) + 0.5)), blame)
-            return
-        }
-        con.player.status.eat(amplifier + 1, 1.0f32)
+        let who = player_id(con)
+        let me = con.player.entity_id
+        let source = Damage { kind: lf.damage.id("indirect_magic"), cause: me, direct: me, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.mode == GameType.Creative }
+        let blame = self.blame_of(con)
+        _ = self.hurt_player_by(mut con, lf, source, f32.nearest(i32.saturate(f64(6 << amplifier) + 0.5)), blame)
     }
 
     // `Player.actuallyHurt` of the player by `damage` of `source` (D418): not where it `spares`
@@ -100506,6 +100534,12 @@ fn player_kind() -> u32 {
         }
     }
     return u32.MAX
+}
+
+// Whether healing harms the players and harming heals them, `isInvertedHealAndHarm`, the player's
+// type in `#inverted_healing_and_harm` as the world's tags have it, `lf.inverted` (CAL-1338).
+fn players_inverted(lf: LivingFacts) -> bool {
+    return lf.inverted.contains(player_kind())
 }
 
 // The bound under which vanilla counts an amount of damage, `3.4028235E37F`, a tenth of a float's
