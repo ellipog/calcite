@@ -1,15 +1,20 @@
 package calcite.rig.vanilla.agent;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.WeakHashMap;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.animal.chicken.Chicken;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
 import net.minecraft.core.BlockPos;
@@ -42,6 +47,15 @@ import net.minecraft.world.level.levelgen.RandomSupport;
  * generate, {@link Levels#offThreadId} (CAL-558), as Calcite draws a generated crystal's
  * (CAL-260). So does a minecart one adds, as a mineshaft adds its chest minecarts, from
  * {@code mixStafford13(seed ^ BlockPos.asLong(x, y, z))} of the block it's made in (CAL-889).
+ *
+ * <p>And a mob a chunk's decoration places, a structure's or a jockey's mount its finalizing
+ * makes, all made on a worker thread with a random seeded by an ID in the order the workers go, so
+ * its UUID and what it draws of its own, a zombie's attributes, came out differently from run to
+ * run (CAL-1299). As its place is set, {@code snapTo}, and before it's finalized, its random's
+ * seeded again with {@link Decoration#seed} of its block, its type and how many of its type the
+ * decoration placed in that block before, and its UUID drawn again from it, then a chicken's ticks
+ * till it lays, as its constructor drew them. One that's never snapped, an end city's shulker, has
+ * its UUID drawn from a new random of that seed as it's added. Calcite seeds its the same.
  */
 public final class Entities {
     private static final ThreadLocal<Entity> BRAINING = new ThreadLocal<>();
@@ -49,8 +63,59 @@ public final class Entities {
     private static final Map<Entity, Random> SHUFFLES = new WeakHashMap<>();
     // The IDs of the mobs whose own randoms go on the tape, `mobtape=ID` (CAL-422).
     private static final Set<Integer> TAPED = new HashSet<>();
+    // The chunk decoration this thread is running, `applyBiomeDecoration`, or none (CAL-1299).
+    private static final ThreadLocal<Decoration> DECORATING = new ThreadLocal<>();
+
+    // A mob type's count in a block, as a decoration's mobs are seeded by it.
+    private record Placed(long at, int type) {
+    }
+
+    // What a chunk's decoration has seeded of its mobs: each mob seeded, and how many of each type
+    // in each block.
+    private static final class Decoration {
+        private final Set<Mob> seeded = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final Map<Placed, Integer> counts = new HashMap<>();
+
+        // The seed of `mob`, where it is: mixStafford13(mixStafford13(seed ^ BlockPos.asLong) +
+        // (n << 32 | type)), its type's ID in the `entity_type` registry, `n` the mobs of its type
+        // seeded in that block before it.
+        private long seed(Mob mob) {
+            long at = mob.blockPosition().asLong();
+            int type = BuiltInRegistries.ENTITY_TYPE.getId(mob.getType());
+            int n = counts.merge(new Placed(at, type), 1, Integer::sum) - 1;
+            return RandomSupport.mixStafford13(RandomSupport.mixStafford13(Tape.seed() ^ at) + (((long) n << 32) | type));
+        }
+    }
 
     private Entities() {
+    }
+
+    /** A chunk's decoration starts on this thread, {@code applyBiomeDecoration} (CAL-1299). */
+    public static void decorating() {
+        DECORATING.set(new Decoration());
+    }
+
+    /** The decoration's done. */
+    public static void decorated() {
+        DECORATING.remove();
+    }
+
+    /**
+     * {@code entity}'s place set, {@code snapTo}: a mob a chunk's decoration places, seeded the
+     * first time, its random seeded again by where it is, its UUID drawn again, and a chicken's
+     * ticks till it lays (CAL-1299).
+     */
+    public static void placed(Object entity) {
+        Decoration d = DECORATING.get();
+        if (d == null || !(entity instanceof Mob mob) || !d.seeded.add(mob)) {
+            return;
+        }
+        RandomSource random = mob.getRandom();
+        random.setSeed(d.seed(mob));
+        mob.setUUID(Mth.createInsecureUUID(random));
+        if (mob instanceof Chicken chicken) {
+            chicken.eggTime = random.nextInt(6000) + 6000;
+        }
     }
 
     public static void made(Entity entity) {
@@ -62,7 +127,11 @@ public final class Entities {
         entity.setUUID(Mth.createInsecureUUID(random));
     }
 
-    /** The entity {@code entity} a chunk's generation adds, its UUID drawn by its block where it's an end crystal (CAL-260) or a minecart (CAL-889). */
+    /**
+     * The entity {@code entity} a chunk's generation adds, its UUID drawn by its block where it's an
+     * end crystal (CAL-260) or a minecart (CAL-889), or a mob a decoration adds that wasn't
+     * snapped, from a new random of its seed (CAL-1299).
+     */
     public static void generated(Object entity) {
         if (entity instanceof EndCrystal crystal) {
             long at = (crystal.getBlockX() & 4294967295L) | ((crystal.getBlockZ() & 4294967295L) << 32);
@@ -70,6 +139,11 @@ public final class Entities {
         } else if (entity instanceof AbstractMinecart cart) {
             long at = BlockPos.asLong(cart.getBlockX(), cart.getBlockY(), cart.getBlockZ());
             cart.setUUID(Mth.createInsecureUUID(new LegacyRandomSource(RandomSupport.mixStafford13(Tape.seed() ^ at))));
+        } else if (entity instanceof Mob mob) {
+            Decoration d = DECORATING.get();
+            if (d != null && d.seeded.add(mob)) {
+                mob.setUUID(Mth.createInsecureUUID(new LegacyRandomSource(d.seed(mob))));
+            }
         }
     }
 

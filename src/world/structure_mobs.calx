@@ -4,12 +4,16 @@ module world.structure_mobs
 // code and given to worldgen through `StructureMobs`, which it can't name: each made as
 // `EntityType.create` makes one with the reason `STRUCTURE`, placed, persistent where its piece
 // makes it so, finalized from the region's random at the difficulty the world gives, and saved
-// whole, as `ProtoChunk.addEntity` saves what a decoration adds. The IDs and UUIDs they're made
-// with don't matter: the server draws each its own as it takes in the chunk (D588).
+// whole, as `ProtoChunk.addEntity` saves what a decoration adds. The IDs they're made with don't
+// matter: the server draws each its own as it takes in the chunk (D588). In a chunk's decoration
+// each's random and UUID are seeded by where it's placed, `Seeding`, as the rig's agent seeds
+// vanilla's; the server keeps those UUIDs with `level-random-seed`, and without it draws its own
+// for what's saved whole, what rides keeping the decoration's (CAL-1299).
 
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import random.any.{AnyRandom}
+import random.xoroshiro.{mix_stafford13}
 import random.source.{RandomSource}
 import random.taped.{TapedRandom}
 import registry.builtin.{builtin_entries}
@@ -18,6 +22,7 @@ import resources.identifier.{Identifier}
 import server.log.{Entry}
 import world.difficulty.{LocalDifficulty, Moon}
 import world.modes.{Difficulty}
+import world.pos.{BlockPos}
 import world.entity_facts.{PEACEFUL, types as type_facts}
 import world.living.{LivingFacts}
 import world.mob.{Making, Mob, Occasion, brain_read, species_named, type_name}
@@ -45,7 +50,77 @@ pub struct WorldgenMobs {
     /// The level's dimension, which a mob's made in, as a piglin brute's home remembers it
     /// (CAL-318).
     pub dimension: String = String()
+    /// What a chunk's decoration seeds its mobs' randoms and UUIDs by, where they're placed
+    /// (CAL-1299); none for a maker that seeds none, and unused in a placement into the running
+    /// level, where vanilla's are made on the server's thread.
+    pub seeding: Seeding? = none
+    /// Whether the server keeps the UUIDs the decoration drew, `level-random-seed`'s, as the rig's
+    /// agent keeps vanilla's, `SEEDED_UUID` (CAL-1299). Without it the server draws each its
+    /// own as it takes in the chunk (D588), and only what rides keeps the decoration's.
+    pub keeps_uuids: bool = false
 }
+
+/// What a chunk's decoration seeds its mobs by (CAL-1299), as the rig's agent seeds vanilla's,
+/// which vanilla makes on its worker threads with randoms seeded by IDs in the order the workers
+/// go: `base`, `level-random-seed`, or the world's seed without it, and how many mobs of each type
+/// it has seeded in each block, by the block's `BlockPos.asLong` and the type's ID. Each
+/// decoration starts from none, as `WorldgenMobs` is copied for it.
+pub struct Seeding {
+    pub base: i64
+    counts: List<(i64, u32, i32)> = List<(i64, u32, i32)>()
+}
+
+impl Seeding {
+    /// Seeding from `base`, none seeded yet.
+    pub fn new(base: i64) -> Seeding {
+        return Seeding { base: base }
+    }
+
+    // The seed of `mob` where it is, the next of its type in its block:
+    // `mixStafford13(mixStafford13(base ^ BlockPos.asLong) + (n << 32 | type))`, `type` its type's
+    // ID in the `entity_type` registry and `n` the mobs of its type seeded in that block before.
+    fn seed(mut self, mob: Mob) -> i64 {
+        let (x, y, z) = mob.living.body.block()
+        let at = BlockPos { x: x, y: y, z: z }.pack()
+        let kind = mob.living.kind
+        var n = 0
+        var found = false
+        for i in 0..self.counts.len() {
+            let (a, k, c) = self.counts[i]
+            if a == at and k == kind {
+                n = c
+                self.counts[i] = (a, k, c + 1)
+                found = true
+            }
+        }
+        if not found {
+            self.counts.push((at, kind, 1))
+        }
+        return mix_stafford13(mix_stafford13(self.base ^ at) + ((i64(n) << 32) | i64(kind)))
+    }
+
+    // `mob` placed, `snapTo`, the first time: its random and UUID seeded by where it is.
+    fn placed(mut self, mob: mut Mob) {
+        if mob.placed_seeded {
+            return
+        }
+        let seed = self.seed(mob)
+        mob.seed_placed(seed)
+    }
+
+    // `mob` added without being placed: its UUID drawn by where it is.
+    fn added(mut self, mob: mut Mob) {
+        if mob.placed_seeded {
+            return
+        }
+        let seed = self.seed(mob)
+        mob.seed_added(seed)
+    }
+}
+
+/// Where a chunk's decoration marks a mob whose UUID the server keeps, `keeps_uuids`, for it to
+/// take out as it takes in the chunk (CAL-1299).
+pub const SEEDED_UUID: str = "calcite:seeded_uuid"
 
 /// What a placement into the running level finalizes its structures' mobs at, `finalizeSpawn`
 /// with `getCurrentDifficultyAt` (CAL-368): the world's difficulty, the overworld clock's ticks,
@@ -208,7 +283,9 @@ fn type_id(name: str) -> u32 {
 }
 
 // What a structure mob's finalizing makes besides it, a jockey's mount or rider, made as it is;
-// and for each made, what rode it as it was added, the mob as it was then (CAL-1287).
+// and for each made, what rode it as it was added, the mob as it was then (CAL-1287). In a
+// chunk's decoration, what it seeds them by, each as it's placed or, where it never was, added
+// (CAL-1299).
 struct GenMaking {
     lf: Shared<LivingFacts>
     facts: Shared<MobFacts>
@@ -216,6 +293,18 @@ struct GenMaking {
     made: List<Mob> = List<Mob>()
     made_riding: List<Tag?> = List<Tag?>()
     riders: List<Mob> = List<Mob>()
+    seeding: Seeding? = none
+}
+
+impl GenMaking {
+    // `mob` added, `addFreshEntity`: its UUID drawn by where it is, where it was never placed.
+    fn seed_added(mut self, mob: mut Mob) {
+        if let s = self.seeding.take() {
+            var seeding = s
+            seeding.added(mut mob)
+            self.seeding = some(seeding)
+        }
+    }
 }
 
 impl Making for GenMaking {
@@ -225,17 +314,31 @@ impl Making for GenMaking {
         return some(mob)
     }
 
+    fn snapped(mut self, mob: mut Mob) {
+        if let s = self.seeding.take() {
+            var seeding = s
+            seeding.placed(mut mob)
+            self.seeding = some(seeding)
+        }
+    }
+
     fn add_made(mut self, mob: own Mob) {
-        self.made.push(mob)
+        var added = mob
+        self.seed_added(mut added)
+        self.made.push(added)
         self.made_riding.push(none)
     }
 
     fn add_passenger(mut self, mob: own Mob) {
-        self.riders.push(mob)
+        var added = mob
+        self.seed_added(mut added)
+        self.riders.push(added)
     }
 
     fn add_mount(mut self, mount: own Mob, rider: Mob) {
-        self.made.push(mount)
+        var added = mount
+        self.seed_added(mut added)
+        self.made.push(added)
         self.made_riding.push(some(rider.saved()))
     }
 
@@ -245,8 +348,23 @@ impl Making for GenMaking {
 }
 
 impl WorldgenMobs {
-    // `spawn` at the occasion `o`, from `random`.
-    fn spawn_from<R: RandomSource>(self, id: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, persistent: bool, finalize: bool, biome: i32, moon: f32, inside: List<String>, o: Occasion, random: mut R) -> List<Tag>? {
+    // A maker for a mob's finalizing, with what a chunk's decoration seeds by, taken from it till
+    // `seeded` gives it back; none in a placement into the running level (CAL-1299).
+    fn maker(mut self) -> GenMaking {
+        let seeding = if self.live == none { self.seeding.take() } else { none }
+        return GenMaking { lf: self.lf.copy(), facts: self.facts.copy(), dimension: self.dimension.copy(), seeding: seeding }
+    }
+
+    // What `maker` seeded by, given back.
+    fn seeded(mut self, maker: mut GenMaking) {
+        if let s = maker.seeding.take() {
+            self.seeding = some(s)
+        }
+    }
+
+    // `spawn` at the occasion `o`, from `random`: placed, `snapTo`, where a chunk's decoration
+    // seeds it by where it is (CAL-1299), then finalized.
+    fn spawn_from<R: RandomSource>(mut self, id: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, persistent: bool, finalize: bool, biome: i32, moon: f32, inside: List<String>, o: Occasion, random: mut R) -> List<Tag>? {
         // A type Calcite doesn't make draws nothing as it isn't made: each it knows of that's made
         // in a structure, a swamp hut's witch and cat, a village's iron golem, a monument's
         // guardians and the like, it makes (CAL-201).
@@ -259,16 +377,18 @@ impl WorldgenMobs {
             mob.persistence_required = true
         }
         mob.living.snap_to(x, y, z, yaw, pitch)
-        var maker = GenMaking { lf: self.lf.copy(), facts: self.facts.copy(), dimension: self.dimension.copy() }
+        var maker = self.maker()
+        maker.snapped(mut mob)
         if finalize {
             mob.spawning_at(self.facts.value, SpawnAt { biome: biome, moon: some(moon), inside: inside.copy() })
             _ = mob.finalize_spawn(none, o, mut maker, mut random)
         }
-        return some(saved_with(mob, maker, self.live != none))
+        self.seeded(mut maker)
+        return some(saved_with(mob, maker, self.live != none, self.keeps_uuids))
     }
 
-    // `placed` at the occasion `o`, from `random`.
-    fn placed_from<R: RandomSource>(self, tag: JavaHashMap<String, Tag>, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, finalize: bool, biome: i32, moon: f32, inside: List<String>, o: Occasion, random: mut R) -> List<Tag>? {
+    // `placed` at the occasion `o`, from `random`, seeded as it's placed as `spawn_from`'s is.
+    fn placed_from<R: RandomSource>(mut self, tag: JavaHashMap<String, Tag>, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, finalize: bool, biome: i32, moon: f32, inside: List<String>, o: Occasion, random: mut R) -> List<Tag>? {
         if not tag.contains("id") {
             return none
         }
@@ -282,15 +402,17 @@ impl WorldgenMobs {
         var lines = List<Entry>()
         var mob = Mob.loaded(self.lf.value, self.facts.value, type_id(type_name(species)), 0, 0, tag, mut lines) else return none
         mob.living.snap_to(x, y, z, yaw, pitch)
+        var maker = self.maker()
+        maker.snapped(mut mob)
         mob.living.y_body_rot = yaw
         mob.living.y_head_rot = yaw
-        var maker = GenMaking { lf: self.lf.copy(), facts: self.facts.copy(), dimension: self.dimension.copy() }
         if finalize {
             mob.spawning_at(self.facts.value, SpawnAt { biome: biome, moon: some(moon), inside: inside.copy() })
             _ = mob.finalize_spawn(none, o, mut maker, mut random)
         }
+        self.seeded(mut maker)
         let at = maker.made.len()
-        var out = saved_with(mob, maker, self.live != none)
+        var out = saved_with(mob, maker, self.live != none, self.keeps_uuids)
         // Made from data with a brain, `createEntityIgnoreException`'s `load` made its brain
         // again, its sensors put off again by its random, `readAdditionalSaveData`: so the
         // level makes it again too, where it's made whole (CAL-856).
@@ -368,22 +490,26 @@ impl StructureMobs for WorldgenMobs {
 
     fn spawn(mut self, id: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, persistent: bool, finalize: bool, biome: i32, noise: i32, inside: List<String>, random: mut AnyRandom) -> List<Tag>? {
         let o = self.gen_occasion(noise)
-        return self.spawn_from(id, x, y, z, yaw, pitch, persistent, finalize, biome, self.moon_in(noise), inside, o, mut random)
+        let moon = self.moon_in(noise)
+        return self.spawn_from(id, x, y, z, yaw, pitch, persistent, finalize, biome, moon, inside, o, mut random)
     }
 
     fn placed(mut self, tag: JavaHashMap<String, Tag>, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, finalize: bool, biome: i32, noise: i32, inside: List<String>, random: mut AnyRandom) -> List<Tag>? {
         let o = self.gen_occasion(noise)
-        return self.placed_from(tag, x, y, z, yaw, pitch, finalize, biome, self.moon_in(noise), inside, o, mut random)
+        let moon = self.moon_in(noise)
+        return self.placed_from(tag, x, y, z, yaw, pitch, finalize, biome, moon, inside, o, mut random)
     }
 
     fn spawn_live(mut self, id: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, persistent: bool, finalize: bool, biome: i32, noise: i32, inside: List<String>, random: mut TapedRandom) -> List<Tag>? {
         let o = self.occasion_at(x, z, noise)
-        return live_saved(self.spawn_from(id, x, y, z, yaw, pitch, persistent, finalize, biome, self.moon_in(noise), inside, o, mut random))
+        let moon = self.moon_in(noise)
+        return live_saved(self.spawn_from(id, x, y, z, yaw, pitch, persistent, finalize, biome, moon, inside, o, mut random))
     }
 
     fn placed_live(mut self, tag: JavaHashMap<String, Tag>, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, finalize: bool, biome: i32, noise: i32, inside: List<String>, random: mut TapedRandom) -> List<Tag>? {
         let o = self.occasion_at(x, z, noise)
-        return live_saved(self.placed_from(tag, x, y, z, yaw, pitch, finalize, biome, self.moon_in(noise), inside, o, mut random))
+        let moon = self.moon_in(noise)
+        return live_saved(self.placed_from(tag, x, y, z, yaw, pitch, finalize, biome, moon, inside, o, mut random))
     }
 }
 
@@ -393,7 +519,9 @@ impl StructureMobs for WorldgenMobs {
 // `Passengers` as it was then, partway through its finalizing, a baby zombie's chicken before its
 // doors, equipment and attributes; then it, but where it rides, with its riders in its
 // `Passengers` as they are. Placed into the running level, each is added on its own, as before.
-fn saved_with(mob: Mob, maker: GenMaking, live: bool) -> List<Tag> {
+// Where the server keeps the UUIDs a chunk's decoration drew, `keeps`, each kept whole is marked
+// `SEEDED_UUID` (CAL-1299).
+fn saved_with(mob: Mob, maker: GenMaking, live: bool, keeps: bool) -> List<Tag> {
     var out = List<Tag>()
     if live {
         for m in maker.made {
@@ -412,15 +540,27 @@ fn saved_with(mob: Mob, maker: GenMaking, live: bool) -> List<Tag> {
             none => out.push(saved),
         }
     }
-    if mob.living.body.vehicle != none {
+    if mob.living.body.vehicle == none {
+        var riders = List<Tag>()
+        for m in maker.riders {
+            riders.push(saved_of(m, false))
+        }
+        out.push(with_passengers(saved_of(mob, false), riders))
+    }
+    if not keeps {
         return out
     }
-    var riders = List<Tag>()
-    for m in maker.riders {
-        riders.push(saved_of(m, false))
+    var marked = List<Tag>()
+    for t in out {
+        if let Tag.Compound(m) = t {
+            var data = m.copy()
+            data.insert(String(SEEDED_UUID), Tag.Byte(1))
+            marked.push(Tag.Compound(data))
+        } else {
+            marked.push(t.copy())
+        }
     }
-    out.push(with_passengers(saved_of(mob, false), riders))
-    return out
+    return marked
 }
 
 // `saved` with `riders` in its `Passengers`, last, as `saveWithoutId` writes them after the rest;

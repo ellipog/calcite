@@ -29,7 +29,7 @@
 module test.mob
 
 import nbt.snbt.{parse}
-import nbt.tag.{Tag}
+import nbt.tag.{Accounter, Tag, read_unnamed}
 import random.source.{RandomSource}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
@@ -40,7 +40,7 @@ import resources.identifier.{Identifier}
 import server.log.{Entry}
 import test.support.fluids.{with_fluid_tags}
 import world.attributes.{Modifier, Wearing, attribute_id}
-import world.body.{BodyFacts, EntitySound, HOSTILE_SOURCE}
+import world.body.{BodyFacts, EntitySound, HOSTILE_SOURCE, insecure_uuid}
 import world.difficulty.{LocalDifficulty, Moon, moon_brightness}
 import world.effects.{ActiveEffect, OOZING, WEAKNESS, WEAVING, WIND_CHARGED}
 import world.chunk.{BlockStates}
@@ -50,7 +50,7 @@ import world.entity_data.{AGE_LOCKED, AIR_SUPPLY, BABY, HEALTH, MOB_FLAGS, MOOSH
 import world.entity_facts.{CREATURE, MONSTER, types as entity_types}
 import world.experience_orb.{Follower}
 import world.raids.{RaidView}
-import world.uuids.{uuid_tag}
+import world.uuids.{uuid_of, uuid_tag}
 import world.inside.{Rain, GatewayExit, Gateways}
 import world.living.{BODY_SLOT, Hurt, LivingFacts, Removal, Shown, Wake, Ward, Warding, kinetic_of, modified_friction, reach_of, use_vibrates, view_vector}
 import world.loot.{Asks, LootEntity, LootParams}
@@ -77,8 +77,9 @@ import world.navigation.{NavLevel, SentBlock}
 import world.paths.{PathTypeCache}
 import world.variants.{MobFacts, Selector, SpawnAt, Variants}
 import worldgen.facts.{Facts}
-import world.structure_mobs.{WorldgenMobs}
+import world.structure_mobs.{SEEDED_UUID, Seeding, WorldgenMobs}
 import random.any.{AnyRandom}
+import random.xoroshiro.{mix_stafford13}
 
 fn check(got: bool, what: str) {
     if not got {
@@ -3390,6 +3391,126 @@ fn structure_jockeys(s: Setup) {
     check(zombie_found, "no structure's zombie rode a new chicken in 200000 seeds")
 }
 
+// The UUID of `tag`, then of each riding it, in its `Passengers`, theirs first, added to `out`.
+fn uuids_in(tag: Tag, out: mut List<(i64, i64)>) {
+    let Tag.Compound(m) = tag else return
+    if let u = uuid_of(m, "UUID") {
+        out.push(u)
+    }
+    if let found = m.find("Passengers") {
+        if let Tag.List(riders) = found {
+            for r in riders {
+                uuids_in(r.copy(), mut out)
+            }
+        }
+    }
+}
+
+// Whether no two of `uuids` are the same.
+fn all_own(uuids: List<(i64, i64)>) -> bool {
+    for i in 0..uuids.len() {
+        for j in i + 1..uuids.len() {
+            if uuids[i] == uuids[j] {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// A chunk's decoration seeds each mob it places by where it is (CAL-1299), outside the rig from
+// the world's seed, `Seeding`, as the generator sets it up without `level-random-seed`: before,
+// every structure mob was made with the seed 0, so the riders a mount saves in its `Passengers`,
+// which the server doesn't draw again, all had one UUID, and all but the first were refused as
+// already there as their chunks loaded. Two drowned jockeys at blocks of their own and a group of
+// three allays in one block, `WoodlandMansionPieces`' "Group of Allays", in one decoration: every
+// UUID its own as saved, mounts' and riders', and again as the chunk's tags are written and read
+// back, `NbtIo`; the allays' those their seeds draw, `mixStafford13(mixStafford13(base ^
+// BlockPos.asLong) + (n << 32 | type))`, `n` 0, 1 and 2; none marked for the server to keep,
+// `SEEDED_UUID`, but where it keeps them, `keeps_uuids`, each saved whole, not its riders.
+fn seeded_structure_mobs(s: Setup) {
+    let o = Occasion { local: LocalDifficulty.new(Difficulty.Normal, 0, 0, 0.0f32), natural: false, structure: true }
+    let base = 20261207i64
+    var saved = List<Tag>()
+    var jockeys = 0
+    var x = 0
+    for seed in 0..40000 {
+        if jockeys == 2 {
+            break
+        }
+        var mobs = WorldgenMobs.new(s.lf.copy(), s.facts.copy(), o)
+        mobs.seeding = some(Seeding.new(base))
+        var r = AnyRandom.of(false, i64(seed))
+        let tags = mobs.spawn("minecraft:drowned", f64(x) + 0.5, 64.0, 0.5, 0.0f32, 0.0f32, true, true, -1, -1, List<String>(), mut r) ?? panic("a structure's drowned wasn't made")
+        if not "{tags}".contains("zombie_nautilus") {
+            continue
+        }
+        jockeys += 1
+        x += 3
+        for t in tags {
+            saved.push(t.copy())
+        }
+    }
+    check(jockeys == 2, "fewer than two structure drowned rode a zombie nautilus in 40000 seeds")
+    var mobs = WorldgenMobs.new(s.lf.copy(), s.facts.copy(), o)
+    mobs.seeding = some(Seeding.new(base))
+    var allays = List<Tag>()
+    for i in 0..3 {
+        var r = AnyRandom.of(false, i64(i))
+        let tags = mobs.spawn("minecraft:allay", 0.5, 70.0, 0.5, 0.0f32, 0.0f32, true, true, -1, -1, List<String>(), mut r) ?? panic("a mansion's allay wasn't made")
+        check(tags.len() == 1, "a mansion's allay isn't saved as one entity")
+        allays.push(tags[0].copy())
+        saved.push(tags[0].copy())
+    }
+    var uuids = List<(i64, i64)>()
+    for t in saved {
+        uuids_in(t.copy(), mut uuids)
+    }
+    check(uuids.len() == 7 and all_own(uuids), "a decoration's structure mobs and their riders don't each have a UUID of their own")
+    var back = List<(i64, i64)>()
+    for t in saved {
+        let Tag.Compound(m) = t.copy() else panic("a structure mob isn't a compound")
+        check(not m.contains(SEEDED_UUID), "a structure mob is marked for the server to keep its UUID without level-random-seed")
+        var bytes = List<u8>()
+        t.write_unnamed(mut bytes)
+        var at = 0usize
+        var accounter = Accounter.unlimited()
+        let read = read_unnamed(bytes, mut at, mut accounter)!
+        uuids_in(read, mut back)
+    }
+    check(back == uuids and all_own(back), "a decoration's structure mobs read back don't each have a UUID of their own")
+    var allay_kind = 0u32
+    for i in 0..s.kinds.len() {
+        if s.kinds[i] == "allay" {
+            allay_kind = u32.wrap(i)
+        }
+    }
+    let at = BlockPos { x: 0, y: 70, z: 0 }.pack()
+    for n in 0usize..3 {
+        var random = LegacyRandom.new(mix_stafford13(mix_stafford13(base ^ at) + ((i64.wrap(n) << 32) | i64(allay_kind))))
+        let want = insecure_uuid(mut random)
+        let Tag.Compound(m) = allays[n].copy() else panic("an allay isn't a compound")
+        check(uuid_of(m, "UUID") == some(want), "a mansion's allay hasn't the UUID its block, type and count seed")
+    }
+    var kept = WorldgenMobs.new(s.lf.copy(), s.facts.copy(), o)
+    kept.seeding = some(Seeding.new(base))
+    kept.keeps_uuids = true
+    for seed in 0..40000 {
+        var r = AnyRandom.of(false, i64(seed))
+        let tags = kept.spawn("minecraft:drowned", 100.5, 64.0, f64(seed) + 0.5, 0.0f32, 0.0f32, true, true, -1, -1, List<String>(), mut r) ?? panic("a structure's drowned wasn't made")
+        if not "{tags}".contains("zombie_nautilus") {
+            continue
+        }
+        let Tag.Compound(mount) = tags[0].copy() else panic("a kept drowned jockey isn't a compound")
+        let Tag.List(riders) = mount["Passengers"].copy() else panic("a kept drowned jockey has no Passengers")
+        let Tag.Compound(rider) = riders[0].copy() else panic("a kept nautilus's rider isn't a compound")
+        check(tags.len() == 1 and mount.contains(SEEDED_UUID) and not rider.contains(SEEDED_UUID), "a kept drowned jockey isn't marked whole, its rider not")
+        println("seeded_structure_mobs: 7 UUIDs of their own, read back alike; allays by block, type and count; kept ones marked (seed {seed})")
+        return
+    }
+    panic("no kept structure drowned rode a zombie nautilus in 40000 seeds")
+}
+
 // A swamp hut's witch as worldgen makes it (CAL-87): made with the reason `STRUCTURE`,
 // persistent, placed in its block's middle facing south and finalized from the region's random,
 // drawing `Mob`'s alone, as a structure's raider draws for no patrol's leader; saved whole, with
@@ -3535,6 +3656,7 @@ pub fn main() {
     witches(s)
     structure_witches(s)
     structure_jockeys(s)
+    seeded_structure_mobs(s)
     endermen(s)
     anger_on_load(s)
     zombie_horses(s)

@@ -326,10 +326,15 @@ public final class Agent {
     // defineSynchedData: a zombie villager's draws its profession from the entity's random, as
     // Calcite's does from the seeded one (CAL-194). Nothing else draws from it until a subclass's
     // constructor does. The call's arguments are on the stack already, which the seeding leaves.
+    // And snapTo(double, double, double, float, float), which each other snapTo calls, hands the
+    // entity to Entities.placed as it returns, its place set, so a mob a chunk's decoration places
+    // is seeded by it before it's finalized (CAL-1299).
     private static byte[] entity(ClassFile cf, byte[] bytes) {
         MethodTypeDesc withEntity = MethodTypeDesc.of(ConstantDescs.CD_void, ClassDesc.ofInternalName(ENTITY));
+        MethodTypeDesc withOne = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object);
         ClassDesc entities = ClassDesc.of("calcite.rig.vanilla.agent.Entities");
         int[] hooked = {0};
+        int[] snapped = {0};
         CodeTransform made = (b, e) -> {
             if (e instanceof InvokeInstruction i && i.name().equalsString("defineSynchedData")) {
                 b.aload(0);
@@ -338,10 +343,29 @@ public final class Agent {
             }
             b.with(e);
         };
-        byte[] out = cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethodBodies(
-                m -> m.methodName().equalsString("<init>"), made));
+        CodeTransform placed = (b, e) -> {
+            if (e instanceof ReturnInstruction) {
+                b.aload(0);
+                b.invokestatic(entities, "placed", withOne);
+                snapped[0]++;
+            }
+            b.with(e);
+        };
+        ClassTransform both = (cb, ce) -> {
+            if (ce instanceof MethodModel m && m.methodName().equalsString("<init>")) {
+                cb.transformMethod(m, MethodTransform.transformingCode(made));
+            } else if (ce instanceof MethodModel m && m.methodName().equalsString("snapTo") && m.methodType().equalsString("(DDDFF)V")) {
+                cb.transformMethod(m, MethodTransform.transformingCode(placed));
+            } else {
+                cb.with(ce);
+            }
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), both);
         if (hooked[0] != 1) {
             throw new IllegalStateException("Entity's constructors call defineSynchedData " + hooked[0] + " times, not once");
+        }
+        if (snapped[0] != 1) {
+            throw new IllegalStateException("Entity's snapTo(DDDFF) returns " + snapped[0] + " times, not once");
         }
         return out;
     }
@@ -1276,10 +1300,40 @@ public final class Agent {
             }
             b.with(e);
         };
-        byte[] out = cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethodBodies(
-                m -> m.methodName().equalsString("initializeLight"), swap));
+        // generateFeatures calls Entities.decorating just before applyBiomeDecoration, and
+        // Entities.decorated just after, so the mobs it places are known as the decoration's
+        // (CAL-1299).
+        ClassDesc generator = ClassDesc.of("net.minecraft.world.level.chunk.ChunkGenerator");
+        ClassDesc entities = ClassDesc.of("calcite.rig.vanilla.agent.Entities");
+        MethodTypeDesc none = MethodTypeDesc.of(ConstantDescs.CD_void);
+        int[] decorates = {0};
+        CodeTransform decorate = (b, e) -> {
+            boolean call = e instanceof InvokeInstruction i && i.owner().asSymbol().equals(generator)
+                    && i.name().equalsString("applyBiomeDecoration");
+            if (call) {
+                b.invokestatic(entities, "decorating", none);
+            }
+            b.with(e);
+            if (call) {
+                b.invokestatic(entities, "decorated", none);
+                decorates[0]++;
+            }
+        };
+        ClassTransform both = (cb, ce) -> {
+            if (ce instanceof MethodModel m && m.methodName().equalsString("initializeLight")) {
+                cb.transformMethod(m, MethodTransform.transformingCode(swap));
+            } else if (ce instanceof MethodModel m && m.methodName().equalsString("generateFeatures")) {
+                cb.transformMethod(m, MethodTransform.transformingCode(decorate));
+            } else {
+                cb.with(ce);
+            }
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), both);
         if (hooked[0] != 1) {
             throw new IllegalStateException("ChunkStatusTasks.initializeLight calls initializeLightSources " + hooked[0] + " times, not once");
+        }
+        if (decorates[0] != 1) {
+            throw new IllegalStateException("ChunkStatusTasks.generateFeatures calls applyBiomeDecoration " + decorates[0] + " times, not once");
         }
         return out;
     }
