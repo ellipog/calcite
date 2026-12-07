@@ -3273,6 +3273,11 @@ pub struct Network {
     // The piglins to tell of what hurt one of them, `broadcastAngerTarget` and
     // `broadcastUniversalAnger`, once its level's entities are back, `put_entities` (CAL-200).
     piglin_alerts: List<PiglinAlert> = List<PiglinAlert>()
+    // Whether a mob's use is under way with its level's entities out, so what it gives the
+    // player that has no room in their inventory is held, `held_drops`, `drop_unfit`, for the use
+    // to drop where vanilla's `drop` comes in it once they're back, `drop_kept` (CAL-1226).
+    holding_drops: bool = false
+    held_drops: List<Tag> = List<Tag>()
     // A display being read, not in its level yet, as `@s` finds it and names it while its text is
     // resolved, `createCommandSourceStackForNameResolution` (CAL-515).
     pending_pick: Picking? = none
@@ -41711,6 +41716,34 @@ impl Network {
         self.drop_for(mut con, stack, thrown, alone, false)
     }
 
+    // `drop(stack, false, PREDICTED)` of what had no room in the player's inventory, as
+    // `createFilledResult` and `handleExtraItemsCreatedOnUse` drop it, `drop_item`; in a mob's
+    // use, whose level's entities are out, which the drop needs, held for the use to drop once
+    // they're back, `drop_kept` (CAL-1226).
+    fn drop_unfit(mut self, con: mut Connection, stack: Tag) {
+        if self.holding_drops {
+            self.held_drops.push(stack.copy())
+            return
+        }
+        self.drop_item(mut con, stack, false, false)
+    }
+
+    // What `drop_unfit` held in a mob's use, dropped by the player `con` now the level `d`'s
+    // entities are back, in order, each with its swing, its item made and seen as vanilla's
+    // `drop` makes it within the use: the level's sounds and events sent first, as vanilla sends
+    // those played before it then, such as their milking (CAL-1226).
+    fn drop_kept(mut self, d: usize, con: mut Connection) {
+        if self.held_drops.is_empty() {
+            return
+        }
+        let held = self.held_drops.copy()
+        self.held_drops = List<Tag>()
+        self.send_level_events_with(d, mut con)
+        for stack in held {
+            self.drop_item(mut con, stack, false, false)
+        }
+    }
+
     // `drop_item`, the item, where it's `theirs`, for the player alone to pick up at once,
     // `setNoPickUpDelay` and `setTarget`, as what an advancement's loot gave that didn't go in
     // their inventory is (CAL-164).
@@ -53657,8 +53690,9 @@ impl Network {
     // `ItemUtils.createFilledResult` fills it; it changed; a stack put in their inventory; food
     // eaten; it worn, `hurtAndBreak`, once the rest's done; or a message shown over their hotbar
     // (CAL-182). What has no room in their inventory drops from them, as
-    // `drop(stack, false, PREDICTED)` drops it, once the rest's done. A shut shulker box whose lid
-    // has no room opens nothing and counts no stat, `ShulkerBoxBlock.canOpen` (CAL-489).
+    // `drop(stack, false, PREDICTED)` drops it, once the rest's done, `drop_unfit`, held in a
+    // mob's use till its level's entities are back (CAL-1226). A shut shulker box whose lid has
+    // no room opens nothing and counts no stat, `ShulkerBoxBlock.canOpen` (CAL-489).
     fn hand_over(mut self, con: mut Connection, hand: i32, handed: List<Handed>) {
         if handed.is_empty() {
             return
@@ -53787,7 +53821,7 @@ impl Network {
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, wear)
         }
         for rest in overflow {
-            self.drop_item(mut con, rest, false, false)
+            self.drop_unfit(mut con, rest)
         }
         if let o = opening_now {
             // A chest's, a barrel's, an ender chest's or a shulker box's angers the piglins
@@ -65549,6 +65583,13 @@ impl Network {
             self.put_entities(d, es)
             return true
         }
+        // What the use gives the player that has no room, held till its level's entities are back
+        // (CAL-1226).
+        self.holding_drops = true
+        // A fish taken in a bucket, `bucketMobPickup`: what filled it, for the player's
+        // `FILLED_BUCKET` of it (CAL-179) once what had no room is dropped, as
+        // `createFilledResult` drops it before, with its level's entities back (CAL-1226).
+        var bucket_tested: Tag? = none
         let who = player_id(con)
         if mob.offers_asked(stack_item(held.copy())) {
             self.make_offers(d, mut mob)
@@ -66094,15 +66135,17 @@ impl Network {
             }
         }
         if let (stack, limit) = done.filled.take() {
-            // A player with infinite materials keeps their bucket, so the filled one goes into
-            // their inventory, `createFilledResult`, which empties the stack its trigger then tests,
-            // fitting or not, `Inventory.add` (CAL-207).
-            let tested = not con.player.abilities.instabuild or limit
+            // The filled one put in their inventory, `createFilledResult`'s `Inventory.add`,
+            // empties the stack its trigger then tests: a creative player's, who keeps their
+            // bucket, fitting or not (CAL-207), and another's who held more than one, where it
+            // fits; one in their hand or dropped is tested (CAL-1226).
+            let one = if let s = held.copy() { count_of(s) <= 1 } else { true }
+            let unfit = self.held_drops.len()
             self.hand_over(mut con, hand, [Handed.Filled(stack.copy(), limit)])
-            // A fish taken in a bucket, `bucketMobPickup`: the player's `FILLED_BUCKET` of it
-            // (CAL-179), and it's taken away once it's back among its level's entities.
+            let dropped = self.held_drops.len() > unfit
+            let tested = if con.player.abilities.instabuild { limit } else { one or dropped }
             if done.bucketed and tested {
-                self.item_trigger(mut con, "minecraft:filled_bucket", stack)
+                bucket_tested = some(stack)
             }
         }
         if let m = done.missing.take() {
@@ -66114,9 +66157,6 @@ impl Network {
             if let Shown.Tamed(_) = e {
                 tamed = some(mob.loot_entity())
             }
-        }
-        if let t = tamed {
-            self.tamed_for(mut con, t)
         }
         let id = mob.living.body.id
         var events = List<i32>()
@@ -66157,6 +66197,20 @@ impl Network {
         es.list.give_back_mob(mob)
         let seen_events = if es.trackers.contains(id) { some(es.trackers[id].seen_by.copy()) } else { none }
         self.put_entities(d, es)
+        self.holding_drops = false
+        // What the use gave the player that had no room, dropped now its level's entities are
+        // back, as vanilla's `drop` comes within it: milk after the milking's heard, stew before
+        // the mooshroom's, a use remainder before a fed mob's love's shown; a bucket a mob's taken
+        // in once its pickup's heard (CAL-1226).
+        if not done.bucketed {
+            self.drop_kept(d, mut con)
+        }
+        // A wolf tamed, `Wolf.tryToTame`: the player's `TAME_ANIMAL` with it (CAL-201), after
+        // what the use dropped, as a nautilus's food's water bucket, with its level's entities
+        // back for what its advancement's rewards do (CAL-1226).
+        if let t = tamed {
+            self.tamed_for(mut con, t)
+        }
         // Each added and seen by the player too, who's out of the connections, as `addFreshEntity`
         // sends it there and then.
         for s in spilled {
@@ -66258,15 +66312,21 @@ impl Network {
         if mooshroom_shorn {
             self.shear_mooshroom(d, id, held.copy(), mut con)
         }
-        // A fish taken in a bucket, its pickup heard first, then its leash let go, `dropLeash`, its
-        // lead dropped, its link sent and the knot it was tied to gone where nothing else is
-        // (CAL-1069), then gone, `discard`, its removal sent at once, to the player too (CAL-179).
+        // A fish taken in a bucket, its pickup heard first, then the bucket it filled dropped where
+        // it had no room, and the player's `FILLED_BUCKET` (CAL-1226), then its leash let go,
+        // `dropLeash`, its lead dropped, its link sent and the knot it was tied to gone where
+        // nothing else is (CAL-1069), then gone, `discard`, its removal sent at once, to the player
+        // too (CAL-179).
         if done.bucketed {
             for s in done.sounds {
                 self.play_item_sound(d, s)
             }
             done.sounds = List<EntitySound>()
             self.send_level_events_with(d, mut con)
+            self.drop_kept(d, mut con)
+            if let filled = bucket_tested.take() {
+                self.item_trigger(mut con, "minecraft:filled_bucket", filled)
+            }
             var tied = self.take_entities(d)
             let holder = tied.list.leash_holder_of(id)
             var untied = List<LeashStep>()
@@ -94356,7 +94416,7 @@ impl Network {
             let over = add_item(mut con.player.inventory, made, items, who)
             self.items = some(items)
             if let o = over {
-                self.drop_item(mut con, o, false, false)
+                self.drop_unfit(mut con, o)
             }
         }
         return left
