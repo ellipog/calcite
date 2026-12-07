@@ -163,7 +163,7 @@ import world.rails.{CartOutput, is_rail, rail_shape}
 import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
 import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name}
-import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
+import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
 import world.drops.{award_experience, clone_with_block_entity, get_drops_at_or_throw, holds_items, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
 import world.bundle_weight.{content_weight}
@@ -34920,9 +34920,9 @@ impl Network {
         let seen = body_looted(String(a.type_name()), a.body)
         let silent = a.silent()
         let (hx, hy, hz) = s.at
-        let ox = hx.max(f64(s.x)).min(f64(s.x + 1))
-        let oy = hy.max(f64(s.y)).min(f64(s.y + 1))
-        let oz = hz.max(f64(s.z)).min(f64(s.z + 1))
+        // Just inside the block, so a hit on its top, east or south face is the block's, not the
+        // next one's, where channeling looks for a lightning rod (CAL-1280).
+        let (ox, oy, oz) = BlockPos { x: s.x, y: s.y, z: s.z }.clamp_location_within(hx, hy, hz)
         let shared = self.levels[d].world_loot() else return all
         let env = self.levels[d].shared_env() else return all
         let Env { facts: f, .. } = env.value
@@ -48036,26 +48036,40 @@ impl Network {
     // it.
     fn check_hanging(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
         var all = es
-        let h = all.list.lend_hanging(id) else return all
-        if h.body.removed {
-            all.list.give_back_hanging(h)
+        let lent = all.list.lend_hanging(id) else return all
+        if lent.body.removed {
+            all.list.give_back_hanging(lent)
             return all
         }
+        var h = lent
         if h.is_cushion() {
-            // `Cushion.tickAtCheckInterval` (CAL-469): in lava, set alight and hurt by 4 of
-            // `lava`, which breaks it, heard burning after, `lavaHurt`; in fire, hurt by 1 of
-            // `inFire`, `destroyIfInFire`.
-            if self.cushion_in_lava(d, h) {
-                var burnt = h.copy()
+            // `Cushion.tickAtCheckInterval` (CAL-469): the fluid in its block where its box meets
+            // it, `collidedWithFluid` (CAL-1280). Water puts it out, `clearFire`. Lava sets it
+            // alight for 15 seconds, `lavaIgnite`, then hurts it by 4 of `lava`, which breaks it,
+            // heard burning after, `lavaHurt`. In fire, it's hurt by 1 of `inFire`,
+            // `destroyIfInFire`. One that's invulnerable isn't hurt and isn't heard, and goes on
+            // to its look at whether it survives, as vanilla's `tick` goes on (CAL-1280).
+            if let lava = self.cushion_fluid(d, h) {
                 all.list.give_back_hanging(h)
-                let pitch = 2.0f32 + burnt.body.random.next_float() * 0.4f32
-                all = self.kill_hanging(all, d, id, false, EventSource {})
-                if not burnt.silent() {
-                    self.levels[d].play_sound_from_source(String("entity.generic.burn"), burnt.body.x, burnt.body.y, burnt.body.z, burnt.body.sound_source, 0.4f32, pitch)
+                if lava {
+                    all.list.ignite_hanging(id, 300)
+                } else {
+                    all.list.put_out_hanging(id)
                 }
-                return all
+                let again = all.list.lend_hanging(id) else return all
+                h = again
+                if lava and not h.body.is_invulnerable() {
+                    var burnt = h.copy()
+                    all.list.give_back_hanging(h)
+                    all = self.kill_hanging(all, d, id, false, EventSource {})
+                    if not burnt.silent() {
+                        let pitch = 2.0f32 + burnt.body.random.next_float() * 0.4f32
+                        self.levels[d].play_sound_from_source(String("entity.generic.burn"), burnt.body.x, burnt.body.y, burnt.body.z, burnt.body.sound_source, 0.4f32, pitch)
+                    }
+                    return all
+                }
             }
-            if self.cushion_in_fire(d, h.body.bounding_box()) {
+            if not h.body.is_invulnerable() and self.cushion_in_fire(d, h.body.bounding_box()) {
                 all.list.give_back_hanging(h)
                 return self.kill_hanging(all, d, id, false, EventSource {})
             }
@@ -48574,20 +48588,24 @@ impl Network {
         return false
     }
 
-    // Whether the cushion `h` is in lava, `collidedWithFluid` of the fluid in its block where it
-    // is: where it is inside the fluid's box there, its height as it stands, `getAABB` (CAL-469).
-    fn cushion_in_lava(self, d: usize, h: Hanging) -> bool {
-        let shared = self.levels[d].shared_env() else return false
+    // Whether the fluid in the block of the cushion `h`, `blockPosition`, is lava, where its box
+    // meets the fluid's box there, `collidedWithFluid`, its height as it stands, `getAABB`; none
+    // where it's neither water nor lava, or its box doesn't meet it (CAL-469). Its box's middle,
+    // not its place, is what's in the fluid's box grown by half its own, so a cushion on the floor
+    // of a block lava flows into is in it (CAL-1280).
+    fn cushion_fluid(self, d: usize, h: Hanging) -> bool? {
+        let shared = self.levels[d].shared_env() else return none
         let Env { facts: f, .. } = shared.value
-        let (x, y, z) = h.at
+        let (x, y, z) = h.body.block()
         let state = self.levels[d].collision_state(x, y, z) ?? f.ids.air_state
-        if not f.is_lava(state) {
-            return false
+        let lava = f.is_lava(state)
+        if not lava and not f.is_water(state) {
+            return none
         }
-        let above = self.levels[d].collision_state(x, y + 1, z) ?? f.ids.air_state
-        let height = if f.is_lava(above) { 1.0 } else { f64(f32.nearest(f.fluid_amount(state)) / 9.0f32) }
-        let b = h.body.copy()
-        return f64(x) < b.x and f64(x + 1) > b.x and f64(y) < b.y and f64(y) + height > b.y and f64(z) < b.z and f64(z + 1) > b.z
+        if not fluid_met(f, self.levels[d], state, x, y, z, h.body.bounding_box(), 0.0, 0.0, 0.0) {
+            return none
+        }
+        return some(lava)
     }
 
     // `CushionItem.useOn` of the cushion stack `held` in the hand `hand` on the block `c`
@@ -48865,7 +48883,8 @@ impl Network {
     // survive there, by its own random, `Painting.create`; the stack's name and data put on it,
     // `createDefaultStackConfig`, and where it survives, its place sound, added, the stack used
     // up but with infinite materials, and the use counted, `ITEM_USED`. A painting none fits
-    // takes the use, `CONSUME`, with nothing done, as does one that doesn't survive.
+    // takes the use, `CONSUME`, with nothing done, as does one that doesn't survive, but the use
+    // counted all the same, as `ItemStack.useOn` counts every `Success` (CAL-1280).
     fn hanging_on(mut self, con: mut Connection, hand: i32, held: Tag, c: Placement, item: String) -> bool {
         let d = con.player.dim
         let face = c.face
@@ -48917,6 +48936,7 @@ impl Network {
             if best.is_empty() {
                 self.put_entities(d, es)
                 self.quiet_use = true
+                con.player.stats.award(String("minecraft:used"), item, 1)
                 return true
             }
             let pick = h.body.random.next_int_below(i32.wrap(best.len()))
@@ -48952,6 +48972,7 @@ impl Network {
         if not self.hanging_survives(d, es.list, h) {
             self.put_entities(d, es)
             self.quiet_use = true
+            con.player.stats.award(String("minecraft:used"), item, 1)
             return true
         }
         self.put_entities(d, es)
