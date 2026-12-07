@@ -63,9 +63,9 @@ fn lines_text(lines: List<Entry>) -> String {
     return out.join("\n")
 }
 
-fn response(status: u32, body: str) -> Response {
+fn response(status: u32, body: str, reason: str = "") -> Response {
     let none_taken = Timings { resolve_ns: 0, connect_ns: 0, tls_ns: 0, first_byte_ns: 0, total_ns: 0 }
-    return Response { status: status, headers: List<Header>(), body: String(body).to_bytes(), version: String("HTTP/1.1"), reused: false, timings: none_taken }
+    return Response { status: status, headers: List<Header>(), body: String(body).to_bytes(), version: String("HTTP/1.1"), reused: false, timings: none_taken, reason: String(reason) }
 }
 
 fn answered(f: TextFilter, message: str, got: Reply) -> String {
@@ -237,10 +237,16 @@ fn requests() {
     // (CAL-1228).
     check(answered(legacy, "hello", reply(200, #"[{"a":null}]"#)), #"java.lang.IllegalStateException: Not a JSON Object: [{"a":null}]"#)
     check(answered(legacy, "hello", reply(200, #""<=&>'""#)), #"java.lang.IllegalStateException: Not a JSON Object: "<=&>'""#)
-    check(answered(legacy, "hello", reply(500, #"{"response":true}"#)), "net.minecraft.server.network.ServerTextFilter$RequestFailedException: 500 Internal Server Error")
+    // `getResponseMessage` is the reason phrase the server sent, or `null` for none (CAL-1166).
+    check(answered(legacy, "hello", Reply.Got(response(500, #"{"response":true}"#, "Internal Server Error"))), "net.minecraft.server.network.ServerTextFilter$RequestFailedException: 500 Internal Server Error")
+    check(answered(legacy, "hello", Reply.Got(response(503, "", "Slow Down"))), "net.minecraft.server.network.ServerTextFilter$RequestFailedException: 503 Slow Down")
+    check(answered(legacy, "hello", reply(404, "")), "net.minecraft.server.network.ServerTextFilter$RequestFailedException: 404 null")
     check(answered(legacy, "hello", Reply.Failed(Error.Connect)), "java.net.ConnectException: Connection refused")
     check(answered(legacy, "hello", Reply.Failed(Error.Resolve)), "java.net.UnknownHostException: filter.test")
     check(answered(legacy, "hello", Reply.Failed(Error.Timeout)), "java.net.SocketTimeoutException: Read timed out")
+    check(answered(legacy, "hello", Reply.Failed(Error.ConnectTimeout)), "java.net.SocketTimeoutException: Connect timed out")
+    check(answered(legacy, "hello", Reply.Refused(String("java.lang.IllegalArgumentException: timeouts can't be negative"))), "java.lang.IllegalArgumentException: timeouts can't be negative")
+    check_true(legacy.read_timeout_ms == 2000,String("the legacy filter's read timeout is 2 s"))
 
     // The Player Safety Service's.
     check(answered(pss, "hello", reply(200, #"{}"#)), "full <none>")
@@ -517,11 +523,60 @@ fn respawned() {
     }
 }
 
+// A service that takes longer than the read timeout to answer (CAL-1166): the worker's request
+// fails with `Read timed out`, which is logged, and the text is hidden whole. A negative
+// `connectionReadTimeoutMs` sends nothing: `setReadTimeout` throws, and that's logged the same.
+fn slow() {
+    var server = Server.listen(0)!
+    server.log = false
+    var link = Link.live(Net.new()!)
+    var logs = List<Entry>()
+    var filtering = Filtering.new(TextFilter.player_safety_for_test("{server.url()}filter", List<String>(), -1, read_timeout_ms: 300))
+    filtering.context(1, steve())
+    let id = filtering.submit(1, [String("slow")])
+    var held = List<Asked>()
+    var rounds = 0
+    var result: List<FilteredText>? = none
+    while result == none {
+        rounds += 1
+        if rounds > 2000 {
+            panic("the request didn't time out")
+        }
+        filtering.poll(mut link, mut logs)
+        // Held, never answered.
+        if let req = server.next(5) {
+            held.push(req)
+        }
+        result = filtering.take(id)
+    }
+    check_true(held.len() == 1, "asked once: {held.len()}")
+    let r = result ?? List<FilteredText>()
+    check(mask_text(r[0].mask), "full")
+    check(lines_text(logs), "Chat-Filter-Worker-1|Failed to validate message 'slow'\njava.net.SocketTimeoutException: Read timed out")
+    for req in held {
+        server.respond(req, Answer.text(String(), 204))
+    }
+
+    var refused = Filtering.new(TextFilter.player_safety_for_test("{server.url()}filter", List<String>(), -1, read_timeout_ms: -1))
+    refused.context(1, steve())
+    let never = refused.submit(1, [String("never")])
+    logs.clear()
+    refused.poll(mut link, mut logs)
+    refused.poll(mut link, mut logs)
+    let got = refused.take(never) ?? panic("a refused request's text has its result at once")
+    check(mask_text(got[0].mask), "full")
+    check(lines_text(logs), "Chat-Filter-Worker-1|Failed to validate message 'never'\njava.lang.IllegalArgumentException: timeouts can't be negative")
+    if let req = server.next(50) {
+        panic("a refused request was sent: {req.path}")
+    }
+}
+
 pub fn main() {
     masks()
     configs()
     requests()
     streams()
     respawned()
+    slow()
     println("ok")
 }

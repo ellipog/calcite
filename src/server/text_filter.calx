@@ -196,7 +196,10 @@ pub struct TextFilter {
     ignore: IgnoreStrategy
     /// `maxConcurrentRequests`: how many workers the pool has.
     pub max_requests: i32
-    read_timeout_ms: i32
+    /// `connectionReadTimeout`, which `getURLConnection` gives `setReadTimeout`: 2 seconds, or
+    /// the Player Safety config's `connectionReadTimeoutMs`. It's the longest wait for anything of
+    /// the answer to come, the status line or a read of the body, and 0 is no limit.
+    pub read_timeout_ms: i32
 }
 
 /// What making the filter came to: a filter, none, with what vanilla logs as it makes none, or
@@ -313,8 +316,8 @@ impl TextFilter {
 
     /// The Player Safety Service's filter with what its config would give it, for tests, though
     /// Calcite can't sign in to it.
-    pub fn player_safety_for_test(chat_url: String, fully: List<String>, hashes: i32) -> TextFilter {
-        return TextFilter { service: Service.PlayerSafety(fully.copy()), chat_endpoint: chat_url.copy(), encoder: Encoder.PlayerSafety, server_id: String(), room_id: String("Java:Chat"), ignore: IgnoreStrategy.select(hashes), max_requests: 7, read_timeout_ms: 2000 }
+    pub fn player_safety_for_test(chat_url: String, fully: List<String>, hashes: i32, read_timeout_ms: i32 = 2000) -> TextFilter {
+        return TextFilter { service: Service.PlayerSafety(fully.copy()), chat_endpoint: chat_url.copy(), encoder: Encoder.PlayerSafety, server_id: String(), room_id: String("Java:Chat"), ignore: IgnoreStrategy.select(hashes), max_requests: 7, read_timeout_ms: read_timeout_ms }
     }
 
     /// Where texts go.
@@ -417,15 +420,6 @@ impl TextFilter {
         return out
     }
 
-    /// How long a request may take: the read timeout, 2 seconds or `connectionReadTimeoutMs`.
-    /// Vanilla's `getURLConnection` gives the connect 15 seconds, `setConnectTimeout(15000)`, and
-    /// each read the read timeout, but `std.http` has one timeout for the whole request and its
-    /// error doesn't say which limit ran out (CLX-502), so the whole request gets the read timeout,
-    /// which is vanilla's limit where the service is slow to answer (CAL-1152).
-    pub fn timeout_ms(self) -> u32 {
-        return u32.wrap(self.read_timeout_ms.max(1))
-    }
-
     /// What the service's answer to the chat request for `message` comes to,
     /// `requestMessageProcessing`, or the exception it threw, which vanilla logs and hides the
     /// whole text for.
@@ -480,10 +474,22 @@ impl TextFilter {
     }
 }
 
-/// What a request came to: the service's response, or why there was none.
+/// `getURLConnection`'s `setConnectTimeout`: 15 seconds for the connection, TCP and the TLS
+/// handshake.
+pub const CONNECT_TIMEOUT_MS: u32 = 15000
+
+// How long a whole request may take. Java's `HttpURLConnection` has no such limit, only the
+// connect and read timeouts; `std.http` needs one, so it's the longest it takes.
+const WHOLE_REQUEST_MS: u32 = 2147483647
+
+/// What a request came to: the service's response, why there was none, or what was thrown before
+/// it was sent.
 pub enum Reply {
     Got(Response)
     Failed(Error)
+    /// `getURLConnection` threw this, so nothing was sent: `setReadTimeout`'s
+    /// `IllegalArgumentException` for a negative `connectionReadTimeoutMs`.
+    Refused(String)
 }
 
 // `makeRequest`'s answer: a response from 200 to 299, or what Java's `HttpURLConnection` throws.
@@ -491,11 +497,21 @@ fn answered(url: String, got: Reply) -> Response ! String {
     let response = match got {
         Reply.Got(r) => r.copy(),
         Reply.Failed(e) => fail exception_of(url, e),
+        Reply.Refused(exception) => fail exception.copy(),
     }
     if response.status < 200 or response.status >= 300 {
-        fail "net.minecraft.server.network.ServerTextFilter$RequestFailedException: {response.status} {reason(response.status)}"
+        fail "net.minecraft.server.network.ServerTextFilter$RequestFailedException: {response.status} {message_of(response)}"
     }
     return response
+}
+
+// `getResponseMessage`: the status line's reason phrase as the server sent it, or `null` if it
+// sent none, as Java gives `HTTP/1.1 404` and `HTTP/1.1 404 ` alike.
+fn message_of(response: Response) -> String {
+    if response.reason.is_empty() {
+        return String("null")
+    }
+    return response.reason.copy()
 }
 
 /// What a join's or leave's request came to: nothing, or the exception vanilla logs.
@@ -508,6 +524,7 @@ fn exception_of(url: String, e: Error) -> String {
     return match e {
         Error.Resolve => "java.net.UnknownHostException: {host_of(url)}",
         Error.Connect => String("java.net.ConnectException: Connection refused"),
+        Error.ConnectTimeout => String("java.net.SocketTimeoutException: Connect timed out"),
         Error.Timeout => String("java.net.SocketTimeoutException: Read timed out"),
         Error.Tls => String("javax.net.ssl.SSLHandshakeException: the TLS handshake failed"),
         Error.BadUrl => "java.lang.ClassCastException: {url} isn't an HTTP URL",
@@ -529,33 +546,6 @@ fn host_of(url: String) -> String {
         }
     }
     return rest
-}
-
-// The reason phrase a server gives with the status, which `getResponseMessage` reads; Calcite
-// gives the standard one, as `std.http` doesn't keep the server's.
-fn reason(status: u32) -> String {
-    return String(match status {
-        100 => "Continue",
-        301 => "Moved Permanently",
-        302 => "Found",
-        304 => "Not Modified",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        408 => "Request Timeout",
-        409 => "Conflict",
-        413 => "Payload Too Large",
-        415 => "Unsupported Media Type",
-        429 => "Too Many Requests",
-        500 => "Internal Server Error",
-        501 => "Not Implemented",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        _ => "null",
-    })
 }
 
 /// A player as authlib's `GameProfile` writes itself, which vanilla's log of a join or leave
@@ -793,12 +783,13 @@ struct Stream {
     left: bool
 }
 
-// A request a worker's sending: the stream's, the worker's number, and the call.
+// A request a worker's sending: the stream's, the worker's number, and the call, or none where
+// `getURLConnection` threw before anything was sent.
 struct Running {
     stream: u64
     worker: i32
     asked: Asked
-    call: Call
+    call: Call?
 }
 
 // Texts sent together, and their results, once each has come.
@@ -939,14 +930,20 @@ impl Filtering {
     pub fn poll(mut self, link: mut Link, logs: mut List<Entry>) {
         var i: usize = 0
         while i < self.running.len() {
-            if not link.done(self.running[i].call) {
-                i += 1
-                continue
+            if let call = self.running[i].call {
+                if not link.done(call) {
+                    i += 1
+                    continue
+                }
             }
             var r = self.running.remove(i)
-            let got = match link.wait(mut r.call) {
-                ok(response) => Reply.Got(response),
-                err(e) => Reply.Failed(e),
+            var got = Reply.Refused(String("java.lang.IllegalArgumentException: timeouts can't be negative"))
+            if r.call != none {
+                var call = r.call.take()!
+                got = match link.wait(mut call) {
+                    ok(response) => Reply.Got(response),
+                    err(e) => Reply.Failed(e),
+                }
             }
             let thread = "Chat-Filter-Worker-{r.worker}"
             match r.asked.job {
@@ -1018,7 +1015,13 @@ impl Filtering {
                 self.idle.push_first(worker)
                 continue
             }
-            let call = link.post(asked.url, self.filter.headers(), asked.body.to_bytes(), self.filter.timeout_ms(), 16777216)
+            // `getURLConnection`: `setReadTimeout` throws for a negative timeout, before anything
+            // is sent, so the worker's request fails at once.
+            let read_ms = self.filter.read_timeout_ms
+            var call: Call? = none
+            if read_ms >= 0 {
+                call = some(link.post(asked.url, self.filter.headers(), asked.body.to_bytes(), WHOLE_REQUEST_MS, 16777216, CONNECT_TIMEOUT_MS, u32.wrap(read_ms)))
+            }
             self.running.push(Running { stream: key, worker: worker, asked: asked, call: call })
         }
     }

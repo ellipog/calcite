@@ -317,7 +317,7 @@ fn magic() -> String {
     return String("Calcite input log")
 }
 
-const VERSION: i32 = 8
+const VERSION: i32 = 9
 
 // One record of a log: its kind, and what it holds.
 struct Record {
@@ -1361,12 +1361,14 @@ impl Link {
         return Call { request: [http_get(url, headers, timeout_ms, limit)] }
     }
 
-    /// Starts a POST of `body`, as `std.http.post`. Replaying, nothing is sent.
-    pub fn post(self, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize) -> Call {
+    /// Starts a POST of `body`, as `std.http.post`, its connection limited to
+    /// `connect_timeout_ms` and each wait for the answer to `read_timeout_ms`, within the whole
+    /// `timeout_ms`, 0 being no limit of their own. Replaying, nothing is sent.
+    pub fn post(self, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Call {
         if self.replaying() {
             return Call { request: List<Request>() }
         }
-        return Call { request: [http_post(url, headers, body, timeout_ms, limit)] }
+        return Call { request: [http_post(url, headers, body, timeout_ms, limit, connect_timeout_ms: connect_timeout_ms, read_timeout_ms: read_timeout_ms)] }
     }
 
     /// Whether the request has finished, so that `wait` won't wait.
@@ -1990,6 +1992,7 @@ fn read_peer(r: mut Reader) -> Address? ! DecodeError {
 
 fn write_response(w: mut Writer, response: Response) {
     w.varint(i32.wrap(response.status))
+    w.byte_array(response.reason.to_bytes())
     w.count(response.headers.len())
     for h in response.headers {
         w.byte_array(h.name.to_bytes())
@@ -2011,10 +2014,14 @@ fn write_error(w: mut Writer, e: Error) {
             w.u8(8)
             w.i32(code)
         },
-        // `Timeout`, and on a Calx whose std.http has `ConnectTimeout` (CLX-502) that too, recorded as
-        // a timeout. Leaving `Timeout` to this arm keeps it reachable on a Calx with or without
-        // `ConnectTimeout`, so Calcite builds on both; CAL-1166 records `ConnectTimeout` on its own.
-        _ => w.u8(4),
+        Error.Timeout => w.u8(4),
+        Error.ConnectTimeout => w.u8(9),
+        // A download's or upload's file the system refused, which a filter request, with neither,
+        // never meets; kept as `Os` is, with its code.
+        Error.File(code) => {
+            w.u8(10)
+            w.i32(code)
+        },
     }
 }
 
@@ -2037,11 +2044,14 @@ fn read_response(r: mut Reader) -> Answered ! DecodeError {
             6 => Error.TooLong,
             7 => Error.Unavailable,
             8 => Error.Os(try r.i32()),
+            9 => Error.ConnectTimeout,
+            10 => Error.File(try r.i32()),
             n => fail DecodeError { message: "no such error as {n}" },
         }
         return Answered.Failed(e)
     }
     let status = u32.wrap(try r.varint())
+    let reason = String.from_utf8(try r.byte_array(65536)) ?? String()
     let count = try r.count(65536)
     var headers = List<Header>()
     for _ in 0..count {
@@ -2053,7 +2063,7 @@ fn read_response(r: mut Reader) -> Answered ! DecodeError {
     // A recording keeps no HTTP version, reuse or timings, which nothing replayed reads: given
     // as HTTP/1.1 over a fresh connection that took no time.
     let none_taken = Timings { resolve_ns: 0, connect_ns: 0, tls_ns: 0, first_byte_ns: 0, total_ns: 0 }
-    return Answered.Got(Response { status: status, headers: headers, body: body, version: String("HTTP/1.1"), reused: false, timings: none_taken })
+    return Answered.Got(Response { status: status, headers: headers, body: body, version: String("HTTP/1.1"), reused: false, timings: none_taken, reason: reason })
 }
 
 fn level_byte(level: Level) -> u8 {
