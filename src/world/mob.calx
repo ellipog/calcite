@@ -1749,6 +1749,10 @@ pub struct Mob {
     pub target: i32? = none
     pub last_hurt_mob: i32? = none
     pub last_hurt_mob_stamp: i32 = 0
+    /// How many of its slots what it dropped as it died emptied, `setItemSlot(EMPTY)`, whose
+    /// `onEquipItem` posts `UNEQUIP` from it, for its death to post after its `ENTITY_DIE`
+    /// (CAL-1252).
+    pub unequips: i32 = 0
     pub alerted: i32? = none
     swing_ticks: i32 = 0
     swing_duration: i32 = -1
@@ -3017,8 +3021,10 @@ impl Mob {
         self.living.sinks = not self.navigation.can_float
         // `#can_float_while_ridden` (CAL-933).
         self.living.floats_ridden = self.species == HORSE or self.species == ZOMBIE_HORSE or self.species == MULE or self.species == DONKEY or self.species == CAMEL or self.species == CAMEL_HUSK
-        // A horse of any kind never climbs, `AbstractHorse.onClimbable` (CAL-1136).
-        self.living.never_climbs = self.equine()
+        // A horse of any kind never climbs, `AbstractHorse.onClimbable` (CAL-1136), nor a phantom,
+        // a ghast or a happy ghast, each its own `onClimbable`; an allay climbs, as it has none
+        // (CAL-1252).
+        self.living.never_climbs = self.equine() or self.species == PHANTOM or self.species == GHAST or self.species == HAPPY_GHAST
         self.speed_attribute = lf.movement_speed
         if self.spider_kind() {
             // A spider's `WallClimberNavigation`, and its climbing by its flags (CAL-159).
@@ -9751,13 +9757,18 @@ impl Mob {
         var out = List<Tag>()
         if self.species == COPPER_GOLEM {
             // `CopperGolem.dropEquipment` (CAL-745): what it'd always drop and still has, which
-            // its loot didn't drop, as where mob drops are off, `dropPreservedEquipment`.
-            return self.preserved_drops()
+            // its loot didn't drop, as where mob drops are off, `dropPreservedEquipment`, each
+            // slot's `UNEQUIP` once its death's posted (CAL-1252).
+            let preserved = self.preserved_drops()
+            if not self.living.body.first_tick {
+                self.unequips += i32.wrap(preserved.len())
+            }
+            return preserved
         }
         if self.species == ALLAY {
             // `Allay.dropEquipment` (CAL-207): its inventory's items, then what it holds where
             // that isn't cursed with vanishing, taken from its hand, `setItemSlot`, whose
-            // `onEquipItem` posts `UNEQUIP` (CAL-1207).
+            // `onEquipItem` posts `UNEQUIP` (CAL-1207), once its death's posted (CAL-1252).
             for t in self.stacks() {
                 out.push(t.copy())
             }
@@ -9767,7 +9778,9 @@ impl Mob {
                 if not vanishes(items, held.copy()) {
                     out.push(held)
                     self.living.equipment[0] = none
-                    self.living.post(String("minecraft:unequip"), none, 0)
+                    if not self.living.body.first_tick {
+                        self.unequips += 1
+                    }
                 }
             }
             return out
@@ -11349,6 +11362,11 @@ impl Mob {
         let at = self.block_position()
         self.living.show(Shown.Statue((at, pose, facing, name)), sounds.len())
         for held in self.preserved_drops() {
+            // Each slot's emptied first, `setItemSlot`, whose `onEquipItem` posts `UNEQUIP`, then
+            // what it held dropped (CAL-1252).
+            if not self.living.body.first_tick {
+                self.living.post(String("minecraft:unequip"), none, sounds.len())
+            }
             let spilled = Spilled { x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, stack: held.copy() }
             self.living.show(Shown.Spilled(spilled), sounds.len())
         }
@@ -37653,10 +37671,14 @@ impl Mob {
         }
         death.cause = d.cause
         death.dealt_by = d.direct
-        // A fox's mouth's first, loot or not, `Fox.dropAllDeathLoot` (CAL-201).
+        // A fox's mouth's first, loot or not, `Fox.dropAllDeathLoot` (CAL-201), its hand emptied,
+        // `setItemSlot`, whose `onEquipItem` posts `UNEQUIP` (CAL-1252).
         if self.species == FOX {
             if let held = self.living.equipment[0].take() {
                 death.first.push(held)
+                if not self.living.body.first_tick {
+                    self.unequips += 1
+                }
             }
         }
         if drops {
@@ -37677,6 +37699,9 @@ impl Mob {
             // `dropEquipment`, whether it drops loot or not (CAL-179).
             death.inventory = self.inventory_drops(items)
         }
+        // The `UNEQUIP` of each slot its drops emptied, for after its `ENTITY_DIE` (CAL-1252).
+        death.unequips = self.unequips
+        self.unequips = 0
         death.experience_drops = self.experience_drops()
         death.last_hurt_by = self.living.hurt_by_mob
         if killed_by_player and death.experience_drops and self.mob_drops and not d.converts and not self.xp_consumed {
@@ -39663,6 +39688,11 @@ impl Mob {
             }
             out.push(stack)
             self.living.equipment[slot] = none
+            // Its `UNEQUIP` once its death's posted, `onEquipItem`, but not on its first tick
+            // (CAL-1252).
+            if not self.living.body.first_tick {
+                self.unequips += 1
+            }
         }
         return out
     }
@@ -42868,6 +42898,27 @@ pub fn happy_ghast_seat(baby: bool, index: usize) -> (f64, f64, f64) {
     let (x, z) = seats[if index > 3 { 3 } else { index }]
     let scale = if baby { f64(0.2375f32) } else { 1.0 }
     return (x * scale, 4.0 * scale, z * scale)
+}
+
+/// The middle of where what rides a mob of `species` sits on it, `getAverage(PASSENGER)`, where
+/// `Mob.shearItem` drops what shears take off it (CAL-1252): a happy ghast's four seats summed in
+/// their order and scaled by a quarter, `scale(1.0F / points.size())`, straight above it; any
+/// other's its one, `passenger_point`.
+pub fn passenger_average(species: i32, baby: bool, high: f32, size: i32) -> (f64, f64, f64) {
+    if species == HAPPY_GHAST {
+        var sx = 0.0
+        var sy = 0.0
+        var sz = 0.0
+        for i in 0usize..4 {
+            let (x, y, z) = happy_ghast_seat(baby, i)
+            sx = sx + x
+            sy = sy + y
+            sz = sz + z
+        }
+        let quarter = f64(1.0f32 / 4.0f32)
+        return (sx * quarter, sy * quarter, sz * quarter)
+    }
+    return passenger_point(species, baby, high, size)
 }
 
 /// Where what rides a mob of `species` sits on it before its turn, `EntityAttachment.PASSENGER`
