@@ -159,7 +159,7 @@ import world.leash.{ELASTIC_DISTANCE, GHAST_ELASTIC_DISTANCE, GHAST_SNAP_DISTANC
 import world.fireball.{BREEZE_WIND_CHARGE, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WITHER_SKULL}
 import world.event_source.{EventSource}
 import world.loot.{Drawless, Loot, LootEntity, LootParams, effect_list, provider_enchanted, spawn_enchanted}
-import world.living.{WornLocated, consumed_sound, CubeKnock, infested_silverfish, BODY_SLOT, Spread, drawn_block, Hunt, Barter, FireballFired, Common, CrossbowShot, equip_sound, Creep, Death, Fired, Flung, Hurled, Hurt, Kinetic, Laid, Living, LivingFacts, Listening, Wings, Reach, Removed, Sent, Shown, Spilled, Split, StabDue, Stepped, Tossed, Wake, Ward, Warding, kinetic_of, random_teleport_spot, reach_of, view_vector}
+import world.living.{WornLocated, consumed_sound, CubeKnock, infested_silverfish, BODY_SLOT, Spread, drawn_block, Hunt, Barter, FireballFired, Common, CrossbowShot, equip_sound, Creep, Death, Fired, Flung, Hurled, Hurt, Kinetic, Laid, Living, LivingFacts, Listening, Wings, Reach, Removed, Sent, Shown, Spilled, Split, StabDue, Stepped, Tossed, Wake, Ward, Warding, floatable_depth, kinetic_of, random_teleport_spot, reach_of, view_vector}
 import java.uuid.{Uuid as JavaUuid}
 import chat.component.{Component, template_string}
 import world.menu.{count_of, empty_stack, same_components, same_stack, with_count}
@@ -1991,6 +1991,11 @@ pub struct Mob {
     /// `EntityTracker` reads wherever its entity is, `currentPosition` (CAL-1227). Only where
     /// those targets are, never seen nor sensed: `hasLineOfSight` fails across levels.
     pub near_away: List<Near> = List<Near>()
+    /// What hurt it, `HURT_BY_ENTITY`, where it's no longer in its level: a player in another
+    /// level as they are there, a mob or armor stand that went where it went, a player gone from
+    /// the server where it last found them, which `VillagerCalmDown` and `SetWalkTargetAwayFrom`
+    /// read of the object vanilla's memory holds till `HurtBySensor` next forgets it (CAL-1352).
+    pub near_went: List<Near> = List<Near>()
     /// What a piglin avoids, by ID, and its kind, as it was last found near it, which `wasHurtBy`
     /// and `wantsToStopFleeing` read of the entity its memory holds, gone from its level or not,
     /// as a hoglin that's become a zoglin (CAL-1129).
@@ -7017,8 +7022,10 @@ impl Mob {
     //   north, east, south and west, each from its block up 8, with no fluid or a bubble column a
     //   walker may path through, else 8 above it, a block over it, at 1; each tick too it swims a
     //   fiftieth along what it's told, `moveRelative(0.02)`, and moves.
-    // - `TryFindLiquidGoal`: used on the ground out of water; as it starts, wanted at 1 at the
-    //   first water within 2 across and from 2 below to its block, by x, then y, then z.
+    // - `TryFindLiquidGoal`: used on the ground out of the fluids of `#dolphin_tries_to_find`,
+    //   vanilla's still water alone, so in flowing water too (CAL-1352); as it starts, wanted at 1
+    //   at the first block of such a fluid within 2 across and from 2 below to its block, by x,
+    //   then y, then z.
     // - `DolphinSwimToTreasureGoal`: used with a fish and 100 air or more; going on with treasure
     //   found, not within 4 of it across at its height, not stuck and with that air; as it starts,
     //   not stuck, its navigation stopped and the treasure its level found within 50 of it,
@@ -7064,15 +7071,16 @@ impl Mob {
         }
         if kind == DOLPHIN_LIQUID {
             let (bx, by, bz) = self.living.body.block()
+            let sought = String("minecraft:dolphin_tries_to_find")
             if call == GOAL_CAN_USE or call == GOAL_CONTINUE {
-                return self.living.body.on_ground and not f.is_water(state_at(blocks, bx, by, bz))
+                return self.living.body.on_ground and not f.fluid_in(state_at(blocks, bx, by, bz), sought)
             }
             if call == GOAL_START {
                 let (x, y, z) = (self.living.body.x, self.living.body.y, self.living.body.z)
                 for zz in floor_of(z - 2.0)..floor_of(z + 2.0) + 1 {
                     for yy in floor_of(y - 2.0)..by + 1 {
                         for xx in floor_of(x - 2.0)..floor_of(x + 2.0) + 1 {
-                            if f.is_water(state_at(blocks, xx, yy, zz)) {
+                            if f.fluid_in(state_at(blocks, xx, yy, zz), sought) {
                                 self.moves.set_wanted(f64(xx), f64(yy), f64(zz), 1.0)
                                 return false
                             }
@@ -13107,10 +13115,17 @@ impl Mob {
         return out
     }
 
-    /// The entities by UUID its brain reads wherever they are in its level (CAL-207): a warden's
-    /// those it lost track of, and what made the vibration on its way to it and that's owner.
+    /// The entities by UUID its brain reads wherever they are in its level (CAL-207): what it's
+    /// angry at, `ANGRY_AT`, which `StopBeingAngryIfTargetDead` looks up with `level.getEntity`
+    /// (CAL-1352); a warden's those it lost track of, and what made the vibration on its way to it
+    /// and that's owner.
     pub fn watched_uuids(self) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
+        if let b = self.brain {
+            if let u = b.uuid(MEMORY_ANGRY_AT) {
+                out.push(u)
+            }
+        }
         if self.species != WARDEN {
             return out
         }
@@ -13156,6 +13171,20 @@ impl Mob {
             return some(n)
         }
         for n in self.near_away {
+            if n.id == id {
+                return some(n)
+            }
+        }
+        return none
+    }
+
+    // The entity `id` a memory holds as an object, as it is now: as its level found it, else where
+    // it went, `near_went`, the object's place gone or not (CAL-1352); none for one found nowhere.
+    fn held_near(self, id: i32) -> Near? {
+        if let n = self.near_of(id) {
+            return some(n)
+        }
+        for n in self.near_went {
             if n.id == id {
                 return some(n)
             }
@@ -14172,7 +14201,7 @@ impl Mob {
     fn may_start<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, brain: mut Brain, kind: Behavior, keep: mut Keep, now: i64, random: mut TapedRandom, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, min_y: i32, sounds: mut List<EntitySound>) -> bool {
         match kind {
             // Not a creaking's where it may not move (CAL-412).
-            Behavior.Swim(_) => return self.floats() and not self.creaking_frozen(),
+            Behavior.Swim(_) => return self.floats(f) and not self.creaking_frozen(),
             Behavior.Panic(_) => {
                 // `AnimalPanic`'s: hurt by what panics it, `#panic_causes`, an armadillo's
                 // `#panic_environmental_causes`, `ArmadilloPanic`, or panicking. A happy ghast's and
@@ -14592,11 +14621,13 @@ impl Mob {
             },
             Behavior.CalmDown(_) => {
                 // `VillagerCalmDown`: where it's no longer hurt, sees no hostile, and what hurt it
-                // is farther than 6 or gone, those forgotten and its schedule gone by.
+                // is farther than 6, those forgotten and its schedule gone by. What hurt it is
+                // where the memory's object is, gone from its level or not, `held_near`, till
+                // `HurtBySensor` forgets it (CAL-1352).
                 var scared = brain.has(MEMORY_HURT_BY) or brain.has(MEMORY_NEAREST_HOSTILE)
                 if not scared {
                     if let id = brain.entity(MEMORY_HURT_BY_ENTITY) {
-                        if let n = self.near_of(id) {
+                        if let n = self.held_near(id) {
                             scared = self.distance_sqr_to(n.x, n.y, n.z) <= 36.0
                         }
                     }
@@ -14612,13 +14643,14 @@ impl Mob {
             Behavior.AwayFrom(a) => {
                 // `SetWalkTargetAwayFrom.entity`, not interrupting a walk: where it has none and
                 // what the memory holds is nearer than `dist`, of 10 tries, the first place found
-                // up to 16 away from it, `LandRandomPos.getPosAway`, walked to.
+                // up to 16 away from it, `LandRandomPos.getPosAway`, walked to. What the memory
+                // holds is where its object is, gone from its level or not, `held_near` (CAL-1352).
                 let (memory, speed, dist) = a
                 if brain.walk(MEMORY_WALK_TARGET) != none {
                     return false
                 }
                 let id = brain.entity(memory) else return false
-                let n = self.near_of(id) else return false
+                let n = self.held_near(id) else return false
                 if not (self.distance_sqr_to(n.x, n.y, n.z) < f64(dist * dist)) {
                     return false
                 }
@@ -14904,7 +14936,8 @@ impl Mob {
             Behavior.StopAnger(_) => {
 
                 // `StopBeingAngryIfTargetDead` (CAL-200): what it's angry at forgotten where it's
-                // near and dead or dying, a player only where the game rule
+                // dead or dying anywhere in its level, `level.getEntity`, as its level finds it
+                // for it, `watched_uuids` (CAL-1352), a player only where the game rule
                 // `forgive_dead_players` forgives them.
                 if let u = brain.uuid(MEMORY_ANGRY_AT) {
                     if let n = self.near_with_uuid(u) {
@@ -16141,8 +16174,12 @@ impl Mob {
                 self.living.play(mut sounds, String("entity.warden.sonic_charge"), 3.0f32, 1.0f32)
             },
             Behavior.ForceUnmount(_) => {
-                // `ForceUnmount.start` (CAL-207): off what it rides, `unRide`.
+                // `ForceUnmount.start` (CAL-207): `unRide`, what rides it off it first,
+                // `ejectPassengers` (CAL-1352), then it off what it rides.
                 if let v = self.living.body.vehicle {
+                    if not self.living.body.passengers.is_empty() {
+                        self.living.show(Shown.Ejected, sounds.len())
+                    }
                     self.living.show(Shown.Dismount(v), sounds.len())
                     self.stop_due = true
                 }
@@ -17544,7 +17581,7 @@ impl Mob {
             },
             Behavior.Dig(_) => return brain.has(MEMORY_SNIFFER_DIGGING),
             Behavior.DigDone(_) => return brain.has(MEMORY_SNIFFER_DIGGING),
-            Behavior.Swim(_) => return self.floats(),
+            Behavior.Swim(_) => return self.floats(f),
             Behavior.Panic(_) => return true,
             // `TransportItemsBetweenContainers.canStillUse` (CAL-317): not cooling down, panicking
             // or leashed.
@@ -18177,10 +18214,19 @@ impl Mob {
         }
     }
 
-    // `Swim`'s: deeper in water than it jumps out of, `getFluidJumpThreshold`, a breeze's its eyes
-    // (CAL-935), or in lava.
-    fn floats(self) -> bool {
-        return self.living.body.water > self.living.jump_threshold() or self.living.body.in_lava()
+    // `Swim`'s: deeper in `#entity_floatable` than it jumps out of, `getFluidJumpThreshold`, a
+    // breeze's its eyes (CAL-935), or in lava.
+    fn floats(self, f: Facts) -> bool {
+        return self.floatable_deeper(f, self.living.jump_threshold()) or self.living.body.in_lava()
+    }
+
+    // `isInFluidDeeperThan(depth, FluidTags.ENTITY_FLOATABLE)` (CAL-1352): deeper than `depth` in
+    // the fluids of `#entity_floatable`, `floatable_depth`, which vanilla's data has as water's.
+    fn floatable_deeper(self, f: Facts, depth: f64) -> bool {
+        if self.living.body.water <= depth and self.living.body.lava <= depth {
+            return false
+        }
+        return floatable_depth(f, self.living.body) > depth
     }
 
     // `AnimalPanic.getPanicPos`: on fire, the nearest water, `lookForWater`; else a place on land
@@ -19145,8 +19191,8 @@ impl Mob {
         return none
     }
 
-    // `LongJump.canRun` (CAL-207): on the ground or in water, not in water past its eyes nor in
-    // lava; where it has somewhere to jump to, yes; else a target within its follow range, which
+    // `LongJump.canRun` (CAL-207): on the ground or in water, not in `#entity_floatable` past its
+    // eyes (CAL-1352) nor in lava; where it has somewhere to jump to, yes; else a target within its follow range, which
     // it forgets otherwise, more than 4 away; free to jump, `canJumpFromCurrentPosition`; and the
     // surface behind its target, drawn, `snapToSurface`, not over what's dangerous and in its
     // sight or in sight 4 above, where it jumps to.
@@ -19154,7 +19200,7 @@ impl Mob {
         if not self.living.body.on_ground and not self.living.body.in_water {
             return false
         }
-        if self.living.body.water > f64(self.living.body.eyes) or self.living.body.lava > 0.0 {
+        if self.floatable_deeper(f, f64(self.living.body.eyes)) or self.living.body.lava > 0.0 {
             return false
         }
         if brain.block(MEMORY_BREEZE_JUMP_TARGET) != none {
@@ -20955,7 +21001,8 @@ impl Mob {
         return brain.active_non_core() == some(a)
     }
 
-    /// The living entity near it of the UUID `u`, as `level.getEntity` finds it, if it's near.
+    /// The living entity near it of the UUID `u`, as `level.getEntity` finds it, if it's near or
+    /// one its level finds for it wherever it is, `watched_uuids`.
     pub fn near_with_uuid(self, u: (i64, i64)) -> Near? {
         for n in self.near {
             if n.uuid == u {
@@ -23861,7 +23908,7 @@ impl Mob {
         var answer = false
         match held {
             Goal.Float(n) => {
-                answer = self.float_goal(call)
+                answer = self.float_goal(call, f)
                 self.put_goal(t, i, Goal.Float(n))
             },
             Goal.SkeletonTrap(n) => {
@@ -33368,9 +33415,10 @@ impl Mob {
         return false
     }
 
-    // `FloatGoal`: used while it's deeper in water than it jumps out of, `getFluidJumpThreshold`,
-    // 0.4 or 0 for eyes below 0.4, or in lava; each tick 4 in 5, drawn from its random, it jumps.
-    fn float_goal(mut self, call: i32) -> bool {
+    // `FloatGoal`: used while it's deeper in `#entity_floatable` than it jumps out of,
+    // `getFluidJumpThreshold`, 0.4 or 0 for eyes below 0.4, or in lava (CAL-1352); each tick 4 in
+    // 5, drawn from its random, it jumps.
+    fn float_goal(mut self, call: i32, f: Facts) -> bool {
         if (call == GOAL_CAN_USE or call == GOAL_CONTINUE) and self.species == HAPPY_GHAST and self.on_still_timeout() {
             // `HappyGhastFloatGoal`: not on its still timeout (CAL-384).
             return false
@@ -33378,7 +33426,7 @@ impl Mob {
         if call == GOAL_CAN_USE or call == GOAL_CONTINUE {
             // A fox's in fluid a quarter deep, `FoxFloatGoal.canUse` (CAL-201).
             let threshold = if self.species == FOX { 0.25 } else { self.living.jump_threshold() }
-            return self.living.body.water > threshold or self.living.body.in_lava()
+            return self.floatable_deeper(f, threshold) or self.living.body.in_lava()
         }
         if call == GOAL_START and self.species == FOX {
             // `FoxFloatGoal.start`: its states cleared (CAL-201).
@@ -36810,7 +36858,8 @@ impl Mob {
             eyes: self.living.body.eyes,
             on_ground: self.living.body.on_ground,
             in_liquid: self.living.body.in_water or self.living.body.in_lava(),
-            floating: self.living.body.water > 0.0,
+            // In a fluid of `#entity_floatable`, `isInFloatableFluid` (CAL-1352).
+            floating: (lf.paths.floats_water and self.living.body.water > 0.0) or (lf.paths.floats_lava and self.living.body.lava > 0.0),
             fall: self.living.body.fall,
             step: if self.living.hard_bodied { 0.0f32 } else { f32.nearest(self.living.attributes.value(lf.step_height)) },
             speed: self.living.speed,

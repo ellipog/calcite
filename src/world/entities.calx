@@ -39,7 +39,7 @@ import world.body.{Body, BodyFacts, EntitySound, push_between}
 import server.log.{Entry}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource, Landing}
-import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
+import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_HURT_BY_ENTITY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
 import world.clip.{box_within_border, clip_collider, clip_including_border, widest_border}
 import world.collision.{Aabb, CollisionBlocks}
 import world.push_ups.{lift_by, shape_bounds}
@@ -525,6 +525,11 @@ pub struct Entities {
     // a brain's `EntityTracker` that holds one reads it from then on, as an item's `isVisibleBy`
     // holds gone or not, so a mob looking at it looks there (CAL-1134).
     items_went: List<(i64, Near)> = List<(i64, Near)>()
+    // The mobs and armor stands that went, with the game time each went and where it was then,
+    // kept 40 ticks: where a brain memory holding one as an object reads it until its sensor next
+    // finds it gone, as a villager's `VillagerCalmDown` reads the `HURT_BY_ENTITY` that went
+    // through a portal or was unloaded (CAL-1352).
+    living_went: List<(i64, Near)> = List<(i64, Near)>()
     /// What the living entities showed since it was last taken, `Living.shown`, in the order they
     /// showed it, the ID of each that showed it, and how many of the sounds of the tick going on
     /// had been played as it did.
@@ -3556,6 +3561,16 @@ impl Entities {
         if let n = last {
             self.item_went(n)
         }
+        // A mob or armor stand stays where it went to a memory that holds it, the object kept
+        // removed, its place unchanged, `setRemoved` (CAL-1352).
+        let went = match self.all[i] {
+            some(Entity.Mob(m)) => some(Near { id: id, uuid: m.living.body.uuid, species: m.species, x: m.living.body.x, y: m.living.body.y, z: m.living.body.z, eyes: m.living.body.eyes, bounds: m.living.body.bounding_box(), alive: false, gone: true }),
+            some(Entity.Stand(s)) => some(Near { id: id, uuid: s.living.body.uuid, species: OTHER, x: s.living.body.x, y: s.living.body.y, z: s.living.body.z, eyes: s.living.body.eyes, bounds: s.living.body.bounding_box(), alive: false, gone: true }),
+            _ => none,
+        }
+        if let n = went {
+            self.living_gone(n)
+        }
         self.track_parts(i, id, false)
         self.all[i] = none
         _ = self.at.remove(id)
@@ -3604,6 +3619,75 @@ impl Entities {
             }
         }
         return none
+    }
+
+    // The mob or armor stand `n` gone, where it was as it went, kept 40 ticks (CAL-1352). Those
+    // kept longer are forgotten only once the first is, so a chunk's many going is no slower.
+    fn living_gone(mut self, n: own Near) {
+        if not self.living_went.is_empty() {
+            let (first, _) = self.living_went[0]
+            if first + 40 < self.game_time {
+                var kept = List<(i64, Near)>()
+                for (at, o) in self.living_went {
+                    if at + 40 >= self.game_time {
+                        kept.push((at, o))
+                    }
+                }
+                self.living_went = kept
+            }
+        }
+        self.living_went.push((self.game_time, n))
+    }
+
+    // Where the mob or armor stand `id` was as it went, as `living_gone` keeps it, none past its
+    // 40 ticks (CAL-1352).
+    fn living_went_from(self, id: i32) -> Near? {
+        for (at, o) in self.living_went {
+            if o.id == id and at + 40 >= self.game_time {
+                return some(o)
+            }
+        }
+        return none
+    }
+
+    // Where the brain mob `a` finds what hurt it, `HURT_BY_ENTITY`, where it's no longer in its
+    // level among `players` and the rest (CAL-1352): vanilla's memory holds the object, which
+    // `VillagerCalmDown` and `SetWalkTargetAwayFrom` read till `HurtBySensor` next finds it gone or
+    // elsewhere. A player in another level is where they are there, `away`; a mob or armor stand
+    // that went is where it went; a player gone from the server where this one last found them.
+    fn hurt_by_went(self, a: Mob, lf: LivingFacts, players: List<Follower>) -> List<Near> {
+        var out = List<Near>()
+        let b = a.brain else return out
+        let w = b.entity(MEMORY_HURT_BY_ENTITY) else return out
+        if self.at.contains(w) or players.any(|p| p.id == w) {
+            return out
+        }
+        for p in self.away {
+            if p.id == w {
+                out.push(player_near(p.copy(), i32.wrap(a.living.kind), lf))
+                return out
+            }
+        }
+        if let n = self.living_went_from(w) {
+            out.push(n)
+            return out
+        }
+        for n in a.near_went {
+            if n.id == w and n.gone {
+                out.push(n)
+                return out
+            }
+        }
+        for n in a.near {
+            if n.id == w and n.species == PLAYER {
+                var last = n
+                last.alive = false
+                last.gone = true
+                out.push(last)
+                return out
+            }
+        }
+        return out
     }
 
     // Whether the item `id` went emptied, as `went_empty` keeps it (CAL-200).
@@ -13008,6 +13092,9 @@ impl Entities {
         a.ominous_layers = self.ominous_layers
         a.tnt_explodes = self.tnt_explodes
         if a.brain != none {
+            // Before `near` is found anew: a player gone from the server is where it last found
+            // them (CAL-1352).
+            a.near_went = self.hurt_by_went(a, lf, players)
             a.near = self.brain_near(a, lf, players)
             a.near_away = self.trackers_away(a, lf, players)
             if a.species == PIGLIN {
