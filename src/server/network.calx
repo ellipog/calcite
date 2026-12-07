@@ -3305,6 +3305,9 @@ pub struct Network {
     pending_pick: Picking? = none
     // The item `entity_from` last read whose stack was nothing, which it discards (CAL-530).
     discarded_item: ItemEntity? = none
+    // The level, ID and display name of the tadpole `data` last made old enough, which grew up
+    // and is gone, for the command's feedback, `getModifiedSuccess` (CAL-1254).
+    grown_name: (usize, i32, Component)? = none
     // Whether a summon's passengers are being read, whose items discarded as they're read are kept
     // in its tree, removed, as vanilla seats them before it adds any (CAL-996).
     keep_discarded: bool = false
@@ -39676,8 +39679,81 @@ impl Network {
         self.put_entities(d, es)
         let old = lent
         let (x, y, z) = (old.living.body.x, old.living.body.y, old.living.body.z)
-        let (bx, by, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
         let (old_w, old_h) = (old.living.body.width, old.living.body.height)
+        let made = self.frog_from(d, old)
+        let silent = old.living.silent()
+        var back = self.take_entities(d)
+        back.list.give_back_mob(old)
+        self.put_entities(d, back)
+        var c = made else return
+        // A player riding it off it and on the frog where it's made, before what `convertTo`'s
+        // callback does, its move to where it fits among them (CAL-1119).
+        let rode = self.rider_over(d, id, mut c)
+        if let shared = self.levels[d].shared_env() {
+            let Env { facts: f, .. } = shared.value
+            if let m = self.movement.take() {
+                _ = c.fudge_from(f, m, self.levels[d], self.border_of(d), old_w, old_h)
+                self.movement = some(m)
+            }
+        }
+        if not silent {
+            self.levels[d].play_sound_from_source(String("entity.tadpole.grow_up"), x, y, z, NEUTRAL_SOURCE, 0.15f32, 1.0f32)
+        }
+        // The sound's heard as `convertTo`'s callback plays it, before the frog is added and
+        // paired with those who see it (CAL-422).
+        self.send_level_events(d)
+        let new_id = c.living.body.id
+        self.add_mob(d, c)
+        self.rode_in(d, rode, new_id)
+        var riding = self.take_entities(d)
+        // Its riders' game events, as `ConversionType.SINGLE` has them (CAL-1106).
+        let rides = riding.list.hand_over_riders(id, new_id, rode != none)
+        self.put_entities(d, riding)
+        self.post_rides(d, rides)
+        let after = self.take_entities(d)
+        let gone = self.gone_now(after, d, id)
+        self.put_entities(d, gone)
+    }
+
+    // `Tadpole.ageUp` of the tadpole `old`, loaded 24,000 ticks old or more before it's in the
+    // level `d`, as `setAge` grows it up then (CAL-1254): the frog `frog_from` makes where it is,
+    // moved where its larger box fits, its growing up heard from the tadpole where it isn't
+    // silent, for the caller to add; the tadpole, gone before it's added, isn't, which the caller
+    // logs as `addEntity` does, `removed_tadpole_logged`. None where the level can't make mobs
+    // yet.
+    fn loaded_frog(mut self, d: usize, old: Mob) -> Mob? {
+        if not self.mob_facts_ready() {
+            return none
+        }
+        let (x, y, z) = (old.living.body.x, old.living.body.y, old.living.body.z)
+        var c = self.frog_from(d, old) else return none
+        if let shared = self.levels[d].shared_env() {
+            let Env { facts: f, .. } = shared.value
+            if let m = self.movement.take() {
+                _ = c.fudge_from(f, m, self.levels[d], self.border_of(d), old.living.body.width, old.living.body.height)
+                self.movement = some(m)
+            }
+        }
+        if not old.living.silent() {
+            self.levels[d].play_sound_from_source(String("entity.tadpole.grow_up"), x, y, z, NEUTRAL_SOURCE, 0.15f32, 1.0f32)
+        }
+        return some(c)
+    }
+
+    // `addEntity`'s warning for a tadpole that grew up as it was loaded, gone before it's added
+    // (CAL-1254).
+    fn removed_tadpole_logged(mut self) {
+        self.logs.push(Entry.warn("Tried to add entity minecraft:tadpole but it was marked as removed already"))
+    }
+
+    // The frog the tadpole `old` of the level `d` grows into, `convertTo`, keeping nothing it
+    // wears, `ConversionParams.single(this, false, false)`: of the next ID, made as a mob of its
+    // type is, where it is, taking what `converted_from` takes of it, its variants the biome's
+    // there; finalized as what it's turned into, `CONVERSION`, from the level's random, in its
+    // team, and kept, `setPersistenceRequired` (CAL-207, CAL-1254).
+    fn frog_from(mut self, d: usize, old: Mob) -> Mob? {
+        let (x, y, z) = (old.living.body.x, old.living.body.y, old.living.body.z)
+        let (bx, by, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
         let biome = self.levels[d].biome(bx, by, bz)
         let kind = self.entity_type("minecraft:frog")
         var maker = self.mob_making(d)
@@ -39709,41 +39785,10 @@ impl Network {
         self.entity_seeds = maker.seeds
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
-        let silent = old.living.silent()
-        let from = old.living.body.uuid
-        var back = self.take_entities(d)
-        back.list.give_back_mob(old)
-        self.put_entities(d, back)
-        var c = made else return
-        c.team = self.carry_team(from, c.living.body.uuid)
+        var c = made else return none
+        c.team = self.carry_team(old.living.body.uuid, c.living.body.uuid)
         c.persistence_required = true
-        // A player riding it off it and on the frog where it's made, before what `convertTo`'s
-        // callback does, its move to where it fits among them (CAL-1119).
-        let rode = self.rider_over(d, id, mut c)
-        if let shared = self.levels[d].shared_env() {
-            let Env { facts: f, .. } = shared.value
-            if let m = self.movement.take() {
-                _ = c.fudge_from(f, m, self.levels[d], self.border_of(d), old_w, old_h)
-                self.movement = some(m)
-            }
-        }
-        if not silent {
-            self.levels[d].play_sound_from_source(String("entity.tadpole.grow_up"), x, y, z, NEUTRAL_SOURCE, 0.15f32, 1.0f32)
-        }
-        // The sound's heard as `convertTo`'s callback plays it, before the frog is added and
-        // paired with those who see it (CAL-422).
-        self.send_level_events(d)
-        let new_id = c.living.body.id
-        self.add_mob(d, c)
-        self.rode_in(d, rode, new_id)
-        var riding = self.take_entities(d)
-        // Its riders' game events, as `ConversionType.SINGLE` has them (CAL-1106).
-        let rides = riding.list.hand_over_riders(id, new_id, rode != none)
-        self.put_entities(d, riding)
-        self.post_rides(d, rides)
-        let after = self.take_entities(d)
-        let gone = self.gone_now(after, d, id)
-        self.put_entities(d, gone)
+        return some(c)
     }
 
     // `dealt_counted` of the hurt `h` for the player of the UUID `who`, who caused it, wherever
@@ -42914,6 +42959,13 @@ impl Network {
                     continue
                 }
             }
+            // A tadpole grown up as it was read, likewise (CAL-1254).
+            if let ReadEntity.Mob(m) = e {
+                if m.living.body.removed {
+                    self.logs.push(Entry.warn("Tried to add entity minecraft:{type_name(m.species)} but it was marked as removed already"))
+                    continue
+                }
+            }
             if read_id(e) != none {
                 self.add_read(d, e.copy())
             }
@@ -43986,6 +44038,9 @@ impl Network {
             }
             return
         }
+        // A tadpole made old enough, which grows up as it's loaded, `setAge`, once its level's
+        // entities are back (CAL-1254).
+        var grows = false
         if let lent = es.list.lend_mob(id) {
             var t = lent
             let uuid = t.living.body.uuid
@@ -43998,6 +44053,7 @@ impl Network {
                 self.living_facts = some(lf)
             }
             t.living.body.uuid = uuid
+            grows = t.grows_as_loaded()
             // Its leash let go as it loaded, `readLeashData`'s `removeLeash`, sent at once, and
             // its knot gone where nothing else is tied to it, `notifyLeasheeRemoved`, before what
             // else it broadcast and the command's feedback (CAL-1208).
@@ -44262,6 +44318,11 @@ impl Network {
             self.put_entities(d, all)
         } else {
             self.put_entities(d, es)
+        }
+        if grows {
+            let named = self.picked_display_name(d, id)
+            self.grown_name = some((d, id, named))
+            self.grow_tadpole(d, id)
         }
         for e in lines {
             self.logs.push(e.copy())
@@ -73800,6 +73861,14 @@ impl Network {
 
     // `getModifiedSuccess` (CAL-165).
     fn data_modified(mut self, a: Accessor) -> Component {
+        // A tadpole that grew up as its data loaded named as it was, the one removed (CAL-1254).
+        if let g = self.grown_name.take() {
+            if let Accessor.Entity(d, id) = a {
+                if g.0 == d and g.1 == id {
+                    return Component.translatable("commands.data.entity.modified", [g.2.copy()])
+                }
+            }
+        }
         return match a {
             Accessor.Player(slot) => Component.translatable("commands.data.entity.modified", [self.name_of(slot)]),
             Accessor.Entity(d, id) => Component.translatable("commands.data.entity.modified", [self.picked_display_name(d, id)]),
@@ -82805,6 +82874,19 @@ impl Network {
             self.logs.push(e.copy())
         }
         var mob = loaded else fail Failure.alone(Component.translatable("commands.summon.failed", []))
+        // A tadpole loaded old enough grows up as it's loaded, `setAge`'s `ageUp`, where its tag
+        // put it, before it's put at x, y, z, its frog added then; it's gone, so it isn't added
+        // after, as `addEntity` logs, what rides it seated on it all the same, but it's said to be
+        // summoned (CAL-1254).
+        var grown = false
+        if mob.grows_as_loaded() {
+            if let frog = self.loaded_frog(d, mob) {
+                self.send_level_events(d)
+                self.add_mob(d, frog)
+                mob.living.body.removed = true
+                grown = true
+            }
+        }
         let turn = mob.living.body.y_rot
         let pitch = mob.living.body.x_rot
         mob.living.snap_to(px, py, pz, turn, pitch)
@@ -82857,8 +82939,12 @@ impl Network {
                 fail Failure.alone(Component.translatable("commands.summon.failed.uuid", []))
             }
         }
-        for i in mounts..made.len() {
-            self.add_mob(d, made[i].copy())
+        if grown {
+            self.removed_tadpole_logged()
+        } else {
+            for i in mounts..made.len() {
+                self.add_mob(d, made[i].copy())
+            }
         }
         if not quiet {
             self.success(source, Component.translatable("commands.summon.success", [shown]), true)
@@ -91544,6 +91630,16 @@ impl Network {
         let egg_user = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
         let (made, sounds) = self.mobs_from_item(d, f, name, held, x, y, z, move_down, moved_up, bucket, if con.player.mode == GameType.Spectator { none } else { some(egg_user) }) else return false
         for one in made {
+            // A tadpole its bucket or egg made old enough grown up before it's added, its frog
+            // added in its place (CAL-1254).
+            if one.grows_as_loaded() {
+                if let frog = self.loaded_frog(d, one) {
+                    self.send_level_events_with(d, mut con)
+                    self.add_mob_with(d, frog, mut con)
+                    self.removed_tadpole_logged()
+                }
+                continue
+            }
             self.add_mob_with(d, one.copy(), mut con)
         }
         for s in sounds {
@@ -91568,6 +91664,15 @@ impl Network {
         }
         let (made, sounds) = self.mobs_from_item(d, f, name, held, x, y, z, move_down, false, bucket, none) else return
         for one in made {
+            // A tadpole grown up before it's added, as `spawn_from_item` has it (CAL-1254).
+            if one.grows_as_loaded() {
+                if let frog = self.loaded_frog(d, one) {
+                    self.send_level_events(d)
+                    self.add_mob(d, frog)
+                    self.removed_tadpole_logged()
+                }
+                continue
+            }
             self.add_mob(d, one.copy())
         }
         for s in sounds {
