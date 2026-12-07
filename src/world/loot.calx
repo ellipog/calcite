@@ -49,7 +49,7 @@ import world.flowing.{liquid_of}
 import world.movement.{MovementStates, lit_campfire}
 import world.recipes.{Brewing, Cooking, brewing_of, cooking_of}
 import world.slots.{range_slots}
-import world.strict_stack.{template_created}
+import world.strict_stack.{template_created, warning_marked}
 import worldgen.access.{BlockAccess}
 import worldgen.interval.{Thrown}
 import worldgen.facts.{EMPTY_FLUID, FLOWING_LAVA, FLOWING_WATER, Facts}
@@ -722,6 +722,12 @@ impl Roll {
             }
         }
         self.missing.push(what.copy())
+    }
+
+    // A warning vanilla logs as the roll goes, `line`, which goes with what it found missing,
+    // marked, each time, so its caller's report logs it as vanilla does (CAL-1255).
+    fn warn(mut self, line: String) {
+        self.missing.push(warning_marked(line))
     }
 }
 
@@ -2871,49 +2877,79 @@ fn create<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, le
 // each of its source's stacks' container component; and `empty`'s none.
 fn slot_stacks(loot: Loot, roll: mut Roll, params: LootParams, source: Tag, depth: i32) -> List<Tag?> {
     var out = List<Tag?>()
+    var stages = List<SlotStage>()
+    _ = slot_walk(loot, mut roll, params, source, depth, mut stages, mut out)
+    return out
+}
+
+// A stage what a slot source gives goes up through as it's read (CAL-1255): a filter's item
+// predicate, a limit with how many more it lets in, or a container component each stack's
+// contents are opened from, as vanilla's lazy streams pass them on.
+enum SlotStage {
+    Filter(Tag)
+    Limit(i32)
+    Open(String)
+}
+
+// What `source` gives, each passed up `stages` from the last, the innermost, into `out`, as
+// `slot_stacks` reads it (CAL-1255). False where a limit among them has let in all it lets, so
+// nothing more's read: what's past it in contents isn't made, nor warned of.
+fn slot_walk(loot: Loot, roll: mut Roll, params: LootParams, source: Tag, depth: i32, stages: mut List<SlotStage>, out: mut List<Tag?>) -> bool {
     if depth > 64 {
-        return out
+        return true
     }
     match source {
         Tag.Str(id) => {
-            let named = loot.slot_source(id.copy()) else return out
-            return slot_stacks(loot, mut roll, params, named, depth + 1)
+            let named = loot.slot_source(id.copy()) else return true
+            return slot_walk(loot, mut roll, params, named, depth + 1, mut stages, mut out)
         },
         Tag.Compound(m) => {
             let kind = text_of(m, "type")
             if kind == "minecraft:empty" {
-                return out
+                return true
             }
             if kind == "minecraft:slot_range" {
                 let from = if m.contains("source") { text_of(m, "source") } else { String("container") }
                 let range = text_of(m, "slots")
                 if from == "container" {
-                    return out
+                    return true
                 }
+                var given = List<Tag?>()
                 if from == "block_entity" {
                     // `BLOCK_ENTITY` as a `SlotProvider`, a `Container`'s slots from 0 below its
                     // size, `getSlot`; none of another block entity (CAL-519).
-                    let data = params.block_entity_data.copy() else return out
-                    let slots = block_entity_slots(data) else return out
+                    let data = params.block_entity_data.copy() else return true
+                    let slots = block_entity_slots(data) else return true
                     for id in range_slots(range) ?? List<i32>() {
                         if id >= 0 and usize.wrap(id) < slots.len() {
-                            out.push(slots[usize.wrap(id)].copy())
+                            given.push(slots[usize.wrap(id)].copy())
                         }
                     }
-                    return out
-                }
-                let e = looted_entity(params, from) else return out
-                let had = e.slots.copy() else {
-                    roll.miss(String("An entity's slots, in loot, where they aren't asked for"))
-                    return out
-                }
-                for (name, stacks) in had {
-                    if name == range {
-                        return stacks.copy()
+                } else {
+                    let e = looted_entity(params, from) else return true
+                    let had = e.slots.copy() else {
+                        roll.miss(String("An entity's slots, in loot, where they aren't asked for"))
+                        return true
+                    }
+                    var found = false
+                    for (name, stacks) in had {
+                        if name == range and not found {
+                            given = stacks.copy()
+                            found = true
+                        }
+                    }
+                    if not found {
+                        roll.miss(String("An entity's slots, in loot, where they aren't asked for"))
+                        return true
                     }
                 }
-                roll.miss(String("An entity's slots, in loot, where they aren't asked for"))
-                return out
+                for st in given {
+                    let top = stages.len()
+                    if not slot_pass(loot, mut roll, st.copy(), mut stages, top, mut out) {
+                        return false
+                    }
+                }
+                return true
             }
             if kind == "minecraft:group" {
                 let terms = tag_at(m, "terms") ?? Tag.List(List<Tag>())
@@ -2922,49 +2958,98 @@ fn slot_stacks(loot: Loot, roll: mut Roll, params: LootParams, source: Tag, dept
                     other => [other.copy()],
                 }
                 for t in each {
-                    for st in slot_stacks(loot, mut roll, params, t, depth + 1) {
-                        out.push(st.copy())
+                    if not slot_walk(loot, mut roll, params, t, depth + 1, mut stages, mut out) {
+                        return false
                     }
                 }
-                return out
+                return true
             }
-            let inner = slot_stacks(loot, mut roll, params, tag_at(m, "slot_source") ?? Tag.End, depth + 1)
+            let inner = tag_at(m, "slot_source") ?? Tag.End
             if kind == "minecraft:filtered" {
-                let filter = tag_at(m, "item_filter") ?? Tag.Compound(JavaHashMap<String, Tag>())
-                for st in inner {
-                    if item_matches(loot, mut roll, filter.copy(), st.copy()) {
-                        out.push(st.copy())
-                    }
-                }
-                return out
+                stages.push(SlotStage.Filter(tag_at(m, "item_filter") ?? Tag.Compound(JavaHashMap<String, Tag>())))
+                let more = slot_walk(loot, mut roll, params, inner, depth + 1, mut stages, mut out)
+                _ = stages.pop()
+                return more
             }
             if kind == "minecraft:limit_slots" {
                 let limit = match tag_at(m, "limit") {
                     some(t) => t.number_int() ?? 1,
                     none => 1,
                 }
-                for st in inner {
-                    if i32.wrap(out.len()) >= limit {
-                        break
-                    }
-                    out.push(st.copy())
+                if limit > 0 {
+                    stages.push(SlotStage.Limit(limit))
+                    _ = slot_walk(loot, mut roll, params, inner, depth + 1, mut stages, mut out)
+                    _ = stages.pop()
                 }
-                return out
+                return slot_stages_open(stages)
             }
             if kind == "minecraft:contents" {
-                let component = text_of(m, "component")
-                for st in inner {
-                    for held in loot.contents_items(st.copy(), component.copy()) {
-                        out.push(held.copy())
-                    }
-                }
-                return out
+                // Each of its source's stacks' contents opened as the stream reaches it, and each
+                // made, `itemCopies`' `ItemStackTemplate.create`, one that isn't valid nothing and
+                // warned of (CAL-1255).
+                stages.push(SlotStage.Open(text_of(m, "component")))
+                let more = slot_walk(loot, mut roll, params, inner, depth + 1, mut stages, mut out)
+                _ = stages.pop()
+                return more
             }
             roll.miss("The slot source {kind} in a loot table")
-            return out
+            return true
         },
-        _ => return out,
+        _ => return true,
     }
+}
+
+// The stack `stack` passed up `stages` from `at`, the stage below it, into `out` (CAL-1255): a
+// filter lets in what holds to its predicate; a limit lets in its number, then nothing more is
+// read; a stack's contents are opened, each made and passed on in turn. False where a limit's
+// let in all it lets.
+fn slot_pass(loot: Loot, roll: mut Roll, stack: Tag?, stages: mut List<SlotStage>, at: usize, out: mut List<Tag?>) -> bool {
+    if at == 0 {
+        out.push(stack.copy())
+        return true
+    }
+    let k = at - 1
+    match stages[k].copy() {
+        SlotStage.Filter(filter) => {
+            if not item_matches(loot, mut roll, filter, stack.copy()) {
+                return true
+            }
+            return slot_pass(loot, mut roll, stack, mut stages, k, mut out)
+        },
+        SlotStage.Limit(left) => {
+            if left <= 0 {
+                return false
+            }
+            stages[k] = SlotStage.Limit(left - 1)
+            let more = slot_pass(loot, mut roll, stack, mut stages, k, mut out)
+            return more and left - 1 > 0
+        },
+        SlotStage.Open(component) => {
+            for t in loot.contents_templates_of(stack.copy(), component.copy()) {
+                var warned = List<String>()
+                let made = loot.template_made_in(t, mut warned)
+                for w in warned {
+                    roll.warn(w.copy())
+                }
+                if not slot_pass(loot, mut roll, made, mut stages, k, mut out) {
+                    return false
+                }
+            }
+            return true
+        },
+    }
+}
+
+// Whether no limit among `stages` has let in all it lets (CAL-1255).
+fn slot_stages_open(stages: List<SlotStage>) -> bool {
+    for st in stages {
+        if let SlotStage.Limit(left) = st {
+            if left <= 0 {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 // A stack made, through each of `chain` in turn, into `out`, as `LootItemFunction.decorate`'s
@@ -3762,7 +3847,10 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         // `component`, each stack in it that isn't empty put through its `modifier` and cut to
         // what it stacks to, `limitSize`, then made its contents again. The stream's lazy, so
         // each is put in a bundle, `tryInsert`, before the next is modified, and what throws
-        // there leaves those after it unmodified and the stack as it was (CAL-767).
+        // there leaves those after it unmodified and the stack as it was (CAL-767). Each is made
+        // as the stream comes to it, `itemCopies`' `ItemStackTemplate.create`: one that isn't
+        // valid is warned of then and is nothing, which the modifier skips and its contents leave
+        // out (CAL-1255).
         let component = whole_name(text_of(m, "component"))
         if not s.empty() and m.contains("modifier") {
             if let held = contents_of(loot, s, component.copy()) {
@@ -3771,7 +3859,10 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                 var weight = ZERO
                 let bundle = component == "minecraft:bundle_contents"
                 var threw = false
-                for one in held {
+                for (one, why) in held {
+                    if let w = why {
+                        roll.warn(w)
+                    }
                     var c = one.copy()
                     if not one.empty() {
                         c = modify(loot, f, level, mut random, params, mut roll, one.copy(), m["modifier"])
@@ -7055,13 +7146,13 @@ fn split_stack(loot: Loot, s: Stack) -> List<Stack> {
     return out
 }
 
-// The stacks in the container component `component` of `s`, `itemCopies` (CAL-320):
-// `container`'s by slot, empty ones between, or a bundle's or crossbow's in order; none where it
-// hasn't the component, or it's another.
-fn contents_of(loot: Loot, s: Stack, component: String) -> List<Stack>? {
+// The templates in the container component `component` of `s` (CAL-320): `container`'s by slot,
+// none for the empty ones between, the last given a slot winning, or a bundle's or crossbow's in
+// order; none where it hasn't the component, or it's another.
+fn contents_templates(loot: Loot, s: Stack, component: String) -> List<Tag?>? {
     let got = s.component(loot.items, component.copy()) ?? Tag.End
     let Tag.List(each) = got else return none
-    var out = List<Stack>()
+    var out = List<Tag?>()
     if component == "minecraft:container" {
         for t in each {
             let Tag.Compound(slot) = t else continue
@@ -7069,24 +7160,64 @@ fn contents_of(loot: Loot, s: Stack, component: String) -> List<Stack>? {
             if at < 0 {
                 continue
             }
-            let one = Stack.from(tag_field(slot, "item")) else continue
+            let one = tag_field(slot, "item") else continue
+            if Stack.from(some(one.copy())) == none {
+                continue
+            }
             while out.len() < usize.wrap(at) {
-                out.push(Stack { id: String("minecraft:air"), count: 0, patch: JavaHashMap<String, Tag>() })
+                out.push(none)
             }
             if out.len() == usize.wrap(at) {
-                out.push(one)
+                out.push(some(one))
             } else {
-                out[usize.wrap(at)] = one
+                out[usize.wrap(at)] = some(one)
             }
         }
     } else if component == "minecraft:bundle_contents" or component == "minecraft:charged_projectiles" {
         for t in each {
-            if let one = Stack.from(some(t.copy())) {
-                out.push(one)
+            if Stack.from(some(t.copy())) != none {
+                out.push(some(t.copy()))
             }
         }
     } else {
         return none
+    }
+    return some(out)
+}
+
+// Nothing, `ItemStack.EMPTY`.
+fn empty_stack() -> Stack {
+    return Stack { id: String("minecraft:air"), count: 0, patch: JavaHashMap<String, Tag>() }
+}
+
+// The stacks in the container component `component` of `s` as its templates are, not made, as
+// `ContainerPredicate`'s `nonEmptyItems` and `BundlePredicate`'s `items` read them: empty ones
+// nothing (CAL-1255).
+fn contents_raw(loot: Loot, s: Stack, component: String) -> List<Stack>? {
+    let templates = contents_templates(loot, s, component) else return none
+    var out = List<Stack>()
+    for t in templates {
+        out.push(Stack.from(t) ?? empty_stack())
+    }
+    return some(out)
+}
+
+// The stacks in the container component `component` of `s`, `itemCopies` (CAL-320), each made,
+// `ItemStackTemplate.create`: one that isn't valid nothing, `ItemStack.EMPTY`, with the warning
+// vanilla logs beside it, for its caller to log as it comes to it, as the stream's lazy
+// (CAL-1255). None where it hasn't the component, or it's another.
+fn contents_of(loot: Loot, s: Stack, component: String) -> List<(Stack, String?)>? {
+    let templates = contents_templates(loot, s, component) else return none
+    var out = List<(Stack, String?)>()
+    for t in templates {
+        let template = t else {
+            out.push((empty_stack(), none))
+            continue
+        }
+        var warned = List<String>()
+        let made = template_created(loot.items, template, mut warned)
+        let why: String? = if warned.is_empty() { none } else { some(warned[0].copy()) }
+        out.push((Stack.from(made) ?? empty_stack(), why))
     }
     return some(out)
 }
@@ -7779,13 +7910,44 @@ pub struct Contents {
 }
 
 impl Loot {
-    /// What `stack`'s container component `component` holds, `itemCopies`: a container's each
-    /// slot to its last, none for an empty one; a bundle's or charged projectiles' each (CAL-165).
+    /// What `stack`'s container component `component` holds as its templates are, not made, as
+    /// `ContainerPredicate` and `BundlePredicate` read them: a container's each slot to its last,
+    /// none for an empty one; a bundle's or charged projectiles' each (CAL-165, CAL-1255).
     pub fn contents_items(self, stack: Tag?, component: String) -> List<Tag?> {
         var out = List<Tag?>()
         let s = Stack.from(stack) else return out
-        let held = contents_of(self, s, component) else return out
+        let held = contents_raw(self, s, component) else return out
         for one in held {
+            out.push(if one.empty() { none } else { one.tag() })
+        }
+        return out
+    }
+
+    /// The templates `stack`'s container component `component` holds (CAL-1255): a container's
+    /// each slot to its last, none for an empty one; a bundle's or charged projectiles' each.
+    pub fn contents_templates_of(self, stack: Tag?, component: String) -> List<Tag?> {
+        let s = Stack.from(stack) else return List<Tag?>()
+        return contents_templates(self, s, component) ?? List<Tag?>()
+    }
+
+    /// The template `template` made, `ItemStackTemplate.create` (CAL-1255): none for none, or one
+    /// that isn't valid, `ItemStack.EMPTY`, whose warning goes in `warned`.
+    pub fn template_made_in(self, template: Tag?, warned: mut List<String>) -> Tag? {
+        let t = template else return none
+        let s = Stack.from(template_created(self.items, t, mut warned)) else return none
+        return if s.empty() { none } else { s.tag() }
+    }
+
+    /// `contents_items` made, `itemCopies`' `ItemStackTemplate.create` (CAL-1255): one that isn't
+    /// valid none, `ItemStack.EMPTY`, and the warning vanilla logs for it in `warned`, in order.
+    pub fn contents_made(self, stack: Tag?, component: String, warned: mut List<String>) -> List<Tag?> {
+        var out = List<Tag?>()
+        let s = Stack.from(stack) else return out
+        let held = contents_of(self, s, component) else return out
+        for (one, why) in held {
+            if let w = why {
+                warned.push(w.copy())
+            }
             out.push(if one.empty() { none } else { one.tag() })
         }
         return out
@@ -7793,22 +7955,26 @@ impl Loot {
 
     /// `getOrDefault(type, empty).asMutable()` of `stack`'s `component` (CAL-165): its stacks, a
     /// bundle's with their weight, `computeContentWeight`, and none of them where that's an error,
-    /// as an int overflowing makes it (CAL-711).
-    pub fn mutable_contents(self, stack: Tag?, component: String) -> Contents {
-        var c = Contents { component: component.copy(), items: self.contents_items(stack, component.copy()) }
+    /// as an int overflowing makes it (CAL-711). The weight is its templates', and only then are
+    /// they made, `contents_made`, those that aren't valid warned of in `warned` (CAL-1255).
+    pub fn mutable_contents(self, stack: Tag?, component: String, warned: mut List<String>) -> Contents {
         if component == "minecraft:bundle_contents" {
             var each = List<Tag>()
-            for t in c.items {
+            for t in self.contents_items(stack.copy(), component.copy()) {
                 if let one = t {
                     each.push(one.copy())
                 }
             }
             match content_weight(self.items, each) {
-                some(w) => c.weight = w,
-                none => c.items = List<Tag?>(),
+                some(w) => {
+                    var c = Contents { component: component.copy(), items: self.contents_made(stack, component.copy(), mut warned) }
+                    c.weight = w
+                    return c
+                },
+                none => return Contents { component: component.copy(), items: List<Tag?>() },
             }
         }
-        return c
+        return Contents { component: component.copy(), items: self.contents_made(stack, component.copy(), mut warned) }
     }
 
     /// `setItem(slot, stack)` (CAL-165): a bundle's only where what's put still lets it weigh no
@@ -7922,10 +8088,16 @@ impl Loot {
 
     /// `itemStack.set(type, mutable.toImmutable())` (CAL-165): `stack` with `c` its contents, a
     /// container's to its last slot that isn't empty, a bundle's like stacks put together, and
-    /// charged projectiles' those that aren't empty; none where `stack` is.
-    pub fn with_mutable_contents(self, stack: Tag?, c: mut Contents) -> Tag? {
+    /// charged projectiles' those that aren't empty; none where `stack` is. A bundle still holding
+    /// nothing in a slot, a stack made of a template that wasn't valid where no slot was set to
+    /// put them together, `mergeIdenticalStacks`, fails as `ItemStackTemplate.fromNonEmptyStack`
+    /// throws (CAL-1255).
+    pub fn with_mutable_contents(self, stack: Tag?, c: mut Contents) -> Tag? ! String {
         let s = Stack.from(stack) else return none
         self.contents_merge(mut c)
+        if c.component == "minecraft:bundle_contents" and c.items.contains(none) {
+            fail String("Stack must be non-empty")
+        }
         var out = List<Tag>()
         if c.component == "minecraft:container" {
             var last: i32 = -1

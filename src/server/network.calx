@@ -72544,7 +72544,7 @@ impl Network {
                 for p in owners {
                     try self.container_check(p, true)
                     let set = self.slots_for(s, p, slots.source.copy(), 0)
-                    count = count.wrapping_add(i32.wrap(self.slot_items(s, set).len()))
+                    count = count.wrapping_add(self.slot_size(s, set))
                 }
                 return count
             },
@@ -73069,7 +73069,11 @@ impl Network {
             }
         }
         let shared = self.levels[s.dim].world_loot() else return stack.copy()
-        var c = shared.value.mutable_contents(stack.copy(), chain[depth].component.copy())
+        var warned = List<String>()
+        var c = shared.value.mutable_contents(stack.copy(), chain[depth].component.copy(), mut warned)
+        for w in warned {
+            self.logs.push(Entry.warn(w.copy()))
+        }
         shared.value.contents_merge(mut c)
         let level_pick = chain[depth].pick.copy()
         for i in 0..c.items.len() {
@@ -73086,7 +73090,10 @@ impl Network {
                 }
             }
         }
-        return shared.value.with_mutable_contents(stack, mut c)
+        return match shared.value.with_mutable_contents(stack, mut c) {
+            ok(t) => t,
+            err(e) => fail thrown_failure(e),
+        }
     }
 
     // `ComponentSlotCollection.replaceSlotItems` of `stack`'s `component` (CAL-165): the stacks of
@@ -73095,7 +73102,11 @@ impl Network {
     // contents so set.
     fn replace_in_contents(mut self, s: Source, stack: Tag?, component: String, items: mut Provider, pick: Pick, picked: mut i32, n: mut i32) -> Tag? ! Failure {
         let shared = self.levels[s.dim].world_loot() else return stack.copy()
-        var c = shared.value.mutable_contents(stack.copy(), component)
+        var warned = List<String>()
+        var c = shared.value.mutable_contents(stack.copy(), component, mut warned)
+        for w in warned {
+            self.logs.push(Entry.warn(w.copy()))
+        }
         shared.value.contents_merge(mut c)
         var i: usize = 0
         while i < c.items.len() and items.has_next() {
@@ -73128,7 +73139,10 @@ impl Network {
             shared.value.contents_add(mut c, items.next())
             n += 1
         }
-        return shared.value.with_mutable_contents(stack, mut c)
+        return match shared.value.with_mutable_contents(stack, mut c) {
+            ok(t) => t,
+            err(e) => fail thrown_failure(e),
+        }
     }
 
     // `ComponentSlotCollection.modifySlots` of `stack`'s `component` with a `CountingModifier`
@@ -73136,7 +73150,11 @@ impl Network {
     // of it, counted in `updated` where that's set; `stack` with its contents so set.
     fn modify_in_contents(mut self, s: Source, stack: Tag?, component: String, md: Tag, pick: Pick, picked: mut i32, updated: mut i32) -> Tag? ! Failure {
         let shared = self.levels[s.dim].world_loot() else return stack.copy()
-        var c = shared.value.mutable_contents(stack.copy(), component)
+        var warned = List<String>()
+        var c = shared.value.mutable_contents(stack.copy(), component, mut warned)
+        for w in warned {
+            self.logs.push(Entry.warn(w.copy()))
+        }
         shared.value.contents_merge(mut c)
         for i in 0..c.items.len() {
             let current = c.items[i].copy()
@@ -73151,7 +73169,10 @@ impl Network {
                 }
             }
         }
-        return shared.value.with_mutable_contents(stack, mut c)
+        return match shared.value.with_mutable_contents(stack, mut c) {
+            ok(t) => t,
+            err(e) => fail thrown_failure(e),
+        }
     }
 
     // `SlotCollection.modifySlots` with a `CountingModifier` (D571): each slot of `set` that
@@ -73190,48 +73211,132 @@ impl Network {
     }
 
     // `SlotCollection.itemCopies` (D571): what's in each slot of `set` in turn, those whose
-    // stacks hold to a filter's predicate, as many as a limit lets in.
+    // stacks hold to a filter's predicate, as many as a limit lets in. As vanilla's streams are
+    // lazy, nothing's read past what a limit lets in, so the contents of a stack, made as they're
+    // reached, `ItemStackTemplate.create`, warn only of those reached (CAL-1255).
     fn slot_items(mut self, s: Source, set: SlotSet) -> List<Tag?> {
         var out = List<Tag?>()
+        var stages = List<Passing>()
+        _ = self.slot_walk(s, set, mut stages, mut out)
+        return out
+    }
+
+    // What `set` holds, each passed up through `stages`, from the last, the innermost, into `out`
+    // (CAL-1255). False where a limit among them has let in all it lets, so nothing more is read.
+    fn slot_walk(mut self, s: Source, set: SlotSet, stages: mut List<Passing>, out: mut List<Tag?>) -> bool {
         match set {
             SlotSet.Of(refs) => {
                 for r in refs {
-                    out.push(self.slot_stack(r))
+                    let here = self.slot_stack(r)
+                    let top = stages.len()
+                    if not self.slot_passed(s, here, mut stages, top, mut out) {
+                        return false
+                    }
                 }
+                return true
             },
             SlotSet.Concat(all) => {
                 for one in all {
-                    for st in self.slot_items(s, one) {
-                        out.push(st.copy())
+                    if not self.slot_walk(s, one, mut stages, mut out) {
+                        return false
                     }
                 }
+                return true
             },
             SlotSet.Filtered(inner, filter) => {
-                for st in self.slot_items(s, inner.value) {
-                    if self.stack_holds(s, filter, st.copy()) {
-                        out.push(st.copy())
-                    }
-                }
+                stages.push(Passing.Filter(filter.copy()))
+                let more = self.slot_walk(s, inner.value, mut stages, mut out)
+                _ = stages.pop()
+                return more
             },
             SlotSet.Limited(inner, limit) => {
-                for st in self.slot_items(s, inner.value) {
-                    if i32.wrap(out.len()) >= limit {
-                        break
-                    }
-                    out.push(st.copy())
+                if limit > 0 {
+                    stages.push(Passing.Limit(limit))
+                    _ = self.slot_walk(s, inner.value, mut stages, mut out)
+                    _ = stages.pop()
                 }
+                return stages_open(stages)
             },
             SlotSet.Contents(inner, component) => {
-                // `FlatMapped.itemCopies`: what's in each of its source's stacks' contents.
-                let shared = self.levels[s.dim].world_loot() else return out
-                for st in self.slot_items(s, inner.value) {
-                    for held in shared.value.contents_items(st, component.copy()) {
-                        out.push(held.copy())
-                    }
-                }
+                // `FlatMapped.itemCopies`: each of its source's stacks' contents, opened as the
+                // stream reaches it.
+                stages.push(Passing.Open(component.copy()))
+                let more = self.slot_walk(s, inner.value, mut stages, mut out)
+                _ = stages.pop()
+                return more
             },
         }
-        return out
+    }
+
+    // The stack `stack` passed up `stages` from `at`, the stage below it, to `out` (CAL-1255): a
+    // filter lets in what holds to its predicate; a limit lets in its number, then nothing more
+    // is read; and a stack's contents opened, each made, `ItemStackTemplate.create`, one that
+    // isn't valid nothing and warned of, passed on in turn. False where a limit's let in all it
+    // lets.
+    fn slot_passed(mut self, s: Source, stack: Tag?, stages: mut List<Passing>, at: usize, out: mut List<Tag?>) -> bool {
+        if at == 0 {
+            out.push(stack.copy())
+            return true
+        }
+        let k = at - 1
+        match stages[k].copy() {
+            Passing.Filter(filter) => {
+                if not self.stack_holds(s, filter, stack.copy()) {
+                    return true
+                }
+                return self.slot_passed(s, stack, mut stages, k, mut out)
+            },
+            Passing.Limit(left) => {
+                if left <= 0 {
+                    return false
+                }
+                stages[k] = Passing.Limit(left - 1)
+                let more = self.slot_passed(s, stack, mut stages, k, mut out)
+                return more and left - 1 > 0
+            },
+            Passing.Open(component) => {
+                let shared = self.levels[s.dim].world_loot() else return true
+                let templates = shared.value.contents_templates_of(stack.copy(), component.copy())
+                for t in templates {
+                    var warned = List<String>()
+                    let made = shared.value.template_made_in(t, mut warned)
+                    for w in warned {
+                        self.logs.push(Entry.warn(w.copy()))
+                    }
+                    if not self.slot_passed(s, made, mut stages, k, mut out) {
+                        return false
+                    }
+                }
+                return true
+            },
+        }
+    }
+
+    // `SlotCollection.size()` of `set` (CAL-1255), as `execute if items`' slot count asks it:
+    // a slot list's number, the terms' added, a filter's those that hold, read whole, a limit's at
+    // most its number, and contents' sizes, of each of their source's stacks as it's read,
+    // without making what's in them.
+    fn slot_size(mut self, s: Source, set: SlotSet) -> i32 {
+        match set {
+            SlotSet.Of(refs) => return i32.wrap(refs.len()),
+            SlotSet.Concat(all) => {
+                var n: i32 = 0
+                for one in all {
+                    n = n.wrapping_add(self.slot_size(s, one))
+                }
+                return n
+            },
+            SlotSet.Filtered(_, _) => return i32.wrap(self.slot_items(s, set).len()),
+            SlotSet.Limited(inner, limit) => return self.slot_size(s, inner.value).min(limit),
+            SlotSet.Contents(inner, component) => {
+                let shared = self.levels[s.dim].world_loot() else return 0
+                var n: i32 = 0
+                for st in self.slot_items(s, inner.value) {
+                    n = n.wrapping_add(i32.wrap(shared.value.contents_templates_of(st, component.copy()).len()))
+                }
+                return n
+            },
+        }
     }
 
     // `TrackingSelector.trySelectSlot` of a slot holding `stack` (D571): picked where fewer than
@@ -102163,6 +102268,27 @@ fn thrown_failure(message: String) -> Failure {
     var thrown = Failure.alone(failed)
     thrown.thrown = true
     return thrown
+}
+
+// A stage what a slot collection gives goes up through as it's read, `slot_passed` (CAL-1255):
+// a filter's item predicate, a limit with how many more it lets in, or a container component
+// each stack's contents are opened from, `FlatMapped`.
+enum Passing {
+    Filter(Tag)
+    Limit(i32)
+    Open(String)
+}
+
+// Whether no limit among `stages` has let in all it lets (CAL-1255).
+fn stages_open(stages: List<Passing>) -> bool {
+    for st in stages {
+        if let Passing.Limit(left) = st {
+            if left <= 0 {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 // `item`'s `no_such_slot` of its `target` or `source` (D571): naming the slots where they have a

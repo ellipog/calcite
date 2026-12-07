@@ -1,0 +1,174 @@
+/// Checks what CAL-1255 makes strictly in a container component's contents, as
+/// `ItemStackTemplate.create` makes each: `modify_contents` warns of a stack that isn't valid and
+/// leaves it out of a bundle, a container and charged projectiles, the warning going out with what
+/// the roll found missing, marked; a `contents` slot source warns only of what a `limit_slots`
+/// over it reads, as vanilla's streams are lazy; and `/item`'s contents, `asMutable`, warn as
+/// they're made, a bundle's weight read from its templates first, and its `toImmutable` fails,
+/// `Stack must be non-empty`, where nothing was set to put its stacks together. The registries
+/// are the vanilla data pack's in the server jar at oracle/jars/, so it's run from the
+/// repository's root.
+module test.contents_templates
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import random.taped.{TapedRandom}
+import rig.registries.{load_vanilla}
+import server.level.{Level}
+import world.chunk.{BlockStates}
+import world.loot.{Loot, LootEntity, LootParams, modify_stack, roll_given}
+import world.strict_stack.{warning_unmarked}
+import worldgen.facts.{Facts}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}:\n got {got}\nwant {want}")
+    }
+}
+
+fn tag(text: str) -> Tag {
+    return parse(String(text))!
+}
+
+// The warning vanilla logs for the template of `item` with `rest`, its count and components.
+fn warning(item: str, rest: str, error: str) -> String {
+    return "Can't create item stack with properties ItemStackTemplate[item=Reference\{ResourceKey[minecraft:item / {item}]={item}\}, {rest}], error: {error}"
+}
+
+// The warnings among `missing`, unmarked, in order, and how many other lines it has.
+fn warnings(missing: List<String>) -> String {
+    var out = List<String>()
+    var other = 0
+    for m in missing {
+        match warning_unmarked(m.copy()) {
+            some(w) => out.push(w),
+            none => other += 1,
+        }
+    }
+    return "{out.join(" | ")} ({other} other)"
+}
+
+// The component `name` of `stack` as SNBT.
+fn component(stack: Tag?, name: str) -> String {
+    let Tag.Compound(m) = stack.copy() ?? Tag.End else return String("no stack")
+    let Tag.Compound(c) = (if m.contains("components") { m["components"].copy() } else { Tag.End }) else return String("no components")
+    if not c.contains(name) {
+        return String("none")
+    }
+    return c[name].to_snbt()
+}
+
+const SWORDS: str = "\{id:\"minecraft:diamond_sword\",count:2\}"
+
+// A sword made to stack, which weighs a half in a bundle.
+const STACKED: str = "\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:max_stack_size\":2\}\}"
+
+pub fn main() {
+    let loaded = load_vanilla()!
+    let r = loaded.registries.copy()
+    let blocks = r.find_builtin(String("block")) ?? panic("no blocks")
+    let fluids = r.find_builtin(String("fluid")) ?? panic("no fluids")
+    let f = match Facts.new(r.builtin[blocks].copy(), r.builtin[fluids].copy(), BlockStates.new([1], [1], 1)) {
+        ok(made) => made,
+        err(e) => panic("the block facts: {e}"),
+    }
+    let loot = Loot.new(Shared(r.copy()))
+    var level = Level.new(10, 10)
+    level.loot = some(Shared(loot.copy()))
+    modified(f, level, loot)
+    slot_sources(f, level, loot)
+    item_contents(loot)
+    println("ok")
+}
+
+// `modify_contents` with `set_count` 1 on a bundle, a shulker box and a crossbow each holding 2
+// swords between two stacks that are valid: the swords warned of, as the stream reaches them, and
+// left out.
+fn modified(f: Facts, level: Level, loot: Loot) {
+    let sword_warning = warning("minecraft:diamond_sword", "count=2, components=\{\}", "Item stack with stack size of 2 was larger than maximum: 1")
+    let cases: List<(str, str, String, str)> = [
+        ("minecraft:bundle_contents", "minecraft:bundle", "[\{id:\"minecraft:stone\",count:2\},{SWORDS},\{id:\"minecraft:dirt\",count:3\}]", "[\{id:\"minecraft:dirt\"\},\{id:\"minecraft:stone\"\}]"),
+        ("minecraft:container", "minecraft:shulker_box", "[\{slot:0,item:\{id:\"minecraft:stone\",count:2\}\},\{slot:1,item:{SWORDS}\},\{slot:2,item:\{id:\"minecraft:dirt\",count:3\}\}]", "[\{item:\{id:\"minecraft:stone\"\},slot:0\},\{item:\{id:\"minecraft:dirt\"\},slot:2\}]"),
+        ("minecraft:charged_projectiles", "minecraft:crossbow", "[\{id:\"minecraft:arrow\",count:2\},{SWORDS},\{id:\"minecraft:spectral_arrow\",count:3\}]", "[\{id:\"minecraft:arrow\"\},\{id:\"minecraft:spectral_arrow\"\}]"),
+    ]
+    for (name, item, held, want) in cases {
+        let stack = parse("\{id:\"{item}\",count:1,components:\{\"{name}\":{held}\}\}")!
+        let md = parse("\{type:\"minecraft:modify_contents\",component:\"{name}\",modifier:\{type:\"minecraft:set_count\",count:1\}\}")!
+        var random = TapedRandom.new(0)
+        var missing = List<String>()
+        let got = modify_stack(loot, f, level, mut random, LootParams(), md, some(stack), mut missing)
+        check(component(got, name), String(want), "modify_contents of {name}")
+        check(warnings(missing), "{sword_warning} (0 other)", "modify_contents of {name}'s warnings")
+    }
+}
+
+// A `slots` entry reading the contents of the bundle in the looted entity's main hand, the swords
+// second: all of it, warned of the swords, which give nothing; and only the first, `limit_slots`
+// 1, which never reaches them.
+fn slot_sources(f: Facts, level: Level, loot: Loot) {
+    let bundle = parse("\{id:\"minecraft:bundle\",count:1,components:\{\"minecraft:bundle_contents\":[\{id:\"minecraft:stone\",count:2\},{SWORDS}]\}\}")!
+    let hand: List<Tag?> = [some(bundle)]
+    let worn: List<(String, List<Tag?>)> = [(String("weapon.mainhand"), hand)]
+    let params = LootParams { this_entity: true, this: some(LootEntity { kind: String("minecraft:zombie"), slots: some(worn) }) }
+    let contents = "\{type:\"minecraft:contents\",component:\"minecraft:bundle_contents\",slot_source:\{type:\"minecraft:slot_range\",source:\"this\",slots:\"weapon.mainhand\"\}\}"
+    let sword_warning = warning("minecraft:diamond_sword", "count=2, components=\{\}", "Item stack with stack size of 2 was larger than maximum: 1")
+    let cases: List<(String, str, String)> = [
+        (String(contents), "\{count:2,id:\"minecraft:stone\"\}", "{sword_warning} (0 other)"),
+        ("\{type:\"minecraft:limit_slots\",limit:1,slot_source:{contents}\}", "\{count:2,id:\"minecraft:stone\"\}", String(" (0 other)")),
+    ]
+    for (source, want, warned) in cases {
+        let table = parse("\{pools:[\{rolls:1,entries:[\{type:\"minecraft:slots\",slot_source:{source}\}]\}]\}")!
+        var random = TapedRandom.new(0)
+        var missing = List<String>()
+        var got = List<String>()
+        for st in roll_given(loot, f, level, mut random, params, table, none, mut missing) {
+            if let t = st {
+                got.push(t.to_snbt())
+            }
+        }
+        check(got.join(" "), String(want), "slots {source}")
+        check(warnings(missing), warned, "slots {source}'s warnings")
+    }
+}
+
+// `/item`'s contents of a bundle holding a stackable sword after stone, `asMutable`: made, the sword
+// warned of and nothing; written back with nothing set, `toImmutable` fails; with the stone's slot
+// set, its stacks are put together and the nothing left out. A bundle whose weight is an error is
+// none of its stacks, none made nor warned of.
+fn item_contents(loot: Loot) {
+    let bundle = some(parse("\{id:\"minecraft:bundle\",count:1,components:\{\"minecraft:bundle_contents\":[\{id:\"minecraft:stone\",count:2\},{STACKED}]\}\}")!)
+    var warned = List<String>()
+    let c = loot.mutable_contents(bundle.copy(), String("minecraft:bundle_contents"), mut warned)
+    check("{c.items.len()} {c.items[1] == none}", String("2 true"), "the bundle made")
+    check(warned.join(" | "), warning("minecraft:diamond_sword", "count=1, components=\{minecraft:max_stack_size=>2\}", "Item cannot be both damageable and stackable"), "the bundle's warning")
+    var unset = c.copy()
+    match loot.with_mutable_contents(bundle.copy(), mut unset) {
+        ok(t) => panic("a bundle holding nothing written back: {component(t, "minecraft:bundle_contents")}"),
+        err(e) => check(e, String("Stack must be non-empty"), "the bundle written back unset"),
+    }
+    var set = c.copy()
+    let stone = some(tag("\{id:\"minecraft:stone\",count:5\}"))
+    check("{loot.contents_set(mut set, 0, stone)!}", String("true"), "the stone set")
+    match loot.with_mutable_contents(bundle.copy(), mut set) {
+        ok(t) => check(component(t, "minecraft:bundle_contents"), String("[\{count:5,id:\"minecraft:stone\"\}]"), "the bundle written back set"),
+        err(e) => panic("a bundle with a slot set failed: {e}"),
+    }
+    // A container's nothing is an empty slot, its other slots kept where they were.
+    let box = some(parse("\{id:\"minecraft:shulker_box\",count:1,components:\{\"minecraft:container\":[\{slot:0,item:{SWORDS}\},\{slot:1,item:\{id:\"minecraft:stone\",count:2\}\}]\}\}")!)
+    warned.clear()
+    var boxed = loot.mutable_contents(box.copy(), String("minecraft:container"), mut warned)
+    check("{warned.len()}", String("1"), "the box's warning")
+    match loot.with_mutable_contents(box.copy(), mut boxed) {
+        ok(t) => check(component(t, "minecraft:container"), String("[\{item:\{count:2,id:\"minecraft:stone\"\},slot:1\}]"), "the box written back"),
+        err(e) => panic("a box failed: {e}"),
+    }
+    // A stick each that stacks to 97, 89, 83, 79 and 73, whose weights' sum passes an int's most
+    // (`bundle_weight.calx`), with the swords after: an error, so nothing's made nor warned of.
+    var sticks = String()
+    for most in [97, 89, 83, 79, 73] {
+        sticks.push_str("\{id:\"minecraft:stick\",components:\{\"minecraft:max_stack_size\":{most}\}\},")
+    }
+    let heavy = some(parse("\{id:\"minecraft:bundle\",count:1,components:\{\"minecraft:bundle_contents\":[{sticks}{SWORDS}]\}\}")!)
+    warned.clear()
+    let weighed = loot.mutable_contents(heavy, String("minecraft:bundle_contents"), mut warned)
+    check("{weighed.items.len()} {warned.len()}", String("0 0"), "a bundle whose weight is an error")
+}
