@@ -1214,6 +1214,9 @@ struct LevelEntities {
     inbox: List<ReadEntities> = List<ReadEntities>()
     // The chunks whose entities couldn't be read, which wait for them ever after (CAL-195).
     unreadable: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The chunks that came to be full hidden and whose entities aren't asked for yet, in the
+    // order they came, for a wait on the server's thread that needs them to ask for (CAL-1247).
+    hidden: List<i64> = List<i64>()
     // How many entity chunks asked of the thread, or of a replay's log, haven't come back yet
     // (CAL-760).
     reading: i32 = 0
@@ -44805,6 +44808,19 @@ impl Network {
     // Asks for the entities of the chunk at `pos` of the level `d`, `requestChunkLoad`: from its
     // thread, or, replaying a recording that read them, from the log; with neither, nothing's
     // saved, so it has none.
+    // The entities of the chunk at `pos` of the level `d`, which came hidden, asked for where
+    // they aren't yet, and it no longer waits for that, `hidden` (CAL-1247).
+    fn ask_hidden(mut self, d: usize, pos: ChunkPos) {
+        let k = pos.pack()
+        var es = self.take_entities(d)
+        let fresh = not es.loads.contains(k)
+        es.hidden = es.hidden.filter(|h| h != k)
+        self.put_entities(d, es)
+        if fresh {
+            self.ask_entities(d, pos)
+        }
+    }
+
     fn ask_entities(mut self, d: usize, pos: ChunkPos) {
         let k = pos.pack()
         var es = self.take_entities(d)
@@ -44962,6 +44978,12 @@ impl Network {
                 es.visible.remove(k)
                 es.to_unload.insert(k)
             }
+            // One that came hidden waits for its entities to be asked for, `hidden` (CAL-1247).
+            if change == FullChange.Hidden and fresh and not es.hidden.contains(k) {
+                es.hidden.push(k)
+            } else if change != FullChange.Hidden and es.hidden.contains(k) {
+                es.hidden = es.hidden.filter(|h| h != k)
+            }
             // What's in it found again, or no longer, `startTracking` and `stopTracking`
             // (CAL-782). One that comes to be full in a pass is found once the main thread polls
             // again.
@@ -44984,7 +45006,10 @@ impl Network {
                 // by then, `onChunkReadyToSend`, so what it made pairs only where it's been sent.
                 self.pair_come_full(d, pos)
             }
-            if made and fresh {
+            // Its saved entities are asked for as it's accessible, not while it's hidden, as
+            // `updateChunkStatus` asks only for a status that isn't `HIDDEN`,
+            // `ensureChunkQueuedForLoad` (CAL-1247).
+            if full and fresh {
                 self.ask_entities(d, pos)
             }
         }
@@ -45064,6 +45089,18 @@ impl Network {
     // `processPendingLoads`, once the chunks that came to be full have theirs asked for (CAL-148).
     fn entities_around(mut self, d: usize, center: ChunkPos, radius: i32) -> bool {
         self.entity_visibility(d)
+        // A full chunk here that came hidden has its entities asked for now, in the order the
+        // hidden ones came, as vanilla's wait, `managedBlock`, runs the main thread's tasks, which
+        // confirm it and ask for them, `updateChunkStatus` (CAL-1247).
+        let held = self.take_entities(d)
+        let waiting = held.hidden.copy()
+        self.put_entities(d, held)
+        for k in waiting {
+            let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+            if (pos.x - center.x).abs() <= radius and (pos.z - center.z).abs() <= radius and self.levels[d].full(pos) {
+                self.ask_hidden(d, pos)
+            }
+        }
         _ = self.take_in_entities(d)
         let es = self.take_entities(d)
         var all = true
