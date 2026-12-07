@@ -17,14 +17,17 @@ import protocol.compression.{compress}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import nbt.tag.{Tag}
-import server.chunk_jobs.{ChunkContext, Loaded, Proto, SavedChunk, Whole, journal_bytes, saved_bytes}
+import server.chunk_jobs.{ChunkContext, Loaded, Proto, SavedChunk, Whole, journal_bytes, saved_bytes, saved_of}
 import server.chunks.{Next}
 import server.level.{ChunkPacket, FullChange, Level, MOST_FAR_LOADS, SPAWN_RADIUS, light_value}
 import server.contain.{ContainTest}
 import server.light_service.{LIGHT_STEP, LightAsk, LightBody, LightService, LightSetup, LightTry, reset_done, try_step}
 import server.log.{Entry}
 import java.long_set.{LongOpenHashSet}
-import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest, RestStore, SavedTick, read_structures}
+import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest, RestStore, SavedTick}
+import worldgen.jigsaw.{ElementChecks}
+import worldgen.pieces.{read_structures}
+import worldgen.scheduler.{Saved}
 import storage.region.{Compression, External, Stored}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, region_of}
 import world.chunk.{AIR_STATE, BlockStates, Chunk}
@@ -522,14 +525,15 @@ fn prepared() {
         _ => panic("a chunk saved before its terrain loaded"),
     }
     // One saved at another position is held whole where it was asked for, its starts its own,
-    // as `createTag` saves them, an `INVALID` one as it was (CAL-1149).
+    // as `createTag` saves them, each piece as its type saves itself (CAL-1164), an `INVALID` one
+    // as it was (CAL-1149).
     let moved = "\{DataVersion: {DATA_VERSION}, Status: \"minecraft:full\", xPos: 9, zPos: 1, sections: [], structures: \{starts: \{\"minecraft:mineshaft\": \{id: \"minecraft:mineshaft\", ChunkX: 9, ChunkZ: 1, references: 0, Children: [\{id: \"minecraft:mscorridor\", BB: [I; 144, 10, 16, 150, 12, 20]\}]\}, \"minecraft:ruined_portal\": \{id: \"INVALID\"\}\}, References: \{\}\}\}"
     match loaded_from(mut level, pos, moved, mut lines) {
         Loaded.Saved(s) => {
             check(not s.lighted, "a chunk saved with its light off is lit")
             check(s.whole, "a chunk saved elsewhere isn't whole")
             let rest = s.rest.copy() ?? panic("a chunk saved elsewhere has no rest")
-            let want = parse_compound("\{starts: \{\"minecraft:mineshaft\": \{id: \"minecraft:mineshaft\", ChunkX: 2, ChunkZ: 1, references: 0, Children: [\{id: \"minecraft:mscorridor\", BB: [I; 144, 10, 16, 150, 12, 20]\}]\}, \"minecraft:ruined_portal\": \{id: \"INVALID\"\}\}, References: \{\}\}")!
+            let want = parse_compound("\{starts: \{\"minecraft:mineshaft\": \{id: \"minecraft:mineshaft\", ChunkX: 2, ChunkZ: 1, references: 0, Children: [\{id: \"minecraft:mscorridor\", BB: [I; 144, 10, 16, 150, 12, 20], O: 0, GD: 0, MST: 0, hr: 0b, sc: 0b, hps: 0b, Num: 0\}]\}, \"minecraft:ruined_portal\": \{id: \"INVALID\"\}\}, References: \{\}\}")!
             bytes_are(tag_bytes(rest.unpack().structures), tag_bytes(want), String("a chunk saved elsewhere's structures"))
         },
         _ => panic("a chunk saved elsewhere was generated"),
@@ -548,6 +552,27 @@ fn prepared() {
 fn read_of(bytes: own List<u8>) -> ChunkRead {
     let length = i64.wrap((bytes.len() + 4095) / 4096 * 4096)
     return ChunkRead.Stored(Stored { sectors: bytes, length: length, external: External.None })
+}
+
+// A chunk saved part-way at another position is carried on from where it's asked for, as
+// vanilla's read relocates it (CAL-1163): at that position, each block entity moved into it, its
+// place in its section kept, and its starts its own.
+fn relocated_part_way() {
+    let pos = at(2, 1)
+    let snbt = "\{DataVersion: {DATA_VERSION}, Status: \"minecraft:terrain\", xPos: 9, zPos: 1, sections: [], block_entities: [\{id: \"minecraft:chest\", x: 145, y: 64, z: 18, keepPacked: 0b\}], structures: \{starts: \{\"minecraft:mineshaft\": \{id: \"minecraft:mineshaft\", ChunkX: 9, ChunkZ: 1, references: 0, Children: [\{id: \"minecraft:mscorridor\", BB: [I; 144, 10, 16, 150, 12, 20]\}]\}\}, References: \{\}\}\}"
+    let stored = Stored { sectors: encode_tag(parse_compound(snbt)!, Compression.Deflate), length: 4096, external: External.None }
+    let (saved, starts, _) = saved_of(context(), pos, stored)
+    match saved {
+        Saved.Terrain(d) => {
+            check(d.pos.x == 2 and d.pos.z == 1, "a chunk saved part-way elsewhere isn't where it was asked for")
+            check_int(i64.wrap(d.block_entities.len()), 1, "the block entities of a chunk saved part-way elsewhere")
+            let Tag.Compound(be) = d.block_entities[0] else panic("a block entity isn't a compound")
+            check(be["x"] == Tag.Int(33) and be["y"] == Tag.Int(64) and be["z"] == Tag.Int(18), "a block entity of a chunk saved part-way elsewhere wasn't moved into it")
+        },
+        _ => panic("a chunk saved part-way elsewhere isn't carried on from"),
+    }
+    check(starts != none, "a chunk saved part-way elsewhere has no starts")
+    println("ok relocated part-way")
 }
 
 // A chunk the server holds whole, saved with the engine's light and the rest of what it saves,
@@ -754,7 +779,8 @@ fn structures_read() {
     let too_far = ChunkPos { x: 11, z: 1 }.pack()
     let saved = parse_compound("\{starts: \{\"minecraft:mineshaft\": \{id: \"minecraft:mineshaft\", ChunkX: 9, ChunkZ: 9, references: 2, Extra: 1b, Children: [\{id: \"minecraft:mscorridor\", BB: [I; 32, 10, 16, 40, 12, 20]\}]\}, \"minecraft:village_plains\": \{id: \"minecraft:village_plains\", ChunkX: 2, ChunkZ: 1, references: 0, Children: [\{id: \"minecraft:jigsaw\"\}]\}, \"minecraft:stronghold\": \{id: \"minecraft:nope\", ChunkX: 2, ChunkZ: 1, references: 0, Children: [\{id: \"minecraft:shcs\"\}]\}, \"minecraft:ruined_portal\": \{id: \"minecraft:ruined_portal\", ChunkX: 2, ChunkZ: 1, references: 0, Children: []\}\}, References: \{\"minecraft:mineshaft\": [L; {near}L, {too_far}L, {pos.pack()}L], \"minecraft:village_plains\": [L; {near}L], \"minecraft:stronghold\": [L;], \"minecraft:ruined_portal\": [I; 1, 2]\}\}")!
     var lines = List<Entry>()
-    let got = read_structures(format, saved, pos, mut lines)
+    var checks = ElementChecks {}
+    let got = read_structures(format, saved, pos, mut checks, mut lines)!
     var said = List<String>()
     for e in lines {
         said.push(e.message.copy())
@@ -773,7 +799,7 @@ fn structures_read() {
         panic("structures read logged {said}")
     }
     let order = LongOpenHashSet.of([near, pos.pack()]).values()
-    let want = parse_compound("\{starts: \{\"minecraft:mineshaft\": \{id: \"minecraft:mineshaft\", ChunkX: 2, ChunkZ: 1, references: 2, Children: [\{id: \"minecraft:mscorridor\", BB: [I; 32, 10, 16, 40, 12, 20]\}]\}, \"minecraft:ruined_portal\": \{id: \"INVALID\"\}\}, References: \{\"minecraft:mineshaft\": [L; {order[0]}L, {order[1]}L]\}\}")!
+    let want = parse_compound("\{starts: \{\"minecraft:mineshaft\": \{id: \"minecraft:mineshaft\", ChunkX: 2, ChunkZ: 1, references: 2, Children: [\{id: \"minecraft:mscorridor\", BB: [I; 32, 10, 16, 40, 12, 20], O: 0, GD: 0, MST: 0, hr: 0b, sc: 0b, hps: 0b, Num: 0\}]\}, \"minecraft:ruined_portal\": \{id: \"INVALID\"\}\}, References: \{\"minecraft:mineshaft\": [L; {order[0]}L, {order[1]}L]\}\}")!
     bytes_are(tag_bytes(got), tag_bytes(want), String("the structures read"))
     println("ok structures_read")
 }
@@ -786,7 +812,7 @@ fn sample_rest() -> ChunkRest {
     rest.block_ticks.push(SavedTick { kind: 1, x: 84, y: 30, z: 120, delay: 0, priority: 0 })
     rest.fluid_ticks.push(SavedTick { kind: 1, x: 86, y: 12, z: 113, delay: 0, priority: -1 })
     rest.post_processing[3] = some([5, 17, 5])
-    rest.structures = parse_compound("\{starts:\{\"minecraft:mineshaft\":\{id:\"minecraft:mineshaft\",ChunkX:5,ChunkZ:7,references:0,Children:[\{id:\"minecraft:mscorridor\",BB:[I;80,10,112,95,12,114],O:0,GD:0,hps:0b,hr:0b,sc:0b,Num:3\}]\}\},References:\{\"minecraft:mineshaft\":[L;30064771077L]\}\}")!
+    rest.structures = parse_compound("\{starts:\{\"minecraft:mineshaft\":\{id:\"minecraft:mineshaft\",ChunkX:5,ChunkZ:7,references:0,Children:[\{id:\"minecraft:mscorridor\",BB:[I;80,10,112,95,12,114],O:0,GD:0,MST:0,hr:0b,sc:0b,hps:0b,Num:3\}]\}\},References:\{\"minecraft:mineshaft\":[L;30064771077L]\}\}")!
     return rest
 }
 
@@ -2189,6 +2215,7 @@ pub fn main() {
     far()
     far_held()
     prepared()
+    relocated_part_way()
     saved_lit()
     saved_back()
     structures_read()

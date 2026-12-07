@@ -48,12 +48,14 @@ import resources.identifier.{Identifier}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
 import world.chunk.{BlockStates, Chunk}
+import world.pos.{ChunkPos}
 import worldgen.beardifier.{Beardifier}
 import worldgen.blending.{BlendTables, Blender, BlendingData, Border, HEIGHT_CHUNKS, OldChunk, blender_of, calculate, new_sides}
 import worldgen.generator.{BLOCK_SHIFT, DecorateJob, FinishJob, GenSetup, GenTime, HEIGHT, Job, MIN_Y, Made, Parked, PlaceBack, PlaceJob, TerrainJob, Worker, blend_tables_of, rank_of, source_of, structure_state, structures_tag}
 import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, reads_after}
+import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{Start, start_of_tag}
 import nbt.tag.{Tag}
 import worldgen.references.{Refs, StartMap, beardifier_for, chunk_key, create_references}
@@ -403,7 +405,7 @@ impl Scheduler {
         }
         let refs = if self.refs.contains(k) { self.refs[k].copy() } else { create_references(self.structures, self.starts, x, z) }
         let starts = if self.starts.chunks.contains(k) { self.starts.chunks[k].copy() } else { List<Start>() }
-        return some(Parked { x: x, z: z, made: self.protos[k].copy(), biomes: self.biomes[k].copy(), structures: structures_tag(self.structures, refs, starts), decorated: true, blending: self.blending_kept(x, z) })
+        return some(Parked { x: x, z: z, made: self.protos[k].copy(), biomes: self.biomes[k].copy(), structures: structures_tag(self.structures, refs, starts, x, z), decorated: true, blending: self.blending_kept(x, z) })
     }
 
     /// Whether the chunk at `x`, `z` is decorated.
@@ -524,7 +526,7 @@ impl Scheduler {
             let decorated = seed == SAVED_DECORATED or (self.nodes.contains(n) and self.nodes[n].state == DONE)
             let refs = self.refs.remove(k) ?? create_references(self.structures, self.starts, x, z)
             let starts = if self.starts.chunks.contains(k) { self.starts.chunks[k].copy() } else { List<Start>() }
-            out.push(Parked { x: x, z: z, made: made, biomes: biomes, structures: structures_tag(self.structures, refs, starts), decorated: decorated, blending: self.blending_kept(x, z) })
+            out.push(Parked { x: x, z: z, made: made, biomes: biomes, structures: structures_tag(self.structures, refs, starts, x, z), decorated: decorated, blending: self.blending_kept(x, z) })
         }
         return out
     }
@@ -562,7 +564,7 @@ impl Scheduler {
         if keep {
             self.changed.insert(k, true)
         }
-        return some(structures_tag(self.structures, List<Refs>(), self.starts.chunks[k].copy()))
+        return some(structures_tag(self.structures, List<Refs>(), self.starts.chunks[k].copy(), x, z))
     }
 
     // A reference more on the start of the structure `id` made in the chunk x, z, its chunk
@@ -607,7 +609,7 @@ impl Scheduler {
                 continue
             }
             let starts = self.starts.chunks[k].copy()
-            out.push((x, z, structures_tag(self.structures, List<Refs>(), starts)))
+            out.push((x, z, structures_tag(self.structures, List<Refs>(), starts, x, z)))
             _ = self.changed.remove(k)
         }
         return out
@@ -658,7 +660,7 @@ impl Scheduler {
                 continue
             }
             let refs = create_references(self.structures, self.starts, x, z)
-            out.push((x, z, self.biomes[k].copy(), structures_tag(self.structures, refs, self.starts.chunks[k].copy())))
+            out.push((x, z, self.biomes[k].copy(), structures_tag(self.structures, refs, self.starts.chunks[k].copy(), x, z)))
             _ = self.changed.remove(k)
         }
         return out
@@ -992,9 +994,11 @@ impl Scheduler {
     // structure, `Identifier.tryParse`, left out and logged with the key as it's read, or `null`;
     // one whose own ID's no structure, `loadStaticStart`, left out and logged with its ID as saved,
     // `Unknown stucture id`, vanilla's spelling, before its pieces are read; then what reading its
-    // pieces logged, `start_of_tag`; the rest kept with their references, by their structures'
-    // IDs. One without pieces places nothing and is referenced by none, as vanilla's start that
-    // isn't valid.
+    // pieces logged, `start_of_tag` with `ElementChecks`, which leaves out what vanilla's loaders
+    // leave out without the templates; the rest kept with their references, by their structures'
+    // IDs, their jigsaw and template pieces' boxes given by the worker that makes their block's
+    // starts, `reloaded_starts` (CAL-1213). One without pieces places nothing and is referenced by
+    // none, as vanilla's start that isn't valid.
     fn read_saved_starts(mut self, x: i32, z: i32, starts: Tag) {
         let Tag.Compound(m) = starts else return
         var list = List<Start>()
@@ -1012,7 +1016,8 @@ impl Scheduler {
                 continue
             }
             var lines = List<Entry>()
-            let read = start_of_tag(v, mut lines) else continue
+            var checks = ElementChecks {}
+            let read = start_of_tag(v, mut checks, mut lines) else continue
             var start = read
             let full = match Identifier.parse(start.id.copy()) {
                 ok(i) => i.to_string(),
@@ -1072,7 +1077,12 @@ impl Scheduler {
                     }
                 }
             },
-            Made.Starts(bx, bz, lists, problems) => {
+            Made.Starts(bx, bz, lists, problems, rebuilt) => {
+                // The saved starts the worker gave their boxes, in place of those read here; those
+                // of a job that went wrong as they were read (CAL-1213).
+                for (key, list) in rebuilt {
+                    self.saved_starts.insert(key, list.copy())
+                }
                 var rest = lists
                 for z in bz << BLOCK_SHIFT..(bz + 1) << BLOCK_SHIFT {
                     for x in bx << BLOCK_SHIFT..(bx + 1) << BLOCK_SHIFT {
@@ -1336,7 +1346,18 @@ impl Scheduler {
         let x = x_of(n)
         let z = z_of(n)
         if kind == STARTS {
-            return Job.Starts(x, z, self.rings.copy(), self.decorated)
+            // With the starts its chunks saved, to be given their boxes by the worker, which has
+            // the templates (CAL-1213).
+            var saved = List<(i64, List<Start>)>()
+            for cz in z << BLOCK_SHIFT..(z + 1) << BLOCK_SHIFT {
+                for cx in x << BLOCK_SHIFT..(x + 1) << BLOCK_SHIFT {
+                    let key = chunk_key(cx, cz)
+                    if let list = self.saved_starts.find(key) {
+                        saved.push((key, list.copy()))
+                    }
+                }
+            }
+            return Job.Starts(x, z, self.rings.copy(), self.decorated, saved)
         }
         if kind == BIOMES {
             var blenders = List<Blender?>()
@@ -1888,6 +1909,12 @@ impl Generator {
             ok(w) => self.worker = w,
             err(e) => self.problems.push(Entry.error("Can't make the generator again with the reloaded tags: {e}")),
         }
+    }
+
+    /// A chunk's `structures` with its starts given their boxes by this generator's worker, as
+    /// `Worker.reloaded_structures` gives them, for a chunk this thread reads (CAL-1213).
+    pub fn reloaded_structures(mut self, structures: Tag, pos: ChunkPos, logged: mut List<Entry>) -> Tag {
+        return self.worker.reloaded_structures(structures, pos, mut logged)
     }
 
     /// The starts of the chunk x, z, its `structures` compound, made here as the generator's

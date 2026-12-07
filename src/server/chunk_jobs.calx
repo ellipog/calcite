@@ -55,9 +55,10 @@ import std.panic.{Panic, isolate, isolate_owned}
 import std.thread.{Task}
 import std.memory.{trim}
 import std.time.{Instant, Timestamp}
-import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, Upgrade, read_structures, this_version}
+import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, PackedRest, StructureIndex, Upgrade, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, unpack_root}
+import world.block_entity_updates.{pos_from_tag}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{CollisionStates}
 import world.light.{LightStates, SkySources}
@@ -66,6 +67,8 @@ import world.spawn.{spawn_in}
 import world.variants.{MobFacts}
 import registry.registries.{Registries}
 import worldgen.blending.{OldChunk, old_chunk_of}
+import worldgen.jigsaw.{ElementChecks}
+import worldgen.pieces.{read_structures, start_ids_read}
 import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_parts, parked_data, setup_data, started_data}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
@@ -383,9 +386,10 @@ pub fn proto_of(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: Li
     return p
 }
 
-// The blocks of the chunk at `pos` as `stored` saves it part-way, none where it can't be read,
-// was saved at another position or has no sections, with the sections it lists, `listed_of`
-// (CAL-960), and whether it was saved at `minecraft:structure_starts` or after it (CAL-526).
+// The blocks of the chunk at `pos` as `stored` saves it part-way, none where it can't be read or
+// has no sections, one saved at another position read where it's asked for (CAL-1163), with the
+// sections it lists, `listed_of` (CAL-960), and whether it was saved at
+// `minecraft:structure_starts` or after it (CAL-526).
 fn saved_part(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Shared<Chunk>?, List<bool>?, bool) {
     var io = List<Entry>()
     let fields = match unpack_root(pos, stored, mut io) {
@@ -398,9 +402,6 @@ fn saved_part(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Shared<C
         err(_) => return (none, none, false),
     }
     let data = parsed else return (none, none, false)
-    if data.pos.x != pos.x or data.pos.z != pos.z {
-        return (none, none, false)
-    }
     let past = context.format.has_starts(data.status)
     if data.sections.is_empty() {
         return (none, none, past)
@@ -708,7 +709,21 @@ fn prepare_stored(pos: ChunkPos, stored: Stored, context: ChunkContext, light: L
     // level as it comes to be full (CAL-209, CAL-74), and below-zero retrogeneration, which a
     // chunk saved lit before it was full may still have, spawns none of its mobs,
     // `generateSpawn`'s `isUpgrading`, and goes once it's full, as a `LevelChunk` has none.
-    data.structures = read_structures(context.format, data.structures, pos, mut lines)
+    // The starts read where there are no templates, `ElementChecks`, which leaves out and logs
+    // what vanilla's loaders leave out; a worker of the generator gives them their boxes after,
+    // `reloaded` (CAL-1164, CAL-1213). A start whose `id` isn't an identifier throws out of
+    // vanilla's `read`, so the chunk fails to load, as any other load that throws does.
+    var checks = ElementChecks {}
+    var unread: String? = none
+    match read_structures(context.format, data.structures, pos, mut checks, mut lines) {
+        ok(t) => data.structures = t,
+        err(e) => unread = some(e),
+    }
+    if let t = unread {
+        lines.push(failed_load(pos).with_thrown(t.copy()))
+        report_chunk_io(context.io_report, "Chunk load failure", t, [], pos, mut lines)
+        return Loaded.Generate
+    }
     let retrogen = lit_only and data.retrogen != none
     let old = data.blending != none
     let upgrade_left = data.upgrade.take()
@@ -1788,9 +1803,11 @@ impl Task for ChunkWorker {
                         ok(r) => r,
                         err(p) => (Proto(), quarantined(shared.value, pos, read, p, mut decodes, mut to_io)),
                     }
-                    let lines = logged
+                    var lines = logged
                     var p = got
                     states = some(made)
+                    // Its saved starts as vanilla's read loads them (CAL-1164, CAL-1213).
+                    p.starts = proto_starts(mut generate, shared.value, pos, p.starts.copy(), mut lines)
                     // Its starts, where it's to have them and has none saved, the generator's.
                     if starts and not p.started {
                         if let held = generate.take() {
@@ -1828,10 +1845,16 @@ impl Task for ChunkWorker {
                         ok(r) => r,
                         err(p) => (Loaded.Generate, quarantined(shared.value, pos, read, p, mut decodes, mut to_io)),
                     }
-                    let lines = logged
+                    var lines = logged
                     states = some(made)
                     var handed = false
-                    var back = loaded
+                    // Its starts given their boxes by a worker of the generator, which has the
+                    // templates (CAL-1213).
+                    var back = match loaded {
+                        Loaded.Saved(s) => Loaded.Saved(reloaded_saved(mut generate, pos, s, mut lines)),
+                        Loaded.Lit(s) => Loaded.Lit(reloaded_saved(mut generate, pos, s, mut lines)),
+                        Loaded.Generate => Loaded.Generate,
+                    }
                     match back {
                         Loaded.Generate => {
                             if let held = generate.take() {
@@ -1891,6 +1914,96 @@ fn proto_read(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: Ligh
 fn peeked(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved, Tag?, OldChunk?) {
     decode_test(context, pos)
     return saved_of(context, pos, stored)
+}
+
+// The chunk `s` read at `pos` with the starts its rest holds given their boxes by a worker of the
+// generator, as vanilla's loaders give them with the templates, `reloaded` (CAL-1213), what loading
+// the templates logged in `lines`; as it is where it holds no start with pieces.
+fn reloaded_saved(generate: mut Sender<GenIn>?, pos: ChunkPos, s: own SavedChunk, lines: mut List<Entry>) -> SavedChunk {
+    let structures = held_structures(s) else return s
+    return with_structures(s, reloaded(mut generate, pos, structures, mut lines))
+}
+
+/// The structures the rest of the chunk `s` read holds, for its starts to be given their boxes as
+/// vanilla's loaders give them (CAL-1213); none where it holds no start with pieces.
+pub fn held_structures(s: SavedChunk) -> Tag? {
+    let packed = s.rest.copy() else return none
+    for held in packed.structure_index().starts {
+        if not held.pieces.is_empty() {
+            return some(packed.unpack().structures)
+        }
+    }
+    return none
+}
+
+/// The chunk `s` read with `structures` in its rest in place of those it had (CAL-1213).
+pub fn with_structures(s: own SavedChunk, structures: own Tag) -> SavedChunk {
+    var out = s
+    let packed = out.rest.copy() else return out
+    var rest = packed.unpack()
+    rest.structures = structures
+    out.rest = some(PackedRest.of(rest))
+    return out
+}
+
+// The starts `starts` a read of the chunk at `pos` for `STRUCTURE_STARTS` found, as vanilla's read
+// loads them (CAL-1164, CAL-1213): `checked_starts`, then given their boxes, `reloaded`, where one
+// has pieces.
+fn proto_starts(generate: mut Sender<GenIn>?, context: ChunkContext, pos: ChunkPos, starts: own Tag?, lines: mut List<Entry>) -> Tag? {
+    let checked = checked_starts(context, pos, starts) else return none
+    if not has_pieces(checked) {
+        return starts_of(checked)
+    }
+    return starts_of(reloaded(mut generate, pos, checked, mut lines))
+}
+
+/// Whether a chunk's `structures` hold a start with pieces, one a loader gives boxes to (CAL-1213).
+pub fn has_pieces(structures: Tag) -> bool {
+    for held in StructureIndex.of(structures).starts {
+        if not held.pieces.is_empty() {
+            return true
+        }
+    }
+    return false
+}
+
+/// The starts `starts` a read of the chunk at `pos` for `STRUCTURE_STARTS` found as a chunk's
+/// `structures`, read where there are no templates, `ElementChecks`, what that logs left out, as
+/// the generator's look at the chunk logs it (CAL-1164); none where it has none.
+pub fn checked_starts(context: ChunkContext, pos: ChunkPos, starts: own Tag?) -> Tag? {
+    let saved = starts else return none
+    var wrapped = JavaHashMap<String, Tag>()
+    wrapped.insert(String("starts"), saved.copy())
+    var checks = ElementChecks {}
+    var quiet = List<Entry>()
+    return match read_structures(context.format, Tag.Compound(wrapped), pos, mut checks, mut quiet) {
+        ok(t) => some(t),
+        err(_) => {
+            var kept = JavaHashMap<String, Tag>()
+            kept.insert(String("starts"), saved)
+            some(Tag.Compound(kept))
+        },
+    }
+}
+
+/// The `starts` compound of a chunk's `structures`, none where there's none.
+pub fn starts_of(structures: Tag) -> Tag? {
+    let Tag.Compound(m) = structures else return none
+    return compound_at(m, "starts")
+}
+
+// `structures`, a chunk's at `pos`, with their starts given their boxes by a worker of the
+// generator, `Worker.reloaded_structures`, waited for, what loading the templates logged in
+// `lines` (CAL-1213); as they are where nothing generates.
+fn reloaded(generate: mut Sender<GenIn>?, pos: ChunkPos, structures: own Tag, lines: mut List<Entry>) -> Tag {
+    let held = generate.take() else return structures
+    var g = held
+    var back = Receiver<StartsBack>()
+    g.send(GenIn.LoadStarts(StartsAsk { pos: pos, structures: structures.copy(), reply: back.sender() }))
+    generate = some(g)
+    let got = back.wait() else return structures
+    lines.extend(got.logged)
+    return got.structures
 }
 
 fn decode_test(context: ChunkContext, pos: ChunkPos) {
@@ -2007,11 +2120,11 @@ fn contained_category(p: Panic) -> Category {
 /// `minecraft:light` or after, as a chunk lit has what the features of the eight around it put in
 /// it, as vanilla lights one only once those have their light initialized, so after their
 /// features, and as a chunk Calcite finished is saved at `minecraft:light` while its mobs are
-/// still to spawn (D584); and the chunk as it was saved where it's part-way, unless it was saved
-/// at another position. What reading it logs isn't logged. With it, the starts it saved, its
-/// `structures.starts`, where it was saved at `minecraft:structure_starts` or after and at its
-/// own position, which the scheduler reads as its own (CAL-271). And, where it was saved with
-/// `blending_data` at its own position, what the blender needs of it as an old chunk (CAL-502).
+/// still to spawn (D584); and the chunk as it was saved where it's part-way, one saved at another
+/// position read where it was asked for, `relocated` (CAL-1163). What reading it logs isn't
+/// logged. With it, the starts it saved, its `structures.starts`, where it was saved at
+/// `minecraft:structure_starts` or after, which the scheduler reads as its own (CAL-271). And,
+/// where it was saved with `blending_data`, what the blender needs of it as an old chunk (CAL-502).
 pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved, Tag?, OldChunk?) {
     var io = List<Entry>()
     let saved = match unpack_root(pos, stored, mut io) {
@@ -2029,33 +2142,55 @@ pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved,
         ok(d) => d,
         err(_) => return (Saved.Nothing, none, none),
     }
-    let data = parsed else return (Saved.Nothing, none, none)
-    let own_place = data.pos.x == pos.x and data.pos.z == pos.z
-    let starts = if own_place and context.format.has_starts(data.status) { starts_in(data.structures) } else { none }
-    let old = if own_place { old_chunk_of(context.format, context.table, data, context.min_section, context.sections) } else { none }
+    let read = parsed else return (Saved.Nothing, none, none)
+    // A start whose `id` isn't an identifier fails the load, `read_structures`, and the chunk's
+    // made again from nothing (CAL-1164).
+    if not start_ids_read(context.format, read.structures) {
+        return (Saved.Nothing, none, none)
+    }
+    // One saved at another position is read where it was asked for, `read`'s relocation, and
+    // carried on from as one saved there is (CAL-1163).
+    var data = read
+    if data.pos.x != pos.x or data.pos.z != pos.z {
+        data = relocated(data, pos)
+    }
+    let starts = if context.format.has_starts(data.status) { starts_in(data.structures) } else { none }
+    let old = old_chunk_of(context.format, context.table, data, context.min_section, context.sections)
     if not context.format.has_terrain(data.status) {
         // Saved before the world grew down, it's made again below zero, with the starts it
         // saved, which vanilla's `ProtoChunk` read back keeps whatever its status (CAL-74).
-        if own_place {
-            if let r = data.retrogen {
-                let target = r.target_status
-                let saved_starts = starts_in(data.structures)
-                let retro = Retro { data: data.copy(), past_features: context.format.has_features(target), past_spawn: context.format.has_spawned(target) }
-                return (Saved.Retrogen(retro), saved_starts, old)
-            }
+        if let r = data.retrogen {
+            let target = r.target_status
+            let saved_starts = starts_in(data.structures)
+            let retro = Retro { data: data.copy(), past_features: context.format.has_features(target), past_spawn: context.format.has_spawned(target) }
+            return (Saved.Retrogen(retro), saved_starts, old)
         }
         return (Saved.Nothing, starts, old)
     }
     if context.format.has_light(data.status) {
         return (Saved.Full, starts, old)
     }
-    if not own_place {
-        return (Saved.Nothing, none, none)
-    }
     if context.format.has_features(data.status) {
         return (Saved.Decorated(data), starts, old)
     }
     return (Saved.Terrain(data), starts, old)
+}
+
+// The chunk `data` saved at another position as vanilla's `read` makes it at `pos` (CAL-1163):
+// its sections, heightmaps, blocks to update, entities and structures as they were saved, its
+// ticks as `parse` kept them, those in the chunk it was saved as, and each block entity moved
+// into it as `getPosFromTag` moves it, `setBlockEntityNbt`, its place in its section kept.
+fn relocated(data: own ChunkData, pos: ChunkPos) -> ChunkData {
+    var out = data
+    var quiet = List<Entry>()
+    var moved = List<Tag>()
+    for t in out.block_entities {
+        let (_, tag) = pos_from_tag(t, pos.x, pos.z, mut quiet)
+        moved.push(tag)
+    }
+    out.block_entities = moved
+    out.pos = pos
+    return out
 }
 
 // The starts of a chunk's saved `structures`, its `starts` compound, none where there's none.
@@ -2151,6 +2286,8 @@ enum GenIn {
     Time(GenTime)
     // A feature to place into the running level (CAL-362).
     Place(PlaceAsk)
+    // A chunk's starts to give their boxes with the templates (CAL-1213).
+    LoadStarts(StartsAsk)
     // The biome source's biomes at some quarts (CAL-167).
     Sample(SampleAsk)
     Made(u32, Made, u64)
@@ -2223,6 +2360,7 @@ enum GenTask {
     Origin
     Locate(LocateAsk, Rings)
     Place(PlaceAsk)
+    LoadStarts(StartsAsk)
     Sample(SampleAsk)
 }
 
@@ -2267,6 +2405,21 @@ struct LocateAsk {
 struct PlaceAsk {
     job: PlaceJob
     reply: Sender<PlaceBack>
+}
+
+// A chunk's `structures` whose starts a worker of the generator gives their boxes, as vanilla's
+// loaders give them with the templates, and the chunk they're in; and where they go back, with
+// what loading the templates logged (CAL-1213).
+struct StartsAsk {
+    pos: ChunkPos
+    structures: Tag
+    reply: Sender<StartsBack>
+}
+
+// What `StartsAsk` comes back as.
+struct StartsBack {
+    structures: Tag
+    logged: List<Entry>
 }
 
 // The quarts whose biomes, the biome source's, an exploration map's preview reads, and where
@@ -2377,6 +2530,13 @@ impl Task for GenWorker {
                     let PlaceAsk { job: job, reply: back } = ask
                     var reply = back
                     reply.send(w.place(job))
+                },
+                GenTask.LoadStarts(ask) => {
+                    let StartsAsk { pos: pos, structures: structures, reply: back } = ask
+                    var reply = back
+                    var logged = List<Entry>()
+                    let t = w.reloaded_structures(structures, pos, mut logged)
+                    reply.send(StartsBack { structures: t, logged: logged })
                 },
                 GenTask.Sample(ask) => {
                     let SampleAsk { quarts: quarts, reply: back } = ask
@@ -2658,7 +2818,7 @@ const STAGES_EVERY: u64 = 1000000000
 fn stage_of(made: Made) -> usize {
     return match made {
         Made.Ring(_, _, _, _, _) => 0,
-        Made.Starts(_, _, _, _) => 1,
+        Made.Starts(_, _, _, _, _) => 1,
         Made.Biomes(_, _, _, _) => 2,
         Made.Terrain(_, _, _, _) => 3,
         Made.Decorated(_, _) => 4,
@@ -2910,6 +3070,19 @@ impl GenOut {
                     let PlaceAsk { job: job, reply: back } = ask
                     var reply = back
                     reply.send(PlaceBack { placed: false, done: List<Placing>(), random: job.random })
+                }
+            },
+            // A worker gives them their boxes as soon as one's free; where nothing generates,
+            // they're as they were read (CAL-1213).
+            GenIn.LoadStarts(ask) => {
+                if let t = s.to_tasks.take() {
+                    var tasks = t
+                    tasks.send(GenGiven { task: GenTask.LoadStarts(ask), changes: s.changes.copy() })
+                    s.to_tasks = some(tasks)
+                } else {
+                    let StartsAsk { structures: structures, reply: back, .. } = ask
+                    var reply = back
+                    reply.send(StartsBack { structures: structures, logged: List<Entry>() })
                 }
             },
             // A worker samples them as soon as one's free; where nothing generates, there are none.

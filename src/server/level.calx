@@ -63,14 +63,14 @@ import random.source.{RandomSource}
 import random.taped.{TapedRandom}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, decorated_saved, gen_thread, generated, lit_as_saved, prepare, proto_of, report_io, saved_of, with_read_light}
+import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightService, LightSetup, LightThread, RESET_STEP, reset_done, saves_in}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.log.{Entry}
 import server.pregen.{Holds}
 import server.entity_io.{EntityDone, EntityFlush, EntityJobs}
-import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start}
+import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start, piece_box}
 import storage.world.{read_gzipped}
 import std.fs.{is_file, read as read_file}
 import std.panic.{pop_context, push_context_values}
@@ -2464,10 +2464,28 @@ impl Level {
     /// `lines`, for a replay (CAL-526).
     pub fn make_proto(mut self, pos: ChunkPos, read: ChunkRead, lines: mut List<Entry>) -> Proto {
         var p = Proto()
+        var checked: Tag? = none
         if let context = self.context {
             if let f = self.columns.flat {
                 p = proto_of(pos, read, context, f.states, mut lines)
+                checked = checked_starts(context, pos, p.starts.copy())
             }
+        }
+        // Its saved starts as vanilla's read loads them, given their boxes by the generator here,
+        // as a chunk worker's read has them (CAL-1164, CAL-1213).
+        if let read_starts = checked {
+            var rebuilt = read_starts.copy()
+            if has_pieces(read_starts) {
+                self.make_generator(mut lines)
+                if let held = self.generator.take() {
+                    var g = held
+                    var logged = List<Entry>()
+                    rebuilt = g.reloaded_structures(read_starts, pos, mut logged)
+                    self.generator = some(g)
+                    lines.extend(logged)
+                }
+            }
+            p.starts = starts_of(rebuilt)
         }
         let starts = self.proto_asked.contains(pos.pack())
         if p.started or not starts {
@@ -9786,9 +9804,26 @@ impl Level {
                 }
                 return made
             },
-            Loaded.Lit(s) => return self.lit_here(s, mut lines),
-            other => return other,
+            Loaded.Lit(s) => {
+                let with_boxes = self.reloaded_here(pos, s, mut lines)
+                return self.lit_here(with_boxes, mut lines)
+            },
+            Loaded.Saved(s) => return Loaded.Saved(self.reloaded_here(pos, s, mut lines)),
         }
+    }
+
+    // The chunk `s` read at `pos` on this thread with the starts its rest holds given their boxes
+    // by the generator here, as a worker of the generator gives them to a chunk worker's read
+    // (CAL-1213); as it is where it holds none, or nothing generates.
+    fn reloaded_here(mut self, pos: ChunkPos, s: own SavedChunk, lines: mut List<Entry>) -> SavedChunk {
+        let structures = held_structures(s) else return s
+        self.make_generator(mut lines)
+        var g = self.generator.take() else return s
+        var logged = List<Entry>()
+        let rebuilt = g.reloaded_structures(structures, pos, mut logged)
+        self.generator = some(g)
+        lines.extend(logged)
+        return with_structures(s, rebuilt)
     }
 
     // The chunk `s` read lit before it was full, as the generator's thread hands it back: as it
@@ -13109,8 +13144,8 @@ fn with_reference(structures: Tag, id: String) -> Tag {
 }
 
 // Whether one of the start's pieces holds the block, `structureHasPieceAt`, and the box about
-// its pieces, `calculateBoundingBox`, least x, y, z then most; none where it has no pieces, as
-// a start that isn't valid.
+// its pieces, `calculateBoundingBox`, least x, y, z then most, each piece's `piece_box`
+// (CAL-1183); none where it has no pieces, as a start that isn't valid.
 fn start_box_at(start: Tag, x: i32, y: i32, z: i32) -> (bool, List<i32>)? {
     let Tag.Compound(m) = start else return none
     if not m.contains("Children") {
@@ -13121,13 +13156,7 @@ fn start_box_at(start: Tag, x: i32, y: i32, z: i32) -> (bool, List<i32>)? {
     var b: List<i32>? = none
     for c in children {
         let Tag.Compound(p) = c else continue
-        if not p.contains("BB") {
-            continue
-        }
-        let Tag.IntArray(pb) = p["BB"] else continue
-        if pb.len() != 6 {
-            continue
-        }
+        let pb = piece_box(p) else continue
         if x >= pb[0] and x <= pb[3] and y >= pb[1] and y <= pb[4] and z >= pb[2] and z <= pb[5] {
             piece = true
         }

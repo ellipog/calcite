@@ -3,12 +3,16 @@
 /// the compound a chunk's `structures.starts` saves.
 module worldgen.pieces
 
+import java.long_set.{LongOpenHashSet}
 import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries}
+import resources.identifier.{Identifier}
 import server.log.{Entry}
-import storage.chunk.{field_error}
+import storage.chunk.{ChunkFormat, field_error}
 import random.source.{RandomSource}
 import worldgen.facts.{EAST, NORTH, SOUTH, WEST}
 import worldgen.template.{Bounds}
+import world.pos.{ChunkPos}
 
 /// A piece of a structure.
 pub struct Piece {
@@ -424,6 +428,51 @@ pub const SAVED_POOL: usize = 4294967295usize
 /// as it finds one a start made on another names (CAL-271).
 pub const SAVED_TEMPLATE: usize = 4294967295usize
 
+/// What a saved piece's loader reads of the pool elements and the templates, which vanilla's
+/// `StructurePieceSerializationContext` holds, and what `loadStaticStart` does with a start once
+/// its pieces are loaded (CAL-1213). Where there are no templates, a box is none, and the piece
+/// keeps the box it saved.
+pub interface PieceLoads {
+    /// A jigsaw piece's `pool_element`, `element`, read as `read("pool_element",
+    /// StructurePoolElement.CODEC)` reads it: what it fails with, `Invalid pool element found`,
+    /// after `Failed to read field` in `logs` where the codec failed.
+    fn read_element(mut self, element: Tag, logs: mut List<Entry>) ! String
+    /// The box the jigsaw piece's element gives it placed from where it is, turned, `getBoundingBox`,
+    /// or what that throws: an empty element's, or a list's with nothing but empty ones.
+    fn jigsaw_box(mut self, j: JigsawPiece) -> Bounds? ! String
+    /// The box the template piece's template gives it, `template.getBoundingBox(placeSettings,
+    /// templatePosition)`: from where it's placed, turned and mirrored about its pivot.
+    fn template_box(mut self, t: TemplatePiece) -> Bounds?
+    /// The start as `loadStaticStart` takes it on once its pieces are loaded: an ocean monument's
+    /// made again from its first, `regeneratePiecesAfterLoad`.
+    fn loaded(mut self, start: mut Start)
+}
+
+/// Loads that read nothing and keep each box a piece saved, as a probe, which has no templates
+/// or pools, reads them.
+pub struct KeptBoxes {}
+
+impl PieceLoads for KeptBoxes {
+    fn read_element(mut self, element: Tag, logs: mut List<Entry>) ! String {
+        _ = element
+        _ = logs
+    }
+
+    fn jigsaw_box(mut self, j: JigsawPiece) -> Bounds? ! String {
+        _ = j
+        return none
+    }
+
+    fn template_box(mut self, t: TemplatePiece) -> Bounds? {
+        _ = t
+        return none
+    }
+
+    fn loaded(mut self, start: mut Start) {
+        _ = start
+    }
+}
+
 /// `StructureStart.loadStaticStart` of a start as a chunk's `structures.starts` saves it
 /// (CAL-271): none where it's `INVALID`; its structure, chunk, references and pieces, each as
 /// its type reads it, `StructurePieceType.load`, read as vanilla reads them (CAL-1161): what isn't
@@ -431,8 +480,12 @@ pub const SAVED_TEMPLATE: usize = 4294967295usize
 /// pieces none where they aren't a list, `getListOrEmpty`, and as `PiecesContainer.load` reads
 /// them, each in turn: its type by its ID, `piece_kind`, one of a type there isn't left out,
 /// `Unknown structure piece id`, and one whose load throws left out, `Exception loading structure
-/// piece with id`, after what reading its fields logged (CAL-1198); each line in `logs`.
-pub fn start_of_tag(t: Tag, logs: mut List<Entry>) -> Start? {
+/// piece with id`, after what reading its fields logged (CAL-1198); each line in `logs`. Its
+/// jigsaw and template pieces' boxes are those `loads` gives, and it's taken on as `loads` takes
+/// it (CAL-1213). Also none where a piece's ID, lower-cased, isn't an identifier, which
+/// `Identifier.parse` throws out of `PiecesContainer.load`, so the start fails, logged with the
+/// exception (CAL-1164).
+pub fn start_of_tag<L: PieceLoads>(t: Tag, loads: mut L, logs: mut List<Entry>) -> Start? {
     let m = match t {
         Tag.Compound(c) => c.copy(),
         _ => JavaHashMap<String, Tag>(),
@@ -441,6 +494,7 @@ pub fn start_of_tag(t: Tag, logs: mut List<Entry>) -> Start? {
     if id == "INVALID" {
         return none
     }
+    let types = builtin_entries(STRUCTURE_PIECE_REGISTRY)
     var pieces = List<Piece>()
     if let children = m.find("Children") {
         if let Tag.List(items) = children {
@@ -450,71 +504,93 @@ pub fn start_of_tag(t: Tag, logs: mut List<Entry>) -> Start? {
                 if let Tag.Compound(_) = item {
                     piece_tag = item.copy()
                 }
-                let kind = piece_kind(piece_tag)
-                if not known_piece(kind.copy()) {
+                let kind = match piece_kind(piece_tag) {
+                    ok(k) => k,
+                    err(e) => {
+                        logs.push(Entry.error("Failed Start with id {id}").with_thrown("net.minecraft.IdentifierException: {e}"))
+                        return none
+                    },
+                }
+                if not known_piece(types, kind) {
                     logs.push(Entry.error("Unknown structure piece id: {kind}"))
                     continue
                 }
-                match piece_of_tag(piece_tag, mut logs) {
+                match piece_of_tag(piece_tag, kind.copy(), mut loads, mut logs) {
                     ok(p) => pieces.push(p),
                     err(_) => logs.push(Entry.error("Exception loading structure piece with id {kind}")),
                 }
             }
         }
     }
-    return some(Start { id: id, chunk_x: int_in(m, "ChunkX"), chunk_z: int_in(m, "ChunkZ"), references: int_in(m, "references"), pieces: pieces })
+    var start = Start { id: id, chunk_x: int_in(m, "ChunkX"), chunk_z: int_in(m, "ChunkZ"), references: int_in(m, "references"), pieces: pieces }
+    loads.loaded(mut start)
+    return some(start)
 }
 
-// Whether `kind` is a structure piece type, `BuiltInRegistries.STRUCTURE_PIECE` (CAL-1161).
-fn known_piece(kind: String) -> bool {
-    for t in piece_types() {
-        if kind == "minecraft:{t}" {
-            return true
-        }
+/// The start `start` of the structure `named`, its `id` read as one there is, as `loadStaticStart`
+/// loads it with `loads` and `createTag` saves it again in the chunk at `pos` (CAL-1164,
+/// CAL-1213): its pieces as each type saves itself, those left out gone, its `ChunkX` and `ChunkZ`
+/// the chunk's that holds it; `INVALID` alone where no piece is left; none where it failed, as
+/// `start_of_tag` logs it.
+pub fn reloaded_start<L: PieceLoads>(named: String, start: Tag, pos: ChunkPos, loads: mut L, lines: mut List<Entry>) -> Tag? {
+    let read = start_of_tag(start, mut loads, mut lines) else return none
+    if read.pieces.is_empty() {
+        var invalid = JavaHashMap<String, Tag>()
+        invalid.insert("id", Tag.Str(String("INVALID")))
+        return some(Tag.Compound(invalid))
     }
-    return false
+    var s = read
+    s.id = named.copy()
+    s.chunk_x = pos.x
+    s.chunk_z = pos.z
+    return some(s.tag())
 }
 
-// The structure piece types by their paths, as `StructurePieceType` registers them, lower-cased
-// (CAL-1161).
-fn piece_types() -> List<str> {
-    return [
-        "mscorridor", "mscrossing", "msroom", "msstairs", "nebcr", "nebef", "nebs", "neccs", "nectb", "nece", "nescsc", "nesclt", "nesc", "nescrt", "necsr", "nemt", "nerc", "nesr", "nestart",
-        "shcc", "shfc", "shlt", "shli", "shpr", "shph", "shrt", "shrc", "shsd", "shstart", "shs", "shssd", "tejp", "orp", "iglu", "rupo", "tesh", "tedp",
-        "omb", "omcr", "omdxr", "omdxyr", "omdyr", "omdyzr", "omdzr", "omentry", "ompenthouse", "omsimple", "omsimplet", "omwr", "ecp", "wmp", "btp", "shipwreck", "nefos", "jigsaw",
-    ]
+/// The ID of `worldgen/structure_piece` among `builtin_names`.
+const STRUCTURE_PIECE_REGISTRY: usize = 43
+
+// Whether `kind` is a structure piece type, `BuiltInRegistries.STRUCTURE_PIECE`, of `types`, its
+// entries by their paths (CAL-1161, CAL-1164).
+fn known_piece(types: List<String>, kind: String) -> bool {
+    let prefix = "minecraft:"
+    if not kind.starts_with(prefix) {
+        return false
+    }
+    return types.contains(kind[prefix.len()..])
 }
 
-// A piece's type as `PiecesContainer.load` finds it: its `id` lower-cased, `minecraft` where it
-// names no namespace, and an old jigsaw's renamed, `RENAMES` (CAL-1161, CAL-1198).
-fn piece_kind(t: Tag) -> String {
+// A piece's type as `PiecesContainer.load` finds it: its `id` lower-cased, `Identifier.parse`, so
+// `minecraft` where it names no namespace, and an old jigsaw's renamed, `RENAMES` (CAL-1161,
+// CAL-1198); or what `parse` throws where it isn't an identifier (CAL-1164).
+fn piece_kind(t: Tag) -> String ! String {
     var read = String()
     if let Tag.Compound(m) = t {
         read = (text_in(m, "id") ?? String()).to_lower_root()
     }
-    let kind = if read.contains(":") { read.copy() } else { "minecraft:{read}" }
+    let kind = (try Identifier.parse(read)).to_string()
     if kind == "minecraft:nvi" or kind == "minecraft:pcp" or kind == "minecraft:bastionremnant" or kind == "minecraft:runtime" {
         return String("minecraft:jigsaw")
     }
     return kind
 }
 
-/// A piece as `StructurePiece`'s loading constructor and its type's read it: its box,
-/// `read("BB", BoundingBox.CODEC).orElseThrow()`, a list of six numbers, an inverted one put in
+/// A piece of the type `kind` as `StructurePiece`'s loading constructor and its type's read it:
+/// its box, `read("BB", BoundingBox.CODEC).orElseThrow()`, six numbers, an inverted one put in
 /// order with vanilla's error; its orientation, `O`, -1 for none and else `from2DDataValue`; its
 /// depth; and what its kind adds, each enum its loader reads with `orElseThrow` thrown on where
-/// it's missing or doesn't read (CAL-1198).
-fn piece_of_tag(t: Tag, logs: mut List<Entry>) -> Piece ! String {
+/// it's missing or doesn't read (CAL-1198). A jigsaw piece's box is the one its element gives
+/// it, and a template piece's the one its template gives it, facing north, with what reading the
+/// element or making the template's name throws, as `loads` has them (CAL-1213).
+fn piece_of_tag<L: PieceLoads>(t: Tag, kind: String, loads: mut L, logs: mut List<Entry>) -> Piece ! String {
     let Tag.Compound(m) = t else fail "a piece isn't a compound"
-    let kind = piece_kind(t)
-    let bb = try box_in(m, mut logs)
+    var bb = try box_in(m, mut logs)
     let o = int_in(m, "O")
     var orientation = -1
     if o != -1 {
         let by_2d: List<i32> = [SOUTH, WEST, NORTH, EAST]
         orientation = by_2d[usize.wrap((o % 4).abs())]
     }
-    if kind.starts_with("minecraft:sh") {
+    if stronghold_kind(kind) {
         // `StrongholdPiece`'s `EntryDoor`, `SmallDoorType.LEGACY_CODEC`.
         _ = try enum_in(m, "EntryDoor", ["OPENING", "WOOD_DOOR", "GRATES", "IRON_DOOR"], "No value with id: ", mut logs)
     }
@@ -529,7 +605,11 @@ fn piece_of_tag(t: Tag, logs: mut List<Entry>) -> Piece ! String {
         }
         data = PieceData.Scattered { width: int_in(m, "Width"), height: int_in(m, "Height"), depth: int_in(m, "Depth"), hpos: int_in(m, "HPos"), flags: flags }
     } else if kind == "minecraft:jigsaw" {
-        data = PieceData.Jigsaw(try jigsaw_of_tag(m, mut logs))
+        let j = try jigsaw_of_tag(m, mut loads, mut logs)
+        if let b = try loads.jigsaw_box(j) {
+            bb = b
+        }
+        data = PieceData.Jigsaw(j)
     } else if let tk = try template_kind_of(kind, m, mut logs) {
         let name = text_in(m, "Template") ?? String()
         // Each kind's settings: a mansion's `Mi` then `Rot`, a ruined portal's `Mirror` then
@@ -557,17 +637,104 @@ fn piece_of_tag(t: Tag, logs: mut List<Entry>) -> Piece ! String {
             pivot = (-1, 0, -1)
         }
         let (px, py, pz) = pivot
-        data = PieceData.Template(TemplatePiece { name: name, template: SAVED_TEMPLATE, x: int_in(m, "TPX"), y: int_in(m, "TPY"), z: int_in(m, "TPZ"), rotation: rotation, mirror: mirror, pivot_x: px, pivot_y: py, pivot_z: pz, kind: tk })
-    } else {
-        var fields = List<Field>()
-        for (k, v) in m {
-            if k != "id" and k != "BB" and k != "O" and k != "GD" {
-                fields.push(Field { name: k.copy(), value: v.copy() })
-            }
+        let tp = TemplatePiece { name: name, template: SAVED_TEMPLATE, x: int_in(m, "TPX"), y: int_in(m, "TPY"), z: int_in(m, "TPZ"), rotation: rotation, mirror: mirror, pivot_x: px, pivot_y: py, pivot_z: pz, kind: tk }
+        // `makeTemplateLocation`: `Identifier.parse` of the name, or `withDefaultNamespace` of a
+        // mansion's or an End city's in its folder, which throws where it isn't one (CAL-1213).
+        match Identifier.parse(template_id(tp)) {
+            ok(_) => {},
+            err(e) => fail "net.minecraft.IdentifierException: {e}",
         }
-        data = PieceData.Fields(fields)
+        if let b = loads.template_box(tp) {
+            bb = b
+        }
+        // `TemplateStructurePiece` faces north, whatever it saved.
+        orientation = NORTH
+        data = PieceData.Template(tp)
+    } else {
+        data = PieceData.Fields(own_fields(kind, m, mut logs))
     }
     return Piece { kind: kind.copy(), bb: bb, orientation: orientation, gen_depth: int_in(m, "GD"), data: data }
+}
+
+// The fields a piece of the hand-built structures of the type `kind` saves, as its loading
+// constructor reads them from `m` and `addAdditionalSaveData` writes them again (CAL-1213), in
+// that order: a mineshaft piece's type, `MST`, `byId`, so one past 0 to 1 is 0; a crossing's
+// direction, `D`, `LEGACY_ID_CODEC_2D`, south where it's missing, and where it doesn't read too,
+// logged; a room's entrances, `BoundingBox.CODEC.listOf()`, those that read as boxes; a
+// stronghold piece's door, which reading it checked; and each type's own flags and numbers,
+// `getBooleanOr` and `getIntOr`, false and 0 where they're missing. What a type doesn't save is
+// gone, and an ocean monument's pieces, a buried treasure's and the Nether fortress's but for
+// those with a seed, a chest or a spawner save nothing of their own.
+fn own_fields(kind: String, m: JavaHashMap<String, Tag>, logs: mut List<Entry>) -> List<Field> {
+    var out = List<Field>()
+    if kind.starts_with("minecraft:ms") {
+        let mst = int_in(m, "MST")
+        out.push(Field { name: String("MST"), value: Tag.Int(if mst == 1 { 1 } else { 0 }) })
+    }
+    if stronghold_kind(kind) {
+        out.push(Field { name: String("EntryDoor"), value: Tag.Str(text_in(m, "EntryDoor") ?? String("OPENING")) })
+    }
+    var flags = List<str>()
+    var ints = List<str>()
+    if kind == "minecraft:mscorridor" {
+        flags = ["hr", "sc", "hps"]
+        ints = ["Num"]
+    } else if kind == "minecraft:mscrossing" {
+        flags = ["tf"]
+    } else if kind == "minecraft:nebef" {
+        ints = ["Seed"]
+    } else if kind == "minecraft:nesclt" or kind == "minecraft:nescrt" or kind == "minecraft:shcc" {
+        flags = ["Chest"]
+    } else if kind == "minecraft:nemt" or kind == "minecraft:shpr" {
+        flags = ["Mob"]
+    } else if kind == "minecraft:shfc" {
+        ints = ["Steps"]
+    } else if kind == "minecraft:sh5c" {
+        flags = ["leftLow", "leftHigh", "rightLow", "rightHigh"]
+    } else if kind == "minecraft:shli" {
+        flags = ["Tall"]
+    } else if kind == "minecraft:shrc" {
+        ints = ["Type"]
+    } else if kind == "minecraft:shsd" or kind == "minecraft:shstart" {
+        flags = ["Source"]
+    } else if kind == "minecraft:shs" {
+        flags = ["Left", "Right"]
+    }
+    for name in flags {
+        out.push(Field { name: String(name), value: flag(bool_in(m, name)) })
+    }
+    for name in ints {
+        out.push(Field { name: String(name), value: Tag.Int(int_in(m, name)) })
+    }
+    if kind == "minecraft:mscrossing" {
+        // `Codec.BYTE`, then `from2DDataValue`, saved as its 2D value.
+        var d = 0
+        if let t = m.find("D") {
+            match t.byte_value() {
+                some(b) => d = (i32(b) % 4).abs(),
+                none => logs.push(Entry.error(field_error(String("D"), t.copy(), "Not a number: {t.to_logged()}"))),
+            }
+        }
+        out.push(Field { name: String("D"), value: Tag.Byte(i8.wrap(d)) })
+    }
+    if kind == "minecraft:msroom" {
+        var boxes = List<Tag>()
+        if let t = m.find("Entrances") {
+            match t {
+                Tag.List(items) => {
+                    for item in items {
+                        var ignored: String? = none
+                        if let ints_read = item.fixed_ints(6, mut ignored) {
+                            boxes.push(box_tag(logged_box(ints_read, mut logs)))
+                        }
+                    }
+                },
+                _ => logs.push(Entry.error(field_error(String("Entrances"), t.copy(), "Not a list: {t.to_logged()}"))),
+            }
+        }
+        out.push(Field { name: String("Entrances"), value: Tag.List(boxes) })
+    }
+    return out
 }
 
 // What a template piece of the kind reads of its own, or none where the kind isn't a template
@@ -607,10 +774,19 @@ fn template_kind_of(kind: String, m: JavaHashMap<String, Tag>, logs: mut List<En
 
 // `PoolElementStructurePiece`'s loading constructor: where it's placed from, the ground's height,
 // its element, turned, its junctions and its liquid settings; its pool none, to be taken in by
-// the worker that places it, and whether it's rigid by the element's projection. Its `rotation`,
-// `LEGACY_CODEC` and `orElseThrow`, thrown on where it's missing or doesn't read (CAL-1198).
-fn jigsaw_of_tag(m: JavaHashMap<String, Tag>, logs: mut List<Entry>) -> JigsawPiece ! String {
-    let element = m.find("pool_element") else fail "a jigsaw piece has no element"
+// the worker that places it, and whether it's rigid by the element's projection. Its element
+// read as `loads` reads it, thrown on where there's none or it doesn't read (CAL-1213), then its
+// `rotation`, `LEGACY_CODEC` and `orElseThrow`, thrown on where it's missing or doesn't read
+// (CAL-1198); its `liquid_settings`, `LiquidSettings.CODEC`, the default where it's missing, and
+// where it doesn't read too, logged (CAL-1213).
+fn jigsaw_of_tag<L: PieceLoads>(m: JavaHashMap<String, Tag>, loads: mut L, logs: mut List<Entry>) -> JigsawPiece ! String {
+    let invalid = "java.lang.IllegalStateException: Invalid pool element found"
+    let element = m.find("pool_element") else fail String(invalid)
+    match loads.read_element(element.copy(), mut logs) {
+        ok => {},
+        err(_) => fail String(invalid),
+    }
+    let rotation = try enum_in(m, "rotation", rotation_names(), "No value with id: ", mut logs)
     var rigid = false
     if let Tag.Compound(em) = element {
         rigid = (text_in(em, "projection") ?? String()) == "rigid"
@@ -624,8 +800,19 @@ fn jigsaw_of_tag(m: JavaHashMap<String, Tag>, logs: mut List<Entry>) -> JigsawPi
             }
         }
     }
-    let ignore = (text_in(m, "liquid_settings") ?? String()) == "ignore_waterlogging"
-    let rotation = try enum_in(m, "rotation", rotation_names(), "No value with id: ", mut logs)
+    var ignore = false
+    if let t = m.find("liquid_settings") {
+        match t {
+            Tag.Str(s) => {
+                if s == "ignore_waterlogging" {
+                    ignore = true
+                } else if s != "apply_waterlogging" {
+                    logs.push(Entry.error(field_error(String("liquid_settings"), t.copy(), "Unknown element name:{s}")))
+                }
+            },
+            _ => logs.push(Entry.error(field_error(String("liquid_settings"), t.copy(), String("Not a string")))),
+        }
+    }
     return JigsawPiece { x: int_in(m, "PosX"), y: int_in(m, "PosY"), z: int_in(m, "PosZ"), ground: int_in(m, "ground_level_delta"), element: element.copy(), rotation: rotation, junctions: junctions, ignore_waterlogging: ignore, pool: SAVED_POOL, index: SAVED_POOL, pool_id: String(), rigid: rigid }
 }
 
@@ -688,23 +875,192 @@ fn enum_in(m: JavaHashMap<String, Tag>, key: str, names: List<str>, unknown: str
 }
 
 // A piece's `BB` as `read("BB", BoundingBox.CODEC).orElseThrow()` reads it (CAL-1198): six
-// numbers, `INT_STREAM`, an int array or a list of them; one that isn't there throws, and one that
-// isn't six numbers logs `Failed to read field` and throws. An inverted box is put in order, its
-// corners' least and greatest, with `Invalid bounding box data`, as `new BoundingBox` has it.
+// numbers, `Codec.INT_STREAM` and `Util.fixedSize`, an int, byte or long array or a list of them;
+// one that isn't there throws; one that isn't numbers, or fewer than six, logs `Failed to read
+// field` and throws; more than six are the first six, the partial result, logged too (CAL-1183).
+// An inverted box is put in order, its corners' least and greatest, with `Invalid bounding box
+// data`, as `new BoundingBox` has it, before the codec's error is logged.
 fn box_in(m: JavaHashMap<String, Tag>, logs: mut List<Entry>) -> Bounds ! String {
     let t = m.find("BB") else fail String("java.util.NoSuchElementException: No value present")
-    let ints = t.int_stream() else {
-        logs.push(Entry.error(field_error(String("BB"), t.copy(), "Not a list: {t.to_snbt()}")))
-        fail String("java.util.NoSuchElementException: No value present")
+    var error: String? = none
+    let read = t.fixed_ints(6, mut error)
+    var out: Bounds? = none
+    if let ints = read {
+        out = some(logged_box(ints, mut logs))
     }
-    if ints.len() != 6 {
-        logs.push(Entry.error(field_error(String("BB"), t.copy(), "Input is not a list of 6 elements")))
-        fail String("java.util.NoSuchElementException: No value present")
+    if let e = error {
+        logs.push(Entry.error(field_error(String("BB"), t.copy(), e)))
     }
+    let b = out else fail String("java.util.NoSuchElementException: No value present")
+    return b
+}
+
+/// `new BoundingBox(minX, minY, minZ, maxX, maxY, maxZ)` of the six ints: an inverted one put in
+/// order, its corners' least and greatest, with `Invalid bounding box data` in `logs`.
+pub fn logged_box(ints: List<i32>, logs: mut List<Entry>) -> Bounds {
     let b = Bounds { min_x: ints[0], min_y: ints[1], min_z: ints[2], max_x: ints[3], max_y: ints[4], max_z: ints[5] }
     if b.max_x < b.min_x or b.max_y < b.min_y or b.max_z < b.min_z {
         logs.push(Entry.error("Invalid bounding box data, inverted bounds for: BoundingBox\{minX={b.min_x}, minY={b.min_y}, minZ={b.min_z}, maxX={b.max_x}, maxY={b.max_y}, maxZ={b.max_z}\}"))
         return Bounds { min_x: b.min_x.min(b.max_x), min_y: b.min_y.min(b.max_y), min_z: b.min_z.min(b.max_z), max_x: b.min_x.max(b.max_x), max_y: b.min_y.max(b.max_y), max_z: b.min_z.max(b.max_z) }
     }
     return b
+}
+
+/// A chunk's saved `structures` as vanilla's `read` takes them into the chunk at `pos` and
+/// `packStructureData` saves them again (CAL-1149), what that logs added to `lines`:
+/// - each start, `unpackStructureStart`, by a structure there is, else logged, "Unknown structure
+///   start"; an `INVALID` one saved as `INVALID` alone; one whose `id` isn't a structure there is,
+///   `loadStaticStart`, logged, "Unknown stucture id", with the `id` as it was saved; and each other
+///   loaded with `loads` and saved again, `reloaded_start` (CAL-1164, CAL-1213): its pieces as each
+///   type loads and saves itself, those left out gone, `INVALID` alone where none's left, left out
+///   where it failed, and its `ChunkX` and `ChunkZ` those of the chunk that holds it, which a chunk
+///   saved at another position changes;
+/// - each structure's references, `unpackStructureReferences`, by a structure there is, else
+///   logged, "Found reference to unknown structure"; a long array, else left out; each chunk more
+///   than 8 from this one logged and left out, "Found invalid structure reference"; and the rest
+///   as a `LongOpenHashSet` of them gives them, left out where there are none.
+/// Fails with what `Identifier.parse` throws where a start's `id` isn't an identifier, which
+/// `loadStaticStart` throws out of `read`, so the chunk fails to load (CAL-1164). Without the
+/// world's structures, as in a probe, none is taken for unknown.
+pub fn read_structures<L: PieceLoads>(format: ChunkFormat, structures: Tag, pos: ChunkPos, loads: mut L, lines: mut List<Entry>) -> Tag ! String {
+    var starts = JavaHashMap<String, Tag>()
+    var references = JavaHashMap<String, Tag>()
+    let at = "[{pos.x}, {pos.z}]"
+    if let Tag.Compound(m) = structures {
+        if m.contains("starts") {
+            if let Tag.Compound(saved) = m["starts"] {
+                for (key, start) in saved {
+                    let named = structure_named(format, key) else {
+                        lines.push(Entry.error("Unknown structure start: {shown_id(key)}"))
+                        continue
+                    }
+                    if let kept = try start_read(format, start, pos, mut loads, mut lines) {
+                        starts.insert(named, kept)
+                    }
+                }
+            }
+        }
+        if m.contains("References") {
+            if let Tag.Compound(saved) = m["References"] {
+                for (key, refs) in saved {
+                    let named = structure_named(format, key) else {
+                        lines.push(Entry.warn("Found reference to unknown structure '{shown_id(key)}' in chunk {at}, discarding"))
+                        continue
+                    }
+                    let Tag.LongArray(chunks) = refs else continue
+                    var near = List<i64>()
+                    for c in chunks {
+                        let x = i32.wrap(c)
+                        let z = i32.wrap(c >>> 32)
+                        // `Mth.chessboardDistance` in ints, whose differences wrap.
+                        let far = java_abs(i32.wrap(i64(pos.x) - i64(x))).max(java_abs(i32.wrap(i64(pos.z) - i64(z))))
+                        if far > 8 {
+                            lines.push(Entry.warn("Found invalid structure reference [ {named} @ [{x}, {z}] ] for chunk {at}."))
+                            continue
+                        }
+                        near.push(c)
+                    }
+                    let set = LongOpenHashSet.of(near)
+                    if set.len() > 0 {
+                        references.insert(named, Tag.LongArray(set.values()))
+                    }
+                }
+            }
+        }
+    }
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("starts"), Tag.Compound(starts))
+    out.insert(String("References"), Tag.Compound(references))
+    return Tag.Compound(out)
+}
+
+/// Whether every saved start of a chunk's `structures` that vanilla's `read` loads, one under a
+/// structure there is that isn't `INVALID`, has an `id` that's an identifier, as
+/// `loadStaticStart`'s `Identifier.parse` needs; where one hasn't, the chunk fails to load, as
+/// `read_structures` fails (CAL-1164).
+pub fn start_ids_read(format: ChunkFormat, structures: Tag) -> bool {
+    let Tag.Compound(m) = structures else return true
+    let starts = m.find("starts") else return true
+    let Tag.Compound(saved) = starts else return true
+    for (key, start) in saved {
+        if structure_named(format, key) == none {
+            continue
+        }
+        let id = start_id(start)
+        if id == "INVALID" {
+            continue
+        }
+        if let err(_) = Identifier.parse(id) {
+            return false
+        }
+    }
+    return true
+}
+
+// The structure `key` names, as `Identifier.tryParse` reads it and the world's structures have
+// it, written in full, `getKey`; none where it isn't one. Without the world's structures, `key`.
+fn structure_named(format: ChunkFormat, key: String) -> String? {
+    let names = format.structures else return some(key.copy())
+    let id = match names.parse(key.copy()) {
+        ok(i) => i,
+        err(_) => return none,
+    }
+    return some(names.name(id))
+}
+
+// `key` as vanilla logs the `Identifier` `tryParse` reads of it: in full, or `null` where it
+// isn't one.
+fn shown_id(key: String) -> String {
+    return match Identifier.parse(key.copy()) {
+        ok(i) => i.to_string(),
+        err(_) => String("null"),
+    }
+}
+
+// A start's `id`, `getStringOr("id", "")` of the compound `getCompoundOrEmpty` gives.
+fn start_id(start: Tag) -> String {
+    if let Tag.Compound(m) = start {
+        if let t = m.find("id") {
+            if let Tag.Str(s) = t {
+                return s.copy()
+            }
+        }
+    }
+    return String()
+}
+
+// A start, `start`, as `loadStaticStart` reads it with `loads` and `createTag` saves it again in
+// the chunk at `pos`: `INVALID` alone where it's `INVALID`; none, logged, where its `id` isn't a
+// structure there is; else as `reloaded_start` has it. Fails where its `id` isn't an identifier,
+// as `Identifier.parse` throws (CAL-1164).
+fn start_read<L: PieceLoads>(format: ChunkFormat, start: Tag, pos: ChunkPos, loads: mut L, lines: mut List<Entry>) -> Tag? ! String {
+    let id = start_id(start)
+    if id == "INVALID" {
+        var invalid = JavaHashMap<String, Tag>()
+        invalid.insert("id", Tag.Str(String("INVALID")))
+        return some(Tag.Compound(invalid))
+    }
+    match Identifier.parse(id.copy()) {
+        ok(_) => {},
+        err(e) => fail "net.minecraft.IdentifierException: {e}",
+    }
+    let named = structure_named(format, id.copy()) else {
+        lines.push(Entry.error("Unknown stucture id: {id}"))
+        return none
+    }
+    return reloaded_start(named, start, pos, mut loads, mut lines)
+}
+
+// `Math.abs` of an int: itself where it's the least, which has no positive.
+fn java_abs(v: i32) -> i32 {
+    if v >= 0 or v == i32.MIN {
+        return v
+    }
+    return -v
+}
+
+// Whether `kind` is a stronghold piece's type, a `StrongholdPiece` with its `EntryDoor`: one
+// whose path starts `sh` but the shipwreck's (CAL-1164).
+fn stronghold_kind(kind: String) -> bool {
+    return kind.starts_with("minecraft:sh") and kind != "minecraft:shipwreck"
 }
