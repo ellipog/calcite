@@ -25077,7 +25077,17 @@ impl Network {
                 } else if con.player.shoulder_right == none {
                     con.player.shoulder_right = some(saved.copy())
                 } else {
-                    self.levels[d].unimplemented(String("A parrot sat on a shoulder another took first this tick"))
+                    // Both taken, as another took one first: `setEntityOnShoulder` gives false,
+                    // the player's shoulders and time as they were, and the parrot stays where it
+                    // is, not discarded (CAL-1330).
+                    self.connections[slot] = some(con)
+                    var kept = es
+                    if let lent = kept.list.lend_mob(id) {
+                        var parrot = lent
+                        parrot.living.body.removed = false
+                        kept.list.give_back_mob(parrot)
+                    }
+                    return kept
                 }
                 con.player.shoulder_since = self.world.game_time
                 show_shoulders(mut con)
@@ -37415,8 +37425,9 @@ impl Network {
     // The effect `e` of the thrown potion or cloud `s` on the mob `id` of the level `d`, lent out
     // of `es`, at the scale `scale` (D527, D529): instant health's heal, or instant damage's hurt,
     // `indirectMagic` by `s` caused by its owner, undead mobs the other way round,
-    // `isInvertedHealAndHarm`; another added as `lasting`, where it lasts. An enderman hurt so
-    // teleports, said missing.
+    // `isInvertedHealAndHarm`; another added as `lasting`, where it lasts. An enderman a thrown
+    // potion hurts dodges and teleports as its hurt has it, `Enderman.hurtServer`,
+    // `hurt_as_living`'s `dodge_due` (CAL-1330).
     fn splash_mob(mut self, es: own LevelEntities, d: usize, s: Doser, id: i32, e: ActiveEffect, scale: f64, lasting: own ActiveEffect?) -> LevelEntities {
         var all = es
         let lf = self.living_facts.take() else return all
@@ -43609,7 +43620,25 @@ impl Network {
             self.entity_ids += 1
             let id = self.entity_ids
             let seed = self.entity_seed(id)
-            if let b = Fireball.loaded(kind, id, seed, tag, mut lines) {
+            // A small or large fireball's stack read with `ItemStack.CODEC`, a fire charge where
+            // it's empty or unread, and one of it where it's read, `setItem`'s `copyWithCount(1)`
+            // (CAL-1330), as a thrown item's is.
+            var as_read = tag.copy()
+            if fireball_class(kind) and codecs_ready and as_read.contains("Item") {
+                var item: Tag? = none
+                if let codecs = self.items {
+                    if let stack = codecs.stack(as_read["Item"], true) {
+                        if count_of(stack.copy()) > 0 and stack_item(some(stack.copy())) != "minecraft:air" {
+                            item = with_count(stack, 1)
+                        }
+                    }
+                }
+                match item {
+                    some(one) => as_read.insert(String("Item"), one),
+                    none => _ = as_read.remove("Item"),
+                }
+            }
+            if let b = Fireball.loaded(kind, id, seed, as_read, mut lines) {
                 return some(ReadEntity.Fireball(b))
             }
             return none
@@ -101430,9 +101459,10 @@ fn saved_game_type(data: JavaHashMap<String, Tag>, key: str) -> GameType? {
 }
 
 // The player's abilities as `Abilities.Packed.CODEC` reads them from their data: each field's
-// default where it's missing, and all of them where one can't be read, as a codec that fails
-// leaves them.
-fn saved_abilities(data: JavaHashMap<String, Tag>) -> Abilities {
+// default where it's missing or can't be read, the rest as they read, `TagValueInput.read`
+// taking the record's partial value (CAL-1330); all of them where the abilities aren't a
+// compound.
+pub fn saved_abilities(data: JavaHashMap<String, Tag>) -> Abilities {
     var a = Abilities()
     if not data.contains("abilities") {
         return a
@@ -101444,8 +101474,7 @@ fn saved_abilities(data: JavaHashMap<String, Tag>) -> Abilities {
     for (key, default) in [("invulnerable", false), ("flying", false), ("mayfly", false), ("instabuild", false), ("mayBuild", true)] {
         var v = default
         if fields.contains(key) {
-            let b = fields[key].number_bool() else return Abilities()
-            v = b
+            v = fields[key].number_bool() ?? default
         }
         if key == "invulnerable" {
             a.invulnerable = v
@@ -101460,12 +101489,10 @@ fn saved_abilities(data: JavaHashMap<String, Tag>) -> Abilities {
         }
     }
     if fields.contains("flySpeed") {
-        let speed = fields["flySpeed"].number_float() else return Abilities()
-        a.flying_speed = speed
+        a.flying_speed = fields["flySpeed"].number_float() ?? a.flying_speed
     }
     if fields.contains("walkSpeed") {
-        let speed = fields["walkSpeed"].number_float() else return Abilities()
-        a.walking_speed = speed
+        a.walking_speed = fields["walkSpeed"].number_float() ?? a.walking_speed
     }
     return a
 }
@@ -101750,14 +101777,15 @@ fn using_item(con: Connection) -> bool {
 // The effect `e` a splash adds at the scale `scale` and the stack's `duration_scale`, as
 // `ThrownSplashPotion.onHitAsPotion` makes it (D527): `mapDuration` of it, for ever or none as it
 // is, else its ticks times both, half up, `(int)`; at its amplifier, ambience and particles, its
-// icon shown where its particles are; none where it'd end within 20 ticks, `endsWithin`.
+// icon shown where its particles are; none where it'd end within 20 ticks, `endsWithin`, 20 itself
+// among them, `<=` (CAL-1330).
 fn splashed_duration(e: ActiveEffect, scale: f64, duration_scale: f32) -> ActiveEffect? {
     var now = e.now
     if now.duration != -1 and now.duration != 0 {
         now.duration = i32.saturate(scale * f64(now.duration) * f64(duration_scale) + 0.5)
     }
     now.show_icon = now.visible
-    if now.duration != -1 and now.duration < 20 {
+    if now.duration != -1 and now.duration <= 20 {
         return none
     }
     return some(ActiveEffect { id: e.id, now: now })
