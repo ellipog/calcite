@@ -111,6 +111,7 @@ public final class Agent {
     private static final String IO = "net/minecraft/world/level/chunk/storage/IOWorker";
     private static final String TRACING = "net/minecraft/TracingExecutor";
     private static final String CRITERION = "net/minecraft/advancements/CriterionProgress";
+    private static final String LOOP = "net/minecraft/util/thread/BlockableEventLoop";
 
     private Agent() {
     }
@@ -194,7 +195,7 @@ public final class Agent {
                     && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name) && !REGION.equals(name)
                     && !SERVER.equals(name) && !COMMON.equals(name) && !GAME.equals(name) && !LIGHT.equals(name)
                     && !STEPS.equals(name) && !PROTO.equals(name) && !ATTRIBUTES.equals(name) && !IO.equals(name)
-                    && !TRACING.equals(name) && !CRITERION.equals(name)) {
+                    && !TRACING.equals(name) && !CRITERION.equals(name) && !LOOP.equals(name)) {
                 return null;
             }
             try {
@@ -215,6 +216,7 @@ public final class Agent {
                         : ATTRIBUTES.equals(name) ? attributes(cf, bytes) : IO.equals(name) ? io(cf, bytes)
                         : TRACING.equals(name) ? tracing(cf, bytes)
                         : CRITERION.equals(name) ? criterion(cf, bytes)
+                        : LOOP.equals(name) ? loop(cf, bytes)
                         : legacy(cf, bytes);
             } catch (Throwable t) {
                 // A transformer's exception is swallowed by the JVM, and the class loads unchanged,
@@ -1054,9 +1056,21 @@ public final class Agent {
         long cap = capped ? SETTLE_CAPPED_NANOS : SETTLE_CAP_NANOS;
         while (true) {
             boolean ran = (boolean) poll.invoke(server);
-            String left = ran ? "" : busy(levels, from);
+            String left = ran ? "" : busy(levels, from, true);
             if (left == null) {
+                // The full steps held till now are queued in Calcite's order, and what they set
+                // going settles in turn (CAL-1313).
+                if (Fulls.release()) {
+                    continue;
+                }
                 return;
+            }
+            // And so are they where all but the player ticket throttler has settled, as its tasks
+            // wait for their chunks to tick their entities, which waits for the chunks about them
+            // to be full: a player's arrival comes in its waves, each made full in that order.
+            if (!ran && Fulls.holding() && busy(levels, from, false) == null) {
+                Fulls.release();
+                continue;
             }
             if (System.nanoTime() - start >= cap) {
                 if (!capped) {
@@ -1064,6 +1078,8 @@ public final class Agent {
                     System.err.println("agent: the levels' chunk work didn't settle in " + cap / 1_000_000L + " ms, " + left
                             + " still busy; from now on the server waits " + SETTLE_CAPPED_NANOS / 1_000_000L + " ms for it at most");
                 }
+                // Nor is any full step held past it.
+                Fulls.release();
                 return;
             }
             if (!ran) {
@@ -1072,8 +1088,9 @@ public final class Agent {
         }
     }
 
-    // What chunk work any of the levels has left, as settle waits for it, or null where none (CAL-541).
-    private static String busy(java.util.List<Object> levels, ClassLoader from) throws ReflectiveOperationException {
+    // What chunk work any of the levels has left, as settle waits for it, or null where none (CAL-541);
+    // the player ticket throttler's only `withThrottler` (CAL-1313).
+    private static String busy(java.util.List<Object> levels, ClassLoader from, boolean withThrottler) throws ReflectiveOperationException {
         Class<?> levelClass = Class.forName("net.minecraft.server.level.ServerLevel", false, from);
         Class<?> sourceClass = Class.forName("net.minecraft.server.level.ServerChunkCache", false, from);
         Class<?> chunkMapClass = Class.forName("net.minecraft.server.level.ChunkMap", false, from);
@@ -1099,8 +1116,8 @@ public final class Agent {
             // The player ticket throttler hands its tasks to the main thread, not a consecutive
             // executor of its own, so only its dispatcher's looked at.
             Object throttler = Lights.field(distanceClass, "ticketDispatcher").get(Lights.field(chunkMapClass, "distanceManager").get(map));
-            if ((boolean) dispatcherClass.getMethod("hasWork").invoke(throttler)
-                    || Lights.executing(Lights.field(dispatcherClass, "dispatcher").get(throttler))) {
+            if (withThrottler && ((boolean) dispatcherClass.getMethod("hasWork").invoke(throttler)
+                    || Lights.executing(Lights.field(dispatcherClass, "dispatcher").get(throttler)))) {
                 return "the player ticket throttler";
             }
             Object main = Lights.field(sourceClass, "mainThreadProcessor").get(source);
@@ -1319,11 +1336,31 @@ public final class Agent {
                 decorates[0]++;
             }
         };
+        // full runs its step with Fulls.gate's executor, which holds it till the levels' chunk work
+        // has settled, so the chunks made full between two ticks are, and their generation's
+        // entities numbered, in Calcite's order, not as vanilla's workers finished them (CAL-1313).
+        ClassDesc context = ClassDesc.of("net.minecraft.world.level.chunk.status.WorldGenContext");
+        ClassDesc executor = ClassDesc.of("java.util.concurrent.Executor");
+        int[] gated = {0};
+        CodeTransform gate = (b, e) -> {
+            b.with(e);
+            if (e instanceof InvokeInstruction i && i.owner().asSymbol().equals(context) && i.name().equalsString("mainThreadExecutor")) {
+                b.aload(0);
+                b.aload(2);
+                b.aload(3);
+                b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Fulls"), "gate", MethodTypeDesc.of(executor, executor,
+                        ConstantDescs.CD_Object, ConstantDescs.CD_Object, ConstantDescs.CD_Object));
+                gated[0]++;
+            }
+        };
         ClassTransform both = (cb, ce) -> {
             if (ce instanceof MethodModel m && m.methodName().equalsString("initializeLight")) {
                 cb.transformMethod(m, MethodTransform.transformingCode(swap));
             } else if (ce instanceof MethodModel m && m.methodName().equalsString("generateFeatures")) {
                 cb.transformMethod(m, MethodTransform.transformingCode(decorate));
+            } else if (ce instanceof MethodModel m && m.methodName().equalsString("full") && m.flags().has(java.lang.reflect.AccessFlag.STATIC)
+                    && m.methodTypeSymbol().parameterCount() == 4) {
+                cb.transformMethod(m, MethodTransform.transformingCode(gate));
             } else {
                 cb.with(ce);
             }
@@ -1334,6 +1371,42 @@ public final class Agent {
         }
         if (decorates[0] != 1) {
             throw new IllegalStateException("ChunkStatusTasks.generateFeatures calls applyBiomeDecoration " + decorates[0] + " times, not once");
+        }
+        if (gated[0] != 1) {
+            throw new IllegalStateException("ChunkStatusTasks.full calls mainThreadExecutor " + gated[0] + " times, not once");
+        }
+        return out;
+    }
+
+    // BlockableEventLoop.managedBlock hands the loop to Fulls.blockingCounted after each change
+    // to its blockingCount, going in and coming out, both ways out of its finally, so no full step
+    // is held while the server's thread is blocked waiting, and those held are queued as it
+    // starts to (CAL-1313).
+    private static byte[] loop(ClassFile cf, byte[] bytes) {
+        ClassDesc owner = ClassDesc.ofInternalName(LOOP);
+        int[] counted = {0};
+        CodeTransform count = (b, e) -> {
+            b.with(e);
+            if (e instanceof FieldInstruction f && f.opcode() == Opcode.PUTFIELD && f.owner().asSymbol().equals(owner)
+                    && f.name().equalsString("blockingCount")) {
+                b.aload(0);
+                b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Fulls"), "blockingCounted",
+                        MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object));
+                counted[0]++;
+            }
+        };
+        ClassTransform each = (cb, ce) -> {
+            if (ce instanceof MethodModel m && m.methodName().equalsString("managedBlock")
+                    && m.methodType().equalsString("(Ljava/util/function/BooleanSupplier;)V")) {
+                cb.transformMethod(m, MethodTransform.transformingCode(count));
+            } else {
+                cb.with(ce);
+            }
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), each);
+        if (counted[0] != 3) {
+            throw new IllegalStateException("BlockableEventLoop.managedBlock sets blockingCount " + counted[0]
+                    + " times, not three: once going in and once on each way out of its finally");
         }
         return out;
     }
