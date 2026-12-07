@@ -300,8 +300,10 @@ pub enum Done {
     Closed(List<Entry>)
     /// What the generator found saved of the chunk the first time it looked, as the server
     /// records it for a replay's generator to find (CAL-114): what it read, or `none` where it
-    /// found it full, not yet written. A first look that found nothing isn't handed back.
-    Look(ChunkPos, Stored?)
+    /// found it full, not yet written. A first look that found nothing isn't handed back. With
+    /// what reading the starts it saved logged, which the server logs as it's handed the look, and
+    /// a replay's as it takes the look in (CAL-1262).
+    Look(ChunkPos, Stored?, List<Entry>)
     /// The `blending_data` the generator worked out for the old chunk, with its heights, which the
     /// server saves with the chunk where it holds it (CAL-502).
     Blended(ChunkPos, Blending)
@@ -3184,21 +3186,46 @@ impl GenOut {
                 }
             },
             GenIn.Peeked(x, z, saved, starts, read, old) => {
-                // A replay's generator finds what the first look did (CAL-114).
+                // A replay's generator finds what the first look did (CAL-114): what's saved of the
+                // chunk, or, one saved before its terrain, the starts it saved, which this one
+                // reads, and what the blender reads of it (CAL-1262).
+                var recorded = false
                 if s.record_looks and not s.looked.contains(chunk_key(x, z)) {
                     s.looked.insert(chunk_key(x, z), true)
-                    match saved {
-                        Saved.Nothing => {},
-                        _ => {
-                            self.done.send(Done.Look(ChunkPos { x: x, z: z }, read))
-                            self.waker.wake()
+                    recorded = match saved {
+                        Saved.Nothing => {
+                            let has_starts = match starts {
+                                some(_) => true,
+                                none => false,
+                            }
+                            let has_old = match old {
+                                some(_) => true,
+                                none => false,
+                            }
+                            has_starts or has_old
                         },
+                        _ => true,
                     }
                 }
+                // What reading the starts it saved logged goes with the look, where it's recorded,
+                // so the server logs it as it's handed the look and a replay's as it takes the look
+                // in, and not with whichever chunk's handed back next (CAL-1262).
+                var lines = List<Entry>()
                 if let g = s.sched.take() {
                     var sched = g
+                    let before = sched.problems.len()
                     sched.peeked_old(x, z, saved, starts, old)
+                    if recorded {
+                        for i in before..sched.problems.len() {
+                            lines.push(sched.problems[i].copy().on(gen_thread()))
+                        }
+                        sched.problems.truncate(before)
+                    }
                     s.sched = some(sched)
+                }
+                if recorded {
+                    self.done.send(Done.Look(ChunkPos { x: x, z: z }, read, lines))
+                    self.waker.wake()
                 }
             },
             GenIn.Presence(region, bits) => {
@@ -4288,7 +4315,7 @@ impl ChunkJobs {
                 Done.Withdrawn(_, _, _) => self.chunks_away -= 1,
                 Done.Spawn(_, _) => self.spawn_away -= 1,
                 Done.Closed(_) => self.closing_away -= 1,
-                Done.Look(_, _) => {},
+                Done.Look(_, _, _) => {},
                 Done.Decorated(_, _) => {},
                 Done.Redecorated(_, _) => {},
                 Done.Drained => {},
