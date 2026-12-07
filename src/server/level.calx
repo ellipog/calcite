@@ -164,6 +164,8 @@ import world.variants.{MobFacts}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium}
 import worldgen.facts.{BlockSet, FLOWING_LAVA, Facts, LAVA_FLUID, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, TemplatePlacement, setup_data}
+import worldgen.density.{data_json}
+import worldgen.features.{huge_mushroom_height}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, scan_known}
 import worldgen.region.{Placing, RegionChunk}
@@ -959,6 +961,9 @@ pub struct Level {
     // something places (CAL-372).
     place_gen: GenSetup? = none
     placer: Generator? = none
+    // Each huge mushroom feature's least height a mushroom's bone meal needs, by its ID, read once,
+    // -1 for none (CAL-1309).
+    mushroom_heights: Map<String, i32> = Map<String, i32>()
     // The server's one templates' service, which its own generator and placer ask too, and
     // how many reloads it's taken in (CAL-1000).
     templates_link: Sender<TemplateAsk>? = none
@@ -4340,6 +4345,12 @@ impl Level {
                 err(thrown) => self.report(thrown.message),
             }
         }
+        // A test instance block's `setChanged` sends it from air, `sendBlockUpdated(pos, AIR,
+        // state, 3)`, so the mobs whose paths go by it look for new ones, before it's sent again
+        // as it is (CAL-1309).
+        if kind == "minecraft:test_instance_block" {
+            self.block_updated_from_air(x, y, z)
+        }
         self.block_updated(x, y, z)
         return not same
     }
@@ -5596,7 +5607,8 @@ impl Level {
     /// `LayeredCauldronBlock.handleEntityOnFireInside` of the cauldron at `x`, `y`, `z` something
     /// burnt in (CAL-172): where it's a water or powder snow cauldron still, a powder snow one
     /// taken as water as full, then a level less, `lowerFillLevel`, none an empty cauldron, set and
-    /// updated. Its game event comes with what hears it.
+    /// updated, then its `BLOCK_CHANGE` of the state it's become, made by nothing, at its middle
+    /// (CAL-1309).
     pub fn lower_cauldron(mut self, x: i32, y: i32, z: i32) {
         let shared = self.env.copy() else return
         let Env { facts: f, .. } = shared.value
@@ -5631,6 +5643,10 @@ impl Level {
             }
         }
         _ = self.set_block_limited(x, y, z, new, 3, UPDATE_LIMIT)
+        match post(f, mut self, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(new)) {
+            ok => {},
+            err(thrown) => self.report(thrown.message),
+        }
     }
 
     /// Redstone ore at `x`, `y`, `z` stepped on, `RedStoneOreBlock.stepOn` (D431): where it's still
@@ -9625,23 +9641,24 @@ impl Level {
             self.keep_template(id, kept.copy())
             return some(kept)
         }
-        let void = f.block_named(String("minecraft:structure_void"))
-        return some(try self.save_box(f, id, (bx, by, bz), size, tag_on(m, "ignoreEntities"), author, void))
+        return some(try self.save_box(f, id, (bx, by, bz), size, tag_on(m, "ignoreEntities"), author, none))
     }
 
     /// `StructureBlockEntity.saveStructure` of the box from `low` of `size` as the template `id`
-    /// (CAL-415, CAL-376): each block in it but those of `skipped`, with its block entity's data,
-    /// then by `author`, and kept; its entities too unless `ignore_entities`.
+    /// (CAL-415, CAL-376): each block in it but structure voids and those of `skipped`, the
+    /// ignored blocks and `STRUCTURE_VOID` it adds to them (CAL-1309), with its block entity's
+    /// data, then by `author`, and kept; its entities too unless `ignore_entities`.
     pub fn save_box(mut self, f: Facts, id: String, low: (i32, i32, i32), size: (i32, i32, i32), ignore_entities: bool, author: String, skipped: u32?) -> Shared<Template> ! Thrown {
         let (bx, by, bz) = low
         let (sx, sy, sz) = size
-        let void = skipped
+        let void = f.block_named(String("minecraft:structure_void"))
         var blocks = List<(i32, i32, i32, u32, JavaHashMap<String, Tag>?)>()
         for py in by..by + sy {
             for pz in bz..bz + sz {
                 for px in bx..bx + sx {
                     let state = try self.state(f, px, py, pz)
-                    if void == some(f.block(state)) {
+                    let block = some(f.block(state))
+                    if void == block or skipped == block {
                         continue
                     }
                     var data: JavaHashMap<String, Tag>? = none
@@ -9912,7 +9929,7 @@ impl Level {
     pub fn reset_test_block(mut self, x: i32, y: i32, z: i32, mode: String) {
         self.test_triggered.remove(BlockPos { x: x, y: y, z: z }.pack())
         if mode == "start" {
-            self.set_block_entity_value(x, y, z, "powered", Tag.Byte(0i8))
+            self.keep_block_entity_value(x, y, z, "powered", Tag.Byte(0i8))
             if let block = self.test_block_id() {
                 self.update_neighbours(x, y, z, block)
             }
@@ -15122,7 +15139,7 @@ impl BlockLevel for Level {
 
     fn test_block_triggered(mut self, x: i32, y: i32, z: i32, mode: String) {
         if mode == "start" {
-            self.set_block_entity_value(x, y, z, "powered", Tag.Byte(1i8))
+            self.keep_block_entity_value(x, y, z, "powered", Tag.Byte(1i8))
             if let block = self.test_block_id() {
                 self.update_neighbours(x, y, z, block)
             }
@@ -15153,6 +15170,29 @@ impl BlockLevel for Level {
             self.lines.push(l.copy())
         }
         return placed
+    }
+
+    fn mushroom_height(mut self, id: String) -> i32? {
+        // Read once from the level's data, as its generator reads its features, and kept, as
+        // worldgen's registries aren't read again on `/reload`.
+        if let kept = self.mushroom_heights.get(id) {
+            return if kept < 0 { none } else { some(kept) }
+        }
+        let held = match self.gen.copy() {
+            some(g) => some(g),
+            none => self.place_gen.copy(),
+        }
+        let setup = held else return none
+        var lines = List<Entry>()
+        let height = match setup_data(setup, mut lines) {
+            ok(zip) => match data_json(zip, id.copy(), String("feature")) {
+                ok(j) => huge_mushroom_height(j),
+                err(_) => none,
+            },
+            err(_) => none,
+        }
+        self.mushroom_heights.insert(id.copy(), height ?? -1)
+        return height
     }
 
     fn grow_placed(mut self, id: String, x: i32, y: i32, z: i32) -> bool ! Thrown {
