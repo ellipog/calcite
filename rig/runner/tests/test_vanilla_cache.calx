@@ -1,16 +1,18 @@
 module rig.runner.tests.test_vanilla_cache
 
 // Tests for the cache of vanilla's recordings (rig/runner/vanilla_cache.calx, CAL-667): which
-// configurations are never cached, what the key reads from a prepared folder and the runner, and
-// how entries are kept, put back and evicted:
+// configurations are never cached, what the key reads from a prepared folder, the runner and the
+// bot (rig/runner/bot_slice.calx, CAL-673), and how entries are kept, put back and evicted:
 //
 //     calx test rig/runner/tests/test_vanilla_cache.calx
 
-import std.fs.{exists, is_file, make_dir_all, read_text, remove_dir_all, set_modified, temp_dir, write_text}
+import std.fs.{exists, is_file, make_dir_all, read_text, remove_dir_all, set_modified, temp_dir, write, write_text}
 import std.path
 import std.time.{Timestamp}
+import rig.runner.bot_slice.{explain, holds_its_scenario, lines_of, slice}
+import rig.runner.inputs.{closure}
 import rig.runner.vanilla_cache.{Entry, entries, evict, folder_digest, has, restore, runner_text, store, to_evict, unsettled, varies, without_root}
-import tools.repo.{platform, root_from}
+import tools.repo.{platform, root, root_from}
 
 fn put(file: String, body: String) {
     make_dir_all(path.parent_dir(file.copy()) ?? String("."))!
@@ -74,6 +76,43 @@ fn a_prepared_folder_is_keyed_without_its_port() {
     remove_dir_all(b)!
 }
 
+// A region file of three 4 KiB sectors, the chunk offsets, the times and a chunk, with the byte
+// at `at` set to `value`.
+fn region_with(folder: String, at: usize, value: u8) {
+    var bytes: List<u8> = []
+    for _ in 0usize..3 * 4096 {
+        bytes.push(0)
+    }
+    bytes[2] = 2
+    bytes[3] = 1
+    bytes[8192] = 7
+    bytes[at] = value
+    let file = path.join(folder, "world/dimensions/minecraft/overworld/region/r.0.0.mca")
+    make_dir_all(path.parent_dir(file.copy()) ?? String("."))!
+    write(file, bytes)!
+}
+
+// A chunk the runner writes or clears as it prepares the folder stamps the time in its region
+// file's table of times, which vanilla never reads (CAL-673).
+@test
+fn a_prepared_folder_is_keyed_without_its_region_files_times() {
+    let a = fresh("calcite-vc-region-a")
+    let b = fresh("calcite-vc-region-b")
+    prepared(a.copy(), 50001, "world one")
+    prepared(b.copy(), 50001, "world one")
+    region_with(a.copy(), 4096, 0)
+    // Another chunk's time: the same.
+    region_with(b.copy(), 4099, 93)
+    assert(folder_digest(a.copy()) == folder_digest(b.copy()))
+    // Another chunk's place, or another byte of the chunk: not.
+    region_with(b.copy(), 7, 1)
+    assert(folder_digest(a.copy()) != folder_digest(b.copy()))
+    region_with(b.copy(), 8200, 1)
+    assert(folder_digest(a.copy()) != folder_digest(b.copy()))
+    remove_dir_all(a)!
+    remove_dir_all(b)!
+}
+
 @test
 fn the_runner_is_keyed_without_its_scenario_list() {
     let before = String("fn x() \{\n    for s in [\"watch\", \"a\",\n        \"b\"] \{\n        go(s)\n    \}\n\}\n")
@@ -81,6 +120,11 @@ fn the_runner_is_keyed_without_its_scenario_list() {
     let changed = String("fn x() \{\n    for s in [\"watch\", \"a\",\n        \"b\"] \{\n        go_on(s)\n    \}\n\}\n")
     assert(runner_text(before.copy()) == runner_text(added))
     assert(runner_text(before) != runner_text(changed))
+    // Nor by `mate_scenario`'s list, whose answers reach a run as the bot's arguments.
+    let mates = String("fn m(s: String) \{\n    for (s, m) in [(\"duel\", \"duel-mate\"), (\"talk\", \"talk-mate\")] \{\n        go(s, m)\n    \}\n\}\n")
+    let more = String("fn m(s: String) \{\n    for (s, m) in [(\"duel\", \"duel-mate\"), (\"talk\", \"talk-mate\"), (\"pair\", \"pair-mate\")] \{\n        go(s, m)\n    \}\n\}\n")
+    assert(runner_text(mates.copy()) == runner_text(more))
+    assert(runner_text(mates.copy()) != runner_text(mates.replace("go(s, m)", "go(m, s)")))
 }
 
 @test
@@ -175,4 +219,288 @@ fn a_worktree_in_a_checkout_is_its_own_root() {
     assert(root_from(path.join(outer.copy(), "build/scratch")) == some(outer.copy()))
     assert(root_from(temp_dir()!) == none)
     remove_dir_all(outer)!
+}
+
+// ---- The bot's key (CAL-673)
+
+// A small bot: its scenarios `dig` and `place`, an engine that asks which it runs, a packet from
+// the protocol holding a stack from the world, and a count from the server's chunks.
+fn small_bot() -> List<(String, String)> {
+    let session = #"
+        /// The bot.
+        module rig.session
+
+        import std.env.{args}
+        import protocol.play.{Hello}
+        import server.chunks.{in_view_count}
+
+        struct Bot {
+            scenario: String
+            view: usize
+        }
+
+        impl Bot {
+            fn steps(self) -> i32 {
+                if self.scenario == "dig" or self.scenario == "place" {
+                    return 1
+                }
+                return 0
+            }
+
+            fn hello(self) -> Hello {
+                return Hello.new(self.view)
+            }
+
+            fn report(self) -> String {
+                return "{steps_of(self.scenario).len()} {has_mate(self.scenario)} {known_scenario(self.scenario)} {self.hello().count}"
+            }
+        }
+
+        fn steps_of(scenario: String) -> List<i32> {
+            if scenario == "dig" {
+                return digs()
+            }
+            if scenario == "place" {
+                return places()
+            }
+            return []
+        }
+
+        fn digs() -> List<i32> {
+            return [1, 2]
+        }
+
+        fn places() -> List<i32> {
+            return [3]
+        }
+
+        fn has_mate(scenario: String) -> bool {
+            return scenario == "duel"
+        }
+
+        fn known_scenario(scenario: String) -> bool {
+            let names: List<str> = ["dig", "place", "duel"]
+            for n in names {
+                if scenario == String(n) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        fn main() {
+            let given = args()
+            let scenario = given[2].copy()
+            let bot = Bot { scenario: scenario, view: in_view_count(4) }
+            println("{bot.steps()} {bot.report()}")
+        }
+        "#
+    let play = #"
+        module protocol.play
+
+        import world.item.{Stack}
+
+        pub struct Hello {
+            pub stack: Stack
+            pub count: i32
+        }
+
+        impl Hello {
+            pub fn new(n: usize) -> Hello {
+                return Hello { stack: Stack { count: 1 }, count: i32.wrap(n) }
+            }
+        }
+
+        @wire
+        pub struct Goodbye {
+            pub reason: String
+        }
+        "#
+    let item = #"
+        module world.item
+
+        pub struct Stack {
+            pub count: i32
+        }
+
+        impl Stack {
+            pub fn grow(self) -> i32 {
+                return self.count + 1
+            }
+        }
+
+        pub fn use_on_block(s: Stack) -> i32 {
+            return s.count
+        }
+        "#
+    let chunks = #"
+        module server.chunks
+
+        pub fn in_view_count(view: i32) -> usize {
+            return usize.wrap((view * 2 + 1) * (view * 2 + 1))
+        }
+
+        pub fn tick_chunks(n: i32) -> i32 {
+            return n
+        }
+        "#
+    return [(String("rig/session.calx"), String(session)), (String("protocol/play.calx"), String(play)),
+        (String("world/item.calx"), String(item)), (String("server/chunks.calx"), String(chunks))]
+}
+
+// `files` with `from` in `rel` made `to`, which must be there.
+fn edited(files: List<(String, String)>, rel: String, from: String, to: String) -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    var found = false
+    for (r, text) in files {
+        if r == rel {
+            assert(text.contains(from.copy()), "{rel} has no {from}")
+            found = true
+            out.push((r.copy(), text.replace(from.copy(), to.copy())))
+        } else {
+            out.push((r.copy(), text.copy()))
+        }
+    }
+    assert(found, "no {rel}")
+    return out
+}
+
+// The slice of `files` for a run of `run`, which must have one, so that a slice that differs
+// isn't one the files couldn't be read for.
+fn sliced(files: List<(String, String)>, run: str) -> String {
+    let s = slice(files, String("rig/session.calx"), [String(run)]) else {
+        panic("no slice for {run}")
+    }
+    return s
+}
+
+@test
+fn a_server_change_the_bot_doesnt_run_keeps_its_slice() {
+    let bot = small_bot()
+    let base = sliced(bot.copy(), "dig")
+    assert(sliced(edited(bot.copy(), "server/chunks.calx", "    return n\n", "    return n + 1\n"), "dig") == base)
+    assert(sliced(edited(bot.copy(), "world/item.calx", "return s.count\n", "return s.count * 2\n"), "dig") == base)
+    // A packet the bot never sends, though an attribute writes its codec.
+    assert(sliced(edited(bot.copy(), "protocol/play.calx", "pub reason: String", "pub reason: i32"), "dig") == base)
+    // Comments.
+    assert(sliced(edited(bot.copy(), "server/chunks.calx", "pub fn in_view_count", "// How many.\npub fn in_view_count"), "dig") == base)
+    assert(sliced(edited(bot.copy(), "rig/session.calx", "fn digs()", "// Its digs.\nfn digs()"), "dig") == base)
+}
+
+@test
+fn a_change_to_what_the_bot_runs_moves_its_slice() {
+    let bot = small_bot()
+    let base = sliced(bot.copy(), "dig")
+    // The server code it calls.
+    assert(sliced(edited(bot.copy(), "server/chunks.calx", "(view * 2 + 1) * (view", "(view * 2 + 3) * (view"), "dig") != base)
+    // A packet it sends, and a method of a type the packet holds, which comes with the type.
+    assert(sliced(edited(bot.copy(), "protocol/play.calx", "    pub stack: Stack\n", "    pub stack: Stack\n    pub extra: bool\n"), "dig") != base)
+    assert(sliced(edited(bot.copy(), "world/item.calx", "self.count + 1", "self.count + 2"), "dig") != base)
+    // Its engine, and its scenario's steps.
+    assert(sliced(edited(bot.copy(), "rig/session.calx", "        return 0\n", "        return 2\n"), "dig") != base)
+    assert(sliced(edited(bot.copy(), "rig/session.calx", "return [1, 2]", "return [1, 2, 3]"), "dig") != base)
+    // An item with an attribute not known to write only impls is always kept.
+    assert(sliced(edited(bot.copy(), "world/item.calx", "pub fn use_on_block", "@made\npub struct Made \{\n\}\n\npub fn use_on_block"), "dig") != base)
+}
+
+@test
+fn another_scenario_keeps_a_scenarios_slice() {
+    let bot = small_bot()
+    let dig = sliced(bot.copy(), "dig")
+    let place = sliced(bot.copy(), "place")
+    assert(dig != place)
+    // Its steps.
+    let places = edited(bot.copy(), "rig/session.calx", "return [3]", "return [3, 4]")
+    assert(sliced(places.copy(), "dig") == dig)
+    assert(sliced(places, "place") != place)
+    // A new one, with its arm, its steps, its name and a Mate.
+    var walk = edited(bot.copy(), "rig/session.calx", "    return []\n\}", "    if scenario == \"walk\" \{\n        return walks()\n    \}\n    return []\n\}\n\nfn walks() -> List<i32> \{\n    return [5]\n\}")
+    walk = edited(walk, "rig/session.calx", "\"place\", \"duel\"]", "\"place\", \"duel\", \"walk\"]")
+    walk = edited(walk, "rig/session.calx", "return scenario == \"duel\"", "return scenario == \"duel\" or scenario == \"walk\"")
+    walk = edited(walk, "rig/session.calx", "self.scenario == \"place\" \{", "self.scenario == \"place\" or self.scenario == \"walk\" \{")
+    assert(sliced(walk.copy(), "dig") == dig)
+    assert(sliced(walk.copy(), "place") == place)
+    assert(sliced(walk, "walk") != dig)
+}
+
+// Where the bot may hold a scenario other than the one it was started with, its tests aren't
+// written for the run, so another scenario's steps move its slice again.
+@test
+fn a_bot_that_holds_another_scenario_isnt_written_for_its_run() {
+    let places = "return [3, 4]"
+    // `dig`'s steps take `place`'s by name.
+    let by_name = edited(small_bot(), "rig/session.calx", "    return [1, 2]\n", "    return steps_of(String(\"place\"))\n")
+    assert(sliced(edited(by_name.copy(), "rig/session.calx", "return [3]", places), "dig") != sliced(by_name, "dig"))
+    // The bot's scenario set after it starts.
+    let set = edited(small_bot(), "rig/session.calx", "    fn hello(self) -> Hello \{\n", "    fn hello(mut self) -> Hello \{\n        self.scenario = String(\"place\")\n")
+    assert(sliced(edited(set.copy(), "rig/session.calx", "return [3]", places), "dig") != sliced(set, "dig"))
+    // A `Bot` made for another.
+    let made = edited(small_bot(), "rig/session.calx", "Bot \{ scenario: scenario,", "Bot \{ scenario: String(\"place\"),")
+    assert(sliced(edited(made.copy(), "rig/session.calx", "return [3]", places), "dig") != sliced(made, "dig"))
+    // The real bot holds only its own.
+    for (rel, text) in real_bot() {
+        if rel == "rig/session.calx" {
+            assert(holds_its_scenario(lines_of(text) ?? []))
+        }
+    }
+}
+
+@test
+fn a_file_this_cant_read_has_no_slice() {
+    let open = edited(small_bot(), "server/chunks.calx", "    return n\n", "    let s = \"open\n    return n\n")
+    assert(slice(open, String("rig/session.calx"), [String("dig")]) == none)
+}
+
+// The bot's files as they are in the repository.
+fn real_bot() -> List<(String, String)> {
+    let src = path.join(root(), "src")
+    var out: List<(String, String)> = []
+    for rel in closure(path.join(src.copy(), "rig/session.calx")) {
+        out.push((rel.copy(), read_text(path.join(src.copy(), rel.copy()))! ?? String()))
+    }
+    return out
+}
+
+// Each fn of Calcite's server code in the bot's closure that a run of `run` doesn't reach,
+// given a line more, keeps its slice.
+@test
+fn a_server_only_change_keeps_the_real_bots_slice() {
+    let bot = real_bot()
+    let run: List<String> = [String("maps")]
+    let base = sliced(bot.copy(), "maps")
+    var reached = Set<String>()
+    for e in explain(bot.copy(), String("rig/session.calx"), run.copy()) {
+        let parts = e.split("\t")
+        reached.insert("{parts[0]}\t{parts[2]}")
+    }
+    var edits = 0
+    for (rel, text) in bot {
+        if not (rel.starts_with("server/") or rel.starts_with("world/") or rel.starts_with("storage/") or rel.starts_with("pack/")) {
+            continue
+        }
+        for l in text.lines() {
+            if l.starts_with("pub fn ") and l.ends_with(" \{") and not reached.contains("{rel}\t{l}") {
+                let changed = edited(bot.copy(), rel, "\n{l}\n", "\n{l}\n    let _cal673 = 0\n")
+                assert(slice(changed, String("rig/session.calx"), run.copy()) == some(base.copy()), "{rel}: {l}")
+                edits += 1
+                break
+            }
+        }
+    }
+    assert(edits >= 10, "only {edits} server files to change")
+}
+
+@test
+fn a_bot_or_protocol_change_moves_the_real_bots_slice() {
+    let bot = real_bot()
+    let base = sliced(bot.copy(), "maps")
+    let status = sliced(bot.copy(), "status")
+    // A packet the bot sends, the codec every packet goes through, and the bot's own code.
+    assert(sliced(edited(bot.copy(), "protocol/chat.calx", "pub struct ServerboundChatCommand \{\n", "pub struct ServerboundChatCommand \{\n    pub cal673: bool\n"), "maps") != base)
+    assert(sliced(edited(bot.copy(), "protocol/codec.calx", "\nimpl Codec \{\n", "\nimpl Codec \{\n    fn cal673() \{\n    \}\n\n"), "maps") != base)
+    assert(sliced(edited(bot.copy(), "rig/session.calx", "\nfn main() \{\n", "\nfn main() \{\n    let _cal673 = 0\n"), "maps") != base)
+    // `maps`' steps move its slice, not `status`'.
+    let steps = edited(bot.copy(), "rig/session.calx", "\nfn maps_steps() -> List<(str, str)> \{\n", "\nfn maps_steps() -> List<(str, str)> \{\n    let _cal673 = 0\n")
+    assert(sliced(steps.copy(), "maps") != base)
+    assert(sliced(steps, "status") == status)
 }

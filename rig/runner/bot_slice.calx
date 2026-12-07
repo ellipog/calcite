@@ -1,0 +1,1211 @@
+module rig.runner.bot_slice
+
+// The part of the rig's bot (src/rig/session.calx) that a run of some of its scenarios reaches,
+// as text, so the vanilla cache keys a recording by what the bot does in it rather than by every
+// module the bot is built from (CAL-673). Of main's last 200 commits before this, 109 changed
+// the bot's program key (D1440): 90 through session.calx, which holds every scenario, and 24
+// through the 81 modules it imports, protocol.play bringing in world.item, world.advancements
+// and world.recipes, and pack.resources bringing in server.log and storage. So a commit that
+// changed one scenario, or Calcite's server code, recorded vanilla again for every session.
+//
+// The slice is the bot's program less what a run of the scenarios can't reach:
+//
+// - Each file is split into its top-level items, an item's attributes with it. Comment lines
+//   go, as they do nothing.
+// - From the bot's `main`, an item is reached where a reached item names it, as Calx reads a
+//   name in that item's file: one of the file's own items; one an import brings in by name,
+//   `import a.b.{X}` or `{X as Y}`; or `b.X` of a module brought in whole, `import a.b`. A word
+//   after any other `.` is a field, a method or a variant, which comes with its type. Every word
+//   counts, in strings and trailing comments too.
+// - An impl comes with the type it's for, as a type's methods and its interfaces' functions do,
+//   since a value of a type only comes from code that names the type. An impl for no type of
+//   the program's, as `impl Wire for i32`, comes with its interface.
+// - The protocol's attributes write impls for the type they're on and nothing else
+//   (protocol/codegen.calx), and the items the `import` lines in what they write bring in come
+//   with them. An item with an attribute not known to do only that is always kept, as what it
+//   writes may be called by a name no source holds.
+// - A file's module and import lines are kept where any of its items is.
+// - In the bot's own file, a condition that asks only which scenario it runs,
+//   `scenario == "a" or scenario.starts_with("b")`, a whole expression or in parentheses, is
+//   written as the run's scenarios it holds for, as the bot only ever holds the scenario it was
+//   started with, or its Mate's, `NAME-mate`. An `if` that holds for none of them goes with its
+//   block, as `steps_of`'s arms for other scenarios do, and `known_scenario`'s list keeps only
+//   the run's scenarios. Where the bot could hold another (`holds_its_scenario`), its file is
+//   kept as it is.
+//
+// Where a file can't be read as this reads Calx (a string that doesn't end on its line, a block
+// raw string that doesn't end), there's no slice, and the key is the whole program's.
+//
+// Over main's 199 commits to D1900, the whole program's key moved in 103; a session's slice in
+// 6 to 11, 8.6 on average over 45 sessions: in 7 commits for its own steps, and in 9 that changed
+// the bot's engine or the protocol's codec for most sessions.
+
+import std.bytes.{hex}
+import std.fs.{read_text}
+import std.hash.{Algorithm, Digest}
+import std.path
+import rig.runner.inputs.{closure, compiler_stamp, program_key, source_root}
+
+/// The attributes known to write nothing but impls for the type they're on, or nothing at all:
+/// the protocol's (protocol/codegen.calx) and the compiler's own.
+const IMPLS_ONLY: [str; 10] = ["packet", "packets", "wire", "wire_enum", "track_caller", "test", "attribute", "export",
+    "export_c", "handle"]
+
+/// The words that start a top-level item.
+const STARTS: [str; 15] = ["pub", "fn", "struct", "enum", "impl", "const", "type", "interface", "import", "module",
+    "extern", "static", "var", "let", "unsafe"]
+
+/// A line of a file, as the slice reads it.
+pub struct Line {
+    pub text: String
+    /// Text of a block raw string, or the line that ends one: never an item's start, and never
+    /// a comment.
+    pub raw: bool
+    /// Blank, or nothing but a comment.
+    pub blank: bool
+}
+
+/// A top-level item of a file.
+pub struct Item {
+    /// `fn`, `struct`, `enum`, `interface`, `type`, `const`, `static`, `var`, `let`, `impl`,
+    /// `module`, `import`, or `other` for what this doesn't know, which is always kept.
+    pub kind: String
+    /// What it's named, empty for an impl.
+    pub name: String
+    /// For an impl, the words of the type it's for.
+    pub types: List<String>
+    /// Its attributes' names.
+    pub attributes: List<String>
+    /// Its lines, without comment lines.
+    pub lines: List<String>
+}
+
+// ---- Reading Calx
+
+fn is_word(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_'
+}
+
+/// The words of `text`: runs of letters, digits and `_` that don't start with a digit.
+pub fn words(text: String) -> List<String> {
+    var out: List<String> = []
+    var i: usize = 0
+    while i < text.len() {
+        if is_word(text.byte_at(i)) {
+            let start = i
+            while i < text.len() and is_word(text.byte_at(i)) {
+                i += 1
+            }
+            let first = text.byte_at(start)
+            if not (first >= b'0' and first <= b'9') {
+                out.push(text[start..i].copy())
+            }
+        } else {
+            i += 1
+        }
+    }
+    return out
+}
+
+// The number of `#`s in `s` from `at`.
+fn hashes(s: String, at: usize) -> usize {
+    var n: usize = 0
+    while at + n < s.len() and s.byte_at(at + n) == b'#' {
+        n += 1
+    }
+    return n
+}
+
+/// Where the string whose opening quote is just before `from` ends, past its closing quote; none
+/// where it doesn't end on the line. A `{` in a string starts an insertion, code up to its `}`,
+/// as the compiler reads one.
+fn string_end(s: String, from: usize) -> usize? {
+    var i = from
+    while i < s.len() {
+        let c = s.byte_at(i)
+        if c == b'\\' {
+            i += 2
+        } else if c == b'"' {
+            return some(i + 1)
+        } else if c == b'{' {
+            let end = code_end(s, i + 1) else {
+                return none
+            }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    return none
+}
+
+/// Where the raw string with `n` `#`s whose text starts at `from` ends, past its last `#`; none
+/// where it doesn't end on the line. A quote then `n` `#`s and a `{` is a quote and an insertion.
+fn raw_end(s: String, from: usize, n: usize) -> usize? {
+    var i = from
+    while i < s.len() {
+        if s.byte_at(i) == b'"' and hashes(s, i + 1) >= n {
+            let after = i + 1 + n
+            if after < s.len() and s.byte_at(after) == b'{' {
+                let end = code_end(s, after + 1) else {
+                    return none
+                }
+                i = end
+            } else {
+                return some(after)
+            }
+        } else if s.byte_at(i) == b'#' and hashes(s, i) == n and i + n < s.len() and s.byte_at(i + n) == b'{' {
+            let end = code_end(s, i + n + 1) else {
+                return none
+            }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    return none
+}
+
+/// Where the character literal at `at` ends, past its closing quote.
+fn char_end(s: String, at: usize) -> usize {
+    var i = at + 2
+    if at + 1 < s.len() and s.byte_at(at + 1) == b'\\' {
+        i = at + 3
+    }
+    while i < s.len() {
+        if s.byte_at(i) == b'\'' {
+            return i + 1
+        }
+        i += 1
+    }
+    return at + 1
+}
+
+/// Where the code from `from` ends, past the `}` that closes it; none where it doesn't end on the
+/// line.
+fn code_end(s: String, from: usize) -> usize? {
+    var depth: usize = 0
+    var i = from
+    while i < s.len() {
+        let c = s.byte_at(i)
+        if c == b'"' {
+            let end = string_end(s, i + 1) else {
+                return none
+            }
+            i = end
+        } else if c == b'\'' {
+            i = char_end(s, i)
+        } else if c == b'#' {
+            let n = hashes(s, i)
+            if i + n < s.len() and s.byte_at(i + n) == b'"' {
+                let end = raw_end(s, i + n + 1, n) else {
+                    return none
+                }
+                i = end
+            } else {
+                i += n
+            }
+        } else if c == b'{' {
+            depth += 1
+            i += 1
+        } else if c == b'}' {
+            if depth == 0 {
+                return some(i + 1)
+            }
+            depth -= 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    return none
+}
+
+/// How a line of code ends: on its own, opening a block raw string with that many `#`s, or with
+/// a string that doesn't end, which this can't read.
+enum Ending {
+    Plain
+    Opens(usize)
+    Unread
+}
+
+/// How the code in `s` from `from` ends.
+fn ending(s: String, from: usize) -> Ending {
+    var i = from
+    while i < s.len() {
+        let c = s.byte_at(i)
+        if c == b'/' and i + 1 < s.len() and s.byte_at(i + 1) == b'/' {
+            return Ending.Plain
+        }
+        if c == b'"' {
+            let end = string_end(s, i + 1) else {
+                return Ending.Unread
+            }
+            i = end
+        } else if c == b'\'' {
+            i = char_end(s, i)
+        } else if c == b'#' {
+            let n = hashes(s, i)
+            if i + n < s.len() and s.byte_at(i + n) == b'"' {
+                if s[i + n + 1..].trim().is_empty() {
+                    return Ending.Opens(n)
+                }
+                let end = raw_end(s, i + n + 1, n) else {
+                    return Ending.Unread
+                }
+                i = end
+            } else {
+                i += n
+            }
+        } else {
+            i += 1
+        }
+    }
+    return Ending.Plain
+}
+
+/// The lines of a Calx file, each marked as a block raw string's text or as blank; none where
+/// this can't read it.
+pub fn lines_of(text: String) -> List<Line>? {
+    var out: List<Line> = []
+    // The `#`s of the block raw string the line is in, 0 outside one.
+    var block: usize = 0
+    for l in text.lines() {
+        if block > 0 {
+            let t = l.trim_start()
+            var closer = String("\"")
+            closer.push_str("#".repeat(block))
+            if t.starts_with(closer.copy()) {
+                let rest_at = l.len() - t.len() + closer.len()
+                block = 0
+                match ending(l.copy(), rest_at) {
+                    Ending.Opens(n) => block = n,
+                    Ending.Unread => return none,
+                    Ending.Plain => {},
+                }
+            }
+            out.push(Line { text: l.copy(), raw: true, blank: false })
+            continue
+        }
+        let t = l.trim()
+        if t.is_empty() or t.starts_with("//") {
+            out.push(Line { text: l.copy(), raw: false, blank: true })
+            continue
+        }
+        match ending(l.copy(), 0) {
+            Ending.Opens(n) => block = n,
+            Ending.Unread => return none,
+            Ending.Plain => {},
+        }
+        out.push(Line { text: l.copy(), raw: false, blank: false })
+    }
+    if block > 0 {
+        return none
+    }
+    return some(out)
+}
+
+// Whether `line` starts a top-level item: at the line's start, an attribute or one of `STARTS`.
+fn starts_item(line: Line) -> bool {
+    if line.raw or line.blank or line.text.is_empty() {
+        return false
+    }
+    let c = line.text.byte_at(0)
+    if c == b' ' or c == b'\t' {
+        return false
+    }
+    if c == b'@' {
+        return true
+    }
+    let first = line.text.split_whitespace()[0].copy()
+    for s in STARTS {
+        if first == s {
+            return true
+        }
+    }
+    return false
+}
+
+// The type an impl's first line is for, the words after `for`, or after `impl` and its generic
+// parameters.
+fn impl_types(header: String) -> List<String> {
+    var h = header.trim().copy()
+    if let brace = h.find("\{") {
+        h = h[..brace].copy()
+    }
+    if let at = h.find(" for ") {
+        return words(h[at + 5..].copy())
+    }
+    var rest = h.trim_prefix("impl").copy()
+    if rest.starts_with("<") {
+        var depth: usize = 0
+        var i: usize = 0
+        while i < rest.len() {
+            let c = rest.byte_at(i)
+            if c == b'<' {
+                depth += 1
+            } else if c == b'>' {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+            }
+            i += 1
+        }
+        rest = if i + 1 < rest.len() { rest[i + 1..].copy() } else { String() }
+    }
+    return words(rest)
+}
+
+// What the item whose lines are `lines`, its attributes first, is: its kind, name and an impl's
+// types.
+fn item_of(lines: own List<String>) -> Item {
+    var attributes: List<String> = []
+    var decl = String()
+    for l in lines {
+        if l.starts_with("@") {
+            let ws = words(l[1..].copy())
+            if not ws.is_empty() {
+                attributes.push(ws[0].copy())
+            }
+        } else if decl.is_empty() {
+            decl = l.copy()
+        }
+    }
+    var ws = words(decl.copy())
+    while not ws.is_empty() and (ws[0] == "pub" or ws[0] == "unsafe") {
+        _ = ws.remove(0)
+    }
+    var kind = String("other")
+    var name = String()
+    var types: List<String> = []
+    if not ws.is_empty() {
+        let first = ws[0].copy()
+        if first == "impl" {
+            kind = first
+            types = impl_types(decl.trim().trim_prefix("pub ").copy())
+        } else if first == "module" or first == "import" {
+            kind = first
+        } else if (first == "fn" or first == "struct" or first == "enum" or first == "interface" or first == "type"
+            or first == "const" or first == "static" or first == "var" or first == "let") and ws.len() > 1 {
+            kind = first
+            name = ws[1].copy()
+        }
+    }
+    return Item { kind: kind, name: name, types: types, attributes: attributes, lines: lines }
+}
+
+/// The top-level items of a file's lines, in order, without their comment lines.
+pub fn items_of(lines: List<Line>) -> List<Item> {
+    var out: List<Item> = []
+    var current: List<String> = []
+    // Whether `current` holds anything but attributes.
+    var declared = false
+    for l in lines {
+        if l.blank {
+            continue
+        }
+        // A start after a declaration ends the item before; after attributes alone, it's theirs.
+        if declared and starts_item(l) {
+            out.push(item_of(current))
+            current = []
+            declared = false
+        }
+        if l.raw or not l.text.starts_with("@") {
+            declared = true
+        }
+        current.push(l.text.copy())
+    }
+    if not current.is_empty() {
+        out.push(item_of(current))
+    }
+    return out
+}
+
+// ---- The bot's scenarios
+
+// The scenarios of `run` that `test` holds for, where it says how the scenario is compared with
+// the literal `lit`: `==`, `starts_with` or `ends_with`.
+fn holds(test: str, lit: String, run: List<String>) -> List<String> {
+    var out: List<String> = []
+    for r in run {
+        let yes = if test == "==" { r == lit } else if test == "starts_with" { r.starts_with(lit.copy()) } else { r.ends_with(lit.copy()) }
+        if yes {
+            out.push(r.copy())
+        }
+    }
+    return out
+}
+
+/// A test of the scenario read from a line: where it ends, the variable, whether it's a `!=`,
+/// and the run's scenarios it's about.
+struct Test {
+    end: usize
+    variable: String
+    unequal: bool
+    run: List<String>
+}
+
+// The literal in quotes at `at` in `s`, and where it ends past its quote; none for one with an
+// escape or an insertion.
+fn literal_at(s: String, at: usize) -> (String, usize)? {
+    var i = at
+    while i < s.len() {
+        let c = s.byte_at(i)
+        if c == b'"' {
+            return some((s[at..i].copy(), i + 1))
+        }
+        if c == b'\\' or c == b'{' {
+            return none
+        }
+        i += 1
+    }
+    return none
+}
+
+// The test of the scenario at `at` in `s`, `scenario` or `self.scenario` then `== "x"`,
+// `!= "x"`, `.starts_with("x")` or `.ends_with("x")`; none where there isn't one.
+fn test_at(s: String, at: usize, run: List<String>) -> Test? {
+    // Both start with an `s`, which also keeps the slices below whole runes.
+    if at >= s.len() or s.byte_at(at) != b's' {
+        return none
+    }
+    if at > 0 {
+        let before = s.byte_at(at - 1)
+        if is_word(before) or before == b'.' {
+            return none
+        }
+    }
+    var variable = String()
+    if s[at..].starts_with("self.scenario") {
+        variable = String("self.scenario")
+    } else if s[at..].starts_with("scenario") {
+        variable = String("scenario")
+    } else {
+        return none
+    }
+    let after = at + variable.len()
+    if after < s.len() and is_word(s.byte_at(after)) {
+        return none
+    }
+    let rest = s[after..].copy()
+    for (form, test, unequal) in [(" == \"", "==", false), (" != \"", "==", true), (".starts_with(\"", "starts_with", false),
+        (".ends_with(\"", "ends_with", false)] {
+        if rest.starts_with(form) {
+            let (lit, end) = literal_at(s, after + form.len()) else {
+                return none
+            }
+            var close = end
+            if test != "==" {
+                if close >= s.len() or s.byte_at(close) != b')' {
+                    return none
+                }
+                close += 1
+            }
+            return some(Test { end: close, variable: variable, unequal: unequal, run: holds(test, lit, run) })
+        }
+    }
+    return none
+}
+
+// Whether what comes before a test, `before`, leaves it a whole expression or a parenthesised
+// one: nothing, an opening bracket, a comma, an assignment, or `if` or `return`.
+fn opens_expression(before: String) -> bool {
+    let b = before.trim_end()
+    if b.is_empty() or b.ends_with("(") or b.ends_with("[") or b.ends_with(",") or b.ends_with("\{") {
+        return true
+    }
+    if b.ends_with(" =") {
+        return true
+    }
+    for w in ["if", "return"] {
+        if b == w or b.ends_with(" {w}") or b.ends_with("\t{w}") {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether what comes after a test, `after`, ends the expression it's in: nothing, a comment, a
+// closing bracket, a comma or a block's `{`.
+fn closes_expression(after: String) -> bool {
+    let a = after.trim_start()
+    return a.is_empty() or a.starts_with("//") or a.starts_with(")") or a.starts_with("]") or a.starts_with(",") or
+        a.starts_with("\{")
+}
+
+/// `line` with each test of the scenario that's a whole expression, or a parenthesised one,
+/// written as the scenarios of `run` it holds for: `<scenario in a b>`, or for `!=`s joined by
+/// `and`, `<scenario not in a b>`.
+pub fn tests_written(line: String, run: List<String>) -> String {
+    var out = String()
+    var i: usize = 0
+    var copied: usize = 0
+    while i < line.len() {
+        let first = test_at(line, i, run) else {
+            i += 1
+            continue
+        }
+        var end = first.end
+        var holds_for = first.run.copy()
+        var joined = true
+        let joiner = if first.unequal { " and " } else { " or " }
+        while joined {
+            joined = false
+            if line[end..].starts_with(joiner) {
+                if let next = test_at(line, end + joiner.len(), run) {
+                    if next.variable == first.variable and next.unequal == first.unequal {
+                        for r in next.run {
+                            if not holds_for.contains(r.copy()) {
+                                holds_for.push(r.copy())
+                            }
+                        }
+                        end = next.end
+                        joined = true
+                    }
+                }
+            }
+        }
+        if opens_expression(line[..i].copy()) and closes_expression(line[end..].copy()) {
+            holds_for.sort()
+            out.push_str(line[copied..i])
+            out.push_str("<{first.variable} {if first.unequal { "not in" } else { "in" }}")
+            for r in holds_for {
+                out.push_str(" ")
+                out.push_str(r)
+            }
+            out.push_str(">")
+            copied = end
+        }
+        i = end
+    }
+    out.push_str(line[copied..])
+    return out
+}
+
+// The leading whitespace of `s`.
+fn indent_of(s: String) -> String {
+    return s[..s.len() - s.trim_start().len()].copy()
+}
+
+// Whether `l` is an `if` that holds for none of the run's scenarios, as `tests_written` writes it.
+fn never(l: String) -> bool {
+    let t = l.trim()
+    return t == "if <scenario in> \{" or t == "if <self.scenario in> \{"
+}
+
+// The next line from `from` that isn't blank, or none.
+fn next_code(lines: List<Line>, from: usize) -> usize? {
+    var j = from
+    while j < lines.len() {
+        if not lines[j].blank {
+            return some(j)
+        }
+        j += 1
+    }
+    return none
+}
+
+/// The bot's lines for a run of the scenarios `run`: each test of the scenario written as the
+/// scenarios it holds for, and each `if` block that holds for none of them, with no `else`, gone.
+pub fn for_run(lines: List<Line>, run: List<String>) -> List<Line> {
+    var written: List<Line> = []
+    for l in lines {
+        if l.raw or l.blank {
+            written.push(l.copy())
+        } else {
+            written.push(Line { text: tests_written(l.text, run), raw: false, blank: false })
+        }
+    }
+    var out: List<Line> = []
+    var i: usize = 0
+    while i < written.len() {
+        let l = written[i].copy()
+        if l.raw or l.blank or not never(l.text.copy()) {
+            out.push(l)
+            i += 1
+            continue
+        }
+        // The block's closing line, at the `if`'s indent, with nothing less indented between.
+        let indent = indent_of(l.text.copy())
+        var close: usize? = none
+        var j = i + 1
+        while j < written.len() {
+            let m = written[j].copy()
+            if not m.raw and not m.blank {
+                if m.text == "{indent}\}" {
+                    close = some(j)
+                    break
+                }
+                if indent_of(m.text.copy()).len() <= indent.len() {
+                    break
+                }
+            }
+            j += 1
+        }
+        let end = close else {
+            out.push(l)
+            i += 1
+            continue
+        }
+        if let k = next_code(written, end + 1) {
+            if written[k].text.trim().starts_with("else") {
+                out.push(l)
+                i += 1
+                continue
+            }
+        }
+        i = end + 1
+    }
+    return out
+}
+
+// Where `needle` starts in `s` with no letter, digit or `_` just before it.
+fn starts_of(s: String, needle: str) -> List<usize> {
+    var out: List<usize> = []
+    var from: usize = 0
+    while let at = s[from..].find(needle) {
+        let k = from + at
+        from = k + 1
+        if k == 0 or not is_word(s.byte_at(k - 1)) {
+            out.push(k)
+        }
+    }
+    return out
+}
+
+// The arguments of the call whose `(` is just before `from` in `s`, split at its own commas.
+fn arguments(s: String, from: usize) -> List<String> {
+    var out: List<String> = []
+    var depth: usize = 0
+    var start = from
+    var i = from
+    while i < s.len() {
+        let c = s.byte_at(i)
+        if c == b'"' {
+            i = string_end(s, i + 1) ?? s.len()
+            continue
+        }
+        if c == b'(' or c == b'[' or c == b'{' {
+            depth += 1
+        } else if c == b')' or c == b']' or c == b'}' {
+            if depth == 0 {
+                out.push(s[start..i].trim().copy())
+                return out
+            }
+            depth -= 1
+        } else if c == b',' and depth == 0 {
+            out.push(s[start..i].trim().copy())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..].trim().copy())
+    return out
+}
+
+/// Whether every `scenario` in the bot's lines is the one it was started with or its Mate's, as
+/// writing its tests for a run takes it to be: functions that take a `scenario` are given only
+/// `scenario` or `self.scenario`, or `"{scenario}-mate"`; a `Bot` gets only `scenario`; and
+/// nothing else sets one but `main`, from its arguments.
+pub fn holds_its_scenario(lines: List<Line>) -> bool {
+    let given = [String("scenario"), String("scenario.copy()"), String("self.scenario"), String("self.scenario.copy()"),
+        String("\"\{scenario\}-mate\"")]
+    // Each function or method that takes a `scenario`, where among the arguments a call gives,
+    // and whether it's a method, called after a `.`.
+    var takes: List<(String, usize, bool)> = []
+    for l in lines {
+        let t = l.text.trim()
+        if l.raw or l.blank or not (t.starts_with("fn ") or t.starts_with("pub fn ")) {
+            continue
+        }
+        let open = t.find("(") else {
+            continue
+        }
+        let ws = words(t[..open].copy())
+        let params = arguments(t, open + 1)
+        let method = not params.is_empty() and words(params[0].copy()).contains(String("self"))
+        for p in 0..params.len() {
+            if params[p].starts_with("scenario:") {
+                takes.push((ws[ws.len() - 1].copy(), if method { p - 1 } else { p }, method))
+            }
+        }
+    }
+    for l in lines {
+        if l.raw or l.blank {
+            continue
+        }
+        let t = l.text.trim()
+        if t.starts_with("fn ") or t.starts_with("pub fn ") {
+            continue
+        }
+        for at in starts_of(t, "scenario = ") {
+            if not (at == 4 and t.starts_with("let scenario = given[")) {
+                return false
+            }
+        }
+        if not starts_of(t, "scenario += ").is_empty() {
+            return false
+        }
+        // A field's or a parameter's type, or a `Bot`'s `scenario: scenario`.
+        for at in starts_of(t, "scenario: ") {
+            let value = t[at + "scenario: ".len()..].copy()
+            var end = value.len()
+            for stop in [",", "\}", ")"] {
+                if let k = value.find(stop) {
+                    if k < end {
+                        end = k
+                    }
+                }
+            }
+            let v = value[..end].trim()
+            if v != "String" and v != "own String" and v != "scenario" {
+                return false
+            }
+        }
+        for (name, p, method) in takes {
+            var from: usize = 0
+            while let at = l.text[from..].find("{name}(") {
+                let call = from + at
+                from = call + name.len() + 1
+                let dotted = call > 0 and l.text.byte_at(call - 1) == b'.'
+                if (call > 0 and is_word(l.text.byte_at(call - 1))) or dotted != method {
+                    continue
+                }
+                let args = arguments(l.text, call + name.len() + 1)
+                if p >= args.len() or not given.contains(args[p].copy()) {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+// `known_scenario`'s list of names keeping only the run's scenarios, in the item `item`'s lines.
+fn known_for_run(item: Item, run: List<String>) -> Item {
+    var out = item.copy()
+    out.lines = []
+    for l in item.lines {
+        let open = l.find("= [\"") else {
+            out.lines.push(l.copy())
+            continue
+        }
+        let close = l.find_last("\"]") else {
+            out.lines.push(l.copy())
+            continue
+        }
+        var kept: List<String> = []
+        for part in l[open + 3..close + 1].split(", ") {
+            let name = part.trim_prefix("\"").trim_suffix("\"").copy()
+            if run.contains(name.copy()) {
+                kept.push("\"{name}\"")
+            }
+        }
+        out.lines.push("{l[..open + 3]}{kept.join(String(", "))}{l[close + 1..]}")
+    }
+    return out
+}
+
+// ---- The slice
+
+/// The run's scenarios with their Mates', `NAME-mate`, which the same bot runs.
+pub fn with_mates(scenarios: List<String>) -> List<String> {
+    var out: List<String> = []
+    for s in scenarios {
+        if not out.contains(s.copy()) {
+            out.push(s.copy())
+        }
+        let mate = "{s}-mate"
+        if not out.contains(mate.copy()) {
+            out.push(mate)
+        }
+    }
+    return out
+}
+
+// Whether the item is kept whatever reaches it: one this doesn't know, or with an attribute not
+// known to write only impls.
+fn always(item: Item) -> bool {
+    if item.kind == "other" {
+        return true
+    }
+    for a in item.attributes {
+        var known = false
+        for k in IMPLS_ONLY {
+            if a == k {
+                known = true
+            }
+        }
+        if not known {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the item is a type, whose impls come with it.
+fn is_type(item: Item) -> bool {
+    return item.kind == "struct" or item.kind == "enum" or item.kind == "interface" or item.kind == "type"
+}
+
+/// What a file's names are: its own items', and what its imports bring in, an item by name, as
+/// `import a.b.{X}` and `import a.b.{X as Y}` do, or a module whose items it names as `b.X`, as
+/// `import a.b` and `import a.b as c` do.
+struct Scope {
+    /// Each name of the file's own items, and the items, by their place among all.
+    owned: Map<String, List<usize>>
+    /// Each name an import brings in, and the module and the item's own name.
+    imported: Map<String, (String, String)>
+    /// Each module brought in whole, by the name it's brought in as.
+    modules: Map<String, String>
+}
+
+/// An import's module and what it brings in, in `scope`, where `known` holds the program's
+/// modules: an item named in braces, or the module whole, or for `import a.b.c` where `a.b.c`
+/// isn't one, the item `c` of `a.b`.
+fn import_into(scope: mut Scope, text: String, known: Map<String, usize>) {
+    var t = text.trim().trim_prefix("import").trim().copy()
+    if let at = t.find("//") {
+        t = t[..at].trim().copy()
+    }
+    if let brace = t.find(".\{") {
+        let target = t[..brace].copy()
+        let close = t.find_last("\}") ?? t.len()
+        for part in t[brace + 2..close].split(",") {
+            let p = part.trim()
+            if p.is_empty() {
+                continue
+            }
+            if let (from, to) = p.split_once(" as ") {
+                scope.imported.insert(to.trim().copy(), (target.copy(), from.trim().copy()))
+            } else {
+                scope.imported.insert(p.copy(), (target.copy(), p.copy()))
+            }
+        }
+        return
+    }
+    var target = t.copy()
+    var name = String()
+    if let (m, n) = t.split_once(" as ") {
+        target = m.trim().copy()
+        name = n.trim().copy()
+    }
+    let dot = target.find_last(".")
+    if name.is_empty() {
+        name = if let d = dot { target[d + 1..].copy() } else { target.copy() }
+    }
+    if known.contains(target.copy()) {
+        scope.modules.insert(name, target)
+    } else if let d = dot {
+        scope.imported.insert(name, (target[..d].copy(), target[d + 1..].copy()))
+    }
+}
+
+// The items `word` names in the file of `scope`: its own, or one an import brought in; or with
+// `module` given, as in `module.word`, that module's. `files` and `scopes` are every file's,
+// `known` each module's file.
+fn resolve(word: String, qualifier: String?, scope: Scope, scopes: List<Scope>, known: Map<String, usize>) -> List<usize> {
+    if let m = qualifier {
+        let target = scope.modules.find(m) else {
+            return []
+        }
+        let f = known.get(target.copy()) else {
+            return []
+        }
+        return own_named(scopes[f], word)
+    }
+    if let mine = scope.owned.find(word.copy()) {
+        return mine.copy()
+    }
+    if let from = scope.imported.find(word) {
+        let f = known.get(from.0.copy()) else {
+            return []
+        }
+        return own_named(scopes[f], from.1.copy())
+    }
+    return []
+}
+
+// The file of `scope`'s own items named `name`.
+fn own_named(scope: Scope, name: String) -> List<usize> {
+    if let l = scope.owned.find(name) {
+        return l.copy()
+    }
+    return []
+}
+
+/// The references in `text`: each word, with the word before it where a `.` joins them, which a
+/// module's name may be. A word after another `.` is a field or a method, and isn't one.
+pub fn references(text: String) -> List<(String, String?)> {
+    var out: List<(String, String?)> = []
+    var i: usize = 0
+    while i < text.len() {
+        if not is_word(text.byte_at(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < text.len() and is_word(text.byte_at(i)) {
+            i += 1
+        }
+        let first = text.byte_at(start)
+        if first >= b'0' and first <= b'9' {
+            continue
+        }
+        var before: String? = none
+        if start > 0 and text.byte_at(start - 1) == b'.' {
+            var q = start - 1
+            while q > 0 and is_word(text.byte_at(q - 1)) {
+                q -= 1
+            }
+            if q == start - 1 {
+                continue
+            }
+            before = some(text[q..start - 1].copy())
+        }
+        out.push((text[start..i].copy(), before))
+    }
+    return out
+}
+
+/// What the slice reached: the program's files, sorted, each item with its file, which are kept,
+/// and what first reached each kept item.
+pub struct Reached {
+    pub files: List<String>
+    pub items: List<Item>
+    pub file_of: List<usize>
+    pub kept: List<bool>
+    pub by: List<String>
+}
+
+// Keeps the item `at`, reached by `why`, to be read, where it wasn't kept.
+fn keep(r: mut Reached, todo: mut List<usize>, at: usize, why: String) {
+    if not r.kept[at] {
+        r.kept[at] = true
+        r.by[at] = why.copy()
+        todo.push(at)
+    }
+}
+
+/// The slice of the program whose files are `files`, each its place under the source root and
+/// its text, whose main file is `main`, for a run of `scenarios`; none where a file can't be read.
+pub fn slice(files: List<(String, String)>, main: String, scenarios: List<String>) -> String? {
+    let r = reached(files, main, scenarios) else {
+        return none
+    }
+    var any: List<bool> = []
+    for _ in r.files {
+        any.push(false)
+    }
+    for k in 0..r.items.len() {
+        if r.kept[k] {
+            any[r.file_of[k]] = true
+        }
+    }
+    var out = String()
+    var last: usize? = none
+    for k in 0..r.items.len() {
+        let f = r.file_of[k]
+        let item = r.items[k].copy()
+        if not any[f] or not (r.kept[k] or item.kind == "module" or item.kind == "import") {
+            continue
+        }
+        if last != some(f) {
+            out.push_str("file {r.files[f]}\n")
+            last = some(f)
+        }
+        for l in item.lines {
+            out.push_str(l)
+            out.push_str("\n")
+        }
+    }
+    return some(out)
+}
+
+/// Each item the slice keeps, as its file, what reached it and its first line, for seeing why a
+/// change moved a key.
+pub fn explain(files: List<(String, String)>, main: String, scenarios: List<String>) -> List<String> {
+    var out: List<String> = []
+    let r = reached(files, main, scenarios) else {
+        return out
+    }
+    for k in 0..r.items.len() {
+        if r.kept[k] {
+            var first = String()
+            for l in r.items[k].lines {
+                if not l.starts_with("@") {
+                    first = l.copy()
+                    break
+                }
+            }
+            out.push("{r.files[r.file_of[k]]}\t{r.by[k]}\t{first}")
+        }
+    }
+    return out
+}
+
+/// What the slice of the program reaches, as `slice` says.
+pub fn reached(files: List<(String, String)>, main: String, scenarios: List<String>) -> Reached? {
+    let run = with_mates(scenarios)
+    var sorted = files.copy()
+    sorted.sort_by(|a, b| a.0.cmp(b.0))
+    var r = Reached { files: [], items: [], file_of: [], kept: [], by: [] }
+    var known = Map<String, usize>()
+    for f in 0..sorted.len() {
+        let rel = sorted[f].0.copy()
+        let read = lines_of(sorted[f].1) else {
+            return none
+        }
+        var lines = read
+        // The bot's tests of its scenario are written for the run only where each `scenario`
+        // is the one it runs.
+        let for_this_run = rel == main and holds_its_scenario(lines)
+        if for_this_run {
+            lines = for_run(lines, run)
+        }
+        for item in items_of(lines) {
+            if for_this_run and item.kind == "fn" and item.name == "known_scenario" {
+                r.items.push(known_for_run(item.copy(), run))
+            } else {
+                r.items.push(item.copy())
+            }
+            r.file_of.push(f)
+            r.kept.push(false)
+            r.by.push(String())
+        }
+        known.insert(rel.trim_suffix(".calx").replace("/", "."), f)
+        r.files.push(rel)
+    }
+    // Each file's names.
+    var scopes: List<Scope> = []
+    for _ in r.files {
+        scopes.push(Scope { owned: Map<String, List<usize>>(), imported: Map<String, (String, String)>(), modules: Map<String, String>() })
+    }
+    for k in 0..r.items.len() {
+        let f = r.file_of[k]
+        let item = r.items[k].copy()
+        if not item.name.is_empty() {
+            if let l = mut scopes[f].owned.find(item.name.copy()) {
+                l.push(k)
+            } else {
+                scopes[f].owned.insert(item.name.copy(), [k])
+            }
+        }
+        if item.kind == "import" {
+            import_into(mut scopes[f], item.lines.join(String(" ")), known)
+        }
+    }
+    // What comes with each item: the impls for a type, or where an impl's for no type of the
+    // program's, those of its interface.
+    var with: List<List<usize>> = []
+    for _ in r.items {
+        with.push([])
+    }
+    var todo: List<usize> = []
+    for k in 0..r.items.len() {
+        let f = r.file_of[k]
+        let item = r.items[k].copy()
+        let root = always(item.copy()) or (r.files[f] == main and item.kind == "fn" and item.name == "main")
+        if root and item.kind != "module" and item.kind != "import" {
+            keep(mut r, mut todo, k, String("<root>"))
+            continue
+        }
+        if item.kind != "impl" {
+            continue
+        }
+        var types: List<usize> = []
+        for t in item.types {
+            for at in resolve(t, none, scopes[f], scopes, known) {
+                if is_type(r.items[at].copy()) {
+                    types.push(at)
+                }
+            }
+        }
+        if types.is_empty() {
+            var header = item.lines[0].trim().trim_prefix("pub ").trim_prefix("impl").copy()
+            if let at = header.find(" for ") {
+                header = header[..at].copy()
+            } else {
+                header = String()
+            }
+            for t in words(header) {
+                for at in resolve(t, none, scopes[f], scopes, known) {
+                    types.push(at)
+                }
+            }
+        }
+        if types.is_empty() {
+            keep(mut r, mut todo, k, String("<impl of nothing here>"))
+        }
+        for at in types {
+            with[at].push(k)
+        }
+    }
+    while let k = todo.pop() {
+        let f = r.file_of[k]
+        let lines = r.items[k].lines.copy()
+        let item_name = r.items[k].name.copy()
+        for l in lines {
+            for (word, before) in references(l) {
+                for at in resolve(word.copy(), before.copy(), scopes[f], scopes, known) {
+                    keep(mut r, mut todo, at, word.copy())
+                }
+            }
+        }
+        for at in with[k].copy() {
+            keep(mut r, mut todo, at, "<with {item_name}>")
+        }
+        // What an attribute writes imports items for itself, `import a.b.{X}` in its text.
+        if r.items[k].attributes.contains(String("attribute")) {
+            for l in lines {
+                for part in l.split("import ") {
+                    if not part.contains(".\{") {
+                        continue
+                    }
+                    var s = Scope { owned: Map<String, List<usize>>(), imported: Map<String, (String, String)>(), modules: Map<String, String>() }
+                    let inner = if let (a, _) = part.split_once("\}") { a.copy() } else { part.copy() }
+                    import_into(mut s, "import {inner}\}", known)
+                    for (name, _) in s.imported {
+                        for at in resolve(name.copy(), none, s, scopes, known) {
+                            keep(mut r, mut todo, at, "<written by {item_name}>")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return some(r)
+}
+
+/// The key of the bot whose main file is `main`, built with the calx `calx` and `options`, for a
+/// run of `scenarios`: a SHA-256 over its slice, the calx's stamp and the options, as hex; or
+/// where there's no slice, the whole program's key (D1440).
+pub fn bot_key(main: String, scenarios: List<String>, calx: String, options: List<String>) -> String {
+    let root = source_root(main.copy())
+    let whole = main.replace("\\", "/")
+    var files: List<(String, String)> = []
+    // The main file's place under the root: the longest place it ends with.
+    var main_rel = String()
+    for rel in closure(main.copy()) {
+        let text = match read_text(path.join(root.copy(), rel.copy())) {
+            ok(t) => t ?? String(),
+            err(_) => String(),
+        }
+        if (whole == rel or whole.ends_with("/{rel}")) and rel.len() > main_rel.len() {
+            main_rel = rel.copy()
+        }
+        files.push((rel.copy(), text))
+    }
+    let s = slice(files, main_rel, scenarios) else {
+        return program_key(main, calx, options)
+    }
+    var d = Digest.new(Algorithm.Sha256)
+    d.add_text("bot slice 1\n")
+    d.add_text("calx {compiler_stamp(calx)}\n")
+    for o in options {
+        d.add_text("option {o}\n")
+    }
+    d.add_text(s)
+    return hex(d.finish())
+}
