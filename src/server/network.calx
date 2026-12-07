@@ -2903,6 +2903,10 @@ pub struct Network {
     // Every player's chunks nearest first, for the widest view yet.
     spiral: Spiral
     entity_ids: i32
+    // The entity chunks each dimension's entities' IO thread has read and handed back, in the
+    // order it read them, which come in, made into their entities with their IDs, only as the
+    // next tick starts, `entities_taken` (CAL-1267).
+    reads_waiting: List<(usize, ChunkPos, List<Entry>, ChunkRead)> = List<(usize, ChunkPos, List<Entry>, ChunkRead)>()
     // The hot restart asked for, and in a new process the players it readies (CAL-909).
     hot: HotRestart = HotRestart()
     // The last ID given an entity a chunk's generation made, from a count of its own, as the
@@ -4130,6 +4134,9 @@ impl Network {
     /// entities in, the spawn ticket put where it isn't yet, as the spawn task's tick has it
     /// (CAL-909).
     pub fn staged_ready(mut self) -> bool {
+        // What the entities' thread read comes in as the wait goes on, in a pass a replay hands it
+        // in, no tick starting meanwhile to take it in (CAL-1267).
+        self.entities_wait()
         var all = true
         var staged = List<Connection>()
         while self.hot.staged.len() > 0 {
@@ -6037,6 +6044,8 @@ impl Network {
             // And its points of interest, `poiManager.flushAll` (CAL-160).
             self.levels[d].close_pois()
             // Then its entities, `entityManager.saveAll` (CAL-148).
+            // What its entities' thread read that waits comes in first, in a pass (CAL-1267).
+            self.entities_wait()
             var es = self.take_entities(d)
             es.stopping = true
             self.put_entities(d, es)
@@ -7033,6 +7042,10 @@ impl Network {
                 }
             }
         }
+        // What the entities' thread read comes in as the levels are prepared, before the first
+        // tick, as `prepareLevels`' wait runs the main thread's tasks, in a pass a replay hands it in
+        // (CAL-1267).
+        self.entities_wait()
         for d in 0..self.preparing.len() {
             if d < self.levels.len() and self.entities_unread(d) {
                 return false
@@ -42714,8 +42727,12 @@ impl Network {
         }
     }
 
-    // Takes in what each dimension's entities' IO thread has done, recording what it read, as
-    // the server's loop hands it over (CAL-148).
+    // Takes in what each dimension's entities' IO thread has done, as the server's loop hands it
+    // over (CAL-148). What it read waits, `reads_waiting`, to be made into its entities as the
+    // next tick starts, `entities_taken`, so their IDs never fall among what's run between ticks,
+    // as a command, by when the thread got to them: vanilla makes a read chunk's entities on its
+    // main thread, behind the server's own tasks, `pollTaskInternal` (CAL-1267). A server
+    // stopping takes each in at once, as it saves what's read.
     fn entities_read(mut self) {
         for d in 0..self.entities.len() {
             var es = self.entities[d].take() else continue
@@ -42729,10 +42746,9 @@ impl Network {
             while let x = done.pop_first() {
                 match x {
                     EntityDone.Read(pos, io, got) => {
-                        self.link.entities_read(d, pos, io, got)
-                        _ = self.entity_chunk_read(d, pos, io, got)
+                        self.reads_waiting.push((d, pos, io, got))
                         if self.halted {
-                            self.stop_entities(d)
+                            self.entities_taken()
                         }
                     },
                     EntityDone.Wrote(lines) => {
@@ -42753,6 +42769,20 @@ impl Network {
                         }
                     },
                 }
+            }
+        }
+    }
+
+    // The entity chunks read that wait, `reads_waiting`, each recorded and made into its entities,
+    // `entity_chunk_read`, in the order the IO thread read them (CAL-1267); a server stopping saves
+    // what each brings, as each comes.
+    fn entities_taken(mut self) {
+        while self.reads_waiting.len() > 0 {
+            let (d, pos, io, got) = self.reads_waiting.remove(0)
+            self.link.entities_read(d, pos, io, got)
+            _ = self.entity_chunk_read(d, pos, io, got)
+            if self.halted {
+                self.stop_entities(d)
             }
         }
     }
@@ -44884,6 +44914,7 @@ impl Network {
         let start = unsafe { Instant.now() }
         loop {
             self.entities_read()
+            self.entities_taken()
             if not self.entity_reads_out() or self.halted {
                 break
             }
@@ -105094,6 +105125,8 @@ impl Network {
             self.save_dimension(d)
             self.close_level_chunks(d)
             self.levels[d].close_pois()
+            // What its entities' thread read that waits comes in first, in a pass (CAL-1267).
+            self.entities_wait()
             var es = self.take_entities(d)
             es.stopping = true
             self.put_entities(d, es)
