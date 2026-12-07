@@ -1218,7 +1218,13 @@ pub struct Level {
     ticking: OpenHashSet<i64> = OpenHashSet<i64>()
     to_tick: LinkedSet<i64> = LinkedSet<i64>()
     in_tick: bool = false
-    // For each player by entity ID, the chunks whose ticking chunk came in since their sender
+    // The chunks ready to send, `getChunkToSend`: their ticking chunk's in and light's answered
+    // for them, `waitForLightBeforeSending`, its answer handled on the main-thread pass after the
+    // one they came to tick in, `onChunkReadyToSend`; and those that came to tick in the last
+    // pass, waiting for that answer, in the order they came to (CAL-1286).
+    send_ready: OpenHashSet<i64> = OpenHashSet<i64>()
+    light_owed: LinkedSet<i64> = LinkedSet<i64>()
+    // For each player by entity ID, the chunks that came to be ready to send since their sender
     // last took them, in the order they came, for it to keep waiting as `onChunkReadyToSend`
     // marks them for each player (CAL-501).
     ready_for: OpenHashMap<i32, List<i64>> = OpenHashMap<i32, List<i64>>()
@@ -3196,10 +3202,43 @@ impl Level {
         return true
     }
 
-    /// Whether the chunk at `pos` is ready to send: its ticking chunk's in, as `getChunkToSend`
-    /// has it (D447).
+    /// Whether the chunk at `pos` ticks: its ticking chunk's in, `getTickingChunk` (D447).
     pub fn sendable(self, pos: ChunkPos) -> bool {
         return self.ticking.contains(pos.pack())
+    }
+
+    /// Whether the chunk at `pos` is ready to send, `getChunkToSend`: it ticks, and light's
+    /// answered for it since it came to (CAL-1286).
+    pub fn ready_to_send(self, pos: ChunkPos) -> bool {
+        return self.send_ready.contains(pos.pack())
+    }
+
+    /// A main-thread pass takes light's answer for the chunks that came to tick in the one before
+    /// (CAL-1286): `waitForLightBeforeSending` waits for light's queue on its own thread, which
+    /// vanilla's main thread hears of only at a later pass, so a player's packet between ticks
+    /// meets a chunk that came to tick as the tick ended not yet ready to send, where it's still
+    /// tracked, `isChunkTracked`. Each still ticking is ready now, in the order they came to,
+    /// marked for each player, `onChunkReadyToSend`, and given its debug views' sources,
+    /// `registerChunk`.
+    pub fn light_answered(mut self) {
+        if self.in_tick or self.light_owed.is_empty() {
+            return
+        }
+        var keys = List<i64>()
+        for k in self.light_owed {
+            keys.push(k)
+        }
+        self.light_owed.clear()
+        for k in keys {
+            if not self.ticking.contains(k) {
+                continue
+            }
+            self.send_ready.insert(k)
+            for ready in mut self.ready_for.values() {
+                ready.push(k)
+            }
+            self.debug_chunk_ready(k)
+        }
     }
 
     /// The chunks whose ticking chunk came in since the player `player` last took them, in the
@@ -8544,7 +8583,7 @@ impl Level {
     /// the network's.
     pub fn debug_wake_chunks(mut self) {
         for k in self.dm.holder_chunks() {
-            if self.ticking.contains(k) {
+            if self.send_ready.contains(k) {
                 self.debug_chunk_ready(k)
             }
         }
@@ -10649,6 +10688,8 @@ impl Level {
         if level > TICKING {
             self.ticking.remove(k)
             self.to_tick.remove(k)
+            self.send_ready.remove(k)
+            self.light_owed.remove(k)
         } else if not self.ticking.contains(k) {
             self.to_tick.insert(k)
         }
@@ -12791,15 +12832,13 @@ impl Level {
                 self.to_tick.remove(k)
                 self.ticking.insert(k)
                 self.ticks_to_check.insert(k)
-                for ready in mut self.ready_for.values() {
-                    ready.push(k)
-                }
+                // Ready to send once light answers, on the next pass (CAL-1286).
+                self.light_owed.insert(k)
                 // Its ticking promotion's confirmation, after, where it's what a hidden chunk
                 // waits for (CAL-1193).
                 if self.full_hidden.contains(k) {
                     self.full_maybe.push(k)
                 }
-                self.debug_chunk_ready(k)
                 if self.lighting and not self.light_data.contains(k) and not self.watching.contains(k) and not self.flat_around(unpacked(k)) {
                     self.watch(k)
                 }
@@ -16365,7 +16404,7 @@ impl Chunks for Level {
         if near {
             // A chunk lit is wanted with its light once the sender comes to it, so the light's here
             // by the time the chunks around it are lit too, and it can be sent (D266).
-            if not self.sendable(pos) {
+            if not self.ready_to_send(pos) {
                 if self.lit.contains(pos.pack()) {
                     _ = self.light_wanted(pos)
                 }
@@ -16418,9 +16457,10 @@ impl Chunks for Level {
         return Next.Skip
     }
 
-    // `getChunkToSend` non-null: its ticking chunk's in (D447).
+    // `getChunkToSend` non-null: its ticking chunk's in and light's answered for it (D447,
+    // CAL-1286).
     fn ready(self, pos: ChunkPos) -> bool {
-        return self.sendable(pos)
+        return self.ready_to_send(pos)
     }
 }
 
