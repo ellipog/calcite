@@ -25,6 +25,7 @@ import resources.identifier.{Identifier}
 import server.log.{Entry}
 import world.body.{Body, BodyFacts, EntitySound, NEUTRAL_SOURCE, VEHICLE_PORTAL_DELAY, bool_or, int_or}
 import world.uuids.{uuid_tag}
+import world.clip.{border_collides}
 import world.collision.{Aabb, CollisionBlocks}
 import world.currents.{height}
 import world.damage.{BYPASSES_INVULNERABILITY, DamageTypes}
@@ -254,11 +255,14 @@ impl Boat {
             let moves = self.body.final_moves()
             self.blocks_act(f, t, types, blocks, moves, drops, steerer, mut sounds)
         }
-        self.tick_bubble_column()
+        // Riders a column drags down lets go are gone before the paddles turn, so none's worked
+        // then, `getPaddleState`'s `getControllingPassenger` (CAL-1191).
+        let ejected = self.tick_bubble_column(steered)
+        let working = steered and not ejected
         let left = self.paddle_left
-        self.paddle_left = self.paddle(f, m, blocks, 0, left, steered, mut sounds)
+        self.paddle_left = self.paddle(f, m, blocks, 0, left, working, mut sounds)
         let right = self.paddle_right
-        self.paddle_right = self.paddle(f, m, blocks, 1, right, steered, mut sounds)
+        self.paddle_right = self.paddle(f, m, blocks, 1, right, working, mut sounds)
     }
 
     // The paddle `side`, 0 the left, at `at`, a sixteenth of the way further round where it's
@@ -746,7 +750,9 @@ impl Boat {
 
     // `floatBoat`: just come down from the air into water, set on the water where nothing's in
     // the way, `getWaterLevelAbove`, its fall across kept, and in water now; else its fall and its
-    // slowing by where it is, `invFriction`, and buoyed up in water by how deep it's in.
+    // slowing by where it is, `invFriction`, and buoyed up in water by how deep it's in. Nothing
+    // in the way is `noCollision`'s: no block, no entity it collides with, `getEntityCollisions`
+    // by `canVehicleCollide`, as it moves, and not the world border (CAL-1191).
     fn float_boat<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B) {
         var vspeed = -self.body.gravity_now()
         var buoyancy = 0.0
@@ -757,7 +763,18 @@ impl Boat {
             let b = self.body.bounding_box()
             let dy = target - self.body.y
             let there = Aabb { min_x: b.min_x, min_y: b.min_y + dy, min_z: b.min_z, max_x: b.max_x, max_y: b.max_y + dy, max_z: b.max_z }
-            if m.colliders(f, blocks, there, self.body.mover()).is_empty() {
+            let near = there.inflate(1.0e-7, 1.0e-7, 1.0e-7)
+            var crowded = false
+            for o in self.body.others {
+                if o.intersects(near.min_x, near.min_y, near.min_z, near.max_x, near.max_y, near.max_z) {
+                    crowded = true
+                }
+            }
+            var bordered = false
+            if let edges = blocks.collision_border() {
+                bordered = border_collides(edges, self.body.x, self.body.z, there)
+            }
+            if m.colliders(f, blocks, there, self.body.mover()).is_empty() and not crowded and not bordered {
                 self.body.y = target
                 self.body.vy = 0.0
                 self.last_yd = 0.0
@@ -1009,13 +1026,16 @@ impl Boat {
 
     // `tickBubbleColumn` on the server: with no bubble column under it, its time gone; else its
     // time a tick less, and as it runs out, a column dragging down lets its riders go,
-    // `ejectPassengers`, which its level does as it sees event 71 (CAL-707), and sinks it, and
-    // one pushing up lifts it, 72, `handleBubbleColumnEffect`.
-    fn tick_bubble_column(mut self) {
+    // `ejectPassengers`, which its level does as it sees event 71 (CAL-707), and sinks it, as
+    // nothing steers it then, and one pushing up lifts it, 72, `handleBubbleColumnEffect`, but
+    // not while a player steers it, `steered`, whose client moves it, `canSimulateMovement`
+    // (CAL-1191). Whether its riders were let go.
+    fn tick_bubble_column(mut self, steered: bool) -> bool {
         if not self.above_bubble {
             self.data.set(BOAT_BUBBLE_TIME, Value.Number(0))
         }
         var time = self.data.number(BOAT_BUBBLE_TIME)
+        var ejected = false
         if time > 0 {
             time -= 1
             self.data.set(BOAT_BUBBLE_TIME, Value.Number(time))
@@ -1024,14 +1044,18 @@ impl Boat {
                 self.data.set(BOAT_BUBBLE_TIME, Value.Number(0))
                 if self.bubble_down {
                     self.bubbled = some(71i8)
+                    ejected = true
                     self.body.vy = self.body.vy + -0.7
                 } else {
                     self.bubbled = some(72i8)
-                    self.body.vy = 0.6
+                    if not steered {
+                        self.body.vy = 0.6
+                    }
                 }
             }
             self.above_bubble = false
         }
+        return ejected
     }
 
     /// `VehicleEntity.hurtServer` by `amount` of the damage `kind`, by a player in creative mode
