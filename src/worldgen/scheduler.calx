@@ -127,6 +127,14 @@ const READY: u8 = 1
 const RUNNING: u8 = 2
 const DONE: u8 = 3
 
+// How far a chunk's decoration and finishing are, `refs_stage`, as its references are read back
+// from its save (CAL-1357): neither out, its decoration out, its decoration done, its finishing
+// out or done.
+const REFS_UNDECORATED: u8 = 0
+const REFS_DECORATING: u8 = 1
+const REFS_DECORATED: u8 = 2
+const REFS_FINISHING: u8 = 3
+
 // Coordinates are kept in 28 bits each, from this.
 const OFFSET: i64 = 1 << 27
 const MASK: i64 = (1 << 28) - 1
@@ -198,6 +206,11 @@ pub struct Scheduler {
     // Each chunk read past `minecraft:structure_starts`, the references its save keeps, read back
     // as vanilla's read reads them, `saved_refs` (CAL-1334).
     refs_saved_read: Map<i64, List<Refs>> = Map<i64, List<Refs>>()
+    // In a replay, the read backs of each chunk's references the recording's generator took in
+    // with the chunk's decoration and finishing further on than this one's are yet, each by how
+    // far, in its order, `refs_saved_at` (CAL-1357). Only a replay's has any, and a replay's
+    // scheduler isn't started again.
+    refs_due: Map<i64, List<u8>> = Map<i64, List<u8>>()
     protos: Map<i64, RegionChunk>
     // What a look found saved of each chunk, and of each whose terrain is saved, what was, until
     // its terrain goes out to be read (D334).
@@ -850,7 +863,9 @@ impl Scheduler {
                 }
                 self.nodes[n].state = RUNNING
                 self.out += 1
-                return some(self.job(n))
+                let job = self.job(n)
+                self.refs_due_now(n)
+                return some(job)
             }
         }
         while self.idle_search < self.searches.len() {
@@ -1435,6 +1450,7 @@ impl Scheduler {
         if kind_of(n) == DECORATE and self.init_wanted.contains(chunk_key(x_of(n), z_of(n))) {
             self.snapshot_due(chunk_key(x_of(n), z_of(n)))
         }
+        self.refs_due_now(n)
         let waiting = self.nodes[n].dependents.copy()
         self.nodes[n].dependents = List<i64>()
         for d in waiting {
@@ -1858,6 +1874,73 @@ impl Scheduler {
         }
     }
 
+    /// `refs_saved` as a running server's generator takes it in, with how far the chunk's
+    /// decoration and finishing were, `refs_stage`, for the server to record (CAL-1357): what a
+    /// read back changes depends on whether the chunk's decoration or finishing went out before
+    /// this thread took it in, so a replay's reads it back at that point, `refs_saved_at`.
+    pub fn refs_saved_staged(mut self, x: i32, z: i32) -> u8 {
+        let stage = self.refs_stage(x, z)
+        self.refs_saved(x, z)
+        return stage
+    }
+
+    /// `refs_saved` in a replay, where the recording's generator took it in with the chunk's
+    /// decoration and finishing as far as `stage`, `refs_saved_staged` (CAL-1357): now, where this
+    /// one's are as far, else once they are, as the chunk's decoration goes out or is done or its
+    /// finishing goes out, after those due before it.
+    pub fn refs_saved_at(mut self, x: i32, z: i32, stage: u8) {
+        let key = chunk_key(x, z)
+        if not self.refs_due.contains(key) {
+            if self.refs_stage(x, z) >= stage {
+                self.refs_saved(x, z)
+                return
+            }
+            self.refs_due.insert(key, List<u8>())
+        }
+        self.refs_due[key].push(stage)
+    }
+
+    // How far the chunk at `x`, `z`'s decoration and finishing are (CAL-1357).
+    fn refs_stage(self, x: i32, z: i32) -> u8 {
+        let f = node(FINISH, x, z)
+        if self.nodes.contains(f) and self.nodes[f].state >= RUNNING {
+            return REFS_FINISHING
+        }
+        let d = node(DECORATE, x, z)
+        if self.nodes.contains(d) and self.nodes[d].state == DONE {
+            return REFS_DECORATED
+        }
+        if self.nodes.contains(d) and self.nodes[d].state == RUNNING {
+            return REFS_DECORATING
+        }
+        return REFS_UNDECORATED
+    }
+
+    // Each read back of the references of the chunk node `n` is for, due by how far its
+    // decoration and finishing are now that `n` went out or is done, `refs_saved_at`, in the
+    // order the recording's generator took them in (CAL-1357).
+    fn refs_due_now(mut self, n: i64) {
+        if self.refs_due.is_empty() or (kind_of(n) != DECORATE and kind_of(n) != FINISH) {
+            return
+        }
+        let x = x_of(n)
+        let z = z_of(n)
+        let due = self.refs_due.remove(chunk_key(x, z)) else return
+        let stage = self.refs_stage(x, z)
+        var i: usize = 0
+        while i < due.len() and due[i] <= stage {
+            self.refs_saved(x, z)
+            i += 1
+        }
+        if i < due.len() {
+            var left = List<u8>()
+            for j in i..due.len() {
+                left.push(due[j])
+            }
+            self.refs_due.insert(chunk_key(x, z), left)
+        }
+    }
+
     // Whether a chunk 1 or less from the chunk at `x`, `z` hasn't had its terrain made, so may
     // yet, reading the biomes about it (CAL-476). Beside a finished chunk, every chunk is
     // decorated, so it's only a full one decorated with no terrain made.
@@ -2063,6 +2146,13 @@ impl Generator {
     pub fn script(mut self, x: i32, z: i32) {
         self.s.scripted = true
         self.scripted.push_last((x, z))
+    }
+
+    /// The references of the chunk at `x`, `z` read back from the save its holder made as it let
+    /// it go, where the recording's generator read them back, with the chunk's decoration and
+    /// finishing as far as `stage`, `Scheduler.refs_saved_at` (CAL-1357).
+    pub fn refs_saved_at(mut self, x: i32, z: i32, stage: u8) {
+        self.s.refs_saved_at(x, z, stage)
     }
 
     /// The block states' table the chunks are made with.

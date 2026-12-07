@@ -1,0 +1,176 @@
+/// Checks a replay's generator reads a chunk's saved references back at the point of its
+/// decoration and finishing the recording's did (CAL-1357), in a real world: vanilla's Overworld
+/// of seed 20261103, the lockstep check's, whose chunks 3, -3 to 4, -2 each reference three or
+/// four mineshafts that a read back gives in another order. One scheduler, as a running server's
+/// generator does, takes each chunk's read back in at another point, `refs_saved_staged`: before
+/// its decoration goes out, while it's out, once it's done, and once its finishing is out. One
+/// told all four first, as a replay's level is told them, `refs_saved_at`, finishes each with the
+/// same references, blocks, block entities and entities. A read back before the decoration, or
+/// once it's done, gives the references of the finished chunk vanilla's order; one while it's out
+/// or once the finishing's out leaves them as made, as finishing one with none read back does.
+module test.refs_saved_staged
+
+import nbt.tag.{Tag}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import rig.registries.{load_vanilla}
+import server.play.{block_states}
+import storage.chunk.{ChunkRest}
+import world.chunk.{Chunk}
+import worldgen.generator.{GenSetup, Job, Worker}
+import worldgen.references.{chunk_key}
+import worldgen.scheduler.{Saved, scheduler_for}
+
+const SEED: i64 = 20261103
+
+// Each chunk, and how far its decoration and finishing are as its references are read back.
+fn chunks() -> List<(i32, i32, u8)> {
+    return [(3, -3, 0u8), (3, -2, 1u8), (4, -3, 2u8), (4, -2, 3u8)]
+}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+// Each block state of the chunk, hashed, a section at a time.
+fn blocks_hash(c: Chunk) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    for i in 0..c.section_count() {
+        let s = c.section(i)
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    h = (h ^ u64(s.block(x, y, z))).wrapping_mul(1099511628211u64)
+                }
+            }
+        }
+    }
+    return h
+}
+
+// The chunk's references, and what its decoration left in it: block entities and entities, in
+// order, but for the entities' UUIDs, which are drawn at random.
+fn decorated_text(r: ChunkRest) -> String {
+    var be = List<String>()
+    for b in r.block_entities {
+        be.push("{b}")
+    }
+    var es = List<String>()
+    for e in r.entities {
+        if let Tag.Compound(m) = e {
+            var kept = m.copy()
+            _ = kept.remove("UUID")
+            es.push("{Tag.Compound(kept)}")
+        }
+    }
+    return "{be.join(String("; "))} | {es.join(String("; "))}"
+}
+
+fn references_text(r: ChunkRest) -> String {
+    let Tag.Compound(m) = r.structures else return String()
+    let refs = m.find("References") else return String()
+    return "{refs}"
+}
+
+// What a job is for, a decoration, 1, or a finishing, 3, and its chunk, or none for the others.
+fn chunk_job(job: Job) -> (u8, i32, i32)? {
+    return match job {
+        Job.Decorate(d) => some((1u8, d.x, d.z)),
+        Job.Finish(f) => some((3u8, f.x, f.z)),
+        _ => none,
+    }
+}
+
+// Whether the chunk at `x`, `z` is one of `chunks`' read back at `stage`.
+fn due_at(x: i32, z: i32, stage: u8) -> bool {
+    for (cx, cz, s) in chunks() {
+        if cx == x and cz == z and s == stage {
+            return true
+        }
+    }
+    return false
+}
+
+// The chunks finished, each its references and what its decoration left in it, and its blocks:
+// `how` 0 reading none back, 1 as a running server's generator reads each back at its stage, 2
+// as a replay's, told them all first.
+fn finished(zip: Data, setup: GenSetup, how: u8) -> Map<i64, (String, String, u64)> {
+    var w = Worker.new(zip.copy(), setup.copy())!
+    var s = scheduler_for(zip.copy(), setup.copy())!
+    for (x, z, stage) in chunks() {
+        if how == 2 {
+            s.refs_saved_at(x, z, stage)
+        } else if how == 1 and stage == 0 {
+            check("{s.refs_saved_staged(x, z)}", String("0"), "the stage of chunk {x}, {z}'s read back")
+        }
+    }
+    for (x, z, _) in chunks() {
+        s.want(x, z)
+    }
+    var out = Map<i64, (String, String, u64)>()
+    while out.len() < chunks().len() {
+        if let spot = s.next_peek() {
+            let (px, pz) = spot
+            s.peeked_with(px, pz, Saved.Nothing, none)
+            continue
+        }
+        let job = s.next() else panic("nothing to do, with {out.len()} of the chunks finished")
+        let at = chunk_job(job)
+        // Read back while its decoration or its finishing is out.
+        if how == 1 {
+            if let (kind, x, z) = at {
+                if due_at(x, z, kind) {
+                    check("{s.refs_saved_staged(x, z)}", "{kind}", "the stage of chunk {x}, {z}'s read back")
+                }
+            }
+        }
+        s.take(w.run(job))
+        // Or once its decoration's done.
+        if how == 1 {
+            if let (kind, x, z) = at {
+                if kind == 1 and due_at(x, z, 2) {
+                    check("{s.refs_saved_staged(x, z)}", String("2"), "the stage of chunk {x}, {z}'s read back")
+                }
+            }
+        }
+        while let (fx, fz, chunk, rest) = s.take_finished() {
+            for (x, z, _) in chunks() {
+                if x == fx and z == fz {
+                    out.insert(chunk_key(fx, fz), (references_text(rest), decorated_text(rest), blocks_hash(chunk)))
+                }
+            }
+        }
+    }
+    return out
+}
+
+pub fn main() {
+    let loaded = load_vanilla()!
+    let zip = Data.of_zip(vanilla_jar(String("oracle/jars/server-26.3.jar"))!)
+    let b = loaded.registries.find_builtin(String("block")) ?? panic("no block registry")
+    let f = loaded.registries.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let bi = loaded.registries.find(String("worldgen/biome")) ?? panic("no biome registry")
+    let table = block_states(loaded.registries)!
+    let uncarvable = loaded.registries.builtin[b].tag_values(String("uncarvable"))
+    let setup = GenSetup { settings: String("minecraft:overworld"), blocks: loaded.registries.builtin[b].copy(), fluids: loaded.registries.builtin[f].copy(), biomes: loaded.registries.synced[bi].copy(), table: table, uncarvable: uncarvable, seed: SEED }
+
+    let made = finished(zip.copy(), setup.copy(), 0)
+    let running = finished(zip.copy(), setup.copy(), 1)
+    let replay = finished(zip.copy(), setup.copy(), 2)
+    for (x, z, stage) in chunks() {
+        let key = chunk_key(x, z)
+        let (refs, decorated, blocks) = running[key].copy()
+        let (replay_refs, replay_decorated, replay_blocks) = replay[key].copy()
+        check(replay_refs, refs.copy(), "chunk {x}, {z}'s references read back at stage {stage} in a replay")
+        check(replay_decorated, decorated, "what chunk {x}, {z}'s decoration left, read back at stage {stage} in a replay")
+        check("{replay_blocks}", "{blocks}", "chunk {x}, {z}'s blocks, read back at stage {stage} in a replay")
+        // Read back before its decoration went out or once it was done, its references are in
+        // vanilla's order; while its decoration or its finishing was out, as made.
+        let (made_refs, _, _) = made[key].copy()
+        let as_made = stage == 1 or stage == 3
+        check("{refs == made_refs}", "{as_made}", "whether chunk {x}, {z}'s references read back at stage {stage} are as made")
+    }
+    println("ok")
+}
