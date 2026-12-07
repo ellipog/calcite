@@ -108,7 +108,7 @@ import world.rails.{CartLoot, CartOutput, detector_read}
 import world.analog_output.{slots_signal}
 import world.sources.{arrow_press, arrows_press, plate_entered, rail_entered, rod_struck, tripwire_entered}
 import world.implicit_components.{with_item_components}
-import world.block_entity_updates.{block_entity_class, block_entity_ids, block_entity_infos, block_entity_map, is_dummy, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, saved_block_entities, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
+import world.block_entity_updates.{block_entity_class, block_entity_ids, block_entity_infos, block_entity_map, is_dummy, ordered_block_entity_map, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, saved_block_entities, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
 import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, POTENT_SULFUR_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, CONDUIT_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed, stop_song, tick_block_entity, ticker_of}
 import world.block_level.{BLOCK_BROKEN, BeaconPulse, BeaconState, BlockLevel, ConduitState, DispenseSuccess, brush_stage, MovingPiston, Openers, PistonPush, Released, SHULKER_CLOSED, destroy_block, remove_block, update_or_destroy, update_output_signal}
 import world.digging.{decrease_eggs, interact_ore, java_int, wants_mark, with_damage}
@@ -248,6 +248,10 @@ struct Columns {
     // before it was full, by place, in its `HashMap`'s order. They're in neither its map nor its
     // rest till they're promoted.
     pending: OpenHashMap<i64, JavaHashMap<BlockPos, Tag>> = OpenHashMap<i64, JavaHashMap<BlockPos, Tag>>()
+    // The order a chunk the generator made puts its block entities in its map, its
+    // `ProtoChunk`'s map's, as the `LevelChunk` made of it sets them, till it has a map of its own
+    // (CAL-1212).
+    orders: OpenHashMap<i64, List<(i32, i32, i32)>> = OpenHashMap<i64, List<(i32, i32, i32)>>()
     // The places of each chunk's block entities that listen for game events, a sculk sensor's,
     // calibrated sensor's, shrieker's or catalyst's, `GameEventListener.Provider` (CAL-275), in
     // the order vanilla registers them: as the chunk loaded, in its map's order, then each as it
@@ -318,6 +322,7 @@ impl Columns {
         _ = self.live.remove(k)
         _ = self.block_entities.remove(k)
         _ = self.pending.remove(k)
+        _ = self.orders.remove(k)
         self.stale.insert(k)
         self.reload_chunks.insert(k)
         var again = List<i64>()
@@ -334,6 +339,10 @@ impl Columns {
         match given {
             Body.Saved(s) => {
                 var saved = s
+                if saved.fresh and not saved.map_order.is_empty() {
+                    self.orders.insert(k, saved.map_order.copy())
+                    saved.map_order.clear()
+                }
                 if let r = saved.rest.take() {
                     self.rests.put(k, r)
                 } else {
@@ -360,6 +369,7 @@ impl Columns {
         let rest = self.rests.take(k)
         let changed = self.live.remove(k)
         let entities = self.block_entities.remove(k)
+        _ = self.orders.remove(k)
         let waiting = self.pending.remove(k)
         _ = self.listening.remove(k)
         self.stale.remove(k)
@@ -411,6 +421,16 @@ impl Columns {
         if self.block_entities.contains(k) {
             return self.block_entities[k].copy()
         }
+        return self.rest_map(k)
+    }
+
+    // The chunk at `k`'s map made from those its rest saved: in the order its `ProtoChunk`'s map
+    // gives them, where the generator made it, as the `LevelChunk` made of it sets them
+    // (CAL-1212), else as `block_entity_map` puts them.
+    fn rest_map(self, k: i64) -> OpenHashMap<BlockPos, Tag> {
+        if let order = self.orders.find(k) {
+            return ordered_block_entity_map(self.rests.block_entities(k), order.copy())
+        }
         return block_entity_map(self.rests.block_entities(k))
     }
 
@@ -419,7 +439,7 @@ impl Columns {
     fn own_block_entities(mut self, k: i64) {
         self.stale.insert(k)
         if not self.block_entities.contains(k) {
-            self.block_entities.insert(k, block_entity_map(self.rests.block_entities(k)))
+            self.block_entities.insert(k, self.rest_map(k))
         }
     }
 
@@ -439,7 +459,7 @@ impl Columns {
                 }
             }
         } else {
-            for (pos, saved) in block_entity_map(self.rests.block_entities(k)) {
+            for (pos, saved) in self.rest_map(k) {
                 if listens(saved) {
                     now.insert(pos)
                     order.push(pos)
@@ -7644,7 +7664,7 @@ impl Level {
             match self.far[k].body {
                 Body.Saved(s) => {
                     let saved = if let r = s.rest { r.block_entities() } else { List<Tag>() }
-                    let infos = self.infos(block_entity_map(saved), s.chunk.value)
+                    let infos = self.infos(ordered_block_entity_map(saved, s.map_order.copy()), s.chunk.value)
                     packet = some(chunk_packet(pos, s.chunk.value, s.saved_light(), infos))
                 },
                 _ => {},
@@ -8075,7 +8095,7 @@ impl Level {
     // those, only a beacon's and a jukebox's do anything; the chunk's own blocks give their states.
     fn removed_on_unload(self, k: i64) -> List<(String, BlockPos, u32)> {
         var out = List<(String, BlockPos, u32)>()
-        let held = if self.columns.block_entities.contains(k) { self.columns.block_entities[k].copy() } else { block_entity_map(self.columns.rests.block_entities(k)) }
+        let held = if self.columns.block_entities.contains(k) { self.columns.block_entities[k].copy() } else { self.columns.rest_map(k) }
         for (pos, saved) in held {
             let kind = kind_of(saved) ?? String()
             if kind == "minecraft:beacon" or kind == "minecraft:jukebox" {

@@ -152,6 +152,10 @@ pub struct RegionChunk {
     /// chunk's, so what a `BulkSectionAccess` sets, an ore, goes into the full chunk itself, which
     /// the region notes for the level, `imposter_sets`.
     pub imposter: bool = false
+    /// What was put in and taken out of its `ProtoChunk`'s map of block entities, in order: each
+    /// place, and whether a block entity was put there, `setBlockEntity` as one is made real, or
+    /// taken out, `removeBlockEntity` (CAL-1212). Its markers wait beside it, so aren't here.
+    pub map_log: List<(i32, i32, i32, bool)> = List<(i32, i32, i32, bool)>()
 }
 
 impl RegionChunk {
@@ -234,23 +238,18 @@ impl RegionChunk {
     /// written with `keepPacked` false, as `getBlockEntityNbtForSaving` writes one that's there;
     /// one whose block an ore wrote over, through a `BulkSectionAccess`, isn't set where its block
     /// has no block entity of its type, and one made on another block of its type warns of the
-    /// mismatch (CAL-913), what vanilla logs going in `lines` (CAL-851). A marker waits in the
+    /// mismatch (CAL-913), what vanilla logs going in `lines` (CAL-851), each in the order the
+    /// `LevelChunk` sets them, its `ProtoChunk`'s map's (CAL-1212). A marker waits in the
     /// chunk's `pendingBlockEntities` till the chunk comes to tick, `postProcessGeneration`, so
     /// it's written as it was set with `keepPacked` true, as `getBlockEntityNbtForSaving` writes
     /// one waiting, for the level to keep waiting (CAL-921).
     pub fn saved_block_entities(self, facts: Facts, lines: mut List<Entry>) -> List<Tag> {
-        var out = List<Tag>()
-        for i in self.block_entity_order() {
+        // Each real one set, in its map's order, and whether it's kept.
+        var kept: List<bool> = [false; self.block_entities.len()]
+        for i in self.real_order() {
             let be = self.block_entities[i].copy()
             let state = self.read_for_height(facts, self.filled.min_y, be.x, be.y, be.z)
             let at = "BlockPos\{x={be.x}, y={be.y}, z={be.z}\}"
-            let Tag.Compound(m) = be.tag else continue
-            var tag = m.copy()
-            if not be.real {
-                tag.insert("keepPacked", Tag.Byte(1))
-                out.push(Tag.Compound(tag))
-                continue
-            }
             // `BlockEntity.toString`, the class's name and an identity hash no other run gives,
             // which is left out after the `@`.
             let named = if be.kind.contains(":") { be.kind.copy() } else { "minecraft:{be.kind}" }
@@ -265,8 +264,66 @@ impl RegionChunk {
                     lines.push(Entry.warn("Block state mismatch on block entity {block_entity_class(named)}@ in position {at}, {facts.codec.java_text(state)} != {facts.codec.java_text(cached)}, updating"))
                 }
             }
+            kept[i] = true
+        }
+        var out = List<Tag>()
+        for i in self.block_entity_order() {
+            let be = self.block_entities[i].copy()
+            let Tag.Compound(m) = be.tag else continue
+            var tag = m.copy()
+            if not be.real {
+                tag.insert("keepPacked", Tag.Byte(1))
+                out.push(Tag.Compound(tag))
+                continue
+            }
+            if not kept[i] {
+                continue
+            }
             tag.insert("keepPacked", Tag.Byte(0))
             out.push(Tag.Compound(tag))
+        }
+        return out
+    }
+
+    /// The places of its real block entities in the order its `ProtoChunk`'s map gives them,
+    /// `Object2ObjectOpenHashMap`'s, which the `LevelChunk` made of it sets them in (CAL-1212):
+    /// what was put in and taken out of the map, `map_log`, done again in a map of its own.
+    pub fn map_order(self) -> List<(i32, i32, i32)> {
+        var out = List<(i32, i32, i32)>()
+        for i in self.real_order() {
+            out.push((self.block_entities[i].x, self.block_entities[i].y, self.block_entities[i].z))
+        }
+        return out
+    }
+
+    // Its real block entities by their places in `block_entities`, in its map's order, as
+    // `map_order` gives them; one real with nothing put for it, which only a chunk read
+    // part-way could have, after them.
+    fn real_order(self) -> List<usize> {
+        var map = OpenHashMap<BlockPos, bool>()
+        for (x, y, z, put) in self.map_log {
+            if put {
+                map.insert(BlockPos { x: x, y: y, z: z }, true)
+            } else {
+                _ = map.remove(BlockPos { x: x, y: y, z: z })
+            }
+        }
+        var out = List<usize>()
+        var placed: List<bool> = [false; self.block_entities.len()]
+        for (pos, _) in map {
+            for i in 0..self.block_entities.len() {
+                let at = self.block_entities[i].x == pos.x and self.block_entities[i].y == pos.y and self.block_entities[i].z == pos.z
+                if not placed[i] and self.block_entities[i].real and at {
+                    out.push(i)
+                    placed[i] = true
+                    break
+                }
+            }
+        }
+        for i in 0..self.block_entities.len() {
+            if not placed[i] and self.block_entities[i].real {
+                out.push(i)
+            }
         }
         return out
     }
@@ -1258,6 +1315,8 @@ impl Region {
             return none
         }
         let kind = kind_of(tag) ?? be.kind.copy()
+        // `ProtoChunk.setBlockEntity`, into its map (CAL-1212).
+        self.chunks[c].map_log.push((be.x, be.y, be.z, true))
         self.chunks[c].block_entities[i].real = true
         self.chunks[c].block_entities[i].packed = false
         self.chunks[c].block_entities[i].cached = some(state)
@@ -1272,6 +1331,10 @@ impl Region {
         while i < self.chunks[c].block_entities.len() {
             let at = self.chunks[c].block_entities[i].x == x and self.chunks[c].block_entities[i].y == y
             if at and self.chunks[c].block_entities[i].z == z {
+                // Out of its `ProtoChunk`'s map, where it's real (CAL-1212).
+                if self.chunks[c].block_entities[i].real {
+                    self.chunks[c].map_log.push((x, y, z, false))
+                }
                 _ = self.chunks[c].block_entities.remove(i)
             } else {
                 i += 1
@@ -1562,6 +1625,8 @@ impl BlockAccess for Region {
         }
         let kind = facts.block_entity_kind(b) else fail Thrown { exception: "Unimplemented", message: "the block entity of {facts.codec.blocks.name(b)}" }
         let fields = fresh_of(kind.copy(), facts.codec.blocks.name(b)) else fail Thrown { exception: "Unimplemented", message: "the block entity {kind}" }
+        // `ProtoChunk.setBlockEntity`, into its map (CAL-1212).
+        self.chunks[c].map_log.push((x, y, z, true))
         self.chunks[c].block_entities[i].real = true
         self.chunks[c].block_entities[i].cached = some(state)
         self.chunks[c].block_entities[i].kind = kind.copy()
