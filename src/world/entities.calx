@@ -46,7 +46,6 @@ import world.push_ups.{lift_by, shape_bounds}
 import world.rails.{CartOutput, detector_box}
 import world.cloud.{Breather, Dose, EffectCloud}
 import world.crystal.{EndCrystal}
-import world.currents.{fluids_seen}
 import world.dragon.{BODY, HEAD, NECK, PARTS, part_index, part_size}
 import world.eye_of_ender.{EYE_GONE, EyeOfEnder}
 import world.fireball.{Fireball, Homing, LARGE_FIREBALL, SHULKER_BULLET, wind_kind, fireball_class}
@@ -8828,17 +8827,10 @@ impl Entities {
             return
         }
         // What's alive gets off what goes under water as its eyes are in water, but for a bubble
-        // column there, `dismountsUnderwater`, put where it gets off, and ticks as it is (D710).
-        if self.off_underwater(vehicle, i, f, t, blocks) {
-            // Its `ENTITY_DISMOUNT`, `removeVehicle`'s (CAL-1106).
-            self.heard = sounds.len()
-            self.got_off(rider, vehicle)
-            self.stop_riding(rider)
-            self.seat_off(f, m, blocks)
-            let off = self.all[i].take() else return
-            _ = self.tick_at(i, stilled(off), true, true, f, m, t, lf, codecs, blocks, min_y, fast_lava, players, mut sounds)
-            return
-        }
+        // column there, `dismountsUnderwater` (D710): partway through its tick, as its air's done,
+        // `LivingEntity.baseTick`'s `stopRiding`, so its fluids and air are where it rode
+        // (CAL-1230).
+        let gets_off = self.dismounts_underwater_at(vehicle)
         let lent = self.steering_for(vehicle, rider, lf)
         let mount = match self.body_at(vehicle) {
             some(vb) => some(vb.bounding_box()),
@@ -8864,7 +8856,13 @@ impl Entities {
                 var r = mb
                 r.steering = lent
                 r.mount_box = mount
+                r.living.off_underwater = gets_off
                 Entity.Mob(r)
+            },
+            Entity.Stand(st) => {
+                var r = st
+                r.living.off_underwater = gets_off
+                Entity.Stand(r)
             },
             other => other,
         }
@@ -8879,36 +8877,16 @@ impl Entities {
         }
     }
 
-    // Whether the living entity at `i` gets off the mob `vehicle` it rides as its tick begins
-    // (D710), `LivingEntity.baseTick`: `vehicle` of `#dismounts_underwater`, `dismounts_underwater`,
-    // and the rider alive with its eyes in water where it sits, `isEyeInFluid`, and no bubble
-    // column at them.
-    fn off_underwater<B: CollisionBlocks>(self, vehicle: i32, i: usize, f: Facts, t: BodyFacts, blocks: B) -> bool {
+    // Whether the mob `vehicle` gets what rides it off as its eyes go under water, of
+    // `#dismounts_underwater`, `dismountsUnderwater` (D710), which its rider's tick reads, as
+    // `LivingEntity.baseTick` does once its air's done (CAL-1230).
+    fn dismounts_underwater_at(self, vehicle: i32) -> bool {
         if not self.at.contains(vehicle) {
             return false
         }
         let ve = self.all[self.at[vehicle]] else return false
         let Entity.Mob(v) = ve else return false
-        if not dismounts_underwater(v.species) {
-            return false
-        }
-        let re = self.all[i] else return false
-        let alive = match re {
-            Entity.Mob(rm) => rm.living.alive(),
-            Entity.Stand(ra) => ra.living.alive(),
-            _ => false,
-        }
-        if not alive {
-            return false
-        }
-        let b = body_of(re)
-        let eye = b.y + f64(b.eyes)
-        let r = fluids_seen(f, t.flow, blocks, b.bounding_box(), true, some((floor(b.x), eye, floor(b.z))))
-        if not r.water_eyes {
-            return false
-        }
-        let at = blocks.collision_state(floor(b.x), floor(eye), floor(b.z)) ?? 0
-        return f.block(at) != t.bubble_column
+        return dismounts_underwater(v.species)
     }
 
     // The mob `vehicle` turned toward the player the mob `rider` that steers it turned it to this
@@ -12839,7 +12817,16 @@ impl Entities {
             a.crossbow_sounds = self.crossbow_sounds
         }
         a.level_random = self.level_random.take()
-        a.tick_using(lf, f, m, t, blocks, items, mut self.path_types, players, min_y, fast_lava, mut sounds)
+        var bred = bred_before
+        if a.tick_using(lf, f, m, t, blocks, items, mut self.path_types, players, min_y, fast_lava, mut sounds) {
+            // It got off what it rides under water as its air was done (CAL-1230): what it showed
+            // so far kept, then it's got off and put where it gets off, and its tick goes on from
+            // there.
+            bred = self.keep_shown(id, mut a) or bred
+            let off = self.off_underwater(i, a, f, m, blocks, sounds.len()) else return
+            a = off
+            a.tick_using_on(lf, f, m, blocks, items, players, min_y, mut sounds)
+        }
         self.level_random = a.level_random.take()
         if crossbows {
             self.crossbow_sounds = a.crossbow_sounds
@@ -12850,17 +12837,48 @@ impl Entities {
                 // Its spear's hits, which its level deals before its tick goes on, as vanilla's
                 // `damageEntities` is dealt as its use ticks, before its AI: what it showed so far
                 // kept, then the hits, and it stopped till the next `tick_next` (CAL-159).
-                let bred = self.keep_shown(id, mut a) or bred_before
+                let stabbed = self.keep_shown(id, mut a) or bred
                 self.all[i] = some(Entity.Mob(a))
                 self.shown.push(Shown.Stabbed(stabs))
                 self.shown_by.push(id)
                 self.shown_after.push(sounds.len())
                 self.heard = sounds.len()
-                self.paused_use = some((i, bred))
+                self.paused_use = some((i, stabbed))
                 return
             }
         }
-        self.tick_mob_on(i, a, bred_before, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
+        self.tick_mob_on(i, a, bred, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
+    }
+
+    // The mob `mob` at `i` off what it rides, which gets it off under water, as its tick's
+    // `LivingEntity.baseTick` has it `stopRiding` once its air's done, `heard` of the tick's sounds
+    // played (CAL-1230): what it steered given back its navigation and move control, as its own are
+    // its again, `getNavigation`; its `ENTITY_DISMOUNT` where what it rode is, `removeVehicle`; and
+    // it put where it gets off, `dismountVehicle`. The mob, from where it's put, for its tick to go
+    // on with.
+    fn off_underwater<B: CollisionBlocks>(mut self, i: usize, mob: own Mob, f: Facts, m: MovementStates, blocks: B, heard: usize) -> Mob? {
+        var a = mob
+        let id = a.living.body.id
+        let vehicle = a.living.body.vehicle
+        if let s = a.take_steering() {
+            if let v = vehicle {
+                self.steered_back(v, s)
+            }
+        }
+        a.mount_box = none
+        self.all[i] = some(Entity.Mob(a))
+        if let v = vehicle {
+            self.heard = heard
+            self.got_off(id, v)
+            self.stop_riding(id)
+            self.seat_off(f, m, blocks)
+        }
+        let held = self.all[i].take() else return none
+        let Entity.Mob(off) = held else {
+            self.all[i] = some(held)
+            return none
+        }
+        return some(off)
     }
 
     // The mob `mob` at `i` after its use's tick, `tick_using`, `bred_before` whether it bred
@@ -15634,7 +15652,28 @@ impl Entities {
         // lent it (CAL-681).
         a.level_random = self.level_random.take()
         a.mob_griefing = self.mob_griefing
-        a.tick(lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
+        if a.tick_through_air(lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds) {
+            // It got off what it rides under water as its air was done, `stopRiding`, its
+            // `ENTITY_DISMOUNT` where that is, `removeVehicle`, and it's put where it gets off,
+            // `dismountVehicle`; then its tick goes on from there (CAL-1230).
+            let id = a.living.body.id
+            let vehicle = a.living.body.vehicle
+            self.keep_stand_shown(id, mut a.living)
+            self.all[i] = some(Entity.Stand(a))
+            if let v = vehicle {
+                self.heard = sounds.len()
+                self.got_off(id, v)
+                self.stop_riding(id)
+                self.seat_off(f, m, blocks)
+            }
+            let held = self.all[i].take() else return
+            let Entity.Stand(off) = held else {
+                self.all[i] = some(held)
+                return
+            }
+            a = off
+            a.tick_on(lf, f, m, t, blocks, items, fast_lava, players, mut sounds)
+        }
         self.level_random = a.level_random.take()
         a.living.body.others.clear()
         let griefing = self.mob_griefing
@@ -15644,13 +15683,7 @@ impl Entities {
             self.equipment_tick(mut a.living)
         }
         let id = a.living.body.id
-        for k in 0..a.living.shown.len() {
-            self.shown.push(a.living.shown[k].copy())
-            self.shown_by.push(id)
-            self.shown_after.push(a.living.shown_after[k])
-        }
-        a.living.shown.clear()
-        a.living.shown_after.clear()
+        self.keep_stand_shown(id, mut a.living)
         let key = section_key(a.living.body.x, a.living.body.y, a.living.body.z)
         let removed = a.living.body.removed
         self.all[i] = some(Entity.Stand(a))
@@ -15666,6 +15699,18 @@ impl Entities {
                 self.trace_mob(i)
             }
         }
+    }
+
+    // What the armor stand `id`, `l`, showed of its tick kept, `shown`, with its ID and the sounds
+    // it came after, and forgotten by it.
+    fn keep_stand_shown(mut self, id: i32, l: mut Living) {
+        for k in 0..l.shown.len() {
+            self.shown.push(l.shown[k].copy())
+            self.shown_by.push(id)
+            self.shown_after.push(l.shown_after[k])
+        }
+        l.shown.clear()
+        l.shown_after.clear()
     }
 
     // An item's tick, at `i`: to where it merges, its merging, then the rest; what blocks did
