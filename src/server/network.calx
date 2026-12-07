@@ -205,7 +205,7 @@ import world.pistons.{base_push, honey_carries, check_if_extend, push_area, push
 import world.placing.{PlaceFacts, Placement, bucket_stack, can_be_replaced, component_of, has_components, placement_state, stack_item}
 import world.attributes.{AttributeAction, AttributeOutcome, Attributes, Modifier, attribute_command, Snapshot, attribute_id, broken, equip, operation_names, slot_names, sprint, stack_modifiers, unworn, update_player}
 import world.hopper_reach.{Shearable, Wearer}
-import world.entity_data.{ABSORPTION, HANGING_DIRECTION, PARROT_LEFT, PARROT_RIGHT, AIR_SUPPLY, FALL_FLYING, CUSTOM_NAME, ARROW_COUNT, STINGER_COUNT, ITEM_STACK, THROWN_ITEM, LIVING_FLAGS, FALL_FLYING_FLAG, ON_FIRE_FLAG, TICKS_FROZEN, CROUCHING, CROUCHING_FLAG, EntityData, HEALTH, INVISIBLE_FLAG, MAIN_HAND, MODE_CUSTOMISATION, POSE_ID, EMERGING, SCORE, SHARED_FLAGS, SILENT, SLEEPING, SLEEPING_POS, SPIN_ATTACK, SPRINTING_FLAG, STANDING, SWIMMING, SWIMMING_FLAG, Value, player_data}
+import world.entity_data.{ABSORPTION, HANGING_DIRECTION, PARROT_LEFT, PARROT_RIGHT, AIR_SUPPLY, FALL_FLYING, CUSTOM_NAME, ARROW_COUNT, STINGER_COUNT, ITEM_STACK, THROWN_ITEM, LIVING_FLAGS, FALL_FLYING_FLAG, ON_FIRE_FLAG, TICKS_FROZEN, CROUCHING, CROUCHING_FLAG, EntityData, HEALTH, INVISIBLE_FLAG, MAIN_HAND, MODE_CUSTOMISATION, NO_GRAVITY, POSE_ID, EMERGING, SCORE, SHARED_FLAGS, SILENT, SLEEPING, SLEEPING_POS, SPIN_ATTACK, SPRINTING_FLAG, STANDING, SWIMMING, SWIMMING_FLAG, Value, player_data}
 import world.player_status.{Status, heal, read_status, set_health, tick_food, tick_regeneration, write_status}
 import world.bone_meal.{BONE_MEAL_USE, Meal, grow_crop, grow_water_plant}
 import world.copper.{waxed_state}
@@ -10435,7 +10435,9 @@ impl Network {
     // from their tracker, of the player type; their values as they were last sent, where any
     // aren't their defaults; their attributes that are sent to clients; what they hold and
     // wear, by slot, `getItemBySlot`; and, where they ride something, `riding`, what rides it,
-    // `isPassenger`'s `ClientboundSetPassengersPacket` of their vehicle (CAL-758).
+    // `isPassenger`'s `ClientboundSetPassengersPacket` of their vehicle (CAL-758). Their own
+    // passengers', `sendPairingData`'s first, never come: nothing rides a player, as `ride`
+    // refuses one, `ERROR_MOUNTING_PLAYER`, and no `startRiding` mounts one (CAL-1353).
     fn pair_player(mut self, con: mut Connection, tr: Tracker, target: Connection, riding: (i32, List<i32>)?) {
         let id = target.player.entity_id
         let kind = self.entity_type("minecraft:player")
@@ -15081,6 +15083,17 @@ impl Network {
             if loaded.contains("Silent") {
                 silent = some((loaded["Silent"].number_int() ?? 0) != 0)
             }
+        }
+        // `NoGravity`, as `Entity.load` reads it, `setNoGravity`: their body falls by none, and
+        // they're never kicked for floating (CAL-1353).
+        var floats: bool? = none
+        if let loaded = con.player.data {
+            if loaded.contains("NoGravity") {
+                floats = some((loaded["NoGravity"].number_int() ?? 0) != 0)
+            }
+        }
+        if let g = floats {
+            con.player.entity_data.set(NO_GRAVITY, Value.Bool(g))
         }
         if let s = silent {
             con.player.entity_data.set(SILENT, Value.Bool(s))
@@ -39312,12 +39325,12 @@ impl Network {
     }
 
     // What the level `d` does of a mob's death in its own tick, `death`, the mob `id` (D424), as
-    // `die` has it: its loot table's, `dropFromLootTable`, with nothing that killed it, the player
-    // who hurt it lately and their luck where they're in the level, `LAST_DAMAGE_PLAYER`; then
-    // what it wears that it drops; each where it died, `spawnAtLocation`; its orbs, drawn for as
-    // they're queued, `ExperienceOrb.award`; all made in order and seen; then its entity event 3
-    // to those who see it. A slime's splitting and death loot table seeds come with them, said to
-    // be missing.
+    // `die` has it: its loot table's, `dropFromLootTable`, from its `DeathLootTableSeed` (D429),
+    // with what killed it, and the player who hurt it lately and their luck where it still
+    // remembers them and they're in the level, `LAST_DAMAGE_PLAYER` (CAL-1353); then what it
+    // wears that it drops; each where it died, `spawnAtLocation`; its orbs, drawn for as they're
+    // queued, `ExperienceOrb.award`; all made in order and seen; then its entity event 3 to those
+    // who see it. A slime splits as it's taken out (D430).
     fn died(mut self, d: usize, id: i32, given: Death) {
         var death = given.copy()
         let (x, y, z) = (death.x, death.y, death.z)
@@ -39396,9 +39409,13 @@ impl Network {
         // What drops first, a fox's mouth's, `Fox.dropAllDeathLoot` (CAL-201).
         var stacks = death.first.copy()
         if let (table, seed) = death.loot {
+            // The player who hurt it lately and their luck only while it still remembered them,
+            // `playerKilled` (CAL-1353).
             var luck: f32? = none
             if let who = death.killed_by {
-                luck = self.luck_in(d, who)
+                if death.player_killed {
+                    luck = self.luck_in(d, who)
+                }
             }
             // Its damage type's tags, which `damage_source_properties` reads, as a ghast's music
             // disc wants `#is_projectile` (CAL-465).
@@ -51947,10 +51964,11 @@ impl Network {
     // (D444): never while they fly, `Player.updateSwimming`; swimming, they go on where they
     // sprint in water; else they start where they sprint under water, their eyes in it as their
     // fluids were looked at before, `was_eye`, `isUnderWater`, in a block whose fluid is water,
-    // `blockPosition`. Riding waits for vehicles.
+    // `blockPosition`; never while they ride something, `isPassenger`, so one who boards while
+    // swimming stops (CAL-1353).
     fn update_swimming(self, con: mut Connection, was_eye: bool) {
         var swim = false
-        if not con.player.abilities.flying {
+        if not con.player.abilities.flying and con.player.vehicle == none {
             let sprinting = i32(con.player.entity_data.byte(SHARED_FLAGS)) & SPRINTING_FLAG != 0
             if swimming(con) {
                 swim = sprinting and con.player.in_water
@@ -55089,8 +55107,11 @@ impl Network {
             for m in missing {
                 self.levels[d].unimplemented(m)
             }
+            // A menu opened or a portal used is `CONSUME`, which neither swings their arm nor
+            // resets their attack strength (CAL-1353).
             if let o = found {
                 self.open_container(mut con, o)
+                self.quiet_use = true
                 return true
             }
             // A portal takes them where it leads, `Portal` (CAL-734).
@@ -55098,6 +55119,7 @@ impl Network {
             let gateway = f.is_a(block, "EndGatewayBlock")
             if end or gateway or f.is_a(block, "NetherPortalBlock") {
                 self.spectator_portal(mut con, x, y, z, end, gateway)
+                self.quiet_use = true
                 return true
             }
             // Anything else has no menu for them, `getMenuProvider` null, the block entities that
@@ -62367,7 +62389,8 @@ impl Network {
     // `handleAttack` (D416): a spectator attacks nothing; the entity of the ID in the player's
     // level, where its block's inside the border and its box within their attack range and 3 more,
     // `isWithinAttackRange`, with what's in their main hand, which mayn't be a piercing weapon,
-    // whose attack is a stab; an item, an orb or the player themself disconnecting them,
+    // whose attack is a stab; an item, an orb, an arrow not of `#redirectable_projectile`
+    // (CAL-1353) or the player themself disconnecting them,
     // `invalid_entity_attacked`, logged; and unless the item needs more charge than they'd have in
     // 5 ticks more, `cannotAttackWithItem`, `Player.attack`, made once their connection's back
     // among the others, `attack_deferred` (CAL-162): a mob, an armor stand (D441) or another
@@ -62581,9 +62604,53 @@ impl Network {
             }
             return true
         }
+        if es.list.is_arrow(id) {
+            // An arrow, a spectral arrow or a trident, attackable only where it's of
+            // `#redirectable_projectile` as the packs have it, `AbstractArrow.isAttackable`; any
+            // other disconnects them, `invalid_entity_attacked`. One that is, `Player.attack`, in
+            // reach, their attack strength from 0 again, `onAttack`, then deflected,
+            // `deflectProjectile`: sent the way they look, `AIM_DEFLECT`, which syncs it, theirs
+            // now, `setOwner`, who may pick it up as before, and `entity.player.attack.nodamage`
+            // heard, which ends the attack (CAL-1353).
+            let a = es.list.arrow(id)
+            let body = a.body.copy()
+            var redirectable = false
+            if let items = self.items {
+                redirectable = items.builtin_tag_names("entity_type", "minecraft:redirectable_projectile").contains(String(a.type_name()))
+            }
+            if not self.attackable(con, d, body.bounding_box(), body.x, body.z) {
+                self.put_entities(d, es)
+                return true
+            }
+            if not redirectable {
+                self.put_entities(d, es)
+                return self.invalid_attack(mut con)
+            }
+            if not self.charged(con) {
+                self.put_entities(d, es)
+                return true
+            }
+            con.player.attack_ticker = 0
+            var all = es
+            if let lent = all.list.lend_arrow(id) {
+                var arrow = lent
+                let (vx, vy, vz) = view_vector(con.player.x_rot, con.player.y_rot)
+                arrow.body.vx = vx
+                arrow.body.vy = vy
+                arrow.body.vz = vz
+                arrow.body.needs_sync = true
+                let who = player_id(con)
+                arrow.owner = some((who.most, who.least))
+                all.list.give_back_arrow(arrow)
+            }
+            self.put_entities(d, all)
+            self.player_sound(d, con, "entity.player.attack.nodamage")
+            self.send_level_events_with(d, mut con)
+            return true
+        }
         if not es.list.is_mob(id) {
             let stand = es.list.is_stand(id)
-            let body = if es.list.is_orb(id) { es.list.orb(id).body.copy() } else if stand { es.list.stand(id).living.body.copy() } else if es.list.is_arrow(id) { es.list.arrow(id).body.copy() } else { es.list.item(id).body.copy() }
+            let body = if es.list.is_orb(id) { es.list.orb(id).body.copy() } else if stand { es.list.stand(id).living.body.copy() } else { es.list.item(id).body.copy() }
             self.put_entities(d, es)
             if not self.attackable(con, d, body.bounding_box(), body.x, body.z) {
                 return true
@@ -90658,8 +90725,9 @@ impl Network {
                 self.levels[d].play_sound_from_source(String("enchant.thorns.hit"), con.player.x, con.player.y, con.player.z, 7, 1.0f32, 1.0f32)
             }
         }
-        // Their effects' `onMobHurt`: infested's silverfish (D514, CAL-274).
-        if con.player.effects.has(INFESTED) {
+        // Their effects' `onMobHurt`: infested's silverfish (D514, CAL-274), only where the hit
+        // wasn't all blocked, `success` (CAL-1353).
+        if success and con.player.effects.has(INFESTED) {
             var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
             let height = f32.nearest(f64(scaled_pose_size(con.player.entity_data.number(POSE_ID), con.player.scale).1))
             let fish = infested_silverfish(mut random, con.player.x, con.player.y, con.player.z, height, con.player.x_rot, con.player.y_rot)
@@ -91186,6 +91254,13 @@ impl Network {
                     self.play_holder(d, c["sound"].copy(), con.player.x, con.player.y, con.player.z, PLAYERS, con.player.entity_id)
                 }
             }
+            return
+        }
+        // A brush used at the air passes, as `BrushItem` has no `use` of its own, but it's used
+        // over 200 ticks, `getUseDuration`, so all they carry is sent them where they aren't using
+        // something, `useItem`'s `sendAllDataToRemote` (CAL-1353).
+        if item == "minecraft:brush" and not using_item(con) {
+            self.send_inventory(mut con)
         }
     }
 
@@ -91441,11 +91516,13 @@ impl Network {
 
     // `SpyglassItem.use` of the spyglass `held` in the player's hand `hand` (CAL-214):
     // `item.spyglass.use` heard by all near but them, from where they are among the players'
-    // sounds, `Player.playSound`; their `ITEM_USED` of it; and they use it, `startUsingInstantly`,
+    // sounds, `Player.playSound`, sent then, before the stack those who see them are sent as they
+    // start using it (CAL-1353); their `ITEM_USED` of it; and they use it, `startUsingInstantly`,
     // for 1200 ticks, its stop sound heard as they let go of it or it's done, `spyglass_stopped`.
     fn use_spyglass(mut self, con: mut Connection, hand: i32, held: Tag) {
         let d = con.player.dim
         self.levels[d].play_sound_except(String("item.spyglass.use"), con.player.x, con.player.y, con.player.z, PLAYERS, 1.0f32, 1.0f32, con.player.entity_id)
+        self.send_level_events_with(d, mut con)
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         self.start_using(mut con, hand, 1200)
     }
@@ -91524,10 +91601,12 @@ impl Network {
     // heard first, `spyglass_stopped` (CAL-214), which returns true, so its `use_cooldown` and
     // `use_remainder` follow, `applyAfterUseComponentSideEffects` (CAL-1135).
     fn let_go(mut self, con: mut Connection) {
-        if using_item(con) and stack_item(con.player.use_item.copy()) == "minecraft:spyglass" {
+        // Each only where the used hand still holds the item in use, `isSameItem`, the held stack
+        // then the one released (CAL-1353).
+        if using_item(con) and stack_item(con.player.use_item.copy()) == "minecraft:spyglass" and stack_item(held_in(con, used_hand(con))) == "minecraft:spyglass" {
             self.spyglass_stopped(con)
-            if let used = con.player.use_item.copy() {
-                let hand = used_hand(con)
+            let hand = used_hand(con)
+            if let used = held_in(con, hand) {
                 self.after_use(mut con, hand, used)
             }
         }
@@ -95218,8 +95297,9 @@ impl Network {
         }
     }
 
-    // `releaseUsingItem` (D519): what the player uses let go of, `releaseUsing`, which does no
-    // more for what they can use yet than end its use; then they stop using it.
+    // `releaseUsingItem`'s end (D519): they stop using what they used, `stopUsingItem`. What has a
+    // `releaseUsing` of its own, a spyglass, bow, crossbow or trident, has it heard first, `let_go`;
+    // a brush's does nothing (CAL-1353).
     fn release_using(mut self, con: mut Connection) {
         self.stop_using(mut con)
     }
@@ -97810,7 +97890,8 @@ impl Network {
     // (CAL-275); their death's message,
     // `getDeathMessage`, sent them with `ClientboundPlayerCombatKillPacket` and told everyone,
     // where `show_death_messages` says so, else an empty one sent them alone; unless they're a
-    // spectator, what they carry dropped, `drop_all`, unless `keep_inventory`, and their
+    // spectator, their death loot table's drops where mobs drop loot, `player_death_loot`
+    // (CAL-1353), what they carry dropped, `drop_all`, unless `keep_inventory`, and their
     // experience as orbs, `getBaseExperienceReward`, 7 a level up to 100 but none with
     // `keep_inventory`, as their killer's enchantments make it, `processMobExperience` (CAL-547);
     // their entity event 3; their frozen ticks and the shared flag of fire
@@ -97926,6 +98007,10 @@ impl Network {
             }
         }
         if con.player.mode != GameType.Spectator {
+            // Their death loot table first, `dropAllDeathLoot`, where mobs drop loot (CAL-1353).
+            if self.world.mob_drops {
+                self.player_death_loot(mut con, d, blow.copy())
+            }
             if not self.world.keep_inventory {
                 self.drop_all(mut con)
             }
@@ -97978,6 +98063,52 @@ impl Network {
         let block = BlockPos { x: i32.saturate(con.player.x.floor()), y: i32.saturate(con.player.y.floor()), z: i32.saturate(con.player.z.floor()) }
         con.player.last_death = some(GlobalPos { dimension: self.world.dims[d].id.copy(), pos: block })
         con.player.waiting_for_respawn = true
+    }
+
+    // `dropFromLootTable` of the player `con` as they die in the level `d` (CAL-1353), as
+    // `dropAllDeathLoot` has it before what they carry and their experience:
+    // `minecraft:entities/player`, which vanilla's data leaves empty, with them as `THIS_ENTITY`
+    // where they are, the blow that killed them, `blow`, its entities `ATTACKING_ENTITY` and
+    // `DIRECT_ATTACKING_ENTITY`; and, where a player hurt them lately and they still remember it,
+    // `lastHurtByPlayerMemoryTime` over 0, that player, where they're in the level,
+    // `getLastHurtByPlayer`, as `LAST_DAMAGE_PLAYER` with their luck. A player's loot table seed is
+    // 0, so it's rolled from the table's random sequence. What it gives is dropped where they are,
+    // `spawnAtLocation`, and made at once, before what they carry.
+    fn player_death_loot(mut self, con: mut Connection, d: usize, blow: Blow) {
+        let table = String("minecraft:entities/player")
+        let asks = self.asks_in_level(d, Tag.Str(table.copy()))
+        var me = self.looted(con)
+        if let e = me {
+            me = some(self.with_teams(self.player_asked_of(con, e, asks)))
+        }
+        var luck: f32? = none
+        var last: LootEntity? = none
+        if con.player.hurt_by_player_memory > 0 {
+            if let who = con.player.hurt_by_player {
+                if let by = self.player_entity(con, who) {
+                    if by == con.player.entity_id {
+                        luck = some(f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0)))
+                        last = me.copy()
+                    } else {
+                        luck = self.luck_in(d, who)
+                        let found = self.player_looted_by_uuid(who)
+                        last = self.player_with_asked(d, who, found, table.copy())
+                    }
+                }
+            }
+        }
+        let (x, y, z) = (con.player.x, con.player.y, con.player.z)
+        let params = LootParams { origin: some((x, y, z)), this_entity: true, this: me, damage_source: true, attacker: blow.cause.copy(), direct_attacker: blow.direct.copy(), direct: blow.is_direct, killed_by_player: luck != none, attacking_player: last, damage_tags: some(blow.tags), damage_kind: blow.kind, luck: luck ?? 0.0f32 }
+        var dropped = false
+        for s in self.roll_entity_loot(d, table, params, 0i64) {
+            if let stack = s {
+                self.levels[d].add_dropped(x, y, z, stack.copy())
+                dropped = true
+            }
+        }
+        if dropped {
+            self.make_drops_for(mut con)
+        }
     }
 
     // The entity ID of the player of the UUID `who` in the level of `con`'s player, theirs where
@@ -100211,7 +100342,7 @@ fn player_tag(player: Player, id: Uuid, dimension: own String, ridden: (f64, f64
     }
     put_flag(mut data, bool_or(kept, "CustomNameVisible"), "CustomNameVisible")
     put_flag(mut data, player.entity_data.flag(SILENT), "Silent")
-    put_flag(mut data, bool_or(kept, "NoGravity"), "NoGravity")
+    put_flag(mut data, player.entity_data.flag(NO_GRAVITY), "NoGravity")
     put_flag(mut data, bool_or(kept, "Glowing"), "Glowing")
     put_part(mut data, parts, "TicksFrozen")
     put_flag(mut data, bool_or(kept, "HasVisualFire"), "HasVisualFire")
@@ -100622,6 +100753,8 @@ fn body_of(con: mut Connection, lf: LivingFacts, portal: bool) -> Living {
     l.body.width = width
     l.body.height = height
     l.body.eyes = f32.nearest(scaled_eye_height(pose, con.player.scale))
+    // `isNoGravity`, as their data was read (CAL-1353).
+    l.body.no_gravity = con.player.entity_data.flag(NO_GRAVITY)
     l.body.on_ground = con.player.on_ground
     l.body.horizontal_collision = con.player.horizontal_collision
     l.body.vertical_collision = con.player.vertical_collision
@@ -100763,8 +100896,12 @@ fn mine_of(con: Connection, owner: (i64, i64)?) -> bool {
 }
 
 // `getMaximumFlyingTicks` for the player (D420): with no gravity, never kicked; else 80 ticks,
-// more the less their gravity is than 0.08, rounded up.
+// more the less their gravity is than 0.08, rounded up. Their gravity's `getGravity`, none where
+// they've `NoGravity` (CAL-1353).
 fn most_floating(con: Connection) -> i32 {
+    if con.player.entity_data.flag(NO_GRAVITY) {
+        return most_floating_at(0.0)
+    }
     return most_floating_at(con.player.attributes.value(attribute_id(String("gravity")) ?? 0))
 }
 
