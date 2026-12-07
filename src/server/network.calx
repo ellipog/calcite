@@ -13,7 +13,7 @@ import auth.session.{Joined, server_hash}
 import auth.velocity.{channel, request, read}
 import chat.component.{Argument, ClickEvent, Component, Contents, DataSource as TextSource, HoverEvent, NbtText, ObjectInfo, ObjectText, Score as ScoreText, Style, TextColor, Translation, java_string, template_string}
 import command.coordinates.{Coordinates, block_pos}
-import command.dispatcher.{BlockInput, BlockNames, BlockTag, BlockTest, Builder, Holder, ItemInput, Known, Message, ResourceNames, Suggestion, Suggestions, Tree, Value as ArgValue, Context as ParseContext, create, entity_type_names, entity_types, parse_from, suggest_entities, suggest_node, suggestion_context}
+import command.dispatcher.{BlockInput, BlockNames, BlockTag, BlockTest, Builder, Holder, ItemInput, Known, Message, ResourceNames, Suggestions, Tree, Value as ArgValue, Context as ParseContext, create, merge, entity_type_names, entity_types, parse_from, suggest_entities, suggest_node, suggestion_context}
 import command.item_test.{ItemTest}
 import command.reader.{Reader as CommandReader}
 import command.selector.{Advancement as Wanted, Ints, Progress as Wanting, Score, Selector, Sorting, Test, read_selector}
@@ -26776,8 +26776,9 @@ impl Network {
     // `doPostAttackEffects`; then, hurt or not, knocked back along its facing, as `knockback` pushes
     // a living entity, 0.6 times its movement speed held to 0.2 to 2, a quarter more for each
     // level of speed and less for each of slowness, twice, its own motion across slowed to 0.6,
-    // `dealKnockBack`, `causeExtraKnockback`. It isn't the one it was hurt by last,
-    // `setLastHurtMob`, as `Mob.doHurtTarget` would make it.
+    // `dealKnockBack`, `causeExtraKnockback`; an armor stand too, which refuses the hurt,
+    // `ram_stand` (CAL-1281). It isn't the one it was hurt by last, `setLastHurtMob`, as
+    // `Mob.doHurtTarget` would make it.
     fn nautilus_charge(mut self, es: own LevelEntities, d: usize, id: i32, target: i32) -> LevelEntities {
         var all = es
         if not all.list.is_mob(id) {
@@ -26841,6 +26842,21 @@ impl Network {
             }
             return all
         }
+        // An armor stand, which it can't hurt, pushed all the same, and it slowed where it's pushed
+        // at all, `causeExtraKnockback` (CAL-1281).
+        if all.list.is_stand(target) {
+            let (back, there) = self.ram_stand(all, d, id, this, target, source, damage, f64(power), sx, sz)
+            all = back
+            if there and power > 0.0f32 {
+                if let lent = all.list.lend_mob(id) {
+                    var a = lent
+                    a.living.body.vx = a.living.body.vx * 0.6
+                    a.living.body.vz = a.living.body.vz * 0.6
+                    all.list.give_back_mob(a)
+                }
+            }
+            return all
+        }
         let slot = self.slot_of_entity(target) else return all
         if self.connections[slot] == none {
             return all
@@ -26880,10 +26896,39 @@ impl Network {
         return self.mob_back(d, mob)
     }
 
+    // A ram's or a charge's hit of the armor stand `target` of the level `d` by the mob `id`,
+    // `this` to loot, `source` its damage and `damage` its attack damage (CAL-1281): hurt as a
+    // mob's attack hurts a stand, `ArmorStand.hurtServer`, which refuses `mob_attack` and
+    // `mob_attack_no_aggro`, as neither breaks a stand nor always kills one, and where it's hurt
+    // all the same, what the stand wears does to it, `doPostAttackEffects`; then, hurt or not,
+    // where it's still there, pushed `power` along `x`, `z` where that's more than none,
+    // `knockback`, which `ArmorStand` keeps as a living entity's. The level's entities, and
+    // whether it's still there.
+    fn ram_stand(mut self, es: own LevelEntities, d: usize, id: i32, this: LootEntity, target: i32, source: Damage, damage: f32, power: f64, x: f64, z: f64) -> (LevelEntities, bool) {
+        let stand_by = StandHurter { mob_without_griefing: not self.world.mob_griefing }
+        let (back, hurt) = self.shoot_stand(es, d, target, source, stand_by, false, false)
+        var all = back
+        if hurt and all.list.is_stand(target) {
+            let params = stand_hit_context(all.list.stand(target), self.listed_brief(d, all, target), this)
+            all = self.stand_worn_against(all, d, target, some(id), some(id), params)
+        }
+        let lent = all.list.lend_stand(target) else return (all, false)
+        var a = lent
+        if power > 0.0 {
+            if let lf = self.living_facts {
+                var heard = List<EntitySound>()
+                a.living.knockback_from(lf, power, x, z, source, damage, false, mut heard)
+            }
+        }
+        all.list.give_back_stand(a)
+        return (all, true)
+    }
+
     // A goat's ram, `RamTarget.tick` (CAL-207), of the living entity `target` by the goat `id` in
     // level `d`: its attack damage of `mob_attack_no_aggro`, caused and dealt by it from where it
     // is, and where it hurt it, what it wears does to it, `doPostAttackEffects`; then, hurt or not,
-    // knocked back `power` along `wx`, `wz`, as `knockback` pushes a living entity.
+    // knocked back `power` along `wx`, `wz`, as `knockback` pushes a living entity, an armor stand
+    // too, which blocks none of it, `ram_stand` (CAL-1281).
     fn goat_ram(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, power: f64, wx: f64, wz: f64) -> LevelEntities {
         var all = es
         if not all.list.is_mob(id) {
@@ -26928,6 +26973,10 @@ impl Network {
                 self.play_item_sound(d, sound)
             }
             return all
+        }
+        if all.list.is_stand(target) {
+            let (back, _) = self.ram_stand(all, d, id, this, target, source, damage, power, wx, wz)
+            return back
         }
         let slot = self.slot_of_entity(target) else return all
         if self.connections[slot] == none {
@@ -68578,24 +68627,26 @@ impl Network {
             }
         }
         let known = Known { players: self.player_names(), selectors: level >= GAMEMASTERS, objectives: self.world.scoreboard.objective_names(), types: types }
-        var all = List<Suggestion>()
+        // Each child's own, `builder.build()`, `Suggestions.create`, then all of them as one,
+        // `Suggestions.merge`, each through a `HashSet`, whose order those that tie without
+        // regard to case keep (CAL-1281).
+        var parts = List<Suggestions>()
         for child in set.tree.nodes[parent].children {
             var b = Builder.new(command.copy(), start)
             match set.tree.nodes[child].suggestions {
                 some(_) => self.custom_suggestions(slot, set.tree.path_to(child), p.last(), known.copy(), mut b),
                 none => suggest_node(set.tree, child, mut b, known),
             }
-            for s in b.list {
-                all.push(s.copy())
-            }
+            parts.push(create(command.copy(), b.list.copy()))
         }
         self.commands = some(set)
-        return create(command, all)
+        return merge(command, parts)
     }
 
-    // An argument's custom suggestions as the server runs them, by its node's path: `trigger`'s
-    // objective, the trigger objectives the player may use, `suggestObjectives`. Those of the
-    // commands Calcite doesn't run yet suggest nothing (CAL-165).
+    // An argument's custom suggestions as the server runs them, by its node's path (CAL-165):
+    // `trigger`'s objective, the trigger objectives the player may use, `suggestObjectives`, and
+    // each other `.suggests(` of the shipped tree; only `debugconfig`'s and `test export`'s have
+    // none, which aren't in it (CAL-1281).
     fn custom_suggestions(mut self, slot: usize, path: String, parsed: ParseContext, known: Known, b: mut Builder) {
         let (me, dim) = match self.connections[slot] {
             some(c) => (match c.profile {
@@ -72150,8 +72201,11 @@ impl Network {
 
     // `scheduleFunctionConditionsAndTest` (CAL-165): the functions `id` names, or its tag's, as
     // `FunctionArgument.getFunctions` finds them, none for one not found, which is told no one,
-    // as the step forks; of those, the ones before the first macro function, which can't be made
-    // without arguments, `instantiate`, told no one too; then, where any were found, for each
+    // as the step forks, but the trace, `arguments.function.unknown`, `handleError`'s
+    // `tracer.onError` (CAL-1281), a tag not found being none, `getTag`; of those, the ones before
+    // the first macro function, which can't be made without arguments, `instantiate`, told no
+    // one too but the trace, `commands.execute.function.instantiationFailure` with its
+    // `missing_arguments`; then, where any were found, for each
     // source in turn, those called alone, `IsolatedCall`, for it kept to itself at most at
     // `GAMEMASTERS` with no callback, `modifySenderForExecution`, the source kept where what
     // they return is not 0, for `if`, or is, for `unless`; then the rest of the steps from
@@ -72159,11 +72213,17 @@ impl Network {
     fn function_condition(mut self, original: Source, sources: List<Source>, expected: bool, id: Identifier, tag: bool, plan: usize, next: usize, frame: usize, modifiers: u8) {
         let called = self.library_called(id.copy(), tag)
         if called.is_empty() {
+            if not tag {
+                self.trace_error(Failure.alone(Component.translatable("arguments.function.unknown", [Component.literal(id.to_string())])))
+            }
             return
         }
         var made = List<usize>()
         for f in called {
             if self.functions[f].is_macro() {
+                let shown = Component.literal(self.functions[f].id.to_string())
+                let reason = Component.translatable("commands.function.error.missing_arguments", [shown.copy()])
+                self.trace_error(Failure.alone(Component.translatable("commands.execute.function.instantiationFailure", [shown, reason])))
                 break
             }
             made.push(f)

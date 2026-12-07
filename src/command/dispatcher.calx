@@ -14,6 +14,7 @@ import command.item_test.{ItemTest, read_item_test}
 import command.reader.{Reader, is_identifier_unit}
 import protocol.wire.{Reader as WireReader}
 import command.selector.{Doubles, Hint, Ints, Selector, read_doubles, read_entities, read_ints, selector_hint}
+import java.text.{string_hash}
 import java.uuid.{Uuid}
 import command.tree.{NODES, node_facts, node_names, node_parents, node_properties, node_redirects, node_sameness, suggestion_names}
 import math.mth.{round_float}
@@ -1393,9 +1394,32 @@ fn suggest_time(b: mut Builder) {
     b.add(units)
 }
 
-/// `Suggestions.create` of what every builder suggested for `input`: each widened to the range
-/// they all cover, `expand`, once each, sorted by `compareToIgnoreCase`, those the same without
-/// regard to case in the order they came; or none, over nothing, where there's none (CAL-165).
+/// `Suggestions.merge` of what each child of a node suggested, `parts`, in the children's order
+/// (CAL-1281): none where there's no child; the one child's where there's one, as it came;
+/// else each part's suggestions, once each, `equals`, taken into a `HashSet` and out of it in its
+/// order, `hash_set_order`, then made one, `create`.
+pub fn merge(input: String, parts: List<Suggestions>) -> Suggestions {
+    if parts.is_empty() {
+        return Suggestions { start: 0, end: 0, list: [] }
+    }
+    if parts.len() == 1 {
+        return parts[0].copy()
+    }
+    var once = List<Suggestion>()
+    for p in parts {
+        for s in p.list {
+            if not contains_suggestion(once, s) {
+                once.push(s.copy())
+            }
+        }
+    }
+    return create(input, in_hash_set_order(once))
+}
+
+/// `Suggestions.create` of the suggestions `all` for `input`: each widened to the range they all
+/// cover, `expand`, once each, `equals`, taken into a `HashSet` and out of it in its order,
+/// `hash_set_order`, then sorted by `compareToIgnoreCase`, which keeps those the same without
+/// regard to case in that order (CAL-1281); or none, over nothing, where there's none (CAL-165).
 pub fn create(input: String, all: List<Suggestion>) -> Suggestions {
     if all.is_empty() {
         return Suggestions { start: 0, end: 0, list: [] }
@@ -1424,17 +1448,11 @@ pub fn create(input: String, all: List<Suggestion>) -> Suggestions {
         // `expand` keeps an `IntegerSuggestion` only where the range is its own already.
         let number = if start == s.start and end == s.end { s.number } else { none }
         let wide = Suggestion { start: start, end: end, text: text, tooltip: s.tooltip.copy(), number: number }
-        var seen = false
-        for o in once {
-            if o.text == wide.text and o.tooltip == wide.tooltip {
-                seen = true
-                break
-            }
-        }
-        if not seen {
+        if not contains_suggestion(once, wide) {
             once.push(wide)
         }
     }
+    once = in_hash_set_order(once)
     var keys = List<String>()
     for o in once {
         keys.push(o.text.to_lower_root())
@@ -1452,6 +1470,79 @@ pub fn create(input: String, all: List<Suggestion>) -> Suggestions {
         }
     }
     return Suggestions { start: start, end: end, list: once }
+}
+
+// Whether `s` is among `once` by `equals`: the same range, text and tooltip, and the same number
+// or none, as an `IntegerSuggestion`'s hash isn't a plain one's, so a `HashSet` keeps both.
+fn contains_suggestion(once: List<Suggestion>, s: Suggestion) -> bool {
+    for o in once {
+        if o.start == s.start and o.end == s.end and o.text == s.text and o.tooltip == s.tooltip and o.number == s.number {
+            return true
+        }
+    }
+    return false
+}
+
+// The suggestions `once`, no two equal, in the order a `HashSet` they were added to in turn gives
+// them back (CAL-1281): by their bucket in its table, its hash `suggestion_hash` spread,
+// `h ^ h >>> 16`, masked by its size, 16 doubled while they're more than three quarters of it;
+// in a bucket, in the order they came, as a resize keeps it. A bucket of nine or more, which
+// would make the table grow or a tree, never comes of a command's suggestions.
+fn in_hash_set_order(once: List<Suggestion>) -> List<Suggestion> {
+    var size: usize = 16
+    while once.len() * 4 > size * 3 {
+        size *= 2
+    }
+    let mask = i32.wrap(size - 1)
+    var buckets = List<i32>()
+    for s in once {
+        let h = suggestion_hash(s)
+        buckets.push((h ^ i32.wrap(u32.wrap(h) >> 16)) & mask)
+    }
+    var order = List<usize>()
+    for i in 0..once.len() {
+        var j = order.len()
+        while j > 0 and buckets[order[j - 1]] > buckets[i] {
+            j -= 1
+        }
+        order.insert(j, i)
+    }
+    var out = List<Suggestion>()
+    for i in order {
+        out.push(once[i].copy())
+    }
+    return out
+}
+
+// `Suggestion.hashCode`, `Objects.hash(range, text, tooltip)`, the range's `Objects.hash(start,
+// end)`; an `IntegerSuggestion`'s `Objects.hash(super.hashCode(), value)` (CAL-1281).
+fn suggestion_hash(s: Suggestion) -> i32 {
+    let range = (31 + i32.wrap(s.start)).wrapping_mul(31).wrapping_add(i32.wrap(s.end))
+    let text = string_hash(s.text.copy())
+    let base = ((31 + range).wrapping_mul(31).wrapping_add(text)).wrapping_mul(31).wrapping_add(tooltip_hash(s.tooltip.copy()))
+    if let n = s.number {
+        return (31 + base).wrapping_mul(31).wrapping_add(n)
+    }
+    return base
+}
+
+// A suggestion's tooltip's `hashCode`, 0 for none (CAL-1281). Every tooltip a command suggests
+// is a translation with no arguments, fallback, style or siblings, a selector's or an option's,
+// whose `MutableComponent.hashCode` is `31 * (31 * (31 + contents) + style) + siblings`: its
+// `TranslatableContents`' `31 * (31 * key + 0) + Arrays.hashCode` of no arguments, 1;
+// `Style.EMPTY`'s `Objects.hash` of its ten fields, all null, 31 to the tenth; and no siblings', 1.
+fn tooltip_hash(t: Component?) -> i32 {
+    let c = t else return 0
+    var key = String()
+    if let Contents.Translatable(tr) = c.contents {
+        key = tr.key.copy()
+    }
+    let contents = string_hash(key).wrapping_mul(31).wrapping_mul(31).wrapping_add(1)
+    var style: i32 = 1
+    for _ in 0..10 {
+        style = style.wrapping_mul(31)
+    }
+    return ((31 + contents).wrapping_mul(31).wrapping_add(style)).wrapping_mul(31).wrapping_add(1)
 }
 
 // `compareToIgnoreCase`: by number where both are numbers, as `IntegerSuggestion` compares, else
