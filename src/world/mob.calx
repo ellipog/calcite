@@ -1852,6 +1852,10 @@ pub struct Mob {
     /// it, in the level's order, as its level found them for this tick where it may look,
     /// `wants_prey` (CAL-244).
     pub prey: List<Follower> = List<Follower>()
+    /// Its owner where they aren't among its level's players, as its level found them for this
+    /// tick by the UUID it holds, `getOwner`'s `getEntityInAnyDimension` (CAL-1251): a mob or an
+    /// armor stand of its level, else a player or living entity of another, `elsewhere`.
+    pub owner_found: Follower? = none
     /// Its scoreboard team by its serial, by its UUID, `Entity.getTeam`, as its level last read it;
     /// and the root owner's, a tame animal's or a vex's, where that's in its level, and whether
     /// they're of `#illager_friends`, `getRootOwner` (CAL-517).
@@ -30696,7 +30700,8 @@ impl Mob {
         let owner = self.owner_in(players)
         if call == GOAL_CAN_USE or call == GOAL_CONTINUE {
             let o = owner else return false
-            if o.spectator or o.flying or o.in_water or o.in_powder_snow {
+            // Only a player's shoulder, `instanceof ServerPlayer` (CAL-1251).
+            if o.mob or o.spectator or o.flying or o.in_water or o.in_powder_snow {
                 return false
             }
             return not self.wolf.sitting and self.parrot.ride_cooldown > 100
@@ -30705,7 +30710,7 @@ impl Mob {
             sat = false
         } else if call == GOAL_TICK {
             let o = owner else return false
-            if sat or self.in_sitting_pose() or self.leash != none {
+            if o.mob or sat or self.in_sitting_pose() or self.leash != none {
                 return false
             }
             let theirs = o.bounds else return false
@@ -31623,8 +31628,10 @@ impl Mob {
         return some(-1)
     }
 
-    // Its owner, `getOwner`, a tame animal's, among `players` by the UUID it holds, where they're
-    // in its level (CAL-201).
+    // Its owner, `getOwner`, a tame animal's, the living entity of the UUID it holds in any level,
+    // `getEntityInAnyDimension` (CAL-1251): a player among `players`, its level's (CAL-201), else
+    // what its level found for it, a mob or armor stand there, or a player or living entity in
+    // another level, `elsewhere`.
     pub fn owner_in(self, players: List<Follower>) -> Follower? {
         if not self.tamable() {
             return none
@@ -31633,6 +31640,11 @@ impl Mob {
         for p in players {
             if not p.mob and p.uuid == some(o) {
                 return some(p.copy())
+            }
+        }
+        if let found = self.owner_found {
+            if found.uuid == some(o) {
+                return some(found.copy())
             }
         }
         return none
@@ -31766,7 +31778,8 @@ impl Mob {
 
     // A tame wolf's `SitWhenOrderedToGoal` (CAL-201): used where it's ordered to sit or tame, out of
     // water and on the ground, and, its owner there, ordered to sit, but not where they're within
-    // 12 and a mob hurt them lately, `getLastHurtByMob`; with no owner there, always. Going on while
+    // 12 and a mob hurt them lately, `getLastHurtByMob`; with no owner there, or one in another
+    // level, always. Going on while
     // it's ordered to sit; as it starts, its path stopped and it sits, shown, `setInSittingPose`,
     // and as it stops it stands.
     fn sit_goal(mut self, call: i32, players: List<Follower>) -> bool {
@@ -31779,6 +31792,10 @@ impl Mob {
                 return false
             }
             let o = self.owner_in(players) else return true
+            // An owner in another level as none, `owner.level() != this.mob.level()` (CAL-1251).
+            if o.elsewhere {
+                return true
+            }
             if self.distance_sqr_to(o.x, o.y, o.z) < 144.0 and o.attacked {
                 return false
             }
@@ -31798,11 +31815,14 @@ impl Mob {
 
     // A tame animal's `FollowOwnerGoal` at 1, from `g.start` blocks to `g.stop`, a wolf's 10 and 2,
     // a cat's 10 and 5 (CAL-201): used where its owner's there, it isn't unable to go to them and
-    // they're `g.start` or more off; going on while its navigation's going, it isn't unable and
-    // they're more than `g.stop` off. As it starts, water's no
-    // cost to its paths, as it stops what it was, its path stopped. Each tick, where they're within
-    // 12, looking at their eyes, 10 degrees a tick; once its count's out, every 5 ticks, 12 or more
-    // off it teleports to them, else finds its path to them again.
+    // they're `g.start` or more off, the owner it found kept, `this.owner` (CAL-1251); going on
+    // while its navigation's going, it isn't unable and that owner's more than `g.stop` off. As it
+    // starts, water's no cost to its paths, as it stops what it was, its path stopped and its owner
+    // let go. Each tick, unless its owner now, `getOwner`, is 12 or more off, looking at the eyes of
+    // the one it kept, 10 degrees a tick; once its count's out, every 5 ticks, where its owner now
+    // is 12 or more off it teleports to them, else finds its path to the one it kept again. That
+    // one's as they are while they're still that one, else where they were when they went: logged
+    // out, respawned, or gone from where its level could find them (CAL-1251).
     fn follow_owner_goal<B: CollisionBlocks + NavLevel>(mut self, g: mut FollowOwner, call: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, players: List<Follower>, min_y: i32) -> bool {
         let owner = self.owner_in(players)
         if call == GOAL_CAN_USE {
@@ -31810,16 +31830,22 @@ impl Mob {
             if self.unable_to_move_to_owner(owner) {
                 return false
             }
-            return not (self.distance_sqr_to(o.x, o.y, o.z) < f64(g.start * g.start))
+            if self.distance_sqr_to(o.x, o.y, o.z) < f64(g.start * g.start) {
+                return false
+            }
+            g.owner = some(o.copy())
+            return true
         }
+        let kept = held_owner(g.owner.copy(), owner.copy())
+        g.owner = kept.copy()
         if call == GOAL_CONTINUE {
             if self.navigation.is_done() {
                 return false
             }
-            let o = owner else return false
             if self.unable_to_move_to_owner(owner) {
                 return false
             }
+            let o = kept else return false
             return not (self.distance_sqr_to(o.x, o.y, o.z) <= f64(g.stop * g.stop))
         }
         if call == GOAL_START {
@@ -31827,11 +31853,16 @@ impl Mob {
             g.water = self.navigation.maluses[usize(PATH_WATER)]
             self.navigation.maluses[usize(PATH_WATER)] = 0.0f32
         } else if call == GOAL_STOP {
+            g.owner = none
             self.navigation.stop()
             self.navigation.maluses[usize(PATH_WATER)] = g.water
         } else if call == GOAL_TICK {
-            let o = owner else return false
-            let far = self.distance_sqr_to(o.x, o.y, o.z) >= 144.0
+            let o = kept else return false
+            // `shouldTryTeleportToOwner`, of its owner now.
+            let far = match owner {
+                some(now) => self.distance_sqr_to(now.x, now.y, now.z) >= 144.0,
+                none => false,
+            }
             if not far {
                 self.look.set_look_at(o.x, o.y + f64(o.eyes), o.z, 10.0f32, self.max_head_x_rot())
             }
@@ -31839,7 +31870,9 @@ impl Mob {
             if g.recalc <= 0 {
                 g.recalc = reduced_tick_delay(10)
                 if far {
-                    self.teleport_to_owner(o, lf, f, m, blocks, mut cache, min_y)
+                    if let now = owner {
+                        self.teleport_to_owner(now, lf, f, m, blocks, mut cache, min_y)
+                    }
                 } else {
                     _ = self.move_to_entity(lf, f, m, blocks, mut cache, min_y, o.x, o.y, o.z, 1.0)
                 }
@@ -32417,6 +32450,10 @@ impl Mob {
                 return false
             }
             let o = self.owner_in(players) else return false
+            // Only a player, `instanceof Player` (CAL-1251).
+            if o.mob {
+                return false
+            }
             g.owner = some(o.id)
             if not o.sleeping or self.distance_sqr_to(o.x, o.y, o.z) > 100.0 {
                 return false
@@ -42890,6 +42927,19 @@ fn shape(species: i32) -> (f32, f32, f32, f32, f32, f32) {
     return (0.9f32, 1.4f32, 1.3f32, 0.45f32, 0.7f32, 0.69f32)
 }
 
+// The owner a `FollowOwnerGoal` kept, `this.owner`, `held`, as `now`, its owner as it finds them
+// now, has them where they're the same one: the same entity, a player the same object of theirs,
+// `object`, which a respawn makes anew, and a mob in the same level, as one that changes levels is
+// made anew there; else as `held` was (CAL-1251).
+pub fn held_owner(held: Follower?, now: Follower?) -> Follower? {
+    let h = held else return none
+    let n = now else return some(h.copy())
+    if n.id == h.id and n.mob == h.mob and n.object == h.object and (not n.mob or n.elsewhere == h.elsewhere) {
+        return some(n.copy())
+    }
+    return some(h.copy())
+}
+
 /// Where the `index`th to ride a happy ghast sits on it before its turn, one of the four seats
 /// about its top, `passengerAttachments`, 4 up and 1.7 out, the last for any more, `getClamped`; a
 /// ghastling's scaled by 0.2375 (CAL-384).
@@ -44413,8 +44463,8 @@ fn floor_of(v: f64) -> i32 {
 // anyone else, as mobs come later.
 // `Wolf.wantsToAttack` of `who`, its owner `owner` (CAL-201): not a creeper or a ghast (nor an
 // armor stand, which isn't among what it finds); a wolf only where it isn't tame or isn't
-// theirs; a player only where they may harm them, `canHarmPlayer`, not of their team where it
-// keeps friendly fire off; not a tamed horse nor any other tame animal.
+// theirs; a player, where the owner's a player, only where they may harm them, `canHarmPlayer`,
+// not of their team where it keeps friendly fire off; not a tamed horse nor any other tame animal.
 fn wolf_wants(who: Follower, owner: Follower) -> bool {
     if who.mob {
         if who.species == CREEPER or who.species == GHAST {
@@ -44424,6 +44474,11 @@ fn wolf_wants(who: Follower, owner: Follower) -> bool {
             return not who.tamed or who.owner != owner.uuid
         }
         return not who.tamed
+    }
+    // A player owner's `canHarmPlayer`; an owner that isn't a player asks nothing of a player
+    // target (CAL-1251).
+    if owner.mob {
+        return true
     }
     if let team = owner.side.team {
         if who.side.team == some(team) and not owner.friendly_fire {
