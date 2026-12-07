@@ -244,6 +244,7 @@ import world.goal_names.{debug_goals}
 import world.goals.{Bred, sees as line_of_sight}
 import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_offers, table_picks}
 import world.anvil.{Anvil, anvil_result, remove_component_named, repairs, valid_name}
+import world.analog_output.{book_pages}
 import world.grindstone.{crafting_enchantments, damageable as stack_damageable, enchantments_type, levels_of, set_component}
 import world.enchanting.{upgrade}
 import world.menu.{BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, add_item, holds_own, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
@@ -12547,13 +12548,19 @@ impl Network {
         let coral_biomes = if let mf = self.mob_facts { mf.corals.copy() } else { List<i32>() }
         var everyone = List<(f64, f64, f64)>()
         var standing = List<(f64, f64, f64)>()
+        var standing_boxes = List<Aabb>()
         var unspectating = List<(f64, f64, f64)>()
-        // Alive and not spectating, as `hasNearbyAlivePlayer` counts them (CAL-512); and not
+        // Alive and not spectating, as `hasNearbyAlivePlayer` counts them (CAL-512), with their
+        // boxes as their poses have them, which a pressure plate counts (CAL-1168); and not
         // spectating, dead or not, as fire's `anyPlayerCloseEnoughTo` counts them (CAL-1009).
-        for p in self.level_players(d) {
+        let boxes = self.level_player_boxes(d)
+        let players = self.level_players(d)
+        for i in 0..players.len() {
+            let p = players[i]
             everyone.push((p.x, p.y, p.z))
             if not p.spectator and p.alive {
                 standing.push((p.x, p.y, p.z))
+                standing_boxes.push(boxes[i])
             }
             if not p.spectator and not p.removed {
                 unspectating.push((p.x, p.y, p.z))
@@ -12795,6 +12802,7 @@ impl Network {
             bright: self.world.dims[d].bright_outside(),
             dark: self.world.dims[d].dark_outside(),
             players: standing,
+            player_boxes: standing_boxes,
             unspectating: unspectating,
             arrows: arrows,
             touchers: touchers,
@@ -13018,6 +13026,29 @@ impl Network {
         for (_, slot) in order {
             if let c = self.connections[slot] {
                 out.push(SpawnerPlayer { spectator: c.player.mode == GameType.Spectator, creative: c.player.mode == GameType.Creative, alive: c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.removed, removed: c.player.removed, x: c.player.x, y: c.player.y, z: c.player.z, since_rest: c.player.stats.value(String("minecraft:custom"), String("minecraft:time_since_rest")) })
+            }
+        }
+        return out
+    }
+
+    // The boxes of the players `level_players` gives, in its order, as their poses and scales
+    // have them, `getBoundingBox` (CAL-1168).
+    fn level_player_boxes(self, d: usize) -> List<Aabb> {
+        var order = List<(u64, usize)>()
+        for slot in 0..self.connections.len() {
+            if self.playing(slot) {
+                if let c = self.connections[slot] {
+                    if c.player.dim == d {
+                        order.push((c.player.entered, slot))
+                    }
+                }
+            }
+        }
+        order.sort()
+        var out = List<Aabb>()
+        for (_, slot) in order {
+            if let (b, _, _) = self.player_box(slot) {
+                out.push(b)
             }
         }
         return out
@@ -16099,7 +16130,7 @@ impl Network {
                 counted = es.list.plate_counts(at, -1, none, false)
             }
         }
-        let mover: (f64, f64, f64)? = if con.player.mode == GameType.Spectator { none } else { some((con.player.x, con.player.y, con.player.z)) }
+        let mover: Aabb? = if con.player.mode == GameType.Spectator { none } else { some(scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) }
         let players = self.plate_players(d, at, mover)
         let (all, living) = counted
         self.send_level_events_with(d, mut con)
@@ -16148,18 +16179,22 @@ impl Network {
         self.send_level_events_with(d, mut con)
     }
 
-    // How many players but spectators are on the pressure plate at `at` now, their standing boxes
-    // in its `TOUCH_AABB`, as `players_touching` has them, `mover` where one's out of the
+    // How many players but spectators are on the pressure plate at `at` now, their boxes as their
+    // poses have them in its `TOUCH_AABB` (CAL-1168), `mover`'s box where one's out of the
     // connections as they move (D701).
-    fn plate_players(self, d: usize, at: (i32, i32, i32), mover: (f64, f64, f64)?) -> i32 {
+    fn plate_players(self, d: usize, at: (i32, i32, i32), mover: Aabb?) -> i32 {
         var place = TickPlace {}
-        for p in self.level_players(d) {
-            if not p.spectator {
-                place.players.push((p.x, p.y, p.z))
+        let boxes = self.level_player_boxes(d)
+        let players = self.level_players(d)
+        for i in 0..players.len() {
+            if not players[i].spectator {
+                place.players.push((players[i].x, players[i].y, players[i].z))
+                place.player_boxes.push(boxes[i])
             }
         }
         if let m = mover {
-            place.players.push(m)
+            place.players.push((m.min_x, m.min_y, m.min_z))
+            place.player_boxes.push(m)
         }
         let (x, y, z) = at
         return place.players_touching(f64(x) + 0.0625, f64(y), f64(z) + 0.0625, f64(x) + 0.9375, f64(y) + 0.25, f64(z) + 0.9375)
@@ -18106,6 +18141,12 @@ impl Network {
             let (x, y, z) = (opened.parts[i].x, opened.parts[i].y, opened.parts[i].z)
             opened.parts[i].id = self.levels[d].openers(x, y, z).id
         }
+        // A lectern's block entity, which its menu stays open on (CAL-1168).
+        if opened.kind == LECTERN_MENU {
+            if let (x, y, z) = opened.at {
+                opened.at_id = self.levels[d].openers(x, y, z).id
+            }
+        }
         let spectator = con.player.mode == GameType.Spectator
         if not spectator {
             let range = con.player.attributes.value(attribute_id(String("block_interaction_range")) ?? 0)
@@ -19938,9 +19979,17 @@ impl Network {
             if not within_range(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z, 4.0) {
                 return false
             }
-            // A lectern's while it has its book, `hasBook` (CAL-229).
-            if open.opening.kind == LECTERN_MENU and not f.get_bool(state, String("has_book")) {
-                return false
+            // A lectern's while its block entity is the one it opened on and holds a book with
+            // content, `bookAccess.stillValid`'s `stillValidBlockEntity` and `hasBook`, whatever
+            // its block's `has_book` says (CAL-229, CAL-1168).
+            if open.opening.kind == LECTERN_MENU {
+                if self.levels[d].opened_id(x, y, z) != open.opening.at_id {
+                    return false
+                }
+                let Tag.Compound(tags) = self.levels[d].block_entity_tag(x, y, z) ?? Tag.End else return false
+                if book_pages(tags) == none {
+                    return false
+                }
             }
         }
         return true
@@ -53430,6 +53479,11 @@ impl Network {
             // Them as a composter's `INTERACTING_ENTITY` (CAL-674).
             looted: if p.use_item_class(f.block(state)) == "ComposterBlock" { some(self.brief(con)) } else { none },
             lang: shared.value.lang.copy(),
+            // The colour a dye dyes a sign with (CAL-1168).
+            dye: match self.stack_component(held.copy() ?? Tag.End, String("minecraft:dye")) {
+                some(Tag.Str(color)) => some(color.copy()),
+                _ => none,
+            },
         }
         var handed = List<Handed>()
         var block_took = 0
@@ -69953,6 +70007,9 @@ impl Network {
                     ok(_) => {
                         self.resolve_loaded(d, x, y, z)
                         self.send_level_events(d)
+                        // A hive beside fire lets its bees out as it's changed, each added
+                        // before the command's said what it did (CAL-1168).
+                        self.make_drops(d)
                         self.levels[d].log_load_problems(x, y, z, problems, "net.minecraft.server.commands.data.BlockDataAccessor", true)
                     },
                     // Every type and field loads, the item codecs made where they aren't yet
