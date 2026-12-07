@@ -374,7 +374,7 @@ pub fn proto_of(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: Li
     p.started = p.chunk != none
     match read {
         ChunkRead.Stored(stored) => {
-            let (saved, starts, _) = saved_of(context, pos, stored)
+            let (saved, starts, _, _) = saved_of(context, pos, stored)
             if starts != none {
                 p.started = true
             }
@@ -1591,13 +1591,13 @@ impl IoState {
                 self.write_out()
             }
         } else if self.pending.contains(key) or self.encoding.contains(key) {
-            self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Full, none, none, none))
+            self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Full, none, none, none, none))
             return
         }
         var logged = List<Entry>()
         match self.storage.read_chunk(pos, mut logged) {
             ChunkRead.Stored(stored) => self.work.send(Work.Peek(pos, stored)),
-            _ => self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Nothing, none, none, none)),
+            _ => self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Nothing, none, none, none, none)),
         }
     }
 
@@ -1885,7 +1885,7 @@ impl Task for ChunkWorker {
                 Work.Peek(pos, stored) => {
                     if let held = generate.take() {
                         var g = held
-                        let (saved, starts, old) = match isolate(|| peeked(shared.value, pos, stored)) {
+                        let (saved, starts, old, refs) = match isolate(|| peeked(shared.value, pos, stored)) {
                             ok(r) => r,
                             err(p) => {
                                 // What a look logs isn't logged, but this is.
@@ -1893,10 +1893,10 @@ impl Task for ChunkWorker {
                                     done.send(Done.Logged(e.copy()))
                                 }
                                 self.waker.wake()
-                                (Saved.Nothing, none, none)
+                                (Saved.Nothing, none, none, none)
                             },
                         }
-                        g.send(GenIn.Peeked(pos.x, pos.z, saved, starts, some(stored), old))
+                        g.send(GenIn.Peeked(pos.x, pos.z, saved, starts, some(stored), old, refs))
                         generate = some(g)
                     }
                 },
@@ -1989,7 +1989,7 @@ fn proto_read(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: Ligh
 }
 
 // `saved_of`.
-fn peeked(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved, Tag?, OldChunk?) {
+fn peeked(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved, Tag?, OldChunk?, Tag?) {
     decode_test(context, pos)
     return saved_of(context, pos, stored)
 }
@@ -2233,28 +2233,28 @@ fn contained_category(p: Panic) -> Category {
 /// logged. With it, the starts it saved, its `structures.starts`, where it was saved at
 /// `minecraft:structure_starts` or after, which the scheduler reads as its own (CAL-271). And,
 /// where it was saved with `blending_data`, what the blender needs of it as an old chunk (CAL-502).
-pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved, Tag?, OldChunk?) {
+pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved, Tag?, OldChunk?, Tag?) {
     var io = List<Entry>()
     let saved = match unpack_root(pos, stored, mut io) {
         ok(some(Tag.Compound(f))) => f,
-        _ => return (Saved.Nothing, none, none),
+        _ => return (Saved.Nothing, none, none, none),
     }
     var ignored = List<Entry>()
     var thrown: String? = none
-    let fields = upgrade(saved, context, mut ignored, mut thrown) else return (Saved.Nothing, none, none)
+    let fields = upgrade(saved, context, mut ignored, mut thrown) else return (Saved.Nothing, none, none, none)
     if not this_version(fields) {
-        return (Saved.Nothing, none, none)
+        return (Saved.Nothing, none, none, none)
     }
     var lines = List<Entry>()
     let parsed: ChunkData? = match ChunkData.parse(context.format, context.min_section, context.sections, fields, mut lines) {
         ok(d) => d,
-        err(_) => return (Saved.Nothing, none, none),
+        err(_) => return (Saved.Nothing, none, none, none),
     }
-    let read = parsed else return (Saved.Nothing, none, none)
+    let read = parsed else return (Saved.Nothing, none, none, none)
     // A start whose `id` isn't an identifier fails the load, `read_structures`, and the chunk's
     // made again from nothing (CAL-1164).
     if not start_ids_read(context.format, read.structures) {
-        return (Saved.Nothing, none, none)
+        return (Saved.Nothing, none, none, none)
     }
     // One saved at another position is read where it was asked for, `read`'s relocation, and
     // carried on from as one saved there is (CAL-1163).
@@ -2263,6 +2263,9 @@ pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved,
         data = relocated(data, pos)
     }
     let starts = if context.format.has_starts(data.status) { starts_in(data.structures) } else { none }
+    // Its references where it was saved past `minecraft:structure_starts`, as vanilla's read sets
+    // them, `setAllReferences`, and its generation makes them no more (CAL-1334).
+    let refs = if context.format.has_references(data.status) { references_in(data.structures) } else { none }
     let old = old_chunk_of(context.format, context.table, data, context.min_section, context.sections)
     if not context.format.has_terrain(data.status) {
         // Saved before the world grew down, it's made again below zero, with the starts it
@@ -2271,17 +2274,17 @@ pub fn saved_of(context: ChunkContext, pos: ChunkPos, stored: Stored) -> (Saved,
             let target = r.target_status
             let saved_starts = starts_in(data.structures)
             let retro = Retro { data: data.copy(), past_features: context.format.has_features(target), past_spawn: context.format.has_spawned(target) }
-            return (Saved.Retrogen(retro), saved_starts, old)
+            return (Saved.Retrogen(retro), saved_starts, old, refs)
         }
-        return (Saved.Nothing, starts, old)
+        return (Saved.Nothing, starts, old, refs)
     }
     if context.format.has_light(data.status) {
-        return (Saved.Full, starts, old)
+        return (Saved.Full, starts, old, refs)
     }
     if context.format.has_features(data.status) {
-        return (Saved.Decorated(data), starts, old)
+        return (Saved.Decorated(data), starts, old, refs)
     }
-    return (Saved.Terrain(data), starts, old)
+    return (Saved.Terrain(data), starts, old, refs)
 }
 
 // The chunk `data` saved at another position as vanilla's `read` makes it at `pos` (CAL-1163):
@@ -2305,6 +2308,14 @@ fn relocated(data: own ChunkData, pos: ChunkPos) -> ChunkData {
 fn starts_in(structures: Tag) -> Tag? {
     let Tag.Compound(m) = structures else return none
     let t = m.find("starts") else return none
+    return some(t.copy())
+}
+
+// A chunk's saved structure references, its `structures.References`, where it has them
+// (CAL-1334).
+fn references_in(structures: Tag) -> Tag? {
+    let Tag.Compound(m) = structures else return none
+    let t = m.find("References") else return none
     return some(t.copy())
 }
 
@@ -2411,7 +2422,7 @@ enum GenIn {
     // What's saved of a chunk the scheduler asked to look at, with what was read of it, or none
     // where it's full and not yet written, for the server to record (CAL-114), and which chunks
     // a region's file has, by `chunk_key` of the region, for those looks (D334).
-    Peeked(i32, i32, Saved, Tag?, Stored?, OldChunk?)
+    Peeked(i32, i32, Saved, Tag?, Stored?, OldChunk?, Tag?)
     // A full chunk's save read whole as the scheduler asked, none where it couldn't be, with
     // what was read, for the server to record as a look (CAL-1185).
     Whole(i32, i32, WholeChunk?, Stored?)
@@ -2922,6 +2933,10 @@ struct GenState {
     context: ChunkContext? = none
     light: LightStates? = none
     own_terrain: Map<i64, bool> = Map<i64, bool>()
+    // The chunks this run's generator parked as its thread settled (D683), which it carries on
+    // from as from memory: their references aren't read back from those saves, as a park isn't a
+    // save vanilla makes, and what's made doesn't change with when the thread settles (CAL-1334).
+    own_parked: Map<i64, bool> = Map<i64, bool>()
     // Whether the server records its input, so each chunk's first look is handed back for it,
     // and the chunks looked at (CAL-114).
     record_looks: bool = false
@@ -3307,7 +3322,7 @@ impl GenOut {
                     s.to_io.send(Ask.Hold(ChunkPos { x: x, z: z }))
                 }
             },
-            GenIn.Peeked(x, z, saved, starts, read, old) => {
+            GenIn.Peeked(x, z, saved, starts, read, old, refs) => {
                 // A replay's generator finds what the first look did (CAL-114): what's saved of the
                 // chunk, or, one saved before its terrain, the starts it saved, which this one
                 // reads, and what the blender reads of it (CAL-1262).
@@ -3337,6 +3352,8 @@ impl GenOut {
                     var sched = g
                     let before = sched.problems.len()
                     sched.peeked_old(x, z, saved, starts, old)
+                    // Not one this run's generator parked, carried on as from memory (CAL-1334).
+                    sched.saved_refs(x, z, if s.own_parked.contains(chunk_key(x, z)) { none } else { refs })
                     if recorded {
                         for i in before..sched.problems.len() {
                             lines.push(sched.problems[i].copy().on(gen_thread()))
@@ -4015,12 +4032,14 @@ fn park(s: mut GenState, sched: mut Scheduler) -> List<Parked> {
     // them (CAL-903).
     for (x, z, biomes, structures) in sched.parked_biomes() {
         s.parking.insert(chunk_key(x, z), true)
+        s.own_parked.insert(chunk_key(x, z), true)
         s.to_io.send(Ask.ParkBiomes(ChunkPos { x: x, z: z }, biomes.copy(), structures.copy()))
     }
     // The chunks with only their starts, whose starts a decoration changed (CAL-271) or which a
     // holder past 36 had made (CAL-832).
     for (x, z, structures) in sched.parked_starts() {
         s.parking.insert(chunk_key(x, z), true)
+        s.own_parked.insert(chunk_key(x, z), true)
         s.to_io.send(Ask.ParkStarts(ChunkPos { x: x, z: z }, structures.copy()))
     }
     var parked = sched.parked()
@@ -4041,6 +4060,7 @@ fn park(s: mut GenState, sched: mut Scheduler) -> List<Parked> {
             s.own_terrain.insert(key, true)
         }
         s.parking.insert(key, true)
+        s.own_parked.insert(key, true)
         s.to_io.send(Ask.Park(ChunkPos { x: p.x, z: p.z }, p))
     }
     return held
