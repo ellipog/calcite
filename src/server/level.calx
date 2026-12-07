@@ -194,6 +194,9 @@ const WAIT_FOR_LIGHT_NANOS: u64 = 1000000000
 // How long, in game ticks, a chunk that's full is held back for a nearer one still to come to be,
 // at most (CAL-188).
 const FULL_HOLD: i64 = 20
+// How many chunks vanilla's player ticket throttler has in execution at once, which the rig's
+// Calcite keeps (D2045).
+const VANILLA_PLAYER_LOADS: usize = 4
 // The level at and below which a chunk ticks, so it can be sent.
 const TICKING: i32 = 32
 // The highest level at which a holder's chunk ticks its entities, `ENTITY_TICKING`'s.
@@ -1101,6 +1104,12 @@ pub struct Level {
     // them nearer, with the game time each was first held (CAL-188).
     full_pending: OpenHashSet<i64> = OpenHashSet<i64>()
     full_held: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
+    // Where players' tickets load 4 chunks at once, as the rig's vanilla's do, the chunks come
+    // to be full a wave of tickets at a time, `waves`: each full chunk of a wave ranked in the
+    // order it's told as the wave lets its tickets go on, `full_ranks` (CAL-1325).
+    waves: bool = false
+    full_ranks: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
+    next_full_rank: i64 = 0
     // The chunks told full whose holders dropped below full since, though they may be back
     // (CAL-193).
     full_dropped: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -3003,6 +3012,66 @@ impl Level {
         }
     }
 
+    // Where players' tickets come in waves, `waves` (CAL-1325): as a chunk of the wave in
+    // execution ticks its entities, which lets the throttler hand out the next wave's tickets,
+    // the chunks at a full level or lower not yet told, full or still to be, are ranked in the
+    // order they're to be told, `nearer` at their levels now, which only the tickets out so far
+    // have made, as the rig's vanilla's held full steps are queued in that order once its chunk
+    // work but the throttler's has settled (CAL-1313); then the releases go, and the next wave's
+    // tickets come. The next wave isn't held for the rest of this one to be full: Calcite's light
+    // answers as it will, so a wave's chunks may come to be full over more than one main-thread
+    // pass, where vanilla's all are before its next tick; each is told in its rank instead,
+    // `take_full_changes`. Whether any went.
+    fn wave_done(mut self) -> bool {
+        if not self.dm.releases_held() {
+            return false
+        }
+        var wave = List<(i32, i32, ChunkPos)>()
+        for k in self.dm.holder_chunks() {
+            let level = self.dm.chunk_level(k, false)
+            if level > FULL or self.full_told.contains(k) or self.full_hidden.contains(k) or self.full_ranks.contains(k) {
+                continue
+            }
+            wave.push((level, self.dm.queued_level(k), unpacked(k)))
+        }
+        for i in 1..wave.len() {
+            var j = i
+            while j > 0 and nearer(wave[j], wave[j - 1]) {
+                let held = wave[j - 1]
+                wave[j - 1] = wave[j]
+                wave[j] = held
+                j -= 1
+            }
+        }
+        for (_, _, pos) in wave {
+            self.full_ranks.insert(pos.pack(), self.next_full_rank)
+            self.next_full_rank += 1
+        }
+        self.dm.let_releases_go()
+        return true
+    }
+
+    // The lowest rank of a ranked chunk still to come to be full, `i64.MAX` where none is; one
+    // whose level has gone past full isn't to come, and its rank goes.
+    fn first_pending_rank(mut self) -> i64 {
+        var first = i64.MAX
+        var gone = List<i64>()
+        for (k, rank) in self.full_ranks {
+            if self.full_now(k) {
+                continue
+            }
+            if self.dm.chunk_level(k, false) > FULL {
+                gone.push(k)
+            } else if rank < first {
+                first = rank
+            }
+        }
+        for k in gone {
+            _ = self.full_ranks.remove(k)
+        }
+        return first
+    }
+
     // Whether the chunk at `k`, full, has its entities accessible: its promotion to full was
     // confirmed, or the later one that's left was, its ticking chunk in, `prepareTickingChunk`,
     // or its entities listed (CAL-1193).
@@ -3063,6 +3132,7 @@ impl Level {
                     self.full_told.remove(k)
                     self.full_hidden.remove(k)
                     _ = self.full_held.remove(k)
+                    _ = self.full_ranks.remove(k)
                     out.push((pos, FullChange.Gone))
                     self.full_maybe.push(k)
                     continue
@@ -3082,6 +3152,7 @@ impl Level {
                 self.full_told.remove(k)
                 self.full_hidden.remove(k)
                 _ = self.full_held.remove(k)
+                _ = self.full_ranks.remove(k)
                 out.push((pos, FullChange.Gone))
             }
         }
@@ -3093,10 +3164,28 @@ impl Level {
                 lowest = level
             }
         }
-        // Those held back for a nearer one go back to be asked about again, the rest come.
+        // Those held back for a nearer one go back to be asked about again, the rest come. One of a
+        // wave of players' tickets ranked as the wave let them go on comes in that rank, before
+        // the rest, once each ranked before it has, at most a second (CAL-1325).
+        let first_pending = self.first_pending_rank()
+        var ranked = List<(i64, ChunkPos)>()
         var ready = List<(i32, i32, ChunkPos)>()
         for (level, pos) in came {
             let k = pos.pack()
+            if let rank = self.full_ranks.get(k) {
+                if rank > first_pending {
+                    if not self.full_held.contains(k) {
+                        self.full_held.insert(k, self.game_time)
+                    }
+                    if self.game_time - self.full_held[k] < FULL_HOLD {
+                        self.full_maybe.push(k)
+                        continue
+                    }
+                }
+                _ = self.full_held.remove(k)
+                ranked.push((rank, pos))
+                continue
+            }
             if level > lowest {
                 if not self.full_held.contains(k) {
                     self.full_held.insert(k, self.game_time)
@@ -3119,8 +3208,17 @@ impl Level {
                 j -= 1
             }
         }
+        ranked.sort_by_key(|r| r.0)
+        var order = List<ChunkPos>()
+        for (_, pos) in ranked {
+            order.push(pos)
+        }
         for (_, _, pos) in ready {
+            order.push(pos)
+        }
+        for pos in order {
             let k = pos.pack()
+            _ = self.full_ranks.remove(k)
             // Its confirmation may be in already, after what it waited for came in a pass before
             // this ask: it's shown after, as its entities were added before.
             let hidden = self.unconfirmed.contains(k)
@@ -3310,6 +3408,8 @@ impl Level {
     /// player's added (D1094).
     pub fn set_player_loads(mut self, most: usize) {
         self.dm.set_most_in_execution(most)
+        self.waves = most == VANILLA_PLAYER_LOADS
+        self.dm.hold_releases(self.waves)
     }
 
     /// Whether the server's in its tick, where vanilla's main-thread executor doesn't run, so no
@@ -7472,6 +7572,9 @@ impl Level {
             if self.ready_waiting() {
                 any = true
             }
+            if not any and self.wave_done() {
+                any = true
+            }
             if not any {
                 self.come_to_tick()
                 self.come_to_list()
@@ -11116,6 +11219,7 @@ impl Level {
     // hasn't begun to (D243).
     fn unloaded(mut self, k: i64) {
         self.drop_proto(k)
+        _ = self.full_ranks.remove(k)
         // Held decorated and no further, it's so no more (CAL-901).
         self.init_bodies.remove(k)
         self.init_asked.remove(k)
