@@ -38104,8 +38104,12 @@ impl Network {
             source.living_cause = o.player == none
             source.mob = o.living
             source.cause_species = o.species
-            indirect = b.owner
-            by_player = o.player != none
+            // A TNT minecart's blast has no one behind it, as `getIndirectSourceEntity` finds no
+            // one behind a minecart; who lit it is only in its damage (CAL-1176).
+            if not b.cart {
+                indirect = b.owner
+                by_player = o.player != none
+            }
         }
         var calculator = match f.block_named(String("minecraft:nether_portal")) {
             some(portal) => if b.portal { Calculator.Portal(portal) } else { Calculator.Plain },
@@ -42696,19 +42700,16 @@ impl Network {
             }
             let kind = if type_id == "minecraft:glow_item_frame" { GLOW_FRAME } else { FRAME }
             var frame = Hanging.frame(id, seed, kind, (0, 0, 0), SOUTH)
-            var item: Tag? = none
-            if let codecs = self.items {
-                if tag.contains("Item") {
-                    if let stack = codecs.stack(tag["Item"], true) {
-                        if count_of(stack.copy()) > 0 and stack_item(some(stack.copy())) != "minecraft:air" {
-                            item = some(stack)
-                        }
-                    }
-                }
-            }
+            let item = self.frame_item_read(tag)
             let sent = self.stack_sent(item.copy())
             if not frame.load_onto(tag, item, sent, none, mut lines) {
                 return none
+            }
+            // Its item's add sound as it's read, wherever it's read in, sent as it's played, before
+            // what reads it goes on (CAL-1176).
+            if let s = frame.read_sound.take() {
+                self.play_item_sound(d, s)
+                self.send_level_events(d)
             }
             return some(ReadEntity.Hanging(frame))
         }
@@ -43513,6 +43514,12 @@ impl Network {
             let uuid = t.body.uuid
             self.hanging_load(mut t, m, mut lines)
             t.body.uuid = uuid
+            // Its item's add sound as it's read, the same item or not, sent as it's played
+            // (CAL-1176).
+            if let s = t.read_sound.take() {
+                self.play_item_sound(d, s)
+                self.send_level_events(d)
+            }
             es.list.give_back_hanging(t)
         } else if let lent = es.list.lend_knot(id) {
             // A leash's knot, its fence's place by where it is and its `block_pos` (CAL-165).
@@ -43567,19 +43574,12 @@ impl Network {
     }
 
     // `Entity.load` of the tag `m` onto the hanging entity `t` (CAL-354): its item and variant read
-    // as its chunk reads them, its item kept where `m` has none.
+    // as its chunk reads them, a frame empty where `m` has no item, `orElse(EMPTY)`, and its map
+    // taken off where it held one and now holds anything else, `removeFramedMap` (CAL-1176). Its
+    // item's add sound is left in `read_sound`.
     fn hanging_load(mut self, t: mut Hanging, m: JavaHashMap<String, Tag>, lines: mut List<Entry>) {
-        var item: Tag? = t.item.copy()
-        if m.contains("Item") {
-            item = none
-            if let codecs = self.items {
-                if let stack = codecs.stack(m["Item"], true) {
-                    if count_of(stack.copy()) > 0 and stack_item(some(stack.copy())) != "minecraft:air" {
-                        item = some(stack)
-                    }
-                }
-            }
-        }
+        let old = t.item.copy()
+        let item = if t.is_frame() { self.frame_item_read(m) } else { none }
         var variant: (i32, String, i32, i32)? = none
         if m.contains("variant") {
             if let Tag.Str(name) = m["variant"] {
@@ -43587,7 +43587,25 @@ impl Network {
             }
         }
         let sent = self.stack_sent(item.copy())
+        if t.is_frame() and old != none and not same_stack(item.copy(), old.copy()) {
+            self.unframe_map(old, t.at, t.body.id)
+        }
         _ = t.load_onto(m, item, sent, variant, mut lines)
+    }
+
+    // A frame's item as `ItemFrame.readAdditionalSaveData` reads it from `tag`: its `Item` as its
+    // codec reads it, none where it's not there, doesn't read or is empty; one of it, as
+    // `setItem` keeps one, `copyWithCount(1)` (CAL-1176).
+    fn frame_item_read(self, tag: JavaHashMap<String, Tag>) -> Tag? {
+        if not tag.contains("Item") {
+            return none
+        }
+        let codecs = self.items else return none
+        let stack = codecs.stack(tag["Item"], true) else return none
+        if count_of(stack.copy()) <= 0 or stack_item(some(stack.copy())) == "minecraft:air" {
+            return none
+        }
+        return some(with_count(stack.copy(), 1) ?? stack)
     }
 
     // `TypedEntityData.loadInto` of `data` onto the hanging entity `h` (CAL-490): what it saves
@@ -43603,6 +43621,8 @@ impl Network {
         var lines = List<Entry>()
         self.hanging_load(mut h, loaded, mut lines)
         h.body.uuid = uuid
+        // What places it plays its item's add sound where it's placed.
+        h.read_sound = none
         for e in lines {
             self.logs.push(e.copy())
         }
@@ -47165,6 +47185,11 @@ impl Network {
                     sounds.push(s)
                 }
             }
+            // A fixed frame broken whole, by a creative player or what bypasses invulnerability,
+            // is killed, which takes its map's marker off all the same, `onKilled` (CAL-1176).
+            if h.fixed and whole {
+                self.unframe_map(h.item.copy(), h.at, h.body.id)
+            }
             if not h.fixed {
                 let item = h.item.copy()
                 h.set_item(none, [0u8])
@@ -47234,7 +47259,11 @@ impl Network {
             } else {
                 self.levels[d].set_frame(h.body.id, h.at, h.dir, h.analog_output())
             }
-            self.hanging_signal(d, h.at)
+            // Only where its item was taken, `setItem(EMPTY)`, which a fixed frame's never is
+            // (CAL-1176).
+            if not h.fixed {
+                self.hanging_signal(d, h.at)
+            }
         }
         return ids
     }
@@ -79429,6 +79458,12 @@ impl Network {
             self.seat_now(d)
             return
         }
+        // A frame's map's marker taken off first, fixed or not, `ItemFrame.onKilled` (CAL-1176).
+        if let h = es.list.hanging_of(id) {
+            if h.is_frame() {
+                self.unframe_map(h.item.copy(), h.at, id)
+            }
+        }
         let all = self.gone_now(es, d, id)
         self.put_entities(d, all)
         self.seat_now(d)
@@ -81753,21 +81788,13 @@ impl Network {
                 if let got = other {
                     if let ReadEntity.Hanging(h) = got {
                         // A frame's item read from it is put in by `setItem(item, false)`, which
-                        // plays its add sound where it is then, `ItemFrame.readAdditionalSaveData`:
-                        // `Entity.load` has put it on the block its place is in, `setPos`, its box
-                        // worked out facing south, the default, as its facing isn't read yet; and
-                        // the sound's sent as it's played, before the frame's added (CAL-958).
-                        if h.is_frame() and h.item != none {
-                            if let (px, py, pz) = placed_pos(data) {
-                                if let s = h.sound(h.add_item_sound()) {
-                                    var added = s
-                                    added.x = px.floor() + 0.5
-                                    added.y = py.floor() + 0.5
-                                    added.z = pz.floor() + 0.5 - 0.46875
-                                    self.play_item_sound(d, added)
-                                    self.send_level_events(d)
-                                }
-                            }
+                        // plays its add sound where it is then, `ItemFrame.readAdditionalSaveData`,
+                        // as `entity_from` read it (CAL-1176): `Entity.load` has put it on the
+                        // block its place is in, `setPos`, its box worked out facing south, the
+                        // default, as its facing isn't read yet; and the sound's sent as it's
+                        // played, before the frame's added (CAL-958).
+                        if h.is_frame() and h.item != none and not h.silent() {
+                            self.send_level_events(d)
                         }
                         // `snapTo` at the yaw the placement turned it to, which its facing set as
                         // it was read took back, then `BlockAttachedEntity.setPos`: on the block
