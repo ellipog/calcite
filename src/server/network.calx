@@ -12833,6 +12833,13 @@ impl Network {
                         open.push(worn_in(c, k) == none)
                     }
                     wearers.push(Wearer { id: c.player.entity_id, bounds: bounds, kind: String("minecraft:player"), open: open, order: es.list.order_in_sections(c.player.entity_id) })
+                    // Among those a dispenser's shears may cut loose where they hold leads,
+                    // `tryShearEntity`'s `shearOffAllLeashConnections` of any entity in the block,
+                    // a player's `leashableLeashedTo` the leads within the 32 block cube about them
+                    // (CAL-1295).
+                    if not es.list.leashed_to(c.player.entity_id, true, c.player.joined, leash_area(bounds)).is_empty() {
+                        shearables.push(Shearable { id: c.player.entity_id, bounds: bounds, species: -1, leashes: true, ready: false, order: es.list.order_in_sections(c.player.entity_id) })
+                    }
                 }
             }
         }
@@ -21389,14 +21396,21 @@ impl Network {
     // `shearOffAllLeashConnections(null)` of the entity `id` of the level `d` by a dispenser's
     // shears (CAL-378): its own leash let go where it's leashed, `dropLeash`, then each mob or boat
     // within the 32 block cube about it that it holds, `leashableLeashedTo`, each lead dropped and
-    // its link's end sent, a knot left with nothing tied to it gone, `notifyLeasheeRemoved`; then
-    // `item.shears.snip` heard from its block's middle, of its own sound source.
+    // its link's end sent, a knot left with nothing tied to it gone, `notifyLeasheeRemoved`; its
+    // `SHEAR` where it is, made by nothing, `dropAllLeashConnections` (CAL-1295); then
+    // `item.shears.snip` heard from its block's middle, of its own sound source. A player's,
+    // `dispensed_player_cut`.
     fn dispensed_cut(mut self, d: usize, id: i32) {
+        if let slot = self.slot_of_entity(id) {
+            self.dispensed_player_cut(d, slot)
+            return
+        }
         var es = self.take_entities(d)
         let b = es.list.bounds_of(id) else {
             self.put_entities(d, es)
             return
         }
+        let place = es.list.place(id)
         let heard = es.list.sound_place(id)
         let own_holder = es.list.leash_holder_of(id)
         let held = es.list.leashed_to(id, false, 0u64, leash_area(b))
@@ -21417,11 +21431,54 @@ impl Network {
             }
         }
         self.put_entities(d, es)
+        let dropped = not steps.is_empty()
         self.leash_steps_out(d, steps)
+        if dropped {
+            if let (px, py, pz) = place {
+                self.post_unmade(d, "minecraft:shear", px, py, pz)
+            }
+        }
         if let (source, sx, sy, sz) = heard {
             self.levels[d].play_sound_from_source(String("item.shears.snip"), sx, sy, sz, source, 1.0f32, 1.0f32)
         }
         self.send_level_events(d)
+    }
+
+    // `shearOffAllLeashConnections(null)` of the player in `slot` by a dispenser's shears in the
+    // level `d` (CAL-1295): each mob or boat within the 32 block cube about them that they hold,
+    // `leashableLeashedTo`, its lead dropped and its link's end sent; their `SHEAR` where they
+    // are, made by nothing; then `item.shears.snip` heard from their block's middle, of the
+    // players' sound source, theirs, `Player.getSoundSource`.
+    fn dispensed_player_cut(mut self, d: usize, slot: usize) {
+        var con = self.connections[slot].take() else return
+        let pose = con.player.entity_data.number(POSE_ID)
+        let mine = scaled_pose_box(pose, con.player.scale, con.player.x, con.player.y, con.player.z)
+        var es = self.take_entities(d)
+        var steps = List<LeashStep>()
+        for other in es.list.leashed_to(con.player.entity_id, true, con.player.joined, leash_area(mine)) {
+            if let at = es.list.tether_untie(other) {
+                steps.push(LeashStep { source: other, dest: 0, drop: some(at) })
+            }
+        }
+        self.put_entities(d, es)
+        if not steps.is_empty() {
+            self.send_leash_steps(d, steps, mut con)
+            self.post_unmade(d, "minecraft:shear", con.player.x, con.player.y, con.player.z)
+            self.levels[d].play_sound_from_source(String("item.shears.snip"), con.player.x.floor() + 0.5, con.player.y.floor() + 0.5, con.player.z.floor() + 0.5, PLAYERS, 1.0f32, 1.0f32)
+        }
+        self.send_level_events_with(d, mut con)
+        self.connections[slot] = some(con)
+    }
+
+    // The game event `event` of the level `d` at x, y, z made by nothing (CAL-1295).
+    fn post_unmade(mut self, d: usize, event: str, x: f64, y: f64, z: f64) {
+        if let shared = self.levels[d].shared_env() {
+            let Env { facts: f, .. } = shared.value
+            match post(f, mut self.levels[d], String(event), x, y, z, EventSource {}, none) {
+                ok => {},
+                err(thrown) => self.levels[d].unimplemented(thrown.message),
+            }
+        }
     }
 
     // `send_leash_steps`' steps `steps` of the level `d` with no player using it (CAL-378): each
