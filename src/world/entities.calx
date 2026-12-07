@@ -809,6 +809,10 @@ pub struct Entities {
     // with what it rides, where one is; and those who got off since, for the network to put where
     // they get off, `dismountVehicle`.
     riding_players: List<(i32, i32, (i64, i64))> = List<(i32, i32, (i64, i64))>()
+    // Each riding player's client's last movement, `lastKnownClientMovement`, by their ID, with
+    // whether they held a carrot or a warped fungus on a stick then, for what they steer's
+    // `getKnownMovement` (CAL-1116).
+    rider_moves: List<(i32, (f64, f64, f64), bool, bool)> = List<(i32, (f64, f64, f64), bool, bool)>()
     /// Where each player riding something means to go as the tick began, by their ID,
     /// `getLastClientMoveIntent`, which a minecart they ride is pushed by (CAL-315).
     pub move_intents: List<(i32, (f64, f64, f64))> = List<(i32, (f64, f64, f64))>()
@@ -4374,15 +4378,20 @@ impl Entities {
         return some((b.known_dx, b.known_dy, b.known_dz))
     }
 
-    /// `Entity.getKnownMovement` of the entity `id` that no player steers (CAL-981): its motion,
-    /// `getDeltaMovement`, a minecart's as its behaviour has it, `OldMinecartBehavior`'s kept
-    /// within 0.4 either way across and none where it isn't a number. None where it isn't here.
+    /// `Entity.getKnownMovement` of the entity `id` (CAL-981): where it's alive and a player
+    /// steers it, `getControllingPassenger`, their client's last movement,
+    /// `lastKnownClientMovement` (CAL-1116); else its motion, `getDeltaMovement`, a minecart's as
+    /// its behaviour has it, `OldMinecartBehavior`'s kept within 0.4 either way across and none
+    /// where it isn't a number. None where it isn't here.
     pub fn known_movement_of(self, id: i32) -> (f64, f64, f64)? {
         if id < 0 or not self.at.contains(id) {
             return none
         }
         let e = self.all[self.at[id]] else return none
         let b = body_of(e)
+        if let moved = self.steerer_moved(id) {
+            return some(moved)
+        }
         if let Entity.Cart(c) = e {
             if not c.experimental {
                 if b.vx.is_nan() or b.vy.is_nan() or b.vz.is_nan() {
@@ -4394,6 +4403,41 @@ impl Entities {
             }
         }
         return some((b.vx, b.vy, b.vz))
+    }
+
+    // The last movement of the player steering the entity `id`, where it's alive and one does,
+    // as they held what they held then (CAL-1116).
+    fn steerer_moved(self, id: i32) -> (f64, f64, f64)? {
+        let e = self.all[self.at[id]] else return none
+        let alive = match e {
+            Entity.Mob(m) => m.living.alive(),
+            _ => true,
+        }
+        if not alive {
+            return none
+        }
+        for (p, moved, carrot, fungus) in self.rider_moves {
+            if self.player_vehicle(p) == some(id) and self.steered(id, p, carrot, fungus) != none {
+                return some(moved)
+            }
+        }
+        return none
+    }
+
+    /// The player `player`'s client's last movement, `setKnownMovement`, and whether they hold a
+    /// carrot or a warped fungus on a stick, kept where they ride something here, for what they
+    /// steer (CAL-1116); forgotten where they ride nothing.
+    pub fn rider_moved(mut self, player: i32, moved: (f64, f64, f64), carrot: bool, fungus: bool) {
+        var kept = List<(i32, (f64, f64, f64), bool, bool)>()
+        for (p, m, c, w) in self.rider_moves {
+            if p != player and self.riding_player(p) != none {
+                kept.push((p, m, c, w))
+            }
+        }
+        if self.riding_player(player) != none {
+            kept.push((player, moved, carrot, fungus))
+        }
+        self.rider_moves = kept
     }
 
     /// `Entity.getKnownSpeed` of the entity `id`, a tick's (CAL-1013): where it's alive and a
@@ -6737,6 +6781,14 @@ impl Entities {
                     }
                 }
             }
+        }
+        // How it's known to move, `getKnownMovement`, which the `movement` predicate reads: the
+        // last movement of a player steering it, a minecart's within its behaviour's bounds
+        // (CAL-1116).
+        if let (mx, my, mz) = self.known_movement_of(id) {
+            out.moved_x = mx
+            out.moved_y = my
+            out.moved_z = mz
         }
         // Its ID, which its level resolves text for it by (CAL-519).
         out.id = some(id)
@@ -9399,6 +9451,7 @@ impl Entities {
         b.body.others = self.boat_others(lf, f, blocks, b.body, b.body.bounding_box().inflate(reach, reach, reach), players)
         // What holds its leash, and how it's known to move, for its leash's tick (CAL-315).
         b.known = boat_known(b, players)
+        b.body.steerer_known = b.known
         b.holding = if b.tether != none { self.holding_of(b.tether.copy(), players) } else { none }
         // Its leash saved tied to a knot that isn't there, the knot asked of its level by its
         // fence's place as `Entity.baseTick` comes to its leash, `getOrCreateKnot`, which
@@ -12374,7 +12427,7 @@ impl Entities {
             if self.at.contains(h.id) {
                 if let slot = self.all[self.at[h.id]] {
                     if let Entity.Mob(o) = slot {
-                        return some(mob_holding(h, o))
+                        return some(mob_holding(h, o, players))
                     }
                     if let Entity.Boat(o) = slot {
                         return some(boat_holding(h, o, players))
@@ -12406,7 +12459,7 @@ impl Entities {
             let e = slot else continue
             if let Entity.Mob(o) = e {
                 if o.living.body.uuid == u and not o.living.body.removed {
-                    return some(mob_holding(Held { id: o.living.body.id, uuid: u }, o))
+                    return some(mob_holding(Held { id: o.living.body.id, uuid: u }, o, players))
                 }
             }
             if let Entity.Boat(o) = e {
@@ -12514,6 +12567,14 @@ impl Entities {
         // (CAL-530): a mob riding it, or the player steering it, `player_controller`, as their
         // motion is as its tick begins, their own tick's fall, as `steering_motion` has it.
         a.living.body.steered_motion = none
+        // How it's known to move where a player steers it and it's alive, their client's last
+        // movement, `getKnownMovement` (CAL-1116).
+        a.living.body.steerer_known = none
+        if a.living.alive() {
+            if let p = a.player_controller(players) {
+                a.living.body.steerer_known = some((p.known_dx, p.known_dy, p.known_dz))
+            }
+        }
         if a.controlled {
             if let Entity.Mob(rider) = self.all[self.at[a.living.body.passengers[0]]] {
                 a.living.body.steered_motion = some((rider.living.body.vx, rider.living.body.vy, rider.living.body.vz))
@@ -18464,10 +18525,18 @@ fn player_holding(h: Held, p: Follower) -> Holding {
 }
 
 // The mob `o` holding a leash as `h` (CAL-179): as `player_holding`, alive and not removed, its
-// motion its known movement, nothing without AI, `getHolderMovement`; by four points where it's a
-// happy ghast or a ghast, `supportQuadLeashAsHolder`, `HappyGhast`'s and `Ghast`'s (CAL-488).
-fn mob_holding(h: Held, o: Mob) -> Holding {
-    let moving = if o.no_ai() { (0.0, 0.0, 0.0) } else { (o.living.body.vx, o.living.body.vy, o.living.body.vz) }
+// known movement, nothing without AI, `getHolderMovement`: its motion, or where it's alive and a
+// player among `players` steers it, their client's last movement, `getKnownMovement` (CAL-1116);
+// by four points where it's a happy ghast or a ghast, `supportQuadLeashAsHolder`, `HappyGhast`'s and
+// `Ghast`'s (CAL-488).
+fn mob_holding(h: Held, o: Mob, players: List<Follower>) -> Holding {
+    var known = (o.living.body.vx, o.living.body.vy, o.living.body.vz)
+    if o.living.alive() {
+        if let p = o.player_controller(players) {
+            known = (p.known_dx, p.known_dy, p.known_dz)
+        }
+    }
+    let moving = if o.no_ai() { (0.0, 0.0, 0.0) } else { known }
     let interacts = o.living.alive() and not o.living.body.removed
     return Holding { held: h, interacts: interacts, x: o.living.body.x, y: o.living.body.y, z: o.living.body.z, bounds: o.living.body.bounding_box(), width: o.living.body.width, height: o.living.body.height, y_rot: o.living.body.y_rot, moving: moving, quad: o.species == HAPPY_GHAST or o.species == GHAST }
 }
