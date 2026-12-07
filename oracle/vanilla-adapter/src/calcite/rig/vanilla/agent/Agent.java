@@ -623,16 +623,37 @@ public final class Agent {
     // worker, activeChunkWrites.get() < 128, which saveChunksEagerly reads as 0: vanilla's eager
     // saves are 20 a tick by the game time, not as many as its IO thread has finished, whose
     // backlog set which tick a chunk's first eager save came at, and so, through its 10-second
-    // wait, nextChunkSaveTime, the ticks of its later ones (CAL-1276).
+    // wait, nextChunkSaveTime, the ticks of its later ones (CAL-1276). And a chunk marked unsaved,
+    // setChunkUnsaved, joins the eager queue only as the next eager save starts, Levels.eagerSoon
+    // and eagerJoin, those marked since the last one by their z, then their x: chunks made full in
+    // one tick are marked in the order vanilla's worker threads finished them, which changes from
+    // run to run, so the queue's order did, and with it which tick each chunk's saves came at
+    // (CAL-1292).
     private static byte[] chunks(ClassFile cf, byte[] bytes) {
         ClassDesc util = ClassDesc.of("net.minecraft.util.Util");
         ClassDesc supplier = ClassDesc.of("java.util.function.BooleanSupplier");
         ClassDesc atomic = ClassDesc.of("java.util.concurrent.atomic.AtomicInteger");
+        ClassDesc longSet = ClassDesc.of("it.unimi.dsi.fastutil.longs.LongSet");
+        ClassDesc levels = ClassDesc.of("calcite.rig.vanilla.agent.Levels");
         MethodTypeDesc withMap = MethodTypeDesc.of(ConstantDescs.CD_long, ConstantDescs.CD_Object);
         int[] clocks = {0};
         int[] times = {0};
         int[] writes = {0};
+        int[] marks = {0};
+        int[] joins = {0};
         ClassTransform each = (cb, ce) -> {
+            if (ce instanceof MethodModel m && m.methodName().equalsString("setChunkUnsaved")) {
+                CodeTransform soon = (b, e) -> {
+                    if (e instanceof InvokeInstruction i && i.owner().asSymbol().equals(longSet) && i.name().equalsString("add")) {
+                        b.invokestatic(levels, "eagerSoon", MethodTypeDesc.of(ConstantDescs.CD_boolean, longSet, ConstantDescs.CD_long));
+                        marks[0]++;
+                        return;
+                    }
+                    b.with(e);
+                };
+                cb.transformMethod(m, MethodTransform.transformingCode(soon));
+                return;
+            }
             if (!(ce instanceof MethodModel m) || !(m.methodName().equalsString("saveChunksEagerly")
                     || m.methodName().equalsString("saveAllChunks"))) {
                 cb.with(ce);
@@ -663,12 +684,28 @@ public final class Agent {
                 }
                 b.with(e);
             };
-            cb.transformMethod(m, MethodTransform.transformingCode(swap));
+            // The eager save first takes in the chunks marked since the last (CAL-1292).
+            CodeTransform withJoin = !eager ? swap : new CodeTransform() {
+                @Override
+                public void atStart(CodeBuilder b) {
+                    b.aload(0);
+                    b.getfield(ClassDesc.of("net.minecraft.server.level.ChunkMap"), "chunksToEagerlySave", longSet);
+                    b.invokestatic(levels, "eagerJoin", MethodTypeDesc.of(ConstantDescs.CD_void, longSet));
+                    joins[0]++;
+                }
+
+                @Override
+                public void accept(CodeBuilder b, CodeElement e) {
+                    swap.accept(b, e);
+                }
+            };
+            cb.transformMethod(m, MethodTransform.transformingCode(withJoin));
         };
         byte[] out = cf.transformClass(cf.parse(bytes), each);
-        if (clocks[0] != 2 || times[0] != 1 || writes[0] != 1) {
+        if (clocks[0] != 2 || times[0] != 1 || writes[0] != 1 || marks[0] != 1 || joins[0] != 1) {
             throw new IllegalStateException("ChunkMap's saves call Util.getMillis " + clocks[0] + " times, not twice, haveTime "
-                    + times[0] + " times, not once, and activeChunkWrites.get " + writes[0] + " times, not once");
+                    + times[0] + " times, not once, and activeChunkWrites.get " + writes[0] + " times, not once; setChunkUnsaved adds to the queue "
+                    + marks[0] + " times, not once, and saveChunksEagerly starts " + joins[0] + " times, not once");
         }
         return out;
     }

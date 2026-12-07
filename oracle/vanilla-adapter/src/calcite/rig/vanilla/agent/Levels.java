@@ -143,6 +143,47 @@ public final class Levels {
         }
     }
 
+    /** The chunks each chunk map's eager save queue is to take as its next eager save starts (CAL-1292). */
+    private static final Map<Object, it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet> EAGER_SOON = new java.util.IdentityHashMap<>();
+
+    /**
+     * {@code ChunkMap.setChunkUnsaved}'s {@code chunksToEagerlySave.add}: a chunk marked unsaved
+     * that isn't in the queue waits beside it till the next eager save starts, {@link #eagerJoin},
+     * so the chunks marked between two eager saves join the queue in a fixed order, not in the
+     * order vanilla's worker threads happened to finish them (CAL-1292). Whether it's new.
+     */
+    public static boolean eagerSoon(it.unimi.dsi.fastutil.longs.LongSet queue, long pos) {
+        synchronized (EAGER_SOON) {
+            if (queue.contains(pos)) {
+                return false;
+            }
+            return EAGER_SOON.computeIfAbsent(queue, q -> new it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet()).add(pos);
+        }
+    }
+
+    /**
+     * As {@code saveChunksEagerly} starts, the chunks marked unsaved since the last one join its
+     * queue, {@code chunksToEagerlySave}, by their z, then their x, as Calcite's join it in the
+     * rig (CAL-1292).
+     */
+    public static void eagerJoin(it.unimi.dsi.fastutil.longs.LongSet queue) {
+        long[] soon;
+        synchronized (EAGER_SOON) {
+            it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet waiting = EAGER_SOON.remove(queue);
+            if (waiting == null || waiting.isEmpty()) {
+                return;
+            }
+            soon = waiting.toLongArray();
+        }
+        it.unimi.dsi.fastutil.longs.LongArrays.stableSort(soon, (a, b) -> {
+            int z = Integer.compare(net.minecraft.world.level.ChunkPos.getZ(a), net.minecraft.world.level.ChunkPos.getZ(b));
+            return z != 0 ? z : Integer.compare(net.minecraft.world.level.ChunkPos.getX(a), net.minecraft.world.level.ChunkPos.getX(b));
+        });
+        for (long pos : soon) {
+            queue.add(pos);
+        }
+    }
+
     /**
      * Whether {@code level}'s {@code getNextEntityId} is asked off the server's thread, as a
      * worker generating a chunk makes an entity, {@code EndSpikeFeature.placeSpike}'s crystal or a
