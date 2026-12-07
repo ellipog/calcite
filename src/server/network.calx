@@ -3290,6 +3290,12 @@ pub struct Network {
     // to drop where vanilla's `drop` comes in it once they're back, `drop_kept` (CAL-1226).
     holding_drops: bool = false
     held_drops: List<Tag> = List<Tag>()
+    // The advancements done while what their loot or function needs was out, by the entity ID of
+    // the player who did each and its place, granted once that's back, `grants_due` (CAL-1240).
+    held_grants: List<(i32, usize)> = List<(i32, usize)>()
+    // How many of `held_grants` a player's attack held as far as the death of the mob it killed,
+    // which vanilla's `die` gives before the mob's drops, the rest after them (CAL-1240).
+    kill_grants: usize? = none
     // A display being read, not in its level yet, as `@s` finds it and names it while its text is
     // resolved, `createCommandSourceStackForNameResolution` (CAL-515).
     pending_pick: Picking? = none
@@ -7334,6 +7340,8 @@ impl Network {
             self.status_due = now + STATUS_EXPIRE_NS
             self.rebuild_status()
         }
+        // Any grant still waiting for what it needs, given as the tick ends, none lost (CAL-1240).
+        self.grants_due_slots()
         // The autosave, as `tickServer` counts down to it after the tick, which a server that's
         // stopped and saved has no more of.
         self.autosave_in -= 1
@@ -17023,9 +17031,10 @@ impl Network {
     }
 
     // `PlayerAdvancements.award`: the criterion `criterion` of the advancement `at` granted the
-    // player now, and, where that's finished it, its rewards, then its announcement in chat, where
-    // it's announced and the game rule `show_advancement_messages` is on, `createAnnouncement`
-    // (CAL-164).
+    // player now, and, where that's finished it, `grant`. A grant whose loot or function needs
+    // what's out, a level's entities, the items or the living facts, as a mob's hurt or death, a
+    // pickup or an entity's tick has them out, waits for them, `held_grants`, its announcement
+    // with it, as that comes after its rewards (CAL-1240).
     fn award(mut self, con: mut Connection, at: usize, criterion: String) -> bool {
         let a = self.world.advancements.copy() else return false
         let now = self.obtained_ms()
@@ -17033,8 +17042,110 @@ impl Network {
         if not done.finished {
             return done.granted
         }
-        self.reward(mut con, a.value, at)
-        let adv = a.value.all[at].copy()
+        let rewards = a.value.all[at].rewards.copy()
+        if (rewards.loot != none or rewards.function != none) and not self.world_whole() {
+            self.held_grants.push((con.player.entity_id, at))
+            return true
+        }
+        self.grant(mut con, a.value, at)
+        return true
+    }
+
+    // Whether every level's entities, the items and the living facts are in, as an advancement's
+    // loot and function need them (CAL-1240).
+    fn world_whole(self) -> bool {
+        for es in self.entities {
+            match es {
+                some(_) => {},
+                none => return false,
+            }
+        }
+        let items = match self.items {
+            some(_) => true,
+            none => false,
+        }
+        let living = match self.living_facts {
+            some(_) => true,
+            none => false,
+        }
+        return items and living
+    }
+
+    // Whether a player in their slot has a grant waiting, `held_grants`, for `grants_due_slots`
+    // (CAL-1240).
+    fn grants_slotted(self) -> bool {
+        for (p, _) in self.held_grants {
+            if let slot = self.slot_of_entity(p) {
+                if self.connections[slot] != none {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // The grants the player `con` has waiting, `held_grants`, given now, in the order they were
+    // done, where what they need is back (CAL-1240).
+    fn grants_due(mut self, con: mut Connection) {
+        let all = self.held_grants.len()
+        self.grants_due_first(mut con, all)
+    }
+
+    // `grants_due` of those of the first `n` of `held_grants` that are the player `con`'s
+    // (CAL-1240).
+    fn grants_due_first(mut self, con: mut Connection, n: usize) {
+        if self.held_grants.is_empty() or not self.world_whole() {
+            return
+        }
+        let a = self.world.advancements.copy() else return
+        let me = con.player.entity_id
+        var mine = List<usize>()
+        var rest = List<(i32, usize)>()
+        var k = 0usize
+        for (p, at) in self.held_grants.copy() {
+            if p == me and k < n {
+                mine.push(at)
+            } else {
+                rest.push((p, at))
+            }
+            k += 1
+        }
+        if mine.is_empty() {
+            return
+        }
+        self.held_grants = rest
+        for at in mine {
+            self.grant(mut con, a.value, at)
+        }
+    }
+
+    // `grants_due` of each player in their slot, in the order the grants were done; those of a
+    // player out of their slot, whose handler gives them, kept, and those of a player gone,
+    // dropped (CAL-1240).
+    fn grants_due_slots(mut self) {
+        if self.held_grants.is_empty() or not self.world_whole() {
+            return
+        }
+        let a = self.world.advancements.copy() else return
+        let held = self.held_grants.copy()
+        self.held_grants = List<(i32, usize)>()
+        for (p, at) in held {
+            let slot = self.slot_of_entity(p) else continue
+            var con = self.connections[slot].take() else {
+                self.held_grants.push((p, at))
+                continue
+            }
+            self.grant(mut con, a.value, at)
+            self.connections[slot] = some(con)
+        }
+    }
+
+    // `PlayerAdvancements.award` of the advancement `at` the player's just done: its rewards,
+    // `AdvancementRewards.grant`, then its announcement in chat, where it's announced and the game
+    // rule `show_advancement_messages` is on, `createAnnouncement` (CAL-164).
+    fn grant(mut self, con: mut Connection, a: Advancements, at: usize) {
+        self.reward(mut con, a, at)
+        let adv = a.all[at].copy()
         if let shown = adv.display {
             if shown.announce and self.world.show_advancement_messages {
                 let frame = if shown.frame == 1 {
@@ -17055,7 +17166,6 @@ impl Network {
                 }
             }
         }
-        return true
     }
 
     // `AdvancementRewards.grant` of the advancement `at` (CAL-164): its experience given, its
@@ -23561,6 +23671,9 @@ impl Network {
             self.unscore(mut es, none)
         }
         self.put_entities(d, es)
+        // What its tick granted the players, as an arrow's effects or a mob's hit on them, given
+        // with the level's entities back, before the next entity ticks (CAL-1240).
+        self.grants_due_slots()
         for p in picked {
             self.thrown_picked_up(d, p)
         }
@@ -23945,7 +24058,27 @@ impl Network {
     // the egg, the orb, the baby and what a death drops join; `lf`, which the baby's made by.
     fn show(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
         let back = self.show_one(es, d, id, what)
-        return self.bursts_now(back, d)
+        let shown = self.bursts_now(back, d)
+        // What showing it granted the players, there and then (CAL-1240).
+        return self.grants_with(shown, d)
+    }
+
+    // The level `d`'s entities `es`, out, put back for what a player in their slot was granted
+    // while they were, `grants_due_slots`, given there and then, as vanilla grants it inside
+    // what did it, as an effect's `EFFECTS_CHANGED`, what was heard before sent first; then taken
+    // again. Not where the level's random is lent to them (CAL-1240).
+    fn grants_with(mut self, es: own LevelEntities, d: usize) -> LevelEntities {
+        let lent = match es.list.level_random {
+            some(_) => true,
+            none => false,
+        }
+        if lent or not self.grants_slotted() {
+            return es
+        }
+        self.put_entities(d, es)
+        self.send_level_events(d)
+        self.grants_due_slots()
+        return self.take_entities(d)
     }
 
     // The `explode` effects a mob's attack, or a hit by what a mob shot, queued in `bursts` gone
@@ -28972,6 +29105,9 @@ impl Network {
                     none => id,
                 }
                 all = self.arrow_effects(all, d, h, effects, from)
+                // What their `EFFECTS_CHANGED` granted a player, before the arrow's sound, as
+                // `doPostHurtEffects` comes before it (CAL-1240).
+                all = self.grants_with(all, d)
             }
             if h.player and not silent {
                 if let o = by {
@@ -49973,8 +50109,18 @@ impl Network {
             let seen = es.trackers[id].seen_by.copy()
             self.send_to_seen_with(seen, encode_play(ClientboundTakeItemEntity { item_id: id, collector_id: pid, amount: 1 }), mut con)
         }
-        // `ServerPlayer.take`: what went in sent at once, `broadcastChanges`, before it goes.
+        // `ServerPlayer.take`: what went in sent at once, `broadcastChanges`, before it goes, with
+        // the level's entities back, as what its `INVENTORY_CHANGED` grants is given there and
+        // then, before each slot's sent; gone already where that took it away (CAL-1240).
+        es.list.give_back_arrow(a)
+        self.put_entities(d, es)
         self.broadcast_menu(mut con)
+        es = self.take_entities(d)
+        let back = es.list.lend_arrow(id) else {
+            self.put_entities(d, es)
+            return
+        }
+        a = back
         a.body.removed = true
         es.list.give_back_arrow(a)
         es.list.remove(id)
@@ -50253,12 +50399,15 @@ impl Network {
             let seen = es.trackers[id].seen_by.copy()
             self.send_to_seen_with(seen, encode_play(ClientboundTakeItemEntity { item_id: id, collector_id: pid, amount: org }), mut con)
         }
-        // `ServerPlayer.take`: what went in sent at once, `broadcastChanges`, before it goes
-        // (D417).
-        self.broadcast_menu(mut con)
         // Put back to go as anything goes, so its level keeps where it went, which a brain
         // tracking it reads it at after (CAL-1134).
         es.list.give_back(e)
+        // `ServerPlayer.take`: what went in sent at once, `broadcastChanges`, before it goes
+        // (D417), with the level's entities back, as what its `INVENTORY_CHANGED` grants is
+        // given there and then, before each slot's sent (CAL-1240).
+        self.put_entities(d, es)
+        self.broadcast_menu(mut con)
+        es = self.take_entities(d)
         es.list.remove(id)
         _ = es.list.take_gone()
         _ = es.tracked.remove(id)
@@ -61139,6 +61288,9 @@ impl Network {
             self.connections[slot] = some(c)
             self.run_bursts(d)
         }
+        // What the rest of the attack granted with the level's entities out, a sweep's, an armor
+        // stand's or a vehicle's, given as it ends (CAL-1240).
+        self.grants_due_slots()
     }
 
     // `Player.attack` on the mob `id` of the level `d` by the player in the slot `slot` (D416). A
@@ -61179,6 +61331,7 @@ impl Network {
     // in place of `player_attack`, and its knockback, `stab_knockback`, in place of
     // `extra_knockback`.
     fn mob_struck_by(mut self, con: mut Connection, d: usize, id: i32, stab: (Stab, i32)?) -> (Struck, Aabb, f32, (f64, f64, f64))? {
+        self.kill_grants = none
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(id) else {
             self.put_entities(d, es)
@@ -61196,7 +61349,13 @@ impl Network {
         if s.dies {
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
+            // What the kill granted the player, with the level's entities back, as vanilla's
+            // `die` grants it before its drops; then, after them and its entity event 3, what the
+            // rest of the hurt granted, as `hurtServer` goes on after `die` (CAL-1240).
+            let killed = self.kill_grants.take() ?? self.held_grants.len()
+            self.grants_due_first(mut con, killed)
             self.after_kill(mut con, d, id)
+            self.grants_due(mut con)
             es = self.take_entities(d)
             mob = es.list.lend_mob(id) ?? panic("a mob killed went missing")
         }
@@ -61205,6 +61364,7 @@ impl Network {
         if let t = s.reinforce {
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
+            self.grants_due(mut con)
             let alive = con.player.entity_data.float(HEALTH) > 0.0f32
             let them = SpawnerPlayer { spectator: con.player.mode == GameType.Spectator, alive: alive, x: con.player.x, y: con.player.y, z: con.player.z }
             let in_way: Aabb? = if con.player.mode == GameType.Spectator { none } else { some(scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) }
@@ -61225,6 +61385,8 @@ impl Network {
         let at = (mob.living.body.x, mob.living.body.y + f64(mob.living.body.height) * 0.5, mob.living.body.z)
         es.list.give_back_mob(mob)
         self.put_entities(d, es)
+        // What the hurt granted the player, with the level's entities back (CAL-1240).
+        self.grants_due(mut con)
         return some((s, b, dealt, at))
     }
 
@@ -64723,6 +64885,9 @@ impl Network {
             let logged = if named { message } else { none }
             let died_as = EventSource { id: id, uuid: some(mob.living.body.uuid), living: true, consumed: mob.xp_consumed }
             self.mob_dies(mut con, d, es, items, mut mob, source.kind, lf.damage.tags_of(source.kind), died_as, logged)
+            // The grants its death held, which vanilla's `die` gives before its drops, those
+            // after them the hurt's (CAL-1240).
+            self.kill_grants = some(self.held_grants.len())
         }
         if late < sounds.len() or (h.dies and not ink.is_empty()) {
             _ = self.play_until(d, sounds, late, sounds.len())
