@@ -52,8 +52,9 @@ import world.slots.{range_slots}
 import world.strict_stack.{template_created, warning_marked}
 import worldgen.access.{BlockAccess}
 import worldgen.interval.{Thrown}
-import worldgen.facts.{EMPTY_FLUID, FLOWING_LAVA, FLOWING_WATER, Facts}
-import worldgen.providers.{read_int}
+import worldgen.facts.{EMPTY_FLUID, FLOWING_LAVA, FLOWING_WATER, Facts, direction_named}
+import worldgen.providers.{Anchor, read_int}
+import worldgen.survive.{Env, can_survive, sturdy_at}
 
 // The registries loot reads, by their places in `Loot.places`.
 const TABLES: usize = 0
@@ -2129,12 +2130,12 @@ pub fn disk_blocks(effect: JavaHashMap<String, Tag>, lv: i32, x: f64, y: f64, z:
 /// x, y, z of `level` (D524), none holding of every block. What blocks building there are
 /// `blocking`, the boxes of the entities that do, which `unobstructed` asks of. What it asks that
 /// loot can't tell is said to be missing.
-pub fn disk_holds<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, effect: JavaHashMap<String, Tag>, x: i32, y: i32, z: i32, blocking: List<Aabb>, missing: mut List<String>) -> bool {
+pub fn disk_holds<B: BlockAccess + BlockLevel>(loot: Loot, e: Env, level: B, effect: JavaHashMap<String, Tag>, x: i32, y: i32, z: i32, blocking: List<Aabb>, missing: mut List<String>) -> bool {
     if not effect.contains("predicate") {
         return true
     }
     var r = Roll { missing: missing.copy(), visited: List<String>() }
-    let holds = disk_test(loot, f, level, mut r, effect["predicate"].copy(), x, y, z, blocking)
+    let holds = disk_test(loot, e, level, mut r, effect["predicate"].copy(), x, y, z, blocking)
     missing.clear()
     for each in r.missing {
         missing.push(each.copy())
@@ -2174,9 +2175,14 @@ fn disk_state(f: Facts, t: Tag) -> u32? {
 // `BlockPredicate.test` of the block at x, y, z of `level`, as a disk's predicate asks it (D524):
 // `all_of`, `any_of`, `not` and `true`; `matching_blocks`, `matching_block_tag` and
 // `matching_fluids` at their offsets; and `unobstructed`, which vanilla's tests at the block
-// itself whatever its offset, nothing that blocks building in it. Anything else is said to be
-// missing.
-fn disk_test<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r: mut Roll, t: Tag, x: i32, y: i32, z: i32, blocking: List<Aabb>) -> bool {
+// itself whatever its offset, nothing that blocks building in it. As worldgen's
+// `worldgen.predicates.test` has them too (CAL-1339): `matching_biomes` at the block itself,
+// `getBiome`; `solid`, `replaceable`, `has_sturdy_face`, `would_survive` and
+// `inside_world_bounds` at their offsets; `height_range`, its anchors resolved as
+// `WorldGenerationContext.of` the level resolves them, the generator's; and `volume_match`, its
+// predicate at each block of its box, x then z then y. Anything else is said to be missing.
+fn disk_test<B: BlockAccess + BlockLevel>(loot: Loot, e: Env, level: B, r: mut Roll, t: Tag, x: i32, y: i32, z: i32, blocking: List<Aabb>) -> bool {
+    let Env { facts: f, .. } = e
     let Tag.Compound(m) = t else return false
     let kind = text_of(m, "type")
     if kind == "minecraft:all_of" or kind == "minecraft:any_of" {
@@ -2184,7 +2190,7 @@ fn disk_test<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r: mut
         if m.contains("predicates") {
             if let Tag.List(list) = m["predicates"].copy() {
                 for each in list {
-                    if disk_test(loot, f, level, mut r, each, x, y, z, blocking) == any {
+                    if disk_test(loot, e, level, mut r, each, x, y, z, blocking) == any {
                         return any
                     }
                 }
@@ -2196,7 +2202,7 @@ fn disk_test<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r: mut
         if not m.contains("predicate") {
             return false
         }
-        return not disk_test(loot, f, level, mut r, m["predicate"].copy(), x, y, z, blocking)
+        return not disk_test(loot, e, level, mut r, m["predicate"].copy(), x, y, z, blocking)
     }
     if kind == "minecraft:true" {
         return true
@@ -2209,12 +2215,63 @@ fn disk_test<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r: mut
         }
         return true
     }
+    if kind == "minecraft:matching_biomes" {
+        return m.contains("biomes") and loot.items.synced_set_has("worldgen/biome", m["biomes"], level.biome_at(x, y, z))
+    }
+    if kind == "minecraft:height_range" {
+        let low = anchor_tag(e, m, "min_inclusive") else return false
+        let high = anchor_tag(e, m, "max_inclusive") else return false
+        return y >= low and y <= high
+    }
+    if kind == "minecraft:volume_match" {
+        if not m.contains("match") or not m.contains("min") or not m.contains("max") {
+            return false
+        }
+        let (ax, ay, az) = vec3_of(m["min"])
+        let (zx, zy, zz) = vec3_of(m["max"])
+        for dx in ax..=zx {
+            for dz in az..=zz {
+                for dy in ay..=zy {
+                    if not disk_test(loot, e, level, mut r, m["match"].copy(), x + dx, y + dy, z + dz, blocking) {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
     let (ox, oy, oz) = if m.contains("offset") { vec3_of(m["offset"]) } else { (0, 0, 0) }
     let (bx, by, bz) = (x + ox, y + oy, z + oz)
+    if kind == "minecraft:inside_world_bounds" {
+        return level.in_height(by)
+    }
+    if kind == "minecraft:would_survive" {
+        let state = codec_state(f, if m.contains("state") { m["state"].copy() } else { Tag.End }) else {
+            r.miss("A would_survive block predicate's state")
+            return false
+        }
+        return match can_survive(e, level, state, bx, by, bz) {
+            ok(v) => v,
+            err(thrown) => {
+                r.miss(thrown.message.copy())
+                false
+            },
+        }
+    }
+    if kind == "minecraft:has_sturdy_face" {
+        let direction = direction_named(text_of(m, "direction")) else return false
+        return match sturdy_at(e, level, bx, by, bz, direction) {
+            ok(v) => v,
+            err(thrown) => {
+                r.miss(thrown.message.copy())
+                false
+            },
+        }
+    }
     let state = match level.state(f, bx, by, bz) {
         ok(st) => st,
-        err(e) => {
-            r.miss(e.message.copy())
+        err(failed) => {
+            r.miss(failed.message.copy())
             return false
         },
     }
@@ -2228,8 +2285,49 @@ fn disk_test<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r: mut
     if kind == "minecraft:matching_fluids" {
         return m.contains("fluids") and loot.items.holder_set_has("fluid", m["fluids"], i32.wrap(f.fluid(state)))
     }
+    if kind == "minecraft:solid" {
+        return f.is_solid(state)
+    }
+    if kind == "minecraft:replaceable" {
+        return f.replaceable(state)
+    }
     r.miss("The block predicate {kind} in a disk")
     return false
+}
+
+// A block state as `BlockState.CODEC` reads `t`, `either` a block's ID alone, its default state,
+// or its ID and properties, as `disk_state` reads them (CAL-1339); none for a block there isn't.
+fn codec_state(f: Facts, t: Tag) -> u32? {
+    if let Tag.Str(name) = t {
+        let block = f.block_named(name.copy()) else return none
+        return some(f.default_state(block))
+    }
+    return disk_state(f, t)
+}
+
+// The height `VerticalAnchor.CODEC` reads from the field `key` of `m`, `absolute`, `above_bottom`,
+// `below_top` or `relative_to_sea_level`, resolved in the context `WorldGenerationContext.of` the
+// level gives, its generator's, `e.gen`, where it's given, a flat world's from 0 (CAL-1339); none
+// where there's none.
+fn anchor_tag(e: Env, m: JavaHashMap<String, Tag>, key: str) -> i32? {
+    if not m.contains(key) {
+        return none
+    }
+    let Tag.Compound(a) = m[key] else return none
+    let ctx = e.gen ?? e.ctx
+    if a.contains("absolute") {
+        return some(ctx.resolve(Anchor.Absolute(a["absolute"].number_int() ?? 0)))
+    }
+    if a.contains("above_bottom") {
+        return some(ctx.resolve(Anchor.AboveBottom(a["above_bottom"].number_int() ?? 0)))
+    }
+    if a.contains("below_top") {
+        return some(ctx.resolve(Anchor.BelowTop(a["below_top"].number_int() ?? 0)))
+    }
+    if a.contains("relative_to_sea_level") {
+        return some(ctx.resolve(Anchor.Sea(a["relative_to_sea_level"].number_int() ?? 0)))
+    }
+    return none
 }
 
 // A `Vec3i` as its codec writes it, a list of three ints, or an int array.

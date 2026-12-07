@@ -1393,6 +1393,74 @@ fn particle_velocity<R: RandomSource>(source: Tag?, movement: f64, random: mut R
     return movement * f64(scale) + f64(base)
 }
 
+// A sound as `SoundEvent.CODEC` reads `t`: a registered one by its name without vanilla's
+// namespace, or one given in full, `Holder.direct` from `SoundEvent.DIRECT_CODEC`, by its
+// namespaced `sound_id` and its fixed `range` where it has one, and whether it's given in full
+// (CAL-675, CAL-1339).
+fn given_sound(t: Tag) -> (String, bool, f32?) {
+    return match t {
+        Tag.Str(s) => (if s.starts_with("minecraft:") { s[10..].copy() } else { s.copy() }, false, none),
+        Tag.Compound(m) => {
+            let id = text_of_tag(m.copy(), "sound_id")
+            let range: f32? = if m.contains("range") { m["range"].number_float() } else { none }
+            (if id.contains(":") { id } else { "minecraft:{id}" }, true, range)
+        },
+        _ => (String(), false, none),
+    }
+}
+
+// `ApplyEntityImpulse.apply`'s push for what looks `y_rot` and `x_rot` (CAL-214): `direction`
+// turned by its look, `getLookQuaternion`, `rotationY` of its yaw back and `rotateX` of its pitch,
+// scaled by `scale` each way and by `magnitude`; none where that isn't finite, which
+// `addDeltaMovement` drops (CAL-1339).
+fn look_impulse(y_rot: f32, x_rot: f32, direction: (f64, f64, f64), scale: (f64, f64, f64), magnitude: f32) -> (f64, f64, f64)? {
+    let q = Quatf.rotation_y(-y_rot * 0.017453292f32).rotate_x(x_rot * 0.017453292f32)
+    let (dx, dy, dz) = direction
+    let (tx, ty, tz) = q.transform_d(dx, dy, dz)
+    let (sx, sy, sz) = scale
+    let m = f64(magnitude)
+    let (ix, iy, iz) = (tx * sx * m, ty * sy * m, tz * sz * m)
+    if not (ix.is_finite() and iy.is_finite() and iz.is_finite()) {
+        return none
+    }
+    return some((ix, iy, iz))
+}
+
+// The entity types of the `HolderSet` `kinds`, by whole ID, in its order, `HolderSet.contents`:
+// an ID that names one, a list of them, or a tag's, `#` and its name, of the registries `r`, as
+// `ItemCodecs.holder_set_entries` reads them (CAL-1339).
+fn entity_types_in(r: Registries, kinds: Tag) -> List<String> {
+    var out = List<String>()
+    let b = r.find_builtin(String("entity_type")) else return out
+    match kinds {
+        Tag.Str(s) => {
+            let named = if s.starts_with("#") { s[1..].copy() } else { s.copy() }
+            let id = match Identifier.parse(named) {
+                ok(i) => i,
+                err(_) => return out,
+            }
+            if s.starts_with("#") {
+                for v in r.builtin[b].tag_ids(id) {
+                    if v >= 0 and usize.wrap(v) < r.builtin[b].entries.len() {
+                        out.push(r.builtin[b].entries[usize.wrap(v)].to_string())
+                    }
+                }
+            } else if r.builtin[b].id(id.copy()) != none {
+                out.push(id.to_string())
+            }
+        },
+        Tag.List(l) => {
+            for each in l {
+                for name in entity_types_in(r, each) {
+                    out.push(name.copy())
+                }
+            }
+        },
+        _ => {},
+    }
+    return out
+}
+
 // The text `key` of `m`, empty where it isn't text (D525).
 fn text_of_tag(m: JavaHashMap<String, Tag>, key: str) -> String {
     if not m.contains(key) {
@@ -1790,6 +1858,8 @@ struct HitUnliving {
     silent: bool
     this: LootEntity
     part: (i32, usize)? = none
+    // A shulker's bullet's owner's UUID, behind an explosion from it (CAL-1339).
+    owner: (i64, i64)? = none
 }
 
 // Natural spawning's maker of mobs in a level (CAL-156): the server's next IDs and seeds while a
@@ -3287,6 +3357,10 @@ pub struct Network {
     // `Entity.getKnownMovement`, `known_movement_of` before it was lent: its steering player's last
     // movement, a minecart's kept to 0.4 across; none where it's its own motion (CAL-1304).
     effect_known: (f64, f64, f64)? = none
+    // The owner of the projectile an enchantment's effect is done to, lent out or gone, by UUID,
+    // `Projectile.getOwner`, for an explosion from it, `PendingBurst.owner`; none where what it's
+    // done to isn't a projectile or has no owner (CAL-1339).
+    effect_owner: (i64, i64)? = none
     // What an explosion going off came from, by its ID, as a criterion's predicates read it,
     // where it's no longer among its level's entities, as a wind charge, primed TNT and an end
     // crystal aren't as they go off, `explode_gone` (D666).
@@ -11542,6 +11616,9 @@ impl Network {
         self.levels[d].lava_delay = if fast { 10 } else { 30 }
         self.levels[d].fast_lava = fast
         let ctx = GenContext { min_y: self.world.dims[d].min_y, depth: self.world.dims[d].height, sea: self.world.dims[d].sea_level }
+        // Its generator's context, `WorldGenerationContext.of`, which an enchantment's block
+        // predicate resolves its heights in (CAL-1339).
+        let gen = GenContext.new(self.world.dims[d].gen_min_y, self.world.dims[d].gen_depth, self.world.dims[d].sea_level, self.world.dims[d].min_y, self.world.dims[d].height)
         // Each biome's climate, which where it rains reads (D339).
         self.levels[d].climate = self.world.climate.copy()
         // What broken blocks drop with (CAL-153).
@@ -11553,7 +11630,7 @@ impl Network {
         self.levels[d].spawn_wardens = self.world.game_rules.flag("spawn_wardens")
         // The server's language, which a jigsaw's state error is logged in and a sign's side is read
         // in, `hasMessage` (CAL-1152).
-        self.levels[d].set_env(Env { facts: facts, ctx: ctx, sky_light: self.world.dims[d].sky_light, gen_depth: self.world.dims[d].height, lang: some(Shared(self.lang.copy())) })
+        self.levels[d].set_env(Env { facts: facts, ctx: ctx, sky_light: self.world.dims[d].sky_light, gen_depth: self.world.dims[d].height, lang: some(Shared(self.lang.copy())), gen: some(gen) })
     }
 
     // What the players of the level `d` heard since it was last sent, in the order it happened,
@@ -34118,6 +34195,7 @@ impl Network {
                         var gone: Body? = none
                         var gone_silent = false
                         var gone_part: (i32, usize)? = none
+                        var gone_owner: (i64, i64)? = none
                         if let u = unliving.copy() {
                             victim = some(u.this.copy())
                             place = some((u.body.x, u.body.y, u.body.z))
@@ -34125,6 +34203,7 @@ impl Network {
                                 gone = some(u.body.copy())
                                 gone_silent = u.silent
                                 gone_part = u.part
+                                gone_owner = u.owner
                             }
                         }
                         var params = context.copy()
@@ -34206,7 +34285,9 @@ impl Network {
                                     if let g = gone.take() {
                                         var it = g
                                         self.put_entities(d, all)
+                                        self.effect_owner = gone_owner
                                         _ = self.body_effect(d, mut it, gone_silent, (vx, vy, vz), p.lv, p.what, cause, none, mut missing)
+                                        self.effect_owner = none
                                         all = self.take_entities(d)
                                         gone = some(it)
                                         continue
@@ -34935,8 +35016,9 @@ impl Network {
     // `SummonEntityEffect.apply` at x, y, z in the level `d` (CAL-326): where its block is in
     // spawnable bounds, `isInSpawnableBounds`, one of the entity types `kinds`, its IDs or a tag's
     // in its order, `HolderSet.contents`, drawn from the level's random, `getRandomElement`
-    // (CAL-681); a lightning bolt made at the block's bottom middle, turned a draw of the level's
-    // random, `EntityType.spawn`, and added, its cause the player `cause`, who owns what was
+    // (CAL-681), nothing made of a player's type (CAL-1339); a lightning bolt made at the block's
+    // bottom middle, turned a draw of the level's random, `EntityType.spawn`, and added, its
+    // cause the player `cause`, who owns what was
     // enchanted, where there's one; put on the team `team`, that of what it was done to where it
     // joins it, `join_team` (CAL-517); then put at x, y, z, `snapTo`. A mob's spawned so too,
     // `summoned_mob`, and anything else, `summoned_other` (CAL-681).
@@ -34952,29 +35034,20 @@ impl Network {
                     names.push(n)
                 }
             }
-        } else {
-            // Its IDs as they're written where the codecs that read tags are lent out.
-            match kinds {
-                Tag.Str(s) => names.push(s.copy()),
-                Tag.List(l) => {
-                    for each in l {
-                        if let Tag.Str(s) = each {
-                            names.push(s.copy())
-                        }
-                    }
-                },
-                _ => {},
-            }
-            if not names.is_empty() and names[0].starts_with("#") {
-                self.levels[d].unimplemented(String("The summon_entity effect of a tag of entity types where the item codecs are lent out"))
-                return
-            }
+        } else if let shared = self.world.registries {
+            // Read from the registries where the item codecs are lent out, a tag's too (CAL-1339).
+            names = entity_types_in(shared.value, kinds)
         }
         if names.is_empty() {
             return
         }
         let i = self.levels[d].next_int_below(i32.wrap(names.len()))
         let name = names[usize.wrap(i)].copy()
+        // A player's type makes nothing, `createNothing`, so `spawn` does nothing more: no turn
+        // drawn, no ID taken (CAL-1339).
+        if name == "minecraft:player" {
+            return
+        }
         if name != "minecraft:lightning_bolt" {
             if species_named(name.copy()) != none {
                 self.summoned_mob(d, name, (bx, by, bz), (x, y, z), team)
@@ -35257,14 +35330,11 @@ impl Network {
                     Attacked.Impulse(direction, scale, magnitude) => {
                         if let lent = all.list.lend_arrow(id) {
                             var arrow = lent
-                            let q = Quatf.rotation_y(-arrow.body.y_rot * 0.017453292f32).rotate_x(arrow.body.x_rot * 0.017453292f32)
-                            let (dx, dy, dz) = direction
-                            let (tx, ty, tz) = q.transform_d(dx, dy, dz)
-                            let (sx, sy, sz) = scale
-                            let m = f64(magnitude)
-                            arrow.body.vx += tx * sx * m
-                            arrow.body.vy += ty * sy * m
-                            arrow.body.vz += tz * sz * m
+                            if let (ix, iy, iz) = look_impulse(arrow.body.y_rot, arrow.body.x_rot, direction, scale, magnitude) {
+                                arrow.body.vx += ix
+                                arrow.body.vy += iy
+                                arrow.body.vz += iz
+                            }
                             arrow.body.sync_velocity = true
                             all.list.give_back_arrow(arrow)
                         }
@@ -35277,7 +35347,7 @@ impl Network {
                     Attacked.Explode(b) => {
                         if all.list.is_arrow(id) {
                             let arrow = all.list.arrow(id)
-                            self.bursts.push(PendingBurst { b: b.copy(), id: id, at: at, silent: silent, uuid: arrow.body.uuid, living: false, wet: arrow.body.in_water })
+                            self.bursts.push(PendingBurst { b: b.copy(), id: id, at: at, silent: silent, uuid: arrow.body.uuid, living: false, wet: arrow.body.in_water, owner: arrow.owner })
                         }
                     },
                     Attacked.Function(name) => {
@@ -38680,6 +38750,14 @@ impl Network {
         let (x, y, z) = (ax + ox, ay + oy, az + oz)
         var missing = List<String>()
         var source = Damage { kind: -1 }
+        // A projectile's owner where that's living, in any level, which is behind an explosion
+        // from it, `getIndirectSourceEntity`'s `Projectile` case, as a wind charge's is (CAL-1339).
+        var owner: Shooter? = none
+        if b.to_user and not q.living and q.owner != none {
+            let es = self.take_entities(d)
+            owner = self.shooter_of(d, es.list, q.owner)
+            self.put_entities(d, es)
+        }
         if let t = b.damage.copy() {
             match t {
                 Tag.Str(name) => source.kind = types.id_named(name.copy()),
@@ -38697,13 +38775,21 @@ impl Network {
                 source.at = some((x, y, z))
             }
         } else {
-            let behind = b.to_user and q.living
+            let behind = b.to_user and (q.living or owner != none)
             source.kind = types.id(if behind { "player_explosion" } else { "explosion" })
             if b.to_user {
                 source.direct = q.id
                 source.at = some(q.at)
             }
-            if behind {
+            if let o = owner {
+                source.cause = o.id
+                source.player = o.player
+                source.creative = o.creative
+                source.living_cause = o.mob or o.living != none
+                source.stand_cause = not o.mob and o.living != none
+                source.mob = o.living
+                source.cause_species = o.species
+            } else if behind {
                 source.cause = q.id
                 source.player = q.player
                 source.creative = q.creative
@@ -38732,8 +38818,13 @@ impl Network {
         }
         let calculator = Calculator.Simple(b.interaction != "none", hurts, b.knockback, immune)
         let from: i32? = if b.to_user { some(q.id) } else { none }
-        let indirect: (i64, i64)? = if b.to_user and q.living { some(q.uuid) } else { none }
-        let e = Explosion { x: x, y: y, z: z, radius: b.radius, fire: b.fire, interaction: interaction, calculator: calculator, source: from, indirect: indirect, by_player: indirect != none and q.player != none, mob_griefing: self.world.mob_griefing, source_wet: b.to_user and q.wet }
+        var indirect: (i64, i64)? = if b.to_user and q.living { some(q.uuid) } else { none }
+        var by_player = indirect != none and q.player != none
+        if let o = owner {
+            indirect = q.owner
+            by_player = o.player != none
+        }
+        let e = Explosion { x: x, y: y, z: z, radius: b.radius, fire: b.fire, interaction: interaction, calculator: calculator, source: from, indirect: indirect, by_player: by_player, mob_griefing: self.world.mob_griefing, source_wet: b.to_user and q.wet }
         var shown = List<(String, f32, f32, i32)>()
         var options = List<List<u8>>()
         if let Tag.List(l) = b.block_particles.copy() {
@@ -38748,21 +38839,7 @@ impl Network {
         }
         // A sound given in full, `Holder.direct`, as `SoundEvent.DIRECT_CODEC` reads it: its
         // `sound_id` and its fixed `range` where it has one (CAL-675).
-        var sound = String()
-        var inline = false
-        var range: f32? = none
-        match b.sound.copy() {
-            Tag.Str(s) => sound = if s.starts_with("minecraft:") { s[10..].copy() } else { s.copy() },
-            Tag.Compound(m) => {
-                let id = text_of_tag(m.copy(), "sound_id")
-                sound = if id.contains(":") { id } else { "minecraft:{id}" }
-                inline = true
-                if m.contains("range") {
-                    range = m["range"].number_float()
-                }
-            },
-            _ => {},
-        }
+        let (sound, inline, range) = given_sound(b.sound.copy())
         let (small, small_option) = self.read_particle(b.small.copy(), mut missing) ?? (String(), List<u8>())
         let (large, large_option) = self.read_particle(b.large.copy(), mut missing) ?? (String(), List<u8>())
         let look = BlastLook { small: small, large: large, blocks: shown, sound: sound, small_option: small_option, large_option: large_option, block_options: options, inline_sound: inline, sound_range: range }
@@ -46394,7 +46471,11 @@ impl Network {
             var a = lent
             let silent = a.silent()
             self.put_entities(d, all)
-            if self.body_effect(d, mut a.body, silent, place, lv, what, cause, in_way, mut missing) {
+            // Its owner, behind an explosion from it (CAL-1339).
+            self.effect_owner = a.owner
+            let effected = self.body_effect(d, mut a.body, silent, place, lv, what, cause, in_way, mut missing)
+            self.effect_owner = none
+            if effected {
                 a.data.set(TICKS_FROZEN, Value.Number(0))
             }
             all = self.take_entities(d)
@@ -46405,7 +46486,10 @@ impl Network {
             var t = lent
             let silent = t.silent()
             self.put_entities(d, all)
-            if self.body_effect(d, mut t.body, silent, place, lv, what, cause, in_way, mut missing) {
+            self.effect_owner = t.owner
+            let effected = self.body_effect(d, mut t.body, silent, place, lv, what, cause, in_way, mut missing)
+            self.effect_owner = none
+            if effected {
                 t.data.set(TICKS_FROZEN, Value.Number(0))
             }
             all = self.take_entities(d)
@@ -46416,7 +46500,10 @@ impl Network {
             var b = lent
             let silent = b.silent()
             self.put_entities(d, all)
-            if self.body_effect(d, mut b.body, silent, place, lv, what, cause, in_way, mut missing) {
+            self.effect_owner = b.owner
+            let effected = self.body_effect(d, mut b.body, silent, place, lv, what, cause, in_way, mut missing)
+            self.effect_owner = none
+            if effected {
                 b.data.set(TICKS_FROZEN, Value.Number(0))
             }
             all = self.take_entities(d)
@@ -46465,14 +46552,11 @@ impl Network {
             Attacked.Sound(effect) => self.body_sound(d, mut body, silent, place, lv, effect.copy()),
             Attacked.Particles(effect) => self.body_particles(d, mut body, place, effect.copy()),
             Attacked.Impulse(direction, scale, magnitude) => {
-                let q = Quatf.rotation_y(-body.y_rot * 0.017453292f32).rotate_x(body.x_rot * 0.017453292f32)
-                let (dx, dy, dz) = direction
-                let (tx, ty, tz) = q.transform_d(dx, dy, dz)
-                let (sx, sy, sz) = scale
-                let m = f64(magnitude)
-                body.vx += tx * sx * m
-                body.vy += ty * sy * m
-                body.vz += tz * sz * m
+                if let (ix, iy, iz) = look_impulse(body.y_rot, body.x_rot, direction, scale, magnitude) {
+                    body.vx += ix
+                    body.vy += iy
+                    body.vz += iz
+                }
                 body.sync_velocity = true
             },
             Attacked.Damage(_, low, high) => _ = body.random.next_float() * (high - low) + low,
@@ -46481,7 +46565,7 @@ impl Network {
                 let team = if joins { self.mob_team_name(body.uuid) } else { none }
                 self.enchanted_summon(d, x, y, z, kinds, cause, team)
             },
-            Attacked.Explode(b) => self.bursts.push(PendingBurst { b: b.copy(), id: body.id, at: place, silent: silent, uuid: body.uuid, living: false, wet: body.in_water }),
+            Attacked.Explode(b) => self.bursts.push(PendingBurst { b: b.copy(), id: body.id, at: place, silent: silent, uuid: body.uuid, living: false, wet: body.in_water, owner: self.effect_owner }),
             Attacked.Function(name) => self.bursts.push(PendingBurst { b: empty_burst(), id: body.id, at: place, silent: silent, uuid: body.uuid, living: false, function: some(name.copy()), rot: (body.x_rot, body.y_rot) }),
             Attacked.Disk(_) | Attacked.Block(_) | Attacked.Properties(_) => {
                 let es = self.take_entities(d)
@@ -59219,6 +59303,22 @@ impl Network {
                 moved.at_z = f64(z) + 0.5 + f64(step_z(dir)) * 0.5
                 moved.inside = false
                 moved.replace_clicked = true
+                // The new context asks again whether the block it goes in can be replaced, in
+                // itself, `replaceClicked`; a vine of all five faces can't, so it goes in the block
+                // past it, `getClickedPos`, which nothing asks of after (CAL-1339).
+                let again = match can_be_replaced(e, p, self.levels[d], there, moved) {
+                    ok(r) => r,
+                    err(thrown) => {
+                        self.levels[d].unimplemented(thrown.message)
+                        true
+                    },
+                }
+                if not again {
+                    moved.replace_clicked = false
+                    moved.x = x + step_x(dir)
+                    moved.y = y + step_y(dir)
+                    moved.z = z + step_z(dir)
+                }
                 return some(moved)
             }
             x += step_x(dir)
@@ -65148,6 +65248,8 @@ impl Network {
         let swung = self.swing_at(mut con, d, mut ball.body, false, false, 0.0f32, this.copy())
         let b = ball.body.copy()
         let by = es.list.event_source(id)
+        // Its owner, behind an explosion from it (CAL-1339).
+        let owner = ball.owner
         es.list.give_back_fireball(ball)
         var s = swung else {
             self.put_entities(d, es)
@@ -65182,7 +65284,9 @@ impl Network {
         }
         self.attack_looks(mut after, d, s)
         if s.enchanted {
+            self.effect_owner = owner
             self.unliving_post_attack(mut after, d, b, silent, this, false, none, some(by))
+            self.effect_owner = none
         }
         self.connections[slot] = some(after)
         self.run_bursts(d)
@@ -65505,7 +65609,7 @@ impl Network {
             for p in done {
                 if let Attacked.Explode(b) = p.what.copy() {
                     if p.affected == "victim" {
-                        self.bursts.push(PendingBurst { b: b, id: body.id, at: (body.x, body.y, body.z), silent: silent, uuid: body.uuid, living: false, wet: body.in_water })
+                        self.bursts.push(PendingBurst { b: b, id: body.id, at: (body.x, body.y, body.z), silent: silent, uuid: body.uuid, living: false, wet: body.in_water, owner: self.effect_owner })
                     } else {
                         self.bursts.push(player_burst(con, b))
                     }
@@ -67623,9 +67727,13 @@ impl Network {
                     equipped = mob.equip_on_use(items, s.copy(), mut sounds)
                     self.items = some(items)
                 }
+                // Only a dye, `DyeItem`, one of the sixteen, with the colour its stack has,
+                // `DataComponents.DYE`, as the sign's (CAL-1339).
+                let dye_item = item.starts_with("minecraft:") and item.ends_with("_dye")
+                let dye = if dye_item { self.stack_component(s.copy(), String("minecraft:dye")) } else { none }
                 if equipped {
                     done = Interaction { result: INTERACT_SUCCESS, used: true, sounds: sounds }
-                } else if let Tag.Str(color) = self.stack_component(s.copy(), String("minecraft:dye")) ?? Tag.End {
+                } else if let Tag.Str(color) = dye ?? Tag.End {
                     let c = dye_id(color.trim_prefix("minecraft:")) ?? -1
                     if c >= 0 and mob.dyed(c) {
                         self.levels[d].play_from_entity(String("item.dye.use"), mob.living.body.id, mob.living.body.x, mob.living.body.y, mob.living.body.z, PLAYERS, 1.0f32, 1.0f32, con.player.entity_id)
@@ -89110,19 +89218,15 @@ impl Network {
         }
     }
 
-    // `ApplyEntityImpulse.apply` for the player (CAL-214): `direction` turned by their look,
-    // `getLookQuaternion`, `rotationY` of their yaw back and `rotateX` of their pitch, scaled by
-    // `scale` each way and by `magnitude`, added to their motion and sent them; their impulse's
-    // grace 10 ticks at least, `applyPostImpulseGraceTime`.
+    // `ApplyEntityImpulse.apply` for the player (CAL-214): `look_impulse` added to their motion,
+    // where it's finite, and their motion sent them; their impulse's grace 10 ticks at least,
+    // `applyPostImpulseGraceTime`.
     fn enchanted_impulse(mut self, con: mut Connection, direction: (f64, f64, f64), scale: (f64, f64, f64), magnitude: f32) {
-        let q = Quatf.rotation_y(-con.player.y_rot * 0.017453292f32).rotate_x(con.player.x_rot * 0.017453292f32)
-        let (dx, dy, dz) = direction
-        let (tx, ty, tz) = q.transform_d(dx, dy, dz)
-        let (sx, sy, sz) = scale
-        let m = f64(magnitude)
-        con.player.vx += tx * sx * m
-        con.player.vy += ty * sy * m
-        con.player.vz += tz * sz * m
+        if let (ix, iy, iz) = look_impulse(con.player.y_rot, con.player.x_rot, direction, scale, magnitude) {
+            con.player.vx += ix
+            con.player.vy += iy
+            con.player.vz += iz
+        }
         let me = con.player.entity_id
         let (vx, vy, vz) = (con.player.vx, con.player.vy, con.player.vz)
         self.send(mut con, ClientboundSetEntityMotion { entity_id: me, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
@@ -89277,14 +89381,11 @@ impl Network {
             Attacked.Sound(effect) => self.living_sound(d, mut living, lv, effect),
             Attacked.Particles(effect) => self.living_particles(d, mut living, effect),
             Attacked.Impulse(direction, scale, magnitude) => {
-                let q = Quatf.rotation_y(-living.body.y_rot * 0.017453292f32).rotate_x(living.body.x_rot * 0.017453292f32)
-                let (dx, dy, dz) = direction
-                let (tx, ty, tz) = q.transform_d(dx, dy, dz)
-                let (sx, sy, sz) = scale
-                let m = f64(magnitude)
-                living.body.vx += tx * sx * m
-                living.body.vy += ty * sy * m
-                living.body.vz += tz * sz * m
+                if let (ix, iy, iz) = look_impulse(living.body.y_rot, living.body.x_rot, direction, scale, magnitude) {
+                    living.body.vx += ix
+                    living.body.vy += iy
+                    living.body.vz += iz
+                }
                 living.body.sync_velocity = true
                 living.impulse_grace = living.impulse_grace.max(10)
             },
@@ -89463,7 +89564,7 @@ impl Network {
             Attacked.Disk(effect) => self.disk_on_blocks(d, f, shared.value, effect, lv, x, y, z, by, blocking, mut random, mut missing),
             Attacked.Block(effect) => {
                 let (bx, by_, bz) = effect_block_at(effect, x, y, z)
-                if not disk_holds(shared.value, f, self.levels[d], effect, bx, by_, bz, blocking, mut missing) {
+                if not disk_holds(shared.value, env.value, self.levels[d], effect, bx, by_, bz, blocking, mut missing) {
                     return
                 }
                 let state = self.effect_state_at(d, f, effect, mut random, bx, by_, bz, mut missing) else return
@@ -89496,8 +89597,9 @@ impl Network {
     // drawing from `random`, the entity's; and where it was set, the effect's
     // `trigger_game_event` from `by` at it.
     fn disk_on_blocks<T: RandomSource>(mut self, d: usize, f: Facts, loot: Loot, effect: JavaHashMap<String, Tag>, lv: i32, x: f64, y: f64, z: f64, by: EventSource, blocking: List<Aabb>, random: mut T, missing: mut List<String>) {
+        let env = self.levels[d].shared_env() else return
         for (bx, by_, bz) in disk_blocks(effect, lv, x, y, z, mut missing) {
-            if not disk_holds(loot, f, self.levels[d], effect, bx, by_, bz, blocking, mut missing) {
+            if not disk_holds(loot, env.value, self.levels[d], effect, bx, by_, bz, blocking, mut missing) {
                 continue
             }
             let state = self.effect_state_at(d, f, effect, mut random, bx, by_, bz, mut missing) else return
@@ -89587,16 +89689,17 @@ impl Network {
             return
         }
         let at = usize.wrap((lv - 1).max(0).min(i32.wrap(sounds.len()) - 1))
-        let name = match sounds[at].copy() {
-            Tag.Str(sid) => sid.copy(),
-            Tag.Compound(m) => text_of_tag(m, "sound_id"),
-            _ => String(),
-        }
+        // One given in full is sent in full, its range kept, as `ServerLevel.playSound` sends a
+        // direct holder (CAL-1339).
+        let (name, inline, range) = given_sound(sounds[at].copy())
         let volume = if effect.contains("volume") { float_sample(mut body.random, effect["volume"].copy()) } else { 1.0f32 }
         let pitch = if effect.contains("pitch") { float_sample(mut body.random, effect["pitch"].copy()) } else { 1.0f32 }
-        let short = if name.starts_with("minecraft:") { name[10..].copy() } else { name.copy() }
         let (x, y, z) = place
-        self.levels[d].play_sound_from_source(short, x, y, z, body.sound_source, volume, pitch)
+        if inline {
+            self.levels[d].play_inline_sound_except(name, range, x, y, z, body.sound_source, volume, pitch, -1)
+        } else {
+            self.levels[d].play_sound_from_source(name, x, y, z, body.sound_source, volume, pitch)
+        }
         if not self.held_effects {
             self.send_level_events(d)
         }
@@ -89863,18 +89966,18 @@ impl Network {
             return
         }
         let at = usize.wrap((lv - 1).max(0).min(i32.wrap(sounds.len()) - 1))
-        let name = match sounds[at].copy() {
-            Tag.Str(id) => id.copy(),
-            Tag.Compound(m) => text_of_tag(m, "sound_id"),
-            _ => String(),
-        }
+        // One given in full is sent in full, as `body_sound` sends it (CAL-1339).
+        let (name, inline, range) = given_sound(sounds[at].copy())
         var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
         let volume = if effect.contains("volume") { float_sample(mut random, effect["volume"].copy()) } else { 1.0f32 }
         let pitch = if effect.contains("pitch") { float_sample(mut random, effect["pitch"].copy()) } else { 1.0f32 }
         con.player.random = some(random)
-        let short = if name.starts_with("minecraft:") { name[10..].copy() } else { name.copy() }
         let (sx, sy, sz) = place
-        self.levels[d].play_sound_from_source(short, sx, sy, sz, PLAYERS_SOURCE, volume, pitch)
+        if inline {
+            self.levels[d].play_inline_sound_except(name, range, sx, sy, sz, PLAYERS_SOURCE, volume, pitch, -1)
+        } else {
+            self.levels[d].play_sound_from_source(name, sx, sy, sz, PLAYERS_SOURCE, volume, pitch)
+        }
         self.send_level_events_with(d, mut con)
     }
 
@@ -95290,6 +95393,8 @@ impl Network {
         let crystal = if is_crystal { some(es.list.crystal(id).copy()) } else { none }
         let kind = if es.list.is_fireball(id) { es.list.fireball_kind(id) } else { -1 }
         let bullet = if kind == SHULKER_BULLET { some(es.list.event_source(id)) } else { none }
+        // A projectile's owner, behind an explosion from it (CAL-1339).
+        let (_, shot_owner) = es.list.projectile_owner(id)
         let this = self.listed_brief(d, es, id)
         self.put_entities(d, es)
         let (body, silent, interaction) = seen else return false
@@ -95472,7 +95577,9 @@ impl Network {
                 es = self.take_entities(d)
                 let gone = not es.list.contains(id)
                 self.put_entities(d, es)
+                self.effect_owner = shot_owner
                 self.unliving_post_attack(mut con, d, body.copy(), silent, this.copy(), gone, none, bullet)
+                self.effect_owner = none
             }
         }
         self.stab_bursts(mut con, d)
@@ -103078,7 +103185,8 @@ fn unliving_seen(list: mut Entities, id: i32, asks: Asks?) -> HitUnliving? {
     }
     // A hanging entity, a leash knot, primed TNT, a falling block or a shulker's bullet (CAL-860).
     if let (body, silent) = list.unliving_target_seen(id) {
-        return some(HitUnliving { body: body, silent: silent, this: listed_asked(list, id, asks) })
+        let (_, owner) = list.projectile_owner(id)
+        return some(HitUnliving { body: body, silent: silent, this: listed_asked(list, id, asks), owner: owner })
     }
     if not list.is_crystal(id) and not list.is_boat(id) and not list.is_cart(id) {
         return none
@@ -103168,6 +103276,9 @@ struct PendingBurst {
     rot: (f32, f32) = (0.0f32, 0.0f32)
     // Whether it was in water, `isInWater` (CAL-1016).
     wet: bool = false
+    // Where what it's done to is a projectile, its owner's UUID, `getOwner`, which is behind it
+    // where that's living (CAL-1339).
+    owner: (i64, i64)? = none
 }
 
 // What an enchantment's entity context reads of the projectile `id` of `es`, an arrow, a thrown
