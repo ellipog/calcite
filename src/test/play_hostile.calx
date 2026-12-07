@@ -152,6 +152,9 @@ struct Client {
     // Whether it's been teleported and hasn't yet said so, and where to.
     pending: bool = false
     at: (f64, f64, f64) = (0.5, -60.0, 0.5)
+    // Every play packet it's sent while `listening`, by name (CAL-1354).
+    listening: bool = false
+    heard: List<String> = List<String>()
 }
 
 // What a client's shown once the fuzz is past the door: menus and their contents, trades, sign
@@ -202,6 +205,9 @@ impl Client {
                 continue
             }
             let name = names[id].copy()
+            if self.listening {
+                self.heard.push(name.copy())
+            }
             if deep(name) {
                 self.events.push(name.copy())
             }
@@ -1388,6 +1394,7 @@ pub fn main() {
     far_boat_move(v, rsa)
     nan_use_on(v, rsa)
     nan_turn_throw(v, rsa)
+    leave_order(v, rsa)
     var sent = 0
     for seed in REGRESSION_SEEDS {
         let (s, _) = run_seed(v, rsa, seed, 120, false)
@@ -1488,6 +1495,91 @@ fn nan_turn_throw(v: Vanilla, rsa: RsaKey) {
     assert(not turn.contains("NaN"), "the player was turned to no way: {turn}")
     stopped(mut rig)
     println("ok nan turn throw")
+}
+
+// Players who leave asleep and with a chest open, as another sees them go (CAL-1354): told
+// each left first, `removePlayerFromWorld`; then the sleeper's waking, `ServerPlayer.disconnect`;
+// then, once the opener's saved and out of the world, `removePlayerImmediately`, the chest's
+// closing heard at once, `Player.remove`'s `doCloseContainer`; then the tab list told. Its lid's
+// block event comes with the next tick's, as vanilla's `blockEvent` waits for it.
+fn leave_order(v: Vanilla, rsa: RsaKey) {
+    let (made, watcher) = one_player(v, rsa, String("leave-order"), String("Watcher"))
+    var rig = made
+    let sleeper = rig.join(String("Sleeper"))
+    rig.console(String("time set 18000"))
+    rig.console(String("setblock 0 -60 3 minecraft:red_bed[facing=south,part=head]"))
+    rig.console(String("setblock 0 -60 2 minecraft:red_bed[facing=south,part=foot]"))
+    rig.accept_pending(sleeper)
+    rig.tick()
+    rig.send(sleeper, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+    rig.tick()
+    rig.accept_pending(sleeper)
+    rig.tick()
+    let asleep = answer(mut rig, String("data get entity Sleeper sleeping_pos"))
+    assert(asleep.contains("has the following entity data"), "the sleeper didn't lie down: {asleep}")
+    let slept = leave_heard(mut rig, watcher, sleeper)
+    check_before(slept, "system_chat", "animate")
+    check_before(slept, "animate", "player_info_remove")
+    let opener = rig.join(String("Opener"))
+    rig.console(String("setblock 2 -60 0 minecraft:chest"))
+    rig.accept_pending(opener)
+    rig.tick()
+    rig.send(opener, use_on(BlockPos { x: 2, y: -60, z: 0 }, 1))
+    rig.tick()
+    rig.tick()
+    assert(rig.clients[opener].container != 0, "the chest didn't open")
+    let closed = leave_heard(mut rig, watcher, opener)
+    check_before(closed, "system_chat", "remove_entities")
+    check_before(closed, "remove_entities", "sound")
+    check_before(closed, "sound", "player_info_remove")
+    stopped(mut rig)
+    println("ok leave order")
+}
+
+// What `watcher` is sent, by name, as the player `leaver` closes their connection, through the
+// tick that takes them out.
+fn leave_heard(rig: mut Rig, watcher: usize, leaver: usize) -> List<String> {
+    rig.clients[watcher].heard = List<String>()
+    rig.clients[watcher].listening = true
+    let conn = rig.clients[leaver].conn
+    rig.net.close(conn)
+    rig.clients[leaver].closed = true
+    rig.settle()
+    rig.tick()
+    rig.clients[watcher].listening = false
+    return rig.clients[watcher].heard.copy()
+}
+
+// That `first` is among `heard`, before `then`.
+fn check_before(heard: List<String>, first: str, then: str) {
+    var a: usize? = none
+    var b: usize? = none
+    for i in 0..heard.len() {
+        if a == none and heard[i] == first {
+            a = some(i)
+        }
+        if b == none and heard[i] == then {
+            b = some(i)
+        }
+    }
+    let at = a else panic("no {first} in {heard.join(" ")}")
+    let later = b else panic("no {then} in {heard.join(" ")}")
+    assert(at < later, "{first} came after {then}: {heard.join(" ")}")
+}
+
+// The main hand used on the top of the block at `pos`, its middle, the use's sequence `sequence`.
+fn use_on(pos: BlockPos, sequence: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(0)
+    w.i64(pos.pack())
+    w.varint(1)
+    w.f32(0.5f32)
+    w.f32(1.0f32)
+    w.f32(0.5f32)
+    w.bool(false)
+    w.bool(false)
+    w.varint(sequence)
+    return named(String("use_item_on"), w)
 }
 
 // A player in a boat whose client says it's gone the largest distance a double holds (CAL-1265,
