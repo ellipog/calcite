@@ -61,7 +61,7 @@ import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{Start, start_of_tag}
 import nbt.tag.{Tag}
 import worldgen.references.{Refs, StartMap, beardifier_for, chunk_key, create_references}
-import worldgen.region.{PoiChange, RegionChunk}
+import worldgen.region.{BlockEntity, PoiChange, RegionChunk}
 import worldgen.structures.{RING_REACH, RingSearch, Rings, StructureState, Structures, UNKNOWN_RING}
 import worldgen.template.{Template, TemplateAsk}
 import pack.data.{Data}
@@ -156,6 +156,16 @@ struct Node {
     state: u8
     dependents: List<i64>
     asked: u64 = 0
+}
+
+// What a scheduler started again carries on with of a chunk the one before it parked, as the
+// `ProtoChunk` it stands for kept it (CAL-1322): its block entities as they were, made real or
+// not, and what was put in and taken out of its maps, `map_log` and `pending_log`, which the
+// order they go in reads. Its blocks and the rest are read back from what was saved.
+struct Carried {
+    block_entities: List<BlockEntity>
+    map_log: List<(i32, i32, i32, bool)>
+    pending_log: List<(i32, i32, i32, bool)>
 }
 
 /// What schedules the generator's jobs, with what they've made so far.
@@ -266,6 +276,9 @@ pub struct Scheduler {
     // Those of them the server has as they are, not to hand back till a decoration changes them.
     init_quiet: Map<i64, bool> = Map<i64, bool>()
     snapshots_due: List<i64> = List<i64>()
+    // What it parked, or the scheduler it was started again from did, carries on with of each
+    // chunk, by chunk, put back on it as its terrain's read again from what was saved (CAL-1322).
+    carried: Map<i64, Carried> = Map<i64, Carried>()
     /// What went wrong making chunks, to be logged, oldest first.
     pub problems: List<Entry>
 }
@@ -545,6 +558,10 @@ impl Scheduler {
             let x = i32.wrap(k)
             let z = i32.wrap(k >> 32)
             let biomes = self.biomes.remove(k) else continue
+            // Its block entities as they are and what was put in and taken out of their maps, for
+            // the scheduler started again to carry on with as its terrain's read again, as a parked
+            // chunk stands for a `ProtoChunk` vanilla keeps whole (CAL-1322).
+            self.carried.insert(k, Carried { block_entities: made.block_entities.copy(), map_log: made.map_log.copy(), pending_log: made.pending_log.copy() })
             let n = node(DECORATE, x, z)
             let decorated = seed == SAVED_DECORATED or (self.nodes.contains(n) and self.nodes[n].state == DONE)
             let refs = self.refs.remove(k) ?? create_references(self.structures, self.starts, x, z)
@@ -730,9 +747,11 @@ impl Scheduler {
     /// positions this one found, whose searches it doesn't make again, and the starts its
     /// decorations changed, as they are (CAL-114): what's placed of their pieces isn't placed
     /// again, as vanilla's start keeps what it's placed. As a chunk is a pure function of where it
-    /// is, what it makes is what this one would have (D220).
+    /// is, what it makes is what this one would have (D220); and each chunk it parked has what was
+    /// put in and taken out of its maps back as its terrain's read again, so its block entities go
+    /// in the order they would have, `carried` (CAL-1322).
     pub fn renewed(own self) -> Scheduler {
-        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, made_nodes: made_nodes, .. } = self
+        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, made_nodes: made_nodes, carried: carried, .. } = self
         var fresh = Scheduler.new(structures, all)
         var kept = old_starts
         for (k, _) in changed {
@@ -756,6 +775,7 @@ impl Scheduler {
         fresh.decorated = decorated
         fresh.by_asking = by_asking
         fresh.made_nodes = made_nodes
+        fresh.carried = carried
         return fresh
     }
 
@@ -1219,7 +1239,23 @@ impl Scheduler {
                 self.done(node(BIOMES, bx, bz))
             },
             Made.Terrain(x, z, terrain, problems) => {
-                self.protos.insert(chunk_key(x, z), terrain)
+                // One a scheduler this one was started again from parked, read back from what was
+                // saved, has its block entities back as they were, made real or not, and what was
+                // put in and taken out of their maps, as the `ProtoChunk` it stands for kept them,
+                // which the order they go in reads; one made again from nothing, none of it
+                // (CAL-1322).
+                let key = chunk_key(x, z)
+                var read = terrain
+                if let c = self.carried.remove(key) {
+                    let seed = self.seeds.get(key) ?? SAVED_NOTHING
+                    if seed == SAVED_TERRAIN or seed == SAVED_DECORATED {
+                        let Carried { block_entities: block_entities, map_log: map_log, pending_log: pending_log } = c
+                        read.block_entities = block_entities
+                        read.map_log = map_log
+                        read.pending_log = pending_log
+                    }
+                }
+                self.protos.insert(key, read)
                 self.noted(problems)
                 self.done(node(TERRAIN, x, z))
                 self.let_go_of_biomes(x, z)

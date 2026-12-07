@@ -8,7 +8,8 @@
 /// chunks near it; and what's finished has what was saved. In a world saved as Calcite saves
 /// one, a full chunk beside one that isn't saved is made again from nothing, each job as with
 /// nothing saved at all. A chunk the generator parks (D683) is written and read back as it was,
-/// and a scheduler started again from what an old one parked makes what the old one would have.
+/// and a scheduler started again from what an old one parked makes what the old one would have,
+/// the block entities of a chunk it carries on with in the order they would have gone in.
 module test.carry_on
 
 import nbt.tag.{Tag}
@@ -596,6 +597,12 @@ fn order_kept(a: Ran, b: Ran) -> String {
 // Runs `s` till the chunk at `x`, `z` is finished, as `run` does, with what's saved in `disk`,
 // parked, and `full_chunks`, finished.
 fn run_to(f: Facts, format: ChunkFormat, s: mut Scheduler, x: i32, z: i32, disk: Map<i64, ChunkData>, full_chunks: Map<i64, bool>, ran: mut Ran) {
+    run_to_with(f, format, mut s, x, z, disk, full_chunks, mut ran, none)
+}
+
+// `run_to`, the decoration of the chunk `puts`, if it's some, making real three block entities in
+// it, `put_three`.
+fn run_to_with(f: Facts, format: ChunkFormat, s: mut Scheduler, x: i32, z: i32, disk: Map<i64, ChunkData>, full_chunks: Map<i64, bool>, ran: mut Ran, puts: (i32, i32)?) {
     s.want(x, z)
     while not s.is_finished(x, z) {
         if let spot = s.next_peek() {
@@ -651,7 +658,11 @@ fn run_to(f: Facts, format: ChunkFormat, s: mut Scheduler, x: i32, z: i32, disk:
             },
             Job.Decorate(d) => {
                 ran.decorations.push((d.x, d.z))
-                s.take(Made.Decorated(d, List<Entry>()))
+                var decoration = d
+                if puts == some((decoration.x, decoration.z)) {
+                    put_three(mut decoration.chunks[4])
+                }
+                s.take(Made.Decorated(decoration, List<Entry>()))
             },
             Job.Finish(fj) => {
                 let FinishJob { x: fx, z: fz, made: made, .. } = fj
@@ -969,6 +980,78 @@ fn map_ordering(f: Facts) {
     check("{got}", "{[588, 587, 591]}", "the order of the proto chunk's map")
 }
 
+// Makes real three chests in the chunk at 36, 2, `c`, in the order 591, 587, 588, as
+// `map_ordering` makes them, whose map goes over them 588, 587, 591.
+fn put_three(c: mut RegionChunk) {
+    for (x, y, z) in [(591, -26, 38), (587, -28, 33), (588, -28, 33)] {
+        var tag = JavaHashMap<String, Tag>()
+        tag.insert("id", Tag.Str("minecraft:chest"))
+        tag.insert("x", Tag.Int(x))
+        tag.insert("y", Tag.Int(y))
+        tag.insert("z", Tag.Int(z))
+        c.block_entities.push(BlockEntity { x: x, y: y, z: z, tag: Tag.Compound(tag), real: true })
+        c.map_log.push((x, y, z, true))
+    }
+}
+
+// The places by `x` of the block entities of the chunk at `x`, `z` that `ran` finished, in its
+// `ProtoChunk`'s map's order.
+fn finished_order(ran: Ran, x: i32, z: i32) -> String {
+    for (fx, fz, made) in ran.finished {
+        if fx == x and fz == z {
+            var got = List<i32>()
+            for (bx, _, _) in made.map_order() {
+                got.push(bx)
+            }
+            return "{got}"
+        }
+    }
+    return String("not finished")
+}
+
+// A chunk decorated with block entities made real in it, parked (CAL-114) once the chunk beside it
+// is finished, and finished by a scheduler started again from what was parked (CAL-1322): its
+// block entities go in its `ProtoChunk`'s map's order as they would have without the park, as
+// they and what was put in and taken out of its maps come back with its terrain, though what was
+// saved of it reads them back unmade, in no place in the map.
+fn parked_histories(f: Facts, format: ChunkFormat) {
+    let table = BlockStates.new([1], [1], 1)
+    let none_full = Map<i64, bool>()
+    var whole = scheduler()
+    var first = Ran { terrains: List<(i32, i32, bool)>(), decorations: List<(i32, i32)>(), finished: List<(i32, i32, RegionChunk)>() }
+    run_to_with(f, format, mut whole, 35, 2, Map<i64, ChunkData>(), none_full, mut first, some((36, 2)))
+    var kept = Ran { terrains: List<(i32, i32, bool)>(), decorations: List<(i32, i32)>(), finished: List<(i32, i32, RegionChunk)>() }
+    run_to_with(f, format, mut whole, 36, 2, Map<i64, ChunkData>(), none_full, mut kept, some((36, 2)))
+    check(finished_order(kept, 36, 2), "{[588, 587, 591]}", "the order of a chunk's map, kept")
+
+    var s = scheduler()
+    var before = Ran { terrains: List<(i32, i32, bool)>(), decorations: List<(i32, i32)>(), finished: List<(i32, i32, RegionChunk)>() }
+    run_to_with(f, format, mut s, 35, 2, Map<i64, ChunkData>(), none_full, mut before, some((36, 2)))
+    var disk = Map<i64, ChunkData>()
+    var own_terrain = Map<i64, bool>()
+    var parked = s.parked()
+    while let p = parked.pop() {
+        let key = chunk_key(p.x, p.z)
+        if not p.decorated {
+            own_terrain.insert(key, true)
+        }
+        disk.insert(key, written_and_read(format, parked_data(format, table, p)))
+    }
+    // What was saved of it alone has its block entities unmade.
+    let saved = disk.find(chunk_key(36, 2)) else panic("the chunk at 36, 2 wasn't parked")
+    let read_back = RegionChunk.saved(f, saved.copy(), -64, 384)
+    check("{read_back.block_entities.len()} {read_back.map_order().len()}", "3 0", "a parked chunk's block entities read back")
+    var full_chunks = Map<i64, bool>()
+    full_chunks.insert(chunk_key(35, 2), true)
+    var fresh = s.renewed()
+    fresh.own_terrain = own_terrain
+    fresh.peeked(35, 2, Saved.Full)
+    var after = Ran { terrains: List<(i32, i32, bool)>(), decorations: List<(i32, i32)>(), finished: List<(i32, i32, RegionChunk)>() }
+    run_to_with(f, format, mut fresh, 36, 2, disk, full_chunks, mut after, some((36, 2)))
+    check("{after.decorations.contains((36, 2))}", "false", "the parked chunk decorated again")
+    check(finished_order(after, 36, 2), "{[588, 587, 591]}", "the order of a parked chunk's map, carried on with")
+}
+
 // The heights, as `y`s, of the block entities `saved` at x 0, z 0, in their order.
 fn heights_of(saved: List<Tag>) -> String {
     var out = List<String>()
@@ -1072,6 +1155,7 @@ pub fn main() {
     scheduling(f, format)
     parking_one(f, format)
     parking(f, format)
+    parked_histories(f, format)
     full_beside_finished(f, format)
     println("ok")
 }
