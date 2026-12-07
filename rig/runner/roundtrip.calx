@@ -49,7 +49,7 @@ import std.regex.{Regex}
 import std.text.python.{repr_str}
 import std.time.{Instant}
 import rig.runner.fixtures
-import rig.runner.servers.{BOT, Server, adapter, adapter_argv, adapter_cwd, build, fixtures_dir, free_port, players_json, properties, put, vanilla_argv}
+import rig.runner.servers.{BOT, Server, adapter, adapter_argv, adapter_cwd, build, fixtures_dir, free_port, players_json, properties, put, vanilla_argv, vanilla_argv_seeded}
 import rig.runner.shared_worlds.{entry_of, fetch, keep}
 import tools.pyjson.{indented_ascii}
 import tools.repo.{die, native, root, under}
@@ -338,14 +338,23 @@ fn make_placed() {
 }
 
 /// The Nether's chunks from -8 to 7 on both axes, by their blocks, about where `select`,
-/// `nether-water`, `tp-dimension`, `tp-riders`, `portal-riders`, `golem-away` and
-/// `golem-defend-away` come into it, by chunk (0, 0) or (-1, 0), and the chunks their views and
-/// ticking take in (CAL-1180).
+/// `nether-water`, `tp-dimension`, `tp-dimension-hanging`, `tp-riders`, `portal-riders`,
+/// `golem-away`, `golem-defend-away`, `shriek-elsewhere`, `spectator-portals` and `squid-away`
+/// come into it, by chunk (0, 0) or (-1, 0), and the chunks their views and ticking take in
+/// (CAL-1180, CAL-1224).
 const NETHER_AREA: (i64, i64, i64, i64) = (-128, -128, 127, 127)
 
 /// The fixtures whose sessions come to the Nether, each given a world with its Nether settled,
 /// `make_nether` (CAL-1180).
 pub const NETHER_FIXTURES: [str; 2] = ["end", "duel"]
+
+/// The seed the agent makes the Nether's settled worlds with, `make_nether`, in place of the
+/// sessions' LEVEL_RANDOM_SEED (CAL-1217). The agent draws each entity's UUID from its seed and
+/// the entity's ID, counted from 0 in each run (CAL-148), so the striders and piglins the Nether's
+/// generation made, which the world keeps, had the UUIDs of what the sessions summon with the same
+/// IDs: `tp-riders`' pig, taken into the Nether, met the strider made with its UUID and was refused,
+/// `UUID of added entity already exists`, and `tp-dimension`'s strider was refused for its pig.
+const NETHER_SEED: i64 = 1180
 
 /// The fixture `fixture`'s world with vanilla's Nether chunks `NETHER_AREA` forced till each is
 /// loaded, run till what they hold settles, and saved, then let go, so it isn't forced, as the
@@ -357,25 +366,46 @@ pub const NETHER_FIXTURES: [str; 2] = ["end", "duel"]
 /// sessions see, tick or need full saved full, so both servers load them; they run `SETTLE`
 /// ticks first, so the lava they'd started to flow is still. The world's game time is put back
 /// to what it was before, so the sessions' steps and reseeds fall where they did. The fixture's
-/// kept world is fetched, or built, first.
+/// kept world is fetched, or built, first. Vanilla's agent is seeded with `NETHER_SEED`, so what
+/// the world keeps has UUIDs of its own (CAL-1217). And it keeps no mobs: the striders and
+/// piglins the Nether's generation made are killed once it's settled, with `mob_drops` off, and
+/// what's left after their deaths killed too. A player coming to the Nether has the chunks about
+/// them come to be full in an order vanilla's identity hashes make, other every run
+/// (`DistanceManager.chunksToUpdateFutures`), and their saved mobs were numbered and paired in
+/// that order, so each session that saw two of them matched only in vanilla's runs that read
+/// them in Calcite's order (CAL-1219, CAL-1247).
 fn make_nether(fixture: str) {
     fixtures.make(String(fixture), false)
     let from = path.join(path.join(fixtures_dir(), fixture), "world")
     let folder = nether_folder(fixture)
     prepare(folder.copy(), free_port(), some(from))
     let began = unsafe { Instant.now() }
-    var server = Server.start(vanilla_argv(adapter(), false, false), folder, String("vanilla"))
+    var server = Server.start(vanilla_argv_seeded(adapter(), NETHER_SEED), folder, String("vanilla"))
     var at = server.wait_for(String("Done ("), 0, 180)
     let (x0, z0, x1, z1) = NETHER_AREA
     let dim = "minecraft:the_nether"
     at = force_all(mut server, dim, NETHER_AREA, at)
     let (time, timed) = game_time(mut server, at)
     at = settle(mut server, timed)
+    at = command(mut server, String("gamerule mob_drops false"), String("is now set to"), at)
+    at = clear_entities(mut server, dim, at)
+    server.send(String("tick sprint 40"))
+    at = server.wait_for(String("Sprint completed"), at, 600)
+    at = clear_entities(mut server, dim, at)
+    at = command(mut server, String("gamerule mob_drops true"), String("is now set to"), at)
     at = command(mut server, "execute in {dim} run forceload remove {x0} {z0} {x1} {z1}", String("for force loading"), at)
     _ = command(mut server, String("save-all flush"), String("Saved the game"), at)
     server.stop()
     set_game_time(path.join(path.join(folder, "world"), "level.dat"), time)
     println("  vanilla made {fixture}'s world with its Nether settled in {unsafe { Instant.now() }.secs_since(began):.1}s")
+}
+
+// Every entity in the dimension `dim` but the players killed, `kill`, its game time asked after so
+// the kill's done whatever it found, `make_nether` (CAL-1219).
+fn clear_entities(server: mut Server, dim: str, after: usize) -> usize {
+    server.send("execute in {dim} run kill @e[type=!minecraft:player]")
+    let (_, at) = game_time(mut server, after)
+    return at
 }
 
 /// The world of the fixture `fixture` with its Nether settled, `make_nether`, as a session's
@@ -415,9 +445,9 @@ pub fn placed_entry() -> String {
 }
 
 /// The entry of the fixture `fixture`'s world with its Nether settled, by the fixture's,
-/// `NETHER_AREA` and `SETTLE`.
+/// `NETHER_AREA`, `SETTLE`, `NETHER_SEED` and its mobs killed.
 pub fn nether_entry(fixture: str) -> String {
-    return entry_of("roundtrip", "{fixture}-nether-settled", "{fixtures.entry(String(fixture))}\nnether {area_text(NETHER_AREA)}\nsettle {SETTLE}")
+    return entry_of("roundtrip", "{fixture}-nether-settled", "{fixtures.entry(String(fixture))}\nnether {area_text(NETHER_AREA)}\nsettle {SETTLE}\nseed {NETHER_SEED}\nmobs killed")
 }
 
 /// Gives this worktree the plain world kept for every worktree, or makes it and keeps it: each
