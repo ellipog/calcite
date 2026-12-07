@@ -108,7 +108,7 @@ import world.rails.{CartLoot, CartOutput, detector_read}
 import world.analog_output.{slots_signal}
 import world.sources.{arrow_press, arrows_press, plate_entered, rail_entered, rod_struck, tripwire_entered}
 import world.implicit_components.{with_item_components}
-import world.block_entity_updates.{block_entity_class, block_entity_ids, block_entity_infos, block_entity_map, is_dummy, ordered_block_entity_map, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, saved_block_entities, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
+import world.block_entity_updates.{block_entity_class, block_entity_ids, block_entity_infos, block_entity_map, is_dummy, ordered_block_entity_map, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, saved_block_entities, saved_block_entities_in, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
 import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, POTENT_SULFUR_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, CONDUIT_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed, stop_song, tick_block_entity, ticker_of}
 import world.block_level.{BLOCK_BROKEN, BeaconPulse, BeaconState, BlockLevel, ConduitState, DispenseSuccess, brush_stage, MovingPiston, Openers, PistonPush, Released, SHULKER_CLOSED, destroy_block, remove_block, update_or_destroy, update_output_signal}
 import world.digging.{decrease_eggs, interact_ore, java_int, wants_mark, with_damage}
@@ -254,6 +254,10 @@ struct Columns {
     // `ProtoChunk`'s map's, as the `LevelChunk` made of it sets them, till it has a map of its own
     // (CAL-1212).
     orders: OpenHashMap<i64, List<(i32, i32, i32)>> = OpenHashMap<i64, List<(i32, i32, i32)>>()
+    // The order the save of a chunk that promoted what waited in it writes its block entities
+    // in, `getBlockEntitiesPos`' as it found them before it promoted any, till that save
+    // (CAL-1305).
+    save_orders: OpenHashMap<i64, List<BlockPos>> = OpenHashMap<i64, List<BlockPos>>()
     // The places of each chunk's block entities that listen for game events, a sculk sensor's,
     // calibrated sensor's, shrieker's or catalyst's, `GameEventListener.Provider` (CAL-275), in
     // the order vanilla registers them: as the chunk loaded, in its map's order, then each as it
@@ -372,6 +376,7 @@ impl Columns {
         let changed = self.live.remove(k)
         let entities = self.block_entities.remove(k)
         _ = self.orders.remove(k)
+        let save_order = self.save_orders.remove(k)
         let waiting = self.pending.remove(k)
         _ = self.listening.remove(k)
         self.stale.remove(k)
@@ -382,7 +387,7 @@ impl Columns {
                 if let r = rest {
                     var kept = r
                     if let m = entities {
-                        kept = kept.with_block_entities(saved_block_entities(m))
+                        kept = kept.with_block_entities(saved_in_order(m, save_order))
                     }
                     // One waiting at a place it holds a block entity in isn't saved, as
                     // `getBlockEntityNbtForSaving` finds that first.
@@ -410,7 +415,7 @@ impl Columns {
                 let c = changed else return some(Body.Flat)
                 var r = rest ?? PackedRest.of(ChunkRest.empty(self.sections))
                 if let m = entities {
-                    r = r.with_block_entities(saved_block_entities(m))
+                    r = r.with_block_entities(saved_in_order(m, save_order))
                 }
                 return some(Body.Saved(SavedChunk { chunk: c.into_shared(), sources: none, sky: [], block: [], lighted: false, whole: true, rest: some(r) }))
             },
@@ -487,6 +492,16 @@ impl Columns {
         self.listening.insert(k, kept.copy())
         return kept
     }
+}
+
+// The block entities of the chunk's map `m` as its save writes them: in `order`, where the save
+// promoted what waited in it and found its places so, `saved_block_entities_in`, else as
+// `saved_block_entities` orders them (CAL-1305).
+fn saved_in_order(m: OpenHashMap<BlockPos, Tag>, order: List<BlockPos>?) -> List<Tag> {
+    if let o = order {
+        return saved_block_entities_in(m, o)
+    }
+    return saved_block_entities(m)
 }
 
 // The items a saved chest holds, as its `Items`, none where it has none (CAL-74).
@@ -8169,9 +8184,15 @@ impl Level {
         for (pos, _) in self.columns.block_entities_of(k) {
             places.insert(pos, true)
         }
+        // The set read before any's promoted, which the save writes them in (CAL-1305).
+        var order = List<BlockPos>()
         for (pos, _) in places {
+            order.push(pos)
+        }
+        for pos in order {
             self.promote_waiting(k, pos, in_level)
         }
+        self.columns.save_orders.insert(k, order)
     }
 
     // The places block entities wait at in the chunk at `k`, in its `HashMap`'s order (CAL-913).
@@ -11566,7 +11587,9 @@ impl Level {
             self.flush_pois(k)
             // What waits in it promoted, as its save reads each place (CAL-913).
             self.promote_for_save(k, true)
-            let whole = self.snapshot(k) else continue
+            let snapped = self.snapshot(k)
+            _ = self.columns.save_orders.remove(k)
+            let whole = snapped else continue
             self.unsaved.remove(k)
             self.next_save.insert(k, now + EAGER_COOLDOWN_MS)
             self.save_lit(k, whole, false)
@@ -11671,7 +11694,11 @@ impl Level {
         let c = chunk else return none
         var r = rest else return none
         if self.columns.block_entities.contains(k) {
-            r = r.with_block_entities(saved_block_entities(self.columns.block_entities[k].copy()))
+            var order: List<BlockPos>? = none
+            if let o = self.columns.save_orders.find(k) {
+                order = some(o.copy())
+            }
+            r = r.with_block_entities(saved_in_order(self.columns.block_entities[k].copy(), order))
         }
         if let t = self.ticks_now(k) {
             let (block, fluid) = t

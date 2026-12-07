@@ -156,6 +156,11 @@ pub struct RegionChunk {
     /// place, and whether a block entity was put there, `setBlockEntity` as one is made real, or
     /// taken out, `removeBlockEntity` (CAL-1212). Its markers wait beside it, so aren't here.
     pub map_log: List<(i32, i32, i32, bool)> = List<(i32, i32, i32, bool)>()
+    /// What was put in and taken out of its `ProtoChunk`'s markers, `pendingBlockEntities`, a
+    /// `HashMap`, in order: each place, and whether one was put there, `setBlockEntityNbt` as a
+    /// block with a block entity is set or a chunk saved part-way is read, or taken out,
+    /// `setBlockEntity` as one's made real, or `removeBlockEntity` (CAL-1305).
+    pub pending_log: List<(i32, i32, i32, bool)> = List<(i32, i32, i32, bool)>()
 }
 
 impl RegionChunk {
@@ -234,7 +239,8 @@ impl RegionChunk {
 
     /// Its block entities as the full chunk made of it holds them, once `LevelChunk` has them
     /// from the chunk features left (D288), in the order `getBlockEntitiesPos` gives their
-    /// positions, a `HashSet` made from them all. A real one is set, `LevelChunk.setBlockEntity`,
+    /// positions: a `HashSet` made of its markers' places, then its block entities' put in,
+    /// `set_order` (CAL-1305). A real one is set, `LevelChunk.setBlockEntity`,
     /// written with `keepPacked` false, as `getBlockEntityNbtForSaving` writes one that's there;
     /// one whose block an ore wrote over, through a `BulkSectionAccess`, isn't set where its block
     /// has no block entity of its type, and one made on another block of its type warns of the
@@ -266,8 +272,31 @@ impl RegionChunk {
             }
             kept[i] = true
         }
+        // The `LevelChunk`'s two maps: its block entities, each real one it kept set in its own
+        // map, in the order its `ProtoChunk`'s map gives them, and its markers, put in all at
+        // once, `putAll`, in their `HashMap`'s order, which makes room for them first (CAL-1305).
+        var held = OpenHashMap<BlockPos, bool>()
+        for i in self.real_order() {
+            if kept[i] {
+                held.insert(BlockPos { x: self.block_entities[i].x, y: self.block_entities[i].y, z: self.block_entities[i].z }, true)
+            }
+        }
+        var reals = List<BlockPos>()
+        for (pos, _) in held {
+            reals.push(pos)
+        }
+        let markers = self.pending_order()
+        var waiting = JavaHashMap<BlockPos, bool>()
+        waiting.reserve(markers.len())
+        for pos in markers {
+            waiting.insert(pos, true)
+        }
+        var waits = List<BlockPos>()
+        for (pos, _) in waiting {
+            waits.push(pos)
+        }
         var out = List<Tag>()
-        for i in self.block_entity_order() {
+        for i in self.set_order(waits, reals) {
             let be = self.block_entities[i].copy()
             let Tag.Compound(m) = be.tag else continue
             var tag = m.copy()
@@ -332,36 +361,60 @@ impl RegionChunk {
     /// (CAL-114): each as it is, a marker as the marker it is and a block entity something asked
     /// for with its data in full, in `getBlockEntitiesPos`'s order.
     pub fn part_way_block_entities(self) -> List<Tag> {
+        var reals = List<BlockPos>()
+        for i in self.real_order() {
+            reals.push(BlockPos { x: self.block_entities[i].x, y: self.block_entities[i].y, z: self.block_entities[i].z })
+        }
         var out = List<Tag>()
-        for i in self.block_entity_order() {
+        for i in self.set_order(self.pending_order(), reals) {
             out.push(self.block_entities[i].tag.copy())
         }
         return out
     }
 
-    // Its block entities' places in the order a `HashSet` made from their positions gives them,
-    // `getBlockEntitiesPos`'s: a table of a power of two, 16 or more, with room for them all at
-    // three quarters full, a position in the bucket of its hash, spread as `HashMap` spreads it,
-    // and in a bucket by when it was put, which a stable sort keeps.
-    fn block_entity_order(self) -> List<usize> {
-        let count = self.block_entities.len()
-        var buckets: usize = 16
-        while buckets < count * 4 / 3 + 1 {
-            buckets *= 2
+    // Its markers' places in the order of its `ProtoChunk`'s `pendingBlockEntities`, a `HashMap`:
+    // what was put in and taken out of it, `pending_log`, done again in a map of its own; a put
+    // where one is already keeps its place (CAL-1305).
+    fn pending_order(self) -> List<BlockPos> {
+        var pending = JavaHashMap<BlockPos, bool>()
+        for (x, y, z, put) in self.pending_log {
+            if put {
+                pending.insert(BlockPos { x: x, y: y, z: z }, true)
+            } else {
+                _ = pending.remove(BlockPos { x: x, y: y, z: z })
+            }
         }
-        var order = List<(u32, usize)>()
-        for i in 0..count {
-            let x = self.block_entities[i].x
-            let y = self.block_entities[i].y
-            let z = self.block_entities[i].z
-            // `Vec3i.hashCode`, in Java's `int`.
-            let h = u32.wrap((i64(y) + i64(z) * 31) * 31 + i64(x))
-            order.push(((h ^ (h >> 16)) & u32.wrap(buckets - 1), i))
+        var out = List<BlockPos>()
+        for (pos, _) in pending {
+            out.push(pos)
         }
-        order.sort()
+        return out
+    }
+
+    // Its block entities in `getBlockEntitiesPos`' order (CAL-1305): a `HashSet` made of the
+    // places of the markers `waits`, in their map's order, `Sets.newHashSet`, which JDK 25's
+    // `HashSet(Collection)` makes room for as for at least 12, `HashMap.newHashMap(max(n, 12))`,
+    // so sized by the markers alone; then those of the real ones, `reals`, put in, `addAll`, each
+    // after every marker in its bucket, the table growing only once it's three quarters full.
+    // Each by its place in `block_entities`.
+    fn set_order(self, waits: List<BlockPos>, reals: List<BlockPos>) -> List<usize> {
+        var set = JavaHashSet<BlockPos>()
+        set.reserve(if waits.len() > 12 { waits.len() } else { 12 })
+        for pos in waits {
+            set.insert(pos)
+        }
+        for pos in reals {
+            set.insert(pos)
+        }
         var out = List<usize>()
-        for (_, i) in order {
-            out.push(i)
+        for pos in set {
+            for i in 0..self.block_entities.len() {
+                let at = self.block_entities[i].x == pos.x and self.block_entities[i].y == pos.y
+                if at and self.block_entities[i].z == pos.z {
+                    out.push(i)
+                    break
+                }
+            }
         }
         return out
     }
@@ -445,6 +498,9 @@ impl RegionChunk {
             match tag {
                 Tag.Compound(m) => {
                     if let be = saved_block_entity(m) {
+                        // `setBlockEntityNbt`, each into its markers, as `read` puts them
+                        // (CAL-1305).
+                        c.pending_log.push((be.x, be.y, be.z, true))
                         c.block_entities.push(be)
                     }
                 },
@@ -486,7 +542,7 @@ impl RegionChunk {
     /// to -1; with `old`'s block entities, ticks and entities, and `upgrade`, its `UpgradeData`, kept
     /// till it ticks. Its heightmaps are made from its blocks, as `buildTerrain` primes them.
     pub fn retrogen(facts: Facts, made: own Filled?, old: own RegionChunk, missing: List<i64>, upgrade: own Upgrade?, upgrading: bool) -> RegionChunk {
-        let RegionChunk { filled: old_filled, block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, entities: entities, .. } = old
+        let RegionChunk { filled: old_filled, block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, entities: entities, map_log: map_log, pending_log: pending_log, .. } = old
         var f = padded(made ?? old_filled)
         let air = facts.ids.air_state
         var bedrock = air
@@ -502,6 +558,8 @@ impl RegionChunk {
         }
         var c = RegionChunk.live(facts, f)
         c.block_entities = block_entities
+        c.map_log = map_log
+        c.pending_log = pending_log
         c.block_ticks = block_ticks
         c.fluid_ticks = fluid_ticks
         c.entities = entities
@@ -742,6 +800,32 @@ impl Region {
         }
     }
 
+    // `WorldGenRegion.getBlockEntity`'s warning where a block at x, y, z has a block entity and
+    // none is made: nothing stored there, a marker its block makes none of, or what a part-way
+    // save held that doesn't load (CAL-1305). A placement into the running level asks the level,
+    // which doesn't warn.
+    fn warn_not_created(mut self, x: i32, y: i32, z: i32) {
+        if self.journal == none {
+            self.logged.push(Entry.warn("Tried to access a block entity before it was created. BlockPos\{x={x}, y={y}, z={z}\}"))
+        }
+    }
+
+    // `WorldGenRegion.warnIfReadOutsideWriteZone` of a read at x, z past the chunks a decoration
+    // writes, `Util.logAndPauseIfInIde`'s error, before `getChunk` finds the chunk or throws
+    // (CAL-1305). A placement into the running level reads the level in vanilla, which has no
+    // such zone.
+    fn warn_unsafe_read(mut self, x: i32, z: i32) {
+        if self.journal != none {
+            return
+        }
+        let (rx, rz) = (x >> 4, z >> 4)
+        let dx = if rx > self.cx { rx - self.cx } else { self.cx - rx }
+        let dz = if rz > self.cz { rz - self.cz } else { self.cz - rz }
+        let distance = if dx > dz { dx } else { dz }
+        let what = if let g = self.generating { ", currently generating: {g}" } else { String() }
+        self.logged.push(Entry.error("Detected unsafe terrain read during worldgen: reading from chunk [{rx}, {rz}] while generating chunk [{self.cx}, {self.cz}] (distance: {distance}, write radius: {self.chunk_reach}), step: minecraft:features{what}"))
+    }
+
     /// A block as a `BulkSectionAccess` reads it, from its section as it is: air past the world
     /// and in the empty chunks.
     pub fn section_state(self, facts: Facts, x: i32, y: i32, z: i32) -> u32 ! Thrown {
@@ -890,13 +974,20 @@ impl Region {
                 }
             }
             if not found {
-                self.remove_block_entity(c, x, y, z)
                 var tag = JavaHashMap<String, Tag>()
                 tag.insert("x", Tag.Int(x))
                 tag.insert("y", Tag.Int(y))
                 tag.insert("z", Tag.Int(z))
                 tag.insert("id", Tag.Str("DUMMY"))
-                self.chunks[c].block_entities.push(BlockEntity { x: x, y: y, z: z, tag: Tag.Compound(tag), real: false })
+                let marker = BlockEntity { x: x, y: y, z: z, tag: Tag.Compound(tag), real: false }
+                // `pendingBlockEntities.put`: a marker there already, or one a part-way save
+                // held, gives way to this one where it is, keeping its place (CAL-1305).
+                if let i = self.find_block_entity(c, x, y, z) {
+                    self.chunks[c].block_entities[i] = marker
+                } else {
+                    self.chunks[c].block_entities.push(marker)
+                }
+                self.chunks[c].pending_log.push((x, y, z, true))
             }
         } else if let o = old {
             if facts.has_block_entity(o) {
@@ -1013,6 +1104,7 @@ impl Region {
     /// final one is made the first time it's asked for. The empty chunks have no blocks.
     pub fn get_height(mut self, facts: Facts, kind: i32, x: i32, z: i32) -> i32 ! Thrown {
         let c = self.chunk_at(x, z) else {
+            self.warn_unsafe_read(x, z)
             try self.check_far(x, z)
             return self.min_y
         }
@@ -1310,12 +1402,13 @@ impl Region {
         }
         let (tag, _) = made_from else {
             if facts.has_block_entity(state) {
-                self.logged.push(Entry.warn("Tried to access a block entity before it was created. BlockPos\{x={be.x}, y={be.y}, z={be.z}\}"))
+                self.warn_not_created(be.x, be.y, be.z)
             }
             return none
         }
         let kind = kind_of(tag) ?? be.kind.copy()
-        // `ProtoChunk.setBlockEntity`, into its map (CAL-1212).
+        // `ProtoChunk.setBlockEntity`, out of its markers (CAL-1305) and into its map (CAL-1212).
+        self.chunks[c].pending_log.push((be.x, be.y, be.z, false))
         self.chunks[c].map_log.push((be.x, be.y, be.z, true))
         self.chunks[c].block_entities[i].real = true
         self.chunks[c].block_entities[i].packed = false
@@ -1331,9 +1424,12 @@ impl Region {
         while i < self.chunks[c].block_entities.len() {
             let at = self.chunks[c].block_entities[i].x == x and self.chunks[c].block_entities[i].y == y
             if at and self.chunks[c].block_entities[i].z == z {
-                // Out of its `ProtoChunk`'s map, where it's real (CAL-1212).
+                // Out of its `ProtoChunk`'s map, where it's real (CAL-1212), else out of its
+                // markers (CAL-1305).
                 if self.chunks[c].block_entities[i].real {
                     self.chunks[c].map_log.push((x, y, z, false))
+                } else {
+                    self.chunks[c].pending_log.push((x, y, z, false))
                 }
                 _ = self.chunks[c].block_entities.remove(i)
             } else {
@@ -1607,7 +1703,14 @@ impl BlockAccess for Region {
             try self.check_far(x, z)
             return none
         }
-        let i = self.find_block_entity(c, x, y, z) else return none
+        let i = self.find_block_entity(c, x, y, z) else {
+            // Nothing stored for a block that has one: vanilla's warning (CAL-1305).
+            let state = try self.state(facts, x, y, z)
+            if facts.has_block_entity(state) {
+                self.warn_not_created(x, y, z)
+            }
+            return none
+        }
         if self.chunks[c].block_entities[i].real {
             return some(self.chunks[c].block_entities[i].kind.copy())
         }
@@ -1619,8 +1722,10 @@ impl BlockAccess for Region {
             return none
         }
         let b = facts.block(state)
-        // `ProtoChunk.getBlockEntity`: a moving piston's marker makes none.
+        // `ProtoChunk.getBlockEntity`: a moving piston's marker makes none, `newBlockEntity`
+        // giving null, so it warns, its block having one (CAL-1305).
         if b == facts.ids.moving_piston {
+            self.warn_not_created(x, y, z)
             return none
         }
         let kind = facts.block_entity_kind(b) else fail Thrown { exception: "Unimplemented", message: "the block entity of {facts.codec.blocks.name(b)}" }
@@ -1629,7 +1734,8 @@ impl BlockAccess for Region {
         if kind == "minecraft:crafter" and facts.get_bool(state, "triggered") {
             fields.insert("triggered", Tag.Int(1))
         }
-        // `ProtoChunk.setBlockEntity`, into its map (CAL-1212).
+        // `ProtoChunk.setBlockEntity`, out of its markers (CAL-1305) and into its map (CAL-1212).
+        self.chunks[c].pending_log.push((x, y, z, false))
         self.chunks[c].map_log.push((x, y, z, true))
         self.chunks[c].block_entities[i].real = true
         self.chunks[c].block_entities[i].cached = some(state)
