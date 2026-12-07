@@ -4,7 +4,7 @@
 /// Calcite's protocol code, as the bot benchmark's players are, but what it's sent is read with
 /// vanilla's own codecs (D145), so it agrees with neither server on a mistake.
 ///
-///     calx run --release src/rig/session.calx -- [--late MS] PORT VIEW SCENARIO OUT [MATE_OUT]
+///     calx run --release src/rig/session.calx -- [--late MS] [--unpaced] PORT VIEW SCENARIO OUT [MATE_OUT]
 ///
 /// In play, once it's read all that's come, it says how many time packets and chunk batches' ends
 /// it's read, with a custom payload `calcite:ack/N`, after what it sent on reading them; the rig's
@@ -12,6 +12,12 @@
 /// clock times, and its answer to a batch, comes in the same tick on both, however late it's sent
 /// (CAL-501). `--late MS` has it wait that long before it
 /// sends those steps, which shows it (CAL-539).
+///
+/// `--unpaced` is for servers that start each tick as soon as their gates open and tell each
+/// player its end, `calcite:tick`, and follow what they send between ticks with `calcite:sync`,
+/// neither of which it records: in play its clock, by which it ends a step and runs its own tick,
+/// goes a tick's time at each tick's end, and it acks once its tick's sent and what came before a
+/// sync is answered (rig.tick_clock, CAL-1229).
 ///
 /// The scenarios:
 ///
@@ -162,6 +168,7 @@ import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.builtin.{builtin_entries, builtin_names}
 import rig.play_fuzz.{fuzz_name, scenario_steps}
+import rig.tick_clock.{TickClock}
 import resources.identifier.{Identifier}
 import server.chunks.{in_view_count}
 import server.gate.{ack_channel}
@@ -405,6 +412,15 @@ struct Bot {
     // With `--late MS`, how long it waits before it sends the steps a time packet makes due, as a
     // machine too busy to send them at once would (CAL-539).
     late_ns: u64 = 0
+    // Its clock: the wall clock, or with `--unpaced`, in play, the server's ticks' ends
+    // (CAL-1229).
+    clock: TickClock = TickClock()
+    // With `--unpaced`, the ticks' ends the server's told since its last pass, at each of which
+    // it runs its own tick.
+    tick_ends: u64 = 0
+    // With `--unpaced`, while a respawn's or a travel's answer waits once its batch has come,
+    // the most it acks: what it read before that batch's end (CAL-1229).
+    ack_cap: u64? = none
 }
 
 impl Bot {
@@ -420,10 +436,14 @@ impl Bot {
                 self.send(net, p)
             }
         }
-        // A respawn's answer goes before the time packets' ack it held back (CAL-553).
+        // A respawn's answer goes before the time packets' ack it held back (CAL-553). With
+        // `--unpaced`, every ack waits for the pass's end (CAL-1229).
         if self.ack_after_held {
             self.ack_after_held = false
-            self.ack(net)
+            self.ack_cap = none
+            if not self.clock.unpaced {
+                self.ack(net)
+            }
         }
         self.answered_tick = true
     }
@@ -443,11 +463,23 @@ impl Bot {
         }
         // While a respawn's answer is held, or a travel's once its first chunk batch has come, so
         // is the ack, so each server's next tick waits for the answer as well (CAL-553, CAL-518).
+        // With `--unpaced`, every tick's end is acked, so only the batch's end and what came
+        // after it wait for the answer: what came before is acked, so the server goes on to the
+        // tick that sends the batch, where holding it all held that tick for ever (CAL-1229).
+        var upto = self.times_read
         if self.ack_after_held and not self.held.is_empty() {
-            return
+            if not self.clock.unpaced {
+                return
+            }
+            if not self.held_for_batch {
+                upto = self.ack_cap ?? self.times_acked
+            }
+            if upto <= self.times_acked {
+                return
+            }
         }
-        self.times_acked = self.times_read
-        let said = packet(ServerboundCustomPayload { channel: ack_channel(self.times_read), payload: [] }, State.Play)
+        self.times_acked = upto
+        let said = packet(ServerboundCustomPayload { channel: ack_channel(upto), payload: [] }, State.Play)
         self.send(net, said)
     }
 
@@ -488,15 +520,19 @@ impl Bot {
         self.send(net, packet(ServerboundHello { name: name, profile_id: Uuid.new(0, 0) }, State.Login))
     }
 
-    // Records and answers what came, at `now`.
-    fn handle(mut self, net: Net, now: u64) {
+    // Records and answers what came, read at `wall` on the wall clock, each packet at the time its
+    // clock gives it.
+    fn handle(mut self, net: Net, wall: u64) {
         loop {
             let body = match self.codec.next() {
                 ok(some(b)) => b,
                 // All that's come is read: it says it's read the time packets and chunk batches'
-                // ends among it, after what it sent on them (CAL-539, CAL-501).
+                // ends among it, after what it sent on them (CAL-539, CAL-501). With `--unpaced`,
+                // that waits for the pass's end, after its own tick (CAL-1229).
                 ok(none) => {
-                    self.ack(net)
+                    if not self.clock.unpaced {
+                        self.ack(net)
+                    }
                     return
                 },
                 err(_) => {
@@ -506,12 +542,35 @@ impl Bot {
                     return
                 },
             }
+            let now = self.clock.heard(wall)
             let at = state_number(self.state)
-            self.record(at, body)
-            var r = Reader.new(body)
+            var r = Reader.new(body.copy())
             let id = usize.wrap(r.varint()!)
             let names = packet_names(self.state, Bound.Clientbound)
             let name = if id < names.len() { names[id].copy() } else { String("?") }
+            // With `--unpaced`, a tick's end, `calcite:tick`, or a sync after what was sent
+            // between ticks, `calcite:sync`, which neither server sends without: counted as a time
+            // packet is, which the server's gate holds its next tick for, and not recorded, so
+            // what's compared is what it is without. A tick's end moves the clock on; a sync only
+            // says it's read and answered what came before it (CAL-1229).
+            if self.clock.unpaced and self.state == State.Play and name == "custom_payload" {
+                let channel = r.string(32767)!
+                if channel == "calcite:tick" {
+                    self.times_read += 1
+                    self.clock.ticked()
+                    self.tick_ends += 1
+                    // Its own tick runs before what came after this, which came after the
+                    // tick's end, is read.
+                    return
+                }
+                if channel == "calcite:sync" {
+                    self.times_read += 1
+                    continue
+                }
+                r = Reader.new(body.copy())
+                _ = r.varint()!
+            }
+            self.record(at, body)
             if not quiet(name) {
                 self.heard_at = now
             }
@@ -549,6 +608,9 @@ impl Bot {
                     } else if name == "finish_configuration" {
                         self.send(net, packet(ServerboundFinishConfiguration {}, State.Configuration))
                         self.state = State.Play
+                        // With `--unpaced`, its clock goes by the server's ticks from here
+                        // (CAL-1229).
+                        self.clock.play(now)
                         self.phase = Phase.Join
                         // `ticked` leaves at its game time, however its chunks come (CAL-272).
                         if self.scenario == "ticked" {
@@ -737,10 +799,14 @@ impl Bot {
                         self.send(net, packet(ServerboundChunkBatchReceived { desired_chunks_per_tick: DESIRED }, State.Play))
                         // The answer's said read with the time packets, so it's in by each
                         // server's next tick (CAL-501).
+                        let before = self.times_read
                         self.times_read += 1
                         if self.held_for_batch {
                             self.held_for_batch = false
                             self.held_until = now
+                            // With `--unpaced`, what came before this batch's end is acked while
+                            // the answer waits (CAL-1229).
+                            self.ack_cap = some(before)
                             // That batch's end is acked only after the answer, as a respawn's
                             // time packet is, so neither server's next tick comes before it: each
                             // pairs the bot with what the batch sent as it was then,
@@ -1335,7 +1401,7 @@ impl Bot {
         let limit = if self.watching() { STEP_LIMIT + u64.wrap(WATCH) * TICK_NS } else if self.scenario == "ticked" { TICKED_LIMIT } else { STEP_LIMIT }
         // A step the server's clock times waits as long as the clock goes on (CAL-552).
         let since = if self.clock_at > self.step_at { self.clock_at } else { self.step_at }
-        if now - since > limit {
+        if now > since and now - since > limit {
             self.mark(String("timeout"))
             self.done = true
             return
@@ -1350,7 +1416,7 @@ impl Bot {
             self.send(net, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: ON_GROUND }, State.Play))
             self.heard_at = now
         }
-        let settled = now - self.heard_at >= SETTLE and self.timed.is_empty() and self.leave_at < 0
+        let settled = now >= self.heard_at and now - self.heard_at >= SETTLE and self.timed.is_empty() and self.leave_at < 0
         match self.phase {
             Phase.Before => {
                 if self.closed and settled {
@@ -39098,14 +39164,26 @@ fn main() {
     // `--late MS` first has the bot wait that long before it sends the steps a time packet makes
     // due, as a busy machine would, which the rig's gate makes come in the same tick anyway
     // (CAL-539).
+    // `--unpaced`: both servers start each tick as soon as their gates open and tell each player
+    // its end, and the bot's clock goes by those in play (rig.tick_clock, CAL-1229).
     var given = args()
     var late_ms: u64 = 0
-    if given.len() >= 2 and given[0] == "--late" {
-        late_ms = number(given[1].copy())
-        given = given[2..given.len()]
+    var unpaced = false
+    var flagged = true
+    while flagged {
+        flagged = false
+        if given.len() >= 2 and given[0] == "--late" {
+            late_ms = number(given[1].copy())
+            given = given[2..given.len()]
+            flagged = true
+        } else if given.len() >= 1 and given[0] == "--unpaced" {
+            unpaced = true
+            given = given[1..given.len()]
+            flagged = true
+        }
     }
     if given.len() != 4 and given.len() != 5 {
-        panic("usage: session [--late MS] PORT VIEW SCENARIO OUT [MATE_OUT]")
+        panic("usage: session [--late MS] [--unpaced] PORT VIEW SCENARIO OUT [MATE_OUT]")
     }
     let port = u16.wrap(number(given[0]))
     let view_chunks = u64(in_view_count(i32.wrap(number(given[1]))))
@@ -39121,6 +39199,7 @@ fn main() {
     var bots = List<Bot>()
     bots.push(new_bot(net, port, scenario.copy(), String("Bot")))
     bots[0].late_ns = late_ms * 1000000
+    bots[0].clock.unpaced = unpaced
     if has_mate(scenario) {
         bots[0].mate_at = 100
     }
@@ -39138,17 +39217,23 @@ fn main() {
         if bots.len() == 1 and bots[0].mate_due {
             bots.push(new_bot(net, port, "{scenario}-mate", String("Mate")))
             bots[1].late_ns = late_ms * 1000000
+            bots[1].clock.unpaced = unpaced
             bots[1].start(net, port)
             ended.push(false)
         }
         let now = unsafe { Instant.now() }.nanos_since(start)
         var due = next_tick
         for b in bots {
-            if not b.held.is_empty() and b.held_until < due {
+            if not b.clock.by_ticks() and not b.held.is_empty() and b.held_until < due {
                 due = b.held_until
             }
         }
-        let wait = if due > now { i64.wrap((due - now + MS - 1) / MS) } else { 0 }
+        var wait = if due > now { i64.wrap((due - now + MS - 1) / MS) } else { 0 }
+        // With `--unpaced`, what's due by the ticks comes with what's read, and a closed bot's
+        // clock isn't the wall clock's, so the bot looks again at least every 10 ms (CAL-1229).
+        if unpaced and wait > 10 {
+            wait = 10
+        }
         net.poll(wait, mut events)
         var closed = List<bool>()
         for _ in 0..bots.len() {
@@ -39184,8 +39269,30 @@ fn main() {
         }
         let after = unsafe { Instant.now() }.nanos_since(start)
         for k in 0..bots.len() {
+            bots[k].tick_ends = 0
             bots[k].handle(net, after)
-            bots[k].answer_held(net, after)
+            if bots[k].clock.by_ticks() {
+                // With `--unpaced`, at each tick's end the server told, what's held that's due by
+                // then and its own tick, so the server takes them in its next, then what came
+                // after that tick's end, which `handle` stops at (CAL-1229).
+                while bots[k].tick_ends > 0 {
+                    bots[k].tick_ends = 0
+                    let at = bots[k].clock.due(after)
+                    bots[k].answer_held(net, at)
+                    bots[k].tick(net, at, view_chunks)
+                    // An answer the next tick waits for, a respawn's or a travel's once its batch
+                    // has come, held as it had answered one this tick, goes in its next, after
+                    // its tick's end, as on the wall clock, which goes on while the server waits
+                    // (CAL-553, CAL-1229).
+                    if bots[k].ack_after_held {
+                        bots[k].answer_held(net, at)
+                    }
+                    bots[k].handle(net, after)
+                }
+            } else {
+                let at = bots[k].clock.heard(after)
+                bots[k].answer_held(net, at)
+            }
             if closed[k] and not bots[k].done {
                 if not bots[k].closed {
                     bots[k].mark(String("closed"))
@@ -39195,6 +39302,10 @@ fn main() {
                     bots[k].phase = Phase.Before
                 }
             }
+            // Closed, its clock goes on by the wall clock (CAL-1229).
+            if bots[k].closed {
+                bots[k].clock.close(after)
+            }
         }
         if after >= next_tick {
             next_tick += TICK_NS
@@ -39202,7 +39313,17 @@ fn main() {
                 next_tick = after + TICK_NS
             }
             for k in 0..bots.len() {
-                bots[k].tick(net, after, view_chunks)
+                if not bots[k].clock.by_ticks() {
+                    let at = bots[k].clock.heard(after)
+                    bots[k].tick(net, at, view_chunks)
+                }
+            }
+        }
+        // With `--unpaced`, it says it's read what came only now, after all it sent on it and its
+        // own tick, so the server's next tick has them all (CAL-1229).
+        if unpaced {
+            for k in 0..bots.len() {
+                bots[k].ack(net)
             }
         }
     }

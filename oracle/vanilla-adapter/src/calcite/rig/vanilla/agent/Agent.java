@@ -109,6 +109,7 @@ public final class Agent {
     private static final String ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/AttributeMap";
     private static final String IO = "net/minecraft/world/level/chunk/storage/IOWorker";
     private static final String TRACING = "net/minecraft/TracingExecutor";
+    private static final String CRITERION = "net/minecraft/advancements/CriterionProgress";
 
     private Agent() {
     }
@@ -137,6 +138,7 @@ public final class Agent {
         Path trace = null;
         boolean controls = false;
         boolean gate = false;
+        boolean unpaced = false;
         long reseed = -1;
         for (String part : (arguments == null ? "" : arguments).split(",")) {
             if (part.isEmpty()) {
@@ -157,6 +159,7 @@ public final class Agent {
                 case "trace" -> trace = Path.of(value);
                 case "controls" -> controls = true;
                 case "gate" -> gate = true;
+                case "unpaced" -> unpaced = true;
                 case "mobtape" -> Entities.tapeMob(Integer.parseInt(value));
                 case "lighttrace" -> Lights.traceTo(Path.of(value));
                 default -> throw new IllegalArgumentException("agent: unknown argument " + key);
@@ -165,6 +168,10 @@ public final class Agent {
         if (seed == null) {
             throw new IllegalArgumentException("agent: no seed=N given");
         }
+        // Ticks back to back are the gate's: without it nothing would hold them for the bot.
+        if (unpaced && !gate) {
+            throw new IllegalArgumentException("agent: unpaced needs gate");
+        }
         Tape.start(seed, tape);
         Trace.start(trace, controls);
         Levels.reseedAt(reseed);
@@ -172,6 +179,9 @@ public final class Agent {
         // Turned on once the transformer's in place, as the gate's class names the server's.
         if (gate) {
             Gate.start();
+        }
+        if (unpaced) {
+            Gate.unpace();
         }
     }
 
@@ -183,7 +193,7 @@ public final class Agent {
                     && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name) && !REGION.equals(name)
                     && !SERVER.equals(name) && !COMMON.equals(name) && !GAME.equals(name) && !LIGHT.equals(name)
                     && !STEPS.equals(name) && !PROTO.equals(name) && !ATTRIBUTES.equals(name) && !IO.equals(name)
-                    && !TRACING.equals(name)) {
+                    && !TRACING.equals(name) && !CRITERION.equals(name)) {
                 return null;
             }
             try {
@@ -203,6 +213,7 @@ public final class Agent {
                         : STEPS.equals(name) ? steps(cf, bytes) : PROTO.equals(name) ? proto(cf, bytes)
                         : ATTRIBUTES.equals(name) ? attributes(cf, bytes) : IO.equals(name) ? io(cf, bytes)
                         : TRACING.equals(name) ? tracing(cf, bytes)
+                        : CRITERION.equals(name) ? criterion(cf, bytes)
                         : legacy(cf, bytes);
             } catch (Throwable t) {
                 // A transformer's exception is swallowed by the JVM, and the class loads unchanged,
@@ -658,7 +669,12 @@ public final class Agent {
     //
     // With `gate`, waitUntilNextTick hands the server to Gate.await as it returns, which holds the
     // next tick till the players' clients have said they've read the time packets and chunk
-    // batches' ends they were sent (CAL-539, CAL-501).
+    // batches' ends they were sent (CAL-539, CAL-501). With `unpaced` too, as it starts it hands
+    // the server to Gate.ticked, which tells each player the tick's done, and to Gate.cut, and
+    // where that cuts the wait short, the next tick's time is now, so it waits for nothing, as a
+    // server behind its clock doesn't; as it returns, after the gate and the settling, Gate.synced
+    // has the next tick wait for the bot to have read what was sent between ticks, and the next
+    // tick's time is from then (CAL-1229).
     //
     // And before the server's thread parks as it waits for the next tick, waitForTasks, it waits
     // for the levels' worldgen and light workers to have nothing left to run, while there's time,
@@ -676,6 +692,7 @@ public final class Agent {
         MethodTypeDesc withOne = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object);
         int[] swapped = {0};
         int[] gated = {0};
+        int[] cut = {0};
         int[] settled = {0};
         MethodTypeDesc settle = MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object);
         ClassTransform each = (cb, ce) -> {
@@ -701,15 +718,56 @@ public final class Agent {
                 return;
             }
             if (ce instanceof MethodModel m && m.methodName().equalsString("waitUntilNextTick") && m.methodType().equalsString("()V")) {
-                CodeTransform gate = (b, e) -> {
-                    if (e instanceof ReturnInstruction) {
+                ClassDesc gateClass = ClassDesc.of("calcite.rig.vanilla.agent.Gate");
+                ClassDesc util = ClassDesc.of("net.minecraft.util.Util");
+                MethodTypeDesc nanos = MethodTypeDesc.of(ConstantDescs.CD_long);
+                CodeTransform gate = new CodeTransform() {
+                    @Override
+                    public void atStart(CodeBuilder b) {
+                        // With `unpaced`, the players told the tick's done, then the next tick's
+                        // time made now where the wait's cut short, so `managedBlock` waits for
+                        // nothing (CAL-1229).
+                        java.lang.classfile.Label paced = b.newLabel();
                         b.aload(0);
-                        b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Gate"), "await", withOne);
+                        b.invokestatic(gateClass, "ticked", withOne);
                         b.aload(0);
-                        b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Agent"), "settled", withOne);
-                        gated[0]++;
+                        b.invokestatic(gateClass, "cut", settle);
+                        b.ifeq(paced);
+                        b.aload(0);
+                        b.invokestatic(util, "getNanos", nanos);
+                        b.putfield(owner, "nextTickTimeNanos", ConstantDescs.CD_long);
+                        b.aload(0);
+                        b.invokestatic(util, "getNanos", nanos);
+                        b.putfield(owner, "delayedTasksMaxNextTickTimeNanos", ConstantDescs.CD_long);
+                        b.labelBinding(paced);
+                        cut[0]++;
                     }
-                    b.with(e);
+
+                    @Override
+                    public void accept(CodeBuilder b, CodeElement e) {
+                        if (e instanceof ReturnInstruction) {
+                            b.aload(0);
+                            b.invokestatic(gateClass, "await", withOne);
+                            b.aload(0);
+                            b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Agent"), "settled", withOne);
+                            // With `unpaced`, what was sent between ticks is followed by a sync,
+                            // which the next tick waits for the bot to have read (CAL-1229).
+                            b.aload(0);
+                            b.invokestatic(gateClass, "synced", withOne);
+                            // A cut wait's next tick is a tick's time from when it starts, as a
+                            // server on its clock has it, so `haveTime` gives it as long
+                            // (CAL-1229).
+                            java.lang.classfile.Label kept = b.newLabel();
+                            b.invokestatic(gateClass, "wasCut", MethodTypeDesc.of(ConstantDescs.CD_boolean));
+                            b.ifeq(kept);
+                            b.aload(0);
+                            b.invokestatic(util, "getNanos", nanos);
+                            b.putfield(owner, "nextTickTimeNanos", ConstantDescs.CD_long);
+                            b.labelBinding(kept);
+                            gated[0]++;
+                        }
+                        b.with(e);
+                    }
                 };
                 cb.transformMethod(m, MethodTransform.transformingCode(gate));
                 return;
@@ -734,8 +792,9 @@ public final class Agent {
         if (swapped[0] != 2) {
             throw new IllegalStateException("MinecraftServer's shouldRun and pollTaskInternal call haveTime " + swapped[0] + " times, not twice");
         }
-        if (gated[0] != 1) {
-            throw new IllegalStateException("MinecraftServer's waitUntilNextTick returns in " + gated[0] + " places, not one");
+        if (gated[0] != 1 || cut[0] != 1) {
+            throw new IllegalStateException("MinecraftServer's waitUntilNextTick returns in " + gated[0] + " places, not one, or starts "
+                    + cut[0] + " times");
         }
         if (settled[0] != 1) {
             throw new IllegalStateException("MinecraftServer has " + settled[0] + " waitForTasks, not one");
@@ -1003,6 +1062,30 @@ public final class Agent {
     // ServerCommonPacketListenerImpl.send(Packet, ChannelFutureListener), which every packet a
     // listener sends goes through, hands the listener and the packet to Gate.sent as it starts
     // (CAL-539).
+    // CriterionProgress.grant takes when it's obtained from Gate.obtained, not Instant.now: with
+    // `unpaced`, from the game time, a tick's 50 ms, so both servers write the same seconds and
+    // order the same after a `/reload`, which sorts by them (D572), where their wall clocks no
+    // longer keep the game's time; without, the wall clock as before (CAL-1229).
+    private static byte[] criterion(ClassFile cf, byte[] bytes) {
+        ClassDesc instant = ClassDesc.of("java.time.Instant");
+        int[] swapped = {0};
+        CodeTransform swap = (b, e) -> {
+            if (e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESTATIC && i.owner().asSymbol().equals(instant)
+                    && i.name().equalsString("now")) {
+                b.invokestatic(ClassDesc.of("calcite.rig.vanilla.agent.Gate"), "obtained", MethodTypeDesc.of(instant));
+                swapped[0]++;
+                return;
+            }
+            b.with(e);
+        };
+        byte[] out = cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethodBodies(
+                m -> m.methodName().equalsString("grant") && m.methodType().equalsString("()V"), swap));
+        if (swapped[0] != 1) {
+            throw new IllegalStateException("CriterionProgress's grant calls Instant.now " + swapped[0] + " times, not once");
+        }
+        return out;
+    }
+
     private static byte[] common(ClassFile cf, byte[] bytes) {
         return handing(cf, bytes, "send", "(Lnet/minecraft/network/protocol/Packet;Lio/netty/channel/ChannelFutureListener;)V",
                 "sent", "ServerCommonPacketListenerImpl's send");

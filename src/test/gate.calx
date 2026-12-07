@@ -1,13 +1,15 @@
 /// Checks the rig's tick gate's wire (CAL-539): the channel the bot says it's read the time
 /// packets with, which `rig-gate` Calcite reads back, what it won't read as one, and the packet ID
-/// check that counts the time packets sent; and its wait for the levels' chunk work (CAL-501).
+/// check that counts the time packets sent; and its wait for the levels' chunk work (CAL-501); and
+/// with `rig-unpaced`, the tick's end it tells each player (CAL-1229).
 module test.gate
 
+import protocol.common.{ClientboundCustomPayload}
 import protocol.ids.{packet_names}
 import protocol.play.{ClientboundChunkBatchFinished, ClientboundChunkBatchStart, ClientboundSetTime}
 import protocol.state.{Bound, State}
-import protocol.wire.{Writer, write_packet}
-import server.gate.{GATE_GIVE_UP_NS, WORK_CAPPED_NS, WORK_CAP_NS, WorkGate, ack_channel, gate_ack, gated, packet_is}
+import protocol.wire.{Reader, Writer, write_packet}
+import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WORK_CAPPED_NS, WORK_CAP_NS, WorkGate, ack_channel, gate_ack, gated, is_marker, packet_is, sync_marker, tick_channel, tick_marker}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -83,6 +85,37 @@ fn counted() {
     check("{gated(bytes.copy())} {gated(finished.into_bytes())} {gated(started.into_bytes())}", "true true false")
 }
 
+// With `rig-unpaced`, a tick's end and a sync are custom payloads on `calcite:tick` and
+// `calcite:sync` with nothing in them, as the rig's agent sends vanilla's, which count as a time
+// packet does; one on another channel, or with something in it, doesn't, nor is it a marker
+// (CAL-1229).
+fn tick_ends() {
+    let marker = tick_marker()
+    var r = Reader.new(marker.copy())
+    let id = r.varint()!
+    check("{packet_names(State.Play, Bound.Clientbound)[usize.wrap(id)]} {r.string(32767)!} {r.left()}", "custom_payload calcite:tick 0")
+    check("{gated(marker.copy())} {is_marker(marker.copy())}", "true true")
+    let sync = sync_marker()
+    var s = Reader.new(sync.copy())
+    _ = s.varint()!
+    check("{s.string(32767)!} {s.left()} {gated(sync.copy())} {is_marker(sync.copy())}", "calcite:sync 0 true true")
+    var brand = Writer.new()
+    write_packet(ClientboundCustomPayload.brand(String("calcite")), State.Play, mut brand)
+    let branded = brand.into_bytes()
+    check("{gated(branded.copy())} {is_marker(branded.copy())}", "false false")
+    var more = Writer.new()
+    write_packet(ClientboundCustomPayload { channel: tick_channel(), payload: [1u8].to_list() }, State.Play, mut more)
+    let longer = more.into_bytes()
+    check("{gated(longer.copy())} {is_marker(longer.copy())}", "false false")
+    // A time packet counts but isn't a marker: it doesn't stand for a sync.
+    var time = Writer.new()
+    write_packet(ClientboundSetTime { game_time: 20, clocks: [] }, State.Play, mut time)
+    check("{is_marker(time.into_bytes())} {GATE_SYNC_ROUNDS}", "false 100")
+    // Criteria are obtained by the game time from 2026-01-01 00:00:00 UTC, a whole second, so a
+    // second's 20 ticks share it on both servers.
+    check("{OBTAINED_EPOCH_MS} {OBTAINED_EPOCH_MS % 1000}", "1767225600000 0")
+}
+
 fn held(g: mut WorkGate, away: bool, now: u64) -> String {
     let (h, note) = g.held(away, now)
     return match note {
@@ -116,6 +149,7 @@ pub fn main() {
     round_trip()
     others()
     counted()
+    tick_ends()
     work()
     println("ok")
 }

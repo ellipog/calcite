@@ -79,7 +79,7 @@ import server.layout.{Layout, Placed}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, region_about, section_key}
 import server.link.{FileRead, InPass, Input, Link, Report}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, read_function, stamped}
-import server.gate.{GATE_GIVE_UP_NS, WorkGate, gate_ack, gated}
+import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gated, is_marker, sync_marker, tick_marker}
 import server.log.{Entry, Look}
 import server.pregen.{Choice, Run, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
 import server.management.{Job, ToManagement}
@@ -506,6 +506,9 @@ struct Connection {
     // CAL-501).
     times_sent: u64 = 0
     times_read: u64 = 0
+    // With `rig-unpaced`, whether it's been sent anything in play since the last tick's end or sync
+    // it was sent, `calcite:tick` or `calcite:sync`, so the next tick waits for a sync (CAL-1229).
+    unsynced: bool = false
     // The key of the player's stream of requests to the text filter, `getTextFilter`, or 0 where
     // there's no filter (CAL-506).
     filter_key: u64 = 0
@@ -2859,6 +2862,8 @@ pub struct Network {
     gate_note: String? = none
     // With `rig-gate`, the next tick's wait for the levels' chunk work (CAL-501).
     work_gate: WorkGate = WorkGate()
+    // With `rig-unpaced`, the syncs the next tick's waited for so far (CAL-1229).
+    gate_syncs: u32 = 0
     // The server's key pair and its public key as the client is sent it, once the first online
     // login needs them, from the queue they come on from the thread making them.
     key: RsaKey?
@@ -7117,6 +7122,22 @@ impl Network {
         self.management_turn()
     }
 
+    /// With `rig-gate` and `rig-unpaced`, whether the next tick starts as soon as the gate opens,
+    /// not a tick's time after the last (CAL-1229): once the levels are prepared, while players
+    /// are on or the server counts down to its pause empty, as the rig's agent cuts vanilla's wait
+    /// for the next tick short. A server paused empty, or that never pauses, keeps its clock, as
+    /// its ticks would only spin.
+    pub fn runs_unpaced(self) -> bool {
+        if not self.world.settings.rig_gate or not self.world.settings.rig_unpaced or not self.levels_ready {
+            return false
+        }
+        if self.players_online() > 0 {
+            return true
+        }
+        let threshold = self.pause_when_empty.wrapping_mul(20)
+        return threshold > 0 and self.empty_ticks < threshold
+    }
+
     /// With `rig-gate`, whether the next tick waits, at `now` on the caller's clock: the levels'
     /// chunk work is out, which the rig's agent has vanilla wait for between ticks, up to a cap
     /// (D1450, CAL-501), `WorkGate`; or a player's client hasn't yet said, `calcite:ack/N`, that
@@ -7149,8 +7170,29 @@ impl Network {
         }
         let since = self.gate_since
         if behind.is_empty() {
+            // With `rig-unpaced`, a player sent anything since its last tick's end or sync, as
+            // what's run between ticks sends, a command's answer among it, is sent a sync, and the
+            // tick waits for its client to say it's read it, so what the bot answers at once of
+            // it is in before the tick, as on the server's clock, which left it the rest of the
+            // tick's time to; and so again while more is sent, as the rig's agent has vanilla's
+            // `waitUntilNextTick` do (CAL-1229).
+            if self.world.settings.rig_unpaced and self.gate_syncs < GATE_SYNC_ROUNDS and self.sync_unsynced() {
+                self.gate_syncs += 1
+                if since == none {
+                    self.gate_since = some(now)
+                }
+                return true
+            }
+            if self.gate_syncs >= GATE_SYNC_ROUNDS {
+                self.gate_note = some("what's sent between ticks hasn't stopped in {GATE_SYNC_ROUNDS} syncs; the tick goes on")
+            }
+            self.gate_syncs = 0
+            // With `rig-unpaced` every tick waits for the acks, so only a wait a server on its
+            // clock would have had too, a tick's time or more, is told (CAL-1229).
             if let from = since {
-                self.gate_note = some("the gate held the tick {(now - from) / 1000000} ms for its players' acks")
+                if not self.world.settings.rig_unpaced or now - from >= self.tick_nanos() {
+                    self.gate_note = some("the gate held the tick {(now - from) / 1000000} ms for its players' acks")
+                }
             }
             self.gate_since = none
             return false
@@ -7176,6 +7218,31 @@ impl Network {
         self.gate_note = some("no ack in {(now - from) / 1000000} ms from{who}; the tick goes on")
         self.gate_since = none
         return false
+    }
+
+    // With `rig-unpaced`, a sync, `calcite:sync`, to each player in the world sent anything since
+    // its last tick's end or sync; whether any was (CAL-1229).
+    fn sync_unsynced(mut self) -> bool {
+        var any = false
+        for slot in 0..self.connections.len() {
+            var wants = false
+            if let c = self.connections[slot] {
+                wants = in_world(c) and not c.closing and not c.gone and c.unsynced
+            }
+            if not wants {
+                continue
+            }
+            var con = self.connections[slot].take() else continue
+            self.send_bytes(mut con, sync_marker())
+            self.connections[slot] = some(con)
+            any = true
+        }
+        // Sent now, as the loop flushes only what a tick or what came leaves, and the tick waits
+        // for the bot to have read it.
+        if any {
+            self.flush()
+        }
+        return any
     }
 
     /// What the caller's to log of the gate's last wait, once (CAL-539).
@@ -7279,6 +7346,12 @@ impl Network {
         self.tallied = true
         // Who's sent the next tick's sample, as `endMetricsRecordingTick` asks (CAL-465).
         self.tick_time_subscribers = self.tick_time_ops()
+        // With `rig-unpaced`, each player's told the tick's done, after all it sent them, which the
+        // gate counts, as the rig's agent tells vanilla's as its `waitUntilNextTick` starts
+        // (CAL-1229).
+        if self.world.settings.rig_gate and self.world.settings.rig_unpaced {
+            self.broadcast(tick_marker())
+        }
         // What the tick changed of the levels' tickets settles before the next, as vanilla's
         // server, waiting for it, runs `pollTask`, whose chunk sources run
         // `runDistanceManagerUpdates` while it has time: a dead player taken out of their level
@@ -16937,13 +17010,25 @@ impl Network {
         }
     }
 
+    // When a criterion's obtained, `CriterionProgress.grant`'s `Instant.now`: the wall clock's
+    // milliseconds, or with `rig-unpaced`, the game time's, a tick's 50 ms after
+    // `OBTAINED_EPOCH_MS`, as the rig's agent has vanilla's, since the wall clock no longer keeps
+    // the game's time and a `/reload` orders advancements by the second each was obtained (D572,
+    // CAL-1229).
+    fn obtained_ms(self) -> i64 {
+        if self.world.settings.rig_gate and self.world.settings.rig_unpaced {
+            return OBTAINED_EPOCH_MS + self.world.game_time * 50
+        }
+        return self.clock.unix_ms
+    }
+
     // `PlayerAdvancements.award`: the criterion `criterion` of the advancement `at` granted the
     // player now, and, where that's finished it, its rewards, then its announcement in chat, where
     // it's announced and the game rule `show_advancement_messages` is on, `createAnnouncement`
     // (CAL-164).
     fn award(mut self, con: mut Connection, at: usize, criterion: String) -> bool {
         let a = self.world.advancements.copy() else return false
-        let now = self.clock.unix_ms
+        let now = self.obtained_ms()
         let done = con.player.advancements.award(a.value, at, criterion, now)
         if not done.finished {
             return done.granted
@@ -97409,8 +97494,15 @@ impl Network {
         // client to say it's read (CAL-539), and so does a chunk batch's end, so the bot's answer
         // to it is in by the next tick, and the next batch goes on the tick after the last, as
         // the rig's agent has vanilla's go (CAL-501).
-        if self.world.settings.rig_gate and con.outbound == State.Play and gated(packet) {
-            con.times_sent += 1
+        // With `rig-unpaced`, anything but a tick's end or a sync leaves the player to be sent a
+        // sync before the next tick (CAL-1229).
+        if self.world.settings.rig_gate and con.outbound == State.Play {
+            if gated(packet) {
+                con.times_sent += 1
+            }
+            if self.world.settings.rig_unpaced {
+                con.unsynced = not is_marker(packet)
+            }
         }
         self.link.sent(con.conn, packet)
         con.last_sent = (con.outbound, leading_varint(packet))

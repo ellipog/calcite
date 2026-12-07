@@ -6,15 +6,33 @@
 /// batch, so they come before the tick however late its machine sends them, and a player's next
 /// batch goes on the tick after the last (CAL-501); the rig's agent has vanilla's
 /// `waitUntilNextTick` wait the same way. A game client never says it.
+///
+/// With `rig-unpaced` too (CAL-1229), each tick's end is told each player, a custom payload on
+/// `calcite:tick`, which counts as a time packet does, and the next tick starts as soon as the
+/// gate opens, not on the server's clock; the bot runs its own tick on each, so the server's ticks
+/// and its go one for one however fast the server ticks. The rig's agent has vanilla do the same
+/// with its `unpaced`. What's sent a player after a tick's end, as a command run between ticks
+/// sends, is followed by a sync, `calcite:sync`, which counts the same, so the bot's answer to it is
+/// in before the next tick, as on the server's clock, which left it the rest of the tick's time.
 module server.gate
 
+import protocol.common.{ClientboundCustomPayload}
 import protocol.play.{ClientboundChunkBatchFinished, ClientboundSetTime}
 import protocol.state.{State}
+import protocol.wire.{Writer, write_packet}
 import resources.identifier.{Identifier}
 
 /// How long the next tick waits for a player's client to say it's read the time packets it was
 /// sent before it lets it go, as the rig's agent waits: 10 seconds.
 pub const GATE_GIVE_UP_NS: u64 = 10000000000
+
+/// How many syncs at most a tick waits for with `rig-unpaced`, as the rig's agent waits for
+/// vanilla's, while what's sent between ticks goes on (CAL-1229).
+pub const GATE_SYNC_ROUNDS: u32 = 100
+
+/// With `rig-unpaced`, when a criterion obtained at game time 0 is, in milliseconds since the
+/// epoch: 2026-01-01 00:00:00 UTC, as the rig's agent has vanilla's (CAL-1229).
+pub const OBTAINED_EPOCH_MS: i64 = 1767225600000
 
 /// How long a due tick waits at most for the levels' chunk work, as the rig's agent waits for
 /// vanilla's (D1450): 5 seconds, then, once a wait's reached that, 50 ms (CAL-501).
@@ -83,11 +101,46 @@ pub fn gate_ack(namespace: String, path: String) -> u64? {
     return some(n)
 }
 
+/// The channel each tick's end is told on with `rig-unpaced` (CAL-1229).
+pub fn tick_channel() -> Identifier {
+    return Identifier { namespace: String("calcite"), path: String("tick") }
+}
+
+/// What tells a player a tick's done with `rig-unpaced`, a play packet's ID and fields: a custom
+/// payload on `calcite:tick` with nothing in it, as the rig's agent sends vanilla's (CAL-1229).
+pub fn tick_marker() -> List<u8> {
+    var w = Writer.new()
+    write_packet(ClientboundCustomPayload { channel: tick_channel(), payload: [] }, State.Play, mut w)
+    return w.into_bytes()
+}
+
+/// What follows what's sent a player between ticks with `rig-unpaced`, a play packet's ID and
+/// fields: a custom payload on `calcite:sync` with nothing in it, which the next tick waits for
+/// the bot to say it's read, so it's answered what came before it, as on the server's clock it
+/// had the rest of the tick's time to (CAL-1229).
+pub fn sync_marker() -> List<u8> {
+    var w = Writer.new()
+    write_packet(ClientboundCustomPayload { channel: Identifier { namespace: String("calcite"), path: String("sync") }, payload: [] }, State.Play, mut w)
+    return w.into_bytes()
+}
+
+/// Whether `packet` is a tick's end or a sync, with `rig-unpaced` (CAL-1229).
+pub fn is_marker(packet: List<u8>) -> bool {
+    if not packet_is(packet, ClientboundCustomPayload.id(State.Play)) {
+        return false
+    }
+    return packet == tick_marker() or packet == sync_marker()
+}
+
 /// Whether `packet`, sent in play, counts toward what the next tick waits for its client to say
 /// it's read: a time packet, or a chunk batch's end, so the bot's answer to the batch is in by the
-/// next tick (CAL-501).
+/// next tick (CAL-501); or a tick's end or a sync, with `rig-unpaced`, so the bot's tick and its
+/// answers are in by the next (CAL-1229).
 pub fn gated(packet: List<u8>) -> bool {
-    return packet_is(packet, ClientboundSetTime.id(State.Play)) or packet_is(packet, ClientboundChunkBatchFinished.id(State.Play))
+    if packet_is(packet, ClientboundSetTime.id(State.Play)) or packet_is(packet, ClientboundChunkBatchFinished.id(State.Play)) {
+        return true
+    }
+    return is_marker(packet)
 }
 
 /// Whether `packet`, its ID then its fields, starts with the ID `id`, a VarInt.
