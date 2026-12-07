@@ -1593,8 +1593,10 @@ pub struct Mob {
     /// Where its patrol's going, `patrolTarget` (CAL-167).
     pub patrol_target: (i32, i32, i32)? = none
     /// The targets it's told the raiders near to take this tick, holding its ground, and whether
-    /// they're to be aggressive, `HoldGroundAttackGoal` (CAL-167), which its level tells them.
-    pub shouts: List<(i32, bool)> = List<(i32, bool)>()
+    /// they're to be aggressive, `HoldGroundAttackGoal` (CAL-167), which its level tells them;
+    /// each with where it was and its box as it shouted, before its travel, which the raiders
+    /// told are found about (CAL-1279).
+    pub shouts: List<(i32, bool, f64, f64, f64, Aabb)> = List<(i32, bool, f64, f64, f64, Aabb)>()
     // A witch's ticks left drinking, `usingTime` (CAL-159).
     using_time: i32 = 0
     pub wave: i32 = 0
@@ -1758,6 +1760,9 @@ pub struct Mob {
     /// (CAL-1252).
     pub unequips: i32 = 0
     pub alerted: i32? = none
+    /// Where it was as it took up the alert to give, `alerted`, before its travel: its level
+    /// centres the alert there, as `alertOthers` runs in its `serverAiStep` (CAL-1279).
+    pub alert_at: (f64, f64, f64) = (0.0, 0.0, 0.0)
     swing_ticks: i32 = 0
     swing_duration: i32 = -1
     attack_kind: i32 = 1
@@ -1894,6 +1899,9 @@ pub struct Mob {
     /// Whether its universal anger's reset is to be told the zombified piglins near it, which its
     /// level does as its tick's done, `ResetUniversalAngerTargetGoal(this, true)` (CAL-489).
     pub reset_others: bool = false
+    /// Where it was as its universal anger's reset started, before its travel, which the mobs
+    /// told are found about, as the goal's `start` runs in its `serverAiStep` (CAL-1279).
+    pub reset_at: (f64, f64, f64) = (0.0, 0.0, 0.0)
     /// The game rule `entity_drops`, which drops its leash's lead where it can't interact with its
     /// level, as its level says before it ticks (CAL-179).
     pub entity_drops: bool = true
@@ -8315,8 +8323,9 @@ impl Mob {
     /// equippable's slot, else the main hand, each slot once, `resolveSlot`, only one of it but in
     /// a hand, `EquipmentSlot.limit`, with that slot's chance from `chances` where it has one,
     /// `setDropChance`. A mob not yet ticked plays no sound as it's equipped, as `onEquipItem`
-    /// waits for its first tick.
-    pub fn equip_from_table<W: Wearing>(mut self, items: W, stacks: List<Tag?>, chances: List<f32?>) {
+    /// waits for its first tick, but a skeleton's weapon goal is looked at again as each is put
+    /// on, on hard where `hard`, `AbstractSkeleton.onEquipItem` (CAL-1279).
+    pub fn equip_from_table<W: Wearing>(mut self, items: W, stacks: List<Tag?>, chances: List<f32?>, hard: bool) {
         var used = List<usize>()
         for s in stacks {
             let stack = s else continue
@@ -8339,6 +8348,7 @@ impl Mob {
                 put = with_count(stack.copy(), 1) ?? stack.copy()
             }
             self.living.equipment[at] = some(put)
+            self.reassess_weapon(hard, 0)
             if at < chances.len() {
                 if let c = chances[at] {
                     self.set_drop_chance(at, c)
@@ -24218,8 +24228,10 @@ impl Mob {
                 answer = self.reset_anger_goal(mut last, call, players)
                 if call == GOAL_START and (self.species == ZOMBIFIED_PIGLIN or self.species == WOLF or self.species == BEE) {
                     // `ResetUniversalAngerTargetGoal(this, true)`'s alerting, which its level does
-                    // (CAL-200, CAL-489), a wolf's and a bee's too (CAL-714).
+                    // (CAL-200, CAL-489), a wolf's and a bee's too (CAL-714), about where it is
+                    // now (CAL-1279).
                     self.reset_others = true
+                    self.reset_at = (self.living.body.x, self.living.body.y, self.living.body.z)
                 }
                 self.put_goal(t, i, Goal.ResetAnger(last))
             },
@@ -24731,6 +24743,7 @@ impl Mob {
         let me = self.looker()
         if sees_player(m, f, blocks, mut self.sensing, me, p) {
             self.alerted = some(p.id)
+            self.alert_at = (self.living.body.x, self.living.body.y, self.living.body.z)
         }
         self.alert_in = 80 + self.living.body.random.next_int_below(41)
     }
@@ -26464,11 +26477,14 @@ impl Mob {
             return true
         }
         let id = self.checked_target(players) else return false
+        // Each shout about where it is and its box now, before its travel (CAL-1279).
+        let (x, y, z) = (self.living.body.x, self.living.body.y, self.living.body.z)
+        let b = self.living.body.bounding_box()
         if call == GOAL_START {
             self.navigation.stop()
-            self.shouts.push((id, false))
+            self.shouts.push((id, false, x, y, z, b))
         } else if call == GOAL_STOP {
-            self.shouts.push((id, true))
+            self.shouts.push((id, true, x, y, z, b))
             self.set_flag(AGGRESSIVE_FLAG, true)
         } else if call == GOAL_TICK {
             let p = self.followed(players, id) else return false
@@ -26886,6 +26902,7 @@ impl Mob {
                 }
                 if alerts {
                     self.alerted = id
+                    self.alert_at = (self.living.body.x, self.living.body.y, self.living.body.z)
                 }
             }
             g.targeting.unseen_ticks = 0
@@ -37299,7 +37316,9 @@ impl Mob {
     }
 
     // What it wears and holds of the mob `v` it's turned into, `keepEquipment`: each slot with
-    // something in it, at its chance to drop.
+    // something in it, at its chance to drop, `setItemSlot`, unheard on its first tick, a
+    // skeleton's weapon goal looked at again each time, on hard where `v`'s tick was, as a stray
+    // a skeleton froze into takes its bow (CAL-1279).
     fn kept_equipment(mut self, v: Mob) {
         var chances = JavaHashMap<String, Tag>()
         if self.kept.contains("drop_chances") {
@@ -37313,6 +37332,7 @@ impl Mob {
                 continue
             }
             self.living.equipment[slot] = v.living.equipment[slot].copy()
+            self.reassess_weapon(v.hard, 0)
             let chance = v.drop_chance(slot)
             if chance == 0.085f32 {
                 _ = chances.remove(names[slot].copy())
@@ -40211,16 +40231,23 @@ impl Mob {
         return none
     }
 
-    // `setItemSlot` of `stack` in the slot `slot`, and its `onEquipItem` (CAL-159): where it's
-    // another item, or has other components, its equippable's sound, `getEquipSound`, unless it's
-    // silent, its seed drawn from its random, at full volume and pitch, then `EQUIP`, or
-    // `UNEQUIP` where it's not equippable (CAL-275); it's never its first tick, as it picks up in its `aiStep`. Then
-    // a skeleton's weapon goal is looked at again, `reassessWeaponGoal`.
+    // `setItemSlot` of `stack` in the slot `slot`, and its `onEquipItem`, as it picks it up in its
+    // `aiStep`, never its first tick, on hard where its tick says so: `set_item_slot`.
     fn equip_in<W: Wearing>(mut self, items: W, slot: usize, stack: Tag, sounds: mut List<EntitySound>) {
-        let old = self.living.equipment[slot].copy()
-        self.living.equipment[slot] = some(stack.copy())
-        self.equip_heard(items, slot, old, some(stack.copy()), mut sounds)
         let hard = self.hard
+        self.set_item_slot(items, slot, some(stack.copy()), hard, mut sounds)
+    }
+
+    /// `setItemSlot` of `stack` in the slot `slot`, and its `onEquipItem` (CAL-159): where it's
+    /// another item, or has other components, its equippable's sound, `getEquipSound`, unless it's
+    /// silent, its seed drawn from its random, at full volume and pitch, then `EQUIP`, or
+    /// `UNEQUIP` where it's not equippable (CAL-275), `equip_heard`. Then, whatever it was, a
+    /// skeleton's weapon goal is looked at again, on hard where `hard`, `reassessWeaponGoal`,
+    /// which stops a bow drawn, `AbstractSkeleton.onEquipItem` (CAL-1279).
+    pub fn set_item_slot<W: Wearing>(mut self, items: W, slot: usize, stack: Tag?, hard: bool, sounds: mut List<EntitySound>) {
+        let old = self.living.equipment[slot].copy()
+        self.living.equipment[slot] = stack.copy()
+        self.equip_heard(items, slot, old, stack, mut sounds)
         self.reassess_weapon(hard, sounds.len())
     }
 
@@ -40432,12 +40459,11 @@ impl Mob {
     }
 
     /// `dispenseEquipment`'s putting `stack` in the slot `slot` (CAL-378): worn, `setItemSlot`,
-    /// heard as it's put on, `equip_heard`; and, a `Mob`'s, as a mannequin isn't (CAL-1087), its
-    /// drop kept, `setGuaranteedDrop`, and it kept, `setPersistenceRequired`.
-    pub fn wear_from_dispenser<W: Wearing>(mut self, items: W, slot: usize, stack: Tag, sounds: mut List<EntitySound>) {
-        let old = self.living.equipment[slot].copy()
-        self.living.equipment[slot] = some(stack.copy())
-        self.equip_heard(items, slot, old, some(stack.copy()), mut sounds)
+    /// heard as it's put on, a skeleton's weapon goal looked at again on hard where `hard`,
+    /// `set_item_slot` (CAL-1279); and, a `Mob`'s, as a mannequin isn't (CAL-1087), its drop
+    /// kept, `setGuaranteedDrop`, and it kept, `setPersistenceRequired`.
+    pub fn wear_from_dispenser<W: Wearing>(mut self, items: W, slot: usize, stack: Tag, hard: bool, sounds: mut List<EntitySound>) {
+        self.set_item_slot(items, slot, some(stack.copy()), hard, mut sounds)
         if self.species != MANNEQUIN {
             self.guarantee_drop(slot)
             self.persistence_required = true
