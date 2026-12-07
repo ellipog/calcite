@@ -49,6 +49,7 @@ import world.flowing.{liquid_of}
 import world.movement.{MovementStates, lit_campfire}
 import world.recipes.{Brewing, Cooking, brewing_of, cooking_of}
 import world.slots.{range_slots}
+import world.strict_stack.{template_created}
 import worldgen.access.{BlockAccess}
 import worldgen.interval.{Thrown}
 import worldgen.facts.{EMPTY_FLUID, FLOWING_LAVA, FLOWING_WATER, Facts}
@@ -701,6 +702,8 @@ struct Roll {
     enchanted_at: i32? = none
     misses: i32 = 0
     movement: MovementStates? = none
+    // What `ItemStackTemplate.create` warned of as it made a trade's result (CAL-1234).
+    warned: List<String> = List<String>()
 }
 
 impl Roll {
@@ -2343,7 +2346,8 @@ pub fn trade_sequence(loot: Loot, name: String) -> String? {
 /// writes it. None for a set that isn't there, which vanilla logs. A trade that needs what
 /// Calcite hasn't made yet makes no offer, and what it needs goes in `missing`.
 pub fn trade_offers<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, name: String, missing: mut List<String>) -> List<Tag> {
-    let (out, asks) = trade_asking(loot, f, level, mut random, params, name, mut missing)
+    var warned = List<String>()
+    let (out, asks) = trade_asking(loot, f, level, mut random, params, name, mut missing, mut warned)
     if not asks.is_empty() {
         missing.push(String("An exploration map traded where its level can't make one, findNearestMapStructure"))
     }
@@ -2351,8 +2355,9 @@ pub fn trade_offers<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f:
 }
 
 /// `trade_offers`, with the exploration maps its trades came to past those `params.explored`
-/// answers asked for, unmade, as `roll_asking` (CAL-167).
-pub fn trade_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, name: String, missing: mut List<String>) -> (List<Tag>, List<ExploreAsk>) {
+/// answers asked for, unmade, as `roll_asking` (CAL-167); and what `ItemStackTemplate.create`
+/// warned of, a result that isn't valid, in `warned` (CAL-1234).
+pub fn trade_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, name: String, missing: mut List<String>, warned: mut List<String>) -> (List<Tag>, List<ExploreAsk>) {
     var out = List<Tag>()
     let set = match loot.entry(TRADE_SETS, name) {
         some(Tag.Compound(m)) => m,
@@ -2399,15 +2404,20 @@ pub fn trade_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f:
     for m in roll.missing {
         missing.push(m.copy())
     }
+    for w in roll.warned {
+        warned.push(w.copy())
+    }
     return (out, roll.asks.copy())
 }
 
 // `VillagerTrade.getOffer` of the trade `id`: none where the merchant isn't what it must be;
-// what it gives made, and changed as its modifier says, none where that leaves nothing; the
+// what it gives made, `ItemStackTemplate.create`, nothing where that isn't valid, warned of in
+// `roll.warned` (CAL-1234), and changed as its modifier says, none where that leaves nothing; the
 // cost the item adds taken off it, `ADDITIONAL_TRADE_COST`, doubled where it has a stored
 // enchantment of those the trade names; then what it wants, its count with that cost added,
 // and what more it wants, each none below 1; and its uses, at least 1, its experience, at least
-// 0, and its discount, at least 0, in that order.
+// 0, and its discount, at least 0, in that order. An offer that gives nothing, `ItemStack.EMPTY`,
+// has no `sell`, which no client's sent nor save holds (CAL-1234).
 fn trade_offer<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, id: String) -> Tag? {
     let trade = match loot.entry(TRADES, id) {
         some(Tag.Compound(m)) => m,
@@ -2418,12 +2428,17 @@ fn trade_offer<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fact
             return none
         }
     }
-    let gives: Tag? = if trade.contains("gives") { some(trade["gives"].copy()) } else { none }
-    var result = Stack.from(gives) ?? Stack { id: String("minecraft:air"), count: 0, patch: JavaHashMap<String, Tag>() }
+    var made: Tag? = none
+    if trade.contains("gives") {
+        made = template_created(loot.items, trade["gives"].copy(), mut roll.warned)
+    }
+    let unmade = made == none
+    var result = Stack.from(made) ?? Stack { id: String("minecraft:air"), count: 0, patch: JavaHashMap<String, Tag>() }
     var extra = 0
     if trade.contains("given_item_modifier") {
         result = modify(loot, f, level, mut random, params, mut roll, result, trade["given_item_modifier"])
-        if result.empty() {
+        // What a modifier does to `ItemStack.EMPTY` leaves it empty (CAL-1234).
+        if unmade or result.empty() {
             return none
         }
     }
@@ -2451,13 +2466,14 @@ fn trade_offer<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fact
     let uses = if trade.contains("max_uses") { int_value(loot, f, level, mut random, params, mut roll, trade["max_uses"]) } else { 4 }
     let xp = if trade.contains("xp") { int_value(loot, f, level, mut random, params, mut roll, trade["xp"]) } else { 1 }
     let discount = if trade.contains("reputation_discount") { float_value(loot, f, level, mut random, params, mut roll, trade["reputation_discount"]) } else { 0.0f32 }
-    let sell = result.tag() else return none
     var o = JavaHashMap<String, Tag>()
     o.insert(String("buy"), buy)
     if let b = buy_b {
         o.insert(String("buyB"), b)
     }
-    o.insert(String("sell"), sell)
+    if let sell = result.tag() {
+        o.insert(String("sell"), sell)
+    }
     // What `MerchantOffer.CODEC` leaves out at its defaults: none used, 4 uses, experience
     // rewarded, no special price or demand, a multiplier of 0 and 1 experience.
     let max_uses = uses.max(1)

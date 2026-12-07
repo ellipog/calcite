@@ -5,6 +5,8 @@
 module world.implicit_components
 
 import nbt.tag.{Tag, merge_compound}
+import registry.components.{ItemCodecs}
+import world.strict_stack.{template_created}
 
 /// The types whose `block_entity_data` only an operator may set, `OP_ONLY_CUSTOM_DATA`.
 pub fn op_only(kind: String) -> bool {
@@ -16,7 +18,7 @@ pub fn op_only(kind: String) -> bool {
 /// operator's type, `op`: merged onto what it saves but its place and type, `TypedEntityData.loadInto`.
 /// Then what its kind reads, `applyImplicitComponents`: each component it asks for, there or not,
 /// counted as read; and the item's other components, but those it removes, its `components`.
-pub fn with_item_components(kind: String, saved: JavaHashMap<String, Tag>, components: JavaHashMap<String, Tag>, op: bool) -> JavaHashMap<String, Tag> {
+pub fn with_item_components(kind: String, saved: JavaHashMap<String, Tag>, components: JavaHashMap<String, Tag>, op: bool, items: Shared<ItemCodecs>?, warned: mut List<String>) -> JavaHashMap<String, Tag> {
     var out = saved.copy()
     if components.contains("minecraft:block_entity_data") {
         if let Tag.Compound(data) = components["minecraft:block_entity_data"] {
@@ -37,7 +39,7 @@ pub fn with_item_components(kind: String, saved: JavaHashMap<String, Tag>, compo
         // `BaseContainerBlockEntity`: its name, its lock and its items.
         named(mut out, components, mut read, "CustomName")
         set_or_drop(mut out, components, mut read, "minecraft:lock", "lock")
-        out.insert(String("Items"), Tag.List(container_items(components, size)))
+        out.insert(String("Items"), Tag.List(container_items(components, size, items, mut warned)))
         read.push(String("minecraft:container"))
         if randomizable(k.copy()) {
             // `RandomizableContainerBlockEntity`: its loot table and seed, where it has them.
@@ -66,13 +68,13 @@ pub fn with_item_components(kind: String, saved: JavaHashMap<String, Tag>, compo
         let bees = if components.contains("minecraft:bees") { components["minecraft:bees"].copy() } else { Tag.List(List<Tag>()) }
         out.insert(String("bees"), bees)
     } else if k == "minecraft:campfire" {
-        out.insert(String("Items"), Tag.List(container_items(components, 4)))
+        out.insert(String("Items"), Tag.List(container_items(components, 4, items, mut warned)))
         read.push(String("minecraft:container"))
     } else if k == "minecraft:chiseled_bookshelf" {
-        out.insert(String("Items"), Tag.List(container_items(components, 6)))
+        out.insert(String("Items"), Tag.List(container_items(components, 6, items, mut warned)))
         read.push(String("minecraft:container"))
     } else if k == "minecraft:shelf" {
-        out.insert(String("Items"), Tag.List(container_items(components, 3)))
+        out.insert(String("Items"), Tag.List(container_items(components, 3, items, mut warned)))
         read.push(String("minecraft:container"))
     } else if k == "minecraft:command_block" {
         named(mut out, components, mut read, "CustomName")
@@ -81,7 +83,7 @@ pub fn with_item_components(kind: String, saved: JavaHashMap<String, Tag>, compo
         // Its item, the first of the contents, `copyOne`.
         read.push(String("minecraft:container"))
         _ = out.remove("item")
-        for t in container_items(components, 1) {
+        for t in container_items(components, 1, items, mut warned) {
             if let Tag.Compound(m) = t {
                 var item = m.copy()
                 _ = item.remove("Slot")
@@ -142,13 +144,19 @@ fn set_or_drop(out: mut JavaHashMap<String, Tag>, components: JavaHashMap<String
 }
 
 // `ItemContainerContents.copyInto` a container of `size` slots, as it saves them, `Items`: each
-// of the item's `container` within it, by its slot.
-fn container_items(components: JavaHashMap<String, Tag>, size: i32) -> List<Tag> {
+// of the item's `container` within it, the last given each slot, in its slots' order, each made,
+// `ItemStackTemplate.create`, with `items`, so one that isn't valid is nothing, warned of in
+// `warned` (CAL-1234).
+fn container_items(components: JavaHashMap<String, Tag>, size: i32, items: Shared<ItemCodecs>?, warned: mut List<String>) -> List<Tag> {
     var out = List<Tag>()
     if not components.contains("minecraft:container") {
         return out
     }
     let Tag.List(entries) = components["minecraft:container"] else return out
+    var by_slot = List<Tag?>()
+    for _ in 0..size.max(0) {
+        by_slot.push(none)
+    }
     for e in entries {
         let Tag.Compound(m) = e else continue
         let slot = match if m.contains("slot") { m["slot"].copy() } else { Tag.End } {
@@ -158,9 +166,18 @@ fn container_items(components: JavaHashMap<String, Tag>, size: i32) -> List<Tag>
         if slot < 0 or slot >= size or not m.contains("item") {
             continue
         }
-        let Tag.Compound(item) = m["item"] else continue
+        let Tag.Compound(_) = m["item"] else continue
+        by_slot[usize.wrap(slot)] = some(m["item"].copy())
+    }
+    for i in 0..by_slot.len() {
+        let given = by_slot[i].copy() else continue
+        var made: Tag? = some(given.copy())
+        if let codecs = items {
+            made = template_created(codecs.value, given, mut warned)
+        }
+        let Tag.Compound(item) = made ?? Tag.End else continue
         var saved = item.copy()
-        saved.insert(String("Slot"), Tag.Byte(i8.wrap(slot)))
+        saved.insert(String("Slot"), Tag.Byte(i8.wrap(i)))
         out.push(Tag.Compound(saved))
     }
     return out

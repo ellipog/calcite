@@ -11,7 +11,7 @@ import auth.profile.{GameProfile, is_valid_name}
 import auth.services.{Asked, JoinCheck, KeySet, Looked, Services, named_answer, profile_answer}
 import auth.session.{Joined, server_hash}
 import auth.velocity.{channel, request, read}
-import chat.component.{Argument, ClickEvent, Component, Contents, DataSource as TextSource, HoverEvent, NbtText, ObjectInfo, ObjectText, Score as ScoreText, Style, TextColor, Translation, java_string}
+import chat.component.{Argument, ClickEvent, Component, Contents, DataSource as TextSource, HoverEvent, NbtText, ObjectInfo, ObjectText, Score as ScoreText, Style, TextColor, Translation, java_string, template_string}
 import command.coordinates.{Coordinates, block_pos}
 import command.dispatcher.{BlockInput, BlockNames, BlockTag, BlockTest, Builder, Holder, ItemInput, Known, Message, ResourceNames, Suggestion, Suggestions, Tree, Value as ArgValue, Context as ParseContext, create, entity_type_names, entity_types, parse_from, suggest_entities, suggest_node, suggestion_context}
 import command.item_test.{ItemTest}
@@ -25423,13 +25423,24 @@ impl Network {
             Shown.Emptied(((x, y, z), stacks)) => {
                 // What a destroyed item's stack held, `onContainerDestroyed` (CAL-172): each an
                 // item where it was, `new ItemEntity(level, x, y, z, stack)`, no pickup delay set.
+                // Each is made, `ItemStackTemplate.create`, so one that isn't valid is warned of
+                // and empty, an item added that goes as it first ticks (CAL-1234).
                 self.send_level_events(d)
                 self.put_entities(d, es)
                 for stack in stacks {
+                    var held_stack = stack.copy()
+                    var why: String? = none
+                    if let items = self.items {
+                        why = strict_error(items, stack.copy())
+                    }
+                    if let w = why {
+                        self.logs.push(Entry.warn("Can't create item stack with properties {template_string(stack.copy())}, error: {w}"))
+                        held_stack = Tag.Compound(JavaHashMap<String, Tag>())
+                    }
                     self.entity_ids += 1
                     let made = self.entity_ids
                     let seed = self.entity_seed(made)
-                    self.add_item(d, ItemEntity.new(made, seed, x, y, z, stack.copy()), none)
+                    self.add_item(d, ItemEntity.new(made, seed, x, y, z, held_stack), none)
                 }
                 return self.take_entities(d)
             },
@@ -43531,10 +43542,31 @@ impl Network {
     // (CAL-607).
     fn mob_takes_components(mut self, d: usize, mob: mut Mob, lf: LivingFacts, components: JavaHashMap<String, Tag>) {
         mob.take_item_components(components)
-        let implicit = mob.implicit_tag(components)
+        let implicit = mob.implicit_tag(self.sulfur_content_made(components))
         if not implicit.is_empty() {
             self.mob_load_into(d, mut mob, lf, implicit, false)
         }
+    }
+
+    // `components` with the block a sulfur cube's `sulfur_cube_content` gives it made,
+    // `setSulfurCubeContent`'s `ItemStackTemplate.create`: one that isn't valid warned of and
+    // nothing, an empty template, which it wears as nothing, still sure to drop (CAL-1234).
+    fn sulfur_content_made(mut self, components: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+        var out = components.copy()
+        if not components.contains("minecraft:sulfur_cube_content") {
+            return out
+        }
+        let given = components["minecraft:sulfur_cube_content"].copy()
+        let Tag.Compound(_) = given else return out
+        var why: String? = none
+        if let c = self.items {
+            why = strict_error(c, whole_stack(given.copy()))
+        }
+        if let w = why {
+            self.logs.push(Entry.warn("Can't create item stack with properties {template_string(given)}, error: {w}"))
+            out.insert(String("minecraft:sulfur_cube_content"), Tag.Compound(JavaHashMap<String, Tag>()))
+        }
+        return out
     }
 
     // `TypedEntityData.loadInto` of `data` on the mob `mob` (CAL-495, CAL-513): it saved without
@@ -45292,13 +45324,26 @@ impl Network {
         let spread = self.mob_value(d, s.shooter, s.weapon.copy(), "minecraft:projectile_spread", 0.0f32).max(0.0f32)
         let step = if count == 1 { 0.0f32 } else { 2.0f32 * spread / f32.nearest(count - 1) }
         let offset = f32.nearest((count - 1) % 2) * step / 2.0f32
+        // Each made, `itemCopies`' `ItemStackTemplate.create`: one that isn't valid is warned of
+        // and nothing, which isn't shot (CAL-1234).
+        var valid = List<bool>()
+        for kept in s.projectiles {
+            var why: String? = none
+            if let c = self.items {
+                why = strict_error(c, whole_stack(kept.copy()))
+            }
+            if let w = why {
+                self.logs.push(Entry.warn("Can't create item stack with properties {template_string(kept.copy())}, error: {w}"))
+            }
+            valid.push(why == none)
+        }
         var direction = 1.0f32
         var index = 0
         var weapon = s.weapon.copy()
         for p in s.projectiles {
             let i = index
             index += 1
-            if count_of(p.copy()) <= 0 or held_name(some(p.copy())) == "minecraft:air" {
+            if count_of(p.copy()) <= 0 or held_name(some(p.copy())) == "minecraft:air" or not valid[usize.wrap(i)] {
                 continue
             }
             let angle = offset + direction * f32.nearest((i + 1) / 2) * step
@@ -89795,6 +89840,20 @@ impl Network {
         if weighed == none {
             return
         }
+        // `asMutable` makes each it holds, in order, `ItemStackTemplate.create`: each that isn't
+        // valid warned of and nothing (CAL-1234). Where one that isn't stays in it, vanilla's
+        // `toImmutable` throws, `fromNonEmptyStack`, which crashes its server; Calcite keeps it.
+        var unmade = List<bool>()
+        for it in items {
+            var why: String? = none
+            if let c = self.items {
+                why = strict_error(c, whole_stack(it.copy()))
+            }
+            if let w = why {
+                self.logs.push(Entry.warn("Can't create item stack with properties {template_string(it.copy())}, error: {w}"))
+            }
+            unmade.push(why != none)
+        }
         let hand = used_hand(con)
         let slot = if hand == 0 { usize.wrap(36 + con.player.selected) } else { 45usize }
         let pick = con.player.inventory.bundle_pick(slot)
@@ -89814,7 +89873,10 @@ impl Network {
         let left_in = if rest.is_empty() { without_component(held.copy(), "minecraft:bundle_contents") } else { with_component(held.copy(), "minecraft:bundle_contents", Tag.List(rest)) }
         set_held(mut con, hand, some(left_in.copy()))
         con.player.use_item = some(left_in)
-        self.drop_item(mut con, whole_stack(items[at].copy()), true, false)
+        // What it takes out, nothing where it wasn't valid, which `drop` doesn't throw (CAL-1234).
+        if not unmade[at] {
+            self.drop_item(mut con, whole_stack(items[at].copy()), true, false)
+        }
         var after = self.levels[d].lend_level_random()
         let drop_pitch = 0.8f32 + after.next_float() * 0.4f32
         self.levels[d].give_back_level_random(after)
@@ -90732,6 +90794,19 @@ impl Network {
             rocket = rocket or stack_item(some(p.copy())) == "minecraft:firework_rocket"
         }
         let power = if rocket { 1.6f32 } else { 3.15f32 }
+        // Each made, `itemCopies`' `ItemStackTemplate.create`: one that isn't valid is warned of
+        // and nothing, which isn't shot (CAL-1234).
+        var valid = List<bool>()
+        for kept in charged {
+            var why: String? = none
+            if let c = self.items {
+                why = strict_error(c, whole_stack(kept.copy()))
+            }
+            if let w = why {
+                self.logs.push(Entry.warn("Can't create item stack with properties {template_string(kept.copy())}, error: {w}"))
+            }
+            valid.push(why == none)
+        }
         let start = held_in(con, hand) else return
         let count = i32.wrap(charged.len())
         let spread = self.player_value(mut con, start.copy(), "minecraft:projectile_spread", 0.0f32).max(0.0f32)
@@ -90744,7 +90819,7 @@ impl Network {
             let i = index
             index += 1
             let p = whole_stack(kept)
-            if count_of(p.copy()) <= 0 {
+            if count_of(p.copy()) <= 0 or not valid[usize.wrap(i)] {
                 continue
             }
             let angle = offset + direction * f32.nearest((i + 1) / 2) * step
@@ -91322,7 +91397,7 @@ impl Network {
                     // A bucket's `entity_data` loaded into it after its components, of its own
                     // type, as its type's isn't for operators only, with no one using it,
                     // `appendCustomEntityStackConfig`; then its `bucket_entity_data` (CAL-1069).
-                    mob.take_bucket_components(components)
+                    mob.take_bucket_components(self.sulfur_content_made(components))
                     var bucket_data: JavaHashMap<String, Tag>? = none
                     if components.contains("minecraft:entity_data") {
                         if let Tag.Compound(given) = components["minecraft:entity_data"] {
@@ -95254,6 +95329,8 @@ impl Network {
     // `left` (D579, CAL-650): where fewer of it are left than were and they've not infinite
     // materials, its use remainder, left in their hand where none of it is, else given them,
     // `handleExtraItemsCreatedOnUse`, or dropped where it doesn't fit. What's in their hand then.
+    // A remainder that isn't valid is nothing, `ItemStackTemplate.create`, warned of, which
+    // leaves their hand empty where none of it is and gives them nothing more (CAL-1234).
     fn use_remainder_into(mut self, con: mut Connection, before: Tag, left: own Tag?) -> Tag? {
         if con.player.abilities.instabuild {
             return left
@@ -95264,6 +95341,14 @@ impl Network {
         }
         let r = self.stack_component(before, String("minecraft:use_remainder")) else return left
         let made = template_stack(r) else return left
+        var why: String? = none
+        if let items = self.items {
+            why = strict_error(items, made.copy())
+        }
+        if let w = why {
+            self.logs.push(Entry.warn("Can't create item stack with properties {template_string(made)}, error: {w}"))
+            return left
+        }
         if left == none {
             return some(made)
         }

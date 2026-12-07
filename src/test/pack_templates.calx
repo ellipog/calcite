@@ -1,0 +1,107 @@
+/// Checks what CAL-1234 makes strictly outside recipes, as `ItemStackTemplate.create` makes a
+/// stack: a trade whose result isn't valid makes an offer of `ItemStack.EMPTY`, with no `sell`,
+/// warned of, or, through a modifier, no offer; offers with one can't be written to a client,
+/// `ItemStack.STREAM_CODEC`, nor saved, `MerchantOffers.CODEC`; and a container's contents placed
+/// from an item, `ItemContainerContents.copyInto`, each made in its slots' order, the last given
+/// each slot, one that isn't valid nothing, warned of. The registries are the vanilla data pack's
+/// in the server jar at oracle/jars/, so it's run from the repository's root.
+module test.pack_templates
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import protocol.wire.{Writer}
+import random.legacy.{LegacyRandom}
+import registry.registries.{Registries}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import rig.registries.{load_vanilla}
+import server.level.{Level}
+import world.chunk.{BlockStates}
+import world.implicit_components.{with_item_components}
+import world.loot.{Loot, LootParams, trade_asking}
+import world.mob.{offers_written}
+import worldgen.facts.{Facts}
+
+fn check(got: String, want: String, what: str) {
+    if got != want {
+        panic("{what}:\n got {got}\nwant {want}")
+    }
+}
+
+fn tag(text: str) -> Tag {
+    return parse(String(text))!
+}
+
+// The warning vanilla logs for the template of `item` with `rest`, its count and components.
+fn warning(item: str, rest: str, error: str) -> String {
+    return "Can't create item stack with properties ItemStackTemplate[item=Reference\{ResourceKey[minecraft:item / {item}]={item}\}, {rest}], error: {error}"
+}
+
+// `r` with the entry `rig:{path}` added to its reloadable registry `kind`, `value` as it's held.
+fn add_entry(r: mut Registries, kind: str, path: str, value: str) {
+    let at = r.find_reloadable(String(kind)) ?? panic("no {kind} registry")
+    r.reloadable[at].add(Identifier { namespace: String("rig"), path: String(path) }, none)
+    var bytes = List<u8>()
+    tag(value).write_any(mut bytes)!
+    r.reloadable[at].contents.push(bytes)
+}
+
+pub fn main() {
+    let loaded = load_vanilla()!
+    var r = loaded.registries.copy()
+    add_entry(mut r, "villager_trade", "swords", "\{gives:\{id:\"minecraft:diamond_sword\",count:2\},wants:\{id:\"minecraft:emerald\"\}\}")
+    add_entry(mut r, "villager_trade", "stone", "\{gives:\{id:\"minecraft:stone\",count:65\},given_item_modifier:\{type:\"minecraft:set_count\",count:1\},wants:\{id:\"minecraft:emerald\"\}\}")
+    add_entry(mut r, "villager_trade", "arrows", "\{gives:\{id:\"minecraft:arrow\",count:16\},wants:\{id:\"minecraft:emerald\"\}\}")
+    add_entry(mut r, "trade_set", "swords", "\{amount:1,trades:[\"rig:swords\"]\}")
+    add_entry(mut r, "trade_set", "stone", "\{amount:2,trades:[\"rig:stone\",\"rig:arrows\"]\}")
+    let blocks = r.find_builtin(String("block")) ?? panic("no blocks")
+    let fluids = r.find_builtin(String("fluid")) ?? panic("no fluids")
+    let f = match Facts.new(r.builtin[blocks].copy(), r.builtin[fluids].copy(), BlockStates.new([1], [1], 1)) {
+        ok(made) => made,
+        err(e) => panic("the block facts: {e}"),
+    }
+    let loot = Loot.new(Shared(r.copy()))
+    var level = Level.new(10, 10)
+    level.loot = some(Shared(loot.copy()))
+    traded(f, level, loot, r)
+    placed(loot)
+    println("ok")
+}
+
+// A set of 2 swords, which can't stack, makes an offer of nothing, warned of; such offers aren't
+// written to a client nor saved. A set of 65 stone made 1 by a modifier and of arrows: the stone,
+// nothing first, gives no offer, warned of, and its set draws its arrows instead.
+fn traded(f: Facts, level: Level, loot: Loot, r: Registries) {
+    var random = LegacyRandom.new(1)
+    var missing = List<String>()
+    var warned = List<String>()
+    let (offers, _) = trade_asking(loot, f, level, mut random, LootParams(), String("rig:swords"), mut missing, mut warned)
+    check("{offers.len()} {offers[0].to_snbt()}", String("1 \{buy:\{count:1,id:\"minecraft:emerald\"\}\}"), "an offer of nothing")
+    check(warned.join(" | "), warning("minecraft:diamond_sword", "count=2, components=\{\}", "Item stack with stack size of 2 was larger than maximum: 1"), "the swords warned of")
+    var held = JavaHashMap<String, Tag>()
+    held.insert(String("Recipes"), Tag.List(offers.copy()))
+    check("{offers_written(Tag.Compound(held))}", String("false"), "offers of nothing saved")
+    var w = Writer.new()
+    Streams.new().write_offers(offers, r, mut w)
+    check("{w.problem() ?? String("written")}", String("Empty ItemStack not allowed"), "offers of nothing written")
+
+    warned.clear()
+    let (stone, _) = trade_asking(loot, f, level, mut random, LootParams(), String("rig:stone"), mut missing, mut warned)
+    check("{stone.len()} {stone[0].to_snbt()}", String("1 \{buy:\{count:1,id:\"minecraft:emerald\"\},sell:\{count:16,id:\"minecraft:arrow\"\}\}"), "the arrows offered")
+    check(warned.join(" | "), warning("minecraft:stone", "count=65, components=\{\}", "Item stack with stack size of 65 was larger than maximum: 64"), "the stone warned of")
+    var fine = JavaHashMap<String, Tag>()
+    fine.insert(String("Recipes"), Tag.List(stone.copy()))
+    check("{offers_written(Tag.Compound(fine))}", String("true"), "the arrows saved")
+    check("{missing.len()} {missing.join(" | ")}", String("0 "), "nothing missing")
+}
+
+// A chest placed from an item whose contents give slot 1 twice, 65 stone then 3 dirt, and slot 0
+// 2 swords: slot 0 nothing, warned of, then slot 1 the dirt, the stone given before it never made.
+fn placed(loot: Loot) {
+    var components = JavaHashMap<String, Tag>()
+    components.insert(String("minecraft:container"), tag("[\{slot:1,item:\{id:\"minecraft:stone\",count:65\}\},\{slot:1,item:\{id:\"minecraft:dirt\",count:3\}\},\{slot:0,item:\{id:\"minecraft:diamond_sword\",count:2\}\}]"))
+    var warned = List<String>()
+    let out = with_item_components(String("minecraft:chest"), JavaHashMap<String, Tag>(), components, false, some(Shared(loot.items.copy())), mut warned)
+    check(out["Items"].to_snbt(), String("[\{Slot:1b,count:3,id:\"minecraft:dirt\"\}]"), "the chest's items")
+    check(warned.join(" | "), warning("minecraft:diamond_sword", "count=2, components=\{\}", "Item stack with stack size of 2 was larger than maximum: 1"), "the swords warned of")
+}
