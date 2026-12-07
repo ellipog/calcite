@@ -137,6 +137,17 @@ fn last(lines: List<String>, n: usize) -> String {
     return lines[from..].join("\n")
 }
 
+/// How many bots the swarm's report says it started and how many joined, with every chunk of
+/// their view (CAL-1347); none joined of none where it doesn't say.
+fn joined_of(report: String) -> (i64, i64) {
+    var pattern = match Regex.new(#""bots":(\d+),"joined":(\d+)"#) {
+        ok(r) => r,
+        err(e) => die("lockstep: {e}"),
+    }
+    let found = pattern.captures(report) else return (0, 0)
+    return (i64.parse(found.get(1) ?? "0") ?? 0, i64.parse(found.get(2) ?? "0") ?? 0)
+}
+
 /// Keeps a line of the server's, so a failure can show the last of them.
 fn keep(lines: mut List<String>, line: own String) {
     lines.push(line)
@@ -184,8 +195,8 @@ fn read_to_end(server: Child, lines: mut List<String>) -> bool {
 }
 
 /// Runs the server with the bots on it, seeing `view` chunks, and gives the input log it
-/// recorded and the bots' report.
-fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64, view: i64, port: i64, ci_role: bool) -> (String, String) {
+/// recorded, the bots' report and the last of the server's lines (CAL-1347).
+fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64, view: i64, port: i64, ci_role: bool) -> (String, String, List<String>) {
     var lines: List<String> = []
     var srv_cmd = Command.new(server).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout)
     if ci_role {
@@ -257,7 +268,7 @@ fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64,
     if report.is_empty() {
         die("lockstep: the bots said nothing")
     }
-    return (logs[logs.len() - 1].copy(), report[report.len() - 1].copy())
+    return (logs[logs.len() - 1].copy(), report[report.len() - 1].copy(), lines)
 }
 
 /// Plays the input log back, and gives whether it went as recorded, and its last lines: 6, or 60
@@ -357,15 +368,25 @@ pub fn main() {
 /// Records session number `session` in the world, carrying on from those before, and replays it,
 /// failing unless it goes as recorded. Each sees 2 chunks further than the one before, so it
 /// finishes the chunks that one left part-way at the edge of what it saw, as the bots seldom
-/// walk far before they're moved back for moving too quickly.
+/// walk far before they're moved back for moving too quickly. A session some of whose bots didn't
+/// join, having every chunk of their view, checks too little, so it fails before it's replayed,
+/// with the bots' report and the last of the server's lines (CAL-1347).
 fn check(server: String, swarm: String, world: String, args: Args, session: i64, ci_role: bool) {
     let view = VIEW + 2 * (session - 1)
     // A port of its own each session, which its replay listens on too (CAL-1235).
     let port = free_port()
     settings(world.copy(), args.workers, view, port)
     var began = unsafe { Instant.now() }
-    let (log, bots) = record(server.copy(), swarm, world.copy(), args.bots, args.seconds, view, port, ci_role)
+    let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args.bots, args.seconds, view, port, ci_role)
     let recorded = unsafe { Instant.now() }.secs_since(began)
+    let (started, joined) = joined_of(bots)
+    if joined < started {
+        let size = match metadata(log.copy()) {
+            ok(m) => f64.nearest(m.size) / 1048576.0,
+            err(_) => 0.0,
+        }
+        die("lockstep: session {session}: {joined} of {started} bots joined in {recorded:.0} s, recording {size:.1} MiB, so it checks too little:\nbots: {bots}\nthe server's last lines:\n{last(server_lines, 40)}")
+    }
     began = unsafe { Instant.now() }
     let (same, tail) = replay(server, world, log.copy(), ci_role)
     let replayed = unsafe { Instant.now() }.secs_since(began)
