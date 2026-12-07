@@ -542,12 +542,15 @@ pub enum ChunkPacket {
 
 // A chunk's packet kept for players still to be sent it: its ID and fields until it's
 // compressed, and its frame's body once it is, with the threshold it's compressed with. Its
-// version tells it from a packet kept for the chunk before, whose body may come back late.
+// version tells it from a packet kept for the chunk before, whose body may come back late. What
+// it sends of the chunk's block entities, written out, `entities`, tells whether it's still the
+// packet the chunk would make (CAL-1350).
 struct Kept {
     packet: List<u8>?
     body: List<u8>?
     threshold: i32
     version: u64
+    entities: List<u8>
 }
 
 impl Kept {
@@ -7847,15 +7850,22 @@ impl Level {
     /// The chunk at `pos` as it's sent, `ClientboundLevelChunkWithLightPacket`'s ID and fields:
     /// as it was saved, or flat, with the light light gave for it. A flat chunk whose neighbours
     /// are flat is the flat world's body. A far chunk read for a player has its light as it was
-    /// saved, and goes once it's sent. Block entities aren't sent yet.
+    /// saved, and goes once it's sent. Each block entity in it is sent with its update tag,
+    /// `BlockEntityInfo.create`.
     ///
     /// A holder's chunk sent with light's light is kept if `keep`, as another player is still to
     /// be sent it, and is what's sent until it changes; one kept is taken if not `keep`, and its
-    /// light isn't wanted any more. Once it's compressed, what's sent is its frame's body.
+    /// light isn't wanted any more. Once it's compressed, what's sent is its frame's body. One
+    /// kept whose block entities send other than they do now is made again, as vanilla's
+    /// `PlayerChunkSender.sendChunk` makes each player's packet as it sends it: a sign edited,
+    /// or a campfire's items changed, between two players' sends (CAL-1350).
     pub fn packet(mut self, pos: ChunkPos, flat: FlatWorld, keep: bool) -> ChunkPacket {
         let k = pos.pack()
         if self.block_entity_ids.is_empty() {
             self.block_entity_ids = block_entity_ids()
+        }
+        if self.packets.contains(k) and self.packets[k].entities != infos_bytes(self.sent_infos(k)) {
+            _ = self.packets.remove(k)
         }
         if self.packets.contains(k) {
             if keep {
@@ -7868,19 +7878,21 @@ impl Level {
         }
         if self.columns.slots.contains(k) {
             var made: List<u8>? = none
+            var entities = List<u8>()
             if self.opened {
                 let light = self.light_for(k, keep)
                 // A chunk sent ticks, so `postProcessGeneration` promoted what waited in it, though
                 // its light may have kept its post-processing waiting here (CAL-913).
                 self.promote_all_waiting(k)
-                let entities = self.columns.block_entities_of(k)
+                let infos = self.sent_infos(k)
+                if keep {
+                    entities = infos_bytes(infos.copy())
+                }
                 if self.columns.live.contains(k) {
-                    let infos = self.infos(entities, self.columns.live[k])
                     made = some(chunk_packet(pos, self.columns.live[k], light, infos))
                 } else {
                     match self.columns.slots[k] {
                         Body.Saved(s) => {
-                            let infos = self.infos(entities, s.chunk.value)
                             made = some(chunk_packet(pos, s.chunk.value, light, infos))
                         },
                         Body.Flat => {
@@ -7897,7 +7909,7 @@ impl Level {
             if let p = made {
                 if keep {
                     self.versions += 1
-                    self.packets.insert(k, Kept { packet: some(p.copy()), body: none, threshold: -1, version: self.versions })
+                    self.packets.insert(k, Kept { packet: some(p.copy()), body: none, threshold: -1, version: self.versions, entities: entities })
                     return ChunkPacket.Shared { packet: p, key: k, version: self.versions }
                 }
                 self.release(k)
@@ -7921,6 +7933,21 @@ impl Level {
             }
         }
         return ChunkPacket.Plain(flat.chunk_packet(pos.x, pos.z))
+    }
+
+    // What the held chunk at `k`'s packet sends of its block entities as they are now: none for a
+    // flat one, or one not here yet (CAL-1350).
+    fn sent_infos(self, k: i64) -> List<BlockEntityInfo> {
+        if self.columns.live.contains(k) {
+            return self.infos(self.columns.block_entities_of(k), self.columns.live[k])
+        }
+        if not self.columns.slots.contains(k) {
+            return List<BlockEntityInfo>()
+        }
+        return match self.columns.slots[k] {
+            Body.Saved(s) => self.infos(self.columns.block_entities_of(k), s.chunk.value),
+            _ => List<BlockEntityInfo>(),
+        }
     }
 
     // What a chunk's packet sends of the block entities in its map, `map`, with `chunk`'s blocks
@@ -16836,6 +16863,16 @@ fn body(loaded: own Loaded) -> Body {
 /// of `z` from bit 20, and 20 of `y` (D321).
 pub fn section_key(x: i32, y: i32, z: i32) -> i64 {
     return ((i64(x) & 4194303) << 42) | (i64(y) & 1048575) | ((i64(z) & 4194303) << 20)
+}
+
+// The block entities a chunk's packet sends, `infos`, written out as it writes them, to tell
+// whether a packet kept is what the chunk sends now (CAL-1350).
+fn infos_bytes(infos: own List<BlockEntityInfo>) -> List<u8> {
+    var w = Writer.new()
+    for info in infos {
+        info.write(mut w)
+    }
+    return w.into_bytes()
 }
 
 fn chunk_packet(pos: ChunkPos, chunk: Chunk, light: own LightData, block_entities: own List<BlockEntityInfo>) -> List<u8> {
