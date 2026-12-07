@@ -35,6 +35,10 @@ export default function config(phase: string): NextConfig {
 				},
 			];
 		},
+		// The roadmap page is gone; links to it land on the home page.
+		async redirects() {
+			return [{ source: '/roadmap', destination: '/', permanent: true }];
+		},
 		// site/ is its own project inside the calcite repo; don't look further up for a lockfile
 		turbopack: { root: __dirname },
 	};

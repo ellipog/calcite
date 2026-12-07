@@ -3,16 +3,17 @@ import { JsonLd, SOFTWARE, STUDIO, WEBSITE } from '@/lib/ld';
 import { meta } from '@/lib/meta';
 import Link from 'next/link';
 import { Flyover } from '@/components/flyover';
+import type { ReactNode } from 'react';
 import { GenSteps } from '@/components/site/gen-steps';
 import { TickBand } from '@/components/site/tick-band';
-import { Band, Kicker, PhaseStrip, SectionHead, Stats } from '@/components/site/parts';
+import { Band, Kicker, SectionHead, Stats, type Stat } from '@/components/site/parts';
 import { buttonClass, ButtonLink } from '@/components/ui/button';
 import { Disclosure, Tag } from '@/components/ui/feedback';
 import { CodeBlock } from '@/components/ui/overlay';
 import { Tabs } from '@/components/ui/tabs';
 import { cn } from '@/lib/cn';
 import { DATA } from '@/lib/data';
-import { differences, phases, probeCases, samples, type Phase } from '@/lib/repo';
+import { differences, phases, probeCases, samples, scenarios, uptime, type Phase } from '@/lib/repo';
 import { SITE } from '@/lib/site';
 
 export const metadata: Metadata = meta({ description: SITE.description, path: '/' });
@@ -44,13 +45,13 @@ function excerpt() {
 }
 
 // What a server does, each with the phase of the plan that builds it. Until that phase has passed
-// its gate, the item says so; once every phase has, the tags are gone.
+// its gate, the item says it's in progress or not built yet; once every phase has, the tags are gone.
 const FEATURES: { title: string; text: string; phase: number }[] = [
 	{ title: 'Every core', text: 'The world is split into regions that tick in parallel, in lockstep. A busy server uses the whole machine, and gets the same result on one thread as on 32.', phase: 5 },
-	{ title: 'Plugins', text: 'Plugins in Calx run natively, at full speed. Plugins in any language that builds to WASM run in a sandbox. Both use the same API.', phase: 7 },
-	{ title: 'The same files', text: 'server.properties, the operators, the whitelist and the ban lists are read where vanilla keeps them, so moving a server over is starting a different program in the same folder.', phase: 4 },
-	{ title: 'Worlds and data packs', text: 'Worlds are saved in vanilla’s format, so an existing one moves to Calcite and back. Data packs such as Terralith generate as they do on vanilla.', phase: 5 },
-	{ title: 'Logins and proxies', text: 'Online and offline mode, signed chat, and Velocity’s modern forwarding.', phase: 4 },
+	{ title: 'Survival as vanilla plays it', text: 'Mobs and their AI, breeding and spawning, redstone, fluids, combat, crafting, enchanting, brewing, trading, raids, the Ender Dragon and the Wither.', phase: 6 },
+	{ title: 'The same files', text: 'Vanilla’s server.properties, ops, whitelist and ban lists, where vanilla keeps them, and vanilla’s commands. Moving a server over is starting a different program in the same folder.', phase: 4 },
+	{ title: 'Worlds and data packs', text: 'Worlds are saved in vanilla’s format and move both ways. Packs such as Terralith generate as on vanilla, and their functions, loot tables and recipes work, with /reload.', phase: 5 },
+	{ title: 'Logins and proxies', text: 'Online and offline mode, signed chat checked as vanilla checks it, and Velocity’s modern forwarding.', phase: 4 },
 	{ title: 'Pregeneration', text: 'The pregen command is built in and takes Chunky’s subcommands. A task carries on after a restart, and steps aside while players are loading in.', phase: 5 },
 	{ title: 'The console', text: 'A live dashboard on a terminal, and vanilla’s exact log lines in a file or a pipe, so hosting panels read it as they read vanilla.', phase: 4 },
 	{ title: 'Recording and replay', text: 'A server can record everything it’s sent and replay it later, tick for tick, so a bug a player hit can be seen again and its fix checked.', phase: 5 },
@@ -63,7 +64,7 @@ const cell = (i: number) => cn('rule-b py-7', i % 2 === 1 ? 'md:max-xl:rule-l md
 function Pending({ phase, plan }: { phase: number; plan: Phase[] }) {
 	const p = plan.find((x) => x.n === phase);
 	if (!p || p.state === 'done') return null;
-	return <Tag status={p.state === 'now' ? 'running' : 'planned'}>{p.state === 'now' ? `phase ${p.n}, in progress` : `phase ${p.n}`}</Tag>;
+	return <Tag status={p.state === 'now' ? 'running' : 'planned'}>{p.state === 'now' ? 'in progress' : 'not built yet'}</Tag>;
 }
 
 // The steps of generation the strip by "Vanilla parity" shows, each with the rig's cases for it.
@@ -77,10 +78,10 @@ const GEN = () => [
 	{ name: 'light', cases: probeCases('light') },
 ];
 
-const Points = ({ items, className }: { items: string[]; className?: string }) => (
+const Points = ({ items, className }: { items: ReactNode[]; className?: string }) => (
 	<ul className={cn('grid gap-3 text-[17px] leading-normal', className)}>
-		{items.map((t) => (
-			<li key={t} className="relative pl-7">
+		{items.map((t, i) => (
+			<li key={i} className="relative pl-7">
 				<span aria-hidden className="absolute top-[0.55em] left-0 size-[6px] bg-ink" />
 				{t}
 			</li>
@@ -88,12 +89,50 @@ const Points = ({ items, className }: { items: string[]; className?: string }) =
 	</ul>
 );
 
+const Code = ({ children }: { children: ReactNode }) => <code className="font-mono text-[0.9em]">{children}</code>;
+
+// Seconds as the doc gives them, without a trailing zero.
+const sec = (v: number) => `${v.toLocaleString('en-US', { maximumFractionDigits: 2 })} s`;
+
+// Hot restarts and crashes, from docs/hosting.md's own measurements: what players go through, in
+// four numbers, with vanilla's saving beside the crash's.
+function Uptime() {
+	const U = uptime(), C = U.crash;
+	const panic = C.ways.find((w) => /^Panic on the server thread/.test(w.name)) ?? C.ways[0];
+	const items: Stat[] = [
+		{ label: 'Hot restart', value: `${U.restart.gap} ms`, note: 'the longest pause a player saw, and nobody disconnects' },
+		{ label: 'Back after a crash', value: sec(panic.back[0]), note: `in play again, over ${C.runs} crashes; ${sec(panic.back[1])} at worst` },
+		{ label: 'Most play lost', value: sec(C.rolled), note: `in any crash; ${sec(C.offRolled)} saving as vanilla does` },
+	];
+	if (C.noneLost) items.push({ label: 'Items lost or duplicated', value: '0', note: `${C.offDuplicated} duplicated saving as vanilla does` });
+	return (
+		<Band id="more">
+			<SectionHead
+				split
+				title="Restarts and crashes"
+				lead={
+					<p>
+						Run <Code>restart</Code> and a new build takes over with every player still in the world. After a crash, a supervisor holds every connection and has players back where they were. Vanilla disconnects everyone for both. On Windows, a restart reconnects players by itself, with a moment&apos;s loading screen, and a crash stops the server as on vanilla.
+					</p>
+				}
+				more={
+					<Link href="/docs/hosting#hot-restarts" className="link">
+						How it works
+					</Link>
+				}
+			/>
+			<Stats bleed items={items} />
+		</Band>
+	);
+}
+
 export default function Home() {
 	const W = DATA.worldgen.runs, F = DATA.flight.runs['25'], B = DATA.bots, M = DATA.machine;
 	const top = W[W.length - 1];
-	const { phases: plan, passed } = phases();
-	const now = plan.find((p) => p.state === 'now');
+	const { phases: plan } = phases();
 	const diffs = differences().length;
+	// rounded down to a hundred, so it stays true between deploys as scenarios are added
+	const played = Math.floor(scenarios() / 100) * 100;
 	const hostBuilt = plan.find((p) => p.n === 7)?.state === 'done';
 	return (
 		<>
@@ -118,21 +157,20 @@ export default function Home() {
 								Benchmarks
 							</ButtonLink>
 						</div>
-						{now && (
-							<Link href="/roadmap" className="group mt-5 inline-flex items-center gap-3 text-[15px]">
-								<Tag status="running">pre-release</Tag>
-								<span className="group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">
-									Phase {now.n}, {now.builds.toLowerCase()}, is in progress
-								</span>
-							</Link>
-						)}
+						<Link href="/docs#what-works-today" className="group mt-5 inline-flex items-center gap-3 text-[15px]">
+							<Tag status="running">pre-release</Tag>
+							<span className="group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">What works today</span>
+						</Link>
 					</div>
 				</div>
 				<Flyover className="mt-4 flex-1 md:mt-6" cue cps={top.cps} />
 			</section>
 
+			{/* ---- restarts and crashes ---- */}
+			<Uptime />
+
 			{/* ---- what it does ---- */}
-			<Band id="more">
+			<Band>
 				<SectionHead
 					split
 					title="What it does"
@@ -212,7 +250,7 @@ export default function Home() {
 						'Worldgen passes the rig’s suites in the Overworld, the Nether and the End, on a grid of seeds.',
 						'With Terralith and Terratonic, every one of 264 sampled chunks has what must be vanilla’s.',
 						'Light matches vanilla’s exactly: every block gets the same light level, from 0 to 15.',
-						'Logins match vanilla’s packet for packet.',
+						`A bot plays more than ${played.toLocaleString('en-US')} scenarios on vanilla’s server and on Calcite, and every packet each sends is compared: logins, mobs, redstone, combat, trading, raids, the Ender Dragon and the rest.`,
 						'Worlds move between vanilla and Calcite in both directions.',
 						`The ${diffs} places Calcite differs on purpose are listed, each a vanilla bug fixed or a limit stated.`,
 					]}
@@ -249,29 +287,6 @@ export default function Home() {
 				</div>
 			</Band>
 
-			{/* ---- roadmap ---- */}
-			<Band>
-				<SectionHead
-					split
-					title="Roadmap"
-					lead={
-						now ? (
-							<p>
-								Calcite is built in {plan.length} phases, and each ends at a gate it has to pass before the next starts. Phases 0 to {passed} have passed. Phase {now.n}, {now.builds.toLowerCase()}, is in progress, and it&apos;s done when {(now.gates[now.gates.length - 1]?.text ?? now.gate).replace(/^./, (c) => c.toLowerCase())}.
-							</p>
-						) : (
-							<p>Calcite was built in {plan.length} phases, and each ended at a gate it had to pass before the next started. All of them have passed.</p>
-						)
-					}
-					more={
-						<Link href="/roadmap" className="link">
-							The whole plan
-						</Link>
-					}
-				/>
-				<PhaseStrip phases={plan} />
-			</Band>
-
 			{/* ---- get started ---- */}
 			<Band>
 				<div className="grid grid-cols-1 gap-12 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)] lg:gap-16">
@@ -299,6 +314,13 @@ export default function Home() {
 								Set it up first
 							</Link>
 							: start from a preset, list who may join, give it a name and an icon, and the download comes ready to start.
+						</p>
+						<p className="text-[17px] leading-normal">
+							Hosting companies can offer Calcite to their customers for free, under the{' '}
+							<Link href="/docs/hosting#the-free-host-license" className="link">
+								free host license
+							</Link>
+							.
 						</p>
 						<Disclosure summary="Or build it from source">
 							<p className="mb-4 max-w-[62ch] text-[15px] leading-normal">Install Calx, then build Calcite with one command.</p>

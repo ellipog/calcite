@@ -6,7 +6,7 @@ export const docHref = (d: Doc) => (d.slug ? `/docs/${d.slug}` : '/docs');
 
 /** Repo files that are pages here; a link to any other file goes to it on GitHub. */
 export function routes(): Record<string, string> {
-	const r: Record<string, string> = { [GUIDE.replace(/\/README\.md$/, '')]: '/docs', [GUIDE]: '/docs', 'docs/PLAN.md': '/roadmap', 'plugins/samples/README.md': '/plugins' };
+	const r: Record<string, string> = { [GUIDE.replace(/\/README\.md$/, '')]: '/docs', [GUIDE]: '/docs', 'plugins/samples/README.md': '/plugins' };
 	for (const d of docs()) r[d.path] = docHref(d);
 	return r;
 }

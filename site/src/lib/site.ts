@@ -3,7 +3,7 @@
 export const SITE = {
 	name: 'calcite',
 	title: 'calcite · a multithreaded Minecraft server written in Calx',
-	description: 'Calcite is a Minecraft: Java Edition server written from scratch in Calx that runs the world on every core of the machine.',
+	description: 'A Minecraft: Java Edition server written from scratch in Calx that runs the world on every core and keeps players connected through restarts and crashes.',
 	/** Where the site lives. Canonical links, the sitemap and link previews name it from any build,
 	 *  so a preview deploy or a local one never passes for the site. */
 	url: 'https://calcitemc.com',
@@ -14,21 +14,19 @@ export const SITE = {
 	nightlyRelease: 'https://github.com/ellipog/calcite/releases/tag/nightly',
 	blob: 'https://github.com/ellipog/calcite/blob/main/',
 	tree: 'https://github.com/ellipog/calcite/tree/main/',
-	acta: 'https://acta.aaenz.no/p/aaen-studios/calcite',
 	calx: 'https://calxlang.com',
 	/** Aaen Studios, which makes Calcite and Calx. */
 	studio: 'https://aaenz.no',
 	calxInstall: 'https://calxlang.com/guide/install/',
 	minecraft: '26.3',
 	/** The home page's lead, which the README's banner (scripts/banner.tsx) sets beside the name too. */
-	lead: "A Minecraft server that runs the world on every core of the machine. It's written in Calx, and plugins can be written in Calx or in anything that builds to WASM.",
+	lead: 'A Minecraft server written from scratch in Calx. It runs the world on every core, updates without disconnecting anyone, and has players back in play a second after a crash.',
 } as const;
 
 export const NAV = [
 	{ href: '/docs', label: 'Docs' },
 	{ href: '/benchmarks', label: 'Benchmarks' },
 	{ href: '/plugins', label: 'Plugins' },
-	{ href: '/roadmap', label: 'Roadmap' },
 	{ href: '/download', label: 'Download' },
 ] as const;
 

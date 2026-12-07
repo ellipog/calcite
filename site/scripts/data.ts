@@ -3,6 +3,7 @@
 // build runs it first, so a deploy always shows what the repo has recorded.
 
 import { readFileSync, writeFileSync } from 'node:fs';
+import { defaultCalciteProperties } from '../src/lib/calx-text';
 
 const read = (f: string) => JSON.parse(readFileSync(`../bench/results/${f}`, 'utf8'));
 const r1 = (v: number) => Math.round(v * 10) / 10;
@@ -112,12 +113,7 @@ const data = {
 // src/server/config.calx. The download page's setup ships it with the values picked, and that page
 // is regenerated where only site/ is deployed, so it can't read src/ itself.
 function calciteProperties() {
-	const src = readFileSync('../src/server/config.calx', 'utf8').replace(/\r\n/g, '\n');
-	const body = src.slice(src.indexOf('pub fn default_text()'));
-	const end = body.indexOf('\n}');
-	const lines = [...body.slice(0, end).matchAll(/push_str\("((?:[^"\\]|\\.)*)"\)|String\("((?:[^"\\]|\\.)*)"\)/g)].map((m) => (m[1] ?? m[2]).replace(/\\n$/, '').replace(/\\"/g, '"').replace(/\\\\/g, '\\'));
-	if (lines.length < 10 || !lines.some((l) => l.startsWith('login-throttle='))) throw new Error('src/server/config.calx: default_text moved; fix calciteProperties in site/scripts/data.ts');
-	return lines.join('\n') + '\n';
+	return defaultCalciteProperties(readFileSync('../src/server/config.calx', 'utf8'));
 }
 
 writeFileSync(

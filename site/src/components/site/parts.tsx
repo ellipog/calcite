@@ -1,7 +1,6 @@
-// The public pages' building blocks: section heads, stat tiles, the phase strip and page heads.
+// The public pages' building blocks: section heads, stat tiles and page heads.
 
 import type { ReactNode } from 'react';
-import Link from 'next/link';
 import { cn } from '@/lib/cn';
 
 export function Kicker({ children, className }: { children: ReactNode; className?: string }) {
@@ -103,40 +102,5 @@ export function Stats({ items, bleed, className }: { items: Stat[]; bleed?: bool
 		<div className={cn('bleed rule-t rule-b', className)}>
 			<div className={cn('wrap', grid)}>{cells}</div>
 		</div>
-	);
-}
-
-export type PhaseState = 'done' | 'now' | 'next';
-
-/** The plan's phases as a row of cells: solid when passed, marching while in progress, dotted ahead.
- *  Each link's name is its visible words with what the cell shows, "Phase 06, Simulation: in
- *  progress", so it holds the number a reader sees and can say to voice control. */
-export function PhaseStrip({ phases, className }: { phases: { n: number; builds: string; state: PhaseState }[]; className?: string }) {
-	return (
-		<ol className={cn('grid grid-cols-5 gap-px md:grid-cols-10', className)}>
-			{phases.map((p) => (
-				<li key={p.n} className="grid content-start gap-2.5">
-					<Link href={`/roadmap#phase-${p.n}`} className="group grid gap-2.5">
-						<i
-							aria-hidden
-							className={cn(
-								'block h-10 border border-ink xl:h-16',
-								p.state === 'done' && 'bg-ink',
-								p.state === 'now' && 'tint-38 march-16',
-								p.state === 'next' && 'border-dotted',
-								'group-hover:[border-style:solid]',
-							)}
-						/>
-						<span className="font-mono text-[11px] leading-[1.35] xl:text-xs">
-							<span className="sr-only">Phase </span>
-							<b className="font-medium">{String(p.n).padStart(2, '0')}</b>
-							<span className="sr-only">, </span>
-							<span className="block pr-2 group-hover:underline group-hover:decoration-2 group-hover:underline-offset-2 max-md:sr-only">{p.builds}</span>
-							<span className="sr-only">: {p.state === 'done' ? 'passed' : p.state === 'now' ? 'in progress' : 'to come'}</span>
-						</span>
-					</Link>
-				</li>
-			))}
-		</ol>
 	);
 }

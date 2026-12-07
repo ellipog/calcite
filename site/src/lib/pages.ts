@@ -18,9 +18,4 @@ export const PAGES = {
 		title: 'Download',
 		description: "Calcite's nightly builds for Windows and Linux: the newest commit whose tests passed, built each night, with how to start one and what it does first.",
 	},
-	roadmap: {
-		path: '/roadmap',
-		title: 'Roadmap',
-		description: "Calcite's plan in ten phases, each with a gate it passes before the next starts: which have passed, what's in progress, and what's to come.",
-	},
 } as const;

@@ -46,7 +46,7 @@ export default function Plugins() {
 				{p7?.state !== 'done' && (
 					<div className="mt-10 max-w-[72ch]">
 						<Callout title="Not built yet" strong>
-							The plugin host is Phase 7 of the plan. Until then the API on this page is a sketch, and the samples are in Calx&apos;s draft syntax. Phase 7 is done when all five samples run on it.
+							The plugin host comes once simulation is done. Until then the API on this page is a sketch, and the samples are in Calx&apos;s draft syntax. The host is done when all five samples run on it.
 						</Callout>
 					</div>
 				)}
@@ -160,9 +160,6 @@ export default function Plugins() {
 					<a href={`${SITE.tree}plugins/samples`} className="link">
 						The samples on GitHub
 					</a>
-					<Link href="/roadmap#phase-7" className="link">
-						Phase 7, the plugin host
-					</Link>
 				</div>
 			</section>
 		</>

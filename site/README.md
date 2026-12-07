@@ -31,11 +31,10 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 
 | Page | Source |
 |---|---|
-| `/` | `src/app/(site)/page.tsx`, with numbers from `src/lib/data.ts`, the phases from `docs/PLAN.md`, the count of differences from `rig/differences/`, the count of cases for each step of world generation from `cases/<probe>/*.json` and the homes sample |
+| `/` | `src/app/(site)/page.tsx`, with numbers from `src/lib/data.ts`, the hot restart and crash measurements and the comparison with vanilla from `docs/hosting.md`'s tables, which phases have passed from `docs/PLAN.md` and the top-level `README.md`, the count of differences from `rig/differences/`, the count of the protocol bot's scenarios from `known_scenario()` in `src/rig/session.calx`, the count of cases for each step of world generation from `cases/<probe>/*.json` and the homes sample |
 | `/benchmarks` | `src/lib/data.ts` |
-| `/docs` and `/docs/*` | `docs/guide/*.md`, `docs/pregen.md` and `plugins/api/HOST_API.md`, in the order `docs/guide/README.md` lists them |
+| `/docs` and `/docs/*` | `docs/guide/*.md`, `docs/pregen.md`, `docs/hosting.md` and `plugins/api/HOST_API.md`, in the order `docs/guide/README.md` lists them |
 | `/plugins` | Sections of `plugins/api/HOST_API.md` and `plugins/samples/README.md`, and the samples' code |
-| `/roadmap` | `docs/PLAN.md`'s table and phase sections, and the status line in the top-level `README.md` |
 | `/download` | The nightly release's `nightly.json`, which `.github/workflows/nightly.yml` publishes beside the archives, read at most once an hour; the buttons link the archives' fixed addresses. Its setup is `src/components/site/setup/` and `src/lib/setup/`, with Calcite's own defaults from `src/server/config.calx` by way of `src/lib/data.ts` |
 
 ### Benchmark numbers
@@ -102,17 +101,27 @@ The footer's ground (`src/components/site/ground.tsx`) is a cut through another 
 
 By "Performance" a band across the window is one tick (`src/components/site/tick-band.tsx`): its 50 ms are the window's width, and what 100 players took of it is marked to scale at its left end, solid to the mean, half-tone to the 99th percentile and a line at the longest, from `DATA.bots.windows`. It's plain CSS.
 
+### Restarts and crashes
+
+The first section under the hero is hot restarts and crash recovery: a short lead and a stats row, as Performance has. The numbers are from `docs/hosting.md`. `uptime()` in `src/lib/repo.ts` reads two of its tables: the first `restart` row of "How long it takes", and the crash runs in "What a crash costs a player" with the line under it that says how many runs each column had. If one moves or changes shape the build stops with an error saying which, rather than show numbers the doc no longer has. A new measurement in the doc reaches the page with the next build. The "items lost or duplicated: 0" tile shows only while the doc's table says none were. Everything else about restarts and crashes is on the docs page.
+
+The parity section's count of scenarios is the names in `known_scenario()` in `src/rig/session.calx`, rounded down to a hundred, so it stays true between deploys as scenarios are added.
+
+### calcite.properties
+
+`defaultCalciteProperties()` in `src/lib/calx-text.ts` puts together the file `default_text()` in `src/server/config.calx` writes, as Calx would: escapes undone and each `{NAME}` filled in from the file's `const NAME: str`. Anything else in braces stops the build. The download page's setup ships it, by way of `src/lib/data.ts`, and the configuration page's table of settings is made from it (`calciteSettings()` in `src/lib/repo.ts`). In that table, a comment that names two settings is each one's, and a setting with no comment of its own, such as a message's text under the setting that turns the messages on, says which setting it goes with.
+
 ### The 404 page
 
 An address with no page (`src/app/not-found.tsx`) shows a strip of a finished world across the window with one chunk missing in the middle, the chunk the address would be in (`src/components/site/lost-chunk.tsx`). A hash of the address picks the world's seed and the chunk's coordinates, within the world border, so each wrong address is somewhere else. After a moment the server generates the chunk anyway, a step every 1.25 s, as the home page's strip shows them, while a log under it ticks each step off. Its structure is the page's number: structure starts reserves its box, and features builds "404" in bricks a course at a time (`build()` in `slab.ts`). Its chunk is levelled first and kept clear of trees (`open` in the `Slab` constructor), as the game's terrain adaptation levels the ground around a village, so the number stands on flat grass against little else. The other chunks are drawn under half strength with dotted edges (`focus` in the view), so the eye goes to the hole. "Generate it again" replays the steps, and "go somewhere else" goes to another address that isn't a page, `/nowhere/` and six random letters, so another world. With reduced motion the chunk is drawn generated, with the whole log.
 
-### The roadmap
+### No roadmap
 
-`/roadmap` is rebuilt at most once an hour. On a rebuild it also reads Acta's public feed for the board and shows its tasks under "From the board", if any are marked public. With none, that section doesn't appear.
+The site has no roadmap. `/roadmap` redirects to the home page (`next.config.ts`), and links in the docs to `docs/PLAN.md` go to it on GitHub. The plan's phases are still read, from `docs/PLAN.md` and the top-level README's status line (`phases()` in `src/lib/repo.ts`), so a feature whose phase hasn't passed its gate is tagged "in progress" or "not built yet", and the plugins page says the host isn't built until Phase 7 has passed.
 
 ### Search and link previews
 
-Each public page's title is its own name and then ` · calcite Minecraft server` (`SUFFIX` in `src/lib/meta.ts`), the words people search with; the home page's is `SITE.title`. Its description is cut to 160 characters, at a sentence's end where one ends late enough, so a search result shows all of it. The benchmarks, plugins and roadmap pages keep their titles and descriptions in `src/lib/pages.ts`; the docs take theirs from each page's front matter, or its heading and first paragraph. `meta()` gives every page its canonical address and the same title and description for link previews.
+Each public page's title is its own name and then ` · calcite Minecraft server` (`SUFFIX` in `src/lib/meta.ts`), the words people search with; the home page's is `SITE.title`. Its description is cut to 160 characters, at a sentence's end where one ends late enough, so a search result shows all of it. The benchmarks, plugins and download pages keep their titles and descriptions in `src/lib/pages.ts`; the docs take theirs from each page's front matter, or its heading and first paragraph. `meta()` gives every page its canonical address and the same title and description for link previews.
 
 Every page has its own card, the picture a link to it shows: the mark and the name, the section, the page's title and what it's about, over a strip of the world, from `src/lib/og-card.tsx`. Each page's `opengraph-image.tsx` sits beside it, since a page that sets its own preview text no longer inherits a card from above it; the docs' pages share one, `docs/[slug]/opengraph-image.tsx`, made for each page as the site builds. Its alt text is the same for every page: `generateImageMetadata` would name each, but with it Next leaves the slug to request time, and the card can't read the docs from outside `site/` once it's deployed (CAL-171). The home page's card, `src/app/opengraph-image.tsx`, has the name large instead, and `(site)/opengraph-image.tsx` is the same card for the home page.
 
@@ -142,10 +151,10 @@ The footer's bottom bar credits Aaen Studios, which makes Calcite and Calx, and 
 
 The public pages span the window. Their content sits in a frame up to 1920 px wide (`--frame` in `src/app/globals.css`), with `--side` between it and each edge of the window: the gutter on a narrow screen, and whatever is left over on a wider one. The `wrap` utility pads a block by `--side`, so its content is in the frame. Paragraphs keep their own measure, about 60 to 70 characters, however wide the frame gets. The extra width goes to structure:
 
-- Each section of the home page and the plugins page is a `Band` (`src/components/site/parts.tsx`), whose dotted rule runs from one edge of the window to the other. So do the roadmap's phases, with the phase in progress on a solid rule.
+- Each section of the home page and the plugins page is a `Band` (`src/components/site/parts.tsx`), whose dotted rule runs from one edge of the window to the other.
 - A wide head is split as the hero is, with the title on the left and the lead on the right: `SectionHead` with `split`, and `PageHead`. Anything beside a table or a chart under such a head uses the same columns (`SPLIT_XL`), so text in the right-hand column starts on the lead's line down the whole page.
-- The `bleed-r`, `bleed-l` and `bleed` utilities take something in the frame out to the window's edge. The home page's stats run their rules across the window (`Stats` with `bleed`), as do the tick band by "Performance" and the strip of steps by "Vanilla parity", whose chunks run out to both edges.
-- Grids get more columns as the width grows: the home page's features go four across, the plugin API's needs go as many across as fill every row, and a roadmap phase's checklist sits beside its gate.
+- The `bleed-r`, `bleed-l` and `bleed` utilities take something in the frame out to the window's edge. The home page's stats run their rules across the window (`Stats` with `bleed`), as do the restart and crash rows, out to the right edge, the tick band by "Performance" and the strip of steps by "Vanilla parity", whose chunks run out to both edges.
+- Grids get more columns as the width grows: the home page's features go four across, the plugin API's needs go as many across as fill every row, and the hot restart and crash points go two across.
 - On a wide screen the benchmarks page lists its sections in a sticky column on the left (`src/components/site/page-nav.tsx`), marking the one being read. On a narrower one they're a row of chips under the head.
 - The footer's ground runs from one edge of the window to the other and stands on the bottom bar's rule.
 
@@ -159,7 +168,7 @@ PageSpeed Insights gave the home page 100 for performance on desktop and 99 on m
 - **Legacy JavaScript, 14 KiB.** Next's own polyfill module, which every app gets. It checks for each feature before adding it, so a current browser runs none of it.
 - **Unused JavaScript, 28 KiB.** In React and Next's shared chunk.
 - **A long task about 3 s in.** React hydrating the page, about 25 ms on a fast desktop CPU.
-- **Two non-composited animations, on mobile.** The marches (`march-8` and `march-16` in `globals.css`) are the work-under-way patterns on the phase in progress and the "running" tag. Where a CSS pixel is a whole number of the screen's pixels, as at 100% and 200%, a march slides a `::before` with a transform, which the compositor runs without painting. Elsewhere, as at 125%, 150% or Lighthouse's emulated 175% phone, the compositor resamples that layer and the dots blur: up to 78% of a cell's pixels came out neither ink nor paper. So there the background moves instead, as it always did, painted on the main thread. `MarchWatch` (`src/components/ui/march-watch.tsx`) holds every march still while it's off screen, so a phase strip far down the page doesn't have the page painted 12 times a second.
+- **Non-composited animations, on mobile.** The marches (`march-8` and `march-16` in `globals.css`) are the work-under-way patterns on the "running" tag and a busy button. That run was made when the home page still had the roadmap's phase strip, whose phase in progress marched too. Where a CSS pixel is a whole number of the screen's pixels, as at 100% and 200%, a march slides a `::before` with a transform, which the compositor runs without painting. Elsewhere, as at 125%, 150% or Lighthouse's emulated 175% phone, the compositor resamples that layer and the dots blur: up to 78% of a cell's pixels came out neither ink nor paper. So there the background moves instead, as it always did, painted on the main thread. `MarchWatch` (`src/components/ui/march-watch.tsx`) holds every march still while it's off screen, so a tag far down the page doesn't have the page painted 12 times a second.
 
 Bricolage Grotesque is loaded with its weight and optical-size axes only. The type is never condensed, and the width axis was 54 KB of the 131 KB font file.
 
@@ -173,6 +182,6 @@ The site is self-hosted on Elliot's VPS behind Cloudflare; any host that runs Ne
 
 - **What it needs:** the whole repo checked out, since the site reads `../docs`, `../bench`, `../cases`, `../plugins`, `../rig` and `../src` as it builds. Then `bun install` and `bun run build` in `site/`, and `next start` to serve it.
 - **Environment:** nothing. The site's address, `https://calcitemc.com`, is `SITE.url` in `src/lib/site.ts`; canonical links, the sitemap, robots.txt and the cards' addresses use it from every build, local ones included.
-- **When it deploys:** the VPS checks main every minute and builds only when something the site is built from changed since the last deploy: `site/`, or what it reads of the rest of the repo, the table above's sources. `docs/decisions.md`, which nearly every commit adds to, isn't among them, since it only names the decisions a page cites, and a page that cites a new one changes itself. A new build starts beside the running one and takes over only once it answers, so a deploy has no downtime, and a build that fails leaves the live site as it was.
+- **When it deploys:** the VPS checks main every minute and builds only when something the site is built from changed since the last deploy: `site/`, or what it reads of the rest of the repo, the table above's sources. `docs/decisions.md`, which nearly every commit adds to, isn't among them, since it only names the decisions a page cites, and a page that cites a new one changes itself. Nor need `src/rig/session.calx` be, which most Phase 6 commits change: the home page reads only a count from it, rounded down to a hundred. A new build starts beside the running one and takes over only once it answers, so a deploy has no downtime, and a build that fails leaves the live site as it was.
 
-Every page is static except `/roadmap` and `/download`, which are regenerated in the background when they're more than an hour old.
+Every page is static except `/download`, which is regenerated in the background when it's more than an hour old.

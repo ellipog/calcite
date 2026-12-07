@@ -6,7 +6,6 @@ import { NAV, NOT_MOJANG, SITE } from '@/lib/site';
 
 const OUT = [
 	{ href: SITE.github, label: 'GitHub' },
-	{ href: SITE.acta, label: 'The board, on Acta' },
 	{ href: SITE.calx, label: 'Calx, the language' },
 ];
 

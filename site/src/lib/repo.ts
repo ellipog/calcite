@@ -5,6 +5,7 @@
 import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
+import { defaultCalciteProperties } from '@/lib/calx-text';
 
 /** The repo, one up from site/. The build checks out the whole repo, so it's there as it builds. */
 export const ROOT = join(process.cwd(), '..');
@@ -122,26 +123,28 @@ export interface Setting {
 }
 
 /** calcite.properties as a new server writes it: each setting, its default and its comment, from
- *  `default_text` in src/server/config.calx, the code that writes the file. */
+ *  `default_text` in src/server/config.calx, the code that writes the file. A comment that names
+ *  two settings ("a, b: ...") is each one's; a setting with no comment of its own, as a message's
+ *  text under the switch that turns the messages on, says which setting it goes with. */
 export function calciteSettings(): Setting[] {
-	const src = read('src/server/config.calx');
-	const body = src.slice(src.indexOf('pub fn default_text()'));
-	const lines = [...body.matchAll(/out\.push_str\("((?:[^"\\]|\\.)*)"\)/g)].map((m) => m[1].replace(/\\n$/, '').replace(/\\"/g, '"'));
 	const out: Setting[] = [];
-	let about: string[] = [];
-	for (const line of lines) {
+	let about: string[] = [], names: string[] = [], last = '';
+	for (const line of defaultCalciteProperties(read('src/server/config.calx')).split('\n')) {
 		if (line.startsWith('#')) {
-			const t = line.replace(/^#\s?/, '');
-			if (/^[a-z-]+: /.test(t)) about = [t.replace(/^[a-z-]+: /, '')];
-			else if (about.length && t) about.push(t);
+			const t = line.replace(/^#\s?/, ''), named = /^([a-z-]+(?:, [a-z-]+)*): /.exec(t);
+			if (named) {
+				names = named[1].split(', ');
+				about = [t.slice(named[0].length)];
+			} else if (about.length && t) about.push(t);
 			continue;
 		}
 		const kv = /^([a-z-]+)=(.*)$/.exec(line);
-		if (kv) {
-			const text = about.join(' ');
-			out.push({ name: kv[1], value: kv[2], about: text.charAt(0).toUpperCase() + text.slice(1) });
-			about = [];
-		}
+		if (!kv) continue;
+		const text = about.length ? about.join(' ') : last ? `With ${last}.` : '';
+		if (about.length) last = kv[1];
+		out.push({ name: kv[1], value: kv[2], about: text.charAt(0).toUpperCase() + text.slice(1) });
+		// a comment naming more settings after this one is theirs too
+		if (names.indexOf(kv[1]) < 0 || names.indexOf(kv[1]) === names.length - 1) about = [];
 	}
 	if (out.length < 5) throw new Error('src/server/config.calx: default_text moved; fix calciteSettings in site/src/lib/repo.ts');
 	return out;
@@ -213,4 +216,89 @@ export function samples(): Sample[] {
 		const path = posix.join('plugins/samples', m[4]);
 		return { id: posix.basename(m[4], '.calx'), name: m[1].trim(), stresses: m[2].trim(), path, code: read(path) };
 	});
+}
+
+/** A Markdown table's rows, the header first, each cell trimmed: the first table in `md` whose
+ *  header line passes `head`. */
+function table(md: string, what: string, head: (line: string) => boolean): string[][] {
+	const lines = md.split('\n'), at = lines.findIndex((l) => l.startsWith('|') && head(l));
+	if (at < 0) throw new Error(`docs/hosting.md: no ${what} table; fix uptime() in site/src/lib/repo.ts`);
+	const rows: string[][] = [];
+	for (const l of lines.slice(at)) {
+		if (!l.startsWith('|')) break;
+		if (!/^\|[\s|:-]+\|$/.test(l)) rows.push(l.slice(1, -1).split('|').map((c) => c.trim()));
+	}
+	return rows;
+}
+
+export interface Uptime {
+	/** The first hot restart in "How long it takes": players, and milliseconds from the freeze to the
+	 *  new process having them, and the longest a client went without a packet. */
+	restart: { players: number; freeze: number; gap: number };
+	crash: {
+		/** Calcite's columns in "What a crash costs a player", each with its median and worst
+		 *  seconds until players were back in play, out of `runs` crashes each. */
+		ways: { name: string; back: [number, number] }[];
+		runs: number;
+		/** The most any rolled-back row lost at worst, in seconds, with Calcite's parts on and with
+		 *  them off, saving as vanilla does, over `offRuns` kills. */
+		rolled: number;
+		offRolled: number;
+		offRuns: number;
+		/** Whether no crash with the parts on duplicated or lost an item, and how many of how many
+		 *  items the kills with them off duplicated, as "15 to 25 of 36". */
+		noneLost: boolean;
+		offDuplicated: string;
+	};
+}
+
+/** What docs/hosting.md measured of hot restarts and crashes, from its own tables, for the home
+ *  page. A table that moves or changes shape stops the build rather than show the wrong numbers. */
+export function uptime(): Uptime {
+	const md = read('docs/hosting.md');
+	const strip = (t: string) => t.replace(/\*\*|`/g, '').trim();
+	const fail = (what: string) => new Error(`docs/hosting.md: ${what} changed shape; fix uptime() in site/src/lib/repo.ts`);
+
+	const hot = table(md, 'hot restart timing', (l) => l.includes('Freeze to handover'));
+	const first = hot.find((r) => /`restart`$/.test(r[1] ?? ''));
+	const ms = (c: string | undefined) => Number(/^(\d+) ms$/.exec(c ?? '')?.[1] ?? NaN);
+	if (!first || [first[0], first[2], first[3]].some((c) => !/\d/.test(c ?? ''))) throw fail('the hot restart timing table');
+	const restart = { players: Number(first[0]), freeze: ms(first[2]), gap: ms(first[3]) };
+
+	const cost = table(md, 'crash cost', (l) => l.includes('Panic on the server thread'));
+	const row = (name: string) => cost.find((r) => strip(r[0]) === name) ?? (() => { throw fail(`the "${name}" row of the crash table`); })();
+	const pair = (c: string): [number, number] => {
+		const m = /^([\d.]+) \/ ([\d.]+)$/.exec(c);
+		if (!m) throw fail(`the crash table's cell "${c}"`);
+		return [Number(m[1]), Number(m[2])];
+	};
+	const back = row('Back in play'), on = [1, 2, 3], off = 4;
+	const from = cost.findIndex((r) => strip(r[0]) === 'Rolled back'), to = cost.findIndex((r) => strip(r[0]) === 'Items duplicated or lost');
+	if (cost[0].length !== 5 || from < 0 || to <= from + 1) throw fail('the crash table');
+	const rolledRows = cost.slice(from + 1, to);
+	const runs = Number(/(\d+) times each way/.exec(md)?.[1]), offRuns = Number(/(\d+) runs with the last save/.exec(md)?.[1]);
+	if (!runs || !offRuns) throw fail('the line under "What a crash costs a player"');
+	const lostRow = row('Items duplicated or lost');
+
+	return {
+		restart,
+		crash: {
+			ways: on.map((i) => ({ name: cost[0][i], back: pair(back[i]) })),
+			runs,
+			rolled: Math.max(...rolledRows.flatMap((r) => on.map((i) => pair(r[i])[1]))),
+			offRolled: Math.max(...rolledRows.map((r) => pair(r[off])[1])),
+			offRuns,
+			noneLost: on.every((i) => lostRow[i] === 'None'),
+			offDuplicated: /^(.+ of \d+) duplicated$/.exec(lostRow[off])?.[1] ?? (() => { throw fail('the crash table\'s "Items duplicated or lost" row'); })(),
+		},
+	};
+}
+
+/** How many scenarios the protocol bot plays on vanilla and on Calcite, packet for packet: the
+ *  names in known_scenario() in src/rig/session.calx. */
+export function scenarios(): number {
+	const src = read('src/rig/session.calx'), at = src.indexOf('fn known_scenario(');
+	const list = at < 0 ? null : /let names: List<str> = \[([^\]]*)\]/.exec(src.slice(at));
+	if (!list) throw new Error('src/rig/session.calx: known_scenario() moved; fix scenarios() in site/src/lib/repo.ts');
+	return [...list[1].matchAll(/"[^"]+"/g)].length;
 }

@@ -368,10 +368,7 @@ export default function Benchmarks() {
 								<a href={`${SITE.blob}bench/README.md`} className="link">
 									bench/README.md
 								</a>{' '}
-								has how each one is set up, and the history of every number. On Linux, use <code className="font-mono text-[0.9em]">python3</code> in place of <code className="font-mono text-[0.9em]">py</code>. The site reads the results files when it&apos;s built, so a newly recorded run shows up here with the next deploy.{' '}
-								<Link href="/roadmap" className="link">
-									What gets measured next
-								</Link>
+								has how each one is set up, and the history of every number. On Linux, use <code className="font-mono text-[0.9em]">python3</code> in place of <code className="font-mono text-[0.9em]">py</code>. The site reads the results files when it&apos;s built, so a newly recorded run shows up here with the next deploy.
 							</p>
 						</div>
 					</Section>

@@ -1,3 +1,8 @@
+---
+title: Restarts, crashes and hosting
+description: Hot restarts with every player still connected, players back in play a second after a crash, the rescue journal, and the free license for hosting companies.
+---
+
 # Hosting Calcite
 
 Calcite is under the [Business Source License 1.1](../LICENSE). Anyone may run it on their own servers for free, commercial ones included. A company that offers Calcite to others as a Hosting Service, as the license defines it, needs a host license. This page is that license, and while this offer stands it's free.

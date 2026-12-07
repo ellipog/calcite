@@ -18,13 +18,16 @@ Calcite has passed the gates of Phases 0 to 5 of its [plan](../PLAN.md), and Pha
 
 The rig compares each of these with vanilla's own server, packet for packet; the [differences](../../rig/differences/README.md) Calcite keeps on purpose are listed. Vanilla's commands work, `ban`, `whitelist` and `op` among them, with data packs' functions, predicates, item modifiers and recipes, `/reload` and `/datapack`. A feature Calcite doesn't have yet is logged in the console as it's reached, as "… isn't in Calcite yet". Plugins come in Phase 7.
 
+On Linux and macOS, players stay connected while the server restarts into a new build, and through a crash, which loses at most about a quarter second of play: see [Restarts, crashes and hosting](../hosting.md).
+
 ## Pages
 
 1. [Getting started](start.md)
 2. [Configuration](configuration.md)
-3. [Pregenerating chunks](../pregen.md)
-4. [Behind a proxy](proxies.md)
-5. [The console](console.md)
-6. [Recording and replay](recording.md)
-7. [Worlds and vanilla](vanilla.md)
-8. [Profiling](profiling.md)
+3. [Restarts, crashes and hosting](../hosting.md)
+4. [Pregenerating chunks](../pregen.md)
+5. [Behind a proxy](proxies.md)
+6. [The console](console.md)
+7. [Recording and replay](recording.md)
+8. [Worlds and vanilla](vanilla.md)
+9. [Profiling](profiling.md)
