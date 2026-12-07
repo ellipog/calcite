@@ -61,12 +61,32 @@ pub struct Spawner {
     pub type_id: i32
     pub count: IntProvider
     pub weight: i32
+    /// Which entry it was read from, each read its own, which a count of a `weighted_list` is
+    /// told apart by (CAL-1179).
+    pub serial: i64 = 0
 }
 
 impl Spawner {
-    /// `SpawnerData.equals`: the same type and count, whatever the weight.
+    /// `SpawnerData.equals`: the same type and count, whatever the weight. A count that holds a
+    /// `weighted_list`, `WeightedListInt`, a class with no `equals` of its own, is the same only
+    /// as the same entry read (CAL-1179).
     pub fn same(self, other: Spawner) -> bool {
-        return self.type_id == other.type_id and self.count == other.count
+        if self.type_id != other.type_id {
+            return false
+        }
+        if by_identity(self.count) {
+            return self.serial == other.serial
+        }
+        return self.count == other.count
+    }
+}
+
+// Whether the count `c` is or holds a `weighted_list`, which compares as the object it is.
+fn by_identity(c: IntProvider) -> bool {
+    return match c {
+        IntProvider.Weighted { .. } => true,
+        IntProvider.Clamped { source, .. } => by_identity(source.value),
+        _ => false,
     }
 }
 
@@ -138,18 +158,24 @@ impl MobSettings {
     /// `overlay`. `entity_types` are the entity types' IDs, in ID order; a mob of a type that
     /// isn't one is left out.
     pub fn applied(self, entry: Tag, entity_types: List<Identifier>) -> MobSettings {
+        var serials = 0i64
+        return self.applied_counted(entry, entity_types, mut serials)
+    }
+
+    /// `applied`, each entry it reads numbered from `serials` on, `Spawner.serial` (CAL-1179).
+    pub fn applied_counted(self, entry: Tag, entity_types: List<Identifier>, serials: mut i64) -> MobSettings {
         if entry == Tag.End {
             return MobSettings { lists: self.lists.copy(), costs: self.costs.copy() }
         }
         match field(entry, "modifier") {
             Tag.Str(op) => {
-                let argument = settings_of(field(entry, "argument"), entity_types)
+                let argument = settings_of(field(entry, "argument"), entity_types, mut serials)
                 if op == "overlay" {
                     return self.overlay(argument)
                 }
                 return argument
             },
-            _ => return settings_of(entry, entity_types),
+            _ => return settings_of(entry, entity_types, mut serials),
         }
     }
 }
@@ -157,13 +183,13 @@ impl MobSettings {
 // Mob spawn settings as the codec writes them in NBT: `spawns_by_category`, by each category's
 // serialized name, each a list of `{type, count, weight}`; and `spawn_costs`, by each type's ID,
 // each `{energy_budget, charge}`, one of a type that isn't left out.
-fn settings_of(tag: Tag, entity_types: List<Identifier>) -> MobSettings {
+fn settings_of(tag: Tag, entity_types: List<Identifier>, serials: mut i64) -> MobSettings {
     var out = MobSettings.empty()
     let by = field(tag, "spawns_by_category")
     let names = category_names()
     for c in 0..names.len() {
         let Tag.List(items) = field_named(by, names[c]) else continue
-        out.lists[c] = some(spawners_of(items, entity_types))
+        out.lists[c] = some(spawners_counted(items, entity_types, mut serials))
     }
     if let Tag.Compound(costs) = field(tag, "spawn_costs") {
         for (name, cost) in costs {
@@ -1007,9 +1033,26 @@ impl StartAt {
 
 /// The mobs of `items`, a spawn list as the codec writes it in NBT, each `{type, count, weight}`;
 /// `entity_types` are the entity types' IDs, in ID order, and one of a type that isn't one is
-/// left out.
+/// left out. One of a type in the `MISC` category is a pig, as `SpawnerData`'s constructor makes
+/// it (CAL-1179).
 pub fn spawners_of(items: List<Tag>, entity_types: List<Identifier>) -> List<Spawner> {
+    var serials = 0i64
+    return spawners_counted(items, entity_types, mut serials)
+}
+
+/// `spawners_of`, each read numbered from `serials` on, `Spawner.serial` (CAL-1179).
+pub fn spawners_counted(items: List<Tag>, entity_types: List<Identifier>, serials: mut i64) -> List<Spawner> {
     var list = List<Spawner>()
+    // Each type's category by its place, where the types are all the registry's, as the table
+    // has them.
+    let table = if items.is_empty() { List<TypeFacts>() } else { types() }
+    let facts = if table.len() == entity_types.len() { table } else { List<TypeFacts>() }
+    var pig: i32? = none
+    for i in 0..entity_types.len() {
+        if entity_types[i].namespace == "minecraft" and entity_types[i].path == "pig" {
+            pig = some(i32.wrap(i))
+        }
+    }
     for item in items {
         let Tag.Str(name) = field(item, "type") else continue
         let id = match Identifier.parse(name) {
@@ -1023,14 +1066,19 @@ pub fn spawners_of(items: List<Tag>, entity_types: List<Identifier>) -> List<Spa
                 break
             }
         }
-        let t = type_id else continue
+        let found = type_id else continue
+        var t = found
+        if usize.wrap(t) < facts.len() and facts[usize.wrap(t)].category == MISC {
+            t = pig ?? t
+        }
         let weight = match field(item, "weight") {
             Tag.Int(w) => w,
             Tag.Short(w) => i32(w),
             Tag.Byte(w) => i32(w),
             _ => 0,
         }
-        list.push(Spawner { type_id: t, count: count_of(field(item, "count")), weight: weight })
+        serials += 1
+        list.push(Spawner { type_id: t, count: count_of(field(item, "count")), weight: weight, serial: serials })
     }
     return list
 }
@@ -1039,6 +1087,12 @@ pub fn spawners_of(items: List<Tag>, entity_types: List<Identifier>) -> List<Spa
 /// and `tag`, `{adapted, overrides, cats}`, `overrides` each category's `{piece, spawns}` by its
 /// serialized name.
 pub fn structure_spawns_of(id: own String, tag: Tag, entity_types: List<Identifier>) -> StructureSpawns {
+    var serials = 0i64
+    return structure_spawns_counted(id, tag, entity_types, mut serials)
+}
+
+/// `structure_spawns_of`, each entry read numbered from `serials` on, `Spawner.serial` (CAL-1179).
+pub fn structure_spawns_counted(id: own String, tag: Tag, entity_types: List<Identifier>, serials: mut i64) -> StructureSpawns {
     let adapted = match field(tag, "adapted") {
         Tag.Byte(b) => b != 0,
         _ => false,
@@ -1059,7 +1113,7 @@ pub fn structure_spawns_of(id: own String, tag: Tag, entity_types: List<Identifi
             Tag.List(l) => l.copy(),
             _ => List<Tag>(),
         }
-        overrides.push(some((piece, spawners_of(items, entity_types))))
+        overrides.push(some((piece, spawners_counted(items, entity_types, mut serials))))
     }
     let cats = match field(tag, "cats") {
         Tag.Byte(b) => b != 0,
