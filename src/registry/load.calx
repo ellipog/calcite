@@ -16,7 +16,7 @@ import json.tree.{Json, as_i32, as_string, get}
 import nbt.tag.{Accounter, Tag, read_any}
 import pack.resources.{Resource, Resources, order}
 import registry.advancements.{advancement}
-import registry.codec.{Codecs, RELOADING, Refs}
+import registry.codec.{Codecs, RELOADING, Refs, json_text}
 import registry.codecs.{full_codec}
 import registry.components.{component_patch}
 import registry.network.{network_codec}
@@ -151,6 +151,10 @@ pub fn load_registries(resources: Resources, lang: own Language?, logs: mut List
     codecs.frozen = true
     let trades = match read_trades(mut codecs, registries, resources, mut problems, mut logs) {
         ok(t) => t,
+        err(_) => return none,
+    }
+    match check_structure_types(registries, resources, mut problems) {
+        ok => {},
         err(_) => return none,
     }
     if not problems.is_empty() {
@@ -373,6 +377,45 @@ fn read_trades(codecs: mut Codecs, registries: Registries, resources: Resources,
     let trial = trial_spawner_config(mut codecs)
     let configs = try read_reloadable(codecs, String("trial_spawner"), trial, registries, resources, mut refs, mut problems, mut logs)
     return [trades, sets, providers, configs]
+}
+
+// `Structure.DIRECT_CODEC`'s dispatch on `type`, `STRUCTURE_TYPE.byNameCodec()`, as vanilla reads
+// each structure with the other world registries' entries: one whose `type` is missing, isn't an
+// identifier or names no structure type is a problem, and fails the load (CAL-1256). Calcite's
+// worldgen reads the rest of each structure as it starts and says what's wrong with that; a file
+// that isn't a JSON map is left to it too. The files were listed, and what that logged logged,
+// with the world registries.
+fn check_structure_types(registries: Registries, resources: Resources, problems: mut List<Problem>) ! String {
+    let types = registries.find_builtin(String("worldgen/structure_type")) else return
+    let name = String("worldgen/structure")
+    let id = Identifier { namespace: "minecraft", path: name.copy() }
+    let prefix_len = name.len() + 1
+    var ignored = List<Entry>()
+    for f in try resources.list(name.copy(), String(".json"), mut ignored) {
+        let ok(bytes) = resources.read(f) else continue
+        let ok(json) = parse_strict(bytes) else continue
+        let Json.Object(members) = json else continue
+        let why = match get(members, String("type")) {
+            some(value) => match as_string(value) {
+                some(text) => match Identifier.read_codec(text) {
+                    ok(kind) => if registries.builtin[types].id(kind) == none {
+                        some("Unknown registry key in ResourceKey[minecraft:root / minecraft:worldgen/structure_type]: {kind.to_string()}")
+                    } else {
+                        none
+                    },
+                    err(e) => some(e),
+                },
+                none => some("Not a string: {json_text(value)}"),
+            },
+            none => some("No key type in MapLike[{json_text(Json.Object(members.copy()))}]"),
+        }
+        if let cause = why {
+            let entry = Identifier { namespace: f.id.namespace.copy(), path: f.id.path[prefix_len..f.id.path.len() - 5] }
+            let pack = resources.pack_id(f.pack)
+            let exception = "java.lang.IllegalStateException: Failed to parse {entry.to_string()} from pack {pack}\nCaused by: java.lang.IllegalStateException: {cause}"
+            add(mut problems, Problem { registry: id.copy(), element: entry, exception: exception })
+        }
+    }
 }
 
 // What the structures spawn in place of their biomes' mobs, `Structure.spawnOverrides`, as

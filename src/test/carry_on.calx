@@ -18,7 +18,7 @@ import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.palette.{BitStorage}
-import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, Retrogen, SavedTick, Upgrade}
+import storage.chunk.{Blending, ChunkData, ChunkFormat, ChunkRest, Retrogen, SavedTick, Upgrade}
 import storage.regions.{read_root}
 import world.chunk.{BlockStates, Chunk, OCEAN_FLOOR_WG, WORLD_SURFACE}
 import world.pos.{ChunkPos}
@@ -27,6 +27,7 @@ import worldgen.generator.{FinishJob, Job, Made, Parked, TerrainJob, parked_data
 import worldgen.pieces.{Start}
 import worldgen.region.{BlockEntity, Region, RegionChunk}
 import worldgen.biome_manager.{Zoom}
+import worldgen.blending.{BlendTables, old_chunk_of}
 import random.any.{AnyRandom}
 import random.legacy.{LegacyRandom}
 import worldgen.references.{chunk_key}
@@ -760,11 +761,108 @@ fn retrogen_scheduling(f: Facts, format: ChunkFormat) {
     check("{at_zero}", "true", "the chunk made again below zero finished")
 }
 
+// A chunk from before 1.18 waiting at `minecraft:empty` to be made again below zero, with the
+// `blending_data` over its old height that `BlendingDataFix` gives it (CAL-1256): its data blends,
+// as `getHighestGeneratedStatus` counts its target, so the blenders about it have it, though it
+// wasn't saved with its biomes, so its biome step runs; and that step, `fillBiomesFromNoise` over
+// `UPGRADE_HEIGHT_ACCESSOR`, makes its biomes below zero alone, keeping what it saved from zero up.
+fn retrogen_blending(f: Facts, format: ChunkFormat) {
+    let table = BlockStates.new([1], [1], 1)
+    let chunk = Chunk.new(table, -64, 24, format.plains)
+    var data = ChunkData.generated(format, ChunkPos { x: 0, z: 0 }, chunk, ChunkRest.empty(24))
+    data.status = format.statuses.parse("minecraft:empty")!
+    data.blending = some(Blending { min_section: 0, max_section: 16, heights: none })
+    let unmade = old_chunk_of(format, table, data, -4, 24) ?? panic("an old chunk at empty isn't old")
+    check("{unmade.blends} {unmade.biomes_done}", "false false", "an old chunk at empty, not made again below zero")
+    data.retrogen = some(Retrogen { target_status: format.statuses.parse("minecraft:spawn")!, missing_bedrock: [] })
+    var old = old_chunk_of(format, table, data, -4, 24) ?? panic("an old chunk waiting to be made again below zero isn't old")
+    check("{old.blends} {old.biomes_done}", "true false", "an old chunk waiting to be made again below zero")
+    // What it saved: 100 and the section's index, from the bottom.
+    var saved_biomes = List<i32>()
+    for s in 0..24 {
+        for _ in 0..64 {
+            saved_biomes.push(100 + s)
+        }
+    }
+    old.biomes = saved_biomes
+    var s = scheduler()
+    s.set_blend_tables(BlendTables { ground: [false], surface: [false] })
+    s.set_retained([9])
+    var near = String()
+    var finished_biomes = List<i32>()
+    s.want(0, 0)
+    while not s.is_finished(0, 0) {
+        if let spot = s.next_peek() {
+            let (x, z) = spot
+            if x == 0 and z == 0 {
+                s.peeked_old(x, z, Saved.Retrogen(Retro { data: data.copy(), past_features: true, past_spawn: false }), none, some(old.copy()))
+            } else {
+                s.peeked(x, z, Saved.Nothing)
+            }
+            continue
+        }
+        let job = s.next() else panic("nothing to do, with the chunk made again below zero not finished")
+        match job {
+            Job.Ring(_) => panic("there's no ring to search"),
+            Job.Starts(bx, bz, _, _, _) => {
+                var lists = List<List<Start>>()
+                for _ in 0..16 {
+                    lists.push(List<Start>())
+                }
+                s.take(Made.Starts(bx, bz, lists, List<Entry>(), List<(i64, List<Start>)>()))
+            },
+            Job.Biomes(bx, bz, blenders) => {
+                if bx == 0 and bz == 0 {
+                    // The old chunk's own and the one east of it.
+                    for i in 0..2usize {
+                        let found = match blenders[i] {
+                            some(b) => b.near.len(),
+                            none => 0usize,
+                        }
+                        near = "{near}{found} "
+                    }
+                }
+                // Fresh biomes, 7, but for one the chunk keeps, 9, below zero and above.
+                var lists = List<List<i32>>()
+                for _ in 0..16 {
+                    var l: List<i32> = [7; 1536]
+                    l[10] = 9
+                    l[6 * 64 + 10] = 9
+                    lists.push(l)
+                }
+                s.take(Made.Biomes(bx, bz, lists, List<Entry>()))
+            },
+            Job.Terrain(t) => {
+                let TerrainJob { x: x, z: z, retro: given, upgrading: upgrading, .. } = t
+                var retro = given
+                if let saved = retro.take() {
+                    let saved_part = RegionChunk.saved(f, saved, -64, 384)
+                    s.take(Made.Terrain(x, z, RegionChunk.retrogen(f, none, saved_part, [], none, upgrading), List<Entry>()))
+                } else {
+                    s.take(Made.Terrain(x, z, RegionChunk.of(f, air_filled(-64, 384)), List<Entry>()))
+                }
+            },
+            Job.Decorate(d) => s.take(Made.Decorated(d, List<Entry>())),
+            Job.Finish(fj) => {
+                let FinishJob { x: x, z: z, biomes: biomes, .. } = fj
+                if x == 0 and z == 0 {
+                    finished_biomes = biomes
+                }
+                s.finished_at(x, z)
+            },
+        }
+    }
+    check(near, "1 1 ", "the old chunks the blenders have data of")
+    let biomes_at = "{finished_biomes[10]} {finished_biomes[11]} {finished_biomes[3 * 64 + 63]} {finished_biomes[4 * 64]} {finished_biomes[6 * 64 + 10]} {finished_biomes[23 * 64 + 63]}"
+    check(biomes_at, "9 104 104 104 106 123", "the biomes below zero, from the noise or at height 0, and from zero up as saved")
+}
+
 pub fn main() {
     let f = facts()
     let format = chunk_format()
     retrogen_reading(f, format)
     retrogen_scheduling(f, format)
+    retrogen_blending(f, format)
     reading(f, format)
     scheduling(f, format)
     parking_one(f, format)
