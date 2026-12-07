@@ -29,7 +29,7 @@ import java.fraction.{Fraction, ZERO}
 import nbt.tag.{Tag}
 import protocol.wire.{DecodeError, Reader}
 import registry.components.{ItemCodecs}
-import world.strict_stack.{strictly_made}
+import world.strict_stack.{template_created}
 import world.anvil.{Anvil, remove_component}
 import world.enchanting_table.{enchantable}
 import world.smithing.{smithing_find, smithing_made}
@@ -405,6 +405,10 @@ pub enum Effect {
     /// near but the player: its name, and whether it's at 0.8 with its pitch drawn from the
     /// level's random, else at 1 and 1, as a failed insert's is.
     Bundled(String, bool)
+    /// A recipe's template that made a stack `validateStrict` finds wrong, as a result's made or a
+    /// transmute's matched, warned of on the console as `ItemStackTemplate.validate` logs it
+    /// (CAL-1201).
+    Warned(String)
 }
 
 /// What a click needs of the player clicking.
@@ -1548,9 +1552,10 @@ fn quick_move(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker, fx: mut L
 }
 
 /// `StonecutterMenu.clickMenuButton` (CAL-338): the recipe `button` picked among those its input
-/// has, where it isn't the one picked already, and its result made, `setupResultSlot`; whether
-/// the click took, which only an unchanged pick doesn't. Other menus have no buttons Calcite has.
-pub fn click_button(s: mut Slots, button: i32, items: ItemCodecs) -> bool {
+/// has, where it isn't the one picked already, and its result made, `setupResultSlot`, warned of
+/// in `fx` where it isn't valid (CAL-1201); whether the click took, which only an unchanged pick
+/// doesn't. Other menus have no buttons Calcite has.
+pub fn click_button(s: mut Slots, button: i32, items: ItemCodecs, fx: mut List<Effect>) -> bool {
     // `LoomMenu.clickMenuButton` (CAL-338): one of its patterns picked, and its result made.
     if s.kind == LOOM_MENU {
         if button < 0 or usize.wrap(button) >= s.patterns.len() {
@@ -1566,7 +1571,7 @@ pub fn click_button(s: mut Slots, button: i32, items: ItemCodecs) -> bool {
     }
     if button >= 0 and usize.wrap(button) < cuts_for(s).len() {
         s.selected = button
-        cut_result(mut s, button, items)
+        cut_result(mut s, button, items, mut fx)
     }
     return true
 }
@@ -1613,17 +1618,20 @@ fn cut_input_changed(s: mut Slots) {
 
 // `setupResultSlot(index)`: what the recipe at `index` among the input's makes, `assemble`, its
 // result's template made a stack, its count 1 where it gives none, nothing where it isn't valid,
-// `ItemStackTemplate.create` (CAL-1088), with the items' codecs `items`, put in the result, and the
-// recipe kept as the one used, `setRecipeUsed`; else nothing there and none used. Then its changes
-// broadcast.
-fn cut_result(s: mut Slots, index: i32, items: ItemCodecs) {
+// `ItemStackTemplate.create` (CAL-1088), warned of in `fx` (CAL-1201), with the items' codecs
+// `items`, put in the result, and the recipe kept as the one used, `setRecipeUsed`; else nothing
+// there and none used. Then its changes broadcast.
+fn cut_result(s: mut Slots, index: i32, items: ItemCodecs, fx: mut List<Effect>) {
     s.broadcast = true
     let cuts = cuts_for(s)
     if index >= 0 and usize.wrap(index) < cuts.len() {
         if let r = s.recipes.copy() {
             let c = r.value.cutting[cuts[usize.wrap(index)]].copy()
             s.used = some(c.at)
-            put(mut s, 1, strictly_made(items, with_count(c.result.copy(), count_of(some(c.result.copy())))))
+            var warned = List<String>()
+            let made = template_created(items, c.result.copy(), mut warned)
+            warn_of(mut fx, warned)
+            put(mut s, 1, made)
             return
         }
     }
@@ -1644,7 +1652,7 @@ fn cut_take(s: mut Slots, carried: Tag?, items: ItemCodecs, fx: mut List<Effect>
     }
     if remove(mut s, 0, 1, items, mut fx) != none {
         let picked = s.selected
-        cut_result(mut s, picked, items)
+        cut_result(mut s, picked, items, mut fx)
     }
     fx.push(Effect.Cut)
 }
@@ -1911,13 +1919,15 @@ fn loom_quick_move(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker, fx: 
 }
 
 // A smithing table's `createResult` (CAL-338): the first smithing recipe its template, base and
-// addition match, used, `setRecipeUsed`, and what it makes in its result; else none used and
-// nothing.
-fn smith_result(s: mut Slots, items: ItemCodecs) {
+// addition match, used, `setRecipeUsed`, and what it makes in its result, `assemble`, a
+// transform's warned of in `fx` where it isn't valid (CAL-1201); else none used and nothing.
+fn smith_result(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
     let r = s.recipes.copy() else return
     if let k = smithing_find(r.value, get(s, 0), get(s, 1), get(s, 2)) {
         s.used = some(r.value.smithing[k].at)
-        let made = smithing_made(r.value, k, get(s, 1), get(s, 2), items)
+        var warned = List<String>()
+        let made = smithing_made(r.value, k, get(s, 1), get(s, 2), items, mut warned)
+        warn_of(mut fx, warned)
         put(mut s, 3, made)
         return
     }
@@ -2631,16 +2641,19 @@ fn craft(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
 // grid matches it, as `getRecipeFor`'s hint is, else the first recipe the grid matches (CAL-339).
 fn craft_with(s: mut Slots, hint: usize?, items: ItemCodecs, fx: mut List<Effect>) {
     var made: Tag? = none
+    // The templates a transmute's `matches` or the recipe's `assemble` made that weren't valid,
+    // each once (CAL-1201).
+    var warned = List<String>()
     if let r = s.recipes.copy() {
         let input = grid_input(s)
         var found: usize? = none
         if let h = hint {
-            if matches_recipe(r.value, h, input, items) {
+            if matches_recipe(r.value, h, input, items, mut warned) {
                 found = crafting_index(r.value, h)
             }
         }
         if found == none {
-            found = find_crafting(r.value, input, items)
+            found = find_crafting(r.value, input, items, mut warned)
         }
         if let i = found {
             let at = r.value.crafting[i].at
@@ -2651,12 +2664,21 @@ fn craft_with(s: mut Slots, hint: usize?, items: ItemCodecs, fx: mut List<Effect
             }
             if usable {
                 s.used = some(at)
-                made = made_by(r.value, i, input, items)
+                made = made_by(r.value, i, input, items, mut warned)
             }
         }
     }
+    warn_of(mut fx, warned)
     put(mut s, 0, made.copy())
     fx.push(Effect.Grid(s.kind, made))
+}
+
+// Each of `warned`, a recipe's template that wasn't valid, warned of, `Effect.Warned`, in order
+// (CAL-1201).
+fn warn_of(fx: mut List<Effect>, warned: List<String>) {
+    for w in warned {
+        fx.push(Effect.Warned(w.copy()))
+    }
 }
 
 // `Slot.onQuickCraft(picked, original)` of what a result slot had, `original`, some of which
@@ -2812,10 +2834,13 @@ fn on_take(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker, carried: Tag
         return
     }
     let input = grid_input(s)
+    // `getRecipeFor` again, whose transmutes' `matches` warn as they did (CAL-1201).
+    var warned = List<String>()
     let left = match s.recipes {
-        some(r) => left_in_grid(r.value, input, items),
+        some(r) => left_in_grid(r.value, input, items, mut warned),
         none => input.items.copy(),
     }
+    warn_of(mut fx, warned)
     let (first, width, _) = grid_shape(s)
     for y in 0..input.height {
         for x in 0..input.width {
@@ -2893,7 +2918,7 @@ fn changed(s: mut Slots, n: usize, items: ItemCodecs, fx: mut List<Effect>) {
     if s.kind == SMITHING_MENU {
         if n < 3 {
             s.broadcast = true
-            smith_result(mut s, items)
+            smith_result(mut s, items, mut fx)
         }
         return
     }
@@ -3702,7 +3727,7 @@ fn placed_on(s: mut Slots, placing: Placing, recipe: usize, fits: bool, use_max:
 // their stacks hold at most, the grid put back, and each ingredient's item moved from the
 // inventory to its place in the grid, `PlaceRecipeHelper.placeRecipe`.
 fn place_found(s: mut Slots, placing: Placing, recipe: usize, available: mut Stacked, use_max: bool, inputs: List<usize>, items: ItemCodecs, who: Clicker, fx: mut List<Effect>) {
-    let matched = recipe_matches(s, placing, recipe, items)
+    let matched = recipe_matches(s, placing, recipe, items, mut fx)
     let biggest = available.most_picks(placing.ingredients, i32.MAX)
     if matched {
         for n in inputs {
@@ -3772,12 +3797,15 @@ fn amount_to_craft(s: Slots, inputs: List<usize>, biggest: i32, matched: bool, u
 
 // `recipeMatches`: a furnace's input taken by the recipe's ingredient, or the grid making the
 // crafting recipe, as its `matches` has it.
-fn recipe_matches(s: Slots, placing: Placing, recipe: usize, items: ItemCodecs) -> bool {
+fn recipe_matches(s: Slots, placing: Placing, recipe: usize, items: ItemCodecs, fx: mut List<Effect>) -> bool {
     if s.kind == FURNACE_MENU {
         return not placing.ingredients.is_empty() and placing.ingredients[0].test(get(s, 0))
     }
     let r = s.recipes.copy() else return false
-    return matches_recipe(r.value, recipe, grid_input(s), items)
+    var warned = List<String>()
+    let matched = matches_recipe(r.value, recipe, grid_input(s), items, mut warned)
+    warn_of(mut fx, warned)
+    return matched
 }
 
 // `moveItemToGrid`: the first of the inventory's 36 that's `item`, usable for crafting, and the

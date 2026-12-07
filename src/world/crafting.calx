@@ -14,7 +14,7 @@ module world.crafting
 
 import nbt.tag.{HIDDEN, Tag, is_calcite_mark}
 import registry.components.{ItemCodecs}
-import world.strict_stack.{strictly_made}
+import world.strict_stack.{template_made}
 import world.recipes.{Crafting, Ingredient, Recipes}
 
 /// A crafting grid's stacks, as `CraftingInput.ofPositioned` makes them: trimmed to the rows and
@@ -85,37 +85,113 @@ impl Input {
 
 /// The place in `recipes.crafting` of the first recipe `input` matches, as
 /// `getRecipeFor(RecipeType.CRAFTING, ...)` finds it with no hint, or none where none does or
-/// the grid's empty.
-pub fn find(recipes: Recipes, input: Input, items: ItemCodecs) -> usize? {
+/// the grid's empty. Each template a recipe's `matches` makes that isn't valid is warned of in
+/// `warned`, `ItemStackTemplate.validate` (CAL-1201), as each one makes the result here (here and
+/// below).
+pub fn find(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>) -> usize? {
     if input.count() == 0 {
         return none
     }
     for i in 0..recipes.crafting.len() {
-        if matches(recipes.crafting[i], recipes.all[recipes.crafting[i].at].value, input, items) {
+        if matches(recipes.crafting[i], recipes.all[recipes.crafting[i].at].value, input, items, mut warned) {
             return some(i)
         }
     }
     return none
 }
 
+/// `CrafterBlock.RECIPE_CACHE`, the crafter's `RecipeCache(10)` (CAL-1201): the recipes the last
+/// 10 grids looked for found, or none, each by its stacks, of one apiece, and its size, the
+/// latest first. One for the whole server, as vanilla's is static, which a crafter's dispense and
+/// its menu's result both look in; let go as the recipes are loaded again, `/reload`'s new
+/// `RecipeManager`, `validateRecipeManager`.
+pub struct RecipeCache {
+    entries: List<CachedRecipe> = List<CachedRecipe>()
+}
+
+// A grid a `RecipeCache` holds, `Entry`: its stacks of one apiece, its size, and its recipe's
+// place in `recipes.crafting`, or none.
+struct CachedRecipe {
+    key: List<Tag?>
+    width: usize
+    height: usize
+    recipe: usize?
+}
+
+impl RecipeCache {
+    /// `get`: none where the grid's empty; else the recipe of the first grid held that's of the
+    /// same size and items and components as `input`, put first; else `find`'s, whose
+    /// transmutes' `matches` warn in `warned`, held first with the last let go.
+    pub fn get(mut self, recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>) -> usize? {
+        if input.count() == 0 {
+            return none
+        }
+        for i in 0..self.entries.len() {
+            if cached_holds(self.entries[i], input) {
+                let entry = self.entries.remove(i)
+                let found = entry.recipe
+                self.entries.insert(0, entry)
+                return found
+            }
+        }
+        let found = find(recipes, input, items, mut warned)
+        var key = List<Tag?>()
+        for stack in input.items {
+            key.push(with_count(stack, 1))
+        }
+        self.entries.insert(0, CachedRecipe { key: key, width: input.width, height: input.height, recipe: found })
+        while self.entries.len() > 10 {
+            _ = self.entries.pop()
+        }
+        return found
+    }
+
+    /// Every grid let go, as the recipes are new.
+    pub fn clear(mut self) {
+        self.entries.clear()
+    }
+}
+
+// `Entry.matches`: the same size, and each stack the same item with the same components,
+// `isSameItemSameComponents`.
+fn cached_holds(entry: CachedRecipe, input: Input) -> bool {
+    if entry.width != input.width or entry.height != input.height or entry.key.len() != input.items.len() {
+        return false
+    }
+    for i in 0..entry.key.len() {
+        if not same_item_components(entry.key[i], input.items[i]) {
+            return false
+        }
+    }
+    return true
+}
+
 /// What the grid `input` makes, `slotChangedCraftingGrid`'s result: its first recipe's
 /// `assemble`, or nothing.
-pub fn result(recipes: Recipes, input: Input, items: ItemCodecs) -> Tag? {
-    let i = find(recipes, input, items) else return none
-    return made_by(recipes, i, input, items)
+pub fn result(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>) -> Tag? {
+    let i = find(recipes, input, items, mut warned) else return none
+    return made_by(recipes, i, input, items, mut warned)
 }
 
 /// What the grid `input` makes by the crafting recipe `i`, as `find` finds it: its `assemble`
 /// (CAL-164).
-pub fn made_by(recipes: Recipes, i: usize, input: Input, items: ItemCodecs) -> Tag? {
-    return assemble(recipes.crafting[i], recipes.all[recipes.crafting[i].at].value, input, items)
+pub fn made_by(recipes: Recipes, i: usize, input: Input, items: ItemCodecs, warned: mut List<String>) -> Tag? {
+    return assemble(recipes.crafting[i], recipes.all[recipes.crafting[i].at].value, input, items, mut warned)
 }
 
 /// What's left in each of `input`'s slots once its result's taken, `ResultSlot.getRemainingItems`:
-/// its first recipe's `getRemainingItems`, or, where none matches, each stack as it is.
-pub fn remaining(recipes: Recipes, input: Input, items: ItemCodecs) -> List<Tag?> {
-    let found = find(recipes, input, items)
-    let i = found else return input.items.copy()
+/// its first recipe's `getRemainingItems`, `remaining_by`, or, where none matches, each stack as
+/// it is.
+pub fn remaining(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>) -> List<Tag?> {
+    let i = find(recipes, input, items, mut warned) else return input.items.copy()
+    return remaining_by(recipes, i, input, items)
+}
+
+/// What the crafting recipe `i` leaves in each of `input`'s slots, its `getRemainingItems`, as a
+/// crafter takes it of the recipe it found: each slot's item's `getCraftingRemainder`, made,
+/// `create`, which can't warn, as each is an item's own, a bucket or a glass bottle, never a
+/// data pack's; a banner copy's banner and a book clone's book left too.
+pub fn remaining_by(recipes: Recipes, i: usize, input: Input, items: ItemCodecs) -> List<Tag?> {
     let kind = recipes.crafting[i].kind.copy()
     var out = List<Tag?>()
     var cloned = false
@@ -154,7 +230,7 @@ pub fn crafting_remainder(stack: Tag?) -> Tag? {
 }
 
 // Whether `input` matches the recipe `c`, whose value is `value`, as its class's `matches` has it.
-fn matches(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> bool {
+fn matches(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mut List<String>) -> bool {
     let kind = c.kind.copy()
     if kind == "minecraft:crafting_shaped" {
         return shaped(c, input)
@@ -163,7 +239,7 @@ fn matches(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> bool {
         return shapeless(c, input)
     }
     if kind == "minecraft:crafting_transmute" {
-        return transmutes(c, value, input, items)
+        return transmutes(c, value, input, items, mut warned)
     }
     if kind == "minecraft:crafting_dye" {
         return dyes(c, input, items)
@@ -303,8 +379,9 @@ fn assign(ingredients: List<Ingredient>, stacks: List<Tag?>, i: usize, owner: mu
 }
 
 // `TransmuteRecipe.matches`: one input and between the least and most materials, each stack one
-// or the other, and a result that isn't the input as it was.
-fn transmutes(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> bool {
+// or the other, and a result that isn't the input as it was, made, `computeResult`, where it's
+// of 1.
+fn transmutes(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mut List<String>) -> bool {
     let (low, high) = material_counts(value)
     let least = low ?? 1
     let most = high ?? 8
@@ -340,7 +417,7 @@ fn transmutes(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> bool 
     if result_count(value, materials) != 1 {
         return true
     }
-    let back = transmuted(value, some(given.copy()), 0, items) else return false
+    let back = transmuted(value, some(given.copy()), 0, items, mut warned) else return false
     return not same_item_components(some(given), some(back))
 }
 
@@ -360,24 +437,41 @@ fn result_count(value: Tag, materials: i32) -> i32 {
 }
 
 // `computeResult`: the transmute's result for its input `input`, the input's item where it names
-// none, with the input's components and `extra` more.
-fn transmuted(value: Tag, input: Tag?, extra: i32, items: ItemCodecs) -> Tag? {
-    let given = field(value, "result")
-    let item = match field(given, "id") {
-        Tag.Str(s) => s.copy(),
-        _ => item_of(input),
-    }
-    let count = (int_of(field(given, "count")) ?? 1) + extra
-    return with_original(item, count, field(given, "components"), input, items)
+// none, `TransmuteResult.resolve`, with the input's components and `extra` more.
+fn transmuted(value: Tag, input: Tag?, extra: i32, items: ItemCodecs, warned: mut List<String>) -> Tag? {
+    let given = resolved(field(value, "result"), item_of(input))
+    return with_original(given.copy(), result_count_of(given) + extra, input, items, mut warned)
 }
 
-/// `TransmuteRecipe.createWithOriginalComponents`: `count` of `item` with `input`'s patch, then
-/// `components`, a template's, over it, `applyComponents`. The input's adventure predicates,
-/// which `transmuteCopy` shares, where the template sets neither (CAL-764).
-pub fn with_original(item: String, count: i32, components: Tag, input: Tag?, items: ItemCodecs) -> Tag? {
+/// `TransmuteResult.resolve(inputItem)`: the template `given`, `{id, count, components}`, of
+/// `item` where it names none.
+pub fn resolved(given: Tag, item: String) -> Tag {
+    let Tag.Compound(m) = given else {
+        var out = JavaHashMap<String, Tag>()
+        out.insert(String("id"), Tag.Str(item.copy()))
+        return Tag.Compound(out)
+    }
+    if m.contains("id") {
+        return given.copy()
+    }
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("id"), Tag.Str(item.copy()))
+    for (k, v) in m {
+        out.insert(k.copy(), v.copy())
+    }
+    return Tag.Compound(out)
+}
+
+/// `TransmuteRecipe.createWithOriginalComponents`, `ItemStackTemplate.apply(count, patch)`:
+/// `count` of the template `template`'s item with `input`'s patch, then the template's
+/// components over it, `applyComponents`, nothing where that isn't valid, warned of in `warned`
+/// (CAL-1201). The input's adventure predicates, which `transmuteCopy` shares, where the
+/// template sets neither (CAL-764).
+pub fn with_original(template: Tag, count: i32, input: Tag?, items: ItemCodecs, warned: mut List<String>) -> Tag? {
+    let components = field(template, "components")
     var patch = patch_of(input)
     apply(mut patch, components)
-    let transmuted_stack = made(item, count, patch, items)
+    let transmuted_stack = made(template, count, patch, items, mut warned)
     let Tag.Compound(given) = input.copy() ?? Tag.End else return transmuted_stack
     if not given.contains(HIDDEN) or not is_calcite_mark(given[HIDDEN]) {
         return transmuted_stack
@@ -664,11 +758,11 @@ fn repaired(input: Input, items: ItemCodecs) -> (Tag, Tag)? {
 }
 
 // What the recipe `c`, whose value is `value`, makes of `input`, as its class's `assemble` has it.
-fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
+fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mut List<String>) -> Tag? {
     let kind = c.kind.copy()
     let given = field(value, "result")
     if kind == "minecraft:crafting_shaped" or kind == "minecraft:crafting_shapeless" {
-        return template(given, items)
+        return created(given, items, mut warned)
     }
     if kind == "minecraft:crafting_transmute" {
         var found: Tag? = none
@@ -690,7 +784,7 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
         if found == none {
             return none
         }
-        return transmuted(value, found, if adds { materials } else { 0 }, items)
+        return transmuted(value, found, if adds { materials } else { 0 }, items, mut warned)
     }
     if kind == "minecraft:crafting_dye" {
         var target: Tag? = none
@@ -718,7 +812,7 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
         var patch = patch_of(target)
         apply(mut patch, field(given, "components"))
         put(mut patch, "minecraft:dyed_color", Tag.Int(mixed_dyes(current, colors)))
-        return made(result_item(given), result_count_of(given), patch, items)
+        return made(given, result_count_of(given), patch, items, mut warned)
     }
     if kind == "minecraft:crafting_imbue" {
         var patch = components_of(given)
@@ -731,7 +825,7 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
                 patch.insert(String("!minecraft:potion_contents"), Tag.Compound(JavaHashMap<String, Tag>()))
             },
         }
-        return made(result_item(given), result_count_of(given), patch, items)
+        return made(given, result_count_of(given), patch, items, mut warned)
     }
     if kind == "minecraft:crafting_decorated_pot" {
         var decorations = JavaHashMap<String, Tag>()
@@ -753,7 +847,7 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
         var patch = JavaHashMap<String, Tag>()
         put(mut patch, "minecraft:pot_decorations", Tag.Compound(decorations))
         apply(mut patch, field(given, "components"))
-        return made(result_item(given), result_count_of(given), patch, items)
+        return made(given, result_count_of(given), patch, items, mut warned)
     }
     if kind == "minecraft:crafting_special_bookcloning" {
         var source: Tag? = none
@@ -782,7 +876,7 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
         var patch = patch_of(some(book))
         apply(mut patch, field(given, "components"))
         put(mut patch, "minecraft:written_book_content", Tag.Compound(copied))
-        return made(result_item(given), result_count_of(given) + count - 1, patch, items)
+        return made(given, result_count_of(given) + count - 1, patch, items, mut warned)
     }
     if kind == "minecraft:crafting_special_firework_rocket" {
         var fuel: i32 = 0
@@ -807,7 +901,7 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
         var patch = JavaHashMap<String, Tag>()
         put(mut patch, "minecraft:fireworks", Tag.Compound(fireworks))
         apply(mut patch, field(given, "components"))
-        return made(result_item(given), result_count_of(given), patch, items)
+        return made(given, result_count_of(given), patch, items, mut warned)
     }
     if kind == "minecraft:crafting_special_firework_star" {
         var shape = String("small_ball")
@@ -836,7 +930,7 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
         explosion.insert(String("has_twinkle"), Tag.Byte(if twinkle { 1i8 } else { 0i8 }))
         var patch = components_of(given)
         put(mut patch, "minecraft:firework_explosion", Tag.Compound(explosion))
-        return made(result_item(given), result_count_of(given), patch, items)
+        return made(given, result_count_of(given), patch, items, mut warned)
     }
     if kind == "minecraft:crafting_special_firework_star_fade" {
         var target: Tag? = none
@@ -854,8 +948,10 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
         var patch = patch_of(target)
         apply(mut patch, field(given, "components"))
         // `update` reads the explosion the result has once the template's components are over
-        // the target's, `getOrDefault` (CAL-711).
-        let faded = made(result_item(given), result_count_of(given), patch.copy(), items) else return none
+        // the target's, `getOrDefault` (CAL-711). It's made, and checked, once, as
+        // `createWithOriginalComponents` makes it; the fade put on after is none `validateStrict`
+        // reads (CAL-1201).
+        let faded = made(given, result_count_of(given), patch.copy(), items, mut warned) else return none
         let current = items.component(faded, String("minecraft:firework_explosion"))
         var explosion = match current {
             some(Tag.Compound(m)) => m.copy(),
@@ -867,20 +963,17 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
         }
         explosion.insert(String("fade_colors"), Tag.List(colors))
         put(mut patch, "minecraft:firework_explosion", Tag.Compound(explosion))
-        return made(result_item(given), result_count_of(given), patch, items)
+        return made_plain(result_item(given), result_count_of(given), patch, items)
     }
     if kind == "minecraft:crafting_special_mapextending" {
         // `MapExtendingRecipe.assemble` (CAL-338): its result, the map's own item where it names
-        // none, with the map's components, then `SCALE` to make as it's taken.
+        // none, `resolve`, with the map's components, then `SCALE` to make as it's taken.
         let map = filled_map_in(input) else return none
-        let item = match field(given, "id") {
-            Tag.Str(s) => s.copy(),
-            _ => item_of(some(map.copy())),
-        }
+        let template = resolved(given, item_of(some(map.copy())))
         var patch = patch_of(some(map))
         apply(mut patch, field(given, "components"))
         // Put on after the stack's read, as the component's transient and has no codec to read.
-        let stack = made(item, result_count_of(given), patch, items) else return none
+        let stack = made(template.copy(), result_count_of(given), patch, items, mut warned) else return none
         let Tag.Compound(m) = stack else return none
         var out = m.copy()
         var with = components_of(stack)
@@ -895,7 +988,7 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
             }
             let n = patterns(stack, items)
             if n > 0 and n <= 6 {
-                return with_original(result_item(given), result_count_of(given), field(given, "components"), stack, items)
+                return with_original(given.copy(), result_count_of(given), stack, items, mut warned)
             }
         }
         return none
@@ -925,7 +1018,7 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> Tag? {
             },
         }
         put(mut patch, "minecraft:base_color", Tag.Str(color))
-        return made(result_item(given), result_count_of(given), patch, items)
+        return made(given, result_count_of(given), patch, items, mut warned)
     }
     if kind == "minecraft:crafting_special_repairitem" {
         let (first, second) = repaired(input, items) else return none
@@ -1108,9 +1201,9 @@ fn has(stack: Tag?, name: str, items: ItemCodecs) -> bool {
     return items.component(s, String(name)) != none
 }
 
-// `ItemStackTemplate.create`: the template `t`, `{id, count, components}`, as a stack.
-fn template(t: Tag, items: ItemCodecs) -> Tag? {
-    return made(result_item(t), result_count_of(t), components_of(t), items)
+// `ItemStackTemplate.create`: the template `t`, `{id, count, components}`, made a stack.
+fn created(t: Tag, items: ItemCodecs, warned: mut List<String>) -> Tag? {
+    return made(t, result_count_of(t), components_of(t), items, mut warned)
 }
 
 fn result_item(t: Tag) -> String {
@@ -1158,12 +1251,14 @@ fn put(patch: mut JavaHashMap<String, Tag>, name: str, value: own Tag) {
     patch.insert(String(name), value)
 }
 
-// A recipe's result, `count` of `item` with `patch`, as `ItemStackTemplate.create` and `apply`
-// make it: `made_plain`, then nothing where `validateStrict` finds it wrong, more than it stacks
-// to or damageable and stackable, say, `strictly_made` (CAL-1088). The components the recipes set
-// on it after, a firework's explosion, a dye's color or a potion's contents, are none it checks.
-fn made(item: String, count: i32, patch: JavaHashMap<String, Tag>, items: ItemCodecs) -> Tag? {
-    return strictly_made(items, made_plain(item, count, patch, items))
+// A recipe's result made from its template `template`, `{id, count, components}`, `count` of its
+// item with `patch`, as `ItemStackTemplate.create` and `apply` make it: `made_plain`, then
+// nothing where `validateStrict` finds it wrong, more than it stacks to or damageable and
+// stackable, say (CAL-1088), warned of in `warned` with the template, `template_made`
+// (CAL-1201). The components the recipes set on it after, a firework's explosion, a dye's color
+// or a potion's contents, are none it checks.
+fn made(template: Tag, count: i32, patch: JavaHashMap<String, Tag>, items: ItemCodecs, warned: mut List<String>) -> Tag? {
+    return template_made(items, template, made_plain(result_item(template), count, patch, items), mut warned)
 }
 
 // `count` of `item` with `patch`, made as `ItemStack`'s constructor makes it, against the item's
@@ -1262,12 +1357,12 @@ pub fn crafting_index(recipes: Recipes, at: usize) -> usize? {
 
 /// Whether `input` matches the recipe `at`, by its place among all the recipes, as its class's
 /// `matches` has it; never where it isn't a crafting recipe or the grid's empty (CAL-339).
-pub fn matches_recipe(recipes: Recipes, at: usize, input: Input, items: ItemCodecs) -> bool {
+pub fn matches_recipe(recipes: Recipes, at: usize, input: Input, items: ItemCodecs, warned: mut List<String>) -> bool {
     if input.count() == 0 {
         return false
     }
     let i = crafting_index(recipes, at) else return false
-    return matches(recipes.crafting[i], recipes.all[at].value, input, items)
+    return matches(recipes.crafting[i], recipes.all[at].value, input, items, mut warned)
 }
 // `MapExtendingRecipe.matches` (CAL-338): its pattern, `###`, `#x#`, `###`, the map in the middle
 // and its material about it, whose first stack with a map ID, `findFilledMap`, has its data, by

@@ -238,7 +238,7 @@ import world.containers.{Opening, Part, items_of, keep_items, opening, put_items
 import world.container_loot.{vehicle_loot, loot_table_of, trade_exploring, unpack_loot, whole_id}
 import world.inventory.{EnderChest, Inventory, MENU_SLOTS, equipment_names, kept_pick}
 import world.slots.{Pick, Provider, SlotRef, SlotSet, range_slots}
-import world.crafting.{Input as CraftInput, result as crafted}
+import world.crafting.{Input as CraftInput, RecipeCache, made_by, result as crafted}
 import world.brain_dump.{Names, brain_dump, held_ids}
 import world.goal_names.{debug_goals}
 import world.goals.{Bred, sees as line_of_sight}
@@ -3181,6 +3181,9 @@ pub struct Network {
     // What each stack's and projectile's `AdventureModePredicate` last tested, `lastCheckedBlock`,
     // by the predicate (CAL-597, CAL-599).
     adventure_kept: AdventureKept = AdventureKept {}
+    // `CrafterBlock.RECIPE_CACHE`, the crafters' recipes by grid, which their menus look in and
+    // the levels are lent while their block ticks run (CAL-1201).
+    crafter_recipes: RecipeCache = RecipeCache {}
     // The world's loot, made the first time a level's given its block facts, once the world has
     // its registries, and which level has the random sequences, lent to it as it runs, or none
     // where the world has them (CAL-153).
@@ -8962,7 +8965,7 @@ impl Network {
     // data for and the next map ID lent it, for a map it extends (CAL-495): the filled maps in the
     // crafters that tick, and in the droppers and dispensers that may feed them, read from disk
     // first where they aren't yet, as `getSavedData` reads them, and the map index with them,
-    // `getFreeMapId` (CAL-1189).
+    // `getFreeMapId` (CAL-1189); and the crafters' `RecipeCache` (CAL-1201).
     fn lend_crafter_maps(mut self, d: usize, crafting: bool) {
         if crafting {
             let ids = self.levels[d].crafter_map_ids()
@@ -8974,12 +8977,16 @@ impl Network {
             }
             self.levels[d].map_facts = self.world.maps.facts()
             self.levels[d].next_map = self.world.maps.last + 1
+            self.levels[d].crafter_recipes = some(self.crafter_recipes.copy())
         }
     }
 
     // The maps the level `d`'s crafters made as its block ticks ran, made,
-    // `MapItem.onCraftedPostProcess` (CAL-495).
+    // `MapItem.onCraftedPostProcess` (CAL-495), and the `RecipeCache` they looked in back.
     fn crafter_maps_back(mut self, d: usize) {
+        if let cache = self.levels[d].crafter_recipes.take() {
+            self.crafter_recipes = cache
+        }
         let made = self.levels[d].made_maps.copy()
         if not made.is_empty() {
             self.levels[d].made_maps.clear()
@@ -17830,6 +17837,8 @@ impl Network {
                 Effect.Woven => self.cut_sound(mut con, "ui.loom.take_result"),
                 Effect.Charted => self.cut_sound(mut con, "ui.cartography_table.take_result"),
                 Effect.Bundled(sound, drawn) => self.bundle_sound(con, sound, drawn),
+                // `ItemStackTemplate.validate`'s warning, on the server thread (CAL-1201).
+                Effect.Warned(line) => self.logs.push(Entry.warn(line.copy())),
             }
         }
     }
@@ -18180,6 +18189,9 @@ impl Network {
         // An enchanting table's offers, none yet, with the player's enchantment seed (CAL-338).
         let offered: List<i32> = if opened.kind == ENCHANTMENT_MENU { [0, 0, 0, con.player.status.xp_seed, -1, -1, -1, -1, -1, -1] } else { List<i32>() }
         con.player.container = some(OpenContainer { id: id, opening: opened, menu: Menu.of(size), spectator: spectator, held: held, offers: offered })
+        // A crafter's menu's result, made as the menu's made, `addSlots`' `refreshRecipeResult`
+        // (CAL-1201).
+        self.crafter_refreshed(con)
         // `initMenu`'s listener, which sees each slot of the new menu, setting off
         // `inventory_changed` for each stack of the player's inventory (CAL-164).
         self.listen_container(mut con)
@@ -18418,14 +18430,17 @@ impl Network {
             slots.map_facts = self.world.maps.facts()
             slots.next_map = self.world.maps.last + 1
         }
-        // A crafter's disabled slots, and what its grid makes, its result (CAL-338).
+        // A crafter's disabled slots, and what its grid makes, its result (CAL-338), an extended
+        // map's too, `MapExtendingRecipe.matches` with the level's map data. Its warnings are
+        // `crafter_refreshed`'s, as often as vanilla makes it (CAL-1201).
         if open.opening.kind == CRAFTER_MENU {
             if let (x, y, z) = open.opening.at {
                 slots.disabled = crafter_disabled(self.levels[d].block_entity_tag(x, y, z))
             }
             if let r = self.world.recipes.copy() {
                 if let items = self.items.copy() {
-                    slots.crafted = crafted(r.value, CraftInput.of(3, 3, slots.container.copy()), items)
+                    var unheard = List<String>()
+                    slots.crafted = crafted(r.value, self.crafter_input(slots.container), items, mut unheard)
                 }
             }
         }
@@ -18605,7 +18620,9 @@ impl Network {
         var open = con.player.container.take() else return
         slots.used = open.menu.used
         let items = self.items.copy() else return
-        let clicked = click_button(mut slots, b.button_id, items)
+        // A stonecutter's result's warning where its template isn't valid (CAL-1201).
+        var fx = List<Effect>()
+        let clicked = click_button(mut slots, b.button_id, items, mut fx)
         open.menu.used = slots.used
         if holds_own(open.opening.kind) {
             open.held = slots.container.copy()
@@ -18615,6 +18632,7 @@ impl Network {
         open.anvil = slots.anvil.copy()
         open.patterns = slots.patterns.copy()
         con.player.container = some(open)
+        self.menu_effects(mut con, fx)
         if clicked {
             self.broadcast_container(mut con)
             self.send_menu_data(mut con, false)
@@ -19498,10 +19516,50 @@ impl Network {
             var open = con.player.container.take() else return
             let heard = open.menu.listen(n, current.copy())
             con.player.container = some(open)
+            // A crafter's menu, its own listener first, `slotChanged` (CAL-1201).
+            if heard {
+                self.crafter_refreshed(con)
+            }
             if heard and of_inventory(slots, n) {
                 self.inventory_changed(mut con, current)
             }
         }
+    }
+
+    // `CrafterMenu.refreshRecipeResult`, as the menu's made and each time its own listener's told
+    // a slot changed, `slotChanged` (CAL-1201): its grid's recipe, `getPotentialResults`, found by
+    // the crafters' `RecipeCache`, and `assemble`d, each template that wasn't valid warned of. Its
+    // result is `container_slots`'s, made as it's read; this is the looking and its warnings, as
+    // often as vanilla's menu looks. Nothing for any other menu.
+    fn crafter_refreshed(mut self, con: Connection) {
+        let kind = match con.player.container {
+            some(open) => open.opening.kind,
+            none => return,
+        }
+        if kind != CRAFTER_MENU {
+            return
+        }
+        let r = self.world.recipes.copy() else return
+        let items = self.items.copy() else return
+        let slots = self.container_slots(con)
+        let input = self.crafter_input(slots.container)
+        var warned = List<String>()
+        if let i = self.crafter_recipes.get(r.value, input, items, mut warned) {
+            _ = made_by(r.value, i, input, items, mut warned)
+        }
+        for w in warned {
+            self.logs.push(Entry.warn(w.copy()))
+        }
+    }
+
+    // A crafter's grid `grid`, its 9 slots, as `asCraftInput` makes it, with the maps' scales an
+    // extended map's recipe reads (CAL-495).
+    fn crafter_input(self, grid: List<Tag?>) -> CraftInput {
+        var input = CraftInput.of(3, 3, grid.copy())
+        for (id, scale, _) in self.world.maps.facts() {
+            input.map_scales.push((id, scale))
+        }
+        return input
     }
 
     fn send_container(mut self, con: mut Connection) {
@@ -19596,6 +19654,10 @@ impl Network {
             var open = con.player.container.take() else return
             let heard = open.menu.listen(n, current.copy())
             con.player.container = some(open)
+            // A crafter's menu, its own listener first, `slotChanged` (CAL-1201).
+            if heard {
+                self.crafter_refreshed(con)
+            }
             if heard and of_inventory(slots, n) {
                 self.inventory_changed(mut con, current.copy())
             }
@@ -40176,7 +40238,12 @@ impl Network {
             stack.insert(String("count"), Tag.Int(1))
             grid.push(some(Tag.Compound(stack)))
         }
-        let made = crafted(shared.value, CraftInput.of(2, 1, grid), items)
+        // `getRecipeFor` then `assemble`, each template that wasn't valid warned of (CAL-1201).
+        var warned = List<String>()
+        let made = crafted(shared.value, CraftInput.of(2, 1, grid), items, mut warned)
+        for w in warned {
+            self.logs.push(Entry.warn(w.copy()))
+        }
         var answer: i32? = none
         if let stack = made {
             if let dye = items.component(stack, String("minecraft:dye")) {
@@ -69123,6 +69190,9 @@ impl Network {
         self.world.registries = some(registries.copy())
         self.world.advancements = some(advancements.copy())
         self.world.recipes = some(recipes.copy())
+        // The crafters' grids let go, as `validateRecipeManager` finds a new `RecipeManager`
+        // (CAL-1201).
+        self.crafter_recipes.clear()
         self.world.functions = functions
         // The templates structure blocks saved let go of, as `onResourceManagerReload` clears
         // the templates' repository (CAL-415), and every template the generators hold read again
@@ -72609,11 +72679,14 @@ impl Network {
                 self.items = some(items)
             }
             // The grid's `setItem` tells the menu, then `SlotAccess.set` tells it again,
-            // `slotsChanged`, so the result is sent twice.
+            // `slotsChanged`, so the result is sent twice, and made twice, any template it warns
+            // of warned of again (CAL-1201).
             var again = List<Effect>()
             for e in fx {
                 if let Effect.Grid(kind, made) = e {
                     again.push(Effect.Grid(kind, made.copy()))
+                } else if let Effect.Warned(line) = e {
+                    again.push(Effect.Warned(line.copy()))
                 }
             }
             for e in again {

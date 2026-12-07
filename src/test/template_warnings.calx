@@ -1,0 +1,515 @@
+/// Checks `ItemStackTemplate.validate`'s warning (CAL-1201), `Can't create item stack with
+/// properties {template}, error: {message}`, the template the recipe holds and not the stack
+/// made, and how often each path makes it, as 26.3's calls do: a crafting grid's change once, a
+/// shaped or shapeless recipe's `assemble`; a transmute of 1 as `matches` makes its result, so as
+/// the grid changes and again as its result's taken, `getRemainingItems`, and one of 2 only as
+/// it's assembled; a star's fade once; the crafter's `RecipeCache`, which looks, and warns, only
+/// for a grid it doesn't hold; a smithing table's transform, not its trim; a stonecutter's pick;
+/// a furnace each tick it has something to cook and fuel or is lit, none without; a campfire's
+/// food done; and a brewing stand's brew, each bottle. The recipes are vanilla's, from the pinned
+/// server jar, with results a data pack might give that `validateStrict` refuses.
+module test.template_warnings
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{Level, SPAWN_RADIUS}
+import server.log.{Entry}
+import storage.chunk.{ChunkFormat}
+import world.chunk.{BlockStates}
+import world.crafting.{Input, RecipeCache, remaining, result, with_original}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.inventory.{Inventory}
+import world.level_writer.{UPDATE_ALL}
+import world.loot.{Loot}
+import world.menu.{Clicker, Effect, Menu, PICKUP, SMITHING_MENU, STONECUTTER_MENU, Slots, click_button}
+import world.pos.{ChunkPos}
+import world.recipes.{Recipes}
+import world.smithing.{smithing_made}
+import world.strict_stack.{template_created, template_made}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+fn check(got: String, want: String, what: str) {
+    if got != want {
+        panic("{what}:\n got {got}\nwant {want}")
+    }
+}
+
+fn tag(text: str) -> Tag {
+    return parse(String(text))!
+}
+
+// `text` read as SNBT, made as it runs.
+fn read_tag(text: String) -> Tag {
+    return parse(text)!
+}
+
+fn stack(text: str) -> Tag? {
+    return some(tag(text))
+}
+
+// The warning vanilla logs for the template of `item` with `rest`, its count and components, as
+// its record's `toString` prints it, and `error`.
+fn warning(item: str, rest: str, error: str) -> String {
+    return "Can't create item stack with properties ItemStackTemplate[item=Reference\{ResourceKey[minecraft:item / {item}]={item}\}, {rest}], error: {error}"
+}
+
+fn shown(t: Tag?) -> String {
+    return match t {
+        some(x) => x.to_snbt(),
+        none => String("nothing"),
+    }
+}
+
+fn lines(warned: List<String>) -> String {
+    return warned.join(" | ")
+}
+
+// What a menu's effects warned of, in order.
+fn warned_of(fx: List<Effect>) -> String {
+    var out = List<String>()
+    for e in fx {
+        if let Effect.Warned(line) = e {
+            out.push(line.copy())
+        }
+    }
+    return out.join(" | ")
+}
+
+// `recipes` with the result of the recipe `name` given `components`, in SNBT, and its count
+// `count` where it's above 0, as a data pack might write it.
+fn with_result(recipes: Recipes, name: str, count: i32, components: str) -> Recipes {
+    var out = recipes.copy()
+    let at = out.find(String(name)) ?? panic("no recipe {name}")
+    let Tag.Compound(m) = out.all[at].value.copy() else panic("the recipe {name} isn't a compound")
+    var value = m.copy()
+    let Tag.Compound(r) = value["result"].copy() else panic("the recipe {name} has no result")
+    var given = r.copy()
+    if not components.is_empty() {
+        given.insert(String("components"), tag(components))
+    }
+    if count > 0 {
+        given.insert(String("count"), Tag.Int(count))
+    }
+    value.insert(String("result"), Tag.Compound(given.copy()))
+    out.all[at].value = Tag.Compound(value)
+    for k in 0..out.smithing.len() {
+        if out.smithing[k].at == at {
+            out.smithing[k].result = Tag.Compound(given.copy())
+        }
+    }
+    for k in 0..out.cutting.len() {
+        if out.cutting[k].at == at {
+            out.cutting[k].result = Tag.Compound(given.copy())
+        }
+    }
+    return out
+}
+
+pub fn main() {
+    let loaded = load_vanilla()!
+    let items = loaded.items.value.copy()
+    var logs = List<Entry>()
+    let vanilla = Recipes.of(loaded.registries, Streams.new(), mut logs)
+    made_strictly(items)
+    grid_changes(items, vanilla)
+    transmutes(items, vanilla)
+    faded(items, vanilla)
+    cached(items, vanilla)
+    dispensed(items, vanilla)
+    smithed(items, vanilla)
+    cut(items, vanilla)
+    let f = facts()
+    cooked(f, loaded.registries)
+    brewed(f, loaded.registries)
+    println("ok")
+}
+
+// `template_made` and `template_created`: a valid stack as it is, with nothing warned; one that
+// isn't, nothing, with the template's warning, its own count and components; a template with no
+// count made of 1.
+fn made_strictly(items: ItemCodecs) {
+    var warned = List<String>()
+    let fine = template_created(items, tag("\{id:\"minecraft:stone\"\}"), mut warned)
+    check("{shown(fine)} {warned.len()}", String("\{count:1,id:\"minecraft:stone\"\} 0"), "stone made")
+    let over = template_created(items, tag("\{id:\"minecraft:stone\",count:65\}"), mut warned)
+    check("{over == none} {lines(warned)}", "true {warning("minecraft:stone", "count=65, components=\{\}", "Item stack with stack size of 65 was larger than maximum: 64")}", "65 stone")
+    warned.clear()
+    // `apply(count, patch)`: the template's own count and components, not the input's.
+    let input = stack("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:max_stack_size\":2\}\}")
+    let sword = with_original(tag("\{id:\"minecraft:iron_sword\"\}"), 1, input, items, mut warned)
+    check("{sword == none} {lines(warned)}", "true {warning("minecraft:iron_sword", "count=1, components=\{\}", "Item cannot be both damageable and stackable")}", "a sword made stackable by its input")
+    warned.clear()
+    let none_made: Tag? = none
+    check("{template_made(items, tag("\{id:\"minecraft:stone\"\}"), none_made, mut warned) == none} {warned.len()}", String("true 0"), "nothing made")
+}
+
+// The inventory's crafting grid, `slotChangedCraftingGrid` as each change of it makes its
+// result: planks whose result is damageable and stacks, once each time the grid changes, the
+// result nothing; the logs taken out, nothing to make, nothing warned, and put back, once more;
+// a log in two slots, which no recipe makes anything of, nothing.
+fn grid_changes(items: ItemCodecs, vanilla: Recipes) {
+    let bad = with_result(vanilla, "minecraft:oak_planks", 0, "\{\"minecraft:max_damage\":10\}")
+    let who = Clicker { infinite: false, creative: false, selected: 0 }
+    var s = Slots { inv: Inventory.empty(), recipes: some(Shared(bad)) }
+    var menu = Menu()
+    var fx = List<Effect>()
+    menu.carried = stack("\{id:\"minecraft:oak_log\",count:3\}")
+    _ = menu.click(mut s, items, who, 1, 1, PICKUP, mut fx)
+    let planks = warning("minecraft:oak_planks", "count=4, components=\{minecraft:max_damage=>10\}", "Item cannot be both damageable and stackable")
+    check(warned_of(fx), planks.copy(), "a log put in the grid")
+    check("{s.inv.menu_slot(0) == none}", String("true"), "no planks made")
+    fx = List<Effect>()
+    _ = menu.click(mut s, items, who, 1, 1, PICKUP, mut fx)
+    check(warned_of(fx), planks.copy(), "a second log on the first")
+    fx = List<Effect>()
+    _ = menu.click(mut s, items, who, 2, 1, PICKUP, mut fx)
+    check(warned_of(fx), String(), "a log in a second slot, which makes nothing")
+    // Taken back, its slot left empty: `removeItem` changes the grid, then `tryRemove`'s
+    // `setByPlayer(EMPTY)` again, so twice.
+    fx = List<Effect>()
+    _ = menu.click(mut s, items, who, 2, 0, PICKUP, mut fx)
+    check(warned_of(fx), "{planks} | {planks}", "that log taken back")
+    fx = List<Effect>()
+    _ = menu.click(mut s, items, who, 1, 0, PICKUP, mut fx)
+    check(warned_of(fx), planks.copy(), "put on the others")
+    fx = List<Effect>()
+    _ = menu.click(mut s, items, who, 1, 0, PICKUP, mut fx)
+    check(warned_of(fx), String(), "all the logs taken out")
+    fx = List<Effect>()
+    _ = menu.click(mut s, items, who, 1, 0, PICKUP, mut fx)
+    check(warned_of(fx), planks.copy(), "put back")
+}
+
+// A transmute of 1, a shulker box dyed red whose template is damageable, of an input that
+// stacks to 2: `matches` makes it, warned of, and doesn't match, so the grid makes nothing, as
+// each look for its recipe does, `getRecipeFor`, the result's `getRemainingItems` too. Of 2, it
+// isn't made as it matches, only as it's assembled.
+fn transmutes(items: ItemCodecs, vanilla: Recipes) {
+    let damaged = with_result(vanilla, "minecraft:red_shulker_box", 0, "\{\"minecraft:max_damage\":10\}")
+    let box = stack("\{id:\"minecraft:shulker_box\",count:1,components:\{\"minecraft:max_stack_size\":2\}\}")
+    let dye = stack("\{id:\"minecraft:red_dye\",count:1\}")
+    let grid = Input.of(2, 1, [box.copy(), dye.copy()])
+    let one = warning("minecraft:red_shulker_box", "count=1, components=\{minecraft:max_damage=>10\}", "Item cannot be both damageable and stackable")
+    var warned = List<String>()
+    check("{result(damaged, grid, items, mut warned) == none} {lines(warned)}", "true {one}", "a transmute of 1 as it matches")
+    warned.clear()
+    let left = remaining(damaged, grid, items, mut warned)
+    check("{left.len()} {lines(warned)}", "2 {one}", "its grid's leftovers, which look for it again")
+    // Of 2, which a shulker box doesn't stack to.
+    let two = with_result(vanilla, "minecraft:red_shulker_box", 2, "")
+    let plain = Input.of(2, 1, [stack("\{id:\"minecraft:shulker_box\",count:1\}"), dye.copy()])
+    warned.clear()
+    check("{result(two, plain, items, mut warned) == none} {lines(warned)}", "true {warning("minecraft:red_shulker_box", "count=2, components=\{\}", "Item stack with stack size of 2 was larger than maximum: 1")}", "a transmute of 2 as it's assembled")
+    warned.clear()
+    _ = remaining(two, plain, items, mut warned)
+    check("{warned.len()}", String("0"), "a transmute of 2's leftovers")
+}
+
+// A firework star's fade, made once, `createWithOriginalComponents`, its fade put on after.
+fn faded(items: ItemCodecs, vanilla: Recipes) {
+    let bad = with_result(vanilla, "minecraft:firework_star_fade", 0, "\{\"minecraft:max_damage\":10\}")
+    let grid = Input.of(2, 1, [stack("\{id:\"minecraft:firework_star\",count:1\}"), stack("\{id:\"minecraft:blue_dye\",count:1\}")])
+    var warned = List<String>()
+    check("{result(bad, grid, items, mut warned) == none} {lines(warned)}", "true {warning("minecraft:firework_star", "count=1, components=\{minecraft:max_damage=>10\}", "Item cannot be both damageable and stackable")}", "a star's fade")
+}
+
+// The crafter's `RecipeCache`: a grid it doesn't hold looked for, its transmute warning; the
+// same grid again, of other counts, found held, nothing warned; another grid looked for; the
+// first still held; let go, looked for again. An eleventh grid lets the first go.
+fn cached(items: ItemCodecs, vanilla: Recipes) {
+    let damaged = with_result(vanilla, "minecraft:red_shulker_box", 0, "\{\"minecraft:max_damage\":10\}")
+    let box = stack("\{id:\"minecraft:shulker_box\",count:1,components:\{\"minecraft:max_stack_size\":2\}\}")
+    let grid = Input.of(3, 3, [box.copy(), stack("\{id:\"minecraft:red_dye\",count:1\}"), none, none, none, none, none, none, none])
+    let more = Input.of(3, 3, [stack("\{id:\"minecraft:shulker_box\",count:2,components:\{\"minecraft:max_stack_size\":2\}\}"), stack("\{id:\"minecraft:red_dye\",count:5\}"), none, none, none, none, none, none, none])
+    let moved = Input.of(3, 3, [none, none, none, box.copy(), stack("\{id:\"minecraft:red_dye\",count:1\}"), none, none, none, none])
+    var cache = RecipeCache {}
+    var warned = List<String>()
+    check("{cache.get(damaged, grid, items, mut warned) == none} {warned.len()}", String("true 1"), "a grid looked for")
+    check("{cache.get(damaged, more, items, mut warned) == none} {warned.len()}", String("true 1"), "the same grid held, of other counts")
+    // Trimmed to the same 2 by 1, so the same grid.
+    check("{cache.get(damaged, moved, items, mut warned) == none} {warned.len()}", String("true 1"), "the same grid a row down")
+    let other = Input.of(3, 3, [stack("\{id:\"minecraft:shulker_box\",count:1\}"), stack("\{id:\"minecraft:red_dye\",count:1\}"), none, none, none, none, none, none, none])
+    check("{cache.get(damaged, other, items, mut warned) != none} {warned.len()}", String("true 1"), "another grid, a box that doesn't stack, found")
+    check("{cache.get(damaged, grid, items, mut warned) == none} {warned.len()}", String("true 1"), "the first grid still held")
+    cache.clear()
+    check("{cache.get(damaged, grid, items, mut warned) == none} {warned.len()}", String("true 2"), "looked for again once let go")
+    let fills: List<str> = ["oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log", "dark_oak_log", "mangrove_log", "cherry_log", "stone", "cobblestone"]
+    for name in fills {
+        let filler = Input.of(3, 3, [some(read_tag("\{id:\"minecraft:{name}\",count:1\}")), none, none, none, none, none, none, none, none])
+        _ = cache.get(damaged, filler, items, mut warned)
+    }
+    check("{cache.get(damaged, grid, items, mut warned) == none} {warned.len()}", String("true 3"), "let go after ten others")
+}
+
+// A crafter's dispense through its level, `getPotentialResults` then `assemble`, warned of on the
+// level's lines: planks whose result isn't valid each time, as each dispense assembles, nothing
+// made; a red shulker box whose `matches` warns, only as the cache the network lent looks, the
+// first time, which it keeps for the network.
+fn dispensed(items: ItemCodecs, vanilla: Recipes) {
+    let bad = with_result(with_result(vanilla, "minecraft:oak_planks", 0, "\{\"minecraft:max_damage\":10\}"), "minecraft:red_shulker_box", 0, "\{\"minecraft:max_damage\":10\}")
+    var level = Level.new(4, 4)
+    level.recipes = some(Shared(bad))
+    level.items = some(items.copy())
+    level.crafter_recipes = some(RecipeCache {})
+    let logs: List<Tag?> = [stack("\{id:\"minecraft:oak_log\",count:1\}"), none, none, none, none, none, none, none, none]
+    let planks = warning("minecraft:oak_planks", "count=4, components=\{minecraft:max_damage=>10\}", "Item cannot be both damageable and stackable")
+    for _ in 0..2 {
+        let found = level.crafter_recipe(logs.copy())
+        let made = match found {
+            some((_, m, _)) => shown(m),
+            none => String("no recipe"),
+        }
+        check("{made} {lines(template_lines(mut level))}", "nothing {planks}", "a crafter's planks")
+    }
+    let boxed: List<Tag?> = [stack("\{id:\"minecraft:shulker_box\",count:1,components:\{\"minecraft:max_stack_size\":2\}\}"), stack("\{id:\"minecraft:red_dye\",count:1\}"), none, none, none, none, none, none, none]
+    check("{level.crafter_recipe(boxed.copy()) == none} {template_lines(mut level).len()}", String("true 1"), "a crafter's shulker box looked for")
+    check("{level.crafter_recipe(boxed.copy()) == none} {template_lines(mut level).len()}", String("true 0"), "a crafter's shulker box held")
+    check("{level.crafter_recipes != none}", String("true"), "the cache kept")
+    // Lent none, it looks afresh each time and keeps nothing.
+    level.crafter_recipes = none
+    check("{level.crafter_recipe(boxed.copy()) == none} {template_lines(mut level).len()}", String("true 1"), "a level lent no cache")
+    check("{level.crafter_recipe(boxed.copy()) == none} {template_lines(mut level).len()} {level.crafter_recipes == none}", String("true 1 true"), "a level lent no cache, again")
+}
+
+// A smithing table: a netherite sword whose result's damageable and stacks, `assemble` twice as
+// its addition's put in, `SimpleContainer.setItem`'s `setChanged` and `Slot.set`'s each telling the
+// menu, `createResult`, warned of and nothing made.
+// A trim makes no template, so warns of nothing.
+fn smithed(items: ItemCodecs, vanilla: Recipes) {
+    let bad = with_result(vanilla, "minecraft:netherite_sword_smithing", 0, "\{\"minecraft:max_stack_size\":2\}")
+    let who = Clicker { infinite: false, creative: false, selected: 0 }
+    var s = Slots { inv: Inventory.empty(), container: [stack("\{id:\"minecraft:netherite_upgrade_smithing_template\",count:1\}"), stack("\{id:\"minecraft:diamond_sword\",count:1\}"), none, none], kind: SMITHING_MENU, recipes: some(Shared(bad.copy())) }
+    var menu = Menu.of(s.count())
+    menu.carried = stack("\{id:\"minecraft:netherite_ingot\",count:1\}")
+    var fx = List<Effect>()
+    _ = menu.click(mut s, items, who, 2, 0, PICKUP, mut fx)
+    let sword = warning("minecraft:netherite_sword", "count=1, components=\{minecraft:max_stack_size=>2\}", "Item cannot be both damageable and stackable")
+    check(warned_of(fx), "{sword} | {sword}", "a netherite sword that stacks")
+    check("{s.container[3] == none}", String("true"), "no sword made")
+    var k: usize = 0
+    while not bad.smithing[k].trim {
+        k += 1
+    }
+    var warned = List<String>()
+    let trimmed = smithing_made(bad, k, stack("\{id:\"minecraft:iron_chestplate\",count:1\}"), stack("\{id:\"minecraft:redstone\",count:1\}"), items, mut warned)
+    check("{trimmed != none} {warned.len()}", String("true 0"), "a trim")
+}
+
+// A stonecutter's recipe picked, `setupResultSlot`: stone slabs of 65, warned of once, nothing
+// in its result.
+fn cut(items: ItemCodecs, vanilla: Recipes) {
+    let bad = with_result(vanilla, "minecraft:stone_slab_from_stone_stonecutting", 65, "")
+    let at = bad.find(String("minecraft:stone_slab_from_stone_stonecutting")) ?? panic("no slab recipe")
+    let stone = stack("\{id:\"minecraft:stone\",count:1\}")
+    var index: i32 = 0
+    for c in bad.cutting {
+        if c.at == at {
+            break
+        }
+        if c.input.test(stone.copy()) {
+            index += 1
+        }
+    }
+    var s = Slots { inv: Inventory.empty(), container: [stone.copy(), none], kind: STONECUTTER_MENU, recipes: some(Shared(bad)), selected: -1, cut: String("minecraft:stone") }
+    var fx = List<Effect>()
+    check("{click_button(mut s, index, items, mut fx)}", String("true"), "the slab picked")
+    check(warned_of(fx), warning("minecraft:stone_slab", "count=65, components=\{\}", "Item stack with stack size of 65 was larger than maximum: 64"), "slabs of 65")
+    check("{s.container[1] == none}", String("true"), "no slabs made")
+}
+
+// A level's lines that warn of a template, in order.
+fn template_lines(level: mut Level) -> List<String> {
+    var out = List<String>()
+    for e in level.take_lines() {
+        if e.message.starts_with("Can't create item stack") {
+            out.push(e.message.copy())
+        }
+    }
+    return out
+}
+
+// `loaded`'s loot with every cooking recipe's result 65 stone, and every brewing recipe's output
+// 2 potions, neither of which stacks so far.
+fn bad_loot(loaded: Registries) -> Loot {
+    var loot = Loot.new(Shared(loaded.copy()))
+    for i in 0..loot.cooking.len() {
+        loot.cooking[i].result = tag("\{id:\"minecraft:stone\",count:65\}")
+    }
+    for i in 0..loot.brewing.len() {
+        loot.brewing[i].output = tag("\{id:\"minecraft:potion\",count:2\}")
+    }
+    return loot
+}
+
+// A furnace with cobblestone and no fuel, not lit, assembles nothing; with coal, each tick it
+// checks, `canBurn`, the result made, warned of, and nothing burnt, the coal kept. A lit
+// campfire's food done cooks into nothing, warned of once.
+fn cooked(f: Facts, loaded: Registries) {
+    var level = flat_level(f)
+    level.loot = some(Shared(bad_loot(loaded)))
+    set(mut level, 4, -60, 4, f.default_state(block_of(f, "furnace")))
+    level.set_block_entity_value(4, -60, 4, "Items", Tag.List([tag("\{Slot:0b,id:\"minecraft:cobblestone\",count:3\}")]))
+    _ = level.take_lines()
+    run(mut level, 3)
+    check("{template_lines(mut level).len()}", String("0"), "a furnace with no fuel")
+    level.set_block_entity_value(4, -60, 4, "Items", Tag.List([tag("\{Slot:0b,id:\"minecraft:cobblestone\",count:3\}"), tag("\{Slot:1b,id:\"minecraft:coal\",count:1\}")]))
+    run(mut level, 3)
+    let stone = warning("minecraft:stone", "count=65, components=\{\}", "Item stack with stack size of 65 was larger than maximum: 64")
+    let got = template_lines(mut level)
+    check("{got.len()} {got[0]}", "3 {stone}", "a furnace with fuel, three ticks")
+    check(String(if field_has(level, 4, -60, 4, "minecraft:coal") { "kept" } else { "burnt" }), String("kept"), "the furnace's coal")
+    set(mut level, 6, -60, 4, f.default_state(block_of(f, "campfire")))
+    level.set_block_entity_value(6, -60, 4, "Items", Tag.List([tag("\{Slot:0b,id:\"minecraft:beef\",count:1\}")]))
+    level.set_block_entity_value(6, -60, 4, "CookingTimes", Tag.IntArray([599, 0, 0, 0]))
+    level.set_block_entity_value(6, -60, 4, "CookingTotalTimes", Tag.IntArray([600, 0, 0, 0]))
+    _ = level.take_lines()
+    run(mut level, 1)
+    let fire = template_lines(mut level)
+    // The furnace's still warning each tick.
+    check("{fire.len()}", String("2"), "a campfire's beef done, and the furnace's tick")
+    check(String(if field_has(level, 6, -60, 4, "minecraft:beef") { "kept" } else { "gone" }), String("gone"), "the campfire's beef")
+}
+
+// A brewing stand's brew done with two water bottles and nether wart: each bottle brewed,
+// `assemble`, warned of, so twice, and each left empty.
+fn brewed(f: Facts, loaded: Registries) {
+    var level = flat_level(f)
+    level.loot = some(Shared(bad_loot(loaded)))
+    set(mut level, 4, -60, 4, f.default_state(block_of(f, "brewing_stand")))
+    let water = "components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:water\"\}\}"
+    level.set_block_entity_value(4, -60, 4, "Items", Tag.List([read_tag("\{Slot:0b,id:\"minecraft:potion\",count:1,{water}\}"), read_tag("\{Slot:1b,id:\"minecraft:potion\",count:1,{water}\}"), tag("\{Slot:3b,id:\"minecraft:nether_wart\",count:1\}")]))
+    level.set_block_entity_value(4, -60, 4, "BrewTime", Tag.Int(1))
+    _ = level.take_lines()
+    run(mut level, 1)
+    let potion = warning("minecraft:potion", "count=2, components=\{\}", "Item stack with stack size of 2 was larger than maximum: 1")
+    check(lines(template_lines(mut level)), "{potion} | {potion}", "two bottles brewed")
+    check(String(if field_has(level, 4, -60, 4, "minecraft:potion") { "kept" } else { "gone" }), String("gone"), "the bottles")
+}
+
+// Whether the block entity at the place holds a stack of `item` in its `Items`.
+fn field_has(level: Level, x: i32, y: i32, z: i32, item: str) -> bool {
+    let saved = level.block_entity_tag(x, y, z) else return false
+    let Tag.Compound(m) = saved else return false
+    if not m.contains("Items") {
+        return false
+    }
+    let Tag.List(held) = m["Items"] else return false
+    for h in held {
+        let Tag.Compound(s) = h else continue
+        if s.contains("id") and s["id"] == Tag.Str(String(item)) {
+            return true
+        }
+    }
+    return false
+}
+
+// The level harness, as `test.block_entity_ticks` has it.
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+// The built-in registries, and plains as the one biome, in a world from y -64 to 320.
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+// The flat world: bedrock, two dirt and grass, by vanilla's IDs, air from y -60.
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+// The block facts, from the built-in block and fluid registries (4 and 2).
+fn facts() -> Facts {
+    return match Facts.new(registry(4, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+// A flat level, its spawn's chunks full and given the facts, with a player's ticket at its
+// middle, so its chunks tick.
+fn flat_level(f: Facts) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            if not level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []) {
+                panic("a spawn chunk wasn't asked for")
+            }
+        }
+    }
+    if not level.full_around(spawn, SPAWN_RADIUS) {
+        panic("the spawn isn't full")
+    }
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+fn block_of(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => b,
+        err(_) => panic("no block {name}"),
+    }
+}
+
+// Runs `ticks` of the level's ticks: its block and fluid ticks, then its block events, then its
+// block entities.
+fn run(level: mut Level, ticks: i32) {
+    for _ in 0..ticks {
+        level.handling = true
+        level.game_time += 1
+        level.run_block_ticks()
+        level.run_fluid_ticks()
+        level.run_block_events()
+        level.handling = false
+        level.tick_block_entities()
+    }
+}
+
+fn set(level: mut Level, x: i32, y: i32, z: i32, state: u32) {
+    if not level.set_block(x, y, z, state, UPDATE_ALL) {
+        panic("the block at {x} {y} {z} wasn't set")
+    }
+}

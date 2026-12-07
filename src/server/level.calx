@@ -117,7 +117,7 @@ import world.dispenser.{dispense_from}
 import world.uuids.{uuid_of}
 import world.drops.{DropLevel, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, pop_resource, spill_stack}
 import world.vault.{reloaded_vault}
-import world.crafting.{Input as CraftInput, find as find_crafting, made_by, remaining as left_in_grid}
+import world.crafting.{Input as CraftInput, RecipeCache, find as find_crafting, made_by, remaining_by}
 import world.menu.{CHEST_MENU, count_of, empty_stack, map_post_processed}
 import chat.component.{Component}
 import world.recipes.{Recipes}
@@ -1306,6 +1306,9 @@ pub struct Level {
     pub map_facts: List<(i32, i32, bool)> = List<(i32, i32, bool)>()
     pub next_map: i32 = 0
     pub made_maps: List<(i32, i32, bool)> = List<(i32, i32, bool)>()
+    /// The server's crafter `RecipeCache`, lent with the maps while the block ticks run, and
+    /// given back (CAL-1201).
+    pub crafter_recipes: RecipeCache? = none
     /// The item codecs as the network shares them, which a block entity's load reads (CAL-399).
     pub shared_items: Shared<ItemCodecs>? = none
     pub sequences: RandomSequences? = none
@@ -14126,17 +14129,37 @@ impl BlockLevel for Level {
         self.recipe_hints.insert(BlockPos { x: x, y: y, z: z }.pack(), id.copy())
     }
 
-    fn crafter_recipe(self, grid: List<Tag?>) -> (usize, Tag?, List<Tag?>)? {
+    fn crafter_recipe(mut self, grid: List<Tag?>) -> (usize, Tag?, List<Tag?>)? {
         let recipes = self.recipes.copy() else return none
-        let items = self.items else return none
+        let items = self.items.copy() else return none
         var input = CraftInput.of(3, 3, grid.copy())
         // The maps' scales, which extending a map reads, `MapExtendingRecipe.matches` with the
         // level's map data (CAL-495).
         for (id, scale, _) in self.map_facts {
             input.map_scales.push((id, scale))
         }
-        let at = find_crafting(recipes.value, input, items) else return none
-        return some((recipes.value.crafting[at].at, made_by(recipes.value, at, input, items), left_in_grid(recipes.value, input, items)))
+        // `getPotentialResults`, the server's `RecipeCache` the network lent, then `assemble`,
+        // each template that wasn't valid warned of (CAL-1201). What's left is the recipe's
+        // found, `getRemainingItems`, with no second look. A level lent none looks afresh,
+        // keeping nothing, as a crafter only ticks while it's lent.
+        var warned = List<String>()
+        var found: usize? = none
+        if let lent = self.crafter_recipes.take() {
+            var cache = lent
+            found = cache.get(recipes.value, input, items, mut warned)
+            self.crafter_recipes = some(cache)
+        } else {
+            found = find_crafting(recipes.value, input, items, mut warned)
+        }
+        var out: (usize, Tag?, List<Tag?>)? = none
+        if let at = found {
+            let made = made_by(recipes.value, at, input, items, mut warned)
+            out = some((recipes.value.crafting[at].at, made, remaining_by(recipes.value, at, input, items)))
+        }
+        for w in warned {
+            self.lines.push(Entry.warn(w.copy()))
+        }
+        return out
     }
 
     fn crafted_by_system(mut self, stack: Tag) -> Tag {
