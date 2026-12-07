@@ -1261,6 +1261,11 @@ pub struct Level {
     // The chunks listed since the network last took them, whose entities go to the tick list's
     // end (CAL-184).
     newly_listed: List<i64> = List<i64>()
+    // Each chunk told full, `take_full_changes`, by its place in the count of those told, till it
+    // unloads, so the chunks listed together go in the order their 5×5s came to be full
+    // (CAL-1327).
+    full_places: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
+    next_full_place: u64 = 0
     // The chunks no longer listed since the network last took them, which its entities are told,
     // as they are of those listed, so a move between the two is told apart (CAL-1108).
     newly_unlisted: List<i64> = List<i64>()
@@ -3107,6 +3112,8 @@ impl Level {
             // this ask: it's shown after, as its entities were added before.
             let hidden = self.unconfirmed.contains(k)
             self.been_full.insert(k)
+            self.next_full_place += 1
+            self.full_places.insert(k, self.next_full_place)
             if hidden {
                 self.full_hidden.insert(k)
                 if self.confirmed(k) {
@@ -11056,6 +11063,7 @@ impl Level {
         self.finish_asked.remove(k)
         self.full_level.remove(k)
         self.been_full.remove(k)
+        _ = self.full_places.remove(k)
         _ = self.unconfirmed.remove(k)
         self.entity_confirmed.remove(k)
         self.full_maybe.push(k)
@@ -12968,12 +12976,56 @@ impl Level {
         self.to_entity_list.clear()
     }
 
-    /// The chunks whose entities came to be in the tick list since this was last asked, in the
-    /// order they did, whose entities start ticking, `startTicking`, at its end (CAL-184).
+    /// The chunks whose entities came to be in the tick list since this was last asked, whose
+    /// entities start ticking, `startTicking`, at its end (CAL-184), in the order vanilla's
+    /// promotions come to its main thread: as the last chunk of each one's 5×5 came to be full,
+    /// as its entity ticking future, `getChunkRangeFuture`'s, is done with that chunk's `FULL`
+    /// future, and those of the same last chunk in the order they came to be listed (CAL-1327).
+    /// A chunk listed with its 5×5 lit but not all told full yet, `take_full_changes`, goes by
+    /// where the rest come in the order they're told, `nearer`'s, after all told before.
     pub fn take_newly_listed(mut self) -> List<i64> {
-        let out = self.newly_listed.copy()
+        var keys = List<(LastFull, usize, i64)>()
+        for i in 0..self.newly_listed.len() {
+            let k = self.newly_listed[i]
+            keys.push((self.last_full_around(unpacked(k), 2), i, k))
+        }
         self.newly_listed.clear()
+        // An insertion sort, as there are few, by the last chunk to come, then the order listed.
+        for i in 1..keys.len() {
+            var j = i
+            while j > 0 and later_full(keys[j - 1].0, keys[j].0) {
+                let held = keys[j - 1]
+                keys[j - 1] = keys[j]
+                keys[j] = held
+                j -= 1
+            }
+        }
+        var out = List<i64>()
+        for (_, _, k) in keys {
+            out.push(k)
+        }
         return out
+    }
+
+    // The chunk within `radius` of `pos` to come to be full last: the one told latest, by its
+    // place in `full_places`, or, where some aren't told yet, the last of those as `nearer` will
+    // tell them.
+    fn last_full_around(self, pos: ChunkPos, radius: i32) -> LastFull {
+        var last = LastFull { pending: false, place: 0, level: 0, queued: 0, pos: pos }
+        for x in pos.x - radius..pos.x + radius + 1 {
+            for z in pos.z - radius..pos.z + radius + 1 {
+                let at = ChunkPos { x: x, z: z }
+                let k = at.pack()
+                let this = match self.full_places.get(k) {
+                    some(place) => LastFull { pending: false, place: place, level: 0, queued: 0, pos: at },
+                    none => LastFull { pending: true, place: 0, level: self.dm.chunk_level(k, false), queued: self.dm.queued_level(k), pos: at },
+                }
+                if later_full(this, last) {
+                    last = this
+                }
+            }
+        }
+        return last
     }
 
     /// The chunks listed or no longer listed since this was last asked, each with whether it's
@@ -16685,6 +16737,28 @@ fn chunk_fluid_sections(chunk: Chunk, y0: i32, y1: i32) -> bool {
 // The chunk a packed position is.
 fn unpacked(k: i64) -> ChunkPos {
     return ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+}
+
+// The chunk of a 5×5 to come to be full last, `last_full_around`: told already, at its place in
+// the count of those told, or still to be, with what `nearer` tells it by (CAL-1327).
+struct LastFull {
+    pending: bool
+    place: u64
+    level: i32
+    queued: i32
+    pos: ChunkPos
+}
+
+// Whether `a` comes to be full after `b`: one still to be after any told, those told by their
+// places, those still to be by `nearer`.
+fn later_full(a: LastFull, b: LastFull) -> bool {
+    if a.pending != b.pending {
+        return a.pending
+    }
+    if not a.pending {
+        return a.place > b.place
+    }
+    return nearer((b.level, b.queued, b.pos), (a.level, a.queued, a.pos))
 }
 
 // Whether the chunk `a`, with its holder's level and the level its player tickets were queued at,
