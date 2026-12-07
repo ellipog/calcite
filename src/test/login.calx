@@ -11,12 +11,14 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import protocol.codec.{Codec}
+import protocol.configuration.{ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.login.{ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundCustomQueryAnswer, ClientboundHello, ClientboundLoginFinished}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.registries.{Registries}
 import server.configuration.{Configuration}
+import server.gate.{GATE_GIVE_UP_NS}
 import server.link.{Link}
 import server.network.{LoginSettings, MAX_LOGIN_TICKS, Network, StatusInfo, key_ready}
 import server.play.{World}
@@ -851,6 +853,51 @@ fn velocity(net: Net) {
     replays(mut s, velocity_settings(secret), Services.offline())
 }
 
+// With `rig-gate`, the next tick waits while a connection not yet in play owes the server an
+// answer, as the rig's agent has vanilla's wait (CAL-1268): its handshake, its hello, its
+// acknowledgement of the profile, then the known packs till they're read, scheduled for the next
+// tick's start; not while the login's the server's to move on. One that owes for
+// `GATE_GIVE_UP_NS` is let go for good.
+fn gate(net: Net) {
+    var world = World.defaults()
+    world.settings.rig_gate = true
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var s = Network.new(Link.record(net), status, offline_settings(-1, false), Language.empty(), Services.offline(), key_ready(RsaKey.generate(1024)), configuration, world)
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    check("{s.gate_shut(0)}", "false")
+    // The handshake alone: the hello's owed.
+    let a = start(net, mut s, port, mut clients, "")
+    check("{s.gate_shut(1)}", "true")
+    clients[a].send(net, packet(ServerboundHello { name: String("Steve"), profile_id: Uuid.new(0, 0) }, State.Login))
+    settle(net, mut s, mut clients)
+    // Verifying, the profile's the next tick's to send.
+    check("{s.gate_shut(2)}", "false")
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    _ = clients[a].finished()
+    check("{s.gate_shut(3)}", "true")
+    clients[a].send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+    settle(net, mut s, mut clients)
+    check("{s.gate_shut(4)}", "true")
+    clients[a].send(net, packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration))
+    settle(net, mut s, mut clients)
+    check("{s.gate_shut(5)}", "false")
+
+    // A connection that never sends its handshake holds the ticks till the gate gives up, then
+    // never again.
+    connect(net, mut s, port, mut clients)
+    settle(net, mut s, mut clients)
+    check("{s.gate_shut(10)}", "true")
+    check("{s.gate_shut(10 + GATE_GIVE_UP_NS - 1)}", "true")
+    check("{s.gate_shut(10 + GATE_GIVE_UP_NS)}", "false")
+    let note = s.take_gate_note() ?? String()
+    check(note, "no ack or answer in 10000 ms from IP hidden (handshake); the tick goes on")
+    check("{s.gate_shut(20 + GATE_GIVE_UP_NS)}", "false")
+    _ = logs(mut s)
+}
+
 pub fn main() {
     let net = Net.new()!
     offline(net)
@@ -859,5 +906,6 @@ pub fn main() {
     online(net)
     unreachable(net)
     velocity(net)
+    gate(net)
     println("ok")
 }

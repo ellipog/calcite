@@ -512,6 +512,9 @@ struct Connection {
     // With `rig-unpaced`, whether it's been sent anything in play since the last tick's end or sync
     // it was sent, `calcite:tick` or `calcite:sync`, so the next tick waits for a sync (CAL-1229).
     unsynced: bool = false
+    // With `rig-gate`, whether the ticks no longer wait for an answer it owes before play, as it
+    // owed one for `GATE_GIVE_UP_NS` (CAL-1268).
+    gate_forgiven: bool = false
     // The key of the player's stream of requests to the text filter, `getTextFilter`, or 0 where
     // there's no filter (CAL-506).
     filter_key: u64 = 0
@@ -7308,10 +7311,13 @@ impl Network {
     /// it's read each time packet and chunk batch's end it was sent, so what the rig's bot sends
     /// on reading one comes
     /// before the tick however late it's sent, as the rig's agent has vanilla's
-    /// `waitUntilNextTick` wait (CAL-539). The caller handles what comes meanwhile as it always
-    /// does, the chunks and light handed back among it. A client that's said nothing for
-    /// `GATE_GIVE_UP_NS` is let go. Neither the wait nor the letting go changes what a replay
-    /// does: it has the ticks where they came.
+    /// `waitUntilNextTick` wait (CAL-539); or a connection not yet in play owes the server an
+    /// answer, `owes_answer`, so each step of a join lands a fixed number of ticks after the
+    /// connection opened, however fast the ticks run, as the rig's agent has vanilla's wait
+    /// (CAL-1268). The caller handles what comes meanwhile as it always does, the chunks and light
+    /// handed back among it. A client that's said nothing for `GATE_GIVE_UP_NS` is let go, a
+    /// connection that owes an answer for good. Neither the wait nor the letting go changes what a
+    /// replay does: it has the ticks where they came.
     pub fn gate_shut(mut self, now: u64) -> bool {
         if not self.world.settings.rig_gate {
             return false
@@ -7332,8 +7338,16 @@ impl Network {
                 }
             }
         }
+        var owing = List<usize>()
+        for slot in 0..self.connections.len() {
+            if let c = self.connections[slot] {
+                if self.owes_answer(c) {
+                    owing.push(slot)
+                }
+            }
+        }
         let since = self.gate_since
-        if behind.is_empty() {
+        if behind.is_empty() and owing.is_empty() {
             // With `rig-unpaced`, a player sent anything since its last tick's end or sync, as
             // what's run between ticks sends, a command's answer among it, is sent a sync, and the
             // tick waits for its client to say it's read it, so what the bot answers at once of
@@ -7355,7 +7369,7 @@ impl Network {
             // clock would have had too, a tick's time or more, is told (CAL-1229).
             if let from = since {
                 if not self.world.settings.rig_unpaced or now - from >= self.tick_nanos() {
-                    self.gate_note = some("the gate held the tick {(now - from) / 1000000} ms for its players' acks")
+                    self.gate_note = some("the gate held the tick {(now - from) / 1000000} ms for its players' acks and answers")
                 }
             }
             self.gate_since = none
@@ -7379,9 +7393,50 @@ impl Network {
             con.times_read = con.times_sent
             self.connections[slot] = some(con)
         }
-        self.gate_note = some("no ack in {(now - from) / 1000000} ms from{who}; the tick goes on")
+        for slot in owing {
+            var con = self.connections[slot].take() else continue
+            let name = match con.name {
+                some(n) => n.copy(),
+                none => con.address.copy(),
+            }
+            who.push_str(" {name} ({state_word(phase_state(con.phase))})")
+            con.gate_forgiven = true
+            self.connections[slot] = some(con)
+        }
+        self.gate_note = some("no ack or answer in {(now - from) / 1000000} ms from{who}; the tick goes on")
         self.gate_since = none
         return false
+    }
+
+    // With `rig-gate`, whether the connection `c`, not yet in play, owes the server an answer the
+    // next tick waits for, as the rig's agent has vanilla's wait (CAL-1268): its handshake hasn't
+    // come; its login waits for the client's hello, key, forwarded data, restart cookie or
+    // acknowledgement of its profile; or its configuration's task waits for the client, every one
+    // but the spawn's, and the answer isn't scheduled for the next tick's start, the known packs,
+    // the end of configuration or a resource pack's last word. Not one the ticks let off it.
+    fn owes_answer(self, c: Connection) -> bool {
+        if c.closing or c.gone or c.handled or c.gate_forgiven {
+            return false
+        }
+        if c.phase == Phase.Handshake {
+            return true
+        }
+        if c.phase == Phase.Login {
+            return c.login == LoginState.Hello or c.login == LoginState.Key or c.login == LoginState.Forwarding or c.login == LoginState.Cookie or c.login == LoginState.ProtocolSwitching
+        }
+        if c.phase != Phase.Configuration {
+            return false
+        }
+        let task = c.task else return false
+        if task == Task.PrepareSpawn {
+            return false
+        }
+        for s in self.scheduled {
+            if s.conn.id() == c.conn.id() and answers_task(s.packet) {
+                return false
+            }
+        }
+        return true
     }
 
     // With `rig-unpaced`, a sync, `calcite:sync`, to each player in the world sent anything since
@@ -102721,6 +102776,21 @@ fn on_server_thread_configuration(p: ConfigurationIn) -> bool {
         ConfigurationIn.ResourcePack(_) => true,
         ConfigurationIn.CustomClickAction(_) => true,
         _ => false,
+    }
+}
+
+// Whether `p`, scheduled for the next tick's start, answers a configuration task: the known
+// packs, the end of configuration, or a resource pack's last word, `isTerminal`, which the rig's
+// gate stops waiting for once it's read (CAL-1268).
+fn answers_task(p: Inbound) -> bool {
+    return match p {
+        Inbound.Configuration(c) => match c {
+            ConfigurationIn.SelectKnownPacks(_) => true,
+            ConfigurationIn.FinishConfiguration(_) => true,
+            ConfigurationIn.ResourcePack(r) => r.action.is_terminal(),
+            _ => false,
+        },
+        Inbound.Play(_) => false,
     }
 }
 

@@ -10,16 +10,28 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
+import net.minecraft.network.Connection;
+import net.minecraft.network.PacketListener;
+import net.minecraft.network.PacketProcessor;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
+import net.minecraft.network.protocol.common.ServerboundResourcePackPacket;
 import net.minecraft.network.protocol.common.custom.DiscardedPayload;
+import net.minecraft.network.protocol.configuration.ServerboundFinishConfigurationPacket;
+import net.minecraft.network.protocol.configuration.ServerboundSelectKnownPacks;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerConfigurationPacketListenerImpl;
+import net.minecraft.server.network.ServerConnectionListener;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.server.network.ServerHandshakePacketListenerImpl;
+import net.minecraft.server.network.ServerLoginPacketListenerImpl;
+import net.minecraft.server.network.config.PrepareSpawnTask;
 import net.minecraft.util.thread.BlockableEventLoop;
 
 /**
@@ -42,6 +54,16 @@ import net.minecraft.util.thread.BlockableEventLoop;
  * the tasks that have come, a command that came with the last ack among them, as Calcite runs all
  * that's come before each tick. Nothing vanilla does with a packet changes: only when its next
  * tick starts. A client that says nothing for 10 seconds is let go, with a line on stderr.
+ *
+ * <p>The next tick waits too while a connection not yet in play owes the server an answer
+ * (CAL-1268): one whose handshake hasn't come, a login waiting for the client's hello, its key or
+ * its acknowledgement of the profile, {@code HELLO}, {@code KEY} and {@code PROTOCOL_SWITCHING},
+ * and a configuration whose task waits for the client, every one but {@code PrepareSpawnTask},
+ * till its answer's read: the known packs, the end of configuration or a resource pack's last
+ * word, which {@code ensureRunningOnSameThread} queues on the {@code PacketProcessor} for the next
+ * tick's start. So each step of a join lands a fixed number of ticks after the connection opened,
+ * however fast the server's ticks run, as {@code rig-gate} has Calcite's. A connection that owes
+ * for 10 seconds, as the rig's lurkers do, is let go for good.
  *
  * <p>With {@code unpaced} too (CAL-1229), the next tick starts as soon as the gate opens, not on
  * the server's clock: as each tick ends, {@link #ticked} sends every player a custom payload on
@@ -87,7 +109,19 @@ public final class Gate {
     // With `unpaced`, each play listener sent anything since the last tick's end or sync it was
     // sent, held by `told`'s lock (CAL-1229).
     private static final Set<Object> unsynced = Collections.newSetFromMap(new IdentityHashMap<>());
+    // Each connection let go after it owed an answer for GIVE_UP_NANOS, by itself, which the
+    // ticks no longer wait for, held by `told`'s lock (CAL-1268).
+    private static final Set<Connection> forgiven = Collections.newSetFromMap(new IdentityHashMap<>());
     private static Method runAllTasks;
+    // The private fields `owing` reads (CAL-1268): the connections ServerConnectionListener's
+    // next tick adds to its list, a login's state, a configuration's task, and the packets the
+    // PacketProcessor holds for the next tick's start, each a listener and a packet.
+    private static Field pendingConnections;
+    private static Field loginState;
+    private static Field currentTask;
+    private static Field packetsToBeHandled;
+    private static Field queuedListener;
+    private static Field queuedPacket;
 
     private Gate() {
     }
@@ -160,8 +194,9 @@ public final class Gate {
     }
 
     // Whether every player still connected has said it's read every time packet and batch's end
-    // it was sent. One that's gone is forgotten.
-    private static boolean open() {
+    // it was sent, and no connection not yet in play owes the server an answer (CAL-1268). One
+    // that's gone is forgotten.
+    private static boolean open(MinecraftServer s) {
         synchronized (told) {
             boolean open = true;
             Iterator<Map.Entry<Object, long[]>> it = told.entrySet().iterator();
@@ -174,13 +209,18 @@ public final class Gate {
                     open = false;
                 }
             }
-            return open;
+            if (!open) {
+                return false;
+            }
         }
+        return owing(s).isEmpty();
     }
 
-    // Lets every player's client off what it hasn't said it's read, naming them.
-    private static String forgive() {
+    // Lets every player's client off what it hasn't said it's read, and every connection off the
+    // answer it owes for good, naming them.
+    private static String forgive(MinecraftServer s) {
         StringBuilder who = new StringBuilder();
+        List<Connection> owing = owing(s);
         synchronized (told) {
             for (Map.Entry<Object, long[]> e : told.entrySet()) {
                 long[] counts = e.getValue();
@@ -190,8 +230,106 @@ public final class Gate {
                     counts[1] = counts[0];
                 }
             }
+            for (Connection c : owing) {
+                PacketListener l = c.getPacketListener();
+                String name = l instanceof ServerLoginPacketListenerImpl login ? login.getUserName()
+                        : l instanceof ServerConfigurationPacketListenerImpl config ? config.getOwner().name()
+                        : c.getLoggableAddress(true);
+                who.append(' ').append(name).append(" (").append(l == null ? "handshake" : l.protocol().id()).append(')');
+                forgiven.add(c);
+            }
         }
         return who.toString();
+    }
+
+    /**
+     * The connections not yet in play that owe the server an answer the next tick waits for, and
+     * aren't let off it (CAL-1268): those ServerConnectionListener has or adds as its next tick
+     * starts, open or opening, whose listener is the handshake's, a login's waiting for the
+     * client's hello, key or acknowledgement, or a configuration's whose task waits for the client
+     * while its answer isn't queued for the next tick's start. A configuration's listener whose
+     * task is none yet is one the login's acknowledgement is starting on the connection's thread.
+     */
+    private static List<Connection> owing(MinecraftServer s) {
+        List<Connection> out = new ArrayList<>();
+        ServerConnectionListener listener = s.getConnection();
+        try {
+            if (pendingConnections == null) {
+                Field pending = ServerConnectionListener.class.getDeclaredField("pendingConnections");
+                pending.setAccessible(true);
+                Field state = ServerLoginPacketListenerImpl.class.getDeclaredField("state");
+                state.setAccessible(true);
+                Field task = ServerConfigurationPacketListenerImpl.class.getDeclaredField("currentTask");
+                task.setAccessible(true);
+                Field queue = PacketProcessor.class.getDeclaredField("packetsToBeHandled");
+                queue.setAccessible(true);
+                Class<?> queued = Class.forName("net.minecraft.network.PacketProcessor$ListenerAndPacket");
+                Field queuedL = queued.getDeclaredField("listener");
+                queuedL.setAccessible(true);
+                Field queuedP = queued.getDeclaredField("packet");
+                queuedP.setAccessible(true);
+                loginState = state;
+                currentTask = task;
+                packetsToBeHandled = queue;
+                queuedListener = queuedL;
+                queuedPacket = queuedP;
+                pendingConnections = pending;
+            }
+            List<Connection> all = new ArrayList<>();
+            List<Connection> listed = listener.getConnections();
+            synchronized (listed) {
+                all.addAll(listed);
+            }
+            for (Object c : (Queue<?>) pendingConnections.get(listener)) {
+                all.add((Connection) c);
+            }
+            synchronized (told) {
+                forgiven.removeIf(c -> !c.isConnecting() && !c.isConnected());
+                all.removeIf(forgiven::contains);
+            }
+            for (Connection c : all) {
+                if ((c.isConnecting() || c.isConnected()) && owes(s, c.getPacketListener())) {
+                    out.add(c);
+                }
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("agent: can't read the server's connections", e);
+        }
+        return out;
+    }
+
+    // Whether a connection whose listener is `l` owes the server an answer (CAL-1268).
+    private static boolean owes(MinecraftServer s, PacketListener l) throws ReflectiveOperationException {
+        if (l == null || l instanceof ServerHandshakePacketListenerImpl) {
+            return true;
+        }
+        if (l instanceof ServerLoginPacketListenerImpl) {
+            String state = ((Enum<?>) loginState.get(l)).name();
+            return state.equals("HELLO") || state.equals("KEY") || state.equals("PROTOCOL_SWITCHING");
+        }
+        if (!(l instanceof ServerConfigurationPacketListenerImpl)) {
+            return false;
+        }
+        Object task = currentTask.get(l);
+        if (task instanceof PrepareSpawnTask) {
+            return false;
+        }
+        if (task == null) {
+            return true;
+        }
+        for (Object e : (Queue<?>) packetsToBeHandled.get(s.packetProcessor())) {
+            if (queuedListener.get(e) == l && answers(queuedPacket.get(e))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether `packet`, queued for the next tick's start, is a configuration task's answer: the
+    // known packs, the end of configuration, or a resource pack's last word (CAL-1268).
+    private static boolean answers(Object packet) {
+        return packet instanceof ServerboundSelectKnownPacks || packet instanceof ServerboundFinishConfigurationPacket
+                || packet instanceof ServerboundResourcePackPacket r && r.action().isTerminal();
     }
 
     /**
@@ -315,16 +453,16 @@ public final class Gate {
             return;
         }
         MinecraftServer s = (MinecraftServer) server;
-        if (!open()) {
+        if (!open(s)) {
             long from = System.nanoTime();
-            s.managedBlock(() -> open() || System.nanoTime() - from >= GIVE_UP_NANOS);
+            s.managedBlock(() -> open(s) || System.nanoTime() - from >= GIVE_UP_NANOS);
             long took = (System.nanoTime() - from) / 1_000_000L;
-            if (!open()) {
-                System.err.println("agent: no ack in " + took + " ms from" + forgive() + "; the tick goes on");
+            if (!open(s)) {
+                System.err.println("agent: no ack or answer in " + took + " ms from" + forgive(s) + "; the tick goes on");
             } else if (!unpaced || took >= TICK_MILLIS) {
                 // With `unpaced` every tick waits for the acks, so only a wait a server on its
                 // clock would have had too, a tick's time or more, is told (CAL-1229).
-                System.err.println("agent: the gate held the tick " + took + " ms for its players' acks");
+                System.err.println("agent: the gate held the tick " + took + " ms for its players' acks and answers");
             }
         }
         synchronized (told) {
