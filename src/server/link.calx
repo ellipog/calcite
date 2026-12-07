@@ -334,6 +334,9 @@ pub struct Link {
     differences: u64
     first: String?
     stopped: String?
+    // Replaying: the records of the waits for light `waited_light` last read, in order, for
+    // `waits_left` to put back those not used (CAL-1315).
+    waits_read: List<Record>
 }
 
 impl Link {
@@ -403,7 +406,7 @@ impl Link {
     }
 
     fn on(mode: Mode, net: Net?) -> Link {
-        return Link { mode: mode, net: net, log: none, inputs: Deque<Record>(), packets: Deque<Record>(), lines: Deque<Record>(), ticks: 0, compared: 0, differences: 0, first: none, stopped: none }
+        return Link { mode: mode, net: net, log: none, inputs: Deque<Record>(), packets: Deque<Record>(), lines: Deque<Record>(), ticks: 0, compared: 0, differences: 0, first: none, stopped: none, waits_read: List<Record>() }
     }
 
     /// The log so far, which is left empty. Each call gives what was recorded since the last, so
@@ -620,10 +623,13 @@ impl Link {
     /// with the entity ID `who` chunks now, or broadcasts changes, `who` -1, or stops, -2, as
     /// `light_waited` recorded them after (CAL-240, CAL-555): the records of them next, those of
     /// the next left; and what was logged of each step in them that lost light's engine, in order
-    /// (CAL-1050).
+    /// (CAL-1050). A wait is recorded only once it's made, so the next records may hold the next
+    /// such waits too, where nothing came between: those this round of waits doesn't take go
+    /// back, `waits_left`, as do the waits of another dimension's round (CAL-1315).
     pub fn waited_light(mut self, dim: usize, who: i32) -> (List<(List<u64>, bool)>, List<List<Entry>>) {
         var out = List<(List<u64>, bool)>()
         var lost = List<List<Entry>>()
+        self.waits_read.clear()
         if not self.replaying() or self.stopped != none {
             return (out, lost)
         }
@@ -635,16 +641,13 @@ impl Link {
             var r = Reader.new(record.body.copy())
             match read_waited(mut r) {
                 ok((d, by, steps, got, logged)) => {
-                    if by != who {
+                    if by != who or d != dim {
                         self.inputs.push_first(record)
                         break
                     }
-                    if d != dim {
-                        self.stop("the server waited for light in dimension {dim}, where as it was recorded it waited in {d}")
-                        return (out, lost)
-                    }
                     out.push((steps, got))
                     lost.extend(logged)
+                    self.waits_read.push(record)
                 },
                 err(e) => {
                     self.damaged(e)
@@ -653,6 +656,21 @@ impl Link {
             }
         }
         return (out, lost)
+    }
+
+    /// Replaying, puts the last `left` of the waits `waited_light` last read back at the front of
+    /// what's to come, in their order, as the round of waits it read them for didn't take them:
+    /// they're the next round's, where it read on into it, or, where the replay's gone another way,
+    /// an input left over, which stops it where it's next read (CAL-1315).
+    pub fn waits_left(mut self, left: usize) {
+        let n = self.waits_read.len()
+        let keep = if left > n { n } else { left }
+        var back = n
+        while back > n - keep {
+            back -= 1
+            self.inputs.push_first(self.waits_read[back].copy())
+        }
+        self.waits_read.clear()
     }
 
     /// Records where the generator found a new world's spawn, as the server is handed it.
