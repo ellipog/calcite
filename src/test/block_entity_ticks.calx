@@ -16,12 +16,14 @@ import registry.registries.{Registries}
 import registry.registry.{Registry, Tag as RegistryTag}
 import registry.components.{ItemCodecs}
 import resources.identifier.{Identifier}
-import server.chunk_jobs.{ChunkContext, Loaded}
+import server.chunk_jobs.{ChunkContext, Loaded, SavedChunk}
 import server.level.{Dropped, Level, SPAWN_RADIUS}
-import storage.chunk.{ChunkFormat}
+import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
 import world.chunk.{BlockStates}
 import world.event_source.{EventSource}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.block_entity_ticks.{HOPPER_TICKER}
+import world.light.{LightStates, SkySources}
 import world.level_writer.{UPDATE_ALL}
 import world.pos.{BlockPos, ChunkPos}
 import world.tickets.{TicketType}
@@ -610,6 +612,59 @@ fn gateway_reads() {
     println("ok gateway_reads")
 }
 
+// A chunk read from the disk with a block entity has its ticker made from the block its chunk
+// holds there, as `registerAllBlockEntitiesAfterLevelLoad` → `updateBlockEntityTicker` takes the
+// block entity's own `getBlockState`, so the server's thread's chunk cache isn't asked and no
+// `UNKNOWN` ticket is added (CAL-1261): the spawn's chunk 1, 0 read with a hopper at 20, -60, 4.
+fn loaded_ticker_reads() {
+    let f = facts()
+    let hopper = named(f, "hopper")
+    let table = BlockStates.new([1], [1], 1)
+    var chunk = flat_chunk().chunk.copy()
+    _ = chunk.set_block(table, 4, -60, 4, hopper)
+    var sources = SkySources.new(-64)
+    sources.fill_from(chunk, LightStates.new())
+    var sky = List<List<u8>?>()
+    var block = List<List<u8>?>()
+    for _ in 0..26 {
+        sky.push(none)
+        block.push(none)
+    }
+    var be = JavaHashMap<String, Tag>()
+    be.insert(String("id"), Tag.Str(String("minecraft:hopper")))
+    be.insert(String("x"), Tag.Int(20))
+    be.insert(String("y"), Tag.Int(-60))
+    be.insert(String("z"), Tag.Int(4))
+    be.insert(String("keepPacked"), Tag.Byte(0))
+    var rest = ChunkRest.empty(24)
+    rest.block_entities = [Tag.Compound(be)]
+    let saved = SavedChunk { chunk: Shared(chunk), sources: some(sources), sky: sky, block: block, lighted: false, whole: true, rest: some(PackedRest.of(rest)) }
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            let loaded = if x == 1 and z == 0 { Loaded.Saved(saved.copy()) } else { Loaded.Generate }
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], loaded, []), "a spawn chunk wasn't asked for")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "the spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.tick_tickets()
+    level.take_reads()
+    level.clear_reads()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    level.pump()
+    check(level.ticker_kind_at(20, -60, 4) == HOPPER_TICKER, "the saved hopper has no ticker")
+    level.take_reads()
+    check(unknown_at(level, 1, 0) == "", "making the saved hopper's ticker read its chunk through the cache")
+    println("ok loaded_ticker_reads")
+}
+
 pub fn main() {
     daylight()
     no_sky()
@@ -622,5 +677,6 @@ pub fn main() {
     hive_lets_out_others()
     hive_keeps_unmade()
     gateway_reads()
+    loaded_ticker_reads()
     println("ok")
 }
