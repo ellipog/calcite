@@ -815,6 +815,18 @@ struct Player {
     // `attackStrengthTicker`, and what was there as it last looked, `lastItemInMainHand` (D416).
     attack_ticker: i32 = 0
     last_main_hand: Tag? = none
+    // Which stack their main hand holds, as vanilla's objects tell one from another, which a
+    // villager showing its trades keeps hold of, `playerItemStack` (CAL-1308): a number for it,
+    // the last given and the hotbar slot it was in; its item by its name's hash as last looked,
+    // 0 for nothing; whether what last emptied the hand moved its stack away whole, as a swap
+    // does, not used it up where it was; and the stacks that left the hand lately, each with its
+    // item as it left, `observe_hand`.
+    hand_object: i64 = 0
+    hand_objects: i64 = 0
+    hand_slot: i32 = -1
+    hand_seen: i32 = 0
+    hand_moved: bool = false
+    hand_left: List<(i64, i32)> = List<(i64, i32)>()
     // Their arm's swing, `SwingState` (CAL-186): whether one's under way, `currentSwing`, its ticks
     // so far and its length.
     swinging: bool = false
@@ -8392,6 +8404,12 @@ impl Network {
         // The world's spawn as the levels see it this tick, as `tickChildren` works it out
         // before they tick (CAL-705).
         self.update_effective_respawn()
+        // Which stack each player's main hand holds, as the mobs that keep one read it (CAL-1308).
+        for slot in 0..self.connections.len() {
+            var con = self.connections[slot].take() else continue
+            observe_hand(mut con)
+            self.connections[slot] = some(con)
+        }
         for d in self.all_levels() {
             // The thread's panic context names the level, as `tickChildren` fills a crash
             // report's `Affected level` (CAL-1044).
@@ -18353,6 +18371,10 @@ impl Network {
         let resync = c.state_id != con.player.menu_state
         // `ContainerInput.BY_ID`, whose IDs out of range are `PICKUP`'s.
         let input = if c.input >= 0 and c.input <= 6 { c.input } else { 0 }
+        // A swap moves stacks whole, the one held among them where it's swapped (CAL-1308).
+        if input == SWAP {
+            hand_moving(mut con)
+        }
         let who = clicker(con)
         // What they carry with predicates of their own where it has none yet, so the halves a
         // click splits a stack into share them (CAL-665).
@@ -20091,6 +20113,10 @@ impl Network {
             return true
         }
         let input = if c.input >= 0 and c.input <= 6 { c.input } else { 0 }
+        // A swap moves stacks whole, the one held among them where it's swapped (CAL-1308).
+        if input == SWAP {
+            hand_moving(mut con)
+        }
         let who = clicker(con)
         self.ready_menu_maps(con)
         // What they carry, and the container's stacks, with predicates of their own where they
@@ -21361,6 +21387,11 @@ impl Network {
             // the crafting grid tells the menu of; then the client has it, and what it hasn't is
             // sent (D374).
             let n = usize.wrap(slot)
+            // A stack set in the slot held is another stack, the one there before left whole
+            // (CAL-1308).
+            if i32.wrap(n) == 36 + con.player.selected {
+                hand_moving(mut con)
+            }
             var fx = List<Effect>()
             let codecs = self.items.take() else return true
             let book = self.crafting_book(con)
@@ -25947,8 +25978,24 @@ impl Network {
                     for _ in 0..demand {
                         mob.update_demand()
                     }
-                    mob.offers_made()
+                    // What it holds now heard and posted then, `onEquipItem` (CAL-1308).
+                    let had = mob.living.shown.len()
+                    var sounds = List<EntitySound>()
+                    if let codecs = self.items.take() {
+                        mob.offers_made(codecs, mut sounds)
+                        self.items = some(codecs)
+                    }
+                    var fresh = List<Shown>()
+                    for k in had..mob.living.shown.len() {
+                        fresh.push(mob.living.shown[k].copy())
+                    }
+                    mob.living.shown.truncate(had)
+                    mob.living.shown_after.truncate(had)
                     all.list.give_back_mob(mob)
+                    _ = self.play_until(d, sounds, 0, sounds.len())
+                    for w in fresh {
+                        all = self.show(all, d, id, w)
+                    }
                 }
                 return all
             },
@@ -41325,6 +41372,8 @@ impl Network {
             sprinting: i32(c.player.entity_data.byte(SHARED_FLAGS)) & SPRINTING_FLAG != 0,
             swimming: swimming(c),
             main_hand: string_hash(stack_item(held_in(c, 0))),
+            hand_object: c.player.hand_object,
+            hand_left: left_hand(c.player.hand_left),
             effects: effect_kinds(c.player.effects),
             hero: hero_of(c.player.effects),
             invisible: i32(c.player.entity_data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG != 0,
@@ -60149,6 +60198,8 @@ impl Network {
     // they hold to what was in it, each as `setItemSlot` sets it, which tells them as an
     // `onEquipItem` (D376). The client's sent both slots as the menu's changes next go.
     fn swap_hands(mut self, con: mut Connection) {
+        // The stack held moves to the off hand whole (CAL-1308).
+        hand_moving(mut con)
         let slot = usize.wrap(36 + con.player.selected)
         let main = con.player.inventory.menu_slot(slot)
         let off = con.player.inventory.menu_slot(45)
@@ -74185,6 +74236,10 @@ impl Network {
         }
         var con = self.connections[p].take() else return false
         var took = true
+        // A stack set in the slot held is another stack (CAL-1308).
+        if id == 98 or id == con.player.selected {
+            hand_moving(mut con)
+        }
         if id >= 0 and id < 36 {
             let selected = con.player.selected
             con.player.inventory.set_slot(id, selected, stack)
@@ -102181,6 +102236,52 @@ fn lodestone_tracker(dimension: own String, x: i32, y: i32, z: i32) -> Tag {
 }
 
 // What the player's hand `hand` holds set to `stack`, as `setItemInHand` (CAL-139).
+// Which stack the player's main hand holds now, against what it held as it last looked,
+// `hand_object`, as vanilla's objects tell stacks apart (CAL-1308). Another hotbar slot held is
+// another stack; so is one holding an item it didn't, or another item, as a stack's item never
+// changes. The same item, or nothing now, is the same stack added to or used up where it is, as
+// `grow`, `shrink` and `split` leave it, which reads as air once it's empty, `typeHolder`; but
+// where what emptied the hand moved its stack away whole, `hand_moved`, as a swap does, the hand
+// holds another stack, the empty one. A stack that leaves the hand is kept with its item as it
+// left, the last 4.
+fn observe_hand(con: mut Connection) {
+    let item = string_hash(stack_item(held_in(con, 0)))
+    let other_slot = con.player.selected != con.player.hand_slot
+    let other_item = item != 0 and item != con.player.hand_seen
+    let moved_away = item == 0 and con.player.hand_seen != 0 and con.player.hand_moved
+    if other_slot or other_item or moved_away {
+        con.player.hand_left.push((con.player.hand_object, con.player.hand_seen))
+        if con.player.hand_left.len() > 4 {
+            _ = con.player.hand_left.remove(0)
+        }
+        con.player.hand_objects += 1
+        con.player.hand_object = con.player.hand_objects
+        con.player.hand_slot = con.player.selected
+    }
+    con.player.hand_seen = item
+    con.player.hand_moved = false
+}
+
+// The stacks that left a player's main hand lately, `hand_left`, as a mob reads them, the most
+// recent last, none `(0, 0)` (CAL-1308).
+fn left_hand(left: List<(i64, i32)>) -> [(i64, i32); 4] {
+    var out: [(i64, i32); 4] = [(0i64, 0), (0i64, 0), (0i64, 0), (0i64, 0)]
+    let skip = if left.len() > 4 { left.len() - 4 } else { 0 }
+    for i in skip..left.len() {
+        out[i - skip] = left[i]
+    }
+    return out
+}
+
+// What's about to change the player's main hand moves its stack away whole, not using it up
+// where it is, so an emptied hand holds another stack, `observe_hand` (CAL-1308): a swap with a
+// hotbar key or the off hand, a creative slot set, a command's. What the hand held till now is
+// looked at first.
+fn hand_moving(con: mut Connection) {
+    observe_hand(mut con)
+    con.player.hand_moved = true
+}
+
 fn set_held(con: mut Connection, hand: i32, stack: Tag?) {
     let slot = if hand == 0 { usize.wrap(36 + con.player.selected) } else { 45usize }
     con.player.inventory.set_menu_slot(slot, stack.copy())
