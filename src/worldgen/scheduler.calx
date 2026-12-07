@@ -60,7 +60,7 @@ import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, reads_after}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{Start, start_of_tag}
 import nbt.tag.{Tag}
-import worldgen.references.{Refs, StartMap, beardifier_for, chunk_key, create_references}
+import worldgen.references.{Refs, StartMap, beardifier_for, chunk_key, create_references, read_back}
 import worldgen.region.{BlockEntity, PoiChange, RegionChunk}
 import worldgen.structures.{RING_REACH, RingSearch, Rings, StructureState, Structures, UNKNOWN_RING}
 import worldgen.template.{Template, TemplateAsk}
@@ -192,6 +192,9 @@ pub struct Scheduler {
     // its terrain made, which reads them (CAL-476).
     kept_biomes: Map<i64, bool> = Map<i64, bool>()
     refs: Map<i64, List<Refs>>
+    // How many times each chunk's references were saved as its holder let it go and are to be
+    // read back, `refs_saved` (CAL-1326).
+    refs_read: Map<i64, i32> = Map<i64, i32>()
     protos: Map<i64, RegionChunk>
     // What a look found saved of each chunk, and of each whose terrain is saved, what was, until
     // its terrain goes out to be read (D334).
@@ -439,7 +442,7 @@ impl Scheduler {
         if not self.protos.contains(k) or not self.biomes.contains(k) {
             return none
         }
-        let refs = if self.refs.contains(k) { self.refs[k].copy() } else { create_references(self.structures, self.starts, x, z) }
+        let refs = if self.refs.contains(k) { self.refs[k].copy() } else { self.made_refs(x, z) }
         let starts = if self.starts.chunks.contains(k) { self.starts.chunks[k].copy() } else { List<Start>() }
         return some(Parked { x: x, z: z, made: self.protos[k].copy(), biomes: self.biomes[k].copy(), structures: structures_tag(self.structures, refs, starts, x, z), decorated: true, blending: self.blending_kept(x, z) })
     }
@@ -564,7 +567,7 @@ impl Scheduler {
             self.carried.insert(k, Carried { block_entities: made.block_entities.copy(), map_log: made.map_log.copy(), pending_log: made.pending_log.copy() })
             let n = node(DECORATE, x, z)
             let decorated = seed == SAVED_DECORATED or (self.nodes.contains(n) and self.nodes[n].state == DONE)
-            let refs = self.refs.remove(k) ?? create_references(self.structures, self.starts, x, z)
+            let refs = self.refs.remove(k) ?? self.made_refs(x, z)
             let starts = if self.starts.chunks.contains(k) { self.starts.chunks[k].copy() } else { List<Start>() }
             out.push(Parked { x: x, z: z, made: made, biomes: biomes, structures: structures_tag(self.structures, refs, starts, x, z), decorated: decorated, blending: self.blending_kept(x, z) })
         }
@@ -699,7 +702,7 @@ impl Scheduler {
             if self.nodes.contains(finish) and self.nodes[finish].state == DONE {
                 continue
             }
-            let refs = create_references(self.structures, self.starts, x, z)
+            let refs = self.made_refs(x, z)
             out.push((x, z, self.biomes[k].copy(), structures_tag(self.structures, refs, self.starts.chunks[k].copy(), x, z)))
             _ = self.changed.remove(k)
         }
@@ -1547,7 +1550,8 @@ impl Scheduler {
         } else {
             self.biomes.remove(key) ?? panic("chunk {x}, {z} has no biomes to finish with")
         }
-        let refs = self.refs.remove(key) ?? create_references(self.structures, self.starts, x, z)
+        let refs = self.refs.remove(key) ?? self.made_refs(x, z)
+        _ = self.refs_read.remove(key)
         let starts = if self.starts.chunks.contains(key) { self.starts.chunks[key].copy() } else { List<Start>() }
         let blending = self.blending_kept(x, z)
         _ = self.retros.remove(key)
@@ -1802,9 +1806,33 @@ impl Scheduler {
         if self.refs.contains(key) {
             return self.refs[key].copy()
         }
-        let made = create_references(self.structures, self.starts, x, z)
+        let made = self.made_refs(x, z)
         self.refs.insert(key, made.copy())
         return made
+    }
+
+    // The chunk's references made, `create_references`, then read back from its save as many
+    // times as it was saved with them, `refs_saved` (CAL-1326).
+    fn made_refs(self, x: i32, z: i32) -> List<Refs> {
+        var made = create_references(self.structures, self.starts, x, z)
+        let times = self.refs_read.get(chunk_key(x, z)) ?? 0
+        for _ in 0..times {
+            made = read_back(made)
+        }
+        return made
+    }
+
+    /// The chunk at `x`, `z` saved with its references as its holder let it go, as vanilla saves
+    /// its `ProtoChunk` once it's past `STRUCTURE_REFERENCES` (CAL-1326): as it's asked for again,
+    /// they're read back from that save, each structure's set made from the array it keeps,
+    /// `unpackStructureReferences`, `read_back`, those made already now and those made later as
+    /// they're made.
+    pub fn refs_saved(mut self, x: i32, z: i32) {
+        let key = chunk_key(x, z)
+        self.refs_read.insert(key, (self.refs_read.get(key) ?? 0) + 1)
+        if let kept = self.refs.remove(key) {
+            self.refs.insert(key, read_back(kept))
+        }
     }
 
     // Whether a chunk 1 or less from the chunk at `x`, `z` hasn't had its terrain made, so may
